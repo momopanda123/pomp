@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Pomp.Features;
@@ -58,8 +57,7 @@ namespace Pomp.Hosting
                 catch(Exception ex)when(ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException){unreadable=true;}
                 if(limited)break;
             }
-            var ranked=matches.OrderBy(m=>Path.GetFileName(m.FullPath).StartsWith(query,StringComparison.OrdinalIgnoreCase)?0:1).ThenBy(m=>m.Path.Length).ThenBy(m=>m.Path,StringComparer.OrdinalIgnoreCase).Take(limit).ToList();
-            return new WorkspaceFilesPayload{Files=ranked,Truncated=limited||matches.Count>limit,Error=unreadable?PompLanguage.Pick("일부 작업 영역 항목을 검사하지 못했어요.", "Some workspace entries could not be inspected."):null};
+            return new WorkspaceFilesPayload{Files=WorkspaceFileSearch.FirstByName(matches,limit),Truncated=limited||matches.Count>limit,Error=unreadable?PompLanguage.Pick("일부 작업 영역 항목을 검사하지 못했어요.", "Some workspace entries could not be inspected."):null};
         }
     }
 }

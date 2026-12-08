@@ -9,6 +9,8 @@
 # prompt. The pomp host gates these tools itself (PermissionGate), so allow them here to avoid
 # double prompts. omp's own tools (read/edit/write/bash/...) are NOT listed and keep the
 # session's approval mode.
+# Opt in to the larger window advertised by a model (may change long-context pricing).
+extendedContext: false
 tools:
   approval:
     get_editor_context: allow

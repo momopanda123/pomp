@@ -114,6 +114,14 @@ namespace Pomp.VisualStudio.Composition
                     PostHello();
                     break;
 
+                case UiMessageTypes.ChatQuestions:
+                    Post(new UiMessage(UiMessageTypes.ChatQuestionsResult, new JObject
+                    {
+                        ["requestId"] = message.Payload?["requestId"], ["root"] = message.Payload?["root"], ["sessionId"] = message.Payload?["sessionId"],
+                        ["enabled"] = false, ["ok"] = false, ["error"] = NotWiredMessage,
+                    }));
+                    break;
+
                 case UiMessageTypes.ChatSend:
                     PostNotice("info", NotWiredMessage + ": the agent is not connected in this build, so your message was not sent.");
                     break;

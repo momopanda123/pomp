@@ -23,110 +23,6 @@ namespace Pomp.Hosting
         private ToolsStatePayload _toolsView = new ToolsStatePayload();
         private SkillsStatePayload _skillsView = new SkillsStatePayload();
         private RulesStatePayload _rulesView = new RulesStatePayload();
-        private ActiveRulesPayload _activeRules = new ActiveRulesPayload();
-        private bool _rulesCommandSeen;
-        private int _activeRulesRefreshing;
-        private string? _activeRulesRequest;
-        private DateTime _activeRulesRead;
-        /// <summary>The engine answered for the current document, session and rule files: nothing is sent again until one of them changes.</summary>
-        private bool _activeRulesFresh;
-        private int _activeRulesFailures;
-        private DateTime _activeRulesRetryAt;
-        /// <summary>Asks again on the next state poll (a document, session, solution or rule file change).</summary>
-        private void InvalidateActiveRulesLocked() { _activeRulesRead = DateTime.MinValue; _activeRulesFresh = false; _activeRulesFailures = 0; _activeRulesRetryAt = DateTime.MinValue; }
-        /// <summary>A refresh failed (the engine was slow or busy): wait 5 s, 10 s, 20 s ... up to 2 minutes before asking again, so a slow engine is
-        /// not sent a new prompt on every state poll.</summary>
-        private TimeSpan BackOffActiveRulesLocked()
-        {
-            _activeRulesFailures = Math.Min(_activeRulesFailures + 1, 16);
-            var delay = TimeSpan.FromSeconds(Math.Min(120, 5 * Math.Pow(2, _activeRulesFailures - 1)));
-            _activeRulesRetryAt = DateTime.UtcNow + delay;
-            return delay;
-        }
-        private string? _activeRulesDocument;
-        private ActiveRulesPayload ActiveRulesView() { lock (_stateLock) return _activeRules; }
-        private void ClearActiveRules()
-        {
-            lock (_resourcePublishLock)
-            {
-                lock (_stateLock) { _activeRulesRequest = null; InvalidateActiveRulesLocked(); _activeRulesDocument = null; _activeRules = new ActiveRulesPayload { SessionId = _info.SessionId }; }
-                _ui.Post(UiMessageTypes.RulesActive, ActiveRulesView(), UiDelivery.State);
-            }
-        }
-        private void RefreshActiveRules()
-        {
-            OmpConnection? connection; string request;
-            lock (_resourcePublishLock)
-            {
-                bool changed;
-                lock (_stateLock)
-                {
-                    var document = _vsState.ActiveDocumentPath;
-                    changed = !string.Equals(_activeRulesDocument, document, StringComparison.OrdinalIgnoreCase);
-                    if (changed) { _activeRulesDocument = document; _activeRulesRequest = null; InvalidateActiveRulesLocked(); _activeRules = new ActiveRulesPayload { SessionId = _info.SessionId }; }
-                }
-                if (changed) _ui.Post(UiMessageTypes.RulesActive, ActiveRulesView(), UiDelivery.State);
-            }
-            lock (_stateLock)
-            {
-                // Called on every VS state poll (2 s): it asks the engine only when the answer is not fresh, and after a failure only once the
-                // back-off has passed. Asking on every poll kept a /pomp-rules prompt going to the engine every few seconds while idle.
-                if (!_rulesCommandSeen || _bridgeState.State != BridgeState.Running || _epochConnection == null || _epochConnection.IsClosed || Volatile.Read(ref _workspaceSwitching) == 1
-                    || _activeRulesFresh || DateTime.UtcNow < _activeRulesRetryAt || DateTime.UtcNow - _activeRulesRead < TimeSpan.FromSeconds(2)) return;
-                if (Interlocked.Exchange(ref _activeRulesRefreshing, 1) != 0) return;
-                _activeRulesRead = DateTime.UtcNow; connection = _epochConnection; request = _activeRulesRequest = Guid.NewGuid().ToString("N");
-            }
-            Task.Run(async () =>
-            {
-                try
-                {
-                    var response = await connection.SendCommandAsync(OmpCommands.Prompt("/pomp-rules --request " + request), TimeSpan.FromSeconds(5), _disposeCts.Token).ConfigureAwait(false);
-                    // The result notification comes before the command's response, so the answer is in by now.
-                    TimeSpan? retry = null;
-                    lock (_stateLock) if (_activeRulesRequest == request) { if (response.Success) { _activeRulesFresh = true; _activeRulesFailures = 0; _activeRulesRetryAt = DateTime.MinValue; } else retry = BackOffActiveRulesLocked(); }
-                    if (retry != null) _logger.Debug("Active rules refresh failed: " + response.Error + " (next try in " + retry.Value.TotalSeconds.ToString("0") + " s)");
-                }
-                catch (Exception ex)
-                {
-                    TimeSpan? retry = null;
-                    lock (_stateLock) if (_activeRulesRequest == request) retry = BackOffActiveRulesLocked();
-                    _logger.Debug("Active rules refresh failed: " + ex.Message + (retry != null ? " (next try in " + retry.Value.TotalSeconds.ToString("0") + " s)" : ""));
-                }
-                finally { Interlocked.Exchange(ref _activeRulesRefreshing, 0); }
-            }).Forget(_logger, "active rules");
-        }
-        private bool HandleActiveRulesNotification(string? message, OmpConnection? origin)
-        {
-            const string prefix = "pomp-rules-result:";
-            if (message == null || !message.StartsWith(prefix, StringComparison.Ordinal)) return false;
-            if (message.Length > 50000) return true;
-            try
-            {
-                var result = JObject.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(message.Substring(prefix.Length))));
-                var payload = Pomp.Json.PompJson.ToObject<ActiveRulesPayload>(result);
-                if (payload == null || payload.Rules == null || payload.Rules.Count > 5 || payload.Rules.Any(r => r == null || r.Name.Length > 256 || r.File.Length > 4096 || r.Globs == null || r.Globs.Count > 32 || r.Globs.Any(g => g == null || g.Length > 512))) return true;
-                lock (_resourcePublishLock)
-                {
-                    lock (_stateLock)
-                    {
-                        if (origin == null || origin.IsClosed || !ReferenceEquals(origin, _epochConnection) || Volatile.Read(ref _workspaceSwitching) == 1 || result.GetString("sessionId") != _info.SessionId || !string.Equals(NormalizePath(result.GetString("root")), NormalizePath(_workingDirectory), StringComparison.OrdinalIgnoreCase)) return true;
-                        if (!string.Equals(result.GetString("activeDocument"), _vsState.ActiveDocumentPath, StringComparison.OrdinalIgnoreCase)) return true;
-                        var request = result.GetString("id");
-                        if (!string.IsNullOrEmpty(request) && request != _activeRulesRequest) return true;
-                        // Catalog identities are shared; the engine's bounded YAML/glob parser selects the next prompt's set.
-                        foreach (var rule in payload.Rules)
-                        {
-                            var catalog = _rulesView.Rules.FirstOrDefault(r => string.Equals(r.File, rule.File, StringComparison.OrdinalIgnoreCase));
-                            if (catalog != null) rule.Name = catalog.Name;
-                        }
-                        _activeRules = payload;
-                    }
-                    _ui.Post(UiMessageTypes.RulesActive, payload, UiDelivery.State);
-                }
-            }
-            catch (Exception ex) { _logger.Debug("Invalid active rules result: " + ex.Message); }
-            return true;
-        }
         private McpStatePayload _mcpView = new McpStatePayload();
         private CatalogStatePayload _catalogView = new CatalogStatePayload();
         private JArray _engineSkills = new JArray();
@@ -177,11 +73,13 @@ namespace Pomp.Hosting
         {
             SkillSwitchStore.Changed += OnSharedSkillSwitchesChanged;
             NativeMcpConfig.Saved += OnSharedMcpSaved;
+            ChatQuestionPreference.Changed += OnChatQuestionPreferenceChanged;
         }
         private void UnsubscribeSharedResources()
         {
             SkillSwitchStore.Changed -= OnSharedSkillSwitchesChanged;
             NativeMcpConfig.Saved -= OnSharedMcpSaved;
+            ChatQuestionPreference.Changed -= OnChatQuestionPreferenceChanged;
         }
         // Both handlers run on the changing conversation's thread: they only hand over to the pool, so nothing of this session runs under
         // that conversation's locks (or this one's _stateLock) and nothing is thrown back at it.
@@ -294,7 +192,7 @@ namespace Pomp.Hosting
         /// or the user's own values would be wiped). A user's own copy of a catalog skill wins by directory order.
         /// Atomic, and safe to rewrite while the engine runs: omp watches the file and applies both keys without a restart.
         /// </summary>
-        private void WriteOverlay(string overlayPath, string root, IReadOnlyList<string> hostTools, IReadOnlyList<string>? deniedTools, ComputerUseOptions? computer, bool yolo, bool toolUi, string? worktreeBase)
+        private void WriteOverlay(string overlayPath, string root, IReadOnlyList<string> hostTools, IReadOnlyList<string>? deniedTools, ComputerUseOptions? computer, string? worktreeBase)
         {
             var home = ToolResourceFiles.Home(_options.UserHome);
             var directories = new List<string> { Path.Combine(root, ".pomp", "skills"), Path.Combine(home, ".pomp", "skills") };
@@ -332,7 +230,11 @@ namespace Pomp.Hosting
                 _logger.Warn("Could not add the bundled skills to the overlay: " + ex.Message);
             }
 
-            OmpOverlayWriter.Write(overlayPath, hostTools, deniedTools, computer, yolo, toolUi, directories, worktreeBase, disabled, DictationOptionsForOverlay());
+            var extendedContext = ExtendedContextSetting;
+            OmpOverlayWriter.Write(overlayPath, hostTools, deniedTools, computer, directories, worktreeBase, disabled, DictationOptionsForOverlay(), textQuestionsOnly: !_questionPolicyInstalled, extendedContext: extendedContext);
+            if (_writtenExtendedContext.HasValue && _writtenExtendedContext.Value != extendedContext && _bridge.State == BridgeState.Running)
+                RefreshContextPolicyAsync(_disposeCts.Token).Forget(_logger, "refresh model context window");
+            _writtenExtendedContext = extendedContext;
         }
         /// <summary>Switches one skill off or on (any source, including engine rows): stored, then the live overlay is rewritten.</summary>
         private void SetSkillEnabled(string name, bool enabled)
@@ -378,6 +280,26 @@ namespace Pomp.Hosting
             return closure;
         }
         private readonly object _overlayRewriteLock = new object();
+        private bool? _writtenExtendedContext; // guarded by _overlayRewriteLock for both startup and live writes
+        private bool ExtendedContextSetting => (_settings as IModelContextSettings)?.ExtendedContext ?? false;
+
+        private void ApplyExtendedContextSetting()
+        {
+            lock (_overlayRewriteLock)
+            {
+                if (!_writtenExtendedContext.HasValue || _writtenExtendedContext.Value == ExtendedContextSetting || _bridge.State != BridgeState.Running) return;
+                try { RewriteLiveOverlay(); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { _logger.Warn("Could not update the model context setting: " + ex.Message); }
+            }
+        }
+
+        private async Task RefreshContextPolicyAsync(CancellationToken token)
+        {
+            // omp debounces overlay changes (200 ms). A same-model window change does not emit model_changed.
+            // Ask for the engine's actual capacity even in an idle tab; later turns refresh it as usual.
+            await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
+            RequestInfoRefresh();
+        }
         private string LiveOverlayPath() => Path.Combine(Path.GetFullPath(_environment.DataDirectory), "omp", "pomp-overlay-" + _engineKey + ".yml");
         private void RewriteLiveOverlay()
         {
@@ -392,13 +314,18 @@ namespace Pomp.Hosting
                 lock (_computerLock) computer = _computerOptions;
                 var extensionArguments = _settings.LoadOmpExtensions ? OmpExtensionArguments.Build(_environment.ExtensionDirectory ?? string.Empty) : Array.Empty<string>();
                 var worktreeBase = extensionArguments.Count > 0 && OmpExtensionArguments.ContainsModule(_environment.ExtensionDirectory, "./extensions/teams.ts") ? ProjectData.Folder(root, "wt") : null;
-                WriteOverlay(LiveOverlayPath(), root, hostTools, blockNetwork ? OmpNetworkTools.Names : null, computer, _settings.ApprovalMode == OmpApprovalMode.Yolo, _settings.UseRpcUiMode, worktreeBase);
+                WriteOverlay(LiveOverlayPath(), root, hostTools, blockNetwork ? OmpNetworkTools.Names : null, computer, worktreeBase);
             }
         }
         // ui/ready holds the hub lock while taking the session snapshot: never take the hub lock under _stateLock.
         private bool ResourcesBusy() { var pending = _ui.PendingRequestCount > 0; lock (_stateLock) return pending || ResourcesBusyLocked(); }
         private bool ResourcesBusyLocked() => _turns.Count > 0 || _info.IsStreaming || _sessionSwitchUncertain || inlineSlot.CurrentCount == 0;
         private static string ResourceBusyMessage() => PompLanguage.Pick("응답이나 승인 요청이 진행 중이에요.", "A reply or approval request is in progress.");
+        // These files supply future prompts and new workflows. A write still needs an unambiguous session.
+        private void RequireResourceScope()
+        {
+            lock (_stateLock) if (_sessionSwitchUncertain) throw new InvalidOperationException(ResourceBusyMessage());
+        }
         private SkillCatalog SkillFiles() { lock (_stateLock) return new SkillCatalog(_workingDirectory.Length == 0 ? Path.Combine(_environment.DataDirectory, "workspace") : _workingDirectory, _options.UserHome); }
         private NativeMcpConfig McpFiles()
         {
@@ -697,8 +624,6 @@ namespace Pomp.Hosting
             catch (Exception ex) { view = new RulesStatePayload(); view.Diagnostics.Add(ResourceError(ex)); }
             lock (_stateLock) _rulesView = view;
             PublishRules();
-            lock (_stateLock) InvalidateActiveRulesLocked();
-            RefreshActiveRules();
         }
         /// <summary>Rule files only: nothing here runs a model, and a rule never grants tool permissions.</summary>
         private async Task HandleRulesAsync(JObject payload)
@@ -707,12 +632,13 @@ namespace Pomp.Hosting
             try
             {
                 var command = new UiMessage("", payload).PayloadAs<RulesCommandPayload>() ?? throw new ArgumentException(); string? open = null;
-                if (command.Action != "refresh" && command.Action != "read" && ResourcesBusy()) throw new InvalidOperationException(ResourceBusyMessage());
+                if (command.Action is not ("refresh" or "read")) RequireResourceScope();
                 // Created and imported files are edited in the page now; only the explicit open action opens the VS editor.
                 if (command.Action == "create") RuleFiles().Create(command.Scope ?? "", command.Name ?? "", command.Description ?? "", command.AlwaysApply, command.Globs, command.Body);
                 else if (command.Action == "import") RuleFiles().Import(command.Scope ?? "", command.Name ?? "", command.Content ?? "");
                 else if (command.Action == "read") document = RuleFiles().Document(command.Scope ?? "", command.Name ?? "");
                 else if (command.Action == "update") RuleFiles().Update(command.Scope ?? "", command.Name ?? "", command.ExpectedHash, command.Description, command.AlwaysApply, command.Globs, command.Body, command.Content);
+                else if (command.Action is "enable" or "disable") RuleFiles().SetEnabled(command.Scope ?? "", command.Name ?? "", command.ExpectedHash, command.Action == "enable");
                 else if (command.Action == "delete") RuleFiles().Delete(command.Scope ?? "", command.Name ?? "", command.ExpectedHash);
                 else if (command.Action == "open") open = RuleFiles().FileOf(command.Scope ?? "", command.Name ?? "");
                 else if (command.Action != "refresh") throw new ArgumentException(PompLanguage.Pick("알 수 없는 규칙 동작이에요.", "Unknown rules action."));
@@ -723,7 +649,7 @@ namespace Pomp.Hosting
                     if (!opened.Succeeded || !opened.Value) throw new InvalidOperationException(PompLanguage.Pick("규칙 파일을 VS 편집기에서 열지 못했어요.", "Could not open the rule in the VS editor."));
                 }
             }
-            catch (Exception ex) { error = ResourceError(ex); }
+            catch (Exception ex) { error = ResourceError(ex); RefreshRules(); }
             _ui.Post(UiMessageTypes.RulesReply, new UiCommandReplyPayload { RequestId = id, Ok = error == null, Error = error, Document = error == null ? document : null }, UiDelivery.State);
         }
         private void RefreshMcp()
@@ -824,14 +750,12 @@ namespace Pomp.Hosting
         {
             var normalized = new JArray(rows.OfType<JObject>().Where(r => r.GetString("source") == "skill" && System.Text.RegularExpressions.Regex.IsMatch(r.GetString("name") ?? "", @"\Askill:[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}\z") && (r.GetString("name")!.Substring(6).IndexOf('/') < 0 || r.GetString("name")!.Substring(6).IndexOf('/') == r.GetString("name")!.Substring(6).LastIndexOf('/'))).GroupBy(r => r.GetString("name"), StringComparer.Ordinal).Select(g => g.First()).Select(r => new JObject { ["name"] = r.GetString("name"), ["description"] = CommandText(r.GetString("description")) }));
             var toolsCommand = rows.OfType<JObject>().Any(r => r.GetString("name") == "pomp-tools");
-            var rulesCommand = rows.OfType<JObject>().Any(r => r.GetString("name") == "pomp-rules");
             lock (_stateLock)
             {
                 // The engine re-announces its catalog often (also after our own /pomp-tools prompts): refresh only on a real change,
                 // or a refresh would send another prompt and keep the page busy in a loop.
-                if (JToken.DeepEquals(_engineSkills, normalized) && toolsCommand == _toolsCommandSeen && rulesCommand == _rulesCommandSeen) return;
+                if (JToken.DeepEquals(_engineSkills, normalized) && toolsCommand == _toolsCommandSeen) return;
                 _engineSkills = normalized; _toolsCommandSeen = toolsCommand;
-                _rulesCommandSeen = rulesCommand;
             }
             _commands.Enqueue(RefreshResourcesAsync);
         }
@@ -843,7 +767,6 @@ namespace Pomp.Hosting
                 if (_toolsSession == session) return;
                 _toolsSession = session; _toolsView = new ToolsStatePayload { SessionId = session, Message = PompLanguage.Pick("도구 기본값 적용됨", "Tool defaults applied") };
             }
-            ClearActiveRules(); RefreshActiveRules();
             PublishTools(); _commands.Enqueue(RefreshResourcesAsync);
         }
         /// <summary>
@@ -880,7 +803,7 @@ namespace Pomp.Hosting
                 if (state == BridgeState.Running) _mcpRestartRequired = false;
                 else
                 {
-                    _toolsTicket?.Completion.TrySetCanceled(); _toolsTicket = null; _toolsSession = null; _rulesCommandSeen = false;
+                    _toolsTicket?.Completion.TrySetCanceled(); _toolsTicket = null; _toolsSession = null;
                     _toolsView = new ToolsStatePayload { Message = PompLanguage.Pick("연결되어 있지 않아요.", "Not connected.") };
                     _engineSkills = new JArray(); _toolsCommandSeen = false;
                     _skillsView = new SkillsStatePayload { Skills = _skillsView.Skills.Where(s => s.Source is "project" or "user" or "installed" or "pomp").Select(s => new SkillInfoPayload { Name = s.Name, Description = s.Description, Source = s.Source, File = s.File, Hash = s.Hash, Invocable = false, Unreadable = s.Unreadable, Enabled = s.Enabled, CatalogId = s.CatalogId,
@@ -888,7 +811,6 @@ namespace Pomp.Hosting
                         Note = s.Source == "installed" || s.Unreadable ? s.Note : null }).ToList(), Diagnostics = _skillsView.Diagnostics };
                 }
             }
-            if (state != BridgeState.Running) ClearActiveRules();
             PublishTools(); PublishSkills();
             if (state == BridgeState.Running) _commands.Enqueue(RefreshResourcesAsync);
         }

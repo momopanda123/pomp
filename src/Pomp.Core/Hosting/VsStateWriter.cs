@@ -19,7 +19,6 @@ namespace Pomp.Hosting
     internal sealed class VsStateWriter : IDisposable
     {
         public const string FileName = "vs-state.json";
-        internal Action? StateObserved { get; set; }
 
         private readonly IVsAdapterFactory _adapters;
         private readonly IPompLogger _logger;
@@ -28,8 +27,6 @@ namespace Pomp.Hosting
         private readonly SemaphoreSlim _writeGate = new SemaphoreSlim(1, 1);
         private string? _directory;
         private string? _lastContent;
-        private string? _activeDocumentPath;
-        internal string? ActiveDocumentPath { get { lock (_lock) return _activeDocumentPath; } }
         private SolutionInfo? _solution;
         private ActiveDocumentInfo? _active;
         private IReadOnlyList<OpenDocumentInfo> _open = Array.Empty<OpenDocumentInfo>();
@@ -140,13 +137,11 @@ namespace Pomp.Hosting
 
                     AtomicFile.WriteAllText(Path.Combine(directory, FileName), text);
                     _lastContent = content;
-                    _activeDocumentPath = string.IsNullOrEmpty(_active?.Path) ? null : _active!.Path;
                 }
             }
             finally
             {
                 _writeGate.Release();
-                StateObserved?.Invoke();
             }
         }
 

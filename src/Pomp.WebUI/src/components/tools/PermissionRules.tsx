@@ -4,6 +4,8 @@ import { newId } from '../../format';
 import { onMessage, send, type PermissionRulesState, type ProjectPolicyDraft, type ProjectPolicyRule, type UiToHost } from '../../protocol';
 import type { ConversationTool, ToolsStatePayload } from '../../toolsProtocol';
 import { Icon } from '../Icon';
+import { WorkspaceTrustCard } from '../WorkspaceTrustCard';
+import { revealControls } from '../RevealControls';
 import { SectionRefresh, ViewSection } from '../ViewSection';
 import { Actions, Badge, Cell, DataTable, Field, FormActions, IconButton, Pager, Row, Segmented, Switch, Toolbar, usePaged } from '../ui';
 import { ConfirmDelete, InPageDialog } from './InPageDialog';
@@ -18,17 +20,6 @@ interface RuleDraft { tool: string; effect: 'allow' | 'deny'; paths: string; com
  */
 interface RuleForm { index?: number; baseHash: string | null; stale?: boolean; rule: RuleDraft }
 const lines = (text: string) => text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-/** A persistent key is `<host|omp>:<tool>@<workspace>` (the host escapes %, ;, comma, space and controls as %XX); older keys have no workspace. */
-function grantParts(key: string): { tool: string; root?: string } {
-  const at = key.indexOf('@');
-  return at < 0 ? { tool: key } : { tool: key.slice(0, at), root: key.slice(at + 1).replace(/%([0-9A-Fa-f]{2})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))) };
-}
-/** A stored grant as the list shows it: the built-in tools by name, Visual Studio's with a prefix (the stored key keeps its `omp:` / `host:` start). */
-function grantLabel(tool: string): string {
-  if (tool.startsWith('omp:')) return tool.slice('omp:'.length);
-  if (tool.startsWith('host:')) return `VS · ${tool.slice('host:'.length)}`;
-  return tool;
-}
 type RuleField = 'tool' | 'paths' | 'commands';
 interface RuleProblem { field: RuleField; message: string }
 /** The tool names a policy file accepts: a name, or `*` for every tool (the host and the engine check the same pattern; there are no other patterns). */
@@ -63,8 +54,7 @@ const toRule = (rule: RuleDraft): ProjectPolicyRule => {
 const toDraft = (rule: ProjectPolicyRule): RuleDraft => ({ tool: rule.tool, effect: rule.effect, paths: (rule.paths ?? []).join('\n'), commands: (rule.commands ?? []).join('\n') });
 
 /**
- * Tools › 권한: what the user allowed (remembered approvals), which repositories they trusted, and the project's tool policy
- * (.pomp/permissions.json) as a table of rules in plain words. The approval mode and the other permission options live in Options › Pomp, not here.
+ * Tools › 권한: trusted repositories and the project's tool policy (.pomp/permissions.json).
  * `tools`: this conversation's tools (Tools › 이 대화), offered by the rule form and used to say which rules decide nothing now.
  * `countActive`: the Tools tab is shown, so the list is read once for the chip count even while another view is open.
  */
@@ -81,6 +71,8 @@ export function PermissionRules({ locale, root, sessionId, active, countActive =
   const [formError, setFormError] = useState('');
   // The hash of the file the confirmation was opened for: deleting never targets a newer file than the one shown.
   const [confirmDelete, setConfirmDelete] = useState<string>();
+  const [untrustRoot, setUntrustRoot] = useState<string>();
+  const [reviewTrust, setReviewTrust] = useState(false);
   function command(action: Action, extra: Partial<UiToHost['permission/rules']> = {}) {
     if (!(active || (countActive && action === 'refresh')) || request.current) return;
     const requestId = newId(); request.current = { id: requestId, action };
@@ -104,9 +96,11 @@ export function PermissionRules({ locale, root, sessionId, active, countActive =
     // A refused save keeps the form (and its text) open with the reason; a refused delete keeps the confirmation.
     if (action === 'savePolicy') { if (failure) setFormError(failure); else setForm(undefined); setError(failure && !formOpen.current ? failure : ''); return; }
     if (action === 'deletePolicy' && !failure) setConfirmDelete(undefined);
+    if (!failure && action === 'untrust') setUntrustRoot(undefined);
     setError(failure);
   }), [root, sessionId, t]);
   useEffect(() => { setState(undefined); setPending(false); setForm(undefined); setConfirmDelete(undefined); request.current = undefined; }, [root, sessionId]);
+  useEffect(() => { setUntrustRoot(undefined); setReviewTrust(false); }, [active, root, sessionId]);
   useEffect(() => { if (active || countActive) command('refresh'); }, [active, countActive, root, sessionId]);
   useEffect(() => {
     if (!pending) return;
@@ -116,10 +110,8 @@ export function PermissionRules({ locale, root, sessionId, active, countActive =
 
   const policy = state?.projectPolicy;
   const rules = policy?.status === 'valid' ? policy.rules ?? [] : [];
-  const grants = state ? [...state.session.map(key => ({ scope: 'session' as const, key })), ...state.persistent.map(key => ({ scope: 'persistent' as const, key }))] : [];
   const trusted = state?.trustedWorkspaces ?? [];
-  useEffect(() => { onCount?.(grants.length + trusted.length + rules.length); }, [grants.length, trusted.length, rules.length, onCount]);
-  const pagedGrants = usePaged(grants, `${root}:${sessionId}`);
+  useEffect(() => { onCount?.(trusted.length + rules.length); }, [trusted.length, rules.length, onCount]);
   const pagedTrusted = usePaged(trusted, root);
   const pagedRules = usePaged(rules, root);
   const busy = !active || pending;
@@ -133,14 +125,13 @@ export function PermissionRules({ locale, root, sessionId, active, countActive =
   function openForm(index?: number) {
     setFormError(''); setConfirmDelete(undefined);
     const baseHash = policy?.status === 'valid' || policy?.status === 'invalid' ? policy.hash ?? null : null;
-    // An unreadable file is rewritten from one rule: it starts as "every tool allowed", so the rewrite never blocks every tool by itself.
-    const rule = index !== undefined ? toDraft(rules[index]) : { tool: policy?.status === 'invalid' ? '*' : '', effect: 'allow' as const, paths: '', commands: '' };
+    const rule = index !== undefined ? toDraft(rules[index]) : { tool: '', effect: 'allow' as const, paths: '', commands: '' };
     setForm({ index, baseHash, rule });
   }
   // The names the form accepts without asking: this conversation's tools, when the engine reported them.
   const toolList = tools?.available && tools.tools.length ? tools.tools : undefined;
   const known = toolList ? new Set(toolList.map(tool => tool.name)) : undefined;
-  const creating = policy?.status === 'none';
+  const creating = policy?.status !== 'valid';
   const problem = form ? invalidRule(form.rule, t, known, form.index !== undefined ? rules[form.index]?.tool : undefined) : undefined;
   const [showProblem, setShowProblem] = useState(false);
   useEffect(() => { if (!form) setShowProblem(false); }, [form]);
@@ -150,10 +141,8 @@ export function PermissionRules({ locale, root, sessionId, active, countActive =
     const index = form.index;
     if (index === undefined && policy?.status === 'valid' && rules.length >= MAX_RULES) { setFormError(t('policy.problem.tooManyRules', { count: MAX_RULES })); return; }
     const rule = toRule(form.rule);
-    // A new file is default-deny: without "every tool allowed" first, one rule would block every other tool, so the form adds it (the user can remove it).
-    const first = creating && !(rule.tool === '*' && rule.effect === 'allow') ? [{ tool: '*', effect: 'allow' as const }, rule] : [rule];
-    // An unreadable file is replaced as a whole (it cannot be merged); otherwise the rule is put in its place or added at the end.
-    savePolicy(draft => ({ ...draft, rules: policy?.status !== 'valid' ? first : index === undefined ? [...draft.rules, rule] : draft.rules.map((item, i) => i === index ? rule : item) }), form.baseHash);
+    // A new or unreadable file is replaced only by what the user explicitly chose.
+    savePolicy(draft => ({ ...draft, rules: policy?.status !== 'valid' ? [rule] : index === undefined ? [...draft.rules, rule] : draft.rules.map((item, i) => i === index ? rule : item) }), form.baseHash);
   }
   const effectBadge = (effect: ProjectPolicyRule['effect']) => <Badge tone={effect === 'allow' ? 'ok' : 'error'}>{t(effect === 'allow' ? 'perm.allow' : 'perm.deny')}</Badge>;
   const setForms = (patch: Partial<RuleDraft>) => setForm(previous => previous && { ...previous, rule: { ...previous.rule, ...patch } });
@@ -173,33 +162,26 @@ export function PermissionRules({ locale, root, sessionId, active, countActive =
   const blocked = policy?.status === 'valid' && toolList ? toolList.filter(tool => !rules.some(rule => rule.effect === 'allow' && (rule.tool === '*' || rule.tool === tool.name)) || deniedOutright(rules, tool.name)).map(tool => tool.name) : [];
   return <div className="tools-scroll-body permissions-view" data-testid="permission-rules">
     {error && <p className="ui-note" role="alert" data-testid="permission-error">{error}</p>}
-    <ViewSection sectionKey="tools-permission-grants" title={t('policy.grants.title')} status={grants.length} bodyClassName="ui-flush"
-      actions={<><IconButton icon="settings" label={t('policy.openOptions')} disabled={!active} testId="permission-options" onClick={() => send('settings/open', {})} />
-        <SectionRefresh onClick={() => command('refresh')} disabled={busy} testId="permission-refresh" /></>}>
-      <DataTable columns="minmax(0, 1fr) auto 30px" label={t('policy.grants.title')} testId="permission-grants" empty={!grants.length}
-        head={[t('policy.grants.action'), t('tcol.scope'), '']}>
-        {pagedGrants.slice.map(({ scope, key }) => {
-          const { tool, root: grantRoot } = grantParts(key);
-          return <Row key={`${scope}:${key}`} testId={`permission-grant-${scope}-${key}`}>
-            <Cell title={grantRoot ?? key}><strong className="ui-mono">{grantLabel(tool)}</strong>
-              {grantRoot ? <span className="ui-sub ui-mono">{grantRoot}</span> : <span className="ui-sub">{t('policy.grants.anyFolder')}</span>}</Cell>
-            <Cell><Badge tone={scope === 'session' ? 'info' : 'accent'}>{t(scope === 'session' ? 'policy.grants.session' : 'policy.grants.always')}</Badge></Cell>
-            <Actions><IconButton icon="x" tone="danger" label={t('policy.grants.revoke')} disabled={busy} testId={`permission-revoke-${scope}-${key}`} onClick={() => command('revoke', { scope, key })} /></Actions>
-          </Row>;
-        })}
-      </DataTable>
-      <Pager paged={pagedGrants} testId="permission-grants-pager" />
-    </ViewSection>
     <ViewSection sectionKey="tools-permission-trust" title={t('policy.trust.title')} status={trusted.length} bodyClassName="ui-flush" data-testid="trusted-workspaces">
-      <DataTable columns="minmax(0, 1fr) auto 30px" label={t('policy.trust.title')} testId="permission-trusted" empty={!trusted.length}
+      <Toolbar><button type="button" className="btn small" data-tools-dialog-fallback data-testid="permission-review-trust" aria-expanded={reviewTrust} disabled={!active}
+        onClick={() => { setUntrustRoot(undefined); setReviewTrust(value => !value); }}>{t('policy.trust.review')}</button></Toolbar>
+      {active && reviewTrust && <WorkspaceTrustCard review onTrusted={() => command('refresh')} />}
+      {untrustRoot && <InPageDialog title={t('policy.trust.revoke')} testId="permission-revoke-confirm" pending={pending} onClose={() => setUntrustRoot(undefined)}>
+        <div className="ui-form tools-form">
+          <p className="tools-question">{revealControls(t('policy.trust.revokeQuestion', { root: untrustRoot }))}</p>
+          <FormActions><button type="button" className="btn" data-autofocus disabled={pending} onClick={() => setUntrustRoot(undefined)}>{t('ui.cancel')}</button>
+            <button type="button" className="btn danger" data-testid="permission-revoke-yes" disabled={busy} onClick={() => command('untrust', { workspace: untrustRoot })}>{t('policy.trust.revoke')}</button></FormActions>
+        </div>
+      </InPageDialog>}
+      {trusted.length > 0 && <DataTable columns="minmax(0, 1fr) auto 30px" label={t('policy.trust.title')} testId="permission-trusted"
         head={[t('policy.trust.folder'), t('policy.trust.date'), '']}>
         {pagedTrusted.slice.map(entry => <Row key={entry.root} testId={`trusted-${entry.root}`}>
-          <Cell title={entry.root}><span className="perm-path"><Icon name="folder" size={13} /><span className="ui-mono">{entry.root}</span></span>
+          <Cell title={entry.root}><span className="perm-path"><Icon name="folder" size={13} /><span className="ui-mono">{revealControls(entry.root)}</span></span>
             <span className="ui-sub">{t('policy.trust.files', { count: entry.files })}</span></Cell>
           <Cell className="ui-muted perm-date">{date(entry.trustedUtc)}</Cell>
-          <Actions><IconButton icon="x" tone="danger" label={t('policy.trust.revoke')} disabled={busy} testId={`untrust-${entry.root}`} onClick={() => command('untrust', { workspace: entry.root })} /></Actions>
+          <Actions><IconButton icon="x" tone="danger" label={t('policy.trust.revoke')} disabled={busy} testId={`untrust-${entry.root}`} onClick={() => { setReviewTrust(false); setUntrustRoot(entry.root); }} /></Actions>
         </Row>)}
-      </DataTable>
+      </DataTable>}
       <Pager paged={pagedTrusted} testId="permission-trusted-pager" />
     </ViewSection>
     <ViewSection sectionKey="tools-permission-policy" title={t('policy.title')} bodyClassName="ui-flush" data-testid="project-policy"
@@ -212,11 +194,10 @@ export function PermissionRules({ locale, root, sessionId, active, countActive =
         {policy && policy.status !== 'none' && <IconButton icon="external" label={t('ui.open')} disabled={busy} testId="policy-open" onClick={() => command('openPolicy')} />}
         {policy && policy.status !== 'none' && <IconButton icon="trash" tone="danger" label={t('policy.deleteFile')} disabled={busy || !!form || !policy.hash} testId="policy-delete"
           onClick={() => { if (policy.hash) { setForm(undefined); setConfirmDelete(policy.hash); } }} />}
+        <SectionRefresh onClick={() => command('refresh')} disabled={busy} testId="permission-refresh" />
       </>}>
       {policy?.status === 'invalid' && <p className="ui-note" role="alert" data-testid="policy-invalid">{t('policy.invalid')}{policy.error ? `: ${policy.error}` : ''}</p>}
-      {policy?.status === 'none' && <p className="ui-note ui-muted" data-testid="policy-none">{t('policy.none')}</p>}
-      {policy?.status === 'valid' && <div className="ui-note policy-summary" role="status" data-testid="policy-summary">
-        <p>{t('policy.summary')}</p>
+      {policy?.status === 'valid' && (policy.requireSandbox || policy.requireReviewedEdits || blocked.length > 0) && <div className="ui-note policy-summary" role="status" data-testid="policy-summary">
         {policy.requireSandbox && <p className="policy-warn" data-testid="policy-sandbox-blocks">{t('policy.sandboxBlocks')}</p>}
         {policy.requireReviewedEdits && <p className="policy-warn" data-testid="policy-reviewed-blocks">{t('policy.reviewedBlocks')}</p>}
         {blocked.length > 0 && <p className="policy-warn" title={blocked.join(', ')} data-testid="policy-blocked">
@@ -235,7 +216,7 @@ export function PermissionRules({ locale, root, sessionId, active, countActive =
       {form && <PolicyRuleForm form={form} pending={pending} busy={busy} error={formError} problem={showProblem ? problem : undefined} tools={toolList} creating={creating} mode={mode}
         onChange={setForms} onSubmit={submitForm}
         onCancel={() => { setForm(undefined); setFormError(''); }} onReload={() => openForm(form.index !== undefined && form.index < rules.length ? form.index : undefined)} />}
-      <DataTable columns="minmax(0, 1fr) auto 56px" label={t('policy.title')} testId="policy-rules" empty={!rules.length} emptyRows={1}
+      {rules.length > 0 && <DataTable columns="minmax(0, 1fr) auto 56px" label={t('policy.title')} testId="policy-rules"
         head={[t('policy.rule'), t('policy.effect'), '']}>
         {pagedRules.slice.map((rule, offset) => {
           const index = pagedRules.page * 20 + offset;
@@ -257,7 +238,7 @@ export function PermissionRules({ locale, root, sessionId, active, countActive =
             </Actions>
           </Row>;
         })}
-      </DataTable>
+      </DataTable>}
       <Pager paged={pagedRules} testId="policy-rules-pager" />
     </ViewSection>
   </div>;

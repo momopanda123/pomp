@@ -75,7 +75,7 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
     // One text per refusal. `disabled` is a new conversation starting or another dialog open (the shell folds both into it).
     const refusal = !current.connected ? 'tools.hostUnavailable' : !current.active ? 'tools.inactive'
       : current.disabled && payload.action !== 'refresh' ? 'tools.sessionPending'
-      : current.busy && (domain === 'tools' || payload.action !== 'refresh') ? 'tools.busy' : inFlight ? 'tools.inFlight' : undefined;
+      : current.busy && domain !== 'rules' && domain !== 'workflows' && (domain === 'tools' || payload.action !== 'refresh') ? 'tools.busy' : inFlight ? 'tools.inFlight' : undefined;
     if (refusal) {
       const error = t(refusal);
       // The domain's request in flight owns its pending state (keyed by action): a refused request never overwrites it.
@@ -179,7 +179,7 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
           break;
         case 'rules/state':
           if (Array.isArray(message.payload.rules)) setRules({ rules: message.payload.rules.filter(rule => typeof rule.name === 'string' && typeof rule.file === 'string' && ['project', 'user'].includes(rule.scope))
-            .map(rule => ({ ...rule, alwaysApply: rule.alwaysApply === true, globs: Array.isArray(rule.globs) ? rule.globs.filter(glob => typeof glob === 'string').slice(0, 32) : [], unreadable: rule.unreadable === true })),
+            .map(rule => ({ ...rule, enabled: rule.enabled !== false, alwaysApply: rule.alwaysApply === true, globs: Array.isArray(rule.globs) ? rule.globs.filter(glob => typeof glob === 'string').slice(0, 32) : [], unreadable: rule.unreadable === true })),
             diagnostics: Array.isArray(message.payload.diagnostics) ? message.payload.diagnostics : [] });
           break;
         case 'workflows/state':

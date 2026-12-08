@@ -82,7 +82,7 @@ namespace Pomp.Hosting
             }));
         }
 
-        private async Task HandleRecentSessionsAsync(JObject args, Func<string, string, bool>? ownedElsewhere = null)
+        private async Task HandleRecentSessionsAsync(JObject args, Func<string, string, bool>? ownedElsewhere = null, string? expectedId = null)
         {
             var requestId = args.GetString("requestId"); var action = args.GetString("action") ?? "refresh"; var switched = false; var engineSettled = false; string? pageSession = null;
             string knownRoot; lock (_stateLock) knownRoot = _workingDirectory;
@@ -93,7 +93,7 @@ namespace Pomp.Hosting
                 if (args.GetString("backend") is string ownerKind && ownerKind != "omp")
                     throw new InvalidOperationException(PompLanguage.Pick("이 대화는 OMP 대화가 아니에요.", "This is not an OMP conversation."));
                 if (action != "refresh" && action != "switch" && action != "messages" && action != "preview" && action != "rename" && action != "compact" && action != "delete") throw new ArgumentException(PompLanguage.Pick("알 수 없는 세션 기록 명령이에요.", "Unknown session-history command."));
-                if (action == "switch" && SessionChangeBusy())
+                if (!_managedWorkspace && action == "switch" && SessionChangeBusy())
                 {
                     DeferSessionChange(() => HandleRecentSessionsAsync(args, ownedElsewhere), requestId ?? "", "history-switch", null, null);
                     return;
@@ -170,7 +170,14 @@ namespace Pomp.Hosting
                 {
                     if (_terminalJobs.HasUnfinishedWork || _interactiveTerminal.HasUnfinishedWork) throw new InvalidOperationException(PompLanguage.Pick("실행 중인 터미널 작업이 있어요.", "A terminal job is still running."));
                     string? activeFile; lock (_stateLock) activeFile = _sessionFile;
-                    var path = await Task.Run(() => store.Resolve(args.GetString("root") ?? "", args.GetString("id") ?? "", activeFile), token.Token).ConfigureAwait(false);
+                    var path = await Task.Run(() =>
+                    {
+                        var rootArg = args.GetString("root") ?? ""; var handle = args.GetString("id") ?? "";
+                        if (expectedId == null) return store.Resolve(rootArg, handle, activeFile);
+                        var target = store.ResolveForOpen(rootArg, handle, activeFile);
+                        if (target.Id != expectedId) throw new InvalidOperationException(PompLanguage.Pick("선택한 대화가 바뀌었어요.", "The selected conversation changed."));
+                        return target.Path;
+                    }, token.Token).ConfigureAwait(false);
                     token.Token.ThrowIfCancellationRequested();
                     lock (_stateLock)
                     {
@@ -191,7 +198,8 @@ namespace Pomp.Hosting
                     if (!current.Success || current.Data is not JObject currentState || !SameSessionPath(currentState.GetString("sessionFile"), path) || string.IsNullOrEmpty(currentState.GetString("sessionId")))
                         throw new InvalidOperationException(PompLanguage.Pick("선택한 세션 상태를 확인하지 못했어요.", "Could not confirm the selected session state."));
                     currentState = await WaitForSettledStateAsync(connection, currentState, token.Token, "Session switch").ConfigureAwait(false);
-                    if (currentState.GetBool("isSettled") != true || !SameSessionPath(currentState.GetString("sessionFile"), path) || string.IsNullOrEmpty(currentState.GetString("sessionId")))
+                    if (currentState.GetBool("isSettled") != true || !SameSessionPath(currentState.GetString("sessionFile"), path) || string.IsNullOrEmpty(currentState.GetString("sessionId"))
+                        || (expectedId != null && currentState.GetString("sessionId") != expectedId))
                         throw new InvalidOperationException(PompLanguage.Pick("선택한 세션 상태를 확인하지 못했어요.", "Could not confirm the selected session state."));
                     token.Token.ThrowIfCancellationRequested();
                     if (!ApplyState(currentState, acceptRecovery: true, currentLocked: () => ReferenceEquals(connection, _epochConnection), confirmSession: true))
@@ -207,17 +215,20 @@ namespace Pomp.Hosting
                     await DeleteRecentSessionAsync(store, args, root, connection!, token.Token, ownedElsewhere).ConfigureAwait(false);
                 if (action == "rename" || action == "compact")
                 {
+                    if (action == "rename" && args.GetString("sessionId") is string expectedSession && expectedSession != pageSession)
+                        throw new InvalidOperationException(PompLanguage.Pick("세션이 바뀌었어요.", "Session changed."));
                     var command = action == "rename" ? new JObject { ["type"] = "set_session_name", ["name"] = name } : OmpCommands.Compact(instructions);
                     // omp sends no event for a compaction it was asked for (only automatic ones have auto_compaction_*): the chat hears it from here.
                     if (action == "compact") PostNotice("info", PompLanguage.Pick("컨텍스트 압축 중", "Compacting context"));
                     var response = await connection!.SendCommandAsync(command, action == "compact" ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(15), token.Token).ConfigureAwait(false);
                     if (!response.Success) throw new InvalidOperationException(response.Error ?? PompLanguage.Pick("현재 세션을 업데이트하지 못했어요.", "Could not update the current session."));
+                    long revision; lock (_stateLock) revision = _streamingRevision;
                     var current = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), token.Token).ConfigureAwait(false);
                     if (!current.Success || current.Data is not JObject currentState) throw new InvalidOperationException(PompLanguage.Pick("현재 세션 상태를 새로고침하지 못했어요.", "Could not refresh the current session state."));
                     token.Token.ThrowIfCancellationRequested();
                     // The breakdown measured before the compaction is stale: ApplyState measures the conversation again.
                     if (action == "compact") ForgetContextBreakdown();
-                    ApplyState(currentState, currentLocked: () => ReferenceEquals(connection, _epochConnection));
+                    ApplyState(currentState, revision, currentLocked: () => ReferenceEquals(connection, _epochConnection));
                     if (action == "compact") PostNotice("info", CompactedNotice((response.Data as JObject)?.GetLong("tokensBefore"), currentState.GetObject("contextUsage")?.GetLong("tokens")));
                 }
                 if (action == "switch" || action == "messages")
@@ -269,6 +280,10 @@ namespace Pomp.Hosting
                 ? PompLanguage.Pick("컨텍스트를 압축했어요: " + from.ToString("N0", CultureInfo.InvariantCulture) + " → " + to.ToString("N0", CultureInfo.InvariantCulture) + " 토큰",
                     "Context compacted: " + from.ToString("N0", CultureInfo.InvariantCulture) + " → " + to.ToString("N0", CultureInfo.InvariantCulture) + " tokens")
                 : PompLanguage.Pick("컨텍스트를 압축했어요.", "Context compacted.");
+
+        internal Task PublishManagedHistoryAsync(string root, string? requestId, string? error = null) =>
+            PublishRecentSessionsAsync(root.Length == 0 ? null : new RecentSessionStore(_environment.DataDirectory, root),
+                new JObject { ["requestId"] = requestId, ["root"] = root, ["entries"] = new JArray(), ["error"] = error }, null);
 
         private async Task PublishRecentSessionsAsync(RecentSessionStore? store, JObject answer, string? previewId)
         {

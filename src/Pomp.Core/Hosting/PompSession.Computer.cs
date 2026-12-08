@@ -450,6 +450,7 @@ namespace Pomp.Hosting
         /// </summary>
         private string ComputerTabOf(string sessionId)
         {
+            if (ConversationSlot is string slot) return "tab:" + slot;
             ConversationPartnerPayload? partner;
             string root;
             lock (_stateLock)
@@ -484,7 +485,7 @@ namespace Pomp.Hosting
             string root;
             lock (_stateLock) root = _workingDirectory;
             // A tab that was closed before its engine switch must not be counted open just because it is still current.
-            try { return _tabs.Read(root).Conversations.Any(e => e.Open && ComputerTabKey(e.Partner) == owner); }
+            try { return _tabs.Read(root).Conversations.Any(e => e.Open && (e.Slot == null ? ComputerTabKey(e.Partner) : "tab:" + e.Slot) == owner); }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException || ex is ArgumentException) { return false; }
         }
 

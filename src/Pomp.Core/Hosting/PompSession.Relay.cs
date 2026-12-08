@@ -25,8 +25,11 @@ namespace Pomp.Hosting
         /// <summary>Takes the message over and returns at once; progress and the outcome come back through <see cref="PompSession.ApplyRelayUpdate"/>.</summary>
         void Deliver(PompSession source, PartnerRelay relay);
 
-        /// <summary>Where a delivery of this window that has not ended stands; null when the host does not know it (any more).</summary>
-        RelayUpdate? StatusOf(string relayId);
+        /// <summary>Where this source conversation's delivery stands; null when it is no longer live or belongs elsewhere.</summary>
+        RelayUpdate? StatusOf(string root, string sourceSession, string relayId);
+
+        /// <summary>Current states to re-publish when a source finishes restoring its transcript.</summary>
+        IReadOnlyList<RelayUpdate> LiveFor(string root, string sourceSession);
 
         /// <summary>The outcomes that arrived while their conversation was not shown (each once).</summary>
         IReadOnlyList<RelayUpdate> TakeBacklog(string root, string sessionId);
@@ -54,6 +57,7 @@ namespace Pomp.Hosting
         public ConversationPartnerPayload Target { get; set; } = new ConversationPartnerPayload();
         public string Status { get; set; } = "";
         public string? Detail { get; set; }
+        public string? ApprovalId { get; set; }
         public string? Text { get; set; }
         public bool Truncated { get; set; }
         public string? Error { get; set; }
@@ -62,6 +66,9 @@ namespace Pomp.Hosting
         public string? RunId { get; set; }
         public bool FromHook { get; set; }
         public bool Terminal => Status == "done" || Status == "failed" || Status == "stopped";
+        // Host-local ordering only; neither the revision nor this flag is part of a UI message.
+        public long Revision { get; set; }
+        public volatile bool Superseded;
     }
 
     internal sealed class RelayChangedEventArgs : EventArgs
@@ -110,6 +117,7 @@ namespace Pomp.Hosting
             /// <summary>The host said "delivered" when it handed the message over.</summary>
             public string LastStatus { get; set; } = "delivered";
             public string? LastDetail { get; set; }
+            public string? LastApprovalId { get; set; }
             /// <summary>Why this conversation did not take the message.</summary>
             public string? Refusal { get; set; }
             public bool Done { get; set; }
@@ -130,6 +138,8 @@ namespace Pomp.Hosting
             public TaskCompletionSource<JObject> Completion { get; } = new TaskCompletionSource<JObject>(TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
+        // A snapshot read outside the session lock must not overwrite a newer publication.
+        private long _inboundRelayPublication;
         private readonly Dictionary<string, InboundRelay> _inboundRelays = new Dictionary<string, InboundRelay>(StringComparer.Ordinal);
         /// <summary>The relayed turns by their prompt id, kept after the turn so a member that ends later still counts for the sender's run entry.</summary>
         private readonly Dictionary<string, InboundRelay> _relayRuns = new Dictionary<string, InboundRelay>(StringComparer.Ordinal);
@@ -276,6 +286,7 @@ namespace Pomp.Hosting
             _ui.Post(UiMessageTypes.ChatRelaySent, new ChatRelaySentPayload
             {
                 RelayId = relayId, ClientMessageId = string.IsNullOrEmpty(send.ClientMessageId) ? null : send.ClientMessageId, Text = text,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 Attachments = attachments.Count == 0 ? null : attachments.Select(path => new ChatAttachment { Path = path }).ToList(),
                 RequestFiles = PromptDisplay.CopyRequestFiles(send.RequestFiles),
                 Target = CopyPartner(target), Status = "sending",
@@ -315,7 +326,11 @@ namespace Pomp.Hosting
         {
             if (!update.Terminal)
             {
-                _ui.Post(UiMessageTypes.ChatRelayStatus, new ChatRelayStatusPayload { RelayId = update.RelayId, Status = update.Status, Detail = update.Detail, SessionId = update.SessionId });
+                _ui.Post(UiMessageTypes.ChatRelayStatus, new ChatRelayStatusPayload { RelayId = update.RelayId, Status = update.Status,
+                    Detail = update.Detail, SessionId = update.SessionId, ApprovalId = update.ApprovalId }, UiDelivery.Transcript, () =>
+                {
+                    lock (_stateLock) return !update.Superseded && RelayReadyLocked(sourceSession);
+                });
                 return;
             }
 
@@ -357,6 +372,20 @@ namespace Pomp.Hosting
                 if (session.Length == 0 || !RelayReadyLocked(session)) return;
             }
             foreach (var update in host.TakeBacklog(root, session)) PostRelayUpdate(session, update);
+        }
+
+        private void PublishRestoredRelayStates()
+        {
+            var host = RelayHost;
+            if (host == null) return;
+            string? session; string root;
+            lock (_stateLock)
+            {
+                session = _info.SessionId; root = _workingDirectory;
+                if (session == null || !RelayReadyLocked(session)) return;
+            }
+            foreach (var update in host.LiveFor(root, session)) ApplyRelayUpdate(session, update);
+            PullRelayBacklog();
         }
 
         // ---- kept in the engine's conversation ----------------------------------------------------------------------------
@@ -496,6 +525,7 @@ namespace Pomp.Hosting
             return new ChatRelaySentPayload
             {
                 RelayId = id, Text = text.Length > RestoredTextLimit ? text.Substring(0, RestoredTextLimit) : text, Target = target,
+                Timestamp = DateTimeOffset.TryParse((string?)details!["at"], out var at) ? at.ToUnixTimeMilliseconds() : (long?)null,
                 Attachments = files == null || files.Count == 0 ? null : files, Status = "unknown",
                 // Restoring intent does not depend on whether a file still exists; a retry validates it afresh.
                 RequestFiles = PromptDisplay.RequestFilesArgument(details!["requestFiles"], requireExisting: false),
@@ -525,7 +555,7 @@ namespace Pomp.Hosting
         /// After a restored transcript: the records the engine does not hold yet (so they were not restored) are shown at the end, a sent
         /// message that is still on its way gets its present state, and the outcomes that arrived meanwhile follow.
         /// </summary>
-        private void PostUnsavedRelayRecords(string session, ISet<string> restoredSent, ISet<string> restoredResults)
+        private void PostUnsavedRelayRecords(string root, string session, ISet<string> restoredSent, ISet<string> restoredResults)
         {
             List<JObject> waiting;
             lock (_stateLock) waiting = _relayRecords.Where(record => record.Session == session).Select(record => record.Details).ToList();
@@ -534,7 +564,7 @@ namespace Pomp.Hosting
             {
                 if (RelaySentFromRecord(details) is ChatRelaySentPayload sent && !restoredSent.Contains(sent.RelayId))
                 {
-                    if (!results.Contains(sent.RelayId)) ApplyLiveRelayState(sent);
+                    if (!results.Contains(sent.RelayId)) ApplyLiveRelayState(root, session, sent);
                     _ui.Post(UiMessageTypes.ChatRelaySent, sent);
                 }
                 else if (RelayResultFromRecord(details) is ChatRelayResultPayload result && !restoredResults.Contains(result.RelayId))
@@ -543,14 +573,38 @@ namespace Pomp.Hosting
         }
 
         /// <summary>A restored sent message without a kept outcome: what the host knows of it now, else "unknown".</summary>
-        private void ApplyLiveRelayState(ChatRelaySentPayload sent)
+        private void ApplyLiveRelayState(string root, string? session, ChatRelaySentPayload sent)
         {
-            var live = RelayHost?.StatusOf(sent.RelayId);
-            if (live == null) return;
-            sent.Status = live.Status; sent.Detail = live.Detail; sent.SessionId = live.SessionId;
+            var live = session == null ? null : RelayHost?.StatusOf(root, session, sent.RelayId);
+            if (live == null || live.Target.Kind != sent.Target.Kind || live.Target.Id != sent.Target.Id) return;
+            sent.Status = live.Status; sent.Detail = live.Detail; sent.SessionId = live.SessionId; sent.ApprovalId = live.ApprovalId;
         }
 
         // ---- the receiving conversation -----------------------------------------------------------------------------------
+
+        internal CancellationToken RelayApprovalPage => _ui.PageEpoch;
+
+        internal bool CanRequestRelayApproval(string source, string root)
+        {
+            lock (_stateLock) return _info.SessionId == source && !_sessionSwitchUncertain && _recoveryStatus == "ready" &&
+                !_epoch.IsCancellationRequested && _epochConnection != null && !_epochConnection.IsClosed && _workingDirectory == root && WorkspaceSwitchBlock() == null;
+        }
+
+        internal string? HandleRelayApproval(PartnerRelay relay, RelayUpdate update, JObject args, CancellationToken workspace, CancellationToken page, out JObject? permission) =>
+            _ui.HandleRelayApproval(update.ApprovalId!, turn =>
+            {
+                lock (_stateLock) return !update.Superseded && !workspace.IsCancellationRequested && !page.IsCancellationRequested && !_epoch.IsCancellationRequested &&
+                    _epochConnection != null && !_epochConnection.IsClosed && WorkspaceSwitchBlock() == null && _lastChatStop == null &&
+                    _info.SessionId == update.SessionId && !_sessionSwitchUncertain && _recoveryStatus == "ready" && _workingDirectory == relay.Root &&
+                    _inboundRelays.TryGetValue(relay.Id, out var inbound) && !inbound.Done && inbound.State == RelayState.Running &&
+                    _turns.TryGetValue(turn, out var owner) && ReferenceEquals(owner.Connection, _epochConnection) && owner.Relays.Contains(inbound);
+            }, args, out permission);
+
+        internal void PostRelayApprovalReply(string? selectedId, JObject reply, CancellationToken page)
+        {
+            lock (_stateLock) if (_info.SessionId != selectedId) return;
+            _ui.PostTransientReplyAsync(new UiMessage(UiMessageTypes.ChatRelayApprovalReply, reply), page).Forget(_logger, "relay approval reply");
+        }
 
         /// <summary>
         /// A message another conversation sent to this one's partner: taken like a message typed here (this tab's partner, editor
@@ -605,32 +659,45 @@ namespace Pomp.Hosting
 
         /// <summary>
         /// Tells the senders where their messages stand here, when that changed: waiting in this tab's queue ("delivered"), held there
-        /// ("waiting": the queue is paused), running ("working") or running with an approval or question open ("waiting"). A message
-        /// that left the queue without starting (removed, cleared) ends as "stopped".
+        /// ("waiting": the queue is paused), running ("working"), or its own turn blocked by a permission ("approval") or other dialog
+        /// ("waiting"). A message that left the queue without starting (removed, cleared) ends as "stopped".
         /// </summary>
         private void PublishInboundRelays()
         {
-            // Read before the state lock: the hub's lock is never taken inside it.
-            var asking = _ui.PendingRequestCount > 0;
-            List<RelayUpdate>? changes = null; List<InboundRelay>? gone = null;
+            long revision;
             lock (_stateLock)
             {
                 if (_inboundRelays.Count == 0) return;
+                revision = ++_inboundRelayPublication;
+            }
+            List<RelayUpdate>? changes = null; List<InboundRelay>? gone = null;
+            // Read before the state lock: the hub's lock is never taken inside it.
+            var pending = _ui.PendingForRelay();
+            lock (_stateLock)
+            {
+                if (revision != _inboundRelayPublication) return;
                 foreach (var relay in _inboundRelays.Values)
                 {
                     if (relay.Done || relay.State == RelayState.Admitting) continue;
-                    string status; string? detail = null;
-                    if (relay.State == RelayState.Running) status = asking ? "waiting" : "working";
+                    string status; string? detail = null, approvalId = null;
+                    if (relay.State == RelayState.Running)
+                    {
+                        if (pending.Turn == null || !_turns.TryGetValue(pending.Turn, out var owner) || !owner.Relays.Contains(relay)) continue;
+                        approvalId = pending.ApprovalId;
+                        status = approvalId != null ? "approval" : pending.Dialog ? "waiting" : "working";
+                        if (approvalId != null) detail = pending.Tool;
+                    }
                     else if (!_chatQueue.Any(item => ReferenceEquals(item.Relay, relay))) { (gone ??= new List<InboundRelay>()).Add(relay); continue; }
                     else
                     {
                         var held = _queuePaused || _queueSession != _info.SessionId;
                         status = held ? "waiting" : "delivered";
-                        if (held) detail = _queueReason ?? PompLanguage.Pick("받는 탭의 대기열이 멈춰 있어요.", "That tab's queue is paused.");
+                        if (held) detail = PompLanguage.Pick("받는 탭의 대기열이 멈춰 있어요.", "That tab's queue is paused.");
                     }
-                    if (relay.LastStatus == status && relay.LastDetail == detail) continue;
-                    relay.LastStatus = status; relay.LastDetail = detail;
-                    (changes ??= new List<RelayUpdate>()).Add(new RelayUpdate { RelayId = relay.Id, Status = status, Detail = detail, SessionId = _info.SessionId });
+                    if (relay.LastStatus == status && relay.LastDetail == detail && relay.LastApprovalId == approvalId) continue;
+                    relay.LastStatus = status; relay.LastDetail = detail; relay.LastApprovalId = approvalId;
+                    (changes ??= new List<RelayUpdate>()).Add(new RelayUpdate { RelayId = relay.Id, Revision = revision, Status = status,
+                        Detail = detail, SessionId = _info.SessionId, ApprovalId = approvalId });
                 }
             }
             if (gone != null)

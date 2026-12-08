@@ -28,6 +28,7 @@ namespace Pomp.Features
         private readonly Timer? timer;
         private CancellationTokenSource armCancellation=new CancellationTokenSource();
         private bool running,dispatching,disposed;
+        internal bool IsExecuting { get { lock (gate) return goal != null || running || dispatching; } }
         private string root="",session="",id="";
         private int remaining;
         private long? tokenBudget;

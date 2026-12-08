@@ -33,7 +33,7 @@ export function WorkflowsView({ controller, locale, disabled, busy, workspaceKey
 }) {
   const t = toolsTranslate(locale);
   const [editor, setEditor] = useState<Editor>(); const [deleting, setDeleting] = useState<WorkflowInfo>(); const [validation, setValidation] = useState(''); const [query, setQuery] = useState('');
-  const pending = controller.pending('workflows'); const locked = disabled || busy || pending;
+  const pending = controller.pending('workflows'); const locked = disabled || pending;
   // Start: one request at a time, answered by the composer state that carries its id.
   const run = useWorkState('workflow'); const running = !!run?.id && !['done', 'cancelled', 'empty'].includes(run.phase);
   const [starting, setStarting] = useState<string>(); const [startError, setStartError] = useState('');
@@ -58,7 +58,7 @@ export function WorkflowsView({ controller, locale, disabled, busy, workspaceKey
     return { ...workflow, ...got, task: got.task, steps: got.steps.filter(step => typeof step === 'string'), summary: false };
   }
   async function start(summary: WorkflowInfo) {
-    if (locked || running || starting || summary.note || summary.unreadable || !onStart) return;
+    if (locked || busy || running || starting || summary.note || summary.unreadable || !onStart) return;
     const workflow = await full(summary); if (!workflow) return;
     const requestId = newId(); startRequest.current = requestId; setStarting(`${workflow.scope}:${workflow.name}`); setStartError('');
     if (!send('workspace/composer', { action: 'start', requestId, root: workspaceKey, sessionId, id: run?.id, revision: run?.revision, task: workflow.task, steps: workflow.steps })) {
@@ -140,7 +140,7 @@ export function WorkflowsView({ controller, locale, disabled, busy, workspaceKey
               <Actions>
                 {fixed ? <IconButton icon="external" label={t('workflows.open')} testId={`workflows-open-${workflow.scope}-${workflow.name}`} disabled={locked} onClick={() => { void controller.command('workflows', { action: 'open', scope: workflow.scope, name: workflow.name }); }} />
                   : <>
-                    {onStart && <IconButton icon="play" label={starting === key ? t('workflows.starting') : t('workflows.start')} testId={`workflows-start-${workflow.scope}-${workflow.name}`} disabled={locked || running || !!starting} onClick={() => start(workflow)} />}
+                    {onStart && <IconButton icon="play" label={starting === key ? t('workflows.starting') : t('workflows.start')} testId={`workflows-start-${workflow.scope}-${workflow.name}`} disabled={locked || busy || running || !!starting} onClick={() => start(workflow)} />}
                     <IconButton icon="edit" label={t('workflows.edit')} testId={`workflows-edit-${workflow.scope}-${workflow.name}`} disabled={locked || !workflow.hash} onClick={() => openEditor(workflow)} />
                     <IconButton icon="copy" label={t('workflows.duplicate')} testId={`workflows-duplicate-${workflow.scope}-${workflow.name}`} disabled={locked} onClick={() => openEditor(workflow, true)} />
                   </>}

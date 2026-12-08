@@ -422,7 +422,7 @@ namespace Pomp.Hosting
             {
                 var spec = EditorModelSetting.EngineSpec((_settings as IInlineModelSettings)?.InlineModel);
                 var reply = await SendInlineAsync("knowledge", new InlineRequest { Selection = text, Instruction = name, Language = "Markdown" },
-                    spec, TimeSpan.FromSeconds(70), waitForSlot: false, _disposeCts.Token).ConfigureAwait(false);
+                    spec, TimeSpan.FromSeconds(70), waitForSlot: manual, _disposeCts.Token, idleOnly: !manual).ConfigureAwait(false);
                 if (reply == null) throw new InlineBusyException(PompLanguage.Pick("다른 편집기 요청이 실행 중이에요.", "Another editor request is running."));
                 var result = KnowledgeText.Normalize(reply.Text);
                 if (result.Length == 0) throw new InvalidOperationException(PompLanguage.Pick("변환 결과가 비어 있어요.", "The optimized text is empty."));

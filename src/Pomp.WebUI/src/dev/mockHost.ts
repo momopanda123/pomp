@@ -13,6 +13,7 @@
  *   until    = <ms>   freeze the timeline at this point (deterministic screenshots)
  *   newsession = completed (default) | failed | cancelled   how the host answers "New session"
  *   replay = 1 | truncated   start with a replay fixture (or call window.pompMockHost.replay later)
+ *   teamTranscript = 1   opening the feature-dev team tab delivers a three-member exchange; revisiting the tab replays it
  *   accounts  = comma separated provider ids that are signed in at the start (default openai-codex,anthropic; none in "setup")
  *   providers = ok (default) | error | slow   how the host answers listProviders (error: providersError, slow: 3 s)
  *   models    = ok (default) | error | slow   how the host answers listModels
@@ -254,15 +255,48 @@ const WORKSPACE_FILES: WorkspaceFile[] = [
   'src/한글/설정.cs', 'docs/Design Notes.md',
   ...Array.from({ length: 40 }, (_, index) => `src/Pomp.Sample/Services/Service${index + 1}.cs`),
 ].map((path) => ({ path, fullPath: `C:\\repo\\Pomp\\${path.replaceAll('/', '\\')}` }));
+const MENTION_FILES = [...WORKSPACE_FILES].sort((a, b) => {
+  const left = a.path.toUpperCase(), right = b.path.toUpperCase();
+  const leftName = left.slice(left.lastIndexOf('/') + 1), rightName = right.slice(right.lastIndexOf('/') + 1);
+  return leftName < rightName ? -1 : leftName > rightName ? 1 : left < right ? -1 : left > right ? 1 : 0;
+});
 
 const REPLAY_FIXTURE: HostMessage[] = [
-  { type: 'chat/turnStarted', payload: { promptId: 'replay-prompt', clientMessageId: 'replay-user', text: 'Program.cs를 확인해 줘', attachments: [{ path: WORKSPACE_FILES[0]!.fullPath }] } },
+  { type: 'chat/turnStarted', payload: { promptId: 'replay-prompt', clientMessageId: 'replay-user', timestamp: 1767225600000, text: 'Program.cs를 확인해 줘', attachments: [{ path: WORKSPACE_FILES[0]!.fullPath }] } },
   { type: 'chat/toolStart', payload: { toolCallId: 'replay-tool', toolName: 'read_buffer', isHostTool: true, args: { path: 'src/Pomp.Sample/Program.cs' } } },
   { type: 'chat/toolEnd', payload: { toolCallId: 'replay-tool', toolName: 'read_buffer', isError: false, resultText: '파일 내용을 확인했습니다.', durationMs: 18 } },
-  { type: 'chat/assistantStart', payload: { messageId: 'replay-assistant' } },
+  { type: 'chat/assistantStart', payload: { messageId: 'replay-assistant', timestamp: 1767225601050 } },
   { type: 'chat/assistantDelta', payload: { messageId: 'replay-assistant', kind: 'text', delta: '이 메시지는 저장된 이전 대화를 재생한 것입니다.' } },
-  { type: 'chat/assistantEnd', payload: { messageId: 'replay-assistant', stopReason: 'stop' } },
+  { type: 'chat/assistantEnd', payload: { messageId: 'replay-assistant', stopReason: 'stop', outputTokens: 24, generationDurationMs: 1500 } },
   { type: 'chat/turnEnd', payload: { promptId: 'replay-prompt', status: 'completed' } },
+];
+
+const REVIEWER_TRANSCRIPT_FIXTURE: HostMessage[] = [
+  { type: 'chat/turnStarted', payload: { promptId: 'fixture-review-turn', text: 'Review CalculateTotal in OrderService.cs. Do not change any files.', timestamp: 1767225500000 } },
+  { type: 'chat/toolStart', payload: { toolCallId: 'fixture-order-read', toolName: 'read', isHostTool: false, args: { path: 'OrderService.cs' } } },
+  { type: 'chat/toolEnd', payload: { toolCallId: 'fixture-order-read', toolName: 'read', isError: false, resultText: 'if (subtotal > MemberThreshold)' } },
+  { type: 'chat/assistantStart', payload: { messageId: 'fixture-review-answer', timestamp: 1767225505000 } },
+  { type: 'chat/assistantDelta', payload: { messageId: 'fixture-review-answer', kind: 'text', delta: '### Conclusion\n\n- The member discount excludes an order at the exact threshold.' } },
+  { type: 'chat/assistantEnd', payload: { messageId: 'fixture-review-answer', stopReason: 'stop' } },
+  { type: 'chat/turnEnd', payload: { promptId: 'fixture-review-turn', status: 'completed' } },
+];
+const TEAM_MEMBER_RESULT = '### Review result\n\n- The legacy reader accepts the fallback.';
+const TEAM_TRANSCRIPT_FIXTURE: HostMessage[] = [
+  { type: 'chat/turnStarted', payload: { promptId: 'fixture-team-turn', text: 'Review the contract.' } },
+  { type: 'chat/assistantStart', payload: { messageId: 'fixture-routing' } },
+  { type: 'chat/assistantDelta', payload: { messageId: 'fixture-routing', kind: 'thinking', delta: 'Coordinator-only routing notes.' } },
+  { type: 'chat/assistantEnd', payload: { messageId: 'fixture-routing', stopReason: 'toolUse' } },
+  { type: 'chat/teamMessage', payload: { id: 'peer-1', teamId: 'feature-dev', from: 'Schema', fromRole: 'architect', to: 'TeamImplementer9abc0021N2', toRole: 'implementer', text: 'Check <contract>.\nKeep the fallback.', timestamp: 1767225602000 } },
+  { type: 'chat/toolStart', payload: { toolCallId: 'fixture-read', toolName: 'read', isHostTool: false, args: { path: 'Contract.cs' } } },
+  { type: 'chat/toolEnd', payload: { toolCallId: 'fixture-read', toolName: 'read', isError: false, resultText: 'Contract' } },
+  { type: 'chat/teamMessage', payload: { id: 'peer-2', teamId: 'feature-dev', from: 'TeamImplementer9abc0021N2', fromRole: 'implementer', to: 'Audit', toRole: 'reviewer-strict', text: 'Can you review the fallback?' } },
+  { type: 'chat/teamMessage', payload: { id: 'peer-3', teamId: 'feature-dev', from: 'Schema', fromRole: 'architect', to: 'TeamImplementer9abc0021N2', toRole: 'implementer', text: 'Check <contract>.\nKeep the fallback.' } },
+  { type: 'chat/teamMessage', payload: { id: 'peer-4', teamId: 'feature-dev', from: 'Audit', fromRole: 'reviewer-strict', to: 'Schema', toRole: 'architect', text: 'The fallback is covered, TeamImplementer9abc0021N2.' } },
+  { type: 'chat/teamMessage', payload: { id: 'audit-result', teamId: 'feature-dev', messageKind: 'result', from: 'Audit', fromRole: 'reviewer-strict', to: 'Main', text: TEAM_MEMBER_RESULT, timestamp: 1767225608000 } },
+  { type: 'chat/assistantStart', payload: { messageId: 'fixture-coordinator', timestamp: 1767225610000 } },
+  { type: 'chat/assistantDelta', payload: { messageId: 'fixture-coordinator', kind: 'text', delta: 'Coordinator-only conclusion.' } },
+  { type: 'chat/assistantEnd', payload: { messageId: 'fixture-coordinator', stopReason: 'stop' } },
+  { type: 'chat/turnEnd', payload: { promptId: 'fixture-team-turn', status: 'completed', benchmark: { durationMs: 10000, outputTokens: 51 } } },
 ];
 
 const SETUP_STDERR = [
@@ -505,7 +539,13 @@ export function installMockHost(): void {
   const deliver = (data: unknown): void => {
     window.setTimeout(() => listeners.forEach((listener) => listener({ data })), 0);
   };
+  let stoppedTurn: { sessionId: string; promptId: string } | undefined;
   const post = <K extends HostMessageType>(type: K, payload: HostToUi[K]): void => {
+    if (type === 'chat/turnStarted') stoppedTurn = undefined;
+    if (type === 'chat/turnEnd') {
+      const end = payload as HostToUi['chat/turnEnd'];
+      stoppedTurn = end.status === 'aborted' ? { sessionId, promptId: end.promptId } : undefined;
+    }
     const message = { type, payload };
     if (ready) deliver(message);
     else backlog.push(message);
@@ -559,7 +599,7 @@ export function installMockHost(): void {
     root: MOCK_ROOT, sessionId: () => sessionId, busy: () => streaming,
     plan: (id, partner) => ({
       sessionId: id, partner, title: sessions.find(entry => entry.sessionId === id)?.title ?? (partner.id || (opts.locale.startsWith('ko') ? '새 대화' : 'New conversation')),
-      ready: bridgeRunning, isStreaming: (id === sessionId && streaming) || work.isPlanRunning(id), hasPendingAsyncWork: false, ...work.sessionInfo(id),
+      ready: bridgeRunning, isStreaming: runs.has(id) || work.isPlanRunning(id), hasPendingAsyncWork: false, ...work.sessionInfo(id),
     }),
     start: input => startTurn(input, opts.scenario, true), steer: input => steerTurn(input),
   });
@@ -569,6 +609,25 @@ export function installMockHost(): void {
   }
   let sessionChanging = false;
   const transcripts = new Map<string, SessionHistoryMessage[]>();
+  const originalInputs = new WeakMap<SessionHistoryMessage, UiToHost['chat/send']>();
+  const messageTargets = new Map<string, { target: HostToUi['chat/messageTarget']; message: SessionHistoryMessage }>();
+  const forgetTargets = (id: string | undefined) => {
+    for (const [bubbleId, { target }] of messageTargets) if (target.sessionId === id) messageTargets.delete(bubbleId);
+  };
+  const targetMessage = (message: SessionHistoryMessage, index: number, bubbleId: string, promptId: string, entry = currentEntry) => {
+    const target = { sessionId: entry.sessionId!, role: message.role, bubbleId, promptId, entryId: `${entry.id}:${index}`, canRetry: true };
+    messageTargets.set(bubbleId, { target, message });
+    return target;
+  };
+  const recordMessage = (message: SessionHistoryMessage, bubbleId: string, promptId: string, run?: Run) => {
+    const entry = run?.entry ?? currentEntry;
+    const messages = transcripts.get(entry.id)!;
+    const index = messages.push(message) - 1;
+    entry.messageCount = messages.length;
+    if (!index && !entry.name) entry.title = message.text.slice(0, 120);
+    const target = targetMessage(message, index, bubbleId, promptId, entry);
+    if (run) run.post('chat/messageTarget', target); else post('chat/messageTarget', target);
+  };
   const contextTokens = new Map<string, number>([[sessionId, tokens]]);
   for (const entry of sessions) {
     const count = entry.messageCount ?? 0;
@@ -590,6 +649,7 @@ export function installMockHost(): void {
     ...(sessionName ? { sessionName } : {}),
     contextUsage: { tokens, contextWindow: 200_000, percent: (tokens / 200_000) * 100, breakdown: mockBreakdown(tokens) },
     isStreaming: isStreaming || work.isPlanRunning(sessionId),
+    hasPendingAsyncWork: false,
     workingDirectory: MOCK_ROOT,
     ...work.sessionInfo(),
   });
@@ -626,10 +686,16 @@ export function installMockHost(): void {
   const nextId = (prefix: string): string => `${prefix}-${++counter}`;
 
   interface Run {
+    entry: SessionEntry;
+    frames: HostMessage[];
+    post: typeof post;
+    waiting: Set<string>;
     aborted: boolean;
     promptId: string;
     cancels: Set<() => void>;
+    answer?: SessionHistoryMessage;
   }
+  const runs = new Map<string, Run>();
   let current: Run | null = null;
 
   /** Stops a run: pending sleeps and questions reject, which unwinds the turn script. */
@@ -657,15 +723,17 @@ export function installMockHost(): void {
 
   const askPermission = (run: Run, request: PermissionRequestPayload): Promise<{ decision: string; note?: string }> =>
     new Promise((resolve, reject) => {
-      post('permission/request', request);
+      run.waiting.add(request.requestId); conversations.tabs.mark(run.entry.sessionId!, 'waiting');
+      run.post('permission/request', request);
       const finish = (answer: { decision: string; note?: string }): void => {
         permissionWaiters.delete(request.requestId);
+        run.waiting.delete(request.requestId); conversations.tabs.mark(run.entry.sessionId!, run.waiting.size ? 'waiting' : undefined);
         run.cancels.delete(cancel);
         resolve(answer);
       };
       const cancel = (): void => {
         permissionWaiters.delete(request.requestId);
-        post('permission/dismiss', { requestId: request.requestId, reason: 'cancelled' });
+        run.post('permission/dismiss', { requestId: request.requestId, reason: 'cancelled' });
         reject(new Aborted());
       };
       permissionWaiters.set(request.requestId, finish);
@@ -674,7 +742,7 @@ export function installMockHost(): void {
       if (request.timeoutMs && virtualNow + request.timeoutMs <= opts.until) {
         window.setTimeout(() => {
           if (!permissionWaiters.has(request.requestId)) return;
-          post('permission/dismiss', { requestId: request.requestId, reason: 'timeout' });
+          run.post('permission/dismiss', { requestId: request.requestId, reason: 'timeout' });
           finish({ decision: 'deny', note: 'timeout' });
         }, request.timeoutMs / opts.speed);
       }
@@ -682,15 +750,17 @@ export function installMockHost(): void {
 
   const askDialog = (run: Run, request: HostToUi['dialog/request']): Promise<UiToHost['dialog/respond']> =>
     new Promise((resolve, reject) => {
-      post('dialog/request', request);
+      run.waiting.add(request.requestId); conversations.tabs.mark(run.entry.sessionId!, 'waiting');
+      run.post('dialog/request', request);
       const finish = (answer: UiToHost['dialog/respond']): void => {
         dialogWaiters.delete(request.requestId);
+        run.waiting.delete(request.requestId); conversations.tabs.mark(run.entry.sessionId!, run.waiting.size ? 'waiting' : undefined);
         run.cancels.delete(cancel);
         resolve(answer);
       };
       const cancel = (): void => {
         dialogWaiters.delete(request.requestId);
-        post('dialog/dismiss', { requestId: request.requestId, reason: 'cancelled' });
+        run.post('dialog/dismiss', { requestId: request.requestId, reason: 'cancelled' });
         reject(new Aborted());
       };
       dialogWaiters.set(request.requestId, finish);
@@ -701,7 +771,8 @@ export function installMockHost(): void {
   const streamText = async (run: Run, messageId: string, kind: 'text' | 'thinking', text: string): Promise<void> => {
     for (const delta of chunks(text, kind === 'text' ? 11 : 5)) {
       if (run.aborted) throw new Aborted();
-      post('chat/assistantDelta', { messageId, kind, delta });
+      if (kind === 'text' && run.answer) run.answer.text += delta;
+      run.post('chat/assistantDelta', { messageId, kind, delta });
       await runWait(run, CHUNK_MS);
     }
   };
@@ -713,6 +784,7 @@ export function installMockHost(): void {
     progress: string[],
     result: { text: string; isError?: boolean; durationMs: number },
   ): Promise<void> => {
+    const post = run.post;
     post('chat/toolStart', { toolCallId: tool.id, toolName: tool.name, args: tool.args, isHostTool: tool.host });
     for (const text of progress) {
       await runWait(run, 450);
@@ -755,6 +827,12 @@ export function installMockHost(): void {
 
   // ---- Turn scripts ----
   const runTurn = async (run: Run, kind: Scenario, input: UiToHost['chat/send']): Promise<void> => {
+    const post = run.post;
+    const finish = (status: string) => {
+      runs.delete(run.entry.sessionId!);
+      if (run.entry === currentEntry) { postSession(false); conversations.finish(run.promptId, status); }
+      else { conversations.record(run.promptId, status); conversations.tabs.publish(); }
+    };
     const promptId = run.promptId;
     if (input.text.startsWith('/')) {
       // omp command_output is bridged as a notice; no fake model inference or tools are needed.
@@ -770,27 +848,36 @@ export function installMockHost(): void {
           : `command_output (mock): 알 수 없는 명령 /${command.slice(0, 128)}. /help에서 사용 가능한 명령을 확인하세요.`,
       });
       post('chat/turnEnd', { promptId, status: 'completed' });
-      postSession(false);
-      conversations.finish(promptId, 'completed');
+      finish('completed');
       return;
     }
     tokens += 1_900;
     post('chat/turnStarted', { promptId, clientMessageId: input.clientMessageId, text: input.text, attachments: input.attachments, requestFiles: input.requestFiles, editorContext: input.includeEditorContext ? { path: 'src/Pomp.Sample/Program.cs', startLine: 20, endLine: 45, caretLine: 22 } : undefined, team: input.team, agent: input.agent, agentInstance: input.agentInstance, main: !input.team && !input.agent && !input.agentInstance ? true : undefined });
+    const targetKind = input.team ? 'team' : input.agent ? 'agent' : undefined;
+    const brief = targetKind ? `<!-- pomp-${targetKind}:${input.team ?? input.agent} -->\nMock target: ${input.team ?? input.agent}\n<!-- /pomp-${targetKind} -->\n\n` : '';
+    const user = { role: 'user' as const, text: brief + input.text, requestFiles: input.requestFiles };
+    originalInputs.set(user, input);
+    recordMessage(user, promptId, promptId, run);
+    const startAnswer = (): string => {
+      const id = nextId('msg');
+      run.answer = { role: 'assistant', text: '' };
+      post('chat/assistantStart', { messageId: id, timestamp: Date.now() });
+      recordMessage(run.answer, id, promptId, run);
+      return id;
+    };
     postSession(true);
     postBackground();
     await runWait(run, 300);
 
     // 1) thinking + a short lead-in
-    const lead = nextId('msg');
-    post('chat/assistantStart', { messageId: lead });
+    const lead = startAnswer();
     await streamText(run, lead, 'thinking', THINKING);
     await streamText(run, lead, 'text', '먼저 현재 빌드 오류 목록을 확인해 보겠습니다.');
     post('chat/assistantEnd', { messageId: lead, stopReason: 'toolUse' });
 
     if (kind === 'error') {
       await runWait(run, 400);
-      const partial = nextId('msg');
-      post('chat/assistantStart', { messageId: partial });
+      const partial = startAnswer();
       await streamText(run, partial, 'text', '오류 목록을 분석하는 중에');
       post('chat/assistantEnd', { messageId: partial, stopReason: 'error', errorMessage: 'HTTP 529: overloaded_error' });
       post('chat/turnEnd', {
@@ -802,8 +889,7 @@ export function installMockHost(): void {
           retryable: true,
         },
       });
-      postSession(false);
-      conversations.finish(promptId, 'error');
+      finish('error');
       return;
     }
 
@@ -833,13 +919,11 @@ export function installMockHost(): void {
       ];
       const answers = await Promise.all(requests.map((request) => askPermission(run, request)));
       const denied = answers.filter((a) => !approved(a)).length;
-      const closing = nextId('msg');
-      post('chat/assistantStart', { messageId: closing });
+      const closing = startAnswer();
       await streamText(run, closing, 'text', `승인 결과를 반영했습니다. 거부된 요청: ${denied}건.`);
       post('chat/assistantEnd', { messageId: closing, stopReason: 'stop' });
       post('chat/turnEnd', { promptId, status: 'completed' });
-      postSession(false);
-      conversations.finish(promptId, 'completed');
+      finish('completed');
       return;
     }
 
@@ -928,23 +1012,24 @@ export function installMockHost(): void {
 
     // 4) final answer
     await runWait(run, 350);
-    const finalId = nextId('msg');
-    post('chat/assistantStart', { messageId: finalId });
+    const finalId = startAnswer();
     if (kind === 'long') {
       for (let i = 0; i < 6; i++) await streamText(run, finalId, 'text', `${LONG_MARKDOWN}\n`);
     } else {
       await streamText(run, finalId, 'text', kind === 'permission' || kind === 'diff' || kind === 'dialog' ? SHORT_ANSWER : ANSWER);
     }
     post('chat/assistantEnd', { messageId: finalId, stopReason: 'stop' });
-    tokens += 3_200;
+    if (run.entry === currentEntry) tokens += 3_200;
+    else contextTokens.set(run.entry.sessionId!, (contextTokens.get(run.entry.sessionId!) ?? 0) + 3_200);
     post('chat/turnEnd', { promptId, status: 'completed' });
-    postSession(false);
-    conversations.finish(promptId, 'completed');
+    finish('completed');
   };
 
   // ---- A message to another agent or team runs in that partner's tab; this chat follows its status and gets the answer back ----
   const relayFrames = new Map<string, HostMessage[]>();
   const relayMode = new URLSearchParams(window.location.search).get('relay');
+  const relayApprovals = new Map<string, { source: string; tab: string; relayId: string; request: PermissionRequestPayload;
+    answer: (decision: UiToHost['permission/respond']['decision']) => void }>();
   const relayPost = <K extends 'chat/relaySent' | 'chat/relayStatus' | 'chat/relayResult'>(source: string, type: K, payload: HostToUi[K]): void => {
     relayFrames.set(source, [...(relayFrames.get(source) ?? []), { type, payload } as HostMessage]);
     if (source === sessionId) post(type, payload);
@@ -968,16 +1053,50 @@ export function installMockHost(): void {
     later(250, () => relayPost(source, 'chat/relayStatus', { relayId, status: 'delivered', sessionId: tab }));
     later(600, () => { conversations.tabs.mark(tab, 'running'); relayPost(source, 'chat/relayStatus', { relayId, status: 'working', sessionId: tab }); });
     if (relayMode === 'waiting') {
-      later(1100, () => { conversations.tabs.mark(tab, 'waiting'); relayPost(source, 'chat/relayStatus', { relayId, status: 'waiting', detail: ko ? '승인 요청' : 'Approval request', sessionId: tab }); });
+      if (!sessions.some(entry => entry.sessionId === tab)) {
+        sessions.push({ id: tab, sessionId: tab, partner: target, title: payload.text, modifiedUtc: new Date().toISOString(), messageCount: 1 });
+        transcripts.set(tab, [{ role: 'user', text: payload.text }]);
+      }
+      const ask = (followUp: boolean): void => {
+        const approvalId = nextId('relay-review'), requestId = nextId('tool-request');
+        const request: PermissionRequestPayload = target.kind === 'team' && urlParams.get('relayDiff') === '1'
+          ? { requestId, source: 'hostTool', kind: 'fileWrite', toolName: 'edit_buffer_hashline', title: 'Edit OrderService.cs?',
+            target: 'src/OrderService.cs', diff: '@@ -0,0 +1,1502 @@\n' + Array.from({ length: 1502 }, (_, i) => `+// line ${i + 1}`).join('\n'), canRemember: true }
+          : { requestId, source: 'ompApproval', kind: 'other', toolName: 'bash', title: 'Allow tool: bash',
+            message: followUp ? 'dotnet test' : 'git diff -- src/OrderService.cs', canRemember: false };
+        const frame: HostMessage = { type: 'permission/request', payload: request };
+        relayFrames.set(tab, [...(relayFrames.get(tab) ?? []), frame]);
+        conversations.tabs.mark(tab, 'waiting');
+        relayPost(source, 'chat/relayStatus', { relayId, approvalId, status: 'approval', detail: request.toolName, sessionId: tab });
+        if (sessionId === tab) deliver(frame);
+        const answer = (decision: UiToHost['permission/respond']['decision']): void => {
+          if (!relayApprovals.delete(approvalId)) return;
+          permissionWaiters.delete(request.requestId);
+          const kept = (relayFrames.get(tab) ?? []).filter(other => other !== frame);
+          relayFrames.set(tab, kept);
+          if (!followUp && decision === 'allow' && urlParams.get('relayFollowup') === '1') { ask(true); return; }
+          conversations.tabs.mark(tab, kept.some(other => other.type === 'permission/request') ? 'waiting' : undefined);
+          const denied = decision === 'deny';
+          conversations.record(relayId, denied ? 'failed' : 'completed');
+          relayPost(source, 'chat/relayResult', { relayId, target, sessionId: tab, status: denied ? 'failed' : 'done',
+            ...(denied ? { error: ko ? '권한 요청이 거부됐어요.' : 'Permission denied.' } : { text: SHORT_ANSWER }) });
+        };
+        relayApprovals.set(approvalId, { source, tab, relayId, request, answer });
+        permissionWaiters.set(requestId, ({ decision }) => {
+          if (sessionId === tab && (decision === 'allow' || decision === 'deny' || decision === 'alwaysAllow' || decision === 'allowForSession')) answer(decision);
+        });
+      };
+      later(1100, () => ask(false));
       return true;
     }
     later(1600, () => {
       conversations.tabs.mark(tab, undefined);
       const failed = relayMode === 'failed';
       conversations.record(relayId, failed ? 'failed' : 'completed');
+      const text = target.kind === 'agent' ? SHORT_ANSWER : target.id === fixtureTeamId ? `reviewer-strict:\n${TEAM_MEMBER_RESULT}` : undefined;
       relayPost(source, 'chat/relayResult', failed
         ? { relayId, target, status: 'failed', error: ko ? '모델 제공자가 일시적으로 과부하 상태입니다.' : 'The model provider is temporarily overloaded.', sessionId: tab }
-        : { relayId, target, status: 'done', text: SHORT_ANSWER, sessionId: tab });
+        : { relayId, target, status: 'done', text, sessionId: tab });
     });
     return true;
   };
@@ -1006,21 +1125,18 @@ export function installMockHost(): void {
     if (!draining && conversations.tryQueue(payload)) return;
     payload = conversations.route(payload);
     abortRun(current);
-    const run: Run = { aborted: false, promptId: nextId('prompt'), cancels: new Set() };
+    const run: Run = { entry: currentEntry, frames: [], waiting: new Set(), aborted: false, promptId: nextId('prompt'), cancels: new Set(),
+      post(type, payload) {
+        run.frames.push({ type, payload } as HostMessage);
+        if (run.entry === currentEntry) post(type, payload);
+      } };
+    runs.set(sessionId, run);
     current = run;
     conversations.start(payload, run.promptId);
     const entry = currentEntry;
     const turnKind: Scenario = kind === 'idle' || kind === 'reconnect' || kind === 'failed' || kind === 'setup' ? 'full' : kind;
     void runTurn(run, turnKind, payload).then(() => {
       if (run.aborted || entry !== currentEntry || payload.text.startsWith('/')) return;
-      const messages = transcripts.get(entry.id) ?? [];
-      if (messages.length === 0 && !entry.name) entry.title = payload.text.slice(0, 120);
-      const target = payload.team ? { kind: 'team', id: payload.team } : payload.agent ? { kind: 'agent', id: payload.agent } : payload.agentInstance ? { kind: 'dm', id: payload.agentInstance } : undefined;
-      // Like the host: the routing brief, then the user's text.
-      const transcriptText = target ? `<!-- pomp-${target.kind}:${target.id} -->\nMock target: ${target.id}\n<!-- /pomp-${target.kind} -->\n\n${payload.text}` : payload.text;
-      messages.push({ role: 'user', text: transcriptText, requestFiles: payload.requestFiles }, { role: 'assistant', text: turnKind === 'error' ? '모델 제공자가 일시적으로 과부하 상태입니다.' : SHORT_ANSWER });
-      transcripts.set(entry.id, messages);
-      entry.messageCount = messages.length;
       touchSession();
       postHistory();
     }).catch((error: unknown) => {
@@ -1037,9 +1153,12 @@ export function installMockHost(): void {
     const steers = runSteers.get(run);
     if (steers?.length) { post('chat/steerWithdrawn', { steerIds: steers }); runSteers.delete(run); }
     abortRun(run); // unwinds the script (and dismisses open questions), then close the turn like the real host
+    runs.delete(run.entry.sessionId!); conversations.tabs.mark(run.entry.sessionId!, undefined);
     post('chat/turnEnd', { promptId: run.promptId, status: 'aborted' });
     postSession(false);
     conversations.finish(run.promptId, 'aborted');
+    touchSession();
+    postHistory();
   };
 
   const runSteers = new WeakMap<Run, string[]>();
@@ -1910,27 +2029,56 @@ export function installMockHost(): void {
 
   const replay = (truncated = false, messages: HostMessage[] = REPLAY_FIXTURE): void => {
     post('chat/replayBegin', { truncated });
-    messages.forEach((message) => deliver(message));
+    if (messages === REPLAY_FIXTURE || messages === TEAM_TRANSCRIPT_FIXTURE || messages === REVIEWER_TRANSCRIPT_FIXTURE) {
+      // These fixtures represent saved turns: only their user and lead entries are message-action targets.
+      forgetTargets(currentEntry.sessionId);
+      transcripts.set(currentEntry.id, []);
+      let promptId = '';
+      let answer: SessionHistoryMessage | undefined;
+      for (const frame of messages) {
+        deliver(frame);
+        if (frame.type === 'chat/turnStarted') {
+          const input = frame.payload;
+          promptId = input.promptId;
+          const user = { role: 'user' as const, text: input.text ?? '' };
+          originalInputs.set(user, { text: user.text, includeEditorContext: false, attachments: input.attachments, clientMessageId: promptId });
+          recordMessage(user, promptId, promptId);
+        } else if (frame.type === 'chat/assistantStart') {
+          answer = { role: 'assistant', text: '' };
+          recordMessage(answer, frame.payload.messageId, promptId);
+        } else if (frame.type === 'chat/assistantDelta' && answer && frame.payload.kind === 'text') answer.text += frame.payload.delta;
+      }
+    } else messages.forEach(deliver);
     post('chat/replayEnd', {});
   };
-  const replaySession = (entry: SessionEntry): void => {
-    const messages = (transcripts.get(entry.id) ?? []).slice(0, 4);
-    const frames: HostMessage[] = [];
-    for (let index = 0; index < messages.length; index += 2) {
-      const promptId = nextId('replay-prompt');
-      const messageId = nextId('replay-message');
-      frames.push({ type: 'chat/turnStarted', payload: { promptId, text: messages[index]!.text } });
-      const assistant = messages[index + 1];
-      if (assistant) {
-        frames.push(
-          { type: 'chat/assistantStart', payload: { messageId } },
-          { type: 'chat/assistantDelta', payload: { messageId, kind: 'text', delta: assistant.text } },
-          { type: 'chat/assistantEnd', payload: { messageId, stopReason: 'stop' } },
-        );
+  const fixtureTeamId = urlParams.get('teamTranscript') === '1' ? 'feature-dev' : null;
+  const fixtureEntries = new Map<string, HostMessage[]>();
+  const replaySession = (entry: SessionEntry, limit = 4): void => {
+    const fixture = fixtureEntries.get(entry.id);
+    if (fixture) return replay(false, fixture);
+    forgetTargets(entry.sessionId);
+    const messages = transcripts.get(entry.id) ?? [];
+    post('chat/replayBegin', { truncated: messages.length > limit });
+    let promptId = '';
+    for (let i = 0; i < Math.min(limit, messages.length); i++) {
+      const message = messages[i]!;
+      if (message.role === 'user') {
+        if (promptId) post('chat/turnEnd', { promptId, status: 'completed' });
+        promptId = nextId('replay-prompt');
+        const input = originalInputs.get(message);
+        post('chat/turnStarted', { promptId, text: message.text, attachments: input?.attachments, requestFiles: message.requestFiles });
+        post('chat/messageTarget', targetMessage(message, i, promptId, promptId));
+      } else {
+        const messageId = nextId('replay-message');
+        post('chat/assistantStart', { messageId });
+        post('chat/messageTarget', targetMessage(message, i, messageId, promptId));
+        post('chat/assistantDelta', { messageId, kind: 'text', delta: message.text });
+        post('chat/assistantEnd', { messageId, stopReason: 'stop' });
       }
-      frames.push({ type: 'chat/turnEnd', payload: { promptId, status: 'completed' } });
     }
-    replay((transcripts.get(entry.id)?.length ?? 0) > messages.length, frames);
+    if (promptId) post('chat/turnEnd', { promptId, status: 'completed' });
+    for (const frame of relayFrames.get(entry.sessionId ?? '') ?? []) deliver(frame);
+    post('chat/replayEnd', {});
   };
 
   /** session/new, or a tab's new conversation for `partner` (conversation/tab). Answers with exactly one session/newResult. */
@@ -1944,12 +2092,12 @@ export function installMockHost(): void {
       post('session/newResult', { requestId, status: opts.newSession, message: opts.newSession === 'failed' ? 'Could not start a new session: mock failure' : 'An extension cancelled the new session.' });
       return;
     }
-    abortRun(current);
+    const sibling = streaming || !!current?.waiting.size || work.isPlanRunning(sessionId);
     current = null;
-    currentEntry = { id: nextId('mock-entry-new'), sessionId: nextId('mock-session-new'), title: '새 대화', modifiedUtc: new Date().toISOString(), visitedUtc: new Date().toISOString(), messageCount: 0, current: true, partner: partner ?? { kind: 'main' } };
+    currentEntry = { id: nextId('mock-entry-new'), sessionId: nextId('mock-session-new'), title: '', modifiedUtc: new Date().toISOString(), visitedUtc: new Date().toISOString(), messageCount: 0, current: true, partner: partner ?? { kind: 'main' } };
     sessionId = currentEntry.sessionId!;
     mockTools.resetConversation(sessionId); postComputer();
-    conversations.changedSession(partner);
+    conversations.changedSession(partner, sibling);
     sessionName = undefined;
     transcripts.set(currentEntry.id, []);
     touchSession();
@@ -1957,7 +2105,54 @@ export function installMockHost(): void {
     postSession(false);
     knowledge.snapshot();
     post('session/newResult', { requestId, status: 'completed' });
+    const fixture = !fixtureTeamId ? undefined : partner?.kind === 'team' && partner.id === fixtureTeamId ? TEAM_TRANSCRIPT_FIXTURE
+      : partner?.kind === 'agent' && partner.id === 'reviewer-strict' ? REVIEWER_TRANSCRIPT_FIXTURE : undefined;
+    if (fixture && !Array.from(fixtureEntries.values()).includes(fixture)) {
+      fixtureEntries.set(currentEntry.id, fixture);
+      replay(false, fixture);
+    }
     postHistory();
+  };
+
+  const handleMessageAction = (command: UiToHost['chat/messageAction']): void => {
+    const fail = () => post('chat/messageActionResult', { requestId: command.requestId, ok: false,
+      error: opts.locale.startsWith('ko') ? '현재 세션에서 이 작업을 할 수 없어요.' : 'This action is not available in the current session.' });
+    if (command.action === 'continue') {
+      if (!bridgeRunning || sessionChanging || streaming || command.sessionId !== sessionId || stoppedTurn?.sessionId !== sessionId
+        || command.promptId !== stoppedTurn.promptId) return fail();
+      startTurn({ clientMessageId: nextId('continue'), text: opts.locale.startsWith('ko') ? '중단한 작업을 이어서 진행해 주세요.' : 'Continue the interrupted task.', includeEditorContext: false }, opts.scenario, true);
+      post('chat/messageActionResult', { requestId: command.requestId, ok: true });
+      return;
+    }
+    const selected = messageTargets.get(command.bubbleId);
+    if (!bridgeRunning || sessionChanging || !selected || command.role !== selected.target.role
+      || command.sessionId !== sessionId || selected.target.sessionId !== sessionId) return fail();
+    if (command.action === 'cancel') {
+      if (!streaming || !current || current.aborted || !command.promptId || command.promptId !== current.promptId
+        || command.promptId !== selected.target.promptId) return fail();
+      stopTurn();
+    } else {
+      const messages = transcripts.get(currentEntry.id)!;
+      const index = messages.indexOf(selected.message);
+      if (streaming || index < 0 || command.entryId !== selected.target.entryId || opts.newSession !== 'completed') return fail();
+      let userIndex = index;
+      while (userIndex >= 0 && messages[userIndex]?.role !== 'user') userIndex--;
+      const retry = command.action === 'retry';
+      if (retry && userIndex < 0) return fail();
+      const prefix = messages.slice(0, retry ? userIndex : index + 1);
+      newConversation(undefined, currentEntry.partner);
+      transcripts.set(currentEntry.id, prefix);
+      currentEntry.messageCount = prefix.length;
+      currentEntry.title = prefix[0]?.text.slice(0, 120) ?? '';
+      replaySession(currentEntry, prefix.length);
+      postHistory();
+      if (retry) {
+        const user = messages[userIndex]!;
+        startTurn({ ...(originalInputs.get(user) ?? { text: user.text, requestFiles: user.requestFiles, includeEditorContext: false }),
+          clientMessageId: nextId('retry') }, opts.scenario, true);
+      }
+    }
+    post('chat/messageActionResult', { requestId: command.requestId, ok: true });
   };
 
   const handleHistory = async (command: SessionHistoryCommand): Promise<void> => {
@@ -1971,7 +2166,7 @@ export function installMockHost(): void {
       if (command.action === 'compact') post('chat/notice', { level: 'warning', message: (ko ? '컨텍스트를 압축하지 못했어요: ' : 'The context could not be compacted: ') + message });
       if (command.action === 'rename') post('chat/notice', { level: 'warning', message: (ko ? '대화 이름을 바꾸지 못했어요: ' : 'The conversation could not be renamed: ') + message });
     };
-    if (mutating && (!bridgeRunning || streaming || sessionChanging || permissionWaiters.size > 0 || dialogWaiters.size > 0)) {
+    if (mutating && (!bridgeRunning || sessionChanging || (command.action !== 'switch' && (streaming || !!current?.waiting.size)))) {
       refuse(!bridgeRunning ? 'Not connected.' : 'Finish the current response, approval or session operation before changing sessions.');
       return;
     }
@@ -2024,7 +2219,7 @@ export function installMockHost(): void {
           if (command.root !== MOCK_ROOT || !entry || entry.sessionId !== command.sessionId) { postHistory(requestId, opts.locale.startsWith('ko') ? '선택한 대화가 바뀌었어요.' : 'The selected conversation changed.'); break; }
           if (entry.id === currentEntry.id) {
             if (entry.messageCount === 0 && !entry.name?.trim()) { postHistory(requestId); break; }
-            currentEntry = { id: nextId('mock-entry-new'), sessionId: nextId('mock-session-new'), title: opts.locale.startsWith('ko') ? '새 대화' : 'New conversation', modifiedUtc: new Date().toISOString(), messageCount: 0, current: true, partner: entry.partner };
+            currentEntry = { id: nextId('mock-entry-new'), sessionId: nextId('mock-session-new'), title: '', modifiedUtc: new Date().toISOString(), messageCount: 0, current: true, partner: entry.partner };
             sessionId = currentEntry.sessionId!;
             mockTools.resetConversation(sessionId); postComputer(); conversations.changedSession(entry.partner); sessionName = undefined;
             transcripts.set(currentEntry.id, []); tokens = 0; touchSession(); postSession(false); knowledge.snapshot();
@@ -2065,19 +2260,27 @@ export function installMockHost(): void {
             refuse('The session entry is no longer available in this workspace.');
             break;
           }
-          current = null;
+          const sibling = streaming;
+          current = runs.get(entry.sessionId) ?? null;
           currentEntry = entry;
           sessionId = entry.sessionId;
           // Like the real host (PompSession.History): a completed switch also answers the page's pending new-session request.
           post('session/newResult', { requestId, status: 'completed' });
           mockTools.resetConversation(sessionId); postComputer();
-          conversations.changedSession();
+          conversations.changedSession(undefined, sibling);
           sessionName = entry.name;
           tokens = contextTokens.get(sessionId) ?? (entry.messageCount ?? 0) * 145;
           entry.visitedUtc = new Date().toISOString();
-          postSession(false);
+          postSession(current !== null);
           knowledge.snapshot();
-          replaySession(entry);
+          if (current) {
+            post('chat/replayBegin', { truncated: false });
+            for (const frame of current.frames) {
+              if ((frame.type === 'dialog/request' || frame.type === 'permission/request') && !current.waiting.has(frame.payload.requestId)) continue;
+              deliver(frame);
+            }
+            post('chat/replayEnd', {});
+          } else replaySession(entry);
           postHistory(requestId);
           break;
         }
@@ -2121,9 +2324,10 @@ export function installMockHost(): void {
     postInteractive(command.requestId);
   };
   let approvalMode: ApprovalMode = 'alwaysAsk';
+  let questionsEnabled = true;
   let editorFollow: HostToUi['host/editorFollow'] = { live: false, bookmarks: false };
   const postHello = (): void => {
-    post('host/hello', { version: '0.3.0-mock', vsVersion: '17.12 (mock)', locale: opts.locale, includeEditorContextByDefault: true, composerPredictions: new URLSearchParams(window.location.search).get('composerPredictions') === '1', wordCompletion: new URLSearchParams(window.location.search).get('wordCompletion') !== '0', approvalMode, shortcuts: { ...DEFAULT_SHORTCUTS } });
+    post('host/hello', { version: '0.3.0-mock', vsVersion: '17.12 (mock)', locale: opts.locale, includeEditorContextByDefault: true, composerPredictions: new URLSearchParams(window.location.search).get('composerPredictions') === '1', wordCompletion: new URLSearchParams(window.location.search).get('wordCompletion') !== '0', approvalMode, questionsEnabled, shortcuts: { ...DEFAULT_SHORTCUTS } });
   };
 
   const sent: unknown[] = [];
@@ -2227,6 +2431,9 @@ export function installMockHost(): void {
           window.setTimeout(() => post('composer/prediction', { requestId, text: opts.locale.startsWith('ko') ? ' 구현해 줘.' : ' and add a regression test.' }), 60);
           break;
         }
+        case 'chat/messageAction':
+          handleMessageAction(payload as unknown as UiToHost['chat/messageAction']);
+          break;
         case 'chat/send':
           startTurn(payload as unknown as UiToHost['chat/send'], opts.scenario);
           break;
@@ -2246,7 +2453,7 @@ export function installMockHost(): void {
           break;
         case 'workspace/findFiles': {
           const { requestId, query, limit = 30 } = payload as unknown as UiToHost['workspace/findFiles'];
-          const matches = WORKSPACE_FILES.filter((file) => file.path.toLowerCase().includes(query.toLowerCase()));
+          const matches = MENTION_FILES.filter((file) => file.path.toLowerCase().includes(query.toLowerCase()));
           window.setTimeout(() => post('workspace/files', { requestId, files: matches.slice(0, limit), truncated: matches.length > limit }), 60);
           break;
         }
@@ -2265,6 +2472,22 @@ export function installMockHost(): void {
         case 'workspace/pickFiles': {
           const { requestId } = payload as unknown as UiToHost['workspace/pickFiles'];
           window.setTimeout(() => post('workspace/files', { requestId, files: WORKSPACE_FILES.slice(0, 2), truncated: false }), 120);
+          break;
+        }
+        case 'chat/relayApproval': {
+          const command = payload as unknown as UiToHost['chat/relayApproval'];
+          const { requestId, relayId, approvalId, sourceSessionId, sessionId: tab, root } = command;
+          const response = { requestId, relayId, approvalId, sourceSessionId, sessionId: tab };
+          const live = relayApprovals.get(approvalId);
+          if (!live || root !== MOCK_ROOT || sourceSessionId !== sessionId || live.source !== sessionId || live.tab !== tab || live.relayId !== relayId) {
+            post('chat/relayApprovalReply', { ...response, ok: false, error: 'stale' });
+          } else if (command.action === 'inspect') {
+            post('chat/relayApprovalReply', { ...response, ok: true, permission: { ...live.request, requestId: approvalId } });
+          } else if (command.action === 'respond' && (command.decision === 'allow' || command.decision === 'deny' ||
+              (live.request.canRemember !== false && (command.decision === 'allowForSession' || command.decision === 'alwaysAllow')))) {
+            live.answer(command.decision);
+            post('chat/relayApprovalReply', { ...response, ok: true });
+          } else post('chat/relayApprovalReply', { ...response, ok: false, error: 'Invalid decision.' });
           break;
         }
         case 'permission/respond': {
@@ -2286,16 +2509,18 @@ export function installMockHost(): void {
         case 'conversation/tab': {
           const command = payload as unknown as UiToHost['conversation/tab'];
           if (command.action === 'close' && command.sessionId !== sessionId) {
+            const closed = runs.get(command.sessionId!);
+            if (closed) { abortRun(closed); runs.delete(command.sessionId!); }
             conversations.tabs.close(command.sessionId ?? '');
             if (computerOwner?.sessionId === command.sessionId) { computerOwner = null; postComputer(); }
             post('conversation/tabReply', { requestId: command.requestId, ok: true });
             break;
           }
-          if (sessionChanging || streaming || permissionWaiters.size > 0 || dialogWaiters.size > 0) {
-            post('session/newResult', { requestId: command.requestId, status: 'failed', message: 'Finish or stop the reply before switching tabs.' });
+          if (sessionChanging) {
+            post('session/newResult', { requestId: command.requestId, status: 'failed', message: 'A session operation is still running.' });
             break;
           }
-          if (command.action === 'close') { conversations.tabs.close(command.sessionId!); if (computerOwner?.sessionId === command.sessionId) computerOwner = null; }
+          if (command.action === 'close') { if (current) stopTurn(); conversations.tabs.close(command.sessionId!); if (computerOwner?.sessionId === command.sessionId) computerOwner = null; }
           const target = command.action === 'open' ? conversations.tabs.openSession(command.partner!) : command.action === 'activate' && command.sessionId ? command.sessionId : conversations.tabs.main();
           const entry = target ? sessions.find(item => item.sessionId === target) : undefined;
           if (entry) void handleHistory({ action: 'switch', requestId: command.requestId, root: MOCK_ROOT, id: entry.id }).catch((error: unknown) => console.error('[mock host] tab', error));
@@ -2427,23 +2652,22 @@ export function installMockHost(): void {
           handleHooks(payload as unknown as { requestId: string; root?: string; sessionId?: string; action: string; id?: string; revision?: number; rule?: Partial<AgentHookRule>; enabled?: boolean });
           break;
         }
+        case 'chat/questions': {
+          const { requestId, root, sessionId, enabled } = payload as unknown as UiToHost['chat/questions'];
+          questionsEnabled = enabled;
+          post('chat/questionsResult', { requestId, root, sessionId, enabled, ok: true });
+          postHello();
+          break;
+        }
         case 'permission/mode': {
           const { requestId, mode } = payload as unknown as { requestId: string; mode: ApprovalMode };
           if (permissionModeQuery === 'error') {
             post('permission/modeResult', { requestId, ok: false, mode: approvalMode, error: '권한 모드를 바꾸지 못했어요 (mock).' });
             break;
           }
+          approvalMode = mode;
           post('permission/modeResult', { requestId, ok: true, mode });
-          void (async () => {
-            // The real host restarts the engine to apply the mode, then sends a new hello with it.
-            approvalMode = mode;
-            post('bridge/state', { state: 'stopping' });
-            await wait(200);
-            post('bridge/state', { state: 'starting' });
-            await wait(200);
-            post('bridge/state', { state: 'running' });
-            postHello();
-          })();
+          postHello();
           break;
         }
         case 'computer/set': {

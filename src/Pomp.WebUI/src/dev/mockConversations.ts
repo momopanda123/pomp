@@ -17,7 +17,9 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
   const marks = new Map<string, 'running' | 'waiting'>();
   const same = (a?: ConversationPartner, b?: ConversationPartner) => !!a && !!b && a.kind === b.kind && a.id === b.id;
   const titleOf = (partner: ConversationPartner) => partner.kind === 'team' ? '기능 개발팀' : partner.kind === 'agent' ? '설계자' : undefined;
+  const queues = new Map<string, QueueState>();
   let queue: QueueState = { sessionId: null, items: [], paused: false };
+  let queueOwner = options.sessionId();
   let history: AgentHistoryEntry[] = [
     { id: 'history-feature', sessionId: options.sessionId(), target: { kind: 'team', id: 'feature-dev', title: '기능 개발팀' }, text: '설계와 구현 결과를 확인하고 회귀 테스트를 정리해 주세요.', startedAt: '2026-10-04T08:00:00Z', endedAt: '2026-10-04T08:02:11Z', status: 'completed', pinned: true, label: '확인할 결과', members: [{ agent: 'architect', jobId: 'job-mock-1', status: 'completed', toolCount: 5, tokens: 2400, durationMs: 12000 }, { agent: 'implementer', jobId: 'job-mock-2', status: 'completed', toolCount: 13, tokens: 6900, durationMs: 52000 }] },
     { id: 'history-review', sessionId: 'mock-session-2', target: { kind: 'agent', id: 'reviewer-strict', title: '꼼꼼한 리뷰어' }, text: '오류 경로와 예외 처리를 읽기 전용으로 검토해 주세요.', startedAt: '2026-10-04T07:00:00Z', endedAt: '2026-10-04T07:01:11Z', status: 'error', pinned: false, members: [{ agent: 'reviewer-strict', jobId: 'other-review', status: 'error', toolCount: 3, tokens: 840, durationMs: 71000 }] },
@@ -31,7 +33,8 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
     const plans = ids.map(id => options.plan(id, partners.get(id) ?? { kind: 'main' }));
     post('conversation/tabsState', { root: options.root, plans, sessionId: options.sessionId(), partner, title: titleOf(partner), main,
       mainRunning: plans.some(plan => plan.sessionId === main && (plan.isStreaming || plan.hasPendingAsyncWork)),
-      tabs: open.map(id => ({ sessionId: id, partner: partners.get(id)!, title: titleOf(partners.get(id)!), isRunning: marks.get(id) === 'running' || marks.get(id) === 'waiting' || plans.some(plan => plan.sessionId === id && (plan.isStreaming || plan.hasPendingAsyncWork)), waiting: marks.get(id) === 'waiting' })) });
+      mainWaiting: main !== null && marks.get(main) === 'waiting',
+      tabs: open.map(id => ({ sessionId: id, partner: partners.get(id)!, title: plans.find(plan => plan.sessionId === id)?.title || titleOf(partners.get(id)!), isRunning: marks.has(id) || plans.some(plan => plan.sessionId === id && (plan.isStreaming || plan.hasPendingAsyncWork)), waiting: marks.get(id) === 'waiting' })) });
   };
   const snapshot = () => { publishTabs(); publishQueue(); publishHistory(); };
   const matches = (entry: AgentHistoryEntry, filter?: HistoryFilter) => (!filter?.kind || entry.target.kind === filter.kind) && (!filter?.id || entry.target.id === filter.id) && (!filter?.status || entry.status === filter.status) && (!entry.pinned || filter?.includePinned === true);
@@ -60,14 +63,24 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
   };
   const tryQueue = (input: UiToHost['chat/send']) => { if (!options.busy() && !queue.items.length) return false; enqueue(route(input), canSteer(input)); return true; };
   const pause = (reason: string) => { if (!queue.items.length) return; queue.paused = true; queue.reason = reason; publishQueue(); };
-  /** The current conversation changed; `assign` makes it that partner's new conversation. A listed one opens as its partner's tab, any other becomes Default's. */
-  const changedSession = (assign?: ConversationPartner) => {
+  /** Select an open conversation; keep both when starting a sibling while its owner is busy. */
+  const changedSession = (assign?: ConversationPartner, sibling = false) => {
     const id = options.sessionId();
-    if (assign && assign.kind !== 'main') partners.set(id, assign);
-    const partner = partners.get(id);
-    if (partner) { open = [...open.filter(other => other !== id && !same(partners.get(other), partner)), id]; if (main === id) main = null; }
-    else main = id;
-    pause('대화가 바뀌어 대기열을 멈췄어요.'); snapshot();
+    if (assign) partners.set(id, assign);
+    const partner = partners.get(id) ?? { kind: 'main' as const };
+    partners.set(id, partner);
+    if (id !== main && !open.includes(id)) {
+      const previousTab = open.indexOf(queueOwner);
+      if (!sibling && previousTab >= 0 && same(partners.get(queueOwner), partner)) open[previousTab] = id;
+      else if (!sibling && partner.kind === 'main' && (!main || queueOwner === main)) main = id;
+      else open.push(id);
+    }
+    if (queueOwner !== id) {
+      if (queue.items.length) queues.set(queueOwner, queue); else queues.delete(queueOwner);
+      queue = queues.get(id) ?? { sessionId: null, items: [], paused: false };
+      queues.delete(id); queueOwner = id;
+    }
+    snapshot();
   };
   const tabs = {
     sessions: () => [...(main ? [main] : []), ...open],

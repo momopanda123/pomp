@@ -45,6 +45,18 @@ export async function parkIdleSubagents(artifacts: string, engine: Engine): Prom
 
 export default function conversationLeave(pi: ExtensionAPI, load: () => Promise<Engine | null> = loadEngine): void {
   if (!isPompHost()) return;
+  // OMP normally waits for an assistant entry to create a new journal. Materialize the engine's own file when a user message
+  // lands, so stopping the very first request is recoverable without creating empty conversations just for opening a project.
+  let durableSession: string | undefined;
+  pi.on('message_end', async (event, ctx) => {
+    if (event.message.role !== 'user' || ctx.agent?.kind === 'sub') return;
+    const manager = ctx.sessionManager;
+    const id = manager.getSessionId();
+    if (!id || id === durableSession || !manager.getSessionFile()) return;
+    durableSession = id;
+    try { await manager.ensureOnDisk(); }
+    catch (error) { if (durableSession === id) durableSession = undefined; throw error; }
+  });
   pi.on('session_before_switch', async (_event, ctx) => {
     try {
       if (ctx?.agent?.kind === 'sub') return undefined;

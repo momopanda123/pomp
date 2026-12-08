@@ -210,3 +210,226 @@ index ca61be7..4bb93a9 100644
  		if (request.op === "delete") {
  			await deleteFileWithFallback(request.path, Bun.file(request.path));
  			journal(request.path, null);
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 6b32f28..8fe4a14 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -8,6 +8,7 @@
+ 
+ import * as fs from "node:fs/promises";
+ import path from "node:path";
++import { type } from "@oh-my-pi/omptype";
+ import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
+ import { AgentBusyError, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
+ import type { Api, Model, ServiceTierByFamily, Usage } from "@oh-my-pi/pi-ai";
+@@ -111,7 +112,7 @@ import {
+ } from "@oh-my-pi/pi-tui/thinking";
+ import type { ContextFileEntry, ToolSession } from "../tools";
+ import { resolveEvalBackends } from "../tools/eval-backends";
+-import { isIrcEnabled } from "../irc/messaging";
++import { executeSend, isIrcEnabled } from "../irc/messaging";
+ import { LIST_STATUS_ORDER } from "@oh-my-pi/pi-tui/tools/irc";
+ import { DEFAULT_PEER_ROSTER_LIMIT } from "@oh-my-pi/pi-tui/tools/irc";
+ import { normalizeSchema } from "../tools/jtd-to-json-schema";
+@@ -4272,6 +4273,25 @@ function explicitSubagentToolNames(spec: SubagentSessionSpec): ReadonlySet<strin
+ 	return new Set((spec.options.customTools ?? []).map(tool => tool.name));
+ }
+ 
++// POMP groups can include roles without filesystem write. This tool has no path parameter;
++// both runtime endpoints must be siblings belonging to the dispatched roster.
++const teamMessageSchema = type({ to: "string", message: "string" });
++function teamMessageTool(id: string, roles: string[]) {
++	return {
++		name: "team_message", label: "Team message", loadMode: "essential" as const, approval: "read" as const,
++		description: "Send your own message to another team member. Use its exact running instance ID from IRC Peers.",
++		parameters: teamMessageSchema,
++		async execute(_call: string, { to, message }: typeof teamMessageSchema.infer) {
++			const registry = AgentRegistry.global();
++			const source = registry.get(id), peer = registry.get(to);
++			if (!source?.parentId || !peer || peer.kind !== "sub" || peer.parentId !== source.parentId ||
++				!roles.includes(peer.displayName) || !message.trim() || message.length > 16000)
++				throw new Error("Choose another member of this team and a nonempty message of at most 16000 characters.");
++			return executeSend({ registry, senderId: id, sessionFileHint: source.sessionFile }, { to, message });
++		},
++	};
++}
++
+ function buildSubagentSessionOptions(
+ 	spec: SubagentSessionSpec,
+ 	settings: Settings,
+@@ -4737,11 +4757,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+ 	) {
+ 		toolNames = [...toolNames, "wait"];
+ 	}
++	const teamRoles = !restrictToolNames && options.enableIrc !== false && process.env.POMP_HOST === "1"
++		? /^\[POMP team members: ([a-z0-9-]+(?:,[a-z0-9-]+)+)\]$/m.exec(task)?.[1]?.split(",")
++		: undefined;
+ 	// Inbound steering works without messaging; outbound peer coordination requires write.
+ 	const ircEnabled =
+ 		options.enableIrc !== false &&
+ 		isIrcEnabled(subagentSettings, childDepth) &&
+-		(toolNames === undefined || toolNames.includes("write"));
++		(toolNames === undefined || toolNames.includes("write") || teamRoles !== undefined);
+ 
+ 	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
+ 	const sessionFile = subtaskSessionFile ?? null;
+@@ -5212,7 +5235,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+ 					enableMCP,
+ 					mcpManager,
+ 					// MCP proxies are minted per build as `mcpTools` in buildSubagentSessionOptions.
+-					customTools: options.customTools,
++					customTools: teamRoles ? [...(options.customTools ?? []), teamMessageTool(id, teamRoles)] : options.customTools,
+ 					localProtocolOptions: options.localProtocolOptions,
+ 					telemetry: subagentTelemetry,
+ 				},
+diff --git a/packages/coding-agent/src/irc/bus.ts b/packages/coding-agent/src/irc/bus.ts
+index 782988b..f9d6bb4 100644
+--- a/packages/coding-agent/src/irc/bus.ts
++++ b/packages/coding-agent/src/irc/bus.ts
+@@ -125,6 +125,13 @@ export class IrcBus implements IrcBusApi {
+ 	readonly #lastJobReply = new Map<string, Map<string, SendMark>>();
+ 	/** Last {@link SendMark.seq} handed out, taken when a send starts. */
+ 	#sendSeq = 0;
++	// All worker proxies ultimately deliver here. Reserve before the first await, including
++	// native write agent:// sends, broadcasts, and automatic wake relays.
++	#pompRound?: { session: string; remaining: number; sent: Map<string, number>; refused: Set<string> };
++
++	startPompTeamRound(session: string, members: number): void {
++		this.#pompRound = { session, remaining: 6 * members, sent: new Map(), refused: new Set() };
++	}
+ 
+ 	constructor(registry: AgentRegistryApi = AgentRegistry.global(), lifecycle?: AgentLifecycleApi) {
+ 		this.#registry = registry;
+@@ -146,6 +153,25 @@ export class IrcBus implements IrcBusApi {
+ 	 * is buffered for the recipient to drain later.
+ 	 */
+ 	async send(msg: Omit<IrcMessage, "id" | "ts">): Promise<IrcDeliveryReceipt> {
++		const round = this.#pompRound;
++		if (round && this.#registry.get(MAIN_AGENT_ID)?.session?.sessionManager.getSessionId() === round.session) {
++			const pair = `${msg.from}\0${msg.to}`;
++			const sent = round.sent.get(pair) ?? 0;
++			if (round.remaining === 0 || sent >= 2) {
++				const reason = "Team discussion limit reached for this request. Do not retry or wake more teammates. Finish with your findings.";
++				// One refusal leaves room for a final summary. If a child insists on sending
++				// anyway, stop its run rather than bill for an endless tool-error loop.
++				if (!msg.wakeRelay && msg.from !== MAIN_AGENT_ID) {
++					const sender = this.#registry.get(msg.from)?.session;
++					if (round.refused.has(msg.from) && sender?.isStreaming)
++						void sender.abort({ reason, deliverQueuedMessages: false }).catch(err => logger.debug("Stopping repeating team sender failed", { error: String(err) }));
++					else round.refused.add(msg.from);
++				}
++				return { to: msg.to, outcome: "failed", error: reason };
++			}
++			round.sent.set(pair, sent + 1);
++			round.remaining--;
++		}
+ 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
+ 		// Taken before delivery: a reply sent while this message is still being
+ 		// delivered must still order after it.
+diff --git a/packages/coding-agent/src/sdk.ts b/packages/coding-agent/src/sdk.ts
+index 9b90137..26317ed 100644
+--- a/packages/coding-agent/src/sdk.ts
++++ b/packages/coding-agent/src/sdk.ts
+@@ -17,6 +17,7 @@ import {
+ 	type ThinkingLevel,
+ } from "@oh-my-pi/pi-agent-core";
+ import type {
++	AssistantMessage,
+ 	Context,
+ 	CredentialDisabledEvent,
+ 	Effort,
+@@ -38,6 +39,7 @@ import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/opena
+ import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
+ import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+ import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
++import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+ import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
+ import type { Component } from "@oh-my-pi/pi-tui";
+ import { $env } from "@oh-my-pi/pi-utils/env";
+@@ -356,6 +358,7 @@ import { createComputerPrelude } from "./tools/computer";
+ import { createRatchetPrelude } from "./ratchet/prelude-definition";
+ import { createArchivePrelude } from "./archive/prelude-definition";
+ import { ToolContextStore } from "./tools/context";
++import { IrcBus } from "./irc/bus";
+ import { isIrcEnabled } from "./irc/messaging";
+ import { imageGenTool } from "./tools/image-gen";
+ import { wrapToolWithMetaNotice } from "./tools/output-meta";
+@@ -5005,6 +5008,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 		// toggles; per-turn coordinator close never touches it.
+ 		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
+ 		let mainRequestProvider: string | undefined;
++		// Only a live, validated POMP command installs this synchronous route. The main
++		// loop still executes every call with its ordinary schema, permissions and signal.
++		type TeamCall = { id: string; name: "task" | "write" | "wait"; arguments: Record<string, unknown> };
++		type TeamMember = { role: string; busy: boolean };
++		type TeamRoute = (messages: readonly AgentMessage[], member: (id: string) => TeamMember | undefined) => TeamCall[] | undefined;
++		let teamRoute: TeamRoute | undefined;
++		const memberState = (id: string): TeamMember | undefined => {
++			const ref = agentRegistry.get(id);
++			if (ref?.kind !== "sub" || ref.parentId !== MAIN_AGENT_ID || ref.status === "aborted") return undefined;
++			return { role: ref.displayName, busy: ref.status === "running" || ref.session?.hasQueuedIrcFrom(MAIN_AGENT_ID) === true };
++		};
+ 
+ 		agent = new Agent({
+ 			initialState: {
+@@ -5044,6 +5058,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 					session.reportCostCapRefusal(refusal);
+ 					return Promise.reject(new CostCapError(refusal));
+ 				}
++				if (teamRoute) {
++					streamOptions?.signal?.throwIfAborted();
++					const calls = teamRoute(session.messages, memberState);
++					if (calls !== undefined) {
++						const stopReason = calls.length ? "toolUse" : "stop";
++						if (stopReason === "stop") session.acceptTeamRouteStop();
++						const message: AssistantMessage = {
++							role: "assistant", api: streamModel.api, provider: streamModel.provider, model: streamModel.id,
++							content: calls.map(call => ({ type: "toolCall", ...call })), stopReason, timestamp: Date.now(),
++							usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
++								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
++						};
++						const stream = new AssistantMessageEventStream();
++						stream.push({ type: "start", partial: message });
++						stream.push({ type: "done", reason: stopReason, message });
++						return stream;
++					}
++					teamRoute = undefined;
++				}
+ 				if (notifyFirstChatDispatch) {
+ 					const cb = notifyFirstChatDispatch;
+ 					notifyFirstChatDispatch = undefined;
+@@ -5715,6 +5748,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			}
+ 		}
+ 		if (agentKind === "main") {
++			if (process.env.POMP_HOST === "1") {
++				const bus = IrcBus.global();
++				if (bus instanceof IrcBus) disposeCallbacks.add(eventBus.on("pomp:team-round", data => {
++					const round = data as { sessionId?: string; members?: number; route?: TeamRoute; ready?: () => void } | null;
++					if (!round || round.sessionId !== session.sessionId || typeof round.members !== "number" ||
++						!Number.isSafeInteger(round.members) || round.members < 2 ||
++						typeof round.route !== "function" || typeof round.ready !== "function") return;
++					bus.startPompTeamRound(session.sessionId, round.members);
++					teamRoute = round.route;
++					round.ready();
++				}));
++			}
+ 			// Live skills/commands discovery settings: rediscover skills and file slash
+ 			// commands, rebuild the prompt, and notify command pickers (TUI/RPC/ACP).
+ 			// `enabledProviders`/`disabledProviders` gate foreign provider sources.
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index 11f3d6a..93b8361 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -3461,6 +3461,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		this.#toolChoiceQueue.clearPendingInvokers();
+ 	}
+ 
++	/** A host-routed team turn finishes with the members' own reports, not a provider response. */
++	acceptTeamRouteStop(): void {
++		this.#recovery.setAcceptTerminalEmptyStop(true);
++	}
++
+ 	/**
+ 	 * Force the next model call to target a specific active tool, then terminate
+ 	 * the agent loop. Pushes a two-step sequence [forced, "none"] so the model

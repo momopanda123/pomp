@@ -114,9 +114,14 @@ namespace Pomp.Hosting
             else throw new ArgumentException("Unknown plan action.");
             _goalRunner?.Stop(PompLanguage.Pick("작업 계획에서 직접 실행해서 목표 실행을 중지했어요.", "Goal execution stopped because work was started from the plan."));
             var send = new ChatSendPayload { ClientMessageId = "plan-" + args.GetString("requestId"), Text = text, IncludeEditorContext = false };
-            long generation;
-            lock (_stateLock) generation = _chatStopGeneration;
-            var accepted = await HandleChatSendAsync(send, generation, expectedSession: session).ConfigureAwait(false);
+            long generation; bool continuePastPausedQueue;
+            lock (_stateLock)
+            {
+                generation = _chatStopGeneration;
+                continuePastPausedQueue = action == "continue" && _queuePaused && !ChatRunBusyLocked();
+            }
+            var engineText = action == "continue" && _ui.TryGetStoppedReply(null, out var excerpt) ? PromptDisplay.ContinuePrompt(text, excerpt) : null;
+            var accepted = await HandleChatSendAsync(send, generation, expectedSession: session, bypassQueue: continuePastPausedQueue, engineText: engineText).ConfigureAwait(false);
             // Busy sends are admitted to this conversation's existing queue instead of starting another turn.
             lock (_stateLock) accepted |= _chatQueue.Any(item => item.Send.ClientMessageId == send.ClientMessageId);
             if (!accepted) throw new InvalidOperationException(PompLanguage.Pick("선택한 대화에 작업 요청을 보내지 못했어요.", "The work request could not be sent to the selected conversation."));

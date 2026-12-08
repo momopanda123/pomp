@@ -15,6 +15,7 @@ namespace Pomp.Hosting
     public sealed partial class PompSession
     {
         private readonly SemaphoreSlim _trustCommands = new SemaphoreSlim(1, 1);
+        private string _launchTrustRoot = string.Empty;
 
         private void PublishTrust(WorkspaceTrustStatePayload state, string? requestId = null)
         {
@@ -85,10 +86,13 @@ namespace Pomp.Hosting
         private void RevokeWorkspaceTrust(string root)
         {
             if (string.IsNullOrWhiteSpace(root)) throw new ArgumentException(PompLanguage.Pick("작업 영역이 비어 있어요.", "The workspace is empty."));
-            if (!_workspaceTrust.Revoke(root)) return;
-            string current;
-            lock (_stateLock) current = _workingDirectory;
-            if (string.Equals(NormalizePath(root), NormalizePath(current), StringComparison.OrdinalIgnoreCase) && _bridge.State != BridgeState.Stopped)
+            _workspaceTrust.Revoke(root);
+        }
+
+        // All conversations in this host use the same trust store. Restart even a background tab that loaded this configuration.
+        private void OnWorkspaceTrustRevoked(string root)
+        {
+            if (Volatile.Read(ref _disposed) == 0 && string.Equals(root, Volatile.Read(ref _launchTrustRoot), StringComparison.OrdinalIgnoreCase) && _bridge.State != BridgeState.Stopped)
                 RestartAsync(_disposeCts.Token).Forget(_logger, "restart after revoking trust");
         }
 

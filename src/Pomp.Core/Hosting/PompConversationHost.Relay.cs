@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Newtonsoft.Json.Linq;
 using Pomp.Diagnostics;
 using Pomp.Features;
 using Pomp.Internal;
@@ -20,13 +21,15 @@ namespace Pomp.Hosting
 
         private sealed class RelayDelivery
         {
-            public RelayDelivery(PartnerRelay relay) { Relay = relay; }
+            public RelayDelivery(PartnerRelay relay)
+            {
+                Relay = relay;
+                Latest = new RelayUpdate { RelayId = relay.Id, Status = "sending", Target = relay.Target };
+            }
             public PartnerRelay Relay { get; }
             public PompSession? Target { get; set; }
-            public string Status { get; set; } = "sending";
-            public string? Detail { get; set; }
-            public string? TargetSession { get; set; }
-            public bool Done { get; set; }
+            public RelayUpdate Latest { get; set; }
+            public bool Done => Latest.Terminal;
         }
 
         private sealed class RelayOutcome
@@ -59,12 +62,58 @@ namespace Pomp.Hosting
             _tabCommands.Enqueue(() => DeliverRelayAsync(delivery)).Forget(_logger, "message to another conversation tab");
         }
 
-        RelayUpdate? IPartnerRelayHost.StatusOf(string relayId)
+        RelayUpdate? IPartnerRelayHost.StatusOf(string root, string sourceSession, string relayId)
         {
             lock (_gate)
                 return _relays.TryGetValue(relayId, out var delivery) && !delivery.Done
-                    ? new RelayUpdate { RelayId = relayId, Status = delivery.Status, Detail = delivery.Detail, SessionId = delivery.TargetSession, Target = delivery.Relay.Target }
+                    && delivery.Relay.SourceSession == sourceSession && SameRoot(delivery.Relay.Root, root)
+                    ? delivery.Latest
                     : null;
+        }
+
+        IReadOnlyList<RelayUpdate> IPartnerRelayHost.LiveFor(string root, string sourceSession)
+        {
+            lock (_gate) return _relays.Values.Where(delivery => delivery.Relay.SourceSession == sourceSession && SameRoot(root, delivery.Relay.Root))
+                .Select(delivery => delivery.Latest).ToList();
+        }
+
+        // Neither tab commands nor engine commands: the recipient may be waiting for this very decision before
+        // acknowledging its prompt. The live delivery identifies the recipient; the page cannot select a process by id.
+        private void RouteRelayApproval(PompSession source, JObject args)
+        {
+            var page = source.RelayApprovalPage;
+            var sourceId = args.GetString("sourceSessionId");
+            var session = args.GetString("sessionId");
+            var relayId = args.GetString("relayId");
+            var approvalId = args.GetString("approvalId");
+            var requestId = args.GetString("requestId");
+            var reply = new JObject { ["requestId"] = requestId, ["relayId"] = relayId, ["approvalId"] = approvalId,
+                ["sourceSessionId"] = sourceId, ["sessionId"] = session };
+            string? selected;
+            PompSession? recipient = null;
+            RelayDelivery? delivery = null;
+            RelayUpdate? update = null;
+            CancellationToken workspace = default;
+            lock (_gate)
+            {
+                if (_disposed || !ReferenceEquals(_active, source)) return;
+                selected = source.ConversationId;
+                if (!string.IsNullOrEmpty(requestId) && relayId != null && approvalId != null && session != null && sourceId != null &&
+                    sourceId == selected && args.GetString("root") == _root && !_workspaceEpoch.IsCancellationRequested &&
+                    source.CanRequestRelayApproval(sourceId, _root) && _relays.TryGetValue(relayId, out delivery) &&
+                    delivery.Relay.SourceSession == sourceId && SameRoot(delivery.Relay.Root, _root) && delivery.Target != null &&
+                    _channels.ContainsKey(delivery.Target) && delivery.Latest.SessionId == session && delivery.Latest.ApprovalId == approvalId)
+                {
+                    recipient = delivery.Target; update = delivery.Latest; workspace = _workspaceEpoch.Token;
+                }
+            }
+            JObject? permission = null;
+            var error = recipient == null ? "stale" : recipient.HandleRelayApproval(delivery!.Relay, update!, args, workspace, page, out permission);
+            if (permission != null && update!.Superseded) { permission = null; error = "stale"; }
+            reply["ok"] = error == null;
+            if (error != null) reply["error"] = error;
+            if (permission != null) reply["permission"] = permission;
+            source.PostRelayApprovalReply(selected, reply, page);
         }
 
         IReadOnlyList<RelayUpdate> IPartnerRelayHost.TakeBacklog(string root, string sessionId)
@@ -114,12 +163,12 @@ namespace Pomp.Hosting
             }
             catch (OperationCanceledException)
             {
-                FinishRelay(delivery, new RelayUpdate { RelayId = relay.Id, Status = "failed", Error = PompLanguage.Pick("작업 영역이 바뀌었어요.", "The workspace changed.") });
+                ForwardRelay(delivery, new RelayUpdate { RelayId = relay.Id, Status = "failed", Error = PompLanguage.Pick("작업 영역이 바뀌었어요.", "The workspace changed.") });
             }
             catch (Exception ex)
             {
                 _logger.Warn("A message could not be delivered to another conversation tab: " + ex.Message);
-                FinishRelay(delivery, new RelayUpdate { RelayId = relay.Id, Status = "failed", Error = ex.Message });
+                ForwardRelay(delivery, new RelayUpdate { RelayId = relay.Id, Status = "failed", Error = ex.Message });
             }
         }
 
@@ -128,9 +177,7 @@ namespace Pomp.Hosting
         {
             RelayDelivery? delivery;
             lock (_gate) _relays.TryGetValue(e.Update.RelayId, out delivery);
-            if (delivery == null) return;
-            if (e.Update.Terminal) FinishRelay(delivery, e.Update);
-            else ForwardRelay(delivery, e.Update);
+            if (delivery != null && ReferenceEquals(sender, delivery.Target)) ForwardRelay(delivery, e.Update);
         }
 
         /// <summary>The tab a message went to is gone (closed, another workspace, the window closes): the message ends there.</summary>
@@ -139,22 +186,11 @@ namespace Pomp.Hosting
             RelayDelivery[] open;
             lock (_gate) open = _relays.Values.Where(delivery => ReferenceEquals(delivery.Target, target) && !delivery.Done).ToArray();
             foreach (var delivery in open)
-                FinishRelay(delivery, new RelayUpdate
+                ForwardRelay(delivery, new RelayUpdate
                 {
-                    RelayId = delivery.Relay.Id, Status = "stopped", SessionId = delivery.TargetSession,
+                    RelayId = delivery.Relay.Id, Status = "stopped",
                     Error = PompLanguage.Pick("받는 탭이 닫혔어요.", "That tab was closed."),
                 });
-        }
-
-        private void FinishRelay(RelayDelivery delivery, RelayUpdate update)
-        {
-            lock (_gate)
-            {
-                if (delivery.Done) return;
-                delivery.Done = true; _relays.Remove(delivery.Relay.Id);
-                update.SessionId ??= delivery.TargetSession;
-            }
-            ForwardRelay(delivery, update);
         }
 
         /// <summary>
@@ -168,8 +204,12 @@ namespace Pomp.Hosting
             PompSession? source;
             lock (_gate)
             {
-                if (_disposed) return;
-                if (!update.Terminal) { delivery.Status = update.Status; delivery.Detail = update.Detail; delivery.TargetSession = update.SessionId ?? delivery.TargetSession; }
+                var previous = delivery.Latest;
+                if (_disposed || delivery.Done || (!update.Terminal && update.Revision < previous.Revision)) return;
+                update.SessionId ??= previous.SessionId;
+                previous.Superseded = true;
+                delivery.Latest = update;
+                if (update.Terminal) _relays.Remove(relay.Id);
                 source = _channels.Keys.FirstOrDefault(session => session.ConversationId == relay.SourceSession && SameRoot(session.ConversationRoot, relay.Root));
             }
             if (source != null && source.ApplyRelayUpdate(relay.SourceSession, update)) return;

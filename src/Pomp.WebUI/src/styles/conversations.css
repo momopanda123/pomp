@@ -11,7 +11,8 @@
 .partner-tab:first-child { min-width: calc(4em + 28px); }
 .partner-tab:hover, .partner-tab.active { background: var(--pomp-hover-bg); color: var(--pomp-fg); }
 .partner-tab.active { border-bottom-color: var(--pomp-accent); }
-.partner-tab.pending { border-bottom-color: var(--pomp-muted-fg); }
+.partner-tab.pending { border-bottom: 2px dashed var(--pomp-accent); color: var(--pomp-fg); }
+.partner-tab-main > .spinner { box-sizing: border-box; width: 12px; height: 12px; }
 .partner-pending { display: block; padding: 3px 6px; color: var(--pomp-muted-fg); font-size: .8rem; }
 .partner-close-confirm.confirm-popover { top: 100%; bottom: auto; left: auto; right: 3px; width: min(270px, calc(100% - 6px)); z-index: 31; }
 .partner-tab-main, .partner-tab-close, .partner-tab-add { border: 0; border-radius: 0; background: transparent; color: inherit; cursor: pointer; }
@@ -95,15 +96,35 @@
   .history-filters label { flex-basis: 100%; }
 }
 /* A message sent to another agent or team runs in that partner's tab: the bubble follows its status, and one card brings back the answer. */
-.relay-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; margin-bottom: 4px; }
-.relay-status-detail { min-width: 0; color: var(--pomp-muted-fg); font-size: .78rem; overflow-wrap: anywhere; }
-.relay-open { margin-left: auto; }
-.relay-result { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 6px 10px; border: 1px solid var(--pomp-border); border-left: 3px solid var(--pomp-accent); border-radius: 4px; font-size: .92em; }
+.relay-header { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.relay-header .message-target-badge { margin-bottom: 0; }
+.relay-header .message-target-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.relay-header .ui-badge, .relay-open { flex: none; }
+.relay-open { margin-inline-start: auto; white-space: nowrap; }
+.msg.user > .relay-header, .relay-status-detail { margin-bottom: 4px; }
+.relay-status-detail { color: var(--pomp-muted-fg); font-size: .78rem; overflow-wrap: anywhere; }
+.relay-approvals { display: grid; flex: 0 1 auto; gap: 8px; min-height: 0; max-height: 45vh; min-width: 0; overflow: auto; overscroll-behavior: contain; padding: 5px 8px; border-block-start: 1px solid var(--pomp-warning); }
+.relay-approval { display: grid; align-content: start; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.relay-approval > strong { color: var(--pomp-fg); }
+.relay-approval-error { color: var(--pomp-error); }
+.relay-approval-error button { margin-inline-start: 6px; }
+.team-response-label { color: var(--pomp-accent); font-size: .84rem; font-weight: 600; }
+.team-speaker, .team-speaker-author, .team-speaker-recipient { display: flex; align-items: center; min-width: 0; max-width: 100%; }
+.team-speaker { flex-wrap: wrap; gap: 3px 10px; margin-bottom: 5px; line-height: 1.4; }
+.team-speaker-author { gap: 5px; }
+.team-speaker-author > :first-child { flex: none; }
+.team-speaker-name { min-width: 0; overflow-wrap: anywhere; color: var(--pomp-fg); }
+.team-speaker-role, .team-speaker-recipient { color: var(--pomp-muted-fg); font-size: .84rem; }
+.team-speaker-role { min-width: 0; max-width: 15em; padding: 0 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 1px solid var(--pomp-border); border-radius: var(--pomp-radius-sm); }
+.team-speaker-recipient { gap: 4px; }
+.team-speaker-recipient > bdi { min-width: 0; overflow-wrap: anywhere; }
+.chat-name { display: inline-flex; align-items: center; gap: 3px; max-inline-size: 100%; color: var(--pomp-fg); font-weight: 650; overflow-wrap: anywhere; }
+.chat-name > bdi { align-self: baseline; min-inline-size: 0; }
+.chat-name-icon { display: inline-flex; flex: none; user-select: none; }
+[data-avatar-initial]::before { content: attr(data-avatar-initial); }
+.relay-result { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 6px 10px; border: 1px solid var(--pomp-border); border-left: 3px solid var(--pomp-accent); border-radius: 4px; overflow-wrap: anywhere; }
 .relay-result.failed { border-left-color: var(--pomp-error); }
 .relay-result.stopped { border-left-color: var(--pomp-muted-fg); }
-.relay-result-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
-.relay-result-head .message-target-badge { margin-bottom: 0; }
-.relay-result-text { min-width: 0; overflow-wrap: anywhere; }
 .relay-result-note { color: var(--pomp-muted-fg); font-size: .85em; }
 .relay-result-error { color: var(--pomp-error); overflow-wrap: anywhere; }
 /* The dot on a chat tab that is not on screen: work in it, or an approval or question that waits for the user. */

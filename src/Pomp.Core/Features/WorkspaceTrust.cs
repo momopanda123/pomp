@@ -136,6 +136,7 @@ namespace Pomp.Features
         private readonly string _home;
         private readonly IPompLogger _logger;
         private readonly object _gate = new object();
+        internal event Action<string>? Revoked;
 
         /// <param name="dataDirectory">POMP's data folder: the trust list lives there, outside every workspace.</param>
         /// <param name="home">The user profile (what <c>~</c> means in an include).</param>
@@ -156,7 +157,7 @@ namespace Pomp.Features
             state.Required = entries.Count > 0;
             state.Truncated = truncated || entries.Count > MaxListed;
             state.Files = entries.Take(MaxListed).Select(e => new WorkspaceTrustFilePayload { Path = e.Path, Kind = e.Kind, Detail = e.Detail }).ToList();
-            if (!state.Required) return state;
+            if (!state.Required || state.Truncated) return state;
             state.Fingerprint = Fingerprint(entries);
             lock (_gate) state.Trusted = Load().Any(w => Same(w.Root, normalized) && w.Fingerprint == state.Fingerprint);
             return state;
@@ -167,6 +168,8 @@ namespace Pomp.Features
         {
             var state = Evaluate(root, includeExtensions);
             if (!state.Required) return state;
+            if (state.Truncated)
+                throw new InvalidOperationException(PompLanguage.Pick("설정 목록을 모두 확인할 수 없어 신뢰할 수 없어요.", "Cannot trust a configuration that could not be fully listed."));
             if (string.IsNullOrEmpty(fingerprint) || fingerprint != state.Fingerprint)
                 throw new InvalidOperationException(PompLanguage.Pick("그 사이 설정 파일이 바뀌었어요.", "The configuration changed meanwhile."));
             lock (_gate)
@@ -186,25 +189,25 @@ namespace Pomp.Features
         {
             var normalized = Normalize(root);
             if (normalized.Length == 0 || !Directory.Exists(normalized)) return new Snapshot(normalized, includeExtensions, false, new List<Entry>());
-            var entries = Scan(normalized, includeExtensions, out _);
+            var entries = Scan(normalized, includeExtensions, out var truncated);
             var fingerprint = Fingerprint(entries);
             bool accepted;
-            lock (_gate) accepted = entries.Count == 0 || Load().Any(w => Same(w.Root, normalized) && w.Fingerprint == fingerprint);
+            lock (_gate) accepted = !truncated && entries.Count <= MaxListed && (entries.Count == 0 || Load().Any(w => Same(w.Root, normalized) && w.Fingerprint == fingerprint));
             return new Snapshot(normalized, includeExtensions, accepted, entries);
         }
 
         /// <summary>
-        /// After POMP wrote <paramref name="relativePath"/> on the user's request in its own editor: when the set before needed no trust
-        /// or was trusted, and nothing else in it changed, the new set is trusted too, so the user's own change does not ask again.
-        /// A set the user never trusted stays untrusted, and any other change (an agent's edit, a new file) still asks.
+        /// After POMP writes the named file for the user, retain a previously granted trust only if the other files are unchanged
+        /// and the old trust still exists. Never create the first trust or restore one revoked during the write.
         /// </summary>
         internal void KeepAfterOwnWrite(Snapshot before, string relativePath)
         {
-            if (!before.Accepted) return;
-            var entries = Scan(before.Root, before.IncludeExtensions, out _);
-            if (entries.Count == 0) return;
+            if (!before.Accepted || before.Entries.Count == 0) return;
+            var entries = Scan(before.Root, before.IncludeExtensions, out var truncated);
+            if (entries.Count == 0 || entries.Count > MaxListed || truncated) return;
             var fingerprint = Fingerprint(entries);
-            if (fingerprint == Fingerprint(before.Entries)) return;
+            var original = Fingerprint(before.Entries);
+            if (fingerprint == original) return;
             IEnumerable<string> Others(IEnumerable<Entry> list) =>
                 list.Where(e => !string.Equals(e.Path, relativePath, StringComparison.OrdinalIgnoreCase)).Select(e => e.Kind + "\0" + e.Path + "\0" + e.Hash + "\0" + e.Detail);
             if (!Others(before.Entries).SequenceEqual(Others(entries))) return;
@@ -212,8 +215,11 @@ namespace Pomp.Features
             {
                 lock (_gate)
                 {
-                    var all = Load().Where(w => !Same(w.Root, before.Root)).ToList();
-                    all.Insert(0, new TrustedWorkspace { Root = before.Root, Fingerprint = fingerprint, TrustedUtc = DateTimeOffset.UtcNow.ToString("O"), Files = Math.Min(entries.Count, MaxListed) });
+                    var all = Load();
+                    var index = all.FindIndex(w => Same(w.Root, before.Root) && w.Fingerprint == original);
+                    if (index < 0) return;
+                    all.RemoveAt(index);
+                    all.Insert(0, new TrustedWorkspace { Root = before.Root, Fingerprint = fingerprint, TrustedUtc = DateTimeOffset.UtcNow.ToString("O"), Files = entries.Count });
                     Save(all);
                 }
             }
@@ -240,6 +246,7 @@ namespace Pomp.Features
             }
 
             _logger.Info("The trust of " + normalized + " was revoked.");
+            Revoked?.Invoke(normalized);
             return true;
         }
 
@@ -298,9 +305,17 @@ namespace Pomp.Features
                 if (File.Exists(full)) Add(relative, kind, kind == "mcp" || kind == "settings" ? ServerCount(full) : null);
             }
 
-            foreach (var folder in ToolFolders) foreach (var file in Scripts(root, folder, false)) Add(file, "tools", null);
+            void AddScripts(string folder, bool manifests)
+            {
+                foreach (var file in Scripts(root, folder, manifests))
+                {
+                    if (file == folder) limited = true; // The sentinel is not a reviewable file.
+                    Add(file, manifests ? "extensions" : "tools", null);
+                }
+            }
+            foreach (var folder in ToolFolders) AddScripts(folder, false);
             foreach (var file in LanguageServerPrograms(root)) Add(file, "lsp", null);
-            if (includeExtensions) foreach (var folder in ExtensionFolders) foreach (var file in Scripts(root, folder, true)) Add(file, "extensions", null);
+            if (includeExtensions) foreach (var folder in ExtensionFolders) AddScripts(folder, true);
             foreach (var (file, target) in OutsideIncludes(root)) Add(file, "include", target);
 
             truncated = limited;
@@ -319,7 +334,7 @@ namespace Pomp.Features
             pending.Push((start, 0));
             var found = 0;
             var visited = 0;
-            while (pending.Count > 0 && found < MaxListed)
+            while (pending.Count > 0)
             {
                 if (++visited > MaxFolders)
                 {
@@ -344,7 +359,7 @@ namespace Pomp.Features
                     var name = Path.GetFileName(file);
                     if ((Script.IsMatch(name) && !name.EndsWith(".d.ts", StringComparison.OrdinalIgnoreCase)) || (manifests && name.Equals("package.json", StringComparison.OrdinalIgnoreCase)))
                     {
-                        found++;
+                        if (++found > MaxListed) { yield return folder; yield break; }
                         yield return Relative(root, file);
                     }
                 }

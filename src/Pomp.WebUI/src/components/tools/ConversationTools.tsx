@@ -8,7 +8,6 @@ import { ViewSection } from '../ViewSection';
 import { Cell, DataTable, Row, Switch } from '../ui';
 import './conversation.css';
 
-export type { ActiveRule } from '../../protocol';
 // Only an MCP server's own text is shown; the built-in and VS tool descriptions are instructions for the model, not labels.
 function meaningfulDescription(tool: ConversationTool, groupLabel: string): string | undefined {
   if (tool.group !== 'mcp') return undefined;

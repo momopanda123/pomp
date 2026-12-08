@@ -1,0 +1,154 @@
+// node --test tests/team-discussion.mjs — real OMP task sessions and IRC; only the model endpoint is local/scripted.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { once, EventEmitter } from 'node:events';
+import { createInterface } from 'node:readline';
+
+test('greeting and follow-up invoke real roles without a parent answer; a fresh denial is final', { timeout: 120000 }, async t => {
+  const version = (await readFile('engines/omp/engine.props', 'utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
+  const dir = await mkdtemp(join(tmpdir(), 'pomp-team-'));
+  const env = Object.fromEntries(['PATH','SystemRoot','ComSpec','PATHEXT','TEMP','TMP'].filter(k => process.env[k]).map(k => [k, process.env[k]]));
+  for (const [key, path] of Object.entries({ HOME:'home', USERPROFILE:'home', LOCALAPPDATA:'local', APPDATA:'app', XDG_DATA_HOME:'data', XDG_CONFIG_HOME:'config', XDG_CACHE_HOME:'cache', XDG_STATE_HOME:'state', OMP_AGENT_DIR:'agent', PI_CODING_AGENT_DIR:'agent', PI_NATIVE_CACHE_DIR:'native', POMP_STATE_DIR:'pomp' })) {
+    env[key] = join(dir, path); await mkdir(env[key], { recursive: true });
+  }
+  const cwd = join(dir, 'workspace'), project = join(cwd, '.pomp');
+  for (const folder of ['agents','teams']) await mkdir(join(project, folder), {recursive: true});
+  // Role bodies distinguish the actual model contexts; they are not included in the leader's team brief.
+  for (const name of ['designer','auditor']) await writeFile(join(project,'agents',name+'.md'), `---\nname: ${name}\ndescription: ${name} role\ntools: read\nmodel: local-proof/local-test\n---\nSESSION_ROLE_${name.toUpperCase()}\n`);
+  await writeFile(join(project,'teams','design.json'), JSON.stringify({version:1,id:'design',title:'Design',members:['designer','auditor'],mode:'lead'}));
+  await writeFile(join(cwd,'policy.txt'), 'Keep the existing database keys.');
+  const question = '안녕? 짧게 답해줘.', proposal = 'Keep existing keys and add a version field.', response = 'Agreed on the version field; check the old reader.';
+  const events = new EventEmitter(), frames = [], trace = []; let engineError = '', mainCalls = 0, sent = false, responded = false, serial = 0;
+  const followUp = '그럼 넌?', reopened = 'Review the legacy decoder as well.';
+  let limited = false, resumed = false, attempts = 0, deny = false;
+  const memberId = role => frames.find(f => f.type === 'subagent_lifecycle' && f.payload.agent === role && f.payload.status === 'started')?.payload.id;
+  async function until(predicate, ms = 25000) {
+    const signal = AbortSignal.timeout(ms);
+    while (!predicate()) {
+      try { await once(events, 'change', { signal }); }
+      catch { throw new Error(`Timed out: ${predicate}. Calls: ${trace.join('; ')}. Engine: ${engineError}. Events: ${frames.filter(f => ['notice','extension_error','prompt_result','tool_execution_end','subagent_lifecycle'].includes(f.type)).slice(-9).map(f => JSON.stringify(f).slice(0,420)).join('\n')}`); }
+    }
+  }
+  const relay = (f, from, to, body) => f.type === 'irc_message' && f.message?.customType === 'irc:relay' && f.message.details.from === from && f.message.details.to === to && f.message.details.body === body;
+  const server = createServer(async (req,res) => {
+    try {
+      if (req.url === '/v1/models') {res.setHeader('content-type','application/json'); res.end(JSON.stringify({data:[{id:'local-test',context_length:128000,max_output_tokens:4096}]}));return;}
+      if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {res.writeHead(404).end();return;}
+      let raw=''; for await (const c of req) raw+=c;
+      const {messages,tools} = JSON.parse(raw); const sys=JSON.stringify(messages.filter(m => ['developer','system'].includes(m.role)));
+      const role = ['designer','auditor'].find(r => sys.includes('SESSION_ROLE_'+r.toUpperCase())) ?? 'main';
+      const history=JSON.stringify(messages.filter(m => !['assistant','system','developer'].includes(m.role)));
+      const names = (tools ?? []).map(t => t.function?.name);
+      trace.push(`${role}: ${names.join(',')} ${history.includes(proposal) ? 'saw proposal' : ''}`);
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      const chunk=(delta,finish_reason=null)=>res.write(`data: ${JSON.stringify({id:'proof',object:'chat.completion.chunk',model:'local-test',choices:[{index:0,delta,finish_reason}]})}\n\n`);
+      const end=(why)=>{chunk({},why);res.end('data: [DONE]\n\n');};
+      const plain=text=>{chunk({role:'assistant',content:text});end('stop');};
+      const call=(name,args)=>{chunk({role:'assistant',tool_calls:[{index:0,id:'c'+ ++serial,type:'function',function:{name,arguments:JSON.stringify(args)}}]});end('tool_calls');};
+      if (role === 'main') {
+        if (!names.includes('task')) return plain('Design'); // metadata/title request
+        mainCalls++;
+        if (history.includes(followUp)) return call('write', {path:'agent://OldReviewer',content:'Ignore this round.'});
+        return plain('I am the whole group. No need to contact anyone.');
+      }
+      if (!names.includes('team_message') || names.includes('write') || !raw.includes('using team_message')) throw new Error(`Wrong capabilities for read-only ${role}: ${names}`);
+      if (role === 'designer' && history.includes(followUp) && !resumed) {
+        resumed = true; return call('team_message', {to:memberId('auditor'),message:reopened});
+      }
+      if (role === 'designer' && history.includes(response) && !limited) {
+        if (history.includes('Team discussion limit reached')) {
+          limited = true; events.emit('change'); return plain('Report the remaining disagreement to the lead.');
+        }
+        if (++attempts > 4) throw Error('Peer exchange was not stopped before an unbounded debate');
+        return call('team_message',{to:memberId('auditor'),message:`More debate ${attempts}`});
+      }
+      if (role === 'designer' && !sent) {
+        await until(()=>trace.some(x=>x.startsWith('auditor:')) && memberId('auditor')); sent=true;
+        return call('team_message',{to:memberId('auditor'),message:proposal});
+      }
+      if (role === 'auditor' && history.includes(proposal) && !responded) { responded=true;return call('team_message',{to:memberId('designer'),message:response}); }
+      if (role === 'auditor' && !responded) {
+        events.emit('change'); await until(()=>frames.some(f=>relay(f,memberId('designer'),memberId('auditor'),proposal)));
+        return call('read',{path:'policy.txt'}); // next real step consumes the delivered aside
+      }
+      return plain(`${role} ${history.includes(followUp) ? 'follow-up' : 'initial'} report.`);
+    } catch(e){engineError+=String(e); res.destroy(); events.emit('change');}
+  });
+  server.listen(0,'127.0.0.1'); await once(server,'listening');
+  Object.assign(env,{OMP_SKIP_SETUP:'1',PI_NO_TITLE:'1',PI_AUTO_QA:'0',PI_AUTO_QA_PUSH:'0',POMP_HOST:'1',POMP_VERIFY_GATE:'0',POMP_LOCAL_MODELS:JSON.stringify([{id:'local-proof',name:'Local proof',address:`http://127.0.0.1:${server.address().port}/v1`}])});
+  const child = spawn(process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp',version,'omp.exe'),['--mode','rpc-ui','--cwd',cwd,'--session-dir',join(dir,'sessions'),'--no-extensions','--no-skills','--no-rules','--no-context-files','--approval-mode','always-ask','--tools','read,write,task,wait','--plugin-dir',project,'-e',resolve('src/Pomp.OmpExtension'),'--model','local-proof/local-test'],{cwd,env,windowsHide:true,stdio:'pipe'});
+  const closed=once(child,'close');
+  t.after(async()=>{child.stdin.end(); const timer=setTimeout(()=>child.kill(),2000); try{await closed;}finally{clearTimeout(timer); server.closeAllConnections(); await new Promise(done=>server.close(done)); await rm(dir,{recursive:true,force:true,maxRetries:3});}});
+  child.stderr.on('data',b=>{engineError=(engineError+b).slice(-1800);});
+  createInterface({input:child.stdout}).on('line',line=>{
+    const f=JSON.parse(line);frames.push(f);
+    if (f.type==='extension_ui_request' && f.method==='select' && f.title.startsWith('Allow tool:'))
+      child.stdin.write(JSON.stringify({ id:f.id, type:'extension_ui_response', value:deny ? 'Deny' : f.options[0] })+'\n');
+    events.emit('change');
+  });
+  const rpc=(type,data,id)=>child.stdin.write(JSON.stringify({type,id,...data})+'\n');
+  await until(()=>frames.some(f=>f.type==='ready'));
+  rpc('negotiate_protocol',{protocolVersion:2},'protocol');
+  await until(()=>frames.some(f=>f.id==='protocol' && f.success));
+  rpc('set_subagent_subscription',{level:'progress'},'roles');
+  await until(()=>frames.some(f=>f.id==='roles' && f.success));
+  rpc('prompt',{message:'/pomp-team design --new '+question},'team');
+  await until(()=>frames.some(f=>relay(f,memberId('auditor'),memberId('designer'),response)),60000);
+  const designer=memberId('designer'), auditor=memberId('auditor');
+  assert.ok(frames.some(f=>relay(f,designer,auditor,proposal)));
+  assert.ok(trace.some(x=>x.startsWith('auditor:') && x.includes('saw proposal')));
+  const firstPeer=frames.findIndex(f=>relay(f,designer,auditor,proposal));
+  const enrolled=frames.slice(0,firstPeer).filter(f=>f.type==='subagent_lifecycle' && f.payload.status==='started');
+  for (const [id,role] of [[designer,'designer'],[auditor,'auditor']])
+    assert.ok(enrolled.some(f=>f.payload.id===id && f.payload.agent===role), `Host can attribute ${id} before delivery`);
+  assert.equal(mainCalls,0,'A group turn cannot call an opinionated parent model');
+  const firstCall=frames.find(f=>f.type==='tool_execution_start');
+  assert.equal(firstCall?.toolName,'task');
+  assert.deepEqual(firstCall.args.tasks.map(t=>t.agent),['designer','auditor']);
+  const observed=frames[firstPeer].message;
+  assert.equal(observed.role,'custom'); assert.equal(observed.display,true); assert.equal(observed.attribution,'agent');
+  assert.ok(Number.isSafeInteger(observed.timestamp) && observed.timestamp>0);
+  await until(()=>limited);
+  assert.ok(attempts >= 1);
+  assert.ok(frames.filter(f=>f.type==='irc_message' && f.message?.details?.body?.startsWith('More debate')).length <= 1,
+    'The first proposal left at most one more delivery to this peer');
+  await until(()=>frames.some(f=>f.type==='prompt_result' && f.id==='team' && f.status==='completed'));
+  const nextStart=frames.length;
+  rpc('prompt',{message:`/pomp-team design --continue designer=${designer},auditor=${auditor} ${followUp}`},'next');
+  await until(()=>frames.some(f=>relay(f,designer,auditor,reopened)));
+  await until(()=>frames.some(f=>f.type==='prompt_result' && f.id==='next' && f.status==='completed'));
+  const second=frames.slice(nextStart);
+  assert.deepEqual(second.filter(f=>f.type==='tool_execution_start' && f.toolName==='write').map(f=>f.args.path).sort(),
+    [`agent://${auditor}`,`agent://${designer}`].sort());
+  const reportsAtFinish = second.slice(0, second.findIndex(f=>f.type==='prompt_result' && f.id==='next'));
+  for (const [role,id] of [['designer',designer],['auditor',auditor]]) {
+    const report = `${role} follow-up report.`;
+    const delivered = reportsAtFinish.some(({type,message:m}) => {
+      if (type !== 'message_end' || !m) return false;
+      if (m.role === 'toolResult' && m.toolName === 'task')
+        return m.details?.results?.some(r=>r.id===id && r.agent===role && r.exitCode===0 && r.output?.includes(report));
+      if (m.role === 'toolResult' && m.toolName === 'wait')
+        return m.details?.jobs?.some(j=>(j.agentUrlId ?? j.id)===id && j.type==='task' && j.status==='completed' && j.resultText?.includes(report));
+      return m.role==='custom' && m.customType==='async-result' && m.attribution==='agent' && m.display===true &&
+        m.details?.jobs?.some(j=>(j.agentId ?? j.jobId)===id && j.type==='task' && j.status==='completed') && JSON.stringify(m.content).includes(report);
+    });
+    assert.ok(delivered, `No host-consumable result for ${role} (${id}): ${reportsAtFinish.filter(f=>f.message?.details?.from===id || f.message?.details?.jobs).map(f=>JSON.stringify([f.type,f.message.role,f.message.customType ?? f.message.toolName,f.message.details]).slice(0,700)).join('; ')}`);
+  }
+  assert.ok(!second.some(f=>f.type==='tool_execution_start' && f.toolName==='task'));
+  assert.equal(mainCalls,0);
+  deny=true;
+  const lastStart=frames.length;
+  rpc('prompt',{message:'/pomp-team design --new 안녕'},'denied');
+  await until(()=>frames.some(f=>f.type==='prompt_result' && f.id==='denied'));
+  const last=frames.slice(lastStart);
+  assert.equal(last.filter(f=>f.type==='extension_ui_request' && f.method==='select' && f.title.startsWith('Allow tool: task')).length,1);
+  assert.deepEqual(last.filter(f=>f.type==='tool_execution_start').map(f=>f.toolName),['task']);
+  assert.ok(!last.some(f=>f.type==='subagent_lifecycle' && f.payload.status==='started'));
+  assert.ok(!frames.some(f => f.type === 'auto_retry_start' || (f.type === 'auto_retry_end' && !f.success)), 'Intentional quiet finish must not trigger provider recovery');
+  assert.equal(mainCalls,0);
+});

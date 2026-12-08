@@ -94,22 +94,38 @@ export function ruleMatches(rule: ProjectRule, activeFile: string | null): boole
 export function loadRules(workspace: string, activeFile: string | null, globalRoot = path.join(os.homedir(), ".pomp")): RuleResult {
  const diagnostics: string[] = []; const candidates: ProjectRule[] = [];
  const root = path.resolve(workspace); const active = activeFile ? path.resolve(activeFile) : null;
+ const projectDir = path.join(root, ".pomp", "rules"); const userDir = path.join(globalRoot, "rules");
  let inspected = 0;
+ // A switch is an empty .disabled/<name>.off file beside the rule. Never follow a marker or its
+ // folder, and fail closed on access errors. The caller has already checked the rules directory.
+ function switchFolder(dir: string): string | undefined {
+  if (path.relative(projectDir, dir) !== "" && path.relative(userDir, dir) !== "") return undefined;
+  const folder = path.join(dir, ".disabled");
+  const stat = fs.lstatSync(folder, { throwIfNoEntry: false });
+  if (!stat) return undefined;
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Invalid rule switches directory: " + folder);
+  return folder;
+ }
+ function disabled(folder: string | undefined, file: string): boolean {
+  return !!folder && !!fs.lstatSync(path.join(folder, path.parse(file).name + ".off"), { throwIfNoEntry: false });
+ }
  function directory(base: string, dir: string, depth: number, boundary = base): void {
   try {
    if (!fs.existsSync(dir)) return;
    if (!direct(boundary, dir)) { diagnostics.push(dir + ": skipped linked rules directory"); return; }
    const names = fs.readdirSync(dir).filter(n => n.toLowerCase().endsWith(".mdc")).sort();
+   const switches = switchFolder(dir);
    for (const name of names) {
     if (++inspected > 100) { diagnostics.push("Rule discovery limited to 100 files"); return; }
+    if (disabled(switches, name)) continue;
     const file = path.join(dir, name);
     try { candidates.push(parseRule(readBounded(boundary, file), file, base, depth)); }
     catch (error) { diagnostics.push(file + ": " + String(error)); }
    }
   } catch (error) { diagnostics.push(dir + ": " + String(error)); }
  }
- directory(globalRoot, path.join(globalRoot, "rules"), -1);
- directory(root, path.join(root, ".pomp", "rules"), 0);
+ directory(globalRoot, userDir, -1);
+ directory(root, projectDir, 0);
  if (active && inside(root, active)) {
   const relative = path.relative(root, path.dirname(active)); let folder = root; let depth = 0;
   for (const part of relative.split(path.sep).filter(Boolean).slice(0, 30)) {
@@ -117,7 +133,15 @@ export function loadRules(workspace: string, activeFile: string | null, globalRo
   }
   const adjacent = active + ".mdc";
   if (fs.existsSync(adjacent)) {
-   try { const rule = parseRule(readBounded(root, adjacent), adjacent, path.dirname(active), 100); rule.always = true; candidates.push(rule); }
+   try {
+    if (!direct(root, adjacent)) throw new Error("Rule link traversal is not allowed");
+    // An active document inside .pomp/rules can also discover a managed rule as its companion.
+    const parent = path.dirname(adjacent);
+    if (!disabled(switchFolder(parent), adjacent)) {
+     const rule = parseRule(readBounded(root, adjacent), adjacent, path.dirname(active), 100);
+     rule.always = true; candidates.push(rule);
+    }
+   }
    catch (error) { diagnostics.push(adjacent + ": " + String(error)); }
   }
  }

@@ -54,13 +54,14 @@ export interface HostHelloPayload {
   wordCompletion?: boolean;
   /** Show completed-turn performance in chat; on unless disabled in the host's Chat options. */
   showTurnBenchmarks?: boolean;
-  /** omp's approval mode in effect; absent on an older host (= alwaysAsk). Changed with `permission/mode`. */
+  /** Applied approval mode; absent on an older host (= alwaysAsk). Changed with `permission/mode`. */
   approvalMode?: ApprovalMode;
+  questionsEnabled?: boolean;
   /** The page's shortcuts (Tools > Options > Pomp > Shortcuts); absent keys keep {@link DEFAULT_SHORTCUTS}. */
   shortcuts?: Partial<PageShortcuts>;
 }
 
-/** omp's approval mode: alwaysAsk (reads run, writes and commands ask), write (commands ask), yolo (nothing asks except forced safety prompts). */
+/** The host's approval policy for subsequent tool calls. */
 export type ApprovalMode = 'alwaysAsk' | 'write' | 'yolo';
 export const APPROVAL_MODES: readonly ApprovalMode[] = ['alwaysAsk', 'write', 'yolo'];
 
@@ -361,9 +362,6 @@ export interface ContextBreakdown {
   measuredAt: string;
 }
 
-/** Rules currently applied by the host to this conversation. */
-export interface ActiveRule { name: string; file: string; always: boolean; globs: string[] }
-export interface ActiveRulesPayload { sessionId?: string; rules: ActiveRule[] }
 /** Host → UI answer to `workspace/countBasketTokens`: a characters-based estimate (not the model's tokenizer). */
 export interface BasketTokens { requestId: string; ok: boolean; tokens: number; editorContext: number; attachments: number; error?: string }
 
@@ -574,6 +572,7 @@ export interface SessionFastResult {
 
 export interface TurnStartedPayload {
   promptId: string;
+  timestamp?: number;
   clientMessageId?: string;
   /** Original user input, without injected editor context; used when rebuilding a replayed bubble. */
   text?: string;
@@ -588,9 +587,21 @@ export interface TurnStartedPayload {
   main?: boolean | null;
 }
 
+/** Host-issued identity for this visible bubble in this conversation. Never resolve an entry from its displayed text. */
+export interface MessageTarget {
+  sessionId: string;
+  role: 'user' | 'assistant';
+  bubbleId: string;
+  promptId?: string;
+  entryId?: string;
+  canRetry?: boolean;
+}
+export type MessageAction = 'cancel' | 'retry' | 'fork';
+
 /** A message the user steered into the running agent (`chat/steered`): shown as a user bubble inside the running turn. */
 export interface SteeredPayload {
   steerId: string;
+  timestamp?: number;
   clientMessageId?: string;
   text: string;
   attachments?: { path: string }[];
@@ -600,6 +611,7 @@ export interface SteeredPayload {
 /** The subagent accepted a direct message; its reply continues in the agent's conversation, not this chat turn. */
 export interface SubagentAcceptedPayload {
   messageId: string;
+  timestamp?: number;
   clientMessageId?: string;
   text: string;
   agentInstance: string;
@@ -608,10 +620,11 @@ export interface SubagentAcceptedPayload {
   editorContext?: TurnStartedPayload['editorContext'];
 }
 /** Where a message sent to another agent or team stands in that partner's tab; `unknown`: restored without a recorded outcome. */
-export type RelayStatus = 'sending' | 'delivered' | 'working' | 'waiting' | 'done' | 'failed' | 'stopped' | 'unknown';
+export type RelayStatus = 'sending' | 'delivered' | 'working' | 'waiting' | 'approval' | 'done' | 'failed' | 'stopped' | 'unknown';
 /** A message the user sent to another agent or team: it runs in that partner's own conversation tab, never in this conversation. */
 export interface RelaySentPayload {
   relayId: string;
+  timestamp?: number;
   clientMessageId?: string;
   text: string;
   attachments?: { path: string }[];
@@ -621,8 +634,12 @@ export interface RelaySentPayload {
   detail?: string;
   /** The recipient's conversation, once the message reached it. */
   sessionId?: string;
+  /** Opaque registration of the currently pending permission; never the recipient's native request ID. */
+  approvalId?: string;
 }
-export interface RelayStatusPayload { relayId: string; status: RelayStatus; detail?: string; sessionId?: string }
+export interface RelayStatusPayload { relayId: string; status: RelayStatus; detail?: string; sessionId?: string; approvalId?: string }
+interface RelayApprovalRoute { sourceSessionId: string; sessionId: string; relayId: string; approvalId: string }
+export type RelayApprovalAction = { action: 'inspect' } | { action: 'respond'; decision: PermissionDecision; note?: string };
 /** How the message ended there: the outcome and that turn's final answer only. */
 export interface RelayResultPayload {
   relayId: string;
@@ -657,6 +674,7 @@ export interface WorkspaceFilesPayload {
 
 export interface AssistantStartPayload {
   messageId: string;
+  timestamp?: number;
 }
 
 export interface AssistantDeltaPayload {
@@ -673,6 +691,8 @@ export interface AssistantNarrationPayload {
 
 export interface AssistantEndPayload {
   messageId: string;
+  outputTokens?: number;
+  generationDurationMs?: number;
   stopReason?: string;
   errorMessage?: string;
 }
@@ -765,6 +785,8 @@ export interface SessionNewResultPayload {
   /** Echo of the pending page request; absent/null for a legacy host or a Visual Studio command. Unmatched ids are ignored. */
   requestId?: string | null;
   status: SessionNewStatus;
+  /** A warm tab: an ordered replay (even an empty one) follows for this exact conversation. */
+  replaySessionId?: string;
   /** Why it did not complete (failed / cancelled); shown to the user as is. */
   message?: string;
 }
@@ -991,11 +1013,11 @@ export function normalizeSessionHistory(payload: unknown): SessionHistoryState {
       const name = protocolText(row.name, 120);
       const modifiedUtc = protocolId(row.modifiedUtc, 64);
       const visitedUtc = protocolId(row.visitedUtc, 64);
+      const entrySessionId = protocolId(row.sessionId);
       const entry: SessionEntry = {
         id,
-        title: protocolText(row.title, 120) ?? name ?? (modifiedUtc ?? visitedUtc)?.slice(0, 10) ?? id.slice(0, 120),
+        title: name ?? protocolText(row.title, 120) ?? (entrySessionId ? '' : (modifiedUtc ?? visitedUtc)?.slice(0, 10) ?? id.slice(0, 120)),
       };
-      const entrySessionId = protocolId(row.sessionId);
       const messageCount = protocolCount(row.messageCount);
       if (entrySessionId !== undefined) entry.sessionId = entrySessionId;
       if (name !== undefined) entry.name = name;
@@ -1350,8 +1372,8 @@ export interface HostToUi extends ConversationHostToUi, ToolsHostToUi {
   'session/info': SessionInfoPayload;
   'permission/rulesState': PermissionRulesState;
   'permission/modeResult': PermissionModeResult;
+  'chat/questionsResult': { requestId: string; root: string; sessionId: string; ok: boolean; enabled: boolean; error?: string };
   'workspace/basketTokens': BasketTokens;
-  'rules/active': ActiveRulesPayload;
   'workspace/trustState': WorkspaceTrustState;
   'session/newResult': SessionNewResultPayload;
   'session/fastResult': SessionFastResult;
@@ -1360,6 +1382,9 @@ export interface HostToUi extends ConversationHostToUi, ToolsHostToUi {
   'composer/prefill': ComposerPrefill;
   'composer/prediction': { requestId: string; text?: string; error?: string };
   'chat/turnStarted': TurnStartedPayload;
+  'chat/teamMessage': { id: string; teamId: string; from: string; to: string; text: string; fromRole?: string; toRole?: string; messageKind?: 'result'; timestamp?: number };
+  'chat/messageTarget': MessageTarget;
+  'chat/messageActionResult': { requestId: string; ok: boolean; error?: string };
   'chat/assistantStart': AssistantStartPayload;
   'chat/assistantDelta': AssistantDeltaPayload;
   'chat/assistantNarration': AssistantNarrationPayload;
@@ -1376,6 +1401,7 @@ export interface HostToUi extends ConversationHostToUi, ToolsHostToUi {
   'chat/subagentAccepted': SubagentAcceptedPayload;
   'chat/relaySent': RelaySentPayload;
   'chat/relayStatus': RelayStatusPayload;
+  'chat/relayApprovalReply': RelayApprovalRoute & { requestId: string; ok: boolean; permission?: PermissionRequestPayload; error?: string };
   'chat/relayResult': RelayResultPayload;
   /** Stop took these steered messages back before the agent read them: their bubbles show "not delivered". */
   'chat/steerWithdrawn': { steerIds: string[] };
@@ -1448,6 +1474,7 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
   'dictation/set': DictationSetCommand;
   'chat/send': {
     clientMessageId: string;
+    sessionId?: string;
     text: string;
     includeEditorContext: boolean;
     attachments?: { path: string }[];
@@ -1458,7 +1485,8 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
     /** The conversation answers itself, without a team conversation's team routing; never combined with the targets above. */
     main?: true;
   };
-  'chat/stop': Empty;
+  'chat/stop': { sessionId?: string };
+  'chat/relayApproval': RelayApprovalRoute & { root: string; requestId: string } & RelayApprovalAction;
   /** Same shape as `chat/send`: to the running agent now (omp `steer`); with nothing running it is sent like `chat/send`. */
   'chat/steer': UiToHost['chat/send'];
   /** A side question about this conversation; `recordId` follows up that topic. Answered by `btw/reply`, then `btw/record`/`btw/delta`. */
@@ -1494,9 +1522,12 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
   'ui/dropFiles': { paths?: string[]; projectItems?: true };
   'workspace/pickFiles': { requestId: string };
   'permission/respond': { requestId: string; decision: PermissionDecision; note?: string };
-  /** The composer's permission-mode chip; answered by `permission/modeResult`, and a changed mode comes back in a new `host/hello` (omp restarts). */
+  /** Answered by `permission/modeResult`; `host/hello` publishes the live setting to all pages. */
   'permission/mode': { requestId: string; mode: ApprovalMode };
+  'chat/questions': { requestId: string; root: string; sessionId: string; enabled: boolean };
   'dialog/respond': { requestId: string; value?: string; confirmed?: boolean; cancelled?: boolean };
+  'chat/messageAction': { requestId: string; action: MessageAction; sessionId: string; role: MessageTarget['role']; bubbleId: string; promptId?: string; entryId?: string }
+    | { requestId: string; action: 'continue'; sessionId: string; promptId: string };
   /** `requestId` comes back in `session/newResult`. */
   'session/new': { requestId: string };
   'session/recover': Record<string, never>;
@@ -1536,7 +1567,7 @@ const HOST_TYPES: Record<HostMessageType, true> = {
   'skills/state': true, 'skills/reply': true,
   'mcp/state': true, 'mcp/reply': true,
   'catalog/state': true, 'catalog/reply': true,
-  'rules/state': true, 'rules/reply': true, 'rules/active': true,
+  'rules/state': true, 'rules/reply': true,
   'workflows/state': true, 'workflows/reply': true,
   'hooks/state': true, 'hooks/reply': true,
   'conversation/tabsState': true,
@@ -1573,6 +1604,7 @@ const HOST_TYPES: Record<HostMessageType, true> = {
   'session/info': true,
   'permission/rulesState': true,
   'permission/modeResult': true,
+  'chat/questionsResult': true,
   'workspace/basketTokens': true,
   'workspace/trustState': true,
   'session/newResult': true,
@@ -1582,6 +1614,9 @@ const HOST_TYPES: Record<HostMessageType, true> = {
   'composer/prefill': true,
   'composer/prediction': true,
   'chat/turnStarted': true,
+  'chat/teamMessage': true,
+  'chat/messageTarget': true,
+  'chat/messageActionResult': true,
   'chat/assistantStart': true,
   'chat/assistantDelta': true,
   'chat/assistantNarration': true,
@@ -1606,6 +1641,7 @@ const HOST_TYPES: Record<HostMessageType, true> = {
   'chat/subagentAccepted': true,
   'chat/relaySent': true,
   'chat/relayStatus': true,
+  'chat/relayApprovalReply': true,
   'chat/relayResult': true,
   'chat/steerWithdrawn': true,
   'btw/record': true,

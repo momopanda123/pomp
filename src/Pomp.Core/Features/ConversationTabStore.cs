@@ -6,6 +6,7 @@ using System.Text;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Pomp.Diagnostics;
+using Pomp.Hosting;
 using Pomp.Internal;
 using Pomp.Ui;
 
@@ -29,12 +30,16 @@ namespace Pomp.Features
         {
             public string SessionId { get; set; } = "";
             public ConversationPartnerPayload Partner { get; set; } = new ConversationPartnerPayload();
+            // An additional tab has its own stable identity even across /new and branches.
+            public string? Slot { get; set; }
             public bool Open { get; set; }
         }
         internal sealed class Snapshot
         {
             public string? StoredMain { get; set; }
             public string? Main => IsLegacyId(StoredMain) ? null : StoredMain;
+            // Null selects the Default tab even if its conversation changes in the background.
+            public string? Selected { get; set; }
             // Keep older, non-native rows on disk without exposing them as sessions or counting them as open tabs.
             public List<JToken>? OtherRows { get; set; }
             public List<Entry> Conversations { get; } = new List<Entry>();
@@ -55,24 +60,47 @@ namespace Pomp.Features
 
         /// <summary>The conversation of the open tab of <paramref name="partner"/>, or null.</summary>
         public string? OpenSession(string root, ConversationPartnerPayload partner) =>
-            Read(root).Conversations.FirstOrDefault(e => e.Open && Same(e.Partner, partner))?.SessionId;
+            Read(root).Conversations.FirstOrDefault(e => e.Open && e.Slot == null && Same(e.Partner, partner))?.SessionId;
+
+        /// <summary>Only an actual page selection changes this marker, never a background engine starting or finishing a turn.</summary>
+        public Snapshot Select(string root, string? sessionId, bool requireOpenRow = false)
+        {
+            lock (Gate)
+            {
+                var file = FileFor(root); var data = Load(file);
+                var selected = data.Conversations.FirstOrDefault(e => e.Open && e.SessionId == sessionId)?.SessionId;
+                if (requireOpenRow && selected == null)
+                    throw new InvalidOperationException(PompLanguage.Pick("탭을 찾을 수 없어요.", "The tab was not found."));
+                if (data.Selected != selected)
+                {
+                    data.Selected = selected;
+                    Write(file, data);
+                }
+                return data;
+            }
+        }
 
         /// <summary>
         /// <paramref name="sessionId"/> became the current conversation. <paramref name="assign"/> (an agent or team) makes it that partner's new
         /// conversation. A listed conversation becomes its partner's tab's current conversation (the tab keeps its place; the conversation it had
         /// stays listed with its partner); any other conversation becomes the Default tab's. Returns the conversation's partner.
         /// </summary>
-        public ConversationPartnerPayload Observe(string root, string sessionId, ConversationPartnerPayload? assign)
+        public ConversationPartnerPayload Observe(string root, string sessionId, ConversationPartnerPayload? assign, string? slot = null)
         {
             Check(sessionId);
             lock (Gate)
             {
                 var file = FileFor(root); var data = Load(file);
+                // A running partner often reports the conversation already open in exactly this slot.
+                // Its owner, order and selected marker have not changed: do not rewrite the manifest.
                 var entry = data.Conversations.FirstOrDefault(e => e.SessionId == sessionId);
-                if (assign != null && assign.Kind != "main")
+                if (entry?.Open == true && data.Main != sessionId && (slot == null || slot == entry.Slot)
+                    && (assign == null || assign.Kind == "main" || Same(assign, entry.Partner))) return Copy(entry.Partner);
+                if ((assign != null && assign.Kind != "main" && (entry == null || !Same(entry.Partner, assign)))
+                    || (slot != null && entry?.Slot != slot))
                 {
                     if (entry != null) data.Conversations.Remove(entry);
-                    entry = new Entry { SessionId = sessionId, Partner = Copy(assign) };
+                    entry = new Entry { SessionId = sessionId, Partner = Copy(assign ?? entry?.Partner ?? new ConversationPartnerPayload()), Slot = slot };
                 }
                 if (entry == null)
                 {
@@ -82,13 +110,18 @@ namespace Pomp.Features
                 else
                 {
                     var wasOpen = entry.Open && data.Conversations.Contains(entry);
-                    var replaced = data.Conversations.FirstOrDefault(e => e.Open && e != entry && Same(e.Partner, entry.Partner));
+                    var replaced = data.Conversations.FirstOrDefault(e => e.Open && e != entry && (entry.Slot == null
+                        ? e.Slot == null && Same(e.Partner, entry.Partner) : e.Slot == entry.Slot));
                     entry.Open = true;
                     if (!wasOpen)
                     {
-                        // The partner's open tab keeps its place with this conversation; a tab that opens again goes to the right end.
+                        // Keep the tab in place when its engine changes conversation.
                         data.Conversations.Remove(entry);
-                        if (replaced != null) { replaced.Open = false; data.Conversations.Insert(data.Conversations.IndexOf(replaced), entry); }
+                        if (replaced != null)
+                        {
+                            if (data.Selected == replaced.SessionId) data.Selected = sessionId;
+                            replaced.Open = false; data.Conversations.Insert(data.Conversations.IndexOf(replaced), entry);
+                        }
                         else data.Conversations.Add(entry);
                     }
                     if (data.Main == sessionId) data.StoredMain = null;
@@ -106,6 +139,7 @@ namespace Pomp.Features
                 var file = FileFor(root); var data = Load(file);
                 var entry = data.Conversations.FirstOrDefault(e => e.SessionId == sessionId);
                 if (entry == null || !entry.Open) return;
+                if (data.Selected == sessionId) data.Selected = null;
                 entry.Open = false; Write(file, data);
             }
         }
@@ -118,6 +152,7 @@ namespace Pomp.Features
                 var file = FileFor(root); var data = Load(file);
                 var removed = data.Conversations.RemoveAll(e => e.SessionId == sessionId) > 0;
                 if (data.Main == sessionId) { data.StoredMain = null; removed = true; }
+                if (data.Selected == sessionId) { data.Selected = null; removed = true; }
                 if (removed) Write(file, data);
             }
         }
@@ -133,12 +168,15 @@ namespace Pomp.Features
 
         private static JObject Serialize(Snapshot data)
         {
-            var rows = new JArray(data.Conversations.Select(e => new JObject
+            var rows = new JArray();
+            foreach (var entry in data.Conversations)
             {
-                ["sessionId"] = e.SessionId, ["partner"] = new JObject { ["kind"] = e.Partner.Kind, ["id"] = e.Partner.Id }, ["open"] = e.Open,
-            }));
+                var row = new JObject { ["sessionId"] = entry.SessionId, ["partner"] = new JObject { ["kind"] = entry.Partner.Kind, ["id"] = entry.Partner.Id }, ["open"] = entry.Open };
+                if (entry.Slot != null) row["slot"] = entry.Slot;
+                rows.Add(row);
+            }
             if (data.OtherRows != null) rows.Add(data.OtherRows);
-            return new JObject { ["version"] = 1, ["main"] = data.StoredMain, ["conversations"] = rows };
+            return new JObject { ["version"] = 1, ["main"] = data.StoredMain, ["selected"] = data.Selected, ["conversations"] = rows };
         }
         private static void Write(string file, Snapshot data)
         {
@@ -182,12 +220,16 @@ namespace Pomp.Features
                         continue;
                     }
                     var kind = (string?)row["partner"]?["kind"]; var target = (string?)row["partner"]?["id"];
+                    var slot = (string?)row["slot"];
                     if (id == null || row["open"]?.Type != JTokenType.Boolean
-                        || (kind != "agent" && kind != "team") || !AgentRoster.IsValidName(target ?? ""))
+                        || (slot != null && !Guid.TryParseExact(slot, "N", out _))
+                        || !(kind == "main" && slot != null && target == null || (kind == "agent" || kind == "team") && AgentRoster.IsValidName(target ?? "")))
                         throw new InvalidDataException("Invalid chat tab entry.");
                     Check(id); if (!seen.Add(id)) throw new InvalidDataException("Duplicate chat tab entry.");
-                    data.Conversations.Add(new Entry { SessionId = id, Partner = new ConversationPartnerPayload { Kind = kind!, Id = target }, Open = (bool)row["open"]! });
+                    data.Conversations.Add(new Entry { SessionId = id, Partner = new ConversationPartnerPayload { Kind = kind!, Id = target }, Slot = slot, Open = (bool)row["open"]! });
                 }
+                if (root["selected"]?.Type == JTokenType.String && data.Conversations.Any(e => e.Open && e.SessionId == (string?)root["selected"]))
+                    data.Selected = (string?)root["selected"];
                 return data;
             }
             catch (Exception ex) { logger.Warn("Chat tab store was reset: " + ex.Message); return new Snapshot(); }

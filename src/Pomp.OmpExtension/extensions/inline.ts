@@ -28,6 +28,11 @@ function editorModel(ctx: any, spec: string | undefined): any {
 /** Direct model inference only: no agent tools, project hooks or file writes are executed by this command. */
 export default function inlineAssistant(pi: ExtensionAPI): void {
   if (!isPompHost()) return;
+  let pending: AbortController | undefined;
+  // The editor call is not an agent turn. Stop only its own provider request on a switch/shutdown.
+  for (const event of ["session_switch", "session_shutdown"] as const) pi.on(event, (_event, ctx) => {
+    if (ctx.agent?.kind !== "sub") pending?.abort("conversation-changed");
+  });
   pi.registerCommand("pomp-inline", {
     description: "POMP editor assistance transport (invoked by the VS host)",
     handler: async (args, ctx) => {
@@ -42,7 +47,9 @@ export default function inlineAssistant(pi: ExtensionAPI): void {
       const dataText = (value: string): string => JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
       const respond = (result: { text?: string; error?: string; model?: { provider: string; id: string; name?: string } }): void => ctx.ui.notify(
         "pomp-inline-result:" + Buffer.from(JSON.stringify({ id: request.id, ...result })).toString("base64"), "info");
-      if (request.sessionId !== undefined && (typeof request.sessionId !== "string" || request.sessionId.length > 128 || !request.sessionId || ctx.sessionManager?.getSessionId() !== request.sessionId)) {
+      const currentSession = () => typeof request.sessionId === "string" && request.sessionId.length > 0 &&
+        request.sessionId.length <= 128 && ctx.sessionManager.getSessionId() === request.sessionId;
+      if (!currentSession() || ctx.agent?.kind === "sub") {
         respond({ error: "conversation-changed" }); return;
       }
       if (request.model !== undefined && (typeof request.model !== "string" || request.model.length > 512)) { respond({ error: "invalid-model" }); return; }
@@ -51,14 +58,19 @@ export default function inlineAssistant(pi: ExtensionAPI): void {
       const used = { provider: String(model.provider), id: String(model.id), ...(typeof model.name === "string" ? { name: model.name } : {}) };
       // "resolve" only says which model the choice means now (shown in POMP); it calls no model.
       if (request.mode === "resolve") { respond({ text: "", model: used }); return; }
+      pending?.abort("superseded");
       const abort = new AbortController();
+      pending = abort;
       // A completion uses the host's option when it sends one (whole milliseconds, within the option's bounds).
       const limit = request.mode === "complete" && Number.isInteger(request.timeoutMs)
         ? Math.min(COMPLETE_TIMEOUT_RANGE.max, Math.max(COMPLETE_TIMEOUT_RANGE.min, request.timeoutMs as number))
         : TIMEOUT_MS[request.mode] ?? 8000;
       const timeout = setTimeout(() => abort.abort(), limit);
-      try {
+      // Return the registered command immediately: otherwise omp counts the slow provider call
+      // as an admitted chat submission, even though no agent was invoked. Only the notify is the reply.
+      void (async () => {
         const apiKey = await ctx.modelRegistry.getApiKey(model);
+        if (!currentSession() || abort.signal.aborted) throw new Error("cancelled");
         const editing = request.mode === "edit";
         const caption = request.mode === "caption";
         const knowledge = request.mode === "knowledge";
@@ -95,13 +107,18 @@ ${dataText(request.selection)}
         const fenced = text.trim().match(/^```[^\r\n]*\r?\n([\s\S]*?)\r?\n```$/);
         if (fenced) text = fenced[1];
         if (prompt) text = text.split(/\r\n|\r|\n/)[0].slice(0, 200);
-        else if (caption) text = text.replace(/\s+/g, " ").trim().slice(0, 500);
+        else if (caption) text = text.replace(/\s+/g, " ").trim();
         else if (!editing && !knowledge) text = text.split(/\r\n|\r|\n/).slice(0, 5).join("\n");
         if (text.length > 40000 || text.includes("\0")) throw new Error("invalid-result");
+        if (!currentSession() || abort.signal.aborted) throw new Error("cancelled");
         respond({ text, model: used });
-      } catch (error) {
-        respond({ error: abort.signal.aborted ? "timed-out" : String(error) === "Error: invalid-result" ? "invalid-result" : "request-failed" });
-      } finally { clearTimeout(timeout); }
+      })().catch(error => {
+        respond({ error: !currentSession() || abort.signal.reason === "conversation-changed" ? "conversation-changed" :
+          abort.signal.aborted ? "timed-out" : String(error) === "Error: invalid-result" ? "invalid-result" : "request-failed" });
+      }).finally(() => {
+        clearTimeout(timeout);
+        if (pending === abort) pending = undefined;
+      });
     },
   });
 }

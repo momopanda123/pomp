@@ -34,7 +34,7 @@ namespace Pomp.Hosting
         {
             query = (query ?? string.Empty).Trim().Replace('\\', '/');
             limit = Math.Max(1, Math.Min(MaxLimit, limit));
-            var candidates = new Dictionary<string, Candidate>(StringComparer.OrdinalIgnoreCase);
+            var candidates = new Dictionary<string, WorkspaceFileEntry>(StringComparer.OrdinalIgnoreCase);
 
             var open = await AdapterGuard.TryRunAsync(adapters.Editor.GetOpenDocumentsAsync, AdapterTimeout, logger, "mention search: open documents", cancellationToken)
                 .ConfigureAwait(false);
@@ -42,7 +42,7 @@ namespace Pomp.Hosting
             {
                 foreach (var document in open.Value)
                 {
-                    Add(candidates, root, document?.Path, isOpen: true);
+                    Add(candidates, root, document?.Path, query);
                 }
             }
 
@@ -53,22 +53,20 @@ namespace Pomp.Hosting
             {
                 foreach (var file in Flatten(nodes.Value))
                 {
-                    Add(candidates, root, file, isOpen: false);
+                    Add(candidates, root, file, query);
                 }
             }
 
-            var matches = Rank(candidates.Values, query);
-            if (matches.Count < limit && !string.IsNullOrEmpty(root))
+            if (candidates.Count < limit && !string.IsNullOrEmpty(root))
             {
                 // A folder without a solution, or files that are not project items (README, configs...).
                 await Task.Run(() => Walk(candidates, root!, query, cancellationToken), cancellationToken).ConfigureAwait(false);
-                matches = Rank(candidates.Values, query);
             }
 
             return new WorkspaceFilesPayload
             {
-                Files = matches.Take(limit).Select(c => new WorkspaceFileEntry { Path = c.Display, FullPath = c.FullPath }).ToList(),
-                Truncated = matches.Count > limit,
+                Files = FirstByName(candidates.Values, limit),
+                Truncated = candidates.Count > limit,
             };
         }
 
@@ -96,7 +94,7 @@ namespace Pomp.Hosting
             }
         }
 
-        private static void Walk(Dictionary<string, Candidate> candidates, string root, string query, CancellationToken cancellationToken)
+        private static void Walk(Dictionary<string, WorkspaceFileEntry> candidates, string root, string query, CancellationToken cancellationToken)
         {
             var watch = Stopwatch.StartNew();
             var scanned = 0;
@@ -149,15 +147,12 @@ namespace Pomp.Hosting
                         continue;
                     }
 
-                    if (query.Length == 0 || Relative(root, entry).IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        Add(candidates, root, entry, isOpen: false);
-                    }
+                    Add(candidates, root, entry, query);
                 }
             }
         }
 
-        private static void Add(Dictionary<string, Candidate> candidates, string? root, string? path, bool isOpen)
+        private static void Add(Dictionary<string, WorkspaceFileEntry> candidates, string? root, string? path, string query)
         {
             if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path) || path!.IndexOf("://", StringComparison.Ordinal) >= 0)
             {
@@ -174,13 +169,10 @@ namespace Pomp.Hosting
                 return;
             }
 
-            if (candidates.TryGetValue(full, out var existing))
-            {
-                existing.IsOpen |= isOpen;
-                return;
-            }
-
-            candidates[full] = new Candidate(full, root == null ? full : Relative(root, full), isOpen);
+            if (candidates.ContainsKey(full)) return;
+            var display = root == null ? full : Relative(root, full);
+            if (query.Length == 0 || display.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                candidates.Add(full, new WorkspaceFileEntry { FullPath = full, Path = display });
         }
 
         /// <summary>Workspace-relative with forward slashes when inside <paramref name="root"/>, otherwise the full path.</summary>
@@ -191,55 +183,8 @@ namespace Pomp.Hosting
             return normalized.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? normalized.Substring(prefix.Length) : full;
         }
 
-        /// <summary>Best first: file name starts with the query, then contains it, then only the path does; open documents lead each group.</summary>
-        private static List<Candidate> Rank(IEnumerable<Candidate> candidates, string query)
-        {
-            return candidates
-                .Select(c => new { Candidate = c, Score = Score(c, query) })
-                .Where(x => x.Score >= 0)
-                .OrderBy(x => x.Score)
-                .ThenBy(x => x.Candidate.IsOpen ? 0 : 1)
-                .ThenBy(x => x.Candidate.Display.Length)
-                .ThenBy(x => x.Candidate.Display, StringComparer.OrdinalIgnoreCase)
-                .Select(x => x.Candidate)
-                .ToList();
-        }
-
-        private static int Score(Candidate candidate, string query)
-        {
-            if (query.Length == 0)
-            {
-                return candidate.IsOpen ? 0 : 1;
-            }
-
-            var name = Path.GetFileName(candidate.FullPath);
-            if (name.StartsWith(query, StringComparison.OrdinalIgnoreCase))
-            {
-                return 0;
-            }
-
-            if (name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                return 1;
-            }
-
-            return candidate.Display.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0 ? 2 : -1;
-        }
-
-        private sealed class Candidate
-        {
-            public Candidate(string fullPath, string display, bool isOpen)
-            {
-                FullPath = fullPath;
-                Display = display;
-                IsOpen = isOpen;
-            }
-
-            public string FullPath { get; }
-
-            public string Display { get; }
-
-            public bool IsOpen { get; set; }
-        }
+        internal static List<WorkspaceFileEntry> FirstByName(IEnumerable<WorkspaceFileEntry> files, int limit) =>
+            files.OrderBy(file => Path.GetFileName(file.FullPath), StringComparer.OrdinalIgnoreCase)
+                .ThenBy(file => file.Path, StringComparer.OrdinalIgnoreCase).Take(limit).ToList();
     }
 }

@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { settings } from "@oh-my-pi/pi-coding-agent";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgComputerEnabled, cfgToolsApproval } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { cfgBrowserEnabled } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
 import { type Env, isPompHost, pick } from "../lib/vs-state.ts";
 
@@ -96,9 +96,25 @@ export default function computerGuard(pi: ExtensionAPI): void {
 	pi.on("tool_call", (event, ctx) => {
 		if (event.toolName !== "eval" && event.toolName !== "computer" && event.toolName !== "browser") return undefined;
 		try {
+			const tool = event.toolName;
 			const id = ctx.sessionManager?.getSessionId();
-			const reason = computerToolBlock(event.toolName, typeof id === "string" ? id : undefined, ctx.agent?.kind, readComputerState(), event.toolName === "eval" ? readEngineComputerState() : "unreadable");
-			return reason ? { block: true, reason } : undefined;
+			const active = readEngineComputerState();
+			const reason = computerToolBlock(tool, typeof id === "string" ? id : undefined, ctx.agent?.kind, readComputerState(), active);
+			if (reason) return { block: true, reason };
+			// Prelude invocations inside Eval have no tool_call hook of their own. Do not admit a cell that
+			// could use a live prelude with its per-action native gate explicitly bypassed. A configured
+			// deny/prompt is left to the engine, including reads, and normal configurations get no extra UI.
+			const policies = cfgToolsApproval.get(settings);
+			for (const name of ["browser", "computer"] as const) {
+				const enabled = active !== "unreadable" && (name === "computer" ? active.desktop : active.browser);
+				const policy = policies[name];
+				if ((tool === name || (tool === "eval" && enabled)) && typeof policy === "string" && policy.trim().toLowerCase() === "allow")
+					return { block: true, reason: pick(
+						`tools.approval.${name}: allow 설정이 동작별 승인을 건너뜁니다. 이 설정을 제거하거나 prompt로 변경해 주세요.`,
+						`tools.approval.${name}: allow bypasses per-action confirmation. Remove it or change it to prompt.`,
+					) };
+			}
+			return undefined;
 		} catch { return { block: true, reason: unauthorized() }; }
 	});
 	pi.on("before_agent_start", (event, ctx) => {

@@ -1,5 +1,7 @@
 import type { Token } from 'marked';
-import { memo, useCallback, useMemo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
+import { memo, useCallback, useContext, useMemo, useEffect, useLayoutEffect, useRef, useState, type ContextType, type MouseEvent, type ReactPortal } from 'react';
+import { createPortal } from 'react-dom';
+import { ChatName, ChatNames } from './ChatNames';
 import { copyText, newId } from '../format';
 import { onMessage, send } from '../protocol';
 import { markMenuHandled, useContextMenu, type ContextMenuItem } from './ContextMenu';
@@ -13,16 +15,43 @@ import { lexBlocks, renderBlock } from '../markdown';
  * definition that may arrive later, which changes the output without changing the block's source text.
  */
 const Block = memo(
-  function Block({ token, copyLabel, stageLabel }: { token: Token; copyLabel: string; definitions: string; stageLabel?: string }) {
-    return <div className="md-block" dangerouslySetInnerHTML={{ __html: renderBlock(token, copyLabel, stageLabel) }} />;
+  function Block({ token, copyLabel, stageLabel, names }: { token: Token; copyLabel: string; definitions: string; stageLabel?: string; names?: ContextType<typeof ChatNames> }) {
+    const root = renderBlock(token, copyLabel, stageLabel);
+    const portals: ReactPortal[] = [];
+    if (names) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      const texts: Text[] = [];
+      for (let node = walker.nextNode(); node; node = walker.nextNode())
+        if (!node.parentElement?.closest('a, pre, code, kbd, .codeblock')) texts.push(node as Text);
+      for (const node of texts) {
+        const text = node.data;
+        let rest = node, offset = 0;
+        for (const match of names(text)) {
+          const hit = rest.splitText(match.start - offset);
+          rest = hit.splitText(match.name.length);
+          const slot = document.createElement('span');
+          hit.replaceWith(slot);
+          portals.push(createPortal(<ChatName {...match} />, slot, String(portals.length)));
+          offset = match.start + match.name.length;
+        }
+      }
+    }
+    // The ref owns the sanitized DOM; React owns only the inline names. Return the nodes on ref
+    // cleanup so StrictMode can reattach the same fragment without losing the text or the portals.
+    return <><div className="md-block" ref={el => {
+      if (!el) return;
+      el.replaceChildren(root);
+      return () => { while (el.firstChild) root.appendChild(el.firstChild); };
+    }} />{portals}</>;
   },
   (prev, next) =>
-    prev.copyLabel === next.copyLabel && prev.stageLabel === next.stageLabel && prev.definitions === next.definitions && prev.token.raw === next.token.raw,
+    prev.names === next.names && prev.copyLabel === next.copyLabel && prev.stageLabel === next.stageLabel && prev.definitions === next.definitions && prev.token.raw === next.token.raw,
 );
 
 /** Sanitized markdown; safe to call with partial (still streaming) text. */
 export const Markdown = memo(function Markdown({ text, allowStage = false, canStage = false, root = '', sessionId = '' }: { text: string; allowStage?: boolean; canStage?: boolean; root?: string; sessionId?: string }) {
   const t = useT();
+  const names = useContext(ChatNames);
   const { blocks, definitions } = useMemo(() => lexBlocks(text), [text]);
   const copyLabel = t('code.copy');
   const copiedLabel = t('code.copied');
@@ -50,15 +79,14 @@ export const Markdown = memo(function Markdown({ text, allowStage = false, canSt
       const code = button.closest('.codeblock')?.querySelector('pre')?.textContent ?? '';
       button.disabled = !canStage || staging || !sessionId || !root || !code.trim() || code.length > 40000;
     }
-  }, [text, canStage, staging, allowStage, root, sessionId, stageLabel]);
-  useEffect(() => {
-    const off = onMessage(message => {
-      if (message.type !== 'workspace/snippetResult' || !pending.current || message.payload.requestId !== pending.current) return;
-      pending.current = undefined; window.clearTimeout(timeout.current); setStaging(false);
-      setStageStatus(message.payload.staged === true ? latestT.current('code.staged') : typeof message.payload.error === 'string' ? message.payload.error : latestT.current('code.stageUnknown'));
-    });
-    return () => { off(); window.clearTimeout(timeout.current); pending.current = undefined; };
+  }, [text, canStage, staging, allowStage, root, sessionId, stageLabel, names]);
+  // A long transcript must not install one WebView message listener per bubble just to await a button nobody has pressed.
+  const offSnippet = useRef<(() => void) | undefined>(undefined);
+  const finishSnippet = useCallback(() => {
+    offSnippet.current?.(); offSnippet.current = undefined;
+    window.clearTimeout(timeout.current); pending.current = undefined;
   }, []);
+  useEffect(() => finishSnippet, [finishSnippet]);
 
   // Delegated clicks: code block "copy" buttons and links (which must never navigate the chat page itself).
   const onClick = useCallback(
@@ -70,9 +98,16 @@ export const Markdown = memo(function Markdown({ text, allowStage = false, canSt
         const code = stage.closest('.codeblock')?.querySelector('pre')?.textContent ?? '';
         if (!code.trim() || code.length > 40000) return;
         const requestId = newId(); pending.current = requestId;
-        if (!send('workspace/snippet', { requestId, root, sessionId, code })) { pending.current = undefined; setStageStatus(t('error.hostUnavailable')); return; }
+        offSnippet.current = onMessage(message => {
+          if (message.type !== 'workspace/snippetResult' || message.payload.requestId !== requestId) return;
+          finishSnippet(); setStaging(false);
+          setStageStatus(message.payload.staged === true ? latestT.current('code.staged') : message.payload.error ?? latestT.current('code.stageUnknown'));
+        });
         setStaging(true); setStageStatus(t('code.staging'));
-        timeout.current = window.setTimeout(() => { pending.current = undefined; setStaging(false); setStageStatus(latestT.current('code.stageUnknown')); }, 20000);
+        timeout.current = window.setTimeout(() => { finishSnippet(); setStaging(false); setStageStatus(latestT.current('code.stageUnknown')); }, 20000);
+        if (!send('workspace/snippet', { requestId, root, sessionId, code })) {
+          finishSnippet(); setStaging(false); setStageStatus(t('error.hostUnavailable'));
+        }
         return;
       }
       const button = target.closest('button[data-copy]');
@@ -91,7 +126,7 @@ export const Markdown = memo(function Markdown({ text, allowStage = false, canSt
       const anchor = target.closest('a');
       if (anchor && !anchor.hasAttribute('target')) event.preventDefault();
     },
-    [copyLabel, copiedLabel, canStage, allowStage, root, sessionId, t],
+    [copyLabel, copiedLabel, canStage, allowStage, root, sessionId, finishSnippet, t],
   );
 
   return (
@@ -113,7 +148,7 @@ export const Markdown = memo(function Markdown({ text, allowStage = false, canSt
       }}
     >
       {blocks.map((token, index) => (
-        <Block key={index} token={token} copyLabel={copyLabel} definitions={definitions} stageLabel={stageLabel} />
+        <Block key={index} token={token} copyLabel={copyLabel} definitions={definitions} stageLabel={stageLabel} names={token.type === 'code' ? undefined : names} />
       ))}
       {stageStatus && <p role="status" className="code-stage-status">{revealControls(stageStatus)}</p>}
       {renderMenu()}

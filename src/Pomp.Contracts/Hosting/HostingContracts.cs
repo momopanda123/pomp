@@ -25,9 +25,6 @@ namespace Pomp.Hosting
         /// <summary>Extra raw command-line arguments appended to the omp launch.</summary>
         string? ExtraArguments { get; }
 
-        /// <summary>Launch with <c>--mode rpc-ui</c> (routes tool UI such as the ask tool) instead of <c>--mode rpc</c>.</summary>
-        bool UseRpcUiMode { get; }
-
         /// <summary>Load pomp's omp-side extension/hook/skill package.</summary>
         bool LoadOmpExtensions { get; }
 
@@ -70,6 +67,12 @@ namespace Pomp.Hosting
         void RemoveAlwaysAllowed(string policyKey);
 
         event EventHandler? Changed;
+    }
+
+    /// <summary>Opt in to the model's extended window (and any long-context pricing) in omp.</summary>
+    public interface IModelContextSettings
+    {
+        bool ExtendedContext { get; }
     }
 
     /// <summary>Settings that carry the chat page's keyboard shortcuts (Tools > Options > Pomp > Shortcuts); a host without them gets the defaults.</summary>
@@ -152,7 +155,7 @@ namespace Pomp.Hosting
 
     /// <summary>
     /// Settings whose approval mode the chat page may change (the composer's permission-mode chip): the one setting is applied and
-    /// saved at once and <see cref="IPompSettings.Changed"/> is raised, so the host restarts omp with the new launch flag.
+    /// saved at once and <see cref="IPompSettings.Changed"/> is raised. Every conversation uses it for its next approval.
     /// </summary>
     public interface IApprovalModeWriter
     {

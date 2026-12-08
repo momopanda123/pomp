@@ -1,5 +1,5 @@
 export interface ConversationPartner { kind: 'main' | 'agent' | 'team'; id?: string }
-/** An open agent or team tab: its own conversation. `waiting`: an approval or question of that tab waits for the user. */
+/** An open conversation other than the Default tab, identified by sessionId even when several tabs share a partner. */
 export interface ConversationTab { sessionId: string; partner: ConversationPartner; title?: string; isRunning?: boolean; waiting?: boolean }
 /** Live plan metadata; task pages remain on the engine that owns this conversation. */
 export interface ConversationPlan {

@@ -13,6 +13,7 @@ import { send, APPROVAL_MODES, DEFAULT_SHORTCUTS, MAIN_TARGET, type AgentsStateP
 import type { ComputerReplyPayload, ComputerStatePayload, DictationReplyPayload, DictationStatePayload, EditorFollowState, UiToHost } from '../protocol';
 import { matchesShortcut } from '../shortcuts';
 import { useComposerPrediction } from '../useComposerPrediction';
+import { useHostCommand } from '../useHostCommand';
 import { useWordCompletion } from '../useWordCompletion';
 import { ComposerGhost } from './ComposerGhost';
 import { commandCatalog, isBuiltinCommand, COMMAND_ALIASES, slashMatches, slashTakesReferences, type BuiltinCommand, type SlashMatch, type PaletteCommand } from '../slashCommands';
@@ -65,11 +66,14 @@ interface ComposerProps {
   basketRequest?: number;
   /** The latest workspace/basketTokens reply (what the next message adds beyond its text): the context bar's hatched part. */
   basketTokens?: BasketTokens | null;
+  active: boolean;
   requestPending: boolean;
   newSessionPending: boolean;
   includeEditorContext: boolean;
   onIncludeEditorContextChange: (value: boolean) => void;
   draft: ComposerState;
+  /** A local text draft only. No session controls or engine shortcuts until its actual session is routable. */
+  switchingDraft?: { sessionId?: string; text: string };
   dispatch: Dispatch<Action>;
   /** `target` undefined: the chosen one-message target (else the tab's conversation); null: the tab's conversation, whatever is chosen. `toMain`:
    *  an editor request of the Default (POMP) tab's conversation (from another tab it waits in the input while the page switches there). */
@@ -90,8 +94,9 @@ interface ComposerProps {
   agents?: AgentsStatePayload | null;
   /** The page's shortcuts (host/hello); absent = DEFAULT_SHORTCUTS. */
   shortcuts?: PageShortcuts;
-  /** omp's approval mode in effect (host/hello), shown and changed by the permission-mode chip. */
+  /** Applied host approval mode shown by the permission chip. */
   approvalMode?: ApprovalMode;
+  questionsEnabled?: boolean;
   /** The latest permission/modeResult. */
   permissionModeReply?: PermissionModeResult | null;
   editorFollow?: EditorFollowState | null;
@@ -192,17 +197,28 @@ function replayEnter(el: HTMLTextAreaElement, init: KeyboardEventInit): void {
   if (el.dispatchEvent(new window.KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true }))) document.execCommand('insertText', false, '\n');
 }
 
-export function Composer({ locale, workspaceKey, sessionId, model, session, setup, setupReplies, onManageAccounts, inputRef, connected, composerPredictions = false, wordCompletion = false, transcript, busy, queueBlocked = false, insertSkill, insertText, basketRequest = 0, basketTokens, requestPending, newSessionPending, includeEditorContext, onIncludeEditorContextChange, draft, dispatch, onSend, onStop, commands, commandsHidden, onCommand, onGoal, onSteer, skillsOff, prefill, agents, shortcuts = DEFAULT_SHORTCUTS, approvalMode, permissionModeReply, editorFollow, computer, computerReply, computerRequest, dictation, dictationReply, selectedTarget, onSelectTarget, partnerName, partner, onOpenPartner }: ComposerProps) {
+export function Composer({ locale, workspaceKey, sessionId, model, session, setup, setupReplies, onManageAccounts, inputRef, connected, composerPredictions = false, wordCompletion = false, transcript, busy, queueBlocked = false, insertSkill, insertText, basketRequest = 0, basketTokens, active, requestPending, newSessionPending, includeEditorContext, onIncludeEditorContextChange, draft, switchingDraft, dispatch, onSend, onStop, commands, commandsHidden, onCommand, onGoal, onSteer, skillsOff, prefill, agents, shortcuts = DEFAULT_SHORTCUTS, approvalMode, permissionModeReply, questionsEnabled, editorFollow, computer, computerReply, computerRequest, dictation, dictationReply, selectedTarget, onSelectTarget, partnerName, partner, onOpenPartner }: ComposerProps) {
   const t = useT();
   const focusInput = useCallback(() => inputRef.current?.focus(), [inputRef]);
   const [failure, setFailure] = useState<SendFailure | null>(null);
-  const composing = useRef(false);
+  // Last value reported by the input method. Only a real draft replacement, blur or compositionend
+  // ends its ownership; a physical letter or the Hangul toggle can arrive without isComposing/229.
+  const imeValue = useRef<string | null>(null);
   // Korean IME in WebView2 (Chromium on Windows): a key the IME lets through (Space, punctuation, Enter) can arrive before the IME's commit
   // of the syllable being composed. The browser types the key after the composition, then the late commit puts the caret back in front of
   // it, so the following text lands before the space (or Enter becomes a line break). The typed text's distance from the end puts the caret
   // back after it; Enter waits for the commit.
   const passedThrough = useRef<number | null>(null);
   const heldEnter = useRef<KeyboardEventInit | null>(null);
+  const endComposition = useCallback((): void => {
+    imeValue.current = null;
+    heldEnter.current = null;
+    passedThrough.current = null;
+    dispatch({ type: 'composerComposition', composing: false });
+  }, [dispatch]);
+  useLayoutEffect(() => {
+    if (imeValue.current !== null && draft.text !== imeValue.current && inputRef.current?.value === draft.text) endComposition();
+  }, [draft.text, inputRef, endComposition]);
   const latest = useRef(draft);
   latest.current = draft;
   const popupId = useId();
@@ -245,7 +261,10 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   const [permissionError, setPermissionError] = useState<string | null>(null);
   const permissionRef = useRef<HTMLDivElement>(null);
   const permissionButton = useRef<HTMLButtonElement>(null);
-  const permissionDisabled = !connected || busy || requestPending || newSessionPending || permissionPending !== null;
+  const settingsLocked = !active || !connected || newSessionPending;
+  const permissionDisabled = settingsLocked || permissionPending !== null;
+  const canSetQuestions = !settingsLocked && !!workspaceKey && !!sessionId && typeof questionsEnabled === 'boolean';
+  const questions = useHostCommand('chat/questions', 'chat/questionsResult', { root: workspaceKey, sessionId }, canSetQuestions, () => {});
   const [targetError, setTargetError] = useState<string | null>(null);
   // A one-message target that was cleared because it is gone, and where the next message goes now (set by the effect below).
   const [targetLost, setTargetLost] = useState<string | null>(null);
@@ -327,7 +346,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     lostAtText.current = draft.text;
     setTargetLost(t('composer.targetLost', { name, partner: partnerLabel }));
   }, [selectedTarget, selectedDestination, onSelectTarget]);
-  useEffect(() => { if (!connected || requestPending) setTargetOpen(false); }, [connected, requestPending]);
+  useEffect(() => { if (settingsLocked) { setTargetOpen(false); setBasketOpen(false); } }, [settingsLocked]);
 
   useEffect(() => {
     if (!targetOpen) return;
@@ -347,7 +366,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   }, [permissionOpen]);
   useEffect(() => { if (permissionDisabled) { setPermissionOpen(false); setPermissionConfirm(false); } }, [permissionDisabled]);
   useEffect(() => { if (targetOpen) { setPermissionOpen(false); setPermissionConfirm(false); } }, [targetOpen]);
-  // Only the correlated reply answers the request; a changed mode itself arrives later in a new host/hello (the engine restarts).
+  // Only the correlated result ends this request. host/hello carries the applied mode to every page.
   useEffect(() => {
     if (!permissionModeReply || permissionModeReply.requestId !== permissionPendingRef.current) return;
     permissionPendingRef.current = null; setPermissionPending(null);
@@ -362,7 +381,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   }, [permissionPending, t]);
   useEffect(() => { if (!connected) { permissionPendingRef.current = null; setPermissionPending(null); setPermissionError(null); } }, [connected]);
   const setApprovalMode = (mode: ApprovalMode): void => {
-    if (permissionDisabled) return;
+    if (permissionDisabled || permissionPendingRef.current) return;
     const requestId = newId();
     permissionPendingRef.current = requestId; setPermissionPending(requestId); setPermissionError(null);
     if (!send('permission/mode', { requestId, mode })) {
@@ -384,7 +403,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   const slashIndex = slash?.length ? Math.min(slashSelected, slash.length - 1) : 0;
   useEffect(() => { setSlashSelected(0); }, [draft.text, helpOpen]);
   useEffect(() => { if (slash?.length) document.getElementById(`${slashId}-${slashIndex}`)?.scrollIntoView({ block: 'nearest' }); }, [slashId, slashIndex, slash?.length]);
-  useEffect(() => { if (requestPending) { setBasketOpen(false); setHelpOpen(false); setSlashDismissed(draft.text); } }, [requestPending]);
+  useEffect(() => { if (requestPending) { setHelpOpen(false); setSlashDismissed(draft.text); } }, [requestPending]);
   useEffect(() => {
     if (!basketOpen) return;
     const pointer = (event: PointerEvent) => { if (event.target instanceof Node && !basketRef.current?.contains(event.target)) setBasketOpen(false); };
@@ -484,9 +503,9 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   }, [dictation, draft.text, dictationScope, connected]);
   const consumedBasket = useRef(0);
   useEffect(() => {
-    if (!basketRequest || consumedBasket.current === basketRequest || requestPending) return;
+    if (!basketRequest || consumedBasket.current === basketRequest || settingsLocked) return;
     consumedBasket.current = basketRequest; setBasketOpen(true);
-  }, [basketRequest, requestPending]);
+  }, [basketRequest, settingsLocked]);
   const text = draft.text.trim();
   const sendPaths = useMemo(() => draft.attachments.map(file => file.fullPath), [draft.attachments]);
   const scoped = !!draft.requestFiles?.length;
@@ -494,7 +513,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   const rejection = useMemo(() => promptRejection(draft.text, {
     type: 'chat/send', payload: { clientMessageId: 'draft', text, includeEditorContext: !scoped && includeEditorContext, ...targetPayload(selectedTarget), attachments: sendPaths.map(path => ({ path })), ...(requestPaths?.length ? { requestFiles: requestPaths.map(path => ({ path })) } : {}) },
   }, sendPaths), [text, draft.text, sendPaths, includeEditorContext, selectedTarget, scoped, requestPaths]);
-  const canSend = connected && !queueBlocked && !requestPending && !newSessionPending && !draft.composing && !dictating && (text.length > 0 || !scoped && draft.attachments.length > 0);
+  const canSend = connected && !questions.pending && !queueBlocked && !requestPending && !newSessionPending && !draft.composing && !dictating && (text.length > 0 || !scoped && draft.attachments.length > 0);
   const failureMessage = failure ? failureText(t, failure) : rejection ? failureText(t, rejection) : null;
   // The composer's notices go to the VS status bar (with errors in the POMP log), not as text between its controls.
   useStatusReport(failureMessage);
@@ -502,6 +521,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   useStatusReport(targetLost, 'warning');
   useStatusReport(targetError);
   useStatusReport(permissionError);
+  useStatusReport(questions.error);
   const mention = connected && !draft.composing ? draft.mention : null;
   const { prediction, discard: discardPrediction } = useComposerPrediction({
     inputRef, enabled: composerPredictions, sessionId, text: draft.text, caret, focused: inputFocused,
@@ -558,7 +578,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       const forBasket = !forTarget && !step && !forPermission && !!basketChord && matchesShortcut(event, basketChord);
       const forContext = !forTarget && !step && !forPermission && !forBasket && !!contextChord && matchesShortcut(event, contextChord);
       if (!forTarget && !forPermission && !step && !forBasket && !forContext) return;
-      if (!connected || draft.composing || requestPending) return;
+      if (settingsLocked || draft.composing) return;
       if (document.querySelector('.overlay .dialog')) return;
       if (mention || (slash && slash.length > 0)) return;
       event.preventDefault();
@@ -585,7 +605,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hasTargets, shortcuts.sendTargetPicker, shortcuts.previousTarget, shortcuts.nextTarget, shortcuts.permissionMode, shortcuts.contextBasket, shortcuts.editorContext, connected, draft.composing, requestPending, mention, slash, permissionDisabled, permissionOpen, permissionConfirm, choices, selectedTarget, onSelectTarget, basketOpen, includeEditorContext, onIncludeEditorContextChange, scoped]);
+  }, [hasTargets, shortcuts.sendTargetPicker, shortcuts.previousTarget, shortcuts.nextTarget, shortcuts.permissionMode, shortcuts.contextBasket, shortcuts.editorContext, settingsLocked, draft.composing, mention, slash, permissionDisabled, permissionOpen, permissionConfirm, choices, selectedTarget, onSelectTarget, basketOpen, includeEditorContext, onIncludeEditorContextChange, scoped]);
 
   const [stopping, setStopping] = useState(false);
   useEffect(() => {
@@ -610,7 +630,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
 
   useLayoutEffect(() => {
     fitInput();
-  }, [draft.text, fitInput]);
+  }, [draft.text, switchingDraft?.text, fitInput]);
 
   useEffect(() => {
     const el = inputRef.current;
@@ -705,7 +725,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   const computerNotice = useCallback((message: string) => dispatch({ type: 'localNotice', level: 'warning', message }), [dispatch]);
 
   const submit = (override?: SendTarget): void => {
-    if (!canSend || composing.current) return;
+    if (!canSend || imeValue.current !== null) return;
     setTargetLost(null);
     const command = /^\/([^\s]+)(?:\s+([\s\S]*))?$/u.exec(text);
     if (rejection) { if (command) commandFailed(rejection); else setFailure(rejection); inputRef.current?.focus(); return; }
@@ -775,7 +795,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   };
 
   const choose = (file: WorkspaceFile): void => {
-    if (composing.current || !connected || !draft.mention) return;
+    if (imeValue.current !== null || !connected || !draft.mention) return;
     const caret = draft.mention.start + mentionSelectionToken(file).length + (draft.text.slice(draft.mention.end).startsWith(' ') ? 0 : 1);
     dispatch({ type: 'mentionSelect', file });
     setFailure(null);
@@ -791,7 +811,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   };
 
   const chooseTargetMention = (target: SendTarget): void => {
-    if (composing.current || !connected || !draft.mention) return;
+    if (imeValue.current !== null || !connected || !draft.mention) return;
     const range = draft.mention;
     const value = draft.text.slice(0, range.start) + draft.text.slice(range.end);
     onSelectTarget(target); setTargetError(null); setTargetLost(null);
@@ -801,7 +821,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   };
 
   const chooseSlash = (item: SlashMatch): void => {
-    if (composing.current || draft.composing) return;
+    if (imeValue.current !== null || draft.composing) return;
     // Typed "/…" completion replaces the token up to the caret and the rest of that token. The toolbar list never wipes the draft: a leading
     // command token (not a path like /usr/bin) is replaced by the choice, any other text keeps going after the inserted command.
     const lead = helpOpen ? /^\/[^\s/]*(?=\s|$)/u.exec(draft.text)?.[0] : undefined;
@@ -849,20 +869,6 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       return;
     }
     const native = event.nativeEvent;
-    // The browser types this key outside any composition while the composer still counts one open: that composition's end never
-    // came (its text was replaced while composing). Without this the composer waits for it, with sending disabled; an Enter that
-    // shows it is handled again once the composer has re-rendered without it.
-    const stale = (composing.current || draft.composing) && !native.isComposing && event.keyCode !== 229;
-    if (stale) {
-      composing.current = false; passedThrough.current = null; heldEnter.current = null;
-      dispatch({ type: 'composerComposition', composing: false });
-      if (event.key === 'Enter') {
-        event.preventDefault();
-        const el = event.currentTarget; const init: KeyboardEventInit = { key: event.key, code: event.code, shiftKey: event.shiftKey, ctrlKey: event.ctrlKey, altKey: event.altKey, metaKey: event.metaKey };
-        window.setTimeout(() => replayEnter(el, init), 0);
-        return;
-      }
-    }
     // A real key code while the browser still composes is a key the IME passed through ahead of its commit (see passedThrough).
     if (event.key === 'Enter' && event.keyCode !== 229 && native.isComposing) {
       event.preventDefault();
@@ -870,7 +876,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       return;
     }
     // React/native composition and the legacy IME keyCode must all be checked before handling popup or send keys.
-    if ((!stale && (composing.current || draft.composing)) || native.isComposing || event.keyCode === 229) { discardPrediction(); return; }
+    if (imeValue.current !== null || draft.composing || native.isComposing || event.keyCode === 229) { discardPrediction(); return; }
     // A word completion takes Tab before a sentence prediction; Esc clears both.
     if (word && !slash && !mention) {
       if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
@@ -951,7 +957,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   };
 
   const pickFiles = (): void => {
-    if (!connected || draft.pickerRequestId || composing.current) return;
+    if (!connected || draft.pickerRequestId || imeValue.current !== null) return;
     const requestId = newId();
     dispatch({ type: 'pickerRequested', requestId });
     if (!send('workspace/pickFiles', { requestId })) dispatch({ type: 'workspaceFailed', requestId, message: t('composer.filesFailed') });
@@ -959,7 +965,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
 
   const insertMention = (): void => {
     const el = inputRef.current;
-    if (!el || !connected || composing.current) return;
+    if (!el || !connected || imeValue.current !== null) return;
     const start = el.selectionStart;
     const prefix = start > 0 && !/[\s([{]/u.test(draft.text[start - 1]!) ? ' ' : '';
     const value = draft.text.slice(0, start) + prefix + '@' + draft.text.slice(el.selectionEnd);
@@ -989,6 +995,20 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     ...(hiddenControls.length > 0 ? [{ id: 'show-all', label: t('composerControl.showAll'), testId: 'composer-control-show-all', onSelect: showAllComposerControls }] : []),
   ]);
 
+  // Keep the same keyed field and textarea across confirmation, so typing/focus survives the handover.
+  // None of the replay's cards, old pickers, or session-scoped keyboard handlers are actionable here.
+  if (switchingDraft) return <div className="composer">
+    <div key="field" className="composer-field">
+      <div key="input" className="composer-input-shell">
+        <textarea ref={inputRef} className="composer-input" data-testid="composer-input" data-pomp-composer="" rows={1}
+          value={switchingDraft.text} readOnly={!switchingDraft.sessionId} aria-label={t('composer.input')} placeholder={t('composer.placeholderNewSession')}
+          onChange={event => { if (switchingDraft.sessionId) dispatch({ type: 'editTabDraft', sessionId: switchingDraft.sessionId, text: event.currentTarget.value }); }}
+          onKeyDown={event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing && !event.shiftKey) event.preventDefault(); }} />
+      </div>
+      <div className="composer-send"><button type="button" className="btn primary composer-send-btn" disabled data-testid="send" aria-label={t('composer.send')}><Icon name="arrowUp" size={14} /></button></div>
+    </div>
+  </div>;
+
   return (
     <div className="composer" data-hide={hiddenControls.join(' ') || undefined}
       onContextMenu={event => {
@@ -1003,7 +1023,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       onCompositionStartCapture={() => { basketComposing.current = true; }}
       onCompositionEndCapture={() => { basketComposing.current = false; }}
       onKeyDownCapture={event => {
-        if (!basketOpen || event.key !== 'Escape' || composing.current || draft.composing || basketComposing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+        if (!basketOpen || event.key !== 'Escape' || imeValue.current !== null || draft.composing || basketComposing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
         // Innermost popup first: an open mention/slash list, the target picker or another picker closes before the basket does.
         const innerPopup = event.target instanceof Element && !basketPop.current?.contains(event.target) && !!event.target.closest('.picker-pop, [role="listbox"]');
         if (mention || (slash && slash.length > 0) || targetOpen || innerPopup) return;
@@ -1023,16 +1043,16 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
             }}><Icon name="slash" size={14} /></button>
           <button type="button" className="icon-btn" data-testid="attach" disabled={!connected || draft.composing || !!draft.pickerRequestId} title={t('composer.attach')} aria-label={t('composer.attach')} onClick={pickFiles}><Icon name="paperclip" size={14} /></button>
           <div className="basket-anchor" ref={basketRef}>
-            <button ref={basketButton} type="button" className={basketCount > 0 ? 'context-count filled' : 'context-count'} data-testid="context-chip" disabled={requestPending} title={t('composer.basket', { count: basketCount })}
+            <button ref={basketButton} type="button" className={basketCount > 0 ? 'context-count filled' : 'context-count'} data-testid="context-chip" disabled={settingsLocked} title={t('composer.basket', { count: basketCount })}
               aria-label={t('composer.basket', { count: basketCount })} aria-expanded={basketOpen} onClick={event => {
                 focusBasketOnOpen.current = !basketOpen && event.detail === 0; basketByKey.current = false;
                 setBasketOpen(!basketOpen);
               }}><Icon name="paperclip" size={12} /><span className="context-count-value">{basketCount}</span></button>
             <div ref={basketPop} className="context-popover" data-testid="context-popover" hidden={!basketOpen} tabIndex={-1}>
-              <ContextBasket visible={basketOpen} files={draft.attachments} requestFiles={requestPaths} text={draft.text} dispatch={dispatch} locale={locale} workspaceKey={workspaceKey} sessionId={sessionId} model={model} connected={connected} disabled={requestPending || newSessionPending || draft.composing} />
+              <ContextBasket visible={basketOpen} files={draft.attachments} requestFiles={requestPaths} text={draft.text} dispatch={dispatch} locale={locale} workspaceKey={workspaceKey} sessionId={sessionId} model={model} connected={connected} disabled={settingsLocked || draft.composing} />
             </div>
           </div>
-          <LiveEditorControls state={editorFollow} disabled={requestPending || newSessionPending || draft.composing} shortcuts={shortcuts} inputRef={inputRef} t={t} />
+          <LiveEditorControls state={editorFollow} disabled={!active || newSessionPending || draft.composing} shortcuts={shortcuts} inputRef={inputRef} t={t} />
           <ComputerToggle computer={computer} reply={computerReply} request={computerRequest} onCommandNotice={computerNotice} connected={connected} blocked={newSessionPending} inputRef={inputRef} />
           <button type="button" className="icon-btn" data-testid="editor-context" disabled={scoped} aria-pressed={!scoped && includeEditorContext} title={t('composer.includeContext')} aria-label={t('composer.includeContext')} onClick={() => onIncludeEditorContextChange(!includeEditorContext)}><Icon name="context" size={14} /></button>
         </span>
@@ -1048,9 +1068,9 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       </div>}
       {/* The notices are shown in the VS status bar; screen readers get them here (not drawn), and the input refers to the reason. */}
       <div className="sr-only" id={noticeId} role="alert" data-testid="composer-notice">
-        {[failureMessage, draft.fileError, targetLost, targetError, permissionError].filter(Boolean).join(' ')}
+        {[failureMessage, draft.fileError, targetLost, targetError, permissionError, questions.error].filter(Boolean).join(' ')}
       </div>
-      <div className="composer-field">
+      <div key="field" className="composer-field">
         {slash && <div className="mention-popup slash-popup" data-testid="slash-popup">
           <div className="mention-head">{t('slash.title')}</div>
           <div className="mention-list" id={slashId} role="listbox" aria-label={t('slash.title')}>
@@ -1088,7 +1108,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
             )}
           </div>
         )}
-        <div className="composer-input-shell">
+        <div key="input" className="composer-input-shell">
         <textarea ref={inputRef} className="composer-input" data-testid="composer-input" data-pomp-composer="" rows={1} spellCheck={false} autoComplete="off" readOnly={dictating}
           value={draft.text} disabled={!connected} placeholder={placeholder} aria-label={t('composer.input')} aria-invalid={failureMessage !== null}
           aria-describedby={failureMessage !== null ? noticeId : undefined}
@@ -1105,7 +1125,10 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
           onChange={(event) => {
             discardPrediction();
             const el = event.currentTarget;
-            if (composing.current && (event.nativeEvent as InputEvent).inputType === 'insertText') passedThrough.current = el.value.length - el.selectionEnd;
+            if (imeValue.current !== null) {
+              imeValue.current = el.value;
+              if ((event.nativeEvent as InputEvent).inputType === 'insertText') passedThrough.current = el.value.length - el.selectionEnd;
+            }
             setCaret({ start: el.selectionStart, end: el.selectionEnd }); setHelpOpen(false);
             dispatch({ type: 'composerEdit', text: el.value, caret: el.selectionStart, selectionEnd: el.selectionEnd });
             if (failure) setFailure(null);
@@ -1114,24 +1137,27 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
           onSelect={(event) => {
             const el = event.currentTarget;
             if (el.selectionStart !== caret.start || el.selectionEnd !== caret.end) discardPrediction();
-            if (!composing.current && document.activeElement === el) { setCaret({ start: el.selectionStart, end: el.selectionEnd }); dispatch({ type: 'composerCaret', caret: el.selectionStart, selectionEnd: el.selectionEnd }); }
+            if (imeValue.current === null && document.activeElement === el) { setCaret({ start: el.selectionStart, end: el.selectionEnd }); dispatch({ type: 'composerCaret', caret: el.selectionStart, selectionEnd: el.selectionEnd }); }
           }}
-          onCompositionStart={() => { discardPrediction(); composing.current = true; passedThrough.current = null; dispatch({ type: 'composerComposition', composing: true }); }}
+          onCompositionStart={event => {
+            discardPrediction(); imeValue.current = event.currentTarget.value;
+            passedThrough.current = null; heldEnter.current = null;
+            dispatch({ type: 'composerComposition', composing: true });
+          }}
           onCompositionEnd={(event) => {
-            composing.current = false;
+            const enter = heldEnter.current; const through = passedThrough.current;
+            endComposition();
             const el = event.currentTarget;
-            const through = passedThrough.current; passedThrough.current = null;
             if (through !== null) { const at = Math.max(0, el.value.length - through); el.setSelectionRange(at, at); }
             setCaret({ start: el.selectionStart, end: el.selectionEnd });
-            dispatch({ type: 'composerComposition', composing: false });
             dispatch({ type: 'composerEdit', text: el.value, caret: el.selectionStart, selectionEnd: el.selectionEnd });
-            const enter = heldEnter.current; heldEnter.current = null;
             // After this event's render, so the held Enter acts on the committed text like any Enter.
             if (enter) window.setTimeout(() => replayEnter(el, enter), 0);
           }}
           onBlur={event => {
             discardPrediction(); setInputFocused(false);
-            const el = event.currentTarget; if (!composing.current) setCaret({ start: el.selectionStart, end: el.selectionEnd });
+            if (imeValue.current !== null) endComposition();
+            const el = event.currentTarget; setCaret({ start: el.selectionStart, end: el.selectionEnd });
             if (latest.current.mention) dispatch({ type: 'mentionDismiss' });
             // Options and the "/" button keep the focus (preventDefault on mousedown), so a blur means "clicked elsewhere".
             if (slash) { setHelpOpen(false); setSlashDismissed(draft.text); }
@@ -1166,6 +1192,10 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
             cancelLabel={t('dialog.cancel')} confirmLabel={t('perm.allow')} cancelTestId="permission-mode-confirm-cancel" confirmTestId="permission-mode-confirm-allow"
             confirmDisabled={permissionDisabled} onCancel={closePermission} onConfirm={() => { closePermission(); setApprovalMode('yolo'); }} />}
         </div>
+        <button type="button" className="chip questions-chip" role="switch" aria-label={t('composer.questions')} aria-checked={questionsEnabled === true}
+          data-testid="questions-switch" disabled={!canSetQuestions || questions.pending} onClick={() => questions.run({ enabled: !questionsEnabled })}>
+          {t('composer.questions')} {questionsEnabled === undefined ? '—' : questionsEnabled ? 'ON' : 'OFF'}
+        </button>
         {hasTargets && (
           <div className="send-target-anchor" ref={targetRef} onKeyDown={event => {
             if (event.key === 'Escape' && targetOpen && !event.nativeEvent.isComposing && event.keyCode !== 229) {
@@ -1200,12 +1230,11 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
           session={session}
           setup={setup}
           replies={setupReplies}
-          connected={connected}
+          connected={!settingsLocked}
           locale={locale}
           variant="composer"
           onManage={onManageAccounts}
           onChosen={focusInput}
-          modal={requestPending}
           pickerRequest={pickerRequest}
         />
       </div>

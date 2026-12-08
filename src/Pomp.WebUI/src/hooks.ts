@@ -107,8 +107,8 @@ export function fileUriPaths(list: string): string[] {
  *   Solution Explorer's selection, the dragged items.
  * Plain text dragged from the editor still drops into the composer.
  */
-export function useFileDrops(unsupported: () => string): void {
-  const message = useRef(unsupported); message.current = unsupported;
+export function useFileDrops(unsupported: () => string, blocked: () => boolean): void {
+  const callbacks = useRef({ unsupported, blocked }); callbacks.current = { unsupported, blocked };
   useEffect(() => {
     const handled = (event: DragEvent): boolean => {
       const types = event.dataTransfer?.types;
@@ -121,6 +121,7 @@ export function useFileDrops(unsupported: () => string): void {
     const drop = (event: DragEvent): void => {
       if (!handled(event)) return;
       event.preventDefault();
+      if (callbacks.current.blocked()) return;
       const data = event.dataTransfer!; const webview = window.chrome?.webview;
       if (!webview) return;
       if (!data.types.length) { send('ui/dropFiles', { projectItems: true }); return; }
@@ -131,7 +132,7 @@ export function useFileDrops(unsupported: () => string): void {
         return;
       }
       if (!data.files.length) return;
-      if (!webview.postMessageWithAdditionalObjects) { send('ui/status', { text: message.current(), level: 'warning' }); return; }
+      if (!webview.postMessageWithAdditionalObjects) { send('ui/status', { text: callbacks.current.unsupported(), level: 'warning' }); return; }
       try { webview.postMessageWithAdditionalObjects({ type: 'ui/dropFiles', payload: {} }, data.files); }
       catch (error) { console.error('[pomp] postMessageWithAdditionalObjects failed', error); }
     };

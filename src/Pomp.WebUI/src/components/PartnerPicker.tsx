@@ -12,6 +12,7 @@ import { ConfirmPopover } from './ConfirmPopover';
 import { plainControls, revealControls } from './RevealControls';
 import { useStatusReport } from '../statusBar';
 import { matchesShortcut } from '../shortcuts';
+import { sessionLabel } from '../sessionHistory';
 
 const MAIN = 'main';
 const partnerKey = (partner: ConversationPartner) => `${partner.kind}:${partner.id ?? ''}`;
@@ -19,8 +20,12 @@ const partnerKey = (partner: ConversationPartner) => `${partner.kind}:${partner.
 export type TabSwitch = Omit<UiToHost['conversation/tab'], 'requestId'>;
 
 /** Chat tabs have independent engines. An in-flight open takes time to initialize, but never waits for the current run to finish. */
-export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, lockedTitle, busy, request, shortcuts, input, onSwitch, onRefreshRoster }: {
+export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, activating, replaySessionId, lockedTitle, busy, request, shortcuts, input, onSwitch, onRefreshRoster }: {
   tabs: TabsState | null; agents: AgentsStatePayload | null; replies: CommandReply[]; sessionId?: string; disabled: boolean; busy: boolean;
+  /** Latest locally requested existing tab; null = Default, undefined = no activation in flight. */
+  activating?: string | null;
+  /** The switch is confirmed but its history is still arriving: navigation stays usable, mutations do not. */
+  replaySessionId?: string;
   /** Why a switch is temporarily unavailable, for the tooltip. */
   lockedTitle?: string;
   /** Open (or switch to) an agent or team tab from elsewhere: the Agents tab or `/agent name`. */
@@ -41,36 +46,48 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, lock
   const root = useRef<HTMLDivElement>(null); const add = useRef<HTMLButtonElement>(null);
   const row = useRef<HTMLDivElement>(null);
   const tabButtons = useRef(new Map<string, HTMLButtonElement>());
-  // A switch locks the strip until the host answers. Then the focus goes to the active tab (a switch made on the strip) or to the
-  // message input (a chat-tab shortcut pressed outside the strip), unless the user put it somewhere else meanwhile: typing in the
-  // input while a tab opens must stay there, not land on the strip, where Home/End and the arrows move between tabs.
+  // Restore focus after the last switch, but never take it back from a field the user started typing in meanwhile.
   const focusAfter = useRef<'tab' | 'input' | undefined>(undefined);
   const { post, pending: closing, error } = useConversationCommands(replies, sessionId);
   const scoped = tabs && sessionId && tabs.sessionId === sessionId ? tabs : null;
   const partner = scoped?.partner ?? { kind: 'main' as const };
   const roles = effectiveRoles(agents?.roles ?? []).filter(role => !role.error);
   const teams = (agents?.teams ?? []).filter(team => isRunnableTeam(team, agents));
-  const name = (tab: ConversationTab) => (tab.partner.kind === 'agent' ? roleTitle(roles.find(role => role.name === tab.partner.id), t, tab.partner.id)
-    : teams.find(team => team.id === tab.partner.id)?.title || tab.title) || tab.partner.id || '';
   // The current conversation is always a tab (also one whose tab was closed while it stayed open). Until the roster is known every tab
   // stays; afterwards a tab whose agent or team no longer exists is left out, unless it is the current one.
   const listed = tabs?.tabs ?? [];
-  const current: ConversationTab | undefined = partner.kind === 'main' || !sessionId ? undefined
-    : listed.find(tab => tab.sessionId === sessionId) ?? { sessionId, partner, title: scoped?.title };
-  const known = (tab: ConversationTab) => !agents || tab.sessionId === current?.sessionId
+  const current = listed.find(tab => tab.sessionId === sessionId) ??
+    (scoped && sessionId && sessionId !== scoped.main && (partner.kind !== 'main' || scoped.main)
+      ? { sessionId, partner, title: scoped.title } : undefined);
+  const known = (tab: ConversationTab) => tab.partner.kind === 'main' || tab.isRunning || tab.waiting || !agents || tab.sessionId === current?.sessionId
     || (tab.partner.kind === 'agent' ? roles.some(role => role.name === tab.partner.id) : teams.some(team => team.id === tab.partner.id));
   const extras = [...listed.filter(known), ...(current && !listed.some(tab => tab.sessionId === current.sessionId) ? [current] : [])];
+  const firstForPartner = new Map<string, ConversationTab>();
+  const sharedPartner = new Set<string>();
+  for (const tab of extras) {
+    const id = partnerKey(tab.partner);
+    if (firstForPartner.has(id)) sharedPartner.add(id); else firstForPartner.set(id, tab);
+  }
+  const name = (tab: ConversationTab) => {
+    if (tab.partner.kind === 'main') return sessionLabel(t, tab.sessionId, tab.title);
+    const label = (tab.partner.kind === 'agent' ? roleTitle(roles.find(role => role.name === tab.partner.id), t, tab.partner.id)
+      : teams.find(team => team.id === tab.partner.id)?.title) || tab.partner.id || '';
+    if (!sharedPartner.has(partnerKey(tab.partner))) return label;
+    return `${label} · ${tab.title && tab.title !== label && tab.title !== tab.partner.id ? tab.title : tab.sessionId.slice(-8)}`;
+  };
   const activeKey = current?.sessionId ?? MAIN;
   const keys = [MAIN, ...extras.map(tab => tab.sessionId)];
-  const locked = disabled || closing || !sessionId;
-  const pendingTab = tabs?.pendingSessionId;
-  const pendingPartner = tabs?.pendingPartner;
+  const activationLocked = disabled || closing || (!sessionId && activating === undefined);
+  const locked = activationLocked || activating !== undefined || !!replaySessionId;
+  const pendingTab = activating === null ? MAIN : activating ?? (tabs?.pendingSessionId && tabs.pendingSessionId === tabs.main ? MAIN : tabs?.pendingSessionId);
+  const pendingRow = pendingTab && pendingTab !== MAIN ? extras.find(tab => tab.sessionId === pendingTab) : undefined;
+  const pendingPartner = activating === undefined ? tabs?.pendingPartner : undefined;
   const pendingName = pendingPartner ? pendingPartner.kind === 'main' ? t('partner.main')
     : pendingPartner.kind === 'agent' ? roleTitle(roles.find(role => role.name === pendingPartner.id), t, pendingPartner.id)
     : teams.find(team => team.id === pendingPartner.id)?.title || pendingPartner.id
-    : pendingTab === tabs?.main ? t('partner.main') : extras.find(tab => tab.sessionId === pendingTab)?.title || extras.find(tab => tab.sessionId === pendingTab)?.partner.id;
+    : pendingRow ? name(pendingRow) : t('partner.main');
 
-  useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
+  useEffect(() => { if (locked) setOpen(false); }, [locked]);
   useEffect(() => { if (confirming && !extras.some(tab => tab.sessionId === confirming.tab.sessionId)) setConfirming(undefined); }, [confirming, extras]);
   useEffect(() => {
     if (!open) return;
@@ -83,9 +100,19 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, lock
     if (accepted) focusAfter.current = focus;
     return accepted;
   };
-  const activate = (key: string, focus: 'tab' | 'input' = 'tab') => key === activeKey || switchTo(key === MAIN ? { action: 'activate' } : { action: 'activate', sessionId: key }, focus);
+  const activate = (key: string, focus: 'tab' | 'input' = 'tab') => {
+    pending.current = undefined;
+    const command: TabSwitch = key === MAIN ? { action: 'activate' } : { action: 'activate', sessionId: key };
+    // Even an apparently current tab can retarget a switch posted earlier in this same event loop.
+    return key === activeKey && activating === undefined ? onSwitch(command) : switchTo(command, focus);
+  };
   /** An agent or team: its open tab, else a new conversation with it (the host decides, so a tab is never opened twice). */
-  const openPartner = (target: ConversationPartner) => (partnerKey(target) === partnerKey(partner) || switchTo({ action: 'open', partner: target }));
+  const openPartner = (target: ConversationPartner) => {
+    if (partnerKey(target) === partnerKey(partner)) return true;
+    const key = partnerKey(target);
+    const existing = !sharedPartner.has(key) && firstForPartner.get(key);
+    return existing ? activate(existing.sessionId) : switchTo({ action: 'open', partner: target });
+  };
   const scrollTab = (key: string) => {
     const strip = row.current; const tab = tabButtons.current.get(key)?.parentElement;
     if (!strip || !tab) return;
@@ -105,13 +132,14 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, lock
     else tabButtons.current.get(activeKey)?.focus({ preventScroll: true });
     scrollTab(activeKey);
   });
-  useLayoutEffect(() => { scrollTab(activeKey); }, [activeKey, keys.join('\n')]);
+  const revealKey = activating !== undefined ? activating ?? MAIN : replaySessionId ? replaySessionId === tabs?.main ? MAIN : replaySessionId : activeKey;
+  useLayoutEffect(() => { scrollTab(revealKey); }, [revealKey, keys.join('\n')]);
   useEffect(() => {
     const strip = row.current;
     if (!strip) return;
-    const observer = new ResizeObserver(() => scrollTab(activeKey));
+    const observer = new ResizeObserver(() => scrollTab(revealKey));
     observer.observe(strip); return () => observer.disconnect();
-  }, [activeKey]);
+  }, [revealKey]);
   // A tab requested elsewhere opens when switching is available; keep the request if an in-flight switch raced this render.
   useEffect(() => {
     if (!request || request.seq === handled.current) return;
@@ -134,12 +162,12 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, lock
     if (tab.sessionId === activeKey) switchTo({ action: 'close', sessionId: tab.sessionId });
     else if (post('conversation/tab', { action: 'close', sessionId: tab.sessionId })) tabButtons.current.get(activeKey)?.focus({ preventScroll: true });
   };
-  const items = [
+  const items = open ? [
     ...roles.map(role => ({ id: `agent:${role.name}`, label: roleTitle(role, t), groupKey: 'agents', group: t('partner.agents') })),
     ...teams.map(team => ({ id: `team:${team.id}`, label: team.title || team.id, groupKey: 'teams', group: t('partner.teams') })),
   ].filter(item => matches(query, item.label, item.id.slice(item.id.indexOf(':') + 1))).map(item => ({
-    ...item, current: item.id === partnerKey(partner), hint: extras.some(tab => partnerKey(tab.partner) === item.id) ? t('partner.open') : undefined,
-  }));
+    ...item, current: item.id === partnerKey(partner), hint: firstForPartner.has(item.id) ? t('partner.open') : undefined,
+  })) : [];
   const arrows = (event: KeyboardEvent<HTMLDivElement>) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) || !(event.target instanceof HTMLElement) || event.target.getAttribute('role') !== 'tab') return;
     const buttons = [...(root.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ?? [])];
@@ -156,8 +184,8 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, lock
       const target = event.target;
       if (target instanceof Element && target !== input.current && target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], .xterm')) return;
       event.preventDefault();
-      if (locked || keys.length < 2) return;
-      activate(keys[(keys.indexOf(activeKey) + step + keys.length) % keys.length]!, root.current?.contains(document.activeElement) ? 'tab' : 'input');
+      if (activationLocked || keys.length < 2) return;
+      activate(keys[(keys.indexOf(revealKey) + step + keys.length) % keys.length]!, root.current?.contains(document.activeElement) ? 'tab' : 'input');
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -170,19 +198,19 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, lock
     if (!event.defaultPrevented && event.key === 'Escape' && open && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); event.stopPropagation(); setOpen(false); add.current?.focus(); }
   }}>
     <div className="partner-tabs" ref={row} role="tablist" aria-label={t('partner.label')} onKeyDown={arrows}>
-      {keys.map(key => {
-        const tab = extras.find(item => item.sessionId === key);
-        const label = tab ? name(tab) : t('partner.main'); const active = key === activeKey;
+      {keys.map((key, index) => {
+        const tab = extras[index - 1];
+        const label = tab ? name(tab) : t('partner.main'); const active = key === revealKey;
         // Work or a question in a tab that is not on screen (a message sent to it from another tab, or its own run): waiting outranks running.
         const mark = active ? undefined : (tab ? tab.waiting : scoped?.mainWaiting) ? 'waiting' as const : (tab ? tab.isRunning : scoped?.mainRunning) ? 'running' as const : undefined;
         const markText = mark ? t(mark === 'waiting' ? 'partner.tabWaiting' : 'partner.tabRunning') : '';
-        const testKey = tab ? partnerKey(tab.partner) : MAIN;
+        const testKey = !tab ? MAIN : tab.partner.kind === 'main' || firstForPartner.get(partnerKey(tab.partner)) !== tab ? key : partnerKey(tab.partner);
         // A disabled button shows no tooltip in every browser: the tab itself says why it cannot be chosen now.
-        const title = locked && !active && lockedTitle ? lockedTitle : plainControls(`${t('partner.label')}: ${label}${markText ? ` · ${markText}` : ''}`);
-        return <div key={key} className={`partner-tab${active ? ' active' : ''}${pendingTab === key ? ' pending' : ''}`} data-testid={`partner-tab-${testKey}`} title={title}>
-          <button ref={button => { if (button) tabButtons.current.set(key, button); else tabButtons.current.delete(key); }} type="button" role="tab" className="partner-tab-main" aria-selected={active} aria-busy={pendingTab === key || undefined} tabIndex={active ? 0 : -1} disabled={locked && !active}
-            title={title} onClick={() => { if (!locked) activate(key); }} onFocus={() => scrollTab(key)}>
-            <Icon name={!tab ? 'chat' : tab.partner.kind === 'team' ? 'users' : 'user'} size={12} /><span className="partner-tab-text">{revealControls(label)}</span>
+        const title = activationLocked && !active && lockedTitle ? lockedTitle : plainControls(`${t('partner.label')}: ${label}${markText ? ` · ${markText}` : ''}`);
+        return <div key={key} className={`partner-tab${active ? ' active' : ''}${pendingTab === key ? ' pending' : ''}`} data-testid={`partner-tab-${testKey}`} data-session-id={tab?.sessionId ?? tabs?.main} title={title}>
+          <button ref={button => { if (button) tabButtons.current.set(key, button); else tabButtons.current.delete(key); }} type="button" role="tab" className="partner-tab-main" aria-selected={active} aria-busy={pendingTab === key || undefined} tabIndex={active ? 0 : -1} disabled={activationLocked && !active}
+            title={title} onClick={() => { if (!activationLocked) activate(key); }} onFocus={() => scrollTab(key)}>
+            {pendingTab === key ? <span className="spinner" aria-hidden="true" /> : <Icon name={!tab || tab.partner.kind === 'main' ? 'chat' : tab.partner.kind === 'team' ? 'users' : 'user'} size={12} />}<span className="partner-tab-text">{revealControls(label)}</span>
             {mark && <span className={`partner-tab-dot ${mark}`} data-testid={`partner-tab-dot-${testKey}`} data-mark={mark} role="img" aria-label={markText} />}
           </button>
           {tab && <button type="button" className="partner-tab-close" data-testid={`partner-close-${testKey}`} disabled={locked}
@@ -192,9 +220,10 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, lock
       <button ref={add} type="button" className="partner-tab-add" data-testid="partner-chip" disabled={locked} title={locked && lockedTitle ? lockedTitle : t('partner.add')} aria-label={t('partner.add')}
         aria-expanded={open} aria-haspopup="listbox" onClick={() => { if (!open) onRefreshRoster?.(); setOpen(!open); }}><Icon name="plus" size={12} /></button>
     </div>
-    {tabs?.pendingAction && <span className="partner-pending" role="status" data-testid="partner-pending">
-      {tabs.pendingAction === 'new' ? t('partner.pendingNew') : t('partner.pending', { name: pendingName || t('partner.main') })}
-    </span>}
+    {activating !== undefined ? <span className="sr-only" role="status" data-testid="partner-pending">{t('partner.locked')}: {pendingName}</span>
+      : tabs?.pendingAction && <span className="partner-pending" role="status" data-testid="partner-pending">
+        {tabs.pendingAction === 'new' ? t('partner.pendingNew') : t('partner.pending', { name: pendingName || t('partner.main') })}
+      </span>}
     {confirming && <ConfirmPopover anchorRef={root} testId="partner-close-confirm" className="partner-close-confirm"
       label={t('partner.close', { name: confirming.name })} question={t('partner.closeRunningQuestion', { name: confirming.name })}
       cancelLabel={t('session.cancel')} confirmLabel={t('partner.closeRunning')}

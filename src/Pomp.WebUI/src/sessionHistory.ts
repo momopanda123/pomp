@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { newId } from './format';
-import { makeTranslate } from './i18n';
+import { makeTranslate, type Translate } from './i18n';
 import { sameRoot } from './knowledge';
 import { normalizeSessionHistory, onMessage, send, type SessionHistoryState, type UiToHost } from './protocol';
 
@@ -10,6 +10,11 @@ interface Pending { action: HistoryAction; sessionId?: string; timer?: number }
 const READS: Partial<Record<HistoryAction, true>> = { refresh: true, preview: true, messages: true };
 /** The current conversation's own changes (also the /rename and /compact commands): their failures are told in the chat, the host's too. */
 const CHAT_ACTIONS: Partial<Record<HistoryAction, true>> = { rename: true, compact: true };
+
+/** A display label, never a rename: an empty session stays eligible for empty-session handling. */
+export function sessionLabel(t: Translate, id: string | undefined, title?: string): string {
+  return title || (id ? t('session.unnamedId', { id: id.slice(-8) }) : t('session.untitled'));
+}
 
 /**
  * One correlated store for the chat header and session page; previews never replace the list.
@@ -90,7 +95,7 @@ export function useSessionHistory(workspaceKey: string, sessionId: string | unde
     }
     const requestId = newId();
     const root = snapshot.current.root ?? currentScope.current;
-    const payload = { action, requestId, ...(action === 'rename' ? { name: value!.trim() }
+    const payload = { action, requestId, ...(action === 'rename' ? { name: value!.trim(), sessionId }
       : action === 'compact' ? { instructions: value ?? '' }
       : action === 'delete' ? { id: value, root: selection!.root, sessionId: selection!.sessionId }
       : action === 'preview' ? { id: value }

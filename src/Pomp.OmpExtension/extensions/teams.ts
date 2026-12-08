@@ -2,7 +2,8 @@ import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 import fs from 'node:fs';
 import path from 'node:path';
 import { directPath, resolveRole, type RoleInfo } from '../lib/agent-roles.ts';
-import { isPompHost, readVsState } from '../lib/vs-state.ts';
+import { createTeamRound, type TeamRound } from '../lib/team-round.ts';
+import { isPompHost, pick, readVsState } from '../lib/vs-state.ts';
 
 // Teams (docs/architecture.md §8.2): /pomp-team and membersOnly.
 
@@ -25,12 +26,14 @@ export function isolationOf(input: unknown): { any: boolean; all: boolean } {
   const top = value.isolated === true;
   const tasks = Array.isArray(value.tasks) ? value.tasks : [];
   const flags = tasks.map((task) => top || (!!task && typeof task === 'object' && (task as { isolated?: unknown }).isolated === true));
-  return { any: top || flags.some(Boolean), all: flags.length > 0 && flags.every(Boolean) };
+  return { any: top || flags.some(Boolean), all: Array.isArray(value.tasks) ? flags.length > 0 && flags.every(Boolean) : top };
 }
 
 const ID_REGEX = /^[a-z0-9-]{2,40}$/;
 const INSTANCE_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const MAX_TEAM_BYTES = 32 * 1024;
+
+const PEER_EXCHANGE = 'Use the user’s language. Reply as yourself to this user request, not as the group or its leader. For a greeting, answer briefly; do not invent work. For a substantive discussion, send your own finding or question to a relevant current teammate using team_message and their actual instance ID from IRC Peers. Respond to new findings, not acknowledgements. On agreement, repetition or a delivery limit, finish with your own result; do not restart anyone or work around a limit.';
 
 export function approvalTasks(input: unknown): { agent: string; task: string }[] | undefined {
   if (!input || typeof input !== 'object') return undefined;
@@ -40,11 +43,12 @@ export function approvalTasks(input: unknown): { agent: string; task: string }[]
   const result: { agent: string; task: string }[] = [];
   for (const item of items) {
     if (!item || typeof item !== 'object') return undefined;
-    const task = item as { agent?: unknown; task?: unknown };
+    const task = item as { agent?: unknown; task?: unknown; steps?: unknown };
+    const assignment = task.task ?? (Array.isArray(task.steps) && task.steps.every(s => typeof s === 'string') ? task.steps.join('\n') : undefined);
     // An omitted agent is resolved by engine settings unavailable here: do not guess a display assignment.
     if (typeof task.agent !== 'string' || !task.agent.trim() || task.agent.length > 128 || /[\x00-\x1f]/.test(task.agent) ||
-        typeof task.task !== 'string' || task.task.length > 8000 || task.task.includes('\0')) return undefined;
-    result.push({ agent: task.agent.trim(), task: task.task });
+        typeof assignment !== 'string' || assignment.length > 8000 || assignment.includes('\0')) return undefined;
+    result.push({ agent: task.agent.trim(), task: assignment });
   }
   return result;
 }
@@ -57,20 +61,26 @@ export default function teams(pi: ExtensionAPI): void {
   let activeMembersOnly: { teamId: string; label: string; allowed: Set<string> } | null = null;
   // The isolation team whose turn is running (docs/architecture.md §8.11): only its member tasks run isolated, and all of them do.
   let activeIsolation: string | null = null;
+  let activeRound: TeamRound | undefined;
+  pi.on('before_agent_start', (event, ctx) => {
+    if (ctx.agent?.kind === 'sub' && /^\[POMP team members: [a-z0-9,-]+\]$/m.test(event.prompt))
+      return { systemPrompt: [...event.systemPrompt, `## This turn's POMP team discussion\n${PEER_EXCHANGE}`] };
+  });
 
   pi.on('tool_call', (event, ctx) => {
     try {
-      if (event.toolName !== 'task' || ctx?.agent?.kind === 'sub') return undefined;
-      const tasks = approvalTasks(event.input);
+      if (ctx?.agent?.kind === 'sub') return;
+      if (event.toolName !== 'task') return;
+      const input = event.input as Record<string, unknown>;
+      const tasks = approvalTasks(input);
       const sessionId = ctx.sessionManager?.getSessionId();
       if (tasks && typeof sessionId === 'string' && sessionId && typeof event.toolCallId === 'string' && event.toolCallId.length <= 200)
         ctx.ui.notify('pomp-task-details:' + Buffer.from(JSON.stringify({ sessionId, toolCallId: event.toolCallId, tasks })).toString('base64'), 'info');
-      const isolation = isolationOf((event as { input?: unknown }).input);
+      const isolation = isolationOf(input);
       if (!activeIsolation && isolation.any)
         return { block: true, reason: 'pomp: isolated task runs are only for teams with isolated work trees. Run the task without `isolated`.' };
       if (activeIsolation && !isolation.all)
         return { block: true, reason: `pomp: team '${activeIsolation}' uses isolated work trees. Call the task tool again with \`isolated: true\` on every task.` };
-      return undefined;
     } catch {
       // omp treats a throwing handler as a block for every tool: this guard only ever blocks on purpose.
       return undefined;
@@ -98,6 +108,7 @@ export default function teams(pi: ExtensionAPI): void {
   const clearRestrictions = (): void => {
     activeMembersOnly = null;
     activeIsolation = null;
+    activeRound = undefined;
   };
   // The restrictions last for the user's whole turn: a run that settles only to continue (a member's result is awaited, a todo
   // reminder, a retry, a compaction) keeps them.
@@ -107,12 +118,14 @@ export default function teams(pi: ExtensionAPI): void {
   });
   for (const name of ['session_start', 'session_switch'] as const)
     pi.on(name, (_event, ctx) => { if (ctx?.agent?.kind !== 'sub') clearRestrictions(); });
-  // A message that never starts a run (no model, no key) must not leave the restrictions on for the next ordinary message.
-  const send = (text: string): void => { void Promise.resolve(pi.sendUserMessage(text)).catch(clearRestrictions); };
 
   pi.registerCommand('pomp-team', {
     description: 'Execute a team dispatch with coordinated instructions',
     handler: async (args, ctx) => {
+      if (ctx.agent?.kind !== 'main' || !ctx.isIdle()) {
+        ctx.ui.notify('Team messages must start in an idle group conversation.', 'warning');
+        return;
+      }
       const match = /^\s*([a-z0-9-]{2,40})(?:\s+([\s\S]*))?$/.exec(args);
       if (!match) {
         ctx.ui.notify('Team ID or message is missing.', 'warning');
@@ -228,56 +241,60 @@ export default function teams(pi: ExtensionAPI): void {
       // continued (omp keeps no live copy), so an isolation team always starts new ones.
       const continuing = !isolated && continuation !== null && continuingMembers.size > 0;
       const mode = team.mode === 'parallel' || team.mode === 'pipeline' ? team.mode : 'lead';
-      const modeDescriptions: Record<string, string> = continuing ? {
-        lead: 'Lead decision mode: As the team lead, coordinate, break down the goal, and call upon members as appropriate, reusing the continuing members listed below.',
-        parallel: 'Parallel mode: Dispatch work to all members concurrently, reusing the continuing members listed below.',
-        pipeline: 'Pipeline mode: Execute members sequentially in order, passing the results of each stage to the next member and reusing the continuing members listed below.',
-      } : {
-        lead: 'Lead decision mode: As the team lead, coordinate, break down the goal, and call upon members using the task tool as appropriate.',
-        parallel: 'Parallel mode: Dispatch tasks to all members concurrently in a single task batch using the task tool.',
-        pipeline: 'Pipeline mode: Execute members sequentially in order, passing the results of each stage to the next member using the task tool.',
-      };
-      const modeDesc = modeDescriptions[mode] || modeDescriptions.lead;
+      const guidance = mode === 'pipeline' ? 'Complete your stage using the preceding member’s actual handoff when supplied.'
+        : mode === 'parallel' ? 'Give your independent answer; coordinate directly where your work overlaps.'
+          : 'Discuss substantive proposals with your teammates. Report your own conclusion and any disagreement.';
 
       const briefLines = [
         `<!-- pomp-team:${team.id} -->`,
         `# Team Coordination: ${team.title} (ID: ${team.id})`,
         team.goal?.trim() ? `Goal: ${team.goal}` : '',
-        `Execution Mode: ${mode} - ${modeDesc}`,
+        `Execution Mode: ${mode} - ${guidance}`,
         team.instructions ? `Team Instructions: ${team.instructions}` : '',
         `## Team Members`,
         ...membersInfo.map((m) => `- ${m.name} (${m.title}): ${m.job} [Model: ${m.model}]`),
         ...(continuing ? [
           `## Continuing members`,
           ...Array.from(continuingMembers, ([role, id]) => `- ${role} -> agent://${id}`),
-          `- This team already worked in this conversation. Do not start new agents for the listed members.`,
-          `- Send each continuing member its next part with \`write agent://<id>\` using its listed id. Do not call the \`wait\` tool for agents: their replies arrive by themselves as messages.`,
-          `- Use the \`task\` tool only for members not listed or not reachable.`,
         ] : []),
-        `## Coordination Protocol`,
-        continuing ? `- As coordinator, dispatch work according to the continuing-member rules above, with the member agent names listed above.` : `- As coordinator, dispatch work to members using the \`task\` tool with the member agent names listed above.`,
-        `- Team members coordinate via \`write agent://<id>\` (or \`write agent://all\`).`,
-        ...(isolated ? [
-          `- Isolated work trees: set \`isolated: true\` on every member task. Each member works in its own copy of the repository; its changes come back to the user for review and are not applied to this checkout, so do not tell the user they are applied. Members cannot be continued afterwards.`,
-        ] : [
-          `- Before editing shared files, members must coordinate via \`write agent://<id>\` to prevent conflicts.`,
-        ]),
-        `- Members do not build, test or run checks unless their assignment says so: when a member's work needs proof (its job is building, testing or reviewing, or it works in an isolated copy), name in its assignment the check to run in its own copy and ask it to report the result.`,
-        `- When finished, provide a final report structured per member, listing: what was done, files changed, and open issues.`,
+        '## Group conversation',
+        isolated ? 'Members work in isolated work trees, not the shared checkout.'
+          : 'Before editing shared files, coordinate directly with the other members to prevent conflicts.',
         `<!-- /pomp-team -->`,
       ].filter(Boolean);
 
       const brief = briefLines.join('\n\n');
-
-      if (team.membersOnly !== false) {
-        const allowed = new Set(team.members);
-        allowed.add('scout');
-        activeMembersOnly = { teamId: team.id, label: `team '${team.id}' (membersOnly)`, allowed };
-      }
+      const context = [`Team: ${team.title}`, team.goal, team.instructions, guidance,
+        isolated ? 'Your changes stay in your isolated work tree for review.' : 'Before editing shared files, coordinate directly with other members.',
+        'Do not build or test unless your assignment requires it.'].filter(Boolean).join('\n');
+      const assignment = `[POMP team members: ${team.members.join(',')}]\n${PEER_EXCHANGE}\n\nUser request:\n${userMessage || team.goal || team.title}`;
+      // Read the native schema: batch/flat and task/steps are user settings. Do not
+      // change active tools, override a role model, or call tool implementations directly.
+      const params = pi.getAllTools().find(t => t.name === 'task')?.parameters;
+      const schema = params?.toJsonSchema?.({ fallback: (ctx: { base: unknown }) => ctx.base }) ?? params;
+      const props = schema?.properties;
+      const item = props?.tasks?.items?.properties ?? props;
+      const round = createTeamRound({ members: team.members, continuing: continuing ? continuingMembers : new Map(),
+        mode, isolated, assignment, context, batch: !!props?.tasks, steps: !!item?.steps,
+        warn: roles => ctx.ui.notify(pick(`응답을 받지 못한 팀원: ${roles.join(', ')}`, `No member response received: ${roles.join(', ')}`), 'warning') });
+      activeMembersOnly = team.membersOnly === false ? null : { teamId: team.id, label: `team '${team.id}' (membersOnly)`, allowed: uniqueMembers };
       activeIsolation = isolated ? team.id : null;
-
-      const promptText = userMessage ? `${brief}\n\n${userMessage}` : brief;
-      send(promptText);
+      activeRound = round;
+      // Functions never cross an RPC/JSON boundary. A validated command, not transcript
+      // text or a member wake, owns the route. An incompatible engine must not answer solo.
+      let ready = false;
+      pi.events.emit('pomp:team-round', { sessionId: ctx.sessionManager.getSessionId(), members: uniqueMembers.size,
+        route: (...args: Parameters<typeof round.next>) => activeRound === round ? round.next(...args) : undefined,
+        ready: () => { ready = true; } });
+      if (!ready) {
+        clearRestrictions();
+        ctx.ui.notify(pick('팀 대화를 시작할 수 없습니다. 팀 라우팅을 지원하는 POMP 엔진이 필요합니다.', 'Team dispatch unavailable: this engine does not support team routing.'), 'warning');
+        return;
+      }
+      void Promise.resolve(pi.sendUserMessage(userMessage ? `${brief}\n\n${userMessage}` : brief)).catch(error => {
+        if (activeRound === round) clearRestrictions();
+        ctx.ui.notify(`Team message was not delivered: ${String(error)}`, 'warning');
+      });
     },
   });
 }

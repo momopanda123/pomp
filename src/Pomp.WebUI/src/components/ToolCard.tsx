@@ -9,6 +9,8 @@ import { MemberProgress } from './LiveAgentProgress';
 import { send } from '../protocol';
 import type { ToolItem } from '../state';
 import { Icon } from './Icon';
+import { Markdown } from './Markdown';
+import { plainControls } from './RevealControls';
 
 const SKIPPED_WAIT = /^\s*Skipped due to a queued background completion\b/;
 
@@ -59,6 +61,9 @@ export const ToolCard = memo(function ToolCard({ item, sessionId, controlsEnable
   const statusLabel = stopped ? t('bridge.stopped') : failed ? t('tool.error') : skipped ? t('tool.skipped') : t(`tool.${item.state}`);
   // Errors keep their first line visible while collapsed so a failure never hides behind a click.
   const errorLine = (failed || stopped) && !open && resultText ? clip(resultText.trim().split('\n')[0] ?? '', 200) : '';
+  // Agent output is prose; file reads, shells, errors and in-flight progress remain literal tool output.
+  const agentOutput = !item.isError && item.state === 'done' && (item.toolName === 'task' || item.toolName === 'wait' ||
+    (item.toolName === 'read' && typeof item.args?.path === 'string' && /^agent:\/\/[^/]+$/.test(item.args.path)));
   const preview = useMemo(() => previewPath(item), [item]);
 
   return (
@@ -116,7 +121,7 @@ export const ToolCard = memo(function ToolCard({ item, sessionId, controlsEnable
           {item.state === 'running' && item.progress ? (
             <pre className="tool-pre">{item.progress}</pre>
           ) : item.resultText ? (
-            <pre className="tool-pre">{resultText}</pre>
+            agentOutput ? <Markdown text={plainControls(resultText)} /> : <pre className="tool-pre">{resultText}</pre>
           ) : (
             <div className="tool-empty">{t('tool.noResult')}</div>
           )}

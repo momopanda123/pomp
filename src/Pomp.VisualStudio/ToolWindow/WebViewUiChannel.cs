@@ -42,7 +42,7 @@ namespace Pomp.VisualStudio.ToolWindow
     /// would strand the page. Ignored messages are logged once per <see cref="RejectLogInterval"/> at most.
     /// </para>
     /// </summary>
-    internal sealed class WebViewUiChannel : IUiChannel, IDisposable
+    internal sealed class WebViewUiChannel : IUiReplayChannel, IDisposable
     {
         /// <summary>Host-chrome message the page sends for the editor ↔ chat focus chord (host/hello.shortcuts.toggleFocus); never forwarded to the session.</summary>
         public const string ToggleFocusMessageType = "ui/toggleFocus";
@@ -171,8 +171,18 @@ namespace Pomp.VisualStudio.ToolWindow
                 throw new ArgumentNullException(nameof(message));
             }
 
-            var json = PompJson.Serialize(message);
-            PendingMessage pendingMessage;
+            return Enqueue(new PendingMessage(PompJson.Serialize(message), cancellationToken, message.Type == UiMessageTypes.SessionInfo ? message : null));
+        }
+
+        public Task PostReplayAsync(IReadOnlyList<UiMessage> frames, CancellationToken cancellationToken)
+        {
+            var json = new string[frames.Count];
+            for (var i = 0; i < json.Length; i++) json[i] = PompJson.Serialize(frames[i]);
+            return Enqueue(new PendingMessage(json, cancellationToken));
+        }
+
+        private Task Enqueue(PendingMessage pendingMessage)
+        {
             var startPump = false;
             bool isReady;
 
@@ -184,7 +194,6 @@ namespace Pomp.VisualStudio.ToolWindow
                 }
 
                 isReady = ready;
-                pendingMessage = new PendingMessage(json, cancellationToken, message.Type == UiMessageTypes.SessionInfo ? message : null);
                 if (queue.Count >= MaxQueuedMessages)
                 {
                     var dropped = queue.Dequeue();
@@ -772,7 +781,16 @@ namespace Pomp.VisualStudio.ToolWindow
 
                 try
                 {
-                    target.PostWebMessageAsJson(item.Json);
+                    if (item.Replay == null) target.PostWebMessageAsJson(item.Json!);
+                    else
+                    {
+                        foreach (var frame in item.Replay)
+                        {
+                            if (item.CancellationToken.IsCancellationRequested) break;
+                            target.PostWebMessageAsJson(frame);
+                        }
+                        if (item.CancellationToken.IsCancellationRequested) { item.Completion.TrySetCanceled(); continue; }
+                    }
                     item.Completion.TrySetResult(true);
                 }
                 catch (Exception ex)
@@ -792,7 +810,14 @@ namespace Pomp.VisualStudio.ToolWindow
                 SessionMessage = sessionMessage;
             }
 
-            public string Json { get; }
+            public PendingMessage(string[] replay, CancellationToken cancellationToken)
+            {
+                Replay = replay;
+                CancellationToken = cancellationToken;
+            }
+
+            public string? Json { get; }
+            public string[]? Replay { get; }
 
             public UiMessage? SessionMessage { get; }
 

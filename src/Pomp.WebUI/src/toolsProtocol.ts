@@ -1,4 +1,4 @@
-import { send, type ActiveRulesPayload } from './protocol';
+import { send } from './protocol';
 
 /** docs/ui-protocol.md (tools/skills/mcp); these maps can be extended by the shared protocol. */
 export type ToolGroup = 'files' | 'edit' | 'exec' | 'web' | 'agents' | 'host' | 'mcp' | 'other';
@@ -41,10 +41,10 @@ export interface ToolsCommand { requestId: string; action: 'refresh' | 'set' | '
 export interface SkillsCommand { requestId: string; action: 'refresh' | 'create' | 'pick' | 'import' | 'delete' | 'open' | 'read' | 'update' | 'enable' | 'disable' | 'reset'; scope?: ResourceScope; name?: string; description?: string; body?: string; content?: string; expectedHash?: string; ticket?: string }
 export interface McpCommand { requestId: string; action: 'refresh' | 'save' | 'delete' | 'enable' | 'disable' | 'test' | 'restart'; scope?: ResourceScope; name?: string; server?: McpServer; expectedHash?: string }
 /** A top-level `.pomp/rules/*.mdc` file; `note` says when only the engine can read its frontmatter. */
-export interface RuleInfo { name: string; scope: ResourceScope; file: string; hash: string; description: string; alwaysApply: boolean; globs: string[]; note?: string; unreadable?: boolean }
+export interface RuleInfo { name: string; scope: ResourceScope; file: string; hash: string; description: string; enabled: boolean; alwaysApply: boolean; globs: string[]; note?: string; unreadable?: boolean }
 export interface RulesStatePayload { rules: RuleInfo[]; diagnostics: string[] }
 /** As SkillsCommand: create takes an optional body; read → reply.document; update takes the form fields or the whole text. */
-export interface RulesCommand { requestId: string; action: 'refresh' | 'create' | 'import' | 'open' | 'delete' | 'read' | 'update'; scope?: ResourceScope; name?: string; description?: string; alwaysApply?: boolean; globs?: string[]; body?: string; content?: string; expectedHash?: string }
+export interface RulesCommand { requestId: string; action: 'refresh' | 'create' | 'import' | 'open' | 'delete' | 'read' | 'update' | 'enable' | 'disable'; scope?: ResourceScope; name?: string; description?: string; alwaysApply?: boolean; globs?: string[]; body?: string; content?: string; expectedHash?: string }
 /** A saved workflow (`<scope>/.pomp/workflows/<name>.json`); `note` says why it cannot be edited here (then task/steps may be empty). */
 /** summary: the host left task/steps out to keep workflows/state small; workflows/command get answers the full file. */
 export interface WorkflowInfo { name: string; scope: ResourceScope; file: string; hash: string; description: string; task: string; steps: string[]; stepCount?: number; summary?: boolean; note?: string; unreadable?: boolean }
@@ -61,7 +61,6 @@ export interface HookDraft { description: string; event: HookEvent; glob: string
 /** create: name (becomes the id) + hook. update: id, expectedHash, hook. setEnabled: id, expectedHash, enabled. delete/open: id (+ expectedHash for delete). */
 export interface HooksCommand { requestId: string; action: 'refresh' | 'create' | 'update' | 'setEnabled' | 'delete' | 'open'; id?: string; name?: string; hook?: HookDraft; enabled?: boolean; expectedHash?: string }
 export interface ToolsHostToUi {
-  'rules/active': ActiveRulesPayload;
   'tools/state': ToolsStatePayload; 'tools/reply': ToolsReply;
   'skills/state': SkillsStatePayload; 'skills/reply': ToolsReply;
   'mcp/state': McpStatePayload; 'mcp/reply': ToolsReply;

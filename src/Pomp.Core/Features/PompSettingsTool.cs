@@ -97,6 +97,7 @@ namespace Pomp.Features
                     ["where"] = OptionsPage,
                     ["approvalMode"] = settings.ApprovalMode.ToCliValue() + " (also the first chip of the chat composer bar)",
                     ["model"] = settings.Model ?? "default (the model chip in the composer bar)",
+                    ["extendedContext"] = (settings as IModelContextSettings)?.ExtendedContext ?? false,
                     ["thinkingLevel"] = settings.ThinkingLevel ?? "default (the level chip in the composer bar)",
                     ["includeEditorContextByDefault"] = settings.IncludeEditorContextByDefault,
                     ["editorContext"] = EditorContext((settings as IEditorContextSettings)?.EditorContextLimits ?? EditorContextLimits.Default),
@@ -108,12 +109,12 @@ namespace Pomp.Features
                     ["loadDiscoveredExtensions"] = settings.LoadDiscoveredOmpExtensions,
                     ["blockNetworkTools"] = settings.BlockOmpNetworkTools,
                     ["verifyAfterEdits"] = settings.VerifyAfterEdits,
-                    ["showAgentQuestionsInChat"] = settings.UseRpcUiMode,
                     ["agentExecutablePath"] = settings.OmpExecutablePath ?? "built in",
                 },
                 ["inTheChatWindow"] = new JObject
                 {
                     ["accounts"] = "Accounts tab: sign in, API keys, editor model",
+                    ["questions"] = "Chat composer: Q&A on/off changes interactive questions, not tool approvals",
                     ["permissions"] = "Tools tab > Permissions: always-allowed entries and the project policy",
                     ["computerUse"] = "Chat composer: the screen & input control button after Live (one conversation on the PC at a time)",
                     ["voiceInput"] = "Chat composer: the microphone button left of Send dictates into the draft (transcribed on this PC; nothing is sent until the user sends)",

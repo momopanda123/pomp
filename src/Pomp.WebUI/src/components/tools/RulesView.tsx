@@ -1,11 +1,9 @@
-import { useState, type CSSProperties } from 'react';
-import type { ActiveRule } from '../../protocol';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { toolsTranslate } from '../../i18n/toolsStrings';
 import { RULE_BYTES, composeRule } from '../../resourceBytes';
 import type { ResourceDocument, ResourceScope, RuleInfo } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';
 import { Icon } from '../Icon';
-import { revealControls } from '../RevealControls';
 import { SectionRefresh, ViewSection } from '../ViewSection';
 import { Actions, Badge, Cell, DataTable, Field, FormActions, IconButton, matches, Pager, Row, SearchBox, Switch, Toolbar, usePaged } from '../ui';
 import { bytesOver, ChoiceField, ConfirmDelete, InPageDialog, ScopeChoice } from './InPageDialog';
@@ -15,20 +13,27 @@ interface Editor { rule: RuleInfo; document: ResourceDocument; description: stri
 const blank = (mode: Draft['mode']): Draft => ({ mode, name: '', scope: 'project', description: '', alwaysApply: false, globs: '', body: '', content: '' });
 // eslint-disable-next-line no-control-regex
 const control = /[\x00-\x1f\x7f]/;
-/** Applied rules beyond this many wait behind a +N tag. */
-const ACTIVE_SHOWN = 12;
 const lines = (text: string) => text.split(/\r?\n/).map(glob => glob.trim()).filter(Boolean);
 
 /**
- * Tools › Rules: the rules applied in this conversation now (live state from the engine) and the project and user rule files, which are
- * created, imported, edited, opened in VS and deleted here. Create never overwrites; edit names the hash the page last saw.
+ * Project and user rules: the switch controls eligibility without changing the rule's matching conditions.
+ * Create never overwrites; toggling, saving and deleting name the file hash the page last saw.
  */
-export function RulesView({ controller, locale, disabled, busy, active }: { controller: ToolsController; locale: string; disabled: boolean; busy: boolean; active?: ActiveRule[] }) {
+export function RulesView({ controller, locale, disabled }: { controller: ToolsController; locale: string; disabled: boolean }) {
   const t = toolsTranslate(locale);
   const [draft, setDraft] = useState<Draft>(); const [editor, setEditor] = useState<Editor>(); const [editorError, setEditorError] = useState('');
   const [deleting, setDeleting] = useState<RuleInfo>(); const [validation, setValidation] = useState(''); const [query, setQuery] = useState('');
-  const [allActive, setAllActive] = useState(false);
-  const pending = controller.pending('rules'); const locked = disabled || busy || pending;
+  const pending = controller.pending('rules'); const locked = disabled || pending;
+  const switchFocus = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (pending || !switchFocus.current) return;
+    if (document.activeElement === document.body && !disabled) switchFocus.current.focus();
+    switchFocus.current = null;
+  }, [pending, disabled]);
+  function toggle(rule: RuleInfo, enabled: boolean) {
+    switchFocus.current = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
+    void controller.command('rules', { action: enabled ? 'enable' : 'disable', scope: rule.scope, name: rule.name, expectedHash: rule.hash });
+  }
   const update = (patch: Partial<Draft>) => setDraft(previous => previous ? { ...previous, ...patch } : previous);
   const patchEditor = (patch: Partial<Editor>) => setEditor(previous => previous ? { ...previous, ...patch } : undefined);
   const globs = draft ? lines(draft.globs) : [];
@@ -88,13 +93,6 @@ export function RulesView({ controller, locale, disabled, busy, active }: { cont
     : rule.globs.length ? <Badge mono title={rule.globs.join('\n')}>{rule.globs.join(', ')}</Badge> : <Badge tone="warn" title={t('rules.noTarget')}>{t('rules.noTargetShort')}</Badge>;
   const scopeBadge = (scope: ResourceScope) => <Badge tone={scope === 'project' ? 'accent' : 'neutral'}>{t(scope === 'project' ? 'skills.kind.project' : 'skills.kind.user')}</Badge>;
   return <div className="tools-scroll-body" data-testid="rules-view">
-    <ViewSection sectionKey="tools-rules-active" title={t('tools.activeRules')} status={active?.length ?? 0} data-testid="active-rules" bodyClassName="ui-flush">
-      {active?.length ? <div className="tools-tags" role="list">{(allActive ? active : active.slice(0, ACTIVE_SHOWN)).map((rule, index) => <span role="listitem" key={`${rule.file}:${index}`} className="tools-tag" title={[rule.file, rule.always ? t('rules.always') : rule.globs.join(', ')].filter(Boolean).join('\n')} data-testid={`active-rule-${rule.name}`}>
-        <Icon name="book" size={12} />{revealControls(rule.name)}{!rule.always && rule.globs.length > 0 && <span className="ui-muted ui-mono">{rule.globs.join(', ')}</span>}</span>)}
-        {active.length > ACTIVE_SHOWN && <button type="button" className="tools-tag tools-tag-more" data-testid="active-rules-more" aria-expanded={allActive} onClick={() => setAllActive(value => !value)}>
-          {allActive ? <><Icon name="chevronLeft" size={12} />{t('section.collapse')}</> : <>+{active.length - ACTIVE_SHOWN}</>}</button>}</div>
-        : <div className="ui-empty-rows" aria-hidden="true" style={{ '--ui-empty-rows': 1 } as CSSProperties} />}
-    </ViewSection>
     <ViewSection sectionKey="tools-rules-files" title={t('tools.rules')} status={controller.rules.rules.length} bodyClassName="ui-flush"
       actions={<>
         <button type="button" className="btn small subtle" data-testid="rules-import" disabled={locked} onClick={() => { setValidation(''); setEditor(undefined); setDraft(blank('import')); }}><Icon name="download" size={12} />{t('tools.import')}</button>
@@ -143,7 +141,9 @@ export function RulesView({ controller, locale, disabled, busy, active }: { cont
         <DataTable columns="minmax(0, 1fr) auto auto auto" label={t('tools.rules')} testId="rules-table" empty={!rules.length} emptyRows={3}
           head={[t('tcol.name'), t('tcol.applies'), <span className="narrow-hide">{t('tcol.scope')}</span>, '']}>
           {paged.slice.map(rule => <Row key={`${rule.scope}:${rule.name}`} testId={`rules-row-${rule.scope}-${rule.name}`}>
-            <Cell><span className="tools-name-line"><strong>{rule.name}</strong><span className="inline-kind">{scopeBadge(rule.scope)}</span></span>
+            <Cell><span className="tools-name-line"><Switch checked={rule.enabled} showLabel={false} label={t('rules.toggle', { scope: t(rule.scope === 'project' ? 'skills.kind.project' : 'skills.kind.user'), name: rule.name })}
+                disabled={locked || !rule.hash} testId={`rules-toggle-${rule.scope}-${rule.name}`} onChange={enabled => toggle(rule, enabled)} />
+              <strong>{rule.name}</strong><span className="inline-kind">{scopeBadge(rule.scope)}</span></span>
               {rule.description && <span className="ui-sub" title={rule.description}>{rule.description}</span>}
               {(rule.note || rule.unreadable) && <span role="note" className="ui-sub ui-warn" title={rule.note || t('tools.unreadable')}>{rule.note || t('tools.unreadable')}</span>}</Cell>
             {/* What an unreadable file applies to is not known, so no target badge. */}

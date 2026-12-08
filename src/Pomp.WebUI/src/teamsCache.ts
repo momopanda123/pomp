@@ -17,6 +17,13 @@ export function useRoleTitle(name: string): string {
   return roleTitle(effectiveRoles(useContext(RolesContext)).find(role => role.name === name), useT(), name);
 }
 
+/** team-round.ts allocates these routing addresses; other instance names were chosen explicitly. */
+export function isTeamRoundAddress(address: string, role?: string): boolean {
+  if (!role || !address.startsWith('Team')) return false;
+  const match = /^Team([A-Za-z0-9]{0,14})[0-9a-f]{8}N[1-9]\d*$/.exec(address);
+  return !!match && match[1] === role.replace(/(^|-)([a-z])/g, (_, _dash, letter: string) => letter.toUpperCase()).replace(/[^A-Za-z0-9]/g, '').slice(0, 14);
+}
+
 export const targetKey = (target?: SendTarget): string => target ? JSON.stringify([target.kind, target.id]) : '';
 
 export function targetPayload(target?: SendTarget): { team?: string; agent?: string; agentInstance?: string; main?: true } {

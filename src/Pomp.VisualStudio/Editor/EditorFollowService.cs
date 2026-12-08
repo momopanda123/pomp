@@ -419,16 +419,15 @@ namespace Pomp.VisualStudio.Editor
             {
                 // Selecting a tab must not become an implicit request to type into that editor.
                 // Conversely, do not send focus to the chat when the user was working in some other pane.
-                NativeMethods.RestoreFocus(focusedWindow);
                 if (restoreChat && chat != null)
                 {
                     try
                     {
-                        if (chat.Frame is IVsWindowFrame chatFrame) ErrorHandler.ThrowOnFailure(chatFrame.Show());
                         chat.Control.RestoreFocus();
                     }
                     catch (Exception ex) { context.LogUnexpected("Returning focus to the chat after a POMP edit", ex); }
                 }
+                else NativeMethods.RestoreFocus(focusedWindow);
             }
         }
 
@@ -449,16 +448,15 @@ namespace Pomp.VisualStudio.Editor
             }
             finally
             {
-                NativeMethods.RestoreFocus(focusedWindow);
                 if (restoreChat && chat != null)
                 {
                     try
                     {
-                        if (chat.Frame is IVsWindowFrame chatFrame) ErrorHandler.ThrowOnFailure(chatFrame.Show());
                         chat.Control.RestoreFocus();
                     }
                     catch (Exception ex) { context.LogUnexpected("Returning focus to the chat after opening an edit target", ex); }
                 }
+                else NativeMethods.RestoreFocus(focusedWindow);
             }
         }
 

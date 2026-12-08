@@ -9,8 +9,8 @@
     <PompOmpVersion>18.22.2</PompOmpVersion>
     <PompOmpAsset>omp.exe</PompOmpAsset>
     <PompOmpSource>oh-my-pi@e1ae2cc998efd1ca151b46ebefc0e0dab6c23c63 + engines/omp/pomp-v18.22.2.patch</PompOmpSource>
-    <PompOmpSha256>62432b950dd5213b4430ea572e72e606e10ae09716cf522f7ea06b211af2c7a7</PompOmpSha256>
-    <PompOmpSize>254779392</PompOmpSize>
+    <PompOmpSha256>c4e847db5a691f76dea03520abdcf706864613f0a22c4f10cf68c53674cc4359</PompOmpSha256>
+    <PompOmpSize>254790656</PompOmpSize>
     <PompOmpNoticesSha256>7b8637fbec4d504d08174d5e202998f1fdda4bbb8276cdd4d4bb27b956e311d8</PompOmpNoticesSha256>
   </PropertyGroup>
 </Project>

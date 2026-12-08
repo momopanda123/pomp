@@ -249,6 +249,9 @@ namespace Pomp.Hosting
             lock (_stateLock)
             {
                 if (!ReferenceEquals(connection, _epochConnection) || !string.Equals(_info.SessionId, sessionId, StringComparison.Ordinal)) return;
+                // The capacity (or compaction state) was changed while this /context was in flight.
+                // Do not put the invalidated measurement back over the new window.
+                if (!ContextMeasured(sessionId)) { ScheduleContextRefresh(); return; }
                 lock (_contextLock) { _contextBreakdown = breakdown; _contextBreakdownSession = sessionId; _contextFailures = 0; _contextFailureSession = null; }
                 info = CloneInfo(_info);
                 if (info.ContextUsage == null) info.ContextUsage = new ContextUsagePayload { Tokens = breakdown.SystemPrompt + breakdown.SystemTools + breakdown.SystemContext + breakdown.Skills + breakdown.Messages, ContextWindow = breakdown.ContextWindow };

@@ -144,12 +144,29 @@ export function rulesText(state: VsState | undefined, cwd: string): string {
 
 export default function pompContext(pi: ExtensionAPI): void {
 	if (!isPompHost()) return;
+	// Only this prompt's rule announcement should reach the provider. The branch still retains
+	// its history for replay, but an older rule must not remain an instruction after it is switched off.
+	let currentRules = "";
+	pi.on("context", (event, ctx) => {
+		const applicable = ctx.agent?.kind === "sub" ? "" : currentRules;
+		let keep = -1;
+		let count = 0;
+		for (let i = 0; i < event.messages.length; i++) {
+			const message = event.messages[i];
+			if (message.role !== "custom" || message.customType !== RULE_ANNOUNCE_TYPE) continue;
+			count++;
+			if (applicable && message.content === applicable) keep = i;
+		}
+		if (count > (keep === -1 ? 0 : 1)) return { messages: event.messages.filter((message, i) =>
+			i === keep || message.role !== "custom" || message.customType !== RULE_ANNOUNCE_TYPE) };
+	});
 
 	pi.on("before_agent_start", (event, ctx) => {
 		try {
 			// Subagents (task/eval) may not have the host tools; only the main agent gets VS guidance. It names only the host tools this
 			// conversation can call: an agent conversation has its role's tools only (tools.ts).
 			if (ctx.agent?.kind === "sub") return;
+			currentRules = "";
 
 			const result: {
 				systemPrompt?: string[];
@@ -171,6 +188,7 @@ export default function pompContext(pi: ExtensionAPI): void {
 
 			const state = readVsState();
 			const rules = loadRules(state?.solutionRoot ?? ctx.cwd, state?.activeDocument ?? null);
+			currentRules = rules.text;
 			for (const diagnostic of rules.diagnostics) pi.logger?.warn?.("pomp-rules", { diagnostic });
 			const branch = ctx.sessionManager.getBranch();
 			if (state) {
@@ -205,24 +223,9 @@ export default function pompContext(pi: ExtensionAPI): void {
 		}
 	});
 
-	const publishRules = (ctx: any, id = ""): void => {
-		if (ctx.agent?.kind === "sub") return;
-		const state = readVsState();
-		const root = state?.solutionRoot ?? ctx.cwd;
-		const active = state?.activeDocument ?? null;
-		const selected = loadRules(root, active);
-		ctx.ui.notify("pomp-rules-result:" + Buffer.from(JSON.stringify({ id, root, activeDocument: active, sessionId: ctx.sessionManager?.getSessionId(), rules: selected.rules.map(rule => ({ name: path.basename(rule.file, ".mdc"), file: rule.file, always: rule.always, globs: rule.globs })) })).toString("base64"), "info");
-	};
-	pi.on("session_start", (_event, ctx) => publishRules(ctx));
-	pi.on("session_switch", (_event, ctx) => publishRules(ctx));
 	pi.registerCommand("pomp-rules", {
-		description: "Show the scoped rules that apply now (the POMP host also reads them with --request)",
-		handler: async (args, ctx) => {
-			const request = /^\s*--request\s+([a-f0-9]{32})\s*$/.exec(args);
-			publishRules(ctx, request?.[1] ?? "");
-			// The host's own read (--request) is answered by the result above only; a typed /rules is the user asking to see them.
-			if (!request) ctx.ui.notify(rulesText(readVsState(), ctx.cwd), "info");
-		},
+		description: "Show the scoped rules that apply now and their diagnostics",
+		handler: async (_args, ctx) => ctx.ui.notify(rulesText(readVsState(), ctx.cwd), "info"),
 	});
 
 	pi.registerCommand("pomp-context", {

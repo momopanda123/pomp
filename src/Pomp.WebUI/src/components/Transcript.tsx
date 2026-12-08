@@ -1,14 +1,14 @@
-import { memo, useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useDeferredValue, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useT } from '../i18n';
 import type { TranscriptItem, TurnErrorItem } from '../state';
 import { Icon } from './Icon';
 import {
   AbortedNote,
-  AssistantMessage,
   Notice,
+  ResponseBubble,
   SessionResetNote,
+  TeamMessage,
   TurnErrorBanner,
-  TurnBenchmark,
   UserMessage,
 } from './Messages';
 import { RequestRecord } from './Dialogs';
@@ -21,20 +21,25 @@ import { FIND_ITEM } from '../transcriptFind';
 import { useTranscriptFind } from '../useTranscriptFind';
 import { formatChord } from '../shortcuts';
 import type { PageShortcuts } from '../protocol';
+import { ChatNames, useChatNames } from './ChatNames';
 
 interface ItemViewProps {
   root?: string; sessionId?: string; controlsEnabled?: boolean;
   item: TranscriptItem;
+  teamId?: string;
   canRetry: boolean;
   onRetry: (item: TurnErrorItem) => void;
+  onContinue?: (promptId: string) => void;
 }
 
-const ItemView = memo(function ItemView({ item, canRetry, onRetry, root, sessionId, controlsEnabled }: ItemViewProps) {
+const ItemView = memo(function ItemView({ item, teamId, canRetry, onRetry, onContinue, root, sessionId, controlsEnabled }: ItemViewProps) {
   switch (item.kind) {
     case 'user':
-      return <UserMessage item={item} />;
+      return <UserMessage item={item} teamChat={!!teamId} />;
     case 'assistant':
-      return <AssistantMessage item={item} canStage={canRetry} root={root} sessionId={sessionId} />;
+      return <ResponseBubble item={item} canStage={canRetry} root={root} sessionId={sessionId} />;
+    case 'teamMessage':
+      return <TeamMessage item={item} canStage={canRetry} root={root} sessionId={sessionId} />;
     case 'tool': {
       // Cases the assistant presented appear as cards in its reply, in place of the plain tool row.
       const proposalId = item.toolName === 'present_case_feedback' && item.state === 'done' && !item.isError ? caseProposalId(item.resultText) : null;
@@ -45,9 +50,7 @@ const ItemView = memo(function ItemView({ item, canRetry, onRetry, root, session
     case 'request':
       return <RequestRecord item={item} />;
     case 'aborted':
-      return <AbortedNote item={item} />;
-    case 'benchmark':
-      return <TurnBenchmark item={item} />;
+      return <AbortedNote onContinue={onContinue && (() => onContinue(item.promptId))} disabled={!canRetry} />;
     case 'sessionReset':
       return <SessionResetNote item={item} />;
     case 'advisor':
@@ -58,8 +61,6 @@ const ItemView = memo(function ItemView({ item, canRetry, onRetry, root, session
       return <TurnErrorBanner item={item} canRetry={canRetry} onRetry={onRetry} />;
   }
 });
-
-function EmptyState() { return null; }
 
 function WorkingIndicator() {
   const t = useT();
@@ -80,9 +81,13 @@ const BOTTOM_SLACK = 24;
 
 interface TranscriptProps {
   root?: string; sessionId?: string; controlsEnabled?: boolean;
+  /** Last known pixels of an open tab, before the host is ready to accept actions for it. */
+  preview?: boolean;
+  teamId?: string;
   items: TranscriptItem[];
   /** A turn is in progress (or about to start). */
   busy: boolean;
+  pendingAsyncWork?: boolean;
   replaying: boolean;
   replayRevision: number;
   replayTruncated: boolean;
@@ -91,6 +96,7 @@ interface TranscriptProps {
   canRetry: boolean;
   /** Resends the message the given failed turn belonged to. */
   onRetry: (item: TurnErrorItem) => void;
+  onContinue: (promptId: string) => void;
   /** The pending permission / dialog card, shown after the conversation (the oldest request only). */
   request?: ReactNode;
   /** The chat tab is shown: Ctrl+F opens the find bar of this conversation. */
@@ -100,8 +106,43 @@ interface TranscriptProps {
 }
 
 /** Scrollable message list. Follows the newest content until the user scrolls up; scrolling back down resumes it. */
-export function Transcript({ items, busy, replaying, replayRevision, replayTruncated, showTurnBenchmarks = true, canRetry, onRetry, request, root, sessionId, controlsEnabled, findEnabled = true, shortcuts }: TranscriptProps) {
+export const Transcript = memo(function Transcript({ items: history, busy, pendingAsyncWork, replaying, replayRevision, replayTruncated, showTurnBenchmarks = true, canRetry, onRetry, onContinue, request, root, sessionId, teamId, controlsEnabled, preview, findEnabled = true, shortcuts }: TranscriptProps) {
   const t = useT();
+  // The session assistant operates the team; it is not a speaker. Project before preview, Find and
+  // rendering so a hidden parent turn cannot leave a blank bubble, search target or benchmark.
+  const items = useMemo(() => {
+    if (!teamId) return history.some(item => item.kind === 'teamMessage') ? history.filter(item => item.kind !== 'teamMessage') : history;
+    const visible: TranscriptItem[] = [];
+    const noteUnanswered = () => {
+      // A visible result, tool, request or diagnostic already accounts for this turn. A slash
+      // command can finish before its detached job; never infer a delivery outcome from it.
+      const user = visible.at(-1);
+      if (user?.kind === 'user' && user.settled && !user.failed && !user.relay && !user.steered &&
+        (!user.target || (user.target.kind === 'team' && user.target.id === teamId)) && !/^\s*(?:\/|<!--)/.test(user.text)) {
+        visible.push({ kind: 'notice', key: `unanswered:${user.key}`, level: 'info', message: t('msg.noTeamReplies') });
+      }
+    };
+    for (const item of history) {
+      if (item.kind === 'assistant') {
+        if (item.errorMessage || item.stopReason === 'error') {
+          visible.push({ kind: 'notice', key: item.key, level: 'error', message: item.errorMessage || t('error.turn') });
+        } else if (item.stopReason === 'length') {
+          visible.push({ kind: 'notice', key: item.key, level: 'warning', message: t('msg.lengthCut') });
+        }
+      } else if (item.kind !== 'teamMessage' || item.teamId === teamId) {
+        if (item.kind === 'user' && !item.steered && !item.subagentAccepted && !item.relay) noteUnanswered();
+        visible.push(item);
+      }
+    }
+    if (!busy && !pendingAsyncWork && !request && !replaying && !preview) noteUnanswered();
+    return visible;
+  }, [history, teamId, t, busy, pendingAsyncWork, request, replaying, preview]);
+  const names = useChatNames(items, teamId);
+  // New tab = new keyed view. Paint its tail first instead of parsing all cached Markdown on the click.
+  // React fills in the entire ordered history at lower priority; authoritative live items are never deferred.
+  const firstScreen = useMemo(() => preview && items.length > 24 ? items.slice(-24) : items, [preview, items]);
+  const deferred = useDeferredValue(preview ? items : null, preview ? firstScreen : null);
+  const paintedItems = preview ? deferred ?? firstScreen : items;
   const wrapRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -163,19 +204,21 @@ export function Transcript({ items, busy, replaying, replayRevision, replayTrunc
   }, [replaying, replayRevision, scrollToBottom]);
 
   const streaming = items.some((it) => (it.kind === 'assistant' && !it.done) || (it.kind === 'tool' && it.state === 'running'));
+  const lastTurnItem = items.findLast(it => it.kind === 'aborted' || it.kind === 'user' || it.kind === 'assistant' || it.kind === 'turnError' || it.kind === 'sessionReset');
 
   return (
     <div className={replaying ? 'transcript-wrap replaying' : 'transcript-wrap'} ref={wrapRef}>
-      <div className="transcript" ref={scrollRef} onScroll={onScroll} aria-busy={replaying}>
-        <div className="transcript-content" ref={contentRef}>
+      <div className={showTurnBenchmarks ? 'transcript' : 'transcript hide-benchmarks'} ref={scrollRef} onScroll={onScroll} aria-busy={replaying}>
+        <div className="transcript-content" ref={contentRef} inert={preview || undefined}>
           <FindBar finder={finder} />
           {replayTruncated && <div className="notice warning" role="status" data-testid="replay-truncated"><Icon name="warning" size={13} /><span>{t('msg.replayTruncated')}</span></div>}
-          {items.length === 0 && !busy && !replayTruncated && !request ? <EmptyState /> : null}
-          {items.map((item) => item.kind === 'benchmark' && !showTurnBenchmarks ? null : (
+          <ChatNames.Provider value={names}>
+          {paintedItems.map((item) => (
             <div key={item.key} className={FIND_ITEM} data-find-key={item.key}>
-              <ItemView item={item} canRetry={canRetry} onRetry={onRetry} root={root} sessionId={sessionId} controlsEnabled={controlsEnabled} />
+              <ItemView item={item} teamId={teamId} canRetry={canRetry} onRetry={onRetry} onContinue={item.kind === 'aborted' && item === lastTurnItem ? onContinue : undefined} root={root} sessionId={sessionId} controlsEnabled={controlsEnabled} />
             </div>
           ))}
+          </ChatNames.Provider>
           {request}
           {busy && !streaming && !replaying && !request && <WorkingIndicator />}
         </div>
@@ -187,4 +230,4 @@ export function Transcript({ items, busy, replaying, replayRevision, replayTrunc
       )}
     </div>
   );
-}
+});

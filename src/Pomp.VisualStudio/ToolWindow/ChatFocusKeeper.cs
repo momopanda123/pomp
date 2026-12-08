@@ -5,9 +5,7 @@ using System.Windows.Input;
 using System.Windows.Threading;
 using EnvDTE;
 using Window = EnvDTE.Window;
-using Microsoft.VisualStudio;
 using Microsoft.VisualStudio.Shell;
-using Microsoft.VisualStudio.Shell.Interop;
 using Pomp.Diagnostics;
 using Pomp.VisualStudio.Adapters;
 using Pomp.VisualStudio.Composition;
@@ -373,8 +371,6 @@ namespace Pomp.VisualStudio.ToolWindow
             ThreadHelper.ThrowIfNotOnUIThread();
             try
             {
-                // The shell's active pane as well as the WebView focus: otherwise the shell gives the focus back to the editor tab it activated.
-                if (services.Package.FindToolWindow(typeof(PompChatToolWindow), 0, false)?.Frame is IVsWindowFrame frame) ErrorHandler.ThrowOnFailure(frame.Show());
                 chat.RestoreFocus();
                 services.Logger.Info("The build or run ended: the keyboard focus is back in the chat, where it was when it started.");
             }

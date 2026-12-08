@@ -1,17 +1,21 @@
-import type { PermissionRulesState, ProjectPolicyView, UiToHost } from '../protocol';
+import type { HostMessage, ProjectPolicyView, UiToHost, WorkspaceTrustState } from '../protocol';
+
+export type MockPermissionReply = Extract<HostMessage, { type: 'permission/rulesState' | 'workspace/trustState' }>;
 
 /**
  * Dev-only answers to `permission/rules` (Tools › 권한): remembered grants, trusted repositories and the project policy, with revoke,
  * untrust, save and delete applied to this in-memory copy. `?permissions=empty` starts with nothing; `?permissions=invalid` with an unreadable policy.
  */
-export function createMockPermissions(emit: (payload: PermissionRulesState) => void) {
+export function createMockPermissions(emit: (message: MockPermissionReply) => void) {
   const query = new URLSearchParams(window.location.search).get('permissions');
   const empty = query === 'empty';
   let revision = 1;
-  let session = empty ? [] : ['omp:bash@C:\\workspace', 'host:vs_build@C:\\workspace'];
+  let session = empty ? [] : ['omp:edit', 'host:add_bookmark'];
   let persistent = empty ? [] : ['omp:write@C:\\workspace', 'omp:fetch'];
+  const root = 'C:\\workspace';
+  const files: WorkspaceTrustState['files'] = empty ? [] : [{ path: '.mcp.json', kind: 'mcp' }];
   let trusted = empty ? [] : [
-    { root: 'C:\\workspace', trustedUtc: '2026-10-11T03:12:00Z', files: 3 },
+    { root, trustedUtc: '2026-10-11T03:12:00Z', files: files.length },
     { root: 'C:\\Users\\dev\\source\\repos\\OrderService\\very\\deep\\folder\\structure', trustedUtc: '2026-10-02T11:40:00Z', files: 1 },
   ];
   let policy: ProjectPolicyView = empty ? { file: 'C:\\workspace\\.pomp\\permissions.json', status: 'none' }
@@ -22,7 +26,7 @@ export function createMockPermissions(emit: (payload: PermissionRulesState) => v
       { tool: 'write', effect: 'allow', paths: ['src', 'tests'] },
       { tool: 'fetch', effect: 'deny' },
     ] };
-  return (command: UiToHost['permission/rules']): void => {
+  function rules(command: UiToHost['permission/rules']): void {
     let error: string | undefined;
     switch (command.action) {
       case 'revoke':
@@ -40,7 +44,19 @@ export function createMockPermissions(emit: (payload: PermissionRulesState) => v
         break;
       case 'openPolicy': console.info('[mock host] open', policy.file); break;
     }
-    window.setTimeout(() => emit({ requestId: command.requestId, root: command.root ?? '', sessionId: command.sessionId ?? '', session: [...session], persistent: [...persistent],
-      approvalMode: 'AlwaysAsk', discoveredExtensions: false, blockNetworkTools: false, error, projectPolicy: structuredClone(policy), trustedWorkspaces: structuredClone(trusted) }), 160);
-  };
+    window.setTimeout(() => emit({ type: 'permission/rulesState', payload: { requestId: command.requestId, root: command.root ?? '', sessionId: command.sessionId ?? '', session: [...session], persistent: [...persistent],
+      approvalMode: 'AlwaysAsk', discoveredExtensions: false, blockNetworkTools: false, error, projectPolicy: structuredClone(policy), trustedWorkspaces: structuredClone(trusted) } }), 160);
+  }
+  function review(command: UiToHost['workspace/trust']) {
+    const fingerprint = files.length ? 'mock-mcp-config-1' : '';
+    let error: string | undefined;
+    if (command.action !== 'refresh' && command.root !== root) error = 'The workspace changed.';
+    else if (command.action === 'trust') {
+      if (!fingerprint || command.fingerprint !== fingerprint) error = 'The configuration changed.';
+      else if (!trusted.some(entry => entry.root === root)) trusted.unshift({ root, trustedUtc: new Date().toISOString(), files: files.length });
+    } else if (command.action === 'open') error = files.some(file => file.path === command.path) ? 'Opening this file requires Visual Studio.' : 'The file is not listed.';
+    window.setTimeout(() => emit({ type: 'workspace/trustState', payload: { requestId: command.requestId, root, files, fingerprint,
+      required: files.length > 0, trusted: trusted.some(entry => entry.root === root), error } }), 160);
+  }
+  return { rules, review };
 }
