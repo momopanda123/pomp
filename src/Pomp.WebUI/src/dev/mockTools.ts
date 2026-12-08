@@ -1,4 +1,5 @@
-import { createMockPermissions } from './mockPermissions';
+import { createMockPermissions, type MockPermissionReply } from './mockPermissions';
+import type { UiToHost } from '../protocol';
 import { MASKED_ENV, type CatalogCommand, type CatalogEntry, type CatalogStatePayload, type ConversationTool, type HooksCommand, type HooksStatePayload, type HookDraft, type HookInfo, type McpCommand, type McpServer, type ResourceDocument, type SkillImportPreview, type SkillInfo, type RulesCommand, type RulesStatePayload, type SkillsCommand, type SkillsStatePayload, type ToolsCommand, type ToolsDomain, type ToolsHostMessage, type ToolsStatePayload, type WorkflowsCommand, type WorkflowsStatePayload, type WorkflowDraft, type WorkflowInfo } from '../toolsProtocol';
 
 /**
@@ -37,7 +38,7 @@ const catalogServers: Record<string, (inputs: Record<string, string>) => Omit<Mc
 };
 
 /** One instance per mock host. No provider, process, filesystem or user-profile calls. */
-export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void, options: { delay?: number; sessionId?: string; busy?: () => boolean } = {}) {
+export function createMockToolsHandler(emit: (message: ToolsHostMessage | MockPermissionReply) => void, options: { delay?: number; sessionId?: string; busy?: () => boolean } = {}) {
   const definitions: Array<[ConversationTool['group'], string[], string?]> = [
     ['files', ['read', 'find', 'grep', 'glob', 'lsp']], ['edit', ['edit', 'write', 'notebook']], ['exec', ['bash', 'eval']], ['web', ['fetch', 'search']], ['agents', ['task', 'wait', 'agent_message']],
     ['host', ['vs_read_buffer', 'vs_diagnostics', 'vs_propose_edit', 'vs_build', 'vs_tests']], ['mcp', ['mcp_docs_search', 'mcp_docs_read'], 'docs'], ['mcp', ['mcp_tracker_list', 'mcp_tracker_create'], 'tracker'], ['other', ['todo']],
@@ -66,9 +67,9 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
     { name: 'context7', scope: 'user', type: 'stdio', command: 'npx', args: ['-y', '@upstash/context7-mcp@4.3.0'], enabled: false, hash: 'mcp-user-2', catalogId: 'context7' },
   ];
   const rules: RulesStatePayload = { rules: [
-    { name: 'csharp-style', scope: 'project', file: 'C:\\workspace\\.pomp\\rules\\csharp-style.mdc', hash: 'rule-1', description: 'C# conventions for this solution.', alwaysApply: false, globs: ['src/**/*.cs'] },
-    { name: 'review-tone', scope: 'user', file: 'C:\\mock-user\\.pomp\\rules\\review-tone.mdc', hash: 'rule-2', description: 'Keep review comments short.', alwaysApply: true, globs: [] },
-    { name: 'legacy-rule', scope: 'project', file: 'C:\\workspace\\.pomp\\rules\\legacy-rule.mdc', hash: 'rule-3', description: 'Legacy rule with custom keys.', alwaysApply: false, globs: [] },
+    { name: 'csharp-style', scope: 'project', file: 'C:\\workspace\\.pomp\\rules\\csharp-style.mdc', hash: 'rule-1', description: 'C# conventions for this solution.', enabled: true, alwaysApply: false, globs: ['src/**/*.cs'] },
+    { name: 'review-tone', scope: 'user', file: 'C:\\mock-user\\.pomp\\rules\\review-tone.mdc', hash: 'rule-2', description: 'Keep review comments short.', enabled: true, alwaysApply: true, globs: [] },
+    { name: 'legacy-rule', scope: 'project', file: 'C:\\workspace\\.pomp\\rules\\legacy-rule.mdc', hash: 'rule-3', description: 'Legacy rule with custom keys.', enabled: false, alwaysApply: false, globs: [] },
   ], diagnostics: [] };
   let workflows: WorkflowInfo[] = [
     { name: 'ship-hotfix', scope: 'project', file: 'C:\\workspace\\.pomp\\workflows\\ship-hotfix.json', hash: 'workflow-1', description: 'Land an urgent fix safely.', task: 'Verify the failing test, apply the minimal fix and run the suite.', steps: ['Reproduce the failure', 'Apply the minimal fix', 'Run the affected suite'] },
@@ -76,7 +77,7 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
     { name: 'legacy-plan', scope: 'project', file: 'C:\\workspace\\.pomp\\workflows\\legacy-plan.json', hash: 'workflow-3', description: '', task: '', steps: [], note: 'This file uses a shape the page editor cannot change.' },
   ];
   if (bulk) {
-    rules.rules.push(...Array.from({ length: 24 }, (_, i) => ({ name: `area-rule-${i + 1}`, scope: (i % 2 ? 'user' : 'project') as 'user' | 'project', file: `C:\workspace\.pomp\rules\area-rule-${i + 1}.mdc`, hash: `rule-bulk-${i}`, description: `Conventions for area ${i + 1}.`, alwaysApply: i % 5 === 0, globs: i % 5 === 0 ? [] : [`src/Area${i + 1}/**/*.cs`] })));
+    rules.rules.push(...Array.from({ length: 24 }, (_, i) => ({ name: `area-rule-${i + 1}`, scope: (i % 2 ? 'user' : 'project') as 'user' | 'project', file: `C:\\workspace\\.pomp\\rules\\area-rule-${i + 1}.mdc`, hash: `rule-bulk-${i}`, description: `Conventions for area ${i + 1}.`, enabled: true, alwaysApply: i % 5 === 0, globs: i % 5 === 0 ? [] : [`src/Area${i + 1}/**/*.cs`] })));
     workflows = [...workflows, ...Array.from({ length: 24 }, (_, i): WorkflowInfo => ({ name: `release-step-${i + 1}`, scope: i % 2 ? 'user' : 'project', file: `C:\workspace\.pomp\workflows\release-step-${i + 1}.json`, hash: `workflow-bulk-${i}`, description: `Release checklist part ${i + 1}.`, task: 'Run the release checks.', steps: ['Build', 'Test', 'Package'] }))];
   }
   let hooks: HookInfo[] = [
@@ -105,23 +106,20 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
     if (!domain || domain === 'skills') emit({ type: 'skills/state', payload: structuredClone(skills) });
     if (!domain || domain === 'mcp') emit({ type: 'mcp/state', payload: { servers: structuredClone(servers), restartRequired } });
     if (!domain || domain === 'catalog') emit({ type: 'catalog/state', payload: catalogState() });
-    if (!domain || domain === 'rules') {
-      emit({ type: 'rules/state', payload: structuredClone(rules) });
-      emit({ type: 'rules/active', payload: { sessionId: tools.sessionId, rules: rules.rules.filter(rule => rule.alwaysApply || rule.globs.length > 0).map(rule => ({ name: rule.name, file: rule.file, always: rule.alwaysApply, globs: rule.globs })) } });
-    }
+    if (!domain || domain === 'rules') emit({ type: 'rules/state', payload: structuredClone(rules) });
     if (!domain || domain === 'workflows') { const payload: WorkflowsStatePayload = { workflows: structuredClone(workflows), diagnostics: [] }; emit({ type: 'workflows/state', payload }); }
     if (!domain || domain === 'hooks') { const payload: HooksStatePayload = { hooks: structuredClone(hooks), diagnostics: [], policy: hooksPolicy }; emit({ type: 'hooks/state', payload }); }
   }
   function reply(domain: ToolsDomain, requestId: string, error?: string, output?: string, document?: ResourceDocument, skillImport?: SkillImportPreview) { emit({ type: `${domain}/reply`, payload: { requestId, ok: !error, error, output, document, skillImport } }); }
-  // Tools › 권한 (permission/rules) answers through the same emit.
-  const permissions = createMockPermissions(payload => emit({ type: 'permission/rulesState', payload } as unknown as ToolsHostMessage));
+  const permissions = createMockPermissions(emit);
   function handle(message: { type: string; payload?: unknown }): boolean {
-    if (message.type === 'permission/rules') { permissions(message.payload as never); return true; }
+    if (message.type === 'permission/rules') { permissions.rules(message.payload as UiToHost['permission/rules']); return true; }
+    if (message.type === 'workspace/trust') { permissions.review(message.payload as UiToHost['workspace/trust']); return true; }
     if (!['tools/command', 'skills/command', 'mcp/command', 'catalog/command', 'rules/command', 'workflows/command', 'hooks/command'].includes(message.type)) return false;
     const domain = message.type.split('/')[0] as ToolsDomain;
     const command = message.payload as ToolsCommand | SkillsCommand | McpCommand | CatalogCommand | RulesCommand | WorkflowsCommand | HooksCommand;
     if (!command || typeof command.requestId !== 'string' || typeof command.action !== 'string') return true;
-    if (pendingDomains.has(domain) || (options.busy?.() && command.action !== 'refresh')) { reply(domain, command.requestId, 'A previous request is still in progress.'); return true; }
+    if (pendingDomains.has(domain) || (options.busy?.() && domain !== 'rules' && domain !== 'workflows' && command.action !== 'refresh')) { reply(domain, command.requestId, 'A previous request is still in progress.'); return true; }
     pendingDomains.add(domain);
     if (domain === 'tools') { tools = { ...tools, pending: true }; snapshot('tools'); }
     const namePattern = /^[a-z0-9-]{2,40}$/;
@@ -216,7 +214,7 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
           if (!p.name || !namePattern.test(p.name) || !['project', 'user'].includes(p.scope ?? '')) error = 'Invalid rule name or scope.';
           else if (rules.rules.some(rule => rule.name === p.name && rule.scope === p.scope)) error = 'The rule already exists.';
           else {
-            const record = { name: p.name, scope: p.scope!, file: `${scope}\\.pomp\\rules\\${p.name}.mdc`, hash: `rule-${++revision}`, description: p.description ?? '', alwaysApply: p.alwaysApply ?? false, globs: p.globs ?? [] };
+            const record = { name: p.name, scope: p.scope!, file: `${scope}\\.pomp\\rules\\${p.name}.mdc`, hash: `rule-${++revision}`, description: p.description ?? '', enabled: true, alwaysApply: p.alwaysApply ?? false, globs: p.globs ?? [] };
             (rules as { rules: typeof rules.rules }).rules = [...rules.rules, record];
             bodies.set(key(p.name), { content: `---\ndescription: "${p.description ?? ''}"\nalwaysApply: ${p.alwaysApply ? 'true' : 'false'}\nglobs: []\n---\n${p.body ?? '# Rule\nStarter body.'}`, hash: `rule-${revision}-doc` });
           }
@@ -232,9 +230,15 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
             const content = p.content ?? `---\ndescription: "${p.description ?? ''}"\nalwaysApply: ${p.alwaysApply ? 'true' : 'false'}\nglobs: []\n---\nbody`;
             const next = `rule-${++revision}-doc`;
             bodies.set(key(p.name), { content, hash: next });
-            (rules as { rules: typeof rules.rules }).rules = rules.rules.map(item => item === existing ? { ...item, description: p.description ?? item.description, alwaysApply: p.alwaysApply ?? item.alwaysApply, globs: p.globs ?? item.globs } : item);
+            existing.hash = next;
+            existing.description = p.description ?? existing.description;
+            existing.alwaysApply = p.alwaysApply ?? existing.alwaysApply;
+            existing.globs = p.globs ?? existing.globs;
             document = { content, hash: next };
           }
+        } else if (p.action === 'enable' || p.action === 'disable') {
+          if (!existing || !p.expectedHash || existing.hash !== p.expectedHash) error = 'Rule hash conflict. Refresh first.';
+          else existing.enabled = p.action === 'enable';
         } else if (p.action === 'delete') {
           const rule = rules.rules.find(rule => rule.name === p.name && rule.scope === p.scope);
           if (!rule || !p.expectedHash || rule.hash !== p.expectedHash) error = 'Rule hash conflict. Refresh first.';

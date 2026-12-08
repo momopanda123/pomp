@@ -2,11 +2,10 @@ import { addAttachments, dismissMention, emptyComposer, fileFromAttachment, file
 import { localeFromHost, makeTranslate, type Locale } from './i18n';
 import { sameRoot } from './knowledge';
 import { dialogTitle, permissionTitle } from './requestTitle';
-import type { AgentHistoryState, CommandReply, ConversationPartner, QueueState, TabsState } from './conversationProtocol';
+import type { AgentHistoryState, CommandReply, QueueState, TabsState } from './conversationProtocol';
 import { normalizeSetup, recordReply, type SetupReply, type SetupState } from './setup';
 import type {
   AdvisorNote,
-  ActiveRule,
   BtwRecord,
   BtwStatus,
   BtwTurn,
@@ -24,8 +23,10 @@ import type {
   EditorFollowState,
   HostHelloPayload,
   HostMessage,
+  HostToUi,
   KnowledgeDraft,
   Level,
+  MessageTarget,
   BasketTokens,
   PermissionModeResult,
   PermissionRequestPayload,
@@ -43,9 +44,11 @@ import type {
 export interface UserItem {
   kind: 'user';
   key: string;
+  actionTarget?: MessageTarget;
   /** Id this page put into `chat/send` (the host echoes it in `chat/turnStarted`). */
   clientMessageId: string;
   text: string;
+  timestamp?: number;
   /** Page-selected or host-replayed destination badge. */
   target?: SendTarget;
   attachments?: WorkspaceFile[];
@@ -54,6 +57,8 @@ export interface UserItem {
   editorContext?: TurnStartedPayload['editorContext'];
   /** Set once the host reported `chat/turnStarted` for this message. */
   promptId?: string;
+  /** Successful turn end with no reported pending requests or background work. */
+  settled?: true;
   /** Set when the host ended this message's turn without it becoming the running turn (e.g. rejected as busy). */
   failed?: UiErrorInfo;
   /** Steered into the running agent (`chat/steered`): sent while it worked, not a turn of its own. */
@@ -63,8 +68,8 @@ export interface UserItem {
   /** Direct RPC delivery was accepted by the existing subagent; its reply is not finished. */
   subagentAccepted?: boolean;
   /**
-   * Sent to another agent or team (`chat/relaySent`): it runs in that partner's own tab, and this conversation only follows where it
-   * stands there. `sessionId` is the recipient's conversation once the message reached it.
+   * Sent to another agent or team (`chat/relaySent`). `sessionId` is the recipient's conversation once the message reached it.
+   * Permission details are never kept in the bubble or its transcript snapshot.
    */
   relay?: { id: string; status: RelayStatus; detail?: string; sessionId?: string };
 }
@@ -73,7 +78,13 @@ export interface AssistantItem {
   kind: 'assistant';
   key: string;
   messageId: string;
+  actionTarget?: MessageTarget;
+  promptId?: string;
+  turnBenchmark?: TurnBenchmarkPayload;
   text: string;
+  timestamp?: number;
+  outputTokens?: number;
+  generationDurationMs?: number;
   thinking: string;
   done: boolean;
   stopReason?: string;
@@ -126,14 +137,7 @@ export interface TurnErrorItem {
 export interface AbortedItem {
   kind: 'aborted';
   key: string;
-}
-
-/** One terminal measurement per prompt, independent of intermediate assistant messages and viewer settings. */
-export interface TurnBenchmarkItem {
-  kind: 'benchmark';
-  key: string;
   promptId: string;
-  benchmark: TurnBenchmarkPayload;
 }
 
 /** How a permission request or question ended; 'handled' = the host closed it without an answer from this page. */
@@ -171,6 +175,8 @@ export interface RelayResultItem {
   sessionId?: string;
 }
 
+export type TeamMessageItem = HostToUi['chat/teamMessage'] & { kind: 'teamMessage'; key: string };
+
 /** Boundary in the transcript: omp continues in a new session, the messages above are not part of its context. */
 export interface SessionResetItem {
   kind: 'sessionReset';
@@ -184,10 +190,10 @@ export type TranscriptItem =
   | NoticeItem
   | TurnErrorItem
   | AbortedItem
-  | TurnBenchmarkItem
   | RequestItem
   | SessionResetItem
   | AdvisorNotesItem
+  | TeamMessageItem
   | RelayResultItem;
 
 // ---- State -----------------------------------------------------------------------------------
@@ -213,6 +219,8 @@ export type TurnPhase = 'idle' | 'sending' | 'running';
 
 export type PendingPermission = PermissionRequestPayload & { receivedAt: number };
 export type PendingDialog = DialogRequestPayload & { receivedAt: number; draft?: string };
+type TabTranscript = { items: TranscriptItem[]; truncated: boolean; title?: string };
+type RelayApproval = { relayId: string; sessionId: string; approvalId: string; target: SendTarget };
 
 export interface AppState {
   locale: Locale;
@@ -223,15 +231,20 @@ export interface AppState {
   workRequest: { view: string; seq: number } | null;
   /** The latest `composer/prefill` (bounded); `seq` makes every request count, also a repeated one. */
   prefill: { payload: ComposerPrefill; seq: number } | null;
+  /** Editor commands addressed to Default wait for its real draft and session, not a guessed draft key. */
+  defaultPrefills?: ComposerPrefill[];
   /** The latest `knowledge/draft` (lines of a file on their way into a new knowledge, bounded); `seq` makes every request count. */
   knowledgeDraft: { payload: KnowledgeDraft; seq: number } | null;
   bridge: BridgeStatePayload & { since: number };
   session: SessionInfoPayload | null;
+  firstQuestionTitle?: string;
   items: TranscriptItem[];
+  /** Active outgoing approvals only, so streaming in this conversation never scans the transcript for them. */
+  relayApprovals: RelayApproval[];
   composer: ComposerState;
-  /** The chat tab `composer` belongs to (`tabKey`): every tab keeps its own input text and context basket. */
+  /** The open conversation that owns the current input and context basket. */
   composerTab: string;
-  /** The drafts of the other chat tabs by `tabKey` (this page's memory only). */
+  /** Drafts of other open conversations in this workspace (page memory only). */
   drafts: Record<string, ComposerState>;
   /** Locally handed-off sends not yet matched to turnStarted; survives transcript replay independently of phase. */
   pendingSends: UserItem[];
@@ -256,6 +269,15 @@ export interface AppState {
    * reports "completed" (omp may refuse or an extension may cancel); Send and New session stay disabled meanwhile.
    */
   pendingNewSession: string | undefined;
+  /** Only existing-tab activations can be retargeted. null names Default, not another general chat. */
+  tabActivation?: { requestId: string; from?: string; posted: string | null; desired: string | null; stage: 'pending' | 'completed' | 'failed' | 'next' };
+  /** Immutable presentation snapshots of open tabs; never restored into the host's live items or action targets. */
+  warmTabs?: ReadonlyMap<string, TabTranscript>;
+  /** `session/newResult` promised this exact session's replay; its last line is not authoritative until replayEnd. */
+  warmReplaySessionId?: string;
+  pendingMessageAction?: string;
+  /** A successful stop acknowledgement may precede turnEnd. Do not offer a second stop for that turn. */
+  cancellingPromptId?: string;
   /** The pending request when it starts a new conversation (session/new: /new, New conversation), not a tab or saved-conversation switch. */
   newConversationRequest: string | undefined;
   permissions: PendingPermission[];
@@ -291,7 +313,6 @@ export interface AppState {
   editorFollow: EditorFollowState | null;
   /** Latest workspace/basketTokens (what the next message adds: editor context, attachment list; an estimate). */
   basketTokens: BasketTokens | null;
-  activeRules: ActiveRule[];
   /** Chosen destination for the next message (cleared only after successful delivery). */
   selectedTarget?: SendTarget;
   /** The chat tabs (host `conversation/tabsState`); kept across a conversation change, which the host follows with a new one. */
@@ -313,8 +334,9 @@ export const initialState: AppState = {
   bridge: { state: 'starting', since: 0 },
   session: null,
   items: [],
+  relayApprovals: [],
   composer: emptyComposer,
-  composerTab: 'main',
+  composerTab: '',
   drafts: {},
   pendingSends: [],
   pendingQueued: [],
@@ -344,7 +366,6 @@ export const initialState: AppState = {
   permissionModeReply: null,
   editorFollow: null,
   basketTokens: null,
-  activeRules: [],
   selectedTarget: undefined,
   tabs: null,
   queue: { items: [], paused: false },
@@ -361,7 +382,8 @@ export interface Stamped {
 
 export type Action =
   | { type: 'host'; batch: Stamped[] }
-  | { type: 'userSend'; id: string; text: string; attachments?: WorkspaceFile[]; requestFiles?: WorkspaceFile[]; clearDraft?: boolean; target?: SendTarget; preserveDraftTarget?: boolean; queued?: boolean }
+  | { type: 'messageActionRequested'; requestId: string; cancelPromptId?: string }
+  | { type: 'userSend'; id: string; at?: number; text: string; attachments?: WorkspaceFile[]; requestFiles?: WorkspaceFile[]; clearDraft?: boolean; target?: SendTarget; preserveDraftTarget?: boolean; queued?: boolean }
   | { type: 'queueSendUnconfirmed'; id: string }
   | { type: 'recoverQueueSend'; id: string }
   | { type: 'composerEdit'; text: string; caret: number; selectionEnd: number }
@@ -379,7 +401,11 @@ export type Action =
   | { type: 'attachmentRemove'; fullPath: string }
   | { type: 'dialogDraft'; requestId: string; text: string }
   /** session/new (`fresh`), a tab switch or a saved conversation was posted: wait for the host's `session/newResult` before touching the transcript. */
-  | { type: 'newSessionRequested'; requestId: string; fresh?: boolean }
+  | { type: 'newSessionRequested'; requestId: string; fresh?: boolean; activate?: string | null }
+  | { type: 'chooseTab'; requestId: string; target: string | null }
+  | { type: 'abandonTab'; requestId: string }
+  | { type: 'editTabDraft'; sessionId: string; text: string }
+  | { type: 'deliverDefaultPrefill' }
   /** A notice created by the page itself (nothing reached the host). */
   | { type: 'localNotice'; level: Level; message: string }
   | { type: 'permissionAnswered'; requestId: string; outcome: RequestOutcome; at: number }
@@ -431,7 +457,7 @@ function replaceAt(items: TranscriptItem[], index: number, item: TranscriptItem)
   return next;
 }
 
-const RELAY_STATUSES: readonly RelayStatus[] = ['sending', 'delivered', 'working', 'waiting', 'done', 'failed', 'stopped', 'unknown'];
+const RELAY_STATUSES: readonly RelayStatus[] = ['sending', 'delivered', 'working', 'waiting', 'approval', 'done', 'failed', 'stopped', 'unknown'];
 const relayStatusOf = (value: unknown): RelayStatus | undefined => RELAY_STATUSES.find(status => status === value);
 /** A relayed message that ended (or whose end was never recorded) changes no more. */
 export const relayEnded = (status: RelayStatus): boolean => status === 'done' || status === 'failed' || status === 'stopped' || status === 'unknown';
@@ -439,6 +465,22 @@ function relayTargetOf(value: unknown): SendTarget | undefined {
   if (!value || typeof value !== 'object' || !('kind' in value) || !('id' in value)) return undefined;
   const { kind, id } = value;
   return (kind === 'agent' || kind === 'team') && typeof id === 'string' && id ? { kind, id } : undefined;
+}
+
+function relayDetail(status: RelayStatus, detail: unknown): string | undefined {
+  if (typeof detail !== 'string' || !detail) return undefined;
+  // Approval detail is a tool identifier, never permission arguments, notes, or a path.
+  return status !== 'approval' || /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(detail) ? detail : undefined;
+}
+
+function updateRelayApprovals(current: RelayApproval[], relay: NonNullable<UserItem['relay']>, target?: SendTarget, approvalId?: string): RelayApproval[] {
+  const index = current.findIndex(entry => entry.relayId === relay.id);
+  if (relay.status !== 'approval' || !relay.sessionId || !target || typeof approvalId !== 'string' || !approvalId)
+    return index < 0 ? current : current.filter(entry => entry.relayId !== relay.id);
+  const previous = current[index];
+  if (previous?.sessionId === relay.sessionId && previous.approvalId === approvalId && previous.target.kind === target.kind && previous.target.id === target.id) return current;
+  const entry = { relayId: relay.id, sessionId: relay.sessionId, approvalId, target };
+  return index < 0 ? [...current, entry] : current.map((old, i) => i === index ? entry : old);
 }
 
 /** Index of the last item matching, searching from the end (streaming targets are near the tail). */
@@ -465,10 +507,11 @@ const findUnfinishedTool = (items: TranscriptItem[], toolCallId: string): number
 const findUserByPrompt = (items: TranscriptItem[], promptId: string): number =>
   findLastIndex(items, (it) => it.kind === 'user' && it.promptId === promptId);
 
-const newAssistant = (key: string, messageId: string): AssistantItem => ({
+const newAssistant = (key: string, messageId: string, promptId?: string): AssistantItem => ({
   kind: 'assistant',
   key,
   messageId,
+  promptId,
   text: '',
   thinking: '',
   done: false,
@@ -507,12 +550,9 @@ function withItem(state: AppState, build: (key: string) => TranscriptItem, items
   return { ...state, items: [...items, build(`n:${state.seq}`)], seq: state.seq + 1 };
 }
 
-function tabKey(partner: ConversationPartner | undefined): string {
-  return partner && partner.kind !== 'main' ? `${partner.kind}:${partner.id ?? ''}` : 'main';
-}
-
 /** The input of chat tab `key`: the draft on screen stays with its own tab, `key`'s comes back (empty the first time). */
 function draftFor(state: AppState, key: string): AppState {
+  if (!state.composerTab) return { ...state, composerTab: key };
   if (key === state.composerTab) return state;
   const drafts = { ...state.drafts };
   const leaving: ComposerState = { ...state.composer, mention: null, pickerRequestId: undefined, composing: false };
@@ -523,19 +563,68 @@ function draftFor(state: AppState, key: string): AppState {
   return { ...state, composer, composerTab: key, drafts, dictation: null, dictationReply: null };
 }
 
+/** Save by confirmed workspace/session (not partner or tab position). Reuse the reducer's immutable item array. */
+function rememberTab(state: AppState): AppState {
+  const id = state.session?.sessionId;
+  if (!id || state.tabActivation || state.warmReplaySessionId || state.replaying || state.tabs?.sessionId !== id || !sameRoot(state.tabs.root, state.session?.workingDirectory)) return state;
+  const warmTabs = new Map(state.warmTabs);
+  warmTabs.set(id, { items: state.items, truncated: state.replayTruncated, title: state.session?.sessionName || state.firstQuestionTitle });
+  return { ...state, warmTabs };
+}
+
 /** Tab metadata can precede session/info; do not put its draft in the previous conversation while that snapshot is in flight. */
 function draftForTabs(state: AppState): AppState {
   const tabs = state.tabs;
   if (!tabs || (state.session?.sessionId && tabs.sessionId !== state.session.sessionId) ||
     (state.session?.workingDirectory && !sameRoot(tabs.root, state.session.workingDirectory))) return state;
-  const key = tabKey(tabs.partner);
+  if (!tabs.sessionId) return state;
+  const key = tabs.sessionId;
   const next = draftFor(state, key);
-  const open = new Set(['main', key, ...(tabs.tabs ?? []).map(tab => tabKey(tab.partner))]);
-  const closed = Object.keys(next.drafts).filter(key => !open.has(key));
-  if (closed.length === 0) return next;
-  const drafts = { ...next.drafts };
-  for (const key of closed) delete drafts[key];
-  return { ...next, drafts };
+  const open = new Set([tabs.main, key, ...(tabs.tabs ?? []).map(tab => tab.sessionId)]);
+  let drafts = next.drafts;
+  let prunedTabs: Map<string, TabTranscript> | undefined;
+  for (const key of Object.keys(drafts)) if (!open.has(key)) {
+    if (drafts === next.drafts) drafts = { ...drafts };
+    delete drafts[key];
+  }
+  if (next.warmTabs) for (const id of next.warmTabs.keys()) if (!open.has(id))
+    (prunedTabs ??= new Map(next.warmTabs)).delete(id);
+  return drafts === next.drafts && !prunedTabs ? next : { ...next, drafts, warmTabs: prunedTabs ?? next.warmTabs };
+}
+
+/** Undefined while the tabs and session snapshots describe different conversations. A general sibling is not Default. */
+export function defaultTabShown(state: AppState): boolean | undefined {
+  const { tabs, session } = state;
+  if (!tabs) return true;
+  if (session && (tabs.sessionId !== session.sessionId || (session.workingDirectory && !sameRoot(tabs.root, session.workingDirectory)))) return undefined;
+  return tabs.partner.kind === 'main' && (tabs.main ? tabs.main === tabs.sessionId : !tabs.tabs.some(tab => tab.sessionId === tabs.sessionId));
+}
+
+/** A result can precede the tabs and session snapshots (in either order). Do not enable actions on the departed
+ * conversation or post the next activation based on its old roster. A restored tab may have a new session id. */
+function settleTabActivation(state: AppState): AppState {
+  const move = state.tabActivation;
+  if (!move || move.stage === 'pending') return state;
+  const tabs = state.tabs;
+  const id = state.session?.sessionId;
+  if (move.stage === 'completed') {
+    if (!id || id === move.from || !tabs || tabs.sessionId !== id || !sameRoot(tabs.root, state.session?.workingDirectory)) return state;
+    if (state.warmReplaySessionId ? id !== state.warmReplaySessionId : move.posted === null
+      ? defaultTabShown(state) !== true : id !== move.posted && tabs.tabs.some(row => row.sessionId === move.posted)) return state;
+  }
+  if (state.session?.recoveryStatus === 'restoring') return state;
+  const target = move.desired;
+  if (target !== move.posted && tabs && (target === null
+    ? defaultTabShown(state) === false
+    : target !== id && tabs.tabs.some(tab => tab.sessionId === target))) {
+    return move.stage === 'next' ? state : { ...state, tabActivation: { ...move, stage: 'next' } };
+  }
+  return { ...state, tabActivation: undefined };
+}
+
+function publishPrefill(state: AppState, payload: ComposerPrefill): AppState {
+  return { ...state, prefill: { payload, seq: (state.prefill?.seq ?? 0) + 1 },
+    selectedTarget: payload.requestFiles?.length ? state.selectedTarget : payload.target ?? state.selectedTarget };
 }
 
 /**
@@ -546,8 +635,10 @@ function draftForTabs(state: AppState): AppState {
 function clearedForNewSession(state: AppState, fresh: boolean): AppState {
   return {
     ...state,
-    composer: fresh ? { ...state.composer, attachments: [], fileError: undefined } : state.composer,
+    composer: fresh && !state.tabs ? { ...state.composer, attachments: [], fileError: undefined } : state.composer,
     items: [],
+    relayApprovals: [],
+    firstQuestionTitle: undefined,
     pendingSends: [],
     pendingQueued: [],
     sendError: undefined,
@@ -555,10 +646,10 @@ function clearedForNewSession(state: AppState, fresh: boolean): AppState {
     replayTruncated: false,
     phase: 'idle',
     activePromptId: undefined,
+    cancellingPromptId: undefined,
     selectedTarget: undefined,
     dictation: null,
     dictationReply: null,
-    activeRules: [],
     permissions: [],
     dialogs: [],
     permissionDone: 0,
@@ -570,15 +661,25 @@ function clearedForNewSession(state: AppState, fresh: boolean): AppState {
 
 function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
   switch (msg.type) {
+    case 'chat/relayApprovalReply': // Live request bodies are consumed only by their mounted permission card.
     case 'composer/prediction': return state;
-    case 'rules/active': {
-      const payload = msg.payload;
-      if (payload.sessionId && state.session?.sessionId && payload.sessionId !== state.session.sessionId) return state;
-      if (!Array.isArray(payload.rules)) return state;
-      return { ...state, activeRules: payload.rules.filter(rule => rule && typeof rule.name === 'string' && typeof rule.file === 'string')
-        .map(rule => ({ name: rule.name, file: rule.file, always: rule.always === true, globs: Array.isArray(rule.globs) ? rule.globs.filter(glob => typeof glob === 'string') : [] })) };
-    }
     case 'conversation/tabsState': return draftForTabs({ ...state, tabs: msg.payload });
+    case 'chat/messageTarget': {
+      const target = msg.payload;
+      if (!target.sessionId || target.sessionId !== state.session?.sessionId || !target.bubbleId
+        || (target.role !== 'user' && target.role !== 'assistant')) return state;
+      const index = findLastIndex(state.items, it => it.kind === 'sessionReset' || (it.kind === target.role
+        && (it.kind === 'user' ? it.promptId : it.messageId) === target.bubbleId));
+      const item = state.items[index];
+      if (item?.kind !== target.role || (item.kind === 'user' && item.withdrawn)) return state;
+      return { ...state, items: replaceAt(state.items, index, { ...item, actionTarget: target }) };
+    }
+    case 'chat/messageActionResult': {
+      const { requestId, ok, error } = msg.payload;
+      if (!requestId || requestId !== state.pendingMessageAction) return state;
+      const next = { ...state, pendingMessageAction: undefined, cancellingPromptId: ok ? state.cancellingPromptId : undefined };
+      return ok ? next : withItem(next, key => ({ kind: 'notice', key, level: 'error', message: error || makeTranslate(state.locale)('bubble.failed') }));
+    }
     case 'chat/queueState': return { ...state, queue: msg.payload };
     case 'agents/historyState': return { ...state, agentHistory: msg.payload };
     case 'conversation/tabReply':
@@ -590,7 +691,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       return { ...state, pendingSends, pendingQueued: state.pendingQueued.filter(item => item.clientMessageId !== id), items: state.items.filter(item => item.kind !== 'user' || item.clientMessageId !== id), phase: state.phase === 'sending' && !pendingSends.length ? 'idle' : state.phase };
     }
     case 'session/historyState':
-      return msg.payload.error && msg.payload.requestId != null && msg.payload.requestId === state.pendingNewSession
+      return !state.tabActivation && msg.payload.error && msg.payload.requestId != null && msg.payload.requestId === state.pendingNewSession
         ? { ...state, pendingNewSession: undefined, newConversationRequest: undefined } : state;
     case 'tools/state': case 'tools/reply': case 'skills/state': case 'skills/reply': case 'mcp/state': case 'mcp/reply': case 'catalog/state': case 'catalog/reply': case 'rules/state': case 'rules/reply':
     case 'workflows/state': case 'workflows/reply': case 'hooks/state': case 'hooks/reply':
@@ -629,11 +730,12 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
     case 'engine/info':
       return { ...state, engine: msg.payload };
     case 'composer/prefill': {
-      // A target (the editor menu's "to agent or team") becomes the one-message send target; App shows the main conversation for it.
       const payload = boundedPrefill(msg.payload);
-      const scoped = !!payload.requestFiles?.length;
-      const base = !scoped && (payload.send || payload.target || payload.pickTarget) ? draftFor(state, 'main') : state;
-      return { ...base, prefill: { payload, seq: (state.prefill?.seq ?? 0) + 1 }, selectedTarget: scoped ? state.selectedTarget : payload.target ?? state.selectedTarget };
+      if (!payload.requestFiles?.length && (payload.send || payload.target || payload.pickTarget) && (state.defaultPrefills?.length ||
+        state.tabActivation || state.warmReplaySessionId || state.pendingNewSession || state.pendingMessageAction || defaultTabShown(state) !== true)) {
+        return { ...state, defaultPrefills: [...(state.defaultPrefills ?? []), payload] };
+      }
+      return publishPrefill(state, payload);
     }
     case 'knowledge/draft': {
       const payload = boundedKnowledgeDraft(msg.payload);
@@ -657,7 +759,6 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
 
     case 'bridge/state': {
       const bridge = { ...msg.payload, since: at };
-      if (bridge.state !== state.bridge.state) state = { ...state, activeRules: [] };
       // A new connection starts without any open turn (the previous one's end was reported before the process went away).
       if (bridge.state === 'running') {
         return { ...state, bridge, activePromptId: state.phase === 'idle' ? undefined : state.activePromptId };
@@ -669,10 +770,15 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
         ...state,
         bridge,
         phase: 'idle',
+        relayApprovals: [],
         pendingSends: [],
         pendingQueued: state.pendingQueued.map(item => item.failed ? item : { ...item, failed: { code: 'queue_unconfirmed', message: makeTranslate(state.locale)('queue.unconfirmed'), retryable: false } }),
         composer: { ...state.composer, mention: null, pickerRequestId: undefined, composing: false },
         pendingNewSession: undefined,
+        tabActivation: undefined,
+        warmTabs: undefined, warmReplaySessionId: undefined,
+        pendingMessageAction: undefined,
+        cancellingPromptId: undefined,
         newConversationRequest: undefined,
         dictation: state.dictation ? { ...state.dictation, state: 'idle' } : null,
         dictationReply: null,
@@ -703,17 +809,20 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       const before = state.session?.sessionId;
       const workspaceChanged = state.session?.workingDirectory !== undefined && session.workingDirectory !== undefined
         && !sameRoot(state.session.workingDirectory, session.workingDirectory);
-      if (workspaceChanged) state = { ...clearedForNewSession(state, false), composer: emptyComposer, composerTab: 'main', drafts: {},
+      if (workspaceChanged) state = { ...clearedForNewSession(state, false), composer: emptyComposer, composerTab: '', drafts: {}, warmTabs: undefined, warmReplaySessionId: undefined,
         tabs: state.tabs && sameRoot(state.tabs.root, session.workingDirectory) ? state.tabs : null,
         queue: { items: [], paused: false }, agentHistory: { entries: [], truncated: false }, conversationReplies: [],
-        pendingNewSession: undefined, newConversationRequest: undefined, btw: null, basketTokens: null };
+        pendingMessageAction: undefined,
+        pendingNewSession: undefined, newConversationRequest: undefined, tabActivation: undefined, defaultPrefills: undefined, btw: null, basketTokens: null };
       const restarted = before !== undefined && session.sessionId !== undefined && before !== session.sessionId;
       // isStreaming is read through isBusy(); it is never latched into `phase`.
       // A side question belongs to its conversation: omp cancels it on a session change, so the panel closes.
-      let next: AppState = { ...state, session, activeRules: restarted || workspaceChanged ? [] : state.activeRules,
+      let next: AppState = { ...state, session,
+        relayApprovals: before === session.sessionId ? state.relayApprovals : [],
+        firstQuestionTitle: before === session.sessionId ? state.firstQuestionTitle : undefined,
         selectedTarget: restarted ? undefined : state.selectedTarget, sendError: restarted ? undefined : state.sendError, btw: restarted ? null : state.btw,
         dictation: restarted ? null : state.dictation, dictationReply: restarted ? null : state.dictationReply };
-      if (before !== session.sessionId || workspaceChanged) next = draftForTabs(next);
+      if ((before !== session.sessionId || workspaceChanged) && session.sessionId) next = draftForTabs(draftFor(next, session.sessionId));
       // omp continues in another session (restart, `/new`): mark the boundary, what is above is not part of its context.
       if (restarted && state.items.length > 0 && state.items[state.items.length - 1]!.kind !== 'sessionReset') {
         return withItem(next, (key) => ({ kind: 'sessionReset', key }));
@@ -722,7 +831,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
     }
 
     case 'chat/replayBegin':
-      return { ...state, items: [], phase: 'idle', activePromptId: undefined, replaying: true, replayTruncated: msg.payload.truncated === true };
+      return { ...state, items: [], relayApprovals: [], phase: 'idle', activePromptId: undefined, replaying: true, replayTruncated: msg.payload.truncated === true };
 
     case 'chat/replayEnd': {
       // The host may not have accepted a just-posted send when it took the replay snapshot. Put only still-unmatched
@@ -732,6 +841,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
         ...state,
         items: missing.length > 0 ? [...state.items, ...missing] : state.items,
         replaying: false,
+        warmReplaySessionId: state.replaying && state.session?.sessionId === state.warmReplaySessionId ? undefined : state.warmReplaySessionId,
         replayRevision: state.replayRevision + 1,
         phase: state.activePromptId !== undefined ? 'running' : state.pendingSends.length > 0 ? 'sending' : 'idle',
       };
@@ -752,13 +862,14 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       const item = state.items[index];
       if (item?.kind === 'user') {
         // Normal live flow: retain the optimistic bubble exactly, including its page-recorded destination.
-        next = { ...next, items: replaceAt(next.items, index, { ...item, target: item.target ?? target, editorContext, promptId, failed: undefined }) };
+        next = { ...next, items: replaceAt(next.items, index, { ...item, timestamp: msg.payload.timestamp ?? item.timestamp, target: item.target ?? target, editorContext, promptId, failed: undefined }) };
       } else {
         const pending = [...state.pendingSends, ...state.pendingQueued].find((entry) => entry.clientMessageId === clientMessageId);
-        if (pending) next = { ...next, items: [...next.items, { ...pending, editorContext, promptId, failed: undefined }] };
+        if (pending) next = { ...next, items: [...next.items, { ...pending, timestamp: msg.payload.timestamp ?? pending.timestamp, editorContext, promptId, failed: undefined }] };
         else if (typeof text === 'string' || attachments?.length) {
           next = withItem(next, (key) => ({
             kind: 'user', key, clientMessageId: clientMessageId ?? promptId, promptId, text: text ?? '', target, editorContext,
+            timestamp: msg.payload.timestamp,
             attachments: attachments?.filter((entry) => typeof entry?.path === 'string').map((entry) => fileFromAttachment(entry.path)),
             requestFiles: requestFiles?.map(entry => fileFromAttachment(entry.path)),
           }));
@@ -768,6 +879,10 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       const pendingSends = next.pendingSends.filter((entry) => entry.clientMessageId !== clientMessageId);
       // A busy-rejected second prompt never takes over the turn represented by the first prompt.
       if (next.activePromptId !== undefined && next.activePromptId !== promptId) return { ...next, pendingSends };
+      if (!next.firstQuestionTitle && !next.replayTruncated && next.session?.sessionId) {
+        const prompt = item?.kind === 'user' ? item.text : text;
+        next.firstQuestionTitle = prompt?.trim().replace(/[\s\x00-\x1f\x7f]+/g, ' ').slice(0, 120) || undefined;
+      }
       return { ...next, pendingSends, phase: 'running', activePromptId: promptId };
     }
 
@@ -778,16 +893,27 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       const index = findLastIndex(state.items, item => item.kind === 'user' && item.clientMessageId === clientMessageId);
       const pending = [...state.pendingSends, ...state.pendingQueued].find(item => item.clientMessageId === clientMessageId);
       const accepted: UserItem = index >= 0 && state.items[index]?.kind === 'user'
-        ? { ...state.items[index] as UserItem, promptId: messageId, target, editorContext, subagentAccepted: true, failed: undefined }
+        ? { ...state.items[index] as UserItem, timestamp: msg.payload.timestamp ?? (state.items[index] as UserItem).timestamp, promptId: messageId, target, editorContext, subagentAccepted: true, failed: undefined }
         : { ...(pending ?? { kind: 'user', key: `u:${messageId}`, clientMessageId: clientMessageId ?? messageId, text, target,
           attachments: attachments?.filter(entry => typeof entry?.path === 'string').map(entry => fileFromAttachment(entry.path)),
           requestFiles: requestFiles?.map(entry => fileFromAttachment(entry.path)) }),
-          promptId: messageId, target, editorContext, subagentAccepted: true, failed: undefined };
+          timestamp: msg.payload.timestamp ?? pending?.timestamp, promptId: messageId, target, editorContext, subagentAccepted: true, failed: undefined };
       const pendingSends = state.pendingSends.filter(item => item.clientMessageId !== clientMessageId);
       const pendingQueued = state.pendingQueued.filter(item => item.clientMessageId !== clientMessageId);
       return { ...state, items: index >= 0 ? replaceAt(state.items, index, accepted) : [...state.items, accepted],
         pendingSends, pendingQueued,
         phase: state.activePromptId !== undefined ? state.phase : pendingSends.length > 0 ? 'sending' : 'idle' };
+    }
+
+    case 'chat/teamMessage': {
+      const { id, teamId, from, to, text, fromRole, toRole, messageKind, timestamp } = msg.payload;
+      if (typeof id !== 'string' || !id || typeof teamId !== 'string' || !teamId ||
+        typeof from !== 'string' || !from || typeof to !== 'string' || !to || typeof text !== 'string' || !text.trim()) return state;
+      const key = `team:${id}`;
+      if (state.items.some(item => item.key === key)) return state;
+      return { ...state, items: [...state.items, { kind: 'teamMessage', key, id, teamId, from, to, text,
+        messageKind: messageKind === 'result' ? 'result' : undefined, timestamp: typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : undefined,
+        fromRole: typeof fromRole === 'string' ? fromRole : undefined, toRole: typeof toRole === 'string' ? toRole : undefined }] };
     }
 
     case 'chat/relaySent': {
@@ -801,23 +927,25 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
         attachments: attachments?.filter(entry => typeof entry?.path === 'string').map(entry => fileFromAttachment(entry.path)),
         requestFiles: requestFiles?.map(entry => fileFromAttachment(entry.path)) };
       // Its own id as promptId: never dimmed as pending and never matched by a turn's end. This conversation started no turn for it.
-      const sent: UserItem = { ...base, promptId: relayId, target, failed: undefined,
-        relay: { id: relayId, status, ...(typeof detail === 'string' && detail ? { detail } : {}), ...(typeof sessionId === 'string' && sessionId ? { sessionId } : {}) } };
+      const relay = { id: relayId, status, detail: relayDetail(status, detail), sessionId: typeof sessionId === 'string' && sessionId ? sessionId : undefined };
+      const sent: UserItem = { ...base, timestamp: msg.payload.timestamp ?? base.timestamp, promptId: relayId, target, failed: undefined, relay };
       const pendingSends = state.pendingSends.filter(item => item.clientMessageId !== clientMessageId);
       const pendingQueued = state.pendingQueued.filter(item => item.clientMessageId !== clientMessageId);
       return { ...state, items: index >= 0 ? replaceAt(state.items, index, sent) : [...state.items, sent], pendingSends, pendingQueued,
+        relayApprovals: updateRelayApprovals(state.relayApprovals, relay, target, msg.payload.approvalId),
         phase: state.activePromptId !== undefined ? state.phase : pendingSends.length > 0 ? 'sending' : 'idle' };
     }
 
     case 'chat/relayStatus': {
       const status = relayStatusOf(msg.payload?.status);
-      const index = findLastIndex(state.items, item => item.kind === 'user' && item.relay?.id === msg.payload?.relayId);
-      const item = index >= 0 ? state.items[index] as UserItem : undefined;
+      const index = findLastIndex(state.items, item => item.kind === 'sessionReset' || (item.kind === 'user' && item.relay?.id === msg.payload?.relayId));
+      const item = state.items[index];
       // An outcome is final: a state that arrives late never reopens it.
-      if (!status || !item?.relay || relayEnded(item.relay.status) || relayEnded(status)) return state;
+      if (!status || item?.kind !== 'user' || !item.relay || relayEnded(item.relay.status)) return state;
       const { detail, sessionId } = msg.payload;
-      return { ...state, items: replaceAt(state.items, index, { ...item, relay: { id: item.relay.id, status, ...(typeof detail === 'string' && detail ? { detail } : {}),
-        ...(typeof sessionId === 'string' && sessionId ? { sessionId } : item.relay.sessionId ? { sessionId: item.relay.sessionId } : {}) } }) };
+      const relay = { id: item.relay.id, status, detail: relayDetail(status, detail), sessionId: typeof sessionId === 'string' && sessionId ? sessionId : item.relay.sessionId };
+      return { ...state, items: replaceAt(state.items, index, { ...item, relay }), relayApprovals: updateRelayApprovals(state.relayApprovals, relay, item.target,
+        typeof sessionId === 'string' && sessionId ? msg.payload.approvalId : undefined) };
     }
 
     case 'chat/relayResult': {
@@ -827,7 +955,8 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       const session = typeof sessionId === 'string' && sessionId ? sessionId : undefined;
       const index = findLastIndex(state.items, item => item.kind === 'user' && item.relay?.id === relayId);
       const bubble = index >= 0 ? state.items[index] as UserItem : undefined;
-      const next = bubble?.relay ? { ...state, items: replaceAt(state.items, index, { ...bubble, relay: { id: relayId, status, ...(session ?? bubble.relay.sessionId ? { sessionId: session ?? bubble.relay.sessionId } : {}) } }) } : state;
+      const relay = bubble?.relay && { id: relayId, status, sessionId: session ?? bubble.relay.sessionId };
+      const next = bubble && relay ? { ...state, items: replaceAt(state.items, index, { ...bubble, relay }), relayApprovals: updateRelayApprovals(state.relayApprovals, relay) } : state;
       // One entry per delivery, where the outcome arrived.
       if (state.items.some(item => item.kind === 'relayResult' && item.relayId === relayId)) return next;
       return withItem(next, (key) => ({ kind: 'relayResult', key, relayId, target, status, ...(typeof text === 'string' && text.trim() ? { text } : {}),
@@ -843,6 +972,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       const steered = clientMessageId ? { ...state, pendingQueued: state.pendingQueued.filter(item => item.clientMessageId !== clientMessageId), pendingSends: state.pendingSends.filter(item => item.clientMessageId !== clientMessageId) } : state;
       return withItem(steered, (key) => ({
         kind: 'user', key, clientMessageId: clientMessageId ?? steerId, promptId: steerId, text, editorContext, steered: true,
+        timestamp: msg.payload.timestamp ?? pending?.timestamp,
         attachments: attachments?.filter((entry) => typeof entry?.path === 'string').map((entry) => fileFromAttachment(entry.path)),
         requestFiles: requestFiles?.map(entry => fileFromAttachment(entry.path)) ?? pending?.requestFiles,
       }));
@@ -851,7 +981,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
     case 'chat/steerWithdrawn': {
       const ids = Array.isArray(msg.payload?.steerIds) ? new Set(msg.payload.steerIds.filter((id): id is string => typeof id === 'string')) : undefined;
       if (!ids?.size || !state.items.some(item => item.kind === 'user' && item.steered && item.promptId !== undefined && ids.has(item.promptId))) return state;
-      return { ...state, items: state.items.map(item => item.kind === 'user' && item.steered && item.promptId !== undefined && ids.has(item.promptId) ? { ...item, withdrawn: true } : item) };
+      return { ...state, items: state.items.map(item => item.kind === 'user' && item.steered && item.promptId !== undefined && ids.has(item.promptId) ? { ...item, withdrawn: true, actionTarget: undefined } : item) };
     }
 
     case 'btw/reply': {
@@ -893,7 +1023,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
     case 'chat/assistantStart': {
       const { messageId } = msg.payload;
       if (!messageId || findOpenAssistant(state.items, messageId) >= 0) return state;
-      return withItem(state, (key) => newAssistant(key, messageId));
+      return withItem(state, (key) => ({ ...newAssistant(key, messageId, state.activePromptId), timestamp: msg.payload.timestamp }));
     }
 
     case 'chat/assistantDelta': {
@@ -903,7 +1033,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       let index = findOpenAssistant(current.items, messageId);
       if (index < 0) {
         // A delta without a preceding assistantStart opens the message implicitly.
-        current = withItem(current, (key) => newAssistant(key, messageId));
+        current = withItem(current, (key) => newAssistant(key, messageId, state.activePromptId));
         index = current.items.length - 1;
       }
       const item = current.items[index] as AssistantItem;
@@ -944,11 +1074,11 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
     }
 
     case 'chat/assistantEnd': {
-      const { messageId, stopReason, errorMessage } = msg.payload;
+      const { messageId, stopReason, errorMessage, outputTokens, generationDurationMs } = msg.payload;
       if (!messageId) return state;
       const index = findOpenAssistant(state.items, messageId);
       if (index < 0) {
-        if (!errorMessage) return state;
+        if (!errorMessage && outputTokens === undefined && generationDurationMs === undefined) return state;
         // The bubble was already finalized (turn end / bridge state came first): attach the error to it instead of adding an
         // empty bubble that carries only the error.
         const last = findLastIndex(state.items, (it) => it.kind === 'assistant' && it.messageId === messageId);
@@ -956,19 +1086,21 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
           const prev = state.items[last] as AssistantItem;
           const patched: AssistantItem = {
             ...prev,
+            outputTokens: outputTokens ?? prev.outputTokens,
+            generationDurationMs: generationDurationMs ?? prev.generationDurationMs,
             stopReason: stopReason ?? prev.stopReason,
             errorMessage: prev.errorMessage ?? errorMessage,
           };
           return { ...state, items: replaceAt(state.items, last, patched) };
         }
-        return withItem(state, (key) => ({ ...newAssistant(key, messageId), done: true, stopReason, errorMessage }));
+        return errorMessage ? withItem(state, (key) => ({ ...newAssistant(key, messageId, state.activePromptId), done: true, stopReason, errorMessage, outputTokens, generationDurationMs })) : state;
       }
       const item = state.items[index] as AssistantItem;
       // A message that only carried tool calls has nothing to show: drop the empty shell.
       if (!item.text && !item.thinking && !errorMessage) {
         return { ...state, items: state.items.filter((_, i) => i !== index) };
       }
-      return { ...state, items: replaceAt(state.items, index, { ...item, done: true, stopReason, errorMessage }) };
+      return { ...state, items: replaceAt(state.items, index, { ...item, done: true, stopReason, errorMessage, outputTokens, generationDurationMs }) };
     }
 
     case 'chat/toolStart': {
@@ -1046,7 +1178,10 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       // A prompt the host rejected as busy never ran: what is in flight belongs to the agent run that made it answer "busy".
       const rejected = status === 'error' && error?.code === 'busy';
       const items = rejected ? state.items : finalizeInFlight(state.items);
-      let ended: AppState = { ...state, items, phase: !state.replaying && state.pendingSends.length > 0 ? 'sending' : 'idle', activePromptId: undefined };
+      let ended: AppState = { ...state, items, phase: !state.replaying && state.pendingSends.length > 0 ? 'sending' : 'idle', activePromptId: undefined, cancellingPromptId: undefined };
+      if (status === 'completed' && owner === promptId && own >= 0 && state.session?.hasPendingAsyncWork === false && !state.permissions.length && !state.dialogs.length) {
+        ended.items = replaceAt(ended.items, own, { ...(ended.items[own] as UserItem), settled: true });
+      }
       if (status === 'error') {
         const info: UiErrorInfo = error ?? { code: 'error', message: '', retryable: false };
         // "Retry" resends the message of the turn that failed, not whatever the newest user message is.
@@ -1067,9 +1202,13 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
           ended.items,
         );
       }
-      if (status === 'aborted') ended = withItem(ended, (key) => ({ kind: 'aborted', key }));
-      return !rejected && benchmark && !ended.items.some(item => item.kind === 'benchmark' && item.promptId === promptId)
-        ? withItem(ended, (key) => ({ kind: 'benchmark', key, promptId, benchmark })) : ended;
+      if (status === 'aborted') ended = withItem(ended, (key) => ({ kind: 'aborted', key, promptId }));
+      if (!rejected && benchmark && Number.isFinite(benchmark.durationMs) && benchmark.durationMs >= 0) {
+        const index = findLastIndex(ended.items, it => it.kind === 'assistant' && it.promptId === promptId);
+        const answer = ended.items[index];
+        if (answer?.kind === 'assistant') return { ...ended, items: replaceAt(ended.items, index, { ...answer, turnBenchmark: benchmark }) };
+      }
+      return ended;
     }
 
     case 'chat/notice':
@@ -1131,6 +1270,10 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
     case 'dictation/reply':
       return { ...state, dictationReply: msg.payload };
 
+    case 'chat/questionsResult':
+      // host/hello publishes the durable preference to every connected composer.
+      return state;
+
     case 'permission/modeResult':
       return { ...state, permissionModeReply: msg.payload };
 
@@ -1144,10 +1287,13 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       // apply the actual session change, but it cannot acknowledge a differently correlated pending request.
       if (requestId != null && requestId !== state.pendingNewSession) return state;
       const pendingNewSession = requestId != null ? undefined : state.pendingNewSession;
+      if (requestId != null && state.tabActivation?.requestId === requestId)
+        state = { ...state, tabActivation: { ...state.tabActivation, stage: status === 'completed' ? 'completed' : 'failed' } };
       // The matched request (or a host command with no id) replaced the session: the old transcript is no longer context.
       if (status === 'completed') {
-        const fresh = requestId == null || requestId === state.newConversationRequest;
-        return { ...clearedForNewSession(state, fresh), pendingNewSession, newConversationRequest: requestId != null ? undefined : state.newConversationRequest };
+        const fresh = requestId == null ? !state.pendingMessageAction : requestId === state.newConversationRequest;
+        return { ...clearedForNewSession(state, fresh), pendingNewSession, warmReplaySessionId: msg.payload.replaySessionId || undefined,
+          newConversationRequest: requestId != null ? undefined : state.newConversationRequest };
       }
       // Failed / cancelled: nothing changed on the omp side, so the conversation stays as it is; tell the user why.
       const t = makeTranslate(state.locale);
@@ -1190,10 +1336,13 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
         // that is really still running shows through session/info.isStreaming).
         next = {
           ...next,
+          pendingMessageAction: undefined, tabActivation: undefined, warmTabs: undefined, warmReplaySessionId: undefined,
+          cancellingPromptId: undefined,
           phase: 'idle',
           activePromptId: undefined,
           pendingSends: [],
           items: finalizeInFlight(next.items),
+          relayApprovals: [],
           permissions: [],
           dialogs: [],
           permissionDone: 0,
@@ -1245,10 +1394,10 @@ function boundedKnowledgeDraft(payload: KnowledgeDraft): KnowledgeDraft | null {
 export function reducer(state: AppState, action: Action): AppState {
   switch (action.type) {
     case 'host':
-      return action.batch.reduce((s, { msg, at }) => applyHost(s, msg, at), state);
+      return settleTabActivation(action.batch.reduce((s, { msg, at }) => applyHost(s, msg, at), state));
 
     case 'userSend': {
-      const item: UserItem = { kind: 'user', key: `u:${action.id}`, clientMessageId: action.id, text: action.text, target: action.target, attachments: action.attachments?.slice(), requestFiles: action.requestFiles?.slice() };
+      const item: UserItem = { kind: 'user', key: `u:${action.id}`, clientMessageId: action.id, timestamp: action.at, text: action.text, target: action.target, attachments: action.attachments?.slice(), requestFiles: action.requestFiles?.slice() };
       // A message sent from an idle page starts a new turn; one sent during a running turn (a race) must not downgrade it.
       const idle = state.phase === 'idle';
       return {
@@ -1352,10 +1501,36 @@ export function reducer(state: AppState, action: Action): AppState {
     case 'dialogDraft':
       return { ...state, dialogs: state.dialogs.map((dialog) => dialog.requestId === action.requestId ? { ...dialog, draft: action.text } : dialog) };
 
+    case 'messageActionRequested':
+      return { ...state, pendingMessageAction: action.requestId, cancellingPromptId: action.cancelPromptId };
+
     case 'newSessionRequested':
       // One request at a time (the button is disabled meanwhile, and the handler checks before posting).
       return state.pendingNewSession === undefined
-        ? { ...state, pendingNewSession: action.requestId, newConversationRequest: action.fresh ? action.requestId : undefined } : state;
+        ? { ...rememberTab(state), pendingNewSession: action.requestId, newConversationRequest: action.fresh ? action.requestId : undefined,
+          tabActivation: action.activate === undefined ? undefined : { requestId: action.requestId, from: state.session?.sessionId, posted: action.activate, desired: action.activate, stage: 'pending' } } : state;
+
+    case 'chooseTab': {
+      const move = state.tabActivation;
+      return move && move.requestId === action.requestId && move.desired !== action.target
+        ? settleTabActivation({ ...state, tabActivation: { ...move, desired: action.target } }) : state;
+    }
+    case 'editTabDraft': {
+      // A preview can edit *only* its named draft. It cannot send, alter a chip, or borrow the intermediate engine's input.
+      const id = action.sessionId;
+      if (!id || (state.tabActivation ? state.tabActivation.desired ?? state.tabs?.main : state.warmReplaySessionId ?? state.composerTab) !== id) return state;
+      const live = id === state.composerTab;
+      const draft = live ? state.composer : Object.hasOwn(state.drafts, id) ? state.drafts[id]! : emptyComposer;
+      const composer = { ...draft, text: action.text, composing: false, mention: null };
+      return live ? { ...state, composer } : { ...state, drafts: { ...state.drafts, [id]: composer } };
+    }
+    case 'abandonTab':
+      return state.tabActivation?.requestId === action.requestId ? { ...state, tabActivation: undefined } : state;
+    case 'deliverDefaultPrefill': {
+      const pending = state.defaultPrefills;
+      if (!pending?.length || state.tabActivation || state.warmReplaySessionId || state.pendingNewSession || state.pendingMessageAction || defaultTabShown(state) !== true) return state;
+      return publishPrefill({ ...state, defaultPrefills: pending.length > 1 ? pending.slice(1) : undefined }, pending[0]!);
+    }
 
     case 'localNotice':
       return withItem(state, (key) => ({ kind: 'notice', key, level: action.level, message: action.message }));

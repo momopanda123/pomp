@@ -48,7 +48,7 @@ The VS host enforces these limits. The constants live in `WebViewUiChannel`.
 - The chat composer also handles a Chromium race with the Korean IME: a key the IME lets through (Space, punctuation, Enter) can arrive before the IME's commit of the syllable being composed.
   - Text typed that way during an open composition keeps its place: once the composition ends, the caret goes back after it (the late commit had left the caret in front of it, so the next words landed before the space).
   - Enter that arrives with a real key code while the browser still reports the composition (`isComposing`) is held and handled as a normal Enter once the composition ends: it sends, picks from an open list, or breaks the line as usual.
-  - A key the browser types outside any composition while the composer still counts one open (its end never came, e.g. the text was replaced while composing) clears that state, so sending is not left disabled; an Enter that shows it is handled again right after.
+  - Physical letter keys and the Hangul toggle are not proof that composition ended, even when a key event lacks `isComposing` and keyCode 229. Shortcuts and predictions stay suspended until the IME commits, the field loses focus, or the draft is explicitly replaced.
 
 ### Outbound queue and delivery failure
 
@@ -287,24 +287,26 @@ Host text the page shows says what happened, the current state or a reason.
 
 | type | payload | notes |
 |---|---|---|
-| `host/hello` | `{ version, vsVersion?, locale?, includeEditorContextByDefault, composerPredictions, wordCompletion, showTurnBenchmarks, approvalMode, shortcuts }` | First message after `ui/ready`. See "host/hello" below. |
+| `host/hello` | `{ version, vsVersion?, locale?, includeEditorContextByDefault, composerPredictions, wordCompletion, showTurnBenchmarks, approvalMode, questionsEnabled, shortcuts }` | First message after `ui/ready`. See "host/hello" below. |
 | `host/editorFollow` | `{ live, bookmarks, requestId?, error? }` | Editor follow capability and applied settings. See "Host-internal messages". |
 | `bridge/state` | `{ state, message?, attempt?, nextRetryMs?, reason? }` | Engine connection state. See "bridge/state" below. |
 | `workspace/trustState` | `{ requestId?, root, required, trusted, fingerprint, files: [{ path, kind, detail? }], truncated?, error? }` | Workspace engine configuration needing trust. See "Workspace trust". |
 | `theme/changed` | `{ kind: "dark"\|"light", colors: { [cssVar]: value }, fontFamily?, fontSizePx? }` | Apply every `colors` entry. |
 | `session/info` | `{ model?, thinkingLevel?, sessionId?, sessionName?, contextUsage?, isStreaming, workingDirectory?, fastMode? }` | Session state for the composer. See "session/info" below. |
-| `chat/turnStarted` | `{ promptId, clientMessageId?, text?, attachments?, requestFiles?, editorContext?, team?, agent?, agentInstance?, main? }` | The host took a user message as a prompt. See "chat/turnStarted" below. |
+| `chat/turnStarted` | `{ promptId, clientMessageId?, timestamp?, text?, attachments?, requestFiles?, editorContext?, team?, agent?, agentInstance?, main? }` | The host took a user message as a prompt. Time is Unix milliseconds, not when the page replayed it. |
 | `chat/steered` | `{ steerId, clientMessageId?, text, attachments?, requestFiles?, editorContext? }` | A message steered into the running agent. See "Steering" below. |
 | `chat/subagentAccepted` | `{ messageId, clientMessageId?, text, agentInstance, attachments?, requestFiles?, editorContext? }` | Existing subagent RPC acknowledged a direct message. It is acceptance, not that child's completion or a main turn. |
 | `chat/steerWithdrawn` | `{ steerIds }` | Stop took these steered messages back before the agent read them; their bubbles show 전달 안 됨 / Not delivered. See "Steering" below. |
-| `chat/assistantStart` | `{ messageId }` | New assistant bubble. |
+| `chat/assistantStart` | `{ messageId, timestamp? }` | New assistant bubble; original message time in Unix milliseconds. |
 | `chat/assistantDelta` | `{ messageId, kind: "text"\|"thinking", delta }` | Append; render markdown incrementally. |
 | `chat/assistantNarration` | `{ messageId, text }` | The ended thinking block was narration. See "chat/assistantNarration" below. |
-| `chat/assistantEnd` | `{ messageId, stopReason?, errorMessage? }` | Finalize the bubble. |
+| `chat/assistantEnd` | `{ messageId, stopReason?, errorMessage?, outputTokens?, generationDurationMs? }` | Finalize one bubble. Throughput is its reported output tokens divided by model-call seconds, excluding later tools, approval waits and other calls. |
 | `chat/toolStart` | `{ toolCallId, toolName, args?, isHostTool }` | Collapsible tool card inside the current turn. |
+| `chat/messageTarget` | `{ sessionId, role, bubbleId, promptId?, entryId?, canRetry? }` | Binds a live/replayed bubble to its active turn or persisted entry on the current branch. Identical text does not identify a target. |
+| `chat/messageActionResult` | `{ requestId, ok, error? }` | Reply to `chat/messageAction {requestId, sessionId, role, bubbleId, action, promptId?, entryId?}`. `cancel` targets the active run; `retry` branches before the associated user entry and resubmits its original payload; `fork` includes the selected entry. `{requestId, sessionId, action: "continue", promptId}` appends a follow-up only for the latest stopped turn on the current branch, without resending the original prompt or draining a paused queue. |
 | `chat/toolUpdate` | `{ toolCallId, text }` | Progress text; replace, not append. |
 | `chat/toolEnd` | `{ toolCallId, toolName, isError, resultText?, durationMs? }` | `resultText` is already truncated by the host. |
-| `chat/turnEnd` | `{ promptId, status: "completed"\|"aborted"\|"error", error?: { code, message, retryable }, benchmark?: { durationMs, outputTokens?, generationDurationMs? } }` | Re-enable input; show an error banner on `error`, then the optional turn benchmark. |
+| `chat/turnEnd` | `{ promptId, status: "completed"\|"aborted"\|"error", error?: { code, message, retryable }, benchmark?: { durationMs, outputTokens?, generationDurationMs? } }` | Re-enable input; show an error banner on `error`. Attach any benchmark to the last assistant bubble of this prompt, not to a new transcript row. |
 | `chat/notice` | `{ level: "info"\|"warning"\|"error", message }` | Inline system note in the transcript. |
 | `chat/advisorNotes` | `{ notes: [{ advisor, severity?, note }] }` | Advisor notes to the chat agent, one card. See "Advisors". |
 | `permission/request` | `{ requestId, source: "hostTool"\|"ompApproval", kind, toolName, title, message?, tasks?: [{ agent, task }], target?, diff?, timeoutMs?, canRemember }` | Approval card inside the transcript. See "Request cards". |
@@ -317,7 +319,7 @@ Host text the page shows says what happened, the current state or a reason.
 | `composer/prefill` | `{ text?, files?: [{ path, fullPath }], requestFiles?: [{ path, fullPath }], includeEditorContext, send, target?, pickTarget? }` | Input from the editor or Solution Explorer's POMP menu. See "composer/prefill" below. |
 | `work/open` | `{ view }` | Open that view of the work tab. See "work/open" below. |
 | `engine/info` | `{ source: "bundled"\|"settings"\|"installed", version?, verified, expectedVersion?, path? }` | Which omp runs. See "Engine version" below. |
-| `session/newResult` | `{ requestId?, status: "completed"\|"failed"\|"cancelled", message? }` | Exactly one answer per `session/new`. See "session/newResult" below. |
+| `session/newResult` | `{ requestId?, status: "completed"\|"failed"\|"cancelled", message?, replaySessionId? }` | Exactly one answer per `session/new`. See "session/newResult" below. |
 | `workspace/files` | `{ requestId, files: [{ path, fullPath }], truncated, error? }` | Answer to `workspace/findFiles` / `workspace/pickFiles`. |
 | `chat/replayBegin` | `{ truncated }` | Drop the transcript and rebuild it from the following `chat/*` messages. |
 | `chat/replayEnd` | `{}` | End of the replayed transcript; live messages follow. |
@@ -346,12 +348,13 @@ shows that the answer was cut.
   - a Chat option it carries changes (`includeEditorContextByDefault`, `composerPredictions`, `wordCompletion`, `showTurnBenchmarks`).
 - Nothing else resets it. The page compares nothing; it applies what it gets.
 - `locale` is `ko-KR`/`en-US` for an explicit choice, else VS's UI culture.
-- `approvalMode` is omp's approval mode in effect: `alwaysAsk` \| `write` \| `yolo`.
+- `approvalMode` is the applied POMP approval policy: `alwaysAsk` \| `write` \| `yolo`.
   The composer's permission-mode chip shows it. `permission/mode` changes it.
+- `chat/questions {requestId, root, sessionId, enabled}` changes whether the engine can ask the user an interactive question. `chat/questionsResult {requestId, root, sessionId, enabled, ok, error?}` acknowledges the request. `host/hello.questionsEnabled` publishes the applied preference. No restart or permission-mode change.
 - `wordCompletion` is Tools > Options > Pomp > General > Chat > Word completion (default on; absent from an older host means on).
   While it is true, the page shows the rest of the word being typed and Tab inserts it. See "Word completion".
 - `showTurnBenchmarks` is Tools > Options > Pomp > General > Chat > Show turn benchmarks (default on).
-  False hides every benchmark footer without discarding measurements; a later true shows them again immediately.
+  False hides performance metrics on all reply bubbles without discarding measurements; timestamps and actions remain visible.
 
 `shortcuts` come from Tools > Options > Pomp > General > Shortcuts.
 
@@ -510,7 +513,7 @@ Payload fields:
 
 ### Completed-turn benchmarks
 
-- `chat/turnEnd.benchmark` is optional. One footer belongs to the completed, stopped or failed prompt, not to each intermediate `chat/assistantEnd`.
+- Each reply footer displays its own `chat/assistantEnd` measurements once. The optional `chat/turnEnd.benchmark` supplies the whole-turn elapsed tooltip on that prompt’s last reply. When the host supplied no per-call measurements for that reply, the footer uses the turn's measurements as a unit instead. A turn without a reply does not create a footer.
 - `durationMs` is the host's monotonic elapsed time from prompt admission to termination, including tools and waits. Queue time before admission is excluded.
 - `outputTokens` sums reported assistant `usage.output` across the turn's model calls, including reasoning and tool arguments. Missing, zero-initialized, invalid or incomplete usage suppresses the aggregate rather than reporting a partial count.
 - `generationDurationMs` sums provider request durations, or host assistant-start-to-end intervals when the provider omits duration. Tool execution is excluded. The UI computes `outputTokens * 1000 / generationDurationMs` only with known usage and positive duration; otherwise it shows `—` for speed.
@@ -533,7 +536,6 @@ Payload fields:
 - `permission/dismiss`: the card closes without an answer because it timed out or omp cancelled it.
   It leaves its record in the transcript.
 - `permission/modeResult`: `mode` is the mode in effect after the answer.
-- A changed mode restarts omp: bridge/state goes `stopping` and on to `running`, and the conversation is restored.
 - A new `host/hello` carries the changed mode.
 
 ### session/fastResult
@@ -607,6 +609,7 @@ It comes from the code editor or Solution Explorer's POMP menu: explain, review,
 - `cancelled`: an omp extension vetoed it.
 - A non-null `requestId` that is not the page's pending `session/new` is ignored: late, duplicate or abandoned.
 - An absent/null id keeps the legacy meaning: a new session started outside the page, for example by a VS command.
+- On selection of an already-live conversation, `replaySessionId` identifies the destination whose authoritative `chat/replayBegin`/`chat/replayEnd` follows, even for an empty log. It is not permission to send to that conversation.
 
 ### workspace/files
 
@@ -782,7 +785,7 @@ Payload:
 #### `workspace/findFiles`
 
 - Matching is a case-insensitive substring of the workspace-relative path.
-- An empty query lists open documents first.
+- File, document and folder matches are sorted by name, case-insensitively, before applying the limit. Equal names are ordered by path. Open files have no special display priority; `@#` code search retains its relevance ranking.
 - `limit` is 1..100, default 30.
 - Answered by `workspace/files`.
 
@@ -799,14 +802,13 @@ Payload:
 #### `permission/mode`
 
 - The host saves the option Tools > Options > Pomp > General > Agent > Approval mode.
-- When the mode changed, the host restarts omp with the new `--approval-mode`.
-- Refused while a reply is in progress, in the shown conversation or in any other conversation tab (the change restarts every engine).
+- Saving the mode does not restart any engine or cancel any turn. Subsequent approval decisions use the current setting, including during streaming and while another tab is working. A card already presented keeps waiting for its own response.
 - Refused when the host cannot write settings.
 - Answered by `permission/modeResult`.
 - The host's own gate applies the mode at once.
-- `write` answers file, project, breakpoint and bookmark changes of VS tools without asking.
+- `write` answers ordinary disk writes and edits, and VS file, project, breakpoint and bookmark changes, without asking. An operation without an identifiable safe target does not qualify as a disk edit.
 - Under `write`, process runs, tests, debugger, Git and package changes still ask.
-- `yolo` answers everything, including omp's forced prompts (a `Reason:` line), except omp's computer and browser helpers.
+- `yolo` also allows execution. Explicit tool prompts, restricted folders and provider safety prompts still require a person. A project denial is never an approval.
 - omp's computer and browser helpers always ask, also under `yolo`; so do their provider safety checks.
 - Under `write` and `alwaysAsk`, forced prompts always ask; remembered rules never answer them.
 
@@ -836,7 +838,7 @@ Payload:
 
 - `refresh` re-scans.
 - `trust` records the `fingerprint` the page showed for `root` and starts omp.
-- `trust` is refused with `error` and the current list when the files changed meanwhile or the workspace changed.
+- `trust` is refused when the scan is incomplete, the files have changed since review, or the workspace has changed.
 - `open` opens one listed `path` in the VS editor.
 - Not queued behind chat commands.
 - Answered by `workspace/trustState`.
@@ -1003,42 +1005,43 @@ Each open chat tab owns a separate omp process and conversation: the Default (PO
 
 **Actions**
 
-- `open` with `partner`: switches to that partner's open tab. With no open tab, it switches to the partner's most recently changed conversation (the list's newest), or starts a new, empty conversation for it (`new_session`) when it has none. A partner never has two open tabs.
+- `open` with `partner` selects an open conversation with that partner, or opens its latest history or a new conversation. `activate` by session ID selects one specific conversation even when multiple tabs share its partner.
 - `activate` with `sessionId`: switches to that open tab's conversation. Without `sessionId`: the Default tab's conversation (`main`), or a new POMP conversation when it has none.
 - `close` with `sessionId`: closes the tab; the conversation stays in the conversation list. Closing the current tab then activates the Default tab.
-- `session/new` makes a new conversation in the current tab: a new agent or team conversation in that tab (a POMP conversation in the Default tab, or when the role or team no longer exists). Deleting the current conversation does the same unless it is already empty and unnamed.
-- A `session/history` `switch` to a listed agent or team conversation makes it the current conversation of that partner's tab; the tab keeps its place and the conversation it had stays listed. A POMP conversation becomes the Default tab's.
+- `session/new` retains the current partner. If the owner is working or awaiting an answer, the new conversation runs on a separate engine and tab instead of replacing or queuing behind the owner.
+- A history `switch` reattaches to an existing live owner instead of opening a second writer for its journal. Opening archived history must not replace a busy engine.
 - A tab whose conversation the engine never wrote (no message was sent) starts a new conversation for its partner instead of switching.
-- `open`, `activate` and `close` of the current tab answer with exactly one `session/newResult { requestId, status, message? }`;
+- `open`, `activate` and `close` of the current tab answer with exactly one `session/newResult { requestId, status, message?, replaySessionId? }`;
   switching replays that tab's transcript. Other tabs keep responding and awaiting approvals independently.
   A close of a running tab explicitly stops its engine after confirmation. Opening an inactive tab may take time to start or restore its engine,
   but never waits for the current tab's turn. A second tab switch while one is starting is refused by the page.
-  `session/new` and history switches **within the same tab** wait for full engine settlement (`isSettled`), including admitted or scheduled work after the visible turn ends. Deferred changes recheck state even without a settlement event.
 
 **State**
 
 - `sessionId`/`partner`/`title`: the current conversation and its partner (`main` for a POMP conversation).
 - `main`: the Default tab's conversation id, or `null`.
-- `tabs`: the open agent and team tabs in order. The page also shows the current conversation as a tab when its tab was closed.
+- `tabs`: additional open conversations in order, including POMP conversations other than the canonical `main`. Tab identity is `sessionId`, not the partner.
 - `message`: a team conversation's note that its previous members are gone.
-- `mainRunning` and `tabs[].isRunning` report each open tab's own active work. `pendingAction`, `pendingRequestId`,
-  `pendingPartner` and `pendingSessionId` describe same-tab new/history changes that wait for the current engine.
+- `mainRunning` and `tabs[].isRunning` report each open tab's own active work. Pending operation fields refer to a change of session on an engine, not a lock on other conversations.
 - Drafts and attachments stay with their conversation tab. Early tab metadata cannot move a draft before the matching session snapshot; changing workspaces clears the previous workspace's drafts and pending work.
 - A workspace replacement binds to the UI page attached when startup commits, including a page opened or reloaded during engine startup.
 
 **Routing**
 
 - With no explicit `team`, `agent`, `agentInstance` or `main`, `chat/send` uses the current conversation's partner.
+- `chat/send`, `chat/steer` and `chat/stop` from the WebUI include the displayed `sessionId`. A late command for a different selected conversation cannot send text to or stop that conversation.
 - An agent conversation sends the message as typed: the engine extension (`extensions/partner.ts`) gives that conversation the role's instructions, model, thinking level and tools. No subagent. A relayed message from another tab is handled the same way.
 - A team conversation sends every message with `/pomp-team`, as before, inside its own conversation.
 - A one-message target (the composer's send-target chip) is relayed to that partner's tab; it never runs in the sending conversation.
+- `chat/teamMessage { id, teamId, from, to, text, fromRole?, toRole? }` is a member-to-member utterance in the owning team transcript. The endpoints are native agent instance IDs; optional role IDs identify their roster roles. Only an observed peer delivery is rendered, not text in which the leader quotes or impersonates a role. Replay deduplicates by message ID, not by matching text.
 
 **Relayed sends**
 
-- `chat/relaySent { relayId, clientMessageId?, text, attachments?, target, status, detail?, sessionId? }` shows the sent message with its recipient. `status` is `sending`, `delivered`, `working` or `waiting`.
-- `chat/relayStatus { relayId, status, detail?, sessionId? }` updates it; `waiting` means the recipient tab has a pending approval or question or a paused queue.
+- `chat/relaySent { relayId, clientMessageId?, text, attachments?, target, status, detail?, sessionId?, approvalId? }` shows the sent message with its recipient. A live delivery can be `sending`, `delivered`, `working`, `waiting`, or `approval`.
+- `chat/relayStatus { relayId, status, detail?, sessionId?, approvalId? }` updates it. For `approval`, `detail` is an optional tool name and `approvalId` identifies the current live registration, not an engine request ID. The next request gets a new ID even if it uses the same tool. Questions and paused queues are `waiting`.
+- The sender uses `chat/relayApproval { root, sourceSessionId, sessionId, relayId, approvalId, requestId, action }` without activating the destination. `action: "inspect"` retrieves the live permission card; `action: "respond"` adds the original `decision` and optional denial `note`. `chat/relayApprovalReply { sourceSessionId, sessionId, relayId, approvalId, requestId, ok, permission?, error? }` correlates each command. An expired, answered or mismatched registration cannot authorize another action. Sender and recipient answer the same permission.
 - `chat/relayResult { relayId, target, status: "done"|"failed"|"stopped", text?, truncated?, error?, sessionId? }` is sent once when the recipient's turn ends: the final answer only, at most 8,000 characters.
-- All three are transcript messages (logged, replayed on `ui/ready`). They are stored in the sending conversation as engine custom messages `pomp-relay` and restored when it is opened again. A result whose sending conversation is not shown waits in memory for this Visual Studio session.
+- Sent messages and final results are restored from engine custom messages `pomp-relay`. Active delivery status is replayed for live relays. Neither inspected request bodies nor permission replies are saved in the sender's conversation. A result whose sending conversation is not shown waits in memory for this Visual Studio session.
 - `conversation/tabsState` carries `tabs[].waiting` and `mainWaiting` for tabs with a pending approval or question.
 - Event rules `team.completed` and `agent.completed` fire in the sending conversation when the relay ends.
 - User sends and steering are bound to the session and engine connection present at receipt. A command delayed across a conversation change is rejected, never redirected to the replacement conversation.
@@ -1110,7 +1113,6 @@ Each open chat tab owns a separate omp process and conversation: the Default (PO
 - The complete queue state has a 1,800 KiB UTF-8 budget, to fit the outbound envelope.
 - Rejection is a host `error` with `code: "queue_rejected"`, `retryable: false`, and `clientMessageId` when known. The page restores only that pending input; a late rejection cannot remove a newer conversation's submission.
 - On rejection no turn starts.
-- A `chat/send` that arrives while a changed permission mode is being applied (the engine is about to restart) is rejected the same way; an item that is already queued stays queued.
 
 ### Steering
 
@@ -1247,7 +1249,7 @@ between turns, the message starts a new child turn. Codex children use the same 
   These are conversation settings, permissions, skills, MCP, rules, workflows and knowledge.
 - Conversation settings hold the tools to use and the screen-input control.
 - A skill row's **채팅에서 사용** action puts the command into the chat input. It does not send it.
-- Rules are ordered **지금 적용 중 → 규칙**. The first section holds the rules that apply to the next prompt.
+- Each instruction rule has an enable switch in the rules list. Its matching conditions are independent of its enabled state. Tool execution policy stays in Permissions.
 - MCP is ordered **MCP 서버 → 추가할 수 있는 서버**.
 - The code search index handles lexical refresh automatically.
 - It also rebuilds or stops the vector index automatically when the local embedding option changes.
@@ -1499,7 +1501,6 @@ Writing:
 | type | payload | meaning |
 | --- | --- | --- |
 | `rules/state` | `{ rules, diagnostics }` | Rule files of the project and user scopes. |
-| `rules/active` | `{ sessionId?, rules }` | Host → UI. Rules that apply to the next prompt. |
 | `rules/command` | see below | Manage, read or edit one rule file. |
 | `rules/reply` | `{ requestId, ok, error?, document? }` | Result of one `rules/command`. |
 
@@ -1507,33 +1508,22 @@ Writing:
 
 ```
 { rules: [{ name, scope: "project"|"user", file, hash, description,
-            alwaysApply, globs: string[], note?, unreadable? }],
+            enabled, alwaysApply, globs: string[], note?, unreadable? }],
   diagnostics: string[] }
 ```
 
 - Lists top-level `<workspace>/.pomp/rules/*.mdc` and `~/.pomp/rules/*.mdc`.
+- `enabled` is independent of `alwaysApply` and `globs`. A `.disabled/<name>.off` marker in the rule folder disables it; its `.mdc` file remains unchanged.
 - There is no file count limit. Each file is at most 32 KiB.
 - A list too large for one message keeps its front and counts the rest in `diagnostics`.
 - `note` marks frontmatter that only the engine extension can interpret.
 - The engine extension remains authoritative: `lib/project-rules.ts` parses the YAML and decides what applies.
 - Included in the `ui/ready` snapshot and refreshed with the other resources.
 
-#### `rules/active`
-
-```
-{ sessionId?, rules: [{ name, file, always, globs: string[] }] }
-```
-
-- The rules that apply to the next prompt for the active document.
-- The engine extension decides them in `lib/project-rules.ts`.
-- Posted when the active document, the rules or the conversation change.
-- Also included in the `ui/ready` snapshot.
-- Shown in Tools › 규칙 › 지금 적용 중.
-
 #### `rules/command`
 
 ```
-{ requestId, action: "refresh"|"create"|"import"|"open"|"delete"|"read"|"update",
+{ requestId, action: "refresh"|"create"|"import"|"open"|"delete"|"read"|"update"|"enable"|"disable",
   scope?, name?, description?, alwaysApply?, globs?, body?, content?, expectedHash? }
 ```
 
@@ -1545,7 +1535,7 @@ Writing:
 - The content is at most 32 KiB, has closed frontmatter and a non-empty body.
 - `create` and `import` write a sibling temporary file and move it into place without overwriting.
 - `create` and `import` then open the file in the VS editor.
-- `delete` requires the listed `hash`.
+- `delete`, `enable` and `disable` require the listed rule's `scope`, `name` and `expectedHash`. The engine checks the saved switch when collecting rules for the next request.
 - Nothing runs a model. A rule never grants tool permissions.
 
 ### In-page resource editing
@@ -1680,6 +1670,7 @@ savePolicy { policy: { requireReviewedEdits, requireSandbox,
 - `deletePolicy { expectedHash }` removes the file.
 - `projectPolicy.hash` is the hash of the file's bytes whenever the file exists.
 - The policy is read for every tool check, so a save applies to the next call.
+- The first save writes only the permissions the user selected. No wildcard allow is silently added.
 - The page sends the hash of the file its draft or delete confirmation was made from, never a newer one.
 - When any reply shows a different file, the draft turns stale. It can then only be reloaded from the current file.
 
@@ -1689,7 +1680,7 @@ savePolicy { policy: { requireReviewedEdits, requireSandbox,
 - In the workspace path, `%`, `;`, `,`, space and control characters are escaped as `%XX`.
 - A key without `@<workspace>` is from an older version and no longer answers anything.
 - `trustedWorkspaces: [{ root, trustedUtc, files }]` lists the trusted workspaces.
-- `untrust { workspace }` forgets one. omp restarts when it is the current workspace.
+- `untrust { workspace }` forgets one. All conversation tabs running that workspace's configuration restart and must pass the trust gate again.
 
 #### Starting a workflow and opening role files
 
@@ -2217,7 +2208,7 @@ Word completion has no messages of its own: the page completes words locally whi
 
 **`switch`**
 
-- A request while streaming waits until the current engine is idle; pending approval/question or unfinished terminal work also delays it.
+- Selecting another conversation does not require the displayed one to be idle. An active turn, approval or background task stays with the engine that owns it.
 - When omp cannot restore the saved model, the host sends the switch again with `provider`/`modelId` of the current model.
   omp 18.6.3 and later report this as `Could not restore model …`.
 - The host then posts an info notice.
@@ -2281,7 +2272,7 @@ session/historyState: { requestId?, error?, root,
 - They include the sessions POMP has seen.
 - They also include the other `.jsonl` files in the folder of the current session file.
   omp keeps one folder per working directory.
-- `title` is the session name, else the first user message (at most 120 characters), else the date.
+- `title` is the session name, else the first user message (at most 120 characters), else an empty string. The page labels an empty conversation with its short session ID; that label is never saved as a name.
 - `id` is an opaque handle that only `switch` understands.
 - The host resolves it to a file inside that folder or to a remembered session; it is never a path from the page.
 
@@ -2310,6 +2301,7 @@ The full list is in docs/architecture.md "작업 영역 신뢰".
 - It lists the files, each with *파일 열기*.
 - *신뢰하고 시작* sends `workspace/trust` `trust` with the fingerprint shown.
 - *시작 안 함* keeps the card; nothing is sent.
+- Tools › 권한 › 신뢰한 저장소 uses the same `refresh`/`open`/`trust` commands to review and accept the current workspace configuration without leaving the tab.
 
 **Changes and revocation**
 

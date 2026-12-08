@@ -2,7 +2,6 @@ using System.Linq;
 using System;
 using System.Collections.Generic;
 using System.IO;
-using Pomp.Protocol;
 
 namespace Pomp.Hosting
 {
@@ -12,8 +11,8 @@ namespace Pomp.Hosting
     /// </summary>
     /// <remarks>
     /// The package is loaded as a directory: <c>-e &lt;absolute path of omp-extension&gt;</c> (two argv elements). omp reads the
-    /// <c>omp.extensions</c> manifest of its <c>package.json</c> and discovers <c>skills/</c> only from a directory root, so
-    /// individual <c>.ts</c> files must not be passed (and <c>--hook</c> is merely an alias, so it is not used). Ordering rule
+    /// <c>omp.extensions</c> manifest of its <c>package.json</c> and discovers <c>skills/</c> only from a directory root.
+    /// When that optional package is off, only its small question policy is loaded as a single file. Ordering rule
     /// (see <see cref="OmpLaunchArguments"/>): omp's argument parser can glue following non-flag tokens onto a <c>-e</c> value that has
     /// no <c>.ts</c>/<c>.js</c> suffix, so the element after the directory must be a flag (<c>--...</c>) or the directory must be last.
     /// </remarks>
@@ -97,7 +96,7 @@ namespace Pomp.Hosting
         public const string NoExtensionDiscovery = "--no-extensions";
 
         /// <summary>
-        /// <c>--mode rpc|rpc-ui --cwd &lt;root&gt; --approval-mode &lt;mode&gt; --config &lt;overlay&gt; [--session-dir &lt;dir&gt;] [--plugin-dir &lt;dir&gt;] [--no-extensions] [extension args] [--model m] [--thinking t] [extra...]</c>.
+        /// <c>--mode rpc-ui --cwd &lt;root&gt; --approval-mode always-ask --config &lt;overlay&gt; [--session-dir &lt;dir&gt;] [--plugin-dir &lt;dir&gt;] [--no-extensions] [extension args] [--model m] [--thinking t] [extra...]</c>.
         /// Every element is its own argv entry (quoting is the launcher's job). The extension arguments keep their place unless the
         /// element following them would not be a flag; then they move to the very end, so a <c>-e</c> directory value is never followed
         /// by a bare token that omp's parser could glue onto it.
@@ -107,9 +106,7 @@ namespace Pomp.Hosting
         /// <param name="sessionDirectory">Where omp keeps and looks up the conversation files (the workspace's <c>.pomp/local/sessions</c>).</param>
         /// <param name="pluginDirectory">The copy of the project's roles omp reads as a plugin folder (<c>.pomp/local/engine-plugin</c>).</param>
         public static List<string> Build(
-            bool rpcUiMode,
             string workingDirectory,
-            OmpApprovalMode approvalMode,
             string overlayPath,
             bool loadDiscoveredExtensions,
             IReadOnlyList<string> extensionArguments,
@@ -121,9 +118,11 @@ namespace Pomp.Hosting
         {
             var arguments = new List<string>
             {
-                "--mode", rpcUiMode ? "rpc-ui" : "rpc",
+                "--mode", "rpc-ui",
                 "--cwd", workingDirectory,
-                "--approval-mode", approvalMode.ToCliValue(),
+                // A permissive launch could approve a later call inside omp after the user tightened the mode.
+                // Keep native reads and explicit omp policies; let POMP decide each mode-based select.
+                "--approval-mode", "always-ask",
                 "--config", overlayPath,
             };
 
@@ -157,7 +156,19 @@ namespace Pomp.Hosting
                 tail.Add(thinkingLevel!.Trim());
             }
 
-            tail.AddRange(extraArguments);
+            foreach (var argument in extraArguments)
+            {
+                // omp parses --flag=value for boolean flags too; --auto-approve takes precedence even over
+                // an explicit --approval-mode. Fail visibly rather than starting with a bypassed gate.
+                if (argument is "--approval-mode" or "--auto-approve" or "--yolo" ||
+                    argument.StartsWith("--approval-mode=", StringComparison.Ordinal) ||
+                    argument.StartsWith("--auto-approve=", StringComparison.Ordinal) ||
+                    argument.StartsWith("--yolo=", StringComparison.Ordinal))
+                    throw new ArgumentException(PompLanguage.Pick(
+                        "추가 인수의 승인 옵션을 제거하고 POMP의 승인 모드를 사용해 주세요.",
+                        "Remove approval flags from Extra arguments and use POMP's approval mode instead."));
+                tail.Add(argument);
+            }
 
             var extensionFirst = tail.Count == 0 || tail[0].StartsWith("--", StringComparison.Ordinal);
             if (extensionFirst)

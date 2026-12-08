@@ -8,7 +8,6 @@ using Pomp.Diagnostics;
 using Pomp.Features;
 using Pomp.Features.ModelShare;
 using Pomp.Hosting;
-using Pomp.Protocol;
 using Pomp.Tools;
 using Pomp.VisualStudio.Adapters;
 using Pomp.VisualStudio.Commands;
@@ -23,8 +22,8 @@ namespace Pomp.VisualStudio.Composition
 {
     /// <summary>
     /// Composition root of the Visual Studio layer: owns the logger, settings, host environment, adapters and the
-    /// conversation host. The host owns one session per open conversation and follows solution changes; settings
-    /// changes restart every owned session.
+    /// conversation host. The host owns one session per open conversation and follows solution changes; only changes
+    /// to launch settings restart the owned sessions.
     /// </summary>
     internal sealed class PompServices : IDisposable
     {
@@ -98,6 +97,17 @@ namespace Pomp.VisualStudio.Composition
             return state;
         }
 
+        // A shutdown query must not create the chat host or start an engine.
+        internal bool HasWorkAtRisk
+        {
+            get
+            {
+                PompConversationHost? host;
+                lock (gate) host = session;
+                return host?.HasWorkAtRisk == true;
+            }
+        }
+
         /// <summary>The chat session (created on first use, on the UI thread).</summary>
         public PompConversationHost Session
         {
@@ -116,6 +126,10 @@ namespace Pomp.VisualStudio.Composition
         }
         /// <summary>The selected conversation for editor commands that act on chat input or model context.</summary>
         public PompSession ActiveSession => Session.ActiveSession;
+
+        // The editor can outlive both the selected tab and a session switch within that tab.
+        internal bool IsSelectedEditorSession(PompSession owner, string id) =>
+            Current == this && ReferenceEquals(ActiveSession, owner) && id.Length != 0 && owner.EditorSessionContext.SessionId == id;
 
         /// <summary>Notifies editor features when another conversation is selected.</summary>
         public event EventHandler? ActiveSessionChanged;
@@ -382,11 +396,9 @@ namespace Pomp.VisualStudio.Composition
         private sealed class LaunchSettings : IEquatable<LaunchSettings>
         {
             private readonly string? ompExecutablePath;
-            private readonly OmpApprovalMode approvalMode;
             private readonly string? model;
             private readonly string? thinkingLevel;
             private readonly string? extraArguments;
-            private readonly bool useRpcUiMode;
             private readonly bool loadOmpExtensions;
             private readonly bool loadDiscoveredOmpExtensions;
             private readonly bool blockOmpNetworkTools;
@@ -398,11 +410,9 @@ namespace Pomp.VisualStudio.Composition
             private LaunchSettings(IPompSettings settings)
             {
                 ompExecutablePath = settings.OmpExecutablePath;
-                approvalMode = settings.ApprovalMode;
                 model = settings.Model;
                 thinkingLevel = settings.ThinkingLevel;
                 extraArguments = settings.ExtraArguments;
-                useRpcUiMode = settings.UseRpcUiMode;
                 loadOmpExtensions = settings.LoadOmpExtensions;
                 loadDiscoveredOmpExtensions = settings.LoadDiscoveredOmpExtensions;
                 blockOmpNetworkTools = settings.BlockOmpNetworkTools;
@@ -420,11 +430,9 @@ namespace Pomp.VisualStudio.Composition
             {
                 return other != null
                        && string.Equals(ompExecutablePath, other.ompExecutablePath, StringComparison.Ordinal)
-                       && approvalMode == other.approvalMode
                        && string.Equals(model, other.model, StringComparison.Ordinal)
                        && string.Equals(thinkingLevel, other.thinkingLevel, StringComparison.Ordinal)
                        && string.Equals(extraArguments, other.extraArguments, StringComparison.Ordinal)
-                       && useRpcUiMode == other.useRpcUiMode
                        && loadOmpExtensions == other.loadOmpExtensions
                        && loadDiscoveredOmpExtensions == other.loadDiscoveredOmpExtensions
                        && blockOmpNetworkTools == other.blockOmpNetworkTools
@@ -442,11 +450,9 @@ namespace Pomp.VisualStudio.Composition
                 {
                     var hash = 17;
                     hash = (hash * 31) + (ompExecutablePath?.GetHashCode() ?? 0);
-                    hash = (hash * 31) + (int)approvalMode;
                     hash = (hash * 31) + (model?.GetHashCode() ?? 0);
                     hash = (hash * 31) + (thinkingLevel?.GetHashCode() ?? 0);
                     hash = (hash * 31) + (extraArguments?.GetHashCode() ?? 0);
-                    hash = (hash * 31) + (useRpcUiMode ? 1 : 0);
                     hash = (hash * 31) + (loadOmpExtensions ? 1 : 0);
                     hash = (hash * 31) + (loadDiscoveredOmpExtensions ? 1 : 0);
                     hash = (hash * 31) + (blockOmpNetworkTools ? 1 : 0);

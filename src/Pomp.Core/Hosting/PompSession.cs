@@ -124,6 +124,7 @@ namespace Pomp.Hosting
         private readonly SerialQueue _sessionReferences;
         private readonly CancellationTokenSource _disposeCts = new CancellationTokenSource();
         private readonly int _hostProcessId;
+        private readonly bool _managedWorkspace;
         private readonly UsageMetrics _metrics;
         private readonly bool _ownsMetrics;
         // A conversation host assigns each engine a private guard/VS state and config overlay.
@@ -164,14 +165,36 @@ namespace Pomp.Hosting
         }
         internal event EventHandler? ConversationStateChanged;
         internal string? ConversationId { get { lock (_stateLock) return _info.SessionId; } }
+        // Recovery claims its saved journal before a newly starting process reports any id.
+        // Do not start a second writer in the gap between host initialization and get_state.
+        internal (string Root, string? Id) JournalOwner
+        {
+            get { lock (_stateLock) return (_managedInitialSession != null ? _recoveryRoot : _workingDirectory, _managedInitialSession ?? _info.SessionId); }
+        }
         internal string? ConversationFile { get { lock (_stateLock) return _sessionFile; } }
         internal bool ConversationRunning { get { lock (_stateLock) return _info.IsStreaming || _info.HasPendingAsyncWork || _turns.Count > 0; } }
         internal bool ConversationWaiting => _ui.PendingRequestCount > 0;
+        private bool _awaitingTurnSettlement;
+        internal bool HasWorkAtRisk
+        {
+            get
+            {
+                // A tab may not yet have an authoritative get_state after activation. That blocks engine
+                // reuse, but is not work that closing VS would lose. Attribute late work to an admitted turn.
+                lock (_stateLock)
+                    if (_admittingChat > 0 || _turns.Count > 0 || _chatQueue.Count > 0 || _awaitingTurnSettlement || _info.HasPendingAsyncWork) return true;
+                return ConversationWaiting || _dispatcher.ActiveCount != 0 || _terminalJobs.HasUnfinishedWork || _interactiveTerminal.HasUnfinishedWork ||
+                    _goalRunner?.IsExecuting == true || Volatile.Read(ref _explicitEditorRequests) != 0;
+            }
+        }
+        internal string? ConversationName { get { lock (_stateLock) return _info.SessionName; } }
+        internal string? ConversationSlot { get; private set; }
         internal string ConversationRoot { get { lock (_stateLock) return _workingDirectory; } }
-        internal ConversationTabsStatePayload GetConversationTabs(string root) => TabsView(includePlan: false, workspace: root);
+        internal ConversationTabsStatePayload GetConversationTabs(string root, Dictionary<(string, string?), string?> titles, ConversationTabStore.Snapshot? tabs) =>
+            TabsView(includePlan: false, workspace: root, titles: titles, tabs: tabs);
         internal Task RunHistoryCommandAsync(JObject args, Func<string, string, bool>? ownedElsewhere = null) =>
             _commands.Enqueue(() => HandleRecentSessionsAsync(args, ownedElsewhere));
-        internal void InitializeConversation(string root, string? id, string? file, ConversationPartnerPayload? partner)
+        internal void InitializeConversation(string root, string? id, string? file, ConversationPartnerPayload? partner, string? slot = null)
         {
             lock (_stateLock)
             {
@@ -180,7 +203,8 @@ namespace Pomp.Hosting
                 _recoveryFile = file;
                 _newConversationPartner = partner == null ? null : CopyPartner(partner);
                 // Known from here on, before the engine starts and before a page is attached: nothing can load the workflow journal earlier.
-                _workflowJournalScope = partner == null || partner.Kind == "main" || string.IsNullOrEmpty(partner.Id) ? "" : partner.Kind + ":" + partner.Id;
+                ConversationSlot = slot;
+                _workflowJournalScope = slot != null ? "tab:" + slot : partner == null || partner.Kind == "main" || string.IsNullOrEmpty(partner.Id) ? "" : partner.Kind + ":" + partner.Id;
                 _managedInitialSession = id;
                 _managedInitialTranscriptReady = id == null;
             }
@@ -244,7 +268,8 @@ namespace Pomp.Hosting
             IOmpProcessLauncher? launcher,
             PompSessionOptions? options,
             bool managedWorkspace = false,
-            CredentialEpoch? credentialEpoch = null)
+            CredentialEpoch? credentialEpoch = null,
+            WorkspaceTrust? workspaceTrust = null)
         {
             _settings = settings ?? throw new ArgumentNullException(nameof(settings));
             _environment = environment ?? throw new ArgumentNullException(nameof(environment));
@@ -254,6 +279,7 @@ namespace Pomp.Hosting
             _options = options ?? new PompSessionOptions();
             _resolver = _options.Resolver ?? new OmpExecutableResolver();
             _hostProcessId = _options.HostProcessId ?? CurrentProcessId();
+            _managedWorkspace = managedWorkspace;
             _credentialEpoch = credentialEpoch ?? new CredentialEpoch();
             _engineCredentialEpoch = _credentialEpoch.Current;
 
@@ -261,10 +287,15 @@ namespace Pomp.Hosting
             _metrics = _options.Metrics ?? new UsageMetrics(MetricsPath(environment), _logger);
             _commands = new SerialQueue(_logger);
             _sessionReferences = new SerialQueue(_logger);
-            _ui = new UiHub(_logger);
+            _ui = new UiHub(_logger, () =>
+            {
+                lock (_stateLock)
+                    foreach (var turn in _turns.Values) return turn.PromptId;
+                return null;
+            }, scopePermissionIds: managedWorkspace);
             // "Always allow" is remembered per workspace: the root the running omp was started in.
             _gate = new PermissionGate(settings, _ui, _logger, _metrics, () => Volatile.Read(ref _workingDirectory));
-            _workspaceTrust = new WorkspaceTrust(environment.DataDirectory, ToolResourceFiles.Home(_options.UserHome), _logger);
+            _workspaceTrust = workspaceTrust ?? new WorkspaceTrust(environment.DataDirectory, ToolResourceFiles.Home(_options.UserHome), _logger);
             if (adapters is IInstalledSkillAdapters skillAdapters) { _installedSkills = new InstalledSkills(skillAdapters.InstalledSkills); registry.Register(_installedSkills); }
             _terminalJobs = new TerminalJobs(environment, _ui);
             _terminalJobs.ResolveSessionId = invocation => { lock (_stateLock) return !_sessionSwitchUncertain && (invocation.Origin == null || ReferenceEquals(invocation.Origin, _epochConnection)) ? _info.SessionId ?? "" : ""; };
@@ -305,7 +336,7 @@ namespace Pomp.Hosting
                 processLauncher,
                 registry,
                 _logger,
-                _options.Bridge);
+                _options.Bridge, VerifyQuestionPolicyAsync);
             _providerCredentials = new ProviderCredentialStore(environment.DataDirectory, _logger);
             _providerSetup = new ProviderSetup(_providerCredentials, settings, environment, _resolver, processLauncher, _options, _ui,
                 () => _bridge.State, (command, token) => _bridge.SendCommandAsync(command, TimeSpan.FromSeconds(15), token),
@@ -330,7 +361,6 @@ namespace Pomp.Hosting
             _dispatcher.OwnerContext = () => EditorSessionContext;
             _contextBuilder = new EditorContextBuilder(adapters, _logger, CurrentEditorContextLimits);
             _vsState = new VsStateWriter(adapters, _logger, _options.AdapterTimeout);
-            _vsState.StateObserved = RefreshActiveRules;
 
             if (adapters is IProjectEventAdapters events)
             {
@@ -345,6 +375,7 @@ namespace Pomp.Hosting
                 registry.Register(new GoalRequestTool(this));
             }
             _ui.SnapshotProvider = BuildSnapshot;
+            _ui.PanelSnapshotProvider = () => BuildPanelSnapshot(includeTabs: false);
             _ui.CommandReceived += OnUiCommand;
             _ui.PageReady += OnPageReady;
             _ui.Ready += OnUiReady;
@@ -363,6 +394,7 @@ namespace Pomp.Hosting
                 catch (Exception ex) { _logger.Warn("Could not subscribe to solution changes: " + ex.Message); }
             }
             SubscribeSharedResources();
+            _workspaceTrust.Revoked += OnWorkspaceTrustRevoked;
         }
 
         /// <inheritdoc />
@@ -373,6 +405,13 @@ namespace Pomp.Hosting
         {
             ThrowIfDisposed();
             _ui.Attach(channel);
+        }
+
+        internal void ResumeTab(IUiChannel channel)
+        {
+            // The correlated switch has already completed. Like a page's ui/ready handler, a failed snapshot cannot undo it.
+            try { _ui.HandleReady(channel, resumeTab: true); }
+            catch (Exception ex) { _logger.Error("Failed to restore the selected conversation's UI.", ex); }
         }
 
         /// <inheritdoc />
@@ -446,9 +485,11 @@ namespace Pomp.Hosting
             }
 
             Timer? solutionTimer;
+            Task? stop;
             lock (_stateLock)
             {
                 solutionTimer = _solutionTimer;
+                stop = _lastChatStop;
                 _solutionTimer = null;
             }
 
@@ -465,7 +506,20 @@ namespace Pomp.Hosting
             _ui.PageReady -= OnPageReady;
             _ui.Ready -= OnUiReady;
             _ui.PendingRequestsChanged -= OnPendingRequestsChanged;
+            _workspaceTrust.Revoked -= OnWorkspaceTrustRevoked;
             UnsubscribeSharedResources();
+            // An explicit stop is queued behind the prompt. Let omp record its partial message and close
+            // the journal on stdin EOF before Dispose kills the process. Never wait indefinitely for a tool.
+            if (stop != null)
+            {
+                var grace = _options.Bridge.GracefulStopTimeout;
+                if (!AsyncUtil.WaitForAsync(stop, grace).GetAwaiter().GetResult())
+                    _logger.Warn("Closing the conversation before omp confirmed its stop.");
+                var shutdown = _bridge.StopAsync(false, CancellationToken.None);
+                shutdown.Forget(_logger, "closing the stopped conversation");
+                if (!AsyncUtil.WaitForAsync(shutdown, grace).GetAwaiter().GetResult())
+                    _logger.Warn("The stopped conversation did not finish closing within the shutdown grace period.");
+            }
 
             Cancel(_disposeCts);
             CancelComposerPrediction();
@@ -517,17 +571,20 @@ namespace Pomp.Hosting
         /// Every <c>ui/ready</c>, also a reloaded page on the same channel: the states that are not part of the snapshot are sent again
         /// (a reloaded page starts without them).
         /// </summary>
-        private void OnUiReady(object? sender, EventArgs e)
+        private void OnUiReady(object? sender, bool resumeTab)
         {
             _providerSetup.Publish();
             _workspaceReview?.Publish();
             _isolationResults?.Publish();
-            _composerWorkflow?.RefreshAsync(_disposeCts.Token).Forget(_logger, "composer state");
+            var resumedRoot = resumeTab ? ConversationRoot : "";
+            if (resumedRoot.Length != 0) _composerWorkflow?.PublishForWorkspace(resumedRoot);
+            else _composerWorkflow?.RefreshAsync(_disposeCts.Token).Forget(_logger, "composer state");
             _terminalJobs.Publish();
             _interactiveTerminal.Publish();
             _projectHooks?.Publish();
             _backgroundAgents.Publish();
-            _problems.RefreshAsync(_disposeCts.Token).Forget(_logger, "problems snapshot");
+            if (resumedRoot.Length == 0 || !_problems.TryPublishSnapshot(resumedRoot))
+                _problems.RefreshAsync(_disposeCts.Token).Forget(_logger, "problems snapshot");
             _advisors.Publish();
             _codeSearch?.Publish();
         }
@@ -579,8 +636,14 @@ namespace Pomp.Hosting
 
             var dataDirectory = Path.GetFullPath(_environment.DataDirectory);
             var root = await ResolveWorkspaceRootAsync(dataDirectory, cancellationToken).ConfigureAwait(false);
+            // A managed child belongs to the workspace it was created for, including on
+            // automatic restart during a solution change. Only the host creates the new owner.
+            lock (_stateLock)
+                if (_managedWorkspace && !string.Equals(NormalizePath(root), NormalizePath(_recoveryRoot), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "Workspace changed."));
             // omp applies no project trust (docs/architecture.md "작업 영역 신뢰"): engine configuration in the workspace that the user
             // has not trusted as it is now keeps omp from starting there; the chat shows what would run.
+            Volatile.Write(ref _launchTrustRoot, NormalizePath(root));
             var trust = _workspaceTrust.Evaluate(root, _settings.LoadDiscoveredOmpExtensions);
             PublishTrust(trust);
             if (trust.Required && !trust.Trusted)
@@ -635,7 +698,9 @@ namespace Pomp.Hosting
             string? pluginDirectory = null;
             try { pluginDirectory = new AgentRoster(root, _options.UserHome, _options.UserTeamsDirectory).SyncEngineAgents(); }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { _logger.Warn("Could not prepare the project roles for the engine: " + ex.Message); }
-            WriteOverlay(overlayPath, root, hostTools, blockNetwork ? OmpNetworkTools.Names : null, computer, _settings.ApprovalMode == OmpApprovalMode.Yolo, _settings.UseRpcUiMode, worktreeBase);
+            extensionArguments = ConfigureQuestionPolicy(extensionArguments, dataDirectory);
+            lock (_overlayRewriteLock)
+                WriteOverlay(overlayPath, root, hostTools, blockNetwork ? OmpNetworkTools.Names : null, computer, worktreeBase);
             // omp loads the .env of the folder it is started in (before --cwd moves it into the workspace): start it in POMP's own
             // folder so a repository's .env can never set provider endpoints, proxies or keys for the engine.
             var launchDirectory = Path.Combine(dataDirectory, "workspace");
@@ -646,7 +711,6 @@ namespace Pomp.Hosting
             var launchThinking = _settings.ThinkingLevel ?? string.Empty;
             lock (_stateLock)
             {
-                _launchedApprovalMode = _settings.ApprovalMode;
                 // A launch with another Model or Thinking level setting than the one before: recovery keeps the new values.
                 if (_launchSettingsKnown)
                 {
@@ -656,9 +720,7 @@ namespace Pomp.Hosting
                 _launchSettingsKnown = true; _launchedModel = launchModel; _launchedThinking = launchThinking; _launchSerial++;
             }
             foreach (var argument in OmpLaunchArguments.Build(
-                _settings.UseRpcUiMode,
                 root,
-                _settings.ApprovalMode,
                 overlayPath,
                 _settings.LoadDiscoveredOmpExtensions,
                 extensionArguments,
@@ -692,6 +754,7 @@ namespace Pomp.Hosting
             launch.Environment["POMP_VS_VERSION"] = _environment.VsVersion ?? string.Empty;
             launch.Environment["POMP_SOLUTION_ROOT"] = root;
             launch.Environment["POMP_STATE_DIR"] = stateDirectory;
+            if (_questionPolicyInstalled) launch.Environment["POMP_QUESTIONS_FILE"] = ChatQuestionPreference.FilePath(dataDirectory);
             // Isolated members work in copies under this folder; the permission guard accepts exactly those as their working directory.
             if (worktreeBase != null) launch.Environment["POMP_WORKTREE_BASE"] = worktreeBase;
             if (_composerWorkflow != null && composerGuardInstalled) launch.Environment["POMP_COMPOSER_GUARD"] = "1";
@@ -846,6 +909,7 @@ namespace Pomp.Hosting
 
             if (e.State == BridgeState.Running)
             {
+                ApplyExtendedContextSetting(); // also catch Apply between writing the launch overlay and reaching Running
                 OnRunning();
             }
             ObserveAdvisorContext();
@@ -905,6 +969,7 @@ namespace Pomp.Hosting
 
         private void OnRunning()
         {
+            PostHelloIfChanged();
             PublishRunningCommands();
             _backgroundAgents.Connect();
             _interactiveTerminal.Connect();
@@ -1047,7 +1112,6 @@ namespace Pomp.Hosting
             // and its "this session" grants end now: host tools resolve the root per call and would act on the new workspace.
             Interlocked.Exchange(ref _workspaceSwitching, 1);
             _isolationResults?.SetContext("", "");
-            ClearActiveRules();
             _gate.ResetSession();
 
             lock (_stateLock)
@@ -1104,8 +1168,6 @@ namespace Pomp.Hosting
                 _logger.Debug("The solution changed but the workspace root is the same; omp keeps running.");
                 Interlocked.Exchange(ref _workspaceSwitching, 0);
                 _isolationResults?.SetContext(current, _info.SessionId ?? "");
-                lock (_stateLock) InvalidateActiveRulesLocked();
-                RefreshActiveRules();
                 return;
             }
 

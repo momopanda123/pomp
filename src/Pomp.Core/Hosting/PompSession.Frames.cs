@@ -49,6 +49,9 @@ namespace Pomp.Hosting
                     case "pomp_terminal_state":
                         _interactiveTerminal.Observe(frame.Json);
                         break;
+                    case "irc_message":
+                        ObserveTeamMessage(frame);
+                        break;
                     case "subagent_lifecycle":
                     case "subagent_progress":
                         var jobOrigin = _bridge.OriginOf(frame);
@@ -59,6 +62,7 @@ namespace Pomp.Hosting
                             {
                                 string root, session;
                                 lock (_stateLock) { if (Volatile.Read(ref _workspaceSwitching) == 1) break; root = _workingDirectory; session = _info.SessionId ?? ""; }
+                                ObserveTeamMember(jobOrigin, jobPayload);
                                 _backgroundAgents.ObserveLifecycle(jobPayload); _isolationResults?.Observe(jobPayload, root, session);
                             }
                             else _backgroundAgents.ObserveProgress(jobPayload);
@@ -252,6 +256,8 @@ namespace Pomp.Hosting
 
         private void HandleMessageEnd(OmpFrame frame)
         {
+            ObserveBubbleEnd(frame);
+            if (frame.Json["message"] is JObject delivery && IsResultDelivery(delivery)) ObserveTeamResults(frame, delivery);
             if (PostAdvisorNotes(frame.Json.GetObject("message")))
             {
                 return;
@@ -264,11 +270,12 @@ namespace Pomp.Hosting
             }
 
             var message = frame.Json.GetObject("message");
-            lock (_stateLock) ObserveTurnUsageLocked(frame, messageId, message);
-            // The final answer of a turn another conversation asked for goes back to it: the turn's last answer text.
+            var end = AssistantEndPayload(messageId, message);
+            lock (_stateLock) ObserveTurnUsageLocked(frame, messageId, end);
+            // A direct agent answers in the parent session. A team answers through attributed member deliveries.
             lock (_stateLock)
             {
-                var relayed = _turns.Values.FirstOrDefault(turn => turn.Relays.Count > 0);
+                var relayed = _turns.Values.FirstOrDefault(turn => turn.Team == null && turn.Relays.Count > 0);
                 if (relayed != null)
                 {
                     var answer = MessageText(message?["content"]);
@@ -295,14 +302,7 @@ namespace Pomp.Hosting
                 PostFinalContent(messageId, message);
             }
 
-            _ui.Post(
-                UiMessageTypes.ChatAssistantEnd,
-                new ChatAssistantEndPayload
-                {
-                    MessageId = messageId,
-                    StopReason = message.GetString("stopReason"),
-                    ErrorMessage = message.GetString("errorMessage"),
-                });
+            _ui.Post(UiMessageTypes.ChatAssistantEnd, end);
 
             // Each finished model call changes the context usage: keep the status bar meter current during long tool loops.
             RequestInfoRefresh();
@@ -421,6 +421,7 @@ namespace Pomp.Hosting
         private void EnsureAssistantStarted(string messageId, OmpFrame? startFrame = null)
         {
             bool isNew;
+            string? owner = null, session = null;
             lock (_stateLock)
             {
                 isNew = !_assistantMessages.ContainsKey(messageId);
@@ -432,6 +433,7 @@ namespace Pomp.Hosting
                 if (startFrame != null && !state.SawStart)
                 {
                     state.SawStart = true;
+                    state.GenerationStartedAt = Stopwatch.GetTimestamp();
                     var origin = _bridge.OriginOf(startFrame);
                     if ((origin == null || (!origin.IsClosed && ReferenceEquals(origin, _epochConnection))) && _turns.Count == 1)
                     {
@@ -439,27 +441,52 @@ namespace Pomp.Hosting
                         if (turn.BenchmarkMessageIds.Add(messageId))
                         {
                             state.BenchmarkOwner = turn;
-                            state.GenerationStartedAt = Stopwatch.GetTimestamp();
                             turn.BenchmarkOpenCalls++;
                         }
                     }
+                    owner = state.BenchmarkOwner?.PromptId;
+                    session = _info.SessionId;
                 }
             }
 
             if (isNew)
             {
-                _ui.Post(UiMessageTypes.ChatAssistantStart, new ChatAssistantStartPayload { MessageId = messageId });
+                _ui.Post(UiMessageTypes.ChatAssistantStart, new ChatAssistantStartPayload { MessageId = messageId, Timestamp = MessageTimestamp(startFrame?.Json.GetObject("message")) ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
+                if (owner != null) PostRunningMessageTarget(session, "assistant", messageId, owner);
             }
+        }
+
+        // omp timestamps are Unix milliseconds. Never date a restored message at replay time.
+        private static long? MessageTimestamp(JObject? message) => PositiveInteger(message?["timestamp"]);
+
+        private static long? PositiveInteger(JToken? value)
+        {
+            if (value?.Type != JTokenType.Integer) return null;
+            try { var count = (long)value; return count > 0 ? count : (long?)null; }
+            catch (OverflowException) { return null; }
+        }
+
+        private static ChatAssistantEndPayload AssistantEndPayload(string id, JObject? message)
+        {
+            var duration = message.GetDouble("duration");
+            return new ChatAssistantEndPayload
+            {
+                MessageId = id, StopReason = message.GetString("stopReason"), ErrorMessage = message.GetString("errorMessage"),
+                OutputTokens = PositiveInteger(message.GetObject("usage")?["output"]),
+                GenerationDurationMs = duration > 0 && !double.IsInfinity(duration.Value) ? duration : null,
+            };
         }
 
         // RPC message_end carries AssistantMessage.usage.output (including reasoning/tool arguments)
         // and optional duration (provider request milliseconds), not usage.totalTokens or ttft.
         // Ownership is frozen at message_start, never inferred from whichever prompt ends next.
-        private void ObserveTurnUsageLocked(OmpFrame frame, string messageId, JObject? message)
+        private void ObserveTurnUsageLocked(OmpFrame frame, string messageId, ChatAssistantEndPayload end)
         {
             var origin = _bridge.OriginOf(frame);
             if (origin != null && (origin.IsClosed || !ReferenceEquals(origin, _epochConnection))) return;
             _assistantMessages.TryGetValue(messageId, out var state);
+            if (end.GenerationDurationMs == null && state?.SawStart == true)
+                end.GenerationDurationMs = (Stopwatch.GetTimestamp() - state.GenerationStartedAt) * 1000.0 / Stopwatch.Frequency;
             var turn = state?.BenchmarkOwner;
             if (turn == null)
             {
@@ -474,25 +501,14 @@ namespace Pomp.Hosting
             }
             if (!_turns.TryGetValue(turn.PromptId, out var activeTurn) || !ReferenceEquals(turn, activeTurn)) return;
             turn.BenchmarkOpenCalls--;
-            var output = message?.GetObject("usage")?["output"];
-            long? tokens = null;
-            if (output?.Type == JTokenType.Integer)
-            {
-                try { tokens = (long)output; }
-                catch (OverflowException) { /* An unrepresentable counter is unknown, not a partial total. */ }
-            }
+            var tokens = end.OutputTokens;
             // Providers initialize missing usage to zero, including tool-only assistant messages.
             // Neither content length nor totalTokens can repair an unknown output-token bucket.
             if (!tokens.HasValue || tokens.Value <= 0 || tokens.Value > long.MaxValue - turn.OutputTokens)
                 turn.BenchmarkIncomplete = true;
             else turn.OutputTokens += tokens.Value;
 
-            var durationToken = message?["duration"];
-            var duration = durationToken?.Type == JTokenType.Integer || durationToken?.Type == JTokenType.Float
-                ? message.GetDouble("duration") : null;
-            var milliseconds = duration.HasValue && duration.Value > 0 && !double.IsInfinity(duration.Value)
-                ? duration.Value
-                : (Stopwatch.GetTimestamp() - state!.GenerationStartedAt) * 1000.0 / Stopwatch.Frequency;
+            var milliseconds = end.GenerationDurationMs.GetValueOrDefault();
             if (milliseconds < 0 || milliseconds >= long.MaxValue - turn.GenerationDurationMs)
                 turn.BenchmarkIncomplete = true;
             else turn.GenerationDurationMs += milliseconds;
@@ -621,6 +637,7 @@ namespace Pomp.Hosting
             {
                 if (!_turns.ContainsKey(result.Id!) || (origin != null && (origin.IsClosed || !ReferenceEquals(origin, _epochConnection)))) return;
                 _chatEngineSettled = result.SessionSettled;
+                _awaitingTurnSettlement = !result.SessionSettled;
                 _streamingRevision++;
             }
 
@@ -680,6 +697,7 @@ namespace Pomp.Hosting
             var end = new ChatTurnEndPayload { PromptId = promptId, Status = status, Error = error };
             Pomp.Features.AgentRunHistory? history; string? runId; string? team; bool fromHook; bool announced;
             List<InboundRelay>? relays = null; string? answer = null;
+            TurnState finished; string? source; OmpConnection? connection; CancellationToken epoch;
             lock (_stateLock)
             {
                 if (!_turns.TryGetValue(promptId, out var turn))
@@ -687,6 +705,7 @@ namespace Pomp.Hosting
                     return;
                 }
 
+                finished = turn; source = _info.SessionId; connection = _epochConnection; epoch = _epoch.Token;
                 turn.Elapsed.Stop();
                 var completeUsage = !turn.BenchmarkIncomplete && turn.BenchmarkOpenCalls == 0 && turn.BenchmarkMessageIds.Count > 0;
                 end.Benchmark = new ChatTurnBenchmarkPayload
@@ -701,7 +720,7 @@ namespace Pomp.Hosting
                 // Pause before releasing the state lock: an idle refresh must not dispatch behind a failed turn.
                 if (status != "completed") { _queuePaused = true; _queueReason = status == "aborted" ? PompLanguage.Pick("응답이 중지됐어요.", "Turn aborted.") : PompLanguage.Pick("응답에 오류가 발생했어요.", "Turn failed."); }
                 history = turn.History; runId = turn.RunId;
-                if (turn.Relays.Count > 0) { relays = turn.Relays.ToList(); answer = turn.FinalText; }
+                if (turn.Relays.Count > 0) { relays = turn.Relays.ToList(); answer = team == null ? turn.FinalText : turn.TeamReplies?.ToString(); }
                 _backgroundAgents.SetCurrentTurnTeam(null);
                 _backgroundAgents.SetCurrentTurnPrompt(null);
                 _metrics.Count("turn." + status);
@@ -719,6 +738,8 @@ namespace Pomp.Hosting
             }
 
             _ui.Post(UiMessageTypes.ChatTurnEnd, end);
+            if (finished.BubbleEnds.Count != 0 && connection != null && source != null)
+                _commands.Enqueue(() => ResolveLiveTargetsAsync(finished, connection, source, epoch));
             PublishTabs();
             // A reply may have written a skill (the model was asked to make one): the list and the engine catch up.
             _commands.Enqueue(CatchUpSkillsAfterReplyAsync);
@@ -776,6 +797,7 @@ namespace Pomp.Hosting
                 _toolStarts.Clear();
                 _currentAssistantId = null;
                 _chatEngineSettled = true;
+                _awaitingTurnSettlement = false;
             }
 
             foreach (var id in assistantIds)
@@ -886,7 +908,6 @@ namespace Pomp.Hosting
                         Tokens = tokens.Value,
                         ContextWindow = window.Value,
                         Percent = usageObject.GetDouble("percent") ?? (tokens.Value * 100.0 / window.Value),
-                        Breakdown = ContextBreakdownFor(state.GetString("sessionId")),
                     };
                 }
             }
@@ -932,12 +953,19 @@ namespace Pomp.Hosting
             bool modelChanged, thinkingChanged, changed, planChanged, settlementChanged;
             lock (_stateLock)
             {
-                if ((!acceptRecovery && _recoveryStatus != "ready") || (currentLocked != null && !currentLocked())) return false;
+                if ((!acceptRecovery && (_recoveryStatus != "ready" || (_bubbleTransition && _sessionSwitchUncertain))) || (currentLocked != null && !currentLocked())) return false;
                 var currentActivity = !streamingRevision.HasValue || streamingRevision.Value == _streamingRevision;
                 var settled = currentActivity ? state.GetBool("isSettled") == true : _chatEngineSettled;
                 settlementChanged = settled != _chatEngineSettled;
                 _chatEngineSettled = settled;
+                if (settled) _awaitingTurnSettlement = false;
                 modelChanged = _info.Model?.Provider != model?.Provider || _info.Model?.Id != model?.Id;
+                // A live policy toggle can change the window without changing the provider or model ID.
+                // The previous /context measurement includes the old free space and compaction buffer.
+                var previousWindow = _info.Model?.ContextWindow ?? _info.ContextUsage?.ContextWindow;
+                var currentWindow = model?.ContextWindow ?? usage?.ContextWindow;
+                if (previousWindow.HasValue && currentWindow.HasValue && previousWindow != currentWindow) ForgetContextBreakdown();
+                if (usage != null) usage.Breakdown = ContextBreakdownFor(state.GetString("sessionId"));
                 thinkingChanged = !string.Equals(_info.ThinkingLevel, state.GetString("thinkingLevel"), StringComparison.Ordinal);
                 _sessionFile = state.GetString("sessionFile");
                 _sessionFolderRoot = _workingDirectory;
@@ -970,6 +998,7 @@ namespace Pomp.Hosting
                     WorkingDirectory = string.IsNullOrEmpty(_workingDirectory) ? null : _workingDirectory,
                     FastMode = fastMode,
                 };
+                if (_info.SessionId != updated.SessionId) InvalidateInlineSessionLocked();
                 planChanged = _info.SessionId != updated.SessionId || _info.SessionName != updated.SessionName ||
                     _info.PlanRevision != updated.PlanRevision || _info.IsStreaming != updated.IsStreaming ||
                     _info.HasPendingAsyncWork != updated.HasPendingAsyncWork || _info.RecoveryStatus != updated.RecoveryStatus;
@@ -1041,17 +1070,18 @@ namespace Pomp.Hosting
                 {
                     if (_bridge.State == BridgeState.Running && Volatile.Read(ref _disposed) == 0)
                     {
-                        long revision; OmpConnection? connection; CancellationToken token;
+                        long revision; OmpConnection? connection; CancellationToken token; string? session;
                         lock (_stateLock)
                         {
                             revision = _streamingRevision; connection = _epochConnection; token = _epoch.Token;
+                            session = _info.SessionId;
                         }
 
                         if (connection != null)
                         {
                             var response = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(15), token).ConfigureAwait(false);
                             if (response.Success && response.Data is JObject state)
-                                ApplyState(state, revision, currentLocked: () => !token.IsCancellationRequested && ReferenceEquals(connection, _epochConnection));
+                                ApplyState(state, revision, currentLocked: () => !token.IsCancellationRequested && ReferenceEquals(connection, _epochConnection) && session == _info.SessionId);
                         }
                     }
                 }
@@ -1136,6 +1166,7 @@ namespace Pomp.Hosting
             VsVersion = _environment.VsVersion,
             Locale = PompLanguage.Locale,
             IncludeEditorContextByDefault = _settings.IncludeEditorContextByDefault,
+            QuestionsEnabled = QuestionsEnabled,
             ComposerPredictions = _settings.ComposerPredictions,
             WordCompletion = _settings.WordCompletion,
             ShowTurnBenchmarks = _settings.ShowTurnBenchmarks,
@@ -1163,6 +1194,7 @@ namespace Pomp.Hosting
             _interactiveTerminal.Publish();
             _interactiveTerminal.ProbeAsync(_disposeCts.Token).Forget(_logger, "terminal capability");
             DictationSettingsChanged();
+            ApplyExtendedContextSetting();
             PostHelloIfChanged();
         }
 
@@ -1188,42 +1220,46 @@ namespace Pomp.Hosting
             _ui.Post(UiMessageTypes.HostHello, hello, UiDelivery.State);
         }
 
-        /// <summary>The messages sent to a page that just became ready: host/hello, the current bridge state and session info.</summary>
-        private IEnumerable<UiMessage> BuildSnapshot()
+        /// <summary>The identity, queue and outstanding UI actions must be restored before the ordered chat replay.</summary>
+        private IEnumerable<UiMessage> BuildSnapshot(bool resumeTab)
         {
             BridgeStatePayload bridge;
             SessionInfoPayload info;
-            EngineInfoPayload? engine;
             lock (_stateLock)
             {
                 bridge = _bridgeState;
                 info = _info;
-                engine = _engineInfo;
             }
 
-            return new[]
-            {
-                new UiMessage(UiMessageTypes.HostHello, BuildHelloToSend()),
-                new UiMessage(UiMessageTypes.BridgeState, bridge),
-                new UiMessage(UiMessageTypes.SessionInfo, info),
-                new UiMessage(UiMessageTypes.CommandsState, CommandsSnapshot()),
-            }.Concat(engine != null ? new[] { new UiMessage(UiMessageTypes.EngineInfo, engine) } : Array.Empty<UiMessage>())
-                .Append(new UiMessage(UiMessageTypes.ToolsState, ToolsView()))
-                .Append(new UiMessage(UiMessageTypes.SkillsState, SkillsView()))
-                .Append(new UiMessage(UiMessageTypes.McpState, McpView()))
-                .Append(new UiMessage(UiMessageTypes.CatalogState, CatalogView()))
-                .Append(new UiMessage(UiMessageTypes.RulesState, RulesView()))
-                .Append(new UiMessage(UiMessageTypes.RulesActive, ActiveRulesView()))
-                .Append(new UiMessage(UiMessageTypes.WorkflowsState, WorkflowsView()))
-                .Append(new UiMessage(UiMessageTypes.HooksState, HooksView()))
-                .Append(ComputerStateMessage())
-                .Append(DictationStateMessage())
-                .Append(AgentsStateMessage())
-                .Append(new UiMessage(UiMessageTypes.ConversationTabsState, TabsView()))
-                .Append(new UiMessage(UiMessageTypes.ChatQueueState, QueueView()))
-                .Append(new UiMessage(UiMessageTypes.AgentsHistoryState, RunHistory()?.View() ?? new AgentsHistoryStatePayload()))
-                .Concat(GoalRequestSnapshot())
-                .Concat(TakePendingUiRequests());
+            yield return new UiMessage(UiMessageTypes.HostHello, BuildHelloToSend());
+            yield return new UiMessage(UiMessageTypes.BridgeState, bridge);
+            yield return new UiMessage(UiMessageTypes.SessionInfo, info);
+            yield return new UiMessage(UiMessageTypes.ChatQueueState, QueueView());
+            if (!resumeTab)
+                foreach (var panel in BuildPanelSnapshot(includeTabs: true)) yield return panel;
+            foreach (var request in GoalRequestSnapshot()) yield return request;
+            foreach (var request in TakePendingUiRequests()) yield return request;
+        }
+
+        private IEnumerable<UiMessage> BuildPanelSnapshot(bool includeTabs)
+        {
+            EngineInfoPayload? engine;
+            lock (_stateLock) engine = _engineInfo;
+            yield return new UiMessage(UiMessageTypes.CommandsState, CommandsSnapshot());
+            if (engine != null) yield return new UiMessage(UiMessageTypes.EngineInfo, engine);
+            yield return new UiMessage(UiMessageTypes.ToolsState, ToolsView());
+            yield return new UiMessage(UiMessageTypes.SkillsState, SkillsView());
+            yield return new UiMessage(UiMessageTypes.McpState, McpView());
+            yield return new UiMessage(UiMessageTypes.CatalogState, CatalogView());
+            yield return new UiMessage(UiMessageTypes.RulesState, RulesView());
+            yield return new UiMessage(UiMessageTypes.WorkflowsState, WorkflowsView());
+            yield return new UiMessage(UiMessageTypes.HooksState, HooksView());
+            yield return ComputerStateMessage();
+            yield return DictationStateMessage();
+            yield return AgentsStateMessage();
+            // ActivateAsync already publishes the projection for all children. Do not read the tab store and roster again.
+            if (includeTabs) yield return new UiMessage(UiMessageTypes.ConversationTabsState, TabsView());
+            yield return new UiMessage(UiMessageTypes.AgentsHistoryState, RunHistory()?.View() ?? new AgentsHistoryStatePayload());
         }
 
         // ---- notices -------------------------------------------------------------------------------------------------------
@@ -1455,7 +1491,7 @@ namespace Pomp.Hosting
                     break;
                 case OmpUiMethods.Notify:
                     if (IsEngineHousekeepingNotice(NormalizeLevel(frame.Json.GetString("notifyType")), request.Message ?? "")) break;
-                    if (HandleTaskDetailsNotification(request.Message, origin) || HandleActiveRulesNotification(request.Message, origin) || HandleToolsNotification(request.Message, origin) || HandleInlineNotification(request.Message, origin) || HandleMemberStopNotification(request.Message, origin) || HandleAdvisorNotification(request.Message, origin) || HandleReviewReporterNotification(request.Message, origin) || HandleDiskEditNotification(request.Message, origin) || HandleRelayNotification(request.Message, origin)) break;
+                    if (HandleTaskDetailsNotification(request.Message, origin) || HandleToolsNotification(request.Message, origin) || HandleInlineNotification(request.Message, origin) || HandleMemberStopNotification(request.Message, origin) || HandleAdvisorNotification(request.Message, origin) || HandleReviewReporterNotification(request.Message, origin) || HandleDiskEditNotification(request.Message, origin) || HandleRelayNotification(request.Message, origin)) break;
                     PostNotice(NormalizeLevel(frame.Json.GetString("notifyType")), request.Message ?? string.Empty);
                     break;
                 default:
@@ -1646,8 +1682,13 @@ namespace Pomp.Hosting
             }
 
             public string PromptId { get; }
+            public OmpConnection? Connection { get; set; }
 
             public string? ClientMessageId { get; }
+            public string? SubmittedText { get; set; }
+            public Dictionary<string, string>? SubmittedSteers { get; set; }
+            public bool ScopedAbort { get; set; }
+            public readonly Dictionary<string, JObject> BubbleEnds = new Dictionary<string, JObject>(StringComparer.Ordinal);
             public Pomp.Features.AgentRunHistory? History { get; set; }
             public string? RunId { get; set; }
             public AgentRunTargetPayload? FeedbackTarget { get; set; }
@@ -1658,6 +1699,23 @@ namespace Pomp.Hosting
             public List<InboundRelay> Relays { get; } = new List<InboundRelay>();
             /// <summary>The last answer text of the turn so far; kept only for a turn with <see cref="Relays"/>.</summary>
             public string? FinalText { get; set; }
+            public StringBuilder? TeamReplies { get; private set; }
+
+            public void RecordTeamReply(ChatTeamMessagePayload report)
+            {
+                if (Relays.Count == 0) return;
+                var replies = TeamReplies ??= new StringBuilder();
+                // One extra character lets FinishInboundRelay signal truncation without retaining an unbounded transcript.
+                void Append(string value)
+                {
+                    var room = RelayTextLimit + 1 - replies.Length;
+                    if (room > 0) replies.Append(value, 0, Math.Min(room, value.Length));
+                }
+                if (replies.Length > 0) Append("\n\n");
+                // Team roles are unique; keep transient engine addresses out of the returned chat text.
+                Append(report.FromRole ?? report.From);
+                Append(":\n"); Append(report.Text);
+            }
 
             /// <summary>Running since the turn was created (the turn-duration metric).</summary>
             public System.Diagnostics.Stopwatch Elapsed { get; } = System.Diagnostics.Stopwatch.StartNew();

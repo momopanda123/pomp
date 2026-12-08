@@ -54,8 +54,7 @@ namespace Pomp.Hosting
             try
             {
                 var command = new UiMessage("", payload).PayloadAs<WorkflowsCommandPayload>() ?? throw new ArgumentException(); string? open = null;
-                // Reading one workflow for the editor changes nothing, so it stays allowed while a reply runs, like a refresh.
-                if (command.Action != "refresh" && command.Action != "get" && ResourcesBusy()) throw new InvalidOperationException(ResourceBusyMessage());
+                if (command.Action is not ("refresh" or "get")) RequireResourceScope();
                 if (command.Action == "create") WorkflowFiles().Create(command.Scope ?? "", command.Name ?? "", command.Workflow);
                 else if (command.Action == "update") WorkflowFiles().Update(command.Scope ?? "", command.Name ?? "", command.ExpectedHash, command.Workflow);
                 else if (command.Action == "delete") WorkflowFiles().Delete(command.Scope ?? "", command.Name ?? "", command.ExpectedHash);

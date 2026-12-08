@@ -46,6 +46,10 @@ namespace Pomp.Features
                     {
                         CheckpointStore.CheckDirectPath(folder);
                         if (!Directory.Exists(folder)) continue;
+                        var switchFolder = Path.Combine(folder, ".disabled");
+                        CheckpointStore.CheckDirectPath(switchFolder);
+                        if (File.Exists(switchFolder)) throw new IOException(InvalidSwitchFolder());
+                        var hasSwitchFolder = Directory.Exists(switchFolder);
                         var files = FilesIn(folder);
                         foreach (var file in files)
                         {
@@ -56,6 +60,7 @@ namespace Pomp.Features
                                 if (name.Length == 0) { Diagnostic(Path.GetFileName(file) + ": " + PompLanguage.Pick("이름이 없는 파일은 표시하지 않아요.", "A file without a name is not shown.")); continue; }
                                 var probe = ToolResourceFiles.Examine(file, MaxBytes);
                                 var rule = new RuleInfoPayload { Name = name, Scope = scope, File = file, Hash = probe.Hash ?? "" };
+                                rule.Enabled = !hasSwitchFolder || !HasOffMarker(OffMarker(file));
                                 if (probe.Unreadable) { rule.Unreadable = true; rule.Note = probe.Problem; }
                                 else Describe(rule, probe.Text);
                                 result.Rules.Add(rule);
@@ -311,10 +316,53 @@ namespace Pomp.Features
             ToolResourceFiles.Replace(file, bytes, expectedHash, MaxBytes);
         }
 
+        // Keep the rule at its original path (also while it is open in VS). An empty sibling-directory marker
+        // disables it without ever rewriting YAML or the Markdown body; project and user switches are independent.
+        private static string OffMarker(string file) =>
+            Path.Combine(Path.GetDirectoryName(file)!, ".disabled", Path.GetFileNameWithoutExtension(file) + ".off");
+
+        private static string InvalidSwitchFolder() => PompLanguage.Pick("규칙 스위치 폴더 경로에 파일이 있어요.", "The rule switches directory is a file.");
+        private static bool HasOffMarker(string marker)
+        {
+            CheckpointStore.CheckDirectPath(marker);
+            if (File.Exists(Path.GetDirectoryName(marker))) throw new IOException(InvalidSwitchFolder());
+            if (Directory.Exists(marker)) throw new IOException(PompLanguage.Pick("규칙 스위치 경로에 폴더가 있어요.", "The rule switch path is a directory."));
+            return File.Exists(marker);
+        }
+
+        private static readonly string EmptyHash = ToolResourceFiles.Hash(Array.Empty<byte>());
+        private static string Changed() => PompLanguage.Pick("규칙이 바뀌었어요. 새로 고침해 주세요.", "The rule changed. Refresh the list.");
+
+        internal void SetEnabled(string scope, string name, string? expectedHash, bool enabled)
+        {
+            lock (ToolResourceFiles.Gate)
+            {
+                var file = FileOf(scope, name);
+                // No other writer can edit or replace the rule between the hash check and the switch write.
+                using var pin = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+                if (string.IsNullOrEmpty(expectedHash) || !string.Equals(ToolResourceFiles.HashOpen(pin, ToolResourceFiles.MaxHashBytes), expectedHash, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException(Changed());
+                CheckpointStore.CheckDirectPath(file);
+                var marker = OffMarker(file);
+                var currentlyEnabled = !HasOffMarker(marker);
+                if (currentlyEnabled == enabled) return;
+                if (enabled) ToolResourceFiles.DeleteIfHash(marker, EmptyHash, Changed());
+                else ToolResourceFiles.WriteNew(marker, Array.Empty<byte>());
+            }
+        }
+
         internal void Delete(string scope, string name, string? expectedHash)
         {
             lock (ToolResourceFiles.Gate)
-                ToolResourceFiles.DeleteIfHash(Existing(scope, name), expectedHash, PompLanguage.Pick("규칙이 바뀌었어요.", "The rule changed."));
+            {
+                var file = Existing(scope, name);
+                var marker = OffMarker(file);
+                var off = HasOffMarker(marker);
+                // Never remove a non-marker file, or leave a new rule accidentally enabled on a failed delete.
+                if (off && ToolResourceFiles.HashFile(marker, 0) != EmptyHash) throw new InvalidOperationException(Changed());
+                ToolResourceFiles.DeleteIfHash(file, expectedHash, Changed());
+                if (off) ToolResourceFiles.DeleteIfHash(marker, EmptyHash, Changed());
+            }
         }
 
         /// <summary>The file of an existing top-level rule, for opening in the editor.</summary>

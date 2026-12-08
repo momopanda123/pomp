@@ -3,7 +3,7 @@ import { Marked, type Token } from 'marked';
 
 /**
  * Markdown pipeline for assistant text:
- *   text --lexer--> top-level blocks --(per block) marked --> HTML --DOMPurify--> sanitized DOM --decorate--> HTML string
+ *   text --lexer--> top-level blocks --(per block) marked --> HTML --DOMPurify--> sanitized DOM --decorate--> fragment
  * Rendering block by block lets the UI re-render only the block that changed while a message streams in.
  */
 
@@ -130,16 +130,18 @@ function decorate(root: DocumentFragment, copyLabel: string, stageLabel?: string
   }
 }
 
-/** Sanitized HTML for one block. */
-export function renderBlock(token: Token, copyLabel: string, stageLabel?: string, stageHint?: string): string {
+/** Sanitized DOM for one block; callers may decorate prose without reparsing or bypassing sanitization. */
+export function renderBlock(token: Token, copyLabel: string, stageLabel?: string, stageHint?: string): DocumentFragment {
   try {
     const fragment = DOMPurify.sanitize(marked.parser([token]), PURIFY_CONFIG);
     decorate(fragment, copyLabel, stageLabel, stageHint);
-    const holder = document.createElement('div');
-    holder.append(fragment);
-    return holder.innerHTML;
+    return fragment;
   } catch {
     // One malformed block must not take the whole transcript down: fall back to escaped plain text.
-    return `<p class="md-raw">${escapeHtml(token.raw)}</p>`;
+    const fragment = document.createDocumentFragment();
+    const fallback = element('p', 'md-raw');
+    fallback.textContent = token.raw;
+    fragment.append(fallback);
+    return fragment;
   }
 }

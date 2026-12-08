@@ -52,6 +52,41 @@ namespace Pomp.Hosting
                 if (_info.IsStreaming || _info.HasPendingAsyncWork || _turns.Count > 0 || (!_chatEngineSettled && _recoveryStatus != "failed")) return true;
             return _ui.PendingRequestCount > 0 || _terminalJobs.HasUnfinishedWork || _interactiveTerminal.HasUnfinishedWork;
         }
+
+        // Test on the child command queue as well as before enqueueing: a just-admitted send must
+        // retain its engine, and an outstanding prompt acknowledgement must not hold up another tab.
+        private int _admittingChat;
+        private bool NeedsOwnEngine
+        {
+            get
+            {
+                lock (_stateLock) if (_admittingChat > 0 || _chatQueue.Count > 0) return true;
+                return SessionChangeBusy() || _goalRunner?.GoalPending == true;
+            }
+        }
+
+        internal async Task<bool> TryChangeIdleConversationAsync(string? requestId, JObject? history = null, string? historyId = null)
+        {
+            if (NeedsOwnEngine) return false;
+            var handled = false;
+            async Task ChangeAsync()
+            {
+                if (NeedsOwnEngine) return;
+                handled = true;
+                if (history == null) await HandleNewInTabAsync(requestId).ConfigureAwait(false);
+                else await HandleRecentSessionsAsync(history, expectedId: historyId).ConfigureAwait(false);
+            }
+            Task change;
+            lock (_stateLock)
+            {
+                // QueueChatInput claims its place under the same lock. Never wait behind a
+                // send admitted between our initial busy check and ordering this transition.
+                if (_admittingChat > 0 || _chatQueue.Count > 0) return false;
+                change = _commands.Enqueue(ChangeAsync);
+            }
+            await change.ConfigureAwait(false);
+            return handled;
+        }
         // One omp engine cannot switch sessions while it is replying. Leave the run intact, then take
         // the next idle slot on the command queue before admitting another queued chat message.
         private void DeferSessionChange(Func<Task> action, string requestId, string actionName, ConversationPartnerPayload? partner, string? sessionId)
@@ -142,7 +177,8 @@ namespace Pomp.Hosting
             throw new InvalidOperationException(PompLanguage.Pick("대화 상대를 찾을 수 없어요.", "Conversation partner was not found."));
         }
         internal void CheckConversationPartner(ConversationPartnerPayload partner) => ValidatePartner(partner);
-        private ConversationTabsStatePayload TabsView(bool includePlan = true, string? workspace = null)
+        private ConversationTabsStatePayload TabsView(bool includePlan = true, string? workspace = null, Dictionary<(string, string?), string?>? titles = null,
+            ConversationTabStore.Snapshot? tabs = null)
         {
             ConversationTabsStatePayload state; string root;
             bool running; string? active;
@@ -152,18 +188,39 @@ namespace Pomp.Hosting
                     PendingAction = _pendingSessionAction, PendingRequestId = _pendingSessionRequestId,
                     PendingPartner = _pendingSessionPartner == null ? null : CopyPartner(_pendingSessionPartner),
                     PendingSessionId = _pendingSessionId }; }
-            var tabs = _tabs.Read(root);
-            var roster = GetAgentRoster(); var roles = roster.ListRoles(); var teams = roster.ListTeams();
-            string? Title(ConversationPartnerPayload partner) => partner.Kind == "agent" ? roles.FirstOrDefault(r => r.Name == partner.Id && !r.Shadowed && string.IsNullOrEmpty(r.Error))?.Title ?? partner.Id
-                : partner.Kind == "team" ? teams.FirstOrDefault(t => t.Id == partner.Id && !t.Shadowed && string.IsNullOrEmpty(t.Error))?.Title ?? partner.Id : null;
+            tabs ??= _tabs.Read(root);
+            AgentRoster? roster = null;
+            IReadOnlyList<AgentRole>? roles = null;
+            IReadOnlyList<AgentTeam>? teams = null;
+            string? Title(ConversationPartnerPayload partner)
+            {
+                if (partner.Kind == "main") return null;
+                var key = (partner.Kind, partner.Id);
+                if (titles != null && titles.TryGetValue(key, out var saved)) return saved;
+                roster ??= GetAgentRoster();
+                roles ??= roster.ListRoles();
+                string? title;
+                if (partner.Kind == "agent") title = roles.FirstOrDefault(r => r.Name == partner.Id && !r.Shadowed && string.IsNullOrEmpty(r.Error))?.Title;
+                else
+                {
+                    teams ??= roster.ListTeams(roles);
+                    title = teams.FirstOrDefault(t => t.Id == partner.Id && !t.Shadowed && string.IsNullOrEmpty(t.Error))?.Title;
+                }
+                title ??= partner.Id;
+                if (titles != null) titles[key] = title;
+                return title;
+            }
             state.Title = Title(state.Partner); state.Main = tabs.Main; state.MainRunning = running && active == tabs.Main;
-            state.Tabs = tabs.Conversations.Where(e => e.Open).Select(e => new ConversationTabPayload { SessionId = e.SessionId, Partner = CopyPartner(e.Partner), Title = Title(e.Partner), IsRunning = running && active == e.SessionId }).ToList();
+            state.Tabs = tabs.Conversations.Where(e => e.Open).Select(e => new ConversationTabPayload { SessionId = e.SessionId, Partner = CopyPartner(e.Partner),
+                Title = e.Slot == null ? Title(e.Partner) : e.Partner.Kind == "main" ? e.SessionId : Title(e.Partner) + " · " + e.SessionId,
+                IsRunning = running && active == e.SessionId }).ToList();
             if (includePlan && ConversationPlan is ConversationPlanPayload plan) state.Plans.Add(plan);
             return state;
         }
         private void PublishTabs()
         {
-            _ui.Post(UiMessageTypes.ConversationTabsState, TabsView(), UiDelivery.State);
+            // The managing host publishes the whole strip on NotifyConversationChanged below.
+            if (!_managedWorkspace) _ui.Post(UiMessageTypes.ConversationTabsState, TabsView(), UiDelivery.State);
             // A closed tab (or a new conversation in it) no longer holds computer use.
             NotifyConversationChanged();
             ReleaseClosedComputerOwner();
@@ -176,7 +233,7 @@ namespace Pomp.Hosting
         {
             ConversationPartnerPayload partner; string? current;
             lock (_stateLock) { partner = CopyPartner(_partner); current = _info.SessionId; }
-            if (requestId != null && SessionChangeBusy())
+            if (!_managedWorkspace && requestId != null && SessionChangeBusy())
             {
                 try { DeferSessionChange(() => HandleNewInTabAsync(requestId), requestId, "new", partner, current); }
                 catch (Exception ex) { _ui.Post(UiMessageTypes.SessionNewResult, new SessionNewResultPayload { RequestId = requestId, Status = "failed", Message = ex.Message }); }
@@ -193,23 +250,31 @@ namespace Pomp.Hosting
         /// After every change of conversation: the engine extension applies the partner's model and thinking level (an agent conversation) or
         /// gives a POMP conversation back the model it had (extensions/partner.ts). A conversation that just got its partner also gets the role's tools.
         /// </summary>
-        private async Task ApplyConversationPartnerAsync(string session, bool assigned)
+        private async Task ApplyConversationPartnerAsync(string session, bool assigned, bool requireSuccess = false)
         {
             OmpConnection? connection;
             lock (_stateLock)
             {
-                if (_info.SessionId != session || _sessionSwitchUncertain || _recoveryStatus != "ready" || _turns.Count > 0 || _info.IsStreaming || _bridge.State != BridgeState.Running) return;
+                if (_info.SessionId != session || _sessionSwitchUncertain || _recoveryStatus != "ready" || _turns.Count > 0 || _info.IsStreaming || _bridge.State != BridgeState.Running)
+                {
+                    if (requireSuccess) throw StaleBubble();
+                    return;
+                }
                 connection = _epochConnection;
             }
-            if (connection == null) return;
+            if (connection == null) { if (requireSuccess) throw StaleBubble(); return; }
             try
             {
                 await RequireEngineCommandsAsync(connection, _disposeCts.Token, "pomp-partner").ConfigureAwait(false);
                 var response = await connection.SendCommandAsync(OmpCommands.Prompt(assigned ? "/pomp-partner new" : "/pomp-partner"), TimeSpan.FromSeconds(15), _disposeCts.Token).ConfigureAwait(false);
-                if (!response.Success) _logger.Warn("The conversation partner could not be applied: " + response.Error);
+                if (!response.Success)
+                {
+                    if (requireSuccess) throw new InvalidOperationException(response.Error ?? "Could not apply the conversation partner.");
+                    _logger.Warn("The conversation partner could not be applied: " + response.Error);
+                }
                 if (assigned) await SendToolsAsync("reset").ConfigureAwait(false);
             }
-            catch (Exception ex) when (!(ex is OperationCanceledException)) { _logger.Warn("The conversation partner could not be applied: " + ex.Message); }
+            catch (Exception ex) when (!requireSuccess && !(ex is OperationCanceledException)) { _logger.Warn("The conversation partner could not be applied: " + ex.Message); }
             RequestInfoRefresh();
         }
         // Job ids belong to one engine; retain only team ids so the next team send can explain a restart.
@@ -217,6 +282,7 @@ namespace Pomp.Hosting
         {
             if (ReferenceEquals(_teamInstancesConnection, _epochConnection) && _teamInstancesConnection?.IsClosed != true) return;
             foreach (var team in _teamInstances.Where(t => t.Value.Count > 0)) _unavailableTeams.Add(team.Key);
+            _peerDispatch = null;
             _teamInstances.Clear(); _teamInstancesConnection = _epochConnection;
         }
         private void ConversationObserved(string? sessionId)
@@ -240,15 +306,18 @@ namespace Pomp.Hosting
             }
             if (!changed) return;
             ConversationPartnerPayload value;
-            try { value = string.IsNullOrEmpty(sessionId) ? new ConversationPartnerPayload() : _tabs.Observe(root, sessionId!, assign); }
+            try { value = string.IsNullOrEmpty(sessionId) ? new ConversationPartnerPayload() : _tabs.Observe(root, sessionId!, assign, ConversationSlot); }
             catch (Exception ex) when (ex is ArgumentException || ex is IOException || ex is UnauthorizedAccessException) { _logger.Warn("Chat tabs could not be saved: " + ex.Message); value = assign ?? new ConversationPartnerPayload(); }
-            lock (_stateLock) { _partnerSession = sessionId; _partner = value; _teamInstances.Clear(); _unavailableTeams.Clear(); _partnerMessage = null; }
+            lock (_stateLock) { _partnerSession = sessionId; _partner = value; _teamInstances.Clear(); _unavailableTeams.Clear(); _peerDispatch = null; _partnerMessage = null; }
             PauseChatQueue(PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed."), onlyIfItems: !hadSession);
             PublishTabs();
             // What this conversation sent to other tabs: its records go to the engine, and outcomes that arrived meanwhile are shown.
             ScheduleRelayFlush();
             PullRelayBacklog();
-            if (!string.IsNullOrEmpty(sessionId)) _commands.Enqueue(() => ApplyConversationPartnerAsync(sessionId!, assign != null));
+            // A branched agent/team is applied before its retry, not later on the chat command queue.
+            lock (_stateLock)
+                if (!string.IsNullOrEmpty(sessionId) && !(_bubbleTransition && assign != null))
+                    _commands.Enqueue(() => ApplyConversationPartnerAsync(sessionId!, assign != null));
         }
         private ConversationPartnerPayload? DefaultPartner(ChatSendPayload send)
         {
@@ -448,7 +517,8 @@ namespace Pomp.Hosting
                     if (_relayRuns.Count >= 64) _relayRuns.Clear();
                     _relayRuns[turn.PromptId] = relay;
                 }
-            var kind = send.Team != null ? "team" : send.Agent != null ? "agent" : send.AgentInstance != null ? "dm" : null; if (kind == null) return;
+            var kind = send.Team != null ? "team" : send.Agent != null ? "agent" : send.AgentInstance != null ? "dm" : null;
+            if (kind == null) { lock (_stateLock) _peerDispatch = null; return; }
             var id = send.Team ?? send.Agent ?? send.AgentInstance!;
             var roster = GetAgentRoster(); var team = kind == "team" ? roster.ListTeams().FirstOrDefault(t => string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase) && !t.Shadowed && string.IsNullOrEmpty(t.Error)) : null;
             var title = kind == "team" ? team?.Title : kind == "agent" ? roster.ListRoles().FirstOrDefault(r => r.Name == id && !r.Shadowed)?.Title : (_backgroundAgents.View()["jobs"] as JArray)?.OfType<JObject>().FirstOrDefault(j => (string?)j["id"] == id)?["agent"]?.ToString();
@@ -458,6 +528,7 @@ namespace Pomp.Hosting
             {
                 SyncTeamInstancesLocked(); session = _info.SessionId ?? "";
                 turn.Team = team?.Id; turn.TeamMembers = team == null ? null : new HashSet<string>(team.Members, StringComparer.Ordinal); turn.TeamConnection = _epochConnection;
+                BeginPeerDispatchLocked(turn, session);
             }
             if (history == null || relay != null) return;
             try

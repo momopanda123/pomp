@@ -447,13 +447,22 @@ namespace Pomp.Hosting
         /// message for another agent or team never gets here (it goes to that partner's tab, <see cref="RelayOut"/>), and a message to an
         /// existing subagent uses <c>steer_subagent</c> instead.
         /// </summary>
-        private Task<string> ApplyTargetAsync(ChatSendPayload send, string message, CancellationToken cancellationToken)
+        private string ApplyTarget(ChatSendPayload send, ref string body, bool replay)
         {
             var targets = new[] { send.Team, send.Agent, send.AgentInstance }.Count(target => !string.IsNullOrWhiteSpace(target));
             if (targets > 1 || (targets > 0 && send.Main == true)) throw new InvalidOperationException(PompLanguage.Pick("보낼 대상이 너무 많아요.", "Too many targets."));
             if (!string.IsNullOrWhiteSpace(send.AgentInstance)) throw new InvalidOperationException(PompLanguage.Pick("기존 에이전트에게 직접 보내는 메시지는 메인 턴을 시작하지 않아요.", "A direct message to an existing agent must not start a main turn."));
             if (!string.IsNullOrWhiteSpace(send.Agent)) throw new InvalidOperationException(PompLanguage.Pick("다른 에이전트에게 보내는 메시지는 그 에이전트의 탭에서 실행해요.", "A message to another agent runs in that agent's tab."));
-            return ApplyTeamAsync(send.Team, message, cancellationToken);
+            if (string.IsNullOrWhiteSpace(send.Team))
+            {
+                _backgroundAgents.SetCurrentTurnTeam(null);
+                return body;
+            }
+            var team = ResolveTeam(send.Team!);
+            RefuseInReviewOnlyWorkspace();
+            _backgroundAgents.SetCurrentTurnTeam(team.Id);
+            if (!replay) body += TeamKnowledge(team.Id);
+            return "/pomp-team " + team.Id + TeamContinuation(team) + " " + body;
         }
 
         private void ValidateAgentInstance(string id)
@@ -512,20 +521,6 @@ namespace Pomp.Hosting
             return teamObj;
         }
 
-        /// <summary>The prompt text for <paramref name="team"/> (null: <paramref name="message"/> unchanged); throws when the team cannot run.</summary>
-        private Task<string> ApplyTeamAsync(string? team, string message, CancellationToken cancellationToken)
-        {
-            if (string.IsNullOrWhiteSpace(team))
-            {
-                _backgroundAgents.SetCurrentTurnTeam(null);
-                return Task.FromResult(message);
-            }
-
-            var teamObj = ResolveTeam(team!);
-            RefuseInReviewOnlyWorkspace();
-            _backgroundAgents.SetCurrentTurnTeam(teamObj.Id);
-            return Task.FromResult("/pomp-team " + teamObj.Id + TeamContinuation(teamObj) + " " + message + TeamKnowledge(teamObj.Id));
-        }
 
         private sealed class BuiltinRoleDefinitions
         {

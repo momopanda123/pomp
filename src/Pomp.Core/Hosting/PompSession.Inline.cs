@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -9,7 +8,7 @@ using Newtonsoft.Json.Linq;
 using Pomp.Bridge;
 using Pomp.Diagnostics;
 using Pomp.Features;
-using Pomp.Protocol;
+using Pomp.Internal;
 using Pomp.Ui;
 
 namespace Pomp.Hosting
@@ -18,7 +17,11 @@ namespace Pomp.Hosting
     {
         private const string InlineResultPrefix = "pomp-inline-result:";
         private readonly SemaphoreSlim inlineSlot = new SemaphoreSlim(1, 1);
-        private readonly ConcurrentDictionary<string, InlineTicket> inlineTickets = new ConcurrentDictionary<string, InlineTicket>();
+        // One in-flight editor request per engine, independent of its chat turn and approval table.
+        // Both fields are protected by _stateLock. A switch away and back still invalidates old work.
+        private InlineTicket? _inlineTicket;
+        private long _inlineSessionRevision;
+        private int _explicitEditorRequests;
 
         public async Task<string> CompleteInlineAsync(InlineRequest request, CancellationToken cancellationToken)
         {
@@ -29,10 +32,11 @@ namespace Pomp.Hosting
                 (_settings as IInlineModelSettings)?.InlineCompletionTimeoutSeconds ?? InlineCompletionLimits.DefaultSeconds));
             var wait = TimeSpan.FromSeconds(mode == "edit" ? 50 : mode == "caption" ? 16 : completionSeconds + 4);
             var spec = EditorModelSetting.EngineSpec((_settings as IInlineModelSettings)?.InlineModel);
-            // A request that finds another one running waits for it: the editor cancels the older waiting ones as the user types, so
-            // the newest suggestion is asked as soon as the engine is free (the running one cannot be stopped, it ends within its limit).
-            var reply = await SendInlineAsync(mode, request, spec, wait, waitForSlot: true, cancellationToken, engineTimeoutMs: mode == "complete" ? completionSeconds * 1000 : (int?)null).ConfigureAwait(false);
-            return reply?.Text ?? string.Empty;
+            // A stale editor can stop waiting immediately. The transport retains its slot for the
+            // bounded provider request; neither cancellation nor timeout aborts the user's chat.
+            var inference = SendInlineAsync(mode, request, spec, wait, waitForSlot: true, cancellationToken, engineTimeoutMs: mode == "complete" ? completionSeconds * 1000 : (int?)null);
+            try { return (await inference.WithCancellation(cancellationToken).ConfigureAwait(false))?.Text ?? string.Empty; }
+            catch (OperationCanceledException) { inference.Observe(); throw; }
         }
 
         /// <summary>Which model the engine means by <paramref name="spec"/> (null = the chat model) right now; no model is called.</summary>
@@ -43,51 +47,57 @@ namespace Pomp.Hosting
         }
 
         /// <summary>One <c>/pomp-inline</c> request; null when another one is running and <paramref name="waitForSlot"/> is false.</summary>
-        private async Task<InlineReply?> SendInlineAsync(string mode, InlineRequest request, string? model, TimeSpan resultTimeout, bool waitForSlot, CancellationToken cancellationToken, string? expectedSession = null, int? engineTimeoutMs = null)
+        private Task<InlineReply?> SendInlineAsync(string mode, InlineRequest request, string? model, TimeSpan resultTimeout, bool waitForSlot, CancellationToken cancellationToken, string? expectedSession = null, int? engineTimeoutMs = null, bool idleOnly = false)
+        {
+            // Typing predictions and passive captions are disposable; user-requested edits and knowledge generation are not.
+            var task = RunInlineAsync(mode, request, model, resultTimeout, waitForSlot, cancellationToken, expectedSession, engineTimeoutMs, idleOnly);
+            return !task.IsCompleted && (mode == "edit" || mode == "knowledge") ? TrackEditorWorkAsync(task) : task;
+        }
+
+        private async Task<InlineReply?> TrackEditorWorkAsync(Task<InlineReply?> task)
+        {
+            Interlocked.Increment(ref _explicitEditorRequests);
+            try { return await task.ConfigureAwait(false); }
+            finally { Interlocked.Decrement(ref _explicitEditorRequests); }
+        }
+
+        private async Task<InlineReply?> RunInlineAsync(string mode, InlineRequest request, string? model, TimeSpan resultTimeout, bool waitForSlot, CancellationToken cancellationToken, string? expectedSession, int? engineTimeoutMs, bool idleOnly)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            CheckInlineAdmission();
-            // The engine connection and conversation the request was made for: a wait never moves it to a restarted engine or another session.
-            OmpConnection? origin; string? ownerSession;
+            CheckInlineAdmission(idleOnly);
+            OmpConnection? origin; string? ownerSession; long revision; CancellationToken epoch;
             lock (_stateLock)
             {
                 origin = _epochConnection; ownerSession = _info.SessionId;
+                epoch = _epoch.Token; revision = _inlineSessionRevision;
                 if (expectedSession != null && expectedSession != ownerSession)
                     throw new InlineErrorException("conversation-changed", InlineError("conversation-changed"));
             }
             if (mode == "prompt" && !_settings.ComposerPredictions) throw new InlineErrorException("disabled", "disabled");
-            if (!await inlineSlot.WaitAsync(waitForSlot ? TimeSpan.FromSeconds(60) : TimeSpan.Zero, cancellationToken).ConfigureAwait(false))
+            using var admission = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, epoch);
+            if (!await inlineSlot.WaitAsync(waitForSlot ? TimeSpan.FromSeconds(60) : TimeSpan.Zero, admission.Token).ConfigureAwait(false))
             {
                 if (waitForSlot) throw new TimeoutException(PompLanguage.Pick("다른 편집기 요청이 실행 중이에요.", "Another editor request is still running."));
                 return null;
             }
 
-            try
-            {
-                // What allowed the request may have changed while it waited (a chat reply or an approval started meanwhile).
-                CheckInlineAdmission();
-                if (mode == "prompt" && !_settings.ComposerPredictions) throw new InlineErrorException("disabled", "disabled");
-                lock (_stateLock)
-                {
-                    if (!ReferenceEquals(origin, _epochConnection) || ownerSession != _info.SessionId)
-                        throw new OperationCanceledException(PompLanguage.Pick("편집기 요청을 기다리는 동안 연결이나 대화가 바뀌었어요.", "The connection or the conversation changed while the editor request waited."), cancellationToken);
-                }
-            }
-            catch
-            {
-                inlineSlot.Release();
-                throw;
-            }
-
             var id = Guid.NewGuid().ToString("N");
-            var ticket = new InlineTicket(origin);
-            inlineTickets[id] = ticket;
+            var ticket = new InlineTicket(id, origin);
             var started = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                await RequireEngineCommandsAsync(origin, cancellationToken, "pomp-permissions", "pomp-inline").ConfigureAwait(false);
-                cancellationToken.ThrowIfCancellationRequested();
-                lock (_stateLock) if (_sessionSwitchUncertain || string.IsNullOrEmpty(ownerSession) || ownerSession != _info.SessionId) throw new OperationCanceledException(PompLanguage.Pick("편집기 요청 전에 대화가 바뀌었어요.", "Conversation changed before inline inference."), cancellationToken);
+                admission.Token.ThrowIfCancellationRequested();
+                CheckInlineAdmission(idleOnly, alreadyAdmitted: true);
+                await RequireEngineCommandsAsync(origin, admission.Token, "pomp-permissions", "pomp-inline").ConfigureAwait(false);
+                admission.Token.ThrowIfCancellationRequested();
+                CheckInlineAdmission(idleOnly, alreadyAdmitted: true);
+                lock (_stateLock)
+                {
+                    if (_sessionSwitchUncertain || string.IsNullOrEmpty(ownerSession) || ownerSession != _info.SessionId ||
+                        revision != _inlineSessionRevision || !ReferenceEquals(origin, _epochConnection))
+                        throw new InlineErrorException("conversation-changed", InlineError("conversation-changed"));
+                    _inlineTicket = ticket;
+                }
                 if (mode == "prompt" && !_settings.ComposerPredictions) throw new InlineErrorException("disabled", "disabled");
                 var payload = new JObject { ["id"] = id, ["sessionId"] = ownerSession, ["mode"] = mode,
                     ["prefix"] = Tail(request.Prefix, 12000), ["selection"] = Bound(request.Selection, 24000),
@@ -96,23 +106,31 @@ namespace Pomp.Hosting
                 if (!string.IsNullOrWhiteSpace(model)) payload["model"] = Bound(model!, 512);
                 if (engineTimeoutMs != null) payload["timeoutMs"] = engineTimeoutMs.Value;
                 var message = "/pomp-inline " + Convert.ToBase64String(Encoding.UTF8.GetBytes(payload.ToString(Formatting.None)));
-                // This registered extension command calls the editor model directly without agent tools.
-                // Do not abort the main agent when a suggestion becomes stale. Keep the one-request slot
-                // until this command returns (the extension itself has a bounded provider timeout).
+                // In the pinned RPC engine a registered extension command is admitted BEFORE streaming
+                // or queue handling (AgentSession.#dispatchPrompt). Never send a streamingBehavior:
+                // source is only for the extension's tool-free model call, never a steer or follow-up.
                 var response = await origin!.SendCommandAsync(new JObject { ["type"] = "prompt", ["message"] = message },
-                    TimeSpan.FromSeconds(12), _disposeCts.Token).ConfigureAwait(false);
+                    TimeSpan.FromSeconds(12), epoch).ConfigureAwait(false);
                 if (!response.Success) throw new InvalidOperationException(PompLanguage.Pick("편집기 요청을 거부했어요.", "The inline request was rejected."));
-                var timeout = Task.Delay(resultTimeout, _disposeCts.Token);
-                if (await Task.WhenAny(ticket.Completion.Task, timeout).ConfigureAwait(false) != ticket.Completion.Task)
-                    throw new TimeoutException(PompLanguage.Pick("보조 모델 요청 시간이 초과됐어요.", "Inline assistance timed out."));
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(epoch);
+                deadline.CancelAfter(resultTimeout);
+                using var expire = deadline.Token.Register(() => ticket.Completion.TrySetCanceled());
+                InlineReply result;
+                try { result = await ticket.Completion.Task.ConfigureAwait(false); }
+                catch (OperationCanceledException) when (deadline.IsCancellationRequested && !epoch.IsCancellationRequested)
+                { throw new TimeoutException(PompLanguage.Pick("보조 모델 요청 시간이 초과됐어요.", "Inline assistance timed out.")); }
+                epoch.ThrowIfCancellationRequested();
                 cancellationToken.ThrowIfCancellationRequested();
-                var result = await ticket.Completion.Task.ConfigureAwait(false);
                 if (mode != "resolve")
                     _logger.Debug("Editor " + mode + " answered by " + ((string?)result.Model?["provider"] ?? "?") + "/" + ((string?)result.Model?["id"] ?? "?") + " in " + started.ElapsedMilliseconds + " ms.");
-                lock (_stateLock) if (_sessionSwitchUncertain || ownerSession != _info.SessionId || !ReferenceEquals(origin, _epochConnection)) throw new OperationCanceledException(PompLanguage.Pick("편집기 요청 중에 대화가 바뀌었어요.", "Conversation changed during inline inference."), cancellationToken);
+                lock (_stateLock) if (_sessionSwitchUncertain || WorkspaceSwitchBlock() != null || revision != _inlineSessionRevision || ownerSession != _info.SessionId || !ReferenceEquals(origin, _epochConnection)) throw new InlineErrorException("conversation-changed", InlineError("conversation-changed"));
                 return result;
             }
-            finally { inlineTickets.TryRemove(id, out _); inlineSlot.Release(); }
+            finally
+            {
+                lock (_stateLock) _inlineTicket = null;
+                inlineSlot.Release();
+            }
         }
 
         public async Task StageInlineEditAsync(string path, string beforeHash, string after, CancellationToken cancellationToken)
@@ -144,7 +162,8 @@ namespace Pomp.Hosting
             {
                 var payload = JObject.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(message.Substring(InlineResultPrefix.Length))));
                 var id = (string?)payload["id"];
-                if (id == null || !inlineTickets.TryGetValue(id, out var ticket) || !ReferenceEquals(ticket.Origin, origin)) return true;
+                InlineTicket? ticket; lock (_stateLock) ticket = _inlineTicket;
+                if (ticket == null || id != ticket.Id || !ReferenceEquals(ticket.Origin, origin)) return true;
                 var error = (string?)payload["error"];
                 var text = (string?)payload["text"] ?? string.Empty;
                 if (error != null) ticket.Completion.TrySetException(new InlineErrorException(InlineErrorCode(error), InlineError(error)));
@@ -198,14 +217,29 @@ namespace Pomp.Hosting
             public InlineBusyException(string message) : base(message) { }
         }
 
-        /// <summary>Editor requests go to the engine only while the chat is idle: they share its connection and conversation.</summary>
-        private void CheckInlineAdmission()
+        private void InvalidateInlineSessionLocked()
         {
-            if (_sessionSwitchUncertain) throw new InlineErrorException("conversation-changed", PompLanguage.Pick("현재 대화가 확인되지 않았어요.", "The active conversation is uncertain after a session switch."));
+            _inlineSessionRevision++;
+            _inlineTicket?.Completion.TrySetException(new InlineErrorException("conversation-changed", InlineError("conversation-changed")));
+        }
+
+        private void CheckInlineAdmission(bool idleOnly, bool alreadyAdmitted = false)
+        {
             if (!_settings.LoadOmpExtensions || _bridge.State != BridgeState.Running)
-                throw new InlineErrorException("disconnected", PompLanguage.Pick("POMP에 연결되어 있지 않거나 확장이 꺼져 있어요.", "POMP is not connected or its extensions are off."));
+            {
+                var reason = PompLanguage.Pick("POMP에 연결되어 있지 않거나 확장이 꺼져 있어요.", "POMP is not connected or its extensions are off.");
+                // Stop changes the bridge state before cancelling its epoch. A queued request
+                // lost its engine in either case; do not surface it as a new editor error.
+                if (alreadyAdmitted) throw new OperationCanceledException(reason);
+                throw new InlineErrorException("disconnected", reason);
+            }
+            lock (_stateLock)
+                if (_sessionSwitchUncertain || _recoveryStatus != "ready" || WorkspaceSwitchBlock() != null)
+                    throw new InlineErrorException("conversation-changed", InlineError("conversation-changed"));
+            // Speculative work keeps the idle-only policy; explicit editor requests need no chat slot.
+            if (!idleOnly) return;
             if (_ui.PendingRequestCount > 0) throw new InlineBusyException(PompLanguage.Pick("승인이나 질문이 대기 중이에요.", "An approval or question is pending."));
-            lock (_stateLock) if (_info.IsStreaming) throw new InlineBusyException(PompLanguage.Pick("에이전트가 응답 중이에요.", "The main agent is busy."));
+            lock (_stateLock) if (_info.IsStreaming || _turns.Count != 0) throw new InlineBusyException(PompLanguage.Pick("에이전트가 응답 중이에요.", "The main agent is busy."));
         }
 
         /// <summary>The model the engine used (<c>{ provider, id, name? }</c>), only when its parts are plain bounded text.</summary>
@@ -225,7 +259,8 @@ namespace Pomp.Hosting
         private static string Tail(string text, int max) => text.Length <= max ? text : text.Substring(text.Length - max);
         private sealed class InlineTicket
         {
-            public InlineTicket(OmpConnection? origin) { Origin = origin; }
+            public InlineTicket(string id, OmpConnection? origin) { Id = id; Origin = origin; }
+            public string Id { get; }
             public OmpConnection? Origin { get; }
             public TaskCompletionSource<InlineReply> Completion { get; } = new TaskCompletionSource<InlineReply>(TaskCreationOptions.RunContinuationsAsynchronously);
         }

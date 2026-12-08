@@ -30,6 +30,7 @@ namespace Pomp.Bridge
         private readonly ICustomToolRegistry _registry;
         private readonly IPompLogger _logger;
         private readonly OmpBridgeOptions _options;
+        private readonly Func<OmpConnection, CancellationToken, Task>? _validateConnection;
 
         private readonly object _gate = new object();
         private readonly System.Runtime.CompilerServices.ConditionalWeakTable<OmpFrame, OmpConnection> _frameOrigins =
@@ -70,13 +71,15 @@ namespace Pomp.Bridge
             IOmpProcessLauncher launcher,
             ICustomToolRegistry registry,
             IPompLogger logger,
-            OmpBridgeOptions options)
+            OmpBridgeOptions options,
+            Func<OmpConnection, CancellationToken, Task>? validateConnection = null)
         {
             _optionsProvider = optionsProvider ?? throw new ArgumentNullException(nameof(optionsProvider));
             _launcher = launcher ?? throw new ArgumentNullException(nameof(launcher));
             _registry = registry ?? throw new ArgumentNullException(nameof(registry));
             _logger = logger ?? NullPompLogger.Instance;
             _options = options ?? throw new ArgumentNullException(nameof(options));
+            _validateConnection = validateConnection;
         }
 
         /// <inheritdoc />
@@ -607,6 +610,7 @@ namespace Pomp.Bridge
                 try
                 {
                     info = await connection.HandshakeAsync(tools, options.HandshakeTimeout, token).ConfigureAwait(false);
+                    if (_validateConnection != null) await _validateConnection(connection, token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {

@@ -81,6 +81,9 @@ namespace Pomp.Permissions
         /// </summary>
         public bool CanRemember { get; set; } = true;
 
+        /// <summary>The engine requires a person (for example, a configured prompt or restricted folder), even in auto-all.</summary>
+        public bool RequiresUserDecision { get; set; }
+
         /// <summary>Key used for session/persistent "always allow" memory, e.g. "host:build_solution" or "omp:bash".</summary>
         public string PolicyKey => (Source == PermissionSource.HostTool ? "host:" : "omp:") + ToolName;
     }

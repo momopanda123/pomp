@@ -25,8 +25,8 @@ namespace Pomp.Hosting
 
         /// <summary>
         /// Which workflow journal this engine owns (<see cref="ComposerWorkflow"/>): the workspace's for the Default tab's engine (""),
-        /// its own for the engine of an agent or team tab ("kind:id"). Without this every engine of a workspace would take over the one
-        /// journal, and a workflow of the Default tab would pause and block the tools of every other tab.
+        /// its own for a partner's tab ("kind:id") or an additional conversation tab ("tab:slot"). Sharing the journal
+        /// would allow one engine's workflow to pause or admit work in a different engine.
         /// The conversation host says which tab an engine is for when it creates it (<see cref="InitializeConversation"/>), and that stays
         /// through new conversations and engine restarts in the tab. It is never derived from the current conversation's partner: that is
         /// only known some time after the conversation itself, when a page may already have asked for the workflow. A session without a

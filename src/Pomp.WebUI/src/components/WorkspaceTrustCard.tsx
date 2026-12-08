@@ -12,20 +12,19 @@ const KINDS = ['settings', 'mcp', 'tools', 'lsp', 'plugins', 'extensions', 'incl
  * (bridge reason `workspaceTrustRequired`, docs/ui-protocol.md "작업 영역 신뢰"): what omp would run, each file openable in VS, and
  * trust (exactly the listed set: its fingerprint) or don't start. Nothing here starts omp but "trust".
  */
-export function WorkspaceTrustCard() {
+export function WorkspaceTrustCard({ review = false, onTrusted }: { review?: boolean; onTrusted?: () => void }) {
   const t = useT();
   const [state, setState] = useState<WorkspaceTrustState>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const [declined, setDeclined] = useState(false);
-  const request = useRef<string | undefined>(undefined);
-  const latest = useRef(state); latest.current = state;
+  const request = useRef<{ id: string; action: UiToHost['workspace/trust']['action'] } | undefined>(undefined);
 
   function command(action: UiToHost['workspace/trust']['action'], extra: Partial<UiToHost['workspace/trust']> = {}) {
     if (request.current) return;
     const requestId = newId();
-    request.current = requestId;
-    if (!send('workspace/trust', { requestId, action, root: latest.current?.root, ...extra })) {
+    request.current = { id: requestId, action };
+    if (!send('workspace/trust', { requestId, action, root: state?.root, ...extra })) {
       request.current = undefined; setError(t('error.hostUnavailable')); return;
     }
     setPending(true); setError('');
@@ -33,12 +32,14 @@ export function WorkspaceTrustCard() {
 
   useEffect(() => onMessage(message => {
     if (message.type !== 'workspace/trustState') return;
-    // Every state (a launch's, or the answer to any request) describes the set as it is now.
+    const reply = request.current && message.payload.requestId === request.current.id ? request.current : undefined;
+    if (message.payload.requestId && !reply) return;
     setState(message.payload);
-    if (message.payload.requestId && message.payload.requestId === request.current) {
+    if (reply) {
       request.current = undefined; setPending(false); setError(message.payload.error ?? '');
+      if (reply.action === 'trust' && message.payload.trusted && !message.payload.error) onTrusted?.();
     }
-  }), []);
+  }), [onTrusted]);
   // The launch may have posted its state before this card mounted: ask once.
   useEffect(() => { command('refresh'); }, []);
   useEffect(() => {
@@ -47,14 +48,18 @@ export function WorkspaceTrustCard() {
     return () => window.clearTimeout(timer);
   }, [pending, t]);
 
-  if (!state?.required || state.trusted) {
-    return <div className="banner warning" role="status" data-testid="workspace-trust-checking"><span className="spinner" aria-hidden="true" /><span className="banner-text">{t('trust.checking')}</span></div>;
+  if (!state || (!review && (!state.required || state.trusted))) {
+    return <div className="banner warning" role="status" data-testid="workspace-trust-checking">
+      <span className="banner-text">{error || t('trust.checking')}</span>
+      {error && <button type="button" className="btn small" disabled={pending} onClick={() => command('refresh')}>{t('setup.retry')}</button>}
+    </div>;
   }
   const kind = (value: string) => t((KINDS.includes(value) ? `trust.kind.${value}` : 'trust.kind.settings') as MessageKey);
   return <div className="banner warning workspace-trust" role="alert" data-testid="workspace-trust">
     <Icon name="warning" size={14} />
     <div className="banner-text">
-      <strong>{t('trust.title')}</strong>
+      {review && <code className="banner-detail">{revealControls(state.root)}</code>}
+      <strong>{t(!state.required ? 'policy.trust.notNeeded' : state.trusted ? 'policy.trust.accepted' : 'trust.title')}</strong>
       <ul className="workspace-trust-files" data-testid="workspace-trust-files">{state.files.map(file => <li key={file.path + '\0' + (file.detail ?? '')}>
         <code title={file.path}>{revealControls(file.path)}</code>
         <span className="workspace-trust-kind">{kind(file.kind)}{file.detail && <> · {revealControls(file.detail)}</>}</span>
@@ -64,9 +69,9 @@ export function WorkspaceTrustCard() {
       {declined && <span className="banner-detail" role="status" data-testid="workspace-trust-declined">{t('trust.declined')}</span>}
       {error && <span className="banner-detail workspace-trust-error" role="alert" data-testid="workspace-trust-error">{revealControls(error)}</span>}
     </div>
-    <span className="banner-actions">
-      <button type="button" className="btn primary" data-testid="workspace-trust-accept" disabled={pending} onClick={() => command('trust', { fingerprint: state.fingerprint })}>{t('trust.trust')}</button>
-      {!declined && <button type="button" className="btn" data-testid="workspace-trust-decline" disabled={pending} onClick={() => setDeclined(true)}>{t('trust.decline')}</button>}
-    </span>
+    {state.required && !state.trusted && <span className="banner-actions">
+      <button type="button" className="btn primary" data-testid="workspace-trust-accept" disabled={pending || state.truncated || !state.fingerprint} onClick={() => command('trust', { fingerprint: state.fingerprint })}>{t(review ? 'policy.trust.accept' : 'trust.trust')}</button>
+      {!review && !declined && <button type="button" className="btn" data-testid="workspace-trust-decline" disabled={pending} onClick={() => setDeclined(true)}>{t('trust.decline')}</button>}
+    </span>}
   </div>;
 }

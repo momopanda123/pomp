@@ -16,11 +16,8 @@ namespace Pomp.Hosting
 {
     public sealed partial class PompSession
     {
-        /// <summary>
-        /// A starter project policy: default deny with one allow-all rule. Normal approvals still apply; having a policy also blocks
-        /// tool working directories outside the workspace and lets project hooks run (HookExecutionPolicy). The user narrows it in the editor.
-        /// </summary>
-        internal const string ProjectPolicyTemplate = "{\n  \"version\": 1,\n  \"default\": \"deny\",\n  \"requireReviewedEdits\": false,\n  \"requireSandbox\": false,\n  \"rules\": [\n    { \"tool\": \"*\", \"effect\": \"allow\" }\n  ]\n}\n";
+        /// <summary>Creating a policy without explicit entries must not allow tools or enable project hooks.</summary>
+        internal const string ProjectPolicyTemplate = "{\n  \"version\": 1,\n  \"default\": \"deny\",\n  \"requireReviewedEdits\": false,\n  \"requireSandbox\": false,\n  \"rules\": []\n}\n";
 
         /// <summary>The project policy as the host enforces it (read-only): none, valid with its rules, or invalid (which blocks tools).</summary>
         private JObject ProjectPolicyView(string root)
@@ -143,26 +140,19 @@ namespace Pomp.Hosting
             try
             {
                 var action = args.GetString("action") ?? "refresh";
+                string root;
+                lock (_stateLock)
+                {
+                    root = _workingDirectory;
+                    if (action != "refresh" && (args.GetString("sessionId") != (_info.SessionId ?? "") || args.GetString("root") != root))
+                        throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed."));
+                }
                 if (action == "openPolicy" || action == "createPolicy")
                 {
-                    string root;
-                    lock (_stateLock)
-                    {
-                        if (args.GetString("sessionId") != (_info.SessionId ?? "") || args.GetString("root") != _workingDirectory)
-                            throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed."));
-                        root = _workingDirectory;
-                    }
                     await OpenProjectPolicyAsync(root, action == "createPolicy").ConfigureAwait(false);
                 }
                 else if (action == "savePolicy" || action == "deletePolicy")
                 {
-                    string root;
-                    lock (_stateLock)
-                    {
-                        if (args.GetString("sessionId") != (_info.SessionId ?? "") || args.GetString("root") != _workingDirectory)
-                            throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed."));
-                        root = _workingDirectory;
-                    }
                     var expected = args["expectedHash"]?.Type == JTokenType.String ? (string?)args["expectedHash"] : null;
                     if (action == "savePolicy") SaveProjectPolicy(root, args["policy"] as JObject, expected);
                     else DeleteProjectPolicy(root, expected);
@@ -172,11 +162,6 @@ namespace Pomp.Hosting
                 {
                     var scope = args.GetString("scope");
                     if (scope != "session" && scope != "persistent") throw new ArgumentException(PompLanguage.Pick("알 수 없는 허용 범위예요.", "Unknown permission scope."));
-                    lock (_stateLock)
-                    {
-                        if (args.GetString("sessionId") != (_info.SessionId ?? "") || args.GetString("root") != _workingDirectory)
-                            throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed."));
-                    }
                     // Outside the state lock: a persistent revoke writes the IDE options, which may wait for the IDE's main thread.
                     _gate.Revoke(args.GetString("key") ?? "", scope == "persistent");
                 }
@@ -206,30 +191,10 @@ namespace Pomp.Hosting
             _ui.Post("permission/rulesState", reply, UiDelivery.State);
         }
 
-        /// <summary>
-        /// The composer's permission-mode chip (<c>permission/mode</c>): the mode is a launch setting, so the host's settings writer
-        /// saves it and raises Changed, after which omp is restarted and the conversation restored (a new host/hello carries the mode).
-        /// Refused while a reply is in progress: the restart would cut it off.
-        /// </summary>
-        /// <summary>The approval mode the running engine was started with; null before the first start.</summary>
-        private OmpApprovalMode? _launchedApprovalMode;
-        private DateTime _approvalModeChangedUtc;
-
-        /// <summary>
-        /// True while a permission-mode change made from the chat window waits for the engine restart that applies it (the host restarts
-        /// omp after a short debounce; the engine's own approval flag is stale until then). Bounded to 15 s so a missed restart cannot
-        /// hold the conversation.
-        /// </summary>
-        private bool ApprovalRestartPending()
-        {
-            lock (_stateLock)
-                return _launchedApprovalMode.HasValue && _launchedApprovalMode.Value != _settings.ApprovalMode && DateTime.UtcNow - _approvalModeChangedUtc < TimeSpan.FromSeconds(15);
-        }
-
+        /// <summary>The shared, applied setting is read for each new approval; a dialog already on screen keeps its own answer.</summary>
         private async Task HandlePermissionModeAsync(JObject args)
         {
             var requestId = args.GetString("requestId") ?? string.Empty;
-            var mode = _settings.ApprovalMode;
             string? error = null;
             try
             {
@@ -237,18 +202,12 @@ namespace Pomp.Hosting
                     throw new InvalidOperationException(PompLanguage.Pick("권한 모드 값이 올바르지 않아요.", "The permission mode is invalid."));
                 if (!(_settings is IApprovalModeWriter writer))
                     throw new InvalidOperationException(PompLanguage.Pick("권한 모드를 바꿀 수 없어요.", "The permission mode cannot be changed."));
-                bool busy;
-                // A message admitted but not streaming yet counts too: the restart that applies the mode would cut it off.
-                lock (_stateLock) busy = _info.IsStreaming || _info.HasPendingAsyncWork || _turns.Count > 0;
-                if (wanted != mode && (busy || _ui.PendingRequestCount > 0))
-                    throw new InvalidOperationException(PompLanguage.Pick("응답이 진행 중이에요.", "A reply is in progress."));
-                if (wanted != mode)
+                var previous = _settings.ApprovalMode;
+                if (wanted != previous)
                 {
                     await writer.SetApprovalModeAsync(wanted, _disposeCts.Token).ConfigureAwait(false);
-                    lock (_stateLock) _approvalModeChangedUtc = DateTime.UtcNow;
-                    _logger.Info("Approval mode set to " + wanted + " from the chat window (" + mode + " before).");
+                    _logger.Info("Approval mode set to " + wanted + " from the chat window (" + previous + " before).");
                 }
-                mode = wanted;
             }
             catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
             {
@@ -260,7 +219,7 @@ namespace Pomp.Hosting
                 _logger.Warn("Permission mode change refused: " + ex.Message);
             }
 
-            _ui.Post(UiMessageTypes.PermissionModeResult, new PermissionModeResultPayload { RequestId = requestId, Ok = error == null, Mode = mode, Error = error }, UiDelivery.State);
+            _ui.Post(UiMessageTypes.PermissionModeResult, new PermissionModeResultPayload { RequestId = requestId, Ok = error == null, Mode = _settings.ApprovalMode, Error = error }, UiDelivery.State);
         }
     }
 }

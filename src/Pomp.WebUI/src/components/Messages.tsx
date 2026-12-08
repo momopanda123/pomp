@@ -1,25 +1,26 @@
-import { memo, useContext, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useContext, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { parseSentCaseFeedback, sentCaseFeedbackText } from '../caseFeedbackMessage';
-import { clip, copyText, formatCount, formatDuration } from '../format';
+import { clip, copyText } from '../format';
 import { useT, type MessageKey } from '../i18n';
 import { useFindReveal } from '../findReveal';
 import { engineAbortText, isEngineAbort } from '../engineAbortText';
 import type {
-  AbortedItem,
   AssistantItem,
   NoticeItem,
   SessionResetItem,
-  TurnBenchmarkItem,
+  TeamMessageItem,
   TurnErrorItem,
   UserItem,
 } from '../state';
 import { AttachmentSummary } from './AttachmentSummary';
-import { DestinationAvatar } from './AgentsTables';
+import { BubbleFooter } from './BubbleFooter';
+import { Avatar, DestinationAvatar } from './AgentsTables';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
+import { ChatText } from './ChatNames';
 import { plainControls, revealControls } from './RevealControls';
 import { UserTextBody } from './SentCaseFeedback';
-import { OpenPartnerContext, useRoleTitle, useTeamTitle } from '../teamsCache';
+import { isTeamRoundAddress, OpenPartnerContext, useRoleTitle, useTeamTitle } from '../teamsCache';
 import { useWorkState } from '../work/store';
 import type { RelayStatus, SendTarget } from '../protocol';
 import { markMenuHandled, useContextMenu, type ContextMenuItem } from './ContextMenu';
@@ -37,7 +38,7 @@ function selectionIn(root: HTMLElement): string | undefined {
 }
 
 /** Who the user's message went to: the destination's picture and name only (the agent of a running member; POMP for the main conversation). */
-export function TargetBadge({ target }: { target: SendTarget }) {
+function TargetBadge({ target }: { target: SendTarget }) {
   const teamTitle = useTeamTitle(target.id);
   const background = useWorkState('background');
   const agent = target.kind === 'instance' ? background?.jobs.find(job => job.id === target.id)?.agent || target.id : target.id;
@@ -46,27 +47,20 @@ export function TargetBadge({ target }: { target: SendTarget }) {
   const kind = target.kind === 'main' ? 'main' : target.kind === 'team' ? 'team' : 'agent';
   return <div className="message-target-badge" data-testid="message-target-badge">
     <DestinationAvatar kind={kind} id={kind === 'main' ? undefined : agent} size={14} />
-    <span className="message-target-name">{revealControls(title)}</span>
+    <span className="message-target-name" title={plainControls(title)}>{revealControls(title)}</span>
   </div>;
 }
 
-const RELAY_TONES: Record<RelayStatus, BadgeTone> = { sending: 'info', delivered: 'info', working: 'accent', waiting: 'warn', done: 'ok', failed: 'error', stopped: 'neutral', unknown: 'neutral' };
+const RELAY_TONES: Record<RelayStatus, BadgeTone> = { sending: 'info', delivered: 'info', working: 'accent', waiting: 'warn', approval: 'warn', done: 'ok', failed: 'error', stopped: 'neutral', unknown: 'neutral' };
 
-/** The "open tab" button of a relay: the agent or team tab where the message runs. Absent without tabs (a page outside the host). */
-export function OpenRelayTab({ target }: { target: SendTarget }) {
+/** Sent messages and their results use the same first row throughout the relay. */
+export function RelayHeader({ target, status, result = false }: { target: SendTarget; status: RelayStatus; result?: boolean }) {
   const t = useT();
   const open = useContext(OpenPartnerContext);
-  if (!open || (target.kind !== 'agent' && target.kind !== 'team')) return null;
-  return <button type="button" className="btn subtle small relay-open" data-testid="relay-open-tab" title={t('relay.openTitle')} onClick={() => open(target)}><Icon name="external" size={12} />{t('relay.open')}</button>;
-}
-
-/** Where a message sent to another agent or team stands: it runs in that partner's own tab, this chat only follows it. */
-function RelayStatusRow({ relay, target }: { relay: NonNullable<UserItem['relay']>; target: SendTarget }) {
-  const t = useT();
-  return <div className="relay-status" data-testid="relay-status" data-relay-status={relay.status}>
-    <Badge tone={RELAY_TONES[relay.status]} testId="relay-status-badge">{t(`relay.status.${relay.status}` as MessageKey)}</Badge>
-    {relay.detail && <span className="relay-status-detail">{revealControls(relay.detail)}</span>}
-    <OpenRelayTab target={target} />
+  return <div className="relay-header" data-testid={result ? undefined : 'relay-status'} data-relay-status={status}>
+    <TargetBadge target={target} />
+    <Badge tone={RELAY_TONES[status]} testId={result ? 'relay-result-status' : 'relay-status-badge'}>{t(`relay.status.${status}` as MessageKey)}</Badge>
+    {open && (target.kind === 'agent' || target.kind === 'team') && <button type="button" className="btn subtle small relay-open" data-testid="relay-open-tab" title={t('relay.openTitle')} onClick={() => open(target)}><Icon name="external" size={12} />{t('relay.open')}</button>}
   </div>;
 }
 
@@ -124,20 +118,34 @@ function EditorContextChip({ context }: { context: UserItem['editorContext'] }) 
   );
 }
 
-export const UserMessage = memo(function UserMessage({ item }: { item: UserItem }) {
+/** A team reply identifies its author; direct exchanges also name the recipient. */
+function TeamSpeaker({ avatar, name, role, children }: { avatar: ReactNode; name: string; role?: string; children?: ReactNode }) {
+  return <header className="team-speaker">
+    <span className="team-speaker-author">
+      {avatar}
+      <strong className="team-speaker-name"><bdi>{revealControls(name)}</bdi></strong>
+      {role && <bdi className="team-speaker-role" title={plainControls(role)}>{revealControls(role)}</bdi>}
+    </span>
+    {children}
+  </header>;
+}
+
+export const UserMessage = memo(function UserMessage({ item, teamChat }: { item: UserItem; teamChat: boolean }) {
   const t = useT();
   const { menuProps, renderMenu } = useContextMenu();
   const bubbleRef = useRef<HTMLDivElement>(null);
   // Host-authored routing briefs stay collapsed; text outside their comments is unchanged.
   const teamMatch = teamBriefMatch(item.text);
-  const messageMenu = (): ContextMenuItem[] => {
-    const root = bubbleRef.current;
-    if (!root) return [];
+  const copyBody = (): string => {
     const readable = (text: string): string => { const feedback = parseSentCaseFeedback(text); return feedback ? sentCaseFeedbackText(feedback, t) : text; };
     // A routing brief is the host's text, not the user's: "Copy message" copies what the user wrote around it (everything when that is nothing).
     const written = teamMatch ? [item.text.slice(0, teamMatch.index), item.text.slice(teamMatch.index + teamMatch[0].length)].map(part => part.trim()).filter(Boolean).map(readable).join('\n\n') : '';
-    const copied = written || readable(item.text);
-    const items: ContextMenuItem[] = [{ id: 'copy-message', label: t('menu.copyMessage'), testId: 'context-menu-copy-message', onSelect: () => { void copyText(copied); } }];
+    return written || readable(item.text);
+  };
+  const messageMenu = (): ContextMenuItem[] => {
+    const root = bubbleRef.current;
+    if (!root) return [];
+    const items: ContextMenuItem[] = [{ id: 'copy-message', label: t('menu.copyMessage'), testId: 'context-menu-copy-message', onSelect: () => { void copyText(copyBody()); } }];
     const selected = selectionIn(root);
     if (selected !== undefined) items.push({ id: 'copy-selection', label: t('menu.copySelection'), testId: 'context-menu-copy-selection', onSelect: () => { void copyText(selected); } });
     return items;
@@ -155,10 +163,9 @@ export const UserMessage = memo(function UserMessage({ item }: { item: UserItem 
   };
   // Dimmed until the host confirms the prompt with chat/turnStarted; marked when its turn ended without running.
   const state = item.failed ? 'failed' : item.promptId === undefined ? 'pending' : '';
-  const trimmed = item.text.trim();
 
   // Check for IRC message: [IRC `a` → `b`]\n\n<body>
-  const ircMatch = /^\[IRC `([^`\r\n]+)` → `([^`\r\n]+)`\]\r?\n\r?\n([\s\S]*)$/.exec(trimmed);
+  const ircMatch = !teamChat && /^\[IRC `([^`\r\n]+)` → `([^`\r\n]+)`\]\r?\n\r?\n([\s\S]*)$/.exec(item.text.trim());
   if (ircMatch) {
     const from = ircMatch[1]!.trim();
     const to = ircMatch[2]!.trim();
@@ -166,11 +173,12 @@ export const UserMessage = memo(function UserMessage({ item }: { item: UserItem 
     return (
       <div className={state ? `msg user irc ${state}` : 'msg user irc'}>
         <div className="irc-line" data-testid="irc-line">
-          <span className="irc-agents">{revealControls(from)} → {revealControls(to)}:</span>{' '}
-          <span className="irc-body">{revealControls(body.replace(/\s+/gu, ' '))}</span>
+          <span className="irc-agents"><ChatText text={from} reveal /> → <ChatText text={to} reveal />:</span>{' '}
+          <span className="irc-body"><ChatText text={body.replace(/\s+/gu, ' ')} reveal /></span>
         </div>
         {!!item.requestFiles?.length && <AttachmentSummary files={item.requestFiles} wholeFiles testId="user-request-files" />}
         <EditorContextChip context={item.editorContext} />
+        <BubbleFooter item={item} copyBody={copyBody} />
       </div>
     );
   }
@@ -182,8 +190,8 @@ export const UserMessage = memo(function UserMessage({ item }: { item: UserItem 
     const before = item.text.slice(0, teamMatch.index).trim();
     const after = item.text.slice(teamMatch.index + teamMatch[0].length).trim();
     return (
-      <div className={state ? `msg user ${state}` : 'msg user'} ref={bubbleRef} tabIndex={-1} {...bubbleHandlers}>
-        {before && <div className="user-text user-text-content" data-testid="user-text-content">{revealControls(before)}</div>}
+      <div className={state ? `msg user ${state}` : 'msg user'} role="article" aria-label={t('msg.yourMessage')} ref={bubbleRef} tabIndex={-1} {...bubbleHandlers}>
+        {before && <div className="user-text user-text-content" data-testid="user-text-content"><ChatText text={before} reveal /></div>}
         <TeamBriefCard kind={kind} teamId={teamId} content={teamContent} findKey={item.key} />
         {after && <UserTextBody text={after} reveal />}
         {item.attachments && item.attachments.length > 0 && <AttachmentSummary files={item.attachments} testId="user-attachments" />}
@@ -195,16 +203,19 @@ export const UserMessage = memo(function UserMessage({ item }: { item: UserItem 
             <span>{item.failed.message ? `${t('msg.notSent')} — ${engineAbortText(item.failed.message, t)}` : t('msg.notSent')}</span>
           </div>
         )}
+        <BubbleFooter item={item} copyBody={copyBody} />
         {renderMenu()}
       </div>
     );
   }
 
   return (
-    <div className={state ? `msg user ${state}` : 'msg user'} ref={bubbleRef} tabIndex={-1} {...bubbleHandlers}>
+    <div className={state ? `msg user ${state}` : 'msg user'} role="article" aria-label={t('msg.yourMessage')} ref={bubbleRef} tabIndex={-1} {...bubbleHandlers}>
       {/* No badge = the conversation itself answered; a badge names the one-message target (an agent, team or running member). */}
-      {item.target && item.target.kind !== 'main' && <TargetBadge target={item.target} />}
-      {item.relay && item.target && <RelayStatusRow relay={item.relay} target={item.target} />}
+      {item.target && (item.relay ? <>
+        <RelayHeader target={item.target} status={item.relay.status} />
+        {item.relay.detail && <div className="relay-status-detail">{revealControls(item.relay.detail)}</div>}
+      </> : item.target.kind !== 'main' && <TargetBadge target={item.target} />)}
       {item.steered && <div className={item.withdrawn ? 'message-steered-badge withdrawn' : 'message-steered-badge'} data-testid="message-steered" title={t(item.withdrawn ? 'msg.steerWithdrawnTitle' : 'msg.steeredTitle')}><Icon name={item.withdrawn ? 'stop' : 'zap'} size={12} /><span>{t(item.withdrawn ? 'msg.steerWithdrawn' : 'msg.steered')}</span></div>}
       {item.subagentAccepted && <div className="message-steered-badge" data-testid="message-subagent-accepted" title={t('msg.subagentAcceptedTitle')}><Icon name="check" size={12} /><span>{t('msg.subagentAccepted')}</span></div>}
       <UserTextBody text={item.text} />
@@ -217,9 +228,38 @@ export const UserMessage = memo(function UserMessage({ item }: { item: UserItem 
           <span>{item.failed.message ? `${t('msg.notSent')} — ${engineAbortText(item.failed.message, t)}` : t('msg.notSent')}</span>
         </div>
       )}
+      <BubbleFooter item={item} copyBody={copyBody} />
       {renderMenu()}
     </div>
   );
+});
+
+interface ResponseScope { canStage?: boolean; root?: string; sessionId?: string }
+
+function useTeamSpeaker(address: string, role?: string) {
+  const title = useRoleTitle(role ?? '');
+  const generated = isTeamRoundAddress(address, role);
+  const name = generated ? title : address;
+  const detail = generated ? role : title;
+  const badge = detail && detail !== name ? detail : undefined;
+  return { name, badge, label: badge ? `${name} (${badge})` : name };
+}
+
+export const TeamMessage = memo(function TeamMessage({ item, ...scope }: { item: TeamMessageItem } & ResponseScope) {
+  const t = useT();
+  const from = useTeamSpeaker(item.from, item.fromRole);
+  const to = useTeamSpeaker(item.to, item.toRole);
+  const result = item.messageKind === 'result';
+  return <ResponseBubble item={item} {...scope} label={result ? t('msg.teamResultFrom', { from: from.label }) : t('msg.teamMessage', { from: from.label, to: to.label })} speaker={
+    <TeamSpeaker name={from.name} role={from.badge} avatar={item.fromRole
+      ? <DestinationAvatar kind="agent" id={item.fromRole} size={18} />
+      : <Avatar name={item.from} label={item.from} size={18} />}>
+      {result ? <span className="team-response-label">{t('msg.teamResult')}</span> :
+        <span className="team-speaker-recipient" title={plainControls(to.label)}>
+          <span aria-hidden="true">→</span><DestinationAvatar kind="agent" id={item.toRole || item.to} size={14} decorativeInitial /><bdi><strong>{revealControls(to.name)}</strong>{to.badge && ` (${plainControls(to.badge)})`}</bdi>
+        </span>}
+    </TeamSpeaker>
+  } />;
 });
 
 /** A viewer preference shared by every reasoning block, without rewriting an explicitly opened/closed block. */
@@ -263,7 +303,8 @@ function Thinking({ text, live }: { text: string; live: boolean }) {
   );
 }
 
-export const AssistantMessage = memo(function AssistantMessage({ item, canStage = false, root, sessionId }: { item: AssistantItem; canStage?: boolean; root?: string; sessionId?: string }) {
+/** All authored replies use one body, footer and context menu. Only host metadata supplies a team speaker. */
+export function ResponseBubble({ item, speaker, label, canStage, root, sessionId }: { item: AssistantItem | TeamMessageItem; speaker?: ReactNode; label?: string } & ResponseScope) {
   const t = useT();
   const { menuProps, renderMenu } = useContextMenu();
   const bubbleRef = useRef<HTMLDivElement>(null);
@@ -285,57 +326,28 @@ export const AssistantMessage = memo(function AssistantMessage({ item, canStage 
     },
   };
 
-  if (item.text) {
-    const ircMatch = /^\[IRC `([^`\r\n]+)` → `([^`\r\n]+)`\]\r?\n\r?\n([\s\S]*)$/.exec(item.text.trim());
-    if (ircMatch) {
-      const from = ircMatch[1]!.trim();
-      const to = ircMatch[2]!.trim();
-      const body = ircMatch[3]!.trim();
-      return (
-        <div className="msg assistant irc">
-          <div className="irc-line" data-testid="irc-line">
-            <span className="irc-agents">{revealControls(from)} → {revealControls(to)}:</span>{' '}
-            <span className="irc-body">{revealControls(body.replace(/\s+/gu, ' '))}</span>
-          </div>
-        </div>
-      );
-    }
-  }
+  const assistant = item.kind === 'assistant' ? item : undefined;
+  const member = item.kind === 'teamMessage';
+  const complete = member || (assistant?.done && !assistant.errorMessage && !['length', 'error', 'aborted'].includes(assistant.stopReason ?? ''));
 
   return (
-    <div className="msg assistant" ref={bubbleRef} tabIndex={-1} {...bubbleHandlers}>
-      {item.thinking && <Thinking text={item.thinking} live={!item.done && !item.text} />}
-      {item.text && <Markdown text={item.text} allowStage={item.done && !item.errorMessage && !['length', 'error', 'aborted'].includes(item.stopReason ?? '')} canStage={canStage} root={root} sessionId={sessionId} />}
-      {item.errorMessage && (
+    <div className={member ? 'msg assistant team-message' : 'msg assistant'} role={label ? 'article' : undefined} aria-label={label && plainControls(label)} data-testid={member ? 'team-message' : undefined} ref={bubbleRef} tabIndex={-1} {...bubbleHandlers}>
+      {speaker}
+      {assistant?.thinking && <Thinking text={assistant.thinking} live={!assistant.done && !assistant.text} />}
+      {item.text && <Markdown text={member ? plainControls(item.text) : item.text} allowStage={!!complete && !!root && !!sessionId} canStage={canStage} root={root} sessionId={sessionId} />}
+      {assistant?.errorMessage && (
         <div className="inline-error" role="alert">
           <Icon name="error" size={13} />
-          <span>{engineAbortText(item.errorMessage, t)}</span>
+          <span>{engineAbortText(assistant.errorMessage, t)}</span>
         </div>
       )}
-      {item.stopReason === 'length' && <div className="msg-note">{t('msg.lengthCut')}</div>}
-      {(item.textTruncated || item.thinkingTruncated) && <div className="msg-note" data-testid="msg-truncated">{t('msg.truncated')}</div>}
+      {assistant?.stopReason === 'length' && <div className="msg-note">{t('msg.lengthCut')}</div>}
+      {(assistant?.textTruncated || assistant?.thinkingTruncated) && <div className="msg-note" data-testid="msg-truncated">{t('msg.truncated')}</div>}
+      <BubbleFooter item={item} />
       {renderMenu()}
     </div>
   );
-});
-
-/** A turn footer, not part of the assistant's answer or its copy action. */
-export const TurnBenchmark = memo(function TurnBenchmark({ item }: { item: TurnBenchmarkItem }) {
-  const t = useT();
-  const { durationMs, outputTokens, generationDurationMs } = item.benchmark;
-  if (!Number.isFinite(durationMs) || durationMs < 0) return null;
-  const tokens = typeof outputTokens === 'number' && Number.isSafeInteger(outputTokens) && outputTokens >= 0 ? outputTokens : undefined;
-  const rate = tokens !== undefined && typeof generationDurationMs === 'number' && Number.isFinite(generationDurationMs) && generationDurationMs > 0
-    ? tokens * 1000 / generationDurationMs : undefined;
-  const speed = rate !== undefined && Number.isFinite(rate) ? rate.toFixed(1) : undefined;
-  return (
-    <div className="turn-benchmark" data-testid="turn-benchmark" data-find-skip title={t('benchmark.details')}>
-      <span>{t('benchmark.elapsed', { time: formatDuration(durationMs) })}</span>
-      <span title={speed === undefined ? t('benchmark.unavailable') : undefined}>{t('benchmark.speed', { speed: speed ?? '—' })}</span>
-      {tokens !== undefined && <span>{t('benchmark.output', { count: formatCount(tokens) })}</span>}
-    </div>
-  );
-});
+}
 
 export const Notice = memo(function Notice({ item }: { item: NoticeItem }) {
   const t = useT();
@@ -359,12 +371,13 @@ export const SessionResetNote = memo(function SessionResetNote(_props: { item: S
   );
 });
 
-export const AbortedNote = memo(function AbortedNote(_props: { item: AbortedItem }) {
+export const AbortedNote = memo(function AbortedNote({ onContinue, disabled }: { onContinue?: () => void; disabled: boolean }) {
   const t = useT();
   return (
     <div className="notice aborted" role="status">
       <Icon name="stop" size={11} />
       <span className="notice-text">{t('msg.aborted')}</span>
+      {onContinue && <button type="button" className="btn small" data-testid="continue-stopped" disabled={disabled} onClick={onContinue}><Icon name="play" size={12} />{t('msg.continueStopped')}</button>}
     </div>
   );
 });

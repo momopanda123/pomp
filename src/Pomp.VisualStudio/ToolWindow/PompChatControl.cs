@@ -10,8 +10,10 @@ using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using Microsoft.VisualStudio;
 using Microsoft.VisualStudio.PlatformUI;
 using Microsoft.VisualStudio.Shell;
+using Microsoft.VisualStudio.Shell.Interop;
 using Microsoft.VisualStudio.Threading;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
@@ -246,10 +248,10 @@ namespace Pomp.VisualStudio.ToolWindow
         internal void RestoreFocus()
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            FocusPage(RestoreFocusScript);
+            FocusPage(RestoreFocusScript, restorePane: true);
         }
 
-        private void FocusPage(string script)
+        private void FocusPage(string script, bool restorePane = false)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
 
@@ -259,9 +261,16 @@ namespace Pomp.VisualStudio.ToolWindow
             }
 
             var view = webView;
+            // WPF focus-within can be stale. If the browser HWND still owns input, reactivating the
+            // frame or focusing its WPF host can interrupt an IME composition already in progress.
+            var browserFocused = NativeMethods.IsFocusWithin(view?.Handle ?? IntPtr.Zero);
+            if (restorePane && !browserFocused &&
+                services.Package.FindToolWindow(typeof(PompChatToolWindow), 0, false)?.Frame is IVsWindowFrame frame)
+                ErrorHandler.ThrowOnFailure(frame.Show());
+
             if (view != null && view.CoreWebView2 != null && channel.IsReady)
             {
-                view.Focus();
+                if (!browserFocused) view.Focus();
                 view.CoreWebView2.ExecuteScriptAsync(script).Forget(logger, "Focusing the chat composer");
                 return;
             }

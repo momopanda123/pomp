@@ -262,9 +262,15 @@ namespace Pomp.Hosting
                     return SteerOutcome.Failed;
                 }
 
+                var steerId = "steer-" + Interlocked.Increment(ref _promptCounter).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                TurnState? owner;
+                string? session;
                 lock (_stateLock)
                 {
                     if (!IsSteerableLocked(generation) || !ReferenceEquals(connection, _epochConnection)) return SteerOutcome.NotRunning;
+                    owner = _turns.Count == 1 ? _turns.Values.First() : null;
+                    session = _info.SessionId;
+                    if (owner != null) (owner.SubmittedSteers ??= new Dictionary<string, string>(StringComparer.Ordinal))[steerId] = message;
                 }
 
                 var response = await connection!.SendCommandAsync(command, _options.PromptTimeout, sending.Token).ConfigureAwait(false);
@@ -274,7 +280,6 @@ namespace Pomp.Hosting
                     return SteerOutcome.Failed;
                 }
 
-                var steerId = "steer-" + Interlocked.Increment(ref _promptCounter).ToString(System.Globalization.CultureInfo.InvariantCulture);
                 bool running;
                 lock (_stateLock)
                 {
@@ -298,6 +303,7 @@ namespace Pomp.Hosting
                     RequestFiles = PromptDisplay.CopyRequestFiles(send.RequestFiles),
                     EditorContext = editorContext?.EditorContext,
                 });
+                if (owner != null) PostRunningMessageTarget(session, "user", steerId, owner.PromptId);
                 return SteerOutcome.Sent;
             }
             catch (OperationCanceledException) when (!_disposeCts.IsCancellationRequested)

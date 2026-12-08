@@ -219,7 +219,7 @@ namespace Pomp.Features
             CheckpointStore.CheckDirectPath(file);
             return hash;
         }
-        private static string? HashOpen(Stream stream, long cap)
+        internal static string? HashOpen(Stream stream, long cap)
         {
             if (stream.Length > cap) return null;
             using var sha = SHA256.Create(); var buffer = new byte[81920]; long total = 0; int count;

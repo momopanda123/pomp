@@ -56,6 +56,9 @@ namespace Pomp.Ui
         public const string ChatToolEnd = "chat/toolEnd";
         public const string ChatTurnEnd = "chat/turnEnd";
         public const string ChatNotice = "chat/notice";
+        public const string ChatQuestionsResult = "chat/questionsResult";
+        public const string ChatMessageTarget = "chat/messageTarget";
+        public const string ChatMessageActionResult = "chat/messageActionResult";
 
         /// <summary>
         /// Host → UI: a message the user steered into the running agent (<see cref="ChatSteeredPayload"/>); part of the transcript, shown
@@ -72,6 +75,9 @@ namespace Pomp.Ui
         /// <summary>Host → UI: an existing subagent accepted a direct message; its reply/turn may still be running.</summary>
         public const string ChatSubagentAccepted = "chat/subagentAccepted";
 
+        /// <summary>Host → UI: one delivered message between members of this team conversation.</summary>
+        public const string ChatTeamMessage = "chat/teamMessage";
+
         /// <summary>
         /// Host → UI: a message sent to another agent or team went to that partner's own conversation tab (<see cref="ChatRelaySentPayload"/>);
         /// part of the transcript of the conversation it was sent from, shown as the user's bubble with the recipient and a status.
@@ -80,6 +86,12 @@ namespace Pomp.Ui
 
         /// <summary>Host → UI: where a relayed message stands in its recipient's tab (<see cref="ChatRelayStatusPayload"/>); part of the transcript.</summary>
         public const string ChatRelayStatus = "chat/relayStatus";
+
+        /// <summary>UI → host: inspect or answer the current permission of this source conversation's live relay.</summary>
+        public const string ChatRelayApproval = "chat/relayApproval";
+
+        /// <summary>Host → requesting UI only: a correlated response. Permission details are transient, never transcript frames.</summary>
+        public const string ChatRelayApprovalReply = "chat/relayApprovalReply";
 
         /// <summary>Host → UI: a relayed message ended in its recipient's tab (<see cref="ChatRelayResultPayload"/>): the outcome and the final answer only.</summary>
         public const string ChatRelayResult = "chat/relayResult";
@@ -153,7 +165,6 @@ namespace Pomp.Ui
 
         /// <summary>Host → UI: the project and user rule files (<c>.pomp/rules/*.mdc</c>), and the reply to one rules/command.</summary>
         public const string RulesState = "rules/state";
-        public const string RulesActive = "rules/active";
         public const string RulesReply = "rules/reply";
 
         /// <summary>Host → UI: saved workflows (<c>.pomp/workflows/*.json</c>, project and user), and the reply to one workflows/command.</summary>
@@ -186,7 +197,9 @@ namespace Pomp.Ui
         public const string UiReady = "ui/ready";
         public const string UiLog = "ui/log";
         public const string ChatSend = "chat/send";
+        public const string ChatQuestions = "chat/questions";
         public const string ChatStop = "chat/stop";
+        public const string ChatMessageAction = "chat/messageAction";
 
         /// <summary>
         /// UI → host (<see cref="ChatSendPayload"/>): the message goes to the running agent now (omp <c>steer</c>); with nothing running it
@@ -283,6 +296,13 @@ namespace Pomp.Ui
         Task PostAsync(UiMessage message, CancellationToken cancellationToken = default);
     }
 
+    /// <summary>A channel that can deliver a run of sealed chat replay frames in one UI-thread dispatch.
+    /// Frames are read-only, ordered, and subject to the same delivery epoch as a single post.</summary>
+    public interface IUiReplayChannel : IUiChannel
+    {
+        Task PostReplayAsync(IReadOnlyList<UiMessage> frames, CancellationToken cancellationToken);
+    }
+
     // ---- Host -> UI payloads -------------------------------------------------------------------
 
     public sealed class HostHelloPayload
@@ -306,6 +326,8 @@ namespace Pomp.Ui
 
         /// <summary>omp's approval mode in effect (Tools > Options > Pomp > Agent, or the composer's permission-mode chip).</summary>
         public Pomp.Protocol.OmpApprovalMode ApprovalMode { get; set; }
+
+        public bool QuestionsEnabled { get; set; }
 
         /// <summary>The page's keyboard shortcuts (Tools > Options > Pomp > Shortcuts).</summary>
         public UiShortcutsPayload Shortcuts { get; set; } = new UiShortcutsPayload();
@@ -421,7 +443,7 @@ namespace Pomp.Ui
 
         public List<WorkspaceTrustFilePayload> Files { get; set; } = new List<WorkspaceTrustFilePayload>();
 
-        /// <summary>More files than listed (the fingerprint still covers what was scanned).</summary>
+        /// <summary>The full set could not be listed. No fingerprint is offered and trust is refused.</summary>
         public bool Truncated { get; set; }
 
         /// <summary>Why the request failed (e.g. the files changed meanwhile), for the request it answers.</summary>
@@ -650,6 +672,7 @@ namespace Pomp.Ui
     public sealed class ChatTurnStartedPayload
     {
         public string PromptId { get; set; } = string.Empty;
+        public long? Timestamp { get; set; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
         public string? ClientMessageId { get; set; }
 
@@ -681,6 +704,7 @@ namespace Pomp.Ui
     {
         /// <summary>Unique id of this steered message (never a turn's prompt id).</summary>
         public string SteerId { get; set; } = string.Empty;
+        public long Timestamp { get; set; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
         public string? ClientMessageId { get; set; }
 
@@ -697,12 +721,27 @@ namespace Pomp.Ui
     public sealed class ChatSubagentAcceptedPayload
     {
         public string MessageId { get; set; } = string.Empty;
+        public long Timestamp { get; set; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         public string? ClientMessageId { get; set; }
         public string Text { get; set; } = string.Empty;
         public string AgentInstance { get; set; } = string.Empty;
         public List<ChatAttachment>? Attachments { get; set; }
         public List<ChatAttachment>? RequestFiles { get; set; }
         public ChatEditorContext? EditorContext { get; set; }
+    }
+
+    public sealed class ChatTeamMessagePayload
+    {
+        public string Id { get; set; } = string.Empty;
+        public string TeamId { get; set; } = string.Empty;
+        public string From { get; set; } = string.Empty;
+        public string To { get; set; } = string.Empty;
+        public string Text { get; set; } = string.Empty;
+        public string? FromRole { get; set; }
+        public string? ToRole { get; set; }
+        /// <summary>Absent for peer IRC; "result" for a member's native report delivered to the coordinator.</summary>
+        public string? MessageKind { get; set; }
+        public long? Timestamp { get; set; }
     }
 
     /// <summary>
@@ -713,6 +752,7 @@ namespace Pomp.Ui
     {
         /// <summary>Unique id of this delivery (never a turn's prompt id); the status and the result name it.</summary>
         public string RelayId { get; set; } = string.Empty;
+        public long? Timestamp { get; set; }
         public string? ClientMessageId { get; set; }
         /// <summary>The user's text as typed.</summary>
         public string Text { get; set; } = string.Empty;
@@ -720,20 +760,24 @@ namespace Pomp.Ui
         public List<ChatAttachment>? RequestFiles { get; set; }
         /// <summary>The recipient: an agent (role name) or a team (id).</summary>
         public ConversationPartnerPayload Target { get; set; } = new ConversationPartnerPayload();
-        /// <summary>"sending", "delivered", "working", "waiting", "done", "failed", "stopped", or "unknown" (a restored one whose outcome was never recorded).</summary>
+        /// <summary>"sending", "delivered", "working", "waiting", "approval", "done", "failed", "stopped", or "unknown" (a restored one whose outcome was never recorded).</summary>
         public string Status { get; set; } = "sending";
         public string? Detail { get; set; }
         /// <summary>The recipient's conversation, once the message reached it.</summary>
         public string? SessionId { get; set; }
+        /// <summary>Opaque registration id of the current permission, only while the owning turn waits for it.</summary>
+        public string? ApprovalId { get; set; }
     }
 
-    /// <summary>A relayed message's state before it ends: "sending", "delivered" (waits its turn there), "working" or "waiting" (for the user, in that tab).</summary>
+    /// <summary>A relayed message's nonterminal state: "sending", "delivered" (queued), "working", "waiting" (paused queue or dialog), or "approval" (a permission request in the recipient's tab).</summary>
     public sealed class ChatRelayStatusPayload
     {
         public string RelayId { get; set; } = string.Empty;
         public string Status { get; set; } = string.Empty;
+        /// <summary>For "approval", the current request's bare tool identifier when available.</summary>
         public string? Detail { get; set; }
         public string? SessionId { get; set; }
+        public string? ApprovalId { get; set; }
     }
 
     /// <summary>How a relayed message ended in the recipient's tab; <see cref="Text"/> is that turn's final answer only (bounded).</summary>
@@ -796,6 +840,7 @@ namespace Pomp.Ui
     public sealed class ChatAssistantStartPayload
     {
         public string MessageId { get; set; } = string.Empty;
+        public long? Timestamp { get; set; }
     }
 
     public sealed class ChatAssistantDeltaPayload
@@ -822,6 +867,8 @@ namespace Pomp.Ui
     public sealed class ChatAssistantEndPayload
     {
         public string MessageId { get; set; } = string.Empty;
+        public long? OutputTokens { get; set; }
+        public double? GenerationDurationMs { get; set; }
 
         public string? StopReason { get; set; }
 
@@ -930,6 +977,9 @@ namespace Pomp.Ui
 
         /// <summary>"completed", "failed" or "cancelled" (an omp extension vetoed the new session).</summary>
         public string Status { get; set; } = "completed";
+
+        /// <summary>A live destination whose ordered replay follows this result, even when its transcript is empty.</summary>
+        public string? ReplaySessionId { get; set; }
 
         public string? Message { get; set; }
     }
@@ -1329,7 +1379,7 @@ namespace Pomp.Ui
         public string Text { get; set; } = string.Empty;
     }
 
-    /// <summary>UI → host <c>permission/mode</c>: change omp's approval mode (a launch setting: the host restarts omp).</summary>
+    /// <summary>UI → host <c>permission/mode</c>: change the approval policy for subsequent tool calls.</summary>
     public sealed class PermissionModeCommand
     {
         public string RequestId { get; set; } = string.Empty;
@@ -1466,20 +1516,6 @@ namespace Pomp.Ui
         public int Files { get; set; }
         public long Bytes { get; set; }
     }
-    public sealed class ActiveRulesPayload
-    {
-        public string? SessionId { get; set; }
-        public List<ActiveRulePayload> Rules { get; set; } = new List<ActiveRulePayload>();
-    }
-
-    public sealed class ActiveRulePayload
-    {
-        public string Name { get; set; } = string.Empty;
-        public string File { get; set; } = string.Empty;
-        public bool Always { get; set; }
-        public List<string> Globs { get; set; } = new List<string>();
-    }
-
     public sealed class RulesStatePayload
     {
         public List<RuleInfoPayload> Rules { get; set; } = new List<RuleInfoPayload>();
@@ -1494,6 +1530,7 @@ namespace Pomp.Ui
         public string File { get; set; } = string.Empty;
         public string Hash { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
+        public bool Enabled { get; set; } = true;
         public bool AlwaysApply { get; set; }
         public List<string> Globs { get; set; } = new List<string>();
 
@@ -1508,7 +1545,7 @@ namespace Pomp.Ui
     {
         public string RequestId { get; set; } = string.Empty;
 
-        /// <summary>refresh, create, import, open, delete, read or update.</summary>
+        /// <summary>refresh, create, import, open, delete, read, update, enable or disable (the switch requires expectedHash).</summary>
         public string Action { get; set; } = string.Empty;
         public string? Scope { get; set; }
         public string? Name { get; set; }

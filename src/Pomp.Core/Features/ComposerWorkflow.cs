@@ -123,8 +123,12 @@ namespace Pomp.Features
         private static bool ValidPlan(JArray steps) => steps.Count <= 32 && steps.All(s => s.Type == JTokenType.String && !string.IsNullOrWhiteSpace((string?)s) && ((string)s!).Length <= 500);
         public async Task RefreshAsync(CancellationToken token)
         {
-            var workspace = await environment.GetWorkspaceRootAsync(token).ConfigureAwait(false);
-            lock (gate) LoadLocked(workspace); Publish();
+            PublishForWorkspace(await environment.GetWorkspaceRootAsync(token).ConfigureAwait(false));
+        }
+        internal void PublishForWorkspace(string workspace)
+        {
+            lock (gate) LoadLocked(workspace);
+            Publish();
         }
         public async Task<HostToolResult> ExecuteAsync(HostToolInvocation invocation, CancellationToken token)
         {

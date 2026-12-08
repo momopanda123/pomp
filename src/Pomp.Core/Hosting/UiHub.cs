@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -55,6 +56,9 @@ namespace Pomp.Hosting
         // The session's chat/* log replayed after every ui/ready: with the pending requests it must still fit the outbox.
         private const long MaxTranscriptBytes = 3 * 1024 * 1024;
         private const int MaxTranscriptMessages = 3000;
+        // Keep a single dispatch short enough to yield the VS UI thread to input between batches.
+        private const int MaxReplayDispatchFrames = 64;
+        private const long MaxReplayDispatchBytes = 128 * 1024;
         private readonly List<UiMessage> _transcript = new List<UiMessage>();
         private readonly List<long> _transcriptSizes = new List<long>();
         private long _transcriptBytes;
@@ -79,12 +83,17 @@ namespace Pomp.Hosting
 
         private readonly IPompLogger _logger;
         private readonly object _lock = new object();
-        private readonly Queue<UiMessage> _outbox = new Queue<UiMessage>();
+        // Only the tail can merge. Once sealed, its byte charge and payload are fixed until delivery.
+        private readonly Queue<(UiMessage Message, long Bytes, bool Replay)> _outbox = new Queue<(UiMessage, long, bool)>();
         private UiMessage? _outboxTail;
+        private bool _outboxTailReplay;
         private int _droppedWhileFull;
         private readonly List<UiMessage> _preReady = new List<UiMessage>();
         private readonly Dictionary<string, PendingPermission> _permissions = new Dictionary<string, PendingPermission>(StringComparer.Ordinal);
         private readonly Dictionary<string, PendingDialog> _dialogs = new Dictionary<string, PendingDialog>(StringComparer.Ordinal);
+        // Captured when the request opens: an unanswered request from an earlier turn does not belong to the next relay.
+        private readonly Func<string?>? _requestTurn;
+        private readonly bool _scopePermissionIds;
         private IUiChannel? _channel;
         private bool _ready;
         private bool _draining;
@@ -93,14 +102,22 @@ namespace Pomp.Hosting
         // Stopwatch timestamp of the last Attach; the first ui/ready after it measures how long the page took to come up.
         private long _attachedAt;
         private bool _awaitingFirstReady;
+        private bool _hasBeenReady;
+        private HashSet<string>? _statePostedDuringResume;
+        private UiMessage? _resumePanelsAfter;
 
-        public UiHub(IPompLogger logger)
+        public UiHub(IPompLogger logger, Func<string?>? requestTurn = null, bool scopePermissionIds = false)
         {
             _logger = logger;
+            _requestTurn = requestTurn;
+            _scopePermissionIds = scopePermissionIds;
         }
 
         /// <summary>Produces the messages sent right after <c>ui/ready</c> (host/hello, bridge/state, session/info).</summary>
-        public Func<IEnumerable<UiMessage>>? SnapshotProvider { get; set; }
+        public Func<bool, IEnumerable<UiMessage>>? SnapshotProvider { get; set; }
+
+        /// <summary>Tool catalogs and other panel state; a warm tab restores the chat before building these.</summary>
+        internal Func<IEnumerable<UiMessage>>? PanelSnapshotProvider { get; set; }
 
         /// <summary>UI → host messages that are not handled by the hub itself (chat/send, chat/stop, session/new, bridge/restart, log/open, settings/open).</summary>
         public event EventHandler<UiMessage>? CommandReceived;
@@ -115,7 +132,7 @@ namespace Pomp.Hosting
         /// Every <c>ui/ready</c> of the attached channel, also a page that reloaded on the same channel: the snapshot, transcript and
         /// pending requests are queued by then. Raised outside the lock, before <see cref="PageReady"/>.
         /// </summary>
-        public event EventHandler? Ready;
+        public event EventHandler<bool>? Ready;
 
         public bool HasChannel
         {
@@ -139,6 +156,28 @@ namespace Pomp.Hosting
             }
         }
 
+        // Only the page epoch that asked gets a transient inspection reply. Don't charge a second large permission
+        // body against its essential outbox: unlike chat frames, the page matches replies by command id, not ordering.
+        internal CancellationToken PageEpoch { get { lock (_lock) return _ready && !_deliveryFailed ? _generationCts.Token : new CancellationToken(true); } }
+
+        internal async Task PostTransientReplyAsync(UiMessage reply, CancellationToken epoch)
+        {
+            IUiChannel? channel;
+            lock (_lock)
+            {
+                if (epoch != _generationCts.Token || !_ready || _deliveryFailed) return;
+                channel = _channel;
+            }
+            if (channel == null) return;
+            try
+            {
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(epoch);
+                deadline.CancelAfter(TimeSpan.FromSeconds(30));
+                await channel.PostAsync(reply, deadline.Token).WithCancellation(deadline.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (epoch.IsCancellationRequested) { }
+        }
+
         public int PendingRequestCount
         {
             get
@@ -148,6 +187,39 @@ namespace Pomp.Hosting
                     return _permissions.Count + _dialogs.Count;
                 }
             }
+        }
+
+        /// <summary>Only the oldest live registration of the current turn is actionable. Never journal its body or native id.</summary>
+        public (string? Turn, string? ApprovalId, bool Dialog, string? Tool) PendingForRelay()
+        {
+            lock (_lock)
+            {
+                var turn = _requestTurn?.Invoke();
+                if (turn == null) return default;
+                var first = FirstPermissionLocked(turn);
+                foreach (var dialog in _dialogs.Values)
+                    if (dialog.Turn == turn && !dialog.Completion.Task.IsCompleted) return (turn, first?.ApprovalId, true, first?.RelayTool);
+                return (turn, first?.ApprovalId, false, first?.RelayTool);
+            }
+        }
+
+        private PendingPermission? FirstPermissionLocked(string turn)
+        {
+            PendingPermission? first = null;
+            foreach (var candidate in _permissions.Values)
+                if (candidate.Turn == turn && (first == null || candidate.Sequence < first.Sequence) && candidate.IsLive) first = candidate;
+            return first;
+        }
+
+        // A mounted tool's "name" can include a URI, and malformed engine prompts can put prose in that field.
+        // Only a bounded, bare tool identifier may leave the recipient's tab.
+        private static string? RelayToolName(string? name)
+        {
+            static bool Letter(char c) => c is >= 'A' and <= 'Z' or >= 'a' and <= 'z';
+            if (name == null || name.Length == 0 || name.Length > 64 || !Letter(name[0])) return null;
+            for (int i = 1; i < name.Length; i++)
+                if (!Letter(name[i]) && name[i] is not (>= '0' and <= '9' or '_' or '-')) return null;
+            return name;
         }
 
         public void Attach(IUiChannel channel)
@@ -256,6 +328,11 @@ namespace Pomp.Hosting
 
         /// <summary>Queues a host → UI message.</summary>
         public void Post(string type, object? payload, UiDelivery delivery = UiDelivery.Transcript)
+            => Post(type, payload, delivery, null);
+
+        // Check transcript ownership in the same critical section as replay/clear. The lock order
+        // is the same as a ready snapshot: hub first, then session state, never the reverse.
+        internal void Post(string type, object? payload, UiDelivery delivery, Func<bool>? isCurrent)
         {
             UiMessage message;
             try
@@ -271,6 +348,8 @@ namespace Pomp.Hosting
             bool startDrain;
             lock (_lock)
             {
+                if (isCurrent != null && !isCurrent()) return;
+                if (delivery == UiDelivery.State) _statePostedDuringResume?.Add(message.Type);
                 if (delivery == UiDelivery.Transcript)
                 {
                     // Logged whether or not a page is attached and ready: the next ui/ready replays it.
@@ -308,6 +387,50 @@ namespace Pomp.Hosting
                 {
                     return _transcript.Count;
                 }
+            }
+        }
+
+        // Some providers omit an aborted assistant message when constructing the next model request.
+        // Return only the visible tail of the last reply in this turn, never reasoning or an older turn.
+        internal bool TryGetStoppedReply(string? promptId, out string? excerpt)
+        {
+            excerpt = null;
+            lock (_lock)
+            {
+                int end = _transcript.FindLastIndex(m => m.Type == UiMessageTypes.ChatTurnEnd || m.Type == UiMessageTypes.ChatTurnStarted);
+                if (end < 0 || _transcript[end].Type != UiMessageTypes.ChatTurnEnd) return false;
+                var result = _transcript[end].Payload;
+                if ((string?)result?["status"] != "aborted" || (promptId != null && (string?)result?["promptId"] != promptId)) return false;
+                const int limit = 8192;
+                var count = 0;
+                string? messageId = null;
+                var first = end;
+                for (var i = end - 1; i >= 0 && count < limit; i--)
+                {
+                    var frame = _transcript[i];
+                    if (frame.Type == UiMessageTypes.ChatTurnStarted || frame.Type == UiMessageTypes.ChatTurnEnd) break;
+                    if (frame.Type != UiMessageTypes.ChatAssistantDelta || (string?)frame.Payload?["kind"] != "text") continue;
+                    var id = (string?)frame.Payload?["messageId"];
+                    if (messageId != null && messageId != id) break;
+                    messageId = id;
+                    first = i;
+                    count += ((string?)frame.Payload?["delta"])?.Length ?? 0;
+                }
+                if (count > 0)
+                {
+                    var text = new StringBuilder(Math.Min(limit, count));
+                    var skip = Math.Max(0, count - limit);
+                    for (var i = first; i < end; i++)
+                    {
+                        var frame = _transcript[i];
+                        if (frame.Type != UiMessageTypes.ChatAssistantDelta || (string?)frame.Payload?["messageId"] != messageId
+                            || (string?)frame.Payload?["kind"] != "text" || !((string?)frame.Payload?["delta"] is string delta)) continue;
+                        text.Append(delta, skip, delta.Length - skip);
+                        skip = 0;
+                    }
+                    excerpt = text.ToString();
+                }
+                return true;
             }
         }
 
@@ -390,9 +513,10 @@ namespace Pomp.Hosting
                 throw new ArgumentNullException(nameof(request));
             }
 
+            var approvalId = _scopePermissionIds || _requestTurn != null ? Guid.NewGuid().ToString("N") : request.RequestId;
             var payload = new PermissionRequestPayload
             {
-                RequestId = request.RequestId,
+                RequestId = _scopePermissionIds ? approvalId : request.RequestId,
                 Source = request.Source,
                 Kind = request.Kind == PermissionKind.None ? PermissionKind.Other : request.Kind,
                 ToolName = request.ToolName,
@@ -405,25 +529,30 @@ namespace Pomp.Hosting
                 CanRemember = request.CanRemember,
             };
             var message = new UiMessage(UiMessageTypes.PermissionRequest, payload);
-            var pending = new PendingPermission(message, request.CanRemember) { Bytes = MessageBytes(message) };
+            var pending = new PendingPermission(message, request.RequestId, approvalId, request.CanRemember, cancellationToken, payload.TimeoutMs)
+                { Bytes = MessageBytes(message), RelayTool = RelayToolName(request.ToolName) };
             var startDrain = false;
+            bool accepted;
             lock (_lock)
             {
-                if (!CanAcceptPendingLocked(pending.Bytes))
+                if (_permissions.TryGetValue(request.RequestId, out var previous))
                 {
-                    return PermissionResponse.DeniedBySystem("The chat UI cannot accept another approval request.");
+                    if (previous.IsLive)
+                        throw new InvalidOperationException("A permission request with id '" + request.RequestId + "' is already pending.");
+                    // A cancelled engine may unwind after its successor reuses the same native id.
+                    previous.Completion.TrySetCanceled();
+                    startDrain = RemovePermissionLocked(previous, "cancelled");
                 }
-
-                if (_permissions.ContainsKey(request.RequestId))
+                accepted = CanAcceptPendingLocked(pending.Bytes);
+                if (accepted)
                 {
-                    throw new InvalidOperationException("A permission request with id '" + request.RequestId + "' is already pending.");
+                    pending.Turn = _requestTurn?.Invoke();
+                    pending.Sequence = ++_sequence;
+                    _permissions.Add(request.RequestId, pending);
+                    _pendingBytes += pending.Bytes;
+                    // Not ready yet: the request is replayed from the pending table on ui/ready.
+                    startDrain |= EnqueueLocked(message, UiDelivery.State);
                 }
-
-                pending.Sequence = ++_sequence;
-                _permissions.Add(request.RequestId, pending);
-                _pendingBytes += pending.Bytes;
-                // Not ready yet: the request is replayed from the pending table on ui/ready.
-                startDrain = EnqueueLocked(message, UiDelivery.State);
             }
 
             if (startDrain)
@@ -432,6 +561,7 @@ namespace Pomp.Hosting
             }
 
             RaisePendingRequestsChanged();
+            if (!accepted) return PermissionResponse.DeniedBySystem("The chat UI cannot accept another approval request.");
 
             var started = DateTime.UtcNow;
             using (cancellationToken.Register(() => pending.Completion.TrySetCanceled()))
@@ -443,15 +573,15 @@ namespace Pomp.Hosting
                 catch (OperationCanceledException)
                 {
                     var timedOut = request.Timeout.HasValue && DateTime.UtcNow - started >= request.Timeout.Value - TimeSpan.FromMilliseconds(50);
-                    // Removed before the dismissal is queued: a ui/ready in between must neither replay the question nor drop
-                    // the dismissal with the old outbox.
-                    RemovePermission(request.RequestId, pending);
-                    Dismiss(request.RequestId, isPermission: true, timedOut ? "timeout" : "cancelled");
+                    bool drain;
+                    lock (_lock)
+                    {
+                        if (!_permissions.TryGetValue(request.RequestId, out var current) || !ReferenceEquals(current, pending)) throw;
+                        drain = RemovePermissionLocked(pending, timedOut ? "timeout" : "cancelled");
+                    }
+                    if (drain) StartDrain();
+                    RaisePendingRequestsChanged();
                     throw;
-                }
-                finally
-                {
-                    RemovePermission(request.RequestId, pending);
                 }
             }
         }
@@ -465,7 +595,7 @@ namespace Pomp.Hosting
             }
 
             var message = new UiMessage(UiMessageTypes.DialogRequest, payload);
-            var pending = new PendingDialog(message) { Bytes = MessageBytes(message) };
+            var pending = new PendingDialog(message) { Bytes = MessageBytes(message), Turn = _requestTurn?.Invoke() };
             var startDrain = false;
             lock (_lock)
             {
@@ -501,7 +631,7 @@ namespace Pomp.Hosting
                 catch (OperationCanceledException)
                 {
                     RemoveDialog(payload.RequestId, pending);
-                    Dismiss(payload.RequestId, isPermission: false, "cancelled");
+                    Post(UiMessageTypes.DialogDismiss, new DismissPayload { RequestId = payload.RequestId, Reason = "cancelled" }, UiDelivery.State);
                     throw;
                 }
                 finally
@@ -511,21 +641,13 @@ namespace Pomp.Hosting
             }
         }
 
-        /// <summary>Removes this request's own entry only: a delivery failure may have cleared it and a new request may reuse the id.</summary>
-        private void RemovePermission(string requestId, PendingPermission pending)
+        // Remove and order the dismissal before a ready replay or a replacement request can enter the queue.
+        private bool RemovePermissionLocked(PendingPermission pending, string? dismissal)
         {
-            var removed = false;
-            lock (_lock)
-            {
-                if (_permissions.TryGetValue(requestId, out var current) && ReferenceEquals(current, pending))
-                {
-                    _permissions.Remove(requestId);
-                    _pendingBytes -= pending.Bytes;
-                    removed = true;
-                }
-            }
-
-            if (removed) RaisePendingRequestsChanged();
+            _permissions.Remove(pending.NativeId);
+            _pendingBytes -= pending.Bytes;
+            return dismissal != null && EnqueueLocked(new UiMessage(UiMessageTypes.PermissionDismiss,
+                new DismissPayload { RequestId = pending.Message.Payload.GetString("requestId")!, Reason = dismissal }), UiDelivery.State);
         }
 
         private void RemoveDialog(string requestId, PendingDialog pending)
@@ -554,14 +676,6 @@ namespace Pomp.Hosting
         {
             try { PendingRequestsChanged?.Invoke(this, EventArgs.Empty); }
             catch (Exception ex) { _logger.Warn("A pending request observer failed: " + ex.Message); }
-        }
-
-        private void Dismiss(string requestId, bool isPermission, string reason)
-        {
-            Post(
-                isPermission ? UiMessageTypes.PermissionDismiss : UiMessageTypes.DialogDismiss,
-                new DismissPayload { RequestId = requestId, Reason = reason },
-                UiDelivery.State);
         }
 
         // ---- UI → host -------------------------------------------------------------------------------------------
@@ -604,8 +718,9 @@ namespace Pomp.Hosting
             }
         }
 
-        private void HandleReady(IUiChannel channel)
+        internal void HandleReady(IUiChannel channel, bool resumeTab = false)
         {
+            var replayRequested = resumeTab;
             bool startDrain;
             CancellationTokenSource stale;
             TimeSpan? firstReady = null;
@@ -616,16 +731,20 @@ namespace Pomp.Hosting
                     return;
                 }
 
+                resumeTab &= _hasBeenReady;
+                _hasBeenReady = true;
                 _ready = true;
                 if (_awaitingFirstReady)
                 {
                     _awaitingFirstReady = false;
-                    firstReady = TimeSpan.FromTicks((long)((Stopwatch.GetTimestamp() - _attachedAt) * ((double)TimeSpan.TicksPerSecond / Stopwatch.Frequency)));
+                    if (!resumeTab)
+                        firstReady = TimeSpan.FromTicks((long)((Stopwatch.GetTimestamp() - _attachedAt) * ((double)TimeSpan.TicksPerSecond / Stopwatch.Frequency)));
                 }
                 // A ready handshake replaces the delivery epoch, including any blocked old drain.
                 var lostDelivery = _deliveryFailed;
                 _deliveryFailed = false;
                 stale = NextGenerationLocked();
+                if (resumeTab) _statePostedDuringResume = new HashSet<string>(StringComparer.Ordinal);
                 _draining = false;
                 ClearOutboxLocked();
                 if (lostDelivery)
@@ -636,7 +755,7 @@ namespace Pomp.Hosting
                     }));
                 }
 
-                var snapshot = SnapshotProvider?.Invoke();
+                var snapshot = SnapshotProvider?.Invoke(resumeTab);
                 if (snapshot != null)
                 {
                     foreach (var message in snapshot)
@@ -646,13 +765,14 @@ namespace Pomp.Hosting
                 }
 
                 // The whole session transcript again (a reloaded page starts empty; a recovered one rebuilds after replayBegin).
-                // Copies: live messages fold into the outbox tail, which must not change the log.
-                if (_transcript.Count > 0 || _transcriptTruncated)
+                // Only the log tail can still grow. Sealed frames need no copy or re-serialization under this lock.
+                if (replayRequested || _transcript.Count > 0 || _transcriptTruncated)
                 {
                     AppendOutboxLocked(new UiMessage(UiMessageTypes.ChatReplayBegin, new ChatReplayBeginPayload { Truncated = _transcriptTruncated }));
-                    foreach (var logged in _transcript)
+                    for (int i = 0; i < _transcript.Count; i++)
                     {
-                        AppendOutboxLocked(Clone(logged));
+                        var tail = i == _transcript.Count - 1;
+                        AppendOutboxLocked(tail ? Clone(_transcript[i]) : _transcript[i], _transcriptSizes[i], replay: true);
                     }
 
                     AppendOutboxLocked(new UiMessage(UiMessageTypes.ChatReplayEnd, new JObject()));
@@ -662,7 +782,7 @@ namespace Pomp.Hosting
                 var pending = new List<KeyValuePair<long, UiMessage>>();
                 foreach (var permission in _permissions.Values)
                 {
-                    if (!permission.Completion.Task.IsCompleted)
+                    if (permission.IsLive)
                     {
                         pending.Add(new KeyValuePair<long, UiMessage>(permission.Sequence, permission.Message));
                     }
@@ -683,14 +803,14 @@ namespace Pomp.Hosting
                 }
 
                 // Never chat/* here: those posted before ready are part of the replayed transcript above.
-                foreach (var message in _preReady.ToArray())
-                {
-                    AppendOutboxLocked(message);
-                }
+                for (int i = 0; i < _preReady.Count; i++)
+                    AppendOutboxLocked(_preReady[i]);
 
                 _preReady.Clear();
                 _preReadyBytes = 0;
-                startDrain = !_draining && _outbox.Count > 0;
+                // Disk-backed panels and VS probes must not contend with replay or its pending approvals on the UI thread.
+                if (resumeTab) _resumePanelsAfter = _outboxTail;
+                startDrain = !_draining && _outboxTail != null;
                 if (startDrain)
                 {
                     _draining = true;
@@ -704,9 +824,46 @@ namespace Pomp.Hosting
                 StartDrain();
             }
 
+            if (!resumeTab) NotifyReady(firstReady, resumeTab: false);
+        }
+
+        private void FinishTabResume(long generation)
+        {
             try
             {
-                Ready?.Invoke(this, EventArgs.Empty);
+                if (PanelSnapshotProvider is { } panels)
+                {
+                    using var messages = panels().GetEnumerator();
+                    while (true)
+                    {
+                        lock (_lock) if (generation != _drainGeneration || _deliveryFailed) return;
+                        if (!messages.MoveNext()) break; // Build this view outside the journal lock.
+                        var message = messages.Current;
+                        bool start;
+                        lock (_lock)
+                        {
+                            if (generation != _drainGeneration || _deliveryFailed) return;
+                            if (_statePostedDuringResume!.Contains(message.Type)) continue; // The live update wins.
+                            start = EnqueueLocked(message, UiDelivery.State);
+                        }
+                        if (start) StartDrain();
+                    }
+                }
+            }
+            catch (Exception ex) { _logger.Warn("Restoring the conversation's panels failed: " + ex.Message); }
+            finally
+            {
+                lock (_lock) if (generation == _drainGeneration) _statePostedDuringResume = null;
+            }
+            lock (_lock) if (generation != _drainGeneration || _deliveryFailed) return;
+            NotifyReady(null, resumeTab: true); // Same page: no first-render metric, workspace code-index capture or engine warm-up.
+        }
+
+        private void NotifyReady(TimeSpan? firstReady, bool resumeTab)
+        {
+            try
+            {
+                Ready?.Invoke(this, resumeTab);
             }
             catch (Exception ex)
             {
@@ -730,6 +887,8 @@ namespace Pomp.Hosting
         private CancellationTokenSource NextGenerationLocked()
         {
             _drainGeneration++;
+            _statePostedDuringResume = null;
+            _resumePanelsAfter = null;
             var stale = _generationCts;
             _generationCts = new CancellationTokenSource();
             return stale;
@@ -776,37 +935,62 @@ namespace Pomp.Hosting
             _logger.Log(level, "[ui] " + log.Message);
         }
 
+        private PendingPermission? PermissionForPageLocked(string id)
+        {
+            if (!_scopePermissionIds) return _permissions.TryGetValue(id, out var local) ? local : null;
+            foreach (var candidate in _permissions.Values)
+                if (candidate.ApprovalId == id) return candidate;
+            return null;
+        }
+
         private void HandlePermissionRespond(UiMessage message)
         {
-            var id = message.Payload?["requestId"];
-            var requestId = id?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)id : null;
-            if (string.IsNullOrEmpty(requestId))
-            {
-                return;
-            }
-
-            PendingPermission? pending;
+            var id = message.Payload.GetString("requestId");
+            if (string.IsNullOrEmpty(id)) return;
             lock (_lock)
             {
-                // Answered now: taken out at once, so a ui/ready before the waiter resumes cannot replay it as a ghost dialog.
-                if (_permissions.TryGetValue(requestId!, out pending))
-                {
-                    _permissions.Remove(requestId!);
-                    _pendingBytes -= pending.Bytes;
-                }
+                var pending = PermissionForPageLocked(id!);
+                if (pending == null || !pending.IsLive || !pending.Completion.TrySetResult(PermissionAnswer(pending, message.Payload))) return;
+                RemovePermissionLocked(pending, null);
             }
-
-            if (pending == null)
-            {
-                _logger.Debug("Ignoring a permission response for the unknown request '" + requestId + "'.");
-                return;
-            }
-
             RaisePendingRequestsChanged();
+        }
 
+        // The session predicate reads only ownership state, in the same hub → session lock order as a ready snapshot.
+        // Taking the registration and completing its asynchronous waiter is one operation for both answering surfaces.
+        internal string? HandleRelayApproval(string approvalId, Func<string, bool> ownsTurn, JObject args, out JObject? permission)
+        {
+            permission = null;
+            var action = args.GetString("action");
+            bool drain;
+            lock (_lock)
+            {
+                var turn = _requestTurn?.Invoke();
+                if (turn == null || FirstPermissionLocked(turn) is not PendingPermission pending ||
+                    pending.ApprovalId != approvalId || !ownsTurn(turn)) return "stale";
+                if (action == "inspect")
+                {
+                    permission = (JObject)pending.Message.Payload!.DeepClone();
+                    permission["requestId"] = approvalId;
+                    // Cancellation/timeout is owned by the gate. Never restart its countdown on inspection.
+                    permission.Remove("timeoutMs");
+                    return null;
+                }
+                if (action != "respond") return "invalidAction";
+                var answer = PermissionAnswer(pending, args);
+                if (answer.SystemReason != null) return "invalidDecision";
+                if (!pending.IsLive || !pending.Completion.TrySetResult(answer)) return "stale";
+                drain = RemovePermissionLocked(pending, "answered");
+            }
+            if (drain) StartDrain();
+            RaisePendingRequestsChanged();
+            return null;
+        }
+
+        private static PermissionResponse PermissionAnswer(PendingPermission pending, JObject? args)
+        {
             // Validate before deserialization: missing, numeric and unknown enum values all deny immediately.
-            var choice = message.Payload?["decision"];
-            var namedChoice = choice?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)choice : null;
+            var namedChoice = args.GetString("decision");
             PermissionDecision decision;
             switch (namedChoice)
             {
@@ -815,8 +999,7 @@ namespace Pomp.Hosting
                 case "alwaysAllow": decision = PermissionDecision.AlwaysAllow; break;
                 case "deny": decision = PermissionDecision.Deny; break;
                 default:
-                    pending.Completion.TrySetResult(PermissionResponse.DeniedBySystem("The chat UI sent an invalid permission response."));
-                    return;
+                    return PermissionResponse.DeniedBySystem("The chat UI sent an invalid permission response.");
             }
 
             if (!pending.CanRemember && (decision == PermissionDecision.AllowForSession || decision == PermissionDecision.AlwaysAllow))
@@ -825,9 +1008,7 @@ namespace Pomp.Hosting
                 decision = PermissionDecision.Allow;
             }
 
-            var note = message.Payload?["note"];
-            pending.Completion.TrySetResult(new PermissionResponse(decision,
-                note?.Type == Newtonsoft.Json.Linq.JTokenType.String ? (string?)note : null));
+            return new PermissionResponse(decision, args.GetString("note"));
         }
 
         private void HandleDialogRespond(UiMessage message)
@@ -897,7 +1078,7 @@ namespace Pomp.Hosting
                 return false;
             }
 
-            if (bytes > MaxMessageBytes || _outboxBytes + bytes > MaxQueueBytes || _outbox.Count >= MaxOutboxMessages)
+            if (bytes > MaxMessageBytes || _outboxBytes + bytes > MaxQueueBytes || (_outboxTail != null && _outbox.Count + 1 >= MaxOutboxMessages))
             {
                 if (message.Type == UiMessageTypes.ChatToolUpdate || message.Type == UiMessageTypes.ChatNotice)
                 {
@@ -918,7 +1099,7 @@ namespace Pomp.Hosting
                 return false;
             }
 
-            AppendOutboxLocked(message);
+            AppendOutboxLocked(message, bytes);
             if (_draining)
             {
                 return false;
@@ -941,9 +1122,13 @@ namespace Pomp.Hosting
 
         private async Task DrainAsync(long generation)
         {
+            List<UiMessage>? batch = null;
             while (true)
             {
                 UiMessage? message = null;
+                bool replay = false;
+                bool resumePanels = false;
+                bool stalePermission = false;
                 IUiChannel? channel = null;
                 var epoch = CancellationToken.None;
                 int dropped;
@@ -953,22 +1138,55 @@ namespace Pomp.Hosting
                     epoch = _generationCts.Token;
                     dropped = _droppedWhileFull;
                     _droppedWhileFull = 0;
-                    if (_outbox.Count == 0 || _channel == null || !_ready)
+                    if (_outboxTail == null || _channel == null || !_ready)
                     {
                         _draining = false;
                         _scheduledGeneration = -1;
                     }
                     else
                     {
-                        message = _outbox.Dequeue();
-                        _outboxBytes = _outbox.Count == 0 ? 0 : Math.Max(0, _outboxBytes - MessageBytes(message));
-                        if (ReferenceEquals(message, _outboxTail))
+                        if (_outbox.Count != 0)
                         {
+                            var entry = _outbox.Dequeue();
+                            message = entry.Message;
+                            replay = entry.Replay;
+                            _outboxBytes -= entry.Bytes;
+                            if (replay && _channel is IUiReplayChannel && _outbox.Count > 0 && _outbox.Peek().Replay)
+                            {
+                                batch ??= new List<UiMessage>(MaxReplayDispatchFrames);
+                                batch.Add(message);
+                                long bytes = entry.Bytes;
+                                while (batch.Count < MaxReplayDispatchFrames && _outbox.Count > 0)
+                                {
+                                    var next = _outbox.Peek();
+                                    if (!next.Replay || bytes + next.Bytes > MaxReplayDispatchBytes) break;
+                                    _outbox.Dequeue();
+                                    batch.Add(next.Message);
+                                    bytes += next.Bytes;
+                                    _outboxBytes -= next.Bytes;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            message = _outboxTail;
+                            replay = _outboxTailReplay;
+                            _outboxBytes = 0;
                             _outboxTail = null;
                             _outboxTailBytes = 0;
                         }
 
                         channel = _channel;
+                        if (message.Type == UiMessageTypes.PermissionRequest)
+                        {
+                            var pending = PermissionForPageLocked(message.Payload.GetString("requestId")!);
+                            stalePermission = pending == null || !pending.IsLive || !ReferenceEquals(pending.Message, message);
+                        }
+                        if (ReferenceEquals(message, _resumePanelsAfter))
+                        {
+                            resumePanels = true;
+                            _resumePanelsAfter = null;
+                        }
                     }
                 }
 
@@ -984,11 +1202,18 @@ namespace Pomp.Hosting
 
                 try
                 {
-                    using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(epoch))
+                    if (!stalePermission)
                     {
+                        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(epoch);
                         deadline.CancelAfter(TimeSpan.FromSeconds(30));
-                        await channel.PostAsync(message, deadline.Token).WithCancellation(deadline.Token).ConfigureAwait(false);
+                        if (batch != null && batch.Count != 0)
+                        {
+                            await ((IUiReplayChannel)channel).PostReplayAsync(batch, deadline.Token).WithCancellation(deadline.Token).ConfigureAwait(false);
+                            batch.Clear();
+                        }
+                        else await channel.PostAsync(replay ? Clone(message) : message, deadline.Token).WithCancellation(deadline.Token).ConfigureAwait(false);
                     }
+                    if (resumePanels) Task.Run(() => FinishTabResume(generation)).Forget(_logger, "restore conversation panels");
                 }
                 catch (OperationCanceledException) when (epoch.IsCancellationRequested)
                 {
@@ -1012,18 +1237,20 @@ namespace Pomp.Hosting
             }
         }
 
-        private void AppendOutboxLocked(UiMessage message)
+        private void AppendOutboxLocked(UiMessage message) => AppendOutboxLocked(message, MessageBytes(message));
+
+        private void AppendOutboxLocked(UiMessage message, long bytes, bool replay = false)
         {
             if (_deliveryFailed) return;
-            var bytes = MessageBytes(message);
-            if (bytes > MaxMessageBytes || _outboxBytes + bytes > MaxQueueBytes || _outbox.Count >= MaxOutboxMessages)
+            if (bytes > MaxMessageBytes || _outboxBytes + bytes > MaxQueueBytes || (_outboxTail != null && _outbox.Count + 1 >= MaxOutboxMessages))
             {
                 FailDeliveryLocked("The chat page's outbound queue overflowed.");
                 return;
             }
-            _outbox.Enqueue(message);
+            if (_outboxTail != null) _outbox.Enqueue((_outboxTail, _outboxTailBytes, _outboxTailReplay));
             _outboxBytes += bytes;
             _outboxTail = message;
+            _outboxTailReplay = replay;
             _outboxTailBytes = bytes;
         }
 
@@ -1058,8 +1285,8 @@ namespace Pomp.Hosting
             _dialogs.Clear();
             _pendingBytes = 0;
             var error = new UiMessage(UiMessageTypes.Error, new { code = "ui_delivery_failed", message = reason + " Reload the chat page; the transcript may be incomplete.", retryable = false });
-            _outbox.Enqueue(error);
             _outboxTail = error;
+            _outboxTailReplay = false;
             _outboxBytes = MessageBytes(error);
             _outboxTailBytes = _outboxBytes;
             Task.Run(() => { _logger.Warn(reason); RaisePendingRequestsChanged(); }).Forget(_logger, "UI delivery failure");
@@ -1109,15 +1336,27 @@ namespace Pomp.Hosting
 
         private sealed class PendingPermission
         {
-            public PendingPermission(UiMessage message, bool canRemember)
+            private readonly CancellationToken _cancellation;
+            private readonly long _expires;
+            public PendingPermission(UiMessage message, string nativeId, string approvalId, bool canRemember, CancellationToken cancellation, int? timeoutMs)
             {
                 Message = message;
                 CanRemember = canRemember;
+                NativeId = nativeId;
+                ApprovalId = approvalId;
+                _cancellation = cancellation;
+                _expires = timeoutMs is int ms && ms > 0 ? Stopwatch.GetTimestamp() + (long)(ms * (Stopwatch.Frequency / 1000d)) : long.MaxValue;
             }
 
             public UiMessage Message { get; }
+            public string NativeId { get; }
+            public string ApprovalId { get; }
+            public bool IsLive => !_cancellation.IsCancellationRequested && !Completion.Task.IsCompleted &&
+                (_expires == long.MaxValue || Stopwatch.GetTimestamp() < _expires);
 
             public bool CanRemember { get; }
+            public string? Turn { get; set; }
+            public string? RelayTool { get; set; }
 
             public long Sequence { get; set; }
 
@@ -1136,6 +1375,7 @@ namespace Pomp.Hosting
             }
 
             public UiMessage Message { get; }
+            public string? Turn { get; set; }
 
             public long Sequence { get; set; }
 

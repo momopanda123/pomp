@@ -62,6 +62,8 @@
 .composer-bar .picker-model { flex: 1 1 auto; min-width: 36px; }
 .composer-bar .picker-thinking { flex: 1 0 auto; }
 .composer-bar .chip { width: 100%; min-height: var(--pomp-bar-height); padding: 1px 4px; gap: 2px; font-size: .85em; justify-content: center; }
+.composer-bar .questions-chip { flex: 0 0 auto; width: auto; white-space: nowrap; }
+.questions-chip[aria-checked='true'] { background: var(--pomp-active-bg); border-color: var(--pomp-focus-border); }
 .composer-bar .chip-caret { display: none; }
 .composer-bar .picker-pop.up { left: 8px; right: 8px; bottom: calc(100% - 4px); }
 .basket-anchor { display: flex; }

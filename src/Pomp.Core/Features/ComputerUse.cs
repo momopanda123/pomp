@@ -48,18 +48,13 @@ namespace Pomp.Features
         public const string StateFileName = "computer-state.json";
 
         /// <summary>
-        /// The approval policy omp gets for its <c>computer</c> helpers (<c>tools.approval.computer</c>). omp asks for a helper call through
-        /// its tool UI, which only <c>--mode rpc-ui</c> connects (<paramref name="toolUi"/>, the option "Show agent questions in chat"); under
-        /// <c>--mode rpc</c> that question can never be answered and the call fails ("requires approval but no interactive UI is available").
-        /// So: <c>deny</c> when computer use is off; with the tool UI, <c>prompt</c> (every call asks) when inspection must ask too, else
-        /// omp's tiers (inspection runs, input asks; yolo runs everything); without it, nothing in yolo (every call runs unasked) and
-        /// <c>allow</c> in the other modes, where the Eval call that drives the screen asks first (Eval is exec).
+        /// The chat engine always connects tool approval UI, independently of interactive questions.
+        /// Deny when off; ask on every call when inspection needs confirmation; otherwise keep omp's tiers.
         /// </summary>
-        public static string? ApprovalPolicy(ComputerUseOptions options, bool yolo, bool toolUi)
+        public static string? ApprovalPolicy(ComputerUseOptions options)
         {
             if (options.Policy == ComputerUsePolicy.Off) return "deny";
-            if (toolUi) return options.ConfirmReads ? "prompt" : null;
-            return yolo ? null : "allow";
+            return options.ConfirmReads ? "prompt" : null;
         }
 
         /// <summary>

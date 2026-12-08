@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Shell.Interop;
 using Microsoft.VisualStudio.Threading;
+using Pomp.Hosting;
 using Pomp.VisualStudio.Commands;
 using Pomp.VisualStudio.Composition;
 using Pomp.VisualStudio.Logging;
@@ -19,7 +20,7 @@ namespace Pomp.VisualStudio
     /// binding path, and owns <see cref="PompServices"/>. Loads in the background (async package).
     /// </summary>
     [PackageRegistration(UseManagedResourcesOnly = true, AllowsBackgroundLoading = true)]
-    [InstalledProductRegistration("Pomp", "AI coding partner for Visual Studio.", "0.6.4")]
+    [InstalledProductRegistration("Pomp", "AI coding partner for Visual Studio.", "0.6.5")]
     [ProvideMenuResource("Menus.ctmenu", 1)]
     [ProvideBindingPath]
     // The chat opens as a tab of the Solution Explorer group (right edge, full height), like other assistant panes.
@@ -36,6 +37,7 @@ namespace Pomp.VisualStudio
         private GlobalExceptionLogger? exceptionLogger;
         private CursorVisibilityGuard? cursorGuard;
         private PompServices? services;
+        private bool confirmingExit;
 
         /// <inheritdoc />
         protected override async Task InitializeAsync(CancellationToken cancellationToken, IProgress<ServiceProgressData> progress)
@@ -84,6 +86,28 @@ namespace Pomp.VisualStudio
             // The tool window can be restored from the saved layout while InitializeAsync is still running.
             var ready = await servicesReady.Task.WithCancellation(cancellationToken);
             return new PompToolWindowState(ready);
+        }
+
+        protected override int QueryClose(out bool canClose)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            var result = base.QueryClose(out canClose);
+            if (!canClose || result < 0) return result;
+            if (confirmingExit) { canClose = false; return result; }
+            if (services?.HasWorkAtRisk != true) return result;
+
+            confirmingExit = true;
+            try
+            {
+                // Only an explicit Yes authorizes shutdown. Do not stop anything here: VS or another package may still veto it.
+                canClose = VsShellUtilities.ShowMessageBox(this,
+                    PompLanguage.Pick("POMP 작업이 진행 중입니다. 작업을 중단하고 Visual Studio를 종료할까요?",
+                        "POMP has work in progress. Stop the work and exit Visual Studio?"),
+                    "POMP", OLEMSGICON.OLEMSGICON_WARNING, OLEMSGBUTTON.OLEMSGBUTTON_YESNO,
+                    OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_SECOND) == (int)System.Windows.MessageBoxResult.Yes;
+                return result;
+            }
+            finally { confirmingExit = false; }
         }
 
         /// <inheritdoc />

@@ -69,6 +69,7 @@ namespace Pomp.Hosting
             catch (Exception ex) { cleanupFailed = true; _logger.Warn("Deleted conversation reference cleanup failed: " + ex.Message); }
             foreach (var clean in new Action[] {
                 () => new KnowledgeSelection(_environment.DataDirectory, root).Remove(target.SessionId),
+                () => TeamMessageJournal.Forget(root, target.SessionId),
                 () => _tabs.Remove(root, target.SessionId),
                 () => new AgentRunHistory(_environment.DataDirectory, root, _logger).RemoveSession(target.SessionId) })
                 try { clean(); } catch (Exception ex) { cleanupFailed = true; _logger.Warn("Deleted conversation data cleanup failed: " + ex.Message); }

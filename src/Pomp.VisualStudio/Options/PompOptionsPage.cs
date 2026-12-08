@@ -80,7 +80,7 @@ namespace Pomp.VisualStudio.Options
     /// </summary>
     [Guid(PompGuids.OptionsPageGuidString)]
     [ComVisible(true)]
-    public class PompOptionsPage : DialogPage, IPompSettings, IInlineModelSettings, IInlineModelSettingsWriter, IApprovalModeWriter, IUiShortcutSettings, IEditorShortcutSettings, ILocalEmbeddingSettings, IIsolatedExecutionSettings, IInteractiveTerminalSettings, IComputerUseSettings, IDictationSettings, IKnowledgeSettings, IEditorContextSettings
+    public class PompOptionsPage : DialogPage, IPompSettings, IModelContextSettings, IInlineModelSettings, IInlineModelSettingsWriter, IApprovalModeWriter, IUiShortcutSettings, IEditorShortcutSettings, ILocalEmbeddingSettings, IIsolatedExecutionSettings, IInteractiveTerminalSettings, IComputerUseSettings, IDictationSettings, IKnowledgeSettings, IEditorContextSettings
     {
         static PompOptionsPage() => TypeDescriptor.AddProvider(new PompOptionsDescriptionProvider(TypeDescriptor.GetProvider(typeof(PompOptionsPage))), typeof(PompOptionsPage));
 
@@ -121,6 +121,11 @@ namespace Pomp.VisualStudio.Options
         public string Model { get; set; } = string.Empty;
 
         [PompCategory("에이전트", "Agent")]
+        [PompDisplayName("확장 컨텍스트 사용", "Use extended context")]
+        [PompDescription("지원하는 모델에서 더 긴 컨텍스트를 사용합니다. 긴 입력에는 추가 요금이 적용될 수 있습니다.", "Use a larger context window on supported models. Long inputs may incur higher charges.")]
+        public bool ExtendedContext { get; set; }
+
+        [PompCategory("에이전트", "Agent")]
         [PompDisplayName("추론 수준", "Thinking level")]
         [Description("")]
         public string ThinkingLevel { get; set; } = string.Empty;
@@ -129,11 +134,6 @@ namespace Pomp.VisualStudio.Options
         [PompDisplayName("추가 실행 인자", "Extra launch arguments")]
         [Description("")]
         public string ExtraArguments { get; set; } = string.Empty;
-
-        [PompCategory("고급", "Advanced")]
-        [PompDisplayName("에이전트 질문을 채팅에 표시", "Show agent questions in chat")]
-        [Description("")]
-        public bool UseRpcUiMode { get; set; }
 
         [PompCategory("고급", "Advanced")]
         [PompDisplayName("POMP 확장 불러오기", "Load POMP extensions")]
@@ -281,7 +281,7 @@ namespace Pomp.VisualStudio.Options
 
         /// <summary>
         /// The approval mode chosen in the chat window: applied and saved at once (see <see cref="ApplyOneSetting"/>), then
-        /// <see cref="Changed"/> is raised so the services restart omp with the new launch flag.
+        /// <see cref="Changed"/> is raised so each conversation publishes the new mode.
         /// </summary>
         async System.Threading.Tasks.Task IApprovalModeWriter.SetApprovalModeAsync(OmpApprovalMode mode, CancellationToken cancellationToken)
         {
@@ -473,8 +473,8 @@ namespace Pomp.VisualStudio.Options
 
         [PompCategory("채팅", "Chat")]
         [PompDisplayName("턴 벤치마크 표시", "Show turn benchmarks")]
-        [PompDescription("각 채팅 요청이 끝나면 경과 시간과 보고된 출력 토큰의 초당 생성 속도를 표시합니다. 토큰 사용량을 알 수 없으면 속도는 표시하지 않습니다.",
-            "Show elapsed time and reported output tokens per second after each chat request. Throughput is omitted when token usage is unavailable.")]
+        [PompDescription("답변 말풍선에 생성 시간, 초당 출력 토큰 수와 출력 토큰 수를 표시합니다.",
+            "Show generation time, output tokens per second, and output token count in the reply footer.")]
         public bool ShowTurnBenchmarks { get; set; } = true;
 
         // Voice input (docs/settings.md "음성 입력"): the composer's microphone button dictates into the draft with a model that runs on this PC.
@@ -691,11 +691,11 @@ namespace Pomp.VisualStudio.Options
 
         string? IPompSettings.Model => Applied.Model;
 
+        bool IModelContextSettings.ExtendedContext => Applied.ExtendedContext;
+
         string? IPompSettings.ThinkingLevel => Applied.ThinkingLevel;
 
         string? IPompSettings.ExtraArguments => Applied.ExtraArguments;
-
-        bool IPompSettings.UseRpcUiMode => Applied.UseRpcUiMode;
 
         bool IPompSettings.LoadOmpExtensions => Applied.LoadOmpExtensions;
 
@@ -781,6 +781,7 @@ namespace Pomp.VisualStudio.Options
         public override void LoadSettingsFromStorage()
         {
             base.LoadSettingsFromStorage();
+            MigrateChatQuestions();
             // Settings saved while the permission-mode chord had no default keep a blank there: that blank was the old default, not a
             // choice, so it takes the new default (Alt+Q) once.
             if (ShortcutDefaultsVersion < 1)
@@ -790,6 +791,25 @@ namespace Pomp.VisualStudio.Options
             }
 
             TakeAppliedSnapshot();
+        }
+
+        private static void MigrateChatQuestions()
+        {
+            // Read the retired DialogPage value without re-exposing it or persisting unrelated option drafts.
+            var directory = Pomp.VisualStudio.Hosting.VsHostEnvironment.ResolveDataDirectory();
+            if (System.IO.File.Exists(ChatQuestionPreference.FilePath(directory))) return;
+            try
+            {
+                using var root = VSRegistry.RegistryRoot(Microsoft.VisualStudio.Shell.Interop.__VsLocalRegistryType.RegType_UserSettings, false);
+                using var key = root?.OpenSubKey(@"DialogPage\" + typeof(PompOptionsPage).FullName);
+                var stored = key?.GetValue("UseRpcUiMode");
+                if (bool.TryParse(stored?.ToString(), out var legacy)) ChatQuestionPreference.Initialize(directory, legacy);
+                else if (stored is int number && (number == 0 || number == 1)) ChatQuestionPreference.Initialize(directory, number == 1);
+            }
+            catch (Exception ex) when (ex is System.IO.IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException || ex is COMException)
+            {
+                // An inaccessible legacy profile must not stop the rest of the VS options from loading.
+            }
         }
 
         /// <inheritdoc />
@@ -1164,9 +1184,9 @@ namespace Pomp.VisualStudio.Options
                 ShortcutKnowledgeTag = page.ShortcutKnowledgeTag;
                 ShortcutToggleFocus = page.ShortcutToggleFocus;
                 Model = NullIfBlank(page.Model);
+                ExtendedContext = page.ExtendedContext;
                 ThinkingLevel = NullIfBlank(page.ThinkingLevel);
                 ExtraArguments = NullIfBlank(page.ExtraArguments);
-                UseRpcUiMode = page.UseRpcUiMode;
                 LoadOmpExtensions = page.LoadOmpExtensions;
                 LoadDiscoveredOmpExtensions = page.LoadDiscoveredOmpExtensions;
                 BlockOmpNetworkTools = page.BlockOmpNetworkTools;
@@ -1237,9 +1257,9 @@ namespace Pomp.VisualStudio.Options
                 ShortcutKnowledgeTag = source.ShortcutKnowledgeTag;
                 ShortcutToggleFocus = source.ShortcutToggleFocus;
                 Model = source.Model;
+                ExtendedContext = source.ExtendedContext;
                 ThinkingLevel = source.ThinkingLevel;
                 ExtraArguments = source.ExtraArguments;
-                UseRpcUiMode = source.UseRpcUiMode;
                 LoadOmpExtensions = source.LoadOmpExtensions;
                 LoadDiscoveredOmpExtensions = source.LoadDiscoveredOmpExtensions;
                 BlockOmpNetworkTools = source.BlockOmpNetworkTools;
@@ -1312,11 +1332,11 @@ namespace Pomp.VisualStudio.Options
 
             public string? Model { get; }
 
+            public bool ExtendedContext { get; }
+
             public string? ThinkingLevel { get; }
 
             public string? ExtraArguments { get; }
-
-            public bool UseRpcUiMode { get; }
 
             public bool LoadOmpExtensions { get; }
 

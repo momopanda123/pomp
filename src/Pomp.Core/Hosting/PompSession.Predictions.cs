@@ -54,7 +54,7 @@ namespace Pomp.Hosting
                         deadline.CancelAfter(TimeSpan.FromSeconds(6));
                         var model = EditorModelSetting.EngineSpec((_settings as IInlineModelSettings)?.InlineModel);
                         var inference = SendInlineAsync("prompt", new InlineRequest { Selection = text! }, model,
-                            TimeSpan.FromSeconds(6), waitForSlot: true, deadline.Token, expectedSession: session);
+                            TimeSpan.FromSeconds(6), waitForSlot: true, deadline.Token, expectedSession: session, idleOnly: true);
                         // Cancel the stale UI wait, not the chat agent; the transport keeps its slot until the extension returns.
                         var cancelled = Task.Delay(Timeout.Infinite, deadline.Token);
                         if (await Task.WhenAny(inference, cancelled).ConfigureAwait(false) != inference)

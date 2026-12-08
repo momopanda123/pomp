@@ -1,0 +1,294 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Newtonsoft.Json.Linq;
+using Pomp.Bridge;
+using Pomp.Diagnostics;
+using Pomp.Internal;
+using Pomp.Protocol;
+using Pomp.Ui;
+
+namespace Pomp.Hosting
+{
+    public sealed partial class PompSession
+    {
+        private OmpConnection? _bubbleConnection;
+        private string? _bubbleSession, _bubbleCursor;
+        private bool _bubbleTransition;
+        private readonly Dictionary<(string, string), string> _bubbleEntries = new Dictionary<(string, string), string>();
+
+        private static InvalidOperationException StaleBubble() => new InvalidOperationException(PompLanguage.Pick("이 메시지의 대화 또는 실행이 이미 바뀌었어요.", "This message’s conversation or run is no longer current."));
+
+        private void SetBubbleScopeLocked(OmpConnection connection, string session)
+        {
+            if (ReferenceEquals(connection, _bubbleConnection) && session == _bubbleSession) return;
+            _bubbleConnection = connection; _bubbleSession = session; _bubbleCursor = null; _bubbleEntries.Clear();
+        }
+
+        private void PostRunningMessageTarget(string? session, string role, string bubble, string prompt)
+        {
+            lock (_stateLock) if (session == null || session != _info.SessionId || !_turns.ContainsKey(prompt)) return;
+            _ui.Post(UiMessageTypes.ChatMessageTarget, new { sessionId = session, role, bubbleId = bubble, promptId = prompt });
+        }
+
+        private void PostStoredMessageTarget(OmpConnection connection, string? session, string role, string bubble, JObject row, ChatMessageBranch branch)
+        {
+            var entry = row.GetString("id")!;
+            lock (_stateLock)
+            {
+                if (session == null || session != _info.SessionId || !ReferenceEquals(connection, _epochConnection)) return;
+                SetBubbleScopeLocked(connection, session); _bubbleEntries[(role, bubble)] = entry;
+            }
+            _ui.Post(UiMessageTypes.ChatMessageTarget, new { sessionId = session, role, bubbleId = bubble, entryId = entry, canRetry = ChatMessageBranch.CanRetry(branch.RequestFor(entry)) });
+        }
+
+        private void ObserveBubbleEnd(OmpFrame frame)
+        {
+            var message = frame.Json.GetObject("message");
+            if (message == null || message["timestamp"]?.Type != JTokenType.Integer) return;
+            lock (_stateLock)
+            {
+                if (_turns.Count != 1) return;
+                var turn = _turns.Values.First();
+                var id = frame.Json.GetString("messageId");
+                if (message.GetString("role") == "assistant" && id != null && _assistantMessages.TryGetValue(id, out var active) && ReferenceEquals(active.BenchmarkOwner, turn)) turn.BubbleEnds[id] = message;
+                else if (ChatMessageBranch.RequestText(message) is string text)
+                {
+                    if (message.GetBool("steering") == true || message.GetBool("liveSteered") == true)
+                    {
+                        if (turn.SubmittedSteers == null) return;
+                        string? steer = null;
+                        foreach (var candidate in turn.SubmittedSteers)
+                        {
+                            if (candidate.Value != text) continue;
+                            if (steer != null) return; // omp has no host steer id: indistinguishable admissions cannot be bound.
+                            steer = candidate.Key;
+                        }
+                        if (steer != null) turn.BubbleEnds[steer] = message;
+                    }
+                    else if (turn.SubmittedText != null && (turn.SubmittedText == text ||
+                        turn.Team != null && turn.SubmittedText == PromptDisplay.TeamRequestBody(text, turn.Team)))
+                    {
+                        turn.BubbleEnds[turn.PromptId] = message;
+                        turn.SubmittedText = null;
+                    }
+                }
+            }
+        }
+
+        private static async Task<ChatMessageBranch> ReadMessageBranchAsync(OmpConnection connection, CancellationToken token, string? since = null)
+        {
+            var command = new JObject { ["type"] = "get_entries" };
+            if (since != null) command["since"] = since;
+            var response = await connection.SendCommandAsync(command, TimeSpan.FromSeconds(20), token).ConfigureAwait(false);
+            if (!response.Success || !(response.Data is JObject data)) throw new InvalidOperationException(response.Error ?? "Could not read the conversation branch.");
+            return new ChatMessageBranch(data, since);
+        }
+
+        private async Task ResolveLiveTargetsAsync(TurnState turn, OmpConnection connection, string session, CancellationToken epoch)
+        {
+            string? cursor;
+            lock (_stateLock)
+            {
+                if (epoch.IsCancellationRequested || session != _info.SessionId || !ReferenceEquals(connection, _epochConnection)) return;
+                SetBubbleScopeLocked(connection, session); cursor = _bubbleCursor;
+            }
+            try
+            {
+                ChatMessageBranch branch;
+                try { branch = await ReadMessageBranchAsync(connection, epoch, cursor).ConfigureAwait(false); }
+                catch (InvalidOperationException) when (cursor != null) { branch = await ReadMessageBranchAsync(connection, epoch).ConfigureAwait(false); }
+                // A queued turn may already have written its user entry. Advance only through this turn’s observations,
+                // never to the engine’s newest leaf. A deduplicated entry shared by two indistinguishable events is not a target.
+                var matched = new Dictionary<string, string?>(StringComparer.Ordinal);
+                foreach (var bubble in turn.BubbleEnds)
+                    if (branch.Match(bubble.Value)?.GetString("id") is string entry)
+                        matched[entry] = matched.ContainsKey(entry) ? null : bubble.Key;
+                string? last = null;
+                foreach (var row in branch.Path)
+                {
+                    var entry = row.GetString("id")!;
+                    if (!matched.TryGetValue(entry, out var bubble)) continue;
+                    last = entry;
+                    if (bubble != null) PostStoredMessageTarget(connection, session, row["message"].GetString("role")!, bubble, row, branch);
+                }
+                lock (_stateLock)
+                    if (last != null && !epoch.IsCancellationRequested && session == _info.SessionId && ReferenceEquals(connection, _epochConnection)) _bubbleCursor = last;
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException)) { _logger.Warn("Could not identify saved chat messages: " + ex.Message); }
+        }
+
+        private void QueueMessageAction(JObject args)
+        {
+            var requestId = args.GetString("requestId");
+            var action = args.GetString("action"); var session = args.GetString("sessionId");
+            var role = args.GetString("role"); var bubble = args.GetString("bubbleId"); var prompt = args.GetString("promptId");
+            void Reply(string? error) => _ui.Post(UiMessageTypes.ChatMessageActionResult, new { requestId, ok = error == null, error }, UiDelivery.State);
+            try
+            {
+                OmpConnection connection; CancellationToken epoch; string root;
+                lock (_stateLock)
+                {
+                    if (session == null || session != _info.SessionId || _epochConnection == null || _epochConnection.IsClosed ||
+                        _sessionSwitchUncertain || _recoveryStatus != "ready" || WorkspaceSwitchBlock() != null) throw StaleBubble();
+                    connection = _epochConnection; epoch = _epoch.Token; root = _workingDirectory;
+                }
+                bool CurrentLocked() => !epoch.IsCancellationRequested && ReferenceEquals(connection, _epochConnection) && session == _info.SessionId && root == _workingDirectory
+                    && !_sessionSwitchUncertain && WorkspaceSwitchBlock() == null && _bridge.State == BridgeState.Running;
+                if (action == "continue")
+                {
+                    long generation;
+                    lock (_stateLock) generation = _chatStopGeneration;
+                    _commands.Enqueue(async () =>
+                    {
+                        try
+                        {
+                            lock (_stateLock)
+                                if (!CurrentLocked() || _pendingSessionChange != null || generation != _chatStopGeneration) throw StaleBubble();
+                            if (string.IsNullOrEmpty(prompt) || !_ui.TryGetStoppedReply(prompt, out var excerpt)) throw StaleBubble();
+                            // Append to the current branch, never fork/retry or unpause other queued work.
+                            var text = PompLanguage.Pick("중단한 작업을 이어서 진행해 주세요. 이미 끝낸 단계는 반복하지 말고 마지막 도구 결과와 현재 변경 사항을 확인한 뒤 미완료 단계부터 진행해 주세요.",
+                                "Continue the interrupted task. Check the last tool result and current changes, then proceed from the first unfinished step without repeating completed work.");
+                            var send = new ChatSendPayload { Text = text, IncludeEditorContext = false };
+                            if (!await HandleChatSendAsync(send, generation, epoch, session, bypassQueue: true, engineText: PromptDisplay.ContinuePrompt(text, excerpt)).ConfigureAwait(false))
+                                throw new InvalidOperationException(PompLanguage.Pick("중단한 작업을 재개하지 못했어요.", "Could not continue the interrupted task."));
+                            Reply(null);
+                        }
+                        catch (Exception ex) { Reply(ex.Message); }
+                    });
+                    return;
+                }
+                if ((role != "user" && role != "assistant") || string.IsNullOrEmpty(bubble)) throw StaleBubble();
+                if (action == "cancel")
+                {
+                    bool CurrentTurnLocked() => CurrentLocked() && prompt != null && _turns.TryGetValue(prompt, out var turn) &&
+                        (role == "user" ? bubble == prompt || (turn.SubmittedSteers?.ContainsKey(bubble!) == true && _steersSent.Contains(bubble!)) : turn.BenchmarkMessageIds.Contains(bubble!));
+                    bool ClaimAbortLocked()
+                    {
+                        if (!CurrentTurnLocked() || _turns[prompt!].ScopedAbort) return false;
+                        _turns[prompt!].ScopedAbort = true;
+                        return true;
+                    }
+                    QueueChatStop(async () =>
+                    {
+                        try
+                        {
+                            var stopped = await HandleChatStopAsync(connection, CurrentTurnLocked, epoch).ConfigureAwait(false);
+                            if (!stopped)
+                            {
+                                lock (_stateLock) if (CurrentTurnLocked()) _turns[prompt!].ScopedAbort = false;
+                                SettleStoppedTurnsAsync(new[] { prompt! }).Forget(_logger, "message stop settlement");
+                            }
+                            Reply(stopped ? null : PompLanguage.Pick("응답을 중지하지 못했어요.", "Could not stop the response."));
+                        }
+                        catch (Exception ex) { Reply(ex.Message); }
+                    }, ClaimAbortLocked);
+                    return;
+                }
+                var entry = args.GetString("entryId");
+                if ((action != "retry" && action != "fork") || entry == null) throw StaleBubble();
+                _commands.Enqueue(async () =>
+                {
+                    try
+                    {
+                        lock (_stateLock)
+                            if (!CurrentLocked() || !ReferenceEquals(_bubbleConnection, connection) || _bubbleSession != session || !_bubbleEntries.TryGetValue((role!, bubble!), out var bound) || bound != entry) throw StaleBubble();
+                        await ChangeAtMessageAsync(connection, session!, role!, entry, action == "retry", root, epoch, CurrentLocked).ConfigureAwait(false);
+                        Reply(null);
+                    }
+                    catch (Exception ex) { Reply(ex.Message); }
+                });
+            }
+            catch (Exception ex) { Reply(ex.Message); }
+        }
+
+        private sealed class StoredPrompt
+        {
+            public string Text = string.Empty;
+            public JArray? Images;
+            public List<ChatAttachment>? RequestFiles;
+            public ChatEditorContext? EditorContext;
+        }
+
+        private async Task ChangeAtMessageAsync(OmpConnection connection, string source, string role, string entry, bool retry, string root, CancellationToken epoch, Func<bool> currentLocked)
+        {
+            void CheckIdle()
+            {
+                lock (_stateLock) if (!currentLocked() || _pendingSessionChange != null || _chatQueue.Count != 0) throw StaleBubble();
+                if (SessionChangeBusy()) throw new InvalidOperationException(PompLanguage.Pick("현재 대화의 작업이 끝난 뒤에 다시 시도해 주세요.", "Wait until the conversation and background work are idle."));
+            }
+            CheckIdle();
+            var branch = await ReadMessageBranchAsync(connection, epoch).ConfigureAwait(false);
+            if (!branch.Entries.TryGetValue(entry, out var clicked) || clicked.GetString("type") != "message" || clicked["message"].GetString("role") != role) throw StaleBubble();
+            var target = clicked;
+            StoredPrompt? replay = null;
+            if (retry)
+            {
+                target = branch.RequestFor(entry) ?? throw StaleBubble();
+                if (!ChatMessageBranch.CanRetry(target)) throw new InvalidOperationException(PompLanguage.Pick("이 요청을 원래 형식 그대로 다시 보낼 수 없어요.", "This request cannot be safely resubmitted in its original form."));
+                var message = target.GetObject("message")!;
+                var raw = ChatMessageBranch.RequestText(message)!;
+                replay = new StoredPrompt { Text = raw, Images = ChatMessageBranch.Images(message), RequestFiles = PromptDisplay.RequestFiles(raw), EditorContext = PromptDisplay.EditorContext(raw, root) };
+                var probe = OmpCommands.Prompt(raw); probe["id"] = "prompt-9223372036854775807";
+                if (replay.Images != null) probe["images"] = replay.Images;
+                if (Pomp.Transport.NdjsonWriter.Encode(probe).Length > MaxPromptFrameBytes) throw new InvalidOperationException(PompLanguage.Pick("원본 요청이 너무 커서 재시도할 수 없어요.", "The original request exceeds the prompt size limit."));
+            }
+            var before = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), epoch).ConfigureAwait(false);
+            var file = before.Data.GetString("sessionFile");
+            if (!before.Success || before.Data.GetString("sessionId") != source || before.Data.GetBool("isSettled") != true || string.IsNullOrEmpty(file)) throw StaleBubble();
+            CheckIdle();
+            ConversationPartnerPayload partner;
+            lock (_stateLock)
+            {
+                if (!currentLocked() || !SameSessionPath(file, _sessionFile)) throw StaleBubble();
+                partner = CopyPartner(_partner); _bubbleTransition = true; _sessionSwitchUncertain = true;
+            }
+            var confirmed = false;
+            try
+            {
+                _goalRunner?.Stop(PompLanguage.Pick("대화 분기로 목표 실행을 중지했어요.", "Goal execution stopped for conversation branching."));
+                var result = await connection.SendCommandAsync(new JObject { ["type"] = retry ? "branch" : "fork", ["entryId"] = target.GetString("id") }, TimeSpan.FromSeconds(30), epoch).ConfigureAwait(false);
+                epoch.ThrowIfCancellationRequested();
+                if (!result.Success || result.Data.GetBool("cancelled") == true)
+                {
+                    var unchanged = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), epoch).ConfigureAwait(false);
+                    if (unchanged.Success && unchanged.Data.GetString("sessionId") == source && SameSessionPath(file, unchanged.Data.GetString("sessionFile")))
+                        lock (_stateLock) if (ReferenceEquals(connection, _epochConnection)) _sessionSwitchUncertain = false;
+                    throw new InvalidOperationException(result.Error ?? PompLanguage.Pick("대화 분기가 취소되었어요.", "Conversation branching was cancelled."));
+                }
+                var state = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(15), epoch).ConfigureAwait(false);
+                if (!state.Success || !(state.Data is JObject fresh)) throw StaleBubble();
+                fresh = await WaitForSettledStateAsync(connection, fresh, epoch, "Conversation branch").ConfigureAwait(false);
+                var next = fresh.GetString("sessionId");
+                if (fresh.GetBool("isSettled") != true || string.IsNullOrEmpty(next) || next == source || string.IsNullOrEmpty(fresh.GetString("sessionFile")) || SameSessionPath(file, fresh.GetString("sessionFile"))) throw StaleBubble();
+                epoch.ThrowIfCancellationRequested();
+                lock (_stateLock) _newConversationPartner = partner.Kind == "main" ? null : partner;
+                if (!ApplyState(fresh, acceptRecovery: true, currentLocked: () => !epoch.IsCancellationRequested && ReferenceEquals(connection, _epochConnection) && root == _workingDirectory, confirmSession: true)) throw StaleBubble();
+                confirmed = true;
+                _gate.ResetSession(); _ui.ClearTranscript(); _ui.Post(UiMessageTypes.SessionNewResult, new SessionNewResultPayload { Status = "completed" });
+                var loaded = await ReadMessageBranchAsync(connection, epoch).ConfigureAwait(false);
+                await RestoreTranscriptAsync(connection, epoch, loaded).ConfigureAwait(false);
+                if (!loaded.HasCut(branch, target, includeTarget: !retry)) throw new InvalidOperationException(PompLanguage.Pick("선택한 메시지의 분기 지점을 확인하지 못했어요.", "The selected branch point could not be confirmed."));
+                if (partner.Kind != "main") await ApplyConversationPartnerAsync(next!, assigned: true, requireSuccess: true).ConfigureAwait(false);
+                if (replay != null)
+                {
+                    long generation; lock (_stateLock) { if (next != _info.SessionId || !ReferenceEquals(connection, _epochConnection)) throw StaleBubble(); generation = _chatStopGeneration; }
+                    var team = partner.Kind == "team" && partner.Id != null;
+                    var send = new ChatSendPayload { Text = PromptDisplay.UserText(replay.Text, keepRoutingBrief: !team), Attachments = PromptDisplay.ReferenceAttachments(replay.Text), IncludeEditorContext = false, Main = !team };
+                    if (team) replay.Text = PromptDisplay.TeamRequestBody(replay.Text, partner.Id!) ?? replay.Text;
+                    if (!await HandleChatSendAsync(send, generation, epoch, next, bypassQueue: true, replay: replay).ConfigureAwait(false)) throw new InvalidOperationException(PompLanguage.Pick("원래 요청을 보내지 못했어요.", "The original request was not sent."));
+                }
+            }
+            catch (Exception ex)
+            {
+                if (confirmed) throw new InvalidOperationException(PompLanguage.Pick("원본 대화는 유지되고 새 분기가 열렸지만 작업을 마치지 못했어요: ", "The original is unchanged and the new branch is open, but the action did not finish: ") + ex.Message, ex);
+                PublishRecovery("failed", PompLanguage.Pick("분기 후 활성 대화를 확인하지 못했어요. 복원 후 계속해 주세요.", "Could not confirm the active conversation after branching. Recover it before continuing."),
+                    () => !epoch.IsCancellationRequested && ReferenceEquals(connection, _epochConnection) && _sessionSwitchUncertain);
+                throw;
+            }
+            finally { lock (_stateLock) { _bubbleTransition = false; _newConversationPartner = null; } }
+        }
+    }
+}

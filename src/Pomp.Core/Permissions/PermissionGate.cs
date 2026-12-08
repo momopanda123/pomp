@@ -20,8 +20,10 @@ namespace Pomp.Permissions
     /// </summary>
     public sealed class PermissionGate : IPermissionGate
     {
-        // omp's debug asks only for actions that launch or drive a program (it classes them as exec), with an adapter it may take from the workspace.
-        private static readonly HashSet<string> OnceOnlyOmpTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "task", "computer", "browser", "debug" };
+        // A normal read/search is below even always-ask. A prompt can be an exec-tier URI or PDF render;
+        // an old grant for a tool name alone does not distinguish those invocations.
+        private static readonly HashSet<string> OnceOnlyOmpTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { "task", "computer", "browser", "debug", "read", "grep", "glob", "find", "ast_grep" };
 
         private readonly IPompSettings _settings;
         private readonly IPermissionPrompt _prompt;
@@ -60,6 +62,7 @@ namespace Pomp.Permissions
         public static bool IsOnceOnly(PermissionRequest request)
         {
             if (request == null) return false;
+            if (request.RequiresUserDecision) return true;
             switch (request.Kind)
             {
                 case PermissionKind.ProcessExec:
@@ -71,8 +74,11 @@ namespace Pomp.Permissions
             }
 
             if (request.Source == PermissionSource.OmpApproval && OnceOnlyOmpTools.Contains(request.ToolName ?? string.Empty)) return true;
-            // The target and the prompt details name the path; a mention that is not the path only makes the prompt stricter.
-            return TouchesProtectedConfig(request.Target) || TouchesProtectedConfig(request.Message);
+            // Native write and ast_edit previews include source text. When the mapper identified the
+            // complete disk target(s), a mention of AGENTS.md in that text isn't an edit to AGENTS.md.
+            var hasDiskTargets = request.Source == PermissionSource.OmpApproval && request.Target != null
+                && (request.ToolName == "write" || request.ToolName == "ast_edit");
+            return TouchesProtectedConfig(request.Target) || (!hasDiskTargets && TouchesProtectedConfig(request.Message));
         }
 
         // The project policy, the project knowledge (written only through POMP, where a model can add candidates and nothing more), the project roles
@@ -126,7 +132,7 @@ namespace Pomp.Permissions
         public static bool AllowedByMode(OmpApprovalMode mode, PermissionRequest request, bool forced)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
-            if (mode == OmpApprovalMode.AlwaysAsk) return false;
+            if (request.RequiresUserDecision || mode == OmpApprovalMode.AlwaysAsk) return false;
             if (request.Source == PermissionSource.OmpApproval
                 && (string.Equals(request.ToolName, "computer", StringComparison.OrdinalIgnoreCase) || string.Equals(request.ToolName, "browser", StringComparison.OrdinalIgnoreCase)))
                 return false;
@@ -163,12 +169,32 @@ namespace Pomp.Permissions
             return response;
         }
 
+        private bool IsConcreteAstFile(string? target)
+        {
+            // omp renders the native paths array as one comma-separated row. A directory (even one
+            // named *.cs) or an ambiguous list is a recursive scope, not proof of what it will edit.
+            if (string.IsNullOrWhiteSpace(target) || target!.IndexOf(',') >= 0) return false;
+            try
+            {
+                var root = _workspaceRoot?.Invoke();
+                if (string.IsNullOrWhiteSpace(root)) return false;
+                var file = System.IO.Path.GetFullPath(System.IO.Path.Combine(root!, target));
+                Pomp.Features.CheckpointStore.CheckDirectPath(file);
+                return System.IO.File.Exists(file) && !TouchesProtectedConfig(file);
+            }
+            catch (Exception ex) when (ex is System.IO.IOException || ex is UnauthorizedAccessException || ex is ArgumentException
+                || ex is NotSupportedException || ex is System.Security.SecurityException) { return false; }
+        }
+
         private async Task<PermissionResponse> DecideAsync(PermissionRequest request, Action byRule, CancellationToken cancellationToken)
         {
             if (cancellationToken.IsCancellationRequested)
             {
                 return PermissionResponse.DeniedBySystem("The permission request was cancelled.");
             }
+
+            if (request.CanRemember && request.Source == PermissionSource.OmpApproval && request.ToolName == "ast_edit"
+                && !IsConcreteAstFile(request.Target)) request.CanRemember = false;
 
             // omp prompts a person must answer (a "Reason:" line, provider safety checks) arrive with CanRemember false.
             var forced = !request.CanRemember;
@@ -307,8 +333,8 @@ namespace Pomp.Permissions
             lock (_lock)
             {
                 _generation++;
-                _sessionGrants.Remove(policyKey);
                 if (persistent) _settings.RemoveAlwaysAllowed(policyKey);
+                else _sessionGrants.Remove(policyKey);
             }
         }
 

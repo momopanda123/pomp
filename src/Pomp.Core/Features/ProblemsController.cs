@@ -27,6 +27,7 @@ namespace Pomp.Features
         private readonly IProjectEventSource? events;
         private readonly IObservableCodeWorkspaceSource? source;
         private ProblemsStatePayload state = new ProblemsStatePayload();
+        private bool hasSnapshot;
         private Dictionary<string, string[]> agentIds = new Dictionary<string, string[]>();
         private long epoch;
         private bool disposed;
@@ -100,6 +101,18 @@ namespace Pomp.Features
             .OrderBy(item => item.Severity == "error" ? 0 : 1).ThenBy(item => item.Path, StringComparer.OrdinalIgnoreCase)
             .ThenBy(item => item.Line).ThenBy(item => item.Code, StringComparer.Ordinal).ThenBy(item => item.Id, StringComparer.Ordinal).ToList();
 
+        /// <summary>The live VS Error List and review changes already update the snapshot while the tab is hidden.</summary>
+        internal bool TryPublishSnapshot(string root)
+        {
+            lock (gate)
+            {
+                if (disposed || !hasSnapshot || adapters.ErrorList is not IObservableErrorListAdapter ||
+                    !string.Equals(root, state.Root, StringComparison.OrdinalIgnoreCase)) return false;
+                ui.Post(UiMessageTypes.ProblemsState, state, UiDelivery.State);
+                return true;
+            }
+        }
+
         public async Task RefreshAsync(CancellationToken token)
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token);
@@ -153,6 +166,7 @@ namespace Pomp.Features
                 {
                     if (disposed || captured != epoch) { Schedule(TimeSpan.Zero); return; }
                     state = next; agentIds = ids.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray());
+                    hasSnapshot = true;
                     ui.Post(UiMessageTypes.ProblemsState, next, UiDelivery.State);
                 }
             }
@@ -163,6 +177,7 @@ namespace Pomp.Features
                     if (!disposed && captured == epoch && !token.IsCancellationRequested)
                     {
                         state = new ProblemsStatePayload { Root = root, UpdatedUtc = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture) };
+                        hasSnapshot = false;
                         agentIds.Clear(); ui.Post(UiMessageTypes.ProblemsState, state, UiDelivery.State);
                     }
                 }

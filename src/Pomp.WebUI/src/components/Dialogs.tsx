@@ -62,16 +62,19 @@ const keyList = (...keys: (string | undefined)[]): string | undefined => keys.fi
  * Page-wide chords (host/hello.shortcuts.allow / deny) answer the pending card from anywhere on the page, the composer included.
  * Only while the card is on screen (the chat tab is shown): an answer is never given to a request the user cannot see.
  */
-function useAnswerChords(cardRef: RefObject<HTMLElement | null>, shortcuts: PageShortcuts, onAllow: () => void, onDeny: () => void): void {
+function useAnswerChords(cardRef: RefObject<HTMLElement | null>, shortcuts: PageShortcuts | undefined, onAllow: () => void, onDeny: () => void): void {
   const latest = useRef({ shortcuts, onAllow, onDeny });
   latest.current = { shortcuts, onAllow, onDeny };
+  const enabled = shortcuts !== undefined;
   useEffect(() => {
+    if (!enabled) return;
     const onKeyDown = (event: globalThis.KeyboardEvent): void => {
       if (event.isComposing || event.keyCode === 229) return;
+      if (event.target instanceof Element && event.target.closest('[data-passive-request]')) return;
       const card = cardRef.current;
       if (!card?.isConnected || card.closest('[hidden], [inert]')) return;
       const { shortcuts: chords, onAllow: allow, onDeny: deny } = latest.current;
-      const handler = matchesShortcut(event, chords.allow) ? allow : matchesShortcut(event, chords.deny) ? deny : undefined;
+      const handler = matchesShortcut(event, chords?.allow) ? allow : matchesShortcut(event, chords?.deny) ? deny : undefined;
       if (!handler) return;
       event.preventDefault();
       event.stopPropagation();
@@ -79,7 +82,7 @@ function useAnswerChords(cardRef: RefObject<HTMLElement | null>, shortcuts: Page
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [cardRef]);
+  }, [cardRef, enabled]);
 }
 
 interface ShellProps {
@@ -88,8 +91,10 @@ interface ShellProps {
   cardRef: RefObject<HTMLDivElement | null>;
   /** Element to focus on arrival; defaults to the card itself (never a button, so a stray key cannot answer). */
   focusRef?: RefObject<HTMLElement | null>;
+  /** Relayed requests never take focus or answer page/card shortcuts. Only explicit controls can decide. */
+  passive?: boolean;
   /** Enter / Esc / arrows while the focus is inside the card; the owner guards composing and repeat. */
-  onCardKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
+  onCardKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
   /** Enter / Esc pressed where nothing else takes them (see neutralFocus) while the card is on screen; the card then has the focus. */
   onOutsideKey?: (key: 'Enter' | 'Escape') => void;
   children: ReactNode;
@@ -100,13 +105,16 @@ interface ShellProps {
  * The pending request as a card at the end of the conversation (Transcript renders it in the scroll area). Nothing is covered and
  * nothing is locked: the composer and the tabs stay usable, so this is not a focus trap.
  */
-export function RequestCard({ title, counter, cardRef, focusRef, onCardKeyDown, onOutsideKey, children, footer }: ShellProps) {
+export function RequestCard({ title, counter, cardRef, focusRef, passive, onCardKeyDown, onOutsideKey, children, footer }: ShellProps) {
   const titleId = useId();
 
   useEffect(() => {
-    // Do not pull the caret away from a message the user is in the middle of typing.
+    if (passive) return;
+    // An inline card must not take Enter away from an open picker, confirmation, or text edit.
     const active = document.activeElement;
-    if (active instanceof HTMLTextAreaElement && active.value && !active.closest('[inert], [hidden]')) return;
+    if (active && !active.closest('[inert], [hidden]') && (
+      active.closest('[role="dialog"], [role="listbox"], [role="menu"], .picker-pop, .context-popover')
+      || active instanceof HTMLInputElement || (active instanceof HTMLTextAreaElement && active.value))) return;
     // Out of view (the user scrolled up): no focus either, so Enter cannot answer what was not seen. The conversation usually scrolls
     // to a new card a moment after it appears: the card takes the focus then, unless the user has moved it elsewhere meanwhile.
     let taken = false;
@@ -127,21 +135,23 @@ export function RequestCard({ title, counter, cardRef, focusRef, onCardKeyDown, 
       if (!(active instanceof HTMLElement)) return;
       // The next queued request has its own card (and focus) by then: give focus back only once no card is left.
       window.requestAnimationFrame(() => {
-        if (document.querySelector('.request-card')) return;
+        if (document.querySelector('.request-card:not([data-passive-request])')) return;
         if (active.isConnected && !active.closest('[inert], [hidden]')) active.focus({ preventScroll: true });
       });
     };
-  }, [focusRef, cardRef]);
+  }, [focusRef, cardRef, passive]);
 
   // Enter / Esc from the empty composer or the conversation answer the card too (the card's own handler covers the keys inside it).
   const outside = useRef(onOutsideKey);
   outside.current = onOutsideKey;
   useEffect(() => {
+    if (passive) return;
     const onKeyDown = (event: globalThis.KeyboardEvent): void => {
       if ((event.key !== 'Enter' && event.key !== 'Escape') || !outside.current) return;
       if (event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       const card = cardRef.current;
       if (!card || (event.target instanceof Node && card.contains(event.target)) || !cardOnScreen(card)) return;
+      if (event.target instanceof Element && event.target.closest('[data-passive-request]')) return;
       if (!neutralFocus(event.target) || document.querySelector('.overlay .dialog')) return;
       event.preventDefault(); event.stopPropagation();
       (focusRef?.current ?? card).focus({ preventScroll: true });
@@ -149,11 +159,11 @@ export function RequestCard({ title, counter, cardRef, focusRef, onCardKeyDown, 
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [cardRef, focusRef]);
+  }, [cardRef, focusRef, passive]);
 
   return (
     <div className="request-card dialog" role="group" aria-labelledby={titleId} tabIndex={-1} ref={cardRef} data-testid="request-card"
-      onKeyDown={onCardKeyDown}>
+      data-passive-request={passive || undefined} onKeyDown={passive ? undefined : onCardKeyDown}>
       <div className="dialog-head">
         <span id={titleId} className="dialog-title">
           {title}
@@ -258,8 +268,8 @@ interface PermissionDialogProps {
   /** 1-based position in the queue and queue length. */
   position: number;
   total: number;
-  /** Effective page-wide answer chords. */
-  shortcuts: PageShortcuts;
+  /** Absent on a remote card: its buttons work, but it has no permission shortcuts or focus handling. */
+  shortcuts?: PageShortcuts;
   /** The request stays pending and retryable when nothing was handed to the host. */
   onRespond: (requestId: string, decision: PermissionDecision, note?: string) => SendResult;
   /** The countdown ran out and the host did not dismiss the request: drop it locally. */
@@ -340,7 +350,7 @@ export function PermissionDialog({ request, position, total, shortcuts, onRespon
       title={t('perm.title')}
       counter={total > 1 ? t('perm.counter', { index: position, total }) : undefined}
       cardRef={cardRef}
-      onCardKeyDown={onCardKeyDown}
+      passive={!shortcuts} onCardKeyDown={onCardKeyDown}
       onOutsideKey={key => answer(key === 'Escape' ? 'deny' : 'allow')}
       footer={
         <>
@@ -358,7 +368,7 @@ export function PermissionDialog({ request, position, total, shortcuts, onRespon
                 aria-invalid={note.length > MAX_NOTE_CHARS}
                 onChange={(event) => { setNote(event.target.value); setFailure(null); }}
                 // Enter has the same default as the card (allow once), never an implicit deny.
-                onKeyDown={(event) => {
+                onKeyDown={!shortcuts ? undefined : (event) => {
                   if (event.key !== 'Enter' || composing(event)) return;
                   consume(event);
                   if (!event.repeat) answer('allow');
@@ -369,10 +379,10 @@ export function PermissionDialog({ request, position, total, shortcuts, onRespon
           )}
           <ResponseError failure={failure} />
           <div className="dialog-actions">
-            <button type="button" className="btn primary" data-testid="perm-allow" disabled={allowLocked} aria-keyshortcuts={keyList(shortcuts.allow, 'Enter')} onClick={() => answer('allow')}>
+            <button type="button" className="btn primary" data-testid="perm-allow" disabled={allowLocked} aria-keyshortcuts={shortcuts && keyList(shortcuts.allow, 'Enter')} onClick={() => answer('allow')}>
               {t('perm.allow')}
             </button>
-            <button type="button" className="btn" data-testid="perm-deny" disabled={locked} aria-keyshortcuts={keyList(shortcuts.deny, 'Escape')} onClick={() => answer('deny')}>
+            <button type="button" className="btn" data-testid="perm-deny" disabled={locked} aria-keyshortcuts={shortcuts && keyList(shortcuts.deny, 'Escape')} onClick={() => answer('deny')}>
               {t('perm.deny')}
             </button>
             {canRemember && (

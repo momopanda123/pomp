@@ -333,8 +333,6 @@ export interface ModelPickersProps {
   onManage?: () => void;
   /** Called after a choice or when a popover closes by choosing, so that the caller can put the focus where it belongs. */
   onChosen?: () => void;
-  /** A permission request or question is open: an open popover gives way to it. */
-  modal?: boolean;
   /** Slash commands request a picker without synthesizing DOM clicks. */
   pickerRequest?: { kind: 'model' | 'thinking'; revision: number };
 }
@@ -347,7 +345,7 @@ type Kind = 'model' | 'thinking';
  * Choosing sends `setModel` / `setThinking`; the chip shows the choice (with a spinner) until `session/info` confirms it or the
  * host answers with an error, which is shown under the chips.
  */
-function ModelPickersView({ session, setup, replies, connected, locale, variant, onManage, onChosen, modal = false, pickerRequest }: ModelPickersProps) {
+function ModelPickersView({ session, setup, replies, connected, locale, variant, onManage, onChosen, pickerRequest }: ModelPickersProps) {
   const t = useT();
   const { post, feedback, clear } = useSetupCommands(replies);
   const baseId = useId();
@@ -401,10 +399,9 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
     return () => window.clearTimeout(timer);
   }, [pendingLevel, currentLevel, levelAnswer.done, levelAnswer.error]);
 
-  // Without a running engine there is nothing to choose, and a permission request or question comes first.
   useEffect(() => {
-    if (!connected || modal) setOpen(null);
-  }, [connected, modal]);
+    if (!connected) setOpen(null);
+  }, [connected]);
 
   // A click outside, or the focus leaving, closes the popover (Escape is handled on the root).
   useEffect(() => {
@@ -461,10 +458,10 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
 
   const requestedRevision = useRef<number | undefined>(undefined);
   useEffect(() => {
-    if (!pickerRequest || pickerRequest.revision === requestedRevision.current || !connected || modal) return;
+    if (!pickerRequest || pickerRequest.revision === requestedRevision.current || !connected) return;
     requestedRevision.current = pickerRequest.revision;
     if (open !== pickerRequest.kind) toggle(pickerRequest.kind);
-  }, [pickerRequest, connected, modal]);
+  }, [pickerRequest, connected]);
 
   const finish = (kind: Kind): void => {
     setOpen(null);

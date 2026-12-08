@@ -101,7 +101,7 @@ namespace Pomp.Features
                 {
                     entry["current"] = true;
                     if (!string.IsNullOrEmpty(currentSessionId)) entry["sessionId"] = currentSessionId;
-                    SetTitle(entry, currentName ?? (string?)entry["name"]);
+                    if (!string.IsNullOrWhiteSpace(currentName)) SetTitle(entry, currentName);
                 }
                 else if (entry["name"] == null && !string.IsNullOrWhiteSpace((string?)row?["name"])) SetTitle(entry, (string?)row?["name"]);
                 entry.Remove("firstMessage");
@@ -109,6 +109,78 @@ namespace Pomp.Features
             }
             return new JObject { ["root"] = root, ["entries"] = new JArray(entries.OrderByDescending(e => (string?)e["modifiedUtc"], StringComparer.Ordinal)
                 .ThenByDescending(e => (string?)e["visitedUtc"], StringComparer.Ordinal).ThenBy(e => (string?)e["id"], StringComparer.Ordinal)) };
+        }
+
+        /// <summary>
+        /// Resolves a saved tab by native session id, not by a title, modification time or filename. The engine can write its first
+        /// message after Remember checked for the file; an interrupted final record must not hide a readable identity header.
+        /// </summary>
+        internal string? FindConversationFile(string sessionId)
+        {
+            Exception? unavailable = null;
+            bool Matches(string path, bool expected)
+            {
+                try
+                {
+                    var header = ReadHeader(path);
+                    if (header.GetString("id") == sessionId)
+                    {
+                        expected = true;
+                        if (header.GetString("cwd") is not string cwd || (Path.IsPathRooted(cwd) &&
+                            string.Equals(Path.GetFullPath(cwd).TrimEnd('\\', '/'), root.TrimEnd('\\', '/'), Comparison))) return true;
+                    }
+                    if (expected) unavailable = new InvalidDataException("The saved conversation header does not match this workspace and conversation.");
+                }
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
+                catch (Exception ex) when (IsFileFailure(ex) || ex is JsonException || ex is InvalidDataException)
+                { if (expected) unavailable = ex; }
+                return false;
+            }
+
+            try
+            {
+                TryRead(out var rows);
+                foreach (var row in rows.OfType<JObject>())
+                    if ((string?)row["sessionId"] == sessionId && Matches((string)row["path"]!, true)) return (string)row["path"]!;
+            }
+            catch (Exception ex) when (IsFileFailure(ex)) { unavailable = ex; }
+
+            var folder = Path.Combine(ProjectData.LocalFolder(root), "sessions");
+            CheckpointStore.CheckDirectPath(folder);
+            var nativeSuffix = "_" + sessionId;
+            try
+            {
+                foreach (var path in Directory.EnumerateFiles(folder, "*.jsonl", SearchOption.TopDirectoryOnly))
+                    if (Matches(path, Path.GetFileNameWithoutExtension(path).EndsWith(nativeSuffix, StringComparison.Ordinal))) return path;
+            }
+            catch (DirectoryNotFoundException) { }
+            if (unavailable != null) throw new IOException("The saved conversation could not be verified.", unavailable);
+            return null;
+        }
+
+        // omp writes a fixed-width title slot followed by the session header; older versions put the header first.
+        // Read only those lines, with a bound even if a damaged file contains no newline.
+        private static JObject ReadHeader(string path)
+        {
+            CheckpointStore.CheckDirectPath(path);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream, Encoding.UTF8, true);
+            var line = new StringBuilder();
+            for (var index = 0; index < 2; index++)
+            {
+                int c;
+                while ((c = reader.Read()) != -1 && c != '\n')
+                {
+                    if (line.Length >= ReadBudget) throw new InvalidDataException("Session header is too large.");
+                    line.Append((char)c);
+                }
+                var row = JObject.Parse(line.ToString());
+                if (row.GetString("type") == "session") return row;
+                if (row.GetString("type") != "title") break;
+                line.Clear();
+            }
+            throw new InvalidDataException("Invalid session header.");
         }
 
         public string Resolve(string expectedRoot, string id, string? currentSessionFile = null)
@@ -123,6 +195,17 @@ namespace Pomp.Features
             CheckpointStore.CheckDirectPath(path);
             if (!File.Exists(path)) throw new FileNotFoundException("The recorded session file is unavailable.");
             return path;
+        }
+
+        internal (string Id, string Path) ResolveForOpen(string expectedRoot, string handle, string? currentFile)
+        {
+            var path = Resolve(expectedRoot, handle, currentFile);
+            var header = ReadHeader(path);
+            var id = header.GetString("id");
+            if (string.IsNullOrWhiteSpace(id) || id!.Length > 256 || id.Any(char.IsControl) || id.StartsWith("antigravity-acp:", StringComparison.Ordinal)
+                || (header.GetString("cwd") is string cwd && !WorkspaceOrigin.IsCurrentOrPrevious(root, cwd)))
+                throw new InvalidOperationException(PompLanguage.Pick("대화가 현재 작업 영역과 일치하지 않아요.", "The conversation does not match the current workspace."));
+            return (id, path);
         }
 
         internal SessionDeletionTarget ResolveForDeletion(string expectedRoot, string id, string expectedSessionId, string? currentSessionFile, string? currentSessionId, string? currentName)
@@ -140,21 +223,10 @@ namespace Pomp.Features
             CheckpointStore.CheckDirectPath(path);
             // Read the real header again; a cached title or remembered reference is not deletion authority. The engine keeps the
             // active conversation's file open for appending: read it shared, as Preview does, or the current conversation cannot be deleted.
-            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            using (var reader = new StreamReader(stream, Encoding.UTF8, true))
-            {
-                string? line; JObject? header = null;
-                for (var count = 0; count < 3 && (line = reader.ReadLine()) != null; count++)
-                {
-                    if (line.Length > ReadBudget) throw new InvalidDataException();
-                    var row = JObject.Parse(line.TrimStart('\uFEFF'));
-                    if (row.GetString("type") == "session") { header = row; break; }
-                    if (row.GetString("type") != "title") throw new InvalidDataException();
-                }
-                if (header == null || header.GetString("id") != (string?)listed["sessionId"] ||
-                    (header.GetString("cwd") is string cwd && !WorkspaceOrigin.IsCurrentOrPrevious(root, cwd)))
-                    throw new InvalidOperationException(PompLanguage.Pick("대화가 현재 작업 영역과 일치하지 않아요.", "The conversation does not match the current workspace."));
-            }
+            var header = ReadHeader(path);
+            if (header.GetString("id") != (string?)listed["sessionId"] ||
+                (header.GetString("cwd") is string cwd && !WorkspaceOrigin.IsCurrentOrPrevious(root, cwd)))
+                throw new InvalidOperationException(PompLanguage.Pick("대화가 현재 작업 영역과 일치하지 않아요.", "The conversation does not match the current workspace."));
             var artifacts = path.Substring(0, path.Length - ".jsonl".Length);
             var target = new SessionDeletionTarget(path, expectedSessionId, artifacts,
                 (int?)listed["messageCount"] == 0 && string.IsNullOrWhiteSpace((string?)listed["name"]));
@@ -215,13 +287,13 @@ namespace Pomp.Features
             return new JObject { ["id"] = id, ["messages"] = messages, ["truncated"] = truncated };
         }
 
-        private static IReadOnlyList<string> FolderFiles(string? currentSessionFile)
+        private IReadOnlyList<string> FolderFiles(string? currentSessionFile)
         {
             var newest = new List<FileInfo>();
             try
             {
-                if (string.IsNullOrEmpty(currentSessionFile) || currentSessionFile!.Length > 4096 || currentSessionFile.Any(char.IsControl) || !Path.IsPathRooted(currentSessionFile)) return Array.Empty<string>();
-                var folder = Path.GetDirectoryName(Path.GetFullPath(currentSessionFile));
+                if (!string.IsNullOrEmpty(currentSessionFile) && (currentSessionFile!.Length > 4096 || currentSessionFile.Any(char.IsControl) || !Path.IsPathRooted(currentSessionFile))) return Array.Empty<string>();
+                var folder = string.IsNullOrEmpty(currentSessionFile) ? Path.Combine(ProjectData.LocalFolder(root), "sessions") : Path.GetDirectoryName(Path.GetFullPath(currentSessionFile!));
                 if (string.IsNullOrEmpty(folder)) return Array.Empty<string>();
                 CheckpointStore.CheckDirectPath(folder!);
                 if (!Directory.Exists(folder)) return Array.Empty<string>();
@@ -331,8 +403,7 @@ namespace Pomp.Features
         {
             var clean = SingleLine(name, 120);
             if (clean.Length > 0) entry["name"] = clean; else entry.Remove("name");
-            // An untitled session without a question yet reads like the chat header does; its date is shown next to it anyway.
-            entry["title"] = clean.Length > 0 ? clean : (string?)entry["firstMessage"] ?? SetupText.Get("새 대화", "New conversation");
+            entry["title"] = clean.Length > 0 ? clean : (string?)entry["firstMessage"] ?? "";
         }
 
         private static string SingleLine(string? value, int limit)
