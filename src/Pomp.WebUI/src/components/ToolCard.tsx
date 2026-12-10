@@ -7,9 +7,11 @@ import { useWorkState } from '../work/store';
 import { CommandJob } from './CommandJob';
 import { MemberProgress } from './LiveAgentProgress';
 import { send } from '../protocol';
+import { exchangeTexts, questionExchange } from '../questionExchange';
 import type { ToolItem } from '../state';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
+import { QuestionCard } from './QuestionCard';
 import { plainControls } from './RevealControls';
 
 const SKIPPED_WAIT = /^\s*Skipped due to a queued background completion\b/;
@@ -38,11 +40,22 @@ export function previewPath(item: ToolItem): string | undefined {
 
 /** What opening the card shows: the arguments, then the live progress or the result. The conversation search looks through it while the card is closed. */
 export function toolBodyTexts(item: ToolItem, t: Translate): [args: string, result: string] {
+  const exchange = questionExchange(item, t);
+  if (exchange) return exchangeTexts(exchange);
   return [prettyArgs(item.args), item.state === 'running' && item.progress ? item.progress : engineAbortText(item.resultText ?? '', t)];
 }
 
+type ToolCardProps = { item: ToolItem; sessionId?: string; controlsEnabled?: boolean };
+
+/** One tool call: a question the model asked shows as its questions and answers, any other call as a collapsible card. */
+export const ToolCard = memo(function ToolCard(props: ToolCardProps) {
+  const t = useT();
+  const exchange = useMemo(() => questionExchange(props.item, t), [props.item, t]);
+  return exchange ? <QuestionCard item={props.item} exchange={exchange} /> : <PlainToolCard {...props} />;
+});
+
 /** Collapsible card for one tool call: name, arguments summary, live progress, result (collapsed by default). */
-export const ToolCard = memo(function ToolCard({ item, sessionId, controlsEnabled = false }: { item: ToolItem; sessionId?: string; controlsEnabled?: boolean }) {
+function PlainToolCard({ item, sessionId, controlsEnabled = false }: ToolCardProps) {
   const t = useT();
   const terminal = useWorkState('terminal'); const background = useWorkState('background');
   const jobs = sessionId ? terminal.jobs.filter(job => job.origin?.sessionId === sessionId && job.origin.toolCallId === item.toolCallId) : [];
@@ -129,4 +142,4 @@ export const ToolCard = memo(function ToolCard({ item, sessionId, controlsEnable
       )}
     </div>
   );
-});
+}

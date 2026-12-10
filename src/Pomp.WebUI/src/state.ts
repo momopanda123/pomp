@@ -5,6 +5,7 @@ import { validInlineFile } from './inlineFileReferences';
 import { localeFromHost, makeTranslate, type Locale } from './i18n';
 import { sameRoot } from './knowledge';
 import { dialogTitle, permissionTitle } from './requestTitle';
+import { questionToolWaiting } from './questionExchange';
 import type { AgentHistoryState, CommandReply, QueueState, TabsState } from './conversationProtocol';
 import { normalizeSetup, recordReply, type SetupReply, type SetupState } from './setup';
 import type {
@@ -1642,6 +1643,8 @@ export function reducer(state: AppState, action: Action): AppState {
       const found = state.dialogs.find((d) => d.requestId === action.requestId);
       if (!found) return state;
       const { queue, done } = removeRequest(state.dialogs, state.dialogDone, action.requestId);
+      // An ask form or edit-plan card belongs to the question card of its tool call, which shows the answer itself.
+      if (questionToolWaiting(state.items)) return { ...state, dialogs: queue, dialogDone: done };
       return withItem({ ...state, dialogs: queue, dialogDone: done }, (key) => ({ kind: 'request', key, title: dialogTitle(found, makeTranslate(state.locale)), source: 'dialog', outcome: action.outcome, at: action.at }));
     }
 

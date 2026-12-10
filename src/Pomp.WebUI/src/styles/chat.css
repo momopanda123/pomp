@@ -666,6 +666,124 @@
   font-size: 0.92em;
 }
 
+/* A question the model asked through a tool: what was asked and what the user answered (components/QuestionCard.tsx). */
+.question-tool .tool-name {
+  font-family: inherit;
+}
+
+.question-tool-icon {
+  flex: none;
+  color: var(--pomp-muted-fg);
+}
+
+.question-tool.done .question-tool-icon {
+  color: var(--pomp-focus-border);
+}
+
+.qa-body {
+  padding-top: 6px;
+  overflow-wrap: anywhere;
+}
+
+/* Same height as FOLD_PX in QuestionCard.tsx; the fade says there is more below. */
+.qa-body.folded {
+  box-sizing: border-box;
+  max-height: 200px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 40px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 40px), transparent);
+}
+
+.qa-intro {
+  margin: 0 0 6px;
+  white-space: pre-wrap;
+}
+
+.qa-list {
+  margin: 0;
+}
+
+.qa-row + .qa-row {
+  margin-top: 6px;
+}
+
+.qa-question {
+  color: var(--pomp-muted-fg);
+  font-size: 0.92em;
+  white-space: pre-wrap;
+}
+
+.qa-answers {
+  margin: 2px 0 0;
+}
+
+.qa-answer {
+  padding-left: 8px;
+  border-left: 2px solid var(--pomp-focus-border);
+  white-space: pre-wrap;
+}
+
+.qa-answer.none {
+  border-left-color: var(--pomp-border);
+  color: var(--pomp-muted-fg);
+}
+
+.qa-options {
+  margin: 0 0 2px;
+  padding: 0;
+  list-style: none;
+}
+
+.qa-options > li {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  color: var(--pomp-muted-fg);
+  white-space: pre-wrap;
+}
+
+.qa-options > li.chosen {
+  color: inherit;
+  font-weight: 600;
+}
+
+.qa-mark {
+  display: inline-flex;
+  flex: none;
+  justify-content: center;
+  width: 12px;
+}
+
+.qa-options > li.chosen .qa-mark {
+  color: var(--pomp-focus-border);
+}
+
+.qa-notice,
+.qa-raw {
+  margin-top: 6px;
+  color: var(--pomp-muted-fg);
+  font-size: 0.9em;
+  white-space: pre-wrap;
+}
+
+.qa-fold {
+  display: block;
+  width: 100%;
+  padding: 3px 8px;
+  border: 0;
+  border-top: 1px solid var(--pomp-border);
+  background: none;
+  color: var(--pomp-muted-fg);
+  font-size: 0.9em;
+  text-align: center;
+  cursor: pointer;
+}
+
+.qa-fold:hover {
+  background: var(--pomp-hover-bg);
+  color: inherit;
+}
+
 /* Proposal hunks use host theme colors (the card itself is a ViewSection: work.css, work-tab.css). */
 .review-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .review-actions { margin: 8px 0; }
