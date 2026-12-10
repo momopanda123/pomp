@@ -208,6 +208,9 @@ const PATHS = {
   dot: <circle cx="12" cy="12" r="4" fill="currentColor" stroke="none" />,
   circle: <circle cx="12" cy="12" r="7" />,
   message: <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />,
+  // The composer's Q&A switch: a question in a speech bubble, struck through while off (like bell/mic "off" glyphs).
+  question: <><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /><path d="M9.6 7.3a2.4 2.4 0 0 1 4.7.7c0 1.6-2.3 2.3-2.3 2.3" /><path d="M12 13.4h.01" /></>,
+  questionOff: <><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /><path d="M9.6 7.3a2.4 2.4 0 0 1 4.7.7c0 1.6-2.3 2.3-2.3 2.3" /><path d="M12 13.4h.01" /><line x1="2" y1="2" x2="22" y2="22" /></>,
   mic: <><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" /><path d="M19 10v2a7 7 0 0 1-14 0v-2" /><line x1="12" y1="19" x2="12" y2="23" /><line x1="8" y1="23" x2="16" y2="23" /></>,
   pause: <><rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none" /><rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none" /></>,
   grip: <>{[6, 12, 18].flatMap(y => [9, 15].map(x => <circle key={`${x}-${y}`} cx={x} cy={y} r="1.25" fill="currentColor" stroke="none" />))}</>,

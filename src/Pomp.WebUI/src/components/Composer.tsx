@@ -1259,7 +1259,8 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
         </div>
         <button type="button" className="chip questions-chip" role="switch" aria-label={t('composer.questions')} aria-checked={questionsEnabled === true}
           data-testid="questions-switch" disabled={!canSetQuestions || questions.pending} onClick={() => questions.run({ enabled: !questionsEnabled })}>
-          {t('composer.questions')} {questionsEnabled === undefined ? '—' : questionsEnabled ? 'ON' : 'OFF'}
+          {questions.pending ? <span className="spinner" aria-hidden="true" /> : <Icon name={questionsEnabled === false ? 'questionOff' : 'question'} size={12} />}
+          <span className="chip-text">{t('composer.questions')} {questionsEnabled === undefined ? '—' : questionsEnabled ? 'ON' : 'OFF'}</span>
         </button>
         {hasTargets && (
           <div className="send-target-anchor" ref={targetRef} onKeyDown={event => {
