@@ -194,8 +194,14 @@ namespace Pomp.VisualStudio.Adapters
         /// </summary>
         internal static string ReadDiskText(string fullPath)
         {
+            var bytes = ReadDiskBytes(fullPath, out var count);
+            return DecodeText(bytes, count);
+        }
+
+        private static byte[] ReadDiskBytes(string fullPath, out int count)
+        {
             byte[] bytes;
-            var count = 0;
+            count = 0;
 
             // Share ReadWrite/Delete: a compiler or another process may hold the file open for writing.
             using (var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.SequentialScan))
@@ -219,7 +225,7 @@ namespace Pomp.VisualStudio.Adapters
                 }
             }
 
-            return DecodeText(bytes, count);
+            return bytes;
         }
 
         /// <summary>The text of <paramref name="count"/> bytes without a byte order mark; the hash is computed over exactly this text.</summary>

@@ -9,7 +9,8 @@ namespace Pomp.Features
     {
         internal const string Module = "./extensions/questions.ts";
         internal const string Capability = "pomp-question-policy";
-        internal const string TextOnlyInstruction = "Interactive questions are off. If you need the user's decision, ask in ordinary chat text and end the turn. Do not choose for the user or infer permission.";
+        // The same text as questions.ts sends while Q&A is OFF: tool use is decided by the permission mode, never by a question.
+        internal const string TextOnlyInstruction = "Interactive questions are off. If the task itself is ambiguous, ask in ordinary chat text and end the turn; do not choose for the user. Never ask whether to use a tool, run a command or control the screen, neither through ask nor as a question in the reply: the enabled tools and the permission mode already decide that. Call the tool when the step serves the request; the host asks the user when an approval is required.";
         internal static event Action<string>? Changed;
 
         public static string FilePath(string directory) => Path.Combine(directory, "questions.enabled");

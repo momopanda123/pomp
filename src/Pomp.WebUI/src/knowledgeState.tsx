@@ -21,6 +21,8 @@ export interface KnowledgeController {
   optimizing: string | undefined;
   /** Knowledge the host left out of its message (too large to send it all); 0 when none. */
   hidden: number;
+  /** Global default usage as estimated by the host; absent until reported. */
+  autoContext?: KnowledgeSnapshot['autoContext'];
   /** A command (other than an optimize) waits for its answer or for the one before it. */
   pending: boolean;
   /** The error of a state the host sent unasked, e.g. a failed automatic optimize; empty once a later state has none. */
@@ -150,6 +152,7 @@ export function useKnowledgeController({ root, sessionId, connected }: { root: s
 
   return useMemo<KnowledgeController>(() => ({
     items: snapshot?.items ?? inert.items, selected: snapshot?.selected ?? inert.selected, optimizing: snapshot?.optimizing, hidden: snapshot?.hidden ?? 0,
+    autoContext: snapshot?.autoContext,
     pending: waiting > 0, notice, command, refresh,
   }), [snapshot, waiting, notice, command, refresh]);
 }

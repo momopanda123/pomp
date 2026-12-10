@@ -1,7 +1,7 @@
 # POMP의 omp 엔진
 
-VSIX에는 [oh-my-pi](https://github.com/can1357/oh-my-pi) **v18.22.2** 소스(커밋 `e1ae2cc998efd1ca151b46ebefc0e0dab6c23c63`)에
-[`pomp-v18.22.2.patch`](pomp-v18.22.2.patch)를 적용해 빌드한 Windows x64 `omp.exe`가 들어간다. 기존 POMP 패치는 새 Win32 창을 여는
+VSIX에는 [oh-my-pi](https://github.com/can1357/oh-my-pi) **v19.4.10** 소스(커밋 `ef465a626f142ab7c31f812dae4a510193e31a6c`)에
+[`pomp-v19.4.10.patch`](pomp-v19.4.10.patch)를 적용해 빌드한 Windows x64 `omp.exe`가 들어간다. 기존 POMP 패치는 새 Win32 창을 여는
 `takeover` 클릭과, 다른 앱이 앞에 있을 때의 첫 `takeover`·`raise` 창 활성화를 고친다(Windows는 마지막 입력을 보낸 프로세스에만
 포그라운드를 넘기므로, 활성화 직전 이동 거리 0인 마우스 입력 하나로 그 권한을 얻는다). 또 모델 공유용 auth gateway의 `/v1/models`
 행마다 그 모델의 노력 단계(`reasoning_efforts`)를 넣는다. 공유 PC가 실행 중에 찾은 모델은 연결한 PC의 카탈로그에 없어서, 이 목록이
@@ -13,7 +13,7 @@ VSIX에는 [oh-my-pi](https://github.com/can1357/oh-my-pi) **v18.22.2** 소스(�
 
 깨끗한 작업 트리에서 `build/build-omp.ps1`을 실행하려면 Git, Bun 1.4.4+, Rust/Cargo(MSVC x64), Visual Studio C++
 빌드 도구가 필요하다. 스크립트가 고정 커밋을 가져와 패치를 적용하고 네이티브 애드온과 실행 파일을 만든 뒤
-`artifacts/engines/omp/18.22.2/`에 보관한다. `build/build.ps1`도 캐시가 없거나 해시가 다르면 이 스크립트를 실행한다.
+`artifacts/engines/omp/19.4.10/`에 보관한다. `build/build.ps1`도 캐시가 없거나 해시가 다르면 이 스크립트를 실행한다.
 버전을 올릴 때는 소스 커밋·패치·빌드 스크립트·`engine.props`의 크기/해시/출처를 함께 갱신하고 실제 동작을 검증한다.
 
 18.21.0에서는 격리된 홈의 `--version`·`--smoke-test`와 내장 고지 일치를 확인했다. POMP 확장 명령 23개를 로드한
@@ -30,11 +30,25 @@ MCP 권한 우회 거부·오래된 편집 기준 보호·명령 취소 후 재�
 POMP는 엔진이 광고하는 경우에만 쓰는 선택 기능(`pompControlVersion`, `pomp_terminal` 등)을 지원하지만,
 이 패치는 해당 기능을 추가하지 않으므로 번들 엔진에서는 꺼져 있다.
 
+## 19.4.10으로 올릴 때
+
+- 상위가 `xd://` 도구 장치를 없앴다(19.1). 드물게 쓰는 도구는 bash 안의 명령으로 실행되고, 그 명령이 승인을 요청하면 bash 호출이 즉시 백그라운드 작업으로 넘어간다. POMP는 엔진을 항상 `always-ask`로 실행하고 승인을 호스트가 답하므로, 오버레이에 `tools.commands: false`를 써서 모든 도구를 최상위 도구로 둔다. `ast_edit` 미리보기는 `resolve`·`reject` 도구로 적용하거나 취소한다. `resolve`·`reject`·`propose`·`report_issue`는 엔진이 스스로 켜고 끄므로 도구 목록에 표시하지 않는다.
+- `ask` 도구는 RPC에서 질문을 하나씩 보내지 않고 HTML 양식 하나를 `form` 요청으로 보낸다. POMP는 양식을 채팅 카드로 그리고 `data` 또는 취소로 답한다. 답이 없으면 `ask` 호출이 끝나지 않으므로, POMP가 모르는 요청 방식에는 취소로 답한다.
+- 이름 붙인 bash 서비스, PTY, 언어 서버, 공유 MCP 서버는 사용자당 하나인 daemon이 맡는다(19.0). POMP는 엔진마다 `OMP_DAEMON_DIR`을 따로 준다(`docs/architecture.md` "환경 변수").
+- 네이티브 애드온 크레이트가 `crates/natives`로 옮겨졌고 파일은 `pi_natives.win32-x64.node` 하나다. Windows 호스트는 상위의 Cargo 경로로 빌드한다. `RUSTFLAGS`를 비워 상위가 배포에 쓰는 플래그(정적 CRT, x86-64-v2)를 그대로 쓴다.
+- 패치를 옮기며 달라진 점은 세 가지다. 팀 대화 한도를 아직 시작하지 않은 에이전트에게 보내는 경로(`park`)에도 적용한다. 컴퓨터 승인 출처 표시를 새 승인 중개 경로(`ApprovalBroker`)에도 전달한다. 포그라운드 복원 판정에 상위의 `window::process_id`를 쓴다. 나머지 패치는 동작이 같다.
+- 상위가 `google-antigravity`와 `google-gemini-cli` 공급자를 제거했다. Gemini CLI 로그인은 19.1에서, 그 전송 코드는 19.3에서 없어졌다. `antigravity-cli`는 남아 있고, RPC에서 인증 코드를 붙여 넣으려면 여전히 `paste-code` 패치가 필요하다. Google AI Ultra 요금제 로그인(`google-ai-ultra`)이 추가됐고, 로그인 목록에 Gemini API 키 항목(`google`)이 새로 나온다.
+- 로그인 목록 103개 가운데 71개는 API 키만 붙여 넣는 항목이고, 그중 5개는 사용자가 직접 띄우는 서버다. RPC는 이 구분도, 다른 공급자에 저장하는 로그인 방식(`store-as`: 19.2의 1년 토큰 로그인 `anthropic-long-lived` 등 5개)도 알려 주지 않는다. `build/build-omp.ps1`이 엔진을 빌드할 때 컴파일된 규칙에서 `src/Pomp.Core/Features/OmpProviderCatalog.g.cs`를 다시 쓰고, 계정 탭은 이 파일로 **구독으로 연결** 타일(로그인 32개)과 **API 키로 연결** 공급자 목록(66개)을 나눈다. 엔진을 올릴 때는 이 파일의 diff와, 이전 엔진과 비교한 `get_login_providers` 목록을 함께 본다.
+- Advisor 설정의 도구 이름 목록을 상위에 맞췄다(`ida` 제거, `gitlab` 추가).
+- 격리된 프로필에서 19.4.10 실행 파일의 `--version`·`--smoke-test`·`--license`(고지 파일 해시와 일치)를 확인했다. 실제 엔진으로 도는 테스트 17개(수정 방안 카드의 모두 자동·항상 묻기, `ask` 양식 왕복, 팀 대화, Live 편집, 확장 컨텍스트, 인라인 동시성)를 통과했다. VS 2026에서는 실계정 모델로 대화, 방안 카드의 직접 입력과 편집 승인·적용, `ask` 양식 응답, 계정 목록을 확인했고, 엔진과 daemon이 번들 실행 파일로 실행되며 daemon이 엔진 전용 폴더를 쓰는 것을 확인했다. 화면 입력 제어와 Antigravity CLI·Google AI Ultra 로그인은 실행하지 않았다.
+- [상위 19.4.10 릴리스](https://github.com/can1357/oh-my-pi/releases/tag/v19.4.10)와 [변경 기록](https://github.com/can1357/oh-my-pi/blob/v19.4.10/packages/coding-agent/CHANGELOG.md)에 전체 변경 사항이 있다. 19.0·19.1의 호환성 변경은 [v19.1.1 변경 기록](https://github.com/can1357/oh-my-pi/blob/v19.1.1/packages/coding-agent/CHANGELOG.md)에 있다.
+
 ## 18.22.2로 올릴 때
 
 - GPT-6.2 Astra·Sol 지원과 Codex 클라이언트 버전 갱신이 상위에 포함되어 별도 백포트 패치를 제거했다. 기본·오프라인 Codex 버전은 `0.169.0`이며 상위 구현이 실행 중 최신 버전을 조회한다.
 - 바이너리 분석은 `ida`·`ghidra` 대신 `dsm` 네임스페이스를 쓴다. MCP의 이전 `ida.enabled=false` 설정은 `disassembler.backend=none`으로 바꿨다. 실행 파일 메타데이터만 읽고 분석 백엔드 실행·자동 다운로드는 허용하지 않는다.
 - 상위 RPC의 로그인 위험 확인 전달과 사용량 초과 후 `agent_end` 지연 수정이 포함된다. POMP의 RPC 계약은 유지한다.
+- 네이티브 컴퓨터 기능이 승인 모드 때문에 여는 RPC 선택창(`action`)과 기본 포그라운드 제어 확인창(`foreground`)에만 `pompComputerApproval` 출처를 보낸다. 확장이나 모델이 만든 질문 문구로는 이 표시를 붙일 수 없다. 명시적 확인 정책과 제한 폴더의 승인 요청에는 표시를 보내지 않으며 선택지·거부·취소 절차도 바꾸지 않는다.
 - `antigravity-cli` 공급자의 카탈로그에 `paste-code`를 선언한다. RPC는 로그인 경고에 사용자가 동의한 뒤 `open_url`과 코드 입력 요청을 보낸다. 패치를 적용한 빌드는 카탈로그를 재생성한다. 다른 공급자의 비밀 입력 정책은 바꾸지 않는다.
 - POMP 팀 과제에는 파일 쓰기와 별개인 `team_message(to, message)` 도구를 제공한다. 발신자는 엔진이 정하고, 수신자는 같은 부모 아래에 있는 팀원이어야 한다. 읽기 전용 검토·탐색 역할도 네이티브 IRC로 직접 답할 수 있다.
 - `/pomp-team`의 호출 대상은 조율 모델의 응답이 아니라 검증된 팀 명단에서 정한다. POMP 메인 세션만 이 경로를 쓰며, 팀원 호출·메시지 전송에는 일반 도구의 승인·취소 절차가 적용된다. 구성원의 응답은 각 구성원의 모델이 생성한다.

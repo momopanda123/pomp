@@ -81,7 +81,7 @@ namespace Pomp.Permissions
             return TouchesProtectedConfig(request.Target) || (!hasDiskTargets && TouchesProtectedConfig(request.Message));
         }
 
-        // The project policy, the project knowledge (written only through POMP, where a model can add candidates and nothing more), the project roles
+        // The project policy, the knowledge file (changed through POMP's knowledge tools, not raw file edits), the project roles
         // omp runs (.pomp/agents, copied into its plugin folder) and POMP's own data (.pomp/local), and what omp
         // (18.4.3 through 18.12.1) reads from a workspace as settings, MCP servers, tools, hooks, plugins, LSP servers (also the tool folders it takes
         // language server programs from) and context files (whose @path includes reach outside the workspace).
@@ -125,17 +125,19 @@ namespace Pomp.Permissions
         /// <summary>
         /// What the approval mode (Tools &gt; Options &gt; Pomp &gt; Agent, or the chat composer's permission-mode chip) answers without asking:
         /// <see cref="OmpApprovalMode.Write"/> allows the host's file, project, breakpoint and bookmark changes (omp's own write tier it
-        /// approves itself); <see cref="OmpApprovalMode.Yolo"/> allows all requests except omp's computer and browser control.
-        /// Those two always ask even in auto-all; forced tool prompts (e.g. "Reason:") still obey the explicitly selected
-        /// auto-all mode for every other tool, including after a model switch.
+        /// approves itself); <see cref="OmpApprovalMode.Yolo"/> also allows execution. Computer use needs the current
+        /// conversation's explicit screen-control consent. Browser control and explicit engine checks stay manual.
         /// </summary>
-        public static bool AllowedByMode(OmpApprovalMode mode, PermissionRequest request, bool forced)
+        public static bool AllowedByMode(OmpApprovalMode mode, PermissionRequest request, bool forced, bool computerEnabled = false)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             if (request.RequiresUserDecision || mode == OmpApprovalMode.AlwaysAsk) return false;
-            if (request.Source == PermissionSource.OmpApproval
-                && (string.Equals(request.ToolName, "computer", StringComparison.OrdinalIgnoreCase) || string.Equals(request.ToolName, "browser", StringComparison.OrdinalIgnoreCase)))
-                return false;
+            if (request.Source == PermissionSource.OmpApproval)
+            {
+                if (string.Equals(request.ToolName, "browser", StringComparison.OrdinalIgnoreCase)) return false;
+                if (string.Equals(request.ToolName, "computer", StringComparison.OrdinalIgnoreCase))
+                    return mode == OmpApprovalMode.Yolo && computerEnabled;
+            }
             if (mode == OmpApprovalMode.Yolo) return true;
             if (forced || IsOnceOnly(request)) return false;
             switch (request.Kind)
@@ -151,7 +153,10 @@ namespace Pomp.Permissions
         }
 
         /// <inheritdoc />
-        public async Task<PermissionResponse> RequestAsync(PermissionRequest request, CancellationToken cancellationToken)
+        public Task<PermissionResponse> RequestAsync(PermissionRequest request, CancellationToken cancellationToken) =>
+            RequestForSessionAsync(request, cancellationToken, computerEnabled: false);
+
+        internal async Task<PermissionResponse> RequestForSessionAsync(PermissionRequest request, CancellationToken cancellationToken, bool computerEnabled)
         {
             if (request == null)
             {
@@ -159,7 +164,7 @@ namespace Pomp.Permissions
             }
 
             var remembered = false;
-            var response = await DecideAsync(request, () => remembered = true, cancellationToken).ConfigureAwait(false);
+            var response = await DecideAsync(request, () => remembered = true, cancellationToken, computerEnabled).ConfigureAwait(false);
             if (_metrics != null)
             {
                 var outcome = remembered ? "remembered" : response.SystemReason != null ? "system" : response.IsAllowed ? "allowed" : "denied";
@@ -186,7 +191,7 @@ namespace Pomp.Permissions
                 || ex is NotSupportedException || ex is System.Security.SecurityException) { return false; }
         }
 
-        private async Task<PermissionResponse> DecideAsync(PermissionRequest request, Action byRule, CancellationToken cancellationToken)
+        private async Task<PermissionResponse> DecideAsync(PermissionRequest request, Action byRule, CancellationToken cancellationToken, bool computerEnabled)
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -203,7 +208,7 @@ namespace Pomp.Permissions
 
             var key = request.PolicyKey;
             var mode = _settings.ApprovalMode;
-            if (AllowedByMode(mode, request, forced))
+            if (AllowedByMode(mode, request, forced, computerEnabled))
             {
                 _logger.Debug("Permission '" + key + "' allowed by the approval mode " + mode + ".");
                 byRule();

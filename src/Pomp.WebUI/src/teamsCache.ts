@@ -26,8 +26,8 @@ export function isTeamRoundAddress(address: string, role?: string): boolean {
 
 export const targetKey = (target?: SendTarget): string => target ? JSON.stringify([target.kind, target.id]) : '';
 
-export function targetPayload(target?: SendTarget): { team?: string; agent?: string; agentInstance?: string; main?: true } {
-  return target?.kind === 'main' ? { main: true } : target?.kind === 'team' ? { team: target.id } : target?.kind === 'agent' ? { agent: target.id } : target?.kind === 'instance' ? { agentInstance: target.id } : {};
+export function targetPayload(target?: SendTarget): { team?: string; agent?: string; agentInstance?: string; toMain?: true } {
+  return target?.kind === 'main' ? { toMain: true } : target?.kind === 'team' ? { team: target.id } : target?.kind === 'agent' ? { agent: target.id } : target?.kind === 'instance' ? { agentInstance: target.id } : {};
 }
 
 export function useTeamTitle(id: string): string {

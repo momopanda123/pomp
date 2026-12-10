@@ -154,7 +154,7 @@ namespace Pomp.Features
                         CredentialSourcesChanged();
                         break;
                     case "saveLocalServer":
-                        _credentials.SaveLocalServer(Text(request, "id"), Text(request, "name"), Text(request, "address"), Text(request, "key"));
+                        _credentials.SaveLocalServer(Text(request, "id"), Text(request, "name"), Text(request, "address"), Text(request, "key"), Text(request, "api"));
                         restart = CredentialsChanged();
                         break;
                     case "removeLocalServer":
@@ -487,20 +487,14 @@ namespace Pomp.Features
 
         /// <summary>
         /// Sign-in methods whose credentials are stored under another provider (omp's <c>storeCredentialsAs</c>, 18.8): the device-code login
-        /// <c>openai-codex-device</c> stores as <c>openai-codex</c>, Z.AI's browser sign-in <c>zai-coding-plan</c> as <c>zai</c>, and
-        /// <c>devin-cli</c> / <c>devin-windsurf</c> as <c>devin</c>. omp's
+        /// <c>openai-codex-device</c> stores as <c>openai-codex</c>, Z.AI's browser sign-in <c>zai-coding-plan</c> as <c>zai</c>,
+        /// <c>devin-cli</c> / <c>devin-windsurf</c> as <c>devin</c>, and the 1-year token login <c>anthropic-long-lived</c> (19.2) as
+        /// <c>anthropic</c>. omp's
         /// <c>get_login_providers</c> answers <c>authenticated</c> from the stored credential of the provider an entry stores as, and does not
         /// name that provider, so such an entry reads as signed in whenever the other one is and the page would list a second account for the
-        /// same sign-in. The table is explicit because the RPC has no field to derive it from: check it whenever the bundled omp changes (every
-        /// auth rule of the engine with a <c>storeAs</c> belongs here).
+        /// same sign-in. The RPC has no field to derive it from: the table is the engine's own (<see cref="OmpProviderCatalog"/>).
         /// </summary>
-        private static readonly Dictionary<string, string> StoredUnder = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["openai-codex-device"] = "openai-codex",
-            ["zai-coding-plan"] = "zai",
-            ["devin-cli"] = "devin",
-            ["devin-windsurf"] = "devin",
-        };
+        private static IReadOnlyDictionary<string, string> StoredUnder => OmpProviderCatalog.StoredUnder;
 
         private static JArray? ParseProviders(JToken? data)
         {
@@ -516,6 +510,8 @@ namespace Pomp.Features
                 {
                     ["id"] = id,
                     ["name"] = SetupSanitize.Line(Text(item, "name"), 200) ?? id,
+                    // An entry omp signs in to with a pasted API key belongs with the API keys, not with the subscription sign-ins.
+                    ["kind"] = OmpProviderCatalog.IsApiKey(id) ? "apiKey" : "signIn",
                     // A sign-in method stays in the list (it is another way to sign in) but is never an account itself: the provider it stores as is.
                     ["authenticated"] = !StoredUnder.ContainsKey(id) && (item.GetBool("authenticated") ?? false),
                     ["available"] = item.GetBool("available") ?? true,

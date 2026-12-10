@@ -41,7 +41,7 @@ Flaky timing-sensitive tests usually stem from hard-coded sleeps picked by guess
 
 ## 6. Report
 
-Close with a chat report using fixed fields: what was seen, what caused it, the change with its files, the proof, where the test lives, links to earlier incidents or structural remarks, and a status of complete, complete-with-caveats, or blocked-and-escalated. Deliver it in chat; only write it to a dated workspace file or send it as a `propose_knowledge` note when the user asks for a kept record.
+Close with a chat report using fixed fields: what was seen, what caused it, the change with its files, the proof, where the test lives, links to earlier incidents or structural remarks, and a status of complete, complete-with-caveats, or blocked-and-escalated. Deliver it in chat. If the user asks for a kept record, use the requested destination: a dated workspace file, or `manage_knowledge` for a named POMP knowledge item when that tool is available.
 
 ## Evidence in POMP
 

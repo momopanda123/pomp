@@ -130,6 +130,9 @@ namespace Pomp.Ui
         /// <summary>Host → UI: fill the chat input from the editor's POMP menu (explain, review, ask, add file); optionally send it.</summary>
         public const string ComposerPrefill = "composer/prefill";
 
+        /// <summary>Host → requesting page only: files read for one inline paste, including an empty list on failure.</summary>
+        public const string UiPasteFilesResult = "ui/pasteFilesResult";
+
         public const string ComposerPredict = "composer/predict";
         public const string ComposerPrediction = "composer/prediction";
         public const string ProblemsState = "workspace/problemsState";
@@ -995,7 +998,7 @@ namespace Pomp.Ui
     {
         public string RequestId { get; set; } = string.Empty;
 
-        /// <summary>"select", "confirm", "input" or "editor".</summary>
+        /// <summary>"select", "confirm", "input", "editor" or "form".</summary>
         public string Method { get; set; } = string.Empty;
 
         public string? Title { get; set; }
@@ -1007,6 +1010,9 @@ namespace Pomp.Ui
         public string? Placeholder { get; set; }
 
         public string? DefaultValue { get; set; }
+
+        /// <summary>form: the HTML <c>&lt;form&gt;</c> the page parses into its own controls (never inserted into the page as markup).</summary>
+        public string? Html { get; set; }
 
         public int? TimeoutMs { get; set; }
     }
@@ -1071,6 +1077,9 @@ namespace Pomp.Ui
         /// actions (work plan, code review, editor menu) and by retries of such messages. Excludes the targets above.
         /// </summary>
         public bool? Main { get; set; }
+
+        /// <summary>Explicitly address POMP in the workspace's Default tab. Unlike <see cref="Main"/>, this relays from other tabs.</summary>
+        public bool? ToMain { get; set; }
     }
 
     /// <summary>workspace/findFiles: workspace files whose path contains <see cref="Query"/> (the @-mention list).</summary>
@@ -1144,6 +1153,9 @@ namespace Pomp.Ui
         public bool? Confirmed { get; set; }
 
         public bool? Cancelled { get; set; }
+
+        /// <summary>form: the submitted values by control name (string, number, boolean or string array); anything but an object counts as cancelled.</summary>
+        public JToken? Data { get; set; }
     }
 
     /// <summary>
@@ -1324,8 +1336,14 @@ namespace Pomp.Ui
     /// <summary>Host → UI <c>composer/prefill</c>: what the editor's POMP menu puts into the chat input.</summary>
     public sealed class ComposerPrefillPayload
     {
+        /// <summary>The conversation that owns this draft, not its one-message recipient. Absent before the first conversation is known.</summary>
+        public string? SessionId { get; set; }
+
         /// <summary>The message text. An unsent draft in the input is kept: the text is appended to it and nothing is sent automatically.</summary>
         public string? Text { get; set; }
+
+        /// <summary>Insert this editor snapshot at the active draft selection without sending or changing conversations.</summary>
+        public CodeReference? CodeReference { get; set; }
 
         /// <summary>Files added to the context basket (<c>{ path, fullPath }</c> like <c>workspace/files</c>).</summary>
         public System.Collections.Generic.List<ComposerPrefillFile>? Files { get; set; }
@@ -1339,11 +1357,31 @@ namespace Pomp.Ui
         /// <summary>Send at once when the chat can take a message; otherwise the text stays in the input.</summary>
         public bool Send { get; set; }
 
-        /// <summary>The one-message send target (the editor menu's "to agent or team"): the page selects it and shows the main conversation.</summary>
+        /// <summary>The one-message send target (the editor menu's "to agent or team"); does not change the conversation.</summary>
         public ComposerPrefillTarget? Target { get; set; }
 
-        /// <summary>Opens the send-target picker in the main conversation (the editor menu's "show all", past the menu's 100 entries).</summary>
+        /// <summary>Opens the send-target picker in this conversation (the editor menu's "find agent or team").</summary>
         public bool PickTarget { get; set; }
+    }
+
+    /// <summary>Exact live editor characters with an inclusive, one-based file range.</summary>
+    public sealed class CodeReference
+    {
+        public const int MaxPathLength = 4096;
+        public const int MaxTextLength = 100000;
+
+        public string Path { get; set; } = string.Empty;
+        public int StartLine { get; set; }
+        public int EndLine { get; set; }
+        public string Text { get; set; } = string.Empty;
+
+        public bool IsValid()
+        {
+            if (string.IsNullOrWhiteSpace(Path) || Path.Length > MaxPathLength || StartLine < 1 || EndLine < StartLine
+                || string.IsNullOrEmpty(Text) || Text.Length > MaxTextLength) return false;
+            foreach (var ch in Path) if (char.IsControl(ch)) return false;
+            return true;
+        }
     }
 
     public sealed class ComposerPrefillFile
@@ -1899,7 +1937,7 @@ namespace Pomp.Ui
 
     public sealed class AgentRunTargetPayload
     {
-        /// <summary>"team", "agent" or "dm".</summary>
+        /// <summary>"main" (POMP, empty id), "team", "agent" or "dm".</summary>
         public string Kind { get; set; } = string.Empty;
         public string Id { get; set; } = string.Empty;
         public string Title { get; set; } = string.Empty;

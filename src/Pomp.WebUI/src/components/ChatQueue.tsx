@@ -1,5 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
-import { sentCaseFeedbackSummary } from '../caseFeedbackMessage';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { editTextareaDraft, expandReferenceDraft, hasFileChips, restoreReferenceDraft, type ReferenceDraft } from '../referenceDraft';
+import { ComposerField, fieldInput } from './ComposerField';
+import type { ComposerInputElement } from './AttachmentInputElement';
+import { useInputSelection } from '../useInputSelection';
 import type { CommandReply, QueueItem, QueueState } from '../conversationProtocol';
 import { useConversationCommands } from '../conversationCommands';
 import { useT } from '../i18n';
@@ -13,6 +16,7 @@ import { AttachmentSummary } from './AttachmentSummary';
 import { ConfirmPopover } from './ConfirmPopover';
 import { Icon } from './Icon';
 import { revealControls } from './RevealControls';
+import { UserTextPreview } from './SentCaseFeedback';
 import { Badge, Pager, SearchBox, matches, usePaged } from './ui';
 
 const QUEUE_PAGE = 10;
@@ -25,7 +29,11 @@ function QueueDestination({ item }: { item: QueueItem }) {
 export function ChatQueue({ state, replies, sessionId, disabled, pendingSends, onRecover }: {
   state: QueueState; replies: CommandReply[]; sessionId?: string; disabled: boolean; pendingSends: UserItem[]; onRecover: (item: UserItem) => void;
 }) {
-  const t = useT(); const [open, setOpen] = useState(false); const [editing, setEditing] = useState<QueueItem>(); const [text, setText] = useState('');
+  const t = useT(); const [open, setOpen] = useState(false); const [editing, setEditing] = useState<QueueItem & { rich: boolean }>();
+  const [draft, setDraft] = useState<ReferenceDraft>({ text: '' });
+  const editor = useRef<ComposerInputElement>(null);
+  const previousSelection = useInputSelection(editor, editing?.id, editing?.rich ?? false);
+  const text = useMemo(() => expandReferenceDraft(draft), [draft]);
   const [clear, setClear] = useState(false); const opener = useRef<HTMLElement | null>(null); const actions = useRef<HTMLDivElement>(null);
   const { post, pending, error } = useConversationCommands(replies, sessionId);
   const other = state.items.length > 0 && state.sessionId !== sessionId;
@@ -59,7 +67,7 @@ export function ChatQueue({ state, replies, sessionId, disabled, pendingSends, o
       </div>
       {state.items.length > QUEUE_PAGE && <SearchBox value={query} onChange={setQuery} testId="queue-search" />}
       <ol className="queue-list">{paged.slice.map(({ item, index }) => <li key={item.id} data-testid={`queue-item-${item.id}`}>
-        <p>{revealControls(sentCaseFeedbackSummary(item.text, t) ?? item.text)}</p><QueueDestination item={item} />
+        <p><UserTextPreview text={item.text} /></p><QueueDestination item={item} />
         {item.attachments?.length ? <AttachmentSummary files={item.attachments} testId={`queue-attachments-${item.id}`} /> : null}
         {!!item.requestFiles?.length && <AttachmentSummary files={item.requestFiles} wholeFiles testId={`queue-request-files-${item.id}`} />}
         <div className="conversation-actions">
@@ -67,19 +75,23 @@ export function ChatQueue({ state, replies, sessionId, disabled, pendingSends, o
           <button className="btn subtle small" type="button" data-testid={`queue-steer-${item.id}`} title={t('queue.steerTitle')} disabled={blocked || other || !item.canSteer} onClick={() => post('chat/queue', { action: 'steer', id: item.id })}><Icon name="zap" size={12} /> {t('queue.steer')}</button>
           <button className="icon-btn" type="button" data-testid={`queue-up-${item.id}`} title={t('queue.up')} aria-label={t('queue.up')} disabled={blocked || index === 0} onClick={() => post('chat/queue', { action: 'move', id: item.id, index: index - 1 })}><Icon name="arrowUp" size={12} /></button>
           <button className="icon-btn" type="button" data-testid={`queue-down-${item.id}`} title={t('queue.down')} aria-label={t('queue.down')} disabled={blocked || index === state.items.length - 1} onClick={() => post('chat/queue', { action: 'move', id: item.id, index: index + 1 })}><Icon name="arrowDown" size={12} /></button>
-          <button className="btn subtle small" type="button" data-testid={`queue-edit-${item.id}`} disabled={blocked} onClick={() => { capture(); setText(item.text); setEditing(item); }}>{t('queue.edit')}</button>
+          <button className="btn subtle small" type="button" data-testid={`queue-edit-${item.id}`} disabled={blocked} onClick={() => { capture(); const restored = restoreReferenceDraft(item.text); setDraft(restored); setEditing({ ...item, rich: hasFileChips(restored) }); }}>{t('queue.edit')}</button>
           <button className="btn subtle small danger" type="button" data-testid={`queue-remove-${item.id}`} disabled={blocked} onClick={() => post('chat/queue', { action: 'remove', id: item.id })}>{t('queue.remove')}</button>
         </div>
       </li>)}</ol>
       <Pager paged={paged} testId="queue-pager" />
-      {pendingSends.map(item => <div className="queue-awaiting" key={item.clientMessageId} data-testid="queue-awaiting"><p>{revealControls(sentCaseFeedbackSummary(item.text, t) ?? item.text)}</p>
+      {pendingSends.map(item => <div className="queue-awaiting" key={item.clientMessageId} data-testid="queue-awaiting"><p><UserTextPreview text={item.text} /></p>
         {!!item.requestFiles?.length && <AttachmentSummary files={item.requestFiles} wholeFiles testId="queue-awaiting-request-files" />}
         {item.failed ? <div className="composer-error" role="alert"><Icon name="error" size={12} /><span>{revealControls(engineAbortText(item.failed.message || t('queue.unconfirmed'), t))}</span></div>
           : <small className="hint" role="status">{t('queue.awaiting')}</small>}
         {item.failed && <button className="btn subtle small" type="button" onClick={() => onRecover(item)}>{t('queue.edit')}</button>}</div>)}
     </div>}
     {editing && <AgentDialog testId="queue-editor" labelledBy="queue-editor-title" returnFocus={opener.current} onClose={() => setEditing(undefined)}>
-      <div className="dialog-head"><h4 id="queue-editor-title">{t('queue.edit')}</h4></div><div className="dialog-form"><div className="form-field"><textarea data-testid="queue-edit-input" aria-label={t('queue.edit')} rows={5} value={text} onChange={event => setText(event.target.value)} /></div></div>
+      <div className="dialog-head"><h4 id="queue-editor-title">{t('queue.edit')}</h4></div><div className="dialog-form"><div className="form-field composer-input-shell"><ComposerField inputRef={editor} data-testid="queue-edit-input" aria-label={t('queue.edit')} rows={5} draft={draft} rich={editing.rich}
+        onInput={event => {
+          const edit = fieldInput(event.currentTarget, draft, previousSelection());
+          setDraft(edit.richDraft ?? editTextareaDraft(draft, edit.text, edit.caret, edit.previous));
+        }} /></div></div>
       {!!editing.requestFiles?.length && <AttachmentSummary files={editing.requestFiles} wholeFiles testId="queue-editor-request-files" />}
       <div className="dialog-foot"><button className="btn subtle" type="button" onClick={() => setEditing(undefined)}>{t('dialog.cancel')}</button><button className="btn primary" type="button" data-testid="queue-edit-save" disabled={blocked || editInvalid} onClick={() => { if (post('chat/queue', { action: 'edit', id: editing.id, text })) setEditing(undefined); }}>{t('session.save')}</button></div>
     </AgentDialog>}

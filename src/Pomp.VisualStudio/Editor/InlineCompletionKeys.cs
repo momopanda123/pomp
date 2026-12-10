@@ -44,9 +44,18 @@ namespace Pomp.VisualStudio.Editor
             public int Exec(ref Guid pguidCmdGroup, uint nCmdID, uint nCmdexecopt, IntPtr pvaIn, IntPtr pvaOut)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
-                if (pguidCmdGroup == VSConstants.VSStd2K && (VSConstants.VSStd2KCmdID)nCmdID == VSConstants.VSStd2KCmdID.CANCEL && LiveEditFeature.CloseComparison(view)) return VSConstants.S_OK;
-                if (pguidCmdGroup == VSConstants.VSStd2K && InlineEditorFeature.HandleEditorCommand(view, (VSConstants.VSStd2KCmdID)nCmdID)) return VSConstants.S_OK;
-                return Next?.Exec(ref pguidCmdGroup, nCmdID, nCmdexecopt, pvaIn, pvaOut) ?? (int)Constants.OLECMDERR_E_NOTSUPPORTED;
+                if (pguidCmdGroup != VSConstants.VSStd2K)
+                    return Next?.Exec(ref pguidCmdGroup, nCmdID, nCmdexecopt, pvaIn, pvaOut) ?? (int)Constants.OLECMDERR_E_NOTSUPPORTED;
+                var command = (VSConstants.VSStd2KCmdID)nCmdID;
+                if (InlineEditorFeature.HandleEditorCommand(view, command)) return VSConstants.S_OK;
+                if (command == VSConstants.VSStd2KCmdID.CANCEL && LiveEditFeature.CloseComparison(view)) return VSConstants.S_OK;
+                // Some language services move the caret again (e.g. automatic brace completion) after
+                // the buffer's Changed event. Start the debounce at the final insertion point in that case.
+                var before = command == VSConstants.VSStd2KCmdID.TYPECHAR || command == VSConstants.VSStd2KCmdID.RETURN ||
+                    command == VSConstants.VSStd2KCmdID.BACKSPACE || command == VSConstants.VSStd2KCmdID.DELETE ? view.TextSnapshot : null;
+                var result = Next?.Exec(ref pguidCmdGroup, nCmdID, nCmdexecopt, pvaIn, pvaOut) ?? (int)Constants.OLECMDERR_E_NOTSUPPORTED;
+                if (before != null && !view.IsClosed && before != view.TextSnapshot && ErrorHandler.Succeeded(result)) InlineEditorFeature.AfterTyping(view);
+                return result;
             }
 
             public int QueryStatus(ref Guid pguidCmdGroup, uint cCmds, OLECMD[] prgCmds, IntPtr pCmdText)

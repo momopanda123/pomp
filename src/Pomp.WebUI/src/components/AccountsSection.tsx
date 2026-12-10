@@ -144,9 +144,10 @@ function AccountLogout({ account, cmd, disabled }: { account: Account; cmd: Setu
 }
 
 /**
- * The signed-in accounts (providers with `authenticated`), each with its usage: a labelled bar per limit and the local time it
- * resets, and a "Sign out". Usage that the host reports for a provider the list does not mark as signed in (an API key, an
- * environment variable) is shown too: the user should see every limit that applies.
+ * The connected accounts (providers with `authenticated`), each with its usage: a labelled bar per limit and the local time it
+ * resets, and a "Sign out". An entry omp takes an API key for is an API-key account; with its key saved here there is nothing to
+ * sign out of (the key is deleted in the API-key table). Usage that the host reports for a provider the list does not mark as signed
+ * in (an API key, an environment variable) is shown too: the user should see every limit that applies.
  */
 /**
  * One connected account: the head (name, kind, address, sign-out) opens and closes its usage like a section. The current model's
@@ -205,9 +206,13 @@ export function AccountsSection({ setup, cmd, state, providersError, usageBusy, 
   const accounts = useMemo<Account[]>(() => {
     // Until the provider list arrives a usage report has only the provider's internal id: wait instead of showing that id.
     const reports = providers ? usage?.reports ?? [] : [];
+    const savedKeys = new Set(setup.keys.map((saved) => saved.provider));
     const list: Account[] = (providers ?? [])
       .filter((provider) => provider.authenticated)
-      .map((provider) => ({ id: provider.id, name: providerLabel(provider.id, provider.name), kind: 'subscription' as const, authenticated: true, reports: reports.filter((report) => report.provider === provider.id) }));
+      .map((provider) => {
+        const apiKey = provider.kind === 'apiKey';
+        return { id: provider.id, name: providerLabel(provider.id, provider.name), kind: apiKey ? 'apiKey' as const : 'subscription' as const, authenticated: !(apiKey && savedKeys.has(provider.id)), reports: reports.filter((report) => report.provider === provider.id) };
+      });
     for (const report of reports) {
       if (!list.some((account) => account.id === report.provider)) {
         // Usage of a provider nobody signed in to comes from an API key (saved here or in the environment).
@@ -215,7 +220,7 @@ export function AccountsSection({ setup, cmd, state, providersError, usageBusy, 
       }
     }
     return list;
-  }, [providers, usage]);
+  }, [providers, usage, setup.keys]);
 
   // A new sign-in retires the note of an earlier sign-out (the provider may be signed in again).
   useEffect(() => {

@@ -1,12 +1,10 @@
 /**
  * pomp Live for omp's own file tools (omp extension module, `tool_call` + `tool_result`).
  *
- * omp's built-in `edit`, `write`, `ast_edit` and `apply_patch` write to disk, not through Visual Studio's editor buffer, so the host's
- * Live view (follow the edit, +/- marks, POMP bookmarks) would never see them; only `edit_buffer_hashline` did. Right before such a
- * call this module reads each target file as it is on disk and asks the host (hidden confirm `pomp-disk-edit-hold`) to hold the files
- * open in Visual Studio, so Visual Studio neither reloads them nor asks about the outside change while the tool writes. When the call
- * ends it sends those texts to the host (`pomp-disk-edit:` notice, with `error` when the call failed), which ends the hold and shows
- * the difference to the file's new text in the editor like a host edit, in any language.
+ * Before an engine write, hold any clean open documents (hidden confirm `pomp-disk-edit-hold`).
+ * At its result send the original bytes and the resulting file hash on `pomp-disk-edit:`. The host
+ * reconciles only that result and releases only that call's hold, including on failure. ast_edit
+ * first previews; its actual write is the later `resolve` tool call, not the preview or its intervening turn_end.
  *
  * Main agent and subagents alike: the notice and the confirm go through the main conversation's UI channel (subagent tool events do
  * not reach the host, and a subagent's own UI does nothing). omp runs this module once per session, so that channel is kept at
@@ -16,7 +14,9 @@
  * directories and unreadable files are skipped.
  */
 import fs from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { mutationTargets } from "../lib/tool-targets.ts";
 import { isPompHost } from "../lib/vs-state.ts";
@@ -29,20 +29,34 @@ const MAX_FILES = 20;
 /** Calls between `tool_call` and `tool_result`; bounded so a call that never reports back cannot pile up. */
 const MAX_PENDING = 64;
 
-export interface DiskEditFile { path: string; before: string | null }
+interface DiskEditFile { path: string; before: Buffer | null }
 
-/** The files a built-in call is about to change, as they are on disk now (null: the file does not exist yet). */
-export function readBefore(toolName: string, input: unknown, cwd: string): DiskEditFile[] {
-	const targets = mutationTargets(toolName, input);
-	if (!targets || targets.files.length === 0) return [];
+function readImage(file: string): Buffer | null | undefined {
+	try {
+		const stat = fs.statSync(file);
+		return stat.isFile() && stat.size <= MAX_FILE_BYTES ? fs.readFileSync(file) : undefined;
+	} catch (error) {
+		return field(error, "code") === "ENOENT" ? null : undefined;
+	}
+}
+
+function localPath(target: string, cwd: string): string | undefined {
+	if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(target)) return path.resolve(cwd, target);
+	return /^file:\/\//i.test(target) ? fileURLToPath(target) : undefined;
+}
+
+/** Exact local files only. AST previews supply the engine's matched files, not the glob it searched. */
+function readBefore(targets: readonly string[], cwd: string): DiskEditFile[] {
+	const seen = new Set<string>();
 	const files: DiskEditFile[] = [];
-	for (const target of [...new Set(targets.files)].slice(0, MAX_FILES)) {
-		const full = path.resolve(cwd, target);
-		let stat: fs.Stats | undefined;
-		try { stat = fs.statSync(full); } catch { stat = undefined; }
-		if (!stat) { files.push({ path: full, before: null }); continue; }
-		if (!stat.isFile() || stat.size > MAX_FILE_BYTES) continue;
-		try { files.push({ path: full, before: fs.readFileSync(full, "utf8") }); } catch { /* unreadable: no Live for it */ }
+	for (const target of targets) {
+		const full = localPath(target, cwd);
+		if (!full || seen.has(full.toLowerCase())) continue; // Visual Studio's Windows monikers are case-insensitive.
+		seen.add(full.toLowerCase());
+		const before = readImage(full);
+		if (before === undefined) continue;
+		files.push({ path: full, before });
+		if (files.length === MAX_FILES) break;
 	}
 	return files;
 }
@@ -58,7 +72,10 @@ let mainUi: ExtensionUi | undefined;
 
 export default function liveEdits(pi: ExtensionAPI): void {
 	if (!isPompHost()) return;
-	const pending = new Map<string, DiskEditFile[]>();
+	const pending = new Map<string, { tool: string; hold: string; files: DiskEditFile[] }>();
+	// omp stages ast_edit even for an exact path. Its real write is a later `resolve` tool call;
+	// stacked previews resolve newest first (ToolChoiceQueue.peekPendingInvoker).
+	const previews: string[][] = [];
 	const rememberMainUi = (_event: unknown, ctx: unknown): undefined => {
 		try {
 			if (field(field(ctx, "agent"), "kind") !== "sub") {
@@ -78,17 +95,22 @@ export default function liveEdits(pi: ExtensionAPI): void {
 			if (field(field(ctx, "agent"), "kind") !== "sub") mainUi = ctx.ui;
 			const id = field(event, "toolCallId");
 			if (typeof id !== "string" || id.length > 256) return undefined;
-			const files = readBefore(event.toolName, event.input, ctx.cwd);
+			const targets = event.toolName === "resolve" ? previews.at(-1) : mutationTargets(event.toolName, event.input)?.files;
+			if (!targets?.length) return undefined;
+			const files = readBefore(targets, ctx.cwd);
 			if (files.length === 0) return undefined;
-			pending.set(id, files);
+			const holdId = randomUUID();
+			pending.set(id, { tool: event.toolName, hold: holdId, files });
 			while (pending.size > MAX_PENDING) {
 				const oldest = pending.keys().next().value;
 				if (oldest === undefined) break;
+				const expired = pending.get(oldest)!;
+				report(expired.hold, expired.files, true, mainUi ?? ctx.ui);
 				pending.delete(oldest);
 			}
 			const existing = files.filter(file => file.before !== null).map(file => file.path);
 			if (existing.length > 0) {
-				const hold = (mainUi ?? ctx.ui).confirm(DISK_EDIT_HOLD_TITLE, Buffer.from(JSON.stringify({ paths: existing })).toString("base64"));
+				const hold = (mainUi ?? ctx.ui).confirm(DISK_EDIT_HOLD_TITLE, Buffer.from(JSON.stringify({ id: holdId, paths: existing })).toString("base64"));
 				await Promise.race([hold.catch(() => false), delay(HOLD_WAIT_MS)]);
 			}
 		} catch {
@@ -97,37 +119,76 @@ export default function liveEdits(pi: ExtensionAPI): void {
 		return undefined;
 	});
 
-	const report = (files: DiskEditFile[], error: boolean, ui: ExtensionUi): void => {
-		ui.notify(DISK_EDIT_PREFIX + Buffer.from(JSON.stringify({ files, error })).toString("base64"), "info");
+	// Capture the result before returning to the engine. One file per notice bounds the frame;
+	// raw bytes preserve the BOM and ANSI code page for the same decoder as the VS disk reader.
+	const report = (id: string, files: DiskEditFile[], error: boolean, ui: ExtensionUi): void => {
+		for (const file of files) {
+			const after = error ? undefined : readImage(file.path);
+			const afterHash = after && (file.before ? !after.equals(file.before) : after.length > 0)
+				? createHash("sha256").update(after).digest("base64") : undefined;
+			ui.notify(DISK_EDIT_PREFIX + JSON.stringify({ id, path: file.path, afterHash,
+				before: afterHash ? file.before?.toString("base64") : undefined }), "info");
+		}
 	};
 
 	pi.on("tool_result", (event, ctx) => {
 		try {
 			const id = field(event, "toolCallId");
 			if (typeof id !== "string") return undefined;
-			const files = pending.get(id);
-			if (!files) return undefined;
+			const details = field(event, "details");
+			if (event.toolName === "ast_edit" && !event.isError && field(details, "applied") === false) {
+				const matched = field(details, "files");
+				if (Array.isArray(matched) && matched.length && Number(field(details, "totalReplacements")) > 0) {
+					previews.push(matched.filter((p): p is string => typeof p === "string").slice(0, MAX_FILES));
+					if (previews.length > MAX_PENDING) previews.shift();
+				}
+			}
+			// `resolve`/`reject` results carry {action, reason, sourceToolName, label, sourceResultDetails}; a failed apply has no
+			// details and leaves the preview pending.
+			const resolving = event.toolName === "resolve";
+			const ast = (resolving || event.toolName === "reject") && field(details, "sourceToolName") === "ast_edit";
+			if (ast) previews.pop();
+			const call = pending.get(id);
+			if (!call || call.tool !== event.toolName) return undefined;
 			pending.delete(id);
-			report(files, field(event, "isError") === true, mainUi ?? ctx.ui);
+			const ui = mainUi ?? ctx.ui;
+			if (resolving) {
+				// A stale preview can report an error *and* files it really changed. Never
+				// attribute a discarded/failed preview or a different tool's writes to AST.
+				const applied = field(details, "sourceResultDetails");
+				const matched = field(applied, "files");
+				const paths = new Set(ast && field(applied, "applied") === true && Array.isArray(matched)
+					? matched.filter((p): p is string => typeof p === "string").map(p => localPath(p, ctx.cwd)?.toLowerCase()) : []);
+				const changed = call.files.filter(f => paths.has(f.path.toLowerCase()));
+				const released = call.files.filter(f => !paths.has(f.path.toLowerCase()));
+				if (changed.length) report(call.hold, changed, false, ui);
+				if (released.length) report(call.hold, released, true, ui);
+			} else report(call.hold, call.files, event.isError === true, ui);
 		} catch {
 			// ignore
 		}
 		return undefined;
 	});
 
-	// A call that was denied or blocked after its tool_call never reports a tool_result: when its turn ends it did not write, and
-	// the host ends the hold of its files at once (instead of after the hold's two minutes).
-	const releaseUnreported = (_event: unknown, ctx: { ui: ExtensionUi }): undefined => {
-		try {
-			for (const files of pending.values()) report(files, true, mainUi ?? ctx.ui);
-			pending.clear();
-		} catch {
-			// ignore
+	// Lifecycle events run on a separate delivery queue from synchronous tool_call/tool_result hooks.
+	// A late turn_end must not cancel the *next* turn's in-flight edit. Release only its denied calls.
+	pi.on("turn_end", (event, ctx) => {
+		for (const result of event.toolResults) {
+			const call = pending.get(result.toolCallId);
+			if (!result.isError || !call || call.tool !== result.toolName) continue;
+			pending.delete(result.toolCallId);
+			try { report(call.hold, call.files, true, mainUi ?? ctx.ui); } catch { /* host hold expires */ }
 		}
-		return undefined;
+	});
+	const reset = (_event: unknown, ctx: { ui: ExtensionUi }): void => {
+		for (const call of pending.values()) {
+			try { report(call.hold, call.files, true, mainUi ?? ctx.ui); } catch { /* host hold expires */ }
+		}
+		pending.clear();
+		previews.length = 0;
 	};
-	pi.on("turn_end", releaseUnreported);
-	pi.on("agent_end", releaseUnreported);
+	pi.on("session_switch", reset);
+	pi.on("session_shutdown", reset);
 }
 
 function delay(ms: number): Promise<void> {

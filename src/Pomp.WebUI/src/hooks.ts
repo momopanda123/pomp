@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type Dispatch, type RefObject } from 'react';
 import { logToHost, onMessage, send } from './protocol';
+import { imeOwnsKey } from './shortcuts';
 import type { Action, Stamped } from './state';
 import { applyTheme } from './theme';
 import type { SetupUsage } from './setup';
@@ -45,10 +46,10 @@ export function useHostPump(dispatch: Dispatch<Action>): void {
 }
 
 /** `Esc` anywhere in the tool window returns focus to the composer (it never answers or dismisses a dialog). */
-export function useEscapeToComposer(input: RefObject<HTMLTextAreaElement | null>): void {
+export function useEscapeToComposer(input: RefObject<HTMLElement | null>): void {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && !event.isComposing) input.current?.focus();
+      if (event.key === 'Escape' && !event.defaultPrevented && !imeOwnsKey(event)) input.current?.focus();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -60,7 +61,7 @@ export function useEscapeToComposer(input: RefObject<HTMLTextAreaElement | null>
  * tab, drawn with a keyboard focus ring and a keyboard tooltip. A click on that tab never shows either. Focus that arrives from outside
  * the page with no key or pointer press in it moves to the composer when the Chat tab is shown, and off the tab bar otherwise.
  */
-export function useHostFocusRedirect(input: RefObject<HTMLTextAreaElement | null>, chatShown: () => boolean): void {
+export function useHostFocusRedirect(input: RefObject<HTMLElement | null>, chatShown: () => boolean): void {
   useEffect(() => {
     let lastInput = -Infinity;
     const mark = (): void => { lastInput = performance.now(); };

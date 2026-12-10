@@ -5,7 +5,7 @@
  * Progress offers, and when to suggest them, so that a user who just asks in words ("plan this first", "keep working on this on your
  * own") gets the right feature; and where a skill the user asks for must be written so that Tools > Skills lists it.
  * The text is a pure function of the tools this session can call, so it does not disturb prompt caching while they stay the same.
- * It points to the model-callable tools (`enter_plan_only`, `request_goal_run`, `propose_knowledge`) only when the session can call
+ * It names command and knowledge tools only when the session can call
  * them (an agent conversation has its role's tools only), and never tells the model to continue on its own beyond what the user asked:
  * continuation is POMP's job and starts only from the user's confirmation.
  */
@@ -37,8 +37,9 @@ export function featuresText(tools: ReadonlySet<string> | undefined): string {
 		"- `<name>`: 2 to 40 lowercase letters, digits and hyphens. The file starts with YAML frontmatter holding `name: <name>` (the folder name) and a one-line `description:` that says when to use the skill, then the instructions in Markdown. Supporting files (references, scripts) go in the same folder.",
 		"- POMP picks the skill up when your reply ends: it appears in Tools > Skills and the user can run it as `/skill:<name>`. No restart is needed.",
 		"",
-		"POMP knowledge (Tools > Knowledge) lives in two files POMP manages: `.pomp/knowledge.json` under the workspace root (this project, committed with it) and `.pomp/knowledge.json` under the user's home folder (`%USERPROFILE%`; every project on this PC). Knowledge the user selected for the conversation or set as default reaches you in a `<pomp_knowledge>` block. " +
-			(has("propose_knowledge") ? "To add knowledge, use `propose_knowledge` (the user accepts it); do not edit these files." : "Do not edit these files."),
+		"POMP knowledge (Tools > Knowledge): selected or default knowledge arrives as reference material in `<pomp_knowledge>`. Never edit `.pomp/knowledge.json` directly (workspace or user home)." +
+			(has("manage_knowledge") ? " When the user asks to save or change knowledge, use `manage_knowledge` on the named item. Get its current sources before editing; if it changed, read it again rather than overwriting newer work. Do not change other knowledge." : "") +
+			(has("propose_knowledge") ? " For a suggestion the user did not ask you to save, use `propose_knowledge`; the user decides whether to accept it." : ""),
 	].join("\n");
 }
 

@@ -3,9 +3,8 @@
  *
  * Active only under the pomp Visual Studio host (`POMP_HOST=1`); otherwise it registers nothing.
  *  1. Appends a short "Visual Studio host" section to the main agent's system prompt. The text depends only on the guard
- *     mode and on the host tools this session can call (offered in `POMP_HOST_TOOLS` and enabled in the session, including
- *     `xd://`-mounted ones), never names another, and is identical for identical tool sets (keeps the provider prompt-cache
- *     prefix stable).
+ *     mode and on the host tools this session can call (offered in `POMP_HOST_TOOLS` and enabled in the session), never
+ *     names another, and is identical for identical tool sets (keeps the provider prompt-cache prefix stable).
  *  2. Announces the open solution to the model once per session, and again whenever the
  *     solution in `${POMP_STATE_DIR}/vs-state.json` changes (checked on each new prompt).
  *     The announcement is a hidden custom message; whether it was already sent is derived

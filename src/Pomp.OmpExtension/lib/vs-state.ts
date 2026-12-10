@@ -1,8 +1,8 @@
 /**
  * Shared helpers for the pomp omp extensions: host detection, the vs-state.json
  * reader and Windows path matching. Zero dependencies (Node built-ins only, which
- * Bun provides). Nothing here may throw to callers: a broken or missing state file
- * must never break a tool call, so every reader fails open.
+ * Bun provides). Readers report unavailable state without throwing; the caller
+ * decides whether it is safe to continue.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -13,6 +13,35 @@ const win = path.win32;
 const MAX_STATE_BYTES = 4 * 1024 * 1024;
 
 export type Env = Record<string, string | undefined>;
+
+/** Shared host-written composer-guard.json; the compaction summary needs only active/phase. */
+export function readWorkflowSnapshot(env: Env): { active: boolean; phase: string; paused?: unknown; root?: unknown } | undefined {
+	try {
+		const dir = env.POMP_STATE_DIR?.trim();
+		if (!dir) return;
+		const file = path.join(dir, "composer-guard.json");
+		const stat = fs.lstatSync(file);
+		if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 16384) return;
+		const data = JSON.parse(fs.readFileSync(file, "utf8"));
+		if (data?.version === 1 && typeof data.active === "boolean" && typeof data.phase === "string") return data;
+	} catch { /* no valid host snapshot */ }
+}
+
+type WorkflowScope = "off" | "unavailable" | "inactive" | "other-root" | "active" | "paused";
+// omp passes the same event to every tool_call handler. Both policies must apply
+// the same snapshot to that call, even if VS changes phase between the handlers.
+const workflowAtDispatch = new WeakMap<object, WorkflowScope>();
+export function workflowScope(cwd: string, env: Env = process.env, event?: object): WorkflowScope {
+	if (env.POMP_COMPOSER_GUARD !== "1") return "off";
+	const cached = event && workflowAtDispatch.get(event);
+	if (cached) return cached;
+	const state = readWorkflowSnapshot(env);
+	const normalized = (v: string) => v.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+	const scope = !state || typeof state.root !== "string" || typeof state.paused !== "boolean" ? "unavailable" :
+		!state.active ? "inactive" : !cwd || !state.root.trim() || normalized(cwd) !== normalized(state.root) ? "other-root" : state.paused ? "paused" : "active";
+	if (event) workflowAtDispatch.set(event, scope);
+	return scope;
+}
 
 export interface VsDocument {
 	path: string;
@@ -69,10 +98,9 @@ export function offeredHostTools(env: Env = process.env): ReadonlySet<string> {
 }
 
 /**
- * Every tool this session can call, or undefined when the engine does not say. omp 18.12.1's `pi.getActiveTools()` returns the
- * session's enabled names (`AgentSession.getEnabledToolNames`): the top-level active tools plus the tools mounted under `xd://`
- * (discoverable tools the model calls by writing to `xd://<tool>`), so a tool reachable only through `xd://` still counts. An agent
- * conversation enables only its role's tools (tools.ts).
+ * Every tool this session can call, or undefined when the engine does not say. omp's `pi.getActiveTools()` returns the
+ * session's enabled names (`AgentSession.getEnabledToolNames`); with `tools.commands: false` (the host's overlay) each of them
+ * is a top-level tool the model calls by name. An agent conversation enables only its role's tools (tools.ts).
  */
 export function enabledTools(session: { getActiveTools?: () => string[] }): ReadonlySet<string> | undefined {
 	if (typeof session.getActiveTools !== "function") return undefined;
@@ -180,7 +208,7 @@ export function readVsState(env: Env = process.env): VsState | undefined {
 
 /** Any whitespace other than a plain space (NBSP, ideographic space, ...) is folded to a space, like omp does. */
 const NON_PLAIN_SPACE = /[^\S ]/g;
-/** Scheme of an internal or remote URL (xd://, local://, https://); one-letter schemes are drive letters. */
+/** Scheme of an internal or remote URL (help://, local://, https://); one-letter schemes are drive letters. */
 const URL_LIKE = /^[a-z][a-z0-9+.-]+:\/\//i;
 
 /** `\\?\C:\x` becomes `C:\x` and `\\?\UNC\server\share` becomes `\\server\share`. */

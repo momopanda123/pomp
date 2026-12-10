@@ -12,7 +12,7 @@ export interface DictationButtonProps {
   connected: boolean;
   /** The composer takes no text now (a dialog, another view, a new conversation starting). */
   blocked: boolean;
-  inputRef: RefObject<HTMLTextAreaElement | null>;
+  inputRef: RefObject<HTMLElement | null>;
   onStart: (captureId: string) => void;
   onStartFailed: (captureId: string) => void;
 }

@@ -392,7 +392,7 @@ namespace Pomp.VisualStudio.Options
         // ---- Knowledge (Tools > Knowledge in the chat window) ----------------------------------------
 
         [PompCategory("지식", "Knowledge")]
-        [PompDisplayName("지식 자동 변환", "Optimize knowledge automatically")]
+        [PompDisplayName("지식 자동 요약", "Summarize knowledge automatically")]
         [Description("")]
         public bool KnowledgeAutoOptimize { get; set; } = false;
 

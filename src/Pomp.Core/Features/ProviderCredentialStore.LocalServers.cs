@@ -12,8 +12,8 @@ using Pomp.Internal;
 namespace Pomp.Features
 {
     /// <summary>
-    /// Model servers the user runs themselves (any OpenAI-compatible server: a name, its address, an optional key), saved next to the
-    /// API keys in <c>credentials\local-models.json</c> with the key encrypted like the API keys. The engine gets them as
+    /// Model servers the user runs themselves (a name, its address, an optional key, the API format the server speaks), saved next to
+    /// the API keys in <c>credentials\local-models.json</c> with the key encrypted like the API keys. The engine gets them as
     /// <c>POMP_LOCAL_MODELS</c>; the POMP extension (<c>extensions/local-models.ts</c>) registers each as a provider whose models are
     /// the server's model list.
     /// </summary>
@@ -24,18 +24,29 @@ namespace Pomp.Features
         internal const int MaxLocalLaunchChars = 30000;
         private static readonly Regex LocalServerId = new Regex("^local-[a-z0-9-]{1,40}$", RegexOptions.CultureInvariant);
         private static readonly Regex CertificatePem = new Regex("\\A-----BEGIN CERTIFICATE-----\\r?\\n([A-Za-z0-9+/=\\r\\n]+?)\\r?\\n?-----END CERTIFICATE-----\\r?\\n?\\z", RegexOptions.CultureInvariant);
+        /// <summary>
+        /// The API formats a server can be saved with, as omp's own ids (the extension's <c>LOCAL_APIS</c>): OpenAI Chat Completions, which
+        /// a server saved without a format speaks, OpenAI Responses and Anthropic Messages.
+        /// </summary>
+        internal static readonly string[] LocalServerApis = { "openai-completions", "openai-responses", "anthropic-messages" };
 
         private string LocalFile => Path.Combine(Path.GetDirectoryName(_file)!, "local-models.json");
 
-        /// <summary>Adds a server, or replaces the one with <paramref name="id"/>. An empty key keeps that server's saved key.</summary>
-        public string SaveLocalServer(string? id, string? name, string? address, string? key)
+        /// <summary>
+        /// Adds a server, or replaces the one with <paramref name="id"/>. An empty key keeps that server's saved key, an empty format its
+        /// format (a new server then speaks the first of <see cref="LocalServerApis"/>).
+        /// </summary>
+        public string SaveLocalServer(string? id, string? name, string? address, string? key, string? api = null)
         {
             name = name?.Trim();
             address = address?.Trim();
             if (string.IsNullOrEmpty(key)) key = null;
+            if (string.IsNullOrEmpty(api)) api = null;
             ValidateServerName(name);
             ValidateAddress(address);
             if (key != null) ValidateKey(key);
+            if (api != null && Array.IndexOf(LocalServerApis, api) < 0)
+                throw new ProviderSetupException(SetupText.Get("API 형식이 올바르지 않습니다.", "The API format is invalid."));
             lock (_lock)
             {
                 try
@@ -57,6 +68,14 @@ namespace Pomp.Features
 
                     entry["name"] = name;
                     entry["address"] = address;
+                    if (api != null)
+                    {
+                        // Another PC's share is omp's gateway, which speaks Chat Completions only.
+                        if (entry["certificate"] != null && api != LocalServerApis[0])
+                            throw new ProviderSetupException(SetupText.Get("다른 PC가 공유한 서버의 API 형식은 바꿀 수 없습니다.", "The API format of a server another PC shares cannot be changed."));
+                        // The default is stored as no field at all, like every server saved before there were formats.
+                        if (api == LocalServerApis[0]) entry.Remove("api"); else entry["api"] = api;
+                    }
                     entry["savedUtc"] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
                     if (key != null)
                     {
@@ -154,6 +173,7 @@ namespace Pomp.Features
                     var row = new JObject
                     {
                         ["id"] = server["id"]!.DeepClone(), ["name"] = server["name"]!.DeepClone(), ["address"] = server["address"]!.DeepClone(),
+                        ["api"] = (string?)server["api"] ?? LocalServerApis[0],
                         ["hasKey"] = server["key"] != null, ["savedUtc"] = server["savedUtc"]!.DeepClone(),
                     };
                     // Saved from another PC's model sharing (a pinned certificate): the page marks it.
@@ -214,6 +234,7 @@ namespace Pomp.Features
             foreach (var server in servers.OfType<JObject>())
             {
                 var row = new JObject { ["id"] = server["id"]!.DeepClone(), ["name"] = server["name"]!.DeepClone(), ["address"] = server["address"]!.DeepClone() };
+                if (server["api"] != null) row["api"] = server["api"]!.DeepClone();
                 if (server["key"] is JValue encrypted && encrypted.Type == JTokenType.String)
                 {
                     try
@@ -309,6 +330,7 @@ namespace Pomp.Features
                     if (!(token is JObject server) || server["id"]?.Type != JTokenType.String || !LocalServerId.IsMatch((string)server["id"]!) || !ids.Add((string)server["id"]!)
                         || server["name"]?.Type != JTokenType.String || server["address"]?.Type != JTokenType.String || server["savedUtc"]?.Type != JTokenType.String
                         || (server["key"] != null && (server["key"]!.Type != JTokenType.String || ((string)server["key"]!).Length > 32768))
+                        || (server["api"] != null && (server["api"]!.Type != JTokenType.String || Array.IndexOf(LocalServerApis, (string)server["api"]!) < 0))
                         || (server["certificate"] != null && (server["certificate"]!.Type != JTokenType.String || !ValidCertificatePem((string)server["certificate"]!))))
                         throw new InvalidDataException();
                     ValidateServerName((string)server["name"]!);

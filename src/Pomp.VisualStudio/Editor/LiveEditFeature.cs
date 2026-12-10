@@ -70,9 +70,8 @@ namespace Pomp.VisualStudio.Editor
         }
 
         /// <summary>The rendered right edge on this visual row, including Live marks and conflict labels.</summary>
-        internal static double GetLineControlsRight(IWpfTextView view, ITextViewLine line)
+        internal static double GetLineControlsRight(IWpfTextView view, ITextViewLine line, double right)
         {
-            var right = line.TextRight;
             foreach (var item in view.GetAdornmentLayer(ControlsLayer).Elements)
             {
                 var adornment = item.Adornment;
@@ -109,6 +108,7 @@ namespace Pomp.VisualStudio.Editor
                 view.LayoutChanged += OnLayout;
                 view.ViewportWidthChanged += OnViewport;
                 view.GotAggregateFocus += OnFocus;
+                view.LostAggregateFocus += OnLostFocus;
                 view.Closed += OnClosed;
                 TextCompositionManager.AddPreviewTextInputStartHandler(view.VisualElement, OnCompositionStart);
                 TextCompositionManager.AddPreviewTextInputHandler(view.VisualElement, OnCompositionEnd);
@@ -128,6 +128,9 @@ namespace Pomp.VisualStudio.Editor
                 if (Mouse.LeftButton != MouseButtonState.Pressed) Refresh();
             }
             private void OnChanged(object? sender, EventArgs args) { ThreadHelper.ThrowIfNotOnUIThread(); Refresh(); }
+            // Cancelling an IME composition by leaving the editor need not deliver a final TextInput
+            // to this element. A background view must not block every subsequent chat-driven follow.
+            private void OnLostFocus(object? sender, EventArgs args) => Composing = false;
 
             internal void Refresh()
             {
@@ -225,13 +228,18 @@ namespace Pomp.VisualStudio.Editor
                                 else
                                 {
                                     symbol.Measure(new Size(double.PositiveInfinity, line.TextHeight));
-                                    Canvas.SetLeft(symbol, line.TextRight + 4); Canvas.SetTop(symbol, line.TextTop + (line.TextHeight - symbol.Height) / 2);
+                                    Canvas.SetLeft(symbol, CaptionExtentTagger.SourceRight(line) + 4); Canvas.SetTop(symbol, line.TextTop + (line.TextHeight - symbol.Height) / 2);
                                     controls.AddAdornment(AdornmentPositioningBehavior.TextRelative, line.ExtentIncludingLineBreak, entry, symbol, null);
                                 }
                             }
                             if (!badgeDrawn)
                             {
-                                AddControls(current, entry, valid, line.Start, line.TextTop, line.TextRight, line.TextHeight, left ? column : null);
+                                var sourceRight = CaptionExtentTagger.SourceRight(line);
+                                // A caption slot must scroll with its badge; otherwise the pinned badge
+                                // would push the sentence (and scrollbar maximum) ahead of the thumb.
+                                var badgeLeft = sourceRight + 12;
+                                if (sourceRight == line.TextRight) badgeLeft = Math.Max(View.ViewportLeft + 4, badgeLeft);
+                                AddControls(current, entry, valid, line.Start, line.TextTop, badgeLeft, line.TextHeight, left ? column : null);
                                 badgeDrawn = true;
                             }
                         }
@@ -265,7 +273,7 @@ namespace Pomp.VisualStudio.Editor
             }
 
             // One control per change: the "+" / "−" mark. Clicking it opens the before/after comparison, which also holds Revert.
-            private void AddControls(EditorFollowService current, LiveChange entry, bool valid, SnapshotPoint point, double top, double right, double height,
+            private void AddControls(EditorFollowService current, LiveChange entry, bool valid, SnapshotPoint point, double top, double badgeLeft, double height,
                 LiveMarkMargin? column)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
@@ -310,7 +318,7 @@ namespace Pomp.VisualStudio.Editor
                     return;
                 }
                 // Never overlay code when it fills the viewport: the mark stays after the text and follows horizontal scrolling.
-                Canvas.SetLeft(info, Math.Max(View.ViewportLeft + 4, right + 12)); Canvas.SetTop(info, top);
+                Canvas.SetLeft(info, badgeLeft); Canvas.SetTop(info, top);
                 controls.AddAdornment(AdornmentPositioningBehavior.TextRelative, new SnapshotSpan(point, 0), entry, info, null);
             }
 
@@ -460,6 +468,7 @@ namespace Pomp.VisualStudio.Editor
             {
                 Views.Remove(this);
                 View.LayoutChanged -= OnLayout; View.ViewportWidthChanged -= OnViewport; View.GotAggregateFocus -= OnFocus; View.Closed -= OnClosed;
+                View.LostAggregateFocus -= OnLostFocus;
                 TextCompositionManager.RemovePreviewTextInputStartHandler(View.VisualElement, OnCompositionStart);
                 TextCompositionManager.RemovePreviewTextInputHandler(View.VisualElement, OnCompositionEnd);
                 if (service != null) service.Changed -= OnChanged;

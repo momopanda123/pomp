@@ -18,7 +18,7 @@ type View = { kind: 'ready'; permission: PendingPermission } | { kind: 'status';
 function ApprovalCard({ approval, root, sourceSessionId, canPost, suffix }: Scope & { approval: Approval; suffix?: string }) {
   const t = useT();
   const role = useRoleTitle(approval.target.id), team = useTeamTitle(approval.target.id);
-  const name = plainControls([approval.target.kind === 'team' ? team : role, suffix].filter(Boolean).join(' · '));
+  const name = plainControls([approval.target.kind === 'team' ? team : approval.target.kind === 'main' ? 'POMP' : role, suffix].filter(Boolean).join(' · '));
   const [view, setView] = useState<View>({ kind: 'status', label: 'session.loading' });
   const cancel = useRef<(() => void) | null>(null);
   const issue = useCallback((action: RelayApprovalAction): SendResult => {
@@ -95,10 +95,11 @@ export const RelayApprovals = memo(function RelayApprovals({ approvals, tabs, ..
     const peers = tabs.tabs.filter(row => row.partner.kind === approval.target.kind && row.partner.id === approval.target.id);
     const row = peers.find(entry => entry.sessionId === approval.sessionId);
     // A queued message steered into an existing turn can share its permission. Show that registration once.
-    if (!row || row.sessionId === scope.sourceSessionId || shown.has(approval.approvalId)) return [];
+    const exists = approval.target.kind === 'main' ? tabs.main === approval.sessionId : !!row;
+    if (!exists || approval.sessionId === scope.sourceSessionId || shown.has(approval.approvalId)) return [];
     shown.add(approval.approvalId);
-    const suffix = peers.length > 1 ? row.title || row.sessionId.slice(-8) : undefined;
-    return [<ApprovalCard key={JSON.stringify([scope.root, scope.sourceSessionId, row.sessionId, approval.relayId, approval.approvalId])}
+    const suffix = row && peers.length > 1 ? row.title || row.sessionId.slice(-8) : undefined;
+    return [<ApprovalCard key={JSON.stringify([scope.root, scope.sourceSessionId, approval.sessionId, approval.relayId, approval.approvalId])}
       {...scope} approval={approval} suffix={suffix} />];
   });
   return cards.length ? <div className="relay-approvals" data-testid="relay-approvals">{cards}</div> : null;

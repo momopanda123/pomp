@@ -138,6 +138,20 @@ namespace Pomp.Hosting
             return label.Length > 80 ? label.Substring(0, 80) : label;
         }
 
+        // A mode change never grants computer use. Only the engine/session that completed the user's toggle can use it.
+        private bool HasComputerConsent(OmpConnection? origin)
+        {
+            string? sessionId;
+            lock (_stateLock)
+            {
+                if (_sessionSwitchUncertain || _epoch.IsCancellationRequested || origin == null || origin.IsClosed || !ReferenceEquals(origin, _epochConnection)) return false;
+                sessionId = _info.SessionId;
+            }
+            lock (_computerLock)
+                return !string.IsNullOrEmpty(sessionId) && sessionId == _computerSessionId && _computerGuard && _computerDesktop
+                    && !_computerPending && ComputerOptions.Policy != ComputerUsePolicy.Off && !_computerOptions.ConfirmReads;
+        }
+
         private bool ComputerTurnBusy()
         {
             lock (_stateLock) return _turns.Count > 0 || _info.IsStreaming;

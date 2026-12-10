@@ -541,6 +541,25 @@
       "defaultEnabled": true
     },
     {
+      "id": "fluent-korean",
+      "kind": "skill",
+      "title": "Fluent Korean",
+      "titleKo": "유창한 한국어",
+      "description": "Write clear, natural Korean: complete sentences, particles and endings kept, precise words, no em dash.",
+      "descriptionKo": "조사와 어미를 살린 완성된 문장으로, 의미가 명확하고 자연스러운 한국어를 쓴다.",
+      "category": "process",
+      "version": "1.0.0",
+      "publisher": "snflkd",
+      "license": "MIT",
+      "scopes": [
+        "project",
+        "user"
+      ],
+      "requires": [],
+      "needs": [],
+      "defaultEnabled": false
+    },
+    {
       "id": "github",
       "kind": "mcp",
       "title": "GitHub",

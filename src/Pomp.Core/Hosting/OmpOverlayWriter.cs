@@ -44,7 +44,9 @@ namespace Pomp.Hosting
         /// With <paramref name="dictation"/> (docs/architecture.md "음성 입력"): omp's speech-to-text is on (its RPC dictation commands refuse
         /// otherwise), with the spoken language and the on-device model of the options as omp's <c>dictation</c> model role. Only that
         /// role is written: omp merges <c>modelRoles</c> by key, so the user's other roles stay.
-        /// Always: <c>task.maxRecursionDepth: 1</c> (only the main agent spawns subagents; a subagent gets no <c>task</c> tool and its eval
+        /// Always: <c>tools.commands: false</c> (every enabled tool is a top-level tool call under its own name; omp's default runs rarely
+        /// used tools as commands inside <c>bash</c>, where a call that needs approval returns at once as a background job and the host
+        /// cannot answer it), <c>task.maxRecursionDepth: 1</c> (only the main agent spawns subagents; a subagent gets no <c>task</c> tool and its eval
         /// <c>agent()</c> fails with omp's depth message), and the other programs' skill folders are off (<see cref="OtherProgramSkillSources"/>).
         /// <paramref name="skillDirectories"/> and <paramref name="disabledExtensions"/> are the merged arrays: omp replaces arrays
         /// wholesale at each layer, so the overlay repeats the user's and the workspace's own values together with POMP's.
@@ -89,7 +91,8 @@ namespace Pomp.Hosting
                 foreach (var entry in disabledExtensions) text.Append("  - ").Append(QuoteKey(entry)).Append('\n');
             }
 
-            text.Append("tools:\n");
+            // Only this key of `tools` is written besides `approval`: omp merges mappings by key, so the user's other tool settings stay.
+            text.Append("tools:\n  commands: false\n");
             var any = false;
             var seen = new HashSet<string>(StringComparer.Ordinal);
             void Add(string name, string policy)

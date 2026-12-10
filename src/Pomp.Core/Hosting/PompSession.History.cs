@@ -245,7 +245,7 @@ namespace Pomp.Hosting
                         var role = message.GetString("role"); if (role != "user" && role != "assistant") continue;
                         var content = message["content"]; var text = content?.Type == JTokenType.String ? (string?)content : string.Join("\n", (content as JArray ?? new JArray()).OfType<JObject>().Select(p => p.AnswerText()).Where(t => t != null));
                         var requestFiles = role == "user" ? PromptDisplay.RequestFiles(text) : null;
-                        if (role == "user") text = PromptDisplay.UserText(text);
+                        if (role == "user") text = PromptDisplay.UserPreview(text);
                         var length = Math.Min(remaining, Math.Min(text?.Length ?? 0, 12000));
                         var item = new JObject { ["role"] = role, ["text"] = (text ?? "").Substring(0,length), ["truncated"] = length < (text?.Length ?? 0), ["requestFiles"] = requestFiles == null ? null : new JArray(requestFiles.Select(file => new JObject { ["path"] = file.Path })) };
                         messageBytes += System.Text.Encoding.UTF8.GetByteCount(item.ToString(Newtonsoft.Json.Formatting.None)) + 1;

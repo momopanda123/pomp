@@ -1,11 +1,11 @@
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { useT } from '../i18n';
-import { apiKeyProblem, formatSavedDate, localAddressProblem, providerLabel, type SetupState } from '../setup';
-import type { SetupLocalServer, SetupSavedKey } from '../protocol';
+import { LOCAL_SERVER_API_LABELS, apiKeyProblem, formatSavedDate, localAddressProblem, providerLabel, type SetupState } from '../setup';
+import { LOCAL_SERVER_APIS, type LocalServerApi, type SetupLocalServer, type SetupSavedKey } from '../protocol';
 import type { SetupCommands } from '../setupCommands';
 import { Icon } from './Icon';
 import { Note } from './Note';
-import { revealControls } from './RevealControls';
+import { plainControls, revealControls } from './RevealControls';
 import { AccountKindBadge } from './AccountsSection';
 import { SectionRefresh, ViewSection } from './ViewSection';
 import { Actions, Badge, Cell, DataTable, Field, FormActions, IconButton, Pager, Row, SearchBox, Toolbar, matches, refocus, usePaged } from './ui';
@@ -15,40 +15,48 @@ interface ApiKeySectionProps {
   cmd: SetupCommands;
   locale: string;
   inert: boolean;
-  /** Whether the add form is open until the user decides (open on a first run without any account, closed otherwise). */
+  /** Whether "Add key" is open until the user decides (open on a first run without any account, closed otherwise). */
   defaultOpen: boolean;
 }
 
-/** The provider choice that saves a model server the user runs (any OpenAI-compatible server) instead of an API key. */
+/** The provider choice that saves a model server the user runs instead of an API key. */
 const LOCAL = '__local';
 const SAVED_PAGE = 10;
 
 type SavedRow = { kind: 'key'; name: string; saved: SetupSavedKey } | { kind: 'local'; server: SetupLocalServer };
 
 /**
- * API keys and local model servers: the saved keys and servers as a table (provider or server, state, edit/delete) and "Add key", an
- * in-page form. For a provider it takes the key; for "local model server" a name, the server's address and an optional key. A key exists
- * only in this component's input state and in the one `saveKey`/`saveLocalServer` command; it is cleared as soon as that is posted and is
- * never put into reducer state, storage, a log message or an error text.
+ * API keys and local model servers: the saved keys and servers as a table (provider or server, state, edit/delete) and "Add key".
+ * "Add key" first asks what the key is for, with the same searchable tiles as "Add an account": the local model server, then every
+ * provider the host takes a key for (the engine's own list, about 75). The choice opens an in-page form: for a provider it takes the
+ * key; for "local model server" a name, the server's address, the API format it speaks and an optional key. A key exists only in this component's input state and
+ * in the one `saveKey`/`saveLocalServer` command; it is cleared as soon as that is posted and is never put into reducer state,
+ * storage, a log message or an error text.
  */
 export function ApiKeySection({ setup, cmd, locale, inert, defaultOpen }: ApiKeySectionProps) {
   const t = useT();
   const titleId = useId();
   const keyRef = useRef<HTMLInputElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
+  const pickRef = useRef<HTMLInputElement>(null);
   const [userOpen, setUserOpen] = useState<boolean | undefined>(undefined);
   const [apiKey, setApiKey] = useState('');
+  /** What the key is for: a provider id, {@link LOCAL}, or '' while the choice is still open. */
   const [providerId, setProviderId] = useState('');
+  const [pickQuery, setPickQuery] = useState('');
   const [serverName, setServerName] = useState('');
   const [address, setAddress] = useState('');
+  const [api, setApi] = useState<LocalServerApi>(LOCAL_SERVER_APIS[0]);
   /** The local server being edited (its id), or undefined for a new entry. */
   const [editingId, setEditingId] = useState<string | undefined>(undefined);
+  // Another PC's share is omp's gateway: its format is not the user's to choose.
+  const editingShared = editingId !== undefined && setup.localServers.some((server) => server.id === editingId && server.shared);
   // Only a deliberate open or close keeps the form's state across account snapshots.
   const open = userOpen ?? defaultOpen;
 
   const keyProviders = setup.apiKeyProviders;
   const local = providerId === LOCAL;
-  const keyProvider = keyProviders.find((provider) => provider.id === providerId) ?? keyProviders[0];
+  const keyProvider = keyProviders.find((provider) => provider.id === providerId);
   const trimmedKey = apiKey.trim();
   const problem = apiKeyProblem(trimmedKey);
   const save = cmd.feedback(local ? 'saveLocalServer' : 'saveKey');
@@ -72,7 +80,7 @@ export function ApiKeySection({ setup, cmd, locale, inert, defaultOpen }: ApiKey
     const key = trimmedKey;
     // The key leaves with the command and is cleared at once; if posting failed the user keeps what they typed. The form stays open for the answer.
     const posted = local
-      ? cmd.post('saveLocalServer', (requestId) => ({ requestId, action: 'saveLocalServer', ...(editingId ? { id: editingId } : {}), name, address: address.trim(), ...(key ? { key } : {}) }))
+      ? cmd.post('saveLocalServer', (requestId) => ({ requestId, action: 'saveLocalServer', ...(editingId ? { id: editingId } : {}), name, address: address.trim(), ...(key ? { key } : {}), ...(editingShared ? {} : { api }) }))
       : keyProvider !== undefined && cmd.post('saveKey', (requestId) => ({ requestId, action: 'saveKey', provider: keyProvider.id, key }));
     if (posted) setApiKey('');
   };
@@ -87,23 +95,35 @@ export function ApiKeySection({ setup, cmd, locale, inert, defaultOpen }: ApiKey
   const openForm = (): void => {
     for (const slot of ['saveKey', 'saveLocalServer'] as const) { const answer = cmd.feedback(slot); if (answer.done || answer.error) cmd.clear(slot); }
     setUserOpen(true);
-    window.setTimeout(() => (providerId === LOCAL ? nameRef : keyRef).current?.focus(), 0);
+    window.setTimeout(() => (providerId === LOCAL ? nameRef : providerId ? keyRef : pickRef).current?.focus(), 0);
   };
   const editServer = (id: string): void => {
     const server = setup.localServers.find((item) => item.id === id);
     if (!server) return;
-    setProviderId(LOCAL); setEditingId(id); setServerName(server.name); setAddress(server.address); setApiKey('');
+    setProviderId(LOCAL); setEditingId(id); setServerName(server.name); setAddress(server.address); setApi(server.api); setApiKey('');
     openForm();
     window.setTimeout(() => nameRef.current?.focus(), 0);
   };
   const closeForm = (): void => {
     setApiKey(''); // a half-typed key is not kept behind a closed form
-    setEditingId(undefined); setServerName(''); setAddress('');
+    setEditingId(undefined); setServerName(''); setAddress(''); setApi(LOCAL_SERVER_APIS[0]);
+    setProviderId(''); setPickQuery('');
     setUserOpen(false);
   };
-  const changeProvider = (value: string): void => {
-    setProviderId(value);
+  const pickProvider = (id: string): void => {
+    setProviderId(id);
     setEditingId(undefined);
+    window.setTimeout(() => (id === LOCAL ? nameRef : keyRef).current?.focus(), 0);
+  };
+  /** Back to the choice of what the key is for; what was typed stays for the next choice. */
+  const repick = (): void => {
+    setProviderId('');
+    window.setTimeout(() => pickRef.current?.focus(), 0);
+  };
+  const closeOnEscape = (event: KeyboardEvent<HTMLElement>): void => {
+    if (event.key !== 'Escape' || event.nativeEvent.isComposing || save.pending) return;
+    event.preventDefault(); event.stopPropagation();
+    closeForm();
   };
 
   // The answer decides: a saved key or server closes the form (its "Saved" note shows) and the focus goes to "Add key"; a refusal keeps
@@ -117,13 +137,26 @@ export function ApiKeySection({ setup, cmd, locale, inert, defaultOpen }: ApiKey
     else if (save.error) window.setTimeout(() => (local ? nameRef : keyRef).current?.focus(), 0);
   }, [save.pending, save.done, save.error]);
 
+  // What a key can be added for. The local model server comes first (it is not a provider, and on a later page nobody would find it),
+  // then the host's providers in its order: POMP's own first, then the engine's by id.
+  const choices = useMemo(() => {
+    const saved = new Set(setup.keys.map((key) => key.provider));
+    return [
+      { id: LOCAL, label: t('setup.local.option'), hostName: '', envVar: '', saved: false },
+      ...keyProviders.map((provider) => ({ id: provider.id, label: providerLabel(provider.id, provider.label), hostName: provider.label, envVar: provider.envVar, saved: saved.has(provider.id) })),
+    ].filter((choice) => matches(pickQuery, choice.label, choice.hostName, choice.envVar, choice.id === LOCAL ? undefined : choice.id));
+  }, [keyProviders, setup.keys, pickQuery, t]);
+  const pickPaged = usePaged(choices, pickQuery);
+
   const savedCount = setup.keys.length + setup.localServers.length;
   const [query, setQuery] = useState('');
   const savedRows = useMemo<SavedRow[]>(() => [
     ...setup.keys.map((saved): SavedRow => ({ kind: 'key', saved, name: providerLabel(saved.provider, setup.apiKeyProviders.find((provider) => provider.id === saved.provider)?.label) })),
     ...setup.localServers.map((server): SavedRow => ({ kind: 'local', server })),
   ], [setup.keys, setup.localServers, setup.apiKeyProviders]);
-  const shownRows = useMemo(() => savedRows.filter((row) => row.kind === 'key' ? matches(query, row.name, row.saved.envVar) : matches(query, row.server.name, row.server.address)), [savedRows, query]);
+  // A server's format is searchable where its row shows it: every format but the first.
+  const shownRows = useMemo(() => savedRows.filter((row) => row.kind === 'key' ? matches(query, row.name, row.saved.envVar)
+    : matches(query, row.server.name, row.server.address, row.server.api === LOCAL_SERVER_APIS[0] ? undefined : LOCAL_SERVER_API_LABELS[row.server.api])), [savedRows, query]);
   const paged = usePaged(shownRows, query, SAVED_PAGE);
   const saved = cmd.feedback('saveKey').done || cmd.feedback('saveLocalServer').done;
   // Reads the saved servers' model lists again (another PC that stopped sharing a provider, a server that loaded a model) and the
@@ -141,16 +174,52 @@ export function ApiKeySection({ setup, cmd, locale, inert, defaultOpen }: ApiKey
           onClick={() => cmd.post('refreshModels', (requestId) => ({ requestId, action: 'refreshModels' }))} />
       </>}>
 
+      {open && !keyProvider && !local && (
+        <div className="key-picker" data-testid="key-picker" onKeyDown={closeOnEscape}>
+          <Toolbar>
+            <SearchBox value={pickQuery} onChange={setPickQuery} label={t('setup.add.search')} testId="key-provider-search" inputRef={pickRef} />
+            <button type="button" className="btn small" data-testid="key-cancel" onClick={closeForm}>{t('dialog.cancel')}</button>
+          </Toolbar>
+          <div className="prov-grid" data-testid="key-provider-list" role="list" aria-label={t('setup.key.provider')}>
+            {pickPaged.slice.map((choice) => (
+              <div role="listitem" key={choice.id} className="prov-cell">
+                <button
+                  type="button"
+                  className={`prov-tile${choice.saved ? ' connected' : ''}`}
+                  data-testid={choice.id === LOCAL ? 'key-provider-local' : `key-provider-${choice.id}`}
+                  data-provider={choice.id === LOCAL ? undefined : choice.id}
+                  disabled={inert}
+                  title={plainControls(choice.id === LOCAL ? choice.label : `${choice.hostName} (${choice.id})`)}
+                  onClick={() => pickProvider(choice.id)}
+                >
+                  <span className="prov-tile-text">
+                    <span className="prov-tile-name">{revealControls(choice.label)}</span>
+                    {choice.envVar && <span className="prov-tile-method ui-mono">{revealControls(choice.envVar)}</span>}
+                  </span>
+                  {choice.saved && (
+                    <span className="prov-tile-check" title={t('setup.key.saved')}>
+                      <Icon name="check" size={13} />
+                      <span className="sr-only">{t('setup.key.saved')}</span>
+                    </span>
+                  )}
+                </button>
+              </div>
+            ))}
+          </div>
+          {choices.length === 0 && <div className="ui-empty-rows prov-empty" aria-hidden="true" />}
+          <Pager paged={pickPaged} testId="key-provider-pager" />
+        </div>
+      )}
+
       {open && (keyProvider || local) && (
-        <form className="ui-form key-form" autoComplete="off" noValidate onSubmit={saveKey} data-testid="key-form"
-          onKeyDown={(event) => {
-            if (event.key === 'Escape' && !event.nativeEvent.isComposing && !save.pending) { event.preventDefault(); event.stopPropagation(); closeForm(); }
-          }}>
+        <form className="ui-form key-form" autoComplete="off" noValidate onSubmit={saveKey} data-testid="key-form" onKeyDown={closeOnEscape}>
           <Field label={t('setup.key.provider')}>{(id) => (
-            <select id={id} data-testid="key-provider" value={local ? LOCAL : keyProvider?.id} disabled={save.pending || editingId !== undefined} onChange={(event) => changeProvider(event.target.value)}>
-              {keyProviders.map((provider) => <option key={provider.id} value={provider.id}>{providerLabel(provider.id, provider.label)}</option>)}
-              <option value={LOCAL}>{t('setup.local.option')}</option>
-            </select>
+            <button id={id} type="button" className="btn key-chosen" data-testid="key-provider" data-provider={local ? undefined : keyProvider?.id}
+              disabled={save.pending || editingId !== undefined} title={t('setup.key.change')} onClick={repick}>
+              <span className="key-chosen-name">{revealControls(local ? t('setup.local.option') : providerLabel(keyProvider!.id, keyProvider!.label))}</span>
+              {!local && keyProvider!.envVar && <span className="ui-sub ui-mono">{revealControls(keyProvider!.envVar)}</span>}
+              <Icon name="chevronDown" size={12} />
+            </button>
           )}</Field>
           {local && <>
             <Field label={t('setup.local.name')} error={nameTaken ? t('setup.local.nameTaken') : undefined}>{(id) => (
@@ -161,6 +230,13 @@ export function ApiKeySection({ setup, cmd, locale, inert, defaultOpen }: ApiKey
               <input id={id} type="url" className="ui-mono" data-testid="local-address" maxLength={2048} autoComplete="off" autoCapitalize="off" spellCheck={false} value={address}
                 disabled={save.pending} aria-invalid={addressBad || undefined} onChange={(event) => setAddress(event.target.value)} />
             )}</Field>
+            {!editingShared && (
+              <Field label={t('setup.local.api')}>{(id) => (
+                <select id={id} data-testid="local-api" value={api} disabled={save.pending} onChange={(event) => setApi(event.target.value as LocalServerApi)}>
+                  {LOCAL_SERVER_APIS.map((value) => <option key={value} value={value}>{LOCAL_SERVER_API_LABELS[value]}</option>)}
+                </select>
+              )}</Field>
+            )}
           </>}
           <Field label={t('setup.key.label')} error={keyError}>{(id) => (
             <input
@@ -230,7 +306,7 @@ export function ApiKeySection({ setup, cmd, locale, inert, defaultOpen }: ApiKey
           <span className="key-provider-text">
             <span className="key-provider-name"><strong>{revealControls(server.name)}</strong>{server.shared
               ? <Badge tone="info" icon="screen" testId={`shared-badge-${server.id}`}>{t('setup.local.sharedBadge')}</Badge>
-              : <Badge>{t('setup.local.badge')}</Badge>}{server.hasKey && !server.shared && <AccountKindBadge kind="apiKey" />}</span>
+              : <Badge>{t('setup.local.badge')}</Badge>}{server.api !== LOCAL_SERVER_APIS[0] && <Badge testId={`api-badge-${server.id}`}>{LOCAL_SERVER_API_LABELS[server.api]}</Badge>}{server.hasKey && !server.shared && <AccountKindBadge kind="apiKey" />}</span>
             <span className="ui-sub ui-mono" title={server.address}>{revealControls([server.address, date].filter(Boolean).join(' · '))}</span>
             {removal?.error && <span className="ui-sub ui-err" role="alert">{revealControls(removal.error)}</span>}
           </span>

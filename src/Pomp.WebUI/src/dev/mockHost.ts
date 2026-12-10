@@ -4,7 +4,8 @@
  * production bundles.
  *
  * Query parameters (all optional):
- *   scenario = idle (default) | chat | permission | diff | queue | dialog | error | long | full | reconnect | failed | setup
+ *   scenario = idle (default) | chat | permission | diff | queue | dialog | form | error | long | full | reconnect | failed | setup
+ *              (form: the engine's `ask` tool, one dialog/request with method "form"; its answer is shown as a notice)
  *              (setup: omp has no model provider yet, so the page shows the engine setup panel; every scenario answers setup/command)
  *   theme    = dark (default) | light
  *   locale   = ko (default) | en
@@ -38,7 +39,8 @@
  * Other providers finish like openai-codex. openai-codex-device and
  * zai-coding-plan are sign-in methods that store as openai-codex / zai: they sign that provider in and are never listed as authenticated.
  */
-import { DEFAULT_SHORTCUTS } from '../protocol';
+import type { ComposerInputElement } from '../components/AttachmentInputElement';
+import { DEFAULT_SHORTCUTS, LOCAL_SERVER_APIS } from '../protocol';
 import type {
   AgentsCommand,
   ApprovalMode,
@@ -96,9 +98,9 @@ declare global {
 }
 
 type Listener = (event: { data: unknown }) => void;
-type Scenario = 'idle' | 'chat' | 'permission' | 'diff' | 'queue' | 'dialog' | 'error' | 'long' | 'full' | 'reconnect' | 'failed' | 'setup';
+type Scenario = 'idle' | 'chat' | 'permission' | 'diff' | 'queue' | 'dialog' | 'form' | 'error' | 'long' | 'full' | 'reconnect' | 'failed' | 'setup';
 
-const SCENARIOS: readonly Scenario[] = ['idle', 'chat', 'permission', 'diff', 'queue', 'dialog', 'error', 'long', 'full', 'reconnect', 'failed', 'setup'];
+const SCENARIOS: readonly Scenario[] = ['idle', 'chat', 'permission', 'diff', 'queue', 'dialog', 'form', 'error', 'long', 'full', 'reconnect', 'failed', 'setup'];
 
 // ---- Themes (VS 2022 look-alikes; every variable of docs/ui-protocol.md) -------------------------
 
@@ -343,11 +345,15 @@ const PROVIDER_NAMES: [string, string][] = [
   ['qwen-portal', 'Qwen Portal'],
 ];
 
+/** The mock's entries omp signs in to with nothing but a pasted API key (the host tells them from sign-ins by the engine's rules). */
+const API_KEY_ENTRIES = new Set(['google', 'xai', 'cerebras', 'deepseek', 'zai', 'together', 'fireworks', 'huggingface', 'nvidia', 'ollama', 'lm-studio', 'vllm', 'qwen-portal']);
+
 const PROVIDERS: SetupProvider[] = [
-  ...PROVIDER_NAMES.map(([id, name]) => ({ id, name, authenticated: false, available: true })),
+  ...PROVIDER_NAMES.map(([id, name]) => ({ id, name, kind: API_KEY_ENTRIES.has(id) ? 'apiKey' as const : 'signIn' as const, authenticated: false, available: true })),
   ...Array.from({ length: 50 }, (_, index) => ({
     id: `extra-provider-${String(index + 1).padStart(2, '0')}`,
     name: `Extra provider ${String(index + 1).padStart(2, '0')}${index % 7 === 0 ? ' with a rather long display name that has to wrap in a narrow pane' : ''}`,
+    kind: 'signIn' as const,
     authenticated: false,
     available: index !== 3,
   })),
@@ -356,10 +362,12 @@ const PROVIDERS: SetupProvider[] = [
 /** Sign-in methods that store their credentials under another provider (omp 18.8 storeCredentialsAs). The host lists them but never reports them as authenticated. */
 const STORED_UNDER: Readonly<Record<string, string>> = { 'openai-codex-device': 'openai-codex', 'zai-coding-plan': 'zai' };
 
+/** POMP's own key providers first, then every API-key entry of the engine, as the host lists them. */
 const KEY_PROVIDERS = [
   { id: 'anthropic', label: 'Anthropic', envVar: 'ANTHROPIC_API_KEY' },
   { id: 'openai', label: 'OpenAI', envVar: 'OPENAI_API_KEY' },
   { id: 'openrouter', label: 'OpenRouter', envVar: 'OPENROUTER_API_KEY' },
+  ...PROVIDER_NAMES.filter(([id]) => API_KEY_ENTRIES.has(id)).map(([id, name]) => ({ id, label: name, envVar: `${id.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY` })),
 ];
 
 /** Every model the mock knows; the host lists only those of a provider that is signed in (or has a saved key). */
@@ -558,7 +566,7 @@ export function installMockHost(): void {
   let keys: SetupSavedKey[] = [];
   // ?localServers=N seeds N saved local model servers.
   let localServers: SetupLocalServer[] = Array.from({ length: Math.max(0, Math.min(1000, Number(new URLSearchParams(window.location.search).get('localServers')) || 0)) },
-    (_, index) => ({ id: `local-box-${index + 1}`, name: `Box ${index + 1}`, address: `http://10.0.0.${(index % 250) + 1}:8000/v1`, hasKey: index % 2 === 0, savedUtc: new Date(Date.UTC(2026, 9, 1)).toISOString() }));
+    (_, index) => ({ id: `local-box-${index + 1}`, name: `Box ${index + 1}`, address: `http://10.0.0.${(index % 250) + 1}:8000/v1`, api: LOCAL_SERVER_APIS[index % 5 === 4 ? 2 : 0], hasKey: index % 2 === 0, savedUtc: new Date(Date.UTC(2026, 9, 1)).toISOString() }));
   const availableModels = (): SetupModel[] => MODEL_LIST.filter((item) => authenticated.has(item.provider) || keys.some((key) => key.provider === item.provider));
 
   // ---- Model sharing (?modelShare=0 hides it, like a host that does not offer it) ----
@@ -1006,6 +1014,31 @@ export function installMockHost(): void {
       });
     }
 
+    if (kind === 'form') {
+      const answer = await askDialog(run, {
+        requestId: nextId('dlg'),
+        method: 'form',
+        html: `<form>
+  <p>세션이 메모리에만 있어 다시 시작하면 사라집니다. <strong>저장소</strong>를 정해 주세요.</p>
+  <fieldset>
+    <legend>세션 저장소</legend>
+    <label><input type="radio" name="store" value="sqlite" checked> SQLite: 파일 하나, 새 서비스 없음</label>
+    <label><input type="radio" name="store" value="redis"> Redis: 인스턴스 간 공유, 운영 필요</label>
+  </fieldset>
+  <p>함께 적용할 항목</p>
+  <label><input type="checkbox" name="extras" value="ttl" checked> 만료 시간</label>
+  <label><input type="checkbox" name="extras" value="encrypt"> 저장 시 암호화</label>
+  <label>세션 수명(일) <input type="number" name="ttl_days" value="30" min="1" max="365" required></label>
+  <label>알림 받을 주소 <input type="email" name="notify" placeholder="you@example.com"></label>
+  <label>지역 <select name="region"><option value="kr">서울</option><option value="jp" selected>도쿄</option></select></label>
+  <label>메모 <textarea name="note" rows="3" maxlength="200"></textarea></label>
+  <input type="hidden" name="ticket" value="POMP-19">
+</form>`,
+        timeoutMs: 120_000,
+      });
+      post('chat/notice', { level: 'info', message: answer.cancelled || !answer.data ? '질문이 취소되었습니다.' : `답변: ${JSON.stringify(answer.data)}`, format: 'pre' });
+    }
+
     if (kind === 'full') {
       post('chat/notice', { level: 'warning', message: '컨텍스트 사용량이 높아 자동 압축이 예약되었습니다 (128K → 42K 토큰).' });
     }
@@ -1016,7 +1049,7 @@ export function installMockHost(): void {
     if (kind === 'long') {
       for (let i = 0; i < 6; i++) await streamText(run, finalId, 'text', `${LONG_MARKDOWN}\n`);
     } else {
-      await streamText(run, finalId, 'text', kind === 'permission' || kind === 'diff' || kind === 'dialog' ? SHORT_ANSWER : ANSWER);
+      await streamText(run, finalId, 'text', kind === 'permission' || kind === 'diff' || kind === 'dialog' || kind === 'form' ? SHORT_ANSWER : ANSWER);
     }
     post('chat/assistantEnd', { messageId: finalId, stopReason: 'stop' });
     if (run.entry === currentEntry) tokens += 3_200;
@@ -1036,9 +1069,9 @@ export function installMockHost(): void {
   };
   /** True when the send was a relay (shown, refused or run); false for an ordinary message of this conversation. */
   const relaySend = (payload: UiToHost['chat/send']): boolean => {
-    const target = payload.team ? { kind: 'team' as const, id: payload.team } : payload.agent ? { kind: 'agent' as const, id: payload.agent } : undefined;
+    const target = payload.toMain ? { kind: 'main' as const, id: '' } : payload.team ? { kind: 'team' as const, id: payload.team } : payload.agent ? { kind: 'agent' as const, id: payload.agent } : undefined;
     const own = conversations.tabs.current();
-    if (!target || (own && own.kind === target.kind && own.id === target.id)) return false;
+    if (!target || (target.kind === 'main' ? sessionId === conversations.tabs.main() : own?.kind === target.kind && own.id === target.id)) return false;
     const ko = opts.locale.startsWith('ko');
     const refuse = (message: string): true => { post('error', { code: 'queue_rejected', message, retryable: false, clientMessageId: payload.clientMessageId }); return true; };
     const command = payload.text.trimStart().startsWith('/') ? payload.text.trimStart().slice(1).split(/\s+/, 1)[0] : undefined;
@@ -1047,16 +1080,23 @@ export function installMockHost(): void {
     if (/^(missing|unknown)/.test(target.id)) return refuse(ko ? `사용할 수 없는 대상이에요: ${target.id}` : `Target is not available: ${target.id}`);
     const source = sessionId; const relayId = nextId('relay');
     const tab = conversations.tabs.ensure(target);
+    const receiver = target.kind === 'main' ? { kind: 'main' as const } : target;
+    let destination = sessions.find(entry => entry.sessionId === tab);
+    if (!destination) {
+      destination = { id: tab, sessionId: tab, partner: receiver, title: payload.text, modifiedUtc: new Date().toISOString(), messageCount: 0 };
+      sessions.push(destination);
+    }
+    const transcript = transcripts.get(destination.id) ?? [];
+    transcript.push({ role: 'user', text: payload.text, requestFiles: payload.requestFiles });
+    transcripts.set(destination.id, transcript);
+    destination.messageCount = transcript.length;
     conversations.start(payload, relayId);
-    relayPost(source, 'chat/relaySent', { relayId, clientMessageId: payload.clientMessageId, text: payload.text, attachments: payload.attachments, requestFiles: payload.requestFiles, target, status: 'sending' });
+    relayPost(source, 'chat/relaySent', { relayId, clientMessageId: payload.clientMessageId, text: payload.text, attachments: payload.attachments, requestFiles: payload.requestFiles, target: receiver, status: 'sending' });
     const later = (ms: number, step: () => void): void => { window.setTimeout(step, ms); };
     later(250, () => relayPost(source, 'chat/relayStatus', { relayId, status: 'delivered', sessionId: tab }));
     later(600, () => { conversations.tabs.mark(tab, 'running'); relayPost(source, 'chat/relayStatus', { relayId, status: 'working', sessionId: tab }); });
     if (relayMode === 'waiting') {
-      if (!sessions.some(entry => entry.sessionId === tab)) {
-        sessions.push({ id: tab, sessionId: tab, partner: target, title: payload.text, modifiedUtc: new Date().toISOString(), messageCount: 1 });
-        transcripts.set(tab, [{ role: 'user', text: payload.text }]);
-      }
+
       const ask = (followUp: boolean): void => {
         const approvalId = nextId('relay-review'), requestId = nextId('tool-request');
         const request: PermissionRequestPayload = target.kind === 'team' && urlParams.get('relayDiff') === '1'
@@ -1078,7 +1118,7 @@ export function installMockHost(): void {
           conversations.tabs.mark(tab, kept.some(other => other.type === 'permission/request') ? 'waiting' : undefined);
           const denied = decision === 'deny';
           conversations.record(relayId, denied ? 'failed' : 'completed');
-          relayPost(source, 'chat/relayResult', { relayId, target, sessionId: tab, status: denied ? 'failed' : 'done',
+          relayPost(source, 'chat/relayResult', { relayId, target: receiver, sessionId: tab, status: denied ? 'failed' : 'done',
             ...(denied ? { error: ko ? '권한 요청이 거부됐어요.' : 'Permission denied.' } : { text: SHORT_ANSWER }) });
         };
         relayApprovals.set(approvalId, { source, tab, relayId, request, answer });
@@ -1093,10 +1133,10 @@ export function installMockHost(): void {
       conversations.tabs.mark(tab, undefined);
       const failed = relayMode === 'failed';
       conversations.record(relayId, failed ? 'failed' : 'completed');
-      const text = target.kind === 'agent' ? SHORT_ANSWER : target.id === fixtureTeamId ? `reviewer-strict:\n${TEAM_MEMBER_RESULT}` : undefined;
+      const text = target.kind !== 'team' ? SHORT_ANSWER : target.id === fixtureTeamId ? `reviewer-strict:\n${TEAM_MEMBER_RESULT}` : undefined;
       relayPost(source, 'chat/relayResult', failed
-        ? { relayId, target, status: 'failed', error: ko ? '모델 제공자가 일시적으로 과부하 상태입니다.' : 'The model provider is temporarily overloaded.', sessionId: tab }
-        : { relayId, target, status: 'done', text, sessionId: tab });
+        ? { relayId, target: receiver, status: 'failed', error: ko ? '모델 제공자가 일시적으로 과부하 상태입니다.' : 'The model provider is temporarily overloaded.', sessionId: tab }
+        : { relayId, target: receiver, status: 'done', text, sessionId: tab });
     });
     return true;
   };
@@ -1780,7 +1820,7 @@ export function installMockHost(): void {
         const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'server';
         let id = existing?.id ?? `local-${slug}`;
         for (let n = 2; !existing && localServers.some((item) => item.id === id); n++) id = `local-${slug}-${n}`;
-        const row: SetupLocalServer = { id, name, address: command.address, hasKey: !!command.key || !!existing?.hasKey, savedUtc: new Date().toISOString(), ...(existing?.shared ? { shared: true } : {}) };
+        const row: SetupLocalServer = { id, name, address: command.address, api: command.api ?? existing?.api ?? LOCAL_SERVER_APIS[0], hasKey: !!command.key || !!existing?.hasKey, savedUtc: new Date().toISOString(), ...(existing?.shared ? { shared: true } : {}) };
         localServers = existing ? localServers.map((item) => (item.id === id ? row : item)) : [...localServers, row];
         credentialsChanged('key');
         postSetup(requestId);
@@ -1863,7 +1903,7 @@ export function installMockHost(): void {
           } else {
             let name = 'SHARE-PC';
             for (let n = 2; localServers.some((item) => item.name.toLowerCase() === name.toLowerCase()); n++) name = `SHARE-PC-${n}`;
-            localServers = [...localServers, { id: `local-${name.toLowerCase()}`, name, address, hasKey: true, savedUtc, shared: true }];
+            localServers = [...localServers, { id: `local-${name.toLowerCase()}`, name, address, api: LOCAL_SERVER_APIS[0], hasKey: true, savedUtc, shared: true }];
           }
           credentialsChanged('key');
           postSetup(requestId);
@@ -2014,11 +2054,11 @@ export function installMockHost(): void {
   // ---- Auto-typing the scenario's first prompt (through the real composer) ----
   const autoSend = async (text: string): Promise<void> => {
     for (let attempt = 0; attempt < 100; attempt++) {
-      const input = document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]');
+      const input = document.querySelector<ComposerInputElement>('[data-testid="composer-input"]');
       if (input && !input.disabled) {
-        // React tracks the value itself: go through the native setter so the input event is seen as a change.
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, text);
-        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.focus();
+        input.setSelectionRange(0, input.value.length);
+        document.execCommand('insertText', false, text);
         await new Promise((resolve) => window.setTimeout(resolve, 60));
         document.querySelector<HTMLButtonElement>('[data-testid="send"]')?.click();
         return;
@@ -2459,7 +2499,8 @@ export function installMockHost(): void {
         }
         case 'workspace/countDraftTokens': {
           const request = payload as unknown as UiToHost['workspace/countDraftTokens'];
-          window.setTimeout(() => post('workspace/tokenCount', { requestId: request.requestId, root: request.root, modelId: request.modelId, provider: request.provider, tokens: Math.ceil(request.text.length / 3) + 40 * ((request.attachments?.length ?? 0) + (request.requestFiles?.length ?? 0)), method: 'byte-estimate', estimated: true }), 60);
+          const tokens = knowledge.selectedTokens() + Math.ceil(request.text.length / 3) + 40 * ((request.attachments?.length ?? 0) + (request.requestFiles?.length ?? 0));
+          window.setTimeout(() => post('workspace/tokenCount', { requestId: request.requestId, root: request.root, modelId: request.modelId, provider: request.provider, tokens, method: tokens ? 'byte-estimate' : 'empty', estimated: tokens > 0 }), 60);
           return;
         }
         case 'workspace/countBasketTokens': {

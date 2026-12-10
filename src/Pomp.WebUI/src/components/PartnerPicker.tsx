@@ -33,7 +33,7 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, acti
   /** Tools > Options > Pomp > Shortcuts: the previous / next chat tab from anywhere in the chat. */
   shortcuts: Pick<PageShortcuts, 'previousChatTab' | 'nextChatTab'>;
   /** The message input: a chat-tab shortcut pressed while typing gives the focus back to it. */
-  input: RefObject<HTMLTextAreaElement | null>;
+  input: RefObject<HTMLElement | null>;
   /** Sends a conversation-changing tab command (the page waits for its `session/newResult`); false when it cannot go now. */
   onSwitch: (command: TabSwitch) => boolean;
   /** Asks the host to rescan agents and teams, so a role or team file created outside POMP shows up in the add list. */
@@ -73,7 +73,7 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, acti
     const label = (tab.partner.kind === 'agent' ? roleTitle(roles.find(role => role.name === tab.partner.id), t, tab.partner.id)
       : teams.find(team => team.id === tab.partner.id)?.title) || tab.partner.id || '';
     if (!sharedPartner.has(partnerKey(tab.partner))) return label;
-    return `${label} · ${tab.title && tab.title !== label && tab.title !== tab.partner.id ? tab.title : tab.sessionId.slice(-8)}`;
+    return `${label} · ${tab.title && tab.title !== label && tab.title !== tab.partner.id ? sessionLabel(t, tab.sessionId, tab.title) : tab.sessionId.slice(-8)}`;
   };
   const activeKey = current?.sessionId ?? MAIN;
   const keys = [MAIN, ...extras.map(tab => tab.sessionId)];
@@ -108,6 +108,7 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, acti
   };
   /** An agent or team: its open tab, else a new conversation with it (the host decides, so a tab is never opened twice). */
   const openPartner = (target: ConversationPartner) => {
+    if (target.kind === 'main') return activate(MAIN, 'input');
     if (partnerKey(target) === partnerKey(partner)) return true;
     const key = partnerKey(target);
     const existing = !sharedPartner.has(key) && firstForPartner.get(key);

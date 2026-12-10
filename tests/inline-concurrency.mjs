@@ -30,6 +30,7 @@ test('registered editor inference completes during streaming and an unanswered n
   const turn = 'CHAT_TURN_ONLY';
   const requests = [];
   let releaseStream;
+  const network = new EventEmitter();
   const server = createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/v1/models') {
       res.setHeader('content-type', 'application/json');
@@ -44,7 +45,11 @@ test('registered editor inference completes during streaming and an unanswered n
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({ id: 'local-test', object: 'chat.completion.chunk', model: 'local-test', choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
     const finish = reason => { send({}, reason); res.end('data: [DONE]\n\n'); };
-    if (chat && !editor && !data.messages.some(m => m.role === 'tool')) {
+    if (body.includes('HOLD_INLINE_COMPLETION')) {
+      send({ role: 'assistant', content: 'unfinished' });
+      res.once('close', () => network.emit('cancelled'));
+      network.emit('started');
+    } else if (chat && !editor && !data.messages.some(m => m.role === 'tool')) {
       // Keep a real model stream open until the first caption has returned. Then ask for
       // a write, which the native always-ask policy must hold until our explicit Deny.
       send({ role: 'assistant', content: 'Chat started.' });
@@ -109,6 +114,15 @@ test('registered editor inference completes during streaming and an unanswered n
     assert.equal((await command('get_state')).isStreaming, true);
     assert.ok(!frames.some(f => f.type === 'prompt_result' && f.id === main));
   }
+  // An editor cancellation closes only the held provider stream. No generic chat abort, no need to wait out the model timeout.
+  const completionId = randomUUID().replaceAll('-', '');
+  const inline = request => command('prompt', { message: '/pomp-inline ' + Buffer.from(JSON.stringify(request)).toString('base64') });
+  const started = once(network, 'started', { signal: AbortSignal.timeout(10000) });
+  await inline({ id: completionId, sessionId, mode: 'complete', model: '@chat', prefix: 'HOLD_INLINE_COMPLETION', suffix: '', instruction: '', language: 'C++', selection: '', timeoutMs: 60000 });
+  await started;
+  const stopped = once(network, 'cancelled', { signal: AbortSignal.timeout(10000) });
+  await inline({ id: completionId, sessionId, mode: 'cancel' });
+  await stopped;
   await caption(); releaseStream();
   const approval = await waitFor(f => f.type === 'extension_ui_request' && f.method === 'select' && f.title.startsWith('Allow tool: write'));
   await caption();

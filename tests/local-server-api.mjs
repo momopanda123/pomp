@@ -1,0 +1,139 @@
+// node --test tests/local-server-api.mjs — the bundled engine against loopback model servers; no real profile, no provider account.
+//
+// A model server saved in the account tab speaks one of three API formats (extensions/local-models.ts). For each, a loopback server
+// that speaks only that format: the engine has to list its models, send the turn to that format's endpoint with the saved key, and
+// show the reply.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once, EventEmitter } from 'node:events';
+import { createServer } from 'node:http';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+
+const KEY = 'loopback-key-0123456789';
+const sse = (res, events) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); for (const [event, data] of events) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); res.end(); };
+
+/** What each format's server answers a turn with: the reply text in that format's own stream. */
+const FORMATS = {
+  'openai-completions': {
+    path: '/v1/chat/completions',
+    models: { object: 'list', data: [{ id: 'test-model', object: 'model', owned_by: 'loopback' }] },
+    reply(res, text) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const chunk = (delta, finish_reason = null) => res.write('data: ' + JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', model: 'test-model', choices: [{ index: 0, delta, finish_reason }] }) + '\n\n');
+      chunk({ role: 'assistant', content: text }); chunk({}, 'stop'); res.end('data: [DONE]\n\n');
+    },
+  },
+  'openai-responses': {
+    path: '/v1/responses',
+    models: { object: 'list', data: [{ id: 'test-model', object: 'model', owned_by: 'loopback' }] },
+    reply(res, text) {
+      const message = (status, content) => ({ id: 'msg_1', type: 'message', status, role: 'assistant', content });
+      const part = { type: 'output_text', text, annotations: [] };
+      const response = (status, output) => ({ id: 'resp_1', object: 'response', created_at: 1, status, model: 'test-model', output, ...(status === 'completed' ? { usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } : {}) });
+      sse(res, [
+        ['response.created', { type: 'response.created', sequence_number: 0, response: response('in_progress', []) }],
+        ['response.output_item.added', { type: 'response.output_item.added', sequence_number: 1, output_index: 0, item: message('in_progress', []) }],
+        ['response.content_part.added', { type: 'response.content_part.added', sequence_number: 2, item_id: 'msg_1', output_index: 0, content_index: 0, part: { ...part, text: '' } }],
+        ['response.output_text.delta', { type: 'response.output_text.delta', sequence_number: 3, item_id: 'msg_1', output_index: 0, content_index: 0, delta: text }],
+        ['response.output_text.done', { type: 'response.output_text.done', sequence_number: 4, item_id: 'msg_1', output_index: 0, content_index: 0, text }],
+        ['response.content_part.done', { type: 'response.content_part.done', sequence_number: 5, item_id: 'msg_1', output_index: 0, content_index: 0, part }],
+        ['response.output_item.done', { type: 'response.output_item.done', sequence_number: 6, output_index: 0, item: message('completed', [part]) }],
+        ['response.completed', { type: 'response.completed', sequence_number: 7, response: response('completed', [message('completed', [part])]) }],
+      ]);
+    },
+  },
+  'anthropic-messages': {
+    path: '/v1/messages',
+    models: { data: [{ type: 'model', id: 'test-model', display_name: 'Test Model', created_at: '2026-01-01T00:00:00Z' }], has_more: false, first_id: 'test-model', last_id: 'test-model' },
+    reply(res, text) {
+      sse(res, [
+        ['message_start', { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'test-model', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } } }],
+        ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
+        ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }],
+        ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+        ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 2 } }],
+        ['message_stop', { type: 'message_stop' }],
+      ]);
+    },
+  },
+};
+
+/** One turn through the bundled engine against a loopback server of `format`; returns what the server was asked and what the engine showed. */
+async function turn(t, format, { saved, address }) {
+  const version = (await readFile('engines/omp/engine.props', 'utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
+  const engine = process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp', version, 'omp.exe');
+  await access(engine);
+  const temp = await mkdtemp(join(tmpdir(), 'pomp-server-api-'));
+  const env = Object.fromEntries(['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP'].filter(k => process.env[k]).map(k => [k, process.env[k]]));
+  const cwd = join(temp, 'workspace'); await mkdir(cwd);
+  for (const [key, dir] of Object.entries({ HOME: 'home', USERPROFILE: 'home', APPDATA: 'app', LOCALAPPDATA: 'local', XDG_DATA_HOME: 'data', XDG_CONFIG_HOME: 'config', XDG_CACHE_HOME: 'cache', XDG_STATE_HOME: 'state', OMP_AGENT_DIR: 'agent', PI_CODING_AGENT_DIR: 'agent', PI_NATIVE_CACHE_DIR: 'native' })) {
+    env[key] = join(temp, dir); await mkdir(env[key], { recursive: true });
+  }
+  const text = `reply through ${format}`;
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    let body = ''; for await (const chunk of req) body += chunk;
+    // The path without its query: the engine adds one of its own to Anthropic turns (`?beta=true`).
+    const path = new URL(req.url, 'http://loopback').pathname;
+    requests.push({ method: req.method, path, headers: req.headers, body: body ? JSON.parse(body) : undefined });
+    if (req.method === 'GET' && path === '/v1/models') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify(FORMATS[format].models)); }
+    // Only this format's endpoint exists: a turn sent in another format gets a 404 and never a reply.
+    if (req.method === 'POST' && path === FORMATS[format].path) return FORMATS[format].reply(res, text);
+    res.writeHead(404).end();
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const root = `http://127.0.0.1:${server.address().port}`;
+  Object.assign(env, { OMP_SKIP_SETUP: '1', PI_AUTO_QA: '0', PI_AUTO_QA_PUSH: '0', PI_NO_TITLE: '1', POMP_HOST: '1', OMP_DAEMON_DIR: join(temp, 'daemon'),
+    POMP_LOCAL_MODELS: JSON.stringify([{ id: 'local-proof', name: 'Loopback', address: root + address, key: KEY, ...(saved ? { api: saved } : {}) }]) });
+  const config = join(temp, 'tools.yml'); await writeFile(config, 'tools:\n  commands: false\n');
+  const child = spawn(engine, ['--mode', 'rpc-ui', '--cwd', cwd, '--session-dir', join(temp, 'sessions'), '--config', config, '--no-extensions', '--no-skills', '--no-rules', '--no-context-files',
+    '-e', resolve('src/Pomp.OmpExtension/extensions/local-models.ts'), '--model', 'local-proof/test-model'], { cwd, env, windowsHide: true, stdio: 'pipe' });
+  const closed = once(child, 'close'); let stderr = ''; child.stderr.on('data', c => stderr = (stderr + c).slice(-1500));
+  const frames = [], changed = new EventEmitter();
+  createInterface({ input: child.stdout }).on('line', line => { try { frames.push(JSON.parse(line)); } catch { return; } changed.emit('frame'); });
+  t.after(async () => {
+    child.stdin.end(); const kill = setTimeout(() => child.kill(), 2000);
+    try { await closed; } finally { clearTimeout(kill); server.closeAllConnections(); await new Promise(done => server.close(done)); await rm(temp, { recursive: true, force: true, maxRetries: 3 }); }
+  });
+  const send = (type, id, payload = {}) => child.stdin.write(JSON.stringify({ type, id, ...payload }) + '\n');
+  const wait = async match => {
+    const signal = AbortSignal.timeout(40000); let next = 0;
+    for (;;) {
+      while (next < frames.length) { const frame = frames[next++]; if (match(frame)) return frame; if (frame.type === 'extension_error') assert.fail(JSON.stringify(frame)); }
+      try { await once(changed, 'frame', { signal }); } catch { assert.fail(`No matching frame; ${stderr}; asked: ${requests.map(r => r.method + ' ' + r.path).join(', ')}`); }
+    }
+  };
+  await wait(f => f.type === 'ready'); send('negotiate_protocol', 'hello', { protocolVersion: 2 }); await wait(f => f.id === 'hello' && f.success);
+  send('get_available_models', 'models'); const listed = await wait(f => f.id === 'models');
+  send('prompt', 'p1', { message: 'Say something.' }); await wait(f => f.type === 'prompt_result' && f.id === 'p1');
+  const model = (listed.data?.models ?? listed.data ?? []).find(row => row.provider === 'local-proof');
+  return { requests, model, shown: frames.some(frame => JSON.stringify(frame).includes(text)), text };
+}
+
+for (const [name, format, options] of [
+  ['a server saved without a format is asked in Chat Completions', 'openai-completions', { saved: undefined, address: '/v1' }],
+  ['a Responses server gets the turn on /v1/responses', 'openai-responses', { saved: 'openai-responses', address: '/v1' }],
+  ['an Anthropic Messages server, saved by its root address, gets the turn on /v1/messages', 'anthropic-messages', { saved: 'anthropic-messages', address: '' }],
+]) {
+  test(name, async t => {
+    const { requests, model, shown, text } = await turn(t, format, options);
+    assert.equal(model?.api, format, 'the engine lists the server\'s model under the saved format');
+    const turns = requests.filter(request => request.method === 'POST');
+    assert.ok(turns.length > 0, 'the turn reached the server');
+    assert.deepEqual([...new Set(turns.map(request => request.path))], [FORMATS[format].path], 'the turn went to this format\'s endpoint only');
+    assert.equal(turns[0].body.model, 'test-model');
+    assert.equal(turns[0].headers.authorization, `Bearer ${KEY}`, 'the saved key authenticates the turn');
+    const list = requests.find(request => request.method === 'GET' && request.path === '/v1/models');
+    assert.equal(list?.headers.authorization, `Bearer ${KEY}`, 'the saved key authenticates the model list');
+    if (format === 'anthropic-messages') {
+      assert.equal(list.headers['anthropic-version'], '2023-06-01');
+      assert.ok(turns[0].headers['anthropic-version'], 'the engine speaks the Anthropic protocol version');
+      assert.ok(Array.isArray(turns[0].body.messages) && Number.isInteger(turns[0].body.max_tokens));
+    }
+    assert.ok(shown, `the reply "${text}" reached the conversation`);
+  });
+}

@@ -97,9 +97,21 @@ namespace Pomp.Hosting
             return recent;
         }
 
-        private void PublishAgentsState()
+        private readonly object _agentsPublicationLock = new object();
+
+        internal void PublishAgentsState()
         {
-            _ui.Post(UiMessageTypes.AgentsState, AgentsState(), UiDelivery.State);
+            // Overlapping saves/refreshes must not publish an older disk snapshot after the newer one.
+            lock (_agentsPublicationLock) _ui.Post(UiMessageTypes.AgentsState, AgentsState(), UiDelivery.State);
+        }
+
+        internal event Action? AgentRosterChanged;
+
+        private void PublishChangedRoster()
+        {
+            // The host has one page. A save can finish after that page has switched to another conversation.
+            if (AgentRosterChanged is { } notify) notify();
+            else PublishAgentsState();
         }
 
         private UiMessage AgentsStateMessage()
@@ -171,7 +183,7 @@ namespace Pomp.Hosting
                             ? await BuiltinRoleDefinitionAsync(roleName).ConfigureAwait(false) : null;
                         var saved = roster.SaveRole(scope, roleObj, expectedHash, builtin);
                         _ui.Post(UiMessageTypes.AgentsReply, new JObject { ["requestId"] = requestId, ["ok"] = true, ["name"] = saved.Name }, UiDelivery.State);
-                        PublishAgentsState();
+                        PublishChangedRoster();
                         break;
                     }
 
@@ -186,7 +198,7 @@ namespace Pomp.Hosting
                         var text = payload["instructions"]?.Type == JTokenType.String ? (string)payload["instructions"]! : string.Empty;
                         roster.MainInstructions().Save(scope, text, (string?)payload["expectedHash"]);
                         _ui.Post(UiMessageTypes.AgentsReply, new JObject { ["requestId"] = requestId, ["ok"] = true }, UiDelivery.State);
-                        PublishAgentsState();
+                        PublishChangedRoster();
                         break;
                     }
 
@@ -197,7 +209,7 @@ namespace Pomp.Hosting
                         var name = ((string?)payload["name"])?.Trim() ?? string.Empty;
                         roster.SetAvatar(scope, name, payload["avatar"] as JObject);
                         _ui.Post(UiMessageTypes.AgentsReply, new JObject { ["requestId"] = requestId, ["ok"] = true, ["name"] = name }, UiDelivery.State);
-                        PublishAgentsState();
+                        PublishChangedRoster();
                         break;
                     }
 
@@ -218,7 +230,7 @@ namespace Pomp.Hosting
                         var expectedHash = (string?)payload["expectedHash"];
                         roster.DeleteRole(scope, name, expectedHash);
                         _ui.Post(UiMessageTypes.AgentsReply, new JObject { ["requestId"] = requestId, ["ok"] = true, ["name"] = name }, UiDelivery.State);
-                        PublishAgentsState();
+                        PublishChangedRoster();
                         break;
                     }
 
@@ -229,7 +241,7 @@ namespace Pomp.Hosting
                         var expectedHash = (string?)payload["expectedHash"];
                         var saved = roster.SaveTeam(scope, teamObj, expectedHash);
                         _ui.Post(UiMessageTypes.AgentsReply, new JObject { ["requestId"] = requestId, ["ok"] = true, ["name"] = saved.Id }, UiDelivery.State);
-                        PublishAgentsState();
+                        PublishChangedRoster();
                         break;
                     }
 
@@ -240,7 +252,7 @@ namespace Pomp.Hosting
                         var expectedHash = (string?)payload["expectedHash"];
                         roster.DeleteTeam(scope, id, expectedHash);
                         _ui.Post(UiMessageTypes.AgentsReply, new JObject { ["requestId"] = requestId, ["ok"] = true, ["name"] = id }, UiDelivery.State);
-                        PublishAgentsState();
+                        PublishChangedRoster();
                         break;
                     }
 
@@ -296,7 +308,7 @@ namespace Pomp.Hosting
                         var previewHash = (string?)payload["previewHash"];
                         var id = new TeamTemplate(roster).Import(text, scope, previewHash ?? string.Empty);
                         _ui.Post(UiMessageTypes.AgentsReply, new JObject { ["requestId"] = requestId, ["ok"] = true, ["name"] = id }, UiDelivery.State);
-                        PublishAgentsState();
+                        PublishChangedRoster();
                         break;
                     }
 

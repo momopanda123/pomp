@@ -1,6 +1,9 @@
 import { reportStatus, useStatusReport } from '../statusBar';
-import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type KeyboardEvent, type RefObject } from 'react';
-import { mentionSelectionToken, MENTION_LIMIT, type ComposerState } from '../composerState';
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CompositionEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject } from 'react';
+import { parseClipboardReference } from '../codeReferences';
+import { editReferenceDraft, expandReferenceDraft, hasFileChips, insertReferences, removeDraftRanges, resolveFilePaste, restoreReferenceDraft, type ReferenceDraft, type SelectionRange } from '../referenceDraft';
+import { useInputSelection } from '../useInputSelection';
+import { addAttachments, mentionSelectionToken, MENTION_LIMIT, type ComposerState } from '../composerState';
 import { COMPOSER_CONTROLS, focusControlOrInput, setComposerControlHidden, showAllComposerControls, useHiddenComposerControls } from '../composerControls';
 import { applyDictation, startDictationAnchor, type DictationAnchor } from '../dictation';
 import { newId } from '../format';
@@ -9,13 +12,14 @@ import { useT, type MessageKey, type Translate } from '../i18n';
 import { usableKnowledge } from '../knowledge';
 import { useKnowledge } from '../knowledgeState';
 import { promptRejection, type SendFailure, type SendResult } from '../limits';
-import { send, APPROVAL_MODES, DEFAULT_SHORTCUTS, MAIN_TARGET, type AgentsStatePayload, type CommandInfo, type ComposerPrefill, type ApprovalMode, type PageShortcuts, type PermissionModeResult, type BackgroundAgentJob, type BackgroundAgentState, type BasketTokens, type ModelInfo, type SendTarget, type SessionInfoPayload, type WorkspaceFile } from '../protocol';
+import { onMessage, send, APPROVAL_MODES, DEFAULT_SHORTCUTS, MAIN_TARGET, type AgentsStatePayload, type CommandInfo, type ComposerPrefill, type ApprovalMode, type PageShortcuts, type BackgroundAgentJob, type BackgroundAgentState, type PermissionModeResult, type BasketTokens, type ModelInfo, type SendTarget, type SessionInfoPayload, type WorkspaceFile } from '../protocol';
 import type { ComputerReplyPayload, ComputerStatePayload, DictationReplyPayload, DictationStatePayload, EditorFollowState, UiToHost } from '../protocol';
 import { matchesShortcut } from '../shortcuts';
 import { useComposerPrediction } from '../useComposerPrediction';
 import { useHostCommand } from '../useHostCommand';
 import { useWordCompletion } from '../useWordCompletion';
-import { ComposerGhost } from './ComposerGhost';
+import { ComposerField, fieldInput } from './ComposerField';
+import { AttachmentInputElement, type ComposerInputElement } from './AttachmentInputElement';
 import { commandCatalog, isBuiltinCommand, COMMAND_ALIASES, slashMatches, slashTakesReferences, type BuiltinCommand, type SlashMatch, type PaletteCommand } from '../slashCommands';
 import type { SetupReply, SetupState } from '../setup';
 import type { Action, TranscriptItem } from '../state';
@@ -51,7 +55,7 @@ interface ComposerProps {
   setupReplies: SetupReply[];
   /** Opens the account panel (offered at the foot of the model picker). */
   onManageAccounts: () => void;
-  inputRef: RefObject<HTMLTextAreaElement | null>;
+  inputRef: RefObject<ComposerInputElement | null>;
   connected: boolean;
   composerPredictions?: boolean;
   /** Word completion (Tools > Options > Pomp > Chat): the rest of the word being typed, from this workspace's words. */
@@ -72,12 +76,12 @@ interface ComposerProps {
   includeEditorContext: boolean;
   onIncludeEditorContextChange: (value: boolean) => void;
   draft: ComposerState;
+  composerTab: string;
   /** A local text draft only. No session controls or engine shortcuts until its actual session is routable. */
-  switchingDraft?: { sessionId?: string; text: string };
+  switchingDraft?: { sessionId?: string; draft: ComposerState };
   dispatch: Dispatch<Action>;
-  /** `target` undefined: the chosen one-message target (else the tab's conversation); null: the tab's conversation, whatever is chosen. `toMain`:
-   *  an editor request of the Default (POMP) tab's conversation (from another tab it waits in the input while the page switches there). */
-  onSend: (text: string, attachments: WorkspaceFile[], clearDraft?: boolean, target?: SendTarget | null, preserveDraftTarget?: boolean, includeEditorContext?: boolean, toMain?: boolean, requestFiles?: WorkspaceFile[]) => SendResult;
+  /** `target` undefined: the chosen one-message target; null: the conversation itself. Editor sends also name the draft owner. */
+  onSend: (text: string, attachments: WorkspaceFile[], clearDraft?: boolean, target?: SendTarget | null, preserveDraftTarget?: boolean, includeEditorContext?: boolean, requestFiles?: WorkspaceFile[], editorOwner?: string) => SendResult;
   onStop: () => void;
   commands: CommandInfo[];
   /** Commands the host left out because the list passed its message size. */
@@ -89,8 +93,8 @@ interface ComposerProps {
   onSteer?: (text: string, attachments: WorkspaceFile[], requestFiles?: WorkspaceFile[]) => SendResult;
   /** Skills the Tools tab switched off: the command list leaves them out. */
   skillsOff?: readonly string[];
-  /** The latest request of the code editor's POMP menu (composer/prefill). */
-  prefill?: { payload: ComposerPrefill; seq: number } | null;
+  /** The next editor request for this confirmed conversation. */
+  prefill?: ComposerPrefill;
   agents?: AgentsStatePayload | null;
   /** The page's shortcuts (host/hello); absent = DEFAULT_SHORTCUTS. */
   shortcuts?: PageShortcuts;
@@ -111,6 +115,7 @@ interface ComposerProps {
   onSelectTarget: (target?: SendTarget) => void;
   /** The active partner tab's name (undefined = Default (POMP)): where a message without a one-message target goes. */
   partnerName?: string;
+  defaultTab?: boolean;
   /** The active partner tab's agent or team (undefined = Default (POMP)), for its picture on the send-target chip. */
   partner?: { kind: 'main' | 'agent' | 'team'; id?: string };
   /** `/agent name` and `/team id` without a message open that partner tab instead of a one-message target. */
@@ -138,7 +143,7 @@ function FilePath({ path }: { path: string }) {
   return <><span className="file-directory">{revealControls(path.slice(0, split))}</span><strong>{revealControls(path.slice(split))}</strong></>;
 }
 
-function LiveEditorControls({ state, disabled, shortcuts, inputRef, t }: { state?: EditorFollowState | null; disabled: boolean; shortcuts: PageShortcuts; inputRef: RefObject<HTMLTextAreaElement | null>; t: Translate }) {
+function LiveEditorControls({ state, disabled, shortcuts, inputRef, t }: { state?: EditorFollowState | null; disabled: boolean; shortcuts: PageShortcuts; inputRef: RefObject<HTMLElement | null>; t: Translate }) {
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -191,34 +196,48 @@ function LiveEditorControls({ state, disabled, shortcuts, inputRef, t }: { state
   </span>;
 }
 
-/** An Enter held during a composition, through the composer's own key handling; one it leaves alone is the line break the browser would type. */
-function replayEnter(el: HTMLTextAreaElement, init: KeyboardEventInit): void {
-  if (!el.isConnected || document.activeElement !== el) return;
-  if (el.dispatchEvent(new window.KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true }))) document.execCommand('insertText', false, '\n');
-}
-
-export function Composer({ locale, workspaceKey, sessionId, model, session, setup, setupReplies, onManageAccounts, inputRef, connected, composerPredictions = false, wordCompletion = false, transcript, busy, queueBlocked = false, insertSkill, insertText, basketRequest = 0, basketTokens, active, requestPending, newSessionPending, includeEditorContext, onIncludeEditorContextChange, draft, switchingDraft, dispatch, onSend, onStop, commands, commandsHidden, onCommand, onGoal, onSteer, skillsOff, prefill, agents, shortcuts = DEFAULT_SHORTCUTS, approvalMode, permissionModeReply, questionsEnabled, editorFollow, computer, computerReply, computerRequest, dictation, dictationReply, selectedTarget, onSelectTarget, partnerName, partner, onOpenPartner }: ComposerProps) {
+export function Composer({ locale, workspaceKey, sessionId, model, session, setup, setupReplies, onManageAccounts, inputRef, connected, composerPredictions = false, wordCompletion = false, transcript, busy, queueBlocked = false, insertSkill, insertText, basketRequest = 0, basketTokens, active, requestPending, newSessionPending, includeEditorContext, onIncludeEditorContextChange, draft, composerTab, switchingDraft, dispatch, onSend, onStop, commands, commandsHidden, onCommand, onGoal, onSteer, skillsOff, prefill, agents, shortcuts = DEFAULT_SHORTCUTS, approvalMode, permissionModeReply, questionsEnabled, editorFollow, computer, computerReply, computerRequest, dictation, dictationReply, selectedTarget, onSelectTarget, partnerName, defaultTab, partner, onOpenPartner }: ComposerProps) {
   const t = useT();
   const focusInput = useCallback(() => inputRef.current?.focus(), [inputRef]);
   const [failure, setFailure] = useState<SendFailure | null>(null);
-  // Last value reported by the input method. Only a real draft replacement, blur or compositionend
-  // ends its ownership; a physical letter or the Hangul toggle can arrive without isComposing/229.
-  const imeValue = useRef<string | null>(null);
-  // Korean IME in WebView2 (Chromium on Windows): a key the IME lets through (Space, punctuation, Enter) can arrive before the IME's commit
-  // of the syllable being composed. The browser types the key after the composition, then the late commit puts the caret back in front of
-  // it, so the following text lands before the space (or Enter becomes a line break). The typed text's distance from the end puts the caret
-  // back after it; Enter waits for the commit.
-  const passedThrough = useRef<number | null>(null);
-  const heldEnter = useRef<KeyboardEventInit | null>(null);
-  const endComposition = useCallback((): void => {
-    imeValue.current = null;
-    heldEnter.current = null;
-    passedThrough.current = null;
-    dispatch({ type: 'composerComposition', composing: false });
+  const shownDraft = switchingDraft?.draft ?? draft;
+  const shownTab = switchingDraft ? switchingDraft.sessionId : composerTab;
+  // The native editor owns its preedit range until commit or blur. Replacing the last chip with
+  // a first syllable can temporarily make the mirrored draft plain; do not replace its DOM node.
+  const ime = useRef<{ owner: string; rich: boolean; trailing: number | null } | null>(null);
+  const composition = ime.current;
+  const composing = composition !== null && (switchingDraft !== undefined || connected) && (composition.owner === shownTab || (composition.owner === '' && !switchingDraft && shownDraft.composing));
+  // Native undo belongs to one unsent draft. Once it contains a chip, keep the same editor
+  // even when the last chip is cut; Undo must be able to put that chip back.
+  const editor = useRef({ key: 0, tab: shownTab, workspace: workspaceKey, rich: false });
+  const resetEditor = useRef(false);
+  const interrupted = composition !== null && !composing;
+  const changedTab = shownTab !== editor.current.tab && !(editor.current.tab === '' && shownTab && !switchingDraft);
+  const newEditor = resetEditor.current || interrupted || changedTab || (!!editor.current.workspace && editor.current.workspace !== workspaceKey);
+  const editorKey = editor.current.key + Number(newEditor);
+  const rich = composing ? composition.rich : hasFileChips(shownDraft) || (!newEditor && editor.current.rich);
+  const previousSelection = useInputSelection(inputRef, editorKey, rich);
+  useEffect(() => {
+    if (!rich || !shownTab) return;
+    return onMessage(message => {
+      const el = inputRef.current;
+      if (message.type === 'ui/pasteFilesResult' && message.payload.sessionId === shownTab && el instanceof AttachmentInputElement)
+        el.rememberPasteResult(message.payload.requestId, message.payload.files);
+    });
+  }, [inputRef, rich, shownTab]);
+  const endComposition = useCallback(() => {
+    const current = ime.current;
+    if (!current) return;
+    ime.current = null;
+    dispatch({ type: 'composerComposition', sessionId: current.owner, composing: false });
   }, [dispatch]);
   useLayoutEffect(() => {
-    if (imeValue.current !== null && draft.text !== imeValue.current && inputRef.current?.value === draft.text) endComposition();
-  }, [draft.text, inputRef, endComposition]);
+    editor.current = { key: editorKey, tab: shownTab, workspace: workspaceKey, rich };
+    resetEditor.current = false;
+    if (interrupted) endComposition();
+    // The first session/info names the existing anonymous draft, not a new editor.
+    else if (ime.current?.owner === '' && shownTab) ime.current.owner = shownTab;
+  }, [shownTab, workspaceKey, rich, interrupted, editorKey, endComposition]);
   const latest = useRef(draft);
   latest.current = draft;
   const popupId = useId();
@@ -292,34 +311,26 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       return { target: { kind: 'instance', id: job.id } as SendTarget, name, label: `${name} · ${status}`, chip: name, title: `${job.agent} · ${job.id}`, groupKey: 'instances', group: t('composer.targetInstances'), avatar: { kind: 'agent' as const, id: job.agent } };
     }),
   ], [runnableTeams, runnableRoles, instances, t]);
-  // The list: teams, agents, then this conversation's running members; each group by name, except that the row of the conversation the
-  // user is in (POMP in the Default tab, the agent or team of an agent/team tab) heads its group, tinted: choosing it clears the one-message
-  // target, so the next message continues this conversation (it is never relayed to this tab's own partner). POMP is listed only in the Default tab: an
-  // agent or team tab is its own conversation, where POMP does not answer. Running members of the tab's own role are left out.
+  // Only the current recipient is a local send. A general sibling and an agent/team tab can
+  // all address the workspace's Default (POMP) conversation without changing tabs.
   const partnerTab = partner?.id && partner.kind !== 'main' ? { kind: partner.kind, id: partner.id } : undefined;
   const listed = useMemo(() => {
-    const own = (item: (typeof destinations)[number]) => !partnerTab ? item.target.kind === 'main'
+    const own = (item: (typeof destinations)[number]) => !partnerTab ? defaultTab === true && item.target.kind === 'main'
       : partnerTab.kind === 'team' ? item.target.kind === 'team' && item.target.id.toLowerCase() === partnerTab.id.toLowerCase()
       : item.target.kind === 'agent' && item.target.id === partnerTab.id;
     const main: (typeof destinations)[number] = { target: MAIN_TARGET, name: t('partner.main'), label: t('partner.main'), chip: 'POMP', title: 'POMP', groupKey: 'agents', group: t('composer.targetAgents'), avatar: { kind: 'main' } };
     const ownFirst = (items: (typeof destinations)[number][]) => [...items.filter(own), ...items.filter(item => !own(item))];
     return [
       ...ownFirst(destinations.filter(item => item.target.kind === 'team')),
-      ...(partnerTab ? [] : [main]), ...ownFirst(destinations.filter(item => item.target.kind === 'agent')),
+      ...ownFirst([main, ...destinations.filter(item => item.target.kind === 'agent')]),
       ...destinations.filter(item => item.target.kind === 'instance' && !(partnerTab?.kind === 'agent' && item.avatar.id === partnerTab.id)),
     ].map(item => ({ ...item, own: own(item) }));
-  }, [destinations, partnerTab?.kind, partnerTab?.id, t]);
+  }, [destinations, defaultTab, partnerTab?.kind, partnerTab?.id, t]);
   const choices = useMemo(() => listed.filter(item => !item.own), [listed]);
   const hasTargets = choices.length > 0;
   const selectedDestination = choices.find(item => targetKey(item.target) === targetKey(selectedTarget));
   // Where a message without a one-message target goes: the active tab's conversation (named when a lost target is reported).
   const partnerLabel = partnerName || t('partner.main');
-  // An editor menu request that could not go out at once (a reply was running, or a draft was there) still belongs to the Default (POMP)
-  // tab's conversation when the user sends it later (from another tab the page switches there first).
-  const deferredMain = useRef<string | null>(null);
-  useEffect(() => { deferredMain.current = null; }, [sessionId]);
-  // A one-message target the user picks afterwards wins: the chip and the send must agree.
-  const mainPending = !selectedDestination && deferredMain.current !== null && draft.text.includes(deferredMain.current);
   // The chip names only a target other than the conversation the user is in; without one it is just the send-target button (a picked POMP
   // in the Default tab, or this tab's own partner, would read as a message to itself).
   const targetLabel = selectedDestination ? (selectedDestination.chip ?? selectedDestination.label) : t('composer.sendTarget');
@@ -333,7 +344,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   useEffect(() => { if (selectedDestination) setTargetLost(null); }, [selectedTarget]);
   useEffect(() => { setTargetLost(null); }, [partnerName, sessionId]); // it names where the next message goes: another partner tab or conversation makes it stale
   useEffect(() => {
-    if (!selectedTarget || selectedDestination) return;
+    if (!selectedTarget || selectedDestination || defaultTab === undefined || newSessionPending || (!agents && selectedTarget.kind !== 'main')) return;
     onSelectTarget(undefined);
     // POMP in its own tab, the tab's own partner, or a running member of the tab's own role (left out of an agent tab's list on purpose)
     // is where the message goes anyway: nothing to tell.
@@ -345,7 +356,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       : selectedTarget.kind === 'agent' ? roleTitle(agents?.roles.find(role => role.name === selectedTarget.id), t, selectedTarget.id) : `#${selectedTarget.id.slice(-8)}`);
     lostAtText.current = draft.text;
     setTargetLost(t('composer.targetLost', { name, partner: partnerLabel }));
-  }, [selectedTarget, selectedDestination, onSelectTarget]);
+  }, [selectedTarget, selectedDestination, onSelectTarget, defaultTab, newSessionPending, agents]);
   useEffect(() => { if (settingsLocked) { setTargetOpen(false); setBasketOpen(false); } }, [settingsLocked]);
 
   useEffect(() => {
@@ -427,11 +438,12 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     lastSkill.current = entry;
     const oldSkills = [...draft.text.matchAll(previous)];
     const offset = (position: number) => Math.max(0, position - oldSkills.reduce((removed, match) => removed + Math.max(0, Math.min(position - match.index, match[0].length)), 0));
-    const source = draft.text.replace(previous, '');
-    const before = source.slice(0, offset(caret.start)); const after = source.slice(offset(caret.end));
+    const source = removeDraftRanges(draft, oldSkills.map(m => ({ start: m.index, end: m.index + m[0].length })));
+    const range = { start: offset(caret.start), end: offset(caret.end) };
+    const before = source.text.slice(0, range.start); const after = source.text.slice(range.end);
     const insertion = `${before && !/\s$/u.test(before) ? ' ' : ''}${token}${after.startsWith(' ') ? '' : ' '}`;
     const next = before + insertion + after; const position = before.length + insertion.length;
-    dispatch({ type: 'composerEdit', text: next, caret: position, selectionEnd: position });
+    dispatch({ type: 'composerReplace', draft: editReferenceDraft(source, next, position, range), caret: position });
     setCaret({ start: position, end: position }); setSlashDismissed(next);
     window.requestAnimationFrame(() => { inputRef.current?.focus(); inputRef.current?.setSelectionRange(position, position); });
   }, [insertSkill, requestPending, draft.composing]);
@@ -445,7 +457,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     const before = draft.text.slice(0, caret.start); const after = draft.text.slice(caret.end);
     const insertion = `${before && !before.endsWith('\n') ? '\n' : ''}${value}${after && !after.startsWith('\n') ? '\n' : ''}`;
     const next = before + insertion + after; const position = before.length + insertion.length;
-    dispatch({ type: 'composerEdit', text: next, caret: position, selectionEnd: position });
+    dispatch({ type: 'composerEdit', text: next, caret: position, selectionEnd: position, previous: caret });
     setCaret({ start: position, end: position });
     window.requestAnimationFrame(() => { inputRef.current?.focus(); inputRef.current?.setSelectionRange(position, position); });
   }, [insertText, requestPending, draft.composing]);
@@ -489,12 +501,13 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     if (dictation?.captureId !== capture.anchor.captureId) return;
     const idle = dictation.state === 'idle';
     capture.recorded ||= dictation.state === 'recording' || dictation.state === 'transcribing';
-    const edit = applyDictation(draft.text, capture.anchor, dictation.text);
+    const anchor = capture.anchor;
+    const edit = applyDictation(draft.text, anchor, dictation.text);
     if (!edit) return; // The full draft check above owns invalidation.
     capture.anchor = edit.anchor; capture.text = edit.text;
     if (edit.text !== draft.text) {
       dictationCaret.current = { text: edit.text, position: edit.caret, scope: dictationScope };
-      dispatch({ type: 'composerEdit', text: edit.text, caret: edit.caret, selectionEnd: edit.caret });
+      dispatch({ type: 'composerEdit', text: edit.text, caret: edit.caret, selectionEnd: edit.caret, previous: { start: anchor.start, end: anchor.start + anchor.written.length } });
     }
     if (!idle) return;
     endDictation();
@@ -507,13 +520,16 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     consumedBasket.current = basketRequest; setBasketOpen(true);
   }, [basketRequest, settingsLocked]);
   const text = draft.text.trim();
-  const sendPaths = useMemo(() => draft.attachments.map(file => file.fullPath), [draft.attachments]);
+  // An inline file's full path is already in the prompt, at its caret position. Only explicit basket files need the host's path list.
+  const basketFiles = useMemo(() => draft.attachments.filter(file => !file.inlineOnly), [draft.attachments]);
+  const sendPaths = useMemo(() => basketFiles.map(file => file.fullPath), [basketFiles]);
   const scoped = !!draft.requestFiles?.length;
   const requestPaths = useMemo(() => draft.requestFiles?.map(file => file.fullPath), [draft.requestFiles]);
-  const rejection = useMemo(() => promptRejection(draft.text, {
-    type: 'chat/send', payload: { clientMessageId: 'draft', text, includeEditorContext: !scoped && includeEditorContext, ...targetPayload(selectedTarget), attachments: sendPaths.map(path => ({ path })), ...(requestPaths?.length ? { requestFiles: requestPaths.map(path => ({ path })) } : {}) },
-  }, sendPaths), [text, draft.text, sendPaths, includeEditorContext, selectedTarget, scoped, requestPaths]);
-  const canSend = connected && !questions.pending && !queueBlocked && !requestPending && !newSessionPending && !draft.composing && !dictating && (text.length > 0 || !scoped && draft.attachments.length > 0);
+  const checkSize = (raw: string, message: string) => promptRejection(raw, {
+    type: 'chat/send', payload: { clientMessageId: 'draft', text: message, includeEditorContext: !scoped && includeEditorContext, ...targetPayload(selectedTarget), attachments: sendPaths.map(path => ({ path })), ...(requestPaths?.length ? { requestFiles: requestPaths.map(path => ({ path })) } : {}) },
+  }, sendPaths);
+  const rejection = useMemo(() => checkSize(draft.text, text), [text, draft.text, sendPaths, includeEditorContext, selectedTarget, scoped, requestPaths]);
+  const canSend = connected && !questions.pending && !queueBlocked && !requestPending && !newSessionPending && !draft.composing && !draft.pendingReferences?.length && !draft.references?.some(span => 'pasteId' in span) && !dictating && (text.length > 0 || !scoped && draft.attachments.length > 0);
   const failureMessage = failure ? failureText(t, failure) : rejection ? failureText(t, rejection) : null;
   // The composer's notices go to the VS status bar (with errors in the POMP log), not as text between its controls.
   useStatusReport(failureMessage);
@@ -531,6 +547,75 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     enabled: wordCompletion, workspaceKey: workspaceKey ?? '', sessionId, items: transcript, text: draft.text, caret, focused: inputFocused,
     suppressed: requestPending || draft.composing || dictating || slash !== null || mention !== null,
   });
+
+  // Both clipboard and editor commands deliver to their named draft. Wait out composition rather than
+  // replacing its uncommitted characters; batch consecutive references at one real DOM selection.
+  const insertedCaret = useRef<{ tab: string; range: SelectionRange; direction?: 'forward' | 'backward' | 'none'; references: ReferenceDraft['references'] } | null>(null);
+  useLayoutEffect(() => {
+    const pending = insertedCaret.current;
+    if (!pending || pending.references !== shownDraft.references || pending.tab !== shownTab) return;
+    insertedCaret.current = null;
+    if (ime.current) return; // A later native selection supersedes this insertion's saved caret.
+    const el = inputRef.current;
+    // A one-for-one paste reply usually changes only the chip label. Reinstalling the same
+    // range interrupts a mouse drag and can flip the anchor for the next Shift+Arrow.
+    if (el && (el.selectionStart !== pending.range.start || el.selectionEnd !== pending.range.end ||
+        (pending.range.start !== pending.range.end && pending.direction && pending.direction !== el.selectionDirection))) {
+      el.setSelectionRange(pending.range.start, pending.range.end, pending.direction);
+    }
+    setCaret(pending.range);
+  }, [shownTab, shownDraft.references, inputRef]);
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    const pending = shownDraft.pendingReferences;
+    const ready = shownDraft.references?.find(span => 'pasteId' in span && span.files !== undefined);
+    if (!pending?.length && !ready) return;
+    if (!el || shownTab === undefined || ime.current || shownDraft.composing || (!switchingDraft && dictating)) return;
+    if (ready && 'pasteId' in ready && ready.files) {
+      // Replacing the temporary chip must not steal the caret from text entered while VS read the clipboard.
+      const edit = resolveFilePaste(shownDraft, { ...ready, files: ready.files });
+      const offset = (raw: number) => raw - (shownDraft.text.slice(0, raw).match(/\r\n/gu)?.length ?? 0);
+      const start = offset(ready.start), end = offset(ready.end);
+      const delta = edit.text.replace(/\r\n?/gu, '\n').length - shownDraft.text.replace(/\r\n?/gu, '\n').length;
+      const move = (at: number) => at <= start ? at : Math.max(at, end) + delta;
+      insertedCaret.current = { tab: shownTab, references: edit.references, range: { start: move(el.selectionStart), end: move(el.selectionEnd) }, direction: el.selectionDirection };
+      dispatch({ type: 'applyDraftReferences', sessionId: shownTab, previous: shownDraft, draft: edit, keepPending: true });
+      return;
+    }
+    if (!pending?.length) return;
+    const range = { start: el.selectionStart, end: el.selectionEnd };
+    // DOM offsets count CRLF in a restored/host draft as one character. Keep the surrounding source text exact.
+    if (el.value !== shownDraft.text) {
+      if (el.value !== shownDraft.text.replace(/\r\n?/gu, '\n')) return;
+      for (const crlf of shownDraft.text.matchAll(/\r\n/gu)) {
+        if (crlf.index < range.start) range.start++;
+        if (crlf.index < range.end) range.end++; else break;
+      }
+    }
+    const edit = insertReferences(shownDraft, range, pending);
+    const position = el.selectionStart + (range.end - range.start) + edit.text.length - shownDraft.text.length;
+    insertedCaret.current = { tab: shownTab, references: edit.references, range: { start: position, end: position } };
+    dispatch({ type: 'applyDraftReferences', sessionId: shownTab, previous: shownDraft, draft: edit });
+    setFailure(null); setTargetError(null); setHelpOpen(false);
+  }, [shownDraft, shownTab, dictating, switchingDraft, dispatch, inputRef]);
+  const onPaste = (event: ClipboardEvent<ComposerInputElement>): void => {
+    if (event.currentTarget.readOnly || shownTab === undefined) return;
+    const data = event.clipboardData;
+    const reference = parseClipboardReference(data);
+    if (reference) {
+      event.preventDefault(); discardPrediction();
+      dispatch({ type: 'queueDraftReference', sessionId: shownTab, reference });
+    } else if (!switchingDraft && !data.types.includes('text/plain') && (data.files.length > 0 || data.types.includes('Files'))) {
+      event.preventDefault();
+      if (!shownTab || !connected) return;
+      discardPrediction();
+      const requestId = newId();
+      // Read the clipboard now, but reserve its DOM position only when the IME releases the selection.
+      dispatch({ type: 'queueDraftReference', sessionId: shownTab, reference: { pasteId: requestId } });
+      if (!send('ui/pasteFiles', { sessionId: shownTab, requestId })) dispatch({ type: 'host', batch: [{ at: Date.now(),
+        msg: { type: 'ui/pasteFilesResult', payload: { sessionId: shownTab, requestId, files: [], error: t('error.hostUnavailable') } } }] });
+    }
+  };
   const mentionTargets = useMemo(() => {
     if (!mention) return [];
     const query = mention.query.toLocaleLowerCase();
@@ -620,7 +705,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   // container-only width changes and hidden→shown transitions refit even when every prop is unchanged.
   const fitInput = useCallback(() => {
     const el = inputRef.current;
-    if (!el) return;
+    if (!(el instanceof HTMLTextAreaElement)) return; // The rich editor sizes to its inline contents in CSS.
     el.style.height = 'auto';
     // An empty field stays one line: a narrow field would otherwise grow to fit the wrapped placeholder.
     if (!el.value) return;
@@ -630,11 +715,11 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
 
   useLayoutEffect(() => {
     fitInput();
-  }, [draft.text, switchingDraft?.text, fitInput]);
+  }, [shownDraft.text, fitInput]);
 
   useEffect(() => {
     const el = inputRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
+    if (!(el instanceof HTMLTextAreaElement) || typeof ResizeObserver === 'undefined') return;
     const seen = { width: 0, raf: 0 };
     const schedule = (width: number): void => {
       // Schedule one rAF per width change, and only for a laid-out (nonzero-width) box: while hidden
@@ -650,7 +735,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     });
     observer.observe(el);
     return () => { observer.disconnect(); if (seen.raf !== 0) { window.cancelAnimationFrame(seen.raf); seen.raf = 0; } };
-  }, [fitInput]);
+  }, [fitInput, rich, shownTab]);
   useEffect(() => { fitInput(); }, [fitInput, connected, requestPending]);
 
   // The basket opens above the whole composer: its height is the room above it (a tall input or many attachments leave less), up to the
@@ -671,47 +756,27 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     return () => window.removeEventListener('resize', apply);
   }, [basketOpen, draft.text, draft.attachments.length]);
 
-  // The code editor's POMP menu (composer/prefill): files into the basket, editor context on, the text into an empty input. A text to
-  // send (POMP에게 질문 › 채팅으로 질문, explain/review/fix) is its own message to POMP at once, with the editor context and the basket's
-  // checked files, queued behind a running reply; the draft and its target stay as they are. Only when the chat cannot take a message
-  // now (a request card, a new conversation starting, no connection) does it wait in the input instead.
-  const autoSend = useRef<string | null>(null);
-  const prefillSeq = prefill?.seq;
+  // An editor command is independent of the typed draft and its one-message recipient. Only a refused
+  // send is appended for the user to review and submit; it must never retry in another conversation.
+  const consumedPrefill = useRef<ComposerPrefill | undefined>(undefined);
   useEffect(() => {
-    if (!prefill) return;
-    const { payload } = prefill;
-    autoSend.current = null;
-    deferredMain.current = null;
-    if (payload.requestFiles?.length) {
-      dispatch({ type: 'requestFilesSet', files: payload.requestFiles });
-      window.requestAnimationFrame(() => inputRef.current?.focus());
-      return;
+    if (!prefill || consumedPrefill.current === prefill || !active || newSessionPending || ime.current || draft.composing || !sessionId
+      || prefill.sessionId !== sessionId || composerTab !== sessionId) return;
+    consumedPrefill.current = prefill;
+    if (!requestPending) inputRef.current?.focus({ preventScroll: true });
+    // Naming the tab's own partner continues this conversation; only a different recipient is a relay.
+    const named = prefill.target;
+    const own = named && partnerTab && named.kind === partnerTab.kind && (named.kind === 'team'
+      ? named.id.toLowerCase() === partnerTab.id.toLowerCase() : named.id === partnerTab.id);
+    const target = own ? undefined : named;
+    let sent = false;
+    if (!prefill.requestFiles?.length && prefill.text && prefill.send && connected) {
+      const files = prefill.files?.length ? addAttachments(draft, prefill.files).attachments : draft.attachments;
+      sent = onSend(prefill.text, files, false, target ?? null, true, prefill.includeEditorContext || includeEditorContext, undefined, sessionId).ok;
     }
-    if (payload.includeEditorContext || payload.send) dispatch({ type: 'requestFilesSet', files: [] });
-    if (payload.files?.length) dispatch({ type: 'attachmentsAdd', files: payload.files });
-    if (payload.text && payload.send && connected && !newSessionPending) {
-      const files = [...draft.attachments, ...(payload.files ?? [])].filter((file, index, all) => all.findIndex(other => other.fullPath === file.fullPath) === index);
-      const result = onSend(payload.text, files, false, MAIN_TARGET, true, payload.includeEditorContext || includeEditorContext, true);
-      if (result.ok) return;
-    }
-    if (payload.includeEditorContext && !includeEditorContext) onIncludeEditorContextChange(true);
-    // The editor menu's "show all": the native send-target picker opens once its conversation is shown.
-    if (payload.pickTarget) { setBasketOpen(false); window.requestAnimationFrame(() => window.requestAnimationFrame(() => setTargetOpen(true))); }
-    if (payload.text) {
-      const empty = draft.text.trim().length === 0;
-      const next = empty ? payload.text : `${draft.text.replace(/\s+$/u, '')}\n\n${payload.text}`;
-      dispatch({ type: 'composerEdit', text: next, caret: next.length, selectionEnd: next.length });
-      if (empty && payload.send) autoSend.current = next;
-      if (payload.send) deferredMain.current = payload.text;
-    }
-    window.requestAnimationFrame(() => inputRef.current?.focus());
-  }, [prefillSeq]); // only a new request, not a re-render
-  useEffect(() => {
-    const pending = autoSend.current;
-    if (pending === null || draft.text !== pending || (prefill?.payload.includeEditorContext && !includeEditorContext)) return;
-    autoSend.current = null;
-    if (canSend && !busy) submit(MAIN_TARGET);
-  });
+    dispatch({ type: 'consumeEditorPrefill', payload: prefill, sent, target });
+    if (!sent && !prefill.requestFiles?.length && prefill.pickTarget) { setBasketOpen(false); setTargetOpen(true); }
+  }, [prefill, active, newSessionPending, sessionId, composerTab, connected, requestPending, draft, partnerTab?.kind, partnerTab?.id, includeEditorContext, onSend, dispatch, inputRef]);
 
   /** A slash command's refusal: a warning in the chat (with the command's syntax when an argument is missing); the typed command stays in the input. */
   const refuseCommand = (reason: string, usage?: MessageKey): void => {
@@ -724,11 +789,14 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   };
   const computerNotice = useCallback((message: string) => dispatch({ type: 'localNotice', level: 'warning', message }), [dispatch]);
 
-  const submit = (override?: SendTarget): void => {
-    if (!canSend || imeValue.current !== null) return;
+  const submit = (): void => {
+    if (!canSend || ime.current) return;
     setTargetLost(null);
-    const command = /^\/([^\s]+)(?:\s+([\s\S]*))?$/u.exec(text);
-    if (rejection) { if (command) commandFailed(rejection); else setFailure(rejection); inputRef.current?.focus(); return; }
+    const wire = draft.references?.length ? expandReferenceDraft(draft) : text;
+    const commandText = wire.trim();
+    const command = /^\/([^\s]+)(?:\s+([\s\S]*))?$/u.exec(commandText);
+    const refused = draft.references?.length ? checkSize(wire, wire) : rejection;
+    if (refused) { if (command) commandFailed(refused); else setFailure(refused); inputRef.current?.focus(); return; }
     // Alternate spellings are page commands too, not slash text for the engine's queue.
     const typed = command ? (Object.hasOwn(COMMAND_ALIASES, command[1]!) ? COMMAND_ALIASES[command[1]!] : command[1]!) : undefined;
     if (scoped && (typed === 'btw' || typed === 'goal')) {
@@ -758,7 +826,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
         const rest = command[2]?.trim() ?? '';
         if (name === 'steer' && !rest && (scoped || draft.attachments.length === 0)) { refuseCommand(t('steer.empty'), 'slash.args.steer'); return; }
         setTargetError(null);
-        result = name === 'steer' ? onSteer?.(rest, draft.attachments, draft.requestFiles) ?? { ok: false, reason: 'hostUnavailable' } : onCommand(name, rest);
+        result = name === 'steer' ? onSteer?.(rest, basketFiles, draft.requestFiles) ?? { ok: false, reason: 'hostUnavailable' } : onCommand(name, rest);
       }
       else if (name === 'agent' || name === 'team') {
         const args = /^(\S+)(?:\s+([\s\S]*))?$/u.exec(command[2]?.trim() ?? '');
@@ -771,31 +839,28 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
         // A name alone switches the conversation partner (a tab); with a message it is a one-message target.
         if (!args?.[2]?.trim() && onOpenPartner && target.kind !== 'instance') { onOpenPartner(target); result = { ok: true }; }
         // The tab's own partner is this conversation already: the message goes to it as usual, not relayed to a second tab of it.
-        else if (partnerTab && args?.[2]?.trim() && target.kind === partnerTab.kind && target.id.toLowerCase() === partnerTab.id.toLowerCase()) result = onSend(args[2].trim(), draft.attachments, true, null, false, undefined, false, draft.requestFiles);
-        else { onSelectTarget(target); result = args?.[2]?.trim() ? onSend(args[2].trim(), draft.attachments, true, target, false, undefined, false, draft.requestFiles) : { ok: true }; }
+        else if (partnerTab && args?.[2]?.trim() && target.kind === partnerTab.kind && target.id.toLowerCase() === partnerTab.id.toLowerCase()) result = onSend(args[2].trim(), basketFiles, true, null, false, undefined, draft.requestFiles);
+        else { onSelectTarget(target); result = args?.[2]?.trim() ? onSend(args[2].trim(), basketFiles, true, target, false, undefined, draft.requestFiles) : { ok: true }; }
       }
       else result = onCommand(name, command[2]?.trim() ?? '');
       setFailure(null);
       if (!result.ok) commandFailed(result);
-      if (result.ok) recalled.current = null;
+      if (result.ok) { recalled.current = null; resetEditor.current = true; }
       if (result.ok) dispatch({ type: 'composerEdit', text: '', caret: 0, selectionEnd: 0 });
     } else {
       // A slash command takes the basket's checked files when it hands its text to the model; any other command leaves the basket for the next message.
       const keepBasket = !scoped && command !== null && !slashTakesReferences(text, commands);
-      const destination = override ?? (mainPending ? MAIN_TARGET : undefined);
-      const result = onSend(text, keepBasket ? [] : draft.attachments, !keepBasket, destination, false, undefined, destination?.kind === 'main', draft.requestFiles);
-      // A slash command's failure is told in the chat; a message that waits for the switch to the Default (POMP) tab is not a failure.
-      if (!result.ok && command && !(result.reason === 'busy' && destination?.kind === 'main')) { setFailure(null); commandFailed(result); }
+      const result = onSend(wire, keepBasket ? [] : basketFiles, !keepBasket, undefined, false, undefined, draft.requestFiles);
+      if (!result.ok && command) { setFailure(null); commandFailed(result); }
       else setFailure(result.ok ? null : result);
-      if (result.ok) recalled.current = null;
-      if (result.ok) deferredMain.current = null;
+      if (result.ok) { recalled.current = null; resetEditor.current = true; }
       if (result.ok && keepBasket) dispatch({ type: 'composerEdit', text: '', caret: 0, selectionEnd: 0 });
     }
     if (!(command && typed === 'permissions')) inputRef.current?.focus();
   };
 
   const choose = (file: WorkspaceFile): void => {
-    if (imeValue.current !== null || !connected || !draft.mention) return;
+    if (ime.current || !connected || !draft.mention) return;
     const caret = draft.mention.start + mentionSelectionToken(file).length + (draft.text.slice(draft.mention.end).startsWith(' ') ? 0 : 1);
     dispatch({ type: 'mentionSelect', file });
     setFailure(null);
@@ -811,7 +876,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   };
 
   const chooseTargetMention = (target: SendTarget): void => {
-    if (imeValue.current !== null || !connected || !draft.mention) return;
+    if (ime.current || !connected || !draft.mention) return;
     const range = draft.mention;
     const value = draft.text.slice(0, range.start) + draft.text.slice(range.end);
     onSelectTarget(target); setTargetError(null); setTargetLost(null);
@@ -821,7 +886,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   };
 
   const chooseSlash = (item: SlashMatch): void => {
-    if (imeValue.current !== null || draft.composing) return;
+    if (ime.current || draft.composing) return;
     // Typed "/…" completion replaces the token up to the caret and the rest of that token. The toolbar list never wipes the draft: a leading
     // command token (not a path like /usr/bin) is replaced by the choice, any other text keeps going after the inserted command.
     const lead = helpOpen ? /^\/[^\s/]*(?=\s|$)/u.exec(draft.text)?.[0] : undefined;
@@ -834,13 +899,16 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
 
   // The prompts sent before, newest last: ↑ in an empty input brings back the newest, ↑/↓ on a prompt brought back unchanged step
   // through them, and ↓ past the newest empties the input again. A prompt being written is never replaced.
-  const recalled = useRef<{ index: number; text: string } | null>(null);
+  const recalled = useRef<{ index: number; draft: ReferenceDraft; tab: string } | null>(null);
   const recall = (by: -1 | 1): boolean => {
     const entries = promptHistory(workspaceKey ?? '');
-    const browsing = recalled.current && recalled.current.text === draft.text ? recalled.current.index : null;
-    const put = (value: string, index: number | null): void => {
-      recalled.current = index === null ? null : { index, text: value };
-      dispatch({ type: 'composerEdit', text: value, caret: value.length, selectionEnd: value.length });
+    const last = recalled.current;
+    const browsing = last?.tab === composerTab && last.draft.text === draft.text && last.draft.references === draft.references ? last.index : null;
+    const put = (wire: string, index: number | null): void => {
+      const restored = restoreReferenceDraft(wire);
+      const value = restored.text;
+      recalled.current = index === null ? null : { index, draft: restored, tab: composerTab };
+      dispatch({ type: 'composerReplace', draft: restored, caret: value.length });
       dispatch({ type: 'mentionDismiss' });
       if (value.startsWith('/')) setSlashDismissed(value);
       setCaret({ start: value.length, end: value.length });
@@ -861,22 +929,16 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   };
 
   // With "Enter" the key sends (Shift+Enter breaks the line, Ctrl+Enter sends too); with "Ctrl+Enter" only that sends and Enter breaks the line.
-  const isSendKey = (event: KeyboardEvent<HTMLTextAreaElement>): boolean => event.key === 'Enter' && !event.shiftKey && (shortcuts.send !== 'Ctrl+Enter' || event.ctrlKey);
-  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
+  const isSendKey = (event: KeyboardEvent<ComposerInputElement>): boolean => event.key === 'Enter' && !event.shiftKey && (shortcuts.send !== 'Ctrl+Enter' || event.ctrlKey);
+  const onKeyDown = (event: KeyboardEvent<ComposerInputElement>): void => {
+    if (event.target instanceof Element && event.target.closest('button')) return; // Activating an attachment's remove button is not Send.
+    // A candidate-confirmation Enter belongs to the IME, not to Send (including after compositionend).
+    if (ime.current || draft.composing || event.nativeEvent.isComposing || event.keyCode === 229) { discardPrediction(); return; }
     if (dictating) {
       // The input is read-only while a capture runs: Esc or the send key ends the capture. Its text stays and nothing is sent.
       if (event.key === 'Escape' || isSendKey(event)) { event.preventDefault(); send('dictation/set', { requestId: newId(), on: false }); }
       return;
     }
-    const native = event.nativeEvent;
-    // A real key code while the browser still composes is a key the IME passed through ahead of its commit (see passedThrough).
-    if (event.key === 'Enter' && event.keyCode !== 229 && native.isComposing) {
-      event.preventDefault();
-      heldEnter.current = { key: event.key, code: event.code, shiftKey: event.shiftKey, ctrlKey: event.ctrlKey, altKey: event.altKey, metaKey: event.metaKey };
-      return;
-    }
-    // React/native composition and the legacy IME keyCode must all be checked before handling popup or send keys.
-    if (imeValue.current !== null || draft.composing || native.isComposing || event.keyCode === 229) { discardPrediction(); return; }
     // A word completion takes Tab before a sentence prediction; Esc clears both.
     if (word && !slash && !mention) {
       if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
@@ -915,9 +977,10 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); discardPrediction(); return; }
     }
     if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown', 'Tab', 'Escape', 'Enter'].includes(event.key)) discardPrediction();
+    const menuArrow = !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp');
     if (slash) {
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setSlashDismissed(draft.text); setHelpOpen(false); return; }
-      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (menuArrow) {
         event.preventDefault(); if (slash.length) setSlashSelected((slashIndex + (event.key === 'ArrowDown' ? 1 : -1) + slash.length) % slash.length); return;
       }
       if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey && slash.length > 0) { event.preventDefault(); chooseSlash(slash[slashIndex]!); return; }
@@ -926,7 +989,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     }
     if (mention) {
       if (event.key === 'Escape') { event.preventDefault(); dispatch({ type: 'mentionDismiss' }); return; }
-      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (menuArrow) {
         event.preventDefault(); dispatch({ type: 'mentionMove', offset: event.key === 'ArrowDown' ? 1 : -1, count: mentionCount }); return;
       }
       if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey) {
@@ -957,7 +1020,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   };
 
   const pickFiles = (): void => {
-    if (!connected || draft.pickerRequestId || imeValue.current !== null) return;
+    if (!connected || draft.pickerRequestId || ime.current) return;
     const requestId = newId();
     dispatch({ type: 'pickerRequested', requestId });
     if (!send('workspace/pickFiles', { requestId })) dispatch({ type: 'workspaceFailed', requestId, message: t('composer.filesFailed') });
@@ -965,12 +1028,12 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
 
   const insertMention = (): void => {
     const el = inputRef.current;
-    if (!el || !connected || imeValue.current !== null) return;
+    if (!el || !connected || ime.current) return;
     const start = el.selectionStart;
     const prefix = start > 0 && !/[\s([{]/u.test(draft.text[start - 1]!) ? ' ' : '';
     const value = draft.text.slice(0, start) + prefix + '@' + draft.text.slice(el.selectionEnd);
     const caret = start + prefix.length + 1;
-    dispatch({ type: 'composerEdit', text: value, caret, selectionEnd: caret });
+    dispatch({ type: 'composerEdit', text: value, caret, selectionEnd: caret, previous: { start, end: el.selectionEnd } });
     window.requestAnimationFrame(() => { el.focus(); el.setSelectionRange(caret, caret); });
   };
 
@@ -995,15 +1058,51 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     ...(hiddenControls.length > 0 ? [{ id: 'show-all', label: t('composerControl.showAll'), testId: 'composer-control-show-all', onSelect: showAllComposerControls }] : []),
   ]);
 
+  // Preview and confirmed views share these handlers and the same editor for the same draft.
+  const recordInput = (el: ComposerInputElement, previous?: SelectionRange) => {
+    const edit = fieldInput(el, shownDraft, previous);
+    if (switchingDraft) {
+      if (shownTab !== undefined) dispatch({ type: 'editTabDraft', sessionId: shownTab, ...edit });
+    } else dispatch({ type: 'composerInput', ...edit });
+    setCaret({ start: edit.caret, end: edit.selectionEnd });
+  };
+  const onInput = (event: FormEvent<ComposerInputElement>) => {
+    const el = event.currentTarget;
+    discardPrediction();
+    // A character passed through before a late commit (space/punctuation) stays after the syllable.
+    if (ime.current && (event.nativeEvent as InputEvent).inputType === 'insertText') ime.current.trailing = el.value.length - el.selectionEnd;
+    recordInput(el, previousSelection());
+    setHelpOpen(false);
+    if (failure) setFailure(null);
+    if (targetError) setTargetError(null);
+  };
+  const onCompositionStart = () => {
+    if (shownTab === undefined) return;
+    discardPrediction();
+    ime.current = { owner: shownTab, rich, trailing: null };
+    dispatch({ type: 'composerComposition', sessionId: shownTab, composing: true });
+  };
+  const onCompositionEnd = (event: CompositionEvent<ComposerInputElement>) => {
+    const current = ime.current, el = event.currentTarget;
+    if (!current || current.owner !== shownTab) return;
+    if (current.trailing !== null && el.selectionStart === el.selectionEnd) {
+      const at = Math.max(0, el.value.length - current.trailing);
+      if (el.selectionEnd !== at) el.setSelectionRange(at, at);
+    }
+    recordInput(el);
+    endComposition();
+    if (!switchingDraft) dispatch({ type: 'composerCaret', caret: el.selectionStart, selectionEnd: el.selectionEnd });
+  };
+
   // Keep the same keyed field and textarea across confirmation, so typing/focus survives the handover.
   // None of the replay's cards, old pickers, or session-scoped keyboard handlers are actionable here.
   if (switchingDraft) return <div className="composer">
     <div key="field" className="composer-field">
       <div key="input" className="composer-input-shell">
-        <textarea ref={inputRef} className="composer-input" data-testid="composer-input" data-pomp-composer="" rows={1}
-          value={switchingDraft.text} readOnly={!switchingDraft.sessionId} aria-label={t('composer.input')} placeholder={t('composer.placeholderNewSession')}
-          onChange={event => { if (switchingDraft.sessionId) dispatch({ type: 'editTabDraft', sessionId: switchingDraft.sessionId, text: event.currentTarget.value }); }}
-          onKeyDown={event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing && !event.shiftKey) event.preventDefault(); }} />
+        <ComposerField inputRef={inputRef} className="composer-input" data-testid="composer-input" data-pomp-composer=""
+          editorKey={editorKey} rich={rich} composing={composing} draft={shownDraft} readOnly={!shownTab} aria-label={t('composer.input')} placeholder={t('composer.placeholderNewSession')}
+          onPaste={onPaste} onInput={onInput} onCompositionStart={onCompositionStart} onCompositionEnd={onCompositionEnd} onBlur={endComposition}
+          onKeyDown={event => { if (event.key === 'Enter' && !ime.current && !event.nativeEvent.isComposing && event.keyCode !== 229 && !event.shiftKey) event.preventDefault(); }} />
       </div>
       <div className="composer-send"><button type="button" className="btn primary composer-send-btn" disabled data-testid="send" aria-label={t('composer.send')}><Icon name="arrowUp" size={14} /></button></div>
     </div>
@@ -1017,13 +1116,13 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
         if (event.defaultPrevented) markMenuHandled(event.nativeEvent);
       }}
       onKeyDown={event => {
-        if (event.target instanceof Element && event.target.closest(`${COMPOSER_POPUPS}, input, textarea`)) return;
+        if (event.target instanceof Element && event.target.closest(`${COMPOSER_POPUPS}, input, textarea, [contenteditable="true"]`)) return;
         controlsMenu.onKeyDown(event);
       }}
       onCompositionStartCapture={() => { basketComposing.current = true; }}
       onCompositionEndCapture={() => { basketComposing.current = false; }}
       onKeyDownCapture={event => {
-        if (!basketOpen || event.key !== 'Escape' || imeValue.current !== null || draft.composing || basketComposing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+        if (!basketOpen || event.key !== 'Escape' || ime.current || draft.composing || basketComposing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
         // Innermost popup first: an open mention/slash list, the target picker or another picker closes before the basket does.
         const innerPopup = event.target instanceof Element && !basketPop.current?.contains(event.target) && !!event.target.closest('.picker-pop, [role="listbox"]');
         if (mention || (slash && slash.length > 0) || targetOpen || innerPopup) return;
@@ -1049,7 +1148,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
                 setBasketOpen(!basketOpen);
               }}><Icon name="paperclip" size={12} /><span className="context-count-value">{basketCount}</span></button>
             <div ref={basketPop} className="context-popover" data-testid="context-popover" hidden={!basketOpen} tabIndex={-1}>
-              <ContextBasket visible={basketOpen} files={draft.attachments} requestFiles={requestPaths} text={draft.text} dispatch={dispatch} locale={locale} workspaceKey={workspaceKey} sessionId={sessionId} model={model} connected={connected} disabled={settingsLocked || draft.composing} />
+              <ContextBasket visible={basketOpen} files={draft.attachments} requestFiles={requestPaths} dispatch={dispatch} locale={locale} workspaceKey={workspaceKey} sessionId={sessionId} model={model} connected={connected} disabled={settingsLocked || draft.composing} />
             </div>
           </div>
           <LiveEditorControls state={editorFollow} disabled={!active || newSessionPending || draft.composing} shortcuts={shortcuts} inputRef={inputRef} t={t} />
@@ -1109,61 +1208,27 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
           </div>
         )}
         <div key="input" className="composer-input-shell">
-        <textarea ref={inputRef} className="composer-input" data-testid="composer-input" data-pomp-composer="" rows={1} spellCheck={false} autoComplete="off" readOnly={dictating}
-          value={draft.text} disabled={!connected} placeholder={placeholder} aria-label={t('composer.input')} aria-invalid={failureMessage !== null}
+        <ComposerField inputRef={inputRef} className="composer-input" data-testid="composer-input" data-pomp-composer="" spellCheck={false} readOnly={dictating}
+          editorKey={editorKey} rich={rich} composing={composing} draft={draft} hint={word ? { text: word.rest, at: word.at, testId: 'composer-word-ghost' } : prediction ? { text: prediction, at: draft.text.length } : undefined}
+          disabled={!connected} placeholder={placeholder} aria-label={t('composer.input')} aria-invalid={failureMessage !== null}
           aria-describedby={failureMessage !== null ? noticeId : undefined}
           role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded={slash !== null || mention !== null} aria-controls={slash ? slashId : mention ? popupId : undefined}
           aria-activedescendant={slash?.length ? `${slashId}-${slashIndex}` : mentionCount > 0 ? `${popupId}-${mentionIndex}` : undefined}
           onFocus={() => setInputFocused(true)} onPointerDown={discardPrediction}
-          onPaste={event => {
-            // Files or an image (no plain text): only the host can read their paths, so it takes them from the clipboard into the basket.
-            const data = event.clipboardData;
-            if (data.types.includes('text/plain') || !(data.files.length > 0 || data.types.includes('Files'))) return;
-            event.preventDefault();
-            send('ui/pasteFiles', {});
-          }}
-          onChange={(event) => {
-            discardPrediction();
-            const el = event.currentTarget;
-            if (imeValue.current !== null) {
-              imeValue.current = el.value;
-              if ((event.nativeEvent as InputEvent).inputType === 'insertText') passedThrough.current = el.value.length - el.selectionEnd;
-            }
-            setCaret({ start: el.selectionStart, end: el.selectionEnd }); setHelpOpen(false);
-            dispatch({ type: 'composerEdit', text: el.value, caret: el.selectionStart, selectionEnd: el.selectionEnd });
-            if (failure) setFailure(null);
-            if (targetError) setTargetError(null);
-          }}
+          onPaste={onPaste} onInput={onInput} onCompositionStart={onCompositionStart} onCompositionEnd={onCompositionEnd}
           onSelect={(event) => {
             const el = event.currentTarget;
             if (el.selectionStart !== caret.start || el.selectionEnd !== caret.end) discardPrediction();
-            if (imeValue.current === null && document.activeElement === el) { setCaret({ start: el.selectionStart, end: el.selectionEnd }); dispatch({ type: 'composerCaret', caret: el.selectionStart, selectionEnd: el.selectionEnd }); }
-          }}
-          onCompositionStart={event => {
-            discardPrediction(); imeValue.current = event.currentTarget.value;
-            passedThrough.current = null; heldEnter.current = null;
-            dispatch({ type: 'composerComposition', composing: true });
-          }}
-          onCompositionEnd={(event) => {
-            const enter = heldEnter.current; const through = passedThrough.current;
-            endComposition();
-            const el = event.currentTarget;
-            if (through !== null) { const at = Math.max(0, el.value.length - through); el.setSelectionRange(at, at); }
-            setCaret({ start: el.selectionStart, end: el.selectionEnd });
-            dispatch({ type: 'composerEdit', text: el.value, caret: el.selectionStart, selectionEnd: el.selectionEnd });
-            // After this event's render, so the held Enter acts on the committed text like any Enter.
-            if (enter) window.setTimeout(() => replayEnter(el, enter), 0);
+            if (!ime.current && document.activeElement === el) { setCaret({ start: el.selectionStart, end: el.selectionEnd }); dispatch({ type: 'composerCaret', caret: el.selectionStart, selectionEnd: el.selectionEnd }); }
           }}
           onBlur={event => {
             discardPrediction(); setInputFocused(false);
-            if (imeValue.current !== null) endComposition();
+            endComposition();
             const el = event.currentTarget; setCaret({ start: el.selectionStart, end: el.selectionEnd });
             if (latest.current.mention) dispatch({ type: 'mentionDismiss' });
             // Options and the "/" button keep the focus (preventDefault on mousedown), so a blur means "clicked elsewhere".
             if (slash) { setHelpOpen(false); setSlashDismissed(draft.text); }
           }} onKeyDown={onKeyDown} />
-        {word ? <ComposerGhost inputRef={inputRef} text={draft.text.slice(0, word.at)} prediction={word.rest} testId="composer-word-ghost" />
-          : prediction && <ComposerGhost inputRef={inputRef} text={draft.text} prediction={prediction} />}
         </div>
         {/* Send (Enter) sits next to the text it sends; Stop joins it while a reply runs, and the microphone dictates into that text. */}
         <div className="composer-send">

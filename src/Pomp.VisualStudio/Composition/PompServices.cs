@@ -20,6 +20,16 @@ using Task = System.Threading.Tasks.Task;
 
 namespace Pomp.VisualStudio.Composition
 {
+    /// <summary>A menu invocation can outlive either a tab switch or an idle New Conversation that reuses the same child.</summary>
+    internal readonly struct EditorChatSelection
+    {
+        internal EditorChatSelection(PompSession session) { Session = session; Id = session.EditorSessionContext.SessionId; }
+        internal PompSession Session { get; }
+        internal string Id { get; }
+        internal bool IsSelected(PompServices services) => PompServices.Current == services &&
+            ReferenceEquals(services.ActiveSession, Session) && Session.EditorSessionContext.SessionId == Id;
+    }
+
     /// <summary>
     /// Composition root of the Visual Studio layer: owns the logger, settings, host environment, adapters and the
     /// conversation host. The host owns one session per open conversation and follows solution changes; only changes

@@ -49,16 +49,22 @@ function eventKey(event: KeyboardEvent): string {
   return /^[a-z]$/i.test(key) ? key.toUpperCase() : key === 'Esc' ? 'Escape' : key;
 }
 
+/** Some keydowns arrive without 229/isComposing while the focused editor still owns a preedit range. */
+export function imeOwnsKey(event: KeyboardEvent): boolean {
+  return event.isComposing || event.keyCode === 229 || event.key === 'Process' || event.key === 'Dead'
+    || (typeof Element !== 'undefined' && event.target instanceof Element && !!event.target.closest('[data-pomp-composing]'));
+}
+
 /**
  * True when the key event is exactly this chord: the same Ctrl/Alt/Shift set, no Meta, not AltGraph (it types characters on many layouts),
  * not a repeat and not during IME composition.
  */
 export function matchesShortcut(event: KeyboardEvent, text: string | undefined): boolean {
   const chord = parseChord(text);
-  if (!chord || event.repeat || event.isComposing || event.keyCode === 229 || event.metaKey) return false;
+  if (!chord || event.repeat || event.metaKey) return false;
   if (typeof event.getModifierState === 'function' && event.getModifierState('AltGraph')) return false;
   if (event.ctrlKey !== chord.ctrl || event.altKey !== chord.alt || event.shiftKey !== chord.shift) return false;
-  return eventKey(event) === chord.key;
+  return eventKey(event) === chord.key && !imeOwnsKey(event);
 }
 
 /** A chord that can be a page shortcut: Ctrl or Alt is held, or the key is F1–F12. A bare key or Shift+key types into the fields. */
@@ -71,13 +77,13 @@ export const isPageChord = (chord: Chord | null): chord is Chord => chord !== nu
  * of a field) or Alt+F4 (closes Visual Studio). Mirror of the host's VsGlobalKeys.IsForwarded.
  */
 export function vsKeyChord(event: KeyboardEvent): string | null {
-  if (event.repeat || event.isComposing || event.keyCode === 229 || event.metaKey) return null;
+  if (event.repeat || event.metaKey) return null;
   if (typeof event.getModifierState === 'function' && event.getModifierState('AltGraph')) return null;
   const code = event.code ?? '';
   const key = /^F([1-9]|1[0-2])$/.test(code) ? code
     : code === 'Pause' || event.key === 'Pause' || event.key === 'Cancel' ? 'Break'
       : code === 'KeyB' && event.ctrlKey && event.shiftKey && !event.altKey ? 'B' : null;
-  if (key === null) return null;
+  if (key === null || imeOwnsKey(event)) return null;
   const chord = [event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift', key].filter(Boolean).join('+');
   return chord === 'F12' || chord === 'Shift+F10' || chord === 'Alt+F4' ? null : chord;
 }

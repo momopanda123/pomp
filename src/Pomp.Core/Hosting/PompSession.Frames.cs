@@ -126,7 +126,8 @@ namespace Pomp.Hosting
                         var noticeText = frame.Json.GetString("message") ?? string.Empty;
                         if (IsEngineHousekeepingNotice(noticeLevel, noticeText))
                         {
-                            // e.g. "xd://: mounted installed_skills, run_terminal" when omp maps the host tools at start-up.
+                            // e.g. "Tool commands: added installed_skills, run_terminal" when the mounted tool commands change
+                            // (omp 19 sends it only with its tool-command notices switched on).
                             _logger.Debug("omp notice: " + noticeText);
                             break;
                         }
@@ -998,6 +999,8 @@ namespace Pomp.Hosting
                     WorkingDirectory = string.IsNullOrEmpty(_workingDirectory) ? null : _workingDirectory,
                     FastMode = fastMode,
                 };
+                // A request parked before the first launch belongs to the first confirmed conversation, not a later idle "+" in this child.
+                if (confirmSession && _pendingPrefill != null && _pendingPrefill.SessionId == null) _pendingPrefill.SessionId = updated.SessionId;
                 if (_info.SessionId != updated.SessionId) InvalidateInlineSessionLocked();
                 planChanged = _info.SessionId != updated.SessionId || _info.SessionName != updated.SessionName ||
                     _info.PlanRevision != updated.PlanRevision || _info.IsStreaming != updated.IsStreaming ||
@@ -1300,11 +1303,11 @@ namespace Pomp.Hosting
             text.IndexOf('\u001B') < 0 ? text : TerminalEscape.Replace(text, string.Empty);
 
         /// <summary>
-        /// Informational notices about omp's own plumbing (URI-scheme mounts of the host tools at start-up) that mean nothing to
-        /// the user; they go to the log. Warnings and errors are always shown.
+        /// Informational notices about omp's own plumbing (omp 19: which tool commands were mounted or unmounted) that mean nothing
+        /// to the user; they go to the log. Warnings and errors are always shown.
         /// </summary>
         internal static bool IsEngineHousekeepingNotice(string level, string message) =>
-            level == "info" && System.Text.RegularExpressions.Regex.IsMatch(message, @"\A[a-z][a-z0-9+.-]{0,31}://: (?:unmounted|mounted|mounting|unmounting) ", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+            level == "info" && System.Text.RegularExpressions.Regex.IsMatch(message, @"\ATool commands: (?:added|removed) ", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
         private static string NormalizeLevel(string? level)
         {
@@ -1448,9 +1451,7 @@ namespace Pomp.Hosting
                 // A dialog we cannot show would leave omp waiting: answer it as cancelled.
                 _logger.Warn("Malformed extension_ui_request frame: " + ex.Message);
                 var id = frame.Json.GetString("id");
-                var method = frame.Json.GetString("method");
-                if (!string.IsNullOrEmpty(id)
-                    && (method == OmpUiMethods.Select || method == OmpUiMethods.Confirm || method == OmpUiMethods.Input || method == OmpUiMethods.Editor))
+                if (!string.IsNullOrEmpty(id) && ExpectsUiAnswer(frame.Json.GetString("method")))
                 {
                     SendFrameQuietlyAsync(OmpCommands.ExtensionUiCancelled(id!), origin).Forget(_logger, "extension_ui_response");
                 }
@@ -1486,6 +1487,14 @@ namespace Pomp.Hosting
                     }
 
                     break;
+                case OmpUiMethods.Form:
+                    if (origin != null && origin.IsClosed)
+                    {
+                        return;
+                    }
+
+                    HandleDialogAsync(request, frame.Json, origin).Forget(_logger, "omp dialog '" + request.Method + "'");
+                    break;
                 case OmpUiMethods.Cancel:
                     CancelOmpRequest(frame.Json.GetString("targetId"), origin);
                     break;
@@ -1495,11 +1504,48 @@ namespace Pomp.Hosting
                     PostNotice(NormalizeLevel(frame.Json.GetString("notifyType")), request.Message ?? string.Empty);
                     break;
                 default:
+                    if (ExpectsUiAnswer(request.Method))
+                    {
+                        // A dialog kind this host cannot show (omp's "ask", or one a later engine adds): omp waits for an answer, so
+                        // it gets the one every dialog accepts. Answering a request that expected none is harmless (omp drops it).
+                        _logger.Warn("Cancelling the omp UI request '" + request.Method + "': this host has no dialog for it.");
+                        if (!string.IsNullOrEmpty(request.Id) && (origin == null || !origin.IsClosed))
+                        {
+                            SendFrameQuietlyAsync(OmpCommands.ExtensionUiCancelled(request.Id), origin).Forget(_logger, "extension_ui_response");
+                        }
+
+                        break;
+                    }
+
                     // setStatus, setWidget, setTitle, set_editor_text, open_url: presentation only, no place for them in the chat UI.
                     _logger.Debug("Ignoring the omp UI method '" + request.Method + "'.");
                     break;
             }
         }
+
+        /// <summary>
+        /// False only for the methods omp documents as fire-and-forget (presentation updates, <c>open_url</c>, its own <c>cancel</c>):
+        /// every other method, known to this host or not, is a dialog omp waits on.
+        /// </summary>
+        internal static bool ExpectsUiAnswer(string? method)
+        {
+            switch (method)
+            {
+                case OmpUiMethods.Cancel:
+                case OmpUiMethods.Notify:
+                case OmpUiMethods.SetStatus:
+                case OmpUiMethods.SetWidget:
+                case OmpUiMethods.SetTitle:
+                case OmpUiMethods.SetEditorText:
+                case OmpUiMethods.OpenUrl:
+                    return false;
+                default:
+                    return true;
+            }
+        }
+
+        private string? ApprovalBlock(PermissionKind kind) =>
+            WorkspaceSwitchBlock() ?? Pomp.Features.ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, kind) ?? _composerWorkflow?.CheckApproval(kind);
 
         /// <summary>omp's tool-approval prompt: ask the gate (which may answer from its rules) and reply Approve/Deny.</summary>
         private async Task HandleApprovalAsync(ExtensionUiRequestFrame request, PermissionRequest permission, Pomp.Bridge.OmpConnection? origin)
@@ -1510,10 +1556,13 @@ namespace Pomp.Hosting
                 PermissionResponse response;
                 try
                 {
-                    var workflowBlock = WorkspaceSwitchBlock() ?? Pomp.Features.ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, permission.Kind) ?? _composerWorkflow?.CheckApproval(permission.Kind);
-                    response = workflowBlock == null ? await _gate.RequestAsync(permission, cts.Token).ConfigureAwait(false) : PermissionResponse.DeniedBySystem(workflowBlock);
-                    workflowBlock = WorkspaceSwitchBlock() ?? Pomp.Features.ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, permission.Kind) ?? _composerWorkflow?.CheckApproval(permission.Kind);
-                    if (response.IsAllowed && workflowBlock != null) response = PermissionResponse.DeniedBySystem(workflowBlock);
+                    var computerEnabled = permission.ToolName == "computer" && HasComputerConsent(origin);
+                    var block = ApprovalBlock(permission.Kind);
+                    response = block == null ? await _gate.RequestForSessionAsync(permission, cts.Token, computerEnabled).ConfigureAwait(false) : PermissionResponse.DeniedBySystem(block);
+                    block = ApprovalBlock(permission.Kind);
+                    if (response.IsAllowed && block != null) response = PermissionResponse.DeniedBySystem(block);
+                    if (response.IsAllowed && computerEnabled && !HasComputerConsent(origin))
+                        response = PermissionResponse.DeniedBySystem("Screen control is no longer enabled for this conversation.");
                 }
                 finally
                 {
@@ -1540,7 +1589,7 @@ namespace Pomp.Hosting
             }
         }
 
-        /// <summary>A select/confirm/input/editor dialog of an omp extension: show it in the UI and forward the answer.</summary>
+        /// <summary>A select/confirm/input/editor/form dialog of omp: show it in the UI and forward the answer.</summary>
         private async Task HandleDialogAsync(ExtensionUiRequestFrame request, JObject json, Pomp.Bridge.OmpConnection? origin)
         {
             if (request.Timeout is int expired && expired <= 0)
@@ -1549,6 +1598,7 @@ namespace Pomp.Hosting
                 return;
             }
 
+            var form = request.Method == OmpUiMethods.Form;
             var payload = new DialogRequestPayload
             {
                 RequestId = request.Id,
@@ -1558,8 +1608,15 @@ namespace Pomp.Hosting
                 Options = request.Options,
                 Placeholder = request.Placeholder,
                 DefaultValue = json.GetString("prefill") ?? json.GetString("defaultValue"),
+                Html = form ? json.GetString("html") : null,
                 TimeoutMs = request.Timeout,
             };
+            if (form && string.IsNullOrEmpty(payload.Html))
+            {
+                // Nothing the page could draw: omp must not wait for it.
+                await SendFrameQuietlyAsync(OmpCommands.ExtensionUiCancelled(request.Id), origin).ConfigureAwait(false);
+                return;
+            }
 
             using (var cts = CancellationTokenSource.CreateLinkedTokenSource(CurrentEpochToken(), _disposeCts.Token))
             {
@@ -1575,7 +1632,13 @@ namespace Pomp.Hosting
                 var timedOut = false;
                 try
                 {
-                    answer = await _ui.RequestDialogAsync(payload, cts.Token).ConfigureAwait(false);
+                    if (request.Method == OmpUiMethods.Confirm && request.PompComputerApproval == "foreground"
+                        && _settings.ApprovalMode == OmpApprovalMode.Yolo && HasComputerConsent(origin))
+                    {
+                        cts.Token.ThrowIfCancellationRequested();
+                        answer = new DialogAnswer { Confirmed = ApprovalBlock(PermissionKind.Other) == null && HasComputerConsent(origin) };
+                    }
+                    else answer = await _ui.RequestDialogAsync(payload, cts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -1596,6 +1659,11 @@ namespace Pomp.Hosting
                 if (answer.Cancelled)
                 {
                     reply = OmpCommands.ExtensionUiCancelled(request.Id, timedOut);
+                }
+                else if (form)
+                {
+                    // The page validated the values against the form; an answer without them cannot be a submission.
+                    reply = answer.Data != null ? OmpCommands.ExtensionUiData(request.Id, answer.Data) : OmpCommands.ExtensionUiCancelled(request.Id);
                 }
                 else if (request.Method == OmpUiMethods.Confirm)
                 {

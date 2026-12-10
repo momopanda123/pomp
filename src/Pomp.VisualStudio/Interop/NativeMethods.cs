@@ -61,15 +61,35 @@ namespace Pomp.VisualStudio.Interop
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern uint GetModuleFileNameW(IntPtr module, StringBuilder fileName, uint size);
 
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetKeyboardLayout(uint threadId);
+
+        [DllImport("user32.dll")]
+        private static extern uint MapVirtualKeyExW(uint code, uint mapType, IntPtr layout);
+
+        internal static uint VirtualKeyFromScanCode(uint scanCode, IntPtr layout) =>
+            MapVirtualKeyExW(scanCode, 3 /* MAPVK_VSC_TO_VK_EX */, layout);
+
         /// <summary>
         /// True when the window that currently has keyboard focus (in whichever process owns it, WebView2 renders in a
         /// separate browser process) is <paramref name="container"/> or one of its descendants.
         /// </summary>
-        public static bool IsFocusWithin(IntPtr container)
+        public static bool IsFocusWithin(IntPtr container) => FocusWithin(container) != IntPtr.Zero;
+
+        // The focused Chromium HWND can belong to another thread with a different active keyboard layout from devenv.
+        internal static IntPtr FocusedKeyboardLayout(IntPtr container)
+        {
+            var focus = FocusWithin(container);
+            if (focus == IntPtr.Zero) return IntPtr.Zero;
+            var thread = GetWindowThreadProcessId(focus, out _);
+            return thread != 0 ? GetKeyboardLayout(thread) : IntPtr.Zero;
+        }
+
+        private static IntPtr FocusWithin(IntPtr container)
         {
             if (container == IntPtr.Zero)
             {
-                return false;
+                return IntPtr.Zero;
             }
 
             var info = new GuiThreadInfo { Size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
@@ -77,10 +97,10 @@ namespace Pomp.VisualStudio.Interop
             // Thread id 0 = the foreground thread (the one that owns the focus window).
             if (!GetGUIThreadInfo(0, ref info) || info.Focus == IntPtr.Zero)
             {
-                return false;
+                return IntPtr.Zero;
             }
 
-            return info.Focus == container || IsChild(container, info.Focus);
+            return info.Focus == container || IsChild(container, info.Focus) ? info.Focus : IntPtr.Zero;
         }
 
         /// <summary>Full path of a module already loaded in this process, or null.</summary>

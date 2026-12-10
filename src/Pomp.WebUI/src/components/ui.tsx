@@ -22,10 +22,10 @@ export function Badge({ tone = 'neutral', icon, children, title, mono = false, t
 }
 
 /** `pressed`: a toggle (aria-pressed); `keys`: the shortcut it answers (aria-keyshortcuts). */
-export function IconButton({ icon, label, onClick, disabled = false, testId, tone, pressed, keys }: {
-  icon: IconName; label: string; onClick: () => void; disabled?: boolean; testId?: string; tone?: 'danger'; pressed?: boolean; keys?: string;
+export function IconButton({ icon, label, onClick, disabled = false, testId, tone, pressed, keys, value }: {
+  icon: IconName; label: string; onClick: () => void; disabled?: boolean; testId?: string; tone?: 'danger'; pressed?: boolean; keys?: string; value?: string;
 }) {
-  return <button type="button" className={`icon-btn ui-icon-btn${tone ? ' ui-icon-btn-' + tone : ''}`} title={label} aria-label={label} aria-pressed={pressed} aria-keyshortcuts={keys} disabled={disabled} data-testid={testId} onClick={onClick}>
+  return <button type="button" className={`icon-btn ui-icon-btn${tone ? ' ui-icon-btn-' + tone : ''}`} value={value} title={label} aria-label={label} aria-pressed={pressed} aria-keyshortcuts={keys} disabled={disabled} data-testid={testId} onClick={onClick}>
     <Icon name={icon} size={14} />
   </button>;
 }
@@ -82,9 +82,9 @@ export function Pager({ paged, testId }: { paged: { page: number; pages: number;
   if (paged.pages <= 1) return null;
   return <div className="ui-pager" data-testid={testId}>
     <span className="ui-pager-range">{paged.from}–{paged.to} / {paged.total}</span>
-    <IconButton icon="chevronLeft" label={t('ui.pager.previous')} disabled={paged.page === 0} onClick={() => paged.setPage(paged.page - 1)} testId={testId && `${testId}-prev`} />
+    <IconButton icon="chevronLeft" value="previous" label={t('ui.pager.previous')} disabled={paged.page === 0} onClick={() => paged.setPage(paged.page - 1)} testId={testId && `${testId}-prev`} />
     <span className="ui-pager-page">{paged.page + 1} / {paged.pages}</span>
-    <IconButton icon="chevron" label={t('ui.pager.next')} disabled={paged.page >= paged.pages - 1} onClick={() => paged.setPage(paged.page + 1)} testId={testId && `${testId}-next`} />
+    <IconButton icon="chevron" value="next" label={t('ui.pager.next')} disabled={paged.page >= paged.pages - 1} onClick={() => paged.setPage(paged.page + 1)} testId={testId && `${testId}-next`} />
   </div>;
 }
 

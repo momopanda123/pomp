@@ -1,20 +1,22 @@
 <#
 .SYNOPSIS
-    Build POMP's patched Windows x64 omp engine from the upstream v18.22.2 tag.
+    Build POMP's patched Windows x64 omp engine from the upstream v19.4.10 tag.
 .DESCRIPTION
     Requires Git, Bun >= 1.4.4, Rust/Cargo (MSVC x64), and Visual Studio C++ tools
     (including the CMake/Ninja components used by upstream's native build).
     Clones the exact pinned commit into a fresh ignored work directory, applies
-    engines/omp/pomp-v18.22.2.patch, installs from the pinned Bun lockfile,
+    engines/omp/pomp-v19.4.10.patch, installs from the pinned Bun lockfile,
     and builds the Windows native addon and release-style Windows x64 executable.
     Only after a successful build copies the executable and the tag's verified
     notices (the text `omp --license` prints: the OMP license, then the CLI's
     and the native addon's THIRD-PARTY-NOTICES.txt) as THIRD-PARTY-NOTICES.txt
-    to artifacts/engines/omp/18.22.2/ by default.
+    to artifacts/engines/omp/19.4.10/ by default, and rewrites
+    src/Pomp.Core/Features/OmpProviderCatalog.g.cs (the sign-in entries POMP cannot
+    ask the engine about) from the compiled rules the executable was built from.
     Prints the SHA-256 and size to pin in engines/omp/engine.props before VSIX
     packaging. No binary hash is assumed before the first successful build.
 .PARAMETER OutputPath
-    Destination for omp.exe; defaults to artifacts/engines/omp/18.22.2/omp.exe.
+    Destination for omp.exe; defaults to artifacts/engines/omp/19.4.10/omp.exe.
     Notices always go beside the executable (VSIX packaging expects the default
     directory, even when build/build.ps1 -OmpExe uses another executable path).
 .PARAMETER BunPath
@@ -37,8 +39,8 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
-$version = '18.22.2'
-$commit = 'e1ae2cc998efd1ca151b46ebefc0e0dab6c23c63'
+$version = '19.4.10'
+$commit = 'ef465a626f142ab7c31f812dae4a510193e31a6c'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $engineDir = Join-Path $repo 'engines\omp'
 $patch = Join-Path $engineDir "pomp-v$version.patch"
@@ -119,17 +121,16 @@ try {
     }
 
     Invoke-Native 'bun' @('install', '--frozen-lockfile') $work
-    $nativeDir = Join-Path $work 'packages\natives\native'
-    $baselineAddon = Join-Path $nativeDir 'pi_natives.win32-x64-baseline.node'
-    $modernAddon = Join-Path $nativeDir 'pi_natives.win32-x64-modern.node'
-    # The Cargo host build normally selects only the current CPU's ISA. The
-    # distributed executable must also load on x64 hosts without AVX2: build
-    # one baseline addon from the patched source and embed only that variant.
-    Remove-Item -LiteralPath $baselineAddon, $modernAddon -Force -ErrorAction SilentlyContinue
+    # Since 19.x a Windows host builds its one addon through upstream's local Cargo/N-API path (Bazel only
+    # cross-builds from Linux/macOS), and the file carries no ISA suffix: pi_natives.win32-x64.node. With
+    # RUSTFLAGS unset, upstream's script pins the flags it ships with (static CRT, x86-64-v2 floor, so x64
+    # hosts without AVX2 load the addon); a value inherited from this shell would replace them.
+    $addon = Join-Path $work 'packages\natives\native\pi_natives.win32-x64.node'
+    Remove-Item -LiteralPath $addon -Force -ErrorAction SilentlyContinue
     $previousProfile = $env:OMP_NATIVE_CARGO_PROFILE
     $previousRustFlags = $env:RUSTFLAGS
     $env:OMP_NATIVE_CARGO_PROFILE = 'ci'
-    $env:RUSTFLAGS = '-C target-feature=+crt-static -C target-cpu=x86-64-v2'
+    $env:RUSTFLAGS = $null
     try {
         Invoke-Native 'bun' @('run', 'build:native') $work
     }
@@ -137,14 +138,14 @@ try {
         $env:OMP_NATIVE_CARGO_PROFILE = $previousProfile
         $env:RUSTFLAGS = $previousRustFlags
     }
-    if (Test-Path -LiteralPath $modernAddon -PathType Leaf) {
-        Move-Item -LiteralPath $modernAddon -Destination $baselineAddon -Force
-    }
-    if (-not (Test-Path -LiteralPath $baselineAddon -PathType Leaf)) {
-        throw "Patched baseline native addon was not built: $baselineAddon"
+    if (-not (Test-Path -LiteralPath $addon -PathType Leaf)) {
+        throw "Patched native addon was not built: $addon"
     }
     # The catalog compiler uses the native Windows path helpers. Regenerate its bundled OAuth rules after the addon exists.
     Invoke-Native 'bun' @('run', 'gen:compat') $work
+    # What POMP has to know about the sign-in entries and cannot ask the engine, from the same compiled rules as the executable.
+    $catalog = Join-Path $work 'OmpProviderCatalog.g.cs'
+    Invoke-Native 'bun' @((Join-Path $repo 'build\omp-providers.mjs'), (Join-Path $work 'packages\catalog\src\compat\rules.json'), $version, $catalog) $work
     Invoke-Native 'bun' @('scripts/ci-release-build-binaries.ts', '--targets', 'win32-x64') $work
     $built = Join-Path $work 'packages\coding-agent\binaries\omp-windows-x64.exe'
     if (-not (Test-Path -LiteralPath $built -PathType Leaf)) {
@@ -153,12 +154,18 @@ try {
     New-Item -ItemType Directory -Path $destDir -Force | Out-Null
     Copy-Item -LiteralPath $built -Destination $OutputPath -Force
     Copy-Item -LiteralPath $notices -Destination (Join-Path $destDir 'THIRD-PARTY-NOTICES.txt') -Force
+    $catalogTarget = Join-Path $repo 'src\Pomp.Core\Features\OmpProviderCatalog.g.cs'
+    $catalogText = [IO.File]::ReadAllText($catalog)
+    # A checkout may have turned the line ends into CRLF: only a change of the rows counts.
+    $catalogChanged = -not (Test-Path -LiteralPath $catalogTarget -PathType Leaf) -or ([IO.File]::ReadAllText($catalogTarget) -replace "`r", '') -cne ($catalogText -replace "`r", '')
+    if ($catalogChanged) { [IO.File]::WriteAllText($catalogTarget, $catalogText, (New-Object System.Text.UTF8Encoding($false))) }
     $output = Get-Item -LiteralPath $OutputPath
     $hash = (Get-FileHash -LiteralPath $OutputPath -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "Built $($output.FullName)"
     Write-Host "PompOmpSize=$($output.Length)"
     Write-Host "PompOmpSha256=$hash"
     Write-Host "PompOmpNoticesSha256=$noticeHash"
+    if ($catalogChanged) { Write-Host "Sign-in entries changed: review the diff of $catalogTarget (entries added, removed, or stored elsewhere)." }
 }
 catch {
     Write-Warning "Build failed; source and intermediate files retained at $work"

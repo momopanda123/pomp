@@ -3,6 +3,7 @@ import { newId } from './format';
 import { makeTranslate, type Translate } from './i18n';
 import { sameRoot } from './knowledge';
 import { normalizeSessionHistory, onMessage, send, type SessionHistoryState, type UiToHost } from './protocol';
+import { omitClippedFile, referenceBasename, splitUserReferences } from './inlineFileReferences';
 
 type HistoryAction = UiToHost['session/history']['action'];
 interface Pending { action: HistoryAction; sessionId?: string; timer?: number }
@@ -13,6 +14,11 @@ const CHAT_ACTIONS: Partial<Record<HistoryAction, true>> = { rename: true, compa
 
 /** A display label, never a rename: an empty session stays eligible for empty-session handling. */
 export function sessionLabel(t: Translate, id: string | undefined, title?: string): string {
+  if (title?.includes('<pomp_')) {
+    // The live first question and the host's history title are both capped at 120; the host also trims trailing space.
+    const preview = title.length >= 119 ? omitClippedFile(title) : title;
+    return splitUserReferences(preview).map(part => typeof part === 'string' ? part : referenceBasename(part.path)).join('');
+  }
   return title || (id ? t('session.unnamedId', { id: id.slice(-8) }) : t('session.untitled'));
 }
 

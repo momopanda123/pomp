@@ -36,7 +36,7 @@ namespace Pomp.Hosting
         /// <summary>Goes to this conversation itself, with message text rather than an engine slash command.</summary>
         private static bool CanSteer(ChatSendPayload send)
         {
-            if (!string.IsNullOrWhiteSpace(send.Team) || !string.IsNullOrWhiteSpace(send.Agent) || !string.IsNullOrWhiteSpace(send.AgentInstance)) return false;
+            if (send.ToMain == true || !string.IsNullOrWhiteSpace(send.Team) || !string.IsNullOrWhiteSpace(send.Agent) || !string.IsNullOrWhiteSpace(send.AgentInstance)) return false;
             var text = SteerText(send.Text);
             return !text.StartsWith("/", StringComparison.Ordinal) && (text.Length > 0 || send.Attachments?.Count > 0 || send.RequestFiles?.Count > 0);
         }

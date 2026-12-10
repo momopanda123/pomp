@@ -40,7 +40,7 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
   const matches = (entry: AgentHistoryEntry, filter?: HistoryFilter) => (!filter?.kind || entry.target.kind === filter.kind) && (!filter?.id || entry.target.id === filter.id) && (!filter?.status || entry.status === filter.status) && (!entry.pinned || filter?.includePinned === true);
   // A team conversation sends every message to its team; an agent conversation is the agent itself (the message goes as typed).
   const route = (input: UiToHost['chat/send']): UiToHost['chat/send'] => {
-    if (input.main || input.agent || input.team || input.agentInstance) return input;
+    if (input.main || input.toMain || input.agent || input.team || input.agentInstance) return input;
     const partner = partners.get(options.sessionId());
     return partner?.kind === 'team' ? { ...input, team: partner.id } : input;
   };
@@ -89,6 +89,10 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
     seed: (id: string, partner: ConversationPartner) => { if (partner.kind !== 'main') partners.set(id, partner); },
     /** The tab of a partner, opened in the background when it has none (the current tab stays). */
     ensure: (partner: ConversationPartner): string => {
+      if (partner.kind === 'main') {
+        if (!main) { main = `mock-default-${++counter}`; publishTabs(); }
+        return main;
+      }
       let id = open.find(other => same(partners.get(other), partner));
       if (!id) { id = `mock-relay-${++counter}`; partners.set(id, partner); open = [...open, id]; publishTabs(); }
       return id;
@@ -100,7 +104,7 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
     forget: (id: string) => { open = open.filter(other => other !== id); partners.delete(id); if (main === id) main = null; },
   };
   const start = (input: UiToHost['chat/send'], promptId: string) => {
-    const target = input.team ? { kind: 'team' as const, id: input.team, title: '기능 개발팀' } : input.agent ? { kind: 'agent' as const, id: input.agent, title: input.agent } : input.agentInstance ? { kind: 'dm' as const, id: input.agentInstance, title: input.agentInstance } : undefined;
+    const target = input.toMain ? { kind: 'main' as const, id: '', title: 'POMP' } : input.team ? { kind: 'team' as const, id: input.team, title: '기능 개발팀' } : input.agent ? { kind: 'agent' as const, id: input.agent, title: input.agent } : input.agentInstance ? { kind: 'dm' as const, id: input.agentInstance, title: input.agentInstance } : undefined;
     if (!target) return;
     history.unshift({ id: `history-${++counter}`, sessionId: options.sessionId(), promptId, target, text: input.text, requestFiles: input.requestFiles, startedAt: new Date().toISOString(), status: 'running', pinned: false, members: [] }); history = history.slice(0, 200); publishHistory();
   };
@@ -141,6 +145,7 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
       else if (entry && p.action === 'delete') history = history.filter(item => item !== entry);
       else if (entry && (p.action === 'pin' || p.action === 'unpin')) entry.pinned = p.action === 'pin';
       else if (entry && p.action === 'label') { if ((p.label?.length ?? 0) > 80) error = 'Label limit: 80 characters.'; else entry.label = p.label || undefined; }
+      else if (entry?.target.kind === 'main' && p.action === 'rerun') options.start({ clientMessageId: `rerun-${++counter}`, text: entry.text, requestFiles: entry.requestFiles, includeEditorContext: !entry.requestFiles?.length, toMain: true });
       else if (entry && p.action === 'rerun') { const target = entry.target.kind === 'team' ? { team: entry.target.id } : entry.target.kind === 'agent' ? { agent: entry.target.id } : { agentInstance: entry.target.id }; if (!enqueue({ clientMessageId: `rerun-${++counter}`, text: entry.text, requestFiles: entry.requestFiles, includeEditorContext: !entry.requestFiles?.length, ...target })) error = 'Could not queue this run.'; else window.setTimeout(drain, 0); }
       post('agents/historyReply', { requestId: p.requestId, ok: !error, error }); publishHistory(); return true;
     }

@@ -8,6 +8,7 @@ using Newtonsoft.Json.Linq;
 using Pomp.Diagnostics;
 using Pomp.Features;
 using Pomp.Internal;
+using Pomp.Ui;
 
 namespace Pomp.Hosting
 {
@@ -27,15 +28,36 @@ namespace Pomp.Hosting
 
         private string? _roleMemoryDirectory;
 
-        /// <summary>Serializes the state-file writes against their deletion in <see cref="PompSession.Dispose"/>.</summary>
+        /// <summary>Serializes this engine's snapshot reads and writes against other tabs' updates and disposal.</summary>
         private readonly object _knowledgeStateFileLock = new object();
+
+        internal event Action<PompSession>? KnowledgeStoreMutated;
+
+        private void OnKnowledgeStoreMutated() => KnowledgeStoreMutated?.Invoke(this);
+
+        // The store is shared; selection, engine context files and the visible state belong to this conversation.
+        internal void RefreshSharedKnowledge()
+        {
+            WriteKnowledgeContext();
+            PublishKnowledgeChanged();
+            if (_ui.IsReady) _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(null, persistAnchorMoves: false), UiDelivery.State);
+        }
 
         /// <summary>At each omp start, before the spawn: the directory the extension reads, with the current notes.</summary>
         private void PrepareRoleMemory(string stateDirectory)
         {
             lock (_stateLock) _roleMemoryDirectory = stateDirectory;
-            WriteRoleMemory();
-            WriteSessionKnowledge();
+            WriteKnowledgeContext();
+        }
+
+        private void WriteKnowledgeContext()
+        {
+            lock (_knowledgeStateFileLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0) return;
+                WriteRoleMemory();
+                WriteSessionKnowledge();
+            }
         }
 
         /// <summary>
@@ -54,10 +76,11 @@ namespace Pomp.Hosting
                 if (root.Length > 0)
                 {
                     var store = new KnowledgeStore(_environment.DataDirectory, root, _options.UserHome);
-                    foreach (var pair in store.RoleKnowledge(RoleMemoryNotes, RoleMemoryChars))
+                    var listed = store.List();
+                    foreach (var pair in KnowledgeStore.RoleKnowledge(listed, RoleMemoryNotes, RoleMemoryChars))
                         roles[pair.Key] = new JArray(pair.Value.Select(note => new JObject { ["title"] = note.Title, ["body"] = note.Body }));
                     // Every agent and team member gets the default knowledge the conversation did not untick in its basket.
-                    foreach (var item in store.DefaultItems(KnowledgeItems, KnowledgeChars, KnowledgeChoiceFor(session).Excluded))
+                    foreach (var item in ConversationItems(listed, KnowledgeChoiceFor(session), defaultsOnly: true))
                         defaults.Add(new JObject { ["title"] = item.Title, ["body"] = item.Body });
                 }
             }
@@ -86,7 +109,7 @@ namespace Pomp.Hosting
                 if (root.Length > 0 && session.Length > 0)
                 {
                     var store = new KnowledgeStore(_environment.DataDirectory, root, _options.UserHome);
-                    foreach (var item in store.SelectedItems(EffectiveSelection(store.List(), KnowledgeChoiceFor(session)), KnowledgeItems, KnowledgeChars))
+                    foreach (var item in ConversationItems(store.List(), KnowledgeChoiceFor(session)))
                         items.Add(new JObject { ["title"] = item.Title, ["body"] = item.Body });
                 }
             }
@@ -101,20 +124,14 @@ namespace Pomp.Hosting
 
         private void WriteStateFile(string directory, string fileName, JObject content)
         {
-            // A late recovery or state refresh racing Dispose must not recreate the deleted state directory (checked inside
-            // the lock: a write either finishes before the deletion or sees the disposal).
-            lock (_knowledgeStateFileLock)
+            try
             {
-                if (Volatile.Read(ref _disposed) == 1) return;
-                try
-                {
-                    var file = Path.Combine(directory, fileName);
-                    Directory.CreateDirectory(directory);
-                    CheckpointStore.CheckDirectPath(file);
-                    AtomicFile.WriteAllText(file, content.ToString(Formatting.None));
-                }
-                catch (Exception ex) { _logger.Warn(fileName + " was not written: " + ex.Message); }
+                var file = Path.Combine(directory, fileName);
+                Directory.CreateDirectory(directory);
+                CheckpointStore.CheckDirectPath(file);
+                AtomicFile.WriteAllText(file, content.ToString(Formatting.None));
             }
+            catch (Exception ex) { _logger.Warn(fileName + " was not written: " + ex.Message); }
         }
     }
 }

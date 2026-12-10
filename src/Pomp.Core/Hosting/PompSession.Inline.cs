@@ -32,8 +32,7 @@ namespace Pomp.Hosting
                 (_settings as IInlineModelSettings)?.InlineCompletionTimeoutSeconds ?? InlineCompletionLimits.DefaultSeconds));
             var wait = TimeSpan.FromSeconds(mode == "edit" ? 50 : mode == "caption" ? 16 : completionSeconds + 4);
             var spec = EditorModelSetting.EngineSpec((_settings as IInlineModelSettings)?.InlineModel);
-            // A stale editor can stop waiting immediately. The transport retains its slot for the
-            // bounded provider request; neither cancellation nor timeout aborts the user's chat.
+            // A superseded completion releases its slot and only cancels its own provider request, never a chat turn.
             var inference = SendInlineAsync(mode, request, spec, wait, waitForSlot: true, cancellationToken, engineTimeoutMs: mode == "complete" ? completionSeconds * 1000 : (int?)null);
             try { return (await inference.WithCancellation(cancellationToken).ConfigureAwait(false))?.Text ?? string.Empty; }
             catch (OperationCanceledException) { inference.Observe(); throw; }
@@ -105,18 +104,24 @@ namespace Pomp.Hosting
                     ["language"] = Bound(request.Language, 100) };
                 if (!string.IsNullOrWhiteSpace(model)) payload["model"] = Bound(model!, 512);
                 if (engineTimeoutMs != null) payload["timeoutMs"] = engineTimeoutMs.Value;
-                var message = "/pomp-inline " + Convert.ToBase64String(Encoding.UTF8.GetBytes(payload.ToString(Formatting.None)));
+                var command = InlineCommand(payload);
                 // In the pinned RPC engine a registered extension command is admitted BEFORE streaming
                 // or queue handling (AgentSession.#dispatchPrompt). Never send a streamingBehavior:
                 // source is only for the extension's tool-free model call, never a steer or follow-up.
-                var response = await origin!.SendCommandAsync(new JObject { ["type"] = "prompt", ["message"] = message },
-                    TimeSpan.FromSeconds(12), epoch).ConfigureAwait(false);
+                var response = await origin!.SendCommandAsync(command, TimeSpan.FromSeconds(12), epoch).ConfigureAwait(false);
                 if (!response.Success) throw new InvalidOperationException(PompLanguage.Pick("편집기 요청을 거부했어요.", "The inline request was rejected."));
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(epoch);
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(mode == "complete" ? admission.Token : epoch);
                 deadline.CancelAfter(resultTimeout);
                 using var expire = deadline.Token.Register(() => ticket.Completion.TrySetCanceled());
                 InlineReply result;
                 try { result = await ticket.Completion.Task.ConfigureAwait(false); }
+                catch (OperationCanceledException) when (mode == "complete" && cancellationToken.IsCancellationRequested && !epoch.IsCancellationRequested)
+                {
+                    // The original command was acknowledged. The extension checks both IDs, so a late cancel is harmless.
+                    var cancel = InlineCommand(new JObject { ["id"] = id, ["sessionId"] = ownerSession, ["mode"] = "cancel" });
+                    origin.SendCommandAsync(cancel, TimeSpan.FromSeconds(3), epoch).Observe();
+                    throw;
+                }
                 catch (OperationCanceledException) when (deadline.IsCancellationRequested && !epoch.IsCancellationRequested)
                 { throw new TimeoutException(PompLanguage.Pick("보조 모델 요청 시간이 초과됐어요.", "Inline assistance timed out.")); }
                 epoch.ThrowIfCancellationRequested();
@@ -132,6 +137,12 @@ namespace Pomp.Hosting
                 inlineSlot.Release();
             }
         }
+
+        private static JObject InlineCommand(JObject payload) => new JObject
+        {
+            ["type"] = "prompt",
+            ["message"] = "/pomp-inline " + Convert.ToBase64String(Encoding.UTF8.GetBytes(payload.ToString(Formatting.None)))
+        };
 
         public async Task StageInlineEditAsync(string path, string beforeHash, string after, CancellationToken cancellationToken)
         {

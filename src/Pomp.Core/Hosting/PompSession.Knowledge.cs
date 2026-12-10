@@ -17,8 +17,8 @@ using Pomp.Ui;
 namespace Pomp.Hosting
 {
     // Unified knowledge (KnowledgeStore): user tags with pieces, used as written or as an editor-model summary. The Tools >
-    // Knowledge page manages them and the context basket selects them for a conversation; a model can only propose candidates;
-    // team knowledge reaches a team only inside the messages the user sends to it.
+    // Knowledge page manages them and the context basket selects them for a conversation. Agents can propose candidates or
+    // manage an explicitly named knowledge through the permission gate.
     public sealed partial class PompSession : IKnowledgeEditor
     {
         private const int TeamKnowledgeChars = 12000;
@@ -51,7 +51,7 @@ namespace Pomp.Hosting
             return root.Length == 0 ? null : new KnowledgeSelection(_environment.DataDirectory, root);
         }
 
-        private JObject KnowledgeView(string? requestId, string? error = null)
+        private JObject KnowledgeView(string? requestId, string? error = null, bool persistAnchorMoves = true)
         {
             string root; lock (_stateLock) root = _workingDirectory;
             string session; KnowledgeSelection.Choice choice; string? optimizing;
@@ -62,15 +62,20 @@ namespace Pomp.Hosting
             var moves = new List<(string KnowledgeId, string PieceId, int Start, int End)>();
             try
             {
-                var store = Knowledge();
+                var store = root.Length == 0 ? null : new KnowledgeStore(_environment.DataDirectory, root, _options.UserHome);
                 if (store != null)
                 {
                     var listed = store.List();
+                    view["autoContext"] = DefaultContextUsage(listed);
                     view["selected"] = new JArray(EffectiveSelection(listed, choice));
-                    foreach (var knowledge in listed)
+                    // Only the page rows follow the preference. Read failures leave all knowledge visible in its natural order.
+                    var display = listed;
+                    try { display = new KnowledgeDisplayOrder(root).Apply(listed); }
+                    catch (Exception ex) { error ??= ex.Message; }
+                    foreach (var knowledge in display)
                         ((JArray)view["items"]!).Add(KnowledgeJson(knowledge, root, moves));
                 }
-                if (moves.Count > 0 && store != null) store.Reanchor(moves);
+                if (persistAnchorMoves && moves.Count > 0 && store != null) store.Reanchor(moves);
             }
             catch (Exception ex) { error ??= ex.Message; }
             // No count limit: every knowledge is sent while the message fits the UI hub (StateBudget; the store itself may be larger); `hidden` counts the rest.
@@ -93,7 +98,7 @@ namespace Pomp.Hosting
                 ["id"] = knowledge.Id, ["name"] = knowledge.Name, ["color"] = knowledge.Color, ["scope"] = knowledge.Scope, ["use"] = knowledge.Use,
                 ["revision"] = knowledge.Revision, ["createdAt"] = knowledge.CreatedAt, ["updatedAt"] = knowledge.UpdatedAt,
                 ["roles"] = new JArray(knowledge.Roles), ["teams"] = new JArray(knowledge.Teams),
-                ["candidate"] = knowledge.Pieces.Count > 0 && knowledge.Pieces.All(p => p.Status == "candidate"), ["default"] = knowledge.Default,
+                ["candidate"] = knowledge.IsCandidate, ["default"] = knowledge.Default,
                 ["pieces"] = new JArray(knowledge.Pieces.Select(p => PieceJson(p, knowledge.Id, root, moves))),
             };
             if (knowledge.Optimized != null) item["optimized"] = new JObject
@@ -192,12 +197,16 @@ namespace Pomp.Hosting
             {
                 string root; lock (_stateLock) root = _workingDirectory;
                 if (root.Length == 0 || args.GetString("root") != root) throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "The workspace changed."));
-                var store = Knowledge()!;
+                var store = new KnowledgeStore(_environment.DataDirectory, root, _options.UserHome);
                 var id = args.GetString("id") ?? ""; var revision = args["revision"]?.Type == JTokenType.Integer ? (int)args["revision"]! : -1;
                 string? changedId = null;
                 switch (action)
                 {
                     case "refresh": break;
+                    case "move":
+                        var after = args.GetBool("after") ?? throw new ArgumentException(PompLanguage.Pick("이동 위치가 올바르지 않아요.", "The move position is invalid."));
+                        new KnowledgeDisplayOrder(root).Move(store, id, args.GetString("targetId") ?? "", after);
+                        break;
                     case "create":
                         changedId = CreateFromPage(store, args["knowledge"] as JObject, args["piece"] as JObject);
                         break;
@@ -217,11 +226,12 @@ namespace Pomp.Hosting
                     default: throw new ArgumentException(PompLanguage.Pick("알 수 없는 지식 동작이에요.", "Unknown knowledge action."));
                 }
 
-                if (changedId != null) AfterKnowledgeMutation(store, changedId);
-                else { WriteRoleMemory(); WriteSessionKnowledge(); PublishKnowledgeChanged(); }
+                if (changedId != null || action == "assign") AfterKnowledgeMutation(store, changedId);
+                else if (action == "move") { PublishKnowledgeChanged(); OnKnowledgeStoreMutated(); }
+                else { WriteKnowledgeContext(); PublishKnowledgeChanged(); }
             }
             catch (Exception ex) { error = ex.Message; }
-            _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(requestId, error), UiDelivery.State);
+            _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(requestId, error, persistAnchorMoves: action != "move"), UiDelivery.State);
             return Task.CompletedTask;
         }
 
@@ -260,26 +270,26 @@ namespace Pomp.Hosting
         private static KnowledgeStore.PieceInput ReadPieceInput(JToken? token)
         {
             if (token is not JObject piece || piece.Properties().Any(p => p.Name is not ("text" or "anchor")) || piece["text"]?.Type != JTokenType.String)
-                throw new ArgumentException(PompLanguage.Pick("조각 형식이 올바르지 않아요.", "The knowledge piece is invalid."));
+                throw new ArgumentException(PompLanguage.Pick("자료 형식이 올바르지 않아요.", "The source format is invalid."));
             KnowledgeStore.AnchorInput? anchor = null;
             if (piece["anchor"] is JObject raw)
             {
                 if (raw.Properties().Any(p => p.Name is not ("path" or "startLine" or "endLine")) || raw["path"]?.Type != JTokenType.String
                     || raw["startLine"]?.Type != JTokenType.Integer || raw["endLine"]?.Type != JTokenType.Integer)
-                    throw new ArgumentException(PompLanguage.Pick("조각 형식이 올바르지 않아요.", "The knowledge piece is invalid."));
+                    throw new ArgumentException(PompLanguage.Pick("자료 형식이 올바르지 않아요.", "The source format is invalid."));
                 anchor = new KnowledgeStore.AnchorInput { Path = (string)raw["path"]!, StartLine = (int)raw["startLine"]!, EndLine = (int)raw["endLine"]! };
             }
-            else if (piece["anchor"] != null) throw new ArgumentException(PompLanguage.Pick("조각 형식이 올바르지 않아요.", "The knowledge piece is invalid."));
+            else if (piece["anchor"] != null) throw new ArgumentException(PompLanguage.Pick("자료 형식이 올바르지 않아요.", "The source format is invalid."));
             return new KnowledgeStore.PieceInput { Text = (string)piece["text"]!, Anchor = anchor };
         }
 
         /// <summary>After a mutation: the extension files follow, the editor hears it, and an optimized knowledge re-optimizes itself when asked.</summary>
-        private void AfterKnowledgeMutation(KnowledgeStore store, string changedId)
+        private void AfterKnowledgeMutation(KnowledgeStore store, string? changedId)
         {
-            WriteRoleMemory();
-            WriteSessionKnowledge();
+            WriteKnowledgeContext();
             PublishKnowledgeChanged();
-            if ((_settings as IKnowledgeSettings)?.KnowledgeAutoOptimize != true) return;
+            OnKnowledgeStoreMutated();
+            if (changedId == null || (_settings as IKnowledgeSettings)?.KnowledgeAutoOptimize != true) return;
             try
             {
                 var knowledge = store.List().FirstOrDefault(k => k.Id == changedId);
@@ -293,12 +303,39 @@ namespace Pomp.Hosting
         /// <summary>
         /// What a conversation uses: every default knowledge it did not untick, then what it picked besides them (unknown ids dropped).
         /// </summary>
-        internal static string[] EffectiveSelection(IReadOnlyList<KnowledgeStore.Knowledge> all, KnowledgeSelection.Choice choice)
+        internal static string[] EffectiveSelection(IReadOnlyList<KnowledgeStore.Knowledge> all, KnowledgeSelection.Choice choice) =>
+            SelectedKnowledge(all, choice).Select(k => k.Id).ToArray();
+
+        private static IEnumerable<KnowledgeStore.Knowledge> SelectedKnowledge(IReadOnlyList<KnowledgeStore.Knowledge> all, KnowledgeSelection.Choice choice, bool defaultsOnly = false)
         {
-            var excluded = new HashSet<string>(choice.Excluded, StringComparer.Ordinal);
-            var known = new HashSet<string>(all.Select(k => k.Id), StringComparer.Ordinal);
-            return all.Where(k => k.Default && !excluded.Contains(k.Id)).Select(k => k.Id)
-                .Concat(choice.Picked.Where(known.Contains)).Distinct(StringComparer.Ordinal).ToArray();
+            var excluded = choice.Excluded.Count == 0 ? null : new HashSet<string>(choice.Excluded, StringComparer.Ordinal);
+            foreach (var k in all)
+                if (k.Default && excluded?.Contains(k.Id) != true) yield return k;
+            if (defaultsOnly || choice.Picked.Count == 0) yield break;
+            var byId = all.ToDictionary(k => k.Id, StringComparer.Ordinal);
+            foreach (var id in choice.Picked)
+                if (byId.TryGetValue(id, out var k) && (!k.Default || excluded?.Contains(id) == true))
+                {
+                    yield return k;
+                    byId.Remove(id);
+                }
+        }
+
+        private static IReadOnlyList<(string Title, string Body)> ConversationItems(IReadOnlyList<KnowledgeStore.Knowledge> all, KnowledgeSelection.Choice choice, bool defaultsOnly = false) =>
+            KnowledgeStore.BoundedItems(SelectedKnowledge(all, choice, defaultsOnly), KnowledgeItems, KnowledgeChars);
+
+        internal static JObject DefaultContextUsage(IReadOnlyList<KnowledgeStore.Knowledge> all)
+        {
+            var items = ConversationItems(all, KnowledgeSelection.Choice.None);
+            int total = 0, selected = 0;
+            foreach (var item in all)
+            {
+                if (item.IsCandidate) continue;
+                total++;
+                if (item.Default) selected++;
+            }
+            return new JObject { ["total"] = total, ["enabled"] = selected, ["included"] = items.Count,
+                ["estimatedTokens"] = ByteEstimate(SessionKnowledgeBlock(items)) };
         }
 
         /// <summary>
@@ -327,8 +364,7 @@ namespace Pomp.Hosting
                 catch (Exception ex) { _logger.Warn("Knowledge selection was not saved: " + ex.Message); }
             }
 
-            WriteRoleMemory();
-            WriteSessionKnowledge();
+            WriteKnowledgeContext();
             _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(null), UiDelivery.State);
         }
 
@@ -364,8 +400,7 @@ namespace Pomp.Hosting
 
             lock (_knowledgeLock) { _knowledgeChoice = choice; _knowledgeSelectedKnown = true; }
             // The extension reads the conversation's knowledge from a file: it follows every switch, new or resumed.
-            WriteRoleMemory();
-            WriteSessionKnowledge();
+            WriteKnowledgeContext();
             _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(null), UiDelivery.State);
         }
 
@@ -395,7 +430,7 @@ namespace Pomp.Hosting
                 knowledge = ReanchorKnowledge(store!, knowledge, root);
                 text = KnowledgeStore.OriginalContent(knowledge);
                 name = knowledge.Name;
-                if (text.Length == 0) throw new InvalidOperationException(PompLanguage.Pick("저장된 조각이 없어요.", "There are no saved pieces."));
+                if (text.Length == 0) throw new InvalidOperationException(PompLanguage.Pick("저장된 자료가 없어요.", "There are no saved sources."));
             }
             catch (Exception ex)
             {
@@ -405,7 +440,7 @@ namespace Pomp.Hosting
 
             lock (_knowledgeLock)
             {
-                if (_knowledgeOptimizing != null) { _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(requestId, PompLanguage.Pick("다른 지식을 변환하고 있어요.", "Another knowledge is being optimized.")), UiDelivery.State); return; }
+                if (_knowledgeOptimizing != null) { _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(requestId, PompLanguage.Pick("다른 지식을 요약하고 있어요.", "Another summary is in progress.")), UiDelivery.State); return; }
                 _knowledgeOptimizing = id;
             }
 
@@ -425,7 +460,7 @@ namespace Pomp.Hosting
                     spec, TimeSpan.FromSeconds(70), waitForSlot: manual, _disposeCts.Token, idleOnly: !manual).ConfigureAwait(false);
                 if (reply == null) throw new InlineBusyException(PompLanguage.Pick("다른 편집기 요청이 실행 중이에요.", "Another editor request is running."));
                 var result = KnowledgeText.Normalize(reply.Text);
-                if (result.Length == 0) throw new InvalidOperationException(PompLanguage.Pick("변환 결과가 비어 있어요.", "The optimized text is empty."));
+                if (result.Length == 0) throw new InvalidOperationException(PompLanguage.Pick("요약 결과가 비어 있어요.", "The summary is empty."));
                 if (result.Length > OptimizeResultChars) result = KnowledgeText.Normalize(result.Substring(0, OptimizeResultChars));
                 string currentRoot; lock (_stateLock) currentRoot = _workingDirectory;
                 var stored = string.Equals(root, currentRoot, StringComparison.OrdinalIgnoreCase) &&
@@ -440,8 +475,7 @@ namespace Pomp.Hosting
             if (store != null && error == null) AfterKnowledgeMutation(store, id);
             else
             {
-                WriteRoleMemory();
-                WriteSessionKnowledge();
+                WriteKnowledgeContext();
                 PublishKnowledgeChanged();
             }
 
@@ -741,8 +775,7 @@ namespace Pomp.Hosting
                     if (args.Properties().Any(p => p.Name is not ("tag" or "text"))) throw new ArgumentException("Unknown field.");
                     var store = owner.Knowledge() ?? throw new InvalidOperationException("No workspace is open.");
                     var outcome = store.Propose(args.GetString("tag") ?? "", args.GetString("text") ?? "");
-                    owner.WriteRoleMemory();
-                    owner.WriteSessionKnowledge();
+                    owner.WriteKnowledgeContext();
                     owner.PublishKnowledgeChanged();
                     owner._ui.Post(UiMessageTypes.KnowledgeState, owner.KnowledgeView(null), UiDelivery.State);
                     return Task.FromResult(outcome.AlreadySaved

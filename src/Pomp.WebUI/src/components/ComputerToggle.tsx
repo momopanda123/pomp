@@ -18,7 +18,7 @@ export interface ComputerToggleProps {
   connected: boolean;
   /** The composer takes no requests now (a dialog, another view, a new conversation starting). */
   blocked: boolean;
-  inputRef: RefObject<HTMLTextAreaElement | null>;
+  inputRef: RefObject<HTMLElement | null>;
 }
 
 /**

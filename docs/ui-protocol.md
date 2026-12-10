@@ -107,16 +107,16 @@ Payload: `{ chord }`, for example `"F5"`, `"Ctrl+F5"`, `"Ctrl+Shift+B"`, `"Ctrl+
 
 #### `ui/pasteFiles`
 
-- The chat input sends it for a paste of files or an image without plain text. A page cannot read their paths.
+- The chat input reserves its selection and sends `{ requestId, sessionId }` for a paste of files or an image without plain text. A page cannot read their paths.
 - The VS host reads the clipboard on its UI thread: the file drop list, else the `PNG` format or the bitmap.
-- The session puts the files into the context basket with `composer/prefill { files }`.
-- An image is first saved as `<root>/.pomp/local/clipboard/clipboard-<time>.png`.
+- The originating page receives `ui/pasteFilesResult { requestId, sessionId, files: [{ path, fullPath }], error? }`. Each result belongs to its own inline slot, even if the user keeps typing or changes tabs. A cancelled slot ignores a late result.
+- An image is saved as a unique PNG under `<root>/.pomp/local/clipboard/`. On send, inline files occur at their original positions as `<pomp_file_reference>` JSON records in the prompt. Only files explicitly added to the basket are sent in the separate attachment list.
 - Folders and missing files are left out.
 
 #### `ui/dropFiles`
 
 - The page sends it when files are dropped anywhere on it, with `chrome.webview.postMessageWithAdditionalObjects`: the payload is `{}` and the dropped `FileList` goes as the additional objects.
-- The VS host reads each `CoreWebView2File.Path` from `AdditionalObjects` and puts the files into the context basket as for `ui/pasteFiles`. Folders and missing files are left out.
+- The VS host reads each `CoreWebView2File.Path` from `AdditionalObjects` and adds the files to the basket with `composer/prefill { files }`, without inserting into the input text. Folders and missing files are left out.
 - `AdditionalObjects` needs WebView2 SDK 1.0.1901.177 (earlier SDKs have the property but throw) and Runtime 113. VS 2017/2019 ship that SDK. VS 2022+ use their own copy, read through reflection.
 - Where the runtime lacks the API, the page sends a `ui/status` warning instead. Where the host's WebView2 copy lacks it, the host logs a warning.
 - A `text/uri-list` drag (Solution Explorer in VS 2017) is sent as `ui/dropFiles { paths }` (at most 500). The paths come from its `file:` URIs or, because Chromium hides those from pages, from the absolute paths the drag carries as plain text lines; other lines are ignored.
@@ -312,11 +312,11 @@ Host text the page shows says what happened, the current state or a reason.
 | `permission/request` | `{ requestId, source: "hostTool"\|"ompApproval", kind, toolName, title, message?, tasks?: [{ agent, task }], target?, diff?, timeoutMs?, canRemember }` | Approval card inside the transcript. See "Request cards". |
 | `permission/dismiss` | `{ requestId, reason? }` | The card closes without an answer. |
 | `permission/modeResult` | `{ requestId, ok, mode, error? }` | Exactly one answer per `permission/mode`. |
-| `dialog/request` | `{ requestId, method: "select"\|"confirm"\|"input"\|"editor", title?, message?, options?, placeholder?, defaultValue?, timeoutMs? }` | Generic question from an omp extension. See "Request cards". |
+| `dialog/request` | `{ requestId, method: "select"\|"confirm"\|"input"\|"editor"\|"form", title?, message?, options?, placeholder?, defaultValue?, html?, timeoutMs? }` | Question from omp: an extension dialog, or the `ask` tool's whole form (`method: "form"`, the HTML `<form>` in `html`). See "Request cards". |
 | `dialog/dismiss` | `{ requestId, reason? }` | |
 | `session/fastResult` | `{ requestId?, ok, error?, enabled, active }` | Exactly one answer per `session/fast`. |
 | `knowledge/draft` | `{ root, path, startLine, endLine, text }` | The editor's POMP ▸ Add to Knowledge. See "Knowledge". |
-| `composer/prefill` | `{ text?, files?: [{ path, fullPath }], requestFiles?: [{ path, fullPath }], includeEditorContext, send, target?, pickTarget? }` | Input from the editor or Solution Explorer's POMP menu. See "composer/prefill" below. |
+| `composer/prefill` | `{ sessionId?, text?, codeReference?, files?: [{ path, fullPath }], requestFiles?: [{ path, fullPath }], includeEditorContext, send, target?, pickTarget? }` | Input from the editor or Solution Explorer's POMP menu. See "composer/prefill" below. |
 | `work/open` | `{ view }` | Open that view of the work tab. See "work/open" below. |
 | `engine/info` | `{ source: "bundled"\|"settings"\|"installed", version?, verified, expectedVersion?, path? }` | Which omp runs. See "Engine version" below. |
 | `session/newResult` | `{ requestId?, status: "completed"\|"failed"\|"cancelled", message?, replaySessionId? }` | Exactly one answer per `session/new`. See "session/newResult" below. |
@@ -350,7 +350,7 @@ shows that the answer was cut.
 - `locale` is `ko-KR`/`en-US` for an explicit choice, else VS's UI culture.
 - `approvalMode` is the applied POMP approval policy: `alwaysAsk` \| `write` \| `yolo`.
   The composer's permission-mode chip shows it. `permission/mode` changes it.
-- `chat/questions {requestId, root, sessionId, enabled}` changes whether the engine can ask the user an interactive question. `chat/questionsResult {requestId, root, sessionId, enabled, ok, error?}` acknowledges the request. `host/hello.questionsEnabled` publishes the applied preference. No restart or permission-mode change.
+- `chat/questions {requestId, root, sessionId, enabled}` changes the interactive question policy. With it on, an edit approach must be selected through a chat `dialog/request` (`select`) before the agent can change files: the engine's `edit`, `write` to a file, `ast_edit`, `apply_patch` and mutating `lsp` actions, `resolve` (which applies a staged `ast_edit`), and the host's buffer and project-item edits. The list ends with a free-text row and a no-change row; the free-text row is followed by an `input` request, and the text entered there is the selected approach. Commands, builds, tests, delegation, screen control and other tools are not gated; the normal approvals apply. An active POMP Workflow, including `/goal` follow-up runs, uses its own plan and review steps instead of the card. A tool approval, a clarification answer, or cancellation is not an edit choice. Neither state makes the agent ask about tool use: `approvalMode` and the enabled tools decide that. `chat/questionsResult {requestId, root, sessionId, enabled, ok, error?}` acknowledges the preference; `host/hello.questionsEnabled` publishes it. No engine restart or permission-mode change.
 - `wordCompletion` is Tools > Options > Pomp > General > Chat > Word completion (default on; absent from an older host means on).
   While it is true, the page shows the rest of the word being typed and Tab inserts it. See "Word completion".
 - `showTurnBenchmarks` is Tools > Options > Pomp > General > Chat > Show turn benchmarks (default on).
@@ -549,7 +549,9 @@ It comes from the code editor or Solution Explorer's POMP menu: explain, review,
 
 | field | meaning |
 |---|---|
+| `sessionId` | originating chat, not the recipient; optional when opening the first chat before the engine has assigned an ID |
 | `text` | text for the input |
+| `codeReference` | `{ path, startLine, endLine, text }`: snapshot of the live editor selection (or current line), with inclusive one-based line numbers |
 | `files: [{ path, fullPath }]` | files for the context basket |
 | `requestFiles: [{ path, fullPath }]` | replace whole-file targets, distinct from reference attachments |
 | `includeEditorContext` | turn the editor context on |
@@ -557,13 +559,16 @@ It comes from the code editor or Solution Explorer's POMP menu: explain, review,
 | `target` | `{ kind: "agent"\|"team", id }`, sent by "to agent or team" |
 | `pickTarget` | open the send-target picker |
 
-- With `target`, the page selects it as the one-message send target, shows the main conversation tab and focuses the input.
+- With `target`, the page selects it as the one-message send target for the originating chat and focuses the input. This does not activate another conversation.
   The chip then shows that target's picture and name.
 - Past the menu's 15 entries, its "show all" sends `pickTarget`.
-  The main conversation is shown with the send-target picker open.
+  The send-target picker opens in the same conversation.
 - The page shows the chat and adds `files` to the context basket.
 - It turns the editor context on when asked.
 - It puts `text` into an empty input. An unsent draft is kept and the text appended, never sent.
+- `codeReference` inserts at the current conversation's saved textarea selection, without changing the clipboard, selecting another recipient or sending. A reference accepts a path of up to 4096 UTF-16 code units and up to 100,000 UTF-16 code units of source text.
+- The editor's copy command instead places the exact selection in `CF_UNICODETEXT` and the same reference (base64 UTF-8 JSON, `data-pomp-code-ref`) in `CF_HTML`. The composer treats it as a reference only when the metadata matches the visible plain text, allowing for newline normalization. Ordinary paste is unchanged.
+- The draft shows a compact filename and range. On send, each surviving reference becomes `<pomp_code_reference>{…}</pomp_code_reference>` at its original position; the JSON carries the path, lines and captured text, and escapes `<`. No file is reopened. Editing through a label converts it to ordinary text.
 - `send` sends it once, right away, if the chat can take a message. Otherwise the text stays in the input.
 - A page that was not ready gets it once, at the end of its `ui/ready` snapshot, if within a minute.
 - Text is bounded to 4000 characters. Reference paths are at most 1024 characters, target paths 4096; there is no file-count truncation. Oversized prefill payloads are refused.
@@ -684,7 +689,7 @@ A host-level error not tied to a turn. It is sent when:
 | `chat/stop` | `{}` | Abort the running turn (design: cancel). |
 | `permission/mode` | `{ requestId, mode: "alwaysAsk"\|"write"\|"yolo" }` | The composer's permission-mode chip. |
 | `permission/respond` | `{ requestId, decision: "allow"\|"allowForSession"\|"alwaysAllow"\|"deny", note? }` | Answer one approval request. |
-| `dialog/respond` | `{ requestId, value?, confirmed?, cancelled? }` | Answer one dialog. |
+| `dialog/respond` | `{ requestId, value?, confirmed?, cancelled?, data? }` | Answer one dialog. |
 | `session/fast` | `{ requestId, enabled }` | Toggle omp fast mode. |
 | `session/new` | `{ requestId }` | Start a fresh omp session. |
 | `bridge/restart` | `{}` | Restart the omp process after `failed`. |
@@ -718,7 +723,7 @@ Payload:
 
 ```
 { clientMessageId, text, includeEditorContext, attachments?: [{ path }], requestFiles?: [{ path }],
-  team?: string, agent?: string, agentInstance?: string, main?: true }
+  team?: string, agent?: string, agentInstance?: string, toMain?: true, main?: true }
 ```
 
 **Turn start and queueing**
@@ -745,17 +750,17 @@ Payload:
 - `agent` is a role name. A message with a team or agent target other than the sending tab's own partner is not run by the sending conversation: the host delivers it to that partner's own tab (opened in the background if needed) as an ordinary message, and the sender gets `chat/relaySent`, `chat/relayStatus` and `chat/relayResult` (below). A first token that is a known slash command is refused with `queue_rejected`.
 - `agentInstance` is a running subagent id from this conversation's `workspace/backgroundState` jobs.
 - `agentInstance` sends the message through omp `steer_subagent`, not a main-model relay; the child may reject it, particularly with native Codex in-flight restrictions.
-- At most one of `team`/`agent`/`agentInstance` may be set.
+- `toMain: true` addresses the workspace's canonical Default (POMP) conversation. From another tab it is a relay with `target: { kind: "main" }`. On Default itself it stays local. At most one of `toMain`/`team`/`agent`/`agentInstance` may be set.
 - An unknown child target ends the failed turn with `subagent_rejected`; other invalid targets end with `send_failed` (docs/architecture.md §8.3).
 - `main: true` makes the conversation answer itself, without a team conversation's team routing.
-- Uses of `main: true`: page actions such as work plan continue, code-review discuss and editor menu auto-send; retries of such answers.
-- Editor menu requests belong to the Default (POMP) tab's conversation: from an agent or team tab the page switches there first and the request waits in the input.
+- Uses of `main: true`: page actions such as work plan continue and code-review discuss; retries of such answers.
+- An editor menu auto-send uses the originating conversation's `sessionId`, without forcing `main`. The page waits for matching session and tab state across a `+` or tab transition; a stale command cannot send into a different conversation.
 - `main` combined with another target ends the turn with `send_failed`.
 - Without a target, the current conversation's partner applies ("Conversation tabs" below): an agent conversation gets the message as typed, a team conversation through `/pomp-team`.
 
 #### `workspace/countDraftTokens`
 
-- This is the basket's **Count tokens** button.
+- The open context basket requests one total automatically on selection or attachment changes. It passes an empty draft so the displayed total covers only the selected context; old replies are ignored.
 - The host counts one text: the attachment list as a send writes it, the draft, and the conversation's knowledge block
   (ticked defaults and picks, as the extension's `<pomp_knowledge>` block renders it).
 - The host asks a hidden POMP extension command, which counts with the engine's local tokenizer for the current model; no provider request is made.
@@ -769,7 +774,7 @@ Payload:
 ```
 
 - `estimated: true` means there is no exact tokenizer for the model, or the tokenizer is unavailable.
-- An estimated value is shown with ≈.
+- The basket and knowledge header use the same localized estimate format (`About N tokens` / `약 N토큰`); exact basket counts omit the qualifier.
 
 #### `workspace/countBasketTokens`
 
@@ -809,7 +814,7 @@ Payload:
 - `write` answers ordinary disk writes and edits, and VS file, project, breakpoint and bookmark changes, without asking. An operation without an identifiable safe target does not qualify as a disk edit.
 - Under `write`, process runs, tests, debugger, Git and package changes still ask.
 - `yolo` also allows execution. Explicit tool prompts, restricted folders and provider safety prompts still require a person. A project denial is never an approval.
-- omp's computer and browser helpers always ask, also under `yolo`; so do their provider safety checks.
+- For the confirmed desktop-owning engine/session, `yolo` answers ordinary computer calls once. The bundled engine marks only mode-sourced prelude selects (`pompComputerApproval: "action"`) and default foreground confirms (`"foreground"`). Untagged two-choice prompts, explicit policies, browser control and provider safety checks remain manual. Turning off screen control or changing modes ends this automatic consent.
 - Under `write` and `alwaysAsk`, forced prompts always ask; remembered rules never answer them.
 
 #### `permission/respond`
@@ -823,6 +828,9 @@ Payload:
 - `select`/`input`/`editor` answer with `value`.
 - `confirm` answers with `confirmed`.
 - Closing answers with `cancelled: true`.
+- `form` answers with `data`: an object of the submitted values by control name (string, number, boolean or string array).
+  The host forwards it to omp unchanged as `extension_ui_response.data`; a `form` answer without a `data` object counts as cancelled.
+- The page reports no timeout. When `timeoutMs` runs out, the host sends `dialog/dismiss` and answers omp with `cancelled: true, timedOut: true`.
 
 #### `session/fast`
 
@@ -1028,7 +1036,7 @@ Each open chat tab owns a separate omp process and conversation: the Default (PO
 
 **Routing**
 
-- With no explicit `team`, `agent`, `agentInstance` or `main`, `chat/send` uses the current conversation's partner.
+- With no explicit `toMain`, `team`, `agent`, `agentInstance` or `main`, `chat/send` uses the current conversation's partner.
 - `chat/send`, `chat/steer` and `chat/stop` from the WebUI include the displayed `sessionId`. A late command for a different selected conversation cannot send text to or stop that conversation.
 - An agent conversation sends the message as typed: the engine extension (`extensions/partner.ts`) gives that conversation the role's instructions, model, thinking level and tools. No subagent. A relayed message from another tab is handled the same way.
 - A team conversation sends every message with `/pomp-team`, as before, inside its own conversation.
@@ -1176,7 +1184,7 @@ between turns, the message starts a new child turn. Codex children use the same 
 
 ```
 { entries: [{ id, sessionId, promptId?,
-              target: { kind: "team"|"agent"|"dm", id, title },
+              target: { kind: "main"|"team"|"agent"|"dm", id, title },
               text, startedAt, endedAt?,
               status: "running"|"completed"|"aborted"|"error",
               pinned, label?,
@@ -1351,7 +1359,7 @@ between turns, the message starts a new child turn. Codex children use the same 
 
 - While `computer-state.json` holds `desktop: true` for the current `sessionId`, the same module appends one English section to the main agent's system prompt.
   Its heading is `## Screen & input control (pomp)`.
-- The section says that screen & input control is enabled for this conversation and that the model uses the Eval tool's `computer` prelude (docs: `xd://eval/computer`).
+- The section says that screen & input control is enabled for this conversation and that the model uses the Eval tool's `computer` prelude (docs: `help://eval/computer`).
   It forbids launching or using external programs or CLIs (such as Orca) for GUI control.
 - It is decided in `before_agent_start` on every turn from the state file. When the switch is off, there is no section.
 - Subagents never get it.
@@ -1439,7 +1447,7 @@ Writing:
 - At the end of every reply the host compares the `SKILL.md` files of both scopes (path, size, write time) with what the engine last saw.
   On a change it refreshes the list and reloads the engine. A skill the model wrote is usable right after its reply.
 - The model's system prompt names the two skill folders and the file format (`features-guidance`).
-- The built-in `chat-style` skill is on by default. While the engine lists it, the `reply-style` module appends its instructions to the main agent's system prompt, because the model does not pick a formatting skill by its description. A user's own `.pomp/skills/chat-style/SKILL.md` (project, then home) wins over the built-in file.
+- The built-in `chat-style` skill is on by default; `fluent-korean` is off by default. While the engine lists one of them, the `reply-style` module appends its instructions to the main agent's system prompt, because the model does not pick a style rule by its description. A user's own `.pomp/skills/<name>/SKILL.md` (project, then home) wins over the built-in file.
 
 **`create`, `delete`, `open`**
 
@@ -2346,10 +2354,17 @@ Helper RPC calls:
 
 - Some sign-in methods store their credential under another provider (omp 18.8 `storeCredentialsAs`).
   Examples: `openai-codex-device` → `openai-codex`, `zai-coding-plan` → `zai`,
-  and `devin-cli` / `devin-windsurf` → `devin` (added in omp 18.17).
+  `devin-cli` / `devin-windsurf` → `devin` (added in omp 18.17), and `anthropic-long-lived` → `anthropic` (omp 19.2).
 - Such a method stays in `providers`, but the host always sends it as `authenticated: false`.
 - Reason: omp answers it from the other provider's stored credential and names no target.
   It would otherwise read as a second account of the same sign-in.
+- The host adds `kind` to every entry: `"apiKey"` for an entry omp signs in to with nothing but a pasted API key
+  (auth rule `login "api-key"`), `"signIn"` for the rest (also for an entry the engine's rules do not know, such as an extension's).
+  The page offers `apiKey` entries with the API keys and shows only `signIn` entries as sign-in tiles.
+  An `apiKey` entry that is a model server the user runs (the engine's endpoint types: LiteLLM, llama.cpp, LM Studio, Ollama, vLLM)
+  is in neither list: a key alone does not connect it, and the local model server form takes its address.
+- omp's RPC carries neither fact. Both come from `OmpProviderCatalog.g.cs`, which the engine build writes from the compiled rules
+  of the pinned source (`build/omp-providers.mjs`).
 
 **`login { providerId }`**
 
@@ -2374,12 +2389,12 @@ While it runs, omp sends `extension_ui_request`s:
 
 ```
 { requestId?, error?,
-  providers?: [{ id, name, authenticated, available }], providersError?,   // from the auth helper (listProviders)
+  providers?: [{ id, name, kind: "apiKey"|"signIn", authenticated, available }], providersError?,   // from the auth helper (listProviders)
   login: { state: "idle"|"running"|"succeeded"|"failed", provider?, message?,
            url?, instructions?,                       // open_url of the running sign-in (already opened in the browser)
            progress?,                                 // latest notify text
            prompt?: { id, message, placeholder?, kind?: "consent"|"authorizationCode" } },
-  apiKeyProviders: [{ id, label, envVar }],  // the only providers a key can be saved for (host allowlist)
+  apiKeyProviders: [{ id, label, envVar }],  // the only providers a key can be saved for: POMP's own, then omp's API-key entries
   keys: [{ provider, envVar, savedUtc }],    // saved keys; the key itself never leaves the host
   models?: [{ provider, id, name? }], modelsError?, currentModel?: { provider, id },
   thinkingLevels?: string[], currentThinking?, // get_available_thinking_levels for the current model; session level
@@ -2389,7 +2404,7 @@ While it runs, omp sends `extension_ui_request`s:
                  model?: { provider, id },
                  effective?: { provider, id, name? },
                  resolving?: true, error? },
-  localServers: [{ id, name, address, hasKey, savedUtc, shared? }],
+  localServers: [{ id, name, address, api, hasKey, savedUtc, shared? }],
   modelShare?: ModelShare,
   restartRecommended? }
 
@@ -2414,11 +2429,11 @@ UsageReport = { provider, account?, plan?,
 | `login.url`, `login.instructions` | `open_url` of the running sign-in, already opened in the browser. |
 | `login.progress` | Latest `notify` text. |
 | `login.prompt` | The sign-in waits for this input. |
-| `apiKeyProviders` | The only providers a key can be saved for: a host allowlist. |
+| `apiKeyProviders` | The only providers a key can be saved for: POMP's own nine, then every API-key sign-in entry of the bundled omp that a key alone connects, with the variable omp reads its key from. |
 | `keys` | Saved keys; the key itself never leaves the host. |
 | `thinkingLevels` | `get_available_thinking_levels` for the current model. |
 | `currentThinking` | The session's thinking level. |
-| `localServers` | Saved model servers, never the key. `shared`: saved by connecting to another PC's model sharing (a pinned certificate). |
+| `localServers` | Saved model servers, never the key. `api`: the format requests to it go out in (`openai-completions`, `openai-responses` or `anthropic-messages`). `shared`: saved by connecting to another PC's model sharing (a pinned certificate). |
 | `modelShare` | This PC's model sharing; absent when the host does not offer it. |
 | `restartRecommended` | Credentials changed (in any chat tab) after the selected tab's running engine started, so it does not offer them yet. |
 
@@ -2460,7 +2475,7 @@ UsageReport = { provider, account?, plan?,
 | `loginConsole` | `provider?` | Fallback: `omp login [provider]` in its own console window. |
 | `saveKey` | `provider`, `key` | Saves an encrypted API key. |
 | `removeKey` | `provider` | Deletes the saved key. |
-| `saveLocalServer` | `id?`, `name`, `address`, `key?` | Saves or replaces a user-run model server. |
+| `saveLocalServer` | `id?`, `name`, `address`, `key?`, `api?` | Saves or replaces a user-run model server. |
 | `removeLocalServer` | `id` | Deletes the saved server. |
 | `shareEnable` | `enabled` | Turns model sharing on or off. |
 | `shareConfigure` | `address`, `port` | Saves the address and port sharing listens on. |
@@ -2503,7 +2518,10 @@ UsageReport = { provider, account?, plan?,
 
 **`saveLocalServer`**
 
-- Saves a model server the user runs: any OpenAI-compatible server.
+- Saves a model server the user runs.
+- `api`: the format the server speaks, one of omp's ids: `openai-completions` (Chat Completions, the default), `openai-responses`
+  or `anthropic-messages`. Another value is refused. A missing `api` keeps the saved format; a new server then gets the default.
+  A server connected from another PC's model sharing stays `openai-completions`.
 - With `id`, it replaces that server.
 - `name`: 1..40 characters, unique, case-insensitive.
 - `address`: an absolute http(s) URL without user information or spaces, ≤ 2,048 characters.
@@ -2511,10 +2529,16 @@ UsageReport = { provider, account?, plan?,
 - An empty `key` keeps the saved one.
 - Stored in `credentials\local-models.json` under the POMP data folder.
 - Each server gets an id `local-<slug>` that never changes.
-- Every later omp start gets the servers as `POMP_LOCAL_MODELS`: `[{ id, name, address, key? }]`.
+- Every later omp start gets the servers as `POMP_LOCAL_MODELS`: `[{ id, name, address, key?, api? }]`. `api` is present only when
+  it is not `openai-completions`, and the file stores it the same way.
 - `POMP_LOCAL_MODELS` is limited to 30,000 characters; saving more is refused.
 - The POMP extension `local-models.ts` registers each server as provider `id`.
-- Its models come from `<address>/models`, or `<address>/v1/models`, with `api: openai-completions`.
+- Its models come from `<address>/models`, or `<address>/v1/models`, and are registered with the saved `api`. The key goes as
+  `Authorization: Bearer`; an `anthropic-messages` list request also carries `anthropic-version: 2023-06-01`.
+- omp sends turns to `<base>/chat/completions`, `<base>/responses` or `<base>/v1/messages` (`<base>` is the address that listed
+  the models; for `anthropic-messages` omp takes a trailing `/v1` off first). To a custom `anthropic-messages` endpoint omp sends
+  the request shape it uses for a Claude subscription sign-in (the `claude-cli` user agent, `anthropic-beta` flags, `?beta=true`,
+  a billing header and identity line at the top of the system prompt, `_`-prefixed tool names); no extension setting changes that.
 - Before every `listModels` the host has the engine read the servers again (`/pomp-local-models <request id>`, answered by a
   `pomp-local-models-result:` notification that never reaches the chat): an answering server's list replaces the old one, a silent
   one keeps it. Skipped while a reply runs. omp's own model cache is not used.
@@ -2674,6 +2698,27 @@ UsageReport = { provider, account?, plan?,
 - While a request is pending, the composer stays usable, so the user can type a follow-up.
 - *Send* is disabled meanwhile.
 - A new conversation or a session switch can be requested while a card waits, but the host does not apply it until the request is answered.
+
+**Forms (`dialog/request` with `method: "form"`)**
+
+- Since omp 19.1 the `ask` tool sends one request with its whole HTML `<form>` in `html`; the page shows it as one card.
+- The page parses `html` with `DOMParser` into a field model and draws its own controls from that model.
+  The HTML is never inserted: scripts, styles, event handlers, links, frames and the form's own buttons have no effect.
+- Context is drawn from paragraphs, headings, lists, tables and preformatted text. Pictures are `<img>` with a `data:image/` or http(s) source and inline `<svg>` (drawn as an image).
+  Any other source shows the `alt` text, and so does a picture that does not load; the page's `img-src` policy allows `'self'` and `data:` only, so an http(s) picture shows its `alt` text.
+- `data` follows omp's RPC specification ("Extension UI Sub-Protocol"):
+  a radio group, a single `<select>` or a lone checkbox gives one option value and is left out when nothing is chosen;
+  a checkbox group or `<select multiple>` of two or more options gives an array; a text field gives a string, `number`/`range` a number;
+  hidden inputs keep their own values; each `<booldeck>` card gives `true` or `false` under its name, and a skipped card is left out.
+- Radio and checkbox groups of two or more options get a free-text **기타 / Other** answer, unless an option is already labelled `Other`.
+  The typed text is the radio group's value, or one more entry of the checkbox group's array.
+- Preselected options and prefilled values (`checked`, `selected`, `value`) are the starting answers.
+- Submit is refused while a field breaks `required`, `min`/`max`, `minlength`/`maxlength`, `email`, `url` or `pattern`: omp fails the whole `ask` call on such data.
+  The reason is shown under each field, and the first such field takes the focus.
+- Keys: `Enter` in a one-line field and `Ctrl+Enter` anywhere submit; `Enter` in a multi-line field is a line break; `Enter` on an option picks it; `Esc` cancels.
+- Cancel answers `cancelled: true`: omp ends the `ask` call and stops the turn. After a timeout omp continues with the form's preselected values.
+- Answers typed so far are kept while an approval card takes the form's place.
+- An `extension_ui_request` method the host has no dialog for is answered with `cancelled: true` at once, so omp never waits on it.
 
 ## Theme variables (`theme/changed.colors`)
 
@@ -2990,10 +3035,13 @@ A knowledge is a user tag holding **pieces**. A tag has a name and color; there 
 
 #### `knowledge/state`
 
-Payload: `{ requestId?, root, sessionId?, selected: string[], optimizing?: string, items: KnowledgeItem[], hidden?: number, error? }`.
+Payload: `{ requestId?, root, sessionId?, selected: string[], optimizing?: string, items: KnowledgeItem[], hidden?: number, autoContext?: { enabled: number, included: number, estimatedTokens: number }, error? }`.
 
 - There is no count limit.
 - Items that would pass one message, 1.75 MiB, are left out and counted in `hidden`.
+- `autoContext` summarizes the Knowledge tab before per-conversation exclusions or additions. `total` counts all non-candidate project and user items. `enabled` counts those marked **Select** (`default: true`), including empty items. `included` counts nonempty items that fit the ordinary conversation selection budget (20 items / 24,000 title and body characters).
+- `estimatedTokens` is `ceil(UTF-8 byte length / 4)` for the one rendered `<pomp_knowledge>` block, including its headings, separators and wrapper; no included items means no block and zero tokens. It is an estimate, not a model tokenizer or billing result.
+- This summary covers the host's entire list, even when some items are omitted from the payload. Tools › Knowledge shows it unchanged across search and pagination; if absent, it shows no estimate.
 - `selected` lists the knowledge ids selected for the current conversation: every default knowledge it did not untick, then what it picked.
 - `select` with the ticked ids stores what was picked besides the defaults and which defaults were unticked
   (`.pomp/local/knowledge-sessions.json` rows `{ ids, excluded? }`). A default made later is ticked in every conversation that did not untick it.
@@ -3039,6 +3087,7 @@ Payload: `{ requestId, root, action }` plus the action's fields.
 | `update` | `id`, `revision`, `knowledge: { name, color, scope, use }` | Updates the knowledge. |
 | `delete` | `id`, `revision` | Removes the knowledge. |
 | `setDefault` | `id`, `revision`, `on` | Makes the knowledge a default or an ordinary one. |
+| `move` | `id`, `targetId`, `after` | Places a knowledge item immediately before or after another in this workspace’s display order. No content revision or conversation selection change. |
 | `addPiece` | `id`, `revision`, `piece: { text, anchor? }` | Adds a saved piece. |
 | `updatePiece` | `id`, `revision`, `pieceId`, `text` | Changes a piece's text. |
 | `deletePiece` | `id`, `revision`, `pieceId` | Deletes a piece. |
@@ -3124,6 +3173,9 @@ These are not instructions that change tool permissions, approvals or host polic
 - Without such a knowledge, it creates a new candidate project knowledge.
 - Only the user accepts a candidate.
 - It posts an unasked `knowledge/state`.
+- `manage_knowledge` addresses one exact `tag` (case-insensitive); there is no bulk read or write. `get` returns `id`, `revision`, `scope`, original `sources` (including candidate status), and `nextOffset` in the model-visible JSON text after approval. A further page takes `offset: nextOffset` and the same `tag`, `id` and `revision`.
+- `create` saves a first source; `rename`, `add`, `edit`, `remove`, and `delete` require the ID and revision read for that tag. Source edits and removals also require `sourceId`. A stale revision fails without overwriting changes.
+- Writes are saved directly, not as candidates. Project edits use file-write approval; a user-scope change always requires a decision for that call. No operation selects the knowledge for the conversation or changes role/team assignments.
 
 ### Advisors
 

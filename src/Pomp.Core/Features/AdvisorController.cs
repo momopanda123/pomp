@@ -28,7 +28,7 @@ namespace Pomp.Features
     /// <summary>Bounded Advisor management; YAML and effective scope resolution remain inside the running engine.</summary>
     internal sealed class AdvisorController : IDisposable
     {
-        internal static readonly HashSet<string> Tools = new HashSet<string>(new[] { "read", "bash", "edit", "ast_grep", "ast_edit", "ask", "debug", "ida", "eval", "github", "glob", "grep", "find", "lsp", "checkpoint", "rewind", "context_notes", "new_context", "security_scan", "task", "wait", "todo", "web_search", "write", "memory_edit", "retain", "recall", "reflect", "learn", "manage_skill" }, StringComparer.Ordinal);
+        internal static readonly HashSet<string> Tools = new HashSet<string>(new[] { "read", "bash", "edit", "ast_grep", "ast_edit", "ask", "debug", "eval", "github", "gitlab", "glob", "grep", "find", "lsp", "checkpoint", "rewind", "context_notes", "new_context", "security_scan", "task", "wait", "todo", "web_search", "write", "memory_edit", "retain", "recall", "reflect", "learn", "manage_skill" }, StringComparer.Ordinal);
         private readonly UiHub ui;
         private readonly IEditorAdapter editor;
         private readonly WorkspaceTrust trust;

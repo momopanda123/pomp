@@ -437,7 +437,7 @@ namespace Pomp.Hosting
         }
         /// <summary>
         /// Whether the current conversation can call <c>read_buffer</c>, so a composed prompt names it only then: the engine's tool snapshot of
-        /// this conversation (active and xd://-mounted tools; an agent conversation has its role's tools only, docs/architecture.md §8.8), or,
+        /// this conversation (its enabled tools; an agent conversation has its role's tools only, docs/architecture.md §8.8), or,
         /// before a snapshot of this conversation arrived, whether the host offers the tool.
         /// </summary>
         private bool CanReadBuffer()

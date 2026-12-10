@@ -12,6 +12,10 @@
 # Opt in to the larger window advertised by a model (may change long-context pricing).
 extendedContext: false
 tools:
+  # omp 19 turns rarely used tools into bash commands by default (tools.commands: true); a command that needs approval
+  # then returns at once as a background job, which a host that answers approvals itself cannot follow. With false every
+  # enabled tool is an ordinary top-level tool call under its own name (larger tool schemas per request).
+  commands: false
   approval:
     get_editor_context: allow
     read_buffer: allow
@@ -44,10 +48,3 @@ tools:
 # skills:
 #   customDirectories:
 #     - C:\path\to\Pomp.OmpExtension\skills
-#
-# By default omp mounts "discoverable" tools behind xd:// devices (tools.xdev: true). Host tools
-# are discoverable unless set_host_tools sends loadMode: "essential" for them (recommended, see
-# README). To expose every tool top-level instead, at the cost of larger tool schemas per request,
-# add this key to the existing `tools:` mapping above (do not repeat the `tools:` key):
-#
-#   xdev: false

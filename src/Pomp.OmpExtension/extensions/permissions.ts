@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { isPompHost, offeredHostTools } from '../lib/vs-state.ts';
 import { readBounded } from '../lib/project-rules.ts';
 import { validatePolicyRelativePath } from '../lib/policy-path.ts';
-import { mutationTargets, xdMountedTool } from '../lib/tool-targets.ts';
+import { EDIT_PLAN_TOOL, mutationTargets } from '../lib/tool-targets.ts';
 interface Rule { tool: string; effect: 'allow' | 'deny'; paths?: string[]; commands?: string[] }
 interface Policy { version: 1; default: 'deny'; requireSandbox?: boolean; requireReviewedEdits?: boolean; rules: Rule[] }
 export interface PolicyDecision { configured: boolean; allowed: boolean; reason: string; fingerprint?: string }
@@ -99,9 +99,10 @@ function audit(tool:string,decision:PolicyDecision,pi:ExtensionAPI):void {
 export default function projectPermissions(pi:ExtensionAPI):void {
  if(!isPompHost())return;
  pi.on('tool_call',(event,ctx)=>{
-  // Only mounted tools emit their own tool_call. Direct devices (resolve/propose/report_issue)
-  // operate on the outer write and must not fall through a default-deny project policy.
-  if(xdMountedTool(event.toolName,event.input))return;
+  // The POMP plan card only asks the user; it has no project access. The subsequent edit still goes through every rule.
+  if(event.toolName===EDIT_PLAN_TOOL)return;
+  // omp's `resolve`/`reject` only apply or discard what an earlier tool call staged (`ast_edit`), and that call was judged here.
+  if(event.toolName==='resolve'||event.toolName==='reject')return;
   const hostRoot=process.env.POMP_SOLUTION_ROOT;
   // A member's isolated copy is not the workspace, but its own folder: never the copy's policy file, which the member could edit.
   const isolated=!!hostRoot&&isolatedCopy(ctx.cwd,process.env.POMP_WORKTREE_BASE,(ctx as {agent?:{kind?:unknown}}).agent?.kind);

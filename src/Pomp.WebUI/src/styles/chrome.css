@@ -256,10 +256,80 @@
    apart, like the tool buttons above the input and the chips under it. */
 .composer-field { position: relative; display: flex; align-items: flex-end; gap: 2px; min-width: 0; }
 .composer-input-shell { position: relative; flex: 1 1 auto; min-width: 0; }
+/* A file-tab theme accent can match the input background. Use the platform's text selection
+   foreground and background together, including for text inside an inline attachment. */
+.composer-input::selection, .composer-input ::selection { background-color: Highlight; color: HighlightText; }
 .composer-ghost { position: absolute; overflow: hidden; pointer-events: none; border-radius: var(--pomp-radius); }
 .composer-ghost-mirror { min-height: 100%; color: transparent; }
 .composer-ghost-prefix { color: transparent; }
+.composer-reference-highlight { background: color-mix(in srgb, var(--pomp-accent) 14%, transparent); box-shadow: inset 0 0 0 1px var(--pomp-border); border-radius: var(--pomp-radius); -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 .composer-ghost-text { color: var(--pomp-muted-fg); opacity: 0.7; }
+pomp-attachment-input.composer-input {
+  position: relative;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: hidden;
+  cursor: text;
+}
+pomp-attachment-input[aria-disabled="true"] { opacity: .6; }
+pomp-attachment-input:empty::before { content: attr(data-placeholder); color: var(--pomp-muted-fg); pointer-events: none; }
+pomp-attachment-input[data-completion-hint]::after {
+  content: attr(data-completion-hint);
+  content: attr(data-completion-hint) / "";
+  position: absolute;
+  top: var(--hint-top);
+  left: var(--hint-left);
+  right: 8px;
+  max-height: var(--hint-height);
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  color: var(--pomp-muted-fg);
+  opacity: .7;
+}
+::highlight(pomp-draft-code) { background-color: color-mix(in srgb, var(--pomp-accent) 20%, var(--pomp-input-bg)); }
+.draft-file-chip {
+  user-select: all;
+  display: inline-flex;
+  box-sizing: border-box;
+  align-items: center;
+  gap: 3px;
+  max-width: min(100%, 22ch);
+  padding: 0 2px 0 5px;
+  border: 1px solid color-mix(in srgb, var(--pomp-accent) 45%, var(--pomp-input-border));
+  border-radius: var(--pomp-radius);
+  background: color-mix(in srgb, var(--pomp-accent) 15%, var(--pomp-input-bg));
+  color: var(--pomp-input-fg);
+  font-size: .9em;
+  line-height: 1.3;
+  vertical-align: middle;
+  white-space: nowrap;
+  cursor: default;
+}
+.draft-file-chip > svg { flex: none; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.draft-file-chip > button {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  min-width: 0;
+  height: 16px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--pomp-radius);
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+.draft-file-chip > button:hover:not(:disabled), .draft-file-chip > button:focus-visible { background: var(--pomp-hover-bg); }
+@media (forced-colors: active) {
+  .draft-file-chip { border-color: ButtonText; background: Canvas; color: CanvasText; }
+  .draft-file-chip > button:focus-visible { outline: 1px solid Highlight; }
+  ::highlight(pomp-draft-code) { background-color: Highlight; color: HighlightText; }
+}
 .composer-send { display: flex; flex: none; gap: 2px; }
 /* Matches the default single-line input row (28px input incl. border) while it grows with it. */
 .composer-send-btn { width: 28px; min-width: 28px; height: 28px; padding: 0; justify-content: center; }

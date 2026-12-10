@@ -142,12 +142,14 @@ namespace Pomp.Hosting
                 }
                 if (epoch.IsCancellationRequested || !SameRoot(relay.Root, root))
                     throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "The workspace changed."));
-                // The partner's open tab, else its most recent conversation, else a new one: what opening the tab would show.
-                var id = _tabs.OpenSession(root, relay.Target) ?? MostRecent(root, relay.Target);
-                var (target, created) = await OpenChildAsync(root, id, relay.Target, null, false, epoch).ConfigureAwait(false);
+                // The canonical Default conversation has its own manifest field, not a partner row (or an additional POMP tab).
+                var main = relay.Target.Kind == "main";
+                var id = main ? _tabs.Read(root).Main : _tabs.OpenSession(root, relay.Target) ?? MostRecent(root, relay.Target);
+                var (target, created) = await OpenChildAsync(root, id, main ? null : relay.Target, null, false, epoch).ConfigureAwait(false);
                 try
                 {
                     epoch.ThrowIfCancellationRequested();
+                    if (target.ConversationId == relay.SourceSession) throw new InvalidOperationException(PompLanguage.Pick("보내는 탭과 받는 탭이 같아요.", "The sending and receiving tabs are the same."));
                     if (target.ConversationId is string targetId) _tabs.Observe(root, targetId, created ? relay.Target : null);
                 }
                 catch { if (created) RemoveChild(target); throw; }

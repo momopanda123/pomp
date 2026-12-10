@@ -38,8 +38,6 @@ namespace Pomp.VisualStudio.Editor
         private bool disposed;
         private bool bookmarksEnabled;
         public event EventHandler? Changed;
-        /// <summary>Set while POMP saves a file whose disk text an omp tool wrote (TextBufferAdapter.ShowDiskEditAsync): that save keeps the marks.</summary>
-        internal ITextBuffer? QuietSave;
         internal bool Enabled => !disposed && services.Settings.AppliedLiveFollowEnabled;
 
         public EditorFollowService(PompServices services)
@@ -344,7 +342,7 @@ namespace Pomp.VisualStudio.Editor
         /// <summary>"Until the file is saved": saving a file drops its marks (every conversation's; the saved text is the accepted one).</summary>
         private void OnFileAction(object sender, TextDocumentFileActionEventArgs args)
         {
-            if ((args.FileActionType & FileActionTypes.ContentSavedToDisk) == 0 || !(sender is ITextDocument document) || ReferenceEquals(document.TextBuffer, QuietSave)) return;
+            if ((args.FileActionType & FileActionTypes.ContentSavedToDisk) == 0 || !(sender is ITextDocument document)) return;
             services.JoinableTaskFactory.RunAsync(async () =>
             {
                 await services.JoinableTaskFactory.SwitchToMainThreadAsync();

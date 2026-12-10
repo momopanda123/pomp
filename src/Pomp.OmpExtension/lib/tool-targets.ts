@@ -123,8 +123,8 @@ export function mutationTargets(toolName: string, input: unknown): MutationTarge
 			return { files: editTargets(args), scopes: [] };
 		case "write": {
 			const path = typeof args.path === "string" ? unwrapReadHeader(args.path) : "";
-			// `write` to an internal URL is no file edit: `xd://<tool>` dispatches to a mounted tool (whose own tool_call is judged),
-			// `agent://` sends a message, `local://` / `memory://` and the like are omp's own stores. Only `file://` is a file.
+			// `write` to an internal URL is no file edit: `agent://` sends a message, `local://` / `memory://` and the like are omp's
+			// own stores. Only `file://` is a file.
 			if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path) && !/^file:\/\//i.test(path)) return { files: [], scopes: [] };
 			return { files: path ? [path] : [], scopes: [] };
 		}
@@ -152,22 +152,27 @@ const WEB_URL = /^(?:https?:\/\/?|www\.)/i;
 /** omp's internal URLs that `read` answers from another machine (GitHub/GitLab items, a remote host's files). */
 const REMOTE_READ_URL = /^(?:issue|pr|mr|ssh):\/\//i;
 
-/** The mounted tool a `write` call addresses through omp's `xd://<tool>` transport; undefined for every other call. */
-export function xdDevice(toolName: string, input: unknown): string | undefined {
-	if (toolName !== "write" || !isRecord(input) || typeof input.path !== "string") return undefined;
-	return /^xd:\/\/([^/?#]+)$/i.exec(input.path.trim())?.[1];
-}
+/** POMP's decision card is a policy control; enabling it adds no workspace capability. */
+export const EDIT_PLAN_TOOL = 'choose_edit_plan';
+export const WORKFLOW_EDIT_PLAN_REASON = 'POMP Workflow uses its own plan and review steps instead of an edit-plan card.';
 
-/** `xd://` devices omp runs itself, with no `tool_call` of their own: a guard has to judge the outer `write`. */
-const XD_DIRECT_DEVICES: Record<string, true> = { resolve: true, reject: true, propose: true, report_issue: true };
+/** VS host tools whose purpose is to stage or make changes to project files. */
+export const HOST_FILE_EDIT_TOOLS: ReadonlySet<string> = new Set([
+	'edit_buffer_hashline', 'propose_workspace_edits', 'add_project_file', 'remove_project_file', 'rename_project_file',
+]);
 
 /**
- * The mounted tool behind a `write xd://<tool>` whose own `tool_call` follows, so a guard may let the outer `write` pass and judge
- * the tool by its name. Undefined for an ordinary write and for the devices that never raise a `tool_call`.
+ * Without arguments, classify a tool's capability (for role setup); with arguments, classify this call. omp's `resolve` applies
+ * the edit a tool such as `ast_edit` staged, so its call is a file change, but it adds no capability to a tool set (omp enables
+ * it together with the staging tool); `reject` only discards.
  */
-export function xdMountedTool(toolName: string, input: unknown): string | undefined {
-	const device = xdDevice(toolName, input);
-	return device !== undefined && !Object.hasOwn(XD_DIRECT_DEVICES, device.toLowerCase()) ? device : undefined;
+export function changesProjectFiles(toolName: string, input?: unknown): boolean {
+	if (HOST_FILE_EDIT_TOOLS.has(toolName) || toolName === 'edit' || toolName === 'apply_patch' || toolName === 'ast_edit') return true;
+	if (toolName === 'resolve') return input !== undefined;
+	if (toolName !== 'write' && toolName !== 'lsp') return false;
+	if (input === undefined) return true;
+	const targets = mutationTargets(toolName, input);
+	return !!targets && (targets.files.length !== 0 || targets.scopes.length !== 0);
 }
 
 /**

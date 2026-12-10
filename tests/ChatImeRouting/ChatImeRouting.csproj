@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="WindowsBase" />
+    <Reference Include="PresentationCore" />
+    <Reference Include="PresentationFramework" />
+    <Reference Include="System.Xaml" />
+    <Compile Include="../../src/Pomp.VisualStudio/Interop/NativeMethods.cs" />
+    <Compile Include="../../src/Pomp.VisualStudio/ToolWindow/ChatWebViewKeys.cs" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.1901.177" Condition="'$(WebViewSdkDir)' == ''" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(WebViewSdkDir)' != ''">
+    <Reference Include="Microsoft.Web.WebView2.Core" HintPath="$(WebViewSdkDir)/Microsoft.Web.WebView2.Core.dll" />
+    <Reference Include="Microsoft.Web.WebView2.Wpf" HintPath="$(WebViewSdkDir)/Microsoft.Web.WebView2.Wpf.dll" />
+  </ItemGroup>
+</Project>

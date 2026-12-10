@@ -1,14 +1,34 @@
-import { parseSentCaseFeedback } from '../caseFeedbackMessage';
+import { parseSentCaseFeedback, sentCaseFeedbackSummary } from '../caseFeedbackMessage';
+import { omitClippedFile, referenceBasename, splitUserReferences } from '../inlineFileReferences';
+import { EditorContextChip } from './EditorContextChip';
 import { useT } from '../i18n';
-import { revealControls } from './RevealControls';
+import { plainControls, revealControls } from './RevealControls';
+import { Icon } from './Icon';
 import { ChatText } from './ChatNames';
 import './caseFeedback.css';
+
+export function UserReferenceText({ text, reveal = false, singleLine = false }: { text: string; reveal?: boolean; singleLine?: boolean }) {
+  return <>{splitUserReferences(text).map((part, i) => {
+    if (typeof part === 'string') return <ChatText key={i} text={singleLine ? part.replace(/\s+/gu, ' ') : part} reveal={reveal} />;
+    if ('startLine' in part) return <EditorContextChip key={i} context={part} />;
+    return <span key={i} className="editor-context-chip" data-testid="inline-file-chip" role="note" title={plainControls(part.fullPath)} aria-label={plainControls(part.fullPath)}>
+      <Icon name="file" size={12} /><span className="editor-context-name">{revealControls(referenceBasename(part.path))}</span>
+    </span>;
+  })}</>;
+}
+
+/** Compact list rows share the same ordered file and code chips as the sent bubble. */
+export function UserTextPreview({ text, truncated = false }: { text: string; truncated?: boolean }) {
+  const t = useT();
+  const summary = sentCaseFeedbackSummary(text, t);
+  return summary === null ? <UserReferenceText text={truncated ? omitClippedFile(text) : text} reveal /> : <>{revealControls(summary)}</>;
+}
 
 /** The user's text in a bubble; the host's case-comment message is shown as the cases and comments the user wrote. */
 export function UserTextBody({ text, reveal = false }: { text: string; reveal?: boolean }) {
   const t = useT();
   const feedback = parseSentCaseFeedback(text);
-  if (!feedback) return <div className="user-text user-text-content" data-testid="user-text-content"><ChatText text={text} reveal={reveal} /></div>;
+  if (!feedback) return <div className="user-text user-text-content" data-testid="user-text-content"><UserReferenceText text={text} reveal={reveal} /></div>;
   return (
     <div className="case-sent" data-testid="case-sent">
       <div className="case-sent-head">{t('cases.sent', { count: feedback.count, total: feedback.total })}</div>

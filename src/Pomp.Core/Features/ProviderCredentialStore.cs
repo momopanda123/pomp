@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Pomp.Diagnostics;
@@ -12,13 +13,20 @@ using Pomp.Internal;
 
 namespace Pomp.Features
 {
-    /// <summary>Allowlisted provider keys, encrypted with Windows DPAPI for the current user.</summary>
+    /// <summary>API keys of the providers omp takes a key for, encrypted with Windows DPAPI for the current user.</summary>
     internal sealed partial class ProviderCredentialStore
     {
         private static readonly ConcurrentDictionary<string, object> FileLocks = new ConcurrentDictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         /// <summary>The DPAPI purpose of the saved API keys and local server keys (changing it would orphan every saved key).</summary>
         private const string KeyPurpose = "POMP provider key v1";
-        private static readonly Provider[] Providers =
+        private static readonly Regex ProviderId = new Regex("\\A[a-z0-9][a-z0-9.-]{0,63}\\z", RegexOptions.CultureInvariant);
+        /// <summary>More entries than any catalog has: a file beyond it is not one this store wrote.</summary>
+        private const int MaxSavedKeys = 512;
+        /// <summary>
+        /// POMP's own entries: the large providers, several of which omp signs in to another way (Anthropic, OpenRouter, Mistral) or not at
+        /// all (OpenAI, Groq) and reads a key for from the environment. Their names and variables stay as they were.
+        /// </summary>
+        private static readonly Provider[] OwnProviders =
         {
             new Provider("anthropic", "Anthropic (Claude)", "ANTHROPIC_API_KEY"),
             new Provider("openai", "OpenAI", "OPENAI_API_KEY"),
@@ -31,6 +39,13 @@ namespace Pomp.Features
             // Muse Spark on pay-as-you-go terms: a Muse Code subscription only serves the Muse Code client (403 client_attestation_denied).
             new Provider("meta", "Meta Model API (Muse Spark)", "META_API_KEY"),
         };
+        /// <summary>
+        /// Every provider a key can be saved for: POMP's own entries, then each entry the bundled omp signs in to with nothing but a pasted
+        /// API key (<see cref="OmpProviderCatalog"/>), under the variable omp reads that key from.
+        /// </summary>
+        private static readonly Provider[] Providers = OwnProviders
+            .Concat(OmpProviderCatalog.ApiKeys.Where(entry => OwnProviders.All(own => own.Id != entry.Id)).Select(entry => new Provider(entry.Id, entry.Name, entry.EnvironmentVariable)))
+            .ToArray();
         private readonly string _file;
         private readonly object _lock;
         private readonly IPompLogger _logger;
@@ -97,7 +112,7 @@ namespace Pomp.Features
             }
         }
 
-        /// <summary>Only the fixed provider environment-variable names can reach an omp launch.</summary>
+        /// <summary>Only the environment-variable names of the provider list can reach an omp launch.</summary>
         public IReadOnlyDictionary<string, string> GetLaunchEnvironment()
         {
             lock (_lock)
@@ -114,7 +129,8 @@ namespace Pomp.Features
                         {
                             var key = new UTF8Encoding(false, true).GetString(bytes);
                             ValidateKey(key);
-                            result.Add(provider.EnvVar, key);
+                            // Two entries of omp can read one variable (OpenCode Go and OpenCode Console): the first in the list keeps it.
+                            if (!result.ContainsKey(provider.EnvVar)) result.Add(provider.EnvVar, key);
                         }
                         finally { Array.Clear(bytes, 0, bytes.Length); }
                     }
@@ -145,15 +161,16 @@ namespace Pomp.Features
             {
                 if (!File.Exists(_file)) return new JObject();
                 using var stream = new FileStream(_file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-                if (stream.Length > 128 * 1024) throw new InvalidDataException();
+                if (stream.Length > 1024 * 1024) throw new InvalidDataException();
                 using var text = new StreamReader(stream, Encoding.UTF8, true);
                 using var reader = new JsonTextReader(text) { MaxDepth = 6, DateParseHandling = DateParseHandling.None };
                 var data = JObject.Load(reader);
                 if (reader.Read() || data["version"]?.Type != JTokenType.Integer || (int)data["version"]! != 1 || !(data["keys"] is JObject keys)
-                    || keys.Properties().Count() > Providers.Length) throw new InvalidDataException();
+                    || keys.Properties().Count() > MaxSavedKeys) throw new InvalidDataException();
                 foreach (var property in keys.Properties())
                 {
-                    RequireProvider(property.Name);
+                    // A key of a provider this build does not list (saved by a build with another omp) is kept and not used.
+                    if (!ProviderId.IsMatch(property.Name)) throw new InvalidDataException();
                     if (!(property.Value is JObject entry) || entry["data"]?.Type != JTokenType.String || ((string)entry["data"]!).Length > 32768
                         || entry["savedUtc"]?.Type != JTokenType.String || !DateTimeOffset.TryParse((string)entry["savedUtc"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out _))
                         throw new InvalidDataException();
