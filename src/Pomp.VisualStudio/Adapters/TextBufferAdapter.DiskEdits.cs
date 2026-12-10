@@ -190,7 +190,8 @@ namespace Pomp.VisualStudio.Adapters
             var history = context.UndoManagers.GetTextBufferUndoManager(buffer).TextBufferUndoHistory;
             using (var undo = history.CreateTransaction("Pomp edit"))
             {
-                using (var edit = buffer.CreateEdit(EditOptions.None, null, PompEditTag))
+                // Minimal change keeps the line markers (bookmarks, breakpoints) of lines a hunk replaces but does not change.
+                using (var edit = buffer.CreateEdit(EditOptions.DefaultMinimalChange, null, PompEditTag))
                 {
                     foreach (var hunk in diff.Hunks)
                         if (!edit.Replace(hunk.Start, hunk.Length, hunk.After)) { edit.Cancel(); return; }
@@ -203,8 +204,11 @@ namespace Pomp.VisualStudio.Adapters
             if (ReferenceEquals(mirrored, before) || !ReferenceEquals(mirrored, buffer.CurrentSnapshot)) return;
             if (hasDocument) document.UpdateDirtyState(false, document.LastContentModifiedTime);
             else ErrorHandler.ThrowOnFailure(persist!.SetDocDataDirty(0));
-            NotifyApplied(file, buffer, before);
+            NotifyApplied(file, buffer, before, Replaced(diff));
         }
+
+        /// <summary>The spans the diff's hunks replace, in the coordinates of the text before.</summary>
+        private static IReadOnlyList<Span> Replaced(LineDiff diff) => diff.Hunks.Select(hunk => new Span(hunk.Start, hunk.Length)).ToList();
 
         /// <summary>The diff's hunks as Live changes in the coordinates of <paramref name="snapshot"/>, the text after the edit.</summary>
         private static IReadOnlyList<LiveChange> Loaded(LineDiff diff, ITextSnapshot snapshot)

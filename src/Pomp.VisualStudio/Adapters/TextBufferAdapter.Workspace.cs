@@ -60,7 +60,8 @@ namespace Pomp.VisualStudio.Adapters
                 foreach (var entry in prepared)
                 {
                     entry.Undo = context.UndoManagers.GetTextBufferUndoManager(entry.Buffer!).TextBufferUndoHistory.CreateTransaction("Pomp workspace edit");
-                    entry.Edit = entry.Buffer!.CreateEdit(EditOptions.None, null, PompEditTag);
+                    // Minimal change keeps the line markers (bookmarks, breakpoints) of lines a hunk replaces but does not change.
+                    entry.Edit = entry.Buffer!.CreateEdit(EditOptions.DefaultMinimalChange, null, PompEditTag);
                     foreach (var hunk in entry.Diff.Hunks)
                         if (!entry.Edit.Replace(hunk.Start, hunk.Length, hunk.After)) throw new InvalidOperationException("A changed range is read-only: " + entry.Path);
                     if (entry.Edit.HasFailedChanges) throw new InvalidOperationException("A changed range could not be prepared: " + entry.Path);
@@ -129,7 +130,7 @@ namespace Pomp.VisualStudio.Adapters
             }
             if (error == null)
                 foreach (var entry in prepared)
-                    NotifyApplied(entry.Path, entry.Buffer!, entry.BeforeSnapshot!);
+                    NotifyApplied(entry.Path, entry.Buffer!, entry.BeforeSnapshot!, Replaced(entry.Diff));
             return new WorkspaceApplyResult(outcomes, error);
         }
 

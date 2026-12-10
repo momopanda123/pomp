@@ -65,10 +65,19 @@ namespace Pomp.VisualStudio.Editor
             return result;
         }
 
-        /// <summary>Compose the confirmed replacements with earlier POMP-only ranges, preserving the session's earliest preimage.</summary>
-        internal static List<LiveChange> Record(IReadOnlyList<LiveChange> entries, ITextSnapshot before, ITextSnapshot after, IEnumerable<ITextChange> changes)
+        /// <summary>
+        /// Compose the confirmed replacements with earlier POMP-only ranges, preserving the session's earliest preimage.
+        /// <paramref name="replaced"/> are the spans the edit replaced in <paramref name="before"/>; touching ones are one change.
+        /// </summary>
+        internal static List<LiveChange> Record(IReadOnlyList<LiveChange> entries, ITextSnapshot before, ITextSnapshot after, IReadOnlyList<Span> replaced)
         {
-            var groups = changes.Select(c => new Span(c.OldPosition, c.OldLength)).ToList();
+            var groups = new List<Span>(replaced.Count);
+            foreach (var span in replaced.OrderBy(s => s.Start))
+            {
+                var last = groups.Count - 1;
+                if (last >= 0 && span.Start <= groups[last].End) groups[last] = Span.FromBounds(groups[last].Start, Math.Max(groups[last].End, span.End));
+                else groups.Add(span);
+            }
             // Expand through existing ranges and coalesce. A later replacement may bridge two old hunks.
             bool expanded;
             do
@@ -94,7 +103,7 @@ namespace Pomp.VisualStudio.Editor
             } while (expanded);
 
             var untouched = entries.Where(e => !groups.Any(g => Touches(g.Start, g.End, e.Start, e.End))).ToList();
-            var result = Move(untouched, before, after, changes);
+            var result = Move(untouched, before, after, before.Version.Changes);
             foreach (var group in groups)
             {
                 var old = before.GetText(group);
