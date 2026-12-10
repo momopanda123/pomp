@@ -1,4 +1,5 @@
-// node tests/chat-tab-paint.mjs — real Edge + WebUI, with host responses explicitly held until after the screen proof.
+// node tests/chat-tab-paint.mjs — real Edge + the production WebUI bundle, with host responses explicitly held until after the screen proof.
+// The budget is for what users run: React's development build (StrictMode double renders, dev-only timers) takes several times longer.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,13 +11,14 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const webui = path.join(root, 'src/Pomp.WebUI');
 const require = createRequire(path.join(root, '.agents/webui/tools/package.json'));
 const puppeteer = require('puppeteer-core');
-const { createServer } = await import(pathToFileURL(path.join(webui, 'node_modules/vite/dist/node/index.js')));
+const { build, preview } = await import(pathToFileURL(path.join(webui, 'node_modules/vite/dist/node/index.js')));
 const temp = await mkdtemp(path.join(tmpdir(), 'pomp-tab-paint-'));
 const screenshot = process.env.POMP_TAB_SCREENSHOT || path.join(root, 'artifacts/screenshots/chat-tab-warm.png');
-const server = await createServer({ root: webui, cacheDir: path.join(temp, 'vite'), logLevel: 'warn', server: { host: '127.0.0.1', port: 0 } });
+const outDir = path.join(temp, 'dist');
+await build({ root: webui, configLoader: 'runner', configFile: path.join(webui, 'vite.config.ts'), cacheDir: path.join(temp, 'vite'), logLevel: 'warn', build: { outDir, emptyOutDir: true } });
+const server = await preview({ root: webui, configLoader: 'runner', configFile: path.join(webui, 'vite.config.ts'), logLevel: 'warn', build: { outDir }, preview: { host: '127.0.0.1', port: 0 } });
 let browser;
 try {
-  await server.listen();
   browser = await puppeteer.launch({ executablePath: process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', headless: true,
     userDataDir: path.join(temp, 'edge'), args: ['--no-first-run', '--no-default-browser-check'] });
   const page = await browser.newPage();
