@@ -954,7 +954,10 @@ namespace Pomp.Hosting
             bool modelChanged, thinkingChanged, changed, planChanged, settlementChanged;
             lock (_stateLock)
             {
-                if ((!acceptRecovery && (_recoveryStatus != "ready" || (_bubbleTransition && _sessionSwitchUncertain))) || (currentLocked != null && !currentLocked())) return false;
+                // While a switch of conversation is unconfirmed, only the switch itself (confirmSession) may change what the page shows: a
+                // background refresh sent after new_session would otherwise publish the engine's new id before the host confirmed it (or
+                // after it refused it). A bubble transition takes no other state at all.
+                if ((!acceptRecovery && (_recoveryStatus != "ready" || (_sessionSwitchUncertain && (_bubbleTransition || !confirmSession)))) || (currentLocked != null && !currentLocked())) return false;
                 var currentActivity = !streamingRevision.HasValue || streamingRevision.Value == _streamingRevision;
                 var settled = currentActivity ? state.GetBool("isSettled") == true : _chatEngineSettled;
                 settlementChanged = settled != _chatEngineSettled;
