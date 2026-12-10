@@ -64,6 +64,7 @@
 .composer-bar .chip { width: 100%; min-height: var(--pomp-bar-height); padding: 1px 4px; gap: 2px; font-size: .85em; justify-content: center; }
 .composer-bar .questions-chip { flex: 0 0 auto; width: auto; white-space: nowrap; }
 .questions-chip[aria-checked='true'] { background: var(--pomp-active-bg); border-color: var(--pomp-focus-border); }
+.questions-chip[aria-checked='true'] > .icon { color: var(--pomp-focus-border); }
 .composer-bar .chip-caret { display: none; }
 .composer-bar .picker-pop.up { left: 8px; right: 8px; bottom: calc(100% - 4px); }
 .basket-anchor { display: flex; }

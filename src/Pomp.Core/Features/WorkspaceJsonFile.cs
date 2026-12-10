@@ -84,8 +84,8 @@ namespace Pomp.Features
         /// <summary>A store still at its old place in the data directory, to be read (and imported) only: nothing is created or moved.</summary>
         internal static WorkspaceJsonFile AtOldLocation(string dataDirectory, string workspaceRoot, Shape shape) => new WorkspaceJsonFile(shape, OldPath(dataDirectory, shape.Folder, workspaceRoot));
 
-        /// <summary>A store at <paramref name="file"/> (outside any workspace, such as the user's own), with its lease next to it.</summary>
-        internal static WorkspaceJsonFile At(string file, Shape shape) => new WorkspaceJsonFile(shape, Path.GetFullPath(file));
+        /// <summary>Opens the given file without migration or directory creation. Its lease defaults to the adjacent .lock.</summary>
+        internal static WorkspaceJsonFile At(string file, Shape shape, string? lockFile = null) => new WorkspaceJsonFile(shape, Path.GetFullPath(file), lockFile);
 
         /// <summary>The store file.</summary>
         internal string FilePath => file;
@@ -125,11 +125,11 @@ namespace Pomp.Features
         }
 
         /// <summary>
-        /// Like <see cref="Mutate{T}"/> over this store and <paramref name="other"/> together, each under its own gate and lease. Each
-        /// file is replaced atomically, the pair is not: <paramref name="change"/> says which file to write first (the one rows moved into,
-        /// so an interruption leaves a row twice rather than nowhere).
+        /// Reads both stores under their gates and leases. The callback returns replacement rows without modifying the inputs.
+        /// Both sizes are checked before either file is replaced. Unchanged files are left alone; when both change (a move),
+        /// the destination is written first so interruption leaves a row twice rather than nowhere.
         /// </summary>
-        internal T MutateWith<T>(WorkspaceJsonFile other, Func<JArray, JArray, (T Result, bool OtherFirst)> change)
+        internal T MutateWith<T>(WorkspaceJsonFile other, Func<JArray, JArray, (T Result, JArray Rows, JArray OtherRows, bool OtherFirst)> change)
         {
             lock (gate)
                 using (Lease())
@@ -137,10 +137,12 @@ namespace Pomp.Features
                     using (other.Lease())
                     {
                         var rows = ReadLocked(); var others = other.ReadLocked();
-                        var (result, otherFirst) = change(rows, others);
-                        var text = Serialize(rows); var otherText = other.Serialize(others);
-                        if (otherFirst) { other.Write(otherText); Write(text); }
-                        else { Write(text); other.Write(otherText); }
+                        var (result, next, nextOthers, otherFirst) = change(rows, others);
+                        var text = JToken.DeepEquals(rows, next) ? null : Serialize(next);
+                        var otherText = JToken.DeepEquals(others, nextOthers) ? null : other.Serialize(nextOthers);
+                        if (otherFirst && otherText != null) other.Write(otherText);
+                        if (text != null) Write(text);
+                        if (!otherFirst && otherText != null) other.Write(otherText);
                         return result;
                     }
         }

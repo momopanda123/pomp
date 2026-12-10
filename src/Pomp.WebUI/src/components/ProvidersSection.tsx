@@ -29,29 +29,31 @@ const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: tr
 const canSignIn = (provider: SetupProvider, busy: boolean, inert: boolean): boolean => !busy && !inert && provider.available && isProviderId(provider.id);
 
 /**
- * "Add an account": a grid of provider tiles (the popular ones first), searchable and paged. Every tile signs in to a subscription plan, so
- * the section title says so once; a tile shows the provider's name and whether it is connected already, and a click starts its sign-in.
+ * "Connect with a subscription": a grid of provider tiles (the popular ones first), searchable and paged. Every tile is a sign-in; it
+ * shows the provider's name and whether it is connected already, and a click starts its sign-in.
+ * Entries omp signs in to with a pasted API key are not tiles here: "Connect with an API key" offers them.
  */
 export function ProvidersSection({ providers, state, providersError, required, busy, inert, onSignIn, onConsole, onRetry }: ProvidersSectionProps) {
   const t = useT();
   const titleId = useId();
   const [query, setQuery] = useState('');
 
+  const signIns = useMemo(() => (providers ?? []).filter((provider) => provider.kind !== 'apiKey'), [providers]);
   // Popular providers first, then the rest by the name the tile shows; the search matches that name, the host's name and the id.
   const ordered = useMemo(() => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
     const rank = (provider: SetupProvider) => { const index = POPULAR_PROVIDERS.indexOf(provider.id); return index < 0 ? POPULAR_PROVIDERS.length : index; };
-    return (providers ?? [])
+    return signIns
       .map((provider) => ({ provider, label: providerLabel(provider.id, provider.name) }))
       .filter(({ provider, label }) => { const text = `${label} ${provider.name} ${provider.id}`.toLowerCase(); return words.every((word) => text.includes(word)); })
       .sort((a, b) => rank(a.provider) - rank(b.provider) || collator.compare(a.label, b.label) || collator.compare(a.provider.id, b.provider.id))
       .map(({ provider }) => provider);
-  }, [providers, query]);
+  }, [signIns, query]);
   const paged = usePaged(ordered, query);
-  const total = providers?.length ?? 0;
+  const total = signIns.length;
 
   return (
-    <ViewSection sectionKey="setup-add" className={`setup-section prov-section${required ? ' required' : ''}`} title={<span className="prov-add-title">{t('setup.add.title')}<Badge tone="info" testId="setup-add-kind">{t('setup.add.kind')}</Badge></span>} headingId={titleId} aria-labelledby={titleId} data-testid="setup-add"
+    <ViewSection sectionKey="setup-add" className={`setup-section prov-section${required ? ' required' : ''}`} title={t('setup.add.title')} headingId={titleId} aria-labelledby={titleId} data-testid="setup-add"
       bodyClassName="ui-flush">
       {state === 'loading' && (
         <div className="setup-loading acct-inset" role="status" data-testid="providers-loading">

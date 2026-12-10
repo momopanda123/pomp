@@ -38,8 +38,6 @@ namespace Pomp.VisualStudio.Editor
         private bool disposed;
         private bool bookmarksEnabled;
         public event EventHandler? Changed;
-        /// <summary>Set while POMP saves a file whose disk text an omp tool wrote (TextBufferAdapter.ShowDiskEditAsync): that save keeps the marks.</summary>
-        internal ITextBuffer? QuietSave;
         internal bool Enabled => !disposed && services.Settings.AppliedLiveFollowEnabled;
 
         public EditorFollowService(PompServices services)
@@ -93,7 +91,11 @@ namespace Pomp.VisualStudio.Editor
             ? new EditOwner(ConversationKey(context.Value.WorkspaceRoot, context.Value.SessionId), context.Value.TaskId ?? string.Empty, context.Value.SessionTitle ?? string.Empty)
             : new EditOwner(session, task, title);
 
-        public void Record(string path, ITextBuffer buffer, ITextSnapshot before, ITextSnapshot after, Pomp.Hosting.EditorSessionContext? provenance = null)
+        /// <summary>
+        /// Commits a POMP edit: <paramref name="replaced"/> are the spans it asked to replace, in <paramref name="before"/>. The editor
+        /// applies only their differing text, so they, not its finer changes, are the recorded changes.
+        /// </summary>
+        public void Record(string path, ITextBuffer buffer, ITextSnapshot before, ITextSnapshot after, IReadOnlyList<Span> replaced, Pomp.Hosting.EditorSessionContext? provenance = null)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             if (disposed || before == after || (!Enabled && !bookmarksEnabled)) return;
@@ -124,10 +126,11 @@ namespace Pomp.VisualStudio.Editor
                 foreach (var pair in state.Sessions) moved[pair.Key] = LiveChangeTracker.Move(pair.Value, before, after, changes);
                 state.Sessions = moved;
             }
-            var next = LiveChangeTracker.Record(old ?? new List<LiveChange>(), before, after, changes);
+            var next = LiveChangeTracker.Record(old ?? new List<LiveChange>(), before, after, replaced);
             state.Sessions[owner.Session] = next;
             state.Save(after);
-            Committed(path, buffer, after, changes.Min(c => c.NewPosition), owner);
+            // Nothing before the first replaced span changed, so its start is the same in the text after.
+            Committed(path, buffer, after, replaced.Min(s => s.Start), owner);
         }
 
         /// <summary>
@@ -260,7 +263,8 @@ namespace Pomp.VisualStudio.Editor
                     try
                     {
                         if (buffer.CurrentSnapshot != validatedSnapshot) throw new InvalidOperationException("The buffer changed before the revert.");
-                        using (var edit = buffer.CreateEdit(EditOptions.None, null, RevertTag))
+                        // Minimal change keeps the line markers (bookmarks, breakpoints) of the lines it restores unchanged.
+                        using (var edit = buffer.CreateEdit(EditOptions.DefaultMinimalChange, null, RevertTag))
                         {
                             if (!edit.Replace(entry.Start, entry.Length, entry.Before) || edit.HasFailedChanges)
                                 throw new InvalidOperationException("The changed range is read-only.");
@@ -344,7 +348,7 @@ namespace Pomp.VisualStudio.Editor
         /// <summary>"Until the file is saved": saving a file drops its marks (every conversation's; the saved text is the accepted one).</summary>
         private void OnFileAction(object sender, TextDocumentFileActionEventArgs args)
         {
-            if ((args.FileActionType & FileActionTypes.ContentSavedToDisk) == 0 || !(sender is ITextDocument document) || ReferenceEquals(document.TextBuffer, QuietSave)) return;
+            if ((args.FileActionType & FileActionTypes.ContentSavedToDisk) == 0 || !(sender is ITextDocument document)) return;
             services.JoinableTaskFactory.RunAsync(async () =>
             {
                 await services.JoinableTaskFactory.SwitchToMainThreadAsync();

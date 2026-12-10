@@ -64,7 +64,7 @@ export const usableKnowledge = (items: readonly KnowledgeItem[]): KnowledgeItem[
 
 /** A snapshot of the host's knowledge state in the shape the page uses. */
 /** `hidden`: knowledge the host left out of its message (too large to send it all). */
-export interface KnowledgeSnapshot { items: KnowledgeItem[]; selected: string[]; optimizing?: string; hidden?: number }
+export interface KnowledgeSnapshot { items: KnowledgeItem[]; selected: string[]; optimizing?: string; hidden?: number; autoContext?: KnowledgeState['autoContext'] }
 
 const ANCHOR_STATUS = new Set<KnowledgeAnchorStatus>(['current', 'moved', 'changed', 'missing']);
 const text = (value: unknown, max: number): string | undefined => typeof value === 'string' ? value.slice(0, max) : undefined;
@@ -107,7 +107,9 @@ export function normalizeKnowledge(state: KnowledgeState): KnowledgeSnapshot | n
   if (!Array.isArray(state.items)) return null;
   const items = state.items.map(normalizeItem).filter((item): item is KnowledgeItem => item !== null);
   const selected = words(state.selected);
-  const hidden = (state as { hidden?: unknown }).hidden;
+  const { hidden, autoContext } = state;
   return { items, selected, ...(typeof state.optimizing === 'string' && state.optimizing ? { optimizing: state.optimizing } : {}),
+    ...(autoContext && [autoContext.total, autoContext.enabled, autoContext.included, autoContext.estimatedTokens].every(n => Number.isSafeInteger(n) && n >= 0)
+      && autoContext.included <= autoContext.enabled && autoContext.enabled <= autoContext.total ? { autoContext } : {}),
     ...(typeof hidden === 'number' && Number.isSafeInteger(hidden) && hidden > 0 ? { hidden } : {}) };
 }

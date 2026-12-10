@@ -13,7 +13,7 @@ export const RelayResultCard = memo(function RelayResultCard({ item }: { item: R
   const teamTitle = useTeamTitle(item.target.id);
   const roleTitle = useRoleTitle(item.target.id);
   const team = item.target.kind === 'team';
-  const name = team ? teamTitle : roleTitle;
+  const name = team ? teamTitle : item.target.kind === 'main' ? 'POMP' : roleTitle;
   const text = item.text;
   return <div className={`relay-result ${item.status}`} role="group" aria-label={plainControls(t(team ? 'relay.teamResultTitle' : 'relay.resultTitle', { name }))} data-testid="relay-result" data-relay-status={item.status}>
     <RelayHeader target={item.target} status={item.status} result />

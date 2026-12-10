@@ -141,6 +141,9 @@ namespace Pomp.Protocol
 
         public List<string>? Options { get; set; }
 
+        /// <summary>Bundled engine only: "action" or "foreground" when the default mode, not an explicit policy, requested computer approval.</summary>
+        public string? PompComputerApproval { get; set; }
+
         public string? Placeholder { get; set; }
 
         /// <summary>Milliseconds after which omp resolves the dialog to its default.</summary>

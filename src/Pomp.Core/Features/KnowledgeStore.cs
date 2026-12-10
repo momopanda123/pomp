@@ -15,7 +15,7 @@ namespace Pomp.Features
     /// <c>~/.pomp/knowledge.json</c> (this PC, every project). Each knowledge is a user tag (a name and a color) holding pieces of
     /// text, used as written (<c>original</c>) or as an editor-model summary (<c>optimized</c>). A knowledge reaches a model when the
     /// conversation selects it, when a role or team it is checked for works, or in every conversation when it is a default.
-    /// A model can only add <c>candidate</c> pieces; the user accepts, edits or deletes them. Duplicates (same normalized
+    /// Agent proposals are <c>candidate</c> pieces; explicit, approved edits can write saved pieces. Duplicates (same normalized
     /// text and anchor path as another saved piece) are kept only once. Nothing is evicted silently, and a malformed file
     /// fails closed (mutations throw and never overwrite it). Pieces stay in the order they were added; knowledge newest first.
     /// </summary>
@@ -64,13 +64,57 @@ namespace Pomp.Features
 
         private readonly WorkspaceJsonFile store;
         private readonly WorkspaceJsonFile user;
-        private readonly WorkspaceJsonFile v1;
+        private readonly WorkspaceJsonFile? v1;
+        private readonly JObject? expectedRow;
+        private readonly string? writeScope;
 
         internal KnowledgeStore(string dataDirectory, string workspaceRoot, string? userHome)
         {
             store = new WorkspaceJsonFile(dataDirectory, workspaceRoot, Shape);
             user = WorkspaceJsonFile.At(UserFile(userHome), UserShape);
             v1 = WorkspaceJsonFile.AtOldLocation(dataDirectory, workspaceRoot, V1Shape);
+        }
+
+        private KnowledgeStore(WorkspaceJsonFile project, WorkspaceJsonFile user, string scope, JObject? expected)
+        {
+            store = project;
+            this.user = user;
+            writeScope = scope;
+            expectedRow = expected;
+        }
+
+        /// <summary>
+        /// Read-only preparation: never initialize directories, import a legacy file, or fetch a list for the model.
+        /// An existing write is bound to this exact row (including scope), checked again under both file leases.
+        /// </summary>
+        internal static KnowledgeStore OpenForAgent(string dataDirectory, string root, string? home, string tag,
+            string? id, int revision, string? createScope, out Knowledge? target)
+        {
+            var project = WorkspaceJsonFile.At(Path.Combine(ProjectData.ProjectFolder(root), FileName), Shape,
+                Path.Combine(ProjectData.LocalFolder(root), FileName + ".lock"));
+            var mine = WorkspaceJsonFile.At(UserFile(home), UserShape);
+            if (string.Equals(project.FilePath, mine.FilePath, Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                throw new InvalidOperationException("The project and user knowledge paths overlap.");
+            if (!File.Exists(project.FilePath) && (File.Exists(Path.Combine(ProjectData.LocalFolder(root), FileName))
+                || File.Exists(WorkspaceJsonFile.OldPath(dataDirectory, Shape.Folder, root))
+                || File.Exists(WorkspaceJsonFile.OldPath(dataDirectory, V1Shape.Folder, root))))
+                throw new InvalidOperationException("Open the Knowledge page to migrate the existing store before using this tool.");
+            target = null;
+            if (createScope != null) return new KnowledgeStore(project, mine, createScope, null);
+
+            var projectRows = project.Read();
+            var userRows = mine.Read();
+            var matches = projectRows.Concat(userRows).OfType<JObject>()
+                .Where(r => string.Equals((string?)r["name"], tag, StringComparison.OrdinalIgnoreCase));
+            if (id != null) matches = matches.Where(r => (string?)r["id"] == id && (int)r["revision"]! == revision);
+            var row = matches.SingleOrDefault() ?? throw new InvalidOperationException("The named knowledge is missing or changed.");
+            var inProject = ReferenceEquals(row.Parent, projectRows);
+            if ((inProject ? userRows : projectRows).OfType<JObject>().Any(r => (string?)r["id"] == (string?)row["id"]))
+                throw new InvalidOperationException("The named knowledge is ambiguous.");
+            row.Remove(); // Retain only the requested row across approval, not the store.
+            row["scope"] = inProject ? "project" : "user";
+            target = ToKnowledge(row);
+            return new KnowledgeStore(project, mine, target.Scope, row);
         }
 
         /// <summary><c>~/.pomp/knowledge.json</c>: the knowledge of every project on this PC.</summary>
@@ -98,13 +142,22 @@ namespace Pomp.Features
         /// <summary>Applies <paramref name="change"/> to the merged list and writes each knowledge back to the file of its scope.</summary>
         private T MutateAll<T>(Func<JArray, T> change) => store.MutateWith(user, (project, mine) =>
         {
-            var before = new HashSet<string>(mine.OfType<JObject>().Select(r => (string)r["id"]!), StringComparer.Ordinal);
+            var before = writeScope == null ? new HashSet<string>(mine.OfType<JObject>().Select(r => (string)r["id"]!), StringComparer.Ordinal) : null;
             var merged = Merge(project, mine);
+            if (expectedRow != null)
+            {
+                var id = (string)expectedRow["id"]!;
+                var current = Find(merged, id, (int)expectedRow["revision"]!);
+                // A duplicate in the other file (interrupted move) could resurrect a deletion or change its scope.
+                var other = writeScope == "project" ? mine : project;
+                if (!JToken.DeepEquals(current, expectedRow) || other.OfType<JObject>().Any(r => (string?)r["id"] == id))
+                    throw new InvalidOperationException("The knowledge changed after preparation.");
+            }
             var result = change(merged);
-            project.Clear(); mine.Clear();
-            foreach (var row in merged.OfType<JObject>()) ((string?)row["scope"] == "user" ? mine : project).Add(row);
+            var nextProject = writeScope == "user" ? project : new JArray(merged.OfType<JObject>().Where(r => (string?)r["scope"] == "project"));
+            var nextMine = writeScope == "project" ? mine : new JArray(merged.OfType<JObject>().Where(r => (string?)r["scope"] == "user"));
             // The file a knowledge moved into is written first: an interruption leaves it in both files, never in none.
-            return (result, mine.OfType<JObject>().Any(r => !before.Contains((string)r["id"]!)));
+            return (result, nextProject, nextMine, before != null && nextMine.OfType<JObject>().Any(r => !before.Contains((string)r["id"]!)));
         });
 
         internal sealed class Knowledge
@@ -116,6 +169,7 @@ namespace Pomp.Features
             public string Use { get; set; } = "original";
             public List<Piece> Pieces { get; set; } = new List<Piece>();
             public Optimized? Optimized { get; set; }
+            internal bool IsCandidate => Pieces.Count != 0 && Pieces.All(p => p.Status == "candidate");
             public List<string> Roles { get; set; } = new List<string>();
             public List<string> Teams { get; set; } = new List<string>();
             public string CreatedAt { get; set; } = "";
@@ -205,29 +259,15 @@ namespace Pomp.Features
         internal static string OriginalHash(Knowledge knowledge) => KnowledgeText.Hash(OriginalContent(knowledge));
 
         /// <summary>What the knowledge contributes: the optimized text while it is fresh, else the original.</summary>
-        internal static string UsedContent(Knowledge knowledge) =>
-            knowledge.Use == "optimized" && knowledge.Optimized != null && knowledge.Optimized.SourceHash == OriginalHash(knowledge)
-                ? knowledge.Optimized.Text : OriginalContent(knowledge);
+        internal static string UsedContent(Knowledge knowledge)
+        {
+            var original = OriginalContent(knowledge);
+            return original.Length != 0 && knowledge.Use == "optimized" && knowledge.Optimized != null
+                && knowledge.Optimized.SourceHash == KnowledgeText.Hash(original) ? knowledge.Optimized.Text : original;
+        }
 
         internal static string RenderPiece(string text, Anchor? anchor) =>
             anchor == null ? text : "`" + anchor.Path + "` lines " + anchor.StartLine + "–" + anchor.EndLine + ":\n```\n" + text + "\n```";
-
-        /// <summary>The used content of every default knowledge not in <paramref name="excluded"/>, newest first, within the budgets.</summary>
-        internal IReadOnlyList<(string Id, string Title, string Body)> DefaultItems(int maxItems, int maxChars, IEnumerable<string> excluded)
-        {
-            var result = new List<(string Id, string Title, string Body)>();
-            var used = 0;
-            var skip = new HashSet<string>(excluded, StringComparer.Ordinal);
-            foreach (var knowledge in List().Where(k => k.Default && !skip.Contains(k.Id)))
-            {
-                var body = UsedContent(knowledge);
-                if (body.Length == 0) continue;
-                used += knowledge.Name.Length + body.Length;
-                if (used > maxChars || result.Count >= maxItems) break;
-                result.Add((knowledge.Id, knowledge.Name, body));
-            }
-            return result;
-        }
 
         /// <summary>Makes the knowledge a default (ticked in every conversation's basket until unticked there) or an ordinary one.</summary>
         internal void SetDefault(string id, int revision, bool on)
@@ -249,13 +289,14 @@ namespace Pomp.Features
         }
 
         /// <summary>Every role's knowledge, newest first, at most <paramref name="maxNotes"/> and <paramref name="maxChars"/> of title and body each.</summary>
-        internal IReadOnlyDictionary<string, List<(string Title, string Body)>> RoleKnowledge(int maxNotes, int maxChars)
+        internal static IReadOnlyDictionary<string, List<(string Title, string Body)>> RoleKnowledge(IReadOnlyList<Knowledge> listed, int maxNotes, int maxChars)
         {
             var result = new SortedDictionary<string, List<(string Title, string Body)>>(StringComparer.Ordinal);
             var used = new Dictionary<string, int>(StringComparer.Ordinal);
             var full = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var knowledge in List())
+            foreach (var knowledge in listed)
             {
+                if (knowledge.Roles.Count == 0) continue;
                 var body = UsedContent(knowledge);
                 if (body.Length == 0) continue;
                 foreach (var role in knowledge.Roles)
@@ -291,31 +332,31 @@ namespace Pomp.Features
             return result;
         }
 
-        /// <summary>The used content of the selected knowledge, in selection order, within the budgets (missing ids skipped).</summary>
-        internal IReadOnlyList<(string Title, string Body)> SelectedItems(IEnumerable<string> ids, int maxItems, int maxChars)
+        /// <summary>The nonempty prefix that fits in one knowledge block, in delivery order.</summary>
+        internal static IReadOnlyList<(string Title, string Body)> BoundedItems(IEnumerable<Knowledge> ordered, int maxItems, int maxChars)
         {
-            var byId = List().ToDictionary(k => k.Id, StringComparer.Ordinal);
             var result = new List<(string Title, string Body)>();
             var used = 0;
-            foreach (var id in ids)
+            foreach (var knowledge in ordered)
             {
-                if (!byId.TryGetValue(id, out var knowledge)) continue;
                 var body = UsedContent(knowledge);
                 if (body.Length == 0) continue;
                 used += knowledge.Name.Length + body.Length;
-                if (used > maxChars || result.Count >= maxItems) break;
+                if (used > maxChars) break;
                 result.Add((knowledge.Name, body));
+                if (result.Count >= maxItems) break;
             }
 
             return result;
         }
 
         /// <summary>Creates the knowledge (a null color takes the next rotation color); a duplicate name is an error.</summary>
-        internal string Create(string name, string? color, string scope, PieceInput? piece)
+        internal string Create(string name, string? color, string scope, PieceInput? piece, string source = "user")
         {
             name = CheckName(name);
             color = color == null ? null : CheckColor(color);
             CheckScope(scope);
+            CheckSource(source);
             var text = piece == null ? null : CheckText(piece.Text);
             var anchor = piece?.Anchor == null ? null : CheckAnchor(piece!.Anchor!);
             EnsureMigrated();
@@ -331,7 +372,7 @@ namespace Pomp.Features
                     ["scope"] = scope, ["use"] = "original", ["pieces"] = new JArray(), ["roles"] = new JArray(), ["teams"] = new JArray(),
                     ["createdAt"] = now, ["updatedAt"] = now, ["revision"] = 1,
                 };
-                if (text != null) ((JArray)row["pieces"]!).Add(PieceRow(Guid.NewGuid().ToString("N"), text, "user", "saved", anchor, now));
+                if (text != null) ((JArray)row["pieces"]!).Add(PieceRow(Guid.NewGuid().ToString("N"), text, source, "saved", anchor, now));
                 rows.Insert(0, row);
                 return id;
             });
@@ -371,7 +412,7 @@ namespace Pomp.Features
         {
             var text = CheckText(piece.Text);
             var anchor = piece.Anchor == null ? null : CheckAnchor(piece.Anchor);
-            if (source != "user" && source != "agent" && source != "editor") throw new ArgumentException(PompLanguage.Pick("출처가 올바르지 않아요.", "The piece source is invalid."));
+            CheckSource(source);
             if (status != "saved" && status != "candidate") throw new ArgumentException(PompLanguage.Pick("상태가 올바르지 않아요.", "The piece status is invalid."));
             EnsureMigrated();
             return MutateAll(rows =>
@@ -397,7 +438,7 @@ namespace Pomp.Features
                 var row = Find(rows, id, revision);
                 var pieces = (JArray)row["pieces"]!;
                 var piece = pieces.OfType<JObject>().FirstOrDefault(p => (string?)p["id"] == pieceId)
-                    ?? throw new InvalidOperationException(PompLanguage.Pick("조각이 바뀌었거나 지워졌어요.", "The piece changed or was deleted."));
+                    ?? throw new InvalidOperationException(PompLanguage.Pick("자료가 바뀌었거나 삭제됐어요.", "The source changed or was deleted."));
                 var anchor = piece["anchor"] as JObject;
                 if (pieces.OfType<JObject>().Any(p => p != piece && (string?)p["status"] == "saved" && SameText((string?)p["text"], text) && SamePath(p["anchor"] as JObject, anchor)))
                     pieces.Remove(piece);
@@ -421,7 +462,7 @@ namespace Pomp.Features
                 var row = Find(rows, id, revision);
                 var pieces = (JArray)row["pieces"]!;
                 var piece = pieces.OfType<JObject>().FirstOrDefault(p => (string?)p["id"] == pieceId)
-                    ?? throw new InvalidOperationException(PompLanguage.Pick("조각이 바뀌었거나 지워졌어요.", "The piece changed or was deleted."));
+                    ?? throw new InvalidOperationException(PompLanguage.Pick("자료가 바뀌었거나 삭제됐어요.", "The source changed or was deleted."));
                 var wasCandidate = (string?)piece["status"] == "candidate";
                 pieces.Remove(piece);
                 if (pieces.Count == 0 && wasCandidate) rows.Remove(row);
@@ -439,8 +480,8 @@ namespace Pomp.Features
                 var row = Find(rows, id, revision);
                 var pieces = (JArray)row["pieces"]!;
                 var piece = pieces.OfType<JObject>().FirstOrDefault(p => (string?)p["id"] == pieceId)
-                    ?? throw new InvalidOperationException(PompLanguage.Pick("조각이 바뀌었거나 지워졌어요.", "The piece changed or was deleted."));
-                if ((string?)piece["status"] != "candidate") throw new InvalidOperationException(PompLanguage.Pick("이미 저장된 조각이에요.", "This piece is already saved."));
+                    ?? throw new InvalidOperationException(PompLanguage.Pick("자료가 바뀌었거나 삭제됐어요.", "The source changed or was deleted."));
+                if ((string?)piece["status"] != "candidate") throw new InvalidOperationException(PompLanguage.Pick("이미 저장된 자료예요.", "This source is already saved."));
                 if (pieces.OfType<JObject>().Any(p => p != piece && (string?)p["status"] == "saved" && SameText((string?)p["text"], (string?)piece["text"]) && SamePath(p["anchor"] as JObject, piece["anchor"] as JObject)))
                     pieces.Remove(piece);
                 else piece["status"] = "saved";
@@ -457,9 +498,9 @@ namespace Pomp.Features
         {
             text = KnowledgeText.Normalize(text);
             if (text.Length > MaxOptimizedChars) text = KnowledgeText.Normalize(text.Substring(0, MaxOptimizedChars));
-            if (text.Length == 0) throw new ArgumentException(PompLanguage.Pick("변환본이 올바르지 않아요.", "The optimized text is invalid."));
-            if (sourceHash == null || !HashRegex.IsMatch(sourceHash)) throw new ArgumentException(PompLanguage.Pick("변환본이 올바르지 않아요.", "The optimized text is invalid."));
-            if (model != null && (model.Length == 0 || model.Length > 200 || model.Any(char.IsControl))) throw new ArgumentException(PompLanguage.Pick("변환본이 올바르지 않아요.", "The optimized text is invalid."));
+            if (text.Length == 0) throw new ArgumentException(PompLanguage.Pick("요약본이 올바르지 않아요.", "The summary is invalid."));
+            if (sourceHash == null || !HashRegex.IsMatch(sourceHash)) throw new ArgumentException(PompLanguage.Pick("요약본이 올바르지 않아요.", "The summary is invalid."));
+            if (model != null && (model.Length == 0 || model.Length > 200 || model.Any(char.IsControl))) throw new ArgumentException(PompLanguage.Pick("요약본이 올바르지 않아요.", "The summary is invalid."));
             EnsureMigrated();
             return MutateAll(rows =>
             {
@@ -574,7 +615,12 @@ namespace Pomp.Features
 
         private static bool SamePath(JObject? a, JObject? b) => string.Equals((string?)a?["path"], (string?)b?["path"], StringComparison.OrdinalIgnoreCase);
 
-        private static string CheckName(string name)
+        private static void CheckSource(string source)
+        {
+            if (source != "user" && source != "agent" && source != "editor") throw new ArgumentException(PompLanguage.Pick("출처가 올바르지 않아요.", "The piece source is invalid."));
+        }
+
+        internal static string CheckName(string name)
         {
             name = (name ?? "").Trim();
             if (name.Length == 0 || name.Length > MaxNameChars || name.Any(char.IsControl))
@@ -588,7 +634,7 @@ namespace Pomp.Features
             return color.ToUpperInvariant();
         }
 
-        private static string CheckText(string text)
+        internal static string CheckText(string text)
         {
             text = KnowledgeText.Normalize(text);
             if (text.Length == 0 || text.Length > MaxPieceChars) throw new ArgumentException(PompLanguage.Pick("내용이 올바르지 않아요.", "The text is invalid."));
@@ -731,9 +777,10 @@ namespace Pomp.Features
         /// </summary>
         private void EnsureMigrated()
         {
+            if (v1 == null) return; // Agent access never imports or deletes a legacy file.
             var old = v1.FilePath;
             if (!File.Exists(old)) return;
-            if (!File.Exists(store.FilePath)) Import();
+            if (!File.Exists(store.FilePath)) Import(v1);
             try { File.Delete(old); File.Delete(old + ".lock"); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
@@ -744,10 +791,10 @@ namespace Pomp.Features
         /// 40 chars; same names merge, and a cut title is kept as the piece's first line). Team/role scopes become project
         /// knowledge assigned to that team/role. Only the newest 100 knowledge and 100 pieces each survive absurd old stores.
         /// </summary>
-        private void Import()
+        private void Import(WorkspaceJsonFile legacy)
         {
             // Strict like the old store: a broken v1 file fails closed (nothing is written anywhere, the file stays).
-            var entries = v1.Read().OfType<JObject>().ToList();
+            var entries = legacy.Read().OfType<JObject>().ToList();
             MutateAll(rows =>
             {
                 if (rows.OfType<JObject>().Any(r => (string?)r["scope"] == "project")) return 0; // Another process (or window) migrated first.

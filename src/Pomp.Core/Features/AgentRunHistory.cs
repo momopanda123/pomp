@@ -157,7 +157,7 @@ namespace Pomp.Features
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var e in state.Entries)
                 {
-                    if (e == null || !Guid.TryParseExact(e.Id, "N", out _) || !seen.Add(e.Id) || e.Target == null || (e.Target.Kind != "agent" && e.Target.Kind != "team" && e.Target.Kind != "dm") || e.Target.Id.Length == 0 || e.Target.Id.Length > 128 || e.Target.Title.Length > 40 || e.SessionId.Length > 256 || (e.PromptId != null && SafeId(e.PromptId) != e.PromptId) || e.Text.Length > 4000 || e.Label?.Length > 80 || !DateTimeOffset.TryParse(e.StartedAt, out _) || (e.EndedAt != null && !DateTimeOffset.TryParse(e.EndedAt, out _)) || (e.Status != "running" && e.Status != "completed" && e.Status != "error" && e.Status != "aborted") || e.Members == null) throw new InvalidDataException("Invalid run entry.");
+                    if (e == null || !Guid.TryParseExact(e.Id, "N", out _) || !seen.Add(e.Id) || e.Target == null || !ValidTarget(e.Target) || e.Target.Title.Length > 40 || e.SessionId.Length > 256 || (e.PromptId != null && SafeId(e.PromptId) != e.PromptId) || e.Text.Length > 4000 || e.Label?.Length > 80 || !DateTimeOffset.TryParse(e.StartedAt, out _) || (e.EndedAt != null && !DateTimeOffset.TryParse(e.EndedAt, out _)) || (e.Status != "running" && e.Status != "completed" && e.Status != "error" && e.Status != "aborted") || e.Members == null) throw new InvalidDataException("Invalid run entry.");
                     PromptDisplay.ValidateRequestFiles(e.RequestFiles, requireExisting: false);
                     foreach (var m in e.Members) if (m == null || m.JobId.Length > 128 || m.Agent.Length > 120 || m.Status.Length > 40 || m.ToolCount < 0 || m.Tokens < 0 || (m.DurationMs < 0) || m.Result?.Length > 8000) throw new InvalidDataException("Invalid run member.");
                 }
@@ -165,6 +165,9 @@ namespace Pomp.Features
             }
             catch (Exception ex) { logger.Warn("Agent run history was reset: " + ex.Message); return new AgentsHistoryStatePayload(); }
         }
+        private static bool ValidTarget(AgentRunTargetPayload target) => target.Kind == "main"
+            ? target.Id == ""
+            : (target.Kind == "agent" || target.Kind == "team" || target.Kind == "dm") && target.Id.Length > 0 && target.Id.Length <= 128;
         private static string? SafeId(string? value) => string.IsNullOrWhiteSpace(value) || value!.Length > 128 || value.Any(char.IsControl) ? null : value;
         private static string Bound(string value, int cap) => value.Length > cap ? value.Substring(0, cap) : value;
         private static long? OptionalMetric(JToken? token, long? fallback) => long.TryParse(token?.ToString(), out var value) && value >= 0 ? Math.Max(value, fallback ?? 0) : fallback;

@@ -11,7 +11,7 @@
 
   <Commands package="guidPompPackage">
     <Menus>
-      <!-- Code editor context menu: Ask first, then POMP (actions, context, knowledge, agents, chat, toggles). -->
+      <!-- Code editor context menu: Ask, the copy/insert icon row, then the POMP submenu. -->
       <Menu guid="guidPompCmdSet" id="PompEditorMenu" priority="0x0300" type="Menu">
         <Parent guid="guidPompCmdSet" id="PompEditorContextGroup" />
         <Strings><ButtonText>POMP</ButtonText><CommandName>POMP</CommandName></Strings>
@@ -120,6 +120,18 @@
         <Parent guid="guidPompCmdSet" id="PompEditorContextGroup" />
         <CommandFlag>TextChanges</CommandFlag>
         <Strings><ButtonText>Ask POMP</ButtonText><CommandName>Pomp.InlineEdit</CommandName><CanonicalName>Pomp.InlineEdit</CanonicalName><LocCanonicalName>Pomp.InlineEdit</LocCanonicalName></Strings>
+      </Button>
+
+      <Button guid="guidPompCmdSet" id="cmdidCopyCodeReference" priority="0x0110" type="Button">
+        <Parent guid="guidPompCmdSet" id="PompEditorContextGroup" />
+        <CommandFlag>TextChanges</CommandFlag>
+        <Strings><ButtonText>Copy Code Reference for POMP</ButtonText><CommandName>Pomp.CopyCodeReference</CommandName><CanonicalName>Pomp.CopyCodeReference</CanonicalName><LocCanonicalName>Pomp.CopyCodeReference</LocCanonicalName></Strings>
+      </Button>
+
+      <Button guid="guidPompCmdSet" id="cmdidInsertCodeReference" priority="0x0120" type="Button">
+        <Parent guid="guidPompCmdSet" id="PompEditorContextGroup" />
+        <CommandFlag>TextChanges</CommandFlag>
+        <Strings><ButtonText>Insert Code Reference into POMP Input</ButtonText><CommandName>Pomp.InsertCodeReference</CommandName><CanonicalName>Pomp.InsertCodeReference</CanonicalName><LocCanonicalName>Pomp.InsertCodeReference</LocCanonicalName></Strings>
       </Button>
 
       <Button guid="guidPompCmdSet" id="cmdidExplainCode" priority="0x0100" type="Button">
@@ -304,6 +316,8 @@
       <IDSymbol name="cmdidRequestEditorFiles" value="0x0116" />
       <IDSymbol name="cmdidRequestExplorerFiles" value="0x0117" />
       <IDSymbol name="cmdidAddExplorerFilesToContext" value="0x0118" />
+      <IDSymbol name="cmdidCopyCodeReference" value="0x0119" />
+      <IDSymbol name="cmdidInsertCodeReference" value="0x011A" />
       <IDSymbol name="cmdidSendToTargetStart" value="0x2000" />
     </GuidSymbol>
 

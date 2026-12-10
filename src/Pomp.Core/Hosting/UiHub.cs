@@ -30,6 +30,9 @@ namespace Pomp.Hosting
         public bool? Confirmed { get; set; }
 
         public bool Cancelled { get; set; }
+
+        /// <summary>The values of a submitted form (<c>dialog/respond.data</c>); null for every other answer.</summary>
+        public JObject? Data { get; set; }
     }
 
     /// <summary>
@@ -586,7 +589,7 @@ namespace Pomp.Hosting
             }
         }
 
-        /// <summary>Shows an omp dialog (select/confirm/input/editor) and waits for the answer. Cancelling the token closes it (<c>dialog/dismiss</c>) and throws.</summary>
+        /// <summary>Shows an omp dialog (select/confirm/input/editor/form) and waits for the answer. Cancelling the token closes it (<c>dialog/dismiss</c>) and throws.</summary>
         public async Task<DialogAnswer> RequestDialogAsync(DialogRequestPayload payload, CancellationToken cancellationToken)
         {
             if (payload == null)
@@ -1042,6 +1045,7 @@ namespace Pomp.Hosting
                 Value = response.Value,
                 Confirmed = response.Confirmed,
                 Cancelled = response.Cancelled == true,
+                Data = response.Cancelled == true ? null : response.Data as JObject,
             });
         }
 

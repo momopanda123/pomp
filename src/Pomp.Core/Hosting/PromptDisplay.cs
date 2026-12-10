@@ -160,6 +160,26 @@ namespace Pomp.Hosting
         private static bool TryLine(string text, out int value) =>
             int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out value) && value > 0;
 
+        private static readonly Regex CodeSnapshot = new Regex(@"<pomp_code_reference>(\{[^<]*\})</pomp_code_reference>", RegexOptions.CultureInvariant);
+
+        // Bound previews only after replacing snapshots; cutting through a large excerpt would expose JSON and hide the rest of the question.
+        // Replay and retry deliberately use UserText instead: the original snapshot is still needed there.
+        internal static string UserPreview(string? prompt)
+        {
+            var text = UserText(prompt);
+            if (text.IndexOf("<pomp_code_reference>", StringComparison.Ordinal) < 0) return text;
+            return CodeSnapshot.Replace(text, match =>
+            {
+                CodeReference? reference;
+                try { reference = JsonConvert.DeserializeObject<CodeReference>(match.Groups[1].Value); }
+                catch (JsonException) { return match.Value; }
+                if (reference == null || !reference.IsValid()) return match.Value;
+                var path = reference.Path;
+                var file = path.Substring(Math.Max(path.LastIndexOf('/'), path.LastIndexOf('\\')) + 1);
+                return $"⟦{file}:L{reference.StartLine}{(reference.EndLine == reference.StartLine ? "" : "-L" + reference.EndLine)}⟧";
+            });
+        }
+
         /// <param name="keepRoutingBrief">
         /// Keep the extension's routing brief of a team or agent message: the restored chat shows it collapsed. Plain-text places (titles,
         /// previews, archive pages) leave it out.

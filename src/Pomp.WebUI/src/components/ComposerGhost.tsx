@@ -1,11 +1,27 @@
-import { useLayoutEffect, useRef, type RefObject } from 'react';
+import { useLayoutEffect, useRef, type ReactNode, type RefObject } from 'react';
 
 const MIRROR_PROPERTIES = ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontVariant', 'fontStretch',
   'lineHeight', 'letterSpacing', 'wordSpacing', 'textAlign', 'textIndent', 'textTransform', 'direction',
   'tabSize', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'whiteSpace', 'overflowWrap', 'wordBreak'] as const;
 
+type ReferenceSpan = { start: number; end: number };
+
+function highlightedPrefix(text: string, references?: readonly ReferenceSpan[]): ReactNode {
+  if (!references?.length) return text;
+  const parts: ReactNode[] = [];
+  let pos = 0;
+  for (const { start, end } of references) {
+    if (end > text.length) break; // A word completion mirror may stop before the end of the draft.
+    if (pos < start) parts.push(text.slice(pos, start));
+    parts.push(<span key={start} className="composer-reference-highlight">{text.slice(start, end)}</span>);
+    pos = end;
+  }
+  if (pos < text.length) parts.push(text.slice(pos));
+  return parts;
+}
+
 /** A clipped mirror follows the textarea's viewport without adding any height or scrollbars. */
-export function ComposerGhost({ inputRef, text, prediction, testId = 'composer-ghost' }: { inputRef: RefObject<HTMLTextAreaElement | null>; text: string; prediction: string; testId?: string }) {
+export function ComposerGhost({ inputRef, text, prediction, references, testId = 'composer-ghost' }: { inputRef: RefObject<HTMLElement | null>; text: string; prediction: string; references?: readonly ReferenceSpan[]; testId?: string }) {
   const viewport = useRef<HTMLDivElement>(null);
   const mirror = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -32,6 +48,6 @@ export function ComposerGhost({ inputRef, text, prediction, testId = 'composer-g
     return () => { input.removeEventListener('scroll', sync); resize?.disconnect(); theme.disconnect(); };
   }, [inputRef, text, prediction]);
   return <div ref={viewport} className="composer-ghost" aria-hidden="true" data-testid={testId}>
-    <div ref={mirror} className="composer-ghost-mirror"><span className="composer-ghost-prefix">{text}</span><wbr /><span className="composer-ghost-text">{prediction}</span></div>
+    <div ref={mirror} className="composer-ghost-mirror"><span className="composer-ghost-prefix">{highlightedPrefix(text, references)}</span>{prediction && <><wbr /><span className="composer-ghost-text">{prediction}</span></>}</div>
   </div>;
 }

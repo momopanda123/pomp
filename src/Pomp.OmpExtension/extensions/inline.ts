@@ -28,10 +28,10 @@ function editorModel(ctx: any, spec: string | undefined): any {
 /** Direct model inference only: no agent tools, project hooks or file writes are executed by this command. */
 export default function inlineAssistant(pi: ExtensionAPI): void {
   if (!isPompHost()) return;
-  let pending: AbortController | undefined;
+  let pending: { controller: AbortController; completionId?: string; sessionId?: string } | undefined;
   // The editor call is not an agent turn. Stop only its own provider request on a switch/shutdown.
   for (const event of ["session_switch", "session_shutdown"] as const) pi.on(event, (_event, ctx) => {
-    if (ctx.agent?.kind !== "sub") pending?.abort("conversation-changed");
+    if (ctx.agent?.kind !== "sub") pending?.controller.abort("conversation-changed");
   });
   pi.registerCommand("pomp-inline", {
     description: "POMP editor assistance transport (invoked by the VS host)",
@@ -40,7 +40,14 @@ export default function inlineAssistant(pi: ExtensionAPI): void {
       try {
         if (args.length > 100000) return;
         request = JSON.parse(Buffer.from(args.trim(), "base64").toString("utf8"));
-        if (!request || !/^[a-f0-9]{32}$/.test(request.id) || !["edit", "complete", "caption", "knowledge", "prompt", "resolve"].includes(request.mode)) return;
+        if (!request || !/^[a-f0-9]{32}$/.test(request.id)) return;
+        if (request.mode === "cancel") {
+          // Escape/typing cancels this completion only. A late cancellation cannot interrupt a newer request, a caption, or the chat.
+          if (pending?.completionId === request.id && pending.sessionId === request.sessionId &&
+              ctx.agent?.kind !== "sub" && ctx.sessionManager.getSessionId() === request.sessionId) pending.controller.abort("editor-cancelled");
+          return;
+        }
+        if (!["edit", "complete", "caption", "knowledge", "prompt", "resolve"].includes(request.mode)) return;
         for (const key of ["prefix", "selection", "suffix", "instruction", "language"] as const)
           if (typeof request[key] !== "string" || request[key].length > 24000) return;
       } catch { return; }
@@ -58,9 +65,9 @@ export default function inlineAssistant(pi: ExtensionAPI): void {
       const used = { provider: String(model.provider), id: String(model.id), ...(typeof model.name === "string" ? { name: model.name } : {}) };
       // "resolve" only says which model the choice means now (shown in POMP); it calls no model.
       if (request.mode === "resolve") { respond({ text: "", model: used }); return; }
-      pending?.abort("superseded");
+      pending?.controller.abort("superseded");
       const abort = new AbortController();
-      pending = abort;
+      pending = { controller: abort, completionId: request.mode === "complete" ? request.id : undefined, sessionId: request.sessionId };
       // A completion uses the host's option when it sends one (whole milliseconds, within the option's bounds).
       const limit = request.mode === "complete" && Number.isInteger(request.timeoutMs)
         ? Math.min(COMPLETE_TIMEOUT_RANGE.max, Math.max(COMPLETE_TIMEOUT_RANGE.min, request.timeoutMs as number))
@@ -113,11 +120,12 @@ ${dataText(request.selection)}
         if (!currentSession() || abort.signal.aborted) throw new Error("cancelled");
         respond({ text, model: used });
       })().catch(error => {
+        if (abort.signal.reason === "editor-cancelled") return;
         respond({ error: !currentSession() || abort.signal.reason === "conversation-changed" ? "conversation-changed" :
           abort.signal.aborted ? "timed-out" : String(error) === "Error: invalid-result" ? "invalid-result" : "request-failed" });
       }).finally(() => {
         clearTimeout(timeout);
-        if (pending === abort) pending = undefined;
+        if (pending?.controller === abort) pending = undefined;
       });
     },
   });

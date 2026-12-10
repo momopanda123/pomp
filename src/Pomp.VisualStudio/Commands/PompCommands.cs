@@ -31,6 +31,11 @@ namespace Pomp.VisualStudio.Commands
             Register(commandService, services, PompCommandIds.OpenPomp, "Show chat", () => actions.ShowChatAsync(focus: true), ("POMP 열기", "Open POMP"));
             Register(commandService, services, PompCommandIds.NewSession, "New session", () => actions.NewSessionAsync(), ("새 대화", "New Conversation"));
             Register(commandService, services, PompCommandIds.InlineEdit, "Ask POMP", () => actions.ShowInlineEditAsync(), ("POMP에게 질문", "Ask POMP"));
+            Register(commandService, services, PompCommandIds.CopyCodeReference, "Copy code reference", () => actions.UseCodeReferenceAsync(copy: true),
+                CodeReferenceMenu.CopyLabel);
+            Register(commandService, services, PompCommandIds.InsertCodeReference, "Insert code reference", () => actions.UseCodeReferenceAsync(copy: false),
+                CodeReferenceMenu.InsertLabel);
+            CodeReferenceMenu.Install();
             Register(commandService, services, PompCommandIds.ToggleFocus, "Toggle focus", () => actions.ToggleFocusAsync(), ("에디터 ↔ 채팅 포커스 전환", "Toggle Editor ↔ Chat Focus"));
             Register(commandService, services, PompCommandIds.ExplainCode, "Explain code", () => actions.ExplainCodeAsync(), ("이 코드 설명", "Explain This Code"));
             Register(commandService, services, PompCommandIds.ReviewCode, "Review code", () => actions.ReviewCodeAsync(), ("이 코드 리뷰", "Review This Code"));

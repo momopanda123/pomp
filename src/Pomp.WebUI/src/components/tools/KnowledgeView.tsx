@@ -1,16 +1,17 @@
 import { roleTitle as bundledRoleTitle } from '../../bundledDescriptions';
-import { useT, type Translate } from '../../i18n';
-import { useContext, useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useLocale, useT, type Translate } from '../../i18n';
+import { useContext, useEffect, useId, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { KNOWLEDGE_SWATCHES, anchorLabel, candidatePieces, defaultKnowledgeColor, isKnowledgeColor, knowledgeUse, normalizeKnowledgeText, sameRoot, savedPieces, usedContent } from '../../knowledge';
 import { useKnowledge } from '../../knowledgeState';
+import { newId } from '../../format';
 import type { KnowledgeDraft, KnowledgeItem, KnowledgePiece, KnowledgeScope, KnowledgeUse } from '../../protocol';
 import { RolesContext, TeamsContext, effectiveRoles, effectiveTeams } from '../../teamsCache';
 import { useRefreshOnShow } from '../../useRefreshOnShow';
 import { Icon } from '../Icon';
 import { KnowledgeDot } from '../KnowledgeChecklist';
-import { revealControls } from '../RevealControls';
+import { plainControls, revealControls } from '../RevealControls';
 import { SectionRefresh, ViewSection } from '../ViewSection';
-import { Actions, Badge, Cell, DataTable, Field, FormActions, IconButton, Pager, Row, SearchBox, Switch, Toolbar, matches, usePaged } from '../ui';
+import { Actions, Badge, Cell, DataTable, Field, FormActions, IconButton, PAGE_SIZE, Pager, Row, SearchBox, Switch, Toolbar, matches, usePaged } from '../ui';
 import { ChoiceField, ConfirmDelete, InPageDialog, ScopeChoice } from './InPageDialog';
 import './knowledge.css';
 
@@ -21,7 +22,9 @@ const PIECE_LIMIT = 8000;
 const INSERT_LIMIT = 24000;
 // eslint-disable-next-line no-control-regex
 const control = /[\x00-\x1f\x7f]/;
-const COLUMNS = 'minmax(0, 1fr) 52px 36px 84px';
+const COLUMNS = 'minmax(0, 1fr) max-content max-content 84px';
+const DRAG_TYPE = 'application/x-pomp-knowledge-order';
+interface DropTarget { id: string; after: boolean; page?: number }
 
 interface Anchor { path: string; startLine: number; endLine: number }
 /**
@@ -60,6 +63,7 @@ export interface KnowledgeViewProps {
  */
 export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone, onInsertText }: KnowledgeViewProps) {
   const t = useT();
+  const locale = useLocale();
   const knowledge = useKnowledge();
   const roles = effectiveRoles(useContext(RolesContext)); const teams = effectiveTeams(useContext(TeamsContext));
   const [query, setQuery] = useState('');
@@ -70,8 +74,14 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
   /** Knowledge whose optimize was asked for and not yet ended: the button is busy from the click, before the host has said anything. */
   const [starting, setStarting] = useState<ReadonlySet<string>>(new Set());
   const items = knowledge.items;
+  const usage = knowledge.autoContext;
   const itemsRef = useRef(items); itemsRef.current = items;
   const locked = disabled || knowledge.pending;
+  const view = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ id: string; nonce: string; root: string } | null>(null);
+  const [marker, setMarker] = useState<DropTarget>();
+  function endDrag() { drag.current = null; setMarker(undefined); }
+  useEffect(endDrag, [workspaceKey, active, locked]);
   /** Asks the host for the list again; a failure shows like any other. */
   async function refresh() {
     setError('');
@@ -144,6 +154,58 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
     setError('');
     const reply = await knowledge.command(command);
     if (!reply.ok) setError(reply.error || t('tools.failed'));
+    return reply.ok;
+  }
+
+  function startDrag(event: DragEvent) {
+    const id = (event.target as HTMLElement).closest<HTMLElement>('[data-knowledge-handle]')?.dataset.knowledgeHandle;
+    if (!id || locked) return;
+    const nonce = newId();
+    drag.current = { id, nonce, root: workspaceKey };
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData(DRAG_TYPE, nonce);
+  }
+  function dropTarget(event: DragEvent): DropTarget | undefined {
+    const el = event.target as Element;
+    const row = el.closest<HTMLElement>('.knowledge-row');
+    const id = row?.closest<HTMLElement>('[data-knowledge-id]')?.dataset.knowledgeId;
+    if (row && id && id !== drag.current?.id) {
+      const bounds = row.getBoundingClientRect();
+      return { id, after: event.clientY >= bounds.top + bounds.height / 2 };
+    }
+    const arrow = el.closest<HTMLButtonElement>('.ui-pager button:enabled');
+    if (!arrow) return;
+    const next = arrow.value === 'next';
+    const neighbour = listed[next ? paged.to : paged.from - 2];
+    // Removing the source shifts the page boundary. Land first on the next page, or last on the previous one.
+    return neighbour ? { id: neighbour.id, after: next, page: paged.page + (next ? 1 : -1) } : undefined;
+  }
+  async function move(id: string, to: DropTarget, focus = false) {
+    if (!await act({ action: 'move', id, targetId: to.id, after: to.after })) return;
+    if (to.page !== undefined && to.page !== paged.page) paged.setPage(to.page);
+    if (focus) requestAnimationFrame(() => view.current?.querySelector<HTMLElement>(`[data-knowledge-handle="${CSS.escape(id)}"]`)?.focus());
+  }
+  function handleDrag(event: DragEvent, drop: boolean) {
+    const source = drag.current;
+    if (!source || locked || source.root !== workspaceKey || !event.dataTransfer.types.includes(DRAG_TYPE)) return;
+    const target = dropTarget(event);
+    if (target) { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; }
+    if (!drop) {
+      if (target?.id !== marker?.id || target?.after !== marker?.after) setMarker(target);
+      return;
+    }
+    endDrag();
+    if (target && source.nonce === event.dataTransfer.getData(DRAG_TYPE)) void move(source.id, target);
+  }
+  function step(event: KeyboardEvent) {
+    if (locked || !event.altKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
+    const id = (event.target as HTMLElement).dataset.knowledgeHandle;
+    if (!id) return;
+    event.preventDefault();
+    const index = listed.findIndex(item => item.id === id);
+    const down = event.key === 'ArrowDown';
+    const to = index + (down ? 1 : -1);
+    if (index >= 0 && listed[to]) void move(id, { id: listed[to].id, after: down, page: Math.floor(to / PAGE_SIZE) }, true);
   }
   async function optimize(item: KnowledgeItem) {
     const mark = (on: boolean) => setStarting(previous => { const next = new Set(previous); if (on) next.add(item.id); else next.delete(item.id); return next; });
@@ -201,7 +263,10 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
       <button type="submit" className="btn primary" data-testid="knowledge-piece-save" disabled={submitting || disabled}>{t('tools.save')}</button></FormActions></form>
   </InPageDialog>;
 
-  return <div className="tools-scroll-body knowledge-view" data-testid="knowledge-view">
+  return <div ref={view} className="tools-scroll-body knowledge-view" data-testid="knowledge-view"
+    onDragStart={startDrag} onDragEnd={endDrag} onDragEnter={event => handleDrag(event, false)} onDragOver={event => handleDrag(event, false)} onDrop={event => handleDrag(event, true)}
+    onDragLeave={event => { if (marker && (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget))) setMarker(undefined); }}
+    onKeyDown={step} data-drop-page={marker?.page === undefined ? undefined : marker.page > paged.page ? 'next' : 'previous'}>
     {proposals.length > 0 && <ViewSection sectionKey="tools-knowledge-candidates" title={t('knowledge.candidates')} status={proposals.length} bodyClassName="ui-flush" data-testid="knowledge-candidates">
       <DataTable columns="minmax(0, 1fr) 56px" label={t('knowledge.candidates')} head={[t('knowledge.col.proposal'), '']}>
         {proposals.map(({ item, piece }) => <Row key={piece.id} testId={`knowledge-candidate-${piece.id}`}>
@@ -215,11 +280,18 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
         </Row>)}
       </DataTable>
     </ViewSection>}
-    <ViewSection sectionKey="tools-knowledge" title={t('tools.knowledge')} status={usable.length} bodyClassName="ui-flush"
-      actions={<><button type="button" className="btn small" data-testid="knowledge-create" data-tools-dialog-fallback disabled={locked}
-        onClick={() => { closeForms(); showEditor({ name: '', scope: 'project', use: 'original', text: '' }); }}><Icon name="plus" size={12} />{t('knowledge.create')}</button>
+    <ViewSection sectionKey="tools-knowledge" title={t('tools.knowledge')} bodyClassName="ui-flush"
+      status={usage && <><span>{t('knowledge.total', { count: usage.total.toLocaleString(locale) })}</span>
+        <span className="knowledge-stat" data-testid="knowledge-selected-count">{t('knowledge.selectedCount', { count: usage.enabled.toLocaleString(locale) })}</span>
+        <span className="knowledge-stat" role="status" data-testid="knowledge-auto-usage" title={t('knowledge.autoUsageHint', { enabled: usage.enabled, included: usage.included })}>
+          {t('tokens.estimate', { count: usage.estimatedTokens.toLocaleString(locale) })}
+        </span></>}
+      actions={<><button type="button" className="btn small knowledge-create" title={t('knowledge.create')} aria-label={t('knowledge.create')} data-testid="knowledge-create" data-tools-dialog-fallback disabled={locked}
+        onClick={() => { closeForms(); showEditor({ name: '', scope: 'project', use: 'original', text: '' }); }}><Icon name="plus" size={12} /><span>{t('knowledge.create')}</span></button>
         <SectionRefresh onClick={() => { void refresh(); }} disabled={disabled || knowledge.pending} testId="knowledge-refresh" /></>}>
-      <Toolbar><SearchBox value={query} onChange={setQuery} label={t('knowledge.search')} testId="knowledge-search" /></Toolbar>
+      <Toolbar>
+        <SearchBox value={query} onChange={setQuery} label={t('knowledge.search')} testId="knowledge-search" />
+      </Toolbar>
       {message && <p className="ui-note" role="alert" data-testid="knowledge-error">{revealControls(message)}</p>}
       {knowledge.hidden > 0 && <p className="ui-note ui-muted" role="status" data-testid="knowledge-hidden">{t('knowledge.hidden', { count: knowledge.hidden })}</p>}
       {editor && <InPageDialog title={t(editor.id ? 'knowledge.editTitle' : editor.adding ? 'knowledge.addTitle' : 'knowledge.createTitle')} testId="knowledge-editor" onClose={() => showEditor()} pending={submitting}>
@@ -248,8 +320,9 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
           <button type="submit" className="btn primary" data-testid="knowledge-save" disabled={submitting || disabled}>{t('tools.save')}</button></FormActions></form>
       </InPageDialog>}
       <DataTable columns={COLUMNS} label={t('tools.knowledge')} testId="knowledge-list" empty={!listed.length}
-        head={[t('knowledge.name'), <span key="default" className="knowledge-center">{t('knowledge.default')}</span>, <span key="pieces" className="knowledge-center">{t('knowledge.col.pieces')}</span>, '']}>
+        head={[t('knowledge.name'), <span key="default" className="knowledge-center" title={t('knowledge.defaultHint')}>{t('knowledge.default')}</span>, <span key="pieces" className="knowledge-center">{t('knowledge.col.pieces')}</span>, '']}>
         {paged.slice.map(item => <KnowledgeRow key={item.id} item={item} t={t} open={expanded.has(item.id)} onToggle={() => toggle(item.id)}
+          dropSide={marker?.id === item.id ? (marker.after ? 'after' : 'before') : undefined}
           locked={locked} busy={knowledge.optimizing === item.id || starting.has(item.id)} roleTitle={roleTitle} teamTitle={teamTitle} canInsert={!!onInsertText}
           onInsert={() => onInsertText?.(usedContent(item))}
           onAddPiece={() => { closeForms(); showEditor(); toggle(item.id, true); setPieceEditor({ id: item.id, revision: item.revision, text: '' }); }}
@@ -305,19 +378,21 @@ function PieceText({ text }: { text: string }) {
 
 interface RowProps {
   item: KnowledgeItem; t: Translate; open: boolean; locked: boolean; busy: boolean; canInsert: boolean;
+  dropSide?: 'before' | 'after';
   roleTitle: (name: string) => string; teamTitle: (id: string) => string;
   onToggle: () => void; onInsert: () => void; onAddPiece: () => void; onEditPiece: (piece: KnowledgePiece) => void; onDeletePiece: (piece: KnowledgePiece) => void;
   onOptimize: () => void; onDefault: (on: boolean) => void; onEdit: () => void; onDelete: () => void; pieceForm: ReactNode; confirm: ReactNode;
 }
 
 /** One knowledge: its row (name, pieces, scope, actions) and, opened, its tools, optimized text and saved pieces. */
-function KnowledgeRow({ item, t, open, locked, busy, canInsert, roleTitle, teamTitle, onToggle, onInsert, onAddPiece, onEditPiece, onDeletePiece, onOptimize, onDefault, onEdit, onDelete, pieceForm, confirm }: RowProps) {
+function KnowledgeRow({ item, t, open, locked, busy, canInsert, roleTitle, teamTitle, onToggle, onInsert, onAddPiece, onEditPiece, onDeletePiece, onOptimize, onDefault, onEdit, onDelete, pieceForm, confirm, dropSide }: RowProps) {
   const bodyId = useId();
   const saved = savedPieces(item); const use = knowledgeUse(item); const content = usedContent(item);
-  return <div role="rowgroup" className="knowledge-group" data-testid={`knowledge-row-${item.id}`}>
+  return <div role="rowgroup" className="knowledge-group" data-knowledge-id={item.id} data-drop-side={dropSide} data-testid={`knowledge-row-${item.id}`}>
     <Row className="knowledge-row">
       <Cell className="knowledge-line">
-        <button type="button" className="knowledge-toggle" data-testid={`knowledge-toggle-${item.id}`} aria-expanded={open} aria-controls={bodyId} title={t(open ? 'section.collapse' : 'section.expand')} onClick={onToggle}>
+        <button type="button" className="knowledge-toggle" data-knowledge-handle={item.id} draggable={!locked} aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+          data-testid={`knowledge-toggle-${item.id}`} aria-expanded={open} aria-controls={bodyId} title={`${t(open ? 'section.collapse' : 'section.expand')} · ${t('knowledge.reorder')}`} onClick={onToggle}>
           <Icon name={open ? 'chevronDown' : 'chevron'} size={12} /><span className="knowledge-tag" style={{ '--knowledge-color': item.color } as CSSProperties}><KnowledgeDot color={item.color} /><span>{revealControls(item.name)}</span></span>
         </button>
         <span className="knowledge-badges">
@@ -327,7 +402,7 @@ function KnowledgeRow({ item, t, open, locked, busy, canInsert, roleTitle, teamT
           {item.teams.map(id => <Badge key={`team:${id}`} icon="users">{teamTitle(id)}</Badge>)}
         </span>
       </Cell>
-      <Cell className="knowledge-center" title={t('knowledge.defaultHint')}><Switch checked={item.default} label={t('knowledge.defaultHint')} showLabel={false} disabled={locked} testId={`knowledge-default-${item.id}`} onChange={onDefault} /></Cell>
+      <Cell className="knowledge-center" title={t('knowledge.defaultHint')}><Switch checked={item.default} label={t('knowledge.defaultLabel', { name: plainControls(item.name) })} showLabel={false} disabled={locked} testId={`knowledge-default-${item.id}`} onChange={onDefault} /></Cell>
       <Cell className="knowledge-count knowledge-center"><span data-testid={`knowledge-count-${item.id}`}>{saved.length}</span></Cell>
       <Actions>
         <IconButton icon="send" label={t('knowledge.insert')} testId={`knowledge-insert-${item.id}`} disabled={!canInsert || !content.trim() || content.length > INSERT_LIMIT} onClick={onInsert} />
@@ -339,8 +414,8 @@ function KnowledgeRow({ item, t, open, locked, busy, canInsert, roleTitle, teamT
     <div id={bodyId} className="knowledge-body" hidden={!open}>{open && <>
       <div className="knowledge-body-bar">
         <span className="ui-muted">{t('knowledge.pieces', { count: saved.length })}</span>
-        <button type="button" className="btn small subtle" data-testid={`knowledge-optimize-${item.id}`} aria-busy={busy} disabled={locked || busy || !saved.length} onClick={onOptimize}>
-          {busy ? <span className="spinner" aria-hidden="true" /> : <Icon name="zap" size={12} />}{t(busy ? 'knowledge.optimizing' : 'knowledge.optimize')}</button>
+        <button type="button" className="btn small subtle" data-testid={`knowledge-optimize-${item.id}`} title={t('knowledge.optimizeHint')} aria-busy={busy} disabled={locked || busy || !saved.length} onClick={onOptimize}>
+          {busy && <span className="spinner" aria-hidden="true" />}{t(busy ? 'knowledge.optimizing' : 'knowledge.optimize')}</button>
         <button type="button" className="btn small" data-testid={`knowledge-add-piece-${item.id}`} disabled={locked} onClick={onAddPiece}><Icon name="plus" size={12} />{t('knowledge.addPiece')}</button>
       </div>
       {pieceForm}

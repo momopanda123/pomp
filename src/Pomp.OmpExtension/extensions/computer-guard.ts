@@ -70,7 +70,7 @@ const COMPUTER_BOUNDARY = [
 
 export const COMPUTER_GUIDANCE = [
 	COMPUTER_MARKER,
-	"Screen & input control is enabled for this conversation. To see and operate the desktop, use the `computer` prelude of the Eval tool; read `xd://eval/computer` before first use.",
+	"Screen & input control is enabled for this conversation. To see and operate the desktop, use the `computer` prelude of the Eval tool; read `help://eval/computer` before first use.",
 	COMPUTER_BOUNDARY,
 ].join("\n");
 

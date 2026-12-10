@@ -108,9 +108,11 @@ export function dialogResponseRejection(response: UiToHost['dialog/respond']): S
   if (rejection) return rejection;
   const answer = response.cancelled
     ? { cancelled: true }
-    : response.confirmed !== undefined
-      ? { confirmed: response.confirmed }
-      : { value: response.value ?? '' };
+    : response.data !== undefined
+      ? { data: response.data }
+      : response.confirmed !== undefined
+        ? { confirmed: response.confirmed }
+        : { value: response.value ?? '' };
   const frame = { type: 'extension_ui_response', id: response.requestId, ...answer };
   return encodedFrameRejection(frame);
 }

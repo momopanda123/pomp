@@ -114,7 +114,7 @@ namespace Pomp.Features
                 ["inTheChatWindow"] = new JObject
                 {
                     ["accounts"] = "Accounts tab: sign in, API keys, editor model",
-                    ["questions"] = "Chat composer: Q&A on/off changes interactive questions, not tool approvals",
+                    ["questions"] = "Chat composer: Q&A on/off decides whether the user picks an edit plan before file changes; tool approvals follow the permission mode, never this switch",
                     ["permissions"] = "Tools tab > Permissions: always-allowed entries and the project policy",
                     ["computerUse"] = "Chat composer: the screen & input control button after Live (one conversation on the PC at a time)",
                     ["voiceInput"] = "Chat composer: the microphone button left of Send dictates into the draft (transcribed on this PC; nothing is sent until the user sends)",

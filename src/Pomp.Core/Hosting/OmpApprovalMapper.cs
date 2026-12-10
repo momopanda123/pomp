@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using Pomp.Permissions;
 using Pomp.Protocol;
 
@@ -89,7 +87,6 @@ namespace Pomp.Hosting
             var kind = MapKind(toolName);
             string? target = null;
             var options = request.Options!;
-            var penultimate = options[options.Count - 2];
             // Only mode-sourced prompts offer a scoped/session grant. A two-choice prompt can be an
             // explicit tools.approval.<tool>: prompt, even when there is no Reason line.
             var modePrompt = options.Count > 2;
@@ -100,6 +97,10 @@ namespace Pomp.Hosting
             if (toolName == "bash" && title.StartsWith("Allow tool: bash\nReason: Critical pattern detected\n", StringComparison.Ordinal)
                 && !title.Contains(OmpApprovalPrompt.ProviderSafetyChecksPrefix)) requiresPerson = false;
 
+            // Eval preludes use two choices even for mode-sourced prompts. Only the native resolver can
+            // distinguish those from explicit tools.approval.computer: prompt. Unknown engines stay manual.
+            if (toolName == "computer")
+                requiresPerson = forced || (!modePrompt && request.PompComputerApproval != "action");
             if (toolName == "write")
             {
                 var path = DiskWriteHeader.Match(title);
@@ -110,20 +111,11 @@ namespace Pomp.Hosting
                 }
                 else
                 {
-                    // A mounted tool need not prompt again after this transport is approved. Its
-                    // canonical name, if known, is in the engine's choice, not its model-written arguments.
-                    if (IsSessionOption(penultimate))
-                        toolName = penultimate.Substring(OmpApprovalPrompt.SessionOptionPrefix.Length,
-                            penultimate.Length - OmpApprovalPrompt.SessionOptionPrefix.Length - OmpApprovalPrompt.SessionOptionSuffix.Length);
-                    kind = ProcessTools.Contains(toolName) ? PermissionKind.ProcessExec : PermissionKind.Other;
-                    forced = true; // Never apply omp:write or a grant for a different device call.
-                    requiresPerson |= toolName == "write"; // no identified device; could control the screen
-                    if (toolName == "ast_edit" && TryMountedAstPaths(title) is string paths)
-                    {
-                        target = paths;
-                        kind = PermissionKind.FileWrite;
-                        forced = false;
-                    }
+                    // Not one plain workspace file (an internal URL such as agent:// or local://, an ambiguous or
+                    // elided path): never apply omp:write or a remembered grant, and leave the decision to a person.
+                    kind = PermissionKind.Other;
+                    forced = true;
+                    requiresPerson = true;
                 }
             }
             else if (toolName == "ast_edit")
@@ -178,25 +170,6 @@ namespace Pomp.Hosting
             };
         }
 
-        private static string? TryMountedAstPaths(string title)
-        {
-            // ast_edit is normally discoverable: omp emits the write tool's Arguments: preview, not
-            // the native AST preview. Only a complete decoded payload identifies every affected path.
-            const string header = "Allow tool: write\nPath: xd://ast_edit\nArguments:\n";
-            if (!title.StartsWith(header, StringComparison.Ordinal) || title.Contains("[…")) return null;
-            try
-            {
-                if (!(JObject.Parse(title.Substring(header.Length))["paths"] is JArray paths) || paths.Count == 0) return null;
-                foreach (var token in paths)
-                {
-                    if (token.Type != JTokenType.String || !(token.Value<string>() is string path)
-                        || path.IndexOfAny(AstScopeCharacters) >= 0 || !IsDiskDetail(path)) return null;
-                }
-                return string.Join(", ", paths.Values<string>());
-            }
-            catch (JsonException) { return null; }
-        }
-
         private static bool IsDiskDetail(string text) =>
             text.Length > 0 && !text.Contains("://") && !text.Contains(@"\\") && !text.Contains("//")
             && !AmbiguousDiskTarget.IsMatch(text) && !text.Contains("[…") && !text.Contains("(unknown)") && !text.Contains("(missing)");
@@ -204,8 +177,7 @@ namespace Pomp.Hosting
         /// <summary>
         /// A prompt omp forces despite its ordinary approval tier: a <c>Reason:</c> line (the tool's own
         /// policy, e.g. a dangerous command) or <c>Provider safety checks:</c> (computer use). The
-        /// request cannot create a remembered grant. The host's auto-all mode may still answer
-        /// a non-computer tool for this call; screen/browser control always needs a person.
+        /// request cannot create a remembered grant. Computer provider safety checks always require a person.
         /// </summary>
         public static bool IsForcedPrompt(string title)
         {

@@ -167,7 +167,7 @@ namespace Pomp.Hosting
         }
         private static ConversationPartnerPayload CopyPartner(ConversationPartnerPayload value) => new ConversationPartnerPayload { Kind = value.Kind, Id = value.Id };
         private static string? Target(string? value) => string.IsNullOrWhiteSpace(value) ? null : value!.Trim();
-        private static ChatSendPayload CopySend(ChatSendPayload value) => new ChatSendPayload { ClientMessageId = value.ClientMessageId, Text = value.Text ?? "", IncludeEditorContext = !(value.RequestFiles?.Count > 0) && value.IncludeEditorContext, Team = Target(value.Team), Agent = Target(value.Agent), AgentInstance = Target(value.AgentInstance), Main = value.Main == true ? true : null, Attachments = value.Attachments?.Where(a => a != null).Select(a => new ChatAttachment { Path = a.Path }).ToList(), RequestFiles = PromptDisplay.CopyRequestFiles(value.RequestFiles) };
+        private static ChatSendPayload CopySend(ChatSendPayload value) => new ChatSendPayload { ClientMessageId = value.ClientMessageId, Text = value.Text ?? "", IncludeEditorContext = !(value.RequestFiles?.Count > 0) && value.IncludeEditorContext, Team = Target(value.Team), Agent = Target(value.Agent), AgentInstance = Target(value.AgentInstance), Main = value.Main == true ? true : null, ToMain = value.ToMain == true ? true : null, Attachments = value.Attachments?.Where(a => a != null).Select(a => new ChatAttachment { Path = a.Path }).ToList(), RequestFiles = PromptDisplay.CopyRequestFiles(value.RequestFiles) };
         private ConversationPartnerPayload ValidatePartner(ConversationPartnerPayload value)
         {
             if (value.Kind == "main") return new ConversationPartnerPayload();
@@ -496,7 +496,7 @@ namespace Pomp.Hosting
                 var entry = history.Command(command);
                 if (command.Action == "rerun")
                 {
-                    var send = new ChatSendPayload { ClientMessageId = "history-" + Guid.NewGuid().ToString("N"), Text = entry.Text, RequestFiles = PromptDisplay.CopyRequestFiles(entry.RequestFiles), IncludeEditorContext = false, Team = entry.Target.Kind == "team" ? entry.Target.Id : null, Agent = entry.Target.Kind == "agent" ? entry.Target.Id : null, AgentInstance = entry.Target.Kind == "dm" ? entry.Target.Id : null };
+                    var send = new ChatSendPayload { ClientMessageId = "history-" + Guid.NewGuid().ToString("N"), Text = entry.Text, RequestFiles = PromptDisplay.CopyRequestFiles(entry.RequestFiles), IncludeEditorContext = false, ToMain = entry.Target.Kind == "main" ? true : null, Team = entry.Target.Kind == "team" ? entry.Target.Id : null, Agent = entry.Target.Kind == "agent" ? entry.Target.Id : null, AgentInstance = entry.Target.Kind == "dm" ? entry.Target.Id : null };
                     long generation; QueuedChat? queued;
                     // A run for another agent or team goes to that partner's tab again; it never waits in this conversation's queue.
                     var relayed = RelayTarget(CopySend(send)) != null;

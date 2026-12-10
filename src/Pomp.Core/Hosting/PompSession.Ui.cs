@@ -413,6 +413,11 @@ namespace Pomp.Hosting
         private async Task<bool> HandleChatSendAsync(ChatSendPayload send, long generation, CancellationToken requestToken = default, string? expectedSession = null, bool bypassQueue = false, ConversationPartnerPayload? capturedPartner = null, string? queuedItemId = null, bool forceQueue = false, string? engineText = null, bool queueFirstWhenBusy = false, InboundRelay? relay = null, StoredPrompt? replay = null)
         {
             if (requestToken.IsCancellationRequested) return false;
+            if (send.ToMain == true && (send.Main == true || !string.IsNullOrWhiteSpace(send.Team) || !string.IsNullOrWhiteSpace(send.Agent) || !string.IsNullOrWhiteSpace(send.AgentInstance)))
+            {
+                _ui.Post(UiMessageTypes.Error, new UiErrorInfo { Code = "queue_rejected", ClientMessageId = send.ClientMessageId, Message = PompLanguage.Pick("보낼 대상이 너무 많아요.", "Too many targets."), Retryable = false }, UiDelivery.State);
+                return false;
+            }
             if (send.RequestFiles?.Count > 0)
             {
                 try

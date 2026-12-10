@@ -19,10 +19,10 @@ export interface QueueItem {
   canSteer?: boolean;
 }
 export interface QueueState { sessionId?: string | null; items: QueueItem[]; paused: boolean; reason?: string }
-export interface HistoryFilter { kind?: 'team' | 'agent' | 'dm'; id?: string; status?: string; includePinned: boolean }
+export interface HistoryFilter { kind?: 'main' | 'team' | 'agent' | 'dm'; id?: string; status?: string; includePinned: boolean }
 export interface AgentHistoryMember { agent: string; jobId: string; status: string; toolCount: number; tokens: number | null; durationMs: number | null; result?: string | null }
 export interface AgentHistoryEntry {
-  id: string; sessionId: string; promptId?: string; target: { kind: 'team' | 'agent' | 'dm'; id: string; title: string };
+  id: string; sessionId: string; promptId?: string; target: { kind: 'main' | 'team' | 'agent' | 'dm'; id: string; title: string };
   text: string; startedAt: string; endedAt?: string; status: string; pinned: boolean; label?: string; members: AgentHistoryMember[];
   requestFiles?: { path: string }[];
 }

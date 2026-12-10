@@ -32,6 +32,7 @@ namespace Pomp.Hosting
         private readonly Dictionary<PompSession, Channel> _channels = new Dictionary<PompSession, Channel>();
         private IUiChannel? _page;
         private PompSession _active;
+        private string? _activeConversationId; // A child can start a fresh session without being replaced.
         private string _root = "";
         private bool _disposed;
         private long _tabsPublication;
@@ -98,16 +99,49 @@ namespace Pomp.Hosting
         {
             var session = new PompSession(_settings, _environment, _adapters, _registry(), _logger, _launcher, _options, managedWorkspace: true, credentialEpoch: _credentialEpoch, workspaceTrust: _workspaceTrust);
             session.ConversationStateChanged += OnConversationStateChanged;
+            session.AgentRosterChanged += OnAgentRosterChanged;
+            session.KnowledgeStoreMutated += OnKnowledgeStoreMutated;
             session.RelayHost = this;
             session.RelayChanged += OnRelayChanged;
             _channels.Add(session, new Channel(this, session));
             return session;
         }
 
+        private void OnAgentRosterChanged()
+        {
+            PompSession visible;
+            lock (_gate) { if (_disposed || _page == null) return; visible = _active; }
+            // Detached tabs read the shared files on resume. Publish the visible tab's own restart status, not the writer's.
+            visible.PublishAgentsState();
+        }
+
+        private void OnKnowledgeStoreMutated(PompSession writer)
+        {
+            var root = writer.ConversationRoot;
+            PompSession[] others;
+            lock (_gate)
+            {
+                if (_disposed || _channels.Count < 2 || !_channels.ContainsKey(writer)) return;
+                others = _channels.Keys.Where(s => s != writer && SameRoot(s.ConversationRoot, root)).ToArray();
+            }
+            foreach (var session in others) session.RefreshSharedKnowledge();
+        }
+
         private void OnConversationStateChanged(object? sender, EventArgs e)
         {
             PublishTabs();
             if (!(sender is PompSession session)) return;
+            bool identityChanged = false;
+            lock (_gate)
+            {
+                if (!_disposed && ReferenceEquals(session, _active))
+                {
+                    var id = session.ConversationId;
+                    identityChanged = id != _activeConversationId;
+                    _activeConversationId = id;
+                }
+            }
+            if (identityChanged) ActiveSessionChanged?.Invoke(this, EventArgs.Empty);
             // A background tab whose run just ended may still have the old accounts and model servers.
             if (!ReferenceEquals(session, ActiveSession)) session.RestartIfCredentialsStale();
             // The outcome of a message this conversation sent to another tab may have arrived while it was not shown.
@@ -301,6 +335,7 @@ namespace Pomp.Hosting
                                 replacement.AttachUi(newProxy);
                             }
                             _root = root; _active = replacement;
+                            _activeConversationId = replacement.ConversationId;
                         }
                     }
                     catch { if (created != null) RemoveChild(created); throw; }
@@ -615,6 +650,7 @@ namespace Pomp.Hosting
                         destination.AttachUi(newProxy);
                     }
                     _active = destination;
+                    _activeConversationId = selectedId;
                 }
             }
             catch
@@ -694,6 +730,8 @@ namespace Pomp.Hosting
             lock (_gate) { if (!_channels.TryGetValue(child, out proxy)) return; _channels.Remove(child); }
             child.DetachUi(proxy);
             child.ConversationStateChanged -= OnConversationStateChanged;
+            child.AgentRosterChanged -= OnAgentRosterChanged;
+            child.KnowledgeStoreMutated -= OnKnowledgeStoreMutated;
             child.RelayChanged -= OnRelayChanged;
             StopRelaysTo(child);
             child.Dispose();

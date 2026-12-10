@@ -1,5 +1,6 @@
 import { memo, useContext, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { parseSentCaseFeedback, sentCaseFeedbackText } from '../caseFeedbackMessage';
+import { splitUserReferences } from '../inlineFileReferences';
 import { clip, copyText } from '../format';
 import { useT, type MessageKey } from '../i18n';
 import { useFindReveal } from '../findReveal';
@@ -15,11 +16,12 @@ import type {
 import { AttachmentSummary } from './AttachmentSummary';
 import { BubbleFooter } from './BubbleFooter';
 import { Avatar, DestinationAvatar } from './AgentsTables';
+import { EditorContextChip as CodeLocationChip } from './EditorContextChip';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
 import { ChatText } from './ChatNames';
 import { plainControls, revealControls } from './RevealControls';
-import { UserTextBody } from './SentCaseFeedback';
+import { UserReferenceText, UserTextBody } from './SentCaseFeedback';
 import { isTeamRoundAddress, OpenPartnerContext, useRoleTitle, useTeamTitle } from '../teamsCache';
 import { useWorkState } from '../work/store';
 import type { RelayStatus, SendTarget } from '../protocol';
@@ -60,7 +62,7 @@ export function RelayHeader({ target, status, result = false }: { target: SendTa
   return <div className="relay-header" data-testid={result ? undefined : 'relay-status'} data-relay-status={status}>
     <TargetBadge target={target} />
     <Badge tone={RELAY_TONES[status]} testId={result ? 'relay-result-status' : 'relay-status-badge'}>{t(`relay.status.${status}` as MessageKey)}</Badge>
-    {open && (target.kind === 'agent' || target.kind === 'team') && <button type="button" className="btn subtle small relay-open" data-testid="relay-open-tab" title={t('relay.openTitle')} onClick={() => open(target)}><Icon name="external" size={12} />{t('relay.open')}</button>}
+    {open && target.kind !== 'instance' && <button type="button" className="btn subtle small relay-open" data-testid="relay-open-tab" title={t('relay.openTitle')} onClick={() => open(target)}><Icon name="external" size={12} />{t('relay.open')}</button>}
   </div>;
 }
 
@@ -91,7 +93,7 @@ function TeamBriefCard({ teamId, kind = 'team', content, findKey }: { teamId: st
       </button>
       {open && (
         <div className="team-brief-body" data-testid={`${kind}-brief-body`}>
-          <pre>{revealControls(content)}</pre>
+          <pre><UserReferenceText text={content} reveal /></pre>
         </div>
       )}
     </div>
@@ -99,23 +101,7 @@ function TeamBriefCard({ teamId, kind = 'team', content, findKey }: { teamId: st
 }
 
 function EditorContextChip({ context }: { context: UserItem['editorContext'] }) {
-  const t = useT();
-  if (!context?.path) return null;
-  const path = context.path;
-  const name = path.split(/[\\/]/u).pop() || path;
-  const line = (value: number | undefined): value is number => Number.isSafeInteger(value) && value! > 0;
-  const lines = line(context.startLine) && line(context.endLine)
-    ? context.startLine === context.endLine ? t('msg.editorLine', { line: context.startLine }) : t('msg.editorSelection', { start: context.startLine, end: context.endLine })
-    : line(context.caretLine) ? t('msg.editorCaret', { line: context.caretLine }) : '';
-  return (
-    <div className="user-editor-context">
-      <span className="editor-context-chip" data-testid="editor-context-chip" role="note" title={plainControls(path)} aria-label={plainControls(t('msg.editorContext', { path, lines: lines ? ` · ${lines}` : '' }))}>
-        <Icon name="context" size={12} />
-        <span className="editor-context-name">{revealControls(name)}</span>
-        {lines && <span className="editor-context-lines">· {lines}</span>}
-      </span>
-    </div>
-  );
+  return context?.path ? <div className="user-editor-context"><CodeLocationChip context={context} /></div> : null;
 }
 
 /** A team reply identifies its author; direct exchanges also name the recipient. */
@@ -137,7 +123,11 @@ export const UserMessage = memo(function UserMessage({ item, teamChat }: { item:
   // Host-authored routing briefs stay collapsed; text outside their comments is unchanged.
   const teamMatch = teamBriefMatch(item.text);
   const copyBody = (): string => {
-    const readable = (text: string): string => { const feedback = parseSentCaseFeedback(text); return feedback ? sentCaseFeedbackText(feedback, t) : text; };
+    const readable = (text: string): string => {
+      const feedback = parseSentCaseFeedback(text);
+      return feedback ? sentCaseFeedbackText(feedback, t) : splitUserReferences(text).map(part => typeof part === 'string'
+        ? part : 'startLine' in part ? `${part.path}:${part.startLine}–${part.endLine}\n${part.text}` : part.fullPath).join('');
+    };
     // A routing brief is the host's text, not the user's: "Copy message" copies what the user wrote around it (everything when that is nothing).
     const written = teamMatch ? [item.text.slice(0, teamMatch.index), item.text.slice(teamMatch.index + teamMatch[0].length)].map(part => part.trim()).filter(Boolean).map(readable).join('\n\n') : '';
     return written || readable(item.text);
@@ -174,7 +164,7 @@ export const UserMessage = memo(function UserMessage({ item, teamChat }: { item:
       <div className={state ? `msg user irc ${state}` : 'msg user irc'}>
         <div className="irc-line" data-testid="irc-line">
           <span className="irc-agents"><ChatText text={from} reveal /> → <ChatText text={to} reveal />:</span>{' '}
-          <span className="irc-body"><ChatText text={body.replace(/\s+/gu, ' ')} reveal /></span>
+          <span className="irc-body"><UserReferenceText text={body} reveal singleLine /></span>
         </div>
         {!!item.requestFiles?.length && <AttachmentSummary files={item.requestFiles} wholeFiles testId="user-request-files" />}
         <EditorContextChip context={item.editorContext} />
@@ -191,7 +181,7 @@ export const UserMessage = memo(function UserMessage({ item, teamChat }: { item:
     const after = item.text.slice(teamMatch.index + teamMatch[0].length).trim();
     return (
       <div className={state ? `msg user ${state}` : 'msg user'} role="article" aria-label={t('msg.yourMessage')} ref={bubbleRef} tabIndex={-1} {...bubbleHandlers}>
-        {before && <div className="user-text user-text-content" data-testid="user-text-content"><ChatText text={before} reveal /></div>}
+        {before && <UserTextBody text={before} reveal />}
         <TeamBriefCard kind={kind} teamId={teamId} content={teamContent} findKey={item.key} />
         {after && <UserTextBody text={after} reveal />}
         {item.attachments && item.attachments.length > 0 && <AttachmentSummary files={item.attachments} testId="user-attachments" />}

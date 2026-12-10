@@ -152,6 +152,10 @@ namespace Pomp.Protocol
         public static JObject ExtensionUiConfirmed(string requestId, bool confirmed) =>
             new JObject { ["type"] = OmpCommandTypes.ExtensionUiResponse, ["id"] = requestId, ["confirmed"] = confirmed };
 
+        /// <summary>Answers a <c>form</c> request: the submitted values by control name.</summary>
+        public static JObject ExtensionUiData(string requestId, JObject data) =>
+            new JObject { ["type"] = OmpCommandTypes.ExtensionUiResponse, ["id"] = requestId, ["data"] = data };
+
         public static JObject ExtensionUiCancelled(string requestId, bool timedOut = false)
         {
             var frame = new JObject { ["type"] = OmpCommandTypes.ExtensionUiResponse, ["id"] = requestId, ["cancelled"] = true };

@@ -108,6 +108,8 @@ namespace Pomp.Protocol
         public const string Confirm = "confirm";
         public const string Input = "input";
         public const string Editor = "editor";
+        /// <summary>omp 19.1: the <c>ask</c> tool's whole HTML form (<c>html</c>), answered with <c>data</c> or a cancellation.</summary>
+        public const string Form = "form";
         public const string Cancel = "cancel";
         public const string Notify = "notify";
         public const string SetStatus = "setStatus";

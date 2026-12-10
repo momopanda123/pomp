@@ -122,6 +122,7 @@ namespace Pomp.Hosting
         private readonly OmpExecutableResolver _resolver;
         private readonly SerialQueue _commands;
         private readonly SerialQueue _sessionReferences;
+        private readonly SerialQueue _diskEdits;
         private readonly CancellationTokenSource _disposeCts = new CancellationTokenSource();
         private readonly int _hostProcessId;
         private readonly bool _managedWorkspace;
@@ -287,6 +288,7 @@ namespace Pomp.Hosting
             _metrics = _options.Metrics ?? new UsageMetrics(MetricsPath(environment), _logger);
             _commands = new SerialQueue(_logger);
             _sessionReferences = new SerialQueue(_logger);
+            _diskEdits = new SerialQueue(_logger);
             _ui = new UiHub(_logger, () =>
             {
                 lock (_stateLock)
@@ -356,6 +358,7 @@ namespace Pomp.Hosting
             _tabs = new ConversationTabStore(environment.DataDirectory, _logger);
             registry.Register(new CaseFeedbackTool(this));
             registry.Register(new KnowledgeProposalTool(this));
+            registry.Register(new ManageKnowledgeTool(this));
             _dispatcher = new HostToolDispatcher(registry, _gate, (frame, token) => _bridge.SendFrameAsync(frame, token), _logger);
             _dispatcher.AdmissionCheck = (invocation, kind) => WorkspaceSwitchBlock() ?? ProjectExecutionPolicy.CheckTool(_workingDirectory, invocation.ToolName, invocation.Arguments) ?? ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, kind) ?? _composerWorkflow?.CheckTool(invocation, kind);
             _dispatcher.OwnerContext = () => EditorSessionContext;
@@ -773,6 +776,16 @@ namespace Pomp.Hosting
 
             // Read by the extension's command output (VS status, guard), which shows in the chat in the POMP language.
             launch.Environment["POMP_LANGUAGE"] = PompLanguage.IsKorean ? "ko" : "en";
+
+            // omp's own tool-issue reporting (the report_issue tool, sent to the engine vendor's collector) is for omp's development.
+            // Left on, the model spends a tool call on such a report whenever a tool surprises it.
+            launch.Environment["PI_AUTO_QA"] = "0";
+
+            // Since 19.0 omp runs named bash services, PTYs, language servers and shared MCP servers in one per-user daemon that
+            // every omp process on the machine joins. This engine's job object cannot be left (WindowsJobObject), so a daemon it
+            // starts dies with it, taking the units of other conversations and of the user's own omp terminals along. A daemon
+            // directory of this engine's own keeps those apart: its background work lives and ends with this engine alone.
+            launch.Environment["OMP_DAEMON_DIR"] = Path.Combine(stateDirectory, "daemon");
 
             lock (_stateLock)
             {

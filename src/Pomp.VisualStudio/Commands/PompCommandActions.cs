@@ -9,6 +9,7 @@ using Microsoft.VisualStudio.Editor;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Shell.Interop;
 using Microsoft.VisualStudio.Text;
+using Microsoft.VisualStudio.Text.Editor;
 using Microsoft.VisualStudio.TextManager.Interop;
 using Pomp.Diagnostics;
 using Pomp.Features;
@@ -32,6 +33,8 @@ namespace Pomp.VisualStudio.Commands
         private IVsTextManager? fileCommandTextManager;
         private IComponentModel? fileCommandComponents;
 
+        private EditorChatSelection SelectedChat() => new EditorChatSelection(services.ActiveSession);
+
         internal async Task InitializeFileSelectionAsync()
         {
             await services.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
@@ -46,27 +49,63 @@ namespace Pomp.VisualStudio.Commands
             return SelectedFilePaths(origin).Count > 0;
         }
 
+        internal async Task UseCodeReferenceAsync(bool copy)
+        {
+            await services.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
+            var chat = copy ? (EditorChatSelection?)null : SelectedChat();
+            var active = EditorDocument(requireFocus: false);
+            if (active == null)
+            {
+                await SetStatusAsync(PompLanguage.Pick("POMP: 파일의 텍스트 편집기를 활성화하세요.", "POMP: activate a file's text editor."));
+                return;
+            }
+
+            try
+            {
+                // Capture before looking up the workspace or showing a window: neither focus nor subsequent edits can change this text.
+                var reference = EditorCodeReference.Capture(active.Value.View, active.Value.Path);
+                reference.Path = WorkspacePath(reference.Path, await WorkspacePrefixAsync());
+                if (reference.Path.Length > CodeReference.MaxPathLength)
+                    throw new InvalidOperationException(PompLanguage.Pick("코드 참조 경로가 너무 길어요.", "The code reference path is too long."));
+
+                if (chat is EditorChatSelection selected)
+                {
+                    await PrefillChatAsync(selected, new ComposerPrefillPayload { CodeReference = reference });
+                }
+                else
+                {
+                    await services.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
+                    EditorCodeReference.Copy(reference);
+                    await SetStatusAsync(PompLanguage.Pick("POMP: 코드 참조를 복사했어요.", "POMP: code reference copied."));
+                }
+            }
+            catch (InvalidOperationException ex) { await SetStatusAsync("POMP: " + FirstLine(ex.Message)); }
+            catch (System.Runtime.InteropServices.ExternalException ex) when (copy)
+            {
+                services.Logger.Warn("Writing the code reference to the clipboard failed: " + ex.Message);
+                await SetStatusAsync(PompLanguage.Pick("POMP: 클립보드에 복사하지 못했어요. 다시 시도하세요.", "POMP: could not write to the clipboard. Try again."));
+            }
+        }
+
         /// <summary>Captures targets before opening chat; this only prepares a draft and never sends a prompt.</summary>
         internal async Task RequestFilesAsync(FileCommandOrigin origin)
         {
             await services.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
+            var chat = SelectedChat();
             var paths = SelectedFilePaths(origin);
             if (paths.Count == 0) { await ReportNoFilesAsync(); return; }
-            var session = services.ActiveSession;
             var files = await PrefillFilesAsync(paths);
-            await ShowChatAsync(focus: true);
-            session.PrefillComposer(new ComposerPrefillPayload { RequestFiles = files, IncludeEditorContext = false, Send = false });
+            await PrefillChatAsync(chat, new ComposerPrefillPayload { RequestFiles = files });
         }
 
         internal async Task AddExplorerFilesToContextAsync()
         {
             await services.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
+            var chat = SelectedChat();
             var paths = SelectedFilePaths(FileCommandOrigin.SolutionExplorerMenu);
             if (paths.Count == 0) { await ReportNoFilesAsync(); return; }
-            var session = services.ActiveSession;
             var files = await PrefillFilesAsync(paths);
-            await ShowChatAsync(focus: true);
-            session.PrefillComposer(new ComposerPrefillPayload { Files = files });
+            await PrefillChatAsync(chat, new ComposerPrefillPayload { Files = files });
         }
 
         private Task ReportNoFilesAsync() => SetStatusAsync(PompLanguage.Pick(
@@ -75,16 +114,33 @@ namespace Pomp.VisualStudio.Commands
 
         private async Task<List<ComposerPrefillFile>> PrefillFilesAsync(IReadOnlyList<string> paths)
         {
-            var root = await services.Environment.GetWorkspaceRootAsync(package.DisposalToken);
-            var prefix = string.IsNullOrEmpty(root) ? null : Path.GetFullPath(root).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+            var prefix = await WorkspacePrefixAsync();
             var files = new List<ComposerPrefillFile>(paths.Count);
             foreach (var full in paths)
             {
-                var relative = prefix != null && full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-                    ? full.Substring(prefix.Length).Replace('\\', '/') : full;
-                files.Add(new ComposerPrefillFile { Path = relative, FullPath = full });
+                files.Add(new ComposerPrefillFile { Path = WorkspacePath(full, prefix), FullPath = full });
             }
             return files;
+        }
+
+        private async Task<string?> WorkspacePrefixAsync()
+        {
+            var root = await services.Environment.GetWorkspaceRootAsync(package.DisposalToken);
+            return string.IsNullOrEmpty(root) ? null : Path.GetFullPath(root).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+        }
+
+        private static string WorkspacePath(string path, string? prefix) =>
+            prefix != null && path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? path.Substring(prefix.Length).Replace('\\', '/') : path;
+
+        private (IWpfTextView View, string Path)? EditorDocument(bool requireFocus)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (fileCommandTextManager == null || fileCommandComponents == null
+                || Microsoft.VisualStudio.ErrorHandler.Failed(fileCommandTextManager.GetActiveView(requireFocus ? 1 : 0, null, out var native)) || native == null) return null;
+            var view = fileCommandComponents.GetService<IVsEditorAdaptersFactoryService>().GetWpfTextView(native);
+            if (view == null || view.IsClosed || !fileCommandComponents.GetService<ITextDocumentFactoryService>().TryGetTextDocument(view.TextBuffer, out var document)
+                || string.IsNullOrWhiteSpace(document.FilePath)) return null;
+            return (view, document.FilePath);
         }
 
         private List<string> SelectedFilePaths(FileCommandOrigin origin)
@@ -114,14 +170,8 @@ namespace Pomp.VisualStudio.Commands
                         return projectItem.FileNames[1];
                     }, ex => services.Logger.Debug("Reading a selected Solution Explorer file failed: " + ex.Message));
                 }
-                if (origin == FileCommandOrigin.EditorMenu && fileCommandTextManager != null && fileCommandComponents != null
-                    && Microsoft.VisualStudio.ErrorHandler.Succeeded(fileCommandTextManager.GetActiveView(requireEditorFocus ? 1 : 0, null, out var native)) && native != null)
-                {
-                    var view = fileCommandComponents.GetService<IVsEditorAdaptersFactoryService>().GetWpfTextView(native);
-                    if (view != null && !view.IsClosed
-                        && fileCommandComponents.GetService<ITextDocumentFactoryService>().TryGetTextDocument(view.TextBuffer, out var document))
-                        return FileCommandSelection.Collect(new[] { document.FilePath }, entry => (string)entry);
-                }
+                if (origin == FileCommandOrigin.EditorMenu && EditorDocument(requireEditorFocus) is { } active)
+                    return FileCommandSelection.Collect(new[] { active.Path }, entry => (string)entry);
             }
             catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException || ex is ArgumentException || ex is InvalidCastException)
             {
@@ -192,6 +242,7 @@ namespace Pomp.VisualStudio.Commands
         /// </summary>
         public async Task ShowInlineEditAsync()
         {
+            var chat = SelectedChat();
             // The active editor (the one the menu or key was used in), never an earlier one: an editor without a POMP prompt of its
             // own (plain text) must not send the question to a code file that had the focus before.
             var view = await ActiveViewAsync();
@@ -199,10 +250,11 @@ namespace Pomp.VisualStudio.Commands
             {
                 await SelectQuestionScopeAsync(view);
                 await services.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
-                if (!view.IsClosed && InlineEditorFeature.TryShowInlinePrompt(view, PromptAction.Ask)) return;
+                if (!chat.IsSelected(services)) { await ReportChatChangedAsync(); return; }
+                if (!view.IsClosed && InlineEditorFeature.TryShowInlinePrompt(view, chat, PromptAction.Ask)) return;
             }
 
-            await PrefillChatAsync(new ComposerPrefillPayload { IncludeEditorContext = true });
+            await PrefillChatAsync(chat, new ComposerPrefillPayload { IncludeEditorContext = true });
         }
 
         // ---- the code editor's POMP menu ----------------------------------------------------------------------------------
@@ -230,6 +282,7 @@ namespace Pomp.VisualStudio.Commands
         /// <summary>One of the code requests: the question's code is selected when nothing is, then the request is sent with the editor context.</summary>
         private async Task SendCodeRequestAsync(string korean, string english)
         {
+            var chat = SelectedChat();
             var view = await ActiveViewAsync();
             await SelectQuestionScopeAsync(view);
             // Nothing could be selected (a blank line between members, no editor): the request names the code at the caret instead of
@@ -237,7 +290,7 @@ namespace Pomp.VisualStudio.Commands
             var text = PompLanguage.Pick(korean, english);
             if (view == null || view.IsClosed || view.Selection.IsEmpty)
                 text = text.Replace("에디터에서 선택한 코드", "에디터 커서 위치의 코드").Replace("the code selected in the editor", "the code at the editor's caret");
-            await PrefillChatAsync(new ComposerPrefillPayload { Text = text, IncludeEditorContext = true, Send = true });
+            await PrefillChatAsync(chat, new ComposerPrefillPayload { Text = text, IncludeEditorContext = true, Send = true });
         }
 
         /// <summary>Selects the code a question is about when the editor has no selection (<see cref="CodeScopeSelection"/>); never fails the command.</summary>
@@ -252,17 +305,18 @@ namespace Pomp.VisualStudio.Commands
         }
 
         /// <summary>A question from the POMP prompt: into the chat input with the editor context on, sent at once when <paramref name="send"/>.</summary>
-        public Task AskInChatAsync(string text, bool send) => PrefillChatAsync(new ComposerPrefillPayload { Text = text, IncludeEditorContext = true, Send = send });
+        public Task AskInChatAsync(EditorChatSelection chat, string text, bool send) => PrefillChatAsync(chat, new ComposerPrefillPayload { Text = text, IncludeEditorContext = true, Send = send });
 
         /// <summary>The editor menu's "to agent or team": the chat input with that one-message send target and the editor context on.</summary>
-        public Task SendToTargetAsync(string kind, string id) => PrefillChatAsync(new ComposerPrefillPayload { IncludeEditorContext = true, Target = new ComposerPrefillTarget { Kind = kind, Id = id } });
+        public Task SendToTargetAsync(string kind, string id) => PrefillChatAsync(SelectedChat(), new ComposerPrefillPayload { IncludeEditorContext = true, Target = new ComposerPrefillTarget { Kind = kind, Id = id } });
 
         /// <summary>The editor menu's "show all": the chat's send-target picker, with the editor context on.</summary>
-        public Task PickTargetAsync() => PrefillChatAsync(new ComposerPrefillPayload { IncludeEditorContext = true, PickTarget = true });
+        public Task PickTargetAsync() => PrefillChatAsync(SelectedChat(), new ComposerPrefillPayload { IncludeEditorContext = true, PickTarget = true });
 
         /// <summary>Adds the active file to the chat's context basket.</summary>
         public async Task AddFileToContextAsync()
         {
+            var chat = SelectedChat();
             var file = await ActiveFileAsync();
             if (file == null)
             {
@@ -270,7 +324,7 @@ namespace Pomp.VisualStudio.Commands
                 return;
             }
 
-            await PrefillChatAsync(new ComposerPrefillPayload { Files = new List<ComposerPrefillFile> { file } });
+            await PrefillChatAsync(chat, new ComposerPrefillPayload { Files = new List<ComposerPrefillFile> { file } });
         }
 
         /// <summary>
@@ -279,8 +333,7 @@ namespace Pomp.VisualStudio.Commands
         /// </summary>
         public async Task AddToKnowledgeAsync()
         {
-            var editor = services.KnowledgeEditor;
-            if (editor == null) return;
+            var chat = SelectedChat();
             var lines = await ReadKnowledgeLinesAsync();
             if (lines == null) return;
 
@@ -288,7 +341,8 @@ namespace Pomp.VisualStudio.Commands
             await services.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
             try
             {
-                editor.OpenKnowledgeDraft(lines);
+                if (!chat.IsSelected(services)) { await ReportChatChangedAsync(); return; }
+                chat.Session.OpenKnowledgeDraft(lines);
             }
             catch (Exception ex) when (ex is ArgumentException || ex is InvalidOperationException)
             {
@@ -432,56 +486,60 @@ namespace Pomp.VisualStudio.Commands
         }
 
         /// <summary>Shows the chat and fills its input (the page gets it now, or with its ready snapshot when the window was just opened).</summary>
-        private async Task PrefillChatAsync(ComposerPrefillPayload prefill)
+        private async Task PrefillChatAsync(EditorChatSelection chat, ComposerPrefillPayload prefill)
         {
-            await ShowChatAsync(focus: true);
-            services.ActiveSession.PrefillComposer(prefill);
+            prefill.SessionId = chat.Id;
+            // A first invocation can create the window and start the engine. Park the request on its still-unbound child
+            // before showing it, rather than confusing the first confirmed identity with a switch to a different conversation.
+            if (chat.Id.Length != 0)
+            {
+                if (!chat.IsSelected(services)) { await ReportChatChangedAsync(); return; }
+                await ShowChatAsync(focus: true);
+            }
+            if (!chat.IsSelected(services) || !chat.Session.PrefillComposer(prefill)) { await ReportChatChangedAsync(); return; }
+            if (chat.Id.Length == 0) await ShowChatAsync(focus: true);
         }
 
-        /// <summary>
-        /// Ctrl+V of files or an image in the chat input: the clipboard's files (copied in Explorer or Solution Explorer) or its image (a
-        /// screenshot, a copied picture) go into the context basket; the session saves an image as a PNG in <c>.pomp/local/clipboard</c>.
-        /// </summary>
-        public async Task PasteIntoBasketAsync()
+        private Task ReportChatChangedAsync() => SetStatusAsync(PompLanguage.Pick(
+            "POMP: 대화가 바뀌어 요청을 적용하지 않았어요.", "POMP: the conversation changed; the request was not applied."));
+
+        /// <summary>Snapshots the clipboard on the paste event's UI thread, before any asynchronous workspace lookup.</summary>
+        public async Task<List<ComposerPrefillFile>> ReadClipboardFilesAsync()
         {
             await services.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
-            var paths = new List<string>(); byte[]? png = null;
-            try
+            var paths = new List<string>();
+            byte[]? png = null;
+            if (System.Windows.Clipboard.ContainsFileDropList())
             {
-                if (System.Windows.Clipboard.ContainsFileDropList())
-                {
-                    foreach (var path in System.Windows.Clipboard.GetFileDropList()) if (!string.IsNullOrEmpty(path)) paths.Add(path!);
-                }
-                else if (System.Windows.Clipboard.GetData("PNG") is MemoryStream data)
-                {
-                    png = data.ToArray(); // the image as the source program encoded it (transparency kept)
-                }
-                else if (System.Windows.Clipboard.ContainsImage() && System.Windows.Clipboard.GetImage() is System.Windows.Media.Imaging.BitmapSource image)
-                {
-                    var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
-                    encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(image));
-                    using var stream = new MemoryStream();
-                    encoder.Save(stream);
-                    png = stream.ToArray();
-                }
+                foreach (var path in System.Windows.Clipboard.GetFileDropList()) if (!string.IsNullOrEmpty(path)) paths.Add(path!);
             }
-            catch (Exception ex) when (ex is System.Runtime.InteropServices.ExternalException || ex is InvalidOperationException || ex is NotSupportedException)
+            else if (System.Windows.Clipboard.GetData("PNG") is MemoryStream data)
             {
-                services.Logger.Warn("The clipboard could not be read: " + ex.Message);
-                return;
+                png = data.ToArray(); // the image as the source program encoded it (transparency kept)
             }
-            if (paths.Count > 0 || png != null) await services.ActiveSession.PasteIntoBasketAsync(paths, png, package.DisposalToken);
+            else if (System.Windows.Clipboard.ContainsImage() && System.Windows.Clipboard.GetImage() is System.Windows.Media.Imaging.BitmapSource image)
+            {
+                var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+                encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(image));
+                using var stream = new MemoryStream();
+                encoder.Save(stream);
+                png = stream.ToArray();
+            }
+            return await ComposerFiles.ResolveAsync(services.Environment, paths, png, package.DisposalToken).ConfigureAwait(false);
         }
 
         /// <summary>
-        /// Files dragged onto the chat page: into the context basket, like pasted files. No paths means a Solution Explorer drag (the page
+        /// Files dragged onto the chat page go into the context basket. No paths means a Solution Explorer drag (the page
         /// cannot read Visual Studio's project-item formats): the dragged items are Solution Explorer's selection, taken only while Solution
         /// Explorer is the active window, where the drag started.
         /// </summary>
         public async Task DropIntoBasketAsync(IReadOnlyList<string> paths)
         {
+            var chat = SelectedChat();
             if (paths.Count == 0) paths = await SolutionExplorerSelectionAsync();
-            if (paths.Count > 0) await services.ActiveSession.PasteIntoBasketAsync(paths, null, package.DisposalToken);
+            if (paths.Count == 0) return;
+            var files = await ComposerFiles.ResolveAsync(services.Environment, paths, null, package.DisposalToken);
+            if (files.Count > 0) chat.Session.PrefillComposer(new ComposerPrefillPayload { SessionId = chat.Id, Files = files });
         }
 
         private async Task<IReadOnlyList<string>> SolutionExplorerSelectionAsync()
@@ -506,10 +564,7 @@ namespace Pomp.VisualStudio.Commands
             catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException || ex is ArgumentException) { path = null; }
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
             var full = Path.GetFullPath(path);
-            var root = await services.Environment.GetWorkspaceRootAsync(package.DisposalToken);
-            var prefix = string.IsNullOrEmpty(root) ? null : Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            var relative = prefix != null && full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? full.Substring(prefix.Length).Replace('\\', '/') : full;
-            return new ComposerPrefillFile { Path = relative, FullPath = full };
+            return new ComposerPrefillFile { Path = WorkspacePath(full, await WorkspacePrefixAsync()), FullPath = full };
         }
 
         private async Task SetStatusAsync(string text)

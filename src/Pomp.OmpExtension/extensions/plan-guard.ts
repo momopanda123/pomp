@@ -14,7 +14,6 @@
  * The check is an allowlist: a tool that is not named here (an MCP tool, another extension's tool, a future built-in) is refused.
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { xdMountedTool } from "../lib/tool-targets.ts";
 import { isPompHost, offeredHostTools, pick, type Env } from "../lib/vs-state.ts";
 
 export const PLAN_COMMAND = "pomp-plan";
@@ -60,9 +59,6 @@ export function planBlockReason(toolName: string): string {
 export function planGuardDecision(toolName: string, input: unknown, env: Env = process.env, now: number = Date.now()): string | undefined {
 	if (!planOnlyActive(now)) return undefined;
 	if (PLAN_ENGINE_TOOLS.has(toolName) || toolName === PLAN_TOOL) return undefined;
-	// `write xd://<tool>` only carries a call to a mounted tool, whose own tool_call is judged here by its name next. The devices
-	// omp runs without one (resolve, reject, propose, report_issue) and every ordinary write are refused below.
-	if (xdMountedTool(toolName, input) !== undefined) return undefined;
 	if (toolName === "lsp") {
 		const action = input && typeof input === "object" && "action" in input ? (input as { action?: unknown }).action : undefined;
 		return typeof action === "string" && LSP_READ_ACTIONS.has(action) ? undefined : planBlockReason(toolName);

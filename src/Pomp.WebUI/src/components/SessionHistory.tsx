@@ -1,6 +1,6 @@
 import { AttachmentSummary } from './AttachmentSummary';
 import { useEffect, useRef, useState } from 'react';
-import { sentCaseFeedbackSummary } from '../caseFeedbackMessage';
+import { UserTextPreview } from './SentCaseFeedback';
 import { useT } from '../i18n';
 import { sessionLabel, type SessionHistoryController } from '../sessionHistory';
 import type { ConversationPartner } from '../conversationProtocol';
@@ -84,7 +84,12 @@ export function SessionHistory({ locale, sessionId, sessionName, sessionTitle, p
             onClick={() => { if (!entry.sessionId) return; setMenu(undefined); setDeleting({ id: entry.id, name: title, root: history.state.root, sessionId: entry.sessionId }); }}>{t('session.delete')}</button>
         </div>}
         {preview && <section className="session-preview" data-testid="session-preview-content" aria-label={t('session.preview')}>
-          {preview.messages.map((message, index) => <article key={index}><strong>{message.role === 'user' ? t('session.roleUser') : t('session.roleAssistant')}</strong><p>{revealControls((message.role === 'user' && sentCaseFeedbackSummary(message.text, t)) || message.text)}</p>{!!message.requestFiles?.length && <AttachmentSummary files={message.requestFiles} wholeFiles testId="history-request-files" />}{message.truncated && <span className="hint">{t('session.messageTruncated')}</span>}</article>)}
+          {preview.messages.map((message, index) => <article key={index}>
+            <strong>{message.role === 'user' ? t('session.roleUser') : t('session.roleAssistant')}</strong>
+            <p>{message.role === 'user' ? <UserTextPreview text={message.text} truncated={message.truncated} /> : revealControls(message.text)}</p>
+            {!!message.requestFiles?.length && <AttachmentSummary files={message.requestFiles} wholeFiles testId="history-request-files" />}
+            {message.truncated && <span className="hint">{t('session.messageTruncated')}</span>}
+          </article>)}
           {preview.truncated && <p className="hint">{t('history.truncated')}</p>}
         </section>}
       </li>;

@@ -4,6 +4,7 @@
  * The page only ever talks to `window.chrome.webview`; it never reaches omp or Visual Studio directly.
  */
 
+import type { CodeReference } from './codeReferences';
 import type { ConversationHostToUi, ConversationPartner, ConversationUiToHost } from './conversationProtocol';
 import type { ToolsHostToUi, ToolsUiToHost } from './toolsProtocol';
 
@@ -34,10 +35,11 @@ export type PermissionKind =
   | 'testRun'
   | 'other';
 export type PermissionDecision = 'allow' | 'allowForSession' | 'alwaysAllow' | 'deny';
-export type DialogMethod = 'select' | 'confirm' | 'input' | 'editor';
+export type DialogMethod = 'select' | 'confirm' | 'input' | 'editor' | 'form';
+/** A submitted form (`dialog/respond.data`): values by control name. */
+export type DialogFormData = Record<string, string | number | boolean | string[]>;
 
-/** Exactly one destination for the next message; undefined means the main conversation. */
-/** `main` (id '') = POMP itself, whatever the conversation partner is (page actions of the main conversation, retries). */
+/** Undefined continues the current tab; `main` (id '') explicitly addresses the workspace's Default (POMP) tab. */
 export type SendTarget = { kind: 'team' | 'agent' | 'instance' | 'main'; id: string };
 export const MAIN_TARGET: SendTarget = { kind: 'main', id: '' };
 
@@ -135,10 +137,12 @@ export interface SetupLogin {
   prompt?: SetupLoginPrompt;
 }
 
-/** A provider omp can sign in to (about 80), from the host's auth helper (`listProviders`). */
+/** An entry omp can sign in to (about 100), from the host's auth helper (`listProviders`). */
 export interface SetupProvider {
   id: string;
   name: string;
+  /** How omp signs in to it: with nothing but a pasted API key (offered with the API keys, not as a sign-in tile), or a sign-in. */
+  kind: 'apiKey' | 'signIn';
   authenticated: boolean;
   available: boolean;
 }
@@ -157,11 +161,17 @@ export interface SetupSavedKey {
   savedUtc: string;
 }
 
-/** A model server the user runs (any OpenAI-compatible server), saved in the key form; its models appear under provider `id`. */
+/** The API formats a local model server can speak, as omp's own ids; a server saved without one speaks the first. */
+export const LOCAL_SERVER_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'] as const;
+export type LocalServerApi = (typeof LOCAL_SERVER_APIS)[number];
+
+/** A model server the user runs, saved in the key form; its models appear under provider `id`. */
 export interface SetupLocalServer {
   id: string;
   name: string;
   address: string;
+  /** The format requests to it go out in. */
+  api: LocalServerApi;
   /** A key is saved for it (the key itself never leaves the host). */
   hasKey: boolean;
   savedUtc: string;
@@ -297,8 +307,8 @@ export type SetupCommand = { requestId: string } & (
   | { action: 'answerPromptFromClipboard'; promptId: string }
   | { action: 'saveKey'; provider: string; key: string }
   | { action: 'removeKey'; provider: string }
-  /** Adds a local model server, or replaces the one with `id`; an empty `key` keeps its saved key. */
-  | { action: 'saveLocalServer'; id?: string; name: string; address: string; key?: string }
+  /** Adds a local model server, or replaces the one with `id`; an empty `key` keeps its saved key, a missing `api` its format. */
+  | { action: 'saveLocalServer'; id?: string; name: string; address: string; key?: string; api?: LocalServerApi }
   | { action: 'removeLocalServer'; id: string }
   /** Turns sharing this PC's models on or off. */
   | { action: 'shareEnable'; enabled: boolean }
@@ -400,7 +410,7 @@ export type KnowledgeUse = 'original' | 'optimized';
 /** Where the lines of an anchored piece are now, as the host found them in the file on disk. */
 export type KnowledgeAnchorStatus = 'current' | 'moved' | 'changed' | 'missing';
 export interface KnowledgePieceAnchor { path: string; startLine: number; endLine: number; status: KnowledgeAnchorStatus }
-/** One piece of text under a knowledge. Agents add only candidates; the user accepts them. */
+/** A saved source or an agent suggestion awaiting the user's acceptance. */
 export interface KnowledgePiece {
   id: string; text: string; source: 'user' | 'agent' | 'editor'; status: 'saved' | 'candidate'; createdAt: string;
   /** Workspace-relative path with `/` and the lines the text was taken from. */
@@ -413,7 +423,7 @@ export interface KnowledgeItem {
   roles: string[]; teams: string[];
   /** Every piece is a candidate: an agent proposed this name and the user has not accepted anything yet. */
   candidate: boolean;
-  /** Used in every conversation, agent and team without being selected in the basket. */
+  /** Preselected in each conversation unless unticked in that conversation's basket. */
   default: boolean;
   /** `stale`: the pieces changed after the last conversion, so the original is used until it is converted again. */
   optimized?: { text: string; createdAt: string; stale: boolean };
@@ -426,6 +436,9 @@ export interface KnowledgeState {
   selected: string[];
   /** Id of the knowledge being converted right now. */
   optimizing?: string | null;
+  /** Global auto-inclusion across both scopes, before basket overrides and independent of the items that fit in this message. */
+  autoContext?: { total: number; enabled: number; included: number; estimatedTokens: number };
+  hidden?: number;
   items: KnowledgeItem[]; error?: string;
 }
 /** The editor's "Add to Knowledge ▸ New": lines of a file that become the first piece of a new knowledge. */
@@ -438,6 +451,7 @@ export type KnowledgeCommand =
   | { action: 'create'; knowledge: KnowledgeFields; piece?: KnowledgePieceInput }
   | { action: 'update'; id: string; revision: number; knowledge: KnowledgeFields & { use: KnowledgeUse } }
   | { action: 'delete'; id: string; revision: number }
+  | { action: 'move'; id: string; targetId: string; after: boolean }
   | { action: 'setDefault'; id: string; revision: number; on: boolean }
   | { action: 'addPiece'; id: string; revision: number; piece: KnowledgePieceInput }
   | { action: 'updatePiece'; id: string; revision: number; pieceId: string; text: string }
@@ -527,20 +541,23 @@ export interface FastMode {
 
 /** Which omp engine runs: the one the POMP package ships and pins (verified), or another one (options path, installed omp). */
 /**
- * Host → UI: the code editor's POMP menu fills the chat input. Files go into the context basket, `includeEditorContext` switches the editor
- * context on, `text` fills an empty input (an unsent draft is kept and the text appended, never sent) and `send` sends it at once when
- * the chat can take a message.
+ * Host → UI: the editor menu addresses the selected chat. Files go into its basket; text without `send` is appended to its draft.
+ * A request to send is a separate message, leaving any typed draft alone. If the chat cannot accept it, the text stays in that draft.
  */
 export interface ComposerPrefill {
+  /** Origin conversation at editor invocation, not a one-message recipient. Older hosts may omit it. */
+  sessionId?: string;
   text?: string;
+  /** Editor snapshot inserted at the active draft's selection, never sent automatically. */
+  codeReference?: CodeReference;
   files?: WorkspaceFile[];
   /** Whole-file prompt targets, distinct from reference attachments; never auto-sent. */
   requestFiles?: WorkspaceFile[];
   includeEditorContext?: boolean;
   send?: boolean;
-  /** The one-message send target (the editor menu's "to agent or team"): selected, with the main conversation shown. */
+  /** Selects a one-message recipient in the originating chat (the editor menu's "to agent or team"). */
   target?: { kind: 'agent' | 'team'; id: string };
-  /** Opens the send-target picker in the main conversation (the editor menu's "show all"). */
+  /** Opens the send-target picker in that chat (the editor menu's "show all"). */
   pickTarget?: boolean;
 }
 
@@ -629,7 +646,7 @@ export interface RelaySentPayload {
   text: string;
   attachments?: { path: string }[];
   requestFiles?: { path: string }[];
-  target: { kind: 'agent' | 'team'; id: string };
+  target: { kind: 'agent' | 'team'; id: string } | { kind: 'main'; id?: string | null };
   status: RelayStatus;
   detail?: string;
   /** The recipient's conversation, once the message reached it. */
@@ -643,7 +660,7 @@ export type RelayApprovalAction = { action: 'inspect' } | { action: 'respond'; d
 /** How the message ended there: the outcome and that turn's final answer only. */
 export interface RelayResultPayload {
   relayId: string;
-  target: { kind: 'agent' | 'team'; id: string };
+  target: RelaySentPayload['target'];
   status: 'done' | 'failed' | 'stopped';
   text?: string;
   truncated?: boolean;
@@ -799,6 +816,8 @@ export interface DialogRequestPayload {
   options?: string[];
   placeholder?: string;
   defaultValue?: string;
+  /** form: one HTML `<form>`; the page parses it into its own controls and never inserts it as markup. */
+  html?: string;
   timeoutMs?: number;
 }
 
@@ -1380,6 +1399,7 @@ export interface HostToUi extends ConversationHostToUi, ToolsHostToUi {
   'engine/info': EngineInfo;
   'work/open': WorkOpen;
   'composer/prefill': ComposerPrefill;
+  'ui/pasteFilesResult': { requestId: string; sessionId: string; files: WorkspaceFile[]; error?: string };
   'composer/prediction': { requestId: string; text?: string; error?: string };
   'chat/turnStarted': TurnStartedPayload;
   'chat/teamMessage': { id: string; teamId: string; from: string; to: string; text: string; fromRole?: string; toRole?: string; messageKind?: 'result'; timestamp?: number };
@@ -1484,6 +1504,8 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
     agentInstance?: string;
     /** The conversation answers itself, without a team conversation's team routing; never combined with the targets above. */
     main?: true;
+    /** Explicit one-message recipient: deliver to the default tab, even from an agent or team. */
+    toMain?: true;
   };
   'chat/stop': { sessionId?: string };
   'chat/relayApproval': RelayApprovalRoute & { root: string; requestId: string } & RelayApprovalAction;
@@ -1512,8 +1534,8 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
   'ui/vsKey': { chord: string };
   /** Host-chrome: a short notice (a control action that failed, a draft warning) shown in the VS status bar, not inside the page. */
   'ui/status': { text: string; level: 'error' | 'warning' | 'info' };
-  /** Files or an image were pasted into the chat input: the host reads the clipboard and puts them into the context basket (composer/prefill). */
-  'ui/pasteFiles': Record<string, never>;
+  /** Resolve the files/image for one inline paste, addressed to its original draft and caret slot. */
+  'ui/pasteFiles': { requestId: string; sessionId: string };
   /**
    * Files dropped on the page: sent with `postMessageWithAdditionalObjects`, the files as additional objects (only VS reads their paths).
    * `paths`: the files of a `text/uri-list` drag (Solution Explorer in VS 2017). `projectItems`: a Visual Studio drag the page
@@ -1525,7 +1547,7 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
   /** Answered by `permission/modeResult`; `host/hello` publishes the live setting to all pages. */
   'permission/mode': { requestId: string; mode: ApprovalMode };
   'chat/questions': { requestId: string; root: string; sessionId: string; enabled: boolean };
-  'dialog/respond': { requestId: string; value?: string; confirmed?: boolean; cancelled?: boolean };
+  'dialog/respond': { requestId: string; value?: string; confirmed?: boolean; cancelled?: boolean; data?: DialogFormData };
   'chat/messageAction': { requestId: string; action: MessageAction; sessionId: string; role: MessageTarget['role']; bubbleId: string; promptId?: string; entryId?: string }
     | { requestId: string; action: 'continue'; sessionId: string; promptId: string };
   /** `requestId` comes back in `session/newResult`. */
@@ -1612,6 +1634,7 @@ const HOST_TYPES: Record<HostMessageType, true> = {
   'engine/info': true,
   'work/open': true,
   'composer/prefill': true,
+  'ui/pasteFilesResult': true,
   'composer/prediction': true,
   'chat/turnStarted': true,
   'chat/teamMessage': true,

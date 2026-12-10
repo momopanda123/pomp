@@ -135,7 +135,7 @@ namespace Pomp.VisualStudio.ToolWindow
         public event EventHandler<string>? VsKeyRequested;
 
         /// <summary>Raised on the UI thread when files or an image were pasted into the chat input.</summary>
-        public event EventHandler? PasteFilesRequested;
+        public event EventHandler<UiMessage>? PasteFilesRequested;
 
         /// <summary>Raised on the UI thread with the full paths of the files dropped on the page; empty for a Solution Explorer drag (the handler reads the selection).</summary>
         public event EventHandler<IReadOnlyList<string>>? FilesDropped;
@@ -391,7 +391,7 @@ namespace Pomp.VisualStudio.ToolWindow
 
             if (message.Type == PasteFilesMessageType)
             {
-                PasteFilesRequested?.Invoke(this, EventArgs.Empty);
+                PasteFilesRequested?.Invoke(this, message);
                 return;
             }
 

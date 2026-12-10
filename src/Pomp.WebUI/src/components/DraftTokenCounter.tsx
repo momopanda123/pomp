@@ -1,54 +1,48 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useT } from '../i18n';
 import { newId } from '../format';
-import { onMessage, send, type HostToUi, type ModelInfo } from '../protocol';
-import { revealControls } from './RevealControls';
+import { onMessage, send, type HostToUi, type ModelInfo, type WorkspaceFile } from '../protocol';
+import { plainControls } from './RevealControls';
 
-/**
- * The basket's token count: the draft, the attached file list and the conversation's knowledge, as the model gets them, counted on request
- * with the model's tokenizer (an estimate when the engine cannot). A changed basket clears the result.
- */
-export function DraftTokenCounter({ text, attachments, requestFiles, knowledge, root, sessionId, model, connected, disabled, locale }: {
-  /** The knowledge ids the conversation uses: a change clears the result like a changed draft or file list. */
-  text: string; attachments: string[]; requestFiles?: string[]; knowledge: readonly string[]; root?: string; sessionId?: string; model?: ModelInfo; connected: boolean; disabled: boolean; locale: string;
+/** Mounted only while the basket is open. The host renders the session's actual selected knowledge and file references together. */
+export function DraftTokenCounter({ files, requestFiles, selectionVersion, root, sessionId, model, connected, locale }: {
+  files: WorkspaceFile[]; requestFiles?: string[]; selectionVersion: string; root?: string; sessionId?: string; model?: ModelInfo; connected: boolean; locale: string;
 }) {
   const [result, setResult] = useState<HostToUi['workspace/tokenCount']>();
-  const [waiting, setWaiting] = useState(false); const request = useRef<string | null>(null);
-  const ko = locale.startsWith('ko'); const t = useT();
-  const attachmentsKey = JSON.stringify(attachments); const requestFilesKey = JSON.stringify(requestFiles); const knowledgeKey = knowledge.join(',');
+  const t = useT();
+  const modelId = model?.id; const provider = model?.provider;
+  const available = connected && !!root && !!sessionId && !!modelId && !!provider;
   useEffect(() => {
-    request.current = null; setWaiting(false); setResult(undefined);
-    return onMessage(message => {
-      if (message.type !== 'workspace/tokenCount' || !request.current || message.payload.requestId !== request.current) return;
-      request.current = null; setWaiting(false);
+    setResult(undefined);
+    if (!available) return;
+    const requestId = newId();
+    let timeout: number;
+    const unsubscribe = onMessage(message => {
+      if (message.type !== 'workspace/tokenCount' || message.payload.requestId !== requestId) return;
+      window.clearTimeout(timeout);
       const data = message.payload;
       if (data.error) { setResult(data); return; }
-      if (data.root?.replaceAll('\\', '/').toLowerCase() !== root?.replaceAll('\\', '/').toLowerCase() || data.modelId !== model?.id || data.provider !== model?.provider || !Number.isSafeInteger(data.tokens) || data.tokens! < 0 || data.tokens! > 512000 || !data.method || !['catalog-native', 'fallback-native', 'byte-upperbound', 'byte-estimate', 'empty'].includes(data.method)) {
-        setResult({ requestId: data.requestId, error: ko ? '토큰 계산 응답이 올바르지 않아요' : 'Invalid or stale tokenizer response' }); return;
+      if (data.root?.replaceAll('\\', '/').toLowerCase() !== root.replaceAll('\\', '/').toLowerCase() || data.modelId !== modelId || data.provider !== provider ||
+        !Number.isSafeInteger(data.tokens) || data.tokens! < 0 || data.tokens! > 512000 ||
+        !data.method || !['catalog-native', 'fallback-native', 'byte-upperbound', 'byte-estimate', 'empty'].includes(data.method)) {
+        setResult({ requestId, error: t('tools.failed') }); return;
       }
       setResult(data);
     });
-  }, [text, attachmentsKey, requestFilesKey, knowledgeKey, root, sessionId, model?.id, model?.provider, connected]);
-  useEffect(() => {
-    if (!waiting) return;
-    const id = request.current;
-    const timer = window.setTimeout(() => { if (request.current === id) { request.current = null; setWaiting(false); setResult({ requestId: id ?? '', error: t('setup.noReply') }); } }, 12000);
-    return () => window.clearTimeout(timer);
-  }, [waiting, t]);
-  const unusable = disabled || !connected || !root || !sessionId || !model || text.length > 128000;
-  const count = () => {
-    if (unusable || request.current || !root || !sessionId || !model) return;
-    const id = newId(); request.current = id; setWaiting(true); setResult(undefined);
-    if (!send('workspace/countDraftTokens', { requestId: id, root, sessionId, modelId: model.id, provider: model.provider, text, attachments: attachments.map(path => ({ path })), ...(requestFiles?.length ? { requestFiles: requestFiles.map(path => ({ path })) } : {}) })) {
-      request.current = null; setWaiting(false); setResult({ requestId: id, error: t('error.hostUnavailable') });
-    }
-  };
-  const label = waiting ? (ko ? '계산 중' : 'Counting') : (ko ? '토큰 계산' : 'Count tokens');
-  return <>
-    <button type="button" className="btn small draft-token-button" data-testid="basket-count-tokens" disabled={unusable || waiting} title={ko ? '초안, 첨부 파일, 선택한 지식의 토큰 수' : 'Tokens of the draft, attached files and selected knowledge'} onClick={count}>{label}</button>
-    {result?.error && <span role="alert" className="draft-token-result">{revealControls(result.error)}</span>}
-    {result && !result.error && <span role="status" className="draft-token-result" data-testid="basket-token-result">
-      = {(result.estimated || result.method === 'byte-estimate' || result.method === 'byte-upperbound') && '≈'}{result.tokens?.toLocaleString()} {ko ? '토큰' : 'tokens'}
-    </span>}
-  </>;
+    const debounce = window.setTimeout(() => {
+      timeout = window.setTimeout(() => setResult({ requestId, error: t('setup.noReply') }), 12000);
+      if (!send('workspace/countDraftTokens', { requestId, root, sessionId, modelId, provider, text: '', attachments: files.map(file => ({ path: file.fullPath })),
+        ...(requestFiles?.length ? { requestFiles: requestFiles.map(path => ({ path })) } : {}) })) {
+        window.clearTimeout(timeout); setResult({ requestId, error: t('error.hostUnavailable') });
+      }
+    }, 180);
+    return () => { unsubscribe(); window.clearTimeout(debounce); window.clearTimeout(timeout); };
+  }, [available, root, sessionId, modelId, provider, files, requestFiles, selectionVersion, t]);
+
+  const estimated = result?.estimated || result?.method === 'byte-estimate' || result?.method === 'byte-upperbound';
+  return <span role="status" className="draft-token-result" data-testid="basket-token-result"
+    title={result?.error ? plainControls(result.error) : t('basket.totalHint')}>
+    {!available || result?.error ? '—' : result?.tokens == null ? '…' :
+      t(estimated ? 'tokens.estimate' : 'tokens.exact', { count: result.tokens.toLocaleString(locale) })}
+  </span>;
 }

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { newId } from './format';
 import { onMessage, send } from './protocol';
+import type { ComposerInputElement } from './components/AttachmentInputElement';
 
 interface PredictionOptions {
-  inputRef: RefObject<HTMLTextAreaElement | null>;
+  inputRef: RefObject<ComposerInputElement | null>;
   enabled: boolean;
   sessionId?: string;
   text: string;

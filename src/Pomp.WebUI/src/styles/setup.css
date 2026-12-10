@@ -607,10 +607,6 @@ button.acct-toggle > .acct-who {
   white-space: nowrap;
 }
 
-/* Every provider here signs in to a subscription plan: the title carries that once instead of a badge on each tile. In a narrow pane
-   the badge moves below the title, which keeps its words whole. */
-.prov-add-title { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; min-width: 0; }
-.prov-add-title > .ui-badge { flex: none; font-weight: normal; }
 .prov-tile > .ui-badge { flex: none; }
 .prov-tile-check { display: inline-flex; flex: none; color: var(--pomp-success); }
 .prov-section.required .prov-tile { min-height: 46px; }
@@ -629,8 +625,14 @@ button.acct-toggle > .acct-who {
   min-width: 0;
 }
 
-/* Saved keys: one table row per provider (avatar · name + "API key" · env var and date), the add form above the table. */
-.key-form { border-bottom: 1px solid var(--pomp-border); }
+/* Saved keys: one table row per provider (avatar · name + "API key" · env var and date), the add form above the table. "Add key" first
+   shows what the key is for, as the tiles of "Add an account" with the variable omp reads the key from under the name. */
+.key-form,
+.key-picker { border-bottom: 1px solid var(--pomp-border); }
+.key-picker .ui-toolbar > .btn { flex: none; }
+.setup-panel .key-chosen { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; text-align: left; }
+.key-chosen-name { flex: 0 1 auto; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.key-chosen > .ui-sub { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .key-provider-cell { display: flex; align-items: center; gap: 8px; }
 .key-provider-text { display: flex; flex: 1 1 0; flex-direction: column; min-width: 0; }
 .key-provider-name { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; min-width: 0; }

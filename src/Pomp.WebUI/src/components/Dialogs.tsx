@@ -5,11 +5,12 @@ import { roleTitle } from '../bundledDescriptions';
 import { effectiveRoles, RolesContext } from '../teamsCache';
 import { MAX_DIALOG_CHARS, MAX_NOTE_CHARS, type SendFailure, type SendResult } from '../limits';
 import { parseTaskApproval } from '../permissionSummary';
-import type { PageShortcuts, PermissionDecision, PermissionKind } from '../protocol';
+import type { DialogFormData, PageShortcuts, PermissionDecision, PermissionKind } from '../protocol';
 import { dialogTitle, permissionTitle } from '../requestTitle';
-import { matchesShortcut } from '../shortcuts';
+import { imeOwnsKey, matchesShortcut } from '../shortcuts';
 import type { PendingDialog, PendingPermission, RequestItem } from '../state';
 import { DiffView } from './DiffView';
+import { FormDialog } from './FormDialog';
 import { revealControls } from './RevealControls';
 import { Icon } from './Icon';
 import { Pager, usePaged } from './ui';
@@ -31,7 +32,7 @@ export function useArmed(): boolean {
 }
 
 /** Elements that act on Enter themselves (a focused button clicks, a field types, a summary toggles): the card's Enter leaves them alone. */
-const NATIVE_ENTER = 'button, a, summary, select, input, textarea, [role="option"]';
+const NATIVE_ENTER = 'button, a, summary, select, input, textarea, [contenteditable="true"], [role="option"]';
 export const handlesEnter = (target: EventTarget): boolean => target instanceof Element && target.closest(NATIVE_ENTER) !== null;
 export const composing = (event: KeyboardEvent): boolean => event.nativeEvent.isComposing || event.keyCode === 229;
 /**
@@ -53,16 +54,16 @@ export const consume = (event: KeyboardEvent): void => { event.preventDefault();
  */
 const neutralFocus = (target: EventTarget | null): boolean => {
   if (!(target instanceof Element) || target === document.body || target === document.documentElement) return true;
-  if (target instanceof HTMLTextAreaElement && target.dataset.testid === 'composer-input') return target.value.trim() === '';
+  if (target instanceof HTMLTextAreaElement && target.dataset.testid === 'composer-input') return !target.hasAttribute('data-pomp-composing') && target.value.trim() === '';
   return !target.closest(NATIVE_ENTER) && !target.closest('[role="menu"], [role="listbox"], [role="dialog"], .picker-pop, .context-popover');
 };
-const keyList = (...keys: (string | undefined)[]): string | undefined => keys.filter(Boolean).join(' ') || undefined;
+export const keyList = (...keys: (string | undefined)[]): string | undefined => keys.filter(Boolean).join(' ') || undefined;
 
 /**
  * Page-wide chords (host/hello.shortcuts.allow / deny) answer the pending card from anywhere on the page, the composer included.
  * Only while the card is on screen (the chat tab is shown): an answer is never given to a request the user cannot see.
  */
-function useAnswerChords(cardRef: RefObject<HTMLElement | null>, shortcuts: PageShortcuts | undefined, onAllow: () => void, onDeny: () => void): void {
+export function useAnswerChords(cardRef: RefObject<HTMLElement | null>, shortcuts: PageShortcuts | undefined, onAllow: () => void, onDeny: () => void): void {
   const latest = useRef({ shortcuts, onAllow, onDeny });
   latest.current = { shortcuts, onAllow, onDeny };
   const enabled = shortcuts !== undefined;
@@ -114,14 +115,15 @@ export function RequestCard({ title, counter, cardRef, focusRef, passive, onCard
     const active = document.activeElement;
     if (active && !active.closest('[inert], [hidden]') && (
       active.closest('[role="dialog"], [role="listbox"], [role="menu"], .picker-pop, .context-popover')
-      || active instanceof HTMLInputElement || (active instanceof HTMLTextAreaElement && active.value))) return;
+      || active instanceof HTMLInputElement || (active instanceof HTMLTextAreaElement && active.value) || (active instanceof HTMLElement && active.isContentEditable))) return;
     // Out of view (the user scrolled up): no focus either, so Enter cannot answer what was not seen. The conversation usually scrolls
     // to a new card a moment after it appears: the card takes the focus then, unless the user has moved it elsewhere meanwhile.
     let taken = false;
     const take = (): void => {
       if (taken || !cardOnScreen(cardRef.current)) return;
       const now = document.activeElement;
-      if (now !== active && !neutralFocus(now)) return;
+      // The same focused, initially empty composer may have started typing while the card scrolled into view.
+      if ((now !== active || now?.hasAttribute('data-pomp-composer')) && !neutralFocus(now)) return;
       taken = true;
       (focusRef?.current ?? cardRef.current)?.focus({ preventScroll: true });
     };
@@ -136,6 +138,9 @@ export function RequestCard({ title, counter, cardRef, focusRef, passive, onCard
       // The next queued request has its own card (and focus) by then: give focus back only once no card is left.
       window.requestAnimationFrame(() => {
         if (document.querySelector('.request-card:not([data-passive-request])')) return;
+        // The card may have gone away in a host update after the user resumed typing elsewhere.
+        const focused = document.activeElement;
+        if (focused && focused !== document.body && focused !== document.documentElement && !card?.contains(focused)) return;
         if (active.isConnected && !active.closest('[inert], [hidden]')) active.focus({ preventScroll: true });
       });
     };
@@ -148,7 +153,7 @@ export function RequestCard({ title, counter, cardRef, focusRef, passive, onCard
     if (passive) return;
     const onKeyDown = (event: globalThis.KeyboardEvent): void => {
       if ((event.key !== 'Enter' && event.key !== 'Escape') || !outside.current) return;
-      if (event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (imeOwnsKey(event) || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       const card = cardRef.current;
       if (!card || (event.target instanceof Node && card.contains(event.target)) || !cardOnScreen(card)) return;
       if (event.target instanceof Element && event.target.closest('[data-passive-request]')) return;
@@ -200,8 +205,8 @@ export const RequestRecord = memo(function RequestRecord({ item }: { item: Reque
   );
 });
 
-/** Countdown bar; "deny" wording for permission requests, "cancel" wording for generic questions. */
-function Countdown({ remaining, total, action }: { remaining: number; total: number; action: 'deny' | 'cancel' }) {
+/** Countdown bar; "deny" wording for permission requests, "cancel" for generic questions, "defaults" for a form (omp then submits its preselected values). */
+export function Countdown({ remaining, total, action }: { remaining: number; total: number; action: 'deny' | 'cancel' | 'defaults' }) {
   const t = useT();
   const seconds = Math.ceil(remaining / 1000);
   return (
@@ -210,14 +215,14 @@ function Countdown({ remaining, total, action }: { remaining: number; total: num
         <div className="timeout-fill" style={{ width: `${Math.min(100, (remaining / total) * 100)}%` }} />
       </div>
       <span className="timeout-text">
-        {remaining > 0 ? t(action === 'deny' ? 'perm.timeout' : 'dialog.timeout', { seconds }) : t('perm.expired')}
+        {remaining > 0 ? t(action === 'deny' ? 'perm.timeout' : action === 'cancel' ? 'dialog.timeout' : 'askForm.timeout', { seconds }) : t('perm.expired')}
       </span>
     </div>
   );
 }
 
 /** Kept inside the card: the failure belongs to the pending request, not to the transcript. */
-function ResponseError({ failure }: { failure: SendFailure | null }) {
+export function ResponseError({ failure }: { failure: SendFailure | null }) {
   const t = useT();
   if (!failure) return null;
   const message = failure.reason === 'tooManyChars'
@@ -452,9 +457,11 @@ export interface DialogResponse {
   value?: string;
   confirmed?: boolean;
   cancelled?: boolean;
+  /** form: the submitted values by control name. */
+  data?: DialogFormData;
 }
 
-interface GenericDialogProps {
+export interface GenericDialogProps {
   request: PendingDialog;
   position: number;
   total: number;
@@ -464,7 +471,12 @@ interface GenericDialogProps {
   onExpired: (requestId: string) => void;
 }
 
-export function GenericDialog({ request, position, total, shortcuts, onRespond, onDraftChange, onExpired }: GenericDialogProps) {
+/** A whole form (omp's `ask` tool) has its own card; a request keeps its method, so the choice never changes under a mounted card. */
+export function GenericDialog(props: GenericDialogProps) {
+  return props.request.method === 'form' ? <FormDialog {...props} /> : <QuestionDialog {...props} />;
+}
+
+function QuestionDialog({ request, position, total, shortcuts, onRespond, onDraftChange, onExpired }: GenericDialogProps) {
   const t = useT();
   const cardRef = useRef<HTMLDivElement>(null);
   const armed = useArmed();

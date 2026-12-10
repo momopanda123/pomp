@@ -1,11 +1,14 @@
 /**
  * pomp local model servers (omp extension module).
  *
- * The account tab saves model servers the user runs (any OpenAI-compatible server: a name, its address, an optional key) and the
- * servers another PC shares (omp's auth gateway); the host starts omp with them in `POMP_LOCAL_MODELS` (`[{ id, name, address, key? }]`).
- * Each becomes a provider under its saved id (`local-...`) whose models are the server's model list, read when omp starts and again
- * on `/pomp-local-models <request id>` (the host asks before it lists models), which replaces the list with what the server lists now:
- * a model the server dropped (another PC signed out of its provider) goes, a new one comes. No omp model cache is involved.
+ * The account tab saves model servers the user runs (a name, its address, an optional key, the API format it speaks) and the
+ * servers another PC shares (omp's auth gateway); the host starts omp with them in `POMP_LOCAL_MODELS`
+ * (`[{ id, name, address, key?, api? }]`). Each becomes a provider under its saved id (`local-...`) whose models are the server's
+ * model list, read when omp starts and again on `/pomp-local-models <request id>` (the host asks before it lists models), which
+ * replaces the list with what the server lists now: a model the server dropped (another PC signed out of its provider) goes, a new
+ * one comes. No omp model cache is involved.
+ * `api` is one of omp's own format ids ({@link LOCAL_APIS}): OpenAI Chat Completions when absent, OpenAI Responses, or Anthropic
+ * Messages. Requests go out in that format; which engine serves a Chat Completions server (vLLM, llama.cpp, ...) omp finds out itself.
  * An address given without `/v1` is tried as `<address>/models` and then `<address>/v1/models`. A server that does not answer keeps
  * the list it had (a first one is registered without models), so a later refresh can find them. omp runs this module again for
  * every subagent: those runs reuse what the server answered last and never ask it again.
@@ -15,11 +18,17 @@ import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { isPompHost } from "../lib/vs-state.ts";
 
+/** The API formats a saved server can speak, as omp's `api` ids. The first is what a server saved without one speaks. */
+export const LOCAL_APIS = ["openai-completions", "openai-responses", "anthropic-messages"] as const;
+export type LocalApi = (typeof LOCAL_APIS)[number];
+
 export interface LocalServer {
 	id: string;
 	name: string;
 	address: string;
 	key?: string;
+	/** Absent: {@link LOCAL_APIS}' first. */
+	api?: LocalApi;
 }
 
 export interface LocalModel {
@@ -70,13 +79,16 @@ export function parseServers(raw: string | undefined): LocalServer[] {
 	const ids = new Set<string>();
 	for (const row of rows) {
 		if (!row || typeof row !== "object") continue;
-		const { id, name, address, key } = row as Record<string, unknown>;
+		const { id, name, address, key, api } = row as Record<string, unknown>;
 		if (typeof id !== "string" || !SERVER_ID.test(id) || ids.has(id) || typeof name !== "string" || typeof address !== "string") continue;
+		// A format this module does not know would go out as the wrong one: such a server is left out, like any malformed row.
+		const format = api === undefined ? LOCAL_APIS[0] : LOCAL_APIS.find(known => known === api);
+		if (!format) continue;
 		let url: URL;
 		try { url = new URL(address); } catch { continue; }
 		if (url.protocol !== "http:" && url.protocol !== "https:") continue;
 		ids.add(id);
-		servers.push({ id, name, address: address.replace(/\/+$/, ""), ...(typeof key === "string" && key ? { key } : {}) });
+		servers.push({ id, name, address: address.replace(/\/+$/, ""), ...(typeof key === "string" && key ? { key } : {}), api: format });
 	}
 	return servers;
 }
@@ -125,12 +137,22 @@ export function modelOf(row: unknown, catalog: CatalogLookup = bundledCatalog): 
 	};
 }
 
-/** The server's OpenAI-compatible root and its models, or null when neither `<address>/models` nor `<address>/v1/models` answers. */
+/** A model-list request's headers: the key as omp sends it to a custom endpoint, and the version an Anthropic-style server asks for. */
+const listHeaders = (server: LocalServer): Record<string, string> => ({
+	...(server.key ? { Authorization: `Bearer ${server.key}` } : {}),
+	...(server.api === "anthropic-messages" ? { "anthropic-version": "2023-06-01" } : {}),
+});
+
+/**
+ * The server's root and its models, or null when neither `<address>/models` nor `<address>/v1/models` answers. Every format lists
+ * its models there: OpenAI's list, and Anthropic's, whose rows carry `id` and `display_name` as well. The root keeps its `/v1`
+ * for all of them (omp's Anthropic transport takes it off itself before it adds `/v1/messages`).
+ */
 export async function readModels(server: LocalServer, fetchImpl: Fetch = fetch as unknown as Fetch, catalog: CatalogLookup = bundledCatalog): Promise<{ baseUrl: string; models: LocalModel[] } | null> {
 	const roots = /\/v1$/i.test(server.address) ? [server.address] : [server.address, `${server.address}/v1`];
 	for (const root of roots) {
 		try {
-			const response = await fetchImpl(`${root}/models`, { headers: server.key ? { Authorization: `Bearer ${server.key}` } : {}, signal: AbortSignal.timeout(FETCH_MS) });
+			const response = await fetchImpl(`${root}/models`, { headers: listHeaders(server), signal: AbortSignal.timeout(FETCH_MS) });
 			if (!response.ok) continue;
 			const text = await response.text();
 			if (text.length > MAX_LIST_CHARS) continue;
@@ -170,7 +192,7 @@ export type ProviderRegistry = Pick<ExtensionAPI, "registerProvider" | "unregist
 export function registerServer(pi: ProviderRegistry, server: LocalServer, baseUrl: string, models: LocalModel[], replace: boolean, warn: (message: string, data: object) => void): boolean {
 	try {
 		if (replace && models.length === 0) pi.unregisterProvider(server.id);
-		pi.registerProvider(server.id, { baseUrl, api: "openai-completions", apiKey: server.key ?? KEYLESS, models });
+		pi.registerProvider(server.id, { baseUrl, api: server.api ?? LOCAL_APIS[0], apiKey: server.key ?? KEYLESS, models });
 		return true;
 	} catch (error) {
 		warn("pomp local models: a server could not be registered", { id: server.id, error: String(error) });
@@ -184,7 +206,7 @@ export function registerServer(pi: ProviderRegistry, server: LocalServer, baseUr
  * subagent, and a server that happens not to answer would put its bare address over the working one.
  */
 const answers = new Map<string, { baseUrl: string; models: LocalModel[] } | null>();
-const answerKey = (server: LocalServer): string => `${server.id}\n${server.address}\n${server.key ?? ""}`;
+const answerKey = (server: LocalServer): string => `${server.id}\n${server.address}\n${server.key ?? ""}\n${server.api ?? LOCAL_APIS[0]}`;
 
 /**
  * Reads every server again and replaces each answering server's model list; one that does not answer keeps its list.

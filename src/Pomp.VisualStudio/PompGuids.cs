@@ -51,6 +51,8 @@ namespace Pomp.VisualStudio
         public const int RequestEditorFiles = 0x0116;
         public const int RequestExplorerFiles = 0x0117;
         public const int AddExplorerFilesToContext = 0x0118;
+        public const int CopyCodeReference = 0x0119;
+        public const int InsertCodeReference = 0x011A;
 
         // The editor menu's "to agent or team" submenu and its dynamic items (DynamicItemStart: one id per entry, every id from this start on, so it stays above all other ids).
         public const int SendToTargetMenu = 0x1102;

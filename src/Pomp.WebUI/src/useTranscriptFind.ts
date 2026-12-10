@@ -5,6 +5,7 @@ import type { Translate } from './i18n';
 import { toolBodyTexts } from './components/ToolCard';
 import { teamBriefMatch } from './components/Messages';
 import type { TranscriptItem } from './state';
+import { imeOwnsKey } from './shortcuts';
 import { FIND_BODY, clearHighlights, foldQuery, paintHighlights, scanTranscript, type FindMatch, type FindScan } from './transcriptFind';
 
 // Find in the conversation (Ctrl+F): the engine behind the find bar. It lives outside React state, so a search that follows a
@@ -302,7 +303,7 @@ export function useTranscriptFind({ wrap, scroller, content, items, t, enabled, 
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (!enabledRef.current || event.isComposing || event.keyCode === 229) return;
+      if (!enabledRef.current || imeOwnsKey(event)) return;
       const root = wrap.current;
       if (!root || root.closest('[hidden], [inert]')) return;
       if (isFindKey(event)) {

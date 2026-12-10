@@ -1,3 +1,4 @@
+import { editReferenceDraft, removeDraftRanges, type PendingReference, type ReferenceDraft } from './referenceDraft';
 import type { WorkspaceFile, WorkspaceFilesPayload } from './protocol';
 
 export const MENTION_LIMIT = 30;
@@ -17,9 +18,12 @@ export interface MentionState extends MentionRange {
   error?: string;
 }
 
-export interface ComposerState {
-  text: string;
-  attachments: WorkspaceFile[];
+export interface ComposerState extends ReferenceDraft {
+  /** Editor and clipboard inserts wait for this draft's editable textarea (and for an active IME to commit). */
+  pendingReferences?: readonly PendingReference[];
+  /** A rejected send returns after the native edit finishes, without replacing its preedit or selection. */
+  pendingRecovery?: readonly string[];
+  attachments: (WorkspaceFile & { inlineOnly?: true })[];
   requestFiles?: WorkspaceFile[];
   fileError?: string;
   pickerRequestId?: string;
@@ -62,14 +66,38 @@ export function validFiles(files: readonly WorkspaceFile[]): WorkspaceFile[] {
 
 export function addAttachments(state: ComposerState, incoming: readonly WorkspaceFile[]): ComposerState {
   const attachments = state.attachments.slice();
-  const seen = new Set(attachments.map((file) => fileIdentity(file.fullPath)));
+  const seen = new Map(attachments.map((file, index) => [fileIdentity(file.fullPath), index]));
   for (const file of validFiles(incoming)) {
     const id = fileIdentity(file.fullPath);
-    if (seen.has(id)) continue;
-    seen.add(id);
+    const at = seen.get(id);
+    if (at !== undefined) {
+      if (attachments[at]?.inlineOnly) attachments[at] = file; // Also explicitly added to the basket.
+      continue;
+    }
+    seen.set(id, attachments.length);
     attachments.push(file);
   }
   return { ...state, attachments };
+}
+
+/** Basket-only files survive editing. Files introduced by an inline paste leave with their last occurrence. */
+export function applyReferenceEdit(state: ComposerState, edit: ReferenceDraft): ComposerState {
+  const next = { ...state, text: edit.text, references: edit.references };
+  const before = state.references, after = edit.references;
+  // Ordinary typing only shifts spans. Don't rebuild a basket of thousands of paths on each keystroke.
+  if (before === after || before && after && before.length === after.length && before.every((span, i) => {
+    const other = after[i]!;
+    return 'file' in span ? 'file' in other && span.file === other.file : !('file' in other);
+  }) || !before?.some(span => 'file' in span) && !after?.some(span => 'file' in span)) return next;
+  const needed = new Map<string, WorkspaceFile>();
+  for (const span of edit.references ?? []) if ('file' in span) needed.set(fileIdentity(span.file.fullPath), span.file);
+  const attachments = state.attachments.filter(file => {
+    const used = needed.delete(fileIdentity(file.fullPath));
+    return used || !file.inlineOnly;
+  });
+  for (const file of needed.values()) attachments.push({ ...file, inlineOnly: true });
+  if (attachments.length !== state.attachments.length || attachments.some((file, i) => file !== state.attachments[i])) next.attachments = attachments;
+  return next;
 }
 
 /** A refused send returns its targets without dropping a newer draft's file scope. */
@@ -125,8 +153,7 @@ export function selectMention(state: ComposerState, file: WorkspaceFile): Compos
   const suffix = state.text.slice(range.end);
   const spacer = suffix.startsWith(' ') ? '' : ' ';
   return {
-    ...addAttachments(state, [file]),
-    text: state.text.slice(0, range.start) + token + spacer + suffix,
+    ...applyReferenceEdit(addAttachments(state, [file]), editReferenceDraft(state, state.text.slice(0, range.start) + token + spacer + suffix, range.start + token.length + spacer.length, range)),
     mention: null,
     dismissedMention: undefined,
     fileError: undefined,
@@ -137,21 +164,16 @@ export function mentionSelectionToken(file: WorkspaceFile): string {
   return mentionToken(file.path) + ((file.kind === 'symbol' || file.kind === 'code') && file.line && Number.isSafeInteger(file.line) && file.line > 0 ? `#L${file.line}` : '');
 }
 
-/** The draft without the @mentions of files that left the basket: a removed file's mention would otherwise go out as plain text. */
-export function dropMentions(text: string, removed: readonly WorkspaceFile[]): string {
-  let next = text;
+/** The composer after files left the basket: remove their @mentions but preserve other inline references between them. */
+export function withoutMentions(state: ComposerState, removed: readonly WorkspaceFile[]): ComposerState {
+  const ids = new Set(removed.map(file => fileIdentity(file.fullPath)));
+  let next: ReferenceDraft = removeDraftRanges(state, state.references?.filter(span => 'file' in span && ids.has(fileIdentity(span.file.fullPath))) ?? []);
   for (const file of removed) {
     const token = mentionToken(file.path).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    next = next.replace(new RegExp(`(^|\\s)${token}(?:#L\\d+)?(?=\\s|$) ?`, 'gu'), '$1');
+    const matches = next.text.matchAll(new RegExp(`(^|\\s)${token}(?:#L\\d+)?(?=\\s|$) ?`, 'gu'));
+    next = removeDraftRanges(next, Array.from(matches, m => ({ start: m.index + m[1]!.length, end: m.index + m[0].length })));
   }
-  return next;
-}
-
-/** The composer after files left the basket: their @mentions leave the draft too. */
-export function withoutMentions(state: ComposerState, removed: readonly WorkspaceFile[]): ComposerState {
-  if (!removed.length) return state;
-  const text = dropMentions(state.text, removed);
-  return text === state.text ? state : { ...state, text, mention: null };
+  return next === state ? state : { ...state, ...next, mention: null };
 }
 
 export function mentionToken(path: string): string {

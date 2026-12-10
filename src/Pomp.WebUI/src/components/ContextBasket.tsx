@@ -16,10 +16,10 @@ import { Icon } from './Icon';
 
 /**
  * The context basket: the files attached to the next message (sent once, as a path list) and the knowledge the conversation uses (ticked
- * defaults and picks, kept for every message of the conversation). Both are folding groups; the token count covers draft, files and knowledge.
+ * defaults and picks, kept for every message of the conversation). The header counts the selected context, not the typed message.
  */
-export function ContextBasket({ files, requestFiles, text, dispatch, locale, workspaceKey, sessionId, model, connected, disabled, visible = false }: {
-  visible?: boolean; files: WorkspaceFile[]; requestFiles?: string[]; text: string;
+export function ContextBasket({ files, requestFiles, dispatch, locale, workspaceKey, sessionId, model, connected, disabled, visible = false }: {
+  visible?: boolean; files: WorkspaceFile[]; requestFiles?: string[];
   dispatch: Dispatch<Action>; locale: string; workspaceKey?: string; sessionId?: string; model?: ModelInfo; connected: boolean; disabled: boolean;
 }) {
   const t = useT();
@@ -37,12 +37,13 @@ export function ContextBasket({ files, requestFiles, text, dispatch, locale, wor
     dispatch({ type: 'attachmentReorder', fullPath: source.path, beforePath });
   };
   useEffect(() => { drag.current = null; }, [workspaceKey, signature, disabled]);
-  const pathBytes = useMemo(() => new TextEncoder().encode([...files.map(file => file.fullPath), ...(requestFiles ?? [])].join('\n')).length, [files, requestFiles]);
-  const bytes = new TextEncoder().encode(text).length + pathBytes;
   // The knowledge the person ticks goes with every message of this conversation until it is unticked.
   const knowledge = useKnowledge();
   const usable = usableKnowledge(knowledge.items);
-  const picked = new Set(knowledge.selected);
+  const picked = useMemo(() => new Set(knowledge.selected), [knowledge.selected]);
+  const selectionVersion = useMemo(() => visible
+    ? JSON.stringify([knowledge.selected, knowledge.items.filter(item => picked.has(item.id)).map(item => [item.id, item.revision])]) : '',
+  [visible, knowledge.selected, knowledge.items, picked]);
   const [knowledgeError, setKnowledgeError] = useState('');
   useRefreshOnShow(visible && connected, knowledge.refresh);
   const toggleKnowledge = async (item: KnowledgeItem, checked: boolean) => {
@@ -72,11 +73,10 @@ export function ContextBasket({ files, requestFiles, text, dispatch, locale, wor
     },
   });
   return <section className="context-basket">
-    <h3>{ko ? '컨텍스트 바구니' : 'Context basket'}</h3>
-    <div className="context-basket-summary">
-      <span>{t('basket.summary', { min: Math.ceil(bytes / 4).toLocaleString(), max: bytes.toLocaleString() })}</span>
-      <DraftTokenCounter text={text} attachments={files.map(file => file.fullPath)} requestFiles={requestFiles} knowledge={knowledge.selected} root={workspaceKey} sessionId={sessionId} model={model} connected={connected} disabled={disabled} locale={locale} />
-    </div>
+    <header className="context-basket-summary">
+      <h3>{ko ? '컨텍스트 바구니' : 'Context basket'}</h3>
+      {visible && <DraftTokenCounter files={files} requestFiles={requestFiles} selectionVersion={selectionVersion} root={workspaceKey} sessionId={sessionId} model={model} connected={connected} locale={locale} />}
+    </header>
     <ViewSection sectionKey="context-files" title={t('composer.attachments')} status={files.length} bodyClassName="ui-flush">
       <div onDragOver={event => { event.preventDefault(); event.dataTransfer.dropEffect = !disabled && drag.current ? 'move' : 'none'; }} onDrop={event => drop(event)}>
         <DataTable columns="auto auto minmax(0, 1fr) auto" label={t('composer.attachments')} testId="basket-files" empty={!files.length} emptyRows={1}>

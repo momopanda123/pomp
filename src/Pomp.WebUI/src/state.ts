@@ -1,7 +1,11 @@
-import { addAttachments, dismissMention, emptyComposer, fileFromAttachment, fileIdentity, receiveFiles, restoreRequestFiles, selectMention, updateMention, withoutMentions, type ComposerState } from './composerState';
+import { validCodeReference } from './codeReferences';
+import { editReferenceDraft, editTextareaDraft, restoreReferenceDraft, type PendingReference, type ReferenceDraft, type SelectionRange } from './referenceDraft';
+import { addAttachments, applyReferenceEdit, dismissMention, emptyComposer, fileFromAttachment, fileIdentity, receiveFiles, restoreRequestFiles, selectMention, updateMention, withoutMentions, type ComposerState } from './composerState';
+import { validInlineFile } from './inlineFileReferences';
 import { localeFromHost, makeTranslate, type Locale } from './i18n';
 import { sameRoot } from './knowledge';
 import { dialogTitle, permissionTitle } from './requestTitle';
+import { questionToolWaiting } from './questionExchange';
 import type { AgentHistoryState, CommandReply, QueueState, TabsState } from './conversationProtocol';
 import { normalizeSetup, recordReply, type SetupReply, type SetupState } from './setup';
 import type {
@@ -229,10 +233,8 @@ export interface AppState {
   engine: EngineInfo | null;
   /** The latest `work/open` from the host; `seq` makes a repeated request for the same view count again. */
   workRequest: { view: string; seq: number } | null;
-  /** The latest `composer/prefill` (bounded); `seq` makes every request count, also a repeated one. */
-  prefill: { payload: ComposerPrefill; seq: number } | null;
-  /** Editor commands addressed to Default wait for its real draft and session, not a guessed draft key. */
-  defaultPrefills?: ComposerPrefill[];
+  /** Editor requests in arrival order, delivered only to the selected conversation's confirmed draft. */
+  editorPrefills: ComposerPrefill[];
   /** The latest `knowledge/draft` (lines of a file on their way into a new knowledge, bounded); `seq` makes every request count. */
   knowledgeDraft: { payload: KnowledgeDraft; seq: number } | null;
   bridge: BridgeStatePayload & { since: number };
@@ -269,6 +271,8 @@ export interface AppState {
    * reports "completed" (omp may refuse or an extension may cancel); Send and New session stay disabled meanwhile.
    */
   pendingNewSession: string | undefined;
+  /** A new/open/history/close request can acknowledge before either destination snapshot arrives. */
+  switchingFrom?: string;
   /** Only existing-tab activations can be retargeted. null names Default, not another general chat. */
   tabActivation?: { requestId: string; from?: string; posted: string | null; desired: string | null; stage: 'pending' | 'completed' | 'failed' | 'next' };
   /** Immutable presentation snapshots of open tabs; never restored into the host's live items or action targets. */
@@ -329,7 +333,7 @@ export const initialState: AppState = {
   hello: null,
   engine: null,
   workRequest: null,
-  prefill: null,
+  editorPrefills: [],
   knowledgeDraft: null,
   bridge: { state: 'starting', since: 0 },
   session: null,
@@ -386,9 +390,12 @@ export type Action =
   | { type: 'userSend'; id: string; at?: number; text: string; attachments?: WorkspaceFile[]; requestFiles?: WorkspaceFile[]; clearDraft?: boolean; target?: SendTarget; preserveDraftTarget?: boolean; queued?: boolean }
   | { type: 'queueSendUnconfirmed'; id: string }
   | { type: 'recoverQueueSend'; id: string }
-  | { type: 'composerEdit'; text: string; caret: number; selectionEnd: number }
+  | { type: 'composerEdit' | 'composerInput'; text: string; caret: number; selectionEnd: number; previous?: SelectionRange; richDraft?: ReferenceDraft }
+  | { type: 'composerReplace'; draft: ReferenceDraft; caret: number }
+  | { type: 'queueDraftReference'; sessionId: string; reference: PendingReference }
+  | { type: 'applyDraftReferences'; sessionId: string; previous: ComposerState; draft: ReferenceDraft; keepPending?: boolean }
   | { type: 'composerCaret'; caret: number; selectionEnd: number }
-  | { type: 'composerComposition'; composing: boolean }
+  | { type: 'composerComposition'; sessionId?: string; composing: boolean }
   | { type: 'mentionRequested'; requestId: string; start: number; query: string }
   | { type: 'mentionMove'; offset: number; count?: number }
   | { type: 'mentionDismiss' }
@@ -404,8 +411,8 @@ export type Action =
   | { type: 'newSessionRequested'; requestId: string; fresh?: boolean; activate?: string | null }
   | { type: 'chooseTab'; requestId: string; target: string | null }
   | { type: 'abandonTab'; requestId: string }
-  | { type: 'editTabDraft'; sessionId: string; text: string }
-  | { type: 'deliverDefaultPrefill' }
+  | { type: 'editTabDraft'; sessionId: string; text: string; caret: number; previous?: SelectionRange; richDraft?: ReferenceDraft }
+  | { type: 'consumeEditorPrefill'; payload: ComposerPrefill; sent: boolean; target?: SendTarget }
   /** A notice created by the page itself (nothing reached the host). */
   | { type: 'localNotice'; level: Level; message: string }
   | { type: 'permissionAnswered'; requestId: string; outcome: RequestOutcome; at: number }
@@ -462,8 +469,9 @@ const relayStatusOf = (value: unknown): RelayStatus | undefined => RELAY_STATUSE
 /** A relayed message that ended (or whose end was never recorded) changes no more. */
 export const relayEnded = (status: RelayStatus): boolean => status === 'done' || status === 'failed' || status === 'stopped' || status === 'unknown';
 function relayTargetOf(value: unknown): SendTarget | undefined {
-  if (!value || typeof value !== 'object' || !('kind' in value) || !('id' in value)) return undefined;
-  const { kind, id } = value;
+  if (!value || typeof value !== 'object' || !('kind' in value)) return undefined;
+  const kind = value.kind, id = 'id' in value ? value.id : undefined;
+  if (kind === 'main' && (id == null || id === '')) return { kind, id: '' };
   return (kind === 'agent' || kind === 'team') && typeof id === 'string' && id ? { kind, id } : undefined;
 }
 
@@ -550,13 +558,26 @@ function withItem(state: AppState, build: (key: string) => TranscriptItem, items
   return { ...state, items: [...items, build(`n:${state.seq}`)], seq: state.seq + 1 };
 }
 
+function recoverInput(draft: ComposerState, item: UserItem): ComposerState {
+  const next = restoreRequestFiles(addAttachments(draft, item.attachments ?? []), item.requestFiles);
+  return draft.composing ? { ...next, pendingRecovery: [...(draft.pendingRecovery ?? []), item.text] }
+    : applyReferenceEdit(next, restoreReferenceDraft(item.text, draft));
+}
+
+function releaseInput(draft: ComposerState): ComposerState {
+  if (!draft.composing) return draft;
+  let next: ComposerState = { ...draft, composing: false, pendingRecovery: undefined };
+  for (const text of draft.pendingRecovery ?? []) next = applyReferenceEdit(next, restoreReferenceDraft(text, next));
+  return next;
+}
+
 /** The input of chat tab `key`: the draft on screen stays with its own tab, `key`'s comes back (empty the first time). */
 function draftFor(state: AppState, key: string): AppState {
   if (!state.composerTab) return { ...state, composerTab: key };
   if (key === state.composerTab) return state;
   const drafts = { ...state.drafts };
-  const leaving: ComposerState = { ...state.composer, mention: null, pickerRequestId: undefined, composing: false };
-  if (leaving.text || leaving.attachments.length > 0 || leaving.requestFiles?.length) drafts[state.composerTab] = leaving;
+  const leaving: ComposerState = { ...releaseInput(state.composer), mention: null, pickerRequestId: undefined };
+  if (leaving.text || leaving.attachments.length > 0 || leaving.requestFiles?.length || leaving.pendingReferences?.length) drafts[state.composerTab] = leaving;
   else delete drafts[state.composerTab];
   const composer = drafts[key] ?? emptyComposer;
   delete drafts[key];
@@ -622,9 +643,46 @@ function settleTabActivation(state: AppState): AppState {
   return { ...state, tabActivation: undefined };
 }
 
-function publishPrefill(state: AppState, payload: ComposerPrefill): AppState {
-  return { ...state, prefill: { payload, seq: (state.prefill?.seq ?? 0) + 1 },
-    selectedTarget: payload.requestFiles?.length ? state.selectedTarget : payload.target ?? state.selectedTarget };
+/** A tab in transit has its own editable preview; never apply an insertion to the intermediate session behind it. */
+function shownDraftId(state: AppState): string {
+  return (state.tabActivation ? state.tabActivation.desired ?? state.tabs?.main : state.warmReplaySessionId) ?? state.composerTab;
+}
+
+function updateTabDraft(state: AppState, id: string, edit: (draft: ComposerState) => ComposerState, allowHidden = false): AppState {
+  if (!allowHidden && id !== shownDraftId(state)) return state;
+  const live = id === state.composerTab;
+  const draft = live ? state.composer : Object.hasOwn(state.drafts, id) ? state.drafts[id]! : emptyComposer;
+  const composer = edit(draft);
+  return composer === draft ? state : live ? { ...state, composer } : { ...state, drafts: { ...state.drafts, [id]: composer } };
+}
+
+function queueReference(state: AppState, id: string, reference: PendingReference): AppState {
+  return updateTabDraft(state, id, draft => ({ ...draft, pendingReferences: [...(draft.pendingReferences ?? []), reference] }));
+}
+
+function confirmedDraftSession(state: AppState): string | undefined {
+  const id = state.session?.sessionId, tabs = state.tabs;
+  return id && id === state.composerTab && tabs?.sessionId === id && !tabs.pendingAction && sameRoot(tabs.root, state.session?.workingDirectory) ? id : undefined;
+}
+
+export function editorSession(state: AppState): string | undefined {
+  if (state.pendingNewSession || state.switchingFrom !== undefined || state.tabActivation || state.warmReplaySessionId || state.pendingMessageAction || state.replaying) return undefined;
+  return confirmedDraftSession(state);
+}
+
+function settleEditorSession(state: AppState): AppState {
+  if (state.switchingFrom === undefined && !state.editorPrefills.length) return state;
+  const id = confirmedDraftSession(state);
+  if (!id || state.pendingNewSession || state.pendingMessageAction || state.tabActivation || (state.warmReplaySessionId && id !== state.warmReplaySessionId)) return state;
+  if (state.switchingFrom !== undefined) {
+    if (id === state.switchingFrom) return state;
+    state = { ...state, switchingFrom: undefined };
+  }
+  if (!state.editorPrefills.length) return state;
+  // Never park a stale invocation for a future visit. Bind legacy commands as soon as the selection is known.
+  if (state.editorPrefills.every(payload => payload.sessionId === id)) return state;
+  return { ...state, editorPrefills: state.editorPrefills.flatMap(payload =>
+    payload.sessionId === id ? [payload] : payload.sessionId === undefined ? [{ ...payload, sessionId: id }] : []) };
 }
 
 /**
@@ -692,7 +750,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
     }
     case 'session/historyState':
       return !state.tabActivation && msg.payload.error && msg.payload.requestId != null && msg.payload.requestId === state.pendingNewSession
-        ? { ...state, pendingNewSession: undefined, newConversationRequest: undefined } : state;
+        ? { ...state, pendingNewSession: undefined, switchingFrom: undefined, editorPrefills: [], newConversationRequest: undefined } : state;
     case 'tools/state': case 'tools/reply': case 'skills/state': case 'skills/reply': case 'mcp/state': case 'mcp/reply': case 'catalog/state': case 'catalog/reply': case 'rules/state': case 'rules/reply':
     case 'workflows/state': case 'workflows/reply': case 'hooks/state': case 'hooks/reply':
       return state; // ToolsTab owns these correlated snapshots.
@@ -730,12 +788,15 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
     case 'engine/info':
       return { ...state, engine: msg.payload };
     case 'composer/prefill': {
+      const source = msg.payload?.sessionId;
+      if (source != null && (typeof source !== 'string' || !source.trim())) return state;
       const payload = boundedPrefill(msg.payload);
-      if (!payload.requestFiles?.length && (payload.send || payload.target || payload.pickTarget) && (state.defaultPrefills?.length ||
-        state.tabActivation || state.warmReplaySessionId || state.pendingNewSession || state.pendingMessageAction || defaultTabShown(state) !== true)) {
-        return { ...state, defaultPrefills: [...(state.defaultPrefills ?? []), payload] };
-      }
-      return publishPrefill(state, payload);
+      if (msg.payload?.codeReference !== undefined && !payload.codeReference) return state;
+      const confirmed = editorSession(state);
+      if (source && confirmed && source !== confirmed) return state;
+      const intended = state.tabActivation ? state.tabActivation.desired ?? state.tabs?.main : state.warmReplaySessionId;
+      const sessionId = source ?? intended ?? confirmed;
+      return { ...state, editorPrefills: [...state.editorPrefills, { ...payload, sessionId }] };
     }
     case 'knowledge/draft': {
       const payload = boundedKnowledgeDraft(msg.payload);
@@ -746,7 +807,10 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
     case 'session/fastResult':
       return state; // The fast-mode toggle waits for its own answer; session/info carries the state.
     case 'host/editorFollow':
-      return { ...state, editorFollow: msg.payload };
+      // VS also broadcasts these options without a request ID. Keep the acknowledgement if a broadcast
+      // follows it in the same host batch, or the toolbar stays disabled until its reply timeout.
+      return { ...state, editorFollow: msg.payload.requestId || !state.editorFollow?.requestId ? msg.payload :
+        { ...msg.payload, requestId: state.editorFollow.requestId, error: state.editorFollow.error } };
     case 'host/hello': {
       const hello = msg.payload;
       return {
@@ -773,8 +837,9 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
         relayApprovals: [],
         pendingSends: [],
         pendingQueued: state.pendingQueued.map(item => item.failed ? item : { ...item, failed: { code: 'queue_unconfirmed', message: makeTranslate(state.locale)('queue.unconfirmed'), retryable: false } }),
-        composer: { ...state.composer, mention: null, pickerRequestId: undefined, composing: false },
+        composer: { ...releaseInput(state.composer), mention: null, pickerRequestId: undefined },
         pendingNewSession: undefined,
+        switchingFrom: undefined, editorPrefills: [],
         tabActivation: undefined,
         warmTabs: undefined, warmReplaySessionId: undefined,
         pendingMessageAction: undefined,
@@ -813,7 +878,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
         tabs: state.tabs && sameRoot(state.tabs.root, session.workingDirectory) ? state.tabs : null,
         queue: { items: [], paused: false }, agentHistory: { entries: [], truncated: false }, conversationReplies: [],
         pendingMessageAction: undefined,
-        pendingNewSession: undefined, newConversationRequest: undefined, tabActivation: undefined, defaultPrefills: undefined, btw: null, basketTokens: null };
+        pendingNewSession: undefined, switchingFrom: undefined, newConversationRequest: undefined, tabActivation: undefined, editorPrefills: [], btw: null, basketTokens: null };
       const restarted = before !== undefined && session.sessionId !== undefined && before !== session.sessionId;
       // isStreaming is read through isBusy(); it is never latched into `phase`.
       // A side question belongs to its conversation: omp cancels it on a session change, so the panel closes.
@@ -850,6 +915,21 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
     case 'workspace/files': {
       const composer = receiveFiles(state.composer, msg.payload);
       return composer === state.composer ? state : { ...state, composer };
+    }
+
+    case 'ui/pasteFilesResult': {
+      const { requestId, sessionId, files, error } = msg.payload;
+      const live = sessionId === state.composerTab;
+      const owner = live ? state.composer : state.drafts[sessionId];
+      if (!owner) return state;
+      const slot = owner.references?.find(span => 'pasteId' in span && span.pasteId === requestId);
+      const waiting = owner.pendingReferences?.find(ref => 'pasteId' in ref && ref.pasteId === requestId);
+      const reservation = slot ?? waiting;
+      if (!reservation || !('pasteId' in reservation) || reservation.files !== undefined) return state;
+      const result = Array.isArray(files) ? files.filter(validInlineFile) : [];
+      const composer = slot ? { ...owner, fileError: error, references: owner.references!.map(span => span === slot ? { ...span, files: result } : span) }
+        : { ...owner, fileError: error, pendingReferences: owner.pendingReferences!.map(ref => ref === waiting ? { ...ref, files: result } : ref) };
+      return live ? { ...state, composer } : { ...state, drafts: { ...state.drafts, [sessionId]: composer } };
     }
 
     case 'chat/turnStarted': {
@@ -1299,7 +1379,9 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       const t = makeTranslate(state.locale);
       const cancelled = status === 'cancelled';
       const text = message?.trim() ? message : t(cancelled ? 'newSession.cancelled' : 'newSession.failed');
-      return withItem({ ...state, pendingNewSession, newConversationRequest: requestId != null ? undefined : state.newConversationRequest }, (key) => ({
+      const move = state.tabActivation;
+      const editorPrefills = move && move.desired !== move.posted ? state.editorPrefills : [];
+      return withItem({ ...state, pendingNewSession, switchingFrom: undefined, editorPrefills, newConversationRequest: requestId != null ? undefined : state.newConversationRequest }, (key) => ({
         kind: 'notice',
         key,
         level: cancelled ? 'warning' : 'error',
@@ -1319,17 +1401,16 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
             ?? state.items.find((item): item is UserItem => item.kind === 'user' && item.clientMessageId === id && item.promptId === undefined)
           : state.pendingQueued.find(item => !item.failed) ?? state.pendingSends[0];
         if (rejected) {
-          const draftText = state.composer.text ? `${state.composer.text}\n\n${rejected.text}` : rejected.text;
           return { ...state, pendingQueued: state.pendingQueued.filter(item => item !== rejected), pendingSends: state.pendingSends.filter(item => item !== rejected),
             items: state.items.filter(item => item.kind !== 'user' || item.clientMessageId !== rejected.clientMessageId),
-            composer: restoreRequestFiles(addAttachments({ ...state.composer, text: draftText }, rejected.attachments ?? []), rejected.requestFiles), selectedTarget: state.selectedTarget ?? rejected.target,
+            composer: recoverInput(state.composer, rejected), selectedTarget: state.selectedTarget ?? rejected.target,
             phase: state.phase === 'sending' ? 'idle' : state.phase, sendError: message };
         }
         return { ...state, sendError: message };
       }
       // An unrelated tool or replay error cannot abandon a correlated conversation change. Only a delivery failure means its
       // result may have been lost; otherwise wait for session/newResult or disconnection.
-      let next: AppState = code === 'ui_delivery_failed' ? { ...state, pendingNewSession: undefined, newConversationRequest: undefined } : state;
+      let next: AppState = code === 'ui_delivery_failed' ? { ...state, pendingNewSession: undefined, switchingFrom: undefined, editorPrefills: [], newConversationRequest: undefined } : state;
       if (code === 'ui_delivery_failed') {
         // The host lost messages for this page: it denied every pending approval and cancelled every dialog, and turn ends may be
         // missing. Nothing shown can still be answered or completed; the snapshot that follows restores the live state (a turn
@@ -1367,6 +1448,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
 
 /** The editor menu's prefill as the page uses it: plain strings of bounded size, files with both paths. */
 function boundedPrefill(payload: ComposerPrefill): ComposerPrefill {
+  if (payload?.codeReference !== undefined) return validCodeReference(payload.codeReference) ? { codeReference: payload.codeReference } : {};
   const text = typeof payload?.text === 'string' ? payload.text.slice(0, 4000) : undefined;
   const files = Array.isArray(payload?.files)
     ? payload.files.filter((file) => file && typeof file.path === 'string' && typeof file.fullPath === 'string' && file.fullPath.length > 0 && file.fullPath.length <= 1024 && file.path.length <= 1024)
@@ -1394,7 +1476,7 @@ function boundedKnowledgeDraft(payload: KnowledgeDraft): KnowledgeDraft | null {
 export function reducer(state: AppState, action: Action): AppState {
   switch (action.type) {
     case 'host':
-      return settleTabActivation(action.batch.reduce((s, { msg, at }) => applyHost(s, msg, at), state));
+      return settleEditorSession(settleTabActivation(action.batch.reduce((s, { msg, at }) => applyHost(s, msg, at), state)));
 
     case 'userSend': {
       const item: UserItem = { kind: 'user', key: `u:${action.id}`, clientMessageId: action.id, timestamp: action.at, text: action.text, target: action.target, attachments: action.attachments?.slice(), requestFiles: action.requestFiles?.slice() };
@@ -1418,8 +1500,7 @@ export function reducer(state: AppState, action: Action): AppState {
     case 'recoverQueueSend': {
       const item = state.pendingQueued.find(entry => entry.clientMessageId === action.id);
       if (!item?.failed) return state;
-      const text = state.composer.text ? `${state.composer.text}\n\n${item.text}` : item.text;
-      return { ...state, pendingQueued: state.pendingQueued.filter(entry => entry !== item), composer: restoreRequestFiles(addAttachments({ ...state.composer, text }, item.attachments ?? []), item.requestFiles), selectedTarget: state.selectedTarget ?? item.target };
+      return { ...state, pendingQueued: state.pendingQueued.filter(entry => entry !== item), composer: recoverInput(state.composer, item), selectedTarget: state.selectedTarget ?? item.target };
     }
     case 'selectTarget':
       return { ...state, selectedTarget: action.target };
@@ -1436,10 +1517,19 @@ export function reducer(state: AppState, action: Action): AppState {
     case 'btwClose':
       return state.btw ? { ...state, btw: null } : state;
 
-    case 'composerEdit': {
-      const composer = updateMention({ ...state.composer, text: action.text }, action.caret, action.selectionEnd, state.bridge.state === 'running');
+    case 'composerEdit':
+    case 'composerInput':
+    case 'composerReplace': {
+      const edit = action.type === 'composerReplace' ? action.draft : action.richDraft ?? (action.type === 'composerInput' ? editTextareaDraft : editReferenceDraft)(state.composer, action.text, action.caret, action.previous);
+      const composer = updateMention(applyReferenceEdit(state.composer, edit), action.caret, action.type === 'composerReplace' ? action.caret : action.selectionEnd, state.bridge.state === 'running');
       return { ...state, composer, sendError: undefined };
     }
+
+    case 'queueDraftReference':
+      return queueReference(state, action.sessionId, action.reference);
+    case 'applyDraftReferences':
+      return updateTabDraft(state, action.sessionId, draft => draft !== action.previous ? draft :
+        { ...applyReferenceEdit(draft, action.draft), pendingReferences: action.keepPending ? draft.pendingReferences : undefined, mention: null, dismissedMention: undefined });
 
     case 'composerCaret': {
       const composer = updateMention(state.composer, action.caret, action.selectionEnd, state.bridge.state === 'running');
@@ -1447,7 +1537,8 @@ export function reducer(state: AppState, action: Action): AppState {
     }
 
     case 'composerComposition':
-      return { ...state, composer: { ...state.composer, composing: action.composing, mention: action.composing ? null : state.composer.mention } };
+      return updateTabDraft(state, action.sessionId ?? state.composerTab, draft => draft.composing === action.composing ? draft :
+        action.composing ? { ...draft, composing: true, mention: null } : releaseInput(draft), !action.composing);
 
     case 'mentionRequested': {
       const mention = state.composer.mention;
@@ -1508,28 +1599,34 @@ export function reducer(state: AppState, action: Action): AppState {
       // One request at a time (the button is disabled meanwhile, and the handler checks before posting).
       return state.pendingNewSession === undefined
         ? { ...rememberTab(state), pendingNewSession: action.requestId, newConversationRequest: action.fresh ? action.requestId : undefined,
+          switchingFrom: action.activate === undefined ? state.session?.sessionId ?? '' : undefined,
+          editorPrefills: state.tabActivation?.stage === 'next' ? state.editorPrefills : [],
           tabActivation: action.activate === undefined ? undefined : { requestId: action.requestId, from: state.session?.sessionId, posted: action.activate, desired: action.activate, stage: 'pending' } } : state;
 
     case 'chooseTab': {
       const move = state.tabActivation;
       return move && move.requestId === action.requestId && move.desired !== action.target
-        ? settleTabActivation({ ...state, tabActivation: { ...move, desired: action.target } }) : state;
+        ? settleTabActivation({ ...state, editorPrefills: [], tabActivation: { ...move, desired: action.target } }) : state;
     }
-    case 'editTabDraft': {
-      // A preview can edit *only* its named draft. It cannot send, alter a chip, or borrow the intermediate engine's input.
-      const id = action.sessionId;
-      if (!id || (state.tabActivation ? state.tabActivation.desired ?? state.tabs?.main : state.warmReplaySessionId ?? state.composerTab) !== id) return state;
-      const live = id === state.composerTab;
-      const draft = live ? state.composer : Object.hasOwn(state.drafts, id) ? state.drafts[id]! : emptyComposer;
-      const composer = { ...draft, text: action.text, composing: false, mention: null };
-      return live ? { ...state, composer } : { ...state, drafts: { ...state.drafts, [id]: composer } };
-    }
+    case 'editTabDraft':
+      return updateTabDraft(state, action.sessionId, draft => ({ ...applyReferenceEdit(draft, action.richDraft ?? editTextareaDraft(draft, action.text, action.caret, action.previous)), mention: null }));
     case 'abandonTab':
-      return state.tabActivation?.requestId === action.requestId ? { ...state, tabActivation: undefined } : state;
-    case 'deliverDefaultPrefill': {
-      const pending = state.defaultPrefills;
-      if (!pending?.length || state.tabActivation || state.warmReplaySessionId || state.pendingNewSession || state.pendingMessageAction || defaultTabShown(state) !== true) return state;
-      return publishPrefill({ ...state, defaultPrefills: pending.length > 1 ? pending.slice(1) : undefined }, pending[0]!);
+      return state.tabActivation?.requestId === action.requestId ? { ...state, tabActivation: undefined, editorPrefills: [] } : state;
+    case 'consumeEditorPrefill': {
+      const { payload } = action;
+      if (state.editorPrefills[0] !== payload) return state;
+      const next = { ...state, editorPrefills: state.editorPrefills.slice(1) };
+      if (!payload.sessionId || payload.sessionId !== editorSession(state)) return next;
+      if (payload.codeReference) return queueReference(next, payload.sessionId, payload.codeReference);
+      if (payload.requestFiles?.length) return reducer(next, { type: 'requestFilesSet', files: payload.requestFiles });
+      if (payload.files?.length) next.composer = addAttachments(next.composer, payload.files);
+      if ((payload.includeEditorContext || payload.send) && next.composer.requestFiles) next.composer = { ...next.composer, requestFiles: undefined };
+      if (action.sent) return next;
+      if (payload.target) next.selectedTarget = action.target;
+      if (payload.includeEditorContext && !next.includeEditorContext) { next.includeEditorContext = true; next.contextChosen = true; }
+      if (!payload.text) return next;
+      const text = next.composer.text.trim() ? `${next.composer.text.replace(/\s+$/u, '')}\n\n${payload.text}` : payload.text;
+      return reducer(next, { type: 'composerEdit', text, caret: text.length, selectionEnd: text.length });
     }
 
     case 'localNotice':
@@ -1546,6 +1643,8 @@ export function reducer(state: AppState, action: Action): AppState {
       const found = state.dialogs.find((d) => d.requestId === action.requestId);
       if (!found) return state;
       const { queue, done } = removeRequest(state.dialogs, state.dialogDone, action.requestId);
+      // An ask form or edit-plan card belongs to the question card of its tool call, which shows the answer itself.
+      if (questionToolWaiting(state.items)) return { ...state, dialogs: queue, dialogDone: done };
       return withItem({ ...state, dialogs: queue, dialogDone: done }, (key) => ({ kind: 'request', key, title: dialogTitle(found, makeTranslate(state.locale)), source: 'dialog', outcome: action.outcome, at: action.at }));
     }
 

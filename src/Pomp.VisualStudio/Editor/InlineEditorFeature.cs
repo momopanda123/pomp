@@ -1,15 +1,11 @@
 using System;
 using System.ComponentModel.Composition;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Threading;
-using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Media;
-using System.Windows.Threading;
 using Microsoft.VisualStudio;
+using Microsoft.VisualStudio.Editor;
 using Microsoft.VisualStudio.Language.Intellisense;
 using Microsoft.VisualStudio.Language.Intellisense.AsyncCompletion;
 using Microsoft.VisualStudio.Shell;
@@ -17,6 +13,7 @@ using Microsoft.VisualStudio.Shell.Interop;
 using Microsoft.VisualStudio.Text;
 using Microsoft.VisualStudio.Text.Editor;
 using Microsoft.VisualStudio.Text.Operations;
+using Microsoft.VisualStudio.TextManager.Interop;
 using Microsoft.VisualStudio.Utilities;
 using Pomp.Adapters;
 using Pomp.Diagnostics;
@@ -24,7 +21,6 @@ using Pomp.Features;
 using Pomp.Hosting;
 using Pomp.VisualStudio.Composition;
 using Pomp.VisualStudio.Adapters;
-using Task = System.Threading.Tasks.Task;
 
 namespace Pomp.VisualStudio.Editor
 {
@@ -34,10 +30,10 @@ namespace Pomp.VisualStudio.Editor
     internal sealed class InlineEditorFeature : IWpfTextViewCreationListener
     {
         /// <summary>The POMP prompt at the selection of <paramref name="view"/>; false when that editor has none (not a code editor, closed) or "edit" cannot run there.</summary>
-        public static bool TryShowInlinePrompt(ITextView view, PromptAction main = PromptAction.Ask)
+        public static bool TryShowInlinePrompt(ITextView view, EditorChatSelection chat, PromptAction main)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            return view.Properties.TryGetProperty(typeof(ViewController), out ViewController controller) && controller.OpenPrompt(main);
+            return view.Properties.TryGetProperty(typeof(ViewController), out ViewController controller) && controller.ShowPrompt(chat, main);
         }
 
         /// <summary>An editor command of this view (from InlineCompletionKeys): true when the inline completion took it.</summary>
@@ -47,16 +43,19 @@ namespace Pomp.VisualStudio.Editor
             return view.Properties.TryGetProperty(typeof(ViewController), out ViewController controller) && controller.HandleCommand(command);
         }
 
-        internal const string LayerName = "Pomp.InlineSuggestions";
-        [Export(typeof(AdornmentLayerDefinition))]
-        [Name(LayerName)]
-        [Order(After = PredefinedAdornmentLayers.Selection, Before = PredefinedAdornmentLayers.Text)]
-        public AdornmentLayerDefinition Layer = null!;
+        internal static void AfterTyping(ITextView view)
+        {
+            if (view.Properties.TryGetProperty(typeof(ViewController), out ViewController controller)) controller.Schedule();
+        }
+
         [Import] public ITextDocumentFactoryService Documents = null!;
         [Import] public ITextBufferUndoManagerProvider UndoManagers = null!;
+        [Import] public IEditorOperationsFactoryService EditorOperations = null!;
+        [Import] public IVsEditorAdaptersFactoryService EditorAdapters = null!;
         [Import] public ICompletionBroker Completion = null!;
         [Import] public IAsyncCompletionBroker AsyncCompletion = null!;
-        public void TextViewCreated(IWpfTextView textView) => _ = new ViewController(textView, Documents, UndoManagers, Completion, AsyncCompletion);
+        public void TextViewCreated(IWpfTextView textView) => _ = new ViewController(textView, Documents, UndoManagers,
+            EditorOperations.GetEditorOperations(textView), EditorAdapters, Completion, AsyncCompletion);
 
         private sealed class ViewController
         {
@@ -65,31 +64,38 @@ namespace Pomp.VisualStudio.Editor
             private readonly ITextBufferUndoManagerProvider undoManagers;
             private readonly ICompletionBroker completion;
             private readonly IAsyncCompletionBroker asyncCompletion;
-            private readonly IAdornmentLayer layer;
-            private readonly DispatcherTimer debounce;
-            private CancellationTokenSource? pending;
+            private readonly IEditorOperations operations;
+            private readonly IVsEditorAdaptersFactoryService adapters;
+            private readonly IMultiSelectionBroker selections;
+            private readonly InlineCompletionGhost ghost;
+            private readonly InlineCompletionInput input;
             private CancellationTokenSource? editRequest;
             private string suggestion = string.Empty;
             private ITextSnapshot? suggestionSnapshot;
             private int suggestionPosition;
+            private PompServices? boundServices;
+            private EditorChatSelection? owner;
+            private long contextVersion, scheduledVersion;
             private bool applying, composing, closed, prompting;
 
             public ViewController(IWpfTextView view, ITextDocumentFactoryService documents, ITextBufferUndoManagerProvider undoManagers,
-                ICompletionBroker completion, IAsyncCompletionBroker asyncCompletion)
+                IEditorOperations operations, IVsEditorAdaptersFactoryService adapters, ICompletionBroker completion, IAsyncCompletionBroker asyncCompletion)
             {
                 this.view = view; this.documents = documents; this.undoManagers = undoManagers; this.completion = completion; this.asyncCompletion = asyncCompletion;
-                layer = view.GetAdornmentLayer(LayerName);
-                debounce = new DispatcherTimer(DispatcherPriority.Background, view.VisualElement.Dispatcher) { Interval = TimeSpan.FromMilliseconds(320) };
-                debounce.Tick += OnTimer;
+                this.operations = operations; this.adapters = adapters; selections = view.GetMultiSelectionBroker(); ghost = InlineCompletionGhost.For(view);
+                input = new InlineCompletionInput(view.VisualElement.Dispatcher, OnTimer);
                 view.TextBuffer.Changed += OnChanged;
                 view.Caret.PositionChanged += OnCaret;
-                view.LayoutChanged += OnLayout;
+                selections.MultiSelectionSessionChanged += OnSelection;
+                view.TextBuffer.ReadOnlyRegionsChanged += OnReadOnlyChanged;
+                view.Options.OptionChanged += OnOptionChanged;
                 view.LostAggregateFocus += OnLostFocus;
                 view.Properties.AddProperty(typeof(ViewController), this);
                 view.Closed += OnClosed;
                 view.VisualElement.PreviewKeyDown += OnKeyDown;
-                TextCompositionManager.AddPreviewTextInputStartHandler(view.VisualElement, OnCompositionStart);
-                TextCompositionManager.AddPreviewTextInputHandler(view.VisualElement, OnCompositionEnd);
+                view.VisualElement.AddHandler(TextCompositionManager.PreviewTextInputStartEvent, new TextCompositionEventHandler(OnCompositionStart), true);
+                view.VisualElement.AddHandler(TextCompositionManager.PreviewTextInputUpdateEvent, new TextCompositionEventHandler(OnCompositionStart), true);
+                view.VisualElement.AddHandler(TextCompositionManager.PreviewTextInputEvent, new TextCompositionEventHandler(OnCompositionEnd), true);
             }
             private bool OtherCompletionActive() => completion.IsCompletionActive(view) || asyncCompletion.IsCompletionActive(view);
 
@@ -97,85 +103,143 @@ namespace Pomp.VisualStudio.Editor
             internal bool HandleCommand(VSConstants.VSStd2KCmdID command)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
-                if (suggestion.Length == 0 || composing || closed) return false;
+                if (command == VSConstants.VSStd2KCmdID.CANCEL || command == VSConstants.VSStd2KCmdID.SHOWMEMBERLIST ||
+                    command == VSConstants.VSStd2KCmdID.COMPLETEWORD || command == VSConstants.VSStd2KCmdID.AUTOCOMPLETE)
+                { Dismiss(); return false; }
+                if (suggestion.Length == 0) return false;
                 switch (command)
                 {
-                    case VSConstants.VSStd2KCmdID.TAB: return !OtherCompletionActive() && Accept(all: true);
-                    case VSConstants.VSStd2KCmdID.WORDNEXT: return !OtherCompletionActive() && Accept(all: false);
-                    case VSConstants.VSStd2KCmdID.CANCEL: Clear(); CancelPending(); return false;
+                    case VSConstants.VSStd2KCmdID.TAB: return Accept(all: true);
+                    case VSConstants.VSStd2KCmdID.WORDNEXT: return Accept(all: false);
                     default: return false;
                 }
             }
-            private void OnCompositionStart(object sender, TextCompositionEventArgs e) { composing = true; Clear(); debounce.Stop(); }
-            private void OnCompositionEnd(object sender, TextCompositionEventArgs e) { composing = false; Schedule(); }
-            private void OnChanged(object sender, TextContentChangedEventArgs e) { if (!applying) { Clear(); CancelPending(); Schedule(); } }
-            private void OnCaret(object sender, CaretPositionChangedEventArgs e) { if (!applying) { Clear(); CancelPending(); } }
-            private void OnLayout(object sender, TextViewLayoutChangedEventArgs e) { if (!applying && suggestionSnapshot != null && (suggestionSnapshot != view.TextSnapshot || e.VerticalTranslation || e.HorizontalTranslation)) Clear(); }
-            internal bool OpenPrompt(PromptAction main) { ThreadHelper.ThrowIfNotOnUIThread(); if (closed) return false; return ShowPrompt(main); }
-            private void OnLostFocus(object sender, EventArgs e) { Clear(); debounce.Stop(); CancelPending(); }
-            private void Schedule()
+            private void OnCompositionStart(object sender, TextCompositionEventArgs e) { composing = true; Dismiss(); }
+            private void OnCompositionEnd(object sender, TextCompositionEventArgs e)
             {
-                debounce.Stop();
-                if (!closed && !composing && !prompting && view.HasAggregateFocus && view.Selection.IsEmpty && PompServices.Current?.Settings.InlineCompletionsEnabled == true)
-                    debounce.Start();
+                if (!composing) return;
+                composing = false;
+                if (e.Text.Length != 0) Schedule();
             }
-            private void OnTimer(object? sender, EventArgs e)
+            private void OnChanged(object sender, TextContentChangedEventArgs e)
             {
-                debounce.Stop();
-                var services = PompServices.Current;
-                if (services == null || closed) return;
-                if (composing || !view.HasAggregateFocus || !view.Selection.IsEmpty || view.GetMultiSelectionBroker().HasMultipleSelections || OtherCompletionActive())
+                if (!input.Dispatcher.CheckAccess())
                 {
-                    services.Logger.Debug("Inline suggestion not requested: " + (composing ? "IME composition" : !view.HasAggregateFocus ? "no focus" : OtherCompletionActive() ? "IntelliSense is open" : "a selection"));
+                    OnContextChanged(sender, e);
                     return;
                 }
+                if (!applying) { Dismiss(); Schedule(); }
+            }
+            private void OnCaret(object sender, CaretPositionChangedEventArgs e)
+            {
+                if (!applying && e.OldPosition.VirtualBufferPosition != e.NewPosition.VirtualBufferPosition) Dismiss();
+            }
+            private void OnSelection(object sender, EventArgs e)
+            {
+                if (!applying && (selections.HasMultipleSelections || selections.IsBoxSelection || !view.Selection.IsEmpty)) Dismiss();
+            }
+            private void OnReadOnlyChanged(object sender, SnapshotSpanEventArgs e) => OnContextChanged(sender, e);
+            private void OnOptionChanged(object sender, EditorOptionChangedEventArgs e)
+            {
+                if (e.OptionId == DefaultTextViewOptions.ViewProhibitUserInputId.Name) Dismiss();
+            }
+            private void OnLostFocus(object sender, EventArgs e) { composing = false; Dismiss(); }
+            private void Bind(PompServices? services)
+            {
+                if (boundServices == services) return;
+                if (boundServices != null) { boundServices.Settings.Changed -= OnContextChanged; boundServices.ActiveSessionChanged -= OnContextChanged; }
+                boundServices = services;
+                if (services != null) { services.Settings.Changed += OnContextChanged; services.ActiveSessionChanged += OnContextChanged; }
+            }
+            private void OnContextChanged(object? sender, EventArgs e)
+            {
+                Interlocked.Increment(ref contextVersion);
+                // Active-session notifications can arrive from the engine off the UI thread. Even before this
+                // callback gets its turn, an old response (or Tab on an old ghost) must fail the version check.
+                if (input.Dispatcher.CheckAccess()) { if (!closed) Dismiss(); }
+                else input.Dispatcher.BeginInvoke(new Action(() => { if (!closed && scheduledVersion != Interlocked.Read(ref contextVersion)) Dismiss(); }));
+            }
+            private bool Eligible() => !closed && !composing && !prompting && boundServices != null &&
+                PompServices.Current == boundServices && boundServices.Settings.InlineCompletionsEnabled && view.HasAggregateFocus &&
+                view.Selection.IsEmpty && !selections.HasMultipleSelections && !selections.IsBoxSelection && view.Caret.Position.VirtualSpaces == 0 &&
+                view.TextBuffer.CurrentSnapshot == view.TextSnapshot && !view.Options.GetOptionValue(DefaultTextViewOptions.ViewProhibitUserInputId) &&
+                !view.TextBuffer.IsReadOnly(view.Caret.Position.BufferPosition.Position) && !NativeBufferReadOnly();
+            private bool NativeBufferReadOnly()
+            {
+                // A document can be marked read-only by VS itself, not just by a managed read-only region.
+                var adapter = adapters.GetBufferAdapter(view.TextBuffer);
+                return adapter != null && (ErrorHandler.Failed(adapter.GetStateFlags(out uint flags)) ||
+                    (flags & (uint)(BUFFERSTATEFLAGS.BSF_USER_READONLY | BUFFERSTATEFLAGS.BSF_FILESYS_READONLY)) != 0);
+            }
+            internal void Schedule()
+            {
+                Bind(PompServices.Current);
+                // Changed can run before the view catches up with the buffer or collapses a replaced
+                // selection. Validate the settled caret, snapshot and editability when the timer fires.
+                if (!closed && !composing && !prompting && boundServices?.Settings.InlineCompletionsEnabled == true &&
+                    view.HasAggregateFocus && view.Roles.Contains(PredefinedTextViewRoles.Structured))
+                {
+                    scheduledVersion = Interlocked.Read(ref contextVersion);
+                    input.Restart();
+                }
+                else input.Cancel();
+            }
+            private void OnTimer()
+            {
+                var services = boundServices;
+                var version = scheduledVersion;
+                if (services == null || version != Interlocked.Read(ref contextVersion) || !Eligible() || OtherCompletionActive()) return;
                 var snapshot = view.TextSnapshot;
                 if (snapshot.Length > 2_000_000) return;
                 var position = view.Caret.Position.BufferPosition.Position;
                 var request = new InlineRequest { Prefix = snapshot.GetText(Math.Max(0, position - 3200), Math.Min(position, 3200)),
                     Suffix = snapshot.GetText(position, Math.Min(800, snapshot.Length - position)), Language = view.TextBuffer.ContentType.TypeName };
-                CancelPending(); pending = new CancellationTokenSource(); var token = pending.Token;
-                var assistant = services.ActiveSession; var sessionId = assistant.EditorSessionContext.SessionId;
+                var chat = new EditorChatSelection(services.ActiveSession);
+                if (chat.Id.Length == 0) return;
+                var token = input.BeginRequest();
                 _ = services.JoinableTaskFactory.RunAsync(async () =>
                 {
                     try
                     {
-                        var text = await assistant.CompleteInlineAsync(request, token).ConfigureAwait(false);
+                        var text = await chat.Session.CompleteInlineAsync(request, token).ConfigureAwait(false);
                         await services.JoinableTaskFactory.SwitchToMainThreadAsync(token);
-                        if (closed || composing || !services.IsSelectedEditorSession(assistant, sessionId) || !view.HasAggregateFocus || view.TextSnapshot != snapshot || view.Caret.Position.BufferPosition.Position != position || OtherCompletionActive())
+                        if (token.IsCancellationRequested || version != Interlocked.Read(ref contextVersion) || !Eligible() || !chat.IsSelected(services) ||
+                            view.TextSnapshot != snapshot || view.Caret.Position.BufferPosition.Position != position || OtherCompletionActive())
                         { services.Logger.Debug("Inline suggestion dropped: the editor changed while it was prepared."); return; }
                         if (string.IsNullOrEmpty(text)) { services.Logger.Debug("Inline suggestion: the model proposed nothing."); return; }
-                        text = text.Replace("\r\n", "\n").Replace('\r', '\n');
-                        var eol = TextContent.DetectLineEnding(snapshot.GetText(0, Math.Min(snapshot.Length, 8000)));
-                        text = text.Replace("\n", eol);
-                        suggestion = text.Length <= 2000 ? text : text.Substring(0, 2000);
-                        suggestionSnapshot = snapshot; suggestionPosition = position; Render();
+                        if (text.IndexOfAny(Newlines) >= 0)
+                        {
+                            var line = snapshot.GetLineFromPosition(position);
+                            var eol = line.LineBreakLength > 0 ? line.GetLineBreakText() : snapshot.LineCount > 1
+                                ? snapshot.GetLineFromLineNumber(snapshot.LineCount - 2).GetLineBreakText() : view.Options.GetOptionValue(DefaultOptions.NewLineCharacterOptionId);
+                            text = text.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", eol);
+                        }
+                        const int maxChars = 2000;
+                        if (text.Length > maxChars)
+                        {
+                            var last = text[maxChars - 1];
+                            text = text.Substring(0, last == '\r' || char.IsHighSurrogate(last) ? maxChars - 1 : maxChars);
+                        }
+                        Show(new SnapshotPoint(snapshot, position), text, chat);
                     }
                     catch (OperationCanceledException) { }
                     catch (Exception ex) { services.Logger.Debug("Inline suggestion unavailable: " + ex.Message); }
                 });
             }
-            private void Render()
+            private static readonly char[] Newlines = { '\r', '\n' };
+            private void Show(SnapshotPoint point, string text, EditorChatSelection chat)
             {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                layer.RemoveAdornmentsByTag(this);
-                if (suggestion.Length == 0 || suggestionSnapshot != view.TextSnapshot) return;
-                var point = new SnapshotPoint(view.TextSnapshot, suggestionPosition);
-                var line = view.GetTextViewLineContainingBufferPosition(point);
-                var bounds = line.GetCharacterBounds(point);
-                var ghost = new TextBlock { Text = suggestion, IsHitTestVisible = false, Opacity = .6, Foreground = view.FormattedLineSource.DefaultTextProperties.ForegroundBrush,
-                    FontFamily = view.FormattedLineSource.DefaultTextProperties.Typeface.FontFamily, FontSize = view.FormattedLineSource.DefaultTextProperties.FontRenderingEmSize };
-                Canvas.SetLeft(ghost, bounds.Left); Canvas.SetTop(ghost, line.TextTop);
-                layer.AddAdornment(AdornmentPositioningBehavior.TextRelative, new SnapshotSpan(point, 0), this, ghost, null);
+                owner = chat; suggestion = text; suggestionPosition = point.Position; suggestionSnapshot = point.Snapshot;
+                try { ghost.Show(point, text); }
+                catch { Clear(); throw; }
             }
-            private void Clear() { suggestion = string.Empty; suggestionSnapshot = null; layer.RemoveAdornmentsByTag(this); }
-            private void CancelPending() { try { pending?.Cancel(); } catch (ObjectDisposedException) { } pending?.Dispose(); pending = null; }
+            private void Clear() { suggestion = string.Empty; owner = null; suggestionSnapshot = null; ghost.Clear(); }
+            private void Dismiss() { input.Cancel(); Clear(); }
             private void OnKeyDown(object sender, KeyEventArgs e)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
-                if (composing || e.Key == Key.ImeProcessed) return;
-                if (e.Key == Key.Escape) { Clear(); CancelPending(); return; }
-                if (suggestion.Length == 0 || OtherCompletionActive()) return;
+                if (e.Key == Key.Escape || e.Key == Key.ImeProcessed) { Dismiss(); return; }
+                if (composing || suggestion.Length == 0) return;
                 var all = e.Key == Key.Tab && Keyboard.Modifiers == ModifierKeys.None;
                 var word = e.Key == Key.Right && Keyboard.Modifiers == ModifierKeys.Control;
                 if ((all || word) && Accept(all)) e.Handled = true;
@@ -183,27 +247,41 @@ namespace Pomp.VisualStudio.Editor
             private bool Accept(bool all)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
-                if (suggestionSnapshot != view.TextSnapshot || suggestionPosition != view.Caret.Position.BufferPosition.Position || !view.Selection.IsEmpty || view.GetMultiSelectionBroker().HasMultipleSelections)
-                { Clear(); return false; }
-                var text = all ? suggestion : Regex.Match(suggestion, @"^\s*(?:[\p{L}\p{N}_]+|[^\s\p{L}\p{N}_])").Value;
-                if (text.Length == 0) return false;
+                if (!Eligible() || OtherCompletionActive() || scheduledVersion != Interlocked.Read(ref contextVersion) ||
+                    owner is not EditorChatSelection chat || !chat.IsSelected(boundServices!) ||
+                    suggestionSnapshot != view.TextSnapshot || suggestionPosition != view.Caret.Position.BufferPosition.Position)
+                { Dismiss(); return false; }
+                var text = InlineCompletionInput.Take(suggestion, all, out var remaining);
+                var anchor = new SnapshotPoint(view.TextSnapshot, suggestionPosition);
+                var inserted = false;
                 applying = true;
                 try
                 {
+                    Dismiss();
                     using var undo = undoManagers.GetTextBufferUndoManager(view.TextBuffer).TextBufferUndoHistory.CreateTransaction("Pomp inline completion");
+                    operations.AddBeforeTextBufferChangePrimitive();
                     using var edit = view.TextBuffer.CreateEdit();
-                    if (!edit.Insert(suggestionPosition, text)) return false;
+                    if (!edit.Insert(anchor.Position, text)) return false;
                     edit.Apply();
                     if (edit.Canceled) return false;
+                    inserted = true;
+                    var end = anchor.TranslateTo(view.TextBuffer.CurrentSnapshot, PointTrackingMode.Positive);
+                    view.Caret.MoveTo(end);
+                    operations.AddAfterTextBufferChangePrimitive();
                     undo.Complete();
-                    suggestion = suggestion.Substring(text.Length); suggestionPosition += text.Length; suggestionSnapshot = view.TextSnapshot;
-                    view.Caret.MoveTo(new SnapshotPoint(view.TextSnapshot, Math.Min(suggestionPosition, view.TextSnapshot.Length)));
-                    Render(); return true;
+                    // A formatter or another extension can synchronously make a second edit during Apply.
+                    if (remaining.Length != 0 && end.Snapshot.Version == anchor.Snapshot.Version.Next && end.Snapshot == view.TextSnapshot &&
+                        Eligible() && !OtherCompletionActive() && scheduledVersion == Interlocked.Read(ref contextVersion) &&
+                        chat.IsSelected(boundServices!) && view.Caret.Position.BufferPosition == end)
+                    {
+                        Show(end, remaining, chat);
+                    }
+                    return true;
                 }
-                catch (Exception ex) { PompServices.Current?.Logger.Warn("Inline completion could not be applied.", ex); Clear(); return false; }
+                catch (Exception ex) { PompServices.Current?.Logger.Warn("Inline completion could not be applied.", ex); Clear(); return inserted; }
                 finally { applying = false; }
             }
-            private bool ShowPrompt(PromptAction main)
+            internal bool ShowPrompt(EditorChatSelection chat, PromptAction main)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
                 var services = PompServices.Current;
@@ -214,7 +292,7 @@ namespace Pomp.VisualStudio.Editor
                 // A question only needs the editor context; an edit needs a saved document and bounded selections.
                 var canEdit = documents.TryGetTextDocument(view.TextBuffer, out var document) && snapshot.Length <= 500000 && spans.Length <= 5 && spans.All(s => s.Length <= 24000);
                 if (main == PromptAction.Edit && !canEdit) return false;
-                Clear(); CancelPending(); debounce.Stop();
+                Dismiss();
                 var point = view.Caret.Position.BufferPosition; var line = view.GetTextViewLineContainingBufferPosition(point); var bounds = line.GetCharacterBounds(point);
                 var anchor = view.VisualElement.PointToScreen(new Point(Math.Max(0, Math.Min(bounds.Left - view.ViewportLeft, view.ViewportWidth)),
                     Math.Max(0, Math.Min(line.Bottom - view.ViewportTop, view.ViewportHeight))));
@@ -224,13 +302,18 @@ namespace Pomp.VisualStudio.Editor
                 finally { prompting = false; }
                 view.VisualElement.Focus();
                 if (result == null || closed) return true;
+                if (!chat.IsSelected(services))
+                {
+                    SetStatus(PompLanguage.Pick("POMP: 대화가 바뀌어 질문을 취소했어요.", "POMP: the conversation changed; the question was cancelled."));
+                    return true;
+                }
                 if (result.Action != PromptAction.Edit)
                 {
                     // The chat collects the editor context when the message is sent: the selection is still the one the prompt was about.
                     var text = result.Text; var send = result.Action == PromptAction.Ask;
                     _ = services.JoinableTaskFactory.RunAsync(async () =>
                     {
-                        try { await services.Commands.AskInChatAsync(text, send); }
+                        try { await services.Commands.AskInChatAsync(chat, text, send); }
                         catch (Exception ex) { services.Logger.Warn("The question could not be passed to the chat.", ex); }
                     });
                     return true;
@@ -240,7 +323,7 @@ namespace Pomp.VisualStudio.Editor
                 if (document == null) return true;
                 if (view.TextSnapshot != snapshot) { SetStatus(PompLanguage.Pick("POMP: 코드가 바뀌어 질문을 취소했어요.", "POMP: the code changed, so the question was cancelled.")); return true; }
                 CancelEdit(); editRequest = new CancellationTokenSource(); var token = editRequest.Token;
-                var assistant = services.ActiveSession; var sessionId = assistant.EditorSessionContext.SessionId;
+                var assistant = chat.Session; var sessionId = chat.Id;
                 SetStatus(PompLanguage.Pick("POMP: 질문의 수정 제안을 준비하는 중", "POMP: preparing an edit proposal for the question"));
                 _ = services.JoinableTaskFactory.RunAsync(async () =>
                 {
@@ -286,10 +369,12 @@ namespace Pomp.VisualStudio.Editor
             }
             private void OnClosed(object sender, EventArgs e)
             {
-                closed = true; debounce.Stop(); debounce.Tick -= OnTimer; CancelPending(); CancelEdit(); Clear();
-                view.TextBuffer.Changed -= OnChanged; view.Caret.PositionChanged -= OnCaret; view.LayoutChanged -= OnLayout;
+                closed = true; Dismiss(); CancelEdit(); Bind(null);
+                view.TextBuffer.Changed -= OnChanged; view.Caret.PositionChanged -= OnCaret; selections.MultiSelectionSessionChanged -= OnSelection;
+                view.TextBuffer.ReadOnlyRegionsChanged -= OnReadOnlyChanged; view.Options.OptionChanged -= OnOptionChanged;
                 view.LostAggregateFocus -= OnLostFocus; view.Closed -= OnClosed; view.Properties.RemoveProperty(typeof(ViewController)); view.VisualElement.PreviewKeyDown -= OnKeyDown;
                 TextCompositionManager.RemovePreviewTextInputStartHandler(view.VisualElement, OnCompositionStart);
+                TextCompositionManager.RemovePreviewTextInputUpdateHandler(view.VisualElement, OnCompositionStart);
                 TextCompositionManager.RemovePreviewTextInputHandler(view.VisualElement, OnCompositionEnd);
             }
         }

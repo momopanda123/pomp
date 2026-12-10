@@ -132,9 +132,9 @@ namespace Pomp.VisualStudio.Adapters
 
                 // Check-and-apply happens in one synchronous block on the UI thread: nothing can edit the buffer in between.
                 var before = buffer.CurrentSnapshot;
-                var result = Apply(buffer, request);
+                var result = Apply(buffer, request, out var replaced);
                 if (result.Applied && string.IsNullOrEmpty(result.Error))
-                    NotifyApplied(fullPath, buffer, before);
+                    NotifyApplied(fullPath, buffer, before, replaced);
                 return result;
             }
             catch (Exception ex) when (!(ex is OperationCanceledException))
@@ -194,8 +194,14 @@ namespace Pomp.VisualStudio.Adapters
         /// </summary>
         internal static string ReadDiskText(string fullPath)
         {
+            var bytes = ReadDiskBytes(fullPath, out var count);
+            return DecodeText(bytes, count);
+        }
+
+        private static byte[] ReadDiskBytes(string fullPath, out int count)
+        {
             byte[] bytes;
-            var count = 0;
+            count = 0;
 
             // Share ReadWrite/Delete: a compiler or another process may hold the file open for writing.
             using (var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.SequentialScan))
@@ -219,7 +225,7 @@ namespace Pomp.VisualStudio.Adapters
                 }
             }
 
-            return DecodeText(bytes, count);
+            return bytes;
         }
 
         /// <summary>The text of <paramref name="count"/> bytes without a byte order mark; the hash is computed over exactly this text.</summary>
@@ -266,10 +272,14 @@ namespace Pomp.VisualStudio.Adapters
             return (bytes / (1024.0 * 1024.0)).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + " MiB";
         }
 
-        /// <summary>Validates and applies the request against <paramref name="buffer"/>. UI thread only.</summary>
-        private BufferEditResult Apply(ITextBuffer buffer, BufferEditRequest request)
+        /// <summary>
+        /// Validates and applies the request against <paramref name="buffer"/>. <paramref name="replaced"/> receives the spans the plan
+        /// replaces (original coordinates). UI thread only.
+        /// </summary>
+        private BufferEditResult Apply(ITextBuffer buffer, BufferEditRequest request, out IReadOnlyList<Span> replaced)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
+            replaced = Array.Empty<Span>();
 
             // The decisive check: this block runs synchronously on the UI thread, so no solution switch can happen until it is done.
             if (!IsApprovedWorkspace(request))
@@ -318,6 +328,8 @@ namespace Pomp.VisualStudio.Adapters
                 return UnexpectedResult(currentHash);
             }
 
+            replaced = plan.ConvertAll(change => new Span(change.Start, change.Length));
+
             // The buffer's undo manager (created on demand for a buffer that only lives in the Running Document Table) listens to its
             // changes and records them; a bare registry history would stay empty and leave nothing to undo.
             var history = context.UndoManagers.GetTextBufferUndoManager(buffer).TextBufferUndoHistory;
@@ -326,7 +338,10 @@ namespace Pomp.VisualStudio.Adapters
             {
                 using (var undo = history.CreateTransaction(string.IsNullOrWhiteSpace(request.UndoDescription) ? "Pomp edit" : request.UndoDescription))
                 {
-                    using (var edit = buffer.CreateEdit(EditOptions.None, null, PompEditTag))
+                    // The plan replaces whole lines, and the editor deletes every line marker (bookmark, breakpoint) whose line a change
+                    // covers. Minimal change makes the editor apply only the differing text, as its own reload of a changed file does.
+                    // https://learn.microsoft.com/dotnet/api/microsoft.visualstudio.text.editoptions.defaultminimalchange
+                    using (var edit = buffer.CreateEdit(EditOptions.DefaultMinimalChange, null, PompEditTag))
                     {
                         foreach (var change in plan)
                         {
@@ -384,7 +399,8 @@ namespace Pomp.VisualStudio.Adapters
             return new BufferEditResult { Applied = true, NewContentHash = TextContent.ComputeHash(newText) };
         }
 
-        private void NotifyApplied(string path, ITextBuffer buffer, ITextSnapshot before)
+        /// <summary>Records the applied edit for Live; <paramref name="replaced"/> are the spans it asked to replace, in <paramref name="before"/>.</summary>
+        private void NotifyApplied(string path, ITextBuffer buffer, ITextSnapshot before, IReadOnlyList<Span> replaced)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             if (ReferenceEquals(before, buffer.CurrentSnapshot)) return;
@@ -395,7 +411,7 @@ namespace Pomp.VisualStudio.Adapters
                 // The selected conversation is what the editor displays; the edit belongs to the conversation whose tool made it
                 // (the host's EditorSessionScope), which may run in a background tab.
                 var selected = services.RefreshEditorSession();
-                services.EditorFollow.Record(path, buffer, before, buffer.CurrentSnapshot, Pomp.Hosting.EditorSessionScope.Current ?? selected);
+                services.EditorFollow.Record(path, buffer, before, buffer.CurrentSnapshot, replaced, Pomp.Hosting.EditorSessionScope.Current ?? selected);
             }
             catch (Exception ex)
             {

@@ -21,7 +21,7 @@ namespace Pomp.Tools
 
         /// <summary>
         /// Load mode of every built-in tool. omp registers host tools as "discoverable" when the mode is omitted, and with
-        /// its default <c>tools.xdev</c> setting hides such tools behind <c>xd://</c> devices instead of listing them to the model.
+        /// its default <c>tools.commands</c> setting runs such tools as commands inside <c>bash</c> instead of listing them to the model.
         /// </summary>
         internal const string EssentialLoadMode = "essential";
 

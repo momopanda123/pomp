@@ -5,7 +5,9 @@
  */
 import type { MessageKey, Translate } from './i18n';
 import {
+  LOCAL_SERVER_APIS,
   SETUP_REQUIRED,
+  type LocalServerApi,
   type BridgeStatePayload,
   type ModelShareStateName,
   type SetupEditorModel,
@@ -255,7 +257,8 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
     ),
     localServers: rows(source.localServers, (row) =>
       typeof row.id === 'string' && /^local-[a-z0-9-]{1,40}$/.test(row.id) && typeof row.name === 'string' && typeof row.address === 'string'
-        ? { id: row.id, name: row.name, address: row.address, hasKey: row.hasKey === true, savedUtc: text(row.savedUtc) ?? '', ...(row.shared === true ? { shared: true } : {}) } : null,
+        ? { id: row.id, name: row.name, address: row.address, api: LOCAL_SERVER_APIS.find((api) => api === row.api) ?? LOCAL_SERVER_APIS[0],
+            hasKey: row.hasKey === true, savedUtc: text(row.savedUtc) ?? '', ...(row.shared === true ? { shared: true } : {}) } : null,
     ),
   };
   localServerNames.clear();
@@ -268,7 +271,7 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
       (row): SetupProvider | null => {
         if (typeof row.id !== 'string' || !row.id || row.id.length > 128 || seen.has(row.id)) return null;
         seen.add(row.id);
-        return { id: row.id, name: text(row.name) || row.id, authenticated: row.authenticated === true, available: row.available !== false };
+        return { id: row.id, name: text(row.name) || row.id, kind: row.kind === 'apiKey' ? 'apiKey' : 'signIn', authenticated: row.authenticated === true, available: row.available !== false };
       },
       MAX_PROVIDERS,
     );
@@ -360,7 +363,7 @@ export function parseModelKey(value: string): { provider: string; id: string } |
 // ---- Providers -----------------------------------------------------------------------------------------------------------
 
 /** Shown first and as big buttons on the first run, when the host lists them (docs: popular providers first). */
-export const POPULAR_PROVIDERS: readonly string[] = ['openai-codex', 'anthropic', 'muse-code', 'google-antigravity'];
+export const POPULAR_PROVIDERS: readonly string[] = ['openai-codex', 'anthropic', 'muse-code'];
 
 /** The host's rule for the `provider` of `login` (docs/ui-protocol.md): anything else is refused there, so it is not offered here. */
 export const isProviderId = (id: string): boolean => /^[a-z0-9][a-z0-9.-]{0,63}$/.test(id);
@@ -410,6 +413,13 @@ export function localAddressProblem(address: string): boolean {
   } catch { return true; }
 }
 
+/** The API formats ({@link LOCAL_SERVER_APIS}) under the names their vendors give them; these are not translated. */
+export const LOCAL_SERVER_API_LABELS: Readonly<Record<LocalServerApi, string>> = {
+  'openai-completions': 'OpenAI Chat Completions',
+  'openai-responses': 'OpenAI Responses',
+  'anthropic-messages': 'Anthropic Messages',
+};
+
 export function providerName(providers: readonly SetupProvider[] | undefined, id: string): string {
   const found = providers?.find((provider) => provider.id === id);
   return found ? providerLabel(id, found.name) : localServerNames.get(id) ?? id;
@@ -422,13 +432,16 @@ export type AccountKind = 'subscription' | 'apiKey';
 const PROVIDER_LABELS: Readonly<Record<string, string>> = {
   'openai-codex': 'OpenAI', 'openai-codex-device': 'OpenAI', openai: 'OpenAI', 'azure-openai': 'Azure OpenAI',
   anthropic: 'Anthropic', 'muse-code': 'Muse Code', 'github-copilot': 'GitHub Copilot',
-  'google-gemini-cli': 'Google Gemini CLI', 'google-antigravity': 'Google Antigravity', google: 'Google Gemini',
+  // omp names this one "Sign in with Google (AI Ultra)", which the clean-up below would cut to "with Google"; here the plan
+  // is what tells the sign-in from the Gemini API key entry.
+  google: 'Google Gemini', 'google-ai-ultra': 'Google AI Ultra',
   xai: 'xAI', zai: 'Z.AI', 'zai-coding-plan': 'Z.AI', 'kimi-code': 'Kimi Code', 'qwen-portal': 'Qwen',
 };
 
 /** Sign-in methods that store as another provider (the host's StoredUnder): what tells their tile from that provider's. */
 const SIGN_IN_METHODS: Readonly<Record<string, MessageKey>> = {
   'openai-codex-device': 'login.method.deviceCode',
+  'anthropic-long-lived': 'login.method.yearToken',
 };
 
 const PLAN = '(?:plus|pro|max|team|business|enterprise)';

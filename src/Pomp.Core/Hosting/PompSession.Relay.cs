@@ -155,6 +155,10 @@ namespace Pomp.Hosting
         /// </summary>
         private ConversationPartnerPayload? RelayTarget(ChatSendPayload send)
         {
+            if (send.ToMain == true)
+            {
+                lock (_stateLock) return _partner.Kind == "main" && ConversationSlot == null ? null : new ConversationPartnerPayload();
+            }
             if (send.Main == true || !string.IsNullOrWhiteSpace(send.AgentInstance)) return null;
             var team = Target(send.Team); var agent = Target(send.Agent);
             if ((team == null) == (agent == null)) return null;
@@ -172,6 +176,8 @@ namespace Pomp.Hosting
         /// <summary>The agent or team as the roster has it; throws with the reason when a message cannot go to it.</summary>
         private ConversationPartnerPayload CheckRelayTarget(ConversationPartnerPayload target)
         {
+            // POMP is the Default tab's own agent, not a roster role or a team that needs to spawn members.
+            if (target.Kind == "main") return target;
             if (target.Kind == "agent")
             {
                 var name = target.Id ?? "";
@@ -216,6 +222,7 @@ namespace Pomp.Hosting
 
         private string RelayTargetTitle(ConversationPartnerPayload target)
         {
+            if (target.Kind == "main") return "POMP";
             var roster = GetAgentRoster();
             var title = target.Kind == "team"
                 ? roster.ListTeams().FirstOrDefault(t => t.Id == target.Id && !t.Shadowed)?.Title
@@ -353,7 +360,7 @@ namespace Pomp.Hosting
             }
             // The run ended in another tab, but the event rules of the conversation that asked for it see its end, as they did when the
             // run was this conversation's own. A message that never reached the other tab ran nothing.
-            if (update.Status == "done" || update.SessionId != null)
+            if (update.Target.Kind != "main" && (update.Status == "done" || update.SessionId != null))
             {
                 var done = update.Status == "done"; var team = update.Target.Kind == "team";
                 RaiseHookEvent(team ? (done ? "team.completed" : "team.failed") : (done ? "agent.completed" : "agent.failed"), team ? "team" : "agent", update.Target.Id ?? "",
@@ -504,6 +511,7 @@ namespace Pomp.Hosting
         {
             var target = details["target"] as JObject;
             var kind = target.GetString("kind"); var id = target.GetString("id");
+            if (kind == "main" && target?["id"]?.Type is null or JTokenType.Null) return new ConversationPartnerPayload();
             return (kind == "agent" || kind == "team") && !string.IsNullOrEmpty(id) && id!.Length <= 128 && !id.Any(char.IsControl)
                 ? new ConversationPartnerPayload { Kind = kind!, Id = id } : null;
         }

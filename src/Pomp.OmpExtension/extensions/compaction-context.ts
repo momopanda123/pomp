@@ -22,10 +22,8 @@
  * unavailable the module registers nothing (feature off, logged once).
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { neutralizeTag } from "../lib/announce.ts";
-import { isPompHost, readVsState, type Env } from "../lib/vs-state.ts";
+import { isPompHost, readVsState, readWorkflowSnapshot, type Env } from "../lib/vs-state.ts";
 
 const MAX_DENIALS = 5;
 const MAX_DENIAL_CHARS = 200;
@@ -55,18 +53,8 @@ export interface ComposerRuntime {
 }
 
 export function readComposerRuntime(env: Env = process.env): ComposerRuntime | undefined {
-	try {
-		const dir = env.POMP_STATE_DIR?.trim();
-		if (!dir) return undefined;
-		const file = path.join(dir, "composer-guard.json");
-		const stat = fs.lstatSync(file);
-		if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 16384) return undefined;
-		const data = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<ComposerRuntime> & { version?: unknown };
-		if (!data || data.version !== 1 || typeof data.active !== "boolean" || typeof data.phase !== "string") return undefined;
-		return { active: data.active, paused: data.paused === true, phase: data.phase };
-	} catch {
-		return undefined;
-	}
+	const data = readWorkflowSnapshot(env);
+	return data && { active: data.active, paused: data.paused === true, phase: data.phase };
 }
 
 function isDenyOutcome(value: unknown): boolean {

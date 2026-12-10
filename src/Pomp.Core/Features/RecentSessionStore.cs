@@ -275,7 +275,7 @@ namespace Pomp.Features
                     var content = message["content"];
                     var value = content?.Type == JTokenType.String ? (string?)content : string.Join("\n", (content as JArray ?? new JArray()).OfType<JObject>()
                         .Select(block => block.AnswerText()).Where(text => text != null));
-                    if (role == "user") value = PromptDisplay.UserText(value);
+                    if (role == "user") value = PromptDisplay.UserPreview(value);
                     if (string.IsNullOrEmpty(value)) continue;
                     if (messages.Count >= 20) { truncated = true; break; }
                     var shown = new JObject { ["role"] = role, ["text"] = value!.Substring(0, Math.Min(2000, value.Length)) };
@@ -388,7 +388,7 @@ namespace Pomp.Features
                         var content = message["content"];
                         var first = content?.Type == JTokenType.String ? (string?)content : string.Join(" ", (content as JArray ?? new JArray()).OfType<JObject>()
                             .Where(block => block.GetString("type") == "text").Select(block => block.GetString("text") ?? ""));
-                        var title = SingleLine(PromptDisplay.UserText(first), 120);
+                        var title = SingleLine(PromptDisplay.UserPreview(first), 120);
                         if (title.Length > 0) result["firstMessage"] = title;
                     }
                 }
