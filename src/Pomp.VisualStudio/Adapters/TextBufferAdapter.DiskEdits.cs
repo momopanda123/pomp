@@ -39,6 +39,7 @@ namespace Pomp.VisualStudio.Adapters
 
         public async Task HoldDiskEditAsync(Guid editId, IReadOnlyList<string> paths, CancellationToken cancellationToken)
         {
+            var root = await context.GetWorkspaceRootAsync(cancellationToken);
             await context.Jtf.SwitchToMainThreadAsync(cancellationToken);
             var settings = Composition.PompServices.Current?.Settings;
             // Without Live and bookmarks the editor reacts to the tool's write as to any outside change.
@@ -46,7 +47,8 @@ namespace Pomp.VisualStudio.Adapters
             foreach (var path in paths)
             {
                 var fullPath = VsAdapterContext.NormalizePath(path);
-                if (fullPath == null) continue;
+                // Agent and tool files are not Live's: Visual Studio handles their change like any outside change.
+                if (fullPath == null || !Editor.LiveScope.Tracks(root, fullPath)) continue;
                 if (!holds.TryGetValue(fullPath, out var hold))
                 {
                     // A document with unsaved changes is never held: Visual Studio must ask about an outside write.
@@ -93,7 +95,7 @@ namespace Pomp.VisualStudio.Adapters
 
             // File I/O and the diff stay off the UI thread.
             await TaskScheduler.Default;
-            if (!new PathGuard(root).TryResolve(fullPath, out var file, out _) || !File.Exists(file)) return;
+            if (!new PathGuard(root).TryResolve(fullPath, out var file, out _) || !Editor.LiveScope.Tracks(root, file) || !File.Exists(file)) return;
             var bytes = ReadDiskBytes(file, out var count);
             using (var sha = SHA256.Create())
                 if (!sha.ComputeHash(bytes, 0, count).SequenceEqual(afterHash)) return; // A newer write is not this call's work.

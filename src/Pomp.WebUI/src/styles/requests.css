@@ -184,7 +184,7 @@
 
 .option {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
   width: 100%;
   min-height: var(--pomp-control-height);
@@ -214,8 +214,50 @@
 .option-mark {
   display: inline-flex;
   flex: none;
+  align-items: center;
   width: 14px;
+  height: 1.45em;
   color: var(--pomp-accent);
+}
+
+/* A choice the model wrote (RichOptionText): a title line, its detail lines, `code` and **bold**. */
+.rich-option {
+  min-width: 0;
+  line-height: 1.45;
+}
+
+.rich-option.multi {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.rich-title {
+  font-weight: 600;
+}
+
+.rich-detail {
+  color: var(--pomp-muted-fg);
+  font-size: 0.95em;
+}
+
+.rich-detail.bullet {
+  position: relative;
+  padding-left: 12px;
+}
+
+.rich-detail.bullet::before {
+  content: '•';
+  position: absolute;
+  left: 2px;
+}
+
+.rich-code {
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--pomp-code-bg);
+  font-family: var(--pomp-font-mono);
+  font-size: 0.92em;
 }
 
 /* ---- Form request (omp's ask tool): the page's own controls, drawn from the parsed form ---- */

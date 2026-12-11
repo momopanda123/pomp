@@ -89,7 +89,7 @@ for (const approval of ['yolo','always-ask']) test(`edit plans gate file edits o
         const result=messages.filter(m=>m.role==='tool').at(-1);
         selectedSeen=JSON.stringify(result??{}).includes(mode==='own'?ownPlan:plans[1]);
         if (!selectedSeen || mode==='cancel') return call('write',{path:file,content:'ignored choice'});
-        if (mode==='own') return call('write',{path:file,content:ownResult});
+        if (mode==='own') return call('edit',{input:`@@:open ${file}\n@@:find\n${revised.trimEnd()}\n@@:rep\n${ownResult.trimEnd()}`});
         return call('ast_edit',{paths:[file],ops:[{pat:'value()',out:'roundValue()'}]});
       }
       case 4: if(mode==='choose') return call('resolve',{reason:'Apply the selected approach.'}); return text();
@@ -144,14 +144,14 @@ for (const approval of ['yolo','always-ask']) test(`edit plans gate file edits o
       assert.ok(commandRan,'a command that edits nothing runs without an edit plan');
       assert.equal(frames.slice(start).some(planCard),false,'a command must not raise the plan card');
     }
-    if(mode==='choose') {
+    if(mode==='choose'||mode==='own') {
       assert.ok(selectedSeen,'the chosen option must reach the model');
       const applied=frames.slice(start).filter(f=>f.method==='notify' && f.message?.startsWith('pomp-disk-edit:'))
         .map(f=>JSON.parse(f.message.slice('pomp-disk-edit:'.length))).filter(n=>n.afterHash);
-      assert.equal(applied.length,1,'Live must receive the applied edit once, not the preview');
+      assert.equal(applied.length,1,'Live must receive each applied AST or native edit once, not the preview');
       assert.equal(resolve(applied[0].path).toLowerCase(),join(cwd,file).toLowerCase());
-      assert.equal(Buffer.from(applied[0].before,'base64').toString('utf8'),original);
-      assert.equal(applied[0].afterHash,createHash('sha256').update(revised).digest('base64'));
+      assert.equal(Buffer.from(applied[0].before,'base64').toString('utf8'),before);
+      assert.equal(applied[0].afterHash,createHash('sha256').update(mode==='own'?ownResult:revised).digest('base64'));
     }
     await wait(start,f=>f.type==='session_settled');
   }

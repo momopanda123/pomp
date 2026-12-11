@@ -331,6 +331,8 @@ pomp-attachment-input[data-completion-hint]::after {
   ::highlight(pomp-draft-code) { background-color: Highlight; color: HighlightText; }
 }
 .composer-send { display: flex; flex: none; gap: 2px; }
+/* Stop is last in the DOM (out of a stray Tab's way) but stays left of Send and the microphone. */
+.composer-send > .btn.stop { order: -1; }
 /* Matches the default single-line input row (28px input incl. border) while it grows with it. */
 .composer-send-btn { width: 28px; min-width: 28px; height: 28px; padding: 0; justify-content: center; }
 /* The microphone is that square in the plain button style (Send is the primary one); while it records it takes the Stop button's

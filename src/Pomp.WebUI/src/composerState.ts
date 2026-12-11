@@ -1,4 +1,4 @@
-import { editReferenceDraft, removeDraftRanges, type PendingReference, type ReferenceDraft } from './referenceDraft';
+import { insertMention, removeDraftRanges, type PendingReference, type ReferenceDraft } from './referenceDraft';
 import type { WorkspaceFile, WorkspaceFilesPayload } from './protocol';
 
 export const MENTION_LIMIT = 30;
@@ -146,14 +146,13 @@ export function receiveFiles(state: ComposerState, payload: WorkspaceFilesPayloa
   };
 }
 
+/** The `@query` becomes the file's chip. Like a pasted file it is in the basket for as long as a chip of it is in the text. */
 export function selectMention(state: ComposerState, file: WorkspaceFile): ComposerState {
   const range = state.mention;
   if (!range) return state;
-  const token = mentionSelectionToken(file);
-  const suffix = state.text.slice(range.end);
-  const spacer = suffix.startsWith(' ') ? '' : ' ';
+  const spacer = state.text.slice(range.end).startsWith(' ') ? '' : ' ';
   return {
-    ...applyReferenceEdit(addAttachments(state, [file]), editReferenceDraft(state, state.text.slice(0, range.start) + token + spacer + suffix, range.start + token.length + spacer.length, range)),
+    ...applyReferenceEdit(state, insertMention(state, range, file, mentionSelectionToken(file), spacer)),
     mention: null,
     dismissedMention: undefined,
     fileError: undefined,

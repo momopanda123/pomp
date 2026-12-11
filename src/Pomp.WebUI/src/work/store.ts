@@ -1,6 +1,6 @@
 import { useLayoutEffect, useSyncExternalStore } from 'react';
 import { normalizeProblems } from '../problems';
-import { onMessage, type BackgroundAgentState, type CodeReviewState, type ComposerWorkflowState, type HostMessage, type InteractiveTerminalState, type IsolationResult, type ProjectHookState, type TerminalState, type WorkspaceHistoryState, type WorkspaceReviewState, type WorkspaceProblemsState } from '../protocol';
+import { onMessage, type AutomationRun, type BackgroundAgentState, type CodeReviewState, type ComposerWorkflowState, type HostMessage, type InteractiveTerminalState, type IsolationResult, type ProjectHookState, type TerminalState, type WorkspaceHistoryState, type WorkspaceReviewState, type WorkspaceProblemsState } from '../protocol';
 
 export interface WorkState {
   review?: WorkspaceReviewState;
@@ -15,11 +15,14 @@ export interface WorkState {
   interactive: InteractiveTerminalState;
   background?: BackgroundAgentState;
   hooks?: ProjectHookState;
+  /** The workspace's automation runs, read passively from every `agentHooks/state` (the host also posts one shortly after the window starts). */
+  automationRuns: AutomationRun[];
   history: WorkspaceHistoryState;
 }
 
 const emptyState = (): WorkState => ({
   isolation: [],
+  automationRuns: [],
   isolationHidden: 0,
   problems: { root: '', items: [], truncated: false, updatedUtc: '' },
   codeReview: { id: '', root: '', status: 'empty', autoReview: false, message: '', findings: [], notices: [], history: [], viewedId: '', prior: null },
@@ -36,7 +39,7 @@ const notify = () => listeners.forEach(listener => listener());
 
 /**
  * In-memory only. Another workspace invalidates every panel snapshot. Another conversation in the same workspace keeps what belongs to
- * the workspace (proposal, problems, code review, command jobs, applied records, workflow): the host publishes those only when the page
+ * the workspace (proposal, problems, code review, command jobs, applied records, workflow, automation runs): the host publishes those only when the page
  * starts, not again for each conversation.
  */
 export function setWorkScope(root: string, sessionId?: string): void {
@@ -45,7 +48,7 @@ export function setWorkScope(root: string, sessionId?: string): void {
   scope = { root, sessionId };
   const previous = state;
   state = emptyState();
-  if (sameRoot) state = { ...state, review: previous.review, problems: previous.problems, codeReview: previous.codeReview, terminal: previous.terminal, history: previous.history, workflow: previous.workflow };
+  if (sameRoot) state = { ...state, review: previous.review, problems: previous.problems, codeReview: previous.codeReview, terminal: previous.terminal, history: previous.history, workflow: previous.workflow, automationRuns: previous.automationRuns };
   notify();
 }
 
@@ -110,6 +113,11 @@ function receive(message: HostMessage): void {
     case 'workspace/hooksState':
       if ((scope?.root && message.payload.root !== scope.root) || !matchesWorkScope(message.payload.root, message.payload.sessionId)) return;
       state = { ...state, hooks: message.payload };
+      break;
+    case 'agentHooks/state':
+      // The run history belongs to the workspace; a reply without runs (an error) leaves the last one.
+      if (!Array.isArray(message.payload.runs) || !matchesWorkScope(message.payload.root, message.payload.sessionId ?? undefined)) return;
+      state = { ...state, automationRuns: message.payload.runs.filter(run => typeof run?.id === 'string' && typeof run.status === 'string') };
       break;
     case 'workspace/historyState':
       if (message.payload.error || !Array.isArray(message.payload.entries) || (message.payload.root && !matchesWorkScope(message.payload.root))) return;

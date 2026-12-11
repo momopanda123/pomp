@@ -1,7 +1,7 @@
 # POMP의 omp 엔진
 
-VSIX에는 [oh-my-pi](https://github.com/can1357/oh-my-pi) **v19.4.10** 소스(커밋 `ef465a626f142ab7c31f812dae4a510193e31a6c`)에
-[`pomp-v19.4.10.patch`](pomp-v19.4.10.patch)를 적용해 빌드한 Windows x64 `omp.exe`가 들어간다. 기존 POMP 패치는 새 Win32 창을 여는
+VSIX에는 [oh-my-pi](https://github.com/can1357/oh-my-pi) **v19.5.0** 소스(커밋 `a5f826f1852f60006122faf97da8a784dee50396`)에
+[`pomp-v19.5.0.patch`](pomp-v19.5.0.patch)를 적용해 빌드한 Windows x64 `omp.exe`가 들어간다. 기존 POMP 패치는 새 Win32 창을 여는
 `takeover` 클릭과, 다른 앱이 앞에 있을 때의 첫 `takeover`·`raise` 창 활성화를 고친다(Windows는 마지막 입력을 보낸 프로세스에만
 포그라운드를 넘기므로, 활성화 직전 이동 거리 0인 마우스 입력 하나로 그 권한을 얻는다). 또 모델 공유용 auth gateway의 `/v1/models`
 행마다 그 모델의 노력 단계(`reasoning_efforts`)를 넣는다. 공유 PC가 실행 중에 찾은 모델은 연결한 PC의 카탈로그에 없어서, 이 목록이
@@ -13,7 +13,7 @@ VSIX에는 [oh-my-pi](https://github.com/can1357/oh-my-pi) **v19.4.10** 소스(�
 
 깨끗한 작업 트리에서 `build/build-omp.ps1`을 실행하려면 Git, Bun 1.4.4+, Rust/Cargo(MSVC x64), Visual Studio C++
 빌드 도구가 필요하다. 스크립트가 고정 커밋을 가져와 패치를 적용하고 네이티브 애드온과 실행 파일을 만든 뒤
-`artifacts/engines/omp/19.4.10/`에 보관한다. `build/build.ps1`도 캐시가 없거나 해시가 다르면 이 스크립트를 실행한다.
+`artifacts/engines/omp/19.5.0/`에 보관한다. `build/build.ps1`도 캐시가 없거나 해시가 다르면 이 스크립트를 실행한다.
 버전을 올릴 때는 소스 커밋·패치·빌드 스크립트·`engine.props`의 크기/해시/출처를 함께 갱신하고 실제 동작을 검증한다.
 
 18.21.0에서는 격리된 홈의 `--version`·`--smoke-test`와 내장 고지 일치를 확인했다. POMP 확장 명령 23개를 로드한
@@ -29,6 +29,19 @@ MCP 권한 우회 거부·오래된 편집 기준 보호·명령 취소 후 재�
 
 POMP는 엔진이 광고하는 경우에만 쓰는 선택 기능(`pompControlVersion`, `pomp_terminal` 등)을 지원하지만,
 이 패치는 해당 기능을 추가하지 않으므로 번들 엔진에서는 꺼져 있다.
+
+## 19.5.0으로 올릴 때
+
+- [상위 19.5.0 릴리스](https://github.com/can1357/oh-my-pi/releases/tag/v19.5.0)에서 기본 편집 형식이 `sloppy`로 바뀌었다. POMP는 `@@:open`이 가리키는 각 파일에 기존 프로젝트 경로 정책과 편집기 보호를 적용한다.
+- 19.4.11과 비교해 RPC 로그인 공급자 103개는 순서와 내용이 모두 같았다. 생성된 카탈로그의 API 키 항목 66개, 자체 호스팅 서버 5개, 다른 공급자에 인증을 저장하는 항목 5개도 변하지 않았다.
+- 격리된 프로필에서 `--version`·`--smoke-test`를 통과했고 `--license` 출력이 번들 고지와 바이트 단위로 일치했다. 로컬 모델과의 RPC에서는 `@computer`·`@browser` 멘션만으로 POMP 권한이 부여되지 않음을 확인했다.
+- Anthropic 구독 모델이 시간·출력 한도 또는 서버 일시정지에 도달하면 부분 답변을 반환한다. 이전 버전처럼 자동으로 계속하지 않는다.
+
+## 19.4.11로 올릴 때
+
+- 기존 패치를 새 태그에 그대로 적용했다. 19.4.10과 비교해 RPC 로그인 공급자 103개의 응답과 생성된 공급자 목록에는 변경이 없다.
+- [상위 변경 기록](https://github.com/can1357/oh-my-pi/blob/v19.4.11/packages/coding-agent/CHANGELOG.md): 프로젝트의 `disabledExtensions`는 전역 목록에 더해진다. 새 단계 요약(`display.stepSummaries`)은 기본으로 꺼져 있다.
+- 격리된 프로필에서 `--version`과 `--smoke-test`를 통과했고 `--license` 출력은 고지 파일과 SHA-256이 일치했다.
 
 ## 19.4.10으로 올릴 때
 

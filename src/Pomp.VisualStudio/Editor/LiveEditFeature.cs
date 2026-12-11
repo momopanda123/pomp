@@ -91,6 +91,7 @@ namespace Pomp.VisualStudio.Editor
             private readonly IAdornmentLayer background;
             private readonly IAdornmentLayer controls;
             private readonly List<Popup> popups = new List<Popup>();
+            private readonly RedrawLog redraws = new RedrawLog("POMP Live");
             internal EditorFollowService? service;
             private bool rendering;
             private Style? buttonStyle;
@@ -172,6 +173,8 @@ namespace Pomp.VisualStudio.Editor
                 ThreadHelper.ThrowIfNotOnUIThread();
                 if (View.InLayout) return;
                 rendering = true;
+                var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                int total = 0, shown = 0, elements = 0;
                 try
                 {
                     Clear();
@@ -200,22 +203,34 @@ namespace Pomp.VisualStudio.Editor
                     var lineHeight = View.LineHeight;
                     column?.Reset(left ? Math.Ceiling(lineHeight) + 6 : 0);
                     if (!drawBackground && !drawSymbols) return;
+                    // This runs on every layout of the view (each scroll step, each key). Its cost follows what is on screen, not how much
+                    // the conversation changed in the file: the buffer line of each visible row is looked up once, and a change outside
+                    // those rows is skipped before anything is asked of it.
+                    var numbers = new int[lines.Count];
+                    var row = 0;
+                    foreach (var line in lines) numbers[row++] = snapshot.GetLineNumberFromPosition(line.Start.Position);
+                    int top = numbers[0], bottom = numbers[numbers.Length - 1];
                     foreach (var entry in current.GetChanges(View.TextBuffer))
                     {
+                        total++;
                         if (entry.Start < 0 || entry.Start > snapshot.Length) continue;
-                        var valid = entry.Matches(snapshot);
                         var firstLine = snapshot.GetLineNumberFromPosition(entry.Start);
                         var lastLine = snapshot.GetLineNumberFromPosition(Math.Min(snapshot.Length, Math.Max(entry.Start, entry.End - 1)));
+                        if (lastLine < top || firstLine > bottom) continue;
+                        shown++;
+                        var valid = entry.Matches(snapshot);
                         var badgeDrawn = false;
+                        row = -1;
                         foreach (var line in lines)
                         {
-                            var number = snapshot.GetLineNumberFromPosition(line.Start.Position);
+                            var number = numbers[++row];
                             if (number < firstLine || number > lastLine) continue;
                             if (valid && entry.After.Length > 0 && drawBackground)
                             {
                                 var band = new Border { Background = Green, Width = View.ViewportWidth, Height = line.TextHeight, IsHitTestVisible = false };
                                 Canvas.SetLeft(band, View.ViewportLeft); Canvas.SetTop(band, line.TextTop);
                                 background.AddAdornment(AdornmentPositioningBehavior.TextRelative, line.ExtentIncludingLineBreak, entry, band, null);
+                                elements++;
                             }
                             if (!drawSymbols) continue;
                             // The first line's mark already says "+", so it gets no second one.
@@ -231,6 +246,7 @@ namespace Pomp.VisualStudio.Editor
                                     Canvas.SetLeft(symbol, CaptionExtentTagger.SourceRight(line) + 4); Canvas.SetTop(symbol, line.TextTop + (line.TextHeight - symbol.Height) / 2);
                                     controls.AddAdornment(AdornmentPositioningBehavior.TextRelative, line.ExtentIncludingLineBreak, entry, symbol, null);
                                 }
+                                elements++;
                             }
                             if (!badgeDrawn)
                             {
@@ -241,6 +257,7 @@ namespace Pomp.VisualStudio.Editor
                                 if (sourceRight == line.TextRight) badgeLeft = Math.Max(View.ViewportLeft + 4, badgeLeft);
                                 AddControls(current, entry, valid, line.Start, line.TextTop, badgeLeft, line.TextHeight, left ? column : null);
                                 badgeDrawn = true;
+                                elements++;
                             }
                         }
                     }
@@ -248,6 +265,7 @@ namespace Pomp.VisualStudio.Editor
                 finally
                 {
                     rendering = false;
+                    redraws.Note(View, started, total, elements);
                     // Live state can change without a text layout (hide, clear, conflict, mark position).
                     CodeCaptionFeature.Refresh(View);
                 }
@@ -273,6 +291,8 @@ namespace Pomp.VisualStudio.Editor
             }
 
             // One control per change: the "+" / "−" mark. Clicking it opens the before/after comparison, which also holds Revert.
+            // The comparison is built by that click, not here: this runs for every visible change on every layout of the view, and a
+            // comparison holds the change's whole text before and after, a row per line.
             private void AddControls(EditorFollowService current, LiveChange entry, bool valid, SnapshotPoint point, double top, double badgeLeft, double height,
                 LiveMarkMargin? column)
             {
@@ -299,16 +319,25 @@ namespace Pomp.VisualStudio.Editor
                 AutomationProperties.SetName(info, "POMP " + kind + (valid
                     ? Pomp.Hosting.PompLanguage.Pick(": 비교와 원복 열기", ": show comparison and revert")
                     : Pomp.Hosting.PompLanguage.Pick(": 직접 고쳐서 원복할 수 없음", ": edited independently, cannot revert")));
-                var popup = CreatePopup(current, info, entry, kind, valid);
-                // While the popup is open the mark takes no clicks: a click on it is then an outside click that closes the popup
-                // (StaysOpen=false), instead of reaching the button and opening the popup again.
-                popup.Opened += (sender, args) => info.IsHitTestVisible = false;
-                popup.Closed += (sender, args) => info.IsHitTestVisible = true;
+                Popup? popup = null;
                 // The press puts the focus in this editor (the click came from the chat or another view): its Escape then reaches the
                 // filter. The focus handler skips its redraw while the button is down, so the mark survives until the click.
                 info.PreviewMouseLeftButtonDown += (sender, args) => { if (!View.HasAggregateFocus) View.VisualElement.Focus(); };
-                info.Click += (sender, args) => { args.Handled = true; popup.IsOpen = true; };
-                popups.Add(popup);
+                info.Click += (sender, args) =>
+                {
+                    ThreadHelper.ThrowIfNotOnUIThread();
+                    args.Handled = true;
+                    if (popup == null)
+                    {
+                        popup = CreatePopup(current, info, entry, kind, valid);
+                        // While the popup is open the mark takes no clicks: a click on it is then an outside click that closes the popup
+                        // (StaysOpen=false), instead of reaching the button and opening the popup again.
+                        popup.Opened += (opened, unused) => info.IsHitTestVisible = false;
+                        popup.Closed += (closed, unused) => info.IsHitTestVisible = true;
+                        popups.Add(popup);
+                    }
+                    popup.IsOpen = true;
+                };
                 info.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
                 if (column != null)
                 {
@@ -401,9 +430,14 @@ namespace Pomp.VisualStudio.Editor
             /// <summary>The widest a side of the side-by-side comparison gets; longer lines scroll inside it.</summary>
             private const double MaxSideWidth = 600;
 
+            /// <summary>The most lines of a change one side of its comparison shows, and the most characters of one line; the rest is said, not shown.</summary>
+            private const int MaxComparedLines = 200, MaxLineChars = 1000;
+
             /// <summary>
             /// One side of the comparison in its own frame: a title bar in the side's colour, then the surrounding lines as they are, the
             /// changed lines highlighted and a placeholder line where this side has no text. Lines never wrap; a wide one scrolls.
+            /// A change can be most of a file and a line thousands of characters: every row is laid out when the comparison opens, so
+            /// only the first <see cref="MaxComparedLines"/> changed lines are rows and a row holds <see cref="MaxLineChars"/> characters.
             /// </summary>
             private FrameworkElement Section(string header, Brush accent, Brush headerBackground, string above, string changed, string below,
                 Brush changedBackground, Brush changedForeground, string emptyText, string automationName)
@@ -412,20 +446,36 @@ namespace Pomp.VisualStudio.Editor
                 var rows = new StackPanel { Margin = new Thickness(0, 2, 0, 2) };
                 TextBlock Row(string value, Brush foreground, Brush background, bool italic = false) => new TextBlock
                 {
-                    Text = value.Length == 0 ? " " : value, Foreground = foreground, Background = background, FontFamily = text.Typeface.FontFamily,
+                    Text = value.Length == 0 ? " " : value.Length > MaxLineChars ? value.Substring(0, MaxLineChars) + "…" : value,
+                    Foreground = foreground, Background = background, FontFamily = text.Typeface.FontFamily,
                     FontSize = text.FontRenderingEmSize, FontStyle = italic ? FontStyles.Italic : FontStyles.Normal, TextWrapping = TextWrapping.NoWrap,
                     Padding = new Thickness(6, 0, 6, 0),
                 };
+                var omitted = 0;
+                var cut = LineStart(changed, MaxComparedLines);
+                if (cut < changed.Length)
+                {
+                    for (var at = cut; at < changed.Length; at = LineStart(changed, 1, at)) omitted++;
+                    changed = changed.Substring(0, cut);
+                }
                 int from = above.Length, to = from + changed.Length;
                 var placeholderDone = changed.Length > 0;
                 void Placeholder() { rows.Children.Add(Row(emptyText, changedForeground, changedBackground, italic: true)); placeholderDone = true; }
+                void Omitted()
+                {
+                    rows.Children.Add(Row(Pomp.Hosting.PompLanguage.Pick("… " + omitted + "줄 더 있음 (여기에는 앞부분만 보여요)", "… " + omitted + " more lines (only the first part is shown here)"),
+                        changedForeground, changedBackground, italic: true));
+                    omitted = 0;
+                }
                 foreach (var line in SplitLines(above + changed + below))
                 {
                     if (!placeholderDone && line.Start >= from) Placeholder();
+                    if (omitted > 0 && line.Start >= to) Omitted();
                     var isChanged = changed.Length > 0 && line.Start < to && from < line.Next;
                     rows.Children.Add(Row(line.Text, isChanged ? changedForeground : text.ForegroundBrush, isChanged ? changedBackground : Brushes.Transparent));
                 }
                 if (!placeholderDone) Placeholder();
+                if (omitted > 0) Omitted();
                 var scroll = new ScrollViewer
                 {
                     Content = rows, MaxHeight = 240, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -445,6 +495,20 @@ namespace Pomp.VisualStudio.Editor
                 return new Border { BorderBrush = accent, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(2), Child = body };
             }
 
+            private static readonly char[] LineBreaks = { '\r', '\n' };
+
+            /// <summary>Where the line <paramref name="lines"/> lines after the one at <paramref name="start"/> begins, or the end of the text.</summary>
+            private static int LineStart(string text, int lines, int start = 0)
+            {
+                for (; lines > 0 && start < text.Length; lines--)
+                {
+                    var end = text.IndexOfAny(LineBreaks, start);
+                    if (end < 0) return text.Length;
+                    start = end + (text[end] == '\r' && end + 1 < text.Length && text[end + 1] == '\n' ? 2 : 1);
+                }
+                return start;
+            }
+
             /// <summary>
             /// The lines of <paramref name="text"/> with where each starts and where the next one starts (after its line break). A final line
             /// break opens no empty line of its own.
@@ -455,9 +519,9 @@ namespace Pomp.VisualStudio.Editor
                 var start = 0;
                 while (start < text.Length)
                 {
-                    var end = text.IndexOfAny(new[] { '\r', '\n' }, start);
-                    if (end < 0) { lines.Add((text.Substring(start), start, text.Length)); break; }
-                    var next = end + (text[end] == '\r' && end + 1 < text.Length && text[end + 1] == '\n' ? 2 : 1);
+                    var next = LineStart(text, 1, start);
+                    var end = next;
+                    while (end > start && (text[end - 1] == '\r' || text[end - 1] == '\n')) end--;
                     lines.Add((text.Substring(start, end - start), start, next));
                     start = next;
                 }

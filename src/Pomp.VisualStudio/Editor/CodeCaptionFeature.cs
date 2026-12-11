@@ -61,6 +61,7 @@ namespace Pomp.VisualStudio.Editor
         {
             private readonly CaptionExtentTagger extents;
             private readonly HashSet<int> clippedRows = new HashSet<int>();
+            private readonly RedrawLog redraws = new RedrawLog("POMP code captions");
             /// <summary>Files up to this many lines get every caption at once (see <c>OnTimer</c>); EditorCaptionSource's target cap fits them.</summary>
             private const int WholeFileLines = 3000;
             private readonly IWpfTextView view;
@@ -194,6 +195,8 @@ namespace Pomp.VisualStudio.Editor
                 if (!Enabled || targetSnapshot != view.TextSnapshot || view.TextViewLines == null) return;
                 bool wraps = extents.Wraps;
                 if (wraps) extents.Clear();
+                var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                var drawn = 0;
                 foreach (var line in view.TextViewLines)
                 {
                     if (!line.IsLastTextViewLineForSnapshotLine || !targets.TryGetValue(line.Start.GetContainingLine().LineNumber + 1, out var target)) continue;
@@ -224,8 +227,12 @@ namespace Pomp.VisualStudio.Editor
                     if (clipped) clippedRows.Add(target.Line);
                     if (width > 0) extents.Reserve(line.End, width);
                     if (caption.MaxWidth > 0)
+                    {
                         layer.AddAdornment(AdornmentPositioningBehavior.TextRelative, new SnapshotSpan(line.End, 0), target, caption, null);
+                        drawn++;
+                    }
                 }
+                redraws.Note(view, started, targets.Count, drawn);
             }
             private bool PanEditor(CaptionStrip strip, int delta)
             {

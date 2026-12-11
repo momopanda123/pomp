@@ -28,6 +28,8 @@ namespace Pomp.VisualStudio.Editor
         private readonly DispatcherTimer follow;
         private readonly Dictionary<ITextBuffer, BufferState> buffers = new Dictionary<ITextBuffer, BufferState>();
         private string session = string.Empty;
+        /// <summary>The displayed conversation's workspace: whose files Live follows when an edit names no conversation.</summary>
+        private string workspace = string.Empty;
         private string task = string.Empty;
         private string title = string.Empty;
         /// <summary>Per conversation, the request (task) whose edits the marks show now: "last editing request only" drops older ones.</summary>
@@ -56,6 +58,7 @@ namespace Pomp.VisualStudio.Editor
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             if (disposed) return;
+            this.workspace = workspace ?? string.Empty;
             var next = ConversationKey(workspace, sessionId);
             task = taskId ?? string.Empty;
             var nextTitle = sessionTitle ?? string.Empty;
@@ -91,6 +94,10 @@ namespace Pomp.VisualStudio.Editor
             ? new EditOwner(ConversationKey(context.Value.WorkspaceRoot, context.Value.SessionId), context.Value.TaskId ?? string.Empty, context.Value.SessionTitle ?? string.Empty)
             : new EditOwner(session, task, title);
 
+        /// <summary>Whether Live follows the file: inside the edit's conversation's workspace and not an agent or tool file (<see cref="LiveScope"/>).</summary>
+        private bool Tracks(string path, Pomp.Hosting.EditorSessionContext? provenance) =>
+            LiveScope.Tracks(provenance.HasValue && !string.IsNullOrEmpty(provenance.Value.WorkspaceRoot) ? provenance.Value.WorkspaceRoot : workspace, path);
+
         /// <summary>
         /// Commits a POMP edit: <paramref name="replaced"/> are the spans it asked to replace, in <paramref name="before"/>. The editor
         /// applies only their differing text, so they, not its finer changes, are the recorded changes.
@@ -98,7 +105,7 @@ namespace Pomp.VisualStudio.Editor
         public void Record(string path, ITextBuffer buffer, ITextSnapshot before, ITextSnapshot after, IReadOnlyList<Span> replaced, Pomp.Hosting.EditorSessionContext? provenance = null)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            if (disposed || before == after || (!Enabled && !bookmarksEnabled)) return;
+            if (disposed || before == after || (!Enabled && !bookmarksEnabled) || !Tracks(path, provenance)) return;
             var owner = Owner(provenance);
             if (owner.Session.Length == 0) { services.Logger.Warn("Live edit provenance unavailable: no active conversation."); return; }
             if (before.TextBuffer != buffer || after.TextBuffer != buffer || after != buffer.CurrentSnapshot || before.Version.Next != after.Version)
@@ -141,7 +148,7 @@ namespace Pomp.VisualStudio.Editor
         public void RecordLoaded(string path, ITextBuffer buffer, IReadOnlyList<LiveChange> changes, Pomp.Hosting.EditorSessionContext? provenance = null)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            if (disposed || changes.Count == 0 || (!Enabled && !bookmarksEnabled)) return;
+            if (disposed || changes.Count == 0 || (!Enabled && !bookmarksEnabled) || !Tracks(path, provenance)) return;
             var owner = Owner(provenance);
             if (owner.Session.Length == 0) { services.Logger.Warn("Live edit provenance unavailable: no active conversation."); return; }
             var current = buffer.CurrentSnapshot;
@@ -191,7 +198,7 @@ namespace Pomp.VisualStudio.Editor
             {
                 pendingPath = path; pendingBuffer = buffer;
                 pendingPoint = after.CreateTrackingPoint(Math.Min(first, after.Length), PointTrackingMode.Negative);
-                follow.Stop(); follow.Start();
+                followWaits = 0; follow.Stop(); follow.Start();
             }
             NotifyChanged();
         }
@@ -381,68 +388,99 @@ namespace Pomp.VisualStudio.Editor
             Changed?.Invoke(this, EventArgs.Empty);
         }
 
+        /// <summary>The user typed or used the mouse this recently: a follow waits for a pause (a document brought forward can take the keys).</summary>
+        private static readonly TimeSpan TypingPause = TimeSpan.FromMilliseconds(1200);
+        /// <summary>At most this many waits of the follow timer (about 10 s); then the follow is dropped, never forced into the typing.</summary>
+        private const int MaxFollowWaits = 25;
+        private int followWaits;
+
         private void OnFollow(object? sender, EventArgs args)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             follow.Stop();
             var path = pendingPath; var buffer = pendingBuffer; var point = pendingPoint;
-            pendingPath = null; pendingBuffer = null; pendingPoint = null;
-            if (disposed || !Enabled || path == null || buffer == null || point == null || LiveEditFeature.EditorInteractionActive) return;
-            // OpenDocumentViaProject and ShowInFront can move native focus even when ShowNoActivate is used.
-            // Remember the exact window (chat input, another tool pane, etc.), not just whether the chat was active.
-            var focusedWindow = NativeMethods.GetFocusedWindow();
+            if (disposed || !Enabled || path == null || buffer == null || point == null || LiveEditFeature.EditorInteractionActive) { StopFollow(); return; }
+            var file = Path.GetFileName(path);
+            var line = point.GetPoint(buffer.CurrentSnapshot).GetContainingLine().LineNumber;
             var chat = services.Package.FindToolWindow(typeof(ToolWindow.PompChatToolWindow), 0, false) as ToolWindow.PompChatToolWindow;
-            var restoreChat = chat?.Control.HasKeyboardFocus == true;
+            // The keyboard is in the chat (a message being typed): Live opens, selects and brings forward nothing, because Visual Studio
+            // can move the keyboard focus doing that and the keys would land in the code. An edit in a document already on screen is
+            // still scrolled into view, which moves no focus.
+            if (chat?.Control.HasKeyboardFocus == true)
+            {
+                StopFollow();
+                if (ScrollIntoView(path, buffer, line))
+                    Status(Pomp.Hosting.PompLanguage.Pick("POMP Live: POMP가 고친 " + file + " " + (line + 1) + "번째 줄로 스크롤했어요. 채팅 입력은 그대로예요.",
+                        "POMP Live scrolled to line " + (line + 1) + " of " + file + ", which POMP edited. The chat keeps the keyboard."));
+                else
+                    Status(Pomp.Hosting.PompLanguage.Pick("POMP Live: 채팅에 입력 중이라 POMP가 고친 " + file + " " + (line + 1) + "번째 줄로 이동하지 않았어요.",
+                        "POMP Live did not move to line " + (line + 1) + " of " + file + ", which POMP edited: the chat has the keyboard."));
+                return;
+            }
+            // Typing somewhere else (the terminal, another pane): wait for a pause, and give up rather than move windows in the middle of it.
+            if (NativeMethods.SinceLastInput() < TypingPause)
+            {
+                if (++followWaits <= MaxFollowWaits) { follow.Start(); return; }
+                StopFollow();
+                Status(Pomp.Hosting.PompLanguage.Pick("POMP Live: 입력 중이라 POMP가 고친 " + file + " " + (line + 1) + "번째 줄로 이동하지 않았어요.",
+                    "POMP Live did not move to line " + (line + 1) + " of " + file + ", which POMP edited: you were typing."));
+                return;
+            }
+            StopFollow();
+            // OpenDocumentViaProject and ShowInFront can move native focus even when ShowNoActivate is used: the exact window that had it
+            // (the terminal, another tool pane) gets it back. Selecting a tab must not become an implicit request to type into that editor.
+            using (KeepKeyboardFocus(context))
+            {
+                try
+                {
+                    var frame = OpenDocumentNoActivate(context, path);
+                    if (LiveEditFeature.EditorInteractionActive) return;
+                    ErrorHandler.ThrowOnFailure(frame.ShowNoActivate());
+                    // ShowNoActivate deliberately leaves tabbed documents behind the selected tab.
+                    // Select the shell view without Activate/Show, which would steal WebView keyboard focus.
+                    // These public managed members exist in the VS2017 and current shell; no private COM ABI.
+                    frameViewProperty ??= frame.GetType().GetProperty("FrameView")
+                        ?? throw new NotSupportedException("The shell does not expose nonactivating document selection.");
+                    var shellView = frameViewProperty.GetValue(frame)
+                        ?? throw new InvalidOperationException("The document has no shell view.");
+                    showInFrontMethod ??= shellView.GetType().GetMethod("ShowInFront", Type.EmptyTypes)
+                        ?? throw new NotSupportedException("The shell does not support nonactivating document selection.");
+                    if (!(showInFrontMethod.Invoke(shellView, null) is true))
+                        throw new InvalidOperationException("The shell refused to select the document.");
+                    var view = VsShellUtilities.GetTextView(frame);
+                    if (view == null) throw new InvalidOperationException("The document has no text view.");
+                    // A selection in the edited file is the user's: bring the edit into view but leave caret and selection alone.
+                    if (!LiveEditFeature.HasSelection(buffer)) ErrorHandler.ThrowOnFailure(view.SetCaretPos(line, 0));
+                    ErrorHandler.ThrowOnFailure(view.CenterLines(line, 1));
+                    Status(Pomp.Hosting.PompLanguage.Pick("POMP Live: " + file + " " + (line + 1) + "번째 줄을 POMP가 고쳐서 열었어요.",
+                        "POMP Live opened " + file + " because POMP edited line " + (line + 1) + "."));
+                }
+                catch (Exception ex) { context.LogUnexpected("Following a POMP edit", ex); Status(Pomp.Hosting.PompLanguage.Pick("POMP Live: 고친 파일을 열지 못했어요: ", "POMP Live could not show the edited file: ") + ex.Message); }
+            }
+        }
+
+        /// <summary>Scrolls the edit into view in a document window already on screen, without opening, selecting or activating anything.</summary>
+        private bool ScrollIntoView(string path, ITextBuffer buffer, int line)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
             try
             {
-                var frame = OpenDocumentNoActivate(context, path);
-                if (LiveEditFeature.EditorInteractionActive) return;
-                ErrorHandler.ThrowOnFailure(frame.ShowNoActivate());
-                // ShowNoActivate deliberately leaves tabbed documents behind the selected tab.
-                // Select the shell view without Activate/Show, which would steal WebView keyboard focus.
-                // These public managed members exist in the VS2017 and current shell; no private COM ABI.
-                frameViewProperty ??= frame.GetType().GetProperty("FrameView")
-                    ?? throw new NotSupportedException("The shell does not expose nonactivating document selection.");
-                var shellView = frameViewProperty.GetValue(frame)
-                    ?? throw new InvalidOperationException("The document has no shell view.");
-                showInFrontMethod ??= shellView.GetType().GetMethod("ShowInFront", Type.EmptyTypes)
-                    ?? throw new NotSupportedException("The shell does not support nonactivating document selection.");
-                if (!(showInFrontMethod.Invoke(shellView, null) is true))
-                    throw new InvalidOperationException("The shell refused to select the document.");
+                if (!VsShellUtilities.IsDocumentOpen(services.Package, path, Guid.Empty, out _, out _, out var frame) || frame == null) return false;
+                if (frame.IsOnScreen(out var onScreen) != VSConstants.S_OK || onScreen == 0) return false;
                 var view = VsShellUtilities.GetTextView(frame);
-                if (view == null) throw new InvalidOperationException("The document has no text view.");
-                var line = point.GetPoint(buffer.CurrentSnapshot).GetContainingLine().LineNumber;
-                // A selection in the edited file is the user's: bring the edit into view but leave caret and selection alone.
+                if (view == null) return false;
                 if (!LiveEditFeature.HasSelection(buffer)) ErrorHandler.ThrowOnFailure(view.SetCaretPos(line, 0));
                 ErrorHandler.ThrowOnFailure(view.CenterLines(line, 1));
-                Status(Pomp.Hosting.PompLanguage.Pick("POMP Live: " + Path.GetFileName(path) + " " + (line + 1) + "번째 줄을 POMP가 고쳐서 열었어요.",
-                    "POMP Live opened " + Path.GetFileName(path) + " because POMP edited line " + (line + 1) + "."));
+                return true;
             }
-            catch (Exception ex) { context.LogUnexpected("Following a POMP edit", ex); Status(Pomp.Hosting.PompLanguage.Pick("POMP Live: 고친 파일을 열지 못했어요: ", "POMP Live could not show the edited file: ") + ex.Message); }
-            finally
-            {
-                // Selecting a tab must not become an implicit request to type into that editor.
-                // Conversely, do not send focus to the chat when the user was working in some other pane.
-                if (restoreChat && chat != null)
-                {
-                    try
-                    {
-                        chat.Control.RestoreFocus();
-                    }
-                    catch (Exception ex) { context.LogUnexpected("Returning focus to the chat after a POMP edit", ex); }
-                }
-                else NativeMethods.RestoreFocus(focusedWindow);
-            }
+            catch (Exception ex) { context.LogUnexpected("Scrolling to a POMP edit", ex); return false; }
         }
 
         /// <summary>Loads docdata without Show/Activate; callers opt into showing only after interaction checks.</summary>
         internal static IVsWindowFrame OpenDocumentNoActivate(VsAdapterContext context, string path)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            var focusedWindow = NativeMethods.GetFocusedWindow();
-            var chat = context.Package.FindToolWindow(typeof(ToolWindow.PompChatToolWindow), 0, false) as ToolWindow.PompChatToolWindow;
-            var restoreChat = chat?.Control.HasKeyboardFocus == true;
-            try
+            using (KeepKeyboardFocus(context))
             {
                 var opener = context.GetService<IVsUIShellOpenDocument>(typeof(SVsUIShellOpenDocument));
                 var logicalView = VSConstants.LOGVIEWID_TextView;
@@ -450,17 +488,36 @@ namespace Pomp.VisualStudio.Editor
                 if (frame == null) throw new InvalidOperationException("Visual Studio did not create an editor for " + path);
                 return frame;
             }
-            finally
+        }
+
+        /// <summary>
+        /// When disposed, gives the keyboard back to whoever has it now: the chat's page (a message being typed) or the exact native window
+        /// (the terminal, another pane). Opening or activating a document can move it, and keys typed meanwhile would land in the code.
+        /// </summary>
+        internal static IDisposable KeepKeyboardFocus(VsAdapterContext context)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            var chat = context.Package.FindToolWindow(typeof(ToolWindow.PompChatToolWindow), 0, false) as ToolWindow.PompChatToolWindow;
+            return new FocusReturn(context, chat?.Control.HasKeyboardFocus == true ? chat : null, NativeMethods.GetFocusedWindow());
+        }
+
+        private sealed class FocusReturn : IDisposable
+        {
+            private readonly VsAdapterContext context;
+            private readonly ToolWindow.PompChatToolWindow? chat;
+            private readonly IntPtr window;
+
+            public FocusReturn(VsAdapterContext context, ToolWindow.PompChatToolWindow? chat, IntPtr window)
             {
-                if (restoreChat && chat != null)
-                {
-                    try
-                    {
-                        chat.Control.RestoreFocus();
-                    }
-                    catch (Exception ex) { context.LogUnexpected("Returning focus to the chat after opening an edit target", ex); }
-                }
-                else NativeMethods.RestoreFocus(focusedWindow);
+                this.context = context; this.chat = chat; this.window = window;
+            }
+
+            public void Dispose()
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                if (chat == null) { NativeMethods.RestoreFocus(window); return; }
+                try { chat.Control.RestoreFocus(); }
+                catch (Exception ex) { context.LogUnexpected("Returning focus to the chat", ex); }
             }
         }
 
@@ -482,7 +539,7 @@ namespace Pomp.VisualStudio.Editor
             catch (Exception ex) { context.LogUnexpected("Updating POMP Live status", ex); }
         }
 
-        private void StopFollow() { follow.Stop(); pendingPath = null; pendingBuffer = null; pendingPoint = null; }
+        private void StopFollow() { follow.Stop(); followWaits = 0; pendingPath = null; pendingBuffer = null; pendingPoint = null; }
         public void Dispose()
         {
             ThreadHelper.ThrowIfNotOnUIThread();

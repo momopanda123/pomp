@@ -27,7 +27,6 @@ namespace Pomp.Hosting
         private bool _computerGuard;
         private bool _computerDesktop;
         private bool _computerPending;
-        private string? _computerQueuedRequestId;
         private string? _computerMessage;
         private string? _computerSessionId;
         private TaskCompletionSource<string>? _computerAnswer;
@@ -104,7 +103,7 @@ namespace Pomp.Hosting
                     ["browser"] = _computerOptions.Browser,
                     ["confirmReads"] = _computerOptions.ConfirmReads,
                     ["desktop"] = _computerDesktop,
-                    ["pending"] = _computerPending || _computerQueuedRequestId != null,
+                    ["pending"] = _computerPending,
                     // Only while omp runs: a toggle pressed during start-up would only fail.
                     ["available"] = _computerGuard && _computerOptions.Policy != ComputerUsePolicy.Off && _bridge.State == BridgeState.Running,
                     ["message"] = _computerMessage,
@@ -152,110 +151,15 @@ namespace Pomp.Hosting
                     && !_computerPending && ComputerOptions.Policy != ComputerUsePolicy.Off && !_computerOptions.ConfirmReads;
         }
 
-        private bool ComputerTurnBusy()
-        {
-            lock (_stateLock) return _turns.Count > 0 || _info.IsStreaming;
-        }
-
-        /// <summary>computer/set from the page (queued with the chat commands): answers with one computer/reply.</summary>
+        /// <summary>
+        /// computer/set from the page (queued with the chat commands): answers with one computer/reply. Both directions take effect at
+        /// once, also while a reply runs: the agent that is working gets the screen as soon as the user allows it (its next Eval cell
+        /// has the prelude, and omp tells it so with the user's next message).
+        /// </summary>
         private async Task HandleComputerSetAsync(JObject payload)
         {
             var requestId = payload.GetString("requestId") ?? string.Empty;
             var on = payload.GetBool("desktop") == true;
-            if (on)
-            {
-                bool waiting;
-                lock (_computerLock) waiting = _computerQueuedRequestId != null;
-                if (waiting)
-                {
-                    _ui.Post(UiMessageTypes.ComputerReply, new JObject { ["requestId"] = requestId, ["ok"] = false,
-                        ["error"] = PompLanguage.Pick("이전 요청을 처리하고 있어요.", "The previous request is still running.") }, UiDelivery.State);
-                    return;
-                }
-            }
-            if (!on)
-            {
-                string? cancelled;
-                lock (_computerLock) { cancelled = _computerQueuedRequestId; _computerQueuedRequestId = null; }
-                if (cancelled != null)
-                {
-                    PublishComputerState();
-                    _ui.Post(UiMessageTypes.ComputerReply, new JObject { ["requestId"] = cancelled, ["ok"] = false,
-                        ["error"] = PompLanguage.Pick("켜기 요청을 취소했어요.", "The request to switch on was cancelled.") }, UiDelivery.State);
-                }
-            }
-            else if (ComputerTurnBusy())
-            {
-                string? current; OmpConnection? connection;
-                lock (_stateLock) { current = _info.SessionId; connection = _epochConnection; }
-                string? pending;
-                lock (_computerLock)
-                {
-                    pending = _computerQueuedRequestId != null || _computerPending
-                        ? PompLanguage.Pick("이전 요청을 처리하고 있어요.", "The previous request is still running.") : null;
-                    if (pending == null && !_computerDesktop) _computerQueuedRequestId = requestId;
-                }
-                if (pending != null)
-                {
-                    _ui.Post(UiMessageTypes.ComputerReply, new JObject { ["requestId"] = requestId, ["ok"] = false, ["error"] = pending }, UiDelivery.State);
-                    return;
-                }
-                bool queued;
-                lock (_computerLock) queued = _computerQueuedRequestId == requestId;
-                if (queued)
-                {
-                    PublishComputerState();
-                    var lifetime = _disposeCts.Token;
-                    var lastPendingRefresh = DateTime.MinValue;
-                    _ = Task.Run(async () =>
-                    {
-                        while (!lifetime.IsCancellationRequested)
-                        {
-                            await Task.Delay(200, lifetime).ConfigureAwait(false);
-                            lock (_computerLock) if (_computerQueuedRequestId != requestId) return;
-                            bool changed;
-                            lock (_stateLock) changed = _info.SessionId != current || !ReferenceEquals(connection, _epochConnection);
-                            if (changed || _bridge.State != BridgeState.Running)
-                            {
-                                lock (_computerLock) { if (_computerQueuedRequestId != requestId) return; _computerQueuedRequestId = null; }
-                                PublishComputerState();
-                                _ui.Post(UiMessageTypes.ComputerReply, new JObject { ["requestId"] = requestId, ["ok"] = false,
-                                    ["error"] = PompLanguage.Pick("대화가 바뀌어 켜지 않았어요.", "The conversation changed; computer use was not switched on.") }, UiDelivery.State);
-                                return;
-                            }
-                            bool refreshPending;
-                            lock (_stateLock) refreshPending = _turns.Count == 0 && _info.IsStreaming;
-                            if (refreshPending && DateTime.UtcNow - lastPendingRefresh >= TimeSpan.FromSeconds(3))
-                            {
-                                lastPendingRefresh = DateTime.UtcNow;
-                                RequestInfoRefresh();
-                            }
-                            if (ComputerTurnBusy()) continue;
-                            await _commands.Enqueue(async () =>
-                            {
-                                bool changedInside;
-                                lock (_stateLock) changedInside = _info.SessionId != current || !ReferenceEquals(connection, _epochConnection);
-                                if (!changedInside && ComputerTurnBusy()) return;
-                                lock (_computerLock) { if (_computerQueuedRequestId != requestId) return; _computerQueuedRequestId = null; }
-                                PublishComputerState();
-                                if (changedInside)
-                                {
-                                    _ui.Post(UiMessageTypes.ComputerReply, new JObject { ["requestId"] = requestId, ["ok"] = false,
-                                        ["error"] = PompLanguage.Pick("대화가 바뀌어 켜지 않았어요.", "The conversation changed; computer use was not switched on.") }, UiDelivery.State);
-                                    return;
-                                }
-                                await HandleComputerSetAsync(payload).ConfigureAwait(false);
-                            }).ConfigureAwait(false);
-                            lock (_computerLock) if (_computerQueuedRequestId != requestId) return;
-                        }
-                    }, lifetime).ContinueWith(t =>
-                    {
-                        if (t.Exception != null && !(t.Exception.InnerException is OperationCanceledException))
-                            _logger.Warn("Pending computer use switch failed: " + t.Exception.InnerException?.Message);
-                    }, TaskScheduler.Default);
-                    return;
-                }
-            }
             string? error;
             try { error = await SetComputerDesktopAsync(on, reason: null).ConfigureAwait(false); }
             catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested) { return; }
@@ -264,19 +168,13 @@ namespace Pomp.Hosting
         }
 
         /// <summary>
-        /// Switches computer use for this conversation; null when done, else why not. Switching off is allowed during a reply.
-        /// Switching on takes the PC-wide owner record first; switching off releases it unless <paramref name="keepOwner"/> (another
-        /// tab is shown and the owner's tab stays open).
+        /// Switches computer use for this conversation; null when done, else why not. Switching on takes the PC-wide owner record first;
+        /// switching off releases it unless <paramref name="keepOwner"/> (another tab is shown and the owner's tab stays open).
         /// </summary>
         private async Task<string?> SetComputerDesktopAsync(bool on, string? reason, bool keepOwner = false, string? replaces = null)
         {
             string? sessionId;
-            bool busy;
-            lock (_stateLock)
-            {
-                sessionId = _info.SessionId;
-                busy = _turns.Count > 0 || _info.IsStreaming;
-            }
+            lock (_stateLock) sessionId = _info.SessionId;
 
             ComputerOwnerLock? ownerLock;
             lock (_computerLock)
@@ -301,7 +199,6 @@ namespace Pomp.Hosting
             try
             {
                 if (_bridge.State != BridgeState.Running) return PompLanguage.Pick("연결되어 있지 않아요.", "Not connected.");
-                if (on && busy) return PompLanguage.Pick("응답이 진행 중이에요.", "A reply is in progress.");
                 if (on && ownerLock == null) return PompLanguage.Pick("컴퓨터 사용 잠금을 사용할 수 없어요.", "The computer use owner lock is unavailable.");
                 if (on && ownerLock != null)
                 {

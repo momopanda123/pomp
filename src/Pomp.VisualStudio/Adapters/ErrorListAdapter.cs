@@ -50,13 +50,13 @@ namespace Pomp.VisualStudio.Adapters
         private static readonly Guid ErrorListWindowGuid = new Guid("D78612C7-9962-4B83-95D9-268046DAD23A");
 
         /// <summary>
-        /// The DTE fallback of the summary costs one COM call per item, all on the UI thread: it counts in batches of this many items and
-        /// lets the message loop run in between.
+        /// How long one turn of copying Error List rows keeps the UI thread. A build can leave tens of thousands of rows, and copying
+        /// them in one go would freeze Visual Studio for as long as it takes.
         /// </summary>
-        private const int DteBatchSize = 500;
+        private static readonly TimeSpan UiTurn = TimeSpan.FromMilliseconds(20);
 
-        /// <summary>How long the UI thread is left alone between two batches of the DTE fallback.</summary>
-        private static readonly TimeSpan DteBatchPause = TimeSpan.FromMilliseconds(10);
+        /// <summary>How long the UI thread is left alone between two such turns.</summary>
+        private static readonly TimeSpan UiPause = TimeSpan.FromMilliseconds(10);
 
         private readonly VsAdapterContext context;
         private IWpfTableControl? observedTable;
@@ -65,7 +65,6 @@ namespace Pomp.VisualStudio.Adapters
         private Workspace? workspace;
         private EnvDTE.DocumentEvents? documents;
         private EnvDTE.BuildEvents? builds;
-        private EnvDTE.TextEditorEvents? edits;
         private bool disposed;
         public event EventHandler? Changed;
 
@@ -81,7 +80,9 @@ namespace Pomp.VisualStudio.Adapters
             {
                 documents = context.Dte.Events.DocumentEvents; documents.DocumentSaved += OnSaved;
                 builds = context.Dte.Events.BuildEvents; builds.OnBuildDone += OnBuilt;
-                edits = context.Dte.Events.TextEditorEvents; edits.LineChanged += OnEdited;
+                // No TextEditorEvents.LineChanged: while it has a subscriber, Visual Studio builds DTE text points for every change of
+                // every text buffer, the Output window's included, so a build that prints thousands of lines freezes the UI thread.
+                // An edit that changes the diagnostics is reported by the table (EntriesChanged).
                 workspace = context.ComponentModel.GetService<VisualStudioWorkspace>();
                 if (workspace != null) workspace.WorkspaceChanged += OnWorkspaceChanged;
                 EnsureErrorListCreated(); ObserveTable();
@@ -90,7 +91,6 @@ namespace Pomp.VisualStudio.Adapters
         }
         private void OnSaved(EnvDTE.Document document) => Raise();
         private void OnBuilt(EnvDTE.vsBuildScope scope, EnvDTE.vsBuildAction action) => Raise();
-        private void OnEdited(EnvDTE.TextPoint start, EnvDTE.TextPoint end, int hint) => Raise();
         private void OnWorkspaceChanged(object? sender, WorkspaceChangeEventArgs args) => Raise();
         private void OnEntriesChanged(object? sender, EventArgs args) => Raise();
         private void Raise() { if (!disposed) Changed?.Invoke(this, EventArgs.Empty); }
@@ -129,17 +129,16 @@ namespace Pomp.VisualStudio.Adapters
                     if (tableProbe != null) { tableProbe.Stop(); tableProbe.Tick -= OnTableProbe; tableProbe = null; }
                     if (documents != null) documents.DocumentSaved -= OnSaved;
                     if (builds != null) builds.OnBuildDone -= OnBuilt;
-                    if (edits != null) edits.LineChanged -= OnEdited;
                 }
                 catch (Exception) { /* IDE shutdown */ }
             });
         }
-        private static IReadOnlyList<ErrorListItem> Ordered(List<ErrorListItem> items, int limit, string? root)
+        private static IReadOnlyList<ErrorListItem> Ordered(List<ErrorListItem> items, int limit, WorkspaceFiles? files)
         {
             string PathOf(ErrorListItem item)
             {
                 if (string.IsNullOrWhiteSpace(item.File)) return "";
-                return !string.IsNullOrWhiteSpace(root) && new PathGuard(root!).TryResolve(item.File!, out var full, out _) ? full.Replace(System.IO.Path.DirectorySeparatorChar, '/') : item.File!.Replace(System.IO.Path.DirectorySeparatorChar, '/');
+                return (files?.Resolve(item.File!) ?? item.File!).Replace(System.IO.Path.DirectorySeparatorChar, '/');
             }
             string Bound(string? value, int maximum) => value == null ? "" : value.Length <= maximum ? value : value.Substring(0, maximum);
             // Deduplicate before the cap, using the same content fields as the problem identity.
@@ -149,47 +148,107 @@ namespace Pomp.VisualStudio.Adapters
                 .ThenBy(row => row.Item.Column ?? 0).ThenBy(row => row.Item.Project, StringComparer.Ordinal)
                 .GroupBy(row => new { row.Path, row.Code, row.Message, row.Line }).Select(group => group.First().Item).Take(limit).ToArray();
         }
-        private static bool Included(ErrorListItem item, ErrorListFilter filter)
+
+        /// <summary>
+        /// Which files of error rows are inside the workspace. A build leaves thousands of rows for a handful of files, and resolving a
+        /// path asks the file system about every directory on it: each distinct file is resolved once.
+        /// </summary>
+        private sealed class WorkspaceFiles
         {
-            if (!HasDiagnostic(item)) return false;
-            return string.IsNullOrWhiteSpace(filter.WorkspaceRoot) || string.IsNullOrWhiteSpace(item.File) || new PathGuard(filter.WorkspaceRoot!).TryResolve(item.File, out _, out _);
+            private readonly PathGuard guard;
+            private readonly Dictionary<string, string?> resolved = new Dictionary<string, string?>(StringComparer.Ordinal);
+
+            public WorkspaceFiles(string root) { guard = new PathGuard(root); }
+
+            /// <summary>The file's full path, or null when it is outside the workspace or cannot be checked.</summary>
+            public string? Resolve(string file)
+            {
+                if (!resolved.TryGetValue(file, out var full))
+                    resolved[file] = full = guard.TryResolve(file, out var path, out _) ? path : null;
+                return full;
+            }
         }
+
         public async Task<IReadOnlyList<ErrorListItem>> ReadAsync(ErrorListFilter filter, CancellationToken cancellationToken)
         {
-            await context.Jtf.SwitchToMainThreadAsync(cancellationToken);
-            return Read(filter ?? new ErrorListFilter());
-        }
-
-        /// <summary>Synchronous read for callers that already run on the UI thread.</summary>
-        internal IReadOnlyList<ErrorListItem> Read(ErrorListFilter filter)
-        {
-            ThreadHelper.ThrowIfNotOnUIThread();
-
-            EnsureErrorListCreated(); ObserveTable();
-
+            filter ??= new ErrorListFilter();
             var maxItems = filter.MaxItems > 0 ? filter.MaxItems : int.MaxValue;
-            var fromTable = TryReadTable(filter, maxItems);
-            if (fromTable != null)
-            {
-                return fromTable;
-            }
+            var scoped = !string.IsNullOrWhiteSpace(filter.WorkspaceRoot);
+            // Every row is needed before the workspace's rows can be told apart or put in order.
+            var rows = await ReadRowsAsync(filter, scoped || filter.OrderByLocation ? int.MaxValue : maxItems, cancellationToken);
 
-            return ReadDte(filter, maxItems);
+            // The rest needs no Visual Studio (workspace membership is file system lookups), and what the caller does with the rows
+            // must not run on the UI thread either: a continuation runs on the thread that completes this read.
+            await TaskScheduler.Default;
+            if (!scoped && !filter.OrderByLocation) return rows;
+
+            var files = scoped ? new WorkspaceFiles(filter.WorkspaceRoot!) : null;
+            if (files != null) rows.RemoveAll(row => !string.IsNullOrWhiteSpace(row.File) && files.Resolve(row.File!) == null);
+            if (filter.OrderByLocation) return Ordered(rows, maxItems, files);
+            return rows.Count > maxItems ? rows.GetRange(0, maxItems) : rows;
         }
 
         /// <summary>
         /// Counts every error and warning in the Error List (no cap) and returns the first <paramref name="maxItems"/> items, errors
-        /// first. Used by the build adapter so the reported totals do not depend on how many items are handed back. The table is read in
-        /// one go; the DTE fallback counts all entries in batches that give the UI thread's message loop a turn in between, and
-        /// honours <paramref name="cancellationToken"/> between batches. Runs (and returns) on the UI thread.
+        /// first. Used by the build adapter so the reported totals do not depend on how many items are handed back. Runs (and returns)
+        /// on the UI thread.
         /// </summary>
         internal async Task<ErrorListSummary> ReadSummaryAsync(int maxItems, CancellationToken cancellationToken)
         {
+            var rows = await ReadRowsAsync(new ErrorListFilter(), int.MaxValue, cancellationToken);
+            var errors = rows.Where(row => row.Severity == ErrorSeverity.Error).ToList();
+            var warnings = rows.Where(row => row.Severity == ErrorSeverity.Warning).ToList();
+            return new ErrorListSummary(errors.Count, warnings.Count, TakeErrorsFirst(errors, warnings, maxItems));
+        }
+
+        /// <summary>
+        /// Copies the Error List's rows that pass the filter's severities and project and carry a diagnostic, at most
+        /// <paramref name="limit"/>: the table's (what the grid shows), else DTE's. Only this needs the UI thread, so it runs there in
+        /// short turns with the message loop in between, and returns there.
+        /// </summary>
+        private async Task<List<ErrorListItem>> ReadRowsAsync(ErrorListFilter filter, int limit, CancellationToken cancellationToken)
+        {
             await context.Jtf.SwitchToMainThreadAsync(cancellationToken);
 
-            EnsureErrorListCreated();
+            EnsureErrorListCreated(); ObserveTable();
 
-            return TrySummarizeTable(maxItems) ?? await SummarizeDteAsync(maxItems, cancellationToken);
+            var wanted = filter.Severities == null || filter.Severities.Count == 0 ? null : new HashSet<ErrorSeverity>(filter.Severities);
+            try
+            {
+                var table = (Package.GetGlobalService(typeof(SVsErrorList)) as IErrorList)?.TableControl;
+                if (table != null)
+                {
+                    var rows = new List<ErrorListItem>();
+                    var turn = System.Diagnostics.Stopwatch.StartNew();
+                    // The handles are copied first: the table may change while the message loop runs between two turns.
+                    foreach (var entry in table.Entries.ToList())
+                    {
+                        if (rows.Count >= limit) break;
+                        if (turn.Elapsed >= UiTurn)
+                        {
+                            await PauseAsync(cancellationToken);
+                            turn.Restart();
+                        }
+
+                        var severity = ToSeverity(GetValue<object>(entry, StandardTableKeyNames.ErrorSeverity));
+                        if (wanted != null && !wanted.Contains(severity)) continue;
+
+                        var project = GetValue<string>(entry, StandardTableKeyNames.ProjectName);
+                        if (!string.IsNullOrEmpty(filter.Project) && !string.Equals(project, filter.Project, StringComparison.OrdinalIgnoreCase)) continue;
+
+                        var row = CreateItem(entry, severity, project);
+                        if (HasDiagnostic(row)) rows.Add(row);
+                    }
+
+                    return rows;
+                }
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException))
+            {
+                context.LogUnexpected("Reading the Error List table (falling back to DTE)", ex);
+            }
+
+            return await ReadDteRowsAsync(wanted, filter.Project, limit, cancellationToken);
         }
 
         /// <summary>Creates (without showing) the Error List tool window; its table only fills once the window exists.</summary>
@@ -205,100 +264,6 @@ namespace Pomp.VisualStudio.Adapters
             catch (Exception ex)
             {
                 context.LogUnexpected("Creating the Error List window", ex);
-            }
-        }
-
-        private IReadOnlyList<ErrorListItem>? TryReadTable(ErrorListFilter filter, int maxItems)
-        {
-            ThreadHelper.ThrowIfNotOnUIThread();
-
-            try
-            {
-                if (!(Package.GetGlobalService(typeof(SVsErrorList)) is IErrorList errorList) || errorList.TableControl == null)
-                {
-                    return null;
-                }
-
-                var wanted = filter.Severities == null || filter.Severities.Count == 0 ? null : new HashSet<ErrorSeverity>(filter.Severities);
-                var items = new List<ErrorListItem>();
-
-                foreach (var entry in errorList.TableControl.Entries)
-                {
-                    var severity = ToSeverity(GetValue<object>(entry, StandardTableKeyNames.ErrorSeverity));
-                    if (wanted != null && !wanted.Contains(severity))
-                    {
-                        continue;
-                    }
-
-                    var project = GetValue<string>(entry, StandardTableKeyNames.ProjectName);
-                    if (!string.IsNullOrEmpty(filter.Project) && !string.Equals(project, filter.Project, StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-
-                    var row = CreateItem(entry, severity, project);
-                    if (Included(row, filter)) items.Add(row);
-
-                    if (!filter.OrderByLocation && items.Count >= maxItems)
-                    {
-                        break;
-                    }
-                }
-
-                return filter.OrderByLocation ? Ordered(items, maxItems, filter.WorkspaceRoot) : items;
-            }
-            catch (Exception ex) when (!(ex is OperationCanceledException))
-            {
-                context.LogUnexpected("Reading the Error List table (falling back to DTE)", ex);
-                return null;
-            }
-        }
-
-        private ErrorListSummary? TrySummarizeTable(int maxItems)
-        {
-            ThreadHelper.ThrowIfNotOnUIThread();
-
-            try
-            {
-                if (!(Package.GetGlobalService(typeof(SVsErrorList)) is IErrorList errorList) || errorList.TableControl == null)
-                {
-                    return null;
-                }
-
-                var errors = new List<ErrorListItem>();
-                var warnings = new List<ErrorListItem>();
-                var errorCount = 0;
-                var warningCount = 0;
-
-                foreach (var entry in errorList.TableControl.Entries)
-                {
-                    var severity = ToSeverity(GetValue<object>(entry, StandardTableKeyNames.ErrorSeverity));
-                    var row = CreateItem(entry, severity, GetValue<string>(entry, StandardTableKeyNames.ProjectName));
-                    if (!HasDiagnostic(row)) continue;
-                    if (severity == ErrorSeverity.Error)
-                    {
-                        errorCount++;
-                        if (errors.Count < maxItems)
-                        {
-                            errors.Add(CreateItem(entry, severity, GetValue<string>(entry, StandardTableKeyNames.ProjectName)));
-                        }
-                    }
-                    else if (severity == ErrorSeverity.Warning)
-                    {
-                        warningCount++;
-                        if (warnings.Count < maxItems)
-                        {
-                            warnings.Add(CreateItem(entry, severity, GetValue<string>(entry, StandardTableKeyNames.ProjectName)));
-                        }
-                    }
-                }
-
-                return new ErrorListSummary(errorCount, warningCount, TakeErrorsFirst(errors, warnings, maxItems));
-            }
-            catch (Exception ex) when (!(ex is OperationCanceledException))
-            {
-                context.LogUnexpected("Summarizing the Error List table (falling back to DTE)", ex);
-                return null;
             }
         }
 
@@ -333,109 +298,57 @@ namespace Pomp.VisualStudio.Adapters
             return items;
         }
 
-        private IReadOnlyList<ErrorListItem> ReadDte(ErrorListFilter filter, int maxItems)
-        {
-            ThreadHelper.ThrowIfNotOnUIThread();
-
-            var wanted = filter.Severities == null || filter.Severities.Count == 0 ? null : new HashSet<ErrorSeverity>(filter.Severities);
-            var items = new List<ErrorListItem>();
-            var errorItems = ((DTE2)context.Dte).ToolWindows.ErrorList.ErrorItems;
-            var count = errorItems.Count;
-
-            for (var index = 1; index <= count && (filter.OrderByLocation || items.Count < maxItems); index++)
-            {
-                try
-                {
-                    var item = errorItems.Item(index);
-                    var severity = ToSeverity(item.ErrorLevel);
-                    if (wanted != null && !wanted.Contains(severity))
-                    {
-                        continue;
-                    }
-
-                    var project = item.Project;
-                    if (!string.IsNullOrEmpty(filter.Project) && !string.Equals(project, filter.Project, StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-
-                    var row = CreateDteItem(item, severity, project);
-                    if (Included(row, filter)) items.Add(row);
-                }
-                catch (System.Runtime.InteropServices.COMException)
-                {
-                    // An item that vanished while enumerating is skipped.
-                }
-            }
-
-            return filter.OrderByLocation ? Ordered(items, maxItems, filter.WorkspaceRoot) : items;
-        }
-
-        /// <summary>
-        /// DTE fallback of <see cref="ReadSummaryAsync"/>: the totals cover ALL entries. The COM calls stay on the UI thread, in batches of
-        /// <see cref="DteBatchSize"/> entries; between batches <see cref="PauseBetweenBatchesAsync"/> lets the message loop run.
-        /// </summary>
-        private async Task<ErrorListSummary> SummarizeDteAsync(int maxItems, CancellationToken cancellationToken)
+        /// <summary>The same rows from DTE (which has no error code): one COM call per property, in the same turns on the UI thread.</summary>
+        private async Task<List<ErrorListItem>> ReadDteRowsAsync(HashSet<ErrorSeverity>? wanted, string? project, int limit, CancellationToken cancellationToken)
         {
             await context.Jtf.SwitchToMainThreadAsync(cancellationToken);
 
-            var errors = new List<ErrorListItem>();
-            var warnings = new List<ErrorListItem>();
-            var errorCount = 0;
-            var warningCount = 0;
-
+            var rows = new List<ErrorListItem>();
             var errorItems = ((DTE2)context.Dte).ToolWindows.ErrorList.ErrorItems;
             var count = errorItems.Count;
-            for (var index = 1; index <= count; index++)
+            var turn = System.Diagnostics.Stopwatch.StartNew();
+            for (var index = 1; index <= count && rows.Count < limit; index++)
             {
+                if (turn.Elapsed >= UiTurn)
+                {
+                    await PauseAsync(cancellationToken);
+                    turn.Restart();
+
+                    // The list may have shrunk while the message loop ran; entries that were added meanwhile are not chased.
+                    count = Math.Min(count, errorItems.Count);
+                    if (index > count) break;
+                }
+
                 try
                 {
                     var item = errorItems.Item(index);
                     var severity = ToSeverity(item.ErrorLevel);
-                    if (string.IsNullOrWhiteSpace(item.Description)) continue;
-                    if (severity == ErrorSeverity.Error)
-                    {
-                        errorCount++;
-                        if (errors.Count < maxItems)
-                        {
-                            errors.Add(CreateDteItem(item, severity, item.Project));
-                        }
-                    }
-                    else if (severity == ErrorSeverity.Warning)
-                    {
-                        warningCount++;
-                        if (warnings.Count < maxItems)
-                        {
-                            warnings.Add(CreateDteItem(item, severity, item.Project));
-                        }
-                    }
+                    if (wanted != null && !wanted.Contains(severity)) continue;
+
+                    var itemProject = item.Project;
+                    if (!string.IsNullOrEmpty(project) && !string.Equals(itemProject, project, StringComparison.OrdinalIgnoreCase)) continue;
+
+                    var row = CreateDteItem(item, severity, itemProject);
+                    if (HasDiagnostic(row)) rows.Add(row);
                 }
                 catch (System.Runtime.InteropServices.COMException)
                 {
                     // An item that vanished while enumerating is skipped.
                 }
-
-                if (index % DteBatchSize == 0 && index < count)
-                {
-                    await PauseBetweenBatchesAsync(cancellationToken);
-
-                    // The list may have shrunk while the message loop ran; entries that were added meanwhile are not chased.
-                    count = Math.Min(count, errorItems.Count);
-                }
             }
 
-            return new ErrorListSummary(errorCount, warningCount, TakeErrorsFirst(errors, warnings, maxItems));
+            return rows;
         }
 
         /// <summary>
-        /// Gives the UI thread's message loop a real turn between two batches of COM calls, then continues on the UI thread. Re-posting
-        /// the continuation to the UI thread right away (<c>SwitchToMainThreadAsync(alwaysYield: true)</c>) would be handled ahead of
-        /// pending input again and again, so the thread pool takes a short turn first. Throws when <paramref name="cancellationToken"/> is cancelled.
+        /// Gives the UI thread's message loop a real turn, then continues on the UI thread. Re-posting the continuation to the UI thread
+        /// right away (<c>SwitchToMainThreadAsync(alwaysYield: true)</c>) would be handled ahead of pending input again and again, so
+        /// the thread pool takes a short turn first. Throws when <paramref name="cancellationToken"/> is cancelled.
         /// </summary>
-        private async Task PauseBetweenBatchesAsync(CancellationToken cancellationToken)
+        private async Task PauseAsync(CancellationToken cancellationToken)
         {
             await TaskScheduler.Default;
-            await Task.Delay(DteBatchPause, cancellationToken);
+            await Task.Delay(UiPause, cancellationToken);
             await context.Jtf.SwitchToMainThreadAsync(cancellationToken);
         }
 

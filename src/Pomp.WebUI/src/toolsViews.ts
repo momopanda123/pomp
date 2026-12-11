@@ -11,12 +11,12 @@ export function normalizeToolsView(view: string | undefined): ToolsView {
   return (toolsViews as readonly string[]).includes(id) ? id as ToolsView : mergedViews.get(id) ?? 'conversation';
 }
 
-/** Where a Tools view id opens: a Tools chip, or the Agents tab's Automation view (the project hook definitions moved there with the other event handling). */
-export type ToolsTarget = { tab: 'tools'; view: ToolsView } | { tab: 'agents'; view: 'hooks' };
+/** Where a Tools view id opens: a Tools chip, or the Work tab's Automation view (the project hook definitions moved there with the other automation). */
+export type ToolsTarget = { tab: 'tools'; view: ToolsView } | { tab: 'work'; view: 'automation' };
 
 /** The destination of a current, merged or moved (`hooks`) Tools view id; undefined for any other id, which a caller ignores. */
 export function toolsTarget(view: string | undefined): ToolsTarget | undefined {
   const id = view ?? '';
-  if (id === 'hooks') return { tab: 'agents', view: 'hooks' };
+  if (id === 'hooks') return { tab: 'work', view: 'automation' };
   return (toolsViews as readonly string[]).includes(id) || mergedViews.has(id) ? { tab: 'tools', view: normalizeToolsView(id) } : undefined;
 }

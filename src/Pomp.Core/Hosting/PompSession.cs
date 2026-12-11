@@ -349,7 +349,7 @@ namespace Pomp.Hosting
             };
             _interactiveTerminal = new InteractiveTerminal((command, token) => _bridge.SendCommandAsync(command, TimeSpan.FromSeconds(10), token), environment, _ui, _gate,
                 () => (settings as IInteractiveTerminalSettings)?.EnableInteractiveTerminal == true,
-                () => { lock (_stateLock) { if (_sessionSwitchUncertain) return "Conversation switch is unconfirmed."; } return _composerWorkflow?.CheckApproval(Pomp.Permissions.PermissionKind.ProcessExec); });
+                () => { lock (_stateLock) { if (_sessionSwitchUncertain) return "Conversation switch is unconfirmed."; } return _composerWorkflow?.CheckApproval(Pomp.Permissions.PermissionKind.ProcessExec) ?? AutomationApprovalBlock(); });
             registry.Register(_interactiveTerminal);
             if (_composerWorkflow != null) _interactiveTerminal.StateObserved = _composerWorkflow.ObserveInteractive;
             _backgroundAgents = new BackgroundAgents((command, token) => _bridge.SendCommandAsync(command, TimeSpan.FromSeconds(10), token), environment, _ui);
@@ -360,7 +360,8 @@ namespace Pomp.Hosting
             registry.Register(new KnowledgeProposalTool(this));
             registry.Register(new ManageKnowledgeTool(this));
             _dispatcher = new HostToolDispatcher(registry, _gate, (frame, token) => _bridge.SendFrameAsync(frame, token), _logger);
-            _dispatcher.AdmissionCheck = (invocation, kind) => WorkspaceSwitchBlock() ?? ProjectExecutionPolicy.CheckTool(_workingDirectory, invocation.ToolName, invocation.Arguments) ?? ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, kind) ?? _composerWorkflow?.CheckTool(invocation, kind);
+            _dispatcher.AdmissionCheck = (invocation, kind) => WorkspaceSwitchBlock() ?? ProjectExecutionPolicy.CheckTool(_workingDirectory, invocation.ToolName, invocation.Arguments) ?? ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, kind) ?? _composerWorkflow?.CheckTool(invocation, kind)
+                ?? AutomationToolBlock(invocation.ToolName, kind);
             _dispatcher.OwnerContext = () => EditorSessionContext;
             _contextBuilder = new EditorContextBuilder(adapters, _logger, CurrentEditorContextLimits);
             _vsState = new VsStateWriter(adapters, _logger, _options.AdapterTimeout);
@@ -757,7 +758,8 @@ namespace Pomp.Hosting
             launch.Environment["POMP_VS_VERSION"] = _environment.VsVersion ?? string.Empty;
             launch.Environment["POMP_SOLUTION_ROOT"] = root;
             launch.Environment["POMP_STATE_DIR"] = stateDirectory;
-            if (_questionPolicyInstalled) launch.Environment["POMP_QUESTIONS_FILE"] = ChatQuestionPreference.FilePath(dataDirectory);
+            // An automation run's tab runs unattended: no edit-plan card or question dialog waits for someone who is not there (the guard reads a missing file as OFF).
+            if (_questionPolicyInstalled) launch.Environment["POMP_QUESTIONS_FILE"] = _unattended ? ChatQuestionPreference.UnattendedFilePath(dataDirectory) : ChatQuestionPreference.FilePath(dataDirectory);
             // Isolated members work in copies under this folder; the permission guard accepts exactly those as their working directory.
             if (worktreeBase != null) launch.Environment["POMP_WORKTREE_BASE"] = worktreeBase;
             if (_composerWorkflow != null && composerGuardInstalled) launch.Environment["POMP_COMPOSER_GUARD"] = "1";

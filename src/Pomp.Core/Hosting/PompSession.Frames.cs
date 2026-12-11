@@ -634,9 +634,11 @@ namespace Pomp.Hosting
                 return;
             }
             var origin = _bridge.OriginOf(frame);
+            bool stopRequested;
             lock (_stateLock)
             {
-                if (!_turns.ContainsKey(result.Id!) || (origin != null && (origin.IsClosed || !ReferenceEquals(origin, _epochConnection)))) return;
+                if (!_turns.TryGetValue(result.Id!, out var turn) || (origin != null && (origin.IsClosed || !ReferenceEquals(origin, _epochConnection)))) return;
+                stopRequested = turn.StopRequested;
                 _chatEngineSettled = result.SessionSettled;
                 _awaitingTurnSettlement = !result.SessionSettled;
                 _streamingRevision++;
@@ -651,6 +653,18 @@ namespace Pomp.Hosting
                     Code = result.Error?.HttpStatus is int http ? "http_" + http.ToString(CultureInfo.InvariantCulture) : "provider_error",
                     Message = string.IsNullOrWhiteSpace(result.Error?.Message) ? PompLanguage.Pick("이번 응답 처리가 실패했어요.", "The turn failed.") : result.Error!.Message,
                     Retryable = result.Error?.Retryable ?? false,
+                };
+            }
+            else if (status == "aborted" && !stopRequested)
+            {
+                // POMP sent no abort for this turn: omp stopped it by itself. Say so instead of showing it as the user's Stop.
+                var reason = result.Error?.Message;
+                _logger.Warn("omp ended prompt " + result.Id + " as aborted although POMP did not stop it" + (string.IsNullOrWhiteSpace(reason) ? "." : ": " + reason));
+                error = new UiErrorInfo
+                {
+                    Code = "engine_aborted",
+                    Message = string.IsNullOrWhiteSpace(reason) ? PompLanguage.Pick("POMP에서 중지하지 않았는데 엔진이 응답을 중단했어요.", "The engine stopped the response although POMP did not stop it.") : reason!,
+                    Retryable = false,
                 };
             }
 
@@ -1548,7 +1562,7 @@ namespace Pomp.Hosting
         }
 
         private string? ApprovalBlock(PermissionKind kind) =>
-            WorkspaceSwitchBlock() ?? Pomp.Features.ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, kind) ?? _composerWorkflow?.CheckApproval(kind);
+            WorkspaceSwitchBlock() ?? Pomp.Features.ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, kind) ?? _composerWorkflow?.CheckApproval(kind) ?? AutomationApprovalBlock();
 
         /// <summary>omp's tool-approval prompt: ask the gate (which may answer from its rules) and reply Approve/Deny.</summary>
         private async Task HandleApprovalAsync(ExtensionUiRequestFrame request, PermissionRequest permission, Pomp.Bridge.OmpConnection? origin)
@@ -1759,6 +1773,8 @@ namespace Pomp.Hosting
             public string? SubmittedText { get; set; }
             public Dictionary<string, string>? SubmittedSteers { get; set; }
             public bool ScopedAbort { get; set; }
+            /// <summary>POMP sent omp an abort while this turn was open (Stop, a message's cancel, a plan's stop).</summary>
+            public bool StopRequested { get; set; }
             public readonly Dictionary<string, JObject> BubbleEnds = new Dictionary<string, JObject>(StringComparer.Ordinal);
             public Pomp.Features.AgentRunHistory? History { get; set; }
             public string? RunId { get; set; }

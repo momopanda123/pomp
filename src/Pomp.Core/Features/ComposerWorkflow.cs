@@ -239,6 +239,32 @@ namespace Pomp.Features
             paused = discovery = applied = verified = false; proposal = "";
             message = PompLanguage.Pick("저장된 워크플로에서 시작했어요.", "Started from a saved workflow.");
         }
+        /// <summary>
+        /// An automation run starts a saved workflow in the new conversation tab it opened (that tab's own journal): like a start from the
+        /// page, without the page's anchors. The chat message that continues it follows; this step issues no model request.
+        /// </summary>
+        internal async Task StartForAutomationAsync(string text, IReadOnlyList<string> steps, CancellationToken token)
+        {
+            var workspace = await environment.GetWorkspaceRootAsync(token).ConfigureAwait(false);
+            lock (gate)
+            {
+                LoadLocked(workspace);
+                var list = new JArray(steps);
+                if (string.IsNullOrWhiteSpace(text) || text.Length > 16000 || !ValidPlan(list)) throw new ArgumentException(PompLanguage.Pick("워크플로 내용이 올바르지 않아요.", "The workflow is invalid."));
+                if (Active) throw new InvalidOperationException(PompLanguage.Pick("이미 진행 중인 워크플로가 있어요.", "A workflow is already active."));
+                if (runtimeGuardRequired && !runtimeGuardEnabled) throw new InvalidOperationException(PompLanguage.Pick("POMP Workflow에 필요한 구성 요소가 로드되지 않았어요.", "A component POMP Workflow needs is not loaded."));
+                if (foregroundBusy() || unfinished() || activeCalls() > 0) throw new InvalidOperationException(PompLanguage.Pick("대화가 작업 중이에요.", "The conversation is busy."));
+                var editor = currentSession();
+                if (string.IsNullOrWhiteSpace(editor)) throw new InvalidOperationException(PompLanguage.Pick("연결된 대화가 없어요.", "No conversation is connected."));
+                id = Guid.NewGuid().ToString("N"); revision = 1; task = text; session = editor;
+                plan = list; outcomes = new JArray(); observedCalls.Clear(); pendingJobs.Clear(); executionCalls.Clear();
+                phase = list.Count > 0 ? "discovery" : "planning";
+                paused = discovery = applied = verified = false; proposal = "";
+                message = PompLanguage.Pick("자동화에서 시작했어요.", "Started by an automation.");
+                if (!SaveLocked()) throw new InvalidOperationException(message);
+            }
+            Publish();
+        }
         public async Task HandleAsync(JObject args, CancellationToken token)
         {
             string? controlError = null;

@@ -18,7 +18,12 @@ namespace Pomp.Hosting
     {
         private volatile bool _questionPolicyInstalled;
         private bool _questionPolicyFailed;
-        private bool QuestionsEnabled => _questionPolicyInstalled && _bridge.State == BridgeState.Running && ChatQuestionPreference.Enabled(_environment.DataDirectory);
+        /// <summary>An automation run's tab (set before its engine starts): Q&amp;A stays off there, whatever the shared preference says.</summary>
+        private volatile bool _unattended;
+        private bool QuestionsEnabled => !_unattended && _questionPolicyInstalled && _bridge.State == BridgeState.Running && ChatQuestionPreference.Enabled(_environment.DataDirectory);
+
+        /// <summary>Marks this conversation as an automation run's, before its engine starts: its engine gets no Q&amp;A edit-plan card or question dialogs.</summary>
+        internal void PrepareUnattended() => _unattended = true;
 
         private IReadOnlyList<string> ConfigureQuestionPolicy(IReadOnlyList<string> extensions, string directory)
         {

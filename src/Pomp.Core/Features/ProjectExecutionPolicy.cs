@@ -114,12 +114,23 @@ namespace Pomp.Features
             var text=value.Trim();
             return text.Length>=2&&(text[0]=='"'||text[0]=='\'')&&text[text.Length-1]==text[0]?text.Substring(1,text.Length-2):text;
         }
-        /// <summary>Every path a textual edit payload names (hashline headers and <c>MV</c>, apply_patch file and <c>Move to</c> headers). The same reading as the engine guard's (Pomp.OmpExtension lib/tool-targets.ts).</summary>
-        private static void CollectPatchPaths(string text,Action<string?> add)
+        /// <summary>Every path a textual edit names: sloppy file sections, hashline edits and moves, or apply_patch headers. Mirrors the engine guard (Pomp.OmpExtension lib/tool-targets.ts).</summary>
+        private static void CollectPatchPaths(string text,Action<string?> add,Action<string?> addLiteral)
         {
             if(text.Length>0&&text[0]=='\uFEFF')text=text.Substring(1);
+            var sloppy=text.TrimStart().StartsWith("@@:",StringComparison.Ordinal);
             foreach(var rawLine in text.Split('\n'))
             {
+                if(sloppy)
+                {
+                    // Only column-zero, unescaped @@:open rows are headers. Everything else can be literal source.
+                    if(rawLine.StartsWith("@@:open ",StringComparison.Ordinal))
+                    {
+                        var target=rawLine.Substring(8).Trim();
+                        if(target.Length>0)addLiteral(target[0]=='"'?Newtonsoft.Json.JsonConvert.DeserializeObject<string>(target):target);
+                    }
+                    continue;
+                }
                 var line=(rawLine.EndsWith("\r",StringComparison.Ordinal)?rawLine.Substring(0,rawLine.Length-1):rawLine).TrimEnd();
                 if(line.StartsWith("[",StringComparison.Ordinal)&&line.EndsWith("]",StringComparison.Ordinal)){add(Unquote(HashlineTag.Replace(line.Substring(1,line.Length-2).Trim(),string.Empty)));continue;}
                 var lead=line.TrimStart();
@@ -145,19 +156,22 @@ namespace Pomp.Features
                 return;
             }
             if(tool!="edit"&&tool!="apply_patch")return;
-            void Add(string? value)
+            void AddLiteral(string? value)
             {
                 // Past the limit the rule is refused anyway (PathsMatch), so nothing more needs collecting.
-                if(value==null||targets.Count>100)return;
+                if(!string.IsNullOrEmpty(value)&&targets.Count<=100&&!targets.Contains(value!))targets.Add(value!);
+            }
+            void Add(string? value)
+            {
+                if(value==null)return;
                 var text=value.Trim();
                 var header=Regex.Match(text,@"\A\[(.+)#[0-9a-fA-F]{4}\]\z");
-                if(header.Success)text=Unquote(header.Groups[1].Value);
-                if(text.Length>0&&!targets.Contains(text))targets.Add(text);
+                AddLiteral(header.Success?Unquote(header.Groups[1].Value):text);
             }
             foreach(var key in new[]{"path","_path"})if(args[key]?.Type==JTokenType.String)Add((string?)args[key]);
             if(args["paths"] is JArray paths)foreach(var value in paths)if(value.Type==JTokenType.String)Add((string?)value);
             if(args["edits"] is JArray edits)foreach(var edit in edits)if(edit is JObject item&&item["rename"]?.Type==JTokenType.String)Add((string?)item["rename"]);
-            foreach(var key in new[]{"input","_input"})if(args[key]?.Type==JTokenType.String)CollectPatchPaths((string)args[key]!,Add);
+            foreach(var key in new[]{"input","_input"})if(args[key]?.Type==JTokenType.String)CollectPatchPaths((string)args[key]!,Add,AddLiteral);
         }
         private static bool PathsMatch(string root,JArray folders,string tool,JObject args,bool deny)
         {

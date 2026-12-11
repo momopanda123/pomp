@@ -5,6 +5,7 @@ import { useFindReveal } from '../findReveal';
 import type { QuestionExchange } from '../questionExchange';
 import type { ToolItem } from '../state';
 import { Icon } from './Icon';
+import { RichOptionText } from './RichOptionText';
 
 /** Taller than this, the questions and answers fold to this height behind a "Show more" toggle. */
 const FOLD_PX = 200;
@@ -67,7 +68,7 @@ export const QuestionCard = memo(function QuestionCard({ item, exchange }: { ite
                         {row.options.map((option, at) => (
                           <li key={at} className={option.chosen ? 'chosen' : undefined} data-testid={option.chosen ? 'question-chosen' : undefined}>
                             <span className="qa-mark">{option.chosen ? <Icon name="check" size={12} /> : '·'}</span>
-                            <span>{option.text}</span>
+                            <RichOptionText text={option.text} />
                           </li>
                         ))}
                       </ul>

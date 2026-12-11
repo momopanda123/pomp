@@ -50,7 +50,7 @@ const ItemView = memo(function ItemView({ item, teamId, canRetry, onRetry, onCon
     case 'request':
       return <RequestRecord item={item} />;
     case 'aborted':
-      return <AbortedNote onContinue={onContinue && (() => onContinue(item.promptId))} disabled={!canRetry} />;
+      return <AbortedNote byEngine={item.byEngine} onContinue={onContinue && (() => onContinue(item.promptId))} disabled={!canRetry} />;
     case 'sessionReset':
       return <SessionResetNote item={item} />;
     case 'advisor':

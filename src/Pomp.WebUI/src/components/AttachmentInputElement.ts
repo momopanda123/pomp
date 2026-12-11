@@ -108,7 +108,7 @@ class EditorText {
 }
 
 function sameAttachment(a: Attachment, b: Attachment): boolean {
-  return 'file' in a ? 'file' in b && a.file.path === b.file.path && a.file.fullPath === b.file.fullPath
+  return 'file' in a ? 'file' in b && a.file.path === b.file.path && a.file.fullPath === b.file.fullPath && a.mention === b.mention
     : 'pasteId' in b && a.pasteId === b.pasteId;
 }
 
@@ -173,7 +173,7 @@ export class AttachmentInputElement extends BrowserElement {
       const chip = event.target.closest<HTMLElement>(chipSelector);
       if (down?.dragged) return;
       if (event.detail === 1 && down?.hadRange && !event.target.closest('button')) {
-        this.placeCaretAtClick(event, chip);
+        this.placeCaretAt(event, chip);
         return;
       }
       if (!chip || (event.detail && down?.chip !== chip)) return;
@@ -236,7 +236,8 @@ export class AttachmentInputElement extends BrowserElement {
     });
   }
 
-  private placeCaretAtClick(event: MouseEvent, chip: Element | null) {
+  /** A caret at a viewport point: the click that ends a selection, or the place files were dropped. On a chip it is the nearer of its two sides. */
+  placeCaretAt(event: { clientX: number; clientY: number }, chip: Element | null = null) {
     const doc = this.ownerDocument;
     const hit = chip ? doc.createRange() : doc.caretRangeFromPoint(event.clientX, event.clientY);
     if (!hit) return;
@@ -308,7 +309,7 @@ export class AttachmentInputElement extends BrowserElement {
       if (i < start) continue;
       if (i >= end) break;
       const span = this.attachments.get(element.dataset.attachmentKey!);
-      chunks.push(value.slice(at, i), span && 'file' in span ? span.file.path : ''); at = i + 1;
+      chunks.push(value.slice(at, i), span && 'file' in span ? span.mention ?? span.file.path : ''); at = i + 1;
     }
     chunks.push(value.slice(at, end));
     event.preventDefault(); event.clipboardData.setData('text/plain', chunks.join(''));
@@ -367,7 +368,9 @@ export class AttachmentInputElement extends BrowserElement {
     this.keys.set(identity, key);
     node.dataset.attachmentKey = key; this.attachments.set(key, span);
     const t = translations[localeFromHost(doc.documentElement.lang)];
-    const name = 'file' in span ? plainControls(referenceBasename(span.file.path)) : t('composer.filesLoading');
+    // A symbol chosen from the `@` list names its line (`@path#L12`): the chip says so too.
+    const line = 'file' in span ? /#L(\d+)$/u.exec(span.mention ?? '')?.[1] : undefined;
+    const name = 'file' in span ? plainControls(referenceBasename(span.file.path)) + (line ? `:${line}` : '') : t('composer.filesLoading');
     node.title = 'file' in span ? plainControls(span.file.fullPath) : name;
     const label = doc.createElement('span'); label.className = 'editor-context-name'; label.textContent = name;
     const remove = doc.createElement('button'); remove.type = 'button'; remove.textContent = '×';

@@ -1,5 +1,6 @@
 import { memo, useContext, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { parseSentCaseFeedback, sentCaseFeedbackText } from '../caseFeedbackMessage';
+import { rememberCopiedMessage } from '../copiedMessage';
 import { splitUserReferences } from '../inlineFileReferences';
 import { clip, copyText } from '../format';
 import { useT, type MessageKey } from '../i18n';
@@ -122,6 +123,8 @@ export const UserMessage = memo(function UserMessage({ item, teamChat }: { item:
   const bubbleRef = useRef<HTMLDivElement>(null);
   // Host-authored routing briefs stay collapsed; text outside their comments is unchanged.
   const teamMatch = teamBriefMatch(item.text);
+  // What "Copy message" puts on the clipboard: readable text. Pasted into the message input it comes back as the message itself, with
+  // its chips and attached files (copiedMessage).
   const copyBody = (): string => {
     const readable = (text: string): string => {
       const feedback = parseSentCaseFeedback(text);
@@ -129,8 +132,13 @@ export const UserMessage = memo(function UserMessage({ item, teamChat }: { item:
         ? part : 'startLine' in part ? `${part.path}:${part.startLine}–${part.endLine}\n${part.text}` : part.fullPath).join('');
     };
     // A routing brief is the host's text, not the user's: "Copy message" copies what the user wrote around it (everything when that is nothing).
-    const written = teamMatch ? [item.text.slice(0, teamMatch.index), item.text.slice(teamMatch.index + teamMatch[0].length)].map(part => part.trim()).filter(Boolean).map(readable).join('\n\n') : '';
-    return written || readable(item.text);
+    const own = teamMatch ? [item.text.slice(0, teamMatch.index), item.text.slice(teamMatch.index + teamMatch[0].length)].map(part => part.trim()).filter(Boolean) : [item.text];
+    const plain = own.map(readable).join('\n\n') || readable(item.text);
+    const text = own.join('\n\n'), attachments = item.attachments ?? [], requestFiles = item.requestFiles ?? [];
+    // Only the user's own draft is remembered (not a brief alone, not the host's wording of case comments), and only when the text leaves something out.
+    rememberCopiedMessage(own.length > 0 && !own.some(part => parseSentCaseFeedback(part)) && (attachments.length > 0 || requestFiles.length > 0 || text !== plain)
+      ? { plain, text, attachments, requestFiles } : undefined);
+    return plain;
   };
   const messageMenu = (): ContextMenuItem[] => {
     const root = bubbleRef.current;
@@ -361,12 +369,12 @@ export const SessionResetNote = memo(function SessionResetNote(_props: { item: S
   );
 });
 
-export const AbortedNote = memo(function AbortedNote({ onContinue, disabled }: { onContinue?: () => void; disabled: boolean }) {
+export const AbortedNote = memo(function AbortedNote({ byEngine, onContinue, disabled }: { byEngine?: boolean; onContinue?: () => void; disabled: boolean }) {
   const t = useT();
   return (
-    <div className="notice aborted" role="status">
+    <div className="notice aborted" role="status" data-testid={byEngine ? 'aborted-by-engine' : undefined}>
       <Icon name="stop" size={11} />
-      <span className="notice-text">{t('msg.aborted')}</span>
+      <span className="notice-text">{t(byEngine ? 'msg.abortedByEngine' : 'msg.aborted')}</span>
       {onContinue && <button type="button" className="btn small" data-testid="continue-stopped" disabled={disabled} onClick={onContinue}><Icon name="play" size={12} />{t('msg.continueStopped')}</button>}
     </div>
   );

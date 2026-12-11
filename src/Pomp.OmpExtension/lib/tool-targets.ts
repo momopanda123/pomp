@@ -5,9 +5,9 @@
  * `write`, `ast_edit`, and the mutating `lsp` actions. omp has no separate delete/move tools.
  *
  * `edit` input shapes by edit mode:
- *   hashline    { input: "[PATH#TAG]\nPUT ...\nMV DEST\n[PATH2#TAG]\nREM" }   (default)
+ *   sloppy      { input: "@@:open p\n@@:find\nold\n@@:rep\nnew" } (default)
+ *   hashline    { input: "[PATH#TAG]\nPUT ...\nMV DEST\n[PATH2#TAG]\nREM" }
  *   apply_patch { input: "*** Begin Patch\n*** Update File: p\n*** Move to: q\n..." }
- *   sloppy      { input: "*** Edit File: p [all]\n*** Find\n...\n*** Replace\n..." }
  *   patch       { path, edits: [{ op, rename?, diff? }] }
  *   replace     { path, old_string, new_string }
  * For hashline, omp also adds derived `path` / `paths` fields to the event input.
@@ -42,10 +42,19 @@ function unwrapReadHeader(value: string): string {
 	return match ? unquote(match[1]) : text;
 }
 
-/** Collects every path named by a textual edit payload (hashline or apply_patch syntax). */
-function collectPatchPaths(text: string, add: (path: string) => void): void {
+/** Sloppy names exact files; older patch modes also accept a copied read header in place of a path. */
+function collectPatchPaths(text: string, add: (path: string) => void, addLiteral: (path: string) => void): void {
 	const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+	const sloppy = /^[\s\u0085]*@@:/.test(body);
 	for (const rawLine of body.split("\n")) {
+		if (sloppy) {
+			// Only column-zero, unescaped @@:open rows are headers. Everything else can be literal source.
+			if (rawLine.startsWith("@@:open ")) {
+				const target = rawLine.slice(8).replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+				if (target) addLiteral(target.startsWith('"') ? JSON.parse(target) : target);
+			}
+			continue;
+		}
 		// omp's own parser ignores trailing blanks on a header row and blanks around `MV`, so this one does too.
 		const line = rawLine.replace(/\r$/, "").trimEnd();
 		if (line.startsWith("[") && line.endsWith("]")) {
@@ -88,7 +97,7 @@ function editTargets(input: Record<string, unknown>): string[] {
 	}
 	for (const key of ["input", "_input"]) {
 		const payload = input[key];
-		if (typeof payload === "string") collectPatchPaths(payload, add);
+		if (typeof payload === "string") collectPatchPaths(payload, add, path => files.add(path));
 	}
 	return [...files];
 }

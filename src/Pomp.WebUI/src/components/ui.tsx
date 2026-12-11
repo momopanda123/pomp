@@ -5,11 +5,11 @@ import '../styles/ui.css';
 
 /** Shared page controls: switches, badges, tables, paging, search and form fields look the same on every tab. */
 
-export function Switch({ checked, onChange, disabled = false, label, showLabel = true, testId }: {
-  checked: boolean; onChange: (next: boolean) => void; disabled?: boolean; label: string; showLabel?: boolean; testId?: string;
+export function Switch({ checked, onChange, disabled = false, label, showLabel = true, testId, title }: {
+  checked: boolean; onChange: (next: boolean) => void; disabled?: boolean; label: string; showLabel?: boolean; testId?: string; title?: string;
 }) {
   return <button type="button" role="switch" className="ui-switch" aria-checked={checked} aria-label={showLabel ? undefined : label} disabled={disabled}
-    data-testid={testId} onClick={() => onChange(!checked)}>
+    title={title} data-testid={testId} onClick={() => onChange(!checked)}>
     {showLabel && <span className="ui-switch-label">{label}</span>}<span className="ui-switch-track" aria-hidden="true"><span className="ui-switch-thumb" /></span>
   </button>;
 }

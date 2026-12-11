@@ -529,16 +529,21 @@ namespace Pomp.VisualStudio.Commands
         }
 
         /// <summary>
-        /// Files dragged onto the chat page go into the context basket. No paths means a Solution Explorer drag (the page
-        /// cannot read Visual Studio's project-item formats): the dragged items are Solution Explorer's selection, taken only while Solution
-        /// Explorer is the active window, where the drag started.
+        /// The files of a drag onto the chat page. No paths means a Solution Explorer drag (the page cannot read Visual Studio's
+        /// project-item formats): the dragged items are Solution Explorer's selection, taken only while Solution Explorer is the active
+        /// window, where the drag started.
         /// </summary>
+        public async Task<List<ComposerPrefillFile>> DroppedFilesAsync(IReadOnlyList<string> paths)
+        {
+            if (paths.Count == 0) paths = await SolutionExplorerSelectionAsync();
+            return paths.Count == 0 ? new List<ComposerPrefillFile>() : await ComposerFiles.ResolveAsync(services.Environment, paths, null, package.DisposalToken);
+        }
+
+        /// <summary>Files dragged onto the chat page, outside the message input, go into the context basket.</summary>
         public async Task DropIntoBasketAsync(IReadOnlyList<string> paths)
         {
             var chat = SelectedChat();
-            if (paths.Count == 0) paths = await SolutionExplorerSelectionAsync();
-            if (paths.Count == 0) return;
-            var files = await ComposerFiles.ResolveAsync(services.Environment, paths, null, package.DisposalToken);
+            var files = await DroppedFilesAsync(paths);
             if (files.Count > 0) chat.Session.PrefillComposer(new ComposerPrefillPayload { SessionId = chat.Id, Files = files });
         }
 

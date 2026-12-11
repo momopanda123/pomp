@@ -1,4 +1,4 @@
-/* Agents › Automation: one rule list and one run history. Colors come from the theme variables. */
+/* Work › Automation: one rule list and one run history. Colors come from the theme variables. */
 .automation { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .automation-list-wrap { container-type: inline-size; min-width: 0; }
 .automation-list .ui-cell > strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
@@ -12,7 +12,7 @@
 /* The run history follows the list: in a narrow pane the time moves under the rule name and its column goes away, so the name keeps its width. */
 .automation-when { display: none; }
 @container (max-width: 400px) {
-  .automation-log { grid-template-columns: 2px minmax(0, 1fr) 84px 0px; }
+  .automation-log { grid-template-columns: 2px minmax(0, 1fr) 84px 30px 0px; }
   .automation-log .automation-col, .automation-log .ui-cell:has(> .automation-col) { display: none; }
   .automation-log .ui-tr > .ui-cell:nth-child(2) { grid-column-start: 2; }
   .automation-log .automation-when { display: inline; }
@@ -24,3 +24,10 @@
 .automation-fieldset { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .automation-form .ui-seg { align-self: flex-start; }
 .automation-form textarea.ui-mono { font-size: 12px; }
+/* Short notes under the schedule fields (cron syntax, when schedules run). */
+.automation-hint { margin: 0; color: var(--pomp-muted-fg); font-size: 11px; line-height: 1.4; }
+/* A rule past its end date: a badge on its own line under the name. */
+.automation-ended { display: flex; margin-top: 3px; }
+/* 실행 안전 of prompt and workflow rules: access, limits and notify, set apart from what the rule runs. */
+.automation-safety { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--pomp-border); }
+.automation-section-title { font-size: 12px; font-weight: 600; }

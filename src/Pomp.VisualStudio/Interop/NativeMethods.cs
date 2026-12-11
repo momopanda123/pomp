@@ -296,5 +296,20 @@ namespace Pomp.VisualStudio.Interop
             var window = WindowFromPoint(point);
             return window != IntPtr.Zero && GetAncestor(window, 2) == topLevel; // GA_ROOT
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LastInputInfo { public uint Size; public uint Time; }
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetLastInputInfo(ref LastInputInfo info);
+
+        /// <summary>How long ago the user last pressed a key or used the mouse, in any application (long when it cannot be read).</summary>
+        internal static TimeSpan SinceLastInput()
+        {
+            var info = new LastInputInfo { Size = (uint)Marshal.SizeOf(typeof(LastInputInfo)) };
+            if (!GetLastInputInfo(ref info)) return TimeSpan.MaxValue;
+            return TimeSpan.FromMilliseconds(unchecked((uint)Environment.TickCount - info.Time));
+        }
     }
 }

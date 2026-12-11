@@ -15,6 +15,9 @@ namespace Pomp.Features
 
         public static string FilePath(string directory) => Path.Combine(directory, "questions.enabled");
 
+        /// <summary>The preference of an automation run's engine: never written, and the guard reads a missing file as OFF.</summary>
+        internal static string UnattendedFilePath(string directory) => Path.Combine(directory, "questions.unattended");
+
         // Create once, atomically, even when two Visual Studio instances start together. Never replace an existing choice.
         public static void Initialize(string directory, bool enabled)
         {

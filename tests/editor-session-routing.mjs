@@ -58,8 +58,21 @@ try {
     }
     await page.evaluate(() => window.editorFixture.info('New'));
     await page.waitForSelector('.partner-tab[data-session-id="New"] [aria-selected="true"]');
+    const input = 'textarea[data-testid="composer-input"]';
+    const ime = !duringSwitch && !team ? await page.createCDPSession() : undefined;
+    if (ime) {
+      await page.waitForSelector(`${input}:enabled`);
+      await page.type(input, 'draft: ');
+      await ime.send('Input.imeSetComposition', { text: 'ㅎ', selectionStart: 1, selectionEnd: 1 });
+    }
     if (!duringSwitch) await page.evaluate(text => window.editorFixture.ask('New', text), question);
     await page.waitForFunction(() => window.editorFixture.sent.some(m => m.type === 'chat/send'), { timeout: 6000 });
+    if (ime) {
+      // The editor sent a separate request. The IME must still own the same preedit range, not just show the old text.
+      await ime.send('Input.imeSetComposition', { text: '한', selectionStart: 1, selectionEnd: 1 });
+      assert.deepEqual(await page.$eval(input, el => [el === document.activeElement, el.value]), [true, 'draft: 한']);
+      await ime.send('Input.insertText', { text: '한' }); await ime.detach();
+    }
     // A late post from the old session must neither queue behind the new request nor reselect the old tab.
     await page.evaluate(() => {
       const host = window.editorFixture;

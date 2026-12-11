@@ -47,6 +47,7 @@ namespace Pomp.Hosting
             var origin = _bridge.OriginOf(frame);
             lock (_stateLock) if (origin != null && (origin.IsClosed || !ReferenceEquals(origin, _epochConnection))) return;
             Interlocked.Add(ref _usageTokens, tokens);
+            CheckAutomationBudget();
         }
 
         // The card the model asked for (request_goal_run), kept so a page that reloads still shows it; cleared by the user's answer.

@@ -1,5 +1,5 @@
 diff --git a/crates/natives/src/desktop/win32/input.rs b/crates/natives/src/desktop/win32/input.rs
-index 5f6f5885bf..13857452b7 100644
+index 5f6f588..1385745 100644
 --- a/crates/natives/src/desktop/win32/input.rs
 +++ b/crates/natives/src/desktop/win32/input.rs
 @@ -1024,6 +1024,7 @@ mod foreground {
@@ -64,7 +64,7 @@ index 5f6f5885bf..13857452b7 100644
  				called.set(true);
  				Ok(())
 diff --git a/crates/natives/src/desktop/win32/window.rs b/crates/natives/src/desktop/win32/window.rs
-index 1a7912a550..b5bc2c2000 100644
+index 1a7912a..b5bc2c2 100644
 --- a/crates/natives/src/desktop/win32/window.rs
 +++ b/crates/natives/src/desktop/win32/window.rs
 @@ -31,7 +31,9 @@ use windows_sys::{
@@ -119,7 +119,7 @@ index 1a7912a550..b5bc2c2000 100644
  		Ok(GetForegroundWindow() == target)
  	}
 diff --git a/packages/ai/src/auth-gateway/server.ts b/packages/ai/src/auth-gateway/server.ts
-index 61033a70d5..9100b097b4 100644
+index 61033a7..9100b09 100644
 --- a/packages/ai/src/auth-gateway/server.ts
 +++ b/packages/ai/src/auth-gateway/server.ts
 @@ -820,6 +820,11 @@ interface ModelListRow {
@@ -143,7 +143,7 @@ index 61033a70d5..9100b097b4 100644
  		if (modelKind(model) !== "chat") row.kind = modelKind(model);
  		if (model.contextWindow != null) row.context_length = model.contextWindow;
 diff --git a/packages/ai/test/auth-gateway-model-list.test.ts b/packages/ai/test/auth-gateway-model-list.test.ts
-index 5b84bd9e78..b3d7e8cfca 100644
+index 5b84bd9..b3d7e8c 100644
 --- a/packages/ai/test/auth-gateway-model-list.test.ts
 +++ b/packages/ai/test/auth-gateway-model-list.test.ts
 @@ -2,13 +2,15 @@ import { expect, test } from "bun:test";
@@ -179,7 +179,7 @@ index 5b84bd9e78..b3d7e8cfca 100644
 -	expect(await response.json()).toEqual({ object: "list", data: [row("anthropic"), row("devin")] });
  });
 diff --git a/packages/catalog/src/compat/rules/auth/antigravity-cli.kdl b/packages/catalog/src/compat/rules/auth/antigravity-cli.kdl
-index 735e6db0c3..aadfbc299c 100644
+index 735e6db..aadfbc2 100644
 --- a/packages/catalog/src/compat/rules/auth/antigravity-cli.kdl
 +++ b/packages/catalog/src/compat/rules/auth/antigravity-cli.kdl
 @@ -7,6 +7,7 @@ auth "antigravity-cli" {
@@ -191,10 +191,10 @@ index 735e6db0c3..aadfbc299c 100644
  	api-key-format "structured"
  }
 diff --git a/packages/coding-agent/src/edit/index.ts b/packages/coding-agent/src/edit/index.ts
-index d757ad3f98..9d16bbcda3 100644
+index b570ec6..3bbf6f6 100644
 --- a/packages/coding-agent/src/edit/index.ts
 +++ b/packages/coding-agent/src/edit/index.ts
-@@ -1232,6 +1232,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
+@@ -1233,6 +1233,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
  				after,
  			});
  		};
@@ -203,7 +203,7 @@ index d757ad3f98..9d16bbcda3 100644
  			await deleteFileWithFallback(request.path, Bun.file(request.path));
  			journal(request.path, null);
 diff --git a/packages/coding-agent/src/eval/preludes.ts b/packages/coding-agent/src/eval/preludes.ts
-index 6e65ddee9f..f80ab0a18a 100644
+index 3b37b4f..bd6a8d3 100644
 --- a/packages/coding-agent/src/eval/preludes.ts
 +++ b/packages/coding-agent/src/eval/preludes.ts
 @@ -9,6 +9,7 @@ import {
@@ -214,7 +214,7 @@ index 6e65ddee9f..f80ab0a18a 100644
  
  /** Host context supplied when an eval prelude calls back out of its language VM. */
  export interface EvalPreludeContext {
-@@ -213,6 +214,7 @@ async function approvePreludeInvocation(
+@@ -222,6 +223,7 @@ async function approvePreludeInvocation(
  		requestApproval(ui, subject, parameters, {
  			reason: resolved.reason,
  			signal: context.signal,
@@ -223,7 +223,7 @@ index 6e65ddee9f..f80ab0a18a 100644
  				? {
  						broker,
 diff --git a/packages/coding-agent/src/irc/bus.ts b/packages/coding-agent/src/irc/bus.ts
-index 82171c9c01..3e71fdbf75 100644
+index 82171c9..3e71fdb 100644
 --- a/packages/coding-agent/src/irc/bus.ts
 +++ b/packages/coding-agent/src/irc/bus.ts
 @@ -180,6 +180,40 @@ export class IrcBus implements IrcBusApi {
@@ -286,7 +286,7 @@ index 82171c9c01..3e71fdbf75 100644
  		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
  		this.#enqueue(message);
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
-index b90a70f9cd..8329590361 100644
+index b90a70f..8329590 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 @@ -81,6 +81,7 @@ import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins
@@ -365,7 +365,7 @@ index b90a70f9cd..8329590361 100644
  
  		input(
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
-index a8037fa37f..95da23d1aa 100644
+index a8037fa..95da23d 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
 @@ -849,6 +849,7 @@ export type RpcExtensionUIRequest =
@@ -394,7 +394,7 @@ index a8037fa37f..95da23d1aa 100644
  			type: "extension_ui_request";
  			id: string;
 diff --git a/packages/coding-agent/src/modes/rpc/wire/frames.ts b/packages/coding-agent/src/modes/rpc/wire/frames.ts
-index 46750cb32f..9fe43d4196 100644
+index 46750cb..9fe43d4 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/frames.ts
 +++ b/packages/coding-agent/src/modes/rpc/wire/frames.ts
 @@ -153,6 +153,7 @@ export const frameDefs = {
@@ -428,7 +428,7 @@ index 46750cb32f..9fe43d4196 100644
  	InputUiRequest: {
  		type: UI,
 diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
-index 3f5b68c3f3..0b983bd534 100644
+index 3f5b68c..0b983bd 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
 +++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
 @@ -1382,6 +1382,8 @@ export interface RpcFrameErrorEvent {
@@ -459,7 +459,7 @@ index 3f5b68c3f3..0b983bd534 100644
  
  export interface InputUiRequest {
 diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
-index 38db00c4d1..9ddacf32d8 100644
+index 38db00c..9ddacf3 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
 +++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
 @@ -5486,6 +5486,13 @@
@@ -499,7 +499,7 @@ index 38db00c4d1..9ddacf32d8 100644
  			},
  			"required": [
 diff --git a/packages/coding-agent/src/sdk.ts b/packages/coding-agent/src/sdk.ts
-index 039d41aa90..4d00b4b7f6 100644
+index 75ef978..abbea4d 100644
 --- a/packages/coding-agent/src/sdk.ts
 +++ b/packages/coding-agent/src/sdk.ts
 @@ -18,6 +18,7 @@ import {
@@ -614,10 +614,10 @@ index 039d41aa90..4d00b4b7f6 100644
  			// commands, rebuild the prompt, and notify command pickers (TUI/RPC/ACP).
  			// `disabledProviders` gates provider sources.
 diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
-index 6cb4738fed..f665685e1d 100644
+index d7bd104..2bc51ee 100644
 --- a/packages/coding-agent/src/session/agent-session.ts
 +++ b/packages/coding-agent/src/session/agent-session.ts
-@@ -4109,6 +4109,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -4135,6 +4135,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  		this.#toolChoiceQueue.clearPendingInvokers();
  	}
  
@@ -630,7 +630,7 @@ index 6cb4738fed..f665685e1d 100644
  	 * Force the next model call to target a specific active tool, then terminate
  	 * the agent loop. Pushes a two-step sequence [forced, "none"] so the model
 diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
-index ab9c76a726..3c9ad5acea 100644
+index 729157e..12c55db 100644
 --- a/packages/coding-agent/src/task/executor.ts
 +++ b/packages/coding-agent/src/task/executor.ts
 @@ -9,6 +9,7 @@
@@ -641,7 +641,7 @@ index ab9c76a726..3c9ad5acea 100644
  import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
  import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
  import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
-@@ -126,7 +127,7 @@ import {
+@@ -127,7 +128,7 @@ import {
  import { type ConfiguredThinkingLevel } from "../utils/render-utils";
  import type { ContextFileEntry, ToolSession } from "../tools";
  import { resolveEvalBackends } from "../tools/eval-backends";
@@ -650,7 +650,7 @@ index ab9c76a726..3c9ad5acea 100644
  import { LIST_STATUS_ORDER } from "../irc/irc-types";
  import { DEFAULT_PEER_ROSTER_LIMIT } from "../irc/irc-types";
  import { normalizeSchema } from "../tools/jtd-to-json-schema";
-@@ -5063,6 +5064,38 @@ function explicitSubagentToolNames(spec: SubagentSessionSpec): ReadonlySet<strin
+@@ -5064,6 +5065,38 @@ function explicitSubagentToolNames(spec: SubagentSessionSpec): ReadonlySet<strin
  	return new Set((spec.options.customTools ?? []).map(tool => tool.name));
  }
  
@@ -689,7 +689,7 @@ index ab9c76a726..3c9ad5acea 100644
  function buildSubagentSessionOptions(
  	spec: SubagentSessionSpec,
  	settings: Settings,
-@@ -5611,11 +5644,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -5659,11 +5692,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  	) {
  		toolNames = [...toolNames, "wait"];
  	}
@@ -706,7 +706,7 @@ index ab9c76a726..3c9ad5acea 100644
  
  	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
  	const sessionFile = subtaskSessionFile ?? null;
-@@ -6129,7 +6166,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -6177,7 +6214,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  					mcpManager,
  					mcpServers,
  					// MCP proxies are minted per build as `mcpTools` in buildSubagentSessionOptions.
@@ -718,7 +718,7 @@ index ab9c76a726..3c9ad5acea 100644
  					telemetry: subagentTelemetry,
  				},
 diff --git a/packages/coding-agent/src/tools/approval.ts b/packages/coding-agent/src/tools/approval.ts
-index 471f4a82f4..365dc1ca09 100644
+index 471f4a8..365dc1c 100644
 --- a/packages/coding-agent/src/tools/approval.ts
 +++ b/packages/coding-agent/src/tools/approval.ts
 @@ -40,6 +40,7 @@ import {
@@ -786,7 +786,7 @@ index 471f4a82f4..365dc1ca09 100644
  }
  
 diff --git a/packages/coding-agent/src/tools/computer.ts b/packages/coding-agent/src/tools/computer.ts
-index 23d433db95..a0d4f9ccd1 100644
+index 23d433d..a0d4f9c 100644
 --- a/packages/coding-agent/src/tools/computer.ts
 +++ b/packages/coding-agent/src/tools/computer.ts
 @@ -11,6 +11,7 @@ import computerUsePrompt from "../prompts/system/computer-use.md" with { type: "
@@ -817,7 +817,7 @@ index 23d433db95..a0d4f9ccd1 100644
  /** Status-tree line for a completed computer call: `desktop.window(3).focus()`, `run(fn)`, `close`. */
 diff --git a/packages/coding-agent/src/tools/computer/approval-origin.ts b/packages/coding-agent/src/tools/computer/approval-origin.ts
 new file mode 100644
-index 0000000000..423cfdc118
+index 0000000..423cfdc
 --- /dev/null
 +++ b/packages/coding-agent/src/tools/computer/approval-origin.ts
 @@ -0,0 +1,18 @@
@@ -840,7 +840,7 @@ index 0000000000..423cfdc118
 +	return (options as Partial<MarkedOptions> | undefined)?.[origin];
 +}
 diff --git a/packages/coding-agent/src/tools/computer/supervisor.ts b/packages/coding-agent/src/tools/computer/supervisor.ts
-index 16f128c2c8..7be4b61e92 100644
+index 16f128c..7be4b61 100644
 --- a/packages/coding-agent/src/tools/computer/supervisor.ts
 +++ b/packages/coding-agent/src/tools/computer/supervisor.ts
 @@ -8,13 +8,14 @@ import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
@@ -890,7 +890,7 @@ index 16f128c2c8..7be4b61e92 100644
  					)) === true;
  			} catch (error) {
 diff --git a/packages/coding-agent/test/tools/computer.test.ts b/packages/coding-agent/test/tools/computer.test.ts
-index 7735e9d32c..14718fdada 100644
+index 7735e9d..14718fd 100644
 --- a/packages/coding-agent/test/tools/computer.test.ts
 +++ b/packages/coding-agent/test/tools/computer.test.ts
 @@ -5,10 +5,23 @@ import * as path from "node:path";
@@ -1007,7 +1007,7 @@ index 7735e9d32c..14718fdada 100644
  	it.each([true, false])(
  		"requires an actual live approval answer (%s), retaining only approved mode across helpers",
 diff --git a/sdk/go/omp-rpc/wire.go b/sdk/go/omp-rpc/wire.go
-index 97039dc40b..8e0a8d40aa 100644
+index 97039dc..8e0a8d4 100644
 --- a/sdk/go/omp-rpc/wire.go
 +++ b/sdk/go/omp-rpc/wire.go
 @@ -5931,6 +5931,26 @@ func (v *WidgetPlacement) UnmarshalJSON(data []byte) error {
@@ -1072,7 +1072,7 @@ index 97039dc40b..8e0a8d40aa 100644
  		return d.err
  	}
 diff --git a/sdk/python/omp-rpc/src/omp_rpc/_wire.py b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
-index c0d930af48..f8b847c6dc 100644
+index c0d930a..f8b847c 100644
 --- a/sdk/python/omp-rpc/src/omp_rpc/_wire.py
 +++ b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
 @@ -196,6 +196,11 @@ _WIDGET_PLACEMENT_VALUES: Final[frozenset[str]] = frozenset({"aboveEditor", "bel
@@ -1147,7 +1147,7 @@ index c0d930af48..f8b847c6dc 100644
      "PromptAck",
      "PromptError",
 diff --git a/sdk/rust/omp-rpc/src/wire.rs b/sdk/rust/omp-rpc/src/wire.rs
-index d7588e6bbd..9ed0e7f3ec 100644
+index d7588e6..9ed0e7f 100644
 --- a/sdk/rust/omp-rpc/src/wire.rs
 +++ b/sdk/rust/omp-rpc/src/wire.rs
 @@ -4673,6 +4673,24 @@ impl WidgetPlacement {

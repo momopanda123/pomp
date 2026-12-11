@@ -31,9 +31,17 @@ try {
   await page.waitForSelector(`${id('partner-tab-agent:architect')}.active`);
   await page.waitForSelector(`${input}:enabled`);
   const source = await active(); assert.ok(source);
-  await click('send-target-chip'); await page.waitForSelector(option('POMP'), { visible: true });
-  assert.equal(await page.$(option('routing-scribe')), null);
-  await page.keyboard.press('Escape');
+  for (const width of [190, 360, 650]) {
+    await page.setViewport({ width, height: 900 });
+    await click('send-target-chip'); await page.waitForSelector(option('POMP'), { visible: true });
+    const bounds = await page.$eval(pop, el => {
+      const { left, right } = el.getBoundingClientRect();
+      return { left, right, viewport: document.documentElement.clientWidth };
+    });
+    assert.ok(bounds.left >= 0 && bounds.right <= bounds.viewport, `recipient list clipped at ${width}px: ${JSON.stringify(bounds)}`);
+    assert.equal(await page.$(option('routing-scribe')), null);
+    await page.keyboard.press('Escape');
+  }
 
   await click('tab-agents'); await click('new-role-btn');
   await fill('#role-title-input', 'Routing Scribe'); await fill('#role-name-input', 'routing-scribe');

@@ -214,6 +214,8 @@ namespace Pomp.Hosting
                 if (update.Terminal) _relays.Remove(relay.Id);
                 source = _channels.Keys.FirstOrDefault(session => session.ConversationId == relay.SourceSession && SameRoot(session.ConversationRoot, relay.Root));
             }
+            // An automation run's message: no conversation sent it, its run history row follows it.
+            if (relay.SourceSession == AutomationSource) { OnAutomationRelay(relay, update); return; }
             if (source != null && source.ApplyRelayUpdate(relay.SourceSession, update)) return;
             if (!update.Terminal) return;
             lock (_gate)

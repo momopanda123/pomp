@@ -210,7 +210,7 @@ omp 정식 명세: <https://github.com/can1357/oh-my-pi/blob/main/docs/rpc.md>
 
 ### 음성 입력
 
-- 보내기 왼쪽 마이크는 omp의 `dictation_start` / `dictation_stop`을 쓴다. `PompSession.Dictation`이 현재 엔진 연결과 capture ID를 함께 확인하며 채팅 큐 밖에서 처리한다.
+- 보내기 오른쪽 마이크는 omp의 `dictation_start` / `dictation_stop`을 쓴다. `PompSession.Dictation`이 현재 엔진 연결과 capture ID를 함께 확인하며 채팅 큐 밖에서 처리한다.
 - 시작 요청 ID를 capture ID로 쓰고, 페이지는 클릭 시점의 초안·선택·대화 범위를 기억한다. 누적 전사로 그 구간만 바꾸며 실제 textarea 값이 커밋된 뒤 `useLayoutEffect`에서 커서를 복원한다. 전사 자체가 프롬프트를 보내지 않는다.
 - 준비 취소와 중복 중지를 구분한다. 이전 capture의 늦은 프레임, 초안 교체, 대화 전환이 새 초안을 덮지 않는다. 화면 숨김·UI 분리·엔진 종료 때 녹음을 끝낸다.
 - `DictationOptions`는 Whisper base/small/large-v3-turbo와 언어를 정한다. 기본 small은 한국어를 지원한다. 오버레이에는 `stt.enabled`, `stt.language`, `modelRoles.dictation`만 추가하므로 다른 모델 역할은 유지된다.
@@ -439,7 +439,7 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
 #### 버전 정의
 
 - `engines/omp/engine.props`가 버전, 패치 빌드 출처, 자산 이름, 크기, SHA-256과 고지 파일 SHA-256을 고정한다.
-- 현재 상위 omp **19.4.10**(커밋 `ef465a626f142ab7c31f812dae4a510193e31a6c`)에 `engines/omp/pomp-v19.4.10.patch`를
+- 현재 상위 omp **19.5.0**(커밋 `a5f826f1852f60006122faf97da8a784dee50396`)에 `engines/omp/pomp-v19.5.0.patch`를
   적용하고 공급자 카탈로그를 다시 생성한 빌드다. 실행 파일의 크기와 SHA-256은 [`engine.props`](../engines/omp/engine.props)에서 확인한다.
 - 라이선스는 MIT(`engines/omp/LICENSE.upstream`).
 
@@ -600,7 +600,7 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
   - `/computer:` 형태, 앞뒤 특이 공백, 정규화된 철자도 호스트에서 차단한다.
   - 검사는 `ComputerUse.IsComputerCommand`: FormKC, 대소문자 무시, 명령 경계 검사.
   - 엔진으로 직접 넘어가 권한을 켤 수 없다. 페이지의 `computer/set`만 토글한다. 페이지는 `/computer`를 그 버튼 누르기로 처리한다.
-- 응답 중의 켜기 요청은 보류하고, 메인 턴이 끝나면 현재 엔진 상태를 재확인해 처리한다. 보류된 켜기는 끄기 요청이나 대화 변경으로 취소된다.
+- 켜기와 끄기 모두 응답 중에도 바로 처리한다. 응답 중에 켜면 실행 중인 턴의 다음 Eval 셀부터 `computer` prelude가 있고, omp는 다음 사용자 메시지에 prelude 안내를 붙인다.
 - 켜기 전에 같은 세션의 상태 파일을 먼저 쓴다. 끄기는 omp가 확인한 뒤에 파일을 바꾼다.
 - 엔진 재시작이면 꺼진다. 다른 대화로 바뀌면 엔진 쪽은 꺼진다(아래 "한 PC 한 대화").
 - 확장(`extensions/computer-guard.ts`)은 **꺼진 상태에서도** 매 턴 시스템 프롬프트 끝에 화면 제어 정책 한 절(`## Screen & input control (pomp)`)을 붙인다.
@@ -640,8 +640,8 @@ omp는 `computer` prelude 호출 승인을 `rpc-ui`로 묻는다. 번들 엔진�
 #### 채팅 UI 구성
 
 - 탭 구성:
-  - 작업: **진행 · 변경 · 코드 점검**
-  - 에이전트: **역할 · 팀 · 조언자 · 자동화**
+  - 작업: **진행 · 변경 · 코드 점검 · 자동화**
+  - 에이전트: **역할 · 팀 · 조언자 · 실행 중**
   - 도구: **대화 설정 · 권한 · 스킬 · MCP · 규칙 · 워크플로 · 지식**
 - 목록은 공용 표(`components/ui.tsx` DataTable: 하나의 grid, 행은 subgrid)·스위치·배지·아이콘 버튼으로 그린다. 검색과 20개씩 페이지가 있다.
 - 변경은 **대기 중 / 적용됨** 전환으로 보여 준다. 칩에는 대기만 센다.
@@ -776,7 +776,7 @@ omp --mode rpc --no-session --no-extensions --no-skills --no-rules --model opena
 
 - 현재 Windows 사용자용 DPAPI로 암호화한다.
 - 위치는 `<DataDirectory>\credentials\provider-keys.json`이다. 기본은 `%LOCALAPPDATA%\Pomp\credentials\provider-keys.json`. 원자적으로 저장한다.
-- 키를 저장할 수 있는 공급자는 POMP가 직접 넣은 9개와, 번들된 omp가 API 키만으로 연결하는 항목이다(`OmpProviderCatalog.g.cs`, omp 19.4.10 기준 66개).
+- 키를 저장할 수 있는 공급자는 POMP가 직접 넣은 9개와, 번들된 omp가 API 키만으로 연결하는 항목이다(`OmpProviderCatalog.g.cs`, omp 19.5.0 기준 66개).
 - 그 목록에 있는 공급자별 환경 변수만 다음 omp 시작(엔진·도우미)에 전달한다. omp가 같은 변수를 읽는 항목이 둘이면 목록에서 앞선 것의 키를 쓴다.
 - 목록에 없는 공급자의 키가 파일에 있으면(다른 omp 버전의 빌드가 저장한 키) 지우지 않고 쓰지도 않는다.
 - 키 원문은 UI·로그에 내보내지 않는다.
@@ -1586,7 +1586,7 @@ WebView2 안의 키:
 
 - 입력창의 Live 버튼 오른쪽에 같은 크기의 아이콘 버튼(`computer-toggle`, 화면 아이콘)이 있다. 켜져 있으면 눌린 모양이다.
 - 켤 때 입력창 위에 "이 대화에서 화면 입력 제어를 켤까요?"와 [취소 / 켜기]가 뜬다.
-- 토글은 모델 호출 없이 켜고 끄고 결과를 확인한다. 응답 중에는 켜지 않고 끄기만 한다.
+- 토글은 모델 호출 없이 켜고 끄고 결과를 확인한다. 응답 중에도 바로 켜고 끈다.
 - 다른 대화가 가지고 있으면 버튼이 눌리지 않고 툴팁이 "다른 대화에서 사용 중: 이름"이다. 놓이면 바로 다시 누를 수 있다(§4 "한 PC 한 대화").
 - 입력창에서 친 `/computer`는 같은 버튼을 누른 것과 같다. 사용 안 함이면 VS 상태 표시줄에 쓸 수 없다고 알린다.
 - 입력창 배경의 오른쪽 클릭 메뉴(보일 버튼)에서 숨길 수 있다. 숨겨도 `/computer`는 동작한다.
@@ -1620,7 +1620,11 @@ WebView2 안의 키:
 | 역할 | 만들기·편집·삭제·메시지. 엔진 내장 역할은 편집·복제. 맨 위의 POMP는 그림과 `APPEND_SYSTEM.md` 지시만 편집하고 삭제는 없다 |
 | 팀 | 만들기·편집·삭제·메시지 |
 | 조언자 | `WATCHDOG.yml`의 조언자를 만들기·편집·삭제·켜고 끄기 |
-| 자동화 | 이벤트 규칙과 프로젝트 훅을 한 표(자동화 규칙)와 실행 기록으로 다룬다 |
+
+작업 탭의 **자동화**는 이벤트 규칙(알림·채팅·새 대화·워크플로, 이벤트·일정·직접 실행)과 프로젝트 훅을 한 표(자동화 규칙)와 실행 기록으로 다룬다. 일정은 대화 호스트가 30초마다 확인하고, 새 대화·워크플로 실행은 새 대화 탭을 뒤에서 연다([UI 프로토콜](ui-protocol.md#event-rules-between-agents-and-teams)).
+
+- 실행 안전은 실행 탭의 세션이 지킨다. 규칙의 권한(읽기만 · 제안까지 · 권한 모드 따름)은 omp 승인, 대화형 터미널, VS 도구 승인 앞에서 권한 모드보다 먼저 거절하고, 토큰 한도는 끝난 어시스턴트 메시지마다 확인해 넘으면 중지 버튼과 같은 경로로 멈춘다. 사용자가 그 탭에 직접 보내면 풀린다.
+- 시간당 실행·하루 토큰, 30분 승인 대기 중지, 3번 연속 실패 시 끄기, 권한 모드 따름 실행 중의 IDE 이벤트 보류는 대화 호스트가 맡는다.
 
 - 실행 상태와 개별 중지는 에이전트 탭이 아니라 채팅의 작업 카드에 둔다.
 - 별도의 실행 기록 관리 화면은 두지 않는다.

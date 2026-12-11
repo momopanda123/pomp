@@ -1050,8 +1050,13 @@ namespace Pomp.VisualStudio.ToolWindow
         {
             var payload = message.Payload;
             if (payload?["requestId"]?.Type != JTokenType.String || payload["sessionId"]?.Type != JTokenType.String) return;
-            var requestId = (string)payload["requestId"]!;
-            var sessionId = (string)payload["sessionId"]!;
+            ReplyWithFiles((string)payload["requestId"]!, (string)payload["sessionId"]!, () => services.Commands.ReadClipboardFilesAsync(),
+                "Reading pasted files for the chat input failed.", "Replying to a clipboard paste");
+        }
+
+        /// <summary>Answers the place the chat input reserved for files (a paste, a drop on the input) with <c>ui/pasteFilesResult</c>.</summary>
+        private void ReplyWithFiles(string requestId, string sessionId, Func<Task<List<ComposerPrefillFile>>> read, string failure, string reply)
+        {
             var generation = initializationGeneration;
             var navigation = lastOwnNavigationId;
             joinableTaskFactory.RunAsync(async () =>
@@ -1060,28 +1065,35 @@ namespace Pomp.VisualStudio.ToolWindow
                 string? error = null;
                 try
                 {
-                    files = await services.Commands.ReadClipboardFilesAsync();
+                    files = await read();
                 }
                 catch (Exception ex)
                 {
-                    logger.Warn("Reading pasted files for the chat input failed.", ex);
+                    logger.Warn(failure, ex);
                     error = ex.Message;
                 }
 
                 await joinableTaskFactory.SwitchToMainThreadAsync();
-                // The reply belongs to this document, not a replacement page or the session active after the clipboard read.
+                // The reply belongs to this document, not a replacement page or the session active after the files were read.
                 if (disposed || generation != initializationGeneration || navigation != lastOwnNavigationId) return;
                 await channel.PostAsync(new UiMessage(UiMessageTypes.UiPasteFilesResult, new { requestId, sessionId, files, error }));
-            }).Task.Forget(logger, "Replying to a clipboard paste");
+            }).Task.Forget(logger, reply);
         }
 
-        private void OnFilesDropped(object? sender, IReadOnlyList<string> paths)
+        private void OnFilesDropped(object? sender, DroppedFiles drop)
         {
+            if (drop.RequestId != null && drop.SessionId != null)
+            {
+                ReplyWithFiles(drop.RequestId, drop.SessionId, () => services.Commands.DroppedFilesAsync(drop.Paths),
+                    "Reading the files dropped on the chat input failed.", "Replying to a drop on the chat input");
+                return;
+            }
+
             _ = joinableTaskFactory.RunAsync(async () =>
             {
                 try
                 {
-                    await services.Commands.DropIntoBasketAsync(paths);
+                    await services.Commands.DropIntoBasketAsync(drop.Paths);
                 }
                 catch (Exception ex)
                 {

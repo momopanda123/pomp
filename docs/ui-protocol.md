@@ -111,12 +111,15 @@ Payload: `{ chord }`, for example `"F5"`, `"Ctrl+F5"`, `"Ctrl+Shift+B"`, `"Ctrl+
 - The VS host reads the clipboard on its UI thread: the file drop list, else the `PNG` format or the bitmap.
 - The originating page receives `ui/pasteFilesResult { requestId, sessionId, files: [{ path, fullPath }], error? }`. Each result belongs to its own inline slot, even if the user keeps typing or changes tabs. A cancelled slot ignores a late result.
 - An image is saved as a unique PNG under `<root>/.pomp/local/clipboard/`. On send, inline files occur at their original positions as `<pomp_file_reference>` JSON records in the prompt. Only files explicitly added to the basket are sent in the separate attachment list.
+- A file chosen from the `@` list is the same chip in the input and is in the basket while a chip of it is in the text. It is sent as its `@path` token (`@"path with spaces"`, `@path#L<line>` for a symbol), which the engine reads itself, not as a `<pomp_file_reference>` record.
+- A message copied from the chat (its copy button or **Copy message**) puts only readable text on the clipboard. The page remembers that message: pasting exactly that text into the chat input inserts the message as it was sent, with its file chips and code snapshots, and adds its attached files and whole-file requests. Any other clipboard text is pasted as text.
 - Folders and missing files are left out.
 
 #### `ui/dropFiles`
 
-- The page sends it when files are dropped anywhere on it, with `chrome.webview.postMessageWithAdditionalObjects`: the payload is `{}` and the dropped `FileList` goes as the additional objects.
-- The VS host reads each `CoreWebView2File.Path` from `AdditionalObjects` and adds the files to the basket with `composer/prefill { files }`, without inserting into the input text. Folders and missing files are left out.
+- The page sends it when files are dropped on it, with `chrome.webview.postMessageWithAdditionalObjects`: the dropped `FileList` goes as the additional objects.
+- Dropped anywhere but the chat input, the payload has no `requestId`: the VS host reads each `CoreWebView2File.Path` from `AdditionalObjects` and adds the files to the basket with `composer/prefill { files }`, without inserting into the input text. Folders and missing files are left out.
+- Dropped on the chat input, the input reserves a place at the drop point (at the caret where the browser cannot tell the point; never replacing a selection) and sends `{ requestId, sessionId }` with the drop. The host answers with `ui/pasteFilesResult` for that request, as for a paste, and does not add the files to the basket itself: they show as chips in the text and, through them, in the basket. The host answers also when no file is left, which removes the reserved place.
 - `AdditionalObjects` needs WebView2 SDK 1.0.1901.177 (earlier SDKs have the property but throw) and Runtime 113. VS 2017/2019 ship that SDK. VS 2022+ use their own copy, read through reflection.
 - Where the runtime lacks the API, the page sends a `ui/status` warning instead. Where the host's WebView2 copy lacks it, the host logs a warning.
 - A `text/uri-list` drag (Solution Explorer in VS 2017) is sent as `ui/dropFiles { paths }` (at most 500). The paths come from its `file:` URIs or, because Chromium hides those from pages, from the absolute paths the drag carries as plain text lines; other lines are ignored.
@@ -569,7 +572,7 @@ It comes from the code editor or Solution Explorer's POMP menu: explain, review,
 - `codeReference` inserts at the current conversation's saved textarea selection, without changing the clipboard, selecting another recipient or sending. A reference accepts a path of up to 4096 UTF-16 code units and up to 100,000 UTF-16 code units of source text.
 - The editor's copy command instead places the exact selection in `CF_UNICODETEXT` and the same reference (base64 UTF-8 JSON, `data-pomp-code-ref`) in `CF_HTML`. The composer treats it as a reference only when the metadata matches the visible plain text, allowing for newline normalization. Ordinary paste is unchanged.
 - The draft shows a compact filename and range. On send, each surviving reference becomes `<pomp_code_reference>{…}</pomp_code_reference>` at its original position; the JSON carries the path, lines and captured text, and escapes `<`. No file is reopened. Editing through a label converts it to ordinary text.
-- `send` sends it once, right away, if the chat can take a message. Otherwise the text stays in the input.
+- `send` sends the editor's text once, right away, if the chat can take a message. It does not commit or replace an IME composition in the chat draft. If the request cannot be sent, its text is staged after composition ends; it is not automatically retried.
 - A page that was not ready gets it once, at the end of its `ui/ready` snapshot, if within a minute.
 - Text is bounded to 4000 characters. Reference paths are at most 1024 characters, target paths 4096; there is no file-count truncation. Oversized prefill payloads are refused.
 - A nonempty `requestFiles` preserves the draft and references, replaces only the target set, disables editor selection context and never auto-sends, even if `send` was set.
@@ -666,10 +669,12 @@ A host-level error not tied to a turn. It is sent when:
 | omp's `code` or `prompt_rejected` | omp answered the `prompt` command with `success: false`. | no |
 | `connection_lost` | The agent process ended while the turn was open. The message says why, incl. stderr. | yes |
 | `provider_error` / `http_<status>` | omp's `prompt_result` reported a provider error. `retryable` comes from omp. | per omp |
+| `engine_aborted` | Only with `status: "aborted"`: omp's `prompt_result` reported an abort although POMP sent no stop for the turn. The page says the engine stopped the reply, not the user. | no |
 
-- A turn stopped with *Stop* ends as `aborted`.
+- A turn stopped with *Stop* ends as `aborted` without `error`.
 - Normally that comes from omp's own `prompt_result`.
 - Otherwise the host ends it once omp has been idle for the settle delay of 5 s.
+- omp marks the reply it stopped for POMP "Interrupted by user"; a bare "Request was aborted" is an abort inside the engine. The page labels the two differently.
 
 ## UI → Host
 
@@ -869,8 +874,10 @@ Payload:
 
 - The host runs omp's `/computer on|off`, with no model request.
 - It runs in order with the chat commands.
-- A request to switch on during a reply waits for that reply to end; switching off can cancel a queued on-request.
-- Answered by `computer/reply`.
+- Both directions are carried out at once, also during a reply. Switched on during a reply, the running turn has the `computer` prelude from its next Eval cell, and omp tells the model so with the next user message.
+- Answered by `computer/reply`. The reply goes to the conversation the request was sent in: once the page shows another conversation it
+  no longer arrives, so the page drops its pending request on a conversation change, and after 15 s without a reply (unless
+  `computer/state.pending` says the host still holds the request) it gives the button back and reports "no response" to the status bar.
 - The page handles a typed `/computer` itself: it acts like a click on the composer's screen & input control button (`computer-toggle`, after Live).
   With the option off the button is hidden and the page says in the chat that it is unavailable. A typed `/computer` that cannot switch
   (another conversation holds it or the host refuses) is told in the chat as well; a click on the button reports to the status bar.
@@ -3309,22 +3316,37 @@ Payload: `{ notes: [{ advisor, severity?, note }] }`.
 
 | type | direction | meaning |
 |---|---|---|
-| `agentHooks/command` | UI → host | Lists, saves, deletes rules or sets `autoForward`. |
-| `agentHooks/state` | host → UI | Rules, forward state and log. |
+| `agentHooks/command` | UI → host | Lists, saves, deletes rules, sets `autoForward` or runs a rule now. |
+| `agentHooks/state` | host → UI | Rules, forward state, log, the workspace's automation runs and the next scheduled runs. |
 
 - `agentHooks/command` payload: `{ requestId, root, sessionId, action, id?, revision?, rule?, enabled? }`.
-- `action` is `"refresh"|"save"|"delete"|"autoForward"`.
-- `agentHooks/state` payload: `{ requestId, root, sessionId, autoForward, forwards, maxForwards, log: [{ at, rule, event, source, outcome }], rules, error? }`.
-- `agentHooks/state` answers each command. It is also sent unsolicited after rules fire.
+- `action` is `"refresh"|"save"|"delete"|"autoForward"|"runNow"|"clearRuns"`.
+- `runNow` takes `id` and `revision`. It runs a `notify`, `prompt` or `workflow` rule once, whether or not it is enabled, without `autoForward`. A `forward` rule or a stale revision is refused in `error`.
+- `clearRuns` empties this conversation's `log` and removes the finished rows of the workspace's `runs` (rows of runs still going stay). The page sends `workspace/hooks` `{ action: "clear" }` with it, which empties the hook runtime's `history`.
+- `agentHooks/state` payload: `{ requestId, root, sessionId, autoForward, forwards, maxForwards, log: [{ at, rule, event, source, outcome }], rules, runs?, schedules?, error? }`.
+- `runs`: the workspace's automation run history, newest first, at most 100: `[{ id, ruleId, rule, trigger: "schedule"|"catchup"|"manual"|"event", status, at, scheduledFor?, endedAt?, detail?, sessionId?, access?, tokens? }]`. It is kept in `.pomp/local/automation-runs.json`, the same for every conversation and window.
+- `status` is `"starting"|"delivered"|"waiting"|"working"|"approval"|"done"|"review"|"failed"|"stopped"|"skipped"|"notified"`. `review`: a `review` run ended and left proposals for the user to review (finished, like `done`). `detail` holds the run's note (the missed slots of a catch-up) and its outcome (the start of the final answer, the error, the reason it was skipped or stopped).
+- `access` is the run's access (`prompt` and `workflow` runs). `tokens` is the model tokens the run used, when known.
+- `schedules`: `[{ id, next? }]` for each enabled `schedule` rule; `next` is the next run (UTC), absent when none is planned.
+- `agentHooks/state` answers each command. It is also sent unsolicited after rules fire, whenever a run changes, and once about 15 seconds after the window starts (the Work badge counts runs that need the user without opening Automation).
 
 **Rule shape**
 
 ```
 { name, enabled,
-  event: "agent.completed"|"agent.failed"|"team.completed"|"team.failed"|"feedback.waiting",
-  sourceKind: "any"|"agent"|"team", sourceId?,
-  action: "notify"|"forward", targetKind?: "main"|"agent"|"team", targetId?, message }
+  event: "agent.completed"|"agent.failed"|"team.completed"|"team.failed"|"feedback.waiting"
+       |"ide.saved"|"ide.build.succeeded"|"ide.build.failed"|"schedule"|"manual",
+  sourceKind: "any"|"agent"|"team", sourceId?, glob?, schedule?,
+  action: "notify"|"forward"|"prompt"|"workflow", targetKind?: "main"|"agent"|"team", targetId?, workflow?, message,
+  access?: "readOnly"|"review"|"mode", tokensPerRun?, tokensPerDay?, runsPerHour?, until?, notify?: "failure"|"always" }
 ```
+
+- `schedule` (event `schedule` only): a 5-field cron expression `m h dom mon dow` in local time, or `once YYYY-MM-DDTHH:MM`. Fields take `*`, `*/n`, `a`, `a-b`, `a-b/n` and comma lists; day of week is 0–7 with 0 and 7 Sunday; when both day fields are restricted either one matches.
+- `schedule` and `manual` rules take `sourceKind: "any"` and never `forward`.
+- `prompt` needs a target (whose new conversation runs it) and a message. `workflow` needs `workflow`, `"project:<name>"` or `"user:<name>"` of a saved workflow, and no target; its message is optional extra instructions.
+- Run safety, `prompt` and `workflow` only (other actions refuse these fields): `access` (absent = `readOnly`) — `readOnly` refuses every omp approval, the interactive terminal and every VS tool that needs a permission or stages a proposal; `review` refuses the same but lets `propose_workspace_edits` stage proposals; `mode` follows the chat's approval mode. The limits hold in the run's conversation until the user sends a message there. `tokensPerRun` and `tokensPerDay` are whole numbers from 10,000 to 50,000,000 (absent = no limit); a run past `tokensPerRun` is stopped, and schedules and events skip a rule whose runs used `tokensPerDay` since local midnight. `runsPerHour` (1–60) caps the runs schedules and events start in the last hour; Run now is held to `tokensPerRun` only. `notify` (absent = `failure`): `failure` posts a chat notice when a run fails, stops or ends for review; `always` also when it is done.
+- `until` (any rule but `manual`): `YYYY-MM-DD`, the last local day schedules and events start the rule; later slots are not caught up. Run now still works.
+- A run waiting for an approval or an answer posts a notice and is stopped after 30 minutes. A rule whose last 3 finished runs failed is switched off (`enabled: false`, a new revision). While a `mode` run is going and for 60 seconds after it, IDE save and build events start no rules (logged as skipped).
 
 - There is no rule count limit. The rules file is at most 256 KiB.
 - Stored in the workspace's `.pomp/local/agent-hooks.json`.
@@ -3339,7 +3361,7 @@ Payload: `{ notes: [{ advisor, severity?, note }] }`.
 - `forward` works only while this conversation's `autoForward` is on.
 - `autoForward` starts off.
 - `autoForward` turns off on a new engine connection or another conversation.
-- The page has one switch for it: Agents › 자동화 › 자동화 규칙 **이 대화에서 사용**.
+- The page has one switch for it: Work › 자동화 › 자동화 규칙 **이 대화에서 사용**.
 - That switch sends `autoForward` and the project-hooks `enable` together.
 
 **Firing limits**
@@ -3360,6 +3382,19 @@ Payload: `{ notes: [{ advisor, severity?, note }] }`.
 - A rule waits 60 seconds between messages.
 - A rule is skipped while its previous message is still queued or running.
 - The event summary holds the relative path or the build outcome only.
+
+**Runs of their own: schedules, Run now, new conversations**
+
+- The conversation host checks the schedule every 30 seconds while VS has the workspace open. A slot is claimed in `.pomp/local/automation-schedule.json` under the store's cross-process lease, so two windows never both run it.
+- Slots before a rule was first seen, edited or switched on (each saves a new revision) never run.
+- A slot found within 5 minutes runs as `schedule`. A later one is a `catchup`: only the latest missed slot runs, the earlier ones are counted in its `detail`. A slot older than 7 days is recorded as `skipped`.
+- While the rule's previous run is still going, a slot is recorded as `skipped`.
+- `notify` posts the notice in the shown conversation.
+- `prompt` and `workflow` open a new conversation tab in the background (a new slot of the target partner; `workflow` always POMP's), name it after the rule and deliver the message there the way a message to another tab is delivered. The visible tab does not change. A workflow run first starts the saved workflow in that tab's own journal.
+- The message starts with the rule, the trigger, the slot and the start time (local). Its `clientMessageId` has the `hook-` prefix, so the run's turns never fire rules again.
+- Before a rule's next run opens a tab, the previous run's tab closes when it is idle and not shown; its conversation stays in the list.
+- An event rule with `prompt` or `workflow` is admitted like `forward` (`autoForward`, the forward limit, chain depth 1; IDE events also need an idle conversation and the cooldown).
+- Runs still going when the window closes are recorded as `stopped`.
 
 ### Isolated team runs
 
