@@ -635,7 +635,8 @@ namespace Pomp.Hosting
                 RefuseComputerCommand(text);
 
                 // engineText: the host's own commands (a goal run) say exactly what the engine gets; the bubble keeps what the user typed.
-                var body = replay?.Text ?? engineText ?? await ComposeMessageAsync(editorContext?.Text, text, attachments, sending.Token, send.RequestFiles).ConfigureAwait(false);
+                if (send.Team != null && engineText == null && replay == null) send.ExpectedCommand ??= CurrentSlashAction(text);
+                var body = replay?.Text ?? engineText ?? await ComposeMessageAsync(editorContext?.Text, text, attachments, sending.Token, send.RequestFiles, expectedCommand: send.ExpectedCommand).ConfigureAwait(false);
                 sending.Token.ThrowIfCancellationRequested();
                 // Team dispatch and new agent assignments go through their extension commands.
                 // Existing subagents were already sent directly by steer_subagent above.
@@ -746,7 +747,9 @@ namespace Pomp.Hosting
             cancellationToken.ThrowIfCancellationRequested();
             if (WorkspaceSwitchBlock() is string workspaceBlock) throw new InvalidOperationException(workspaceBlock);
             // Never look up the bridge's newest connection after composition; send only to this epoch's process.
-            return await connection!.SendCommandAsync(command, _options.PromptTimeout, cancellationToken).ConfigureAwait(false);
+            var nativeMcp = TrackMcpCommand(command.GetString("message"));
+            try { return await connection!.SendCommandAsync(command, _options.PromptTimeout, cancellationToken).ConfigureAwait(false); }
+            finally { FinishMcpCommand(nativeMcp); }
         }
 
         /// <summary>
@@ -773,15 +776,15 @@ namespace Pomp.Hosting
         /// The prompt text: the <c>&lt;vs_context&gt;</c> block (design: addAdditionalContext) and attached file paths before the user's
         /// words. A slash command stays at the start because omp parses it there; the attached paths follow its own text (<see cref="ComposeSlashCommand"/>).
         /// </summary>
-        private Task<string> ComposeMessageAsync(string? editorContext, string text, IReadOnlyList<string> attachments, CancellationToken cancellationToken, IReadOnlyList<ChatAttachment>? requestFiles = null, bool childSession = false)
+        private Task<string> ComposeMessageAsync(string? editorContext, string text, IReadOnlyList<string> attachments, CancellationToken cancellationToken, IReadOnlyList<ChatAttachment>? requestFiles = null, bool childSession = false, string? expectedCommand = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             PromptDisplay.ValidateRequestFiles(requestFiles);
             if (requestFiles?.Count > 0 && text.TrimStart().StartsWith("/", StringComparison.Ordinal))
                 throw new InvalidOperationException(PompLanguage.Pick("전체 파일 요청은 슬래시 명령과 함께 사용할 수 없어요. 일반 요청으로 보내 주세요.", "Whole-file requests cannot be combined with slash commands. Send a plain-language request instead."));
-            if (text.TrimStart().StartsWith("/", StringComparison.Ordinal))
+            if (expectedCommand != null || text.TrimStart().StartsWith("/", StringComparison.Ordinal))
             {
-                return Task.FromResult(ComposeSlashCommand(text, attachments));
+                return Task.FromResult(ComposeSlashCommand(text, attachments, expectedCommand));
             }
 
             var parts = new List<string>();

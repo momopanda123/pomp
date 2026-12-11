@@ -86,7 +86,7 @@ Every shape or connector that stands for code is a draw.io `<object>` wrapping i
 ```
 
    Children's `mxGeometry` is relative to the parent (member rows at `x="0"`, `y` = 26, 52, ...; width = parent width). A connector: `<object id="e-..." label="" pompKind="inherits"><mxCell style="..." edge="1" parent="1" source="type-B" target="type-A"><mxGeometry relative="1" as="geometry" /></mxCell></object>`.
-6. Run `check` and fix every error, then `snapshot`.
+6. Run `check` and fix every error, then `snapshot`. The helper validates diagram structure and link-path syntax, not whether a file or symbol exists. Verify each `pompRef` against the workspace code as in step 2.
 7. Reply with the path, one line per page saying what it shows, how to open and edit it (draw.io desktop or app.diagrams.net; keep the file name; Edit Data shows the link), and that the user can ask you to apply their edits.
 
 ## 4. Apply edits to the code

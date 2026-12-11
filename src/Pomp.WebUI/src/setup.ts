@@ -25,7 +25,9 @@ import {
 /** What the page keeps of the host's usage report: `fetchedAt` is normalised to milliseconds since the epoch. */
 export interface SetupUsage {
   fetchedAt?: number;
+  revision?: number;
   reports: UsageReport[];
+  unreportedProviders?: string[];
   error?: string;
 }
 
@@ -53,7 +55,6 @@ export const USAGE_MAX_AGE_MS = 60_000;
 
 /** Defensive caps for lists from the host (a runaway list must not freeze the page). */
 const MAX_PROVIDERS = 500;
-const MAX_MODELS = 5000;
 const MAX_REPORTS = 100;
 const MAX_LIMITS = 50;
 const MAX_LEVELS = 32;
@@ -115,12 +116,18 @@ function normalizeLimit(row: Record<string, unknown>): UsageLimit {
   if (window) limit.window = window;
   const resetsAt = text(row.resetsAt);
   if (resetsAt) limit.resetsAt = resetsAt;
+  const resetLabel = text(row.resetLabel);
+  if (resetLabel && resetLabel.length <= 40) limit.resetLabel = resetLabel;
   const usedFraction = finite(row.usedFraction);
   if (usedFraction !== undefined) limit.usedFraction = usedFraction;
   const used = finite(row.used);
   if (used !== undefined) limit.used = used;
   const max = finite(row.limit);
   if (max !== undefined) limit.limit = max;
+  const remaining = finite(row.remaining);
+  if (remaining !== undefined && (remaining >= 0 || row.unit === 'usd' || row.unit === 'credits')) limit.remaining = remaining;
+  if (row.unlimited === true) limit.unlimited = true;
+  if (row.retryAfter === true) limit.retryAfter = true;
   const unit = text(row.unit);
   if (unit) limit.unit = unit;
   if (typeof row.shared === 'boolean') limit.shared = row.shared;
@@ -139,6 +146,7 @@ function normalizeUsage(value: unknown): SetupUsage | undefined {
       (row): UsageReport | null => {
         if (typeof row.provider !== 'string' || !row.provider) return null;
         const report: UsageReport = { provider: row.provider, limits: rows(row.limits, normalizeLimit, MAX_LIMITS) };
+        if (typeof row.fetchedAt === 'string' && Number.isFinite(Date.parse(row.fetchedAt))) report.fetchedAt = row.fetchedAt;
         const account = text(row.account);
         if (account) report.account = account;
         const plan = text(row.plan);
@@ -148,6 +156,15 @@ function normalizeUsage(value: unknown): SetupUsage | undefined {
       MAX_REPORTS,
     ),
   };
+  if (typeof value.revision === 'number' && Number.isSafeInteger(value.revision) && value.revision > 0) usage.revision = value.revision;
+  if (Array.isArray(value.unreportedProviders)) {
+    const ids = new Set<string>();
+    for (const id of value.unreportedProviders) {
+      if (typeof id === 'string' && isProviderId(id)) ids.add(id);
+      if (ids.size === MAX_PROVIDERS) break;
+    }
+    if (ids.size) usage.unreportedProviders = [...ids];
+  }
   const fetchedAt = parseFetchedAt(value.fetchedAt);
   if (fetchedAt !== undefined) usage.fetchedAt = fetchedAt;
   const error = text(value.error);
@@ -280,6 +297,7 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
   if (providersError) next.providersError = providersError;
 
   if (Array.isArray(source.models)) {
+    // The host bounds the catalog by message size and reports truncation via modelsError.
     next.models = rows(
       source.models,
       (row): SetupModel | null => {
@@ -287,7 +305,6 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
         const name = text(row.name);
         return name ? { provider: row.provider, id: row.id, name } : { provider: row.provider, id: row.id };
       },
-      MAX_MODELS,
     );
   }
   const modelsError = text(source.modelsError);
@@ -507,9 +524,9 @@ export function groupModels(models: readonly SetupModel[], label: (provider: str
 }
 const modelCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
-/** Models narrowed by a search over name, id and provider (every word must match, case-insensitive). */
+/** Match words in any order across name, id and provider. Hyphens separate words; decimal versions stay intact. */
 export function filterModels(models: readonly SetupModel[], query: string, label: (provider: string) => string = (provider) => provider): SetupModel[] {
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const words = query.toLowerCase().split(/[\s-]+/).filter(Boolean);
   if (words.length === 0) return [...models];
   return models.filter((model) => {
     const haystack = `${model.name ?? ''} ${model.id} ${model.provider} ${label(model.provider)}`.toLowerCase();

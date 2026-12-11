@@ -204,17 +204,19 @@ namespace Pomp.Hosting
         /// A command is run by the conversation it is typed in: text whose first word is a command this conversation knows (the engine's,
         /// an extension's, a skill, POMP's own or the page's) is not sent to another partner. Any other text goes as it is.
         /// </summary>
-        private void RefuseRelayCommand(string text)
+        private void RefuseRelayCommand(string text, string? expectedCommand = null)
         {
             var match = SlashToken.Match(text);
             if (!match.Success) return;
             var name = match.Groups[2].Value;
-            var known = PompCommandNames.ContainsKey(name) || PageCommandNames.Contains(name);
+            int colon = name.IndexOf(':');
+            var prefix = colon < 0 ? name : name.Substring(0, colon);
+            var known = expectedCommand != null || name.StartsWith("skill:", StringComparison.Ordinal) || SlashPolicy.Workspace.Contains(prefix) || SlashPolicy.Unavailable.Contains(name) || PompCommandNames.ContainsKey(name) || PompCommandNames.Values.Contains(name, StringComparer.Ordinal) || PageCommandNames.Contains(name);
             if (!known)
             {
                 JArray rows;
                 lock (_stateLock) rows = _availableCommands;
-                known = rows.OfType<JObject>().Any(row => { var listed = row.GetString("name"); return listed == name || listed == "skill:" + name; });
+                known = rows.OfType<JObject>().Any(row => { var listed = row.GetString("name"); return listed == name || listed == "skill:" + name || IsBuiltinName(row, prefix); });
             }
             if (known)
                 throw new InvalidOperationException(PompLanguage.Pick("명령은 다른 대화 상대에게 보낼 수 없어요. 그 상대의 탭에서 실행해 주세요.", "A command cannot be sent to another conversation partner. Run it in that partner's tab."));
@@ -252,7 +254,7 @@ namespace Pomp.Hosting
             try
             {
                 ValidateQueuedSend(send);
-                RefuseRelayCommand(send.Text ?? "");
+                RefuseRelayCommand(text, send.ExpectedCommand);
                 target = CheckRelayTarget(target);
                 if (WorkspaceSwitchBlock() is string block) throw new InvalidOperationException(block);
                 host = RelayHost ?? throw new InvalidOperationException(PompLanguage.Pick("이 연결에서는 다른 대화 상대의 탭으로 보낼 수 없어요.", "This connection cannot send to another partner's tab."));

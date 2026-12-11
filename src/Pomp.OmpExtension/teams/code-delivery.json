@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "id": "code-delivery",
+  "title": "개발·리뷰 팀",
+  "goal": "요청한 변경을 구현한 뒤 실제 변경 내용을 검토한다.",
+  "members": ["developer", "reviewer"],
+  "mode": "pipeline",
+  "instructions": "Developer: implement the requested change and hand off the changed files, behavior, and verification results. Reviewer: inspect the actual changes against the request, including regressions and missing tests. Report concrete findings with file locations, or state what you checked and found no issue with. Respond in the user's language.",
+  "membersOnly": true,
+  "isolation": false
+}

@@ -216,7 +216,7 @@ namespace Pomp.Hosting
             lock (_contextLock) _contextRefreshQueued = false;
             string? sessionId; bool busy; OmpConnection? connection;
             lock (_stateLock) { sessionId = _info.SessionId; busy = _info.IsStreaming || _info.HasPendingAsyncWork; connection = _epochConnection; }
-            if (_bridge.State != BridgeState.Running || busy || string.IsNullOrEmpty(sessionId) || _ui.PendingRequestCount > 0 || !EngineOffersContextCommand() || ContextGaveUp(sessionId)) return;
+            if (connection == null || _bridge.State != BridgeState.Running || busy || string.IsNullOrEmpty(sessionId) || _ui.PendingRequestCount > 0 || !EngineOffersContextCommand() || ContextGaveUp(sessionId)) return;
             // Whatever happens below, this conversation counts as measured: a refusal must not queue the command again and again.
             lock (_contextLock) _contextBreakdownSession = sessionId;
 
@@ -225,7 +225,7 @@ namespace Pomp.Hosting
             string? text = null;
             try
             {
-                var response = await _bridge.SendCommandAsync(OmpCommands.Prompt(ContextCommand), TimeSpan.FromSeconds(10), _disposeCts.Token).ConfigureAwait(false);
+                var response = await connection.SendCommandAsync(OmpCommands.Prompt(ContextCommand), TimeSpan.FromSeconds(10), _disposeCts.Token).ConfigureAwait(false);
                 if (!response.Success) { NoteContextFailure(sessionId!); _logger.Debug("The engine refused /context: " + (response.Error ?? "no reason")); return; }
                 var done = await Task.WhenAny(answer.Task, Task.Delay(TimeSpan.FromSeconds(5), _disposeCts.Token)).ConfigureAwait(false);
                 if (done == answer.Task) text = answer.Task.Result;
@@ -263,9 +263,8 @@ namespace Pomp.Hosting
         }
 
         /// <summary>
-        /// True when <paramref name="frame"/> is the output of the /context a refresh is waiting for (then it is not a chat notice). The
-        /// command queue is serial and a builtin answers before its prompt response, so the first command output in that window is its
-        /// answer — also when the text is not the layout the host can read (that counts as a failed measurement, never as a notice).
+        /// True for the /context a refresh requested. A background /mcp reauth can emit other command output even while
+        /// this local builtin runs; leave those notices in chat. Include the engine's minimal report and unavailable replies.
         /// </summary>
         private bool ObserveContextOutput(OmpFrame frame)
         {
@@ -273,9 +272,9 @@ namespace Pomp.Hosting
             if (text == null) return false;
             lock (_contextLock)
             {
-                if (_contextAnswer == null) return false;
-                _contextAnswer.TrySetResult(text);
-                return true;
+                if (_contextAnswer == null || !(text.StartsWith("Context window:", StringComparison.Ordinal)
+                    || text.StartsWith("Context\nWindow:", StringComparison.Ordinal) || text.StartsWith("Context usage is unavailable", StringComparison.Ordinal))) return false;
+                return _contextAnswer.TrySetResult(text);
             }
         }
 

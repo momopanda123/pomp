@@ -18,6 +18,7 @@
  * host puts the editor summary into the prompt itself, and `get_editor_context` covers the rest.
  */
 import path from "node:path";
+import { acceptsNoArguments } from "../lib/status-command.ts";
 import { announceIfChanged } from "../lib/announce.ts";
 import { loadRules, RULE_ANNOUNCE_MARKER, RULE_ANNOUNCE_TYPE, type ProjectRule } from "../lib/project-rules.ts";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
@@ -224,12 +225,13 @@ export default function pompContext(pi: ExtensionAPI): void {
 
 	pi.registerCommand("pomp-rules", {
 		description: "Show the scoped rules that apply now and their diagnostics",
-		handler: async (_args, ctx) => ctx.ui.notify(rulesText(readVsState(), ctx.cwd), "info"),
+		handler: async (args, ctx) => { if (acceptsNoArguments("rules", args, ctx)) ctx.ui.notify(rulesText(readVsState(), ctx.cwd), "info"); },
 	});
 
 	pi.registerCommand("pomp-context", {
 		description: "Show pomp Visual Studio context status (host, solution, unsaved files)",
-		handler: async (_args, ctx) => {
+		handler: async (args, ctx) => {
+			if (!acceptsNoArguments("vs-status", args, ctx)) return;
 			const state = readVsState();
 			const dirty = buildDirtyIndex(state, ctx.cwd).docs.length;
 			const vs = process.env.POMP_VS_VERSION?.trim();

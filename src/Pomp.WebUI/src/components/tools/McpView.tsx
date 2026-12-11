@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { toolsTranslate, type ToolsStringKey } from '../../i18n/toolsStrings';
-import type { CatalogEntry, McpServer, ResourceScope } from '../../toolsProtocol';
+import type { CatalogEntry, ResourceScope } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';
 import { Icon } from '../Icon';
 import { SectionRefresh, ViewSection } from '../ViewSection';
@@ -21,13 +21,17 @@ export function McpView({ controller, locale, disabled, busy }: { controller: To
     const id = refocus.current; if (!id || !settled) return;
     refocus.current = '';
     if (document.activeElement && document.activeElement !== document.body) return;
-    root.current?.querySelector<HTMLElement>(`[data-testid="${id}"]`)?.focus();
+    root.current?.querySelector<HTMLElement>(id)?.focus();
   });
-  const mcp = useMcpManager({ controller, locale, disabled, busy, onCreated: () => setQuery(''), onControl: id => { refocus.current = id; } });
+  const [catalogEditing, setCatalogEditing] = useState(false);
+  const mcp = useMcpManager({ controller, locale, disabled: disabled || catalogEditing || controller.pending('catalog'), busy, onCreated: () => setQuery(''), onControl: id => { refocus.current = id; } });
   const servers = controller.mcp.servers.filter(server => matches(query, server.name, server.type, server.command, server.url))
     .toSorted((left, right) => left.name.localeCompare(right.name, 'en', { sensitivity: 'base', numeric: true }) || left.scope.localeCompare(right.scope));
   const paged = usePaged(servers, query);
-  const toolCount = (server: McpServer) => controller.tools.tools.filter(tool => tool.group === 'mcp' && tool.server === server.name).length;
+  const counts = new Map<string, number>();
+  const names = new Set<string>(), ambiguous = new Set<string>();
+  for (const server of controller.mcp.servers) { if (names.has(server.name)) ambiguous.add(server.name); names.add(server.name); }
+  for (const tool of controller.tools.tools) if (tool.group === 'mcp' && tool.server) counts.set(tool.server, (counts.get(tool.server) ?? 0) + 1);
   const refreshing = controller.pending('mcp') || controller.pending('catalog');
   function refresh() {
     if (disabled || refreshing) return;
@@ -46,7 +50,7 @@ export function McpView({ controller, locale, disabled, busy }: { controller: To
         <Icon name="warning" size={13} className="ui-warn" /><span className="ui-grow">{t('mcp.restartRequired')}</span>
         <button type="button" className="btn small" data-testid="mcp-restart" disabled={mcp.locked} onClick={() => { void controller.command('mcp', { action: 'restart' }); }}><Icon name="restart" size={12} />{t('mcp.restart')}</button>
       </div>}
-      {controller.mcp.servers.length > 8 && <Toolbar><SearchBox value={query} onChange={setQuery} testId="mcp-search" /></Toolbar>}
+      {(query || controller.mcp.servers.length > 8) && <Toolbar><SearchBox value={query} onChange={setQuery} testId="mcp-search" /></Toolbar>}
       {controller.mcp.message && <p className="ui-note ui-muted" role="status">{controller.mcp.message}</p>}
       {mcp.notices}
       {controller.errors('mcp').map((error, index) => <p className="ui-note" role="alert" key={index}>{error}</p>)}
@@ -54,10 +58,11 @@ export function McpView({ controller, locale, disabled, busy }: { controller: To
         <DataTable columns="auto minmax(0, 1fr) auto auto auto auto" label={t('tools.mcpServers')} testId="mcp-table" empty={!servers.length} emptyRows={2}
           head={['', t('tcol.name'), <span className="narrow-hide">{t('tcol.transport')}</span>, <span className="narrow-hide">{t('tcol.tools')}</span>, '', '']}>
           {paged.slice.map(server => {
-            const state = server.error ? 'error' : server.enabled ? 'on' : 'off'; const count = toolCount(server);
+            const state = server.error ? 'error' : server.enabled ? 'on' : 'off'; const count = !ambiguous.has(server.name) && counts.get(server.name);
+            const testable = !server.error && server.enabled && !!server.hash && !server.name.includes(' ') && !ambiguous.has(server.name);
             const secrets = [...Object.keys(server.env ?? {}), ...Object.keys(server.headers ?? {})];
             const target = server.type === 'stdio' ? [server.command, ...(server.args ?? [])].filter(Boolean).join(' ') : server.url ?? '';
-            return <div className="ui-tr" role="row" key={`${server.scope}:${server.name}`} data-testid={`mcp-row-${server.name}`} data-kind="mcp" data-on={server.enabled}>
+            return <div className="ui-tr" role="row" key={`${server.scope}:${server.name}`} data-testid={`mcp-row-${server.name}`} data-kind="mcp" data-scope={server.scope} data-on={server.enabled}>
               <span role="cell" className={`ui-cell ui-status-icon ${state === 'error' ? 'ui-err' : state === 'on' ? 'ui-ok' : 'ui-muted'}`} title={t(state === 'error' ? 'mcp.stateError' : state === 'on' ? 'mcp.stateOn' : 'mcp.stateOff')} data-testid={`mcp-state-${server.name}`}>
                 <Icon name={state === 'off' ? 'circle' : 'dot'} size={16} /></span>
               <span role="cell" className="ui-cell">
@@ -68,10 +73,10 @@ export function McpView({ controller, locale, disabled, busy }: { controller: To
               </span>
               <span role="cell" className="ui-cell narrow-hide"><Badge>{server.type}</Badge></span>
               <span role="cell" className="ui-cell narrow-hide ui-muted tools-num">{server.enabled && count ? count : '–'}</span>
-              <span role="cell" className="ui-cell"><Switch checked={server.enabled} showLabel={false} label={t('mcp.toggle', { name: server.name })} disabled={mcp.locked || !server.hash} testId={`mcp-toggle-${server.name}`} onChange={() => mcp.toggle(server)} /></span>
+              <span role="cell" className="ui-cell"><Switch checked={server.enabled} showLabel={false} label={t('mcp.toggle', { name: server.name })} disabled={mcp.locked || !server.hash || !!server.error} testId={`mcp-toggle-${server.name}`} onChange={() => mcp.toggle(server)} /></span>
               <span role="cell" className="ui-cell ui-actions">
-                <IconButton icon="plug" label={t('mcp.test')} disabled={mcp.locked} testId={`mcp-test-${server.name}`} onClick={() => mcp.test(server)} />
-                <IconButton icon="edit" label={t('mcp.edit')} disabled={mcp.locked || !server.hash} testId={`mcp-edit-${server.name}`} onClick={() => mcp.edit(server)} />
+                <IconButton icon="plug" label={t(testable ? 'mcp.test' : 'mcp.testUnavailable')} disabled={mcp.locked || !testable} testId={`mcp-test-${server.name}`} onClick={() => mcp.test(server)} />
+                <IconButton icon="edit" label={t('mcp.edit')} disabled={mcp.locked || !server.hash || !!server.error} testId={`mcp-edit-${server.name}`} onClick={() => mcp.edit(server)} />
                 <IconButton icon="trash" tone="danger" label={t('tools.delete')} disabled={mcp.locked || !server.hash} testId={`mcp-delete-${server.name}`} onClick={() => mcp.remove(server)} />
               </span>
             </div>;
@@ -81,26 +86,30 @@ export function McpView({ controller, locale, disabled, busy }: { controller: To
       <Pager paged={paged} testId="mcp-pager" />
       {mcp.output}
     </ViewSection>
-    <CatalogSection controller={controller} locale={locale} locked={disabled || busy} />
+    <CatalogSection controller={controller} locale={locale} locked={disabled || busy || mcp.editing || controller.pending('mcp')} onEditing={setCatalogEditing} />
   </div>;
 }
 
 /** The catalog's MCP servers: name, pinned version and Install (asks the scope and the inputs the entry needs). An entry installed in every scope it allows shows Installed. */
-function CatalogSection({ controller, locale, locked: blocked }: { controller: ToolsController; locale: string; locked: boolean }) {
+function CatalogSection({ controller, locale, locked: blocked, onEditing }: { controller: ToolsController; locale: string; locked: boolean; onEditing: (editing: boolean) => void }) {
   const t = toolsTranslate(locale);
   const entries = controller.catalog.entries.filter(entry => entry.kind === 'mcp');
-  const [installing, setInstalling] = useState<{ entry: CatalogEntry; scope: ResourceScope; inputs: Record<string, string> }>(); const [validation, setValidation] = useState('');
+  const [installing, setInstalling] = useState<{ id: string; scope: ResourceScope; inputs: Record<string, string> }>(); const [validation, setValidation] = useState('');
   const pending = controller.pending('catalog'); const locked = blocked || pending;
-  const open = (entry: CatalogEntry) => entry.scopes.filter(scope => !entry.installed.includes(scope));
+  useEffect(() => { onEditing(!!installing); }, [installing, onEditing]);
+  const occupied = new Set(controller.mcp.servers.map(server => `${server.scope}:${server.name}`));
+  const open = (entry: CatalogEntry) => entry.scopes.filter(scope => !entry.installed.includes(scope) && !occupied.has(`${scope}:${entry.id}`));
+  const entry = entries.find(item => item.id === installing?.id);
+  const scopes = entry ? open(entry) : [];
+  useEffect(() => { if (installing && !entry) setInstalling(undefined); }, [installing, entry]);
   async function install() {
-    if (!installing || locked) return;
-    if (installing.entry.inputs.some(input => input.required && !installing.inputs[input.key]?.trim())) { setValidation(t('ext.inputRequired')); return; }
+    if (!installing || !entry || locked || !scopes.includes(installing.scope)) return;
+    if (entry.inputs.some(input => input.required && !installing.inputs[input.key]?.trim())) { setValidation(t('ext.inputRequired')); return; }
     setValidation('');
     const inputs = Object.fromEntries(Object.entries(installing.inputs).filter(([, value]) => value.trim()));
-    const reply = await controller.command('catalog', { action: 'install', id: installing.entry.id, scope: installing.scope, inputs });
+    const reply = await controller.command('catalog', { action: 'install', id: entry.id, scope: installing.scope, inputs });
     if (reply.ok) setInstalling(undefined); else setValidation(reply.error ?? t('tools.failed'));
   }
-  const entry = installing?.entry; const scopes = entry ? open(entry) : [];
   return <ViewSection sectionKey="tools-mcp-catalog" title={t('catalog.title')} status={entries.filter(item => open(item).length > 0).length} bodyClassName="ui-flush" data-testid="mcp-catalog">
     {installing && entry && <InPageDialog title={t('catalog.installTitle', { title: entry.title })} testId="catalog-install" fallback="catalog" onClose={() => setInstalling(undefined)} pending={pending}>
       <form className="ui-form tools-form" noValidate onSubmit={event => { event.preventDefault(); void install(); }}><fieldset disabled={locked}>
@@ -110,16 +119,17 @@ function CatalogSection({ controller, locale, locked: blocked }: { controller: T
           {entry.publisher && <span className="ui-muted">{t('ext.publisher', { name: entry.publisher })}</span>}
           {entry.license && <span className="ui-muted">{t('ext.license', { name: entry.license })}</span>}
         </div>
-        {scopes.length > 1 ? <ChoiceField label={t('ext.installScope')}><ScopeChoice t={t} label={t('ext.installScope')} testId="catalog-scope" value={installing.scope} onChange={scope => setInstalling({ ...installing, scope })} /></ChoiceField>
+        {(!scopes.includes(installing.scope) && scopes.length) ? <button type="button" className="btn" onClick={() => setInstalling({ ...installing, scope: scopes[0]! })}>{t(`skills.source.${scopes[0]!}`)}</button> : scopes.length > 1 ? <ChoiceField label={t('ext.installScope')}><ScopeChoice t={t} label={t('ext.installScope')} testId="catalog-scope" value={installing.scope} onChange={scope => setInstalling({ ...installing, scope })} /></ChoiceField>
           : <ChoiceField label={t('ext.installScope')}><span><Badge tone={installing.scope === 'project' ? 'accent' : 'neutral'}>{t(`skills.source.${installing.scope}`)}</Badge></span></ChoiceField>}
         {entry.inputs.map(input => <Field key={input.key} label={input.required ? input.label : `${input.label} · ${t('ext.optional')}`}>{id =>
           <input id={id} type={input.secret ? 'password' : 'text'} autoComplete={input.secret ? 'new-password' : 'off'} spellCheck={false} data-testid={`catalog-input-${input.key}`}
             value={installing.inputs[input.key] ?? ''} onChange={event => setInstalling({ ...installing, inputs: { ...installing.inputs, [input.key]: event.target.value } })} />}</Field>)}
         {entry.requires.length > 0 && <p className="ui-muted">{t('ext.requires', { titles: entry.requires.join(', ') })}</p>}
       </fieldset>
+        {!scopes.includes(installing.scope) && <p role="alert" className="ui-err">{t('mcp.nameTaken')}</p>}
         {validation && <p role="alert" className="ui-err" data-testid="catalog-validation">{validation}</p>}
         <FormActions><button type="button" className="btn" disabled={pending} onClick={() => setInstalling(undefined)}>{t('tools.cancel')}</button>
-          <button type="submit" className="btn primary" data-testid="catalog-install-run" disabled={locked}>{t('catalog.install')}</button></FormActions>
+          <button type="submit" className="btn primary" data-testid="catalog-install-run" disabled={locked || !scopes.includes(installing.scope)}>{t('catalog.install')}</button></FormActions>
       </form>
     </InPageDialog>}
     {controller.catalog.message && <p className="ui-note ui-muted" role="status">{controller.catalog.message}</p>}
@@ -133,8 +143,8 @@ function CatalogSection({ controller, locale, locked: blocked }: { controller: T
             <Cell><strong>{item.title}</strong><span className="ui-sub" title={item.description}>{item.description}</span></Cell>
             <Cell className="narrow-hide ui-mono ui-muted">{item.version}</Cell>
             <Actions>{free.length
-              ? <button type="button" className="btn small" data-testid={`catalog-install-${item.id}`} disabled={locked || !!installing} onClick={() => { setValidation(''); setInstalling({ entry: item, scope: free[0], inputs: {} }); }}>{t('catalog.install')}</button>
-              : <Badge tone="ok" icon="check">{t('catalog.installed')}</Badge>}</Actions>
+              ? <button type="button" className="btn small" data-testid={`catalog-install-${item.id}`} disabled={locked || !!installing} onClick={() => { setValidation(''); setInstalling({ id: item.id, scope: free[0], inputs: {} }); }}>{t('catalog.install')}</button>
+              : item.scopes.every(scope => item.installed.includes(scope)) ? <Badge tone="ok" icon="check">{t('catalog.installed')}</Badge> : <Badge tone="warn">{t('mcp.nameTaken')}</Badge>}</Actions>
           </Row>;
         })}
       </DataTable>

@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { useT } from '../i18n';
+import { MAX_BTW_CHARS } from '../limits';
 import { btwTurns, type BtwPanel as BtwPanelState } from '../state';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
@@ -20,7 +21,8 @@ export function BtwPanel({ panel, name, connected, onAsk, onClose }: {
   // The question this page sent shows until omp's record carries it.
   const waiting = panel.pending && latest?.question.trim() !== panel.pending.question.trim() ? panel.pending.question : undefined;
   // Without a topic (its first question failed) the input starts one.
-  const canAsk = connected && !running && draft.trim().length > 0;
+  const chars = draft.trim().length;
+  const canAsk = connected && !running && chars > 0 && chars <= MAX_BTW_CHARS;
   const scroller = useRef<HTMLDivElement>(null); const input = useRef<HTMLTextAreaElement>(null);
   const answerLength = latest?.answer.length ?? 0;
   useLayoutEffect(() => { const element = scroller.current; if (element) element.scrollTop = element.scrollHeight; }, [turns.length, answerLength, waiting]);
@@ -49,6 +51,7 @@ export function BtwPanel({ panel, name, connected, onAsk, onClose }: {
       {waiting !== undefined && <div className="btw-turn"><div className="btw-question">{revealControls(waiting)}</div><small className="btw-status running" role="status">{t('btw.sending')}</small></div>}
       {panel.error && <p className="btw-error" role="alert" data-testid="btw-error">{panel.error}</p>}
     </div>
+    {chars > MAX_BTW_CHARS && <p className="btw-error" role="alert">{t('slash.btwTooLong')}</p>}
     <form className="btw-input" onSubmit={submit}>
       <textarea ref={input} rows={1} data-testid="btw-input" aria-label={t('btw.input')} placeholder={t('btw.input')} value={draft} disabled={!connected} onChange={event => setDraft(event.target.value)} onKeyDown={onKeyDown} />
       <button className="btn primary small" type="submit" data-testid="btw-ask" disabled={!canAsk}>{t('btw.ask')}</button>

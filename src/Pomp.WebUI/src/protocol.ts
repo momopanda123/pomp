@@ -56,6 +56,8 @@ export interface HostHelloPayload {
   wordCompletion?: boolean;
   /** Show completed-turn performance in chat; on unless disabled in the host's Chat options. */
   showTurnBenchmarks?: boolean;
+  /** Account quota bars show remaining capacity when true. Older hosts show usage. */
+  showRemainingQuota?: boolean;
   /** Applied approval mode; absent on an older host (= alwaysAsk). Changed with `permission/mode`. */
   approvalMode?: ApprovalMode;
   questionsEnabled?: boolean;
@@ -237,10 +239,16 @@ export interface UsageLimit {
   window?: string;
   /** ISO 8601 (UTC). */
   resetsAt?: string;
+  /** A tick, regeneration or expiry is not a full quota reset. */
+  resetLabel?: string;
   /** 0..1 when known. */
   usedFraction?: number;
   used?: number;
   limit?: number;
+  remaining?: number;
+  unlimited?: boolean;
+  /** A refusal/cooldown, not a measured fraction of a quota. */
+  retryAfter?: boolean;
   unit?: string;
   status: UsageStatus;
   /** omp scope: counted for every model of the account. */
@@ -252,6 +260,8 @@ export interface UsageLimit {
 }
 
 export interface UsageReport {
+  /** Native observation time; a deadline already past at observation does not invalidate a reported value. */
+  fetchedAt?: string;
   /** The subscription plan when the provider names it (e.g. Codex "prolite", "plus", "pro"). */
   plan?: string;
   provider: string;
@@ -261,9 +271,12 @@ export interface UsageReport {
 }
 
 export interface SetupUsagePayload {
+  /** Host-local completion number. Acknowledgements and unrelated setup snapshots keep the previous number. */
+  revision?: number;
   /** When the host fetched it (ISO 8601 text, or a number of milliseconds since the epoch). */
   fetchedAt?: string | number;
   reports: UsageReport[];
+  unreportedProviders?: string[];
   error?: string;
 }
 
@@ -906,6 +919,8 @@ export interface IsolationResultsState { requestId?: string | null; items: Isola
 
 export interface CommandInfo {
   name: string;
+  /** Native builtin spellings reserved by RPC (not extra palette entries). */
+  aliases?: string[];
   /** Where the engine got it from: builtin, extension, skill, file, custom or mcp_prompt. */
   source?: string;
   description?: string;
@@ -982,7 +997,7 @@ export function normalizeCommandsState(payload: unknown): CommandsState {
   const commands: SlashCommand[] = [];
   const seen = new Set<string>();
   const commandName = (value: unknown): string | undefined => {
-    const name = protocolId(value, 128);
+    const name = protocolId(value, typeof value === 'string' && value.startsWith('skill:') ? 134 : 128);
     return name && !name.startsWith('/') && !/\s/.test(name) ? name : undefined;
   };
   if (Array.isArray(raw.commands)) {
@@ -993,6 +1008,10 @@ export function normalizeCommandsState(payload: unknown): CommandsState {
       seen.add(name);
       const command: SlashCommand = { name };
       if (typeof row.source === 'string' && /^[a-z_]{1,20}$/.test(row.source)) command.source = row.source;
+      if (command.source === 'builtin' && Array.isArray(row.aliases)) {
+        const aliases = row.aliases.map(commandName).filter((alias): alias is string => alias !== undefined);
+        if (aliases.length) command.aliases = aliases;
+      }
       const description = protocolText(row.description, 1000);
       const hint = protocolText(row.hint, 1000);
       if (description !== undefined) command.description = description;
@@ -1530,6 +1549,7 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
     clientMessageId: string;
     sessionId?: string;
     text: string;
+    expectedCommand?: string;
     includeEditorContext: boolean;
     attachments?: { path: string }[];
     requestFiles?: { path: string }[];

@@ -20,6 +20,8 @@ using Pomp.Ui;
 
 namespace Pomp.Features
 {
+    internal enum ModelListRefresh { SavedServers, Reconcile, Online }
+
     /// <summary>
     /// Host-only engine setup (docs/ui-protocol.md "Engine setup"): provider accounts and RPC sign-in through the auth helper
     /// (<see cref="OmpAuthHelper"/>), the console sign-in fallback, sign-out (<c>omp auth-broker logout</c>), encrypted API keys, the
@@ -32,7 +34,6 @@ namespace Pomp.Features
         private const string LoginCommand = "login";
         private const string GetThinkingLevelsCommand = "get_available_thinking_levels";
 
-        private static readonly Regex LoginProvider = new Regex("\\A[a-z0-9][a-z0-9.-]{0,63}\\z", RegexOptions.CultureInvariant);
         private static readonly string[] ThinkingAllowlist = { "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto" };
 
         private readonly object _lock = new object();
@@ -51,7 +52,7 @@ namespace Pomp.Features
         private readonly Func<Task> _restart;
         private readonly CredentialEpoch _credentialEpoch;
         private readonly Func<bool> _engineCredentialsStale;
-        private readonly Func<CancellationToken, Task> _refreshLocalModels;
+        private readonly Func<ModelListRefresh, CancellationToken, Task> _refreshModelSources;
         private readonly Func<ProcessStartInfo, IProviderLoginProcess> _startLogin;
         private readonly Action<string> _openUrl;
         private readonly Func<OmpLaunchOptions, CancellationToken, Task<string>> _runUsage;
@@ -68,25 +69,27 @@ namespace Pomp.Features
         private string? _providersError;
         private JArray? _models;
         private string? _modelsError;
+        private bool _reconcileModels;
         private JArray? _thinkingLevels;
         private bool _thinkingRefreshQueued;
         private JObject? _usage;
+        private int _usageRevision;
         private bool _usageLoading;
         private bool _helperStale;
         private bool _disposed;
 
         /// <param name="credentialEpoch">The window's credential changes, shared by every tab's engine.</param>
         /// <param name="engineCredentialsStale">True while this engine runs with credentials from before the latest change.</param>
-        /// <param name="refreshLocalModels">Has the engine read the saved model servers' lists again (before a model list is read).</param>
+        /// <param name="refreshModelSources">Updates the running engine's catalog before it lists models.</param>
         public ProviderSetup(ProviderCredentialStore credentials, IPompSettings settings, IPompHostEnvironment environment,
             OmpExecutableResolver resolver, IOmpProcessLauncher launcher, PompSessionOptions options, UiHub ui, Func<BridgeState> bridgeState,
             Func<JObject, CancellationToken, Task<ResponseFrame>> send, Func<JObject?> currentModel, Func<string?> currentThinking,
             Action refreshInfo, Func<Task> restart, CredentialEpoch credentialEpoch, Func<bool> engineCredentialsStale,
-            Func<CancellationToken, Task> refreshLocalModels, IPompLogger logger, CancellationToken token)
+            Func<ModelListRefresh, CancellationToken, Task> refreshModelSources, IPompLogger logger, CancellationToken token)
         {
             _credentials = credentials; _settings = settings; _environment = environment; _resolver = resolver; _ui = ui;
             _bridgeState = bridgeState; _send = send; _currentModel = currentModel; _currentThinking = currentThinking; _refreshInfo = refreshInfo;
-            _restart = restart; _credentialEpoch = credentialEpoch; _engineCredentialsStale = engineCredentialsStale; _refreshLocalModels = refreshLocalModels;
+            _restart = restart; _credentialEpoch = credentialEpoch; _engineCredentialsStale = engineCredentialsStale; _refreshModelSources = refreshModelSources;
             _logger = logger; _token = token;
             _startLogin = options.StartProviderLogin ?? SystemProviderLoginProcess.Start;
             _openUrl = options.OpenUrl ?? DefaultOpenUrl;
@@ -182,12 +185,9 @@ namespace Pomp.Features
                         await ReloadProvidersAfterLogoutAsync().ConfigureAwait(false);
                         break;
                     case "listModels":
-                        await ListModelsAsync().ConfigureAwait(false);
-                        break;
                     case "refreshModels":
-                        // The account tab's refresh: this tab reads its lists now, the other tabs when their model list is next shown.
-                        await ListModelsAsync().ConfigureAwait(false);
-                        _credentialEpoch.NotifyModelListsChanged(this);
+                        await ListModelsAsync(action == "refreshModels").ConfigureAwait(false);
+                        if (action == "refreshModels") _credentialEpoch.NotifyModelListsChanged(this);
                         break;
                     case "setModel":
                         await SetModelAsync(request).ConfigureAwait(false);
@@ -281,6 +281,7 @@ namespace Pomp.Features
                 {
                     // A list belongs to the credentials and the model of one running process.
                     _models = null;
+                    _reconcileModels = false;
                     _thinkingLevels = null;
                 }
 
@@ -324,6 +325,7 @@ namespace Pomp.Features
             {
                 _models = null;
                 _modelsError = null;
+                _reconcileModels = true;
             }
 
             Publish();
@@ -505,7 +507,7 @@ namespace Pomp.Features
             foreach (var item in raw.OfType<JObject>())
             {
                 var id = Text(item, "id");
-                if (id == null || !LoginProvider.IsMatch(id) || !seen.Add(id)) continue;
+                if (id == null || !SetupSanitize.IsProviderId(id) || !seen.Add(id)) continue;
                 providers.Add(new JObject
                 {
                     ["id"] = id,
@@ -579,14 +581,15 @@ namespace Pomp.Features
 
         // ---- models -----------------------------------------------------------------------------------------------------
 
-        private async Task<JArray> FetchModelsAsync()
+        private async Task<JArray> FetchModelsAsync(ModelListRefresh refresh)
         {
             if (_bridgeState() != BridgeState.Running) throw new ProviderSetupException(SetupText.Get("연결되어 있지 않습니다.", "Not connected."));
+            await _refreshModelSources(refresh, _token).ConfigureAwait(false);
             var response = await _send(OmpCommands.GetAvailableModels(), _token).ConfigureAwait(false);
             if (!response.Success) throw new ProviderSetupException(SetupText.Get("모델 목록을 가져오지 못했습니다.", "The model list could not be loaded."));
             var raw = response.Data is JArray array ? array : (response.Data as JObject)?["models"] as JArray;
             if (raw == null) throw new ProviderSetupException(SetupText.Get("모델 목록이 올바르지 않습니다.", "The model list is invalid."));
-            var models = new JArray();
+            var rows = new List<JObject>(raw.Count);
             foreach (var item in raw.OfType<JObject>())
             {
                 var provider = Text(item, "provider");
@@ -595,26 +598,37 @@ namespace Pomp.Features
                 var model = new JObject { ["provider"] = provider, ["id"] = id };
                 var name = Text(item, "name");
                 if (!string.IsNullOrEmpty(name) && name!.Length <= 200 && !name.Any(char.IsControl)) model["name"] = name;
-                models.Add(model);
-                if (models.Count == 500) break;
+                rows.Add(model);
             }
 
+            // Provider order is not a priority order: an entire account may follow a large gateway's models.
+            var omitted = StateBudget.Fit(rows, 2);
+            var models = new JArray(rows);
             if (_bridgeState() != BridgeState.Running) throw new ProviderSetupException(SetupText.Get("모델 목록을 불러오는 중 연결이 끊겼습니다.", "The connection was lost while loading models."));
+            lock (_lock)
+            {
+                _models = models;
+                _modelsError = omitted == 0 ? null : SetupText.Get($"목록 크기 제한으로 모델 {omitted}개를 표시하지 못했습니다.", $"{omitted} models did not fit in the list.");
+            }
             return models;
         }
 
-        private async Task ListModelsAsync()
+        private async Task ListModelsAsync(bool online)
         {
+            ModelListRefresh refresh;
+            lock (_lock)
+            {
+                refresh = online ? ModelListRefresh.Online : _reconcileModels ? ModelListRefresh.Reconcile : ModelListRefresh.SavedServers;
+                _reconcileModels = false;
+            }
             try
             {
-                await _refreshLocalModels(_token).ConfigureAwait(false);
-                var models = await FetchModelsAsync().ConfigureAwait(false);
-                lock (_lock) { _models = models; _modelsError = null; }
+                await FetchModelsAsync(refresh).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 var message = ex is ProviderSetupException ? ex.Message : SetupText.Get("모델 목록을 불러오지 못했습니다.", "Available models could not be loaded.");
-                lock (_lock) { _models = null; _modelsError = message; }
+                lock (_lock) { _modelsError = message; _reconcileModels |= refresh != ModelListRefresh.SavedServers; }
                 throw new ProviderSetupException(message);
             }
         }
@@ -768,6 +782,8 @@ namespace Pomp.Features
                 if (_disposed) return;
                 _usageLoading = false;
                 _usage = usage ?? OmpUsageReader.WithError(_usage, error ?? string.Empty, DateTimeOffset.UtcNow);
+                // generatedAt is the provider's clock, not a completion token. Failures deliberately retain it.
+                _usage["revision"] = ++_usageRevision;
             }
 
             Publish();
@@ -819,6 +835,9 @@ namespace Pomp.Features
     /// <summary>Text that omp or a provider supplied and the setup page shows: bounded, without control or bidi/zero-width characters.</summary>
     internal static class SetupSanitize
     {
+        private static readonly Regex ProviderId = new Regex("\\A[a-z0-9][a-z0-9.-]{0,63}\\z", RegexOptions.CultureInvariant);
+        public static bool IsProviderId(string text) => ProviderId.IsMatch(text);
+
         /// <summary>One line of at most <paramref name="max"/> characters (whitespace runs become one space); null when nothing is left.</summary>
         public static string? Line(string? text, int max) => Clean(text, max, false);
 

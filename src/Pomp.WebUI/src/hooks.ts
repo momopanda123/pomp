@@ -1,10 +1,14 @@
-import { useEffect, useRef, useState, type Dispatch, type RefObject } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type Dispatch, type RefObject } from 'react';
 import { logToHost, onMessage, send } from './protocol';
 import { imeOwnsKey } from './shortcuts';
 import type { Action, Stamped } from './state';
 import { applyTheme } from './theme';
 import type { SetupUsage } from './setup';
 import { nextUsageReset } from './usage';
+
+/** The applied host option, shared by every account quota graph in this WebView. */
+export const RemainingQuotaContext = createContext(false);
+export const useRemainingQuota = (): boolean => useContext(RemainingQuotaContext);
 
 /** Streaming deltas are coalesced into one reducer pass (and one React render) per ~30 fps frame. */
 const FLUSH_MS = 33;

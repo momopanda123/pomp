@@ -17,7 +17,7 @@ const pompSkills = ([
   ['improve-architecture', 'architecture', 'Find places where a module can be made deeper.', false],
   ['security-review', 'security', 'Check changes for vulnerabilities.', true, false],
 ] as Array<[string, string, string, boolean, boolean?]>).map(([name, category, description, defaultEnabled, enabled = defaultEnabled]): SkillInfo =>
-  ({ name, description, source: 'pomp', file: `C:\\mock-pomp\\catalog\\skills\\${name}\\SKILL.md`, invocable: enabled, enabled, defaultEnabled, category, catalogId: name }));
+  ({ name, description, source: 'pomp', file: `C:\\mock-pomp\\catalog\\skills\\${name}\\SKILL.md`, invocable: enabled, enabled, overridden: enabled !== defaultEnabled, defaultEnabled, category, catalogId: name }));
 /** What switching a skill on turns on with it. */
 const skillRequires: Record<string, string[]> = { 'improve-architecture': ['codebase-design', 'grilling', 'domain-modeling'] };
 
@@ -123,7 +123,6 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage | MockPe
     pendingDomains.add(domain);
     if (domain === 'tools') { tools = { ...tools, pending: true }; snapshot('tools'); }
     const namePattern = /^[a-z0-9-]{2,40}$/;
-    const skillDocument = (source: string, name: string) => bodies.get(`skill:${source}:${name}`) ?? bodies.get(`skill:project:${name}`) ?? bodies.get(`skill:user:${name}`) ?? bodies.get(`skill:installed:${name}`) ?? bodies.get(`skill:omp:${name}`) ?? bodies.get(`skill:pomp:${name}`);
     function skillForm(content: string): { description: string; body: string } | undefined {
       const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/.exec(content);
       if (!match) return undefined;
@@ -163,12 +162,12 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage | MockPe
             bodies.set(`skill:${p.scope}:${p.name}`, { content: `---\nname: ${p.name}\ndescription: ${p.description ?? ''}\n---\n${p.body ?? '# Skill\nStarter body.'}`, hash: `skill-${revision}-doc` });
           }
         } else if (p.action === 'read') {
-          const stored = p.name ? skillDocument(p.scope ?? '', p.name) : undefined;
+          const stored = existing ? bodies.get(`skill:${existing.source}:${existing.name}`) : undefined;
           if (!existing || !stored) error = 'Skill not found.';
           else if (!existing.file) error = 'This row has no file to read.';
           else document = { ...stored, form: skillForm(stored.content) };
         } else if (p.action === 'update') {
-          const stored = p.name ? skillDocument(p.scope ?? '', p.name) : undefined;
+          const stored = existing ? bodies.get(`skill:${existing.source}:${existing.name}`) : undefined;
           if (!existing || !stored || (existing.source !== 'project' && existing.source !== 'user')) error = 'Skill not found.';
           else if (!p.expectedHash || stored.hash !== p.expectedHash) error = 'Skill hash conflict. Refresh first.';
           else {
@@ -192,8 +191,8 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage | MockPe
           if (!skills.skills.some(skill => skill.name === p.name)) error = 'This skill is not in the list.';
           else skills = { ...skills, skills: skills.skills.map(skill => {
             if (!names.has(skill.name)) return skill;
-            const on = p.action === 'reset' ? skill.defaultEnabled ?? skill.enabled !== false : p.action === 'enable';
-            return { ...skill, enabled: on, invocable: on && (invocableWhenOn.get(`${skill.source}:${skill.name}`) ?? true) };
+            const on = p.action === 'reset' ? skill.defaultEnabled ?? true : p.action === 'enable';
+            return { ...skill, enabled: on, overridden: p.action !== 'reset', invocable: on && (invocableWhenOn.get(`${skill.source}:${skill.name}`) ?? true) };
           }) };
         } else if (p.action === 'pick') skillImport = { ticket: `pick-${++revision}`, name: 'release-notes', description: 'Write release notes from the merged changes.', file: 'C:\\Downloads\\release-notes\\SKILL.md', files: 3, bytes: 5120 };
         else if (p.action === 'import') {
@@ -314,10 +313,13 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage | MockPe
           else if (existing && p.expectedHash !== existing.hash) error = 'MCP hash conflict. Refresh first.';
           else {
             // A masked value keeps the stored one; there is nothing to keep for a name that is new.
-            const unknownMask = (values?: Record<string, string>, stored?: Record<string, string>) => Object.entries(values ?? {}).some(([name, value]) => value === MASKED_ENV && !(stored && name in stored));
+            const unknownMask = (values?: Record<string, string>, stored?: Record<string, string>, header = false) => {
+              const keys = new Set(Object.keys(stored ?? {}).map(key => header ? key.toLowerCase() : key));
+              return Object.entries(values ?? {}).some(([name, value]) => value === MASKED_ENV && !keys.has(header ? name.toLowerCase() : name));
+            };
             const server = { ...p.server, scope: p.scope, hash: `mcp-${++revision}`, catalogId: existing?.catalogId, env: p.server.env ? Object.fromEntries(Object.keys(p.server.env).map(name => [name, MASKED_ENV])) : undefined,
               headers: p.server.headers ? Object.fromEntries(Object.keys(p.server.headers).map(name => [name, MASKED_ENV])) : undefined };
-            if (unknownMask(p.server.env, existing?.env) || unknownMask(p.server.headers, existing?.headers)) error = 'The value is invalid.';
+            if (unknownMask(p.server.env, existing?.env) || unknownMask(p.server.headers, existing?.headers, true)) error = 'The value is invalid.';
             else {
               if (index < 0) servers = [...servers, server]; else servers = servers.map((item, position) => position === index ? server : item);
               restartRequired = true;

@@ -37,6 +37,7 @@ namespace Pomp.VisualStudio.Composition
             this.settings = settings;
             this.logger = logger;
             this.joinableTaskFactory = joinableTaskFactory;
+            settings.Changed += OnSettingsChanged;
         }
 
         public IOmpProcessBridge Bridge => bridge;
@@ -103,6 +104,7 @@ namespace Pomp.VisualStudio.Composition
                 current.MessageReceived -= OnMessageReceived;
             }
 
+            settings.Changed -= OnSettingsChanged;
             bridge.Dispose();
         }
 
@@ -149,7 +151,19 @@ namespace Pomp.VisualStudio.Composition
             }
         }
 
+        private void OnSettingsChanged(object? sender, EventArgs e) => PostHelloPayload();
+
         private void PostHello()
+        {
+            PostHelloPayload();
+            Post(new UiMessage(UiMessageTypes.BridgeState, new BridgeStatePayload
+            {
+                State = BridgeState.Stopped,
+                Message = NotWiredMessage,
+            }));
+        }
+
+        private void PostHelloPayload()
         {
             Post(new UiMessage(UiMessageTypes.HostHello, new HostHelloPayload
             {
@@ -160,12 +174,7 @@ namespace Pomp.VisualStudio.Composition
                 ComposerPredictions = settings.ComposerPredictions,
                 WordCompletion = settings.WordCompletion,
                 ShowTurnBenchmarks = settings.ShowTurnBenchmarks,
-            }));
-
-            Post(new UiMessage(UiMessageTypes.BridgeState, new BridgeStatePayload
-            {
-                State = BridgeState.Stopped,
-                Message = NotWiredMessage,
+                ShowRemainingQuota = settings.ShowRemainingQuota,
             }));
         }
 

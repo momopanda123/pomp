@@ -59,6 +59,9 @@ namespace Pomp.Hosting
         /// <summary>Show elapsed time and output token throughput after each chat turn.</summary>
         bool ShowTurnBenchmarks { get; }
 
+        /// <summary>Display remaining quota rather than consumed quota in usage meters.</summary>
+        bool ShowRemainingQuota { get; }
+
         /// <summary>Persisted "always allow" policy keys (see <see cref="Permissions.PermissionRequest.PolicyKey"/>).</summary>
         IReadOnlyCollection<string> AlwaysAllowedPolicyKeys { get; }
 

@@ -149,6 +149,8 @@
 .quota-limit.usage-row { flex: 1 1 auto; flex-direction: row; align-items: center; gap: 4px; min-width: 0; max-width: 100%; }
 .quota-limit .meter-name { flex: 0 1 auto; min-width: 2.5em; overflow: hidden; text-overflow: ellipsis; }
 .quota-limit .usage-bar.meter-bar { min-width: 14px; }
+.quota-stale { display: inline-flex; color: var(--pomp-warning); }
+.quota-open .meter-value { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 /* The bars are one button that opens the usage-by-subscription popover. */
 .quota-open { padding: 1px 2px; border: 0; border-radius: var(--pomp-radius-sm); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .quota-open:hover, .quota-open[aria-expanded='true'] { background: var(--pomp-hover-bg); }

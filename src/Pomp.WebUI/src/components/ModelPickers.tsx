@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
-import { useUsageNow } from '../hooks';
+import { useRemainingQuota, useUsageNow } from '../hooks';
 import { focusControlOrInput } from '../composerControls';
 import { useT } from '../i18n';
 import type { SessionInfoPayload } from '../protocol';
@@ -12,6 +12,7 @@ import { FastToggle } from './ComposerMeters';
 import { Icon, type IconName } from './Icon';
 import { Note } from './Note';
 import { plainControls, revealControls } from './RevealControls';
+import { SectionRefresh } from './ViewSection';
 
 export { USAGE_REPLY_TIMEOUT_MS } from '../usage';
 
@@ -53,6 +54,7 @@ interface PopoverProps {
   label: string;
   items: PickerItem[];
   search?: { value: string; onChange: (value: string) => void; placeholder: string; label: string };
+  refreshModels?: { busy: boolean; onClick: () => void };
   header?: ReactNode;
   status?: ReactNode;
   footer?: ReactNode;
@@ -69,7 +71,8 @@ const optionId = (id: string, index: number): string => `${id}-o${index}`;
  * A listbox with an optional search box: arrow keys move, Enter chooses (never while an IME composes), the mouse highlights what it
  * moves over. Escape and clicks outside are handled by the owner. Focus starts in the search box (or on the list).
  */
-export function PickerPopover({ placement, anchorRef, id, testId, label, items, search, header, status, footer, onChoose, onEscape, markCurrent = 'check' }: PopoverProps) {
+export function PickerPopover({ placement, anchorRef, id, testId, label, items, search, refreshModels, header, status, footer, onChoose, onEscape, markCurrent = 'check' }: PopoverProps) {
+  const t = useT();
   const popRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -207,6 +210,7 @@ export function PickerPopover({ placement, anchorRef, id, testId, label, items, 
               search.onChange(event.target.value);
             }}
           />
+          {refreshModels && <SectionRefresh testId={`${testId}-refresh`} label={t('setup.key.refresh')} {...refreshModels} />}
         </div>
       )}
       <div
@@ -347,7 +351,7 @@ type Kind = 'model' | 'thinking';
  */
 function ModelPickersView({ session, setup, replies, connected, locale, variant, onManage, onChosen, pickerRequest }: ModelPickersProps) {
   const t = useT();
-  const { post, feedback, clear } = useSetupCommands(replies);
+  const { post, feedback, clear, sent } = useSetupCommands(replies);
   const baseId = useId();
   const rootRef = useRef<HTMLDivElement>(null);
   const modelChip = useRef<HTMLButtonElement>(null);
@@ -428,8 +432,8 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
   };
 
   // ---- commands ----
-  const requestModels = (): void => {
-    if (!feedback('models').pending) post('models', (requestId) => ({ requestId, action: 'listModels' }));
+  const requestModels = (action: 'listModels' | 'refreshModels'): void => {
+    if (!modelsAnswer.pending) post('models', (requestId) => ({ requestId, action }), action);
   };
   const requestLevels = (): void => {
     if (!feedback('thinking').pending) post('thinking', (requestId) => ({ requestId, action: 'listThinking' }));
@@ -446,7 +450,7 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
     if (kind === 'model') {
       // Saved model servers (another PC's share among them) can change while the list is shown: they are read again on every open,
       // the last list staying in view meanwhile.
-      if (!models || setup?.modelsError || (setup?.localServers.length ?? 0) > 0) requestModels();
+      if (!models || setup?.modelsError || (setup?.localServers.length ?? 0) > 0) requestModels('listModels');
       // The header shows the usage of the current model's provider; ask for it when it is missing (at most once a minute).
       if (claimUsageRequest(setup?.usage, setup?.usageLoading === true, Date.now())) {
         post('usage', (requestId) => ({ requestId, action: 'listUsage' }), undefined, USAGE_REPLY_TIMEOUT_MS);
@@ -502,24 +506,13 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
   }, [models, query, label, currentKey]);
 
   const modelsError = setup?.modelsError ?? modelsAnswer.error;
-  let modelStatus: ReactNode = null;
-  if (!models) {
-    modelStatus = modelsAnswer.pending || !modelsError ? (
-      <div className="picker-status" role="status" data-testid="picker-loading">
-        <span className="spinner" aria-hidden="true" />
-        <span>{t('picker.loading')}</span>
-      </div>
-    ) : null;
-  } else if (models.length === 0 || modelItems.length === 0) {
-    modelStatus = null;
-  } else if (modelsAnswer.pending) {
-    modelStatus = (
-      <div className="picker-status" role="status">
-        <span className="spinner" aria-hidden="true" />
-        <span>{t('picker.loading')}</span>
-      </div>
-    );
-  }
+  const modelStatus = modelsAnswer.pending || (!models && !modelsError) ? (
+    <div className="picker-status" role="status" data-testid="picker-loading">
+      <span className="spinner" aria-hidden="true" />
+      <span>{t('picker.loading')}</span>
+    </div>
+  ) : null;
+  const refreshModels = { busy: modelsAnswer.pending, onClick: () => requestModels('refreshModels') };
   const modelFailure =
     modelsError && !modelsAnswer.pending ? (
       <div className="picker-status error" role="alert" data-testid="picker-error">
@@ -527,21 +520,22 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
           <strong>{t('picker.loadFailed')}</strong>
           <ClampedText text={modelsError} />
         </span>
-        <button type="button" className="btn subtle" data-testid="picker-retry" onClick={requestModels}>
+        <button type="button" className="btn subtle" data-testid="picker-retry" onClick={() => requestModels(sent.models?.tag === 'refreshModels' ? 'refreshModels' : 'listModels')}>
           {t('picker.retry')}
         </button>
       </div>
     ) : null;
 
   const usageNow = useUsageNow(setup?.usage);
-  const summary = usageSummary(setup?.usage, known?.provider, usageNow, locale, t, known?.id);
+  const remaining = useRemainingQuota();
+  const summary = usageSummary(setup?.usage, known?.provider, usageNow, locale, t, known?.id, remaining);
   const usageBusy = setup?.usageLoading === true || usageAnswer.pending;
   const usageHeader = summary ? (
     <div className={`picker-usage ${summary.status}`} data-testid="picker-usage" title={plainControls(summary.title)}>
       <span className="picker-usage-text">{revealControls(summary.text)}</span>
       {summary.fraction !== undefined && (
         <span className="usage-bar thin" aria-hidden="true">
-          <span className="usage-fill" style={{ width: `${Math.round(summary.fraction * 100)}%` }} />
+          <span className="usage-fill" style={{ width: `${summary.fraction * 100}%` }} />
         </span>
       )}
     </div>
@@ -636,6 +630,7 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
         label={t('status.model')}
         items={modelItems}
         search={{ value: query, onChange: setQuery, placeholder: t('picker.searchPlaceholder'), label: t('picker.search') }}
+        refreshModels={refreshModels}
         header={usageHeader}
         status={
           <>

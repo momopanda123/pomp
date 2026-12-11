@@ -16,7 +16,9 @@ A figure made with this skill looks like a small instrument on a bench: a heavy 
 - `skill://anatomy/references/`: the long guides, named by the sections below.
 - `skill://anatomy/examples/`: eight complete figures as sources. A framework-free example builds with `node build.mjs`, which writes a standalone HTML page next to the script; `--light` builds the light theme.
 
-Before building anything, copy `kit/`, `scripts/` and the example you start from into the workspace (for example under `tools/anatomy/`), keeping their relative layout so the examples' `../../kit/` imports and the scripts' `../kit` reads keep working, and build and check there. Nothing needs installing: the Node side uses only built-in modules, the React side uses the project's own React 18 or newer. The checks look for Chrome on the usual paths; when it is elsewhere, set `CHROME_PATH` to a Chrome or Chromium binary.
+Before building anything, copy `kit/`, `scripts/` and `examples/<chosen-example>/` into the workspace (for example under `tools/anatomy/`), keeping their relative layout so the examples' `../../kit/` imports and the scripts' `../kit` reads keep working, and build and check there. Nothing needs installing: the Node side uses only built-in modules, the React side uses the project's own React 18 or newer. The checks look for Chrome (also Edge on Windows) on the usual paths; when it is elsewhere, set `CHROME_PATH` to a Chrome or Chromium binary.
+
+The interactive HTML needs JavaScript. Open the built file in a local browser for interaction; POMP's script-disabled Preview can show the static drawing only.
 
 Open the closest example before you start:
 

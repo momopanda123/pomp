@@ -12,7 +12,7 @@ Skill ids below are catalog ids; this skill works when they are absent — apply
 ## 1. Survey, then scope
 
 1. Survey the landscape: the incumbent framework (GoogleTest/GoogleMock, Catch2, doctest, Boost.Test, or Microsoft's native framework), build system (CMake plus CTest, MSBuild projects), folder layout, discovery mechanism. Extend it; do not replace it.
-2. Separate layers: unit tests for lone logic, integration tests for components touching files or sockets, fixtures in their own folder — distinct targets or labels so each layer runs alone. MSBuild projects need new C++ files registered; CMake globs absorb them.
+2. Separate layers: unit tests for lone logic, integration tests for components touching files or sockets, fixtures in their own folder — distinct targets or labels so each layer runs alone. Register new files in the owning MSBuild project or CMake target; rely on a glob only when that target already uses one and configuration has picked it up.
 3. Dependencies stay reproducible: favour the established package manager or a vendored copy over configure-time fetching, which needs network and a pin. Anything downloading tools or binaries needs the user's explicit approval first — describe, never fetch. This skill ships no scripts.
 
 ## 2. Isolate
@@ -24,13 +24,13 @@ Skill ids below are catalog ids; this skill works when they are absent — apply
 ## 3. Discover, run, triage
 
 1. Expose every case individually — CTest build-time discovery, the Visual Studio adapter, CMake presets or Open Folder flows — never one opaque binary. Failures then name their case, and reruns cost little.
-2. Run narrow to wide: one case by name filter, its suite, then the full set with failure output on. Prefer the host runner (`manage_tests`) when offered; `ctest` via bash stays for CMake folders.
+2. Run narrow to wide: one case by name filter, its suite, then the full set with failure output on. For a configured CMake build use `ctest --test-dir <build-dir> -R <case-regex> --output-on-failure`. Use `manage_tests` only if it discovers the target and case; otherwise use the project’s native runner.
 3. Triage drill: rerun the lone failure; plant scoped logging by the assertion; rerun under the address checker; broaden only once the cause is repaired. Repeat and shuffle flags smoke out order coupling and flakes.
 4. Exercise both debug and release — undefined behaviour and timing faults often haunt one. Under MSVC the test binary's runtime-library mode must match the framework's, or linking fails.
 
 ## 4. Coverage and checkers
 
-1. Coverage: instrument the test target only — global flags perturb the shipped build and poison comparisons. Baseline and compare under identical flags; strip system headers from reports. In-IDE coverage is an edition extra; compiler instrumentation and outside tools cover the rest.
+1. Coverage: instrument the production code exercised by the tests in a separate coverage build — global flags perturb the shipped build and poison comparisons. Baseline and compare under identical flags; strip system headers from reports. In-IDE coverage is an edition extra; compiler instrumentation and outside tools cover the rest.
 2. Checkers: offer each as an opt-in build — they slow runs and shift layout. Memory and undefined-behaviour checkers coexist in one build; the thread checker demands its own, being incompatible with the memory checker. MSVC carries the address checker; thread and undefined-behaviour checkers live mostly in clang-driven toolchains. Windows-side leak and corruption hunts lean on the CRT debug heap plus Application Verifier.
 3. Fuzzing and property tests reward pure parsers and invariant-rich functions — only where the project already owns the tooling.
 

@@ -7,7 +7,7 @@ export interface ConversationTool { name: string; group: ToolGroup; server?: str
 export interface ToolsStatePayload { sessionId?: string; tools: ConversationTool[]; pending: boolean; available: boolean; message?: string }
 /** `unreadable` (all resource rows): the file cannot be loaded into the in-page editor (over the size limit, not UTF-8) — open and delete only. */
 /** `enabled` false (absent = on): switched off (POMP's overrides or the omp config's disabledExtensions). `pomp` rows are built into POMP (read-only): `catalogId` is the entry id, `defaultEnabled` the shipped state, `category` the catalog group. `catalogUpdate` is deprecated, always false. */
-export interface SkillInfo { name: string; description: string; source: ResourceScope | 'omp' | 'installed' | 'pomp'; file?: string; hash?: string; invocable: boolean; note?: string; unreadable?: boolean; enabled?: boolean; catalogId?: string; catalogUpdate?: boolean; defaultEnabled?: boolean; category?: string }
+export interface SkillInfo { name: string; description: string; source: ResourceScope | 'omp' | 'installed' | 'pomp'; file?: string; hash?: string; invocable: boolean; note?: string; unreadable?: boolean; enabled?: boolean; overridden?: boolean; catalogId?: string; catalogUpdate?: boolean; defaultEnabled?: boolean; category?: string }
 export interface SkillsStatePayload { skills: SkillInfo[]; diagnostics: string[] }
 export const MASKED_ENV = '••••';
 /** `headers` (http/sse) are masked like `env`. `catalogId`: installed from the POMP catalog. */
@@ -32,13 +32,12 @@ export interface SkillImportPreview { ticket: string; name: string; description:
 export interface ToolsReply { requestId: string; ok: boolean; error?: string; output?: string; document?: ResourceDocument; workflow?: Partial<WorkflowInfo>; skillImport?: SkillImportPreview }
 export interface ToolsCommand { requestId: string; action: 'refresh' | 'set' | 'reset'; active?: string[] }
 /**
- * create: name, scope, description and an optional body (empty: a starter body). read: the file of one row (scope omitted for an
- * installed/engine row) → reply.document. update: expectedHash plus either the form fields (description, body) or the whole text (content).
+ * create: name, scope, description and an optional body (empty: a starter body). read: the file of one row (scope is the listed source) → reply.document. update: expectedHash plus either the form fields (description, body) or the whole text (content).
  * pick: the host's open-file dialog → reply.skillImport (absent when it was closed). import: scope and the ticket of that preview.
  * refresh and every change also make the engine rediscover its skills.
  */
 /** enable/disable: name (any source; kept in POMP's own overrides and merged into the engine's disabledExtensions, applied without a restart). reset: name (clears the overrides, back to the default). */
-export interface SkillsCommand { requestId: string; action: 'refresh' | 'create' | 'pick' | 'import' | 'delete' | 'open' | 'read' | 'update' | 'enable' | 'disable' | 'reset'; scope?: ResourceScope; name?: string; description?: string; body?: string; content?: string; expectedHash?: string; ticket?: string }
+export interface SkillsCommand { requestId: string; action: 'refresh' | 'create' | 'pick' | 'import' | 'delete' | 'open' | 'read' | 'update' | 'enable' | 'disable' | 'reset'; scope?: SkillInfo['source']; name?: string; description?: string; body?: string; content?: string; expectedHash?: string; ticket?: string }
 export interface McpCommand { requestId: string; action: 'refresh' | 'save' | 'delete' | 'enable' | 'disable' | 'test' | 'restart'; scope?: ResourceScope; name?: string; server?: McpServer; expectedHash?: string }
 /** A top-level `.pomp/rules/*.mdc` file; `note` says when only the engine can read its frontmatter. */
 export interface RuleInfo { name: string; scope: ResourceScope; file: string; hash: string; description: string; enabled: boolean; alwaysApply: boolean; globs: string[]; note?: string; unreadable?: boolean }

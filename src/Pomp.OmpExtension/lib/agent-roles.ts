@@ -24,9 +24,10 @@ export interface RoleInfo {
   tools?: string[];
 }
 
-// The engine's bundled roles (omp 18.12.1, src/prompts/agents/*.md and the task tool's own `task`).
+// Built-in roles in the engine shipped with POMP.
 const BUNDLED_ROLES: Record<string, Omit<RoleInfo, 'name' | 'instructions'>> = {
   task: { title: 'Task', job: 'General-purpose delegated tasks', description: 'General-purpose subagent with full capabilities for delegated multi-step tasks', model: '@task' },
+  developer: { title: 'Developer', job: 'Feature implementation, bug fixes and refactoring', description: 'Implement features, fix bugs, and refactor production code. Own the assigned files, preserve unrelated edits, and verify the changed behavior.', model: 'default', thinkingLevel: 'high' },
   sonic: { title: 'Sonic', job: 'Mechanical updates and data collection', description: 'Low-reasoning agent for strictly mechanical updates or data collection only', model: '@smol', thinkingLevel: 'medium' },
   scout: { title: 'Scout', job: 'Codebase exploration and research', description: 'Fast read-only scout for exploratory codebase research, rapid code analysis, and broad pattern searches.', model: '@smol', thinkingLevel: 'medium', tools: ['read', 'find', 'grep', 'glob', 'web_search'] },
   reviewer: { title: 'Reviewer', job: 'Code review and quality analysis', description: 'Code review specialist for quality/security analysis', model: '@slow', tools: ['read', 'find', 'grep', 'glob', 'bash', 'lsp', 'web_search', 'ast_grep'] },

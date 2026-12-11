@@ -1,5 +1,6 @@
 import { roleTitle } from '../bundledDescriptions';
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
+import type { SendResult } from '../limits';
 import type { AgentsStatePayload, PageShortcuts, UiToHost } from '../protocol';
 import type { CommandReply, ConversationPartner, ConversationTab, TabsState } from '../conversationProtocol';
 import { useConversationCommands } from '../conversationCommands';
@@ -18,9 +19,10 @@ const MAIN = 'main';
 const partnerKey = (partner: ConversationPartner) => `${partner.kind}:${partner.id ?? ''}`;
 
 export type TabSwitch = Omit<UiToHost['conversation/tab'], 'requestId'>;
+export type OpenPartnerTab = (partner: ConversationPartner, defer: boolean) => SendResult;
 
 /** Chat tabs have independent engines. An in-flight open takes time to initialize, but never waits for the current run to finish. */
-export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, activating, replaySessionId, lockedTitle, busy, request, shortcuts, input, onSwitch, onRefreshRoster }: {
+export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, activating, replaySessionId, lockedTitle, busy, openRef, shortcuts, input, onSwitch, onRefreshRoster }: {
   tabs: TabsState | null; agents: AgentsStatePayload | null; replies: CommandReply[]; sessionId?: string; disabled: boolean; busy: boolean;
   /** Latest locally requested existing tab; null = Default, undefined = no activation in flight. */
   activating?: string | null;
@@ -29,7 +31,7 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, acti
   /** Why a switch is temporarily unavailable, for the tooltip. */
   lockedTitle?: string;
   /** Open (or switch to) an agent or team tab from elsewhere: the Agents tab or `/agent name`. */
-  request?: { partner: ConversationPartner; seq: number };
+  openRef: RefObject<OpenPartnerTab | null>;
   /** Tools > Options > Pomp > Shortcuts: the previous / next chat tab from anywhere in the chat. */
   shortcuts: Pick<PageShortcuts, 'previousChatTab' | 'nextChatTab'>;
   /** The message input: a chat-tab shortcut pressed while typing gives the focus back to it. */
@@ -42,7 +44,7 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, acti
   const t = useT(); const [open, setOpen] = useState(false);
   const [confirming, setConfirming] = useState<{ tab: ConversationTab; name: string }>();
   const [query, setQuery] = useState(''); useEffect(() => { if (!open) setQuery(''); }, [open]);
-  const handled = useRef(request?.seq ?? 0); const pending = useRef<ConversationPartner | undefined>(undefined);
+  const pending = useRef<ConversationPartner | undefined>(undefined);
   const root = useRef<HTMLDivElement>(null); const add = useRef<HTMLButtonElement>(null);
   const row = useRef<HTMLDivElement>(null);
   const tabButtons = useRef(new Map<string, HTMLButtonElement>());
@@ -141,15 +143,16 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, acti
     const observer = new ResizeObserver(() => scrollTab(revealKey));
     observer.observe(strip); return () => observer.disconnect();
   }, [revealKey]);
-  // A tab requested elsewhere opens when switching is available; keep the request if an in-flight switch raced this render.
-  useEffect(() => {
-    if (!request || request.seq === handled.current) return;
-    handled.current = request.seq; pending.current = request.partner;
-  }, [request?.seq]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A slash command needs the result now so a failed post keeps the draft. Other navigation can wait for an in-flight switch.
+  useImperativeHandle(openRef, () => (target, defer) => {
+    if (locked && !defer) return { ok: false, reason: 'busy' };
+    pending.current = locked ? target : undefined;
+    return locked || openPartner(target) ? { ok: true } : { ok: false, reason: 'notified' };
+  });
   useEffect(() => {
     const target = pending.current;
     if (!target || locked) return;
-    if (openPartner(target)) pending.current = undefined;
+    pending.current = undefined; openPartner(target);
   });
   const close = (tab: ConversationTab, label: string) => {
     if (locked) return;

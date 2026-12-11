@@ -1,9 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
@@ -17,13 +17,11 @@ namespace Pomp.Features
     /// <summary>
     /// Runs <c>omp usage --json</c> hidden (no window, redirected output, never an interactive prompt): the process is started through
     /// the session's launcher, so a test can substitute it. The output is bounded in time and size; a process that exceeds either is
-    /// ended. Failures are reported with fixed, credential-free texts (stderr only reaches the debug log, without URL queries).
+    /// ended. Failures are reported with fixed, credential-free texts; provider stderr is drained but never logged.
     /// </summary>
     internal static class OmpUsageRunner
     {
         internal const int MaxOutputBytes = 2 * 1024 * 1024;
-        private const int MaxErrorBytes = 16 * 1024;
-        private static readonly Regex UrlQuery = new Regex("(https?://[^\\s?#\"']*)[?#]\\S*", RegexOptions.CultureInvariant);
 
         /// <returns>The complete standard output of a run that exited with code 0.</returns>
         /// <exception cref="ProviderSetupException">The run could not start, timed out, printed too much or failed.</exception>
@@ -54,7 +52,7 @@ namespace Pomp.Features
                         Interlocked.Exchange(ref overflow, 1);
                         Kill(process, logger);
                     });
-                    var stderr = ReadBoundedAsync(process.StandardError, MaxErrorBytes, null);
+                    var stderr = ReadBoundedAsync(process.StandardError, 0, null);
                     var all = Task.WhenAll(stdout, stderr, exited.Task);
                     using (var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                     {
@@ -76,7 +74,7 @@ namespace Pomp.Features
                     var code = process.ExitCode;
                     if (code.HasValue && code.Value != 0)
                     {
-                        logger.Debug("omp usage exited with code " + code.Value.ToString(CultureInfo.InvariantCulture) + ": " + Describe(stderr.Result));
+                        logger.Debug("omp usage exited with code " + code.Value.ToString(CultureInfo.InvariantCulture));
                         throw new ProviderSetupException(SetupText.Get(
                             "사용량 조회가 코드 " + code.Value.ToString(CultureInfo.InvariantCulture) + "(으)로 끝났습니다.",
                             "The usage lookup exited with code " + code.Value.ToString(CultureInfo.InvariantCulture) + "."));
@@ -92,12 +90,6 @@ namespace Pomp.Features
         {
             try { process.Kill(); }
             catch (Exception ex) { logger.Debug("Killing omp usage failed: " + ex.GetType().Name); }
-        }
-
-        private static string Describe(byte[] stderr)
-        {
-            var text = SetupSanitize.Line(new UTF8Encoding(false).GetString(stderr), 300);
-            return text == null ? "(no stderr)" : UrlQuery.Replace(text, "$1?[query removed]");
         }
 
         /// <summary>Reads to the end of the stream keeping at most <paramref name="max"/> bytes; <paramref name="onOverflow"/> (when given) stops the read instead of discarding. Shared with <see cref="OmpLogoutRunner"/>.</summary>
@@ -154,9 +146,27 @@ namespace Pomp.Features
             if (root == null || !(root["reports"] is JArray reports))
                 throw new ProviderSetupException(SetupText.Get("사용량 데이터가 올바르지 않습니다.", "The usage data is invalid."));
             var result = new JArray();
+            var unreported = new JArray();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
             var size = 0;
+            void WithoutQuota(JObject account)
+            {
+                var id = account.GetString("provider");
+                if (id == null || seen.Count >= 128 || !SetupSanitize.IsProviderId(id) || size + id.Length + 3 > MaxResultChars || !seen.Add(id)) return;
+                unreported.Add(id);
+                size += id.Length + 3;
+            }
+
+            if (root["accountsWithoutUsage"] is JArray accounts)
+                foreach (var account in accounts.OfType<JObject>()) WithoutQuota(account);
             foreach (var item in reports.OfType<JObject>())
             {
+                // Ollama and some Factory accounts deliberately report no quota windows.
+                if (item["limits"] is JArray nativeLimits && nativeLimits.Count == 0)
+                {
+                    WithoutQuota(item);
+                    continue;
+                }
                 var report = ParseReport(item);
                 if (report == null) continue;
                 var length = report.ToString(Formatting.None).Length;
@@ -166,7 +176,7 @@ namespace Pomp.Features
                 if (result.Count == MaxReports) break;
             }
 
-            return new JObject { ["fetchedAt"] = Time(root["generatedAt"]) ?? Iso(now), ["reports"] = result };
+            return new JObject { ["fetchedAt"] = Time(root["generatedAt"]) ?? Iso(now), ["reports"] = result, ["unreportedProviders"] = unreported };
         }
 
         /// <summary>The previous usage (or an empty one) carrying the reason the latest run failed.</summary>
@@ -209,11 +219,15 @@ namespace Pomp.Features
 
             if (limits.Count == 0) return null;
             var result = new JObject { ["provider"] = provider };
+            // A cached observation can precede the CLI snapshot, or already carry an elapsed reset.
+            var fetchedAt = Time(report["fetchedAt"]);
+            if (fetchedAt != null) result["fetchedAt"] = fetchedAt;
             var account = AccountLabel(report);
             if (account != null) result["account"] = account;
             // The subscription plan when the provider names it (Codex: metadata.planType, e.g. "prolite", "plus", "pro").
             var metadata = report["metadata"] as JObject;
-            var plan = SetupSanitize.Line(metadata?.GetString("planType") ?? metadata?.GetString("plan") ?? metadata?.GetString("subscriptionType"), 40);
+            var plan = SetupSanitize.Line(metadata?.GetString("subscriptionPlan"), 40)
+                ?? SetupSanitize.Line(metadata?.GetString("planType") ?? metadata?.GetString("plan") ?? metadata?.GetString("subscriptionType"), 40);
             if (plan != null) result["plan"] = plan;
             result["limits"] = limits;
             return result;
@@ -223,30 +237,39 @@ namespace Pomp.Features
         {
             var label = SetupSanitize.Line(limit.GetString("label"), MaxText) ?? SetupSanitize.Line(limit.GetString("id"), MaxText);
             if (label == null) return null;
-            var amount = limit["amount"] as JObject;
             var window = limit["window"] as JObject;
+            // Retry-after refusal reports encode blocked/unblocked as 1/0; neither is a quota observation.
+            var retryAfter = window?.GetString("id") == "retry-after";
+            var amount = retryAfter ? null : limit["amount"] as JObject;
             var windowLabel = window != null
                 ? SetupSanitize.Line(window.GetString("label") ?? window.GetString("id"), MaxText)
                 : limit["window"]?.Type == JTokenType.String ? SetupSanitize.Line((string?)limit["window"], MaxText) : null;
             var resetsAt = Time(window?["resetsAt"] ?? window?["resetAt"]) ?? Time(limit["resetsAt"]);
             var used = NonNegative(amount, "used");
             var max = NonNegative(amount, "limit");
+            var unit = SetupSanitize.Token(amount?.GetString("unit"));
+            var remaining = unit == "credits" || unit == "usd" ? Finite(amount, "remaining") : NonNegative(amount, "remaining");
             var usedFraction = Fraction(amount, "usedFraction");
             if (usedFraction == null)
             {
-                var remaining = Fraction(amount, "remainingFraction");
-                if (remaining != null) usedFraction = 1 - remaining.Value;
-                else if (used != null && max != null && max.Value > 0) usedFraction = Math.Min(1, used.Value / max.Value);
+                if (used != null && max > 0) usedFraction = Math.Min(1, used.Value / max.Value);
+                else if (unit == "percent" && used != null) usedFraction = Math.Min(1, used.Value / 100);
+                else if (Fraction(amount, "remainingFraction") is double fraction) usedFraction = 1 - fraction;
             }
 
-            var unit = SetupSanitize.Token(amount?.GetString("unit"));
+            var unlimited = limit["notes"] is JArray notes && notes.Any(note => note.Type == JTokenType.String && (string?)note == "Unlimited");
             var statusText = limit.GetString("status");
             var status = Statuses.Contains(statusText) ? statusText : null;
             // A label alone says nothing.
-            if (usedFraction == null && used == null && max == null && resetsAt == null && status == null) return null;
+            if (usedFraction == null && used == null && remaining == null && max == null && resetsAt == null && status == null && !unlimited) return null;
             var result = new JObject { ["label"] = label };
+            if (retryAfter) result["retryAfter"] = true;
             if (windowLabel != null) result["window"] = windowLabel;
             if (resetsAt != null) result["resetsAt"] = resetsAt;
+            var resetLabel = SetupSanitize.Line(window?.GetString("resetLabel"), 32);
+            if (resetsAt != null && resetLabel != null) result["resetLabel"] = resetLabel;
+            if (unlimited) result["unlimited"] = true;
+            if (remaining != null) result["remaining"] = remaining.Value;
             if (usedFraction != null) result["usedFraction"] = usedFraction.Value;
             if (used != null) result["used"] = used.Value;
             if (max != null) result["limit"] = max.Value;
@@ -266,16 +289,22 @@ namespace Pomp.Features
             return result;
         }
 
-        private static double? NonNegative(JObject? source, string name)
+        private static double? Finite(JObject? source, string name)
         {
             var value = source.GetDouble(name);
-            return value.HasValue && !double.IsNaN(value.Value) && !double.IsInfinity(value.Value) && value.Value >= 0 ? value : null;
+            return value.HasValue && !double.IsNaN(value.Value) && !double.IsInfinity(value.Value) ? value : null;
+        }
+
+        private static double? NonNegative(JObject? source, string name)
+        {
+            var value = Finite(source, name);
+            return value >= 0 ? value : null;
         }
 
         private static double? Fraction(JObject? source, string name)
         {
-            var value = source.GetDouble(name);
-            return value.HasValue && !double.IsNaN(value.Value) && !double.IsInfinity(value.Value) ? Math.Max(0, Math.Min(1, value.Value)) : (double?)null;
+            var value = Finite(source, name);
+            return value.HasValue ? Math.Max(0, Math.Min(1, value.Value)) : (double?)null;
         }
 
         /// <summary>The label of the account a report belongs to: an e-mail address first, then whatever account name or id omp reports.</summary>
@@ -301,7 +330,7 @@ namespace Pomp.Features
             switch (token.Type)
             {
                 case JTokenType.String: return SetupSanitize.Line((string?)token, MaxText);
-                case JTokenType.Integer: return allowNumber ? ((long)token).ToString(CultureInfo.InvariantCulture) : null;
+                case JTokenType.Integer: return allowNumber ? SetupSanitize.Line(token.ToString(Formatting.None), MaxText) : null;
                 case JTokenType.Object:
                     var obj = (JObject)token;
                     return Label(obj["email"], false) ?? Label(obj["name"], false) ?? Label(obj["id"], true) ?? Label(obj["accountId"], true);

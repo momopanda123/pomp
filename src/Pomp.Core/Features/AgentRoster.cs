@@ -159,6 +159,17 @@ namespace Pomp.Features
             },
             new AgentRole
             {
+                Name = "developer",
+                Title = "Developer",
+                Job = "Feature implementation, bug fixes and refactoring",
+                Description = "Software developer for implementing features, fixing bugs, and refactoring production code, including independent slices of a parallel implementation.",
+                ThinkingLevel = "high",
+                Tools = "all",
+                Scope = "bundled",
+                Editable = false
+            },
+            new AgentRole
+            {
                 Name = "sonic",
                 Title = "Sonic",
                 Job = "Mechanical updates and data collection",
@@ -277,6 +288,51 @@ namespace Pomp.Features
             }
 
             return results;
+        }
+
+        /// <summary>Install the shipped team once as an ordinary user file, even for a profile that already has teams.</summary>
+        internal void SeedDefaultTeam(string packageDirectory)
+        {
+            const string fileName = "code-delivery.json";
+            var source = Path.Combine(packageDirectory, "teams", fileName);
+            if (!File.Exists(source)) return;
+
+            // Keep the receipt outside teams: deleting a team (or the whole teams folder) must not restore it.
+            var directory = new DirectoryInfo(UserTeamsDirectory);
+            var receipt = Path.Combine(directory.Parent!.FullName, "." + directory.Name + "-code-delivery-seeded");
+            var info = new FileInfo(receipt);
+            if (info.Exists && info.Length > 0) return;
+
+            CheckpointStore.CheckDirectPath(receipt);
+            Directory.CreateDirectory(directory.Parent.FullName);
+            using var lease = OpenSeedReceipt(receipt);
+            if (lease.Length != 0) return; // Another VS instance finished while we waited.
+
+            var target = Path.Combine(UserTeamsDirectory, fileName);
+            CheckpointStore.CheckDirectPath(target);
+            if (!File.Exists(target))
+            {
+                var bytes = ToolResourceFiles.Read(source, MaxFileSizeTeamBytes);
+                try { ToolResourceFiles.WriteNew(target, bytes); }
+                catch (IOException) when (File.Exists(target)) { } // A user created the file first; never replace it.
+            }
+            // An interrupted install leaves an empty receipt: retry without replacing any file already published.
+            lease.WriteByte(1);
+            lease.Flush(true);
+        }
+
+        private static FileStream OpenSeedReceipt(string receipt)
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                CheckpointStore.CheckDirectPath(receipt);
+                try { return new FileStream(receipt, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None); }
+                catch (IOException ex) when (attempt < 100 && ((ex.HResult & 0xffff) == 32 || (ex.HResult & 0xffff) == 11))
+                {
+                    // Windows sharing violation or Unix EAGAIN: only wait for another initializer, not ordinary I/O errors.
+                    System.Threading.Thread.Sleep(10);
+                }
+            }
         }
 
         public IReadOnlyList<AgentTeam> ListTeams(IReadOnlyList<AgentRole>? roles = null)

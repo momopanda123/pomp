@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, type RefObject } from 'react';
+import { memo, useEffect, useImperativeHandle, useRef, useState, type RefObject } from 'react';
 import { focusControlOrInput } from '../composerControls';
 import { newId } from '../format';
 import { useT } from '../i18n';
@@ -12,8 +12,8 @@ import { plainControls } from './RevealControls';
 export interface ComputerToggleProps {
   computer?: ComputerStatePayload | null;
   reply?: ComputerReplyPayload | null;
-  /** The /computer command: each new revision acts like a click (off at once, or the confirmation before turning on). */
-  request?: { revision: number };
+  /** A synchronous refusal leaves /computer in the draft; enabling still requires the button's confirmation. */
+  commandRef: RefObject<(() => boolean) | null>;
   /** Where a refusal or failure of the /computer command is told: the chat (a click on the button reports to the status bar). */
   onCommandNotice?: (message: string) => void;
   connected: boolean;
@@ -26,7 +26,7 @@ export interface ComputerToggleProps {
  * The composer's screen & input control button (after Live): whether the model may see and drive the screen in this conversation.
  * One conversation on the PC holds it; while another one does, the button is disabled and names it. Hidden when the option is off.
  */
-function ComputerToggleView({ computer, reply, request, onCommandNotice, connected, blocked, inputRef }: ComputerToggleProps) {
+function ComputerToggleView({ computer, reply, commandRef, onCommandNotice, connected, blocked, inputRef }: ComputerToggleProps) {
   const t = useT();
   const [localPending, setLocalPending] = useState<string | null>(null);
   const pendingRef = useRef<string | null>(null);
@@ -52,24 +52,25 @@ function ComputerToggleView({ computer, reply, request, onCommandNotice, connect
     if (fromCommand.current && onCommandNotice) onCommandNotice(message); else reportStatus(message, level);
   };
   const change = (enabled: boolean) => {
-    if (disabled || pendingRef.current) return;
+    if (disabled || pendingRef.current) return false;
     const requestId = newId();
     pendingRef.current = requestId; setLocalPending(requestId);
     if (!send('computer/set', { requestId, desktop: enabled })) {
-      pendingRef.current = null; setLocalPending(null); report(t('error.hostUnavailable'));
+      pendingRef.current = null; setLocalPending(null); report(t('error.hostUnavailable')); return false;
     }
+    return true;
   };
-  const toggle = (command = false) => {
+  const toggle = (command = false): boolean => {
+    if (disabled || pendingRef.current || computer?.policy !== 'perConversation') {
+      const reason = computer?.policy !== 'perConversation' ? t('slash.computerOff') : refusal ?? t('slash.busy');
+      if (command) onCommandNotice?.(reason); else reportStatus(reason, 'warning');
+      return false;
+    }
     fromCommand.current = command;
-    if (disabled) {
-      // A click on a disabled button says only why computer use itself is unavailable; the command always answers.
-      const reason = refusal ?? (command ? t('slash.busy') : null);
-      if (reason) report(reason, 'warning');
-      return;
-    }
-    if (desktop) change(false);
-    else setConfirmOpen(true);
+    if (desktop) return change(false);
+    setConfirmOpen(true); return true;
   };
+  useImperativeHandle(commandRef, () => () => toggle(true));
 
   // Only the correlated reply acknowledges our request; an old idle state must not clear it.
   useEffect(() => {
@@ -92,12 +93,6 @@ function ComputerToggleView({ computer, reply, request, onCommandNotice, connect
     }, FAST_REPLY_TIMEOUT_MS);
     return () => window.clearTimeout(timer);
   }, [localPending, hostPending, t]);
-  const seenRequest = useRef<number | undefined>(request?.revision);
-  useEffect(() => {
-    if (!request || seenRequest.current === request.revision) return;
-    seenRequest.current = request.revision;
-    toggle(true);
-  }, [request?.revision]);
 
   if (!computer || computer.policy === 'off') return null;
   return <span className="computer-toggle-wrapper" ref={anchorRef} title={title}>

@@ -71,6 +71,8 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
     const current = settings.current;
     const key = `${domain}.${payload.action}`;
     const t = toolsTranslate(current.locale);
+    // An async batch can outlive the workspace that opened it. Never retarget its next write to a new scope.
+    if (scope.current !== draftKey) return Promise.resolve({ requestId: '', ok: false, error: t('tools.sessionPending') });
     const inFlight = [...requests.current.values()].some(request => request.domain === domain);
     // One text per refusal. `disabled` is a new conversation starting or another dialog open (the shell folds both into it).
     const refusal = !current.connected ? 'tools.hostUnavailable' : !current.active ? 'tools.inactive'
@@ -86,15 +88,7 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
     const mcpPayload = domain === 'mcp' ? payload as ToolsCommandFor<'mcp'> : undefined;
     const tested = mcpPayload?.action === 'test' ? snapshots.current.mcp.servers.find(server => server.name === mcpPayload.name && server.scope === mcpPayload.scope) : undefined;
     const testServer = tested ? { name: tested.name, scope: tested.scope, configuration: mcpConfiguration(tested) } : undefined;
-    setActions(previous => {
-      const next: Record<string, ToolsActionState> = { ...previous, [key]: { requestId, pending: true, testServer } };
-      const test = previous['mcp.test'];
-      if (mcpPayload && test?.testServer && (mcpPayload.action === 'restart' ||
-        (['save', 'enable', 'disable'].includes(mcpPayload.action) && test.testServer.name === mcpPayload.name && test.testServer.scope === mcpPayload.scope))) {
-        next['mcp.test'] = { ...test, stale: true };
-      }
-      return next;
-    });
+    setActions(previous => ({ ...previous, [key]: { requestId, pending: true, testServer } }));
     return new Promise(resolve => {
       const finish = (reply: ToolsReply) => {
         const request = requests.current.get(requestId);
@@ -111,6 +105,7 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
             else next[key] = { ...next[key], stale: mcpConfiguration(server) !== testServer.configuration };
           }
           const test = next['mcp.test'];
+          if (reply.ok && mcpPayload?.action === 'restart' && test?.testServer) next['mcp.test'] = { ...test, stale: true };
           if (reply.ok && mcpPayload?.action === 'delete' && test?.testServer && test.testServer.name === mcpPayload.name && test.testServer.scope === mcpPayload.scope) delete next['mcp.test'];
           return next;
         });
@@ -123,7 +118,7 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
       const envelope = { ...payload, requestId } as ToolsUiToHost[`${D}/command`];
       if (!sendToolsCommand(domain, envelope)) finish({ requestId, ok: false, error: t('tools.hostUnavailable') });
     });
-  }, []);
+  }, [draftKey]);
 
   useEffect(() => {
     setTools(emptyTools()); setSkills(emptySkills()); setMcp(emptyMcp()); setCatalog(emptyCatalog()); setRules(emptyRules()); setWorkflows(emptyWorkflows()); setHooks(emptyHooks()); setActions({});

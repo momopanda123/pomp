@@ -33,13 +33,15 @@ export interface ViewSectionProps extends Omit<HTMLAttributes<HTMLElement>, 'tit
   sectionKey: string; title: ReactNode; status?: ReactNode; actions?: ReactNode; active?: boolean;
   headingLevel?: 'h2' | 'h3'; headingId?: string; panelRef?: Ref<HTMLElement>;
   expanded?: boolean; onExpandedChange?: (expanded: boolean) => void; toggleTestId?: string;
+  /** Direct navigation to a section: open and focus its heading without changing the viewer's saved choice. */
+  revealOnMount?: boolean;
   bodyClassName?: string; empty?: boolean; children: ReactNode;
 }
 /** One card/header/disclosure contract for Work, Tools, Accounts and agent lists. Bodies stay mounted. */
 export function ViewSection({ sectionKey, title, status, actions, active = false, headingLevel: Heading = 'h3', headingId,
-  panelRef, expanded, onExpandedChange, toggleTestId, bodyClassName = '', empty = false, className = '', children, ...attributes }: ViewSectionProps) {
+  panelRef, expanded, onExpandedChange, toggleTestId, revealOnMount = false, bodyClassName = '', empty = false, className = '', children, ...attributes }: ViewSectionProps) {
   const t = useT(); const id = useId(); const bodyId = `${id}-body`;
-  const [collapsed, setCollapsed] = useState(() => remembered(sectionKey));
+  const [collapsed, setCollapsed] = useState(() => !revealOnMount && remembered(sectionKey));
   const hasBody = !empty && hasContent(children);
   const open = expanded ?? !collapsed;
   function setOpen(next: boolean) { setCollapsed(!next); remember(sectionKey, !next); onExpandedChange?.(next); }
@@ -47,6 +49,11 @@ export function ViewSection({ sectionKey, title, status, actions, active = false
   // A narrow view wraps the header's title, status and actions onto several lines: body controls that keyboard focus or scrollIntoView
   // brings back keep clear of the header's real height, not the one-line default.
   const header = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (!revealOnMount) return;
+    header.current?.querySelector('button')?.focus({ preventScroll: true });
+    header.current?.scrollIntoView({ block: 'start' });
+  }, [revealOnMount]);
   useLayoutEffect(() => {
     const element = header.current; const section = element?.parentElement;
     if (!element || !section || typeof ResizeObserver === 'undefined') return;

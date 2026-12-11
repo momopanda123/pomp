@@ -104,6 +104,7 @@ namespace Pomp.Features
                     ["composerPredictions"] = settings.ComposerPredictions,
                     ["wordCompletion"] = settings.WordCompletion,
                     ["showTurnBenchmarks"] = settings.ShowTurnBenchmarks,
+                    ["showRemainingQuota"] = settings.ShowRemainingQuota,
                     ["voiceInput"] = VoiceInput((settings as IDictationSettings)?.Dictation ?? DictationOptions.Default),
                     ["loadPompExtensions"] = settings.LoadOmpExtensions,
                     ["loadDiscoveredExtensions"] = settings.LoadDiscoveredOmpExtensions,

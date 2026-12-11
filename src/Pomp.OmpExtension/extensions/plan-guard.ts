@@ -14,7 +14,7 @@
  * The check is an allowlist: a tool that is not named here (an MCP tool, another extension's tool, a future built-in) is refused.
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { isPompHost, offeredHostTools, pick, type Env } from "../lib/vs-state.ts";
+import { enabledTools, isPompHost, offeredHostTools, pick, type Env } from "../lib/vs-state.ts";
 
 export const PLAN_COMMAND = "pomp-plan";
 export const PLAN_TOOL = "enter_plan_only";
@@ -107,14 +107,18 @@ export default function planGuard(pi: ExtensionAPI): void {
 	pi.registerCommand(PLAN_COMMAND, {
 		description: "Plan only: read and search, write the plan, change nothing",
 		handler: async (args, ctx) => {
+			let armed: PlanState | undefined;
 			try {
 				if (ctx.agent?.kind === "sub") throw new Error(pick("계획만 세우기는 기본 대화에서 시작해요.", "Plan-only turns start from the main conversation."));
+				if (!ctx.isIdle()) throw new Error(pick("응답이 끝난 뒤 계획을 시작해 주세요.", "Wait until the current turn ends before starting a plan."));
 				const prompt = planPrompt(args);
+				if (enabledTools(pi)?.has("todo") === false) throw new Error(pick("이 대화에서는 편집 가능한 작업 계획 도구를 사용할 수 없어요.", "The editable task plan tool is unavailable in this conversation."));
 				armPlanOnly(false);
-				// A message that never starts a run (no model, no key) must not leave the guard on for the next ordinary message.
-				void Promise.resolve(pi.sendUserMessage(prompt)).catch(() => { if (state && !state.started) disarmPlanOnly(); });
+				armed = state;
+				await pi.sendUserMessage(prompt);
 			} catch (error) {
-				disarmPlanOnly();
+				// Failed validation or an older rejected message must not disarm someone else's turn.
+				if (armed && state === armed && !armed.started) disarmPlanOnly();
 				ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
 			}
 		},

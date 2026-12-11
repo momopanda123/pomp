@@ -327,6 +327,8 @@ namespace Pomp.Ui
         /// <summary>Show elapsed time and output token throughput after each chat turn.</summary>
         public bool ShowTurnBenchmarks { get; set; } = true;
 
+        public bool ShowRemainingQuota { get; set; }
+
         /// <summary>omp's approval mode in effect (Tools > Options > Pomp > Agent, or the composer's permission-mode chip).</summary>
         public Pomp.Protocol.OmpApprovalMode ApprovalMode { get; set; }
 
@@ -1050,6 +1052,9 @@ namespace Pomp.Ui
 
         public string Text { get; set; } = string.Empty;
 
+        /// <summary>The registered command this submission selected. Refuse if it changes or disappears before dispatch.</summary>
+        public string? ExpectedCommand { get; set; }
+
         /// <summary>Prepend the active editor/solution/error-list summary (design: addAdditionalContext).</summary>
         public bool IncludeEditorContext { get; set; } = true;
 
@@ -1511,6 +1516,9 @@ namespace Pomp.Ui
         /// <summary>False when the skill is switched off (POMP's own overrides or the omp config's <c>disabledExtensions</c>): the engine does not offer it.</summary>
         public bool Enabled { get; set; } = true;
 
+        /// <summary>True when the user can reset an explicit on/off override for this name.</summary>
+        public bool Overridden { get; set; }
+
         /// <summary>The POMP catalog entry this skill is built in from (on <c>pomp</c> rows: the entry id).</summary>
         public string? CatalogId { get; set; }
 
@@ -1716,10 +1724,12 @@ namespace Pomp.Ui
         public string Type { get; set; } = "stdio";
         public string? Command { get; set; }
         public List<string>? Args { get; set; }
+        [JsonConverter(typeof(McpKeysConverter))]
         public Dictionary<string, string>? Env { get; set; }
         public string? Url { get; set; }
 
         /// <summary>http/sse: request headers (e.g. <c>Authorization</c>). Values are masked like <see cref="Env"/> on the way to the page.</summary>
+        [JsonConverter(typeof(McpKeysConverter))]
         public Dictionary<string, string>? Headers { get; set; }
         public bool Enabled { get; set; }
         public string? Error { get; set; }
@@ -1727,6 +1737,21 @@ namespace Pomp.Ui
 
         /// <summary>The POMP catalog entry this server was installed from (kept in the server entry as <c>pompCatalog</c>).</summary>
         public string? CatalogId { get; set; }
+    }
+
+    // The shared camel-case serializer transforms dictionary keys too. These are user-specified
+    // native keys, not DTO member names: the editor must send back exactly the keys it received.
+    internal sealed class McpKeysConverter : JsonConverter<Dictionary<string, string>>
+    {
+        public override bool CanRead => false;
+        public override Dictionary<string, string>? ReadJson(JsonReader reader, Type type, Dictionary<string, string>? existing, bool hasExisting, JsonSerializer serializer) => throw new NotSupportedException();
+        public override void WriteJson(JsonWriter writer, Dictionary<string, string>? values, JsonSerializer serializer)
+        {
+            if (values == null) { writer.WriteNull(); return; }
+            writer.WriteStartObject();
+            foreach (var value in values) { writer.WritePropertyName(value.Key); writer.WriteValue(value.Value); }
+            writer.WriteEndObject();
+        }
     }
 
     /// <summary>Host → UI <c>catalog/state</c>: the MCP entries of the catalog bundled with this POMP (catalog skills are built in, switched on the skills list).</summary>

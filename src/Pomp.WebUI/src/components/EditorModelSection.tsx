@@ -30,7 +30,7 @@ export function EditorModelSection({ setup, replies, sessionModel, connected, in
   const rootRef = useRef<HTMLElement>(null);
   const choicesRef = useRef<HTMLDivElement>(null);
   const specificRef = useRef<HTMLButtonElement>(null);
-  const { post, feedback } = useSetupCommands(replies);
+  const { post, feedback, sent } = useSetupCommands(replies);
   const [open, setOpen] = useState(false);
   const [firstRunExpanded, setFirstRunExpanded] = useState(false);
   const [query, setQuery] = useState('');
@@ -77,16 +77,17 @@ export function EditorModelSection({ setup, replies, sessionModel, connected, in
     return () => document.removeEventListener('pointerdown', outside, true);
   }, [open]);
 
-  const requestModels = (): void => {
-    if (connected && !disabled && !modelsAnswer.pending) post('models', (requestId) => ({ requestId, action: 'listModels' }));
+  const requestModels = (action: 'listModels' | 'refreshModels'): void => {
+    if (connected && !disabled && !modelsAnswer.pending) post('models', (requestId) => ({ requestId, action }), action);
   };
+  const refreshModels = { busy: modelsAnswer.pending, onClick: () => requestModels('refreshModels') };
   const choose = (next: EditorModelChoice): void => {
     if (disabled) return;
     if (next === 'model') {
       if (!connected) return;
       setQuery('');
       setOpen(true);
-      if ((!models || setup.modelsError || setup.localServers.length > 0) && !modelsAnswer.pending) requestModels();
+      if (!models || setup.modelsError || setup.localServers.length > 0) requestModels('listModels');
       return;
     }
     setOpen(false);
@@ -148,10 +149,14 @@ export function EditorModelSection({ setup, replies, sessionModel, connected, in
       </div>
       {open && <PickerPopover placement="inline" anchorRef={rootRef} id={`${id}-models`} testId="editor-model-popover" label={t('setup.editorModel.title')} items={items}
         search={{ value: query, onChange: setQuery, placeholder: t('picker.searchPlaceholder'), label: t('picker.search') }}
+        refreshModels={refreshModels}
         status={<>
           {modelsAnswer.pending || (!models && !modelsError) ? <div className="picker-status" role="status" data-testid="editor-model-loading"><span className="spinner" aria-hidden="true" />{t('picker.loading')}</div>
             : !modelsError && items.length === 0 ? <div className="picker-status" role="status">{t(models?.length ? 'picker.noMatch' : 'picker.empty')}</div> : null}
-          {modelsError && !modelsAnswer.pending && <div className="picker-status error" role="alert" data-testid="editor-model-list-error"><span className="picker-status-text"><strong>{t('picker.loadFailed')}</strong><ClampedText text={modelsError} /></span><button type="button" className="btn subtle" data-testid="editor-model-retry" disabled={disabled} onClick={requestModels}>{t('picker.retry')}</button></div>}
+          {modelsError && !modelsAnswer.pending && <div className="picker-status error" role="alert" data-testid="editor-model-list-error">
+            <span className="picker-status-text"><strong>{t('picker.loadFailed')}</strong><ClampedText text={modelsError} /></span>
+            <button type="button" className="btn subtle" data-testid="editor-model-retry" disabled={disabled} onClick={() => requestModels(sent.models?.tag === 'refreshModels' ? 'refreshModels' : 'listModels')}>{t('picker.retry')}</button>
+          </div>}
         </>}
         onChoose={(item) => {
           if (disabled || !connected) return;

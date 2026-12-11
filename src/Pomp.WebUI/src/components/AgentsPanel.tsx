@@ -1,4 +1,4 @@
-import { roleDescription, roleJob, roleTitle } from '../bundledDescriptions';
+import { isBuiltinRoleName, roleDescription, roleJob, roleTitle } from '../bundledDescriptions';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { newId } from '../format';
 import { useT, type MessageKey } from '../i18n';
@@ -43,14 +43,12 @@ import { useKnowledge } from '../knowledgeState';
 import { KnowledgeChecklist } from './KnowledgeChecklist';
 
 const RESERVED_NAMES = new Set(['main', 'sub']);
-/** The engine's own roles: a role file of such a name replaces the role, so only editing that role (or its file) may use the name. */
-const BUILTIN_NAMES = new Set(['task', 'sonic', 'scout', 'reviewer', 'security-reviewer']);
 const SLUG_REGEX = /^[a-z0-9-]{2,40}$/;
 
 function validateSlug(slug: string, existingNames: string[] = [], builtinName = false): string | null {
   if (!slug) return 'slugRequired';
   if (!SLUG_REGEX.test(slug)) return 'slugInvalid';
-  if (RESERVED_NAMES.has(slug) || (!builtinName && BUILTIN_NAMES.has(slug))) return 'slugReserved';
+  if (RESERVED_NAMES.has(slug) || (!builtinName && isBuiltinRoleName(slug))) return 'slugReserved';
   if (existingNames.includes(slug)) return 'slugDuplicate';
   return null;
 }

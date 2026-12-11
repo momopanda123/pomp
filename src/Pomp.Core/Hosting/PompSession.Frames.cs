@@ -36,7 +36,7 @@ namespace Pomp.Hosting
         private void OnFrameReceived(object? sender, OmpFrameEventArgs e)
         {
             var frame = e.Frame;
-            if (frame.Type == OmpFrameTypes.MessageStart || frame.Type == OmpFrameTypes.MessageUpdate || frame.Type == OmpFrameTypes.MessageEnd)
+            if (frame.Type == OmpFrameTypes.MessageStart || frame.Type == OmpFrameTypes.MessageUpdate || frame.Type == OmpFrameTypes.MessageEnd || frame.Type == OmpFrameTypes.CommandOutput)
             {
                 var origin = _bridge.OriginOf(frame);
                 lock (_stateLock)
@@ -139,7 +139,7 @@ namespace Pomp.Hosting
                         break;
                     case OmpFrameTypes.CommandOutput:
                         // The answer to the page's computer toggle is shown by the toggle, not as a chat notice.
-                        if (!ObserveMcpOutput(frame) && !ObserveCommandOutput(frame) && !ObserveContextOutput(frame) && !ObserveSkillReloadOutput(frame)) PostNotice("info", frame.Json.GetString("text") ?? string.Empty, "pre");
+                        if (!ObserveMcpOutput(frame) && !ObserveCommandOutput(frame) && !ObserveContextOutput(frame) && !ObserveSkillReloadOutput(frame)) PostNotice("info", NativeCommandChatText(frame.Json.GetString("text") ?? string.Empty), "pre");
                         break;
                     case OmpFrameTypes.Response:
                         HandleStrayResponse(frame);
@@ -730,6 +730,7 @@ namespace Pomp.Hosting
                     GenerationDurationMs = completeUsage ? (long)turn.GenerationDurationMs : (long?)null,
                 };
                 _turns.Remove(promptId);
+                _lastCompletedResourceTurn = status == "completed" ? promptId : null;
                 team = turn.Team; fromHook = IsHookTurn(turn);
                 RememberHookTurnLocked(turn);
                 // Pause before releasing the state lock: an idle refresh must not dispatch behind a failed turn.
@@ -1153,7 +1154,7 @@ namespace Pomp.Hosting
 
         /// <summary>
         /// Whether omp's fast mode (/fast, set_fast_mode) can switch this model: its provider family has a priority service tier.
-        /// Mirrors omp 18.8's service-tier families (openai, anthropic, google, and openrouter models of those classes). A Codex
+        /// Mirrors the pinned engine's service-tier families (OpenAI, Anthropic, Google, and Devin models with a fast lane). A Codex
         /// model whose discovered tiers lack "priority" has no fast mode, and Fireworks and GitHub Copilot are never inferred as
         /// openai-class. An unknown shape says no; omp still has the last word (set_fast_mode fails for a model without a tier).
         /// </summary>
@@ -1161,6 +1162,7 @@ namespace Pomp.Hosting
         {
             var provider = model.GetString("provider") ?? string.Empty;
             var api = model.GetString("api") ?? string.Empty;
+            if (api == "devin-agent") return model["priorityLane"] is JObject;
             if (api == "openai-codex-responses" && model["serviceTiers"] is JArray tiers && tiers.Count > 0
                 && !tiers.Any(tier => tier.Type == JTokenType.String && (string?)tier == "priority"))
                 return false;
@@ -1177,7 +1179,7 @@ namespace Pomp.Hosting
                     return identityClass == "anthropic" || identityClass == "gemini" || identityClass == "openai";
             }
 
-            return api == "anthropic-messages" || (identityClass == "openai" && api.StartsWith("openai", StringComparison.Ordinal));
+            return api == "anthropic-messages" || (identityClass == "openai" && api is "openai-completions" or "openai-responses" or "openai-codex-responses");
         }
 
         private HostHelloPayload BuildHello() => new HostHelloPayload
@@ -1190,6 +1192,7 @@ namespace Pomp.Hosting
             ComposerPredictions = _settings.ComposerPredictions,
             WordCompletion = _settings.WordCompletion,
             ShowTurnBenchmarks = _settings.ShowTurnBenchmarks,
+            ShowRemainingQuota = _settings.ShowRemainingQuota,
             ApprovalMode = _settings.ApprovalMode,
             Shortcuts = (_settings as IUiShortcutSettings)?.Shortcuts ?? new UiShortcutsPayload(),
         };

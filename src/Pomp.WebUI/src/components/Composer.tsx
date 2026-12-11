@@ -22,7 +22,7 @@ import { useHostCommand } from '../useHostCommand';
 import { useWordCompletion } from '../useWordCompletion';
 import { ComposerField, fieldInput } from './ComposerField';
 import { AttachmentInputElement, type ComposerInputElement } from './AttachmentInputElement';
-import { commandCatalog, isBuiltinCommand, COMMAND_ALIASES, slashMatches, slashTakesReferences, type BuiltinCommand, type SlashMatch, type PaletteCommand } from '../slashCommands';
+import { commandCatalog, managedSlashNotice, isBuiltinCommand, COMMAND_ALIASES, resolveEngineCommand, slashMatches, slashTakesReferences, type BuiltinCommand, type SlashMatch, type PaletteCommand } from '../slashCommands';
 import type { SetupReply, SetupState } from '../setup';
 import type { Action, TranscriptItem } from '../state';
 import { effectiveRoles, isRunnableTeam, targetKey, targetPayload } from '../teamsCache';
@@ -46,6 +46,8 @@ const STOP_FEEDBACK_MS = 4000;
 // Popups inside the composer keep their own right-click and keyboard menus; the composer's control menu skips them.
 const COMPOSER_POPUPS = '.context-popover, .context-breakdown, .picker-pop, .mention-popup, .quota-popover, .confirm-popover, .context-menu';
 const MENTION_DEBOUNCE_MS = 150;
+const WITH_ARGS: Partial<Record<BuiltinCommand, true>> = { compact: true, rename: true, goal: true, steer: true, btw: true, agent: true, team: true };
+export type AppCommand = Exclude<BuiltinCommand, 'model' | 'thinking' | 'effort' | 'permissions' | 'agent' | 'team' | 'computer' | 'steer' | 'help'>;
 
 interface ComposerProps {
   locale: string;
@@ -88,11 +90,9 @@ interface ComposerProps {
   commands: CommandInfo[];
   /** Commands the host left out because the list passed its message size. */
   commandsHidden?: number;
-  onCommand: (name: BuiltinCommand, args: string) => SendResult;
-  /** `/goal <text>`: open the goal card for that text (nothing starts before its answer). */
-  onGoal?: (text: string) => void;
+  onCommand: (name: AppCommand, args: string) => SendResult;
   /** `/steer <text>`: to the running agent now (with nothing running, an ordinary send) with the draft's attachments. */
-  onSteer?: (text: string, attachments: WorkspaceFile[], requestFiles?: WorkspaceFile[]) => SendResult;
+  onSteer: (text: string, attachments: WorkspaceFile[], requestFiles?: WorkspaceFile[]) => SendResult;
   /** Skills the Tools tab switched off: the command list leaves them out. */
   skillsOff?: readonly string[];
   /** The next editor request for this confirmed conversation. */
@@ -106,10 +106,9 @@ interface ComposerProps {
   /** The latest permission/modeResult. */
   permissionModeReply?: PermissionModeResult | null;
   editorFollow?: EditorFollowState | null;
-  /** Computer use of this conversation (computer/state, computer/reply); `computerRequest` = the /computer command asked to switch it (each revision once). */
+  /** Computer use of this conversation (computer/state, computer/reply). */
   computer?: ComputerStatePayload | null;
   computerReply?: ComputerReplyPayload | null;
-  computerRequest?: { revision: number };
   /** Voice input of this conversation (dictation/state, dictation/reply): the microphone button left of Send. */
   dictation?: DictationStatePayload | null;
   dictationReply?: DictationReplyPayload | null;
@@ -121,7 +120,7 @@ interface ComposerProps {
   /** The active partner tab's agent or team (undefined = Default (POMP)), for its picture on the send-target chip. */
   partner?: { kind: 'main' | 'agent' | 'team'; id?: string };
   /** `/agent name` and `/team id` without a message open that partner tab instead of a one-message target. */
-  onOpenPartner?: (target: SendTarget) => void;
+  onOpenPartner: (target: SendTarget, defer: false) => SendResult;
 }
 
 function failureText(t: Translate, failure: SendFailure): string | null {
@@ -198,7 +197,7 @@ function LiveEditorControls({ state, disabled, shortcuts, inputRef, t }: { state
   </span>;
 }
 
-export function Composer({ locale, workspaceKey, sessionId, model, session, setup, setupReplies, onManageAccounts, inputRef, connected, composerPredictions = false, wordCompletion = false, transcript, busy, queueBlocked = false, insertSkill, insertText, basketRequest = 0, basketTokens, active, requestPending, newSessionPending, includeEditorContext, onIncludeEditorContextChange, draft, composerTab, switchingDraft, dispatch, onSend, onStop, commands, commandsHidden, onCommand, onGoal, onSteer, skillsOff, prefill, agents, shortcuts = DEFAULT_SHORTCUTS, approvalMode, permissionModeReply, questionsEnabled, editorFollow, computer, computerReply, computerRequest, dictation, dictationReply, selectedTarget, onSelectTarget, partnerName, defaultTab, partner, onOpenPartner }: ComposerProps) {
+export function Composer({ locale, workspaceKey, sessionId, model, session, setup, setupReplies, onManageAccounts, inputRef, connected, composerPredictions = false, wordCompletion = false, transcript, busy, queueBlocked = false, insertSkill, insertText, basketRequest = 0, basketTokens, active, requestPending, newSessionPending, includeEditorContext, onIncludeEditorContextChange, draft, composerTab, switchingDraft, dispatch, onSend, onStop, commands, commandsHidden, onCommand, onSteer, skillsOff, prefill, agents, shortcuts = DEFAULT_SHORTCUTS, approvalMode, permissionModeReply, questionsEnabled, editorFollow, computer, computerReply, dictation, dictationReply, selectedTarget, onSelectTarget, partnerName, defaultTab, partner, onOpenPartner }: ComposerProps) {
   const t = useT();
   const focusInput = useCallback(() => inputRef.current?.focus(), [inputRef]);
   const [failure, setFailure] = useState<SendFailure | null>(null);
@@ -428,17 +427,19 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   useEffect(() => {
     if (!insertSkill || consumedSkill.current === insertSkill.seq || requestPending || draft.composing) return;
     consumedSkill.current = insertSkill.seq;
-    // A skill name is a command token, not arbitrary host-controlled input or instructions.
-    if (!/^[a-zA-Z0-9_.-]{1,128}$/u.test(insertSkill.name)) return;
-    // The plain name, which the host maps to the skill; the engine name only where the palette lists the skill under it (a real command has the plain name).
     const listed = catalog.filter(command => command.group === 'skills').map(command => command.name);
-    const entry = listed.includes(`skill:${insertSkill.name}`) ? `skill:${insertSkill.name}` : insertSkill.name;
-    const token = `/${entry}`;
-    // A new choice replaces the previous skill token (either form, or the one this field inserted last) rather than creating an ambiguous multi-skill message.
-    const forms = ['skill:[a-zA-Z0-9_.-]{1,128}', ...new Set([...listed, ...(lastSkill.current ? [lastSkill.current] : [])].map(form => form.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')))];
-    const previous = new RegExp(`(?<!\\S)/(?:${forms.join('|')})(?=\\s|$)[ \\t]?`, 'gu');
-    lastSkill.current = entry;
-    const oldSkills = [...draft.text.matchAll(previous)];
+    const qualified = `skill:${insertSkill.name}`;
+    const entry = listed.find(name => (name === qualified || name === insertSkill.name) && resolveEngineCommand(name, commands, skillsOff) === qualified);
+    if (!entry) {
+      dispatch({ type: 'localNotice', level: 'warning', message: t('slash.unavailable', { command: `/${qualified}` }) });
+      return;
+    }
+    // Only a leading palette shortcut is rewritten by the host. In prose the engine needs its explicit skill token.
+    const token = `/${qualified}`;
+    const oldSkills = [...draft.text.matchAll(/(?<!\S)\/(\S+?)(?=\s|$)[ \t]?/gu)].filter(match =>
+      match[1] === lastSkill.current || (match[1]!.startsWith('skill:') ? resolveEngineCommand(match[1]!, commands, skillsOff)?.startsWith('skill:')
+        : match.index === 0 && listed.includes(match[1]!)));
+    lastSkill.current = qualified;
     const offset = (position: number) => Math.max(0, position - oldSkills.reduce((removed, match) => removed + Math.max(0, Math.min(position - match.index, match[0].length)), 0));
     const source = removeDraftRanges(draft, oldSkills.map(m => ({ start: m.index, end: m.index + m[0].length })));
     const range = { start: offset(caret.start), end: offset(caret.end) };
@@ -531,7 +532,9 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     type: 'chat/send', payload: { clientMessageId: 'draft', text: message, includeEditorContext: !scoped && includeEditorContext, ...targetPayload(selectedTarget), attachments: sendPaths.map(path => ({ path })), ...(requestPaths?.length ? { requestFiles: requestPaths.map(path => ({ path })) } : {}) },
   }, sendPaths);
   const rejection = useMemo(() => checkSize(draft.text, text), [text, draft.text, sendPaths, includeEditorContext, selectedTarget, scoped, requestPaths]);
-  const canSend = connected && !questions.pending && !queueBlocked && !requestPending && !newSessionPending && !draft.composing && !draft.pendingReferences?.length && !draft.references?.some(span => 'pasteId' in span) && !dictating && (text.length > 0 || !scoped && draft.attachments.length > 0);
+  // Waiting for delivery of an earlier chat message blocks another send, not reading usage/help or opening a page or picker.
+  const localWhileSending = queueBlocked && /^\/(?:usage|help|accounts|login|work|agents|sessions|model|thinking|effort|permissions)(?=\s|$)/u.test(text);
+  const canSend = connected && !questions.pending && (!queueBlocked || localWhileSending) && !requestPending && !newSessionPending && !draft.composing && !draft.pendingReferences?.length && !draft.references?.some(span => 'pasteId' in span) && !dictating && (text.length > 0 || !scoped && draft.attachments.length > 0);
   const failureMessage = failure ? failureText(t, failure) : rejection ? failureText(t, rejection) : null;
   // The composer's notices go to the VS status bar (with errors in the POMP log), not as text between its controls.
   useStatusReport(failureMessage);
@@ -828,6 +831,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     if (failure.reason !== 'notified') dispatch({ type: 'localNotice', level: 'warning', message: failureText(t, failure) ?? t('slash.busy') });
   };
   const computerNotice = useCallback((message: string) => dispatch({ type: 'localNotice', level: 'warning', message }), [dispatch]);
+  const computerCommand = useRef<(() => boolean) | null>(null);
 
   const submit = (): void => {
     if (!canSend || ime.current) return;
@@ -842,12 +846,12 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     if (scoped && (typed === 'btw' || typed === 'goal')) {
       refuseCommand(t('composer.filesCommand')); return;
     }
-    // /plan is POMP's own plan-only command (the host maps it): without a task there is nothing to plan.
-    if (command && typed === 'plan' && !(command[2] ?? '').trim() && catalog.some(item => item.name === 'plan')) {
-      refuseCommand(t('plan.empty'), 'slash.args.plan'); return;
-    }
     if (command && typed && isBuiltinCommand(typed)) {
       const name = typed;
+      const args = command[2]?.trim() ?? '';
+      if (args && !WITH_ARGS[name]) {
+        refuseCommand(t('slash.noArguments', { command: `/${name}` })); return;
+      }
       let result: SendResult;
       if (name === 'model' || name === 'thinking' || name === 'effort') { setPickerRequest(previous => ({ kind: name === 'model' ? 'model' : 'thinking', revision: (previous?.revision ?? 0) + 1 })); result = { ok: true }; }
       else if (name === 'permissions') {
@@ -855,18 +859,10 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
         else { setTargetOpen(false); setBasketOpen(false); setPermissionConfirm(false); setPermissionOpen(true); result = { ok: true }; }
       }
       else if (name === 'help') { setHelpOpen(true); result = { ok: true }; }
-      else if (name === 'goal') {
-        const goalText = command[2]?.trim() ?? '';
-        if (!goalText) { refuseCommand(t('goal.empty'), 'slash.args.goal'); return; }
-        // A goal runs in the main conversation: an agent or team tab has no workflow of its own.
-        if (partnerTab) { refuseCommand(t('composer.goalPartnerTab')); return; }
-        setTargetError(null); onGoal?.(goalText); result = { ok: true };
-      }
-      else if (name === 'steer' || name === 'btw') {
-        const rest = command[2]?.trim() ?? '';
-        if (name === 'steer' && !rest && (scoped || draft.attachments.length === 0)) { refuseCommand(t('steer.empty'), 'slash.args.steer'); return; }
-        setTargetError(null);
-        result = name === 'steer' ? onSteer?.(rest, basketFiles, draft.requestFiles) ?? { ok: false, reason: 'hostUnavailable' } : onCommand(name, rest);
+      else if (name === 'computer') result = computerCommand.current?.() ? { ok: true } : { ok: false, reason: 'notified' };
+      else if (name === 'steer') {
+        if (!args && (scoped || basketFiles.length === 0)) { refuseCommand(t('steer.empty'), 'slash.args.steer'); return; }
+        result = onSteer(args, basketFiles, draft.requestFiles);
       }
       else if (name === 'agent' || name === 'team') {
         const args = /^(\S+)(?:\s+([\s\S]*))?$/u.exec(command[2]?.trim() ?? '');
@@ -877,19 +873,31 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
         }
         setTargetError(null);
         // A name alone switches the conversation partner (a tab); with a message it is a one-message target.
-        if (!args?.[2]?.trim() && onOpenPartner && target.kind !== 'instance') { onOpenPartner(target); result = { ok: true }; }
-        // The tab's own partner is this conversation already: the message goes to it as usual, not relayed to a second tab of it.
-        else if (partnerTab && args?.[2]?.trim() && target.kind === partnerTab.kind && target.id.toLowerCase() === partnerTab.id.toLowerCase()) result = onSend(args[2].trim(), basketFiles, true, null, false, undefined, draft.requestFiles);
-        else { onSelectTarget(target); result = args?.[2]?.trim() ? onSend(args[2].trim(), basketFiles, true, target, false, undefined, draft.requestFiles) : { ok: true }; }
+        const message = args?.[2]?.trim();
+        if (!sessionId) result = { ok: false, reason: 'busy' };
+        else if (!message) result = onOpenPartner(target, false);
+        else {
+          // An explicit address applies only to this send. A refusal must not change the next message's recipient.
+          const local = partnerTab && target.kind === partnerTab.kind && (name === 'team' ? target.id.toLowerCase() === partnerTab.id.toLowerCase() : target.id === partnerTab.id);
+          result = onSend(message, basketFiles, true, local ? null : target, false, undefined, draft.requestFiles);
+        }
       }
-      else result = onCommand(name, command[2]?.trim() ?? '');
+      else result = onCommand(name, args);
       setFailure(null);
       if (!result.ok) commandFailed(result);
       if (result.ok) { recalled.current = null; resetEditor.current = true; }
       if (result.ok) dispatch({ type: 'composerEdit', text: '', caret: 0, selectionEnd: 0 });
     } else {
       // A slash command takes the basket's checked files when it hands its text to the model; any other command leaves the basket for the next message.
-      const keepBasket = !scoped && command !== null && !slashTakesReferences(text, commands);
+      if (command) {
+        if (scoped) { refuseCommand(t('composer.filesCommand')); return; }
+        const managed = managedSlashNotice(commandText);
+        if (managed) { refuseCommand(t(managed)); return; }
+        const resolved = resolveEngineCommand(command[1]!, commands, skillsOff);
+        if (resolved === undefined) { refuseCommand(t('slash.unavailable', { command: `/${command[1]}` })); return; }
+        if (resolved === 'pomp-plan' && !command[2]?.trim()) { refuseCommand(t('plan.empty'), 'slash.args.plan'); return; }
+      }
+      const keepBasket = command !== null && !slashTakesReferences(commandText, commands);
       const result = onSend(wire, keepBasket ? [] : basketFiles, !keepBasket, undefined, false, undefined, draft.requestFiles);
       if (!result.ok && command) { setFailure(null); commandFailed(result); }
       else setFailure(result.ok ? null : result);
@@ -929,8 +937,8 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     if (ime.current || draft.composing) return;
     // Typed "/…" completion replaces the token up to the caret and the rest of that token. The toolbar list never wipes the draft: a leading
     // command token (not a path like /usr/bin) is replaced by the choice, any other text keeps going after the inserted command.
-    const lead = helpOpen ? /^\/[^\s/]*(?=\s|$)/u.exec(draft.text)?.[0] : undefined;
-    const rest = !helpOpen ? draft.text.slice(caret.start).replace(/^\S*\s?/u, '') : lead === undefined ? draft.text : draft.text.slice(lead.length).replace(/^[ \t]/u, '');
+    const lead = helpOpen ? /^\/(?:skill:\S+|[^\s/]*)(?=\s|$)/u.exec(draft.text)?.[0] : undefined;
+    const rest = !helpOpen ? draft.text.slice(caret.start).replace(/^\S*[ \t]?/u, '') : lead === undefined ? draft.text : draft.text.slice(lead.length).replace(/^[ \t]/u, '');
     const value = item.value + rest;
     dispatch({ type: 'composerEdit', text: value, caret: item.value.length, selectionEnd: item.value.length });
     setHelpOpen(false); setSlashDismissed(value); setCaret({ start: item.value.length, end: item.value.length });
@@ -974,6 +982,8 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     if (event.target instanceof Element && event.target.closest('button')) return; // Activating an attachment's remove button is not Send.
     // A candidate-confirmation Enter belongs to the IME, not to Send (including after compositionend).
     if (ime.current || draft.composing || event.nativeEvent.isComposing || event.keyCode === 229) { discardPrediction(); return; }
+    // The Enter that accepted a suggestion must be released before it can submit the completed command.
+    if (event.repeat && isSendKey(event)) { event.preventDefault(); return; }
     if (dictating) {
       // The input is read-only while a capture runs: Esc or the send key ends the capture. Its text stays and nothing is sent.
       if (event.key === 'Escape' || isSendKey(event)) { event.preventDefault(); send('dictation/set', { requestId: newId(), on: false }); }
@@ -1166,7 +1176,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       <div className="context-row" role="group" aria-label={t('meter.context')} data-testid="context-row">
         <span className="context-tools">
           <button type="button" className="icon-btn" data-testid="mention" disabled={!connected || draft.composing} title={t('composer.mention')} aria-label={t('composer.mention')} onMouseDown={(event) => event.preventDefault()} onClick={insertMention}><Icon name="at" size={14} /></button>
-          <button type="button" className="icon-btn" data-testid="slash" disabled={!connected || draft.composing} title={t('slash.title')} aria-label={t('slash.title')}
+          <button type="button" className="icon-btn" data-testid="slash" disabled={!connected || requestPending || newSessionPending || draft.composing} title={t('slash.title')} aria-label={t('slash.title')}
             aria-haspopup="listbox" aria-expanded={slash !== null} onMouseDown={event => event.preventDefault()} onClick={() => {
               // A toggle: a second click (or a click while the typed "/…" list is open) closes the command list.
               if (slash) { setHelpOpen(false); setSlashDismissed(draft.text); }
@@ -1186,7 +1196,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
           </div>
           <LiveEditorControls state={editorFollow} disabled={!active || newSessionPending || draft.composing} shortcuts={shortcuts} inputRef={inputRef} t={t} />
           {/* Keyed like the microphone: a switch request belongs to the conversation it was sent in, whose reply no longer reaches the page once another conversation is shown. */}
-          <ComputerToggle key={dictationScope} computer={computer} reply={computerReply} request={computerRequest} onCommandNotice={computerNotice} connected={connected} blocked={newSessionPending} inputRef={inputRef} />
+          <ComputerToggle key={dictationScope} computer={computer} reply={computerReply} commandRef={computerCommand} onCommandNotice={computerNotice} connected={connected} blocked={newSessionPending} inputRef={inputRef} />
           <button type="button" className="icon-btn" data-testid="editor-context" disabled={scoped} aria-pressed={!scoped && includeEditorContext} title={t('composer.includeContext')} aria-label={t('composer.includeContext')} onClick={() => onIncludeEditorContextChange(!includeEditorContext)}><Icon name="context" size={14} /></button>
         </span>
         <ContextMeter session={session} basketTokens={basketTokens} workspaceKey={workspaceKey} sessionId={sessionId} includeEditorContext={!scoped && includeEditorContext} attachmentPaths={attachmentPaths} requestFiles={requestPaths} connected={connected} />

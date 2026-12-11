@@ -37,5 +37,5 @@ Example: the plan is a nightly digest mail. Open: A) which events qualify, B) ho
 
 - Write rounds as plain numbered text in the user's language, bold titles, one marked recommendation line each; no special glyphs needed.
 - One option-heavy item may use `present_case_feedback` cards when per-option comments help (see the `case-review` skill); a full round stays plain text. Subagents cannot show cards.
-- Calling skills load this interview with an explicit read of `skill://grilling`.
+- Calling skills can read `skill://grilling` when enabled. Otherwise ask the next unresolved question in chat and wait for the answer; no skill setting needs to change.
 - This skill stands alone and needs no other catalog skill.

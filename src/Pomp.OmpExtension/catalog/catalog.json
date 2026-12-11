@@ -560,6 +560,25 @@
       "defaultEnabled": false
     },
     {
+      "id": "ponytail",
+      "kind": "skill",
+      "title": "Ponytail",
+      "titleKo": "Ponytail",
+      "description": "Solve coding tasks with the smallest complete change, reusing existing code without sacrificing safeguards.",
+      "descriptionKo": "기존 코드를 재사용하고 검증과 안전장치를 유지하면서 요청을 해결하는 최소한의 변경을 찾는다.",
+      "category": "process",
+      "version": "5.3.3",
+      "publisher": "DietrichGebert",
+      "license": "MIT",
+      "scopes": [
+        "project",
+        "user"
+      ],
+      "requires": [],
+      "needs": [],
+      "defaultEnabled": false
+    },
+    {
       "id": "github",
       "kind": "mcp",
       "title": "GitHub",

@@ -158,6 +158,10 @@ namespace Pomp.Hosting
 
             foreach (var argument in extraArguments)
             {
+                if (argument == "--cwd" || argument.StartsWith("--cwd=", StringComparison.Ordinal))
+                    throw new ArgumentException(PompLanguage.Pick(
+                        "추가 인수에서 --cwd를 제거하세요. POMP는 열린 작업 영역의 스킬과 MCP 설정을 사용해요.",
+                        "Remove --cwd from Extra arguments. POMP uses the open workspace for skills and MCP configuration."));
                 // omp parses --flag=value for boolean flags too; --auto-approve takes precedence even over
                 // an explicit --approval-mode. Fail visibly rather than starting with a bypassed gate.
                 if (argument is "--approval-mode" or "--auto-approve" or "--yolo" ||

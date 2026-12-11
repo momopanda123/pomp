@@ -37,16 +37,16 @@ Write the diagram as a standalone `.svg` file in the user's workspace (under `do
 ## 3. Lay out, label, connect
 
 - Grid: place everything on a regular spacing unit (multiples of 8): shared baselines, uniform gaps, aligned centres. Never eyeball positions.
-- Labels: 1-3 words at about 12 units, centred with `text-anchor="middle"` (`start` for left-aligned lists). Longer explanations go in the chat caption, not inside the drawing. System sans-serif stack only.
+- Labels: 1-3 words, sized for at least 11 rendered pixels at the narrowest preview, centred with `text-anchor="middle"` (`start` for left-aligned lists). Longer explanations go in the chat caption, not inside the drawing. System sans-serif stack only.
 - Arrows: one `<marker>` in `<defs>` - a filled triangle using the same ink variable as the lines - referenced with `marker-end`. A second marker only if the accent colour needs arrows. Never images.
 - Colour: one ink for lines, labels and arrowheads; at most one accent hue for the single item that deserves attention; confirm the accent reads on both light and dark grounds.
 
 ## 4. Write the file
 
 - Root: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 W H" role="img" aria-labelledby="title desc">`, sized from the drawing's actual extent (no stock size), `width="100%"` and no fixed height so it scales fluidly. (The preview sets `data-theme` on the `<svg>` element; see Theme contract.)
-- Keep drawings narrow when you can (about 640 units or less): at 390 px preview width, 12-unit text on a 900-unit-wide drawing shrinks to about 5 px. Split wide figures instead of shrinking text below ~11 units.
+- Size labels for the narrow preview: rendered pixels = font size in viewBox units × displayed width / viewBox width. At 390 px, a 640-unit drawing needs at least 19-unit labels for 11 px text. Increase the type or split wide figures instead of shrinking labels.
 - First children: `<title id="title">` stating the claim, then `<desc id="desc">` summarising the content in one or two sentences.
-- One `<style>` element holding the theme properties, the media query and all element rules. Theme colours reach elements only through CSS (stylesheet rules or inline `style="..."`): presentation attributes cannot use `var()`. The exception is `currentColor` - set `color` on the root from a variable, then `fill="currentColor"` works as an attribute.
+- One `<style>` element holding the theme properties, the media query and all element rules. Theme colours reach elements only through CSS (stylesheet rules or inline `style="..."`): this keeps theme values together. The exception is `currentColor` - set `color` on the root from a variable, then `fill="currentColor"` works as an attribute.
 - Hand-write from basic elements (`line`, `rect`, `circle`, `path`, `polygon`, `text`). If an outline needs long path data, simplify the drawing.
 - Forbidden: `<script>`, event-handler attributes, `<foreignObject>`, and any external reference (no `http(s)`, no external images or fonts). `url(#id)` may only point at an id defined in the same file.
 - Keep the file under ~100 KB.
@@ -76,7 +76,7 @@ Write the diagram as a standalone `.svg` file in the user's workspace (under `do
       color-scheme: dark;
     }
     svg { background-color: var(--bg); color: var(--ink); }
-    text { font-family: system-ui, "Segoe UI", Arial, sans-serif; font-size: 12px; fill: var(--ink); }
+    text { font-family: system-ui, "Segoe UI", Arial, sans-serif; font-size: 20px; fill: var(--ink); }
   </style>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -102,7 +102,7 @@ Re-read the written file and verify each item before answering:
 1. Prose would not have been faster; the figure makes one claim, stated in `<title>` and in your reply.
 2. Every element serves the claim; every connector labelled (or self-explanatory); a legend only for a recurring code.
 3. The type's notation is honoured (decision exits labelled; sequence order unambiguous; boundaries and edge labels present; states reachable; dependency direction stated).
-4. Shared baselines, uniform gaps; labels 1-3 words at ~12 units.
+4. Shared baselines, uniform gaps; labels 1-3 words, legible even at 390 px.
 5. `viewBox` matches the content extent; fluid width; text legible at preview widths.
 6. Ink plus at most one accent, all through theme properties; accent legible on both themes.
 7. Theme contract holds: properties on `:root`, media override, explicit-attribute override, `color-scheme` set; no literal colours, none declared only in an override.

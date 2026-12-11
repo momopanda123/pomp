@@ -1,34 +1,23 @@
-import { formatCount } from '../format';
-import { useT, type MessageKey } from '../i18n';
-import type { UsageLimit, UsageStatus } from '../protocol';
-import { formatReset, limitFraction, limitName, limitStatus, limitWindowText } from '../usage';
+import { useRemainingQuota } from '../hooks';
+import { useT } from '../i18n';
+import type { UsageLimit } from '../protocol';
+import { limitName, limitStatus, limitTimeText, limitWindowText, quotaGauge } from '../usage';
 import { plainControls, revealControls } from './RevealControls';
-
-/** What a limit without a percentage says instead (written out, so that every key stays visible to the unused-key check). */
-const STATUS_KEYS: Readonly<Record<UsageStatus, MessageKey>> = {
-  ok: 'usage.status.ok',
-  warning: 'usage.status.warning',
-  exhausted: 'usage.status.exhausted',
-  unknown: 'usage.status.unknown',
-};
 
 /**
  * One limit of an account: its label and window, how much is used as a bar coloured by status (ok / warning / exhausted), and when
  * it resets in local time. Everything the host wrote is shown as text.
  */
-export function UsageRow({ limit, now, locale, badge }: { limit: UsageLimit; now: number; locale: string; badge?: string }) {
+export function UsageRow({ limit, now, locale, badge, observedAt }: { limit: UsageLimit; now: number; locale: string; badge?: string; observedAt?: string }) {
   const t = useT();
-  const fraction = limitFraction(limit, now);
-  const status = limitStatus(limit, now);
+  const remaining = useRemainingQuota();
+  const { fraction, text } = quotaGauge(limit, observedAt, now, remaining, locale, t);
+  const status = limitStatus(limit, now, observedAt);
   const name = limitName(t, limit);
   // The window is a second piece of text only when the label says something else already (otherwise it is the name).
   const windowText = limitWindowText(t, limit);
-  const percent = fraction === undefined ? undefined : Math.round(fraction * 100);
-  const reset = formatReset(limit.resetsAt, now, locale, t);
-  const amount =
-    fraction === undefined && limit.used !== undefined && limit.limit !== undefined
-      ? `${formatCount(limit.used)} / ${formatCount(limit.limit)}${limit.unit ? ` ${limit.unit}` : ''}`
-      : undefined;
+  const percent = fraction === undefined ? undefined : fraction * 100;
+  const reset = limitTimeText(limit, now, locale, t);
 
   return (
     <div className={`usage-row ${status}`} data-testid="usage-row" data-status={status}>
@@ -39,11 +28,11 @@ export function UsageRow({ limit, now, locale, badge }: { limit: UsageLimit; now
           {badge && <span className="usage-badge">{badge}</span>}
         </span>
         <span className="usage-value" data-testid="usage-value">
-          {percent !== undefined ? `${percent}%` : revealControls(amount ?? t(STATUS_KEYS[status]))}
+          {revealControls(text)}
         </span>
       </div>
       {percent !== undefined && (
-        <div className="usage-bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} aria-label={plainControls(t('usage.progress', { name }))}>
+        <div className="usage-bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} aria-valuetext={text} aria-label={plainControls(t(remaining ? 'usage.remainingProgress' : 'usage.progress', { name }))}>
           <span className="usage-fill" style={{ width: `${percent}%` }} />
         </div>
       )}

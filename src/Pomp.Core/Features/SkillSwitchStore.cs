@@ -50,7 +50,8 @@ namespace Pomp.Features
             internal readonly HashSet<string> Off = new HashSet<string>(StringComparer.Ordinal);
         }
 
-        internal Overrides Load()
+        internal Overrides Load() => Load(forWrite: false);
+        private Overrides Load(bool forWrite)
         {
             var result = new Overrides();
             try
@@ -62,6 +63,10 @@ namespace Pomp.Features
                 var json = JToken.Load(reader, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
                 if (reader.Read()) throw new JsonException("Trailing content.");
                 if (json is not JObject root) throw new JsonException("Not a skill-switch file.");
+                if (forWrite && (root.Properties().Any(p => p.Name is not ("version" or "disabled" or "on" or "off"))
+                    || (root["version"] != null && !JToken.DeepEquals(root["version"], new JValue(1)))
+                    || (root["disabled"] != null && (root["disabled"] is not JArray || root["on"] != null || root["off"] != null))))
+                    throw new JsonException("Unknown skill-switch format.");
                 // The older single-list shape migrates to explicit offs; the next successful switch rewrites the file.
                 if (root["on"] == null && root["off"] == null && root["disabled"] is JArray legacy)
                 {
@@ -79,7 +84,7 @@ namespace Pomp.Features
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is ArgumentException || ex is System.Security.SecurityException)
             {
-                // A broken store overrides nothing; the next successful switch rewrites it.
+                if (forWrite) throw new InvalidOperationException(PompLanguage.Pick("스킬 설정 파일을 읽을 수 없어 바꾸지 않았어요.", "The skill switch file could not be read and was not changed."), ex);
                 return new Overrides();
             }
         }
@@ -92,7 +97,7 @@ namespace Pomp.Features
                 if (item.Type != JTokenType.String) throw new JsonException("Not a skill-switch file.");
                 var name = (string)item!;
                 ValidateName(name);
-                if (!names.Contains(name)) names.Add(name);
+                names.Add(name); // The caller's sets handle duplicates.
             }
 
             return names;
@@ -117,7 +122,7 @@ namespace Pomp.Features
             foreach (var name in wanted) ValidateName(name);
             lock (ToolResourceFiles.Gate)
             {
-                var current = Load();
+                var current = Load(forWrite: true);
                 var changed = false;
                 foreach (var name in wanted)
                 {
@@ -139,7 +144,7 @@ namespace Pomp.Features
             ValidateName(name);
             lock (ToolResourceFiles.Gate)
             {
-                var current = Load();
+                var current = Load(forWrite: true);
                 if (!current.On.Remove(name) && !current.Off.Remove(name)) return false;
                 Save(current);
             }

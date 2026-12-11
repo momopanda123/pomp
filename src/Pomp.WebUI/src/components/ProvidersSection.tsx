@@ -13,6 +13,7 @@ interface ProvidersSectionProps {
   providers: readonly SetupProvider[] | undefined;
   state: ListState;
   providersError?: string;
+  revealOnMount?: boolean;
   /** The first run: adding an account is all the page is for. */
   required: boolean;
   /** A sign-in is starting or running: one at a time. */
@@ -33,7 +34,7 @@ const canSignIn = (provider: SetupProvider, busy: boolean, inert: boolean): bool
  * shows the provider's name and whether it is connected already, and a click starts its sign-in.
  * Entries omp signs in to with a pasted API key are not tiles here: "Connect with an API key" offers them.
  */
-export function ProvidersSection({ providers, state, providersError, required, busy, inert, onSignIn, onConsole, onRetry }: ProvidersSectionProps) {
+export function ProvidersSection({ providers, state, providersError, required, revealOnMount, busy, inert, onSignIn, onConsole, onRetry }: ProvidersSectionProps) {
   const t = useT();
   const titleId = useId();
   const [query, setQuery] = useState('');
@@ -54,7 +55,7 @@ export function ProvidersSection({ providers, state, providersError, required, b
 
   return (
     <ViewSection sectionKey="setup-add" className={`setup-section prov-section${required ? ' required' : ''}`} title={t('setup.add.title')} headingId={titleId} aria-labelledby={titleId} data-testid="setup-add"
-      bodyClassName="ui-flush">
+      revealOnMount={revealOnMount} bodyClassName="ui-flush">
       {state === 'loading' && (
         <div className="setup-loading acct-inset" role="status" data-testid="providers-loading">
           <span className="spinner" aria-hidden="true" />

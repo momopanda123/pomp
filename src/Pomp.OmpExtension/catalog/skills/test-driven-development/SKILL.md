@@ -9,10 +9,10 @@ Open each behaviour change with a test you have watched fail for the right reaso
 
 ## 1. The cycle
 
-1. **Red:** one behaviour per test, a name declaring the expected result, the real unit under test (doubles only where slowness or outside systems demand them). C# wrinkle: a test referencing a missing type won't compile — a crash, not the assertion failure the loop demands. Add a bare stub — signature alone, body throwing not-implemented — so the maiden run dies asserting.
+1. **Red:** one behaviour per test, a name declaring the expected result, the real unit under test (doubles only where slowness or outside systems demand them). C# wrinkle: a test referencing a missing type won't compile — a crash, not the assertion failure the loop demands. If a declaration is needed, add just enough for the test to compile and reach its assertion (for example, an empty result where a populated one is expected); an unrelated thrown exception is not the intended red.
 2. **Confirm the red run** — never skip it — by executing just this test. Demand a true assertion failure with the message you foresaw, rooted in the missing behaviour, not in a typo or broken setup. A test passing at once checks something already there; fix the test. On a crash, repair it and repeat the run until the failure is genuine.
 3. **Green:** write the tiniest implementation that passes the test — no spare options, no drive-by clean-ups.
-4. **Confirm green:** the new test passes, then the full suite passes with spotless output — zero errors, zero warnings. A task scoping you to one test file bounds your edits, never your test runs. Report every failing test you saw, regardless of who caused it.
+4. **Confirm green:** the new test passes; widen to the affected callers and any further checks the assignment allows. Do not override an explicit run limit. Report every failing test you saw, regardless of who caused it.
 5. **Refactor, only while green:** tidy duplicates, names, and helpers; behaviour stays fixed and the suite stays green.
 6. **Next failing test.**
 

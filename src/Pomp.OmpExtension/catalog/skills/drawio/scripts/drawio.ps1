@@ -78,6 +78,7 @@ function Read-Xml([string]$text) {
         $doc.Load($reader)
         return $doc
     }
+    catch [System.Xml.XmlException] { Fail "Invalid draw.io XML: $($_.Exception.Message)" }
     finally { $reader.Dispose() }
 }
 
@@ -109,13 +110,15 @@ function Get-Pages([System.Xml.XmlDocument]$doc) {
         $compressed = $false
         if ($null -eq $model) {
             $text = $diagram.InnerText
-            if ([string]::IsNullOrWhiteSpace($text)) { continue }
+            if ([string]::IsNullOrWhiteSpace($text)) { Fail "Page '$name' has no graph model." }
             $inner = Read-Xml (Expand-Page $text)
             $model = $inner.DocumentElement
             $compressed = $true
         }
+        if ($model.LocalName -ne 'mxGraphModel') { Fail "Page '$name' does not contain an mxGraphModel." }
         [void]$pages.Add(@{ id = $id; name = $name; model = $model; compressed = $compressed })
     }
+    if ($pages.Count -eq 0) { Fail 'No diagram pages in this file.' }
     return , $pages
 }
 
@@ -154,7 +157,7 @@ function New-OrderedIdMap { return New-Object System.Collections.Specialized.Ord
 function Get-Cells($page) {
     $cells = New-OrderedIdMap
     $rootNode = $page.model.SelectSingleNode('root')
-    if ($null -eq $rootNode) { return $cells }
+    if ($null -eq $rootNode) { Fail "Page '$($page.name)' has no graph root." }
     foreach ($node in @($rootNode.ChildNodes)) {
         if ($node.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
         $wrapper = $null; $cell = $node
@@ -217,12 +220,16 @@ function Write-Json($value) { Write-Output (ConvertTo-Json -InputObject $value -
 function Get-Problems($model) {
     $errors = New-Object System.Collections.ArrayList
     $warnings = New-Object System.Collections.ArrayList
+    $pageIds = New-IdMap
     foreach ($page in $model.pages) {
+        if ($pageIds.ContainsKey($page.id)) { [void]$errors.Add("page '$($page.name)': duplicate page id '$($page.id)'") }
+        $pageIds[$page.id] = $true
         $ids = New-IdMap
         foreach ($c in $page.cells) { $ids[[string]$c.id] = $c }
         $refs = New-IdMap
         foreach ($c in $page.cells) {
             $where = "page '$($page.name)', cell '$($c.id)'"
+            if ([string]::IsNullOrWhiteSpace($c.id)) { [void]$errors.Add("$where`: missing id") }
             if ($c.Contains('duplicateId')) { [void]$errors.Add("$where`: duplicate id") }
             if ($c.parent -and -not $ids.ContainsKey($c.parent)) { [void]$errors.Add("$where`: parent '$($c.parent)' does not exist") }
             if ($c.type -eq 'edge') {
@@ -234,7 +241,8 @@ function Get-Problems($model) {
             }
             if ($c.pompKind -and $KnownKinds -notcontains $c.pompKind) { [void]$warnings.Add("$where`: unknown pompKind '$($c.pompKind)'") }
             if ($c.pompRef) {
-                if ($c.pompRef -match '^[a-zA-Z]:|^[\\/]|\\') { [void]$errors.Add("$where`: pompRef must be workspace-relative with forward slashes") }
+                $refPath = ($c.pompRef -split '#', 2)[0]
+                if (!$refPath -or $refPath -match '^/|[:\\]|(^|/)\.\.(/|$)') { [void]$errors.Add("$where`: pompRef must be workspace-relative with forward slashes and no parent traversal") }
                 if ($c.type -eq 'vertex') {
                     if ($refs.ContainsKey($c.pompRef)) { [void]$warnings.Add("$where`: pompRef '$($c.pompRef)' is also on '$($refs[$c.pompRef])' (a copied shape?)") }
                     else { $refs[$c.pompRef] = $c.id }
@@ -266,9 +274,16 @@ function Read-Baseline([string]$file) {
 }
 
 function Compare-Value($a, $b) {
+    if ($a -is [System.Collections.IDictionary] -and $b -is [System.Collections.IDictionary]) {
+        if ($a.Count -ne $b.Count) { return $false }
+        foreach ($key in $a.Keys) {
+            if (!$b.Contains($key) -or !(Compare-Value $a[$key] $b[$key])) { return $false }
+        }
+        return $true
+    }
     $ja = ConvertTo-Json -InputObject $a -Depth 6 -Compress
     $jb = ConvertTo-Json -InputObject $b -Depth 6 -Compress
-    return $ja -eq $jb
+    return $ja -ceq $jb
 }
 
 function Get-Size($value) {
@@ -315,7 +330,7 @@ function Compare-Models($old, $new) {
             $o = $oldCells[[string]$c.id]
             $fields = [ordered]@{}
             foreach ($f in @('label', 'type', 'parent', 'source', 'target')) {
-                if ([string]$o[$f] -ne [string]$c[$f]) {
+                if ([string]$o[$f] -cne [string]$c[$f]) {
                     $change = [ordered]@{ from = $o[$f]; to = $c[$f] }
                     if ($f -in @('parent', 'source', 'target')) {
                         if ($o.Contains($f + 'Label')) { $change['fromLabel'] = $o[$f + 'Label'] }
@@ -335,9 +350,9 @@ function Compare-Models($old, $new) {
             elseif (-not (Compare-Value $o.geometry $c.geometry) -or $o.style -ne $c.style) { $cosmetic++ }
         }
         $removed = [object[]]@($before.cells | Where-Object { -not $newIds.ContainsKey([string]$_.id) -and $_.type -ne 'layer' } | ForEach-Object { Get-Brief $_ })
-        $status = if ($added.Count + $changed.Count + $removed.Count -gt 0) { 'changed' } elseif ($cosmetic -gt 0 -or $page.name -ne $before.name) { 'cosmetic' } else { 'same' }
+        $status = if ($added.Count + $changed.Count + $removed.Count -gt 0) { 'changed' } elseif ($cosmetic -gt 0 -or $page.name -cne $before.name) { 'cosmetic' } else { 'same' }
         $entry = [ordered]@{ id = $page.id; name = $page.name; status = $status; added = [object[]]$added.ToArray(); removed = $removed; changed = [object[]]$changed.ToArray(); cosmetic = $cosmetic }
-        if ($page.name -ne $before.name) { $entry['renamedFrom'] = $before.name }
+        if ($page.name -cne $before.name) { $entry['renamedFrom'] = $before.name }
         [void]$result.Add($entry)
     }
     foreach ($p in $old.pages) {
@@ -370,7 +385,7 @@ switch ($Command) {
         Write-Json ([ordered]@{ file = $file; baseline = $target; pages = $model.pages.Count; warnings = $problems.warnings })
     }
     'diff' {
-        $source = if ($Baseline) { (Resolve-Path -LiteralPath $Baseline).ProviderPath } else { Get-BaselinePath $file }
+        $source = if ($Baseline) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Baseline) } else { Get-BaselinePath $file }
         $old = Read-Baseline $source
         if ($null -eq $old) { Write-Json ([ordered]@{ file = $file; baseline = $source; baselineFound = $false }); exit 3 }
         $new = Read-Model $file

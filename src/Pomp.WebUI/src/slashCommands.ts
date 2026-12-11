@@ -1,5 +1,22 @@
 import type { MessageKey, Translate } from './i18n';
 import type { CommandInfo } from './protocol';
+import rpcSlashFallbacks from './rpc-slash-fallbacks.json' with { type: 'json' };
+
+/** Recognized but unavailable actions must not fall through to a model prompt. */
+const noPromptFallback: ReadonlySet<string> = new Set(rpcSlashFallbacks.unavailable);
+const workspaceActions: ReadonlySet<string> = new Set(rpcSlashFallbacks.workspace);
+const isWorkspaceSlash = (name: string): boolean => workspaceActions.has(name.split(':', 1)[0]!);
+const slashToken = /^\s*\/(skill:\S+|[^\s/:]+:\S*|[^\s/]+)(?=\s|$)/u;
+
+/** The engine must not independently replace a VS workspace or delete/rotate a live POMP session. */
+export function managedSlashNotice(text: string): MessageKey | undefined {
+  const token = slashToken.exec(text)?.[1];
+  if (!token) return undefined;
+  if (isWorkspaceSlash(token)) return 'slash.workspaceManaged';
+  if (token === 'fresh' || token.startsWith('fresh:')) return 'slash.freshUnavailable';
+  const verb = /^\s*\/session[:\s]\s*(\S+)/u.exec(text)?.[1];
+  return verb?.toLowerCase() === 'delete' ? 'slash.sessionManaged' : undefined;
+}
 
 /** The page's own commands: it handles them itself and never sends the typed text on (`goal` opens the goal card; `steer` and `btw` post their own messages). */
 export const BUILTIN_COMMANDS = ['new', 'sessions', 'rename', 'model', 'thinking', 'effort', 'permissions', 'compact', 'accounts', 'login', 'usage', 'work', 'agents', 'computer', 'agent', 'team', 'goal', 'steer', 'btw', 'help'] as const;
@@ -11,7 +28,7 @@ export const isHiddenCommand = (name: string): boolean => name.startsWith('pomp-
 /**
  * Commands the bundled agent ships outside its builtins (by name and source) that the palette leaves out. POMP's /goal and the onboarding
  * skill do the jobs of `autoresearch` and `init`; `annotate` (omp 18.12.1) shows its annotation views only in omp's terminal UI (over RPC
- * the engine draws nothing), so it would do nothing here. A typed name still goes to the engine.
+ * the engine draws nothing), so the bundled annotation command is also refused when typed.
  */
 const ENGINE_SHIPPED: ReadonlyMap<string, string> = new Map([['autoresearch', 'extension'], ['init', 'file'], ['annotate', 'custom']]);
 const isEngineShipped = (command: CommandInfo): boolean => command.source !== undefined && ENGINE_SHIPPED.get(command.name) === command.source;
@@ -42,12 +59,12 @@ export const COMMAND_ALIASES: Readonly<Record<string, BuiltinCommand>> = { 'pomp
 /** One palette entry: `group` is set for the skills, which are listed after the commands under their own heading. */
 export interface PaletteCommand extends CommandInfo { group?: 'skills' }
 
-/** An engine skill command (`skill:name`): the plain name the palette lists for it, or undefined for a name that is not safe to type as a command. */
-export function plainSkillName(command: CommandInfo): string | undefined {
+/** The skill identity; names with a slash are only callable with their explicit skill: prefix. */
+function skillName(command: CommandInfo): string | undefined {
   if (command.source !== undefined && command.source !== 'skill') return undefined;
   if (!command.name.startsWith('skill:')) return undefined;
   const name = command.name.slice('skill:'.length);
-  return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(name) ? name : undefined;
+  return name.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9._:-]*(?:\/[A-Za-z0-9._:-]+)?(?:~[1-9][0-9]*)?$/u.test(name) ? name : undefined;
 }
 
 /**
@@ -65,34 +82,39 @@ export const LISTED_ENGINE_COMMANDS: ReadonlyMap<string, MessageKey> = new Map<s
  * keeps it (POMP's is then not listed under the plain name). `skillsOff` are skills the Tools tab switched off.
  */
 export function commandCatalog(host: readonly CommandInfo[], t: Translate, skillsOff: readonly string[] = []): PaletteCommand[] {
-  const listed = new Set(host.map(command => command.name));
+  const nativeNames = new Set(host.filter(c => c.source === 'builtin').flatMap(c => [c.name, ...(c.aliases ?? [])]));
+  const extensions = new Set(host.filter(c => c.source === 'extension' || c.source === undefined).map(c => c.name));
   const own: PaletteCommand[] = BUILTIN_COMMANDS.map(name => ({ name, description: t(`slash.${name}`) }));
   // A command somebody else defined under POMP's plain name (not an engine builtin) is theirs.
   const taken = (plain: string): boolean => host.some(command => command.name === plain && command.source !== 'builtin');
   const pomp: PaletteCommand[] = Object.entries(POMP_COMMANDS)
-    .filter(([plain, command]) => listed.has(command.engine) && !isBuiltinCommand(plain) && !taken(plain))
+    .filter(([plain, command]) => extensions.has(command.engine) && !isBuiltinCommand(plain) && !taken(plain))
     .map(([plain, command]) => ({ name: plain, description: t(command.label) }));
   const shown = new Set([...own, ...pomp].map(command => command.name));
   // A builtin of the engine is listed only when it is on the list (under POMP's label); a command somebody added is theirs and keeps its place.
   const labelOf = (command: CommandInfo): MessageKey | undefined => command.source === 'builtin' ? LISTED_ENGINE_COMMANDS.get(command.name) : undefined;
   const engine: PaletteCommand[] = host
-    .filter(command => !shown.has(command.name) && !isHiddenCommand(command.name) && !isEngineShipped(command) && !command.name.startsWith('pomp-') && !POMP_ENGINE_NAMES.has(command.name) && !Object.hasOwn(COMMAND_ALIASES, command.name) && plainSkillName(command) === undefined
+    .filter(command => !shown.has(command.name) && !isHiddenCommand(command.name) && !isWorkspaceSlash(command.name) && !isEngineShipped(command) && !Object.hasOwn(COMMAND_ALIASES, command.name) && skillName(command) === undefined
+      && !(command.name.includes(':') && nativeNames.has(command.name.split(':', 1)[0]!))
       && (command.source !== 'builtin' || labelOf(command) !== undefined))
     .map(command => {
       const label = labelOf(command);
-      return { name: command.name, ...(label ? { description: t(label) } : {}), ...(command.subcommands ? { subcommands: command.subcommands.map(sub => ({ name: sub.name })) } : {}) };
+      const subs = command.name === 'mcp' && command.source === 'builtin'
+        ? command.subcommands?.filter(s => !['unauth', 'reconnect', 'notifications', 'reload'].includes(s.name))
+        : command.subcommands;
+      return { name: command.name, ...(label ? { description: t(label) } : {}), ...(subs ? { subcommands: subs.map(sub => ({ name: sub.name })) } : {}) };
     });
   // The host maps a plain name to the skill only when no engine command has it, a builtin that is not listed here included.
-  const taken2 = new Set([...shown, ...host.map(command => command.name)]);
+  const reserved = new Set([...shown, ...nativeNames, ...Object.keys(COMMAND_ALIASES), ...host.map(command => command.name)]);
   const off = new Set(skillsOff);
   const skills: PaletteCommand[] = [];
   for (const command of host) {
-    const name = plainSkillName(command);
+    const name = skillName(command);
     // A switched-off skill is not listed (the engine drops it from its own list too). A real command with the plain name wins it;
     // the skill then stays reachable under its engine name.
-    if (name === undefined || isHiddenCommand(name) || off.has(name)) continue;
-    const entry = taken2.has(name) ? command.name : name;
-    if (!skills.some(skill => skill.name === entry)) skills.push({ name: entry, group: 'skills' });
+    if (name === undefined || off.has(name)) continue;
+    const entry = reserved.has(name) || name.includes('/') || name.startsWith('skill:') || isHiddenCommand(name) || isWorkspaceSlash(name) || (name.includes(':') && nativeNames.has(name.split(':', 1)[0]!)) ? command.name : name;
+    skills.push({ name: entry, group: 'skills' });
   }
   skills.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return [...own, ...pomp, ...engine, ...skills];
@@ -101,19 +123,45 @@ export function commandCatalog(host: readonly CommandInfo[], t: Translate, skill
 /** POMP's commands that hand their text to the model (engine names): the context basket's checked references go with them. */
 const REFERENCE_COMMANDS: ReadonlySet<string> = new Set(['pomp-workflow', 'pomp-plan', 'pomp-map', 'pomp-review', 'pomp-skill', 'pomp-command', 'pomp-recipe']);
 
+/** Match the host's dispatch precedence. Unknown ordinary text is not an error, but an unavailable explicit action must never become inference. */
+export function resolveEngineCommand(name: string, commands: readonly CommandInfo[], skillsOff: readonly string[] = []): string | undefined {
+  if (isWorkspaceSlash(name)) return undefined;
+  const named = commands.find(c => c.name === name);
+  const nativeName = (key: string): boolean => commands.some(c => c.source === 'builtin' && (c.name === key || c.aliases?.includes(key)));
+  if (name.startsWith('skill:')) return named && skillName(named) && !skillsOff.includes(name.slice(6)) ? name : undefined;
+  if (named && named.source !== 'builtin') {
+    return (name === 'annotate' && named.source === 'custom') || (name.includes(':') && nativeName(name.split(':', 1)[0]!)) ? undefined : name;
+  }
+  const pomp = Object.hasOwn(POMP_COMMANDS, name) ? POMP_COMMANDS[name]!.engine : undefined;
+  if (pomp && commands.some(c => c.name === pomp && (c.source === 'extension' || c.source === undefined))) return pomp;
+  if (named || nativeName(name)) return name;
+  const colon = name.indexOf(':');
+  if (colon > 0) {
+    const prefix = name.slice(0, colon);
+    if (nativeName(prefix)) return isBuiltinCommand(prefix) ? undefined : prefix;
+  }
+  if (commands.some(c => c.name === `skill:${name}` && skillName(c) === name)) return skillsOff.includes(name) ? undefined : `skill:${name}`;
+  return pomp || POMP_ENGINE_NAMES.has(name) || noPromptFallback.has(name) || skillsOff.includes(name) ? undefined : name;
+}
+
+/** Bind a submitted command to its engine spelling; a catalog change while queued must not turn it into ordinary conversation. */
+export function expectedEngineCommand(text: string, commands: readonly CommandInfo[]): string | undefined {
+  const match = slashToken.exec(text);
+  if (!match) return undefined;
+  const name = resolveEngineCommand(match[1]!, commands);
+  return name && commands.some(c => c.name === name || (c.source === 'builtin' && c.aliases?.includes(name))) ? name : undefined;
+}
+
 /**
  * True when a typed slash command takes the context basket's checked references (mirror of the host's PompSession.TakesReferences): one
  * of POMP's task commands, a skill or a prompt file, after the same name mapping the host does. Any other command goes without them and
  * leaves the basket as it is.
  */
 export function slashTakesReferences(text: string, commands: readonly CommandInfo[]): boolean {
-  const match = /^\s*\/([^\s/]+)(?=\s|$)/u.exec(text);
+  const match = slashToken.exec(text);
   if (!match) return false;
-  const name = match[1]!;
-  const named = commands.filter(command => command.name === name);
-  const own = named.some(command => command.source !== 'builtin');
-  const pomp = Object.hasOwn(POMP_COMMANDS, name) ? POMP_COMMANDS[name] : undefined;
-  const engine = pomp ? (own ? name : pomp.engine) : named.length === 0 && commands.some(command => command.name === `skill:${name}`) ? `skill:${name}` : name;
+  const engine = resolveEngineCommand(match[1]!, commands);
+  if (!engine || (!text.slice(match[0].length).trim() && ['pomp-workflow', 'pomp-plan', 'pomp-skill', 'pomp-command', 'pomp-recipe'].includes(engine))) return false;
   if (REFERENCE_COMMANDS.has(engine) || engine.startsWith('skill:')) return true;
   return commands.some(command => command.name === engine && command.source === 'file');
 }

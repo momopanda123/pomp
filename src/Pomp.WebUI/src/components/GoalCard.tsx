@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { newId } from '../format';
 import { useT } from '../i18n';
+import { MAX_GOAL_CHARS } from '../limits';
 import { onMessage, send } from '../protocol';
 import { parseTokenBudget } from '../tokenBudget';
 import { cardOnScreen, composing, consume, handlesEnter, RequestCard, useArmed } from './Dialogs';
@@ -41,6 +42,7 @@ export function GoalCard({ card, root, sessionId, busy, onClose }: { card: GoalC
     if (locked) return;
     const goal = text.trim();
     if (!goal) { setError(t('goal.empty')); return; }
+    if (goal.length > MAX_GOAL_CHARS) { setError(t('slash.goalTooLong')); return; }
     const tokenBudget = parseTokenBudget(budget);
     if (tokenBudget === 'invalid') { setError(t('goal.budgetInvalid')); return; }
     const requestId = newId();

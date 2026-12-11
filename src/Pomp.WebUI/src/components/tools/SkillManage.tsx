@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { toolsTranslate, type ToolsTranslate } from '../../i18n/toolsStrings';
-import { SKILL_BYTES, composeSkill } from '../../resourceBytes';
+import { SKILL_BYTES, composeSkill, csTrim } from '../../resourceBytes';
 import type { ResourceDocument, ResourceScope, SkillImportPreview, SkillInfo } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';
 import { Field, FormActions } from '../ui';
@@ -25,8 +25,6 @@ export interface SkillManager {
   startCreate(): void; startImport(): void;
   use(skill: SkillInfo): void; edit(skill: SkillInfo): void; remove(skill: SkillInfo): void;
   open(skill: SkillInfo): void; toggle(skill: SkillInfo): void; reset(skill: SkillInfo): void;
-  /** Ref callback of a list row: the row of a newly created skill takes focus. */
-  rowRef(skill: SkillInfo): (element: HTMLElement | null) => void;
 }
 
 /**
@@ -34,7 +32,7 @@ export interface SkillManager {
  * `onCreated` runs after a skill was created or imported (the view clears its search); `onControl` after a row control was used (the view keeps focus on it).
  */
 export function useSkillManager({ controller, locale, disabled, busy, onUseSkill, onCreated, onControl }: {
-  controller: ToolsController; locale: string; disabled: boolean; busy: boolean; onUseSkill: (name: string) => void; onCreated: () => void; onControl: (testId: string) => void;
+  controller: ToolsController; locale: string; disabled: boolean; busy: boolean; onUseSkill: (name: string) => void; onCreated: (scope: ResourceScope, name: string) => void; onControl: (testId: string) => void;
 }): SkillManager {
   const t = toolsTranslate(locale);
   const [imported, setImported] = useState<{ preview: SkillImportPreview; scope: ResourceScope }>(); const [importError, setImportError] = useState('');
@@ -42,14 +40,7 @@ export function useSkillManager({ controller, locale, disabled, busy, onUseSkill
   const [draft, setDraft] = useState<CreateDraft>(blankCreate);
   const [editor, setEditor] = useState<Editor>(); const [editorError, setEditorError] = useState('');
   const [validation, setValidation] = useState('');
-  const [createdNote, setCreatedNote] = useState(''); const [focusCreated, setFocusCreated] = useState('');
-  const rows = useRef(new Map<string, HTMLElement>());
-  useEffect(() => {
-    if (creating || imported || !focusCreated) return;
-    const row = rows.current.get(focusCreated); if (!row || row.closest('[hidden]')) return;
-    const frame = window.requestAnimationFrame(() => { row.focus({ preventScroll: true }); row.scrollIntoView?.({ block: 'nearest' }); setFocusCreated(''); });
-    return () => window.cancelAnimationFrame(frame);
-  }, [creating, imported, focusCreated, controller.skills.skills]);
+  const [createdNote, setCreatedNote] = useState('');
   // Switching a skill on also switches on what it requires (the host does it): the skills that turned on besides it are named once the new list is in.
   const [together, setTogether] = useState<string[]>([]); const [replied, setReplied] = useState(0);
   const watch = useRef<{ name: string; before: Set<string>; snapshot: unknown; replied: boolean } | undefined>(undefined);
@@ -67,15 +58,17 @@ export function useSkillManager({ controller, locale, disabled, busy, onUseSkill
   function patchEditor(patch: Partial<Editor>) { setEditor(previous => previous ? { ...previous, ...patch } : undefined); }
   async function create() {
     if (locked) return;
-    if (!/^[a-z0-9-]{2,40}$/.test(draft.name)) { setValidation(t('skills.invalidName')); return; }
+    if (!/^[a-z0-9][a-z0-9-]{1,39}$/.test(draft.name) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(draft.name)) { setValidation(t('skills.invalidName')); return; }
     const summary = draft.description.trim();
     // eslint-disable-next-line no-control-regex
     if (summary.length < 1 || summary.length > 500 || /[\x00-\x1f\x7f-\x9f]/.test(summary)) { setValidation(t('skills.invalidDescription')); return; }
+    if (csTrim(draft.body).length > 24000 || draft.body.includes('\0')) { setValidation(t('skills.invalidBody')); return; }
+    if (controller.skills.skills.some(skill => skill.source === draft.scope && skill.name.toLowerCase() === draft.name)) { setValidation(t('skills.nameTaken')); return; }
     const over = bytesOver(t, createText, SKILL_BYTES);
     if (over) { setValidation(over); return; }
     setValidation('');
     const reply = await controller.command('skills', { action: 'create', scope: draft.scope, name: draft.name, description: summary, ...(draft.body ? { body: draft.body } : {}) });
-    if (reply.ok) { onCreated(); setCreatedNote(t('skills.created', { name: draft.name })); setFocusCreated(`${draft.scope}:${draft.name}`); setCreating(false); }
+    if (reply.ok) { onCreated(draft.scope, draft.name); setCreatedNote(t('skills.created', { name: draft.name })); setCreating(false); } else setValidation(reply.error ?? t('tools.failed'));
   }
   async function pick() {
     if (locked) return;
@@ -89,12 +82,12 @@ export function useSkillManager({ controller, locale, disabled, busy, onUseSkill
     const { preview, scope } = imported;
     const reply = await controller.command('skills', { action: 'import', scope, ticket: preview.ticket });
     if (!reply.ok) { setImportError(reply.error ?? t('tools.failed')); return; }
-    onCreated(); setCreatedNote(t('skills.imported', { name: preview.name })); setFocusCreated(`${scope}:${preview.name}`); setImported(undefined);
+    onCreated(scope, preview.name); setCreatedNote(t('skills.imported', { name: preview.name })); setImported(undefined);
   }
   async function read(skill: SkillInfo): Promise<ResourceDocument | undefined> {
     if (locked) return undefined;
     setEditorError('');
-    const reply = await controller.command('skills', { action: 'read', ...(writableSkill(skill) ? { scope: skill.source as ResourceScope } : {}), name: skill.name });
+    const reply = await controller.command('skills', { action: 'read', scope: skill.source, name: skill.name });
     if (!reply.ok || !reply.document) { setEditorError(reply.error ?? t('tools.failed')); return undefined; }
     return reply.document;
   }
@@ -111,7 +104,8 @@ export function useSkillManager({ controller, locale, disabled, busy, onUseSkill
       const summary = editor.description.trim();
       // eslint-disable-next-line no-control-regex
       if (summary.length < 1 || summary.length > 500 || /[\x00-\x1f\x7f-\x9f]/.test(summary)) { setEditorError(t('skills.invalidDescription')); return; }
-    } else if (!editor.content.trim()) { setEditorError(t('skills.invalidContent')); return; }
+      if (csTrim(editor.body).length > 24000 || editor.body.includes('\0')) { setEditorError(t('skills.invalidBody')); return; }
+    } else if (!editor.content.trim() || editor.content.includes('\0')) { setEditorError(t('skills.invalidContent')); return; }
     const over = bytesOver(t, editText, SKILL_BYTES);
     if (over) { setEditorError(over); return; }
     setEditorError('');
@@ -126,14 +120,14 @@ export function useSkillManager({ controller, locale, disabled, busy, onUseSkill
   }
   async function toggle(skill: SkillInfo) {
     const enabling = !skillOn(skill);
-    onControl(`skill-toggle-${skill.name}`); setTogether([]);
+    onControl(`[data-scope="${skill.source}"] [data-testid="skill-toggle-${CSS.escape(skill.name)}"]`); setTogether([]);
     watch.current = enabling ? { name: skill.name, before: new Set(controller.skills.skills.filter(skillOn).map(item => item.name)), snapshot: controller.skills, replied: false } : undefined;
     const reply = await controller.command('skills', { action: enabling ? 'enable' : 'disable', name: skill.name });
     if (reply.ok && watch.current) { watch.current.replied = true; setReplied(count => count + 1); } else watch.current = undefined;
   }
   function reset(skill: SkillInfo) {
     // The reset control leaves the row once the state is the default: the focus goes to the row's switch.
-    onControl(`skill-toggle-${skill.name}`); setTogether([]); watch.current = undefined;
+    onControl(`[data-scope="${skill.source}"] [data-testid="skill-toggle-${CSS.escape(skill.name)}"]`); setTogether([]); watch.current = undefined;
     void controller.command('skills', { action: 'reset', name: skill.name });
   }
   const dialogs = <>
@@ -164,7 +158,7 @@ export function useSkillManager({ controller, locale, disabled, busy, onUseSkill
         <FormActions><button type="button" className="btn" disabled={pending} onClick={() => setImported(undefined)}>{t('tools.cancel')}</button><button type="submit" className="btn primary" data-testid="skills-import-save" disabled={locked}>{t('tools.import')}</button></FormActions>
       </form>
     </InPageDialog>}
-    {editor && <InPageDialog title={`${t('skills.editorEdit')} · ${editor.skill.name}`} testId="skills-editor" fallback="skill" onClose={() => setEditor(undefined)} pending={pending}>
+    {editor && <InPageDialog title={`${t('skills.editorEdit')} · ${editor.skill.name} · ${t(`skills.source.${editor.skill.source as ResourceScope}`)}`} testId="skills-editor" fallback="skill" onClose={() => setEditor(undefined)} pending={pending}>
       <form className="ui-form tools-form" noValidate onSubmit={event => { event.preventDefault(); void saveEdit(); }}><fieldset disabled={locked}>
         {editor.document.form && 'body' in editor.document.form ? <>
           <Field label={t('skills.description')}>{id => <input id={id} value={editor.description} maxLength={500} data-testid="skills-edit-description" onChange={event => patchEditor({ description: event.target.value })} />}</Field>
@@ -175,16 +169,15 @@ export function useSkillManager({ controller, locale, disabled, busy, onUseSkill
         <FormActions><button type="button" className="btn" disabled={pending} onClick={() => setEditor(undefined)}>{t('tools.cancel')}</button><button type="submit" className="btn primary" data-testid="skills-edit-save" disabled={locked}>{t('tools.save')}</button></FormActions>
       </form>
     </InPageDialog>}
-    {deleting && <ConfirmDelete t={t} testId="skills-delete-confirm" yesTestId="skills-delete-yes" fallback="skill" question={t('skills.deleteQuestion', { name: deleting.name })} locked={locked} pending={pending} onCancel={() => setDeleting(undefined)} onConfirm={() => { void remove(); }} />}
+    {deleting && <ConfirmDelete t={t} testId="skills-delete-confirm" yesTestId="skills-delete-yes" fallback="skill" question={t('skills.deleteQuestion', { name: deleting.name, scope: t(`skills.source.${deleting.source as ResourceScope}`) })} locked={locked} pending={pending} onCancel={() => setDeleting(undefined)} onConfirm={() => { void remove(); }} />}
   </>;
   return {
-    t, locked, dialogs, editing: creating || !!imported || !!editor || !!deleting, createdNote, together, readError: editor ? '' : editorError,
+    t, locked: locked || creating || !!imported || !!editor || !!deleting, dialogs, editing: creating || !!imported || !!editor || !!deleting, createdNote, together, readError: editor ? '' : editorError,
     startCreate() { setDraft(blankCreate()); setValidation(''); setCreating(true); },
     startImport() { void pick(); },
     use: skill => onUseSkill(skill.name), edit: skill => { void edit(skill); }, remove: setDeleting,
-    open: skill => { void controller.command('skills', { action: 'open', scope: writableSkill(skill) ? skill.source as ResourceScope : undefined, name: skill.name }); },
+    open: skill => { void controller.command('skills', { action: 'open', scope: skill.source, name: skill.name }); },
     toggle: skill => { void toggle(skill); }, reset,
-    rowRef: skill => row => { const key = `${skill.source}:${skill.name}`; if (row) rows.current.set(key, row); else rows.current.delete(key); },
   };
 }
 
