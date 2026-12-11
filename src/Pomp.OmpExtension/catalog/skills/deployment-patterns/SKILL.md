@@ -5,7 +5,7 @@ description: "Ship safely: rollout strategy, pipeline shape, health signals, con
 
 # Releases that behave (pomp catalog)
 
-Blueprint or audit the road from merge to production: fitting rollout tactics, pipeline proof per stage, runtime health voices, configuration supply and scrutiny, and the exit route when a release sours. Designing and auditing only — never executing. Publishing, artefact pushes, and production mutations await an explicit order naming the target. Image and Compose craft is `skill://docker-patterns`; cloud posture is `skill://security-review/cloud-and-infrastructure`; branch disposition is `skill://finishing-a-branch`.
+Blueprint or audit the road from merge to production: fitting rollout tactics, pipeline proof per stage, runtime health voices, configuration supply and scrutiny, and the exit route when a release sours. Designing and auditing only — never executing. Publishing, artefact pushes, and production mutations await an explicit order naming the target. Image and Compose craft is `skill://docker-patterns`; cloud posture is `skill://security-review/cloud-and-infrastructure.md`; branch disposition is `skill://finishing-a-branch`.
 
 Skill ids below are catalog ids; this skill works when they are absent — apply the named idea directly.
 

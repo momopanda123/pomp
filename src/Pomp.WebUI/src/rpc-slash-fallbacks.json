@@ -1,0 +1,10 @@
+{
+  "workspace": ["move", "cd", "wt", "worktree", "add-dir", "remove-dir"],
+  "unavailable": [
+  "agents", "annotate", "autoresearch", "branch", "btw", "cleanse", "clear", "collab", "context", "copy",
+  "debug", "delete", "exit", "extensions", "fast", "fork", "git", "goal", "green", "guided-goal", "hotkeys",
+  "hub", "init", "join", "leave", "live", "local", "login", "logout", "loop", "mcp", "new", "omfg", "open",
+  "pause", "plan", "plan-review", "providers", "q", "queue", "quit", "record", "restart", "resume", "rewind",
+  "schedule", "secrets", "settings", "setup", "skills", "status", "subagents", "tan", "tools", "tree", "vibe"
+  ]
+}

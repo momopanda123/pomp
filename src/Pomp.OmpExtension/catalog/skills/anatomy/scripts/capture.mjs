@@ -1,7 +1,7 @@
-import { chromePort } from "./chrome-port.mjs";
+import { chromePath, chromePort, closeChrome, navigate } from "./chrome-port.mjs";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -62,30 +62,6 @@ function parse(argv) {
   return options;
 }
 
-function chromePath() {
-  const candidates = [
-    process.env.CHROME_PATH,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-  ].filter(Boolean);
-  const playwright = join(homedir(), "Library/Caches/ms-playwright");
-  if (existsSync(playwright)) {
-    for (const dir of readdirSync(playwright).sort().reverse()) {
-      for (const sub of ["chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing", "chrome-mac/Chromium.app/Contents/MacOS/Chromium"]) {
-        candidates.push(join(playwright, dir, sub));
-      }
-    }
-  }
-  const linux = join(homedir(), ".cache/ms-playwright");
-  if (existsSync(linux)) for (const dir of readdirSync(linux).sort().reverse()) for (const sub of ["chrome-linux64/chrome", "chrome-linux/chrome"]) candidates.push(join(linux, dir, sub));
-  return candidates.find((path) => existsSync(path));
-}
 
 async function main() {
   const options = parse(process.argv.slice(2));
@@ -96,10 +72,6 @@ async function main() {
   const url = /^https?:|^file:/.test(options.target) ? options.target : pathToFileURL(resolve(options.target)).href;
   const out = resolve(options.out ?? "capture.png");
   const binary = chromePath();
-  if (!binary) {
-    console.error("No Chrome found. Set CHROME_PATH to a Chrome or Chromium binary.");
-    process.exit(1);
-  }
   const profile = mkdtempSync(join(tmpdir(), "iso-capture-"));
   const chrome = spawn(binary, [
     "--headless=new", ...(process.platform === "linux" ? ["--no-sandbox"] : []), ...(process.platform === "win32" ? ["--do-not-de-elevate"] : []),
@@ -114,23 +86,15 @@ async function main() {
     "about:blank",
   ]);
   const port = await chromePort(chrome, profile);
-  const finish = (code) => {
-    chrome.kill("SIGKILL");
-    try {
-      rmSync(profile, { recursive: true, force: true });
-    } catch {}
-    process.exit(code);
-  };
+  let socket;
   try {
     const target = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
-    const socket = new WebSocket(target.webSocketDebuggerUrl);
+    socket = new WebSocket(target.webSocketDebuggerUrl);
     let id = 0;
     const pending = new Map();
     const problems = [];
-    let loaded = () => {};
     socket.onmessage = (message) => {
       const data = JSON.parse(message.data);
-      if (data.method === "Page.loadEventFired") loaded();
       if (data.id && pending.has(data.id)) {
         pending.get(data.id)(data);
         pending.delete(data.id);
@@ -164,14 +128,7 @@ async function main() {
     if (options.theme) features.push({ name: "prefers-color-scheme", value: options.theme });
     if (features.length) await send("Emulation.setEmulatedMedia", { features });
     await send("Emulation.setDeviceMetricsOverride", { width: options.width, height: options.height, deviceScaleFactor: options.scale, mobile: options.width < 600 });
-    const load = new Promise((done) => {
-      loaded = done;
-      setTimeout(done, 10000);
-    });
-    const navigation = await send("Page.navigate", { url });
-    if (navigation.error) throw new Error(`Navigation failed: ${navigation.error.message}`);
-    if (navigation.result?.errorText) throw new Error(`Navigation failed: ${navigation.result.errorText}`);
-    await load;
+    await navigate(send, socket, url);
     await sleep(Math.min(options.wait, 1500));
     await evaluate(`(async()=>{const h=document.documentElement.scrollHeight;for(let y=0;y<h;y+=400){scrollTo(0,y);await new Promise(r=>setTimeout(r,60))}scrollTo(0,0)})()`);
     await sleep(Math.max(0, options.wait - 1500));
@@ -238,10 +195,10 @@ async function main() {
     console.log(`clip ${Math.round(box.x)},${Math.round(box.y)} ${Math.round(box.w)}x${Math.round(box.h)} · readout "${readout}" · scrolls sideways: ${sideways ? "YES" : "no"}`);
     if (readouts.length) console.log(`readout over time: ${readouts.join(" · ")}`);
     console.log(problems.length ? problems.join("\n") : "console: clean");
-    socket.close();
-    finish(0);
   } catch (error) {
     console.error(error);
-    finish(1);
+    process.exitCode = 1;
+  } finally {
+    await closeChrome(chrome, profile, socket);
   }
 }

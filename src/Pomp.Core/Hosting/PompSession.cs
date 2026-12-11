@@ -278,6 +278,11 @@ namespace Pomp.Hosting
             _registry = registry ?? throw new ArgumentNullException(nameof(registry));
             _logger = logger ?? NullPompLogger.Instance;
             _options = options ?? new PompSessionOptions();
+            if (OmpExtensionArguments.FindPackageDirectory(environment.ExtensionDirectory) is string package)
+            {
+                try { GetAgentRoster().SeedDefaultTeam(package); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { _logger.Warn("Could not initialize the default user team: " + ex.Message); }
+            }
             _resolver = _options.Resolver ?? new OmpExecutableResolver();
             _hostProcessId = _options.HostProcessId ?? CurrentProcessId();
             _managedWorkspace = managedWorkspace;
@@ -343,7 +348,7 @@ namespace Pomp.Hosting
             _providerSetup = new ProviderSetup(_providerCredentials, settings, environment, _resolver, processLauncher, _options, _ui,
                 () => _bridge.State, (command, token) => _bridge.SendCommandAsync(command, TimeSpan.FromSeconds(15), token),
                 CurrentSetupModel, CurrentSetupThinking, RequestInfoRefresh, () => RestartAsync(_disposeCts.Token), _credentialEpoch,
-                () => EngineCredentialsStale, RefreshLocalModelsAsync, _logger, _disposeCts.Token)
+                () => EngineCredentialsStale, RefreshModelSourcesAsync, _logger, _disposeCts.Token)
             {
                 ResolveEditorModel = ResolveEditorModelAsync,
             };
@@ -359,6 +364,8 @@ namespace Pomp.Hosting
             registry.Register(new CaseFeedbackTool(this));
             registry.Register(new KnowledgeProposalTool(this));
             registry.Register(new ManageKnowledgeTool(this));
+            registry.Register(new ManageSkillsTool(this));
+            registry.Register(new ManageMcpTool(this));
             _dispatcher = new HostToolDispatcher(registry, _gate, (frame, token) => _bridge.SendFrameAsync(frame, token), _logger);
             _dispatcher.AdmissionCheck = (invocation, kind) => WorkspaceSwitchBlock() ?? ProjectExecutionPolicy.CheckTool(_workingDirectory, invocation.ToolName, invocation.Arguments) ?? ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, kind) ?? _composerWorkflow?.CheckTool(invocation, kind)
                 ?? AutomationToolBlock(invocation.ToolName, kind);
@@ -645,6 +652,7 @@ namespace Pomp.Hosting
             lock (_stateLock)
                 if (_managedWorkspace && !string.Equals(NormalizePath(root), NormalizePath(_recoveryRoot), StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "Workspace changed."));
+            CheckApprovedMcpLaunch(root);
             // omp applies no project trust (docs/architecture.md "작업 영역 신뢰"): engine configuration in the workspace that the user
             // has not trusted as it is now keeps omp from starting there; the chat shows what would run.
             Volatile.Write(ref _launchTrustRoot, NormalizePath(root));
@@ -758,6 +766,8 @@ namespace Pomp.Hosting
             launch.Environment["POMP_VS_VERSION"] = _environment.VsVersion ?? string.Empty;
             launch.Environment["POMP_SOLUTION_ROOT"] = root;
             launch.Environment["POMP_STATE_DIR"] = stateDirectory;
+            // Explicit .pomp skill aliases must honor the same live switches as native /skill:<name>.
+            launch.Environment["POMP_SKILL_OVERLAY"] = overlayPath;
             // An automation run's tab runs unattended: no edit-plan card or question dialog waits for someone who is not there (the guard reads a missing file as OFF).
             if (_questionPolicyInstalled) launch.Environment["POMP_QUESTIONS_FILE"] = _unattended ? ChatQuestionPreference.UnattendedFilePath(dataDirectory) : ChatQuestionPreference.FilePath(dataDirectory);
             // Isolated members work in copies under this folder; the permission guard accepts exactly those as their working directory.
@@ -798,6 +808,9 @@ namespace Pomp.Hosting
                     if (_workingDirectory.Length > 0) _managedInitialSession = null;
                 }
                 _workingDirectory = root;
+                // Pin the actual launch argv, not a subsequently changed profile setting.
+                _runningMcpFiles = new NativeMcpConfig(root, _options.UserHome, LaunchProfile(launch.Arguments as IReadOnlyList<string> ?? launch.Arguments.ToArray()), launchDirectory);
+                _mcpEditedDuringLaunch = false;
             }
 
             PublishKnowledgeChanged();

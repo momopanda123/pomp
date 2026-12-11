@@ -22,6 +22,8 @@ namespace Pomp.VisualStudio.Options
     /// <summary>How the Live comparison shows before and after: one above the other, or side by side.</summary>
     public enum LiveCompareLayout { Vertical, Horizontal }
 
+    public enum QuotaGraphBasis { Used, Remaining }
+
     internal sealed class PompDisplayNameAttribute : DisplayNameAttribute
     {
         private readonly string korean, english;
@@ -413,6 +415,12 @@ namespace Pomp.VisualStudio.Options
         public PompUiLanguage Language { get; set; } = PompUiLanguage.Auto;
 
         [PompCategory("채팅", "Chat")]
+        [PompDisplayName("사용량 그래프 표시 기준", "Quota graph display")]
+        [PompDescription("사용량 그래프에 사용한 양 또는 남은 양을 표시해요.", "Show used or remaining quota in usage graphs.")]
+        [TypeConverter(typeof(QuotaGraphBasisConverter))]
+        public QuotaGraphBasis UsageGraphBasis { get; set; } = QuotaGraphBasis.Used;
+
+        [PompCategory("채팅", "Chat")]
         [PompDisplayName("편집기 문맥 기본 포함", "Include editor context by default")]
         [Description("")]
         public bool IncludeEditorContextByDefault { get; set; } = true;
@@ -713,6 +721,8 @@ namespace Pomp.VisualStudio.Options
 
         bool IPompSettings.ShowTurnBenchmarks => Applied.ShowTurnBenchmarks;
 
+        bool IPompSettings.ShowRemainingQuota => Applied.ShowRemainingQuota;
+
         IReadOnlyCollection<string> IPompSettings.AlwaysAllowedPolicyKeys => Applied.AlwaysAllowedPolicyKeys;
 
         /// <summary>
@@ -987,6 +997,28 @@ namespace Pomp.VisualStudio.Options
                 new StandardValuesCollection(new[] { OmpApprovalMode.AlwaysAsk, OmpApprovalMode.Write, OmpApprovalMode.Yolo });
         }
 
+        public sealed class QuotaGraphBasisConverter : EnumConverter
+        {
+            public QuotaGraphBasisConverter() : base(typeof(QuotaGraphBasis)) { }
+
+            public override object? ConvertTo(ITypeDescriptorContext? context, CultureInfo? culture, object? value, Type destinationType)
+            {
+                if (destinationType == typeof(string) && value is QuotaGraphBasis basis && culture != null && !culture.Equals(CultureInfo.InvariantCulture))
+                    return basis == QuotaGraphBasis.Remaining ? PompLanguage.Pick("잔여량", "Remaining") : PompLanguage.Pick("사용량", "Used");
+                return base.ConvertTo(context, culture, value, destinationType);
+            }
+
+            public override object ConvertFrom(ITypeDescriptorContext? context, CultureInfo? culture, object value)
+            {
+                if (value is string text)
+                {
+                    if (text == "잔여량") return QuotaGraphBasis.Remaining;
+                    if (text == "사용량") return QuotaGraphBasis.Used;
+                }
+                return base.ConvertFrom(context, culture, value);
+            }
+        }
+
         /// <summary>Shows the comparison layouts in the POMP language; the stored value stays the member name.</summary>
         public sealed class LiveCompareLayoutConverter : EnumConverter
         {
@@ -1198,6 +1230,7 @@ namespace Pomp.VisualStudio.Options
                 ComposerPredictions = page.ComposerPredictions;
                 WordCompletion = page.WordCompletion;
                 ShowTurnBenchmarks = page.ShowTurnBenchmarks;
+                ShowRemainingQuota = page.UsageGraphBasis == QuotaGraphBasis.Remaining;
                 DictationModel = Enum.IsDefined(typeof(DictationModel), page.DictationModel) ? page.DictationModel : DictationModel.Balanced;
                 DictationLanguage = Dictation.NormalizeLanguage(page.DictationLanguage);
                 EnableCodeCaptions = page.EnableCodeCaptions;
@@ -1270,6 +1303,7 @@ namespace Pomp.VisualStudio.Options
                 ComposerPredictions = source.ComposerPredictions;
                 WordCompletion = source.WordCompletion;
                 ShowTurnBenchmarks = source.ShowTurnBenchmarks;
+                ShowRemainingQuota = source.ShowRemainingQuota;
                 DictationModel = source.DictationModel;
                 DictationLanguage = source.DictationLanguage;
                 EnableCodeCaptions = source.EnableCodeCaptions;
@@ -1357,6 +1391,7 @@ namespace Pomp.VisualStudio.Options
             public bool WordCompletion { get; }
 
             public bool ShowTurnBenchmarks { get; }
+            public bool ShowRemainingQuota { get; }
 
             public DictationModel DictationModel { get; }
 

@@ -13,6 +13,10 @@ export const MAX_ENVELOPE_CHARS = 4_000_000;
 /** Longest note that can accompany a denied permission request. */
 export const MAX_NOTE_CHARS = 4000;
 
+/** Text bounds of the host's workspace/goal and btw/ask commands (UTF-16 units). */
+export const MAX_GOAL_CHARS = 16000;
+export const MAX_BTW_CHARS = 20000;
+
 /** Input/editor field limit in UTF-16 units; keep over-limit drafts intact and reject rather than clipping. */
 export const MAX_DIALOG_CHARS = MAX_MESSAGE_BYTES;
 

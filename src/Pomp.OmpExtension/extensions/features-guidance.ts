@@ -31,11 +31,13 @@ export function featuresText(tools: ReadonlySet<string> | undefined): string {
 		"- /workflow <task>: a staged run (plan, discover, edit through change review, verify). Workflows the user saved for repeatable procedures are in Tools > Instructions.",
 		"- Work > Progress shows each connected conversation's task plan. Users can edit tasks and explicitly continue or stop the selected conversation; continuing during a run queues the request.",
 		"",
-		"POMP skills (Tools > Skills). When the user asks you to create a skill, write it in one of these two folders; POMP lists and manages no others, so never use `.omp/skills`, `.claude/skills` or similar:",
-		"- This project: `.pomp/skills/<name>/SKILL.md` under the workspace root (your working directory). The default.",
-		"- All of the user's projects: `.pomp/skills/<name>/SKILL.md` under the user's home folder (`%USERPROFILE%`). Only when the user asks for that.",
-		"- `<name>`: 2 to 40 lowercase letters, digits and hyphens. The file starts with YAML frontmatter holding `name: <name>` (the folder name) and a one-line `description:` that says when to use the skill, then the instructions in Markdown. Supporting files (references, scripts) go in the same folder.",
-		"- POMP picks the skill up when your reply ends: it appears in Tools > Skills and the user can run it as `/skill:<name>`. No restart is needed.",
+		"POMP skills and MCP servers: natural-language requests from this chat can manage the same resources as Tools > Skills and Tools > MCP. Use the project scope unless the user explicitly wants all projects. Never edit the config/overlay directly or use a shell to bypass an unavailable tool, approval or trust decision.",
+		has("manage_skills")
+			? "- `manage_skills`: list skills, read, create, import a local skill with its companion files, edit, delete or change its switch. Get current metadata before changing an existing skill. Use the host's approval flow. After a change the command list catches up when the turn ends."
+			: "- This role cannot manage skills directly. Use Tools > Skills.",
+		has("manage_mcp")
+			? "- `manage_mcp`: inspect, add, edit, enable, disable, delete or test a named MCP server and apply saved changes. Get the row and current hash first. Never ask the user to paste tokens or passwords in chat; use environment references or let the user enter secrets privately in Tools > MCP. Saving is not connecting. Report a queued test or restart as pending, not successful."
+			: "- This role cannot manage MCP servers directly. Use Tools > MCP.",
 		"",
 		"POMP knowledge (Tools > Knowledge): selected or default knowledge arrives as reference material in `<pomp_knowledge>`. Never edit `.pomp/knowledge.json` directly (workspace or user home)." +
 			(has("manage_knowledge") ? " When the user asks to save or change knowledge, use `manage_knowledge` on the named item. Get its current sources before editing; if it changed, read it again rather than overwriting newer work. Do not change other knowledge." : "") +

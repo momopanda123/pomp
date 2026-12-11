@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useUsageNow } from '../hooks';
 import { useT } from '../i18n';
-import type { UsageLimit, UsageReport } from '../protocol';
+import type { UsageReport } from '../protocol';
 import { providerLabel, providerName, type AccountKind, type SetupState } from '../setup';
 import { LOGOUT_REPLY_TIMEOUT_MS, type SetupCommands } from '../setupCommands';
 import { Icon } from './Icon';
@@ -158,7 +158,7 @@ function AccountItem({ account, cmd, disabled, current, modelId, loading, now, l
   const [open, setOpen] = useRememberedOpen(`account:${account.id}`, current);
   const emails = [...new Set(account.reports.map((report) => report.account).filter((value): value is string => !!value))];
   const hasBody = account.reports.length > 0 || loading;
-  const top: UsageLimit | undefined = tightestLimit(account.reports, account.id, modelId, now)?.limit;
+  const top = tightestLimit(account.reports, account.id, modelId, now);
   return (
     <li className="acct" data-testid={`account-${account.id}`}>
       <div className="acct-head">
@@ -172,7 +172,7 @@ function AccountItem({ account, cmd, disabled, current, modelId, loading, now, l
             </span>
             {emails.length === 1 && <span className="acct-label" data-testid="account-label">{revealControls(emails[0])}</span>}
           </span>
-          {!open && top && <LimitSummary limit={top} now={now} testId={`account-summary-${account.id}`} />}
+          {!open && top && <LimitSummary limit={top.limit} observedAt={top.report.fetchedAt} now={now} locale={locale} testId={`account-summary-${account.id}`} />}
           {!open && account.reports.length === 0 && loading && <span className="acct-summary usage-row unknown" role="status"><span className="acct-summary-name">{t('setup.usage.loading')}</span></span>}
         </button>
         {account.authenticated && <AccountLogout account={account} cmd={cmd} disabled={disabled} />}
@@ -184,7 +184,7 @@ function AccountItem({ account, cmd, disabled, current, modelId, loading, now, l
             : account.reports.map((report, index) => (
               <div className="acct-report" key={`${report.account ?? ''}:${index}`}>
                 {emails.length > 1 && report.account && <div className="acct-label" data-testid="account-label">{revealControls(report.account)}</div>}
-                {report.limits.length > 0 && <SubscriptionUsage limits={report.limits} modelId={modelId} now={now} locale={locale} />}
+                {report.limits.length > 0 && <SubscriptionUsage report={report} modelId={modelId} now={now} locale={locale} />}
               </div>
             ))}
         </div>

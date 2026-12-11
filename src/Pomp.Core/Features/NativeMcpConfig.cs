@@ -19,6 +19,8 @@ namespace Pomp.Features
         private const int MaximumBytes = 1024 * 1024;
         private readonly string project, user;
         internal bool Changed { get; private set; }
+        internal string? ProjectBeforeHash { get; private set; }
+        internal string? ProjectAfterHash { get; private set; }
         private readonly List<string> written = new List<string>();
         /// <summary>
         /// Raised by <see cref="Announce"/> after a change made through one conversation was written: the files written and who announced
@@ -33,29 +35,91 @@ namespace Pomp.Features
             lock (ToolResourceFiles.Gate) { files = written.ToArray(); written.Clear(); }
             if (files.Length > 0) Saved?.Invoke(files, origin);
         }
+        /// <summary>Bracket a native /mcp config command. omp may write either scope (or both for an override).
+        /// Failed commands also return RPC success; only changed files require a restart.</summary>
+        internal Action ObserveEngineWrites()
+        {
+            string? Digest(string path) => File.Exists(path) ? ToolResourceFiles.HashFile(path, MaximumBytes) : "missing";
+            var beforeProject = Digest(project);
+            var beforeUser = Digest(user);
+            return () =>
+            {
+                var changedProject = beforeProject != Digest(project);
+                var changedUser = beforeUser != Digest(user);
+                if (changedProject || changedUser)
+                    Saved?.Invoke(changedProject && changedUser ? new[] { project, user } : new[] { changedProject ? project : user }, null);
+            };
+        }
         /// <summary>True when this store's project or user file is one of <paramref name="files"/>.</summary>
         internal bool Reads(IEnumerable<string> files) => files.Any(f => string.Equals(f, project, StringComparison.OrdinalIgnoreCase) || string.Equals(f, user, StringComparison.OrdinalIgnoreCase));
         /// <summary>The workspace whose <c>.omp/mcp.json</c> this edits.</summary>
         internal string ProjectRoot { get; }
         /// <summary>The profile this edits (null = the default one); the catalog installs MCP entries into the same scope files.</summary>
         internal string? Profile { get; }
-        private sealed class FileState { internal string Path = "", Hash = "missing"; internal JObject Json = new JObject(); }
-        internal NativeMcpConfig(string root, string? home, string? profile = null)
+        internal string SeedMarkerName { get; }
+        internal bool SameFiles(NativeMcpConfig? other) => other != null && string.Equals(project, other.project, StringComparison.OrdinalIgnoreCase) && string.Equals(user, other.user, StringComparison.OrdinalIgnoreCase);
+        /// <summary>Pin the complete pair (including empty scopes and name-wide overrides) for a deferred engine restart.</summary>
+        internal string SnapshotHash()
         {
-            if (profile != null && !Regex.IsMatch(profile, @"\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\z")) throw new ArgumentException(PompLanguage.Pick("프로필 이름이 올바르지 않아요.", "Invalid profile name."));
-            Profile = profile;
+            string Digest(string file)
+            {
+                CheckpointStore.CheckDirectPath(file);
+                return File.Exists(file) ? ToolResourceFiles.HashFile(file, MaximumBytes) ?? throw new IOException("Cannot fingerprint the MCP settings.") : "missing";
+            }
+            lock (ToolResourceFiles.Gate) return ToolResourceFiles.Hash(Digest(project) + "\n" + Digest(user));
+        }
+        private sealed class FileState { internal string Path = "", Hash = "missing"; internal JObject Json = new JObject(); }
+        internal NativeMcpConfig(string root, string? home, string? profile = null, string? launchDirectory = null)
+        {
+            Profile = NormalizeProfile(profile);
             ProjectRoot = Path.GetFullPath(root);
             project = Path.Combine(ProjectRoot, ".omp", "mcp.json");
-            user = profile == null ? Path.Combine(ToolResourceFiles.Home(home), ".omp", "agent", "mcp.json") : Path.Combine(ToolResourceFiles.Home(home), ".omp", "profiles", profile, "agent", "mcp.json");
+            user = Path.Combine(AgentDirectory(home, Profile, launchDirectory), "mcp.json");
+            // Preserve deletion history at the original default path; other user files get independent histories.
+            var usual = Path.Combine(ToolResourceFiles.Home(home), ".omp", "agent", "mcp.json");
+            SeedMarkerName = string.Equals(user, usual, StringComparison.OrdinalIgnoreCase) ? "seeded-mcp.json" : "seeded-mcp-" + ToolResourceFiles.Hash(user.ToUpperInvariant()) + ".json";
+        }
+        internal static string? NormalizeProfile(string? profile)
+        {
+            var value = profile?.Trim();
+            if (string.IsNullOrEmpty(value) || value == "default") return null;
+            if (!Regex.IsMatch(value, @"\A[a-z0-9][a-z0-9._-]{0,63}\z") || value.EndsWith(".", StringComparison.Ordinal) ||
+                Regex.IsMatch(value, @"\A(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|\z)"))
+                throw new ArgumentException(PompLanguage.Pick("프로필 이름이 올바르지 않아요.", "Invalid profile name."));
+            return value;
+        }
+        internal static string ConfigRoot(string? home)
+        {
+            var config = home == null ? Environment.GetEnvironmentVariable("PI_CONFIG_DIR") : null;
+            if (!string.IsNullOrEmpty(config) && Path.IsPathRooted(config))
+                throw new ArgumentException(PompLanguage.Pick("PI_CONFIG_DIR는 홈 기준 상대 경로여야 해요.", "PI_CONFIG_DIR must be relative to the home directory."));
+            return Path.GetFullPath(Path.Combine(ToolResourceFiles.Home(home), string.IsNullOrEmpty(config) ? ".omp" : config));
+        }
+        internal static string AgentDirectory(string? home, string? profile, string? launchDirectory = null)
+        {
+            profile = NormalizeProfile(profile);
+            var root = ConfigRoot(home);
+            if (profile != null) return Path.Combine(root, "profiles", profile, "agent");
+            // Explicit home is an isolated host/test profile, never inherit the real account's override.
+            var dir = home == null ? Environment.GetEnvironmentVariable("PI_CODING_AGENT_DIR") : null;
+            if (!string.IsNullOrEmpty(dir))
+            {
+                string? inherited;
+                try { inherited = NormalizeProfile(Environment.GetEnvironmentVariable("PI_PROFILE")); } catch (ArgumentException) { inherited = null; }
+                if (inherited == null || !string.Equals(dir, Path.Combine(root, "profiles", inherited, "agent"), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!Path.IsPathRooted(dir) && launchDirectory == null) throw new ArgumentException(PompLanguage.Pick("상대 PI_CODING_AGENT_DIR를 해석할 엔진 폴더가 없어요.", "The engine launch directory is needed for a relative PI_CODING_AGENT_DIR."));
+                    return Path.GetFullPath(launchDirectory == null ? dir : Path.Combine(launchDirectory, dir));
+                }
+            }
+            return Path.Combine(root, "agent");
         }
         private static FileState Read(string path)
         {
             CheckpointStore.CheckDirectPath(path); var state = new FileState { Path = path };
             if (!File.Exists(path)) return state;
             var bytes = ToolResourceFiles.Read(path, MaximumBytes); state.Hash = ToolResourceFiles.Hash(bytes);
-            using var reader = new JsonTextReader(new StringReader(ToolResourceFiles.Text(bytes))) { MaxDepth = 20, DateParseHandling = DateParseHandling.None };
-            state.Json = JObject.Load(reader, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
-            if (reader.Read()) throw new JsonException("Trailing MCP configuration content.");
+            state.Json = McpConfigJson.Read(bytes);
             if (state.Json["mcpServers"] != null && state.Json["mcpServers"] is not JObject) throw new JsonException("mcpServers is not an object.");
             foreach (var key in new[] { "enabledServers", "disabledServers" }) if (state.Json[key] != null && (state.Json[key] is not JArray values || values.Any(v => v.Type != JTokenType.String))) throw new JsonException(key + " is not a string array.");
             return state;
@@ -81,20 +145,50 @@ namespace Pomp.Features
                 catch { return null; }
             }
         }
-        /// <summary>The server entry the row <paramref name="name"/> in <paramref name="scope"/> was installed from (<c>pompCatalog</c>), or null.</summary>
-        internal static string? CatalogMarker(JObject? file, string name) => (file?["mcpServers"] as JObject)?[name] is JObject server ? (string?)server["pompCatalog"] : null;
+        // POMP is a Windows host. Like native discovery, ignore malformed/unknown platform arrays.
+        private static bool ExcludesWindows(JObject server) => server["platforms"] is JArray list &&
+            list.All(p => p.Type == JTokenType.String && (string?)p is "aix" or "android" or "cygwin" or "darwin" or "freebsd" or "haiku" or "linux" or "netbsd" or "openbsd" or "sunos" or "win32") &&
+            !list.Any(p => (string?)p == "win32");
+        private static bool Enabled(JObject? overrides, string name, JObject server) =>
+            !Contains(overrides, "disabledServers", name) && (Contains(overrides, "enabledServers", name) || ((bool?)server["enabled"] != false && !ExcludesWindows(server)));
+        private static string Transport(JObject server) => (string?)server["type"] ?? (server["url"] == null ? "stdio" : "http");
+        internal bool EnabledOnCreate(string name, JObject server)
+        {
+            lock (ToolResourceFiles.Gate) return Enabled(Read(user).Json, name, server);
+        }
+        internal void CheckTestTarget(McpCommandPayload command)
+        {
+            var name = command.Name ?? ""; ValidateName(name);
+            if (name.Contains(' ')) throw new ArgumentException(PompLanguage.Pick("서버 이름에 공백이 있어요.", "The server name contains spaces."));
+            lock (ToolResourceFiles.Gate)
+            {
+                var projectFile = Read(project); var userFile = Read(user);
+                var file = command.Scope == "project" ? projectFile : command.Scope == "user" ? userFile : throw new ArgumentException(PompLanguage.Pick("범위를 고르지 않았어요.", "No scope was chosen."));
+                if (file.Json["mcpServers"]?[name] is not JObject entry || RowHash(file, userFile, name) != command.ExpectedHash) throw ChangedSinceLoaded();
+                Validate(entry);
+                // Native /mcp test accepts only a name and project config can be opted out. A scope would be a guess.
+                if (projectFile.Json["mcpServers"]?[name] != null && userFile.Json["mcpServers"]?[name] != null)
+                    throw new InvalidOperationException(PompLanguage.Pick("두 범위에 같은 이름이 있어 이 서버만 테스트할 수 없어요.", "Both scopes have this name; the engine cannot test a specific scope."));
+                if (!Enabled(userFile.Json, name, entry))
+                    throw new InvalidOperationException(PompLanguage.Pick("꺼진 서버는 테스트할 수 없어요.", "Enable this server before testing it."));
+            }
+        }
+        private static InvalidOperationException ChangedSinceLoaded() => new InvalidOperationException(PompLanguage.Pick("설정이 불러온 뒤 바뀌었어요.", "Configuration changed since loaded."));
         internal McpStatePayload View()
         {
             lock (ToolResourceFiles.Gate)
             {
-                var result = new McpStatePayload(); FileState? overrides = null;
+                var result = new McpStatePayload(); FileState? overrides = null; JObject? projectServers = null;
                 try { overrides = Read(user); } catch { result.Message = PompLanguage.Pick("사용자 MCP 설정을 읽을 수 없어요.", "Cannot read the user MCP configuration."); }
                 foreach (var scope in new[] { "project", "user" })
                 {
                     try
                     {
                         var file = scope == "user" ? overrides ?? throw new IOException() : Read(project);
-                        foreach (var property in (file.Json["mcpServers"] as JObject ?? new JObject()).Properties().OrderBy(p => p.Name, StringComparer.Ordinal))
+                        var servers = file.Json["mcpServers"] as JObject;
+                        if (scope == "project") projectServers = servers;
+                        if (servers == null) continue;
+                        foreach (var property in servers.Properties().OrderBy(p => p.Name, StringComparer.Ordinal))
                         {
                             try { ValidateName(property.Name); } catch { result.Message = PompLanguage.Pick("이름이 올바르지 않은 MCP 항목은 생략했어요.", "MCP entries with invalid names were omitted."); continue; }
                             // A type that is not text is this row's own error (Validate refuses it below), never the whole scope's.
@@ -107,7 +201,7 @@ namespace Pomp.Features
                                 row.Env = (server["env"] as JObject)?.Properties().ToDictionary(p => p.Name, _ => Mask, StringComparer.Ordinal);
                                 row.Headers = (server["headers"] as JObject)?.Properties().ToDictionary(p => p.Name, _ => Mask, StringComparer.Ordinal);
                                 row.CatalogId = (string?)server["pompCatalog"];
-                                row.Enabled = !Contains(overrides?.Json, "disabledServers", property.Name) && (Contains(overrides?.Json, "enabledServers", property.Name) || (bool?)server["enabled"] != false);
+                                row.Enabled = Enabled(scope == "user" && projectServers?[property.Name] != null ? null : overrides?.Json, property.Name, server);
                             }
                             catch { row.Error = PompLanguage.Pick("MCP 서버 설정이 올바르지 않아요.", "Invalid MCP server configuration."); }
                             result.Servers.Add(row);
@@ -125,41 +219,55 @@ namespace Pomp.Features
         {
             if (name.Length is < 1 or > 100 || !Regex.IsMatch(name, @"\A[a-zA-Z0-9_.:-]+(?: [a-zA-Z0-9_.:-]+)*\z")) throw new ArgumentException(PompLanguage.Pick("MCP 서버 이름이 올바르지 않아요.", "The MCP server name is invalid."));
         }
-        private static void Validate(JObject server)
+        internal static void Validate(JObject server)
         {
             string? String(string key, int max) { if (server[key] == null) return null; if (server[key]!.Type != JTokenType.String) throw new ArgumentException(); var value = (string)server[key]!; if (value.Length > max || value.IndexOf('\0') >= 0) throw new ArgumentException(); return value; }
             var type = String("type", 10) ?? (server["url"] == null ? "stdio" : "http"); var command = String("command", 4096); var url = String("url", 4096);
             if (type == "stdio") { if (string.IsNullOrWhiteSpace(command) || command!.Any(char.IsControl) || url != null) throw new ArgumentException(); }
-            else if (type is "http" or "sse") { if (command != null || !Uri.TryCreate(url, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https") || uri.UserInfo.Length > 0) throw new ArgumentException(); }
+            else if (type is "http" or "sse") { if (command != null || url == null || url.Any(char.IsControl) || !Uri.TryCreate(url, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https") || uri.UserInfo.Length > 0) throw new ArgumentException(); }
             else throw new ArgumentException();
             if (server["enabled"] != null && server["enabled"]!.Type != JTokenType.Boolean) throw new ArgumentException();
             if (server["args"] != null && (server["args"] is not JArray args || args.Count > 200 || args.Any(v => v.Type != JTokenType.String || ((string)v!).Length > 4096 || ((string)v!).Contains('\0')))) throw new ArgumentException();
             if (server["env"] != null)
             {
                 if (server["env"] is not JObject env || env.Count > 100) throw new ArgumentException();
-                foreach (var pair in env.Properties()) if (!Regex.IsMatch(pair.Name, @"\A[A-Za-z_][A-Za-z0-9_]{0,127}\z") || pair.Value.Type != JTokenType.String || ((string)pair.Value!).Length > 8192 || ((string)pair.Value!).Contains('\0')) throw new ArgumentException();
+                var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var pair in env.Properties()) if (!names.Add(pair.Name) || !Regex.IsMatch(pair.Name, @"\A[A-Za-z_][A-Za-z0-9_]{0,127}\z") || pair.Value.Type != JTokenType.String || ((string)pair.Value!).Length > 8192 || ((string)pair.Value!).Contains('\0')) throw new ArgumentException();
             }
             if (server["headers"] != null)
             {
                 if (type == "stdio" || server["headers"] is not JObject headers || headers.Count > 100) throw new ArgumentException();
-                foreach (var pair in headers.Properties()) if (!Regex.IsMatch(pair.Name, @"\A[!#$%&'*+\-.^_`|~A-Za-z0-9]{1,128}\z") || pair.Value.Type != JTokenType.String || ((string)pair.Value!).Length > 8192 || ((string)pair.Value!).Any(c => c < ' ' && c != '\t' || c == 0x7F)) throw new ArgumentException();
+                var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var pair in headers.Properties()) if (!names.Add(pair.Name) || !Regex.IsMatch(pair.Name, @"\A[!#$%&'*+\-.^_`|~A-Za-z0-9]{1,128}\z") || pair.Value.Type != JTokenType.String || ((string)pair.Value!).Length > 8192 || ((string)pair.Value!).Any(c => c < ' ' && c != '\t' || c == 0x7F)) throw new ArgumentException();
             }
             if (server["pompCatalog"] != null && (server["pompCatalog"]!.Type != JTokenType.String || !Regex.IsMatch((string)server["pompCatalog"]!, @"\A[a-z0-9-]{2,64}\z"))) throw new ArgumentException();
         }
         private static bool Contains(JObject? config, string key, string name) => (config?[key] as JArray)?.Any(v => (string?)v == name) == true;
-        private static void RemoveOverride(JObject config, string key, string name)
+        private static bool RemoveOverride(JObject config, string key, string name)
         {
-            if (config[key] is not JArray list) return;
-            foreach (var item in list.Where(v => (string?)v == name).ToArray()) item.Remove(); if (list.Count == 0) config.Remove(key);
+            if (config[key] is not JArray list) return false;
+            var removed = false;
+            for (var i = list.Count - 1; i >= 0; i--) if ((string?)list[i] == name) { list.RemoveAt(i); removed = true; }
+            if (removed && list.Count == 0) config.Remove(key);
+            return removed;
         }
         private void Write(FileState file)
         {
             // Only a file POMP creates gets the schema hint; existing files keep exactly their own keys.
             if (file.Hash == "missing" && file.Json["$schema"] == null) file.Json["$schema"] ="https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/mcp-schema.json";
-            var text = file.Json.ToString(Formatting.Indented) + "\n"; if (Encoding.UTF8.GetByteCount(text) > MaximumBytes) throw new IOException(PompLanguage.Pick("MCP 설정이 너무 커요.", "The MCP configuration is too large."));
-            CheckpointStore.CheckDirectPath(file.Path); AtomicFile.WriteAllText(file.Path, text); Changed = true; written.Add(file.Path);
+            var text = file.Json.ToString(Formatting.Indented) + "\n";
+            var bytes = new UTF8Encoding(false, true).GetBytes(text);
+            if (bytes.Length > MaximumBytes) throw new IOException(PompLanguage.Pick("MCP 설정이 너무 커요.", "The MCP configuration is too large."));
+            CheckpointStore.CheckDirectPath(file.Path);
+            if (file.Hash == "missing") ToolResourceFiles.WriteNew(file.Path, bytes);
+            else AtomicFile.WriteAllText(file.Path, text, () =>
+            {
+                if (!File.Exists(file.Path) || ToolResourceFiles.HashFile(file.Path, MaximumBytes) != file.Hash) throw ChangedSinceLoaded();
+            });
+            Changed = true; written.Add(file.Path);
+            if (file.Path == project) { ProjectBeforeHash = file.Hash; ProjectAfterHash = ToolResourceFiles.Hash(bytes); }
         }
-        internal void Mutate(McpCommandPayload command)
+        internal void Mutate(McpCommandPayload command, string? catalogId = null)
         {
             ValidateName(command.Name ?? ""); var name = command.Name!;
             lock (ToolResourceFiles.Gate)
@@ -168,43 +276,102 @@ namespace Pomp.Features
                 var servers = file.Json["mcpServers"] as JObject ?? new JObject(); var existing = servers[name];
                 if (command.Action == "save" && command.ExpectedHash == null)
                 {
-                    if (existing != null || (command.Scope == "project" && overrides.Json["mcpServers"]?[name] != null) || Contains(overrides.Json, "disabledServers", name) || Contains(overrides.Json, "enabledServers", name)) throw new InvalidOperationException(PompLanguage.Pick("이 서버 이름이 이미 있어요.", "This server name already exists."));
+                    if (existing != null) throw new InvalidOperationException(PompLanguage.Pick("이 범위에 같은 서버 이름이 이미 있어요.", "This server name already exists in this scope."));
                 }
-                else if (existing == null || command.ExpectedHash == null || command.ExpectedHash != RowHash(file, overrides, name)) throw new InvalidOperationException(PompLanguage.Pick("설정이 불러온 뒤 바뀌었어요.", "Configuration changed since loaded."));
-                var oldUser = overrides.Json.ToString(Formatting.None);
+                else if (existing == null || command.ExpectedHash == null || command.ExpectedHash != RowHash(file, overrides, name)) throw ChangedSinceLoaded();
+                bool? switchTo = null;
+                // An explicit edit of a shadowed user entry edits its local state. Its name-wide
+                // overrides also apply to the project's winning entry, so leave them alone.
+                var controlsOverrides = command.Scope == "project" || existing == null || command.Action == "delete" ||
+                    (!Contains(overrides.Json, "disabledServers", name) && !Contains(overrides.Json, "enabledServers", name) && (existing is not JObject obj || !ExcludesWindows(obj))) ||
+                    (ProjectMcp() is JObject projectConfig && projectConfig["mcpServers"]?[name] == null);
                 if (command.Action == "save")
                 {
-                    var input = command.Server ?? throw new ArgumentException(PompLanguage.Pick("서버 설정이 비어 있어요.", "The server configuration is empty.")); var updated = existing is JObject old ? (JObject)old.DeepClone() : new JObject();
-                    foreach (var key in new[] { "type", "command", "args", "env", "headers", "url", "enabled", "pompCatalog" })
+                    var input = command.Server ?? throw new ArgumentException(PompLanguage.Pick("서버 설정이 비어 있어요.", "The server configuration is empty."));
+                    if (existing != null && existing is not JObject) throw new ArgumentException(PompLanguage.Pick("잘못된 항목을 삭제한 뒤 다시 추가하세요.", "Delete the invalid entry before adding it again."));
+                    var original = existing as JObject;
+                    if (original != null) Validate(original);
+                    var updated = original == null ? new JObject() : (JObject)original.DeepClone();
+                    if (input.Properties().Any(p => p.Name is not ("type" or "command" or "args" or "env" or "headers" or "url" or "enabled" or "scope" or "name")))
+                        throw new ArgumentException(PompLanguage.Pick("편집기에서 저장할 수 없는 서버 필드가 있어요.", "The server includes fields this editor cannot save."));
+                    if (catalogId != null) updated["pompCatalog"] = catalogId;
+                    foreach (var key in new[] { "type", "command", "args", "env", "headers", "url" })
                     {
                         if (input[key] != null) updated[key] = input[key]!.DeepClone(); else if (key is "command" or "url" or "args" or "env" or "headers") updated.Remove(key);
                     }
-                    if (updated["env"] is JObject env) foreach (var pair in env.Properties().ToArray()) if ((string?)pair.Value == Mask)
+                    // HTTP/SSE have no subprocess args or env. Preserve old inert fields on unrelated edits; don't
+                    // create them or let a caller silently configure an environment the transport cannot receive.
+                    var remote = updated["type"]?.Type == JTokenType.String ? (string?)updated["type"] is "http" or "sse" : updated["url"] != null;
+                    var wasRemote = original != null && Transport(original) != "stdio";
+                    if (remote && wasRemote)
+                        foreach (var key in new[] { "args", "env" }) if (input[key] == null && original![key] != null) updated[key] = original[key]!.DeepClone();
+                    if (original != null && (Transport(original) == "stdio") != (Transport(updated) == "stdio") &&
+                        original.Properties().Any(p => p.Name is not ("type" or "command" or "url" or "env" or "args" or "headers" or "enabled" or "pompCatalog" or "timeout" or "requestIdFormat" or "instructions" or "platforms")))
+                        throw new ArgumentException(PompLanguage.Pick("추가 네이티브 설정이 있어 전송 방식은 mcp.json에서 변경하세요.", "This entry has additional native settings. Change its transport in mcp.json."));
+                    var changedOrigin = original != null && Uri.TryCreate((string?)original["url"], UriKind.Absolute, out var oldUrl) &&
+                        updated["url"] is JValue { Type: JTokenType.String } urlValue && Uri.TryCreate((string?)urlValue, UriKind.Absolute, out var newUrl) &&
+                        !string.Equals(oldUrl.GetLeftPart(UriPartial.Authority), newUrl.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase);
+                    if (changedOrigin && (original!["auth"] != null || original["oauth"] != null))
+                        throw new ArgumentException(PompLanguage.Pick("기존 인증 설정이 있어 다른 호스트로 변경하려면 mcp.json에서 인증을 검토하세요.", "Review the native authentication settings in mcp.json before changing the endpoint origin."));
+                    if (updated["env"] is JObject env) foreach (var pair in env.Properties()) if (pair.Value.Type == JTokenType.String && (string?)pair.Value == Mask)
                     {
                         var oldValue = (existing as JObject)?["env"]?[pair.Name]; if (oldValue == null || oldValue.Type != JTokenType.String) throw new ArgumentException(PompLanguage.Pick("환경 변수 값이 올바르지 않아요.", "The environment variable value is invalid.")); pair.Value = oldValue.DeepClone();
                     }
-                    if (updated["headers"] is JObject headers) foreach (var pair in headers.Properties().ToArray()) if ((string?)pair.Value == Mask)
+                    if (updated["headers"] is JObject headers) foreach (var pair in headers.Properties()) if (pair.Value.Type == JTokenType.String && (string?)pair.Value == Mask)
                     {
-                        var oldValue = (existing as JObject)?["headers"]?[pair.Name]; if (oldValue == null || oldValue.Type != JTokenType.String) throw new ArgumentException(PompLanguage.Pick("헤더 값이 올바르지 않아요.", "The header value is invalid.")); pair.Value = oldValue.DeepClone();
+                        if (changedOrigin) throw new ArgumentException(PompLanguage.Pick("다른 서버 주소에는 저장된 헤더를 보낼 수 없어요. 새 주소에 쓸 헤더 값을 다시 입력하거나 삭제하세요.", "Remove or re-enter the stored headers before sending them to a different endpoint origin."));
+                        var oldValue = (original?["headers"] as JObject)?.GetValue(pair.Name, StringComparison.OrdinalIgnoreCase); if (oldValue == null || oldValue.Type != JTokenType.String) throw new ArgumentException(PompLanguage.Pick("헤더 값이 올바르지 않아요.", "The header value is invalid.")); pair.Value = oldValue.DeepClone();
+                    }
+                    if (remote)
+                        foreach (var key in new[] { "args", "env" })
+                            if (updated[key] is JContainer field && field.HasValues && (!wasRemote || !JToken.DeepEquals(field, original![key])))
+                                throw new ArgumentException(PompLanguage.Pick("HTTP/SSE 서버에는 프로세스 인수나 환경 변수를 설정할 수 없어요.", "HTTP/SSE servers do not take process arguments or environment variables."));
+                    if (input["enabled"] != null)
+                    {
+                        if (input["enabled"]!.Type != JTokenType.Boolean) throw new ArgumentException(PompLanguage.Pick("켜기/끄기 값이 올바르지 않아요.", "Invalid enabled flag."));
+                        var enabled = (bool)input["enabled"]!;
+                        // The page displays the effective switch. An edit to a URL or args is not a request to
+                        // rewrite the raw switch or the user's shared deny/allow lists.
+                        if (original == null)
+                        {
+                            if (!enabled && Contains(overrides.Json, "enabledServers", name) && !Contains(overrides.Json, "disabledServers", name))
+                                throw new InvalidOperationException(PompLanguage.Pick("사용자 설정에서 이 이름을 강제로 켰으므로 꺼진 항목을 추가할 수 없어요.", "A user override force-enables this name. A disabled entry cannot be added."));
+                            updated["enabled"] = enabled;
+                        }
+                        else if (enabled != Enabled(controlsOverrides ? overrides.Json : null, name, original)) { updated["enabled"] = enabled; switchTo = enabled; }
                     }
                     try { Validate(updated); } catch { throw new ArgumentException(PompLanguage.Pick("MCP 서버 설정이 올바르지 않아요.", "Invalid MCP server configuration.")); }
+                    if (original != null && JToken.DeepEquals(original, updated) && switchTo == null) return;
                     servers[name] = updated;
-                    if ((bool?)updated["enabled"] != false) RemoveOverride(overrides.Json, "disabledServers", name);
-                    RemoveOverride(overrides.Json, "enabledServers", name);
                 }
-                else if (command.Action == "delete") { servers.Remove(name); RemoveOverride(overrides.Json, "enabledServers", name); RemoveOverride(overrides.Json, "disabledServers", name); }
+                // Native remove deletes only the scoped definition. Name-wide policy still governs any fallback.
+                else if (command.Action == "delete") servers.Remove(name);
                 else if (command.Action is "enable" or "disable")
                 {
                     if (existing is not JObject server) throw new ArgumentException(PompLanguage.Pick("서버 설정이 올바르지 않아요.", "The server configuration is invalid."));
-                    server["enabled"] = command.Action == "enable";
-                    if (command.Action == "enable") RemoveOverride(overrides.Json, "disabledServers", name);
-                    RemoveOverride(overrides.Json, "enabledServers", name);
+                    Validate(server);
+                    switchTo = command.Action == "enable";
+                    server["enabled"] = switchTo.Value;
                 }
                 else throw new ArgumentException(PompLanguage.Pick("알 수 없는 MCP 동작이에요.", "Unknown MCP action."));
                 file.Json["mcpServers"] = servers;
                 // Each file is atomic, not both files together. Changed records a partial write so the host still requires restart/retry.
-                if (!ReferenceEquals(file, overrides) && oldUser != overrides.Json.ToString(Formatting.None)) Write(overrides);
+                var changedLists = false;
+                if (switchTo.HasValue && controlsOverrides)
+                {
+                    if (switchTo.Value) changedLists = RemoveOverride(overrides.Json, "disabledServers", name);
+                    if (switchTo.Value && ExcludesWindows((JObject)servers[name]!))
+                    {
+                        if (!Contains(overrides.Json, "enabledServers", name))
+                        {
+                            if (overrides.Json["enabledServers"] is not JArray) overrides.Json["enabledServers"] = new JArray();
+                            ((JArray)overrides.Json["enabledServers"]!).Add(name); changedLists = true;
+                        }
+                    }
+                    else changedLists |= RemoveOverride(overrides.Json, "enabledServers", name);
+                }
                 Write(file);
+                if (changedLists && !ReferenceEquals(file, overrides)) Write(overrides);
             }
         }
     }

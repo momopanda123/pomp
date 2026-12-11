@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
-import { useUsageNow } from '../hooks';
+import { useRemainingQuota, useUsageNow } from '../hooks';
 import { useT, type MessageKey } from '../i18n';
 import { onMessage, send, type BasketTokens, type FastMode, type SessionInfoPayload, type UsageLimit, type UsageStatus } from '../protocol';
 import { newId } from '../format';
@@ -7,7 +7,7 @@ import { breakdownTokens, CONTEXT_SEGMENT_KEYS, gapFor, layoutSegments, type Con
 import '../styles/context-meter.css';
 import { providerLabel, providerName, type SetupReply, type SetupState } from '../setup';
 import { useSetupCommands } from '../setupCommands';
-import { claimUsageRequest, limitFraction, limitName, limitStatus, USAGE_REPLY_TIMEOUT_MS, usageSlots } from '../usage';
+import { claimUsageRequest, limitName, limitStatus, limitTimeText, quotaGauge, USAGE_REPLY_TIMEOUT_MS, usageSlots } from '../usage';
 import { Icon } from './Icon';
 import { plainControls, revealControls } from './RevealControls';
 import { UsageOverview } from './SubscriptionUsage';
@@ -322,10 +322,15 @@ interface QuotaMeterProps {
  */
 function QuotaMeterView({ session, setup, replies, connected, busy, locale, onManage }: QuotaMeterProps) {
   const t = useT();
+  const remaining = useRemainingQuota();
   const { post, feedback } = useSetupCommands(replies);
-  const provider = session?.model?.provider ?? setup?.currentModel?.provider;
+  const model = session?.model ?? setup?.currentModel;
+  const provider = model?.provider;
+  const ready = !!provider || setup !== null;
   const usage = setup?.usage;
-  const loading = setup?.usageLoading === true || feedback('usage').pending;
+  const usageFeedback = feedback('usage');
+  const loading = setup?.usageLoading === true || usageFeedback.pending;
+  const error = usage?.error || usageFeedback.error;
   const latest = useRef({ usage, loading: setup?.usageLoading === true });
   latest.current = { usage, loading: setup?.usageLoading === true };
   const [askedAt, setAskedAt] = useState(() => Date.now());
@@ -333,12 +338,12 @@ function QuotaMeterView({ session, setup, replies, connected, busy, locale, onMa
   const clock = useUsageNow(usage);
   const now = Math.max(askedAt, clock);
   useEffect(() => {
-    if (!connected || !provider || busy) return;
+    if (!connected || !ready || busy) return;
     if (claimUsageRequest(latest.current.usage, latest.current.loading, clock)) post('usage', (requestId) => ({ requestId, action: 'listUsage' }), undefined, USAGE_REPLY_TIMEOUT_MS);
   }, [clock]);
 
   useEffect(() => {
-    if (!connected || !provider || busy) return;
+    if (!connected || !ready || busy) return;
     const ask = (): void => {
       const at = Date.now();
       setAskedAt(at);
@@ -349,7 +354,7 @@ function QuotaMeterView({ session, setup, replies, connected, busy, locale, onMa
     ask();
     const timer = window.setInterval(ask, AUTO_REFRESH_MS);
     return () => window.clearInterval(timer);
-  }, [connected, provider, busy, post]);
+  }, [connected, ready, provider, busy, post]);
 
   // The usage popover closes on a click outside it or Escape (like the other composer popovers).
   const [open, setOpen] = useState(false);
@@ -364,13 +369,17 @@ function QuotaMeterView({ session, setup, replies, connected, busy, locale, onMa
     return () => document.removeEventListener('pointerdown', onPointerDown, true);
   }, [open]);
 
-  // One provider at a time: every provider with a report, in the host's order, starting at the current model's provider; the
-  // arrows slide to the others (a new model's provider shows itself again).
-  const reported = [...new Set((usage?.reports ?? []).map((report) => report.provider))];
-  const providers = provider && !reported.includes(provider) ? [provider, ...reported] : reported;
+  // Start at the active provider, then show reported and connected accounts, including those that returned no quota.
+  const available = new Set<string>();
+  if (provider) available.add(provider);
+  for (const report of usage?.reports ?? []) available.add(report.provider);
+  for (const id of usage?.unreportedProviders ?? []) available.add(id);
+  for (const account of setup?.providers ?? []) if (account.authenticated) available.add(account.id);
+  for (const key of setup?.keys ?? []) available.add(key.provider);
+  const providers = [...available];
   const [picked, setPicked] = useState<{ id: string; from: 'next' | 'prev' }>();
   useEffect(() => setPicked(undefined), [provider]);
-  const shownProvider = picked && providers.includes(picked.id) ? picked.id : provider;
+  const shownProvider = picked && providers.includes(picked.id) ? picked.id : provider ?? providers[0];
   const slide = picked && picked.id === shownProvider ? picked.from : undefined;
   const index = shownProvider ? providers.indexOf(shownProvider) : -1;
   const many = providers.length > 1;
@@ -392,29 +401,38 @@ function QuotaMeterView({ session, setup, replies, connected, busy, locale, onMa
     setRoom((last) => (last.all === next.all && last.withMore === next.withMore ? last : next));
   }).current;
   useLayoutEffect(measure);
-  const meterShown = !!provider && !!shownProvider;
   useLayoutEffect(() => {
     const track = trackRef.current;
     if (!track || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(measure);
     observer.observe(track);
     return () => observer.disconnect();
-  }, [meterShown]);
+  }, [ready]);
 
-  if (!provider || !shownProvider) return null;
+  if (!ready) return null;
 
   const current = shownProvider === provider;
-  const modelId = session?.model?.id ?? setup?.currentModel?.id;
+  const modelId = model?.id;
   const reports = (usage?.reports ?? []).filter((report) => report.provider === shownProvider);
-  // 5 hours and weekly first (a window this subscription does not report is not shown), then the current model's own limit
-  // (a Fable or Opus week, Spark...) and anything else (extra usage). Every subscription in detail: the popover.
-  const slots = usageSlots(reports.flatMap((report) => report.limits), current ? modelId : undefined);
-  const allItems: { key: string; name: string; limit: UsageLimit }[] = reports.length === 0 ? [] : [
-    ...(slots.session ? [{ key: 'session', name: limitName(t, slots.session), limit: slots.session }] : []),
-    ...(slots.weekly ? [{ key: 'weekly', name: limitName(t, slots.weekly), limit: slots.weekly }] : []),
-    ...slots.models.filter((model) => model.current).map((model, index) => ({ key: `m${index}`, name: limitName(t, model.limit), limit: model.limit })),
-    ...slots.others.map((limit, index) => ({ key: `o${index}`, name: limitName(t, limit), limit })),
-  ];
+  // Shared windows and the current model come first; other model quotas retain their own scope, even without a selected model.
+  const allItems: { name: string; value: string; share?: number; status: UsageStatus; detail?: string }[] = [];
+  for (const [index, report] of reports.entries()) {
+    const slots = usageSlots(report.limits, current ? modelId : undefined);
+    const account = reports.length > 1 ? report.account || `#${index + 1}` : undefined;
+    const start = allItems.length;
+    const add = (limit: UsageLimit): void => {
+      const label = limitName(t, limit), gauge = quotaGauge(limit, report.fetchedAt, now, remaining, locale, t);
+      allItems.push({ name: account ? `${label} · ${account}` : label, share: gauge.fraction, status: limitStatus(limit, now, report.fetchedAt),
+        value: gauge.text, detail: limitTimeText(limit, now, locale, t) });
+    };
+    if (slots.session) add(slots.session);
+    if (slots.weekly) add(slots.weekly);
+    for (const model of slots.models) if (model.current) add(model.limit);
+    for (const limit of slots.others) add(limit);
+    // An overview (or an unrecognized model) still has real, named quotas. Never sum different models or accounts.
+    if (!current || !modelId || allItems.length === start)
+      for (const model of slots.models) if (!model.current) add(model.limit);
+  }
   const items = allItems.length <= room.all ? allItems : allItems.slice(0, room.withMore); const moreLimits = allItems.length - items.length;
   const updated = usage?.fetchedAt !== undefined ? new Date(usage.fetchedAt).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : undefined;
   const refresh = (
@@ -431,9 +449,10 @@ function QuotaMeterView({ session, setup, replies, connected, busy, locale, onMa
     </button>
   );
 
-  let body;
-  if (items.length > 0) {
-    body = (
+  const empty = items.length > 0 ? null : loading ? <span className="meter-muted">{t('meter.quotaChecking')}</span>
+    : error ? <span className="meter-muted error" title={plainControls(error)}>{t('meter.quotaFailed')}</span>
+    : <span className="meter-muted">{t(!usage ? 'meter.quota' : shownProvider && usage.unreportedProviders?.includes(shownProvider) ? 'meter.quotaUnreported' : 'meter.quotaNone')}</span>;
+  const body = reports.length > 0 ? (
       <button
         type="button"
         className="quota-limits quota-open"
@@ -447,30 +466,19 @@ function QuotaMeterView({ session, setup, replies, connected, busy, locale, onMa
           setOpen(!open);
         }}
       >
-        {items.map(({ key, name, limit }) => {
-          const share = limitFraction(limit, now);
-          return (
-            <span className={`quota-limit usage-row ${limitStatus(limit, now)}`} key={key} data-testid="quota-limit">
+        {empty}
+        {items.map(({ name, value, share, status, detail }, key) => (
+            <span className={`quota-limit usage-row ${status}`} key={key} data-testid="quota-limit" title={plainControls([name, value, detail].filter(Boolean).join(' · '))}>
               <span className="meter-name">{revealControls(name)}</span>
-              <span className="usage-bar meter-bar" aria-hidden="true">
-                <span className="usage-fill" style={{ width: `${Math.round((share ?? 0) * 100)}%` }} />
-              </span>
-              <span className="meter-value">{share === undefined ? '-' : `${Math.round(share * 100)}%`}</span>
+              {share !== undefined && <span className="usage-bar meter-bar" aria-hidden="true">
+                <span className="usage-fill" style={{ width: `${share * 100}%` }} />
+              </span>}
+              <span className="meter-value">{revealControls(value)}</span>
             </span>
-          );
-        })}
+        ))}
         {moreLimits > 0 && <span className="meter-more" data-testid="quota-more">+{moreLimits}</span>}
       </button>
-    );
-  } else if (loading) {
-    body = <span className="meter-muted">{t('meter.quotaChecking')}</span>;
-  } else if (usage?.error) {
-    body = <span className="meter-muted error" title={plainControls(usage.error)}>{t('meter.quotaFailed')}</span>;
-  } else if (usage) {
-    body = <span className="meter-muted">{t('meter.quotaNone')}</span>;
-  } else {
-    body = <span className="meter-muted">{t('meter.quota')}</span>;
-  }
+    ) : empty;
 
   return (
     <div
@@ -493,20 +501,18 @@ function QuotaMeterView({ session, setup, replies, connected, busy, locale, onMa
       )}
       <div className="quota-track" ref={trackRef}>
         <div className="quota-measure" aria-hidden="true">
-          {allItems.map(({ key, name, limit }) => {
-            const share = limitFraction(limit, now);
-            return (
-              <span className="quota-limit" key={key}>
-                <span className="meter-name">{revealControls(name)}</span>
-                <span className="meter-bar" />
-                <span className="meter-value">{share === undefined ? '-' : `${Math.round(share * 100)}%`}</span>
-              </span>
-            );
-          })}
+          {allItems.map(({ name, share, value }, key) => (
+            <span className="quota-limit" key={key}>
+              <span className="meter-name">{revealControls(name)}</span>
+              {share !== undefined && <span className="meter-bar" />}
+              <span className="meter-value">{revealControls(value)}</span>
+            </span>
+          ))}
           <span className="meter-more">+{allItems.length}</span>
         </div>
         <div key={shownProvider} className={`quota-slide${slide ? ` from-${slide}` : ''}`} data-testid="quota-slide" data-provider={shownProvider}>
-          {many && <span className="quota-provider" data-testid="quota-provider">{revealControls(providerLabel(shownProvider, providerName(setup?.providers, shownProvider)))}</span>}
+          {shownProvider && (many || !provider) && <span className="quota-provider" data-testid="quota-provider">{revealControls(providerLabel(shownProvider, providerName(setup?.providers, shownProvider)))}</span>}
+          {items.length > 0 && error && <span className="quota-stale" role="img" aria-label={t('meter.quotaStale')} title={plainControls(`${t('meter.quotaStale')}: ${error}`)}><Icon name="warning" size={12} /></span>}
           {body}
         </div>
       </div>

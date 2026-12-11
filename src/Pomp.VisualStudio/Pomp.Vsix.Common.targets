@@ -121,6 +121,7 @@
       <_PompPayloadCandidate Include="@(ReferenceCopyLocalPaths)" Condition="'%(ReferenceCopyLocalPaths.Extension)' == '.dll'" />
       <PompVsixPayload Include="@(_PompPayloadCandidate)" Condition="'%(_PompPayloadCandidate.Filename)' == 'Microsoft.Web.WebView2.Core' Or '%(_PompPayloadCandidate.Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
       <PompVsixPayload Include="@(_PompPayloadCandidate)" Condition="'$(PompShipNewtonsoftJson)' == 'true' And '%(_PompPayloadCandidate.Filename)' == 'Newtonsoft.Json'" />
+      <PompVsixPayload Include="@(_PompPayloadCandidate)" Condition="'%(_PompPayloadCandidate.Filename)' == 'YamlDotNet'" />
       <Content Include="@(PompVsixPayload)" Link="%(Filename)%(Extension)" IncludeInVSIX="true" />
     </ItemGroup>
   </Target>
@@ -135,6 +136,7 @@
     <Content Include="..\Pomp.VisualStudio\Resources\Pomp.imagemanifest" Link="Resources\Pomp.imagemanifest" IncludeInVSIX="true" />
     <!-- Referenced by <License> in source.extension.vsixmanifest (shown by the VSIX installer and the Marketplace). -->
     <Content Include="$(PompSrcDir)..\LICENSE.txt" Link="LICENSE.txt" IncludeInVSIX="true" />
+    <Content Include="$(PompSrcDir)Pomp.Core\YamlDotNet.LICENSE.txt" Link="YamlDotNet.LICENSE.txt" IncludeInVSIX="true" />
   </ItemGroup>
 
   <!--

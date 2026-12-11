@@ -8,7 +8,7 @@ description: "Design and build a single self-contained HTML page or screen mock-
 Build a single self-contained `.html` file in the user's workspace (under `docs/` or a folder the user names; never outside the workspace) with the normal file tools: a finished one-page document or a mock-up of a screen, with markup, styles and inline SVG imagery all in that one file, looking complete with no scripting. POMP shows a Preview card for the file; in your reply give the file path and mention that it can be previewed from the card.
 
 Hard limits (the preview renders with scripts disabled, no network, no navigation):
-- No `<script>`, no event-handler attributes, no external resources at all: no CDN, no web fonts, no remote images, no external CSS. Everything inline; system font stacks only.
+- Keep the finished file at or below POMP's 2 MiB preview limit. No `<script>`, no event-handler attributes, no external resources at all: no CDN, no web fonts, no remote images, no external CSS. Everything inline; system font stacks only.
 - Nothing may depend on scripting: show each state statically (e.g. empty and filled variants side by side) instead of faking interactivity.
 
 ## 1. Conventions first

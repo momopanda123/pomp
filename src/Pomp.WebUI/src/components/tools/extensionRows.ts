@@ -10,8 +10,6 @@ export const categoryLabel = (t: ReturnType<typeof toolsTranslate>, category: st
 
 /** Whether a skill is on now (absent = on, as the host sends it). */
 export const skillOn = (skill: SkillInfo) => skill.enabled !== false;
-/** A built-in skill (the only rows with a default) whose state differs from the default POMP ships it with. */
-export const differsFromDefault = (skill: SkillInfo) => typeof skill.defaultEnabled === 'boolean' && skillOn(skill) !== skill.defaultEnabled;
 /** Rows the user wrote can be edited and deleted; every other row (built into POMP, engine, VS extension) is read only. */
 export const writableSkill = (skill: SkillInfo) => skill.source === 'project' || skill.source === 'user';
 

@@ -27,12 +27,13 @@ namespace Pomp.Hosting
         private CatalogStatePayload _catalogView = new CatalogStatePayload();
         private JArray _engineSkills = new JArray();
         /// <summary>The file the Skills tab's import dialog chose last (the page refers to it by ticket only).</summary>
-        private (string Ticket, string File, string Name)? _skillImport;
+        private (string Ticket, string Root, SkillCatalog.ImportPlan Plan)? _skillImport;
+        private long _skillPickGeneration;
         /// <summary>A skills change came in while the engine was busy: rediscover once the reply ends.</summary>
         private bool _skillReloadPending;
         /// <summary>The SKILL.md files (path, size, time) seen at the last list refresh: a reply that wrote one makes the engine rediscover.</summary>
         private string _skillFingerprint = "";
-        /// <summary>A /reload-plugins sent by POMP itself is running: its "Plugins reloaded." output is not a chat notice.</summary>
+        /// <summary>A /reload-plugins sent by POMP itself is running: its command output is not a chat notice.</summary>
         private int _skillReloadsRunning;
         private bool _mcpRestartRequired;
         private string? _toolsSession;
@@ -49,7 +50,14 @@ namespace Pomp.Hosting
             internal bool Visible;
             internal TaskCompletionSource<JObject> Completion = new TaskCompletionSource<JObject>(TaskCreationOptions.RunContinuationsAsynchronously);
         }
-        private sealed class OutputTicket { internal OmpConnection? Origin; internal StringBuilder Text = new StringBuilder(); internal bool Received; }
+        private sealed class OutputTicket { internal OmpConnection? Origin; internal string Server = ""; internal string? Text, Error; }
+        private NativeMcpConfig? _runningMcpFiles;
+        private bool _mcpEditedDuringLaunch;
+        private void NoteMcpChangeLocked()
+        {
+            if (_bridgeState.State == BridgeState.Running) _mcpRestartRequired = true;
+            else if (_bridgeState.State is BridgeState.Starting or BridgeState.Handshaking) _mcpEditedDuringLaunch = true;
+        }
         private ToolsStatePayload ToolsView() { lock (_stateLock) return _toolsView; }
         private SkillsStatePayload SkillsView() { lock (_stateLock) return _skillsView; }
         private McpStatePayload McpView() { lock (_stateLock) return _mcpView; }
@@ -61,7 +69,15 @@ namespace Pomp.Hosting
         private void PublishSkills() { lock (_resourcePublishLock) _ui.Post(UiMessageTypes.SkillsState, SkillsView(), UiDelivery.State); }
         private void PublishMcp() { lock (_resourcePublishLock) _ui.Post(UiMessageTypes.McpState, McpView(), UiDelivery.State); }
         private void PublishCatalog() { lock (_resourcePublishLock) _ui.Post(UiMessageTypes.CatalogState, CatalogView(), UiDelivery.State); }
-        private string WorkingRoot() { lock (_stateLock) return _workingDirectory.Length == 0 ? Path.Combine(_environment.DataDirectory, "workspace") : _workingDirectory; }
+        private string WorkingRoot()
+        {
+            lock (_stateLock)
+            {
+                // The real workspace is known even when startup stopped at its trust card.
+                var launching = Volatile.Read(ref _launchTrustRoot);
+                return launching.Length != 0 ? launching : _workingDirectory.Length != 0 ? _workingDirectory : _recoveryRoot.Length != 0 ? _recoveryRoot : Path.Combine(_environment.DataDirectory, "workspace");
+            }
+        }
         private PompCatalog CatalogFiles() => new PompCatalog(WorkingRoot(), _options.UserHome, OmpExtensionArguments.FindPackageDirectory(_environment.ExtensionDirectory), _logger);
         private SkillSwitchStore SkillSwitches() => new SkillSwitchStore(_environment.DataDirectory, this);
         /// <summary>
@@ -129,38 +145,78 @@ namespace Pomp.Hosting
                 lock (_stateLock)
                 {
                     // A stopped engine loads the files when it starts; a running one keeps the servers it started with until it restarts.
-                    if (_bridgeState.State != BridgeState.Running) return;
-                    _mcpRestartRequired = true;
+                    NoteMcpChangeLocked();
                 }
-                if (Volatile.Read(ref _disposed) == 0) RefreshMcp();
+                if (Volatile.Read(ref _disposed) == 0) { RefreshMcp(); RefreshCatalog(); }
             }
             catch (Exception ex) { _logger.Debug("Could not follow another conversation's MCP change: " + ex.Message); }
         }
         /// <summary>The engine profile the extra arguments or the environment select (null = the default one); shared with the MCP file paths.</summary>
-        private string? OmpProfile()
+        private string? OmpProfile() => LaunchProfile(ArgumentSplitter.Split(_settings.ExtraArguments));
+        private string? LaunchProfile(IReadOnlyList<string> args) => McpProfile(args,
+            Environment.GetEnvironmentVariable("OMP_PROFILE") ?? Environment.GetEnvironmentVariable("PI_PROFILE"), _options.UserHome, Path.Combine(_environment.DataDirectory, "workspace"));
+        internal static string? McpProfile(IReadOnlyList<string> args, string? inherited, string? home = null, string? launchDirectory = null)
         {
-            var args = ArgumentSplitter.Split(_settings.ExtraArguments);
+            // omp's profile-bootstrap: last global --profile wins; --alias names an alias, not a profile.
+            string? profile = null, resume = null;
             for (var index = 0; index < args.Count; index++)
             {
-                if (args[index] is "--profile" or "--alias") { if (++index >= args.Count) throw new ArgumentException(PompLanguage.Pick("프로필 인수가 비어 있어요.", "The profile argument is empty.")); return args[index]; }
-                else if (args[index].StartsWith("--profile=", StringComparison.Ordinal)) return args[index].Substring(10);
-                else if (args[index].StartsWith("--alias=", StringComparison.Ordinal)) return args[index].Substring(8);
+                var arg = args[index];
+                if (arg == "--") break;
+                if (arg == "--profile" || arg.StartsWith("--profile=", StringComparison.Ordinal))
+                {
+                    if (arg == "--profile") profile = ++index < args.Count && !args[index].StartsWith("-", StringComparison.Ordinal) ? args[index] : null;
+                    else profile = arg.Substring(10);
+                    if (string.IsNullOrEmpty(profile)) throw new ArgumentException(PompLanguage.Pick("프로필 인수가 비어 있어요.", "The profile argument is empty."));
+                }
+                else if (arg is "--resume" or "--restore" or "--session" or "-r")
+                {
+                    if (index + 1 < args.Count && !string.IsNullOrEmpty(args[index + 1]) && !args[index + 1].StartsWith("-", StringComparison.Ordinal)) resume = args[++index];
+                    else if (arg != "--restore") resume = null;
+                }
+                else if (arg.StartsWith("--resume=", StringComparison.Ordinal) || arg.StartsWith("--restore=", StringComparison.Ordinal) || arg.StartsWith("--session=", StringComparison.Ordinal))
+                {
+                    var value = arg.Substring(arg.IndexOf('=') + 1);
+                    if (value.Length > 0) resume = value;
+                }
+                // These pinned launch flags consume even a flag-looking value. Optional and extension flags do not.
+                else if (arg is "--alias" or "--cwd" or "--fork" or "--provider" or "--model" or "--smol" or "--slow" or "--preset" or "--prewalk-into" or "--plan-yolo-into" or "--api-key" or "--system-prompt" or "--system-prompt-template" or "--append-system-prompt" or "--agent-name" or "--provider-session-id" or "--prompt-cache-key" or "--session-dir" or "--session-id" or "--export" or "--config" or "--add-dir" or "--hook" or "--skill" or "--extension" or "-e" or "--trusted-extension" or "--plugin-dir" or "--mode" or "--goal" or "--max-time" or "--warn-cost" or "--max-cost" or "--service-tier" or "--spinner-interval" or "--max-fps" or "--motion" or "--prepaint" or "--models" or "--tools" or "--thinking" or "--skills" or "--only-mcp" or "--approval-mode") index++;
             }
-            var profile = Environment.GetEnvironmentVariable("OMP_PROFILE") ?? Environment.GetEnvironmentVariable("PI_PROFILE");
-            return string.IsNullOrEmpty(profile) || profile == "default" ? null : profile;
+            if (resume != null && launchDirectory != null && (resume.IndexOfAny(new[] { '/', '\\' }) >= 0 || resume.EndsWith(".jsonl", StringComparison.Ordinal)))
+            {
+                var profiles = Path.Combine(NativeMcpConfig.ConfigRoot(home), "profiles") + Path.DirectorySeparatorChar;
+                var session = Path.GetFullPath(Path.Combine(launchDirectory, resume));
+                if (session.StartsWith(profiles, StringComparison.OrdinalIgnoreCase))
+                {
+                    var last = session.IndexOf(Path.DirectorySeparatorChar, profiles.Length);
+                    string? owner = null;
+                    if (last > profiles.Length)
+                    {
+                        try { owner = NativeMcpConfig.NormalizeProfile(session.Substring(profiles.Length, last - profiles.Length)); }
+                        catch (ArgumentException) { } // the engine does not infer a profile from an invalid folder name
+                    }
+                    if (owner != null)
+                    {
+                        if (profile != null && NativeMcpConfig.NormalizeProfile(profile) != owner)
+                            throw new ArgumentException(PompLanguage.Pick("세션 파일과 요청한 프로필이 일치하지 않아요.", "The session file belongs to a different profile."));
+                        return owner;
+                    }
+                }
+            }
+            return NativeMcpConfig.NormalizeProfile(profile ?? inherited);
         }
         /// <summary>The skill names the user's or the workspace's own omp config disables (<c>skill:&lt;name&gt;</c> entries).</summary>
-        private HashSet<string> ConfigDisabledSkills()
+        private HashSet<string> ConfigDisabledSkills(bool requireComplete = false)
         {
             var names = new HashSet<string>(StringComparer.Ordinal);
             try
             {
                 var root = WorkingRoot();
-                foreach (var layer in new[] { OmpConfigLayers.UserConfigPath(_options.UserHome, OmpProfile()), OmpConfigLayers.ProjectConfigPath(root) })
-                    foreach (var entry in OmpConfigLayers.Read(layer, _logger).DisabledExtensions)
+                foreach (var layer in new[] { OmpConfigLayers.UserConfigPath(_options.UserHome, OmpProfile(), Path.Combine(_environment.DataDirectory, "workspace")), OmpConfigLayers.ProjectConfigPath(root) })
+                    foreach (var entry in OmpConfigLayers.Read(layer, _logger, requireComplete).DisabledExtensions)
                         if (entry.StartsWith("skill:", StringComparison.Ordinal) && entry.Length > 6) names.Add(entry.Substring(6));
             }
-            catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException || ex is System.Security.SecurityException) { _logger.Warn("Could not read the omp skill configuration: " + ex.Message); }
+            catch (Exception ex) when (!requireComplete && (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException || ex is System.Security.SecurityException)) { _logger.Warn("Could not read the omp skill configuration: " + ex.Message); }
             return names;
         }
         /// <summary>
@@ -204,20 +260,11 @@ namespace Pomp.Hosting
                 if (seenDisabled.Add(entry)) disabled.Add(entry);
             }
 
-            try
+            foreach (var layer in new[] { OmpConfigLayers.UserConfigPath(_options.UserHome, OmpProfile(), Path.Combine(_environment.DataDirectory, "workspace")), OmpConfigLayers.ProjectConfigPath(root) })
             {
-                string? profile = null;
-                try { profile = OmpProfile(); } catch (ArgumentException ex) { _logger.Warn("Could not read the engine profile: " + ex.Message); }
-                foreach (var layer in new[] { OmpConfigLayers.UserConfigPath(_options.UserHome, profile), OmpConfigLayers.ProjectConfigPath(root) })
-                {
-                    var values = OmpConfigLayers.Read(layer, _logger);
-                    foreach (var directory in values.CustomDirectories) if (!directories.Contains(directory)) directories.Add(directory);
-                    foreach (var entry in values.DisabledExtensions) if (seenDisabled.Add(entry)) disabled.Add(entry);
-                }
-            }
-            catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException || ex is System.Security.SecurityException)
-            {
-                _logger.Warn("Could not merge the omp configuration into the overlay: " + ex.Message);
+                var values = OmpConfigLayers.Read(layer, _logger, requireComplete: true);
+                foreach (var directory in values.CustomDirectories) if (!directories.Contains(directory)) directories.Add(directory);
+                foreach (var entry in values.DisabledExtensions) if (seenDisabled.Add(entry)) disabled.Add(entry);
             }
 
             try
@@ -239,25 +286,30 @@ namespace Pomp.Hosting
         /// <summary>Switches one skill off or on (any source, including engine rows): stored, then the live overlay is rewritten.</summary>
         private void SetSkillEnabled(string name, bool enabled)
         {
-            SkillInfoPayload[] rows;
-            lock (_stateLock) rows = _skillsView.Skills.Where(s => s.Name == name).ToArray();
-            if (rows.Length == 0) throw new InvalidOperationException(PompLanguage.Pick("목록에 없는 스킬이에요.", "This skill is not in the list."));
-            // The user's or the workspace's own omp config wins over POMP's switch: saying "on" here would leave the skill off without a reason.
-            if (enabled && ConfigDisabledSkills().Contains(name))
-                throw new InvalidOperationException(PompLanguage.Pick("omp 설정 파일(config.yml)에서 꺼 둔 스킬이라 여기서는 켤 수 없어요. 그 파일의 disabledExtensions에서 이 스킬을 지워 주세요.", "This skill is switched off in the omp settings file (config.yml), so it cannot be switched on here. Remove it from disabledExtensions in that file."));
-            // Switching on also switches on everything the skill requires (transitive closure); switching off never cascades.
-            var names = enabled ? RequiresClosure(name) : new HashSet<string>(new[] { name }, StringComparer.Ordinal);
-            if (!SkillSwitches().SetMany(names, enabled)) return;
-            RewriteLiveOverlay();
+            if (StoreSkillSwitch(name, enabled)) RewriteLiveOverlay();
         }
-        /// <summary>Clears the explicit on/off of one skill (back to its default): stored, then the live overlay is rewritten.</summary>
         private void ResetSkillEnabled(string name)
         {
-            SkillInfoPayload[] rows;
-            lock (_stateLock) rows = _skillsView.Skills.Where(s => s.Name == name).ToArray();
-            if (rows.Length == 0) throw new InvalidOperationException(PompLanguage.Pick("목록에 없는 스킬이에요.", "This skill is not in the list."));
-            if (!SkillSwitches().Reset(name)) return;
-            RewriteLiveOverlay();
+            if (StoreSkillSwitch(name, null)) RewriteLiveOverlay();
+        }
+        /// <summary>Validate and persist the requested switch only. A caller holding a context lock must rewrite the overlay after releasing it.</summary>
+        private bool StoreSkillSwitch(string name, bool? enabled, ISet<string>? expectedNames = null)
+        {
+            lock (_stateLock)
+                if (!_skillsView.Skills.Any(s => s.Name == name && s.Source != "installed" && !s.Unreadable))
+                    throw new InvalidOperationException(PompLanguage.Pick("목록에 없는 스킬이에요.", "This skill is not in the list."));
+            // Validate the entire dependency chain before storing anything; config takes precedence over every switch.
+            var names = enabled == true ? RequiresClosure(name) : new HashSet<string>(new[] { name }, StringComparer.Ordinal);
+            if (expectedNames != null && !names.SetEquals(expectedNames))
+                throw new InvalidOperationException(PompLanguage.Pick("스킬 요구 사항이 바뀌었어요. 다시 확인해 주세요.", "Skill requirements changed. Review the change again."));
+            if (enabled == true)
+            {
+                var disabled = ConfigDisabledSkills(requireComplete: true);
+                foreach (var member in names)
+                    if (disabled.Contains(member))
+                        throw new InvalidOperationException(PompLanguage.Pick($"스킬을 켜려면 omp 설정 파일(config.yml)의 disabledExtensions에서 'skill:{member}'을 지워 주세요.", $"To enable this skill, remove 'skill:{member}' from disabledExtensions in the omp settings file (config.yml)."));
+            }
+            return enabled.HasValue ? SkillSwitches().SetMany(names, enabled.Value) : SkillSwitches().Reset(name);
         }
         /// <summary>The skill itself plus every catalog skill it requires, transitively (cycle-safe).</summary>
         private HashSet<string> RequiresClosure(string name)
@@ -326,10 +378,10 @@ namespace Pomp.Hosting
         {
             lock (_stateLock) if (_sessionSwitchUncertain) throw new InvalidOperationException(ResourceBusyMessage());
         }
-        private SkillCatalog SkillFiles() { lock (_stateLock) return new SkillCatalog(_workingDirectory.Length == 0 ? Path.Combine(_environment.DataDirectory, "workspace") : _workingDirectory, _options.UserHome); }
+        private SkillCatalog SkillFiles() => new SkillCatalog(WorkingRoot(), _options.UserHome);
         private NativeMcpConfig McpFiles()
         {
-            lock (_stateLock) return new NativeMcpConfig(_workingDirectory.Length == 0 ? Path.Combine(_environment.DataDirectory, "workspace") : _workingDirectory, _options.UserHome, OmpProfile());
+            return new NativeMcpConfig(WorkingRoot(), _options.UserHome, OmpProfile(), Path.Combine(_environment.DataDirectory, "workspace"));
         }
         private void QueueResourceCommand(UiMessage message, string reply, Func<JObject, Task> handler)
         {
@@ -477,12 +529,17 @@ namespace Pomp.Hosting
             var installed = new SkillsStatePayload();
             if (_installedSkills != null) try { installed = await _installedSkills.ViewAsync(_disposeCts.Token).ConfigureAwait(false); } catch (Exception ex) { installed.Diagnostics.Add(ResourceError(ex)); }
             JArray commands; lock (_stateLock) commands = _engineSkills;
-            var off = EffectiveOffSkills();
+            var overrides = SkillSwitches().Load();
+            var off = EffectiveOffSkills(overrides);
             var builtins = CatalogFiles().BuiltinSkills();
             var files = SkillFiles();
             string fingerprint;
-            try { fingerprint = files.Fingerprint(); } catch (Exception ex) { fingerprint = ""; _logger.Debug("Could not check the skill folders: " + ex.Message); }
-            var catalog = files.View(commands, installed.Skills, builtins, off, ConfigDisabledSkills()); catalog.Diagnostics.AddRange(installed.Diagnostics.Take(Math.Max(0, 20 - catalog.Diagnostics.Count)));
+            lock (_stateLock) fingerprint = _skillFingerprint;
+            if (fingerprint.Length == 0) try { fingerprint = files.Fingerprint(); } catch (Exception ex) { _logger.Debug("Could not check the skill folders: " + ex.Message); }
+            var catalog = files.View(commands, installed.Skills, builtins, off, ConfigDisabledSkills());
+            foreach (var row in catalog.Skills)
+                row.Overridden = row.Source != "installed" && !row.Unreadable && (overrides.On.Contains(row.Name) || overrides.Off.Contains(row.Name));
+            catalog.Diagnostics.AddRange(installed.Diagnostics.Take(Math.Max(0, 20 - catalog.Diagnostics.Count)));
             lock (_stateLock)
             {
                 // A disconnect or newer command catalog wins over a slow installed-provider/filesystem refresh.
@@ -510,14 +567,14 @@ namespace Pomp.Hosting
                 else if (command.Action == "update") SkillFiles().Update(command.Scope ?? "", command.Name ?? "", command.ExpectedHash, command.Description, command.Body, command.Content);
                 else if (command.Action == "read")
                 {
-                    if (command.Scope != null) document = SkillFiles().Document(command.Scope, command.Name ?? "");
+                    if (command.Scope is "project" or "user") document = SkillFiles().Document(command.Scope, command.Name ?? "");
                     else
                     {
                         // A built-in or installed row (copied into the user's own skills) comes from the verified package path.
                         SkillInfoPayload[] rows;
-                        lock (_stateLock) rows = _skillsView.Skills.Where(s => s.Name == command.Name && s.Source is "omp" or "installed" or "pomp" && s.File != null).ToArray();
+                        lock (_stateLock) rows = _skillsView.Skills.Where(s => s.Name == command.Name && s.Source is "omp" or "installed" or "pomp" && (command.Scope == null || command.Scope == s.Source) && s.File != null).ToArray();
                         if (rows.Length != 1) throw new InvalidOperationException(PompLanguage.Pick("읽을 수 있는 스킬 파일을 찾지 못했어요.", "No unambiguous skill file is available to read."));
-                        document = SkillCatalog.DocumentOf(rows[0].File!, rows[0].Name);
+                        document = rows[0].Source == "pomp" ? SkillCatalog.DocumentOf(rows[0].File!, rows[0].Name) : SkillCatalog.ReadOnlyDocument(rows[0].File!);
                     }
                 }
                 else if (command.Action == "delete") SkillFiles().Delete(command.Scope ?? "", command.Name ?? "", command.ExpectedHash);
@@ -530,8 +587,16 @@ namespace Pomp.Hosting
                     if (rows.Length != 1 || rows[0].File == null) throw new InvalidOperationException(PompLanguage.Pick("열 수 있는 스킬 파일을 찾지 못했어요.", "No unambiguous skill file is available to open.")); open = rows[0].File;
                 }
                 else if (command.Action != "refresh") throw new ArgumentException(PompLanguage.Pick("알 수 없는 스킬 동작이에요.", "Unknown skills action."));
-                if (command.Action != "read") await RefreshSkillsAsync().ConfigureAwait(false);
-                if (engineReload) await ReloadEngineSkillsAsync().ConfigureAwait(false);
+                if (engineReload)
+                {
+                    if (command.Action == "refresh" && _bridge.State == BridgeState.Running) RewriteLiveOverlay();
+                    try { await ReloadEngineSkillsAsync().ConfigureAwait(false); }
+                    catch (Exception ex) when (command.Action != "refresh" && (ex is InvalidOperationException || ex is IOException || ex is TimeoutException))
+                    {
+                        throw new InvalidOperationException(PompLanguage.Pick("파일 변경은 저장했지만 엔진이 스킬을 다시 불러오지 못했어요. 새로 고침으로 다시 시도하세요.", "The file change was saved, but the engine could not reload skills. Refresh to try again."), ex);
+                    }
+                }
+                if (command.Action != "read" && command.Action != "open") await RefreshSkillsAsync().ConfigureAwait(false);
                 if (open != null)
                 {
                     CheckpointStore.CheckDirectPath(open);
@@ -540,13 +605,20 @@ namespace Pomp.Hosting
                     if (!opened.Succeeded || !opened.Value) throw new InvalidOperationException(PompLanguage.Pick("스킬 파일을 VS 편집기에서 열지 못했어요.", "Could not open the skill in the VS editor."));
                 }
             }
-            catch (Exception ex) { error = ResourceError(ex); }
+            catch (Exception ex)
+            {
+                error = ResourceError(ex);
+                if (engineReload) await RefreshSkillsAsync().ConfigureAwait(false);
+            }
             _ui.Post(UiMessageTypes.SkillsReply, new UiCommandReplyPayload { RequestId = id, Ok = error == null, Error = error, Document = error == null ? document : null }, UiDelivery.State);
         }
         /// <summary>skills pick: the host's open-file dialog, then a preview of what import would copy (no reply field when it was closed).</summary>
         private async Task PickSkillImportAsync(string requestId)
         {
             string? error = null; SkillImportPreviewPayload? preview = null;
+            var scopeRoot = WorkingRoot();
+            long generation;
+            lock (_stateLock) { generation = ++_skillPickGeneration; _skillImport = null; }
             try
             {
                 if (!(_environment is IPompFilePicker picker)) throw new InvalidOperationException(PompLanguage.Pick("파일을 고를 수 없어요.", "Choosing a file is not available."));
@@ -557,7 +629,11 @@ namespace Pomp.Hosting
                 {
                     var plan = SkillCatalog.PlanImport(files[0]);
                     var ticket = Guid.NewGuid().ToString("N");
-                    lock (_stateLock) _skillImport = (ticket, plan.File, plan.Name);
+                    lock (_stateLock)
+                    {
+                        if (generation != _skillPickGeneration || scopeRoot != WorkingRoot()) throw new InvalidOperationException(PompLanguage.Pick("가져올 파일을 다시 골라 주세요.", "Choose the file to import again."));
+                        _skillImport = (ticket, scopeRoot, plan);
+                    }
                     preview = new SkillImportPreviewPayload { Ticket = ticket, Name = plan.Name, Description = plan.Description, File = plan.File, Files = plan.Files, Bytes = plan.Bytes };
                 }
             }
@@ -568,12 +644,10 @@ namespace Pomp.Hosting
         /// <summary>skills import: the picked file is read again (it may have changed since the preview) and copied into the scope.</summary>
         private void ImportPickedSkill(string scope, string? ticket)
         {
-            (string Ticket, string File, string Name)? picked;
+            (string Ticket, string Root, SkillCatalog.ImportPlan Plan)? picked;
             lock (_stateLock) picked = _skillImport;
-            if (picked == null || string.IsNullOrEmpty(ticket) || picked.Value.Ticket != ticket) throw new InvalidOperationException(PompLanguage.Pick("가져올 파일을 다시 골라 주세요.", "Choose the file to import again."));
-            var plan = SkillCatalog.PlanImport(picked.Value.File);
-            if (plan.Name != picked.Value.Name) throw new InvalidOperationException(PompLanguage.Pick("파일이 바뀌었어요. 다시 골라 주세요.", "The file changed. Choose it again."));
-            SkillFiles().Import(scope, plan);
+            if (picked == null || string.IsNullOrEmpty(ticket) || picked.Value.Ticket != ticket || picked.Value.Root != WorkingRoot()) throw new InvalidOperationException(PompLanguage.Pick("가져올 파일을 다시 골라 주세요.", "Choose the file to import again."));
+            SkillFiles().Import(scope, picked.Value.Plan);
             lock (_stateLock) if (_skillImport?.Ticket == ticket) _skillImport = null;
         }
         /// <summary>
@@ -592,19 +666,19 @@ namespace Pomp.Hosting
             // Taken before the reload: a file written while it runs still differs afterwards and is caught at the next reply's end.
             string fingerprint;
             try { fingerprint = SkillFiles().Fingerprint(); } catch (Exception ex) { fingerprint = ""; _logger.Debug("Could not check the skill folders: " + ex.Message); }
-            lock (_stateLock) { _skillReloadPending = false; _skillFingerprint = fingerprint; }
+            lock (_stateLock) _skillReloadPending = true;
             Interlocked.Increment(ref _skillReloadsRunning);
             try
             {
                 var response = await connection.SendCommandAsync(OmpCommands.Prompt("/reload-plugins"), TimeSpan.FromSeconds(30), _disposeCts.Token).ConfigureAwait(false);
-                if (!response.Success) _logger.Warn("The engine did not reload its skills: " + response.Error);
+                if (!response.Success) throw new InvalidOperationException(PompLanguage.Pick("엔진이 스킬을 다시 불러오지 못했어요. 새로 고침으로 다시 시도하세요.", "The engine could not reload skills. Refresh to try again."));
+                lock (_stateLock) if (ReferenceEquals(connection, _epochConnection)) { _skillReloadPending = false; _skillFingerprint = fingerprint; }
             }
-            catch (Exception ex) when (!(ex is OperationCanceledException && _disposeCts.IsCancellationRequested)) { _logger.Warn("The engine did not reload its skills: " + ex.Message); }
             finally { Interlocked.Decrement(ref _skillReloadsRunning); }
         }
         /// <summary>True when <paramref name="frame"/> is the output of POMP's own skill reload (not shown in the chat).</summary>
         private bool ObserveSkillReloadOutput(OmpFrame frame) =>
-            Volatile.Read(ref _skillReloadsRunning) > 0 && frame.Json.GetString("text") == "Plugins reloaded.";
+            Volatile.Read(ref _skillReloadsRunning) > 0 && frame.Json.GetString("text") == "Reloaded plugin skills and slash commands. Extension hooks and tools are unchanged; restart omp to apply their changes.";
         /// <summary>After a reply: when a SKILL.md was added, changed or removed (the model may write one) or a change waited, the list and the engine catch up.</summary>
         private async Task CatchUpSkillsAfterReplyAsync()
         {
@@ -652,6 +726,53 @@ namespace Pomp.Hosting
             catch (Exception ex) { error = ResourceError(ex); RefreshRules(); }
             _ui.Post(UiMessageTypes.RulesReply, new UiCommandReplyPayload { RequestId = id, Ok = error == null, Error = error, Document = error == null ? document : null }, UiDelivery.State);
         }
+        private static readonly System.Text.RegularExpressions.Regex NativeMcpWrite = new System.Text.RegularExpressions.Regex(
+            @"\A/mcp(?:\s+|:\s*)(?i:add|enable|disable|remove|rm)(?:\s|\z)", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        private static readonly System.Text.RegularExpressions.Regex AmbiguousMcpName = new System.Text.RegularExpressions.Regex(
+            @"\A/mcp(?:\s+|:\s*)(?i:test|enable|disable)\s+(?:[""']|\S+\s+\S)", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        private static readonly System.Text.RegularExpressions.Regex NativeMcpConnect = new System.Text.RegularExpressions.Regex(
+            @"\A/mcp(?:\s+|:\s*)(?i:test|resources|prompts|reauth)(?:\s|\z)", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        private void RequireMcpTrust(string root)
+        {
+            // These native commands open fresh connections from today's files, not the engine's startup snapshot.
+            var trust = _workspaceTrust.Evaluate(root, _settings.LoadDiscoveredOmpExtensions);
+            if (!trust.Required || trust.Trusted) return;
+            PublishTrust(trust);
+            throw new InvalidOperationException(PompLanguage.Pick("MCP 연결 전에 변경된 작업 영역 설정을 검토하고 신뢰하세요.", "Review and trust the current workspace configuration before connecting to MCP."));
+        }
+        private Action? TrackMcpCommand(string? text)
+        {
+            text = text?.Trim();
+            if (text == null || !text.StartsWith("/mcp", StringComparison.Ordinal)) return null;
+            // Unlike reauth, these native verbs take only the first whitespace token. Never connect to or alter
+            // a different server when the user typed a full name. Quoting isn't honored by these three either.
+            if (AmbiguousMcpName.IsMatch(text))
+                throw new ArgumentException(PompLanguage.Pick("이 MCP 명령에는 따옴표와 공백이 없는 서버 이름 하나만 입력하세요. 이름에 공백이 있으면 도구 → MCP에서 설정을 관리하세요.",
+                    "This MCP command takes one unquoted server name without spaces. Manage servers with spaces in their names from Tools → MCP."));
+            if (NativeMcpConnect.IsMatch(text)) RequireMcpTrust(WorkingRoot());
+            if (!NativeMcpWrite.IsMatch(text)) return null;
+            try { return McpFiles().ObserveEngineWrites(); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is InvalidOperationException)
+            { _logger.Debug("Cannot snapshot MCP config before command: " + ex.Message); return null; }
+        }
+        private void FinishMcpCommand(Action? observe)
+        {
+            try { observe?.Invoke(); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is InvalidOperationException)
+            { _logger.Debug("Cannot read MCP config after command: " + ex.Message); }
+        }
+
+        // In 19.5.0 RPC's /mcp reload only re-emits the list of commands. Don't promise a server reconnect
+        // or implicitly restart the entire chat process for the user.
+        private static string NativeCommandChatText(string text)
+        {
+            if (text == "MCP runtime reload requested.")
+                return PompLanguage.Pick("명령 목록만 새로 고쳤어요. MCP 서버는 다시 연결하지 않았어요. 설정 변경은 도구 → MCP에서 엔진을 다시 시작해 적용하세요.",
+                    "The command list was refreshed; MCP servers were not reconnected. To apply configuration changes, restart the engine from Tools → MCP.");
+            if (text.StartsWith("MCP server management (ACP mode)\n", StringComparison.Ordinal))
+                return text.Replace("Reload MCP runtime", PompLanguage.Pick("명령 목록만 새로 고침 (서버 변경은 도구 → MCP에서 다시 시작)", "Refresh command names only (apply server changes by restarting from Tools → MCP)"));
+            return text;
+        }
         private void RefreshMcp()
         {
             McpStatePayload view;
@@ -659,7 +780,6 @@ namespace Pomp.Hosting
             lock (_stateLock)
             {
                 view.RestartRequired = _mcpRestartRequired;
-                if (_mcpRestartRequired) view.Message = PompLanguage.Pick("변경 내용이 아직 적용되지 않았어요.", "The changes are not applied yet.");
                 _mcpView = view;
             }
             PublishMcp();
@@ -676,22 +796,11 @@ namespace Pomp.Hosting
                     await RestartAsync(_disposeCts.Token).ConfigureAwait(false);
                     if (_bridge.State != BridgeState.Running) throw new InvalidOperationException(PompLanguage.Pick("다시 시작하지 못했어요.", "The restart failed."));
                 }
-                else if (command.Action == "test") output = await TestMcpAsync(command.Name ?? "").ConfigureAwait(false);
+                else if (command.Action == "test") output = await TestMcpAsync(command).ConfigureAwait(false);
                 else if (command.Action != "refresh")
                 {
                     var store = McpFiles();
-                    // The project file is engine configuration under workspace trust: the user's own change here keeps a trust they gave.
-                    var trusted = _workspaceTrust.Before(store.ProjectRoot, _settings.LoadDiscoveredOmpExtensions);
-                    try { store.Mutate(command); }
-                    finally
-                    {
-                        if (store.Changed)
-                        {
-                            lock (_stateLock) _mcpRestartRequired = true;
-                            _workspaceTrust.KeepAfterOwnWrite(trusted, ".omp/mcp.json");
-                            store.Announce(this);
-                        }
-                    }
+                    ChangeMcp(store, command.Scope, () => store.Mutate(command));
                 }
                 // A bundled server that was deleted is offered again in the Extensions list: the catalog says where it is installed.
                 RefreshMcp(); RefreshCatalog();
@@ -699,24 +808,55 @@ namespace Pomp.Hosting
             catch (Exception ex) { error = ResourceError(ex); RefreshMcp(); RefreshCatalog(); }
             _ui.Post(UiMessageTypes.McpReply, new McpReplyPayload { RequestId = id, Ok = error == null, Error = error, Output = output }, UiDelivery.State);
         }
-        private async Task<string> TestMcpAsync(string name)
+        private void ChangeMcp(NativeMcpConfig store, string? scope, Action apply, bool preserveTrust = true)
         {
-            NativeMcpConfig.ValidateName(name);
-            // Stock /mcp test currently reads only the first whitespace token, so never test a different server accidentally.
-            if (name.Contains(' ')) throw new ArgumentException(PompLanguage.Pick("서버 이름에 공백이 있어요.", "The server name contains spaces."));
+            // The Tools editor is a direct user edit. Model-mediated edits never advance workspace trust.
+            var before = preserveTrust && scope == "project" ? _workspaceTrust.Before(store.ProjectRoot, _settings.LoadDiscoveredOmpExtensions) : null;
+            try { apply(); }
+            finally
+            {
+                if (store.Changed)
+                {
+                    lock (_stateLock) NoteMcpChangeLocked();
+                    try
+                    {
+                        if (before != null && store.ProjectAfterHash != null &&
+                            (before.Entries.FirstOrDefault(e => e.Path == ".omp/mcp.json")?.Hash ?? "missing") == store.ProjectBeforeHash)
+                            _workspaceTrust.KeepAfterOwnWrite(before, ".omp/mcp.json", store.ProjectAfterHash);
+                    }
+                    finally { store.Announce(this); }
+                }
+            }
+        }
+        private async Task<string> TestMcpAsync(McpCommandPayload command, Action? checkOrigin = null, Action? checkPolicy = null)
+        {
+            var name = command.Name ?? "";
             OutputTicket ticket;
             lock (_stateLock)
             {
                 if (_bridgeState.State != BridgeState.Running || _epochConnection == null) throw new InvalidOperationException(PompLanguage.Pick("연결되어 있지 않아요.", "Not connected."));
-                ticket = new OutputTicket { Origin = _epochConnection };
+                checkOrigin?.Invoke();
+                ticket = new OutputTicket { Origin = _epochConnection, Server = name };
             }
             var catalog = await ticket.Origin!.SendCommandAsync(new JObject { ["type"] = "get_available_commands" }, TimeSpan.FromSeconds(5), _disposeCts.Token).ConfigureAwait(false);
-            if (!catalog.Success || catalog.Data?["commands"] is not JArray commands || !commands.OfType<JObject>().Any(c => c.GetString("name") == "mcp" && c.GetString("source") == "builtin"))
-                throw new InvalidOperationException(PompLanguage.Pick("MCP 명령을 쓸 수 없어요. 테스트 요청은 보내지 않았어요.", "The MCP command is unavailable. No test prompt was sent."));
-            if (ResourcesBusy()) throw new InvalidOperationException(ResourceBusyMessage());
+            var builtin = false;
+            if (catalog.Success && catalog.Data?["commands"] is JArray commands)
+                foreach (var candidate in commands.OfType<JObject>())
+                {
+                    if (candidate.GetString("name") != "mcp") continue;
+                    if (candidate.GetString("source") != "builtin") { builtin = false; break; }
+                    builtin = true;
+                }
+            if (!builtin) throw new InvalidOperationException(PompLanguage.Pick("기본 MCP 명령을 구분할 수 없어 테스트 요청을 보내지 않았어요.", "The builtin MCP command is unavailable or shadowed. No test prompt was sent."));
+            var store = McpFiles();
+            RequireMcpTrust(store.ProjectRoot);
+            checkPolicy?.Invoke();
+            store.CheckTestTarget(command);
             lock (_stateLock)
             {
                 if (ResourcesBusyLocked() || !ReferenceEquals(ticket.Origin, _epochConnection)) throw new InvalidOperationException(ResourceBusyMessage());
+                if (!store.SameFiles(_runningMcpFiles)) throw new InvalidOperationException(PompLanguage.Pick("프로필이 바뀌었어요. 테스트 전에 엔진을 다시 시작하세요.", "The active profile changed. Restart the engine before testing."));
+                checkOrigin?.Invoke();
                 _mcpOutput = ticket;
             }
             try
@@ -726,8 +866,8 @@ namespace Pomp.Hosting
                 lock (_stateLock)
                 {
                     if (!ReferenceEquals(ticket.Origin, _epochConnection)) throw new OperationCanceledException();
-                    if (!ticket.Received) throw new InvalidOperationException(PompLanguage.Pick("MCP 테스트 출력이 오지 않았어요.", "The MCP test returned no command output."));
-                    return ticket.Text.ToString();
+                    if (ticket.Error != null) throw new InvalidOperationException(ticket.Error);
+                    return ticket.Text ?? throw new InvalidOperationException(PompLanguage.Pick("MCP 테스트 출력이 오지 않았어요.", "The MCP test returned no command output."));
                 }
             }
             finally { lock (_stateLock) if (_mcpOutput == ticket) _mcpOutput = null; }
@@ -737,18 +877,39 @@ namespace Pomp.Hosting
             lock (_stateLock)
             {
                 if (_mcpOutput == null || !ReferenceEquals(_mcpOutput.Origin, _bridge.OriginOf(frame))) return false;
-                var text = StripTerminalEscapes(frame.Json.GetString("text") ?? ""); _mcpOutput.Received = true;
-                if (_mcpOutput.Text.Length > 0 && text.Length > 0) _mcpOutput.Text.Append('\n');
-                // Bound before concatenation as well as by UTF-8 bytes (8 KiB), including multibyte output.
-                _mcpOutput.Text.Append(Bound(text, 8192)); var combined = _mcpOutput.Text.ToString();
-                while (Encoding.UTF8.GetByteCount(combined) > 8192) combined = combined.Substring(0, combined.Length - (combined.Length > 1 && char.IsLowSurrogate(combined[combined.Length - 1]) ? 2 : 1));
-                _mcpOutput.Text.Clear(); _mcpOutput.Text.Append(combined); return true;
+                // /mcp reauth can continue emitting unrelated command_output after its RPC acknowledgement.
+                // Stock test returns exactly one frame (including its tool list), in one of these three forms.
+                var text = StripTerminalEscapes(frame.Json.GetString("text") ?? "");
+                var server = "\"" + _mcpOutput.Server + "\"";
+                if (text.StartsWith("Server " + server + " not found.", StringComparison.Ordinal))
+                {
+                    _mcpOutput.Error = PompLanguage.Pick("엔진의 활성 설정에서 서버를 찾을 수 없어요. 서버 범위와 프로젝트 설정을 확인하세요.", "The engine did not find this server in its enabled configuration. Check the scope and project settings.");
+                    return true;
+                }
+                if (text.StartsWith("Connection to " + server + " failed:", StringComparison.Ordinal))
+                {
+                    // Native transport errors may include expanded URLs, headers, or subprocess arguments.
+                    _mcpOutput.Error = PompLanguage.Pick("MCP 서버 연결 또는 도구 조회에 실패했어요. 서버 설정과 실행 상태를 확인하세요.", "The MCP connection or tool listing failed. Check the server configuration and availability.");
+                    return true;
+                }
+                if (!text.StartsWith("Server " + server + " connected (", StringComparison.Ordinal)) return false;
+                // Limit to 8 KiB on the wire without allocating or splitting a UTF-16 surrogate pair.
+                int length = 0, bytes = 0;
+                while (length < text.Length)
+                {
+                    var ch = text[length]; var pair = char.IsSurrogatePair(text, length);
+                    bytes += ch < 0x80 ? 1 : ch < 0x800 ? 2 : pair ? 4 : 3;
+                    if (bytes > 8192) break;
+                    length += pair ? 2 : 1;
+                }
+                _mcpOutput.Text = length == text.Length ? text : text.Substring(0, length); return true;
             }
         }
         private static string ResourceError(Exception ex) => ex is JsonException or InvalidCastException ? PompLanguage.Pick("요청이나 설정 형식이 올바르지 않아요.", "The request or configuration format is invalid.") : ex is OperationCanceledException ? PompLanguage.Pick("연결이나 대화가 바뀌어 요청을 취소했어요.", "Request cancelled because the connection or conversation changed.") : Bound(ex.Message, 500);
         private void ObserveSkillCommands(JArray rows)
         {
-            var normalized = new JArray(rows.OfType<JObject>().Where(r => r.GetString("source") == "skill" && System.Text.RegularExpressions.Regex.IsMatch(r.GetString("name") ?? "", @"\Askill:[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}\z") && (r.GetString("name")!.Substring(6).IndexOf('/') < 0 || r.GetString("name")!.Substring(6).IndexOf('/') == r.GetString("name")!.Substring(6).LastIndexOf('/'))).GroupBy(r => r.GetString("name"), StringComparer.Ordinal).Select(g => g.First()).Select(r => new JObject { ["name"] = r.GetString("name"), ["description"] = CommandText(r.GetString("description")) }));
+            var normalized = new JArray(rows.OfType<JObject>().Where(r => IsSkillCommand(r.GetString("name"), r.GetString("source"))).GroupBy(r => r.GetString("name"), StringComparer.Ordinal).Select(g => g.First()).Select(r => new JObject {
+                ["name"] = r.GetString("name"), ["description"] = Bound(r.GetString("description") ?? "", SkillCatalog.MaxBytes), ["path"] = r.GetString("path") }));
             var toolsCommand = rows.OfType<JObject>().Any(r => r.GetString("name") == "pomp-tools");
             lock (_stateLock)
             {
@@ -777,13 +938,17 @@ namespace Pomp.Hosting
         {
             try
             {
-                var file = Path.Combine(_environment.DataDirectory, "seeded-mcp.json");
-                var done = new HashSet<string>(StringComparer.Ordinal);
-                if (File.Exists(file) && JObject.Parse(File.ReadAllText(file))["ids"] is JArray ids)
-                    foreach (var id in ids) if (id.Type == JTokenType.String) done.Add((string)id!);
-                var before = done.Count;
-                CatalogFiles().Seed(McpFiles(), done);
-                if (done.Count != before) AtomicFile.WriteAllText(file, new JObject { ["ids"] = new JArray(done.OrderBy(i => i, StringComparer.Ordinal)) }.ToString(Formatting.Indented));
+                var store = McpFiles(); var catalog = CatalogFiles();
+                var file = Path.Combine(_environment.DataDirectory, store.SeedMarkerName);
+                lock (ToolResourceFiles.Gate)
+                {
+                    var done = new HashSet<string>(StringComparer.Ordinal);
+                    if (File.Exists(file) && JObject.Parse(File.ReadAllText(file))["ids"] is JArray ids)
+                        foreach (var id in ids) if (id.Type == JTokenType.String) done.Add((string)id!);
+                    var before = done.Count;
+                    catalog.Seed(store, done);
+                    if (done.Count != before) AtomicFile.WriteAllText(file, new JObject { ["ids"] = new JArray(done.OrderBy(i => i, StringComparer.Ordinal)) }.ToString(Formatting.Indented));
+                }
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is ArgumentException)
             {
@@ -800,14 +965,18 @@ namespace Pomp.Hosting
         {
             lock (_stateLock)
             {
-                if (state == BridgeState.Running) _mcpRestartRequired = false;
+                if (state == BridgeState.Running)
+                {
+                    _mcpRestartRequired = _mcpEditedDuringLaunch;
+                }
                 else
                 {
                     _toolsTicket?.Completion.TrySetCanceled(); _toolsTicket = null; _toolsSession = null;
                     _toolsView = new ToolsStatePayload { Message = PompLanguage.Pick("연결되어 있지 않아요.", "Not connected.") };
                     _engineSkills = new JArray(); _toolsCommandSeen = false;
+                    _skillImport = null; _skillPickGeneration++; _skillFingerprint = ""; _skillReloadPending = false;
                     _skillsView = new SkillsStatePayload { Skills = _skillsView.Skills.Where(s => s.Source is "project" or "user" or "installed" or "pomp").Select(s => new SkillInfoPayload { Name = s.Name, Description = s.Description, Source = s.Source, File = s.File, Hash = s.Hash, Invocable = false, Unreadable = s.Unreadable, Enabled = s.Enabled, CatalogId = s.CatalogId,
-                        DefaultEnabled = s.DefaultEnabled, Category = s.Category,
+                        DefaultEnabled = s.DefaultEnabled, Category = s.Category, Overridden = s.Overridden,
                         Note = s.Source == "installed" || s.Unreadable ? s.Note : null }).ToList(), Diagnostics = _skillsView.Diagnostics };
                 }
             }
@@ -818,12 +987,12 @@ namespace Pomp.Hosting
         private void RefreshCatalog()
         {
             CatalogStatePayload view;
-            try { view = CatalogFiles().View(); }
+            try { view = CatalogFiles().View(McpFiles()); }
             catch (Exception ex) { view = new CatalogStatePayload { Message = ResourceError(ex) }; }
             lock (_stateLock) _catalogView = view;
             PublishCatalog();
         }
-        private async Task HandleCatalogAsync(JObject payload)
+        private Task HandleCatalogAsync(JObject payload)
         {
             var id = payload.GetString("requestId") ?? ""; string? error = null;
             try
@@ -834,24 +1003,15 @@ namespace Pomp.Hosting
                 {
                     var catalog = CatalogFiles();
                     var store = McpFiles();
-                    var trusted = _workspaceTrust.Before(store.ProjectRoot, _settings.LoadDiscoveredOmpExtensions);
-                    try { catalog.Install(command.Id ?? "", command.Scope ?? "", command.Inputs, store); }
-                    finally
-                    {
-                        if (store.Changed)
-                        {
-                            lock (_stateLock) _mcpRestartRequired = true;
-                            _workspaceTrust.KeepAfterOwnWrite(trusted, ".omp/mcp.json");
-                            store.Announce(this);
-                        }
-                    }
-                    RefreshMcp(); await RefreshSkillsAsync().ConfigureAwait(false);
+                    ChangeMcp(store, command.Scope, () => catalog.Install(command.Id ?? "", command.Scope ?? "", command.Inputs, store));
+                    RefreshMcp();
                 }
                 else if (command.Action != "refresh") throw new ArgumentException(PompLanguage.Pick("알 수 없는 목록 동작이에요.", "Unknown catalog action."));
                 RefreshCatalog();
             }
-            catch (Exception ex) { error = ResourceError(ex); RefreshCatalog(); }
+            catch (Exception ex) { error = ResourceError(ex); RefreshMcp(); RefreshCatalog(); }
             _ui.Post(UiMessageTypes.CatalogReply, new UiCommandReplyPayload { RequestId = id, Ok = error == null, Error = error }, UiDelivery.State);
+            return Task.CompletedTask;
         }
     }
 }

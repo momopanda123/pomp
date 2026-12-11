@@ -5,7 +5,7 @@ description: "Walk a change across its trust boundaries before it ships: injecti
 
 # Reviewing a change for security (pomp catalog)
 
-Before accepting code that reaches across trust boundaries — identity, hostile input, secrets, storage, outbound calls — hunt the flaws a reviewer would block on, each backed by evidence, and repair them without dulling the feature. Cloud and pipeline hardening is the companion page `skill://security-review/cloud-and-infrastructure`. Finish with an independent review via POMP's reviewer role when the session provides it (through the `task` tool), else a plain subagent.
+Before accepting code that reaches across trust boundaries — identity, hostile input, secrets, storage, outbound calls — hunt the flaws a reviewer would block on, each backed by evidence, and repair them without dulling the feature. Cloud and pipeline hardening is the companion page `skill://security-review/cloud-and-infrastructure.md`. Finish with an independent review via POMP's reviewer role when the session provides it (through the `task` tool), otherwise another available read-only subagent. If delegation is unavailable, report that no independent review ran.
 
 Skill ids below are catalog ids; this skill works when they are absent — apply the named idea directly.
 
@@ -47,4 +47,4 @@ Finished when: findings carry locations and severities; the report leaks no secr
 
 ## Companion page
 
-- `skill://security-review/cloud-and-infrastructure`: read-only audit of cloud and pipeline posture — identity, secrets, network, logging, pipeline, edge, backups. Open it for infrastructure definitions or first-production readiness.
+- `skill://security-review/cloud-and-infrastructure.md`: read-only audit of cloud and pipeline posture — identity, secrets, network, logging, pipeline, edge, backups. Open it for infrastructure definitions or first-production readiness.

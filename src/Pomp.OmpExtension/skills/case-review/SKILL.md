@@ -10,12 +10,12 @@ The `present_case_feedback` host tool shows cases as cards inside your reply in 
 ## How
 1. Work out the cases first (read code, run checks) so each card is concrete. 2 to 8 cases is the useful range (32 at most).
 2. Call `present_case_feedback` once with `cases`: for each case
-   - `caseId`: short stable id, lowercase letters, digits and `-` (e.g. `retry-on-401`).
+   - `caseId`: unique stable id, 1–64 lowercase letters, digits or `-` (e.g. `retry-on-401`).
    - `title`: one line, at most 120 characters, saying what the case is.
    - `bodyMarkdown`: what it is, why, and its trade-off or expected result; short. Markdown is rendered safely (no HTML).
    - `image` (optional): a workspace-relative path of an image that already exists in the workspace (png, jpg, gif, webp or bmp, at most 1 MiB), such as a screenshot or design file the user has. Only refer to files you saw exist; at most 8 cases with an image. Do not download images.
    - `diagram` (optional): Mermaid source (flowchart, sequence, state, class or ER diagram) when a picture explains the case better than text, at most 4000 characters. Keep labels plain text.
-3. After the call, say in one or two sentences what the cards are for, then stop. Do not choose a case yourself and do not continue the work until the user's comments arrive.
+3. Only after the tool confirms it saved the proposal, say what the cards are for, then stop. If it returns an error, do not claim cards were shown: explain the failure and show the cases as a numbered list instead. Do not choose a case yourself or continue until the user's comments arrive.
 4. When the comments arrive, they name the cases by `caseId` and title. Act on them; a case without a comment was not commented on — do not treat that as approval.
 
 ## Limits

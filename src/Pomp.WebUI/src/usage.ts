@@ -12,17 +12,23 @@ export const USAGE_REPLY_TIMEOUT_MS = 60_000;
 const clamp01 = (value: number): number => Math.min(1, Math.max(0, value));
 
 /** The limit's reset time has passed: its window started over, so none of the use the report counted is left. */
-export function limitReset(limit: UsageLimit, now: number = Date.now()): boolean {
+export function limitReset(limit: UsageLimit, now: number = Date.now(), observedAt?: string): boolean {
+  if (limit.resetLabel) return false;
   const at = limit.resetsAt ? Date.parse(limit.resetsAt) : Number.NaN;
-  return !Number.isNaN(at) && at <= now;
+  return at <= now && (!observedAt || at > Date.parse(observedAt));
 }
 
 /**
  * How much of a limit is used, 0..1: the host's `usedFraction`, else `used / limit`; undefined when neither is known. A limit whose
  * reset time has passed is 0 (the report was taken before the reset).
  */
-export function limitFraction(limit: UsageLimit, now: number = Date.now()): number | undefined {
-  if (limitReset(limit, now) && (limit.usedFraction !== undefined || (limit.used !== undefined && limit.limit !== undefined))) return 0;
+export function limitFraction(limit: UsageLimit, now: number = Date.now(), observedAt?: string): number | undefined {
+  const fraction = reportedFraction(limit);
+  return fraction !== undefined && limitReset(limit, now, observedAt) ? 0 : fraction;
+}
+
+/** What the account actually reported, without the live meter's adjustment for a reset since the snapshot. */
+export function reportedFraction(limit: UsageLimit): number | undefined {
   if (typeof limit.usedFraction === 'number' && Number.isFinite(limit.usedFraction)) return clamp01(limit.usedFraction);
   if (typeof limit.used === 'number' && typeof limit.limit === 'number' && limit.limit > 0 && Number.isFinite(limit.used)) {
     return clamp01(limit.used / limit.limit);
@@ -31,15 +37,55 @@ export function limitFraction(limit: UsageLimit, now: number = Date.now()): numb
 }
 
 /** The status to colour a limit with: the host's, or (when it says "unknown") one derived from how much is used; "ok" once it reset. */
-export function limitStatus(limit: UsageLimit, now: number = Date.now()): UsageStatus {
-  if (limitReset(limit, now)) return 'ok';
+export function limitStatus(limit: UsageLimit, now: number = Date.now(), observedAt?: string): UsageStatus {
+  if (limitReset(limit, now, observedAt)) return 'ok';
   if (limit.status !== 'unknown') return limit.status;
-  const fraction = limitFraction(limit, now);
+  const fraction = reportedFraction(limit);
   if (fraction === undefined) return 'unknown';
   return fraction >= 1 ? 'exhausted' : fraction >= 0.8 ? 'warning' : 'ok';
 }
 
 const SEVERITY: Record<UsageStatus, number> = { unknown: 0, ok: 1, warning: 2, exhausted: 3 };
+
+/** A balance, counter or dated limit can be useful even without a denominator or a status. */
+const hasUsageValue = (limit: UsageLimit): boolean => limit.status !== 'unknown' || limit.usedFraction !== undefined
+  || limit.remaining !== undefined || limit.used !== undefined || limit.limit !== undefined || !!limit.resetsAt || limit.unlimited === true;
+
+export function usagePercent(fraction: number): string {
+  const tenths = Math.round(fraction * 1000);
+  if (fraction > 0 && tenths === 0) return '<0.1%';
+  if (fraction < 1 && tenths === 1000) return '>99.9%';
+  return `${tenths / 10}%`;
+}
+
+/** Without a known denominator, show the units the provider supplied, never a made-up progress bar. */
+export function usageAmountText(limit: UsageLimit, locale: string, t: Translate): string | undefined {
+  if (limit.unlimited) return t('usage.unlimited');
+  const unit = limit.unit === 'usd' ? ' USD' : limit.unit === 'percent' ? '%' : limit.unit && limit.unit !== 'unknown' ? ` ${limit.unit}` : '';
+  const amount = (value: number): string => value.toLocaleString(locale, { maximumSignificantDigits: 9 }) + unit;
+  if (limit.used !== undefined && limit.limit !== undefined) return `${limit.used.toLocaleString(locale)} / ${amount(limit.limit)}`;
+  if (limit.remaining !== undefined) return t('usage.remainingAmount', { amount: amount(limit.remaining) });
+  if (limit.used !== undefined) return t('slash.usageUsed', { amount: amount(limit.used) });
+  if (limit.limit !== undefined) return `${t('usage.limit')}: ${amount(limit.limit)}`;
+  return undefined;
+}
+
+export function usageStatusText(limit: UsageLimit, t: Translate, now: number): string {
+  if (limit.retryAfter) {
+    if (limit.status === 'ok') return t('usage.retryClear');
+    if (limit.status === 'exhausted') return t(limit.resetsAt && Date.parse(limit.resetsAt) <= now ? 'usage.retryDue' : 'usage.retryBlocked');
+  }
+  return t(`usage.status.${limit.status}`);
+}
+
+/** Convert only a measured percentage for display. Selection, severity and the source report always use the used fraction. */
+export function quotaGauge(limit: UsageLimit, observedAt: string | undefined, now: number, remaining: boolean, locale: string, t: Translate) {
+  const used = limitFraction(limit, now, observedAt);
+  if (used === undefined) return { fraction: undefined, text: usageAmountText(limit, locale, t) ?? usageStatusText(limit, t, now) };
+  const fraction = remaining ? 1 - used : used;
+  const amount = usagePercent(fraction);
+  return { fraction, text: remaining ? t('usage.remainingAmount', { amount }) : amount };
+}
 
 /** A limit counted for every model of the account (or not scoped at all). */
 const isShared = (limit: UsageLimit): boolean => limit.shared === true || (!limit.tier && !limit.modelId);
@@ -59,7 +105,7 @@ export interface UsageSlots {
 export function usageSlots(limits: readonly UsageLimit[], modelId: string | undefined): UsageSlots {
   const slots: UsageSlots = { models: [], others: [] };
   for (const limit of limits) {
-    if (limitFraction(limit) === undefined && limit.status === 'unknown') continue;
+    if (!hasUsageValue(limit)) continue;
     const minutes = windowMinutes(limit);
     if (!isShared(limit)) slots.models.push({ limit, current: limitAppliesTo(limit, modelId) });
     else if (!slots.session && minutes >= 180 && minutes <= 420) slots.session = limit;
@@ -90,10 +136,10 @@ export function tightestLimit(reports: readonly UsageReport[], provider: string,
   for (const report of reports) {
     if (report.provider !== provider) continue;
     for (const limit of report.limits) {
-      if (limitFraction(limit) === undefined && limit.status === 'unknown') continue; // nothing to say about this one
+      if (!hasUsageValue(limit)) continue;
       if (modelId !== undefined && !limitAppliesTo(limit, modelId)) continue; // another model family's own limit
-      const rank = SEVERITY[limitStatus(limit, now)];
-      const fraction = limitFraction(limit, now) ?? -1;
+      const rank = SEVERITY[limitStatus(limit, now, report.fetchedAt)];
+      const fraction = limitFraction(limit, now, report.fetchedAt) ?? -1;
       if (rank > bestRank || (rank === bestRank && fraction > bestFraction)) {
         best = { limit, report };
         bestRank = rank;
@@ -216,6 +262,17 @@ export function formatReset(resetsAt: string | undefined, now: number, locale: s
   return t('usage.resetsOn', { date: day });
 }
 
+export function limitTimeText(limit: UsageLimit, now: number, locale: string, t: Translate): string | undefined {
+  if (!limit.resetLabel) return formatReset(limit.resetsAt, now, locale, t);
+  if (!limit.resetsAt) return undefined;
+  const at = Date.parse(limit.resetsAt);
+  if (!Number.isFinite(at)) return undefined;
+  const time = new Date(at).toLocaleString(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  if (limit.resetLabel === 'tick' || limit.resetLabel === 'regen') return t('usage.replenishment', { time });
+  if (limit.resetLabel === 'expires') return t('usage.expiry', { time });
+  return `${limit.resetLabel}: ${time}`;
+}
+
 /** "Claude 7 Day (Fable)", "7 days (Spark)", "Claude 5 Hour": an optional product word, a window, an optional model name. */
 const SCOPED_LABEL = /^(?:\S.*?\s+)?(\d+(?:\.\d+)?\s*[- ]?\s*[a-z]+)(?:\s*\(([^()]{1,60})\))?$/i;
 
@@ -223,7 +280,7 @@ const SCOPED_LABEL = /^(?:\S.*?\s+)?(\d+(?:\.\d+)?\s*[- ]?\s*[a-z]+)(?:\s*\(([^(
  * What a limit is called, in the page's language: a label that names a window (with or without a product word and a model
  * name) becomes "5시간", "주간", "주간 · Fable"; "Weekly" and the like are localized; any other label is shown as written.
  */
-export function limitName(t: Translate, limit: UsageLimit): string {
+function limitLabel(t: Translate, limit: UsageLimit): string {
   const label = limit.label.trim();
   if (!label) return limit.window ? windowLabel(t, limit.window) : t('usage.limit');
   if (/\bextra usage\b/i.test(label)) return t('usage.extra');
@@ -235,11 +292,22 @@ export function limitName(t: Translate, limit: UsageLimit): string {
   return windowLabel(t, label);
 }
 
+/** Keep a model-specific window attributable, including in the meter and its detailed popover. */
+export function limitName(t: Translate, limit: UsageLimit): string {
+  const name = limitLabel(t, limit);
+  const scope = !isShared(limit) && (limit.modelId || limit.tier);
+  if (!scope || name.includes(' · ')) return name; // limitLabel already added the model name to this window.
+  const label = name.toLowerCase();
+  const id = scope.toLowerCase();
+  // "Hydrogen" and "Flash Lite" already name their models; keep generic windows attributable.
+  return label.includes(id) || id.replace(/[-_]/g, ' ').endsWith(` ${label}`) ? name : `${scope} · ${name}`;
+}
+
 /** The window as a second piece of text, only when the name does not already say it ("7 days" + "7 Day" → just "주간"). */
 export const limitWindowText = (t: Translate, limit: UsageLimit): string | undefined => {
   if (!limit.window || !limit.label) return undefined;
   const text = windowLabel(t, limit.window);
-  return limitName(t, limit).startsWith(text) ? undefined : text;
+  return limitLabel(t, limit).startsWith(text) ? undefined : text;
 };
 
 /**
@@ -283,7 +351,7 @@ export function providerLimits(usage: SetupUsage | undefined, provider: string |
   for (const report of usage.reports) {
     if (report.provider !== provider) continue;
     for (const limit of report.limits) {
-      if (limitFraction(limit) === undefined && limit.status === 'unknown') continue;
+      if (!hasUsageValue(limit)) continue;
       (limitAppliesTo(limit, modelId) ? current : other).push(limit);
     }
   }
@@ -304,27 +372,27 @@ export interface UsageSummary {
 }
 
 /** One compact line about the tightest limit of `provider` (undefined when no report says anything about it). */
-export function usageSummary(usage: SetupUsage | undefined, provider: string | undefined, now: number, locale: string, t: Translate, modelId?: string): UsageSummary | undefined {
+export function usageSummary(usage: SetupUsage | undefined, provider: string | undefined, now: number, locale: string, t: Translate, modelId?: string, remaining = false): UsageSummary | undefined {
   if (!usage || !provider) return undefined;
   const tight = tightestLimit(usage.reports, provider, modelId, now);
   if (!tight) return undefined;
-  const { limit } = tight;
-  const fraction = limitFraction(limit, now);
+  const { limit, report: selected } = tight;
+  const gauge = quotaGauge(limit, selected.fetchedAt, now, remaining, locale, t);
   const name = limitName(t, limit);
-  const parts = [fraction === undefined ? name : `${name} ${Math.round(fraction * 100)}%`];
-  const reset = formatReset(limit.resetsAt, now, locale, t);
+  const parts = [`${name} ${gauge.text}`];
+  const reset = limitTimeText(limit, now, locale, t);
   if (reset) parts.push(reset);
   const lines: string[] = [];
   for (const report of usage.reports) {
     if (report.provider !== provider) continue;
     for (const item of report.limits) {
-      const share = limitFraction(item, now);
-      const itemReset = formatReset(item.resetsAt, now, locale, t);
+      const value = item === limit && report === selected ? gauge.text : quotaGauge(item, report.fetchedAt, now, remaining, locale, t).text;
+      const itemReset = limitTimeText(item, now, locale, t);
       const itemWindow = limitWindowText(t, item);
-      lines.push([`${limitName(t, item)}${itemWindow ? ` (${itemWindow})` : ''}`, share === undefined ? undefined : `${Math.round(share * 100)}%`, itemReset].filter(Boolean).join(' · '));
+      lines.push([`${limitName(t, item)}${itemWindow ? ` (${itemWindow})` : ''}`, value, itemReset].filter(Boolean).join(' · '));
     }
   }
-  const summary: UsageSummary = { text: parts.join(' · '), status: limitStatus(limit, now), title: lines.join('\n') };
-  if (fraction !== undefined) summary.fraction = fraction;
+  const summary: UsageSummary = { text: parts.join(' · '), status: limitStatus(limit, now, selected.fetchedAt), title: lines.join('\n') };
+  if (gauge.fraction !== undefined) summary.fraction = gauge.fraction;
   return summary;
 }

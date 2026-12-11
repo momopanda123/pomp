@@ -1,4 +1,5 @@
 import { validCodeReference } from './codeReferences';
+import { finishChatUsage, receiveChatUsage, requestChatUsage, type ChatUsage } from './chatUsage';
 import { editReferenceDraft, editTextareaDraft, restoreReferenceDraft, type PendingReference, type ReferenceDraft, type SelectionRange } from './referenceDraft';
 import { addAttachments, applyReferenceEdit, dismissMention, emptyComposer, fileFromAttachment, fileIdentity, receiveFiles, restoreRequestFiles, selectMention, updateMention, withoutMentions, type ComposerState } from './composerState';
 import { validInlineFile } from './inlineFileReferences';
@@ -299,6 +300,8 @@ export interface AppState {
    * the key lives only in the setup panel's input and in the one `setup/command` that carries it.
    */
   setup: SetupState | null;
+  /** The local /usage invocation; its output belongs to the originating chat, not the current selection. */
+  chatUsage?: ChatUsage;
   /** Answers to this page's `setup/command`s (newest last, bounded): the error that belongs to the command with that id. */
   setupReplies: SetupReply[];
   /** Latest bounded command catalog from omp; no secret input is stored here. */
@@ -417,6 +420,8 @@ export type Action =
   | { type: 'consumeEditorPrefill'; payload: ComposerPrefill; sent: boolean; target?: SendTarget }
   /** A notice created by the page itself (nothing reached the host). */
   | { type: 'localNotice'; level: Level; message: string }
+  | { type: 'chatUsageRequested'; id: string; sessionId: string }
+  | { type: 'chatUsageFailed'; id: string; reason: 'error.hostUnavailable' | 'slash.usageTimedOut' }
   | { type: 'permissionAnswered'; requestId: string; outcome: RequestOutcome; at: number }
   | { type: 'dialogAnswered'; requestId: string; outcome: RequestOutcome; at: number }
   | { type: 'selectTarget'; target?: SendTarget }
@@ -835,6 +840,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       return {
         ...state,
         bridge,
+        chatUsage: state.chatUsage?.pending ? finishChatUsage(state.chatUsage, makeTranslate(state.locale)('error.hostUnavailable'), true) : state.chatUsage,
         phase: 'idle',
         relayApprovals: [],
         pendingSends: [],
@@ -867,8 +873,11 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
     case 'setup/state': {
       // The answer to a command is kept by its id: a later state (posted on its own, even in the same batch) must not hide it.
       const { requestId, error } = msg.payload;
-      const setupReplies = typeof requestId === 'string' && requestId ? recordReply(state.setupReplies, requestId, typeof error === 'string' && error ? error : undefined) : state.setupReplies;
-      return { ...state, setup: normalizeSetup(msg.payload), setupReplies };
+      const failure = typeof error === 'string' && error ? error : undefined;
+      const setupReplies = typeof requestId === 'string' && requestId ? recordReply(state.setupReplies, requestId, failure) : state.setupReplies;
+      const setup = normalizeSetup(msg.payload);
+      const chatUsage = state.chatUsage?.pending ? receiveChatUsage(state.chatUsage, setup, requestId, failure, state.locale, at) : state.chatUsage;
+      return { ...state, setup, setupReplies, chatUsage };
     }
 
     case 'session/info': {
@@ -876,7 +885,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       const before = state.session?.sessionId;
       const workspaceChanged = state.session?.workingDirectory !== undefined && session.workingDirectory !== undefined
         && !sameRoot(state.session.workingDirectory, session.workingDirectory);
-      if (workspaceChanged) state = { ...clearedForNewSession(state, false), composer: emptyComposer, composerTab: '', drafts: {}, warmTabs: undefined, warmReplaySessionId: undefined,
+      if (workspaceChanged) state = { ...clearedForNewSession(state, false), composer: emptyComposer, composerTab: '', drafts: {}, warmTabs: undefined, warmReplaySessionId: undefined, chatUsage: undefined,
         tabs: state.tabs && sameRoot(state.tabs.root, session.workingDirectory) ? state.tabs : null,
         queue: { items: [], paused: false }, agentHistory: { entries: [], truncated: false }, conversationReplies: [],
         pendingMessageAction: undefined,
@@ -1633,6 +1642,14 @@ export function reducer(state: AppState, action: Action): AppState {
 
     case 'localNotice':
       return withItem(state, (key) => ({ kind: 'notice', key, level: action.level, message: action.message }));
+
+    case 'chatUsageRequested':
+      if (state.session?.sessionId !== action.sessionId) return state;
+      return { ...state, chatUsage: requestChatUsage(state.chatUsage, action.id, action.sessionId, state.items.at(-1)?.key, state.setup, makeTranslate(state.locale)) };
+
+    case 'chatUsageFailed':
+      if (state.chatUsage?.pending?.id !== action.id) return state;
+      return { ...state, chatUsage: finishChatUsage(state.chatUsage, makeTranslate(state.locale)(action.reason), true) };
 
     case 'permissionAnswered': {
       const found = state.permissions.find((p) => p.requestId === action.requestId);

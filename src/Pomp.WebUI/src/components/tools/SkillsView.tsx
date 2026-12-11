@@ -5,18 +5,18 @@ import type { SkillInfo } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';
 import { Icon } from '../Icon';
 import { SectionRefresh, ViewSection } from '../ViewSection';
-import { Badge, DataTable, IconButton, Pager, SearchBox, Segmented, Switch, Toolbar, usePaged, type BadgeTone } from '../ui';
-import { categoryLabel, differsFromDefault, skillOn, skillRows, writableSkill, type SkillFilter } from './extensionRows';
+import { Badge, DataTable, IconButton, PAGE_SIZE, Pager, SearchBox, Segmented, Switch, Toolbar, usePaged, type BadgeTone } from '../ui';
+import { categoryLabel, skillOn, skillRows, writableSkill, type SkillFilter } from './extensionRows';
 import { useSkillManager, type SkillManager } from './SkillManage';
 
 /** The kind badge of a skill: where its file lives (POMP's own skills have none). */
 export function skillKind(t: ToolsTranslate, skill: SkillInfo): { label: string; tone: BadgeTone } | null {
   return skill.source === 'project' ? { label: t('skills.kind.project'), tone: 'accent' } : skill.source === 'user' ? { label: t('skills.kind.user'), tone: 'neutral' }
-    : skill.source === 'omp' ? { label: t('skills.kind.omp'), tone: 'neutral' } : null;
+    : skill.source === 'omp' ? { label: t('skills.kind.omp'), tone: 'neutral' } : skill.source === 'installed' ? { label: t('ext.installed'), tone: 'neutral' } : null;
 }
 /** The row actions a skill has (send to chat, edit, open in VS, delete, back to default), in display order. */
 function actionsOf(skill: SkillInfo) {
-  return { use: !skill.unreadable, edit: !skill.unreadable && writableSkill(skill), open: true, remove: writableSkill(skill), reset: !skill.unreadable && differsFromDefault(skill) };
+  return { use: !skill.unreadable, edit: !skill.unreadable && writableSkill(skill), remove: writableSkill(skill), reset: !skill.unreadable && skill.source !== 'installed' && skill.overridden === true };
 }
 
 /**
@@ -33,13 +33,25 @@ export function SkillsView({ controller, locale, disabled, busy, onUseSkill }: {
     const id = refocus.current; if (!id || !settled) return;
     refocus.current = '';
     if (document.activeElement && document.activeElement !== document.body) return;
-    root.current?.querySelector<HTMLElement>(`[data-testid="${id}"]`)?.focus();
+    root.current?.querySelector<HTMLElement>(id)?.focus();
   });
   // A new skill has to show: a search or a filter that would hide it is dropped.
-  const manager = useSkillManager({ controller, locale, disabled, busy, onUseSkill, onCreated: () => { setQuery(''); setFilter('all'); }, onControl: id => { refocus.current = id; } });
+  const [created, setCreated] = useState<{ scope: string; name: string }>();
+  const manager = useSkillManager({ controller, locale, disabled, busy, onUseSkill, onCreated: (scope, name) => { setQuery(''); setFilter('all'); setCreated({ scope, name }); }, onControl: id => { refocus.current = id; } });
   const all = controller.skills.skills; const onCount = all.filter(skillOn).length;
+  const seen = new Set<string>(), shared = new Set<string>();
+  for (const row of all) if (row.source !== 'installed') { if (seen.has(row.name)) shared.add(row.name); seen.add(row.name); }
   const rows = skillRows(all, filter, query, skill => skillDescription(skill, t), category => categoryLabel(t, category));
   const paged = usePaged(rows, `${filter}\n${query}`);
+  useEffect(() => {
+    if (!created || disabled || manager.editing) return;
+    const index = rows.findIndex(row => row.source === created.scope && row.name === created.name);
+    if (index < 0) return;
+    const page = Math.floor(index / PAGE_SIZE);
+    if (paged.page !== page) { paged.setPage(page); return; }
+    const row = root.current?.querySelector<HTMLElement>(`[data-scope="${created.scope}"][data-testid="skill-row-${CSS.escape(created.name)}"]`);
+    if (row) { row.focus(); setCreated(undefined); }
+  }, [created, disabled, manager.editing, rows, paged.page, paged.setPage]);
   const refreshing = controller.pending('skills');
   return <div className="tools-scroll-body" ref={root} data-testid="skills-view">
     <ViewSection sectionKey="tools-skills" title={t('tools.skills')} status={all.length} bodyClassName="ui-flush"
@@ -49,6 +61,7 @@ export function SkillsView({ controller, locale, disabled, busy, onUseSkill }: {
         <SectionRefresh onClick={() => { void controller.command('skills', { action: 'refresh' }); }} disabled={disabled || refreshing} testId="skills-refresh" />
       </>}>
       {manager.dialogs}
+      <p className="ui-note ui-muted">{t('skills.scopeHint')}</p>
       <Toolbar>
         <SearchBox value={query} onChange={setQuery} testId="skills-search" />
         <Segmented<SkillFilter> label={t('skills.filter')} testId="skills-filter" value={filter} onChange={setFilter} options={[
@@ -64,7 +77,7 @@ export function SkillsView({ controller, locale, disabled, busy, onUseSkill }: {
       <div className="tools-narrow" style={{ '--ui-cols-narrow': 'auto minmax(0, 1fr) auto' } as CSSProperties}>
         <DataTable columns="auto minmax(0, 1fr) auto auto" label={t('tools.skills')} testId="skills-table" empty={!rows.length} emptyRows={3}
           head={['', t('tcol.name'), <span className="narrow-hide">{t('tcol.kind')}</span>, '']}>
-          {paged.slice.map(skill => <SkillRow key={`${skill.source}:${skill.name}`} skill={skill} manager={manager} t={t} />)}
+          {paged.slice.map(skill => <SkillRow key={`${skill.source}:${skill.name}`} skill={skill} manager={manager} t={t} shared={shared.has(skill.name)} />)}
         </DataTable>
       </div>
       <Pager paged={paged} testId="skills-pager" />
@@ -73,23 +86,24 @@ export function SkillsView({ controller, locale, disabled, busy, onUseSkill }: {
 }
 
 /** One skill: switch, name with its description (and any host note), kind, actions. The row takes focus after it was created. */
-function SkillRow({ skill, manager, t }: { skill: SkillInfo; manager: SkillManager; t: ToolsTranslate }) {
+function SkillRow({ skill, manager, t, shared }: { skill: SkillInfo; manager: SkillManager; t: ToolsTranslate; shared: boolean }) {
   const { locked } = manager;
   const on = skillOn(skill); const kind = skillKind(t, skill); const can = actionsOf(skill); const describe = skillDescription(skill, t);
   const note = skill.note || (skill.unreadable ? t('tools.unreadable') : on && !skill.invocable ? t('skills.notInvocable') : '');
-  return <div className="ui-tr" role="row" tabIndex={-1} ref={manager.rowRef(skill)} data-testid={`skill-row-${skill.name}`} data-kind="skill" data-on={on}>
-    <span role="cell" className="ui-cell">{!skill.unreadable && <Switch checked={on} showLabel={false} label={t('skills.toggle', { name: skill.name })} disabled={locked} testId={`skill-toggle-${skill.name}`} onChange={() => manager.toggle(skill)} />}</span>
+  return <div className="ui-tr" role="row" tabIndex={-1} data-testid={`skill-row-${skill.name}`} data-kind="skill" data-scope={skill.source} data-on={on}>
+    <span role="cell" className="ui-cell">{skill.source !== 'installed' && !skill.unreadable && <Switch checked={on} showLabel={false} label={t(shared ? 'skills.toggleShared' : 'skills.toggle', { name: skill.name })} disabled={locked} testId={`skill-toggle-${skill.name}`} onChange={() => manager.toggle(skill)} />}</span>
     <span role="cell" className="ui-cell">
       <span className="tools-name-line"><strong>{skill.name}</strong>{kind && <span className="inline-kind"><Badge tone={kind.tone}>{kind.label}</Badge></span>}
         {skill.catalogUpdate && <Badge tone="warn" testId={`skill-update-${skill.name}`}>{t('ext.update')}</Badge>}</span>
       {describe && <span className="ui-sub" title={describe}>{describe}</span>}
+      {shared && skill.source !== 'installed' && <span className="ui-sub">{t('skills.toggleShared', { name: skill.name })}</span>}
       {note && <span className="ui-sub ui-warn" title={note}>{note}</span>}
     </span>
     <span role="cell" className="ui-cell narrow-hide">{kind && <Badge tone={kind.tone}>{kind.label}</Badge>}</span>
     <span role="cell" className="ui-cell ui-actions">
       {can.use && <IconButton icon="send" label={t('skills.useInChat')} disabled={locked || !skill.invocable || !on} testId={`skill-manage-use-${skill.name}`} onClick={() => manager.use(skill)} />}
       {can.edit && <IconButton icon="edit" label={t('skills.edit')} disabled={locked} testId={`skills-edit-${skill.source}-${skill.name}`} onClick={() => manager.edit(skill)} />}
-      {can.reset && <IconButton icon="undo" label={`${t('ext.reset')} · ${t('ext.default', { state: t(skill.defaultEnabled ? 'ext.enabled' : 'ext.disabled') })}`} disabled={locked} testId={`skill-reset-${skill.name}`} onClick={() => manager.reset(skill)} />}
+      {can.reset && <IconButton icon="undo" label={t('skills.resetOverride')} disabled={locked} testId={`skill-reset-${skill.name}`} onClick={() => manager.reset(skill)} />}
       <IconButton icon="external" label={t('skills.open')} disabled={locked || !skill.file} testId={`skill-open-${skill.name}`} onClick={() => manager.open(skill)} />
       {can.remove && <IconButton icon="trash" tone="danger" label={t('tools.delete')} disabled={locked || !skill.hash} testId={`skill-delete-${skill.name}`} onClick={() => manager.remove(skill)} />}
     </span>

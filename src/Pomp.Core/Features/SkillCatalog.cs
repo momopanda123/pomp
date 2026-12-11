@@ -8,6 +8,8 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Pomp.Hosting;
 using Pomp.Ui;
+using YamlDotNet.Core;
+using YamlDotNet.Core.Events;
 
 namespace Pomp.Features
 {
@@ -16,9 +18,10 @@ namespace Pomp.Features
         private readonly string root, home;
         private static readonly Regex Name = new Regex(@"\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\z", RegexOptions.CultureInvariant);
         /// <summary>Names from the engine (its skill command catalog): namespaces use one '/', plugin rows may hold a ':'.</summary>
-        private static readonly Regex EngineName = new Regex(@"\A[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}\z", RegexOptions.CultureInvariant);
-        private static readonly Regex NewName = new Regex(@"\A[a-z0-9-]{2,40}\z", RegexOptions.CultureInvariant);
+        private static readonly Regex EngineName = new Regex(@"\A[a-zA-Z0-9][a-zA-Z0-9._:~/-]{0,127}\z", RegexOptions.CultureInvariant);
+        private static readonly Regex NewName = new Regex(@"\A[a-z0-9][a-z0-9-]{1,39}\z", RegexOptions.CultureInvariant);
         internal const int MaxBytes = 32768;
+        private const int MaxFormBodyLength = 24000;
         /// <summary>Directory entries inspected per scope: a guard against a runaway tree (thousands of skills fit far below it), not a list limit.</summary>
         private const int MaxEntries = 200000;
         internal SkillCatalog(string root, string? home) { this.root = Path.GetFullPath(root); this.home = ToolResourceFiles.Home(home); }
@@ -51,7 +54,7 @@ namespace Pomp.Features
                     {
                         ToolResourceFiles.CheckNotLinked(entry);
                         if (Directory.Exists(entry)) { Walk(entry, depth + 1); continue; }
-                        if (Path.GetFileName(entry) != "SKILL.md") continue;
+                        if (!string.Equals(Path.GetFileName(entry), "SKILL.md", PathComparison)) continue;
                         scan.Files.Add((entry, folder, depth));
                     }
                     catch (Exception ex) { diagnostic(Path.GetFileName(entry) + ": " + ex.Message); }
@@ -69,8 +72,14 @@ namespace Pomp.Features
             foreach (var scope in new[] { "project", "user" })
                 foreach (var found in ScanScope(scope, _ => { }).Files)
                 {
-                    var info = new FileInfo(found.File);
-                    text.Append('\n').Append(found.File).Append('|').Append(info.Length).Append('|').Append(info.LastWriteTimeUtc.Ticks);
+                    text.Append('\n').Append(found.File);
+                    try
+                    {
+                        var info = new FileInfo(found.File);
+                        text.Append('|').Append(info.Length).Append('|').Append(info.LastWriteTimeUtc.Ticks);
+                        if (info.Length <= MaxBytes) text.Append('|').Append(ToolResourceFiles.HashFile(found.File, MaxBytes));
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { text.Append("|unreadable"); }
                 }
             return text.ToString();
         }
@@ -79,9 +88,18 @@ namespace Pomp.Features
             lock (ToolResourceFiles.Gate)
             {
                 var result = new SkillsStatePayload(); var engine = commands.OfType<JObject>().Where(c => ((string?)c["name"])?.StartsWith("skill:", StringComparison.Ordinal) == true)
-                    .ToDictionary(c => ((string)c["name"]!).Substring(6), c => (string?)c["description"] ?? "", StringComparer.Ordinal);
-                bool Off(string name) => switchedOff != null && (switchedOff.Contains(name) || (configDisabled?.Contains(name) == true));
+                    .ToDictionary(c => ((string)c["name"]!).Substring(6), StringComparer.Ordinal);
+                bool Off(string name) => switchedOff?.Contains(name) == true || configDisabled?.Contains(name) == true;
+                bool Matches(string name, string file, string description)
+                {
+                    if (!engine.TryGetValue(name, out var cmd)) return false;
+                    if ((string?)cmd["path"] is string path) return string.Equals(LocalSkillPath(path), file, PathComparison);
+                    // Older RPC catalogs carry no path. Reject files whose metadata contradicts the command.
+                    var reported = (string?)cmd["description"];
+                    return string.IsNullOrEmpty(reported) || string.Equals(reported.Trim(), description.Trim(), StringComparison.Ordinal);
+                }
                 var loaded = new HashSet<string>(StringComparer.Ordinal); var named = new HashSet<string>(StringComparer.Ordinal);
+                var unlisted = new List<SkillInfoPayload>();
                 var scans = new[] { "project", "user" }.Select(which => (Scope: which, Scan: ScanScope(which, Diagnostic))).ToArray();
                 foreach (var (scope, scan) in scans)
                 {
@@ -89,25 +107,27 @@ namespace Pomp.Features
                 }
 
                 foreach (var (scope, scan) in scans)
-                    foreach (var found in scan.Files)
+                    foreach (var found in scan.Files.OrderBy(f => f.Depth == 1 ? 0 : 1))
                     {
                         var folderName = Path.GetFileName(found.Folder);
                         try
                         {
                             var probe = ToolResourceFiles.Examine(found.File, MaxBytes);
-                            if (probe.Unreadable) { result.Skills.Add(Unlisted(scope, Fallback(scope, folderName, found.Folder), found.File, probe.Hash, probe.Problem!)); continue; }
-                            string name, description;
-                            try { (name, description) = Metadata(probe.Text, folderName); }
-                            catch (Exception ex) when (ex is ArgumentException || ex is JsonException)
+                            if (probe.Unreadable) { unlisted.Add(Unlisted(scope, folderName, found.File, probe.Hash, probe.Problem!)); continue; }
+                            ParsedSkill parsed;
+                            try { parsed = Parse(probe.Text, folderName); }
+                            catch (ArgumentException ex)
                             {
                                 // Not a skill the catalog can edit (it may still be one the engine loads): open or delete it, never silently hidden.
-                                result.Skills.Add(Unlisted(scope, Fallback(scope, folderName, found.Folder), found.File, probe.Hash, FixOrDelete(ex is JsonException ? PompLanguage.Pick("스킬 메타데이터를 읽지 못했어요.", "The skill metadata could not be read.") : ex.Message)));
+                                unlisted.Add(Unlisted(scope, folderName, found.File, probe.Hash, ex.Message));
                                 continue;
                             }
 
+                            var name = parsed.Name; var description = parsed.Description;
                             // Rows are addressed by scope and name: a second file declaring a name that is already taken could never be opened or deleted from the page.
-                            if (!named.Add(scope + "\n" + name)) { result.Skills.Add(Unlisted(scope, Fallback(scope, folderName, found.Folder), found.File, probe.Hash, FixOrDelete(PompLanguage.Pick("같은 이름의 스킬이 이미 있어요: " + name + ".", "Another skill already has this name: " + name + ".")))); continue; }
-                            var invocable = found.Depth == 1 && description.Length > 0 && engine.ContainsKey(name) && loaded.Add(name);
+                            if (!named.Add(scope + "\n" + name)) { unlisted.Add(Unlisted(scope, folderName, found.File, probe.Hash, PompLanguage.Pick("같은 이름의 스킬이 이미 있어요: " + name + ".", "Another skill already has this name: " + name + "."))); continue; }
+                            var invocable = found.Depth == 1 && !folderName.StartsWith(".", StringComparison.Ordinal) && parsed.NativeEnabled
+                                && description.Length > 0 && Matches(name, found.File, description) && loaded.Add(name);
                             var row = new SkillInfoPayload { Name = name, Description = description, Source = scope, File = found.File, Hash = probe.Hash, Invocable = invocable,
                                 // A row that cannot be used says so on the page (no explanatory note).
                                 Note = null,
@@ -117,6 +137,12 @@ namespace Pomp.Features
                         catch (Exception ex) { Diagnostic(folderName + ": " + ex.Message); }
                     }
 
+                // Broken or duplicate files must never reserve a real skill's declared name.
+                foreach (var row in unlisted)
+                {
+                    row.Name = Fallback(row.Source, row.Name, Path.GetDirectoryName(row.File!)!);
+                    result.Skills.Add(row);
+                }
                 var others = new List<SkillInfoPayload>();
                 // Skills built into POMP: listed even before the engine reports them (the engine discovers them from
                 // the overlay's catalog directory). Read-only: built into POMP, switched on and off only.
@@ -124,12 +150,12 @@ namespace Pomp.Features
                 {
                     if (loaded.Contains(builtin.Id)) continue;
                     others.Add(new SkillInfoPayload { Name = builtin.Id, Description = builtin.Description, Source = "pomp",
-                        File = builtin.File, Hash = null, Invocable = engine.ContainsKey(builtin.Id) && loaded.Add(builtin.Id),
+                        File = builtin.File, Hash = null, Invocable = Matches(builtin.Id, builtin.File, builtin.Description) && loaded.Add(builtin.Id),
                         Enabled = !Off(builtin.Id), CatalogId = builtin.Id, DefaultEnabled = builtin.DefaultEnabled, Category = builtin.Category });
                 }
                 foreach (var item in engine.OrderBy(p => p.Key, StringComparer.Ordinal))
-                    if (!loaded.Contains(item.Key)) others.Add(new SkillInfoPayload { Name = item.Key, Description = item.Value, Source = "omp", Invocable = true, Enabled = !Off(item.Key) });
-                if (installed != null) foreach (var row in installed) { row.Enabled = !Off(row.Name); others.Add(row); }
+                    if (!loaded.Contains(item.Key)) others.Add(new SkillInfoPayload { Name = item.Key, Description = (string?)item.Value["description"] ?? "", File = LocalSkillPath((string?)item.Value["path"]), Source = "omp", Invocable = true, Enabled = !Off(item.Key) });
+                if (installed != null) others.AddRange(installed);
                 // Switched-off skills vanish from the engine's command list: keep them as rows so the page can switch them back on.
                 if (switchedOff != null) foreach (var name in switchedOff.OrderBy(n => n, StringComparer.Ordinal))
                 {
@@ -150,8 +176,7 @@ namespace Pomp.Features
                     if (named.Add(scope + "\n" + folderName)) return folderName;
                     var relative = folder.Substring(DirectoryFor(scope).Length).Trim('\\', '/').Replace('\\', '/');
                     var path = (relative.Length == 0 ? "" : relative + "/") + "SKILL.md";
-                    named.Add(scope + "\n" + path);
-                    return path;
+                    return named.Add(scope + "\n" + path) ? path : "./" + path;
                 }
                 void Diagnostic(string message) { if (result.Diagnostics.Count < 20) result.Diagnostics.Add(message.Substring(0, Math.Min(500, message.Length))); }
             }
@@ -159,14 +184,29 @@ namespace Pomp.Features
         /// <summary>A SKILL.md the editor cannot load (too large, not UTF-8, not a skill the catalog reads, or a name that is already taken): listed under its folder name to open or delete.</summary>
         private static SkillInfoPayload Unlisted(string scope, string folderName, string file, string? hash, string note) =>
             new SkillInfoPayload { Name = folderName, Source = scope, File = file, Hash = hash, Invocable = false, Unreadable = true, Note = note };
-        private static string FixOrDelete(string reason) => reason;
+        private static StringComparison PathComparison => Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        // RPC paths are provenance, never page-supplied destinations. Only local, direct SKILL.md files may open in VS.
+        private static string? LocalSkillPath(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || path!.Length > 4096 || path.Any(char.IsControl)) return null;
+            try
+            {
+                if (Path.DirectorySeparatorChar == '\\' ? !Regex.IsMatch(path, @"\A[A-Za-z]:[\\/]") : !Path.IsPathRooted(path)) return null;
+                var full = Path.GetFullPath(path);
+                if (!string.Equals(Path.GetFileName(full), "SKILL.md", PathComparison)) return null;
+                CheckpointStore.CheckDirectPath(full);
+                return File.Exists(full) ? full : null;
+            }
+            catch (Exception ex) when (ex is IOException || ex is ArgumentException || ex is UnauthorizedAccessException || ex is NotSupportedException || ex is System.Security.SecurityException) { return null; }
+        }
         private sealed class ParsedSkill
         {
             internal string Name = "";
             internal string Description = "";
             internal string Body = "";
-            /// <summary>False when the frontmatter holds anything the in-page form would drop (another key, a comment, a continuation line).</summary>
+            /// <summary>False when the in-page form cannot round-trip the frontmatter or the full body.</summary>
             internal bool FormOk = true;
+            internal bool NativeEnabled = true;
         }
         private static (string, string) Metadata(string text, string fallback)
         {
@@ -177,7 +217,7 @@ namespace Pomp.Features
         internal static bool TrySkillIdentity(string text, out string name, out string description)
         {
             try { (name, description) = Metadata(text, ""); return true; }
-            catch (Exception ex) when (ex is ArgumentException || ex is JsonException) { name = ""; description = ""; return false; }
+            catch (ArgumentException) { name = ""; description = ""; return false; }
         }
         private static ParsedSkill Parse(string text, string fallback)
         {
@@ -185,35 +225,47 @@ namespace Pomp.Features
             var normalized = text.Replace("\r\n", "\n");
             var match = Regex.Match(normalized, @"\A---\n([\s\S]*?)\n---(?:\n|$)");
             if (text.StartsWith("---", StringComparison.Ordinal) && !match.Success) throw new ArgumentException(PompLanguage.Pick("프런트매터가 닫히지 않았어요.", "Unclosed frontmatter."));
-            var result = new ParsedSkill { Body = match.Success ? normalized.Substring(match.Length).Trim() : normalized.Trim() };
-            if (result.Body.Length == 0 || result.Body.Length > 24000) throw new ArgumentException(PompLanguage.Pick("스킬 본문이 올바르지 않아요.", "The skill body is invalid."));
+            var rawBody = match.Success ? normalized.Substring(match.Length) : normalized;
+            var result = new ParsedSkill { Body = rawBody.Trim(), FormOk = rawBody.Trim('\n') == rawBody.Trim() };
+            if (result.Body.Length == 0) throw new ArgumentException(PompLanguage.Pick("스킬 본문이 올바르지 않아요.", "The skill body is invalid."));
+            // The form's character limit must not hide a valid engine skill or change its default switch.
+            if (result.Body.Length > MaxFormBodyLength) result.FormOk = false;
             // Without frontmatter the form would invent one: text only.
             if (!match.Success) { result.FormOk = false; result.Name = fallback; RequireValid(result); return result; }
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var line in match.Groups[1].Value.Split('\n'))
+            // Rich metadata is readable but never reconstructed by the form.
+            var header = match.Groups[1].Value;
+            result.FormOk &= Regex.IsMatch(header, @"\Aname: [^\n#]+\ndescription: [^\n#]+\z");
+            try
             {
-                if (line.Length == 0) continue;
-                if (char.IsWhiteSpace(line[0]) || line[0] == '#') { result.FormOk = false; continue; }
-                var colon = line.IndexOf(':'); if (colon < 1) { result.FormOk = false; continue; }
-                var key = line.Substring(0, colon).Trim(); if (key != "name" && key != "description") { result.FormOk = false; continue; }
-                if (!seen.Add(key)) throw new ArgumentException(PompLanguage.Pick("스킬 메타데이터 키가 중복돼요.", "Duplicate skill metadata key."));
-                var value = line.Substring(colon + 1).Trim();
-                if (value.StartsWith("\"", StringComparison.Ordinal)) value = JsonConvert.DeserializeObject<string>(value) ?? "";
-                else if (value.StartsWith("'", StringComparison.Ordinal) && value.EndsWith("'", StringComparison.Ordinal) && value.Length >= 2) value = value.Substring(1, value.Length - 2).Replace("''", "'");
-                else if (value.Length > 0 && "*&!|>[{".Contains(value[0])) throw new ArgumentException(PompLanguage.Pick("편집기에서 바꿀 수 없는 메타데이터예요.", "The metadata cannot be edited here."));
-                if (key == "name") result.Name = value; else result.Description = value;
+                var metadata = ResourceYaml.Mapping(header);
+                if (metadata.TryGetValue("name", out var rawName))
+                {
+                    if (rawName is not Scalar) throw new YamlException("Expected a scalar name.");
+                    result.Name = ResourceYaml.StringValue(rawName)?.Trim() ?? "";
+                }
+                if (metadata.TryGetValue("description", out var rawDescription)) result.Description = ResourceYaml.StringValue(rawDescription)?.Trim() ?? "";
+                if (metadata.TryGetValue("enabled", out var enabled) && enabled is Scalar setting)
+                    result.NativeEnabled = !(ResourceYaml.StringValue(setting) == null && setting.Value is "false" or "False" or "FALSE");
             }
+            catch (YamlException) { throw new ArgumentException(PompLanguage.Pick("스킬 메타데이터를 읽지 못했어요.", "The skill metadata could not be read.")); }
+            if (result.Description.Length > 500 || result.Description.Any(char.IsControl)) result.FormOk = false;
             if (result.Name.Length == 0) result.Name = fallback;
             RequireValid(result);
             return result;
         }
         private static void RequireValid(ParsedSkill result)
         {
-            if (!Name.IsMatch(result.Name) || result.Description.Length > 500 || result.Description.Any(char.IsControl)) throw new ArgumentException(PompLanguage.Pick("스킬 이름이나 설명이 올바르지 않아요.", "Invalid skill name or description."));
+            if (!Name.IsMatch(result.Name) || result.Description.Any(c => char.IsControl(c) && c != '\n' && c != '\t')) throw new ArgumentException(PompLanguage.Pick("스킬 이름이나 설명이 올바르지 않아요.", "Invalid skill name or description."));
+        }
+        internal static void ValidateCreate(string name, string description)
+        {
+            var invalid = PompLanguage.Pick("이름이나 설명이 올바르지 않아요.", "The name or description is invalid.");
+            if (!NewName.IsMatch(name) || string.IsNullOrWhiteSpace(description) || description.Length > 500 || description.Any(char.IsControl)) throw new ArgumentException(invalid);
+            ToolResourceFiles.ValidateFileName(name, "", invalid);
         }
         internal string Create(string scope, string name, string description, string? body = null)
         {
-            if (!NewName.IsMatch(name) || description.Length is < 1 or > 500 || description.Any(char.IsControl)) throw new ArgumentException(PompLanguage.Pick("이름이나 설명이 올바르지 않아요.", "The name or description is invalid."));
+            ValidateCreate(name, description);
             return WriteNewSkill(scope, name, Encoded(Compose(name, description, body)));
         }
         /// <summary>Frontmatter exactly as <see cref="Create"/> writes it; an empty body gets the starter text. Refuses what <see cref="Parse"/> would refuse in the file.</summary>
@@ -221,7 +273,7 @@ namespace Pomp.Features
         {
             body = (body ?? "").Trim();
             if (body.Length == 0) body = "# " + name + "\n\nDescribe the steps and expected result here. This skill does not grant tool permissions.";
-            if (body.Length > 24000) throw new ArgumentException(PompLanguage.Pick("스킬 본문이 올바르지 않아요.", "The skill body is invalid."));
+            if (body.Length > MaxFormBodyLength) throw new ArgumentException(PompLanguage.Pick("스킬 본문이 올바르지 않아요.", "The skill body is invalid."));
             // The reader refuses a NUL anywhere in the file; a skill that could be written but never read again must not be written.
             if (body.IndexOf('\0') >= 0 || description.IndexOf('\0') >= 0 || name.IndexOf('\0') >= 0) throw new ArgumentException(PompLanguage.Pick("올바른 Markdown 파일이 아니에요.", "Not an ordinary Markdown file."));
             return "---\nname: " + JsonConvert.SerializeObject(name) + "\ndescription: " + JsonConvert.SerializeObject(description) + "\n---\n\n" + body + "\n";
@@ -240,15 +292,17 @@ namespace Pomp.Features
             internal string Description = "";
             internal byte[] Skill = Array.Empty<byte>();
             /// <summary>Other files of a SKILL.md folder, relative to it; empty for a single Markdown file.</summary>
-            internal readonly List<(string Relative, string Full)> Others = new List<(string Relative, string Full)>();
+            internal readonly List<(string Relative, long Size, string? Hash)> Others = new List<(string Relative, long Size, string? Hash)>();
+            internal readonly List<string> Folders = new List<string>();
             internal long Bytes;
             internal int Files => Others.Count + 1;
         }
         /// <summary>
         /// Reads a chosen file for import. The name is the frontmatter name, else the folder name (SKILL.md) or the file name.
-        /// A frontmatter POMP's form cannot edit (folded text, lists) is still imported: the engine reads full YAML, the list then offers open and delete.
+        /// Rich frontmatter stays intact and is edited as text. The preview pins every file's bytes, including companion resources.
         /// </summary>
-        internal static ImportPlan PlanImport(string file)
+        internal static ImportPlan PlanImport(string file) => ReadImport(file, true);
+        private static ImportPlan ReadImport(string file, bool hashResources)
         {
             file = Path.GetFullPath(file);
             CheckpointStore.CheckDirectPath(file);
@@ -259,66 +313,77 @@ namespace Pomp.Features
             var folder = Path.GetDirectoryName(file)!;
             var fallback = whole ? Path.GetFileName(folder) : Path.GetFileNameWithoutExtension(file);
             var plan = new ImportPlan { File = file, Skill = probe.Bytes!, Bytes = probe.Bytes!.Length };
-            var readable = true;
-            try { (plan.Name, plan.Description) = Metadata(probe.Text!, fallback); }
-            catch (ArgumentException) when (FrontmatterOnlyUnreadable(probe.Text!)) { plan.Name = fallback; readable = false; }
-            catch (JsonException) when (FrontmatterOnlyUnreadable(probe.Text!)) { plan.Name = fallback; readable = false; }
-            if (readable && plan.Description.Length == 0) throw new ArgumentException(PompLanguage.Pick("프런트매터에 description이 없어요. 모델이 언제 쓸지 알 수 있게 description을 넣어 주세요.", "The frontmatter has no description. Add one so the model knows when to use the skill."));
-            if (!Name.IsMatch(plan.Name)) throw new ArgumentException(PompLanguage.Pick("스킬 이름으로 쓸 수 없어요: " + plan.Name + ". 영문자, 숫자, '.', '_', '-'만 쓸 수 있어요.", "Not usable as a skill name: " + plan.Name + ". Use letters, digits, '.', '_' and '-'."));
+            (plan.Name, plan.Description) = Metadata(probe.Text, fallback);
+            if (plan.Description.Length == 0) throw new ArgumentException(PompLanguage.Pick("프런트매터에 description이 없어요. 모델이 언제 쓸지 알 수 있게 description을 넣어 주세요.", "The frontmatter has no description. Add one so the model knows when to use the skill."));
+            ToolResourceFiles.ValidateFileName(plan.Name, "", InvalidFolder());
+            if (plan.Name.EndsWith(".", StringComparison.Ordinal)) throw new ArgumentException(InvalidFolder());
             if (!whole) return plan;
 
             void Walk(string current, int depth)
             {
-                foreach (var entry in Directory.EnumerateFileSystemEntries(current).OrderBy(p => p, StringComparer.Ordinal))
+                foreach (var entry in Directory.EnumerateFileSystemEntries(current))
                 {
-                    ToolResourceFiles.CheckNotLinked(entry);
+                    if (string.Equals(Path.GetFileName(entry), ".git", StringComparison.OrdinalIgnoreCase)) continue;
+                    CheckpointStore.CheckDirectPath(entry);
+                    var relative = entry.Substring(folder.Length).TrimStart('\\', '/');
                     if (Directory.Exists(entry))
                     {
-                        if (string.Equals(Path.GetFileName(entry), ".git", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (plan.Folders.Count >= MaxImportFiles) throw ImportTooLarge();
+                        plan.Folders.Add(relative);
                         if (depth >= MaxImportDepth) throw new ArgumentException(PompLanguage.Pick("스킬 폴더가 너무 깊어요.", "The skill folder is nested too deeply."));
                         Walk(entry, depth + 1); continue;
                     }
-                    if (string.Equals(entry, file, StringComparison.OrdinalIgnoreCase)) continue;
-                    plan.Others.Add((entry.Substring(folder.Length).TrimStart('\\', '/'), entry));
-                    plan.Bytes += new FileInfo(entry).Length;
-                    if (plan.Files > MaxImportFiles || plan.Bytes > MaxImportBytes)
-                        throw new ArgumentException(PompLanguage.Pick("SKILL.md 폴더가 너무 커요. 파일 " + ToolResourceFiles.Number(MaxImportFiles) + "개, " + (MaxImportBytes >> 20) + " MiB까지 가져올 수 있어요.",
-                            "The SKILL.md folder is too large. Up to " + ToolResourceFiles.Number(MaxImportFiles) + " files and " + (MaxImportBytes >> 20) + " MiB can be imported."));
+                    if (string.Equals(entry, file, PathComparison)) continue;
+                    using var input = new FileStream(entry, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    var size = input.Length;
+                    if (plan.Files >= MaxImportFiles || size > MaxImportBytes - plan.Bytes) throw ImportTooLarge();
+                    var hash = hashResources ? ToolResourceFiles.HashOpen(input, size) ?? throw ImportChanged() : null;
+                    plan.Others.Add((relative, size, hash));
+                    plan.Bytes += size;
                 }
             }
             Walk(folder, 1);
+            plan.Folders.Sort(StringComparer.Ordinal);
+            plan.Others.Sort((a, b) => string.CompareOrdinal(a.Relative, b.Relative));
             return plan;
         }
-        /// <summary>True when the text has a closed frontmatter and a body, so only the frontmatter is beyond POMP's simple reader.</summary>
-        private static bool FrontmatterOnlyUnreadable(string text)
-        {
-            var normalized = text.Replace("\r\n", "\n");
-            var match = Regex.Match(normalized, @"\A---\n([\s\S]*?)\n---(?:\n|$)");
-            return match.Success && normalized.IndexOf('\0') < 0 && normalized.Substring(match.Length).Trim().Length > 0;
-        }
+        private static ArgumentException ImportTooLarge() => new ArgumentException(PompLanguage.Pick("스킬 폴더가 너무 커요.", "The skill folder is too large."));
+        private static InvalidOperationException ImportChanged() => new InvalidOperationException(PompLanguage.Pick("파일이 바뀌었어요. 다시 골라 주세요.", "The skill files changed. Choose the file again."));
+        private static string InvalidFolder() => PompLanguage.Pick("스킬 폴더 이름이 올바르지 않아요.", "Invalid skill folder name.");
         /// <summary>Copies a planned import into <c>&lt;scope&gt;/.pomp/skills/&lt;name&gt;/</c>: a new folder moved into place whole, never over an existing skill.</summary>
         internal string Import(string scope, ImportPlan plan)
         {
             lock (ToolResourceFiles.Gate)
             {
-                RequireRoom(scope);
                 var skills = DirectoryFor(scope);
-                var target = Path.Combine(skills, plan.Name);
-                CheckpointStore.CheckDirectPath(target);
-                if (Directory.Exists(target) || File.Exists(target) || View(new JArray()).Skills.Any(s => s.Source == scope && string.Equals(s.Name, plan.Name, StringComparison.OrdinalIgnoreCase)))
-                    throw new InvalidOperationException(PompLanguage.Pick("이미 같은 이름의 스킬이 있어요: " + plan.Name + ".", "A skill with this name already exists: " + plan.Name + "."));
+                var target = RequireNewFolder(scope, plan.Name);
+                var current = ReadImport(plan.File, false);
+                if (!plan.Skill.SequenceEqual(current.Skill) || !plan.Folders.SequenceEqual(current.Folders)
+                    || plan.Others.Count != current.Others.Count || plan.Others.Where((item, i) => item.Relative != current.Others[i].Relative || item.Size != current.Others[i].Size).Any()) throw ImportChanged();
                 Directory.CreateDirectory(skills);
                 var staging = Path.Combine(skills, ".import-" + Guid.NewGuid().ToString("N"));
                 try
                 {
                     Directory.CreateDirectory(staging);
                     File.WriteAllBytes(Path.Combine(staging, "SKILL.md"), plan.Skill);
-                    foreach (var (relative, full) in plan.Others)
+                    foreach (var folder in plan.Folders)
                     {
-                        ToolResourceFiles.CheckNotLinked(full);
+                        var destination = Path.Combine(staging, folder);
+                        CheckpointStore.CheckDirectPath(destination);
+                        Directory.CreateDirectory(destination);
+                    }
+                    foreach (var (relative, size, hash) in plan.Others)
+                    {
+                        var full = Path.Combine(Path.GetDirectoryName(plan.File)!, relative);
+                        CheckpointStore.CheckDirectPath(full);
+                        using var input = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read);
+                        // Same open handle from hash to copy (no writers on Windows). Never copy enlarged resources.
+                        if (input.Length != size || ToolResourceFiles.HashOpen(input, size) != hash) throw ImportChanged();
+                        input.Position = 0;
                         var destination = Path.Combine(staging, relative);
-                        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                        File.Copy(full, destination, false);
+                        CheckpointStore.CheckDirectPath(destination);
+                        using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                        input.CopyTo(output);
                     }
                     CheckpointStore.CheckDirectPath(target);
                     Directory.Move(staging, target);
@@ -331,18 +396,28 @@ namespace Pomp.Features
         {
             lock (ToolResourceFiles.Gate)
             {
-                RequireRoom(scope);
-                var file = Path.Combine(DirectoryFor(scope), name, "SKILL.md");
+                var file = Path.Combine(RequireNewFolder(scope, name), "SKILL.md");
                 ToolResourceFiles.WriteNew(file, bytes);
                 return file;
             }
         }
         /// <summary>A new skill must show up in the list: refuse when the walk cannot see all of the scope.</summary>
-        private void RequireRoom(string scope)
+        private string RequireNewFolder(string scope, string name)
         {
+            var target = ToolResourceFiles.ExistingFile(DirectoryFor(scope), name, "", InvalidFolder());
+            var duplicate = PompLanguage.Pick("이미 같은 이름의 스킬이나 폴더가 있어요: " + name + ".", "A skill or folder with this name already exists: " + name + ".");
+            if (Directory.Exists(target) || File.Exists(target)) throw new InvalidOperationException(duplicate);
             var scan = ScanScope(scope, _ => { });
             if (scan.Truncated)
                 throw new InvalidOperationException(PompLanguage.Pick(ToolResourceFiles.ScopeName(scope) + " 스킬 폴더 항목이 너무 많아요.", "The " + ToolResourceFiles.ScopeName(scope) + " skills folder has too many entries."));
+            foreach (var found in scan.Files)
+            {
+                // A skill may declare a different name than its directory. Never hide it or create an unreachable duplicate.
+                if (new FileInfo(found.File).Length > MaxBytes) continue;
+                var probe = ToolResourceFiles.Examine(found.File, MaxBytes);
+                if (!probe.Unreadable && TrySkillIdentity(probe.Text, out var declared, out _) && string.Equals(name, declared, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException(duplicate);
+            }
+            return target;
         }
         /// <summary>
         /// The one listed project/user row with this name: resolved from the catalog (a folder may differ from its
@@ -365,13 +440,20 @@ namespace Pomp.Features
             if (row.Unreadable) throw new InvalidOperationException(row.Note);
             return DocumentOf(row.File!, name);
         }
-        /// <summary>A verified skill file (also an installed one, for copying) for the editor; its declared name must still be <paramref name="name"/>.</summary>
+        // Installed package ids and native collision aliases need not equal a file's own frontmatter name.
+        internal static ResourceDocumentPayload ReadOnlyDocument(string file)
+        {
+            var probe = ToolResourceFiles.Examine(file, MaxBytes);
+            if (probe.Unreadable) throw new InvalidOperationException(probe.Problem);
+            return new ResourceDocumentPayload { Content = probe.Text, Hash = probe.Hash! };
+        }
+        /// <summary>A verified skill file for the editor; its declared name must still be <paramref name="name"/>.</summary>
         internal static ResourceDocumentPayload DocumentOf(string file, string name)
         {
             var probe = ToolResourceFiles.Examine(file, MaxBytes);
             if (probe.Unreadable) throw new InvalidOperationException(probe.Problem);
             var parsed = Parse(probe.Text, Path.GetFileName(Path.GetDirectoryName(file)) ?? "");
-            if (parsed.Name != name || parsed.Description.Length == 0) throw new InvalidOperationException(PompLanguage.Pick("스킬 메타데이터가 목록과 맞지 않아요.", "Skill metadata no longer matches the list."));
+            if (parsed.Name != name) throw new InvalidOperationException(PompLanguage.Pick("스킬 메타데이터가 목록과 맞지 않아요.", "Skill metadata no longer matches the list."));
             var document = new ResourceDocumentPayload { Content = probe.Text, Hash = probe.Hash! };
             if (parsed.FormOk) document.Form = new JObject { ["description"] = parsed.Description, ["body"] = parsed.Body };
             return document;
@@ -380,22 +462,23 @@ namespace Pomp.Features
         internal void Update(string scope, string name, string? expectedHash, string? description, string? body, string? content)
         {
             RequireWritableScope(scope);
+            var row = RowOf(scope, name);
+            if (row.Unreadable) throw new InvalidOperationException(row.Note);
             byte[] bytes;
             if (content != null)
             {
                 bytes = ToolResourceFiles.DecodeImport(content, MaxBytes, "스킬 파일", "skill file");
-                var (declaredName, declaredDescription) = Metadata(ToolResourceFiles.Text(bytes), "");
+                var (declaredName, declaredDescription) = Metadata(ToolResourceFiles.Text(bytes), Path.GetFileName(Path.GetDirectoryName(row.File!))!);
                 if (declaredName != name || declaredDescription.Length == 0) throw new ArgumentException(PompLanguage.Pick("프런트매터의 name이나 description이 올바르지 않아요.", "The frontmatter name or description is invalid."));
             }
             else
             {
                 if (description == null || body == null) throw new ArgumentException(PompLanguage.Pick("스킬 설명이나 본문이 비어 있어요.", "The skill description or body is empty."));
-                if (description.Length is < 1 or > 500 || description.Any(char.IsControl)) throw new ArgumentException(PompLanguage.Pick("설명이 올바르지 않아요.", "The description is invalid."));
+                if (string.IsNullOrWhiteSpace(description) || description.Length > 500 || description.Any(char.IsControl)) throw new ArgumentException(PompLanguage.Pick("설명이 올바르지 않아요.", "The description is invalid."));
                 bytes = Encoded(Compose(name, description, body));
+                if (DocumentOf(row.File!, name).Form == null) throw new InvalidOperationException(PompLanguage.Pick("이 스킬은 원문으로 편집해 주세요.", "Edit this skill as text to preserve its metadata and formatting."));
             }
 
-            var row = RowOf(scope, name);
-            if (row.Unreadable) throw new InvalidOperationException(row.Note);
             ToolResourceFiles.Replace(row.File!, bytes, expectedHash, MaxBytes);
         }
         private static void RequireWritableScope(string scope)

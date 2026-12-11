@@ -290,7 +290,7 @@ Host text the page shows says what happened, the current state or a reason.
 
 | type | payload | notes |
 |---|---|---|
-| `host/hello` | `{ version, vsVersion?, locale?, includeEditorContextByDefault, composerPredictions, wordCompletion, showTurnBenchmarks, approvalMode, questionsEnabled, shortcuts }` | First message after `ui/ready`. See "host/hello" below. |
+| `host/hello` | `{ version, vsVersion?, locale?, includeEditorContextByDefault, composerPredictions, wordCompletion, showTurnBenchmarks, showRemainingQuota?, approvalMode, questionsEnabled, shortcuts }` | First message after `ui/ready`. See "host/hello" below. |
 | `host/editorFollow` | `{ live, bookmarks, requestId?, error? }` | Editor follow capability and applied settings. See "Host-internal messages". |
 | `bridge/state` | `{ state, message?, attempt?, nextRetryMs?, reason? }` | Engine connection state. See "bridge/state" below. |
 | `workspace/trustState` | `{ requestId?, root, required, trusted, fingerprint, files: [{ path, kind, detail? }], truncated?, error? }` | Workspace engine configuration needing trust. See "Workspace trust". |
@@ -348,7 +348,7 @@ shows that the answer was cut.
   - the language option changes the effective locale. The option is Tools > Options > Pomp > General > Chat > Language: Automatic / 한국어 / English;
   - the approval mode changes;
   - the shortcuts change;
-  - a Chat option it carries changes (`includeEditorContextByDefault`, `composerPredictions`, `wordCompletion`, `showTurnBenchmarks`).
+  - a Chat option it carries changes (`includeEditorContextByDefault`, `composerPredictions`, `wordCompletion`, `showTurnBenchmarks`, `showRemainingQuota`).
 - Nothing else resets it. The page compares nothing; it applies what it gets.
 - `locale` is `ko-KR`/`en-US` for an explicit choice, else VS's UI culture.
 - `approvalMode` is the applied POMP approval policy: `alwaysAsk` \| `write` \| `yolo`.
@@ -358,6 +358,7 @@ shows that the answer was cut.
   While it is true, the page shows the rest of the word being typed and Tab inserts it. See "Word completion".
 - `showTurnBenchmarks` is Tools > Options > Pomp > General > Chat > Show turn benchmarks (default on).
   False hides performance metrics on all reply bubbles without discarding measurements; timestamps and actions remain visible.
+- `showRemainingQuota` changes only the presentation of account quota graphs. True displays the remaining percentage; false or absent displays the used percentage. Applying it does not fetch usage again or change the underlying limits.
 
 `shortcuts` come from Tools > Options > Pomp > General > Shortcuts.
 
@@ -1483,15 +1484,14 @@ Writing:
 - Native described one-level POMP skills are omitted from the legacy resource injection and list.
 - Deeper or undescribed skills remain in `/resources`.
 - They can be loaded explicitly through `/skill`. The commands are registered as `pomp-resources` and `pomp-skill`.
-- The legacy explicit loader stays available.
+- `/skill NAME` honors the same POMP switches as `/skill:NAME`, including for legacy nested resources. Switching a skill off removes it from the resource announcement as well.
 
 **Host scan limits**
 
 - The host scans POMP skills at depth ≤3.
-- The budget is 2,000 entries per scope. One broken entry does not end the scan of its folder.
+- The guard is 200,000 entries per scope. One broken entry does not end the scan of its folder.
 - Files are at most 32 KiB.
-- Bodies must be nonempty and at most 24,000 characters.
-- The host conservatively accepts single-line `name` and `description` scalars.
+- A body must be nonempty. The structured editor accepts up to 24,000 characters; longer existing skills within the file limit use whole-file editing.
 - Descriptions are at most 500 characters.
 - Complex YAML metadata is diagnosed.
   Such a skill can still appear as engine-only metadata when the engine reports it.
@@ -1568,7 +1568,7 @@ The file stays the source of truth. "Open in VS" is a secondary action.
 - They are refused when the file changed since. Refresh, then retry.
 - Linked/reparse paths are refused.
 - Nothing here runs a model or grants a permission.
-- These commands come only from the page, never from a model tool.
+- These WebView messages come only from the page. Model calls take a separate, permission-gated host-tool route; they never impersonate page commands.
 
 **Size limits**
 
@@ -1752,7 +1752,7 @@ mcp/command: { requestId, action: "refresh"|"save"|"delete"|"enable"|"disable"|"
 - There is no separate hashes map in state.
 - Paths are `<workspace>/.omp/mcp.json` and `<home>/.omp/agent/mcp.json`.
 - A named active profile uses `<home>/.omp/profiles/<profile>/agent/mcp.json`.
-- `--profile` and `--alias`, including their `=value` forms, take precedence over `OMP_PROFILE` and `PI_PROFILE`.
+- An explicit `--profile` (including `--profile=value`) takes precedence over `OMP_PROFILE` and `PI_PROFILE`. `--alias` is not a profile selector.
 - An empty profile or `default` selects the default path.
 - Home is injectable for host self-tests.
 
@@ -1800,15 +1800,21 @@ mcp/command: { requestId, action: "refresh"|"save"|"delete"|"enable"|"disable"|"
 
 **Test**
 
-- `test` verifies that the stock builtin MCP command exists.
+- `test` requires the selected scope, name and current row hash. The host checks the effective configuration, profile and workspace trust before connecting; it also verifies that the stock builtin MCP command exists.
 - It then runs local `/mcp test <name>` without inference.
 - Correlated current-engine `command_output` is captured.
 - Terminal escapes are removed and the output is bounded to 8 KiB UTF-8.
 - The output is returned only in `mcp/reply.output`, never as a chat notice.
 - Stock currently reads only the first whitespace token of the name.
 - Testing a server name containing spaces is therefore refused, so a different server is never tested by accident.
-- A command-level failure or absent output fails the reply.
-- Connection success or failure detail remains the stock test's output.
+- A command-level failure, unknown server, failed connection or absent output fails the reply. Transport errors are summarized without exposing expanded headers or credentials.
+
+### Resource management from ordinary chat
+
+`manage_skills` and `manage_mcp` operate on the same stores as the Tools page. A model call originates on a live engine connection and is bound to its workspace and conversation. Listing metadata is distinct from disclosing a file or changing configuration. Sensitive actions require a one-time host approval, including user-wide writes; a stale hash does not overwrite a newer edit.
+
+- `manage_skills`: list, get, create, import local Markdown or a folder with `SKILL.md`, update, delete, enable, disable, reset. Packaged files are not writable. File changes are rediscovered when the turn ends.
+- `manage_mcp`: list, get a sanitized definition, create, update, delete, enable, disable, test and apply/restart. Stored secrets are not returned to the model. Enter literal credentials in the Tools editor, not chat. Configuring a server does not authorize a connection or grant workspace trust. The actual result of a deferred connection test or restart is reported separately from its acceptance.
 
 ### Skill switches, MCP headers and the POMP catalog
 
@@ -1943,7 +1949,7 @@ catalog/command: { requestId, action: "refresh"|"install", id?, scope?: "project
 
 | type | direction | payload |
 |---|---|---|
-| `commands/state` | host → UI | `{ commands: [{ name, source?, description?, hint?, subcommands?: [{ name, description? }] }], hidden? }` |
+| `commands/state` | host → UI | `{ commands: [{ name, source?, aliases?, description?, hint?, subcommands?: [{ name, description? }] }], hidden? }` |
 
 **The list**
 
@@ -1956,10 +1962,8 @@ catalog/command: { requestId, action: "refresh"|"install", id?, scope?: "project
 - `source` is where the engine got the command from: `builtin`, `extension`, `skill`, `file`, `custom` or `mcp_prompt`.
 - `source` is absent from an older host.
 - The page merges the list with its own commands into the palette: the `/` button and typed `/` completion.
-- The page sends any other `/name` text as a normal `chat/send`; omp runs extension, skill and prompt commands itself.
-- omp (18.12.1) lists only the builtins that run without its terminal UI, and runs those from prompt text: their answer is a
-  `command_output` frame, which the host shows as a `chat/notice` (`format: "pre"`). A terminal-only builtin, such as `/new`, `/resume`,
-  `/login` or `/extensions`, is not listed and would reach the model as plain text, which is why the page handles those jobs itself.
+- POMP sends registered engine actions as `chat/send`; their results come from the registered handler, not the literal slash text.
+- The pinned engine lists only RPC-capable builtins; their text output becomes a `chat/notice` (`format: "pre"`). Builtin `aliases` reserve their spelling from plain skill shortcuts. Known terminal-only actions without a page or registered handler (e.g. `/hotkeys`) are refused before inference.
 
 ### Palette
 
@@ -1971,9 +1975,10 @@ catalog/command: { requestId, action: "refresh"|"install", id?, scope?: "project
 2. POMP's engine commands under plain names, each with a short label, and only when the engine lists the registered name.
 3. The engine's other commands, by name only, with no description and no argument syntax. Left out: `autoresearch` (extension) and
    `init` (file), whose jobs `/goal` and the onboarding skill do, and `annotate` (custom), whose annotation views omp 18.12.1 draws only in
-   its terminal UI (over RPC `ui.custom` returns nothing, so it would do nothing). Typed, they still go to the engine.
+   its terminal UI. A typed `/annotate` for this terminal-only command is refused; the registered `init` and `autoresearch` are callable directly.
 4. The enabled skills, plain names, after a "스킬" / "Skills" heading. The heading is a row of the list, not an option.
 
+- `/usage` requests a fresh usage report and prints the result in the originating chat. It does not open Accounts or send a model prompt. `/accounts` opens account management; `/login` opens the provider sign-in chooser without choosing an identity.
 - `/effort` opens the thinking-level picker, like `/thinking`.
 - `/permissions` opens the permission-mode picker of the composer's chip.
 - `pomp-permissions` stays registered for the host's guard check and keeps its own name.
@@ -1985,7 +1990,7 @@ catalog/command: { requestId, action: "refresh"|"install", id?, scope?: "project
 - The page sends the basket's paths as `attachments` with such a command only, then empties the basket, as for a message.
 - The host puts them after the command's own text under "Work only on these workspace references…".
 - The host keeps a space after the name.
-- Any other command goes without attachments, and the basket stays.
+- Any other command goes without attachments, and the basket stays. A reference cannot fill in a missing required workflow/plan task or resource name.
 
 ### POMP engine commands
 
@@ -2024,12 +2029,14 @@ The palette lists the plain name; the host sends the registered one.
 
 ### Mapping at send
 
-- `chat/send` carries the text exactly as typed; the transcript and its replay show `/workflow ship it`.
+- `chat/send` carries the text exactly as typed; the transcript and its replay show `/workflow ship it`. For a registered action the page also sends `expectedCommand` (its engine name). The host verifies it at dispatch, including after queueing: removal or a changed target is an error, not a model prompt.
+- Registered commands run in the current tab's engine, including on a team tab. They are not delegated as tasks to team members or forwarded to another conversation or running subagent.
 - Only the prompt that goes to the engine is rewritten, by the host (`PompSession.ResolveSlashCommand`), when the text starts with `/name`:
-  - A plain name of the table becomes its registered command.
+  - A plain name of the table becomes its registered command only if that handler is loaded. A file, extension, custom or MCP command with the same plain name takes precedence.
   - A plain skill name becomes `/skill:name` when the engine lists `skill:name` and no real command has that plain name.
     A command always wins.
-  - Anything else is sent untouched: `/skill:name`, a registered name, and unknown names.
+  - Known commands start at column zero on the RPC wire, with an ASCII space before arguments. Leading whitespace, a tab or a line break do not turn a command into an ordinary model request. Line breaks inside arguments are preserved.
+  - Missing public actions, disabled skills, missing `/skill:name` entries, and namespaced commands shadowed by an RPC builtin refuse with a chat warning. Other unknown names, ordinary text and absolute paths keep their existing pass-through behavior.
 
 ### Refusals
 
@@ -2049,7 +2056,7 @@ The palette lists the plain name; the host sends the registered one.
 - A skill the page knows to be switched off (`skills/state` rows with `enabled: false`) is not listed.
   This holds even before the engine's list catches up.
 - A skill whose plain name a real command already has stays reachable as `/skill:<name>`, listed under that name.
-- Names that are not safe to type, because they contain `/`, are listed as `skill:<name>` among the engine's commands.
+- Native aliases and page aliases also reserve their spelling, so a skill called `stear` is listed as `/skill:stear`. Qualified skills such as `/skill:org/name` stay in the skills group. Tools inserts an explicit skill token inside surrounding prose; a short spelling there would be ordinary text.
 
 ## Plan-only turns
 
@@ -2060,7 +2067,7 @@ It is typed; the palette lists it when the engine lists `pomp-plan`.
 
 - The host sends `/pomp-plan <task>`.
 - The extension module `plan-guard.ts` arms its guard and sends the plan prompt.
-- `/plan` without a task shows an inline error in the composer and sends nothing.
+- `/plan` without a task shows a chat warning, preserves the draft, and sends nothing. A same-named user command or skill follows its own argument rules.
 
 **Allowed during that one run**
 
@@ -2405,7 +2412,7 @@ While it runs, omp sends `extension_ui_request`s:
   keys: [{ provider, envVar, savedUtc }],    // saved keys; the key itself never leaves the host
   models?: [{ provider, id, name? }], modelsError?, currentModel?: { provider, id },
   thinkingLevels?: string[], currentThinking?, // get_available_thinking_levels for the current model; session level
-  usage?: { fetchedAt, reports: [UsageReport], error? },
+  usage?: { fetchedAt, revision?, reports: [UsageReport], unreportedProviders?: [providerId], error? },
   usageLoading?: boolean,
   editorModel: { choice: "auto"|"chat"|"model",
                  model?: { provider, id },
@@ -2421,9 +2428,9 @@ ModelShare = { state: "off"|"starting"|"on"|"failed", error, address, port,
   code: { code, expiresUtc } | null, // the one-time connection code while it is valid
   clients: [{ name, createdUtc }] }  // connected PCs (never their tokens)
 
-UsageReport = { provider, account?, plan?,
-  limits: [{ label, window?, resetsAt?,
-             usedFraction?, used?, limit?, unit?,
+UsageReport = { provider, account?, plan?, fetchedAt?,
+  limits: [{ label, window?, resetsAt?, resetLabel?,
+             usedFraction?, used?, limit?, remaining?, unlimited?, retryAfter?, unit?,
              status: "ok"|"warning"|"exhausted"|"unknown",
              shared?, tier?, modelId? }] }
 ```
@@ -2459,10 +2466,15 @@ UsageReport = { provider, account?, plan?,
 **`UsageReport`**
 
 - `account`: an email or account id label.
+- `fetchedAt`: this provider's own observation time, when known. A reset that was already past at observation does not override the provider's measured value.
 - `plan`: the subscription plan when omp names it, e.g. Codex `metadata.planType` `"prolite"`.
 - `window`: e.g. `"5 Hour"`, `"7 Day"`.
 - `resetsAt`: ISO 8601, UTC.
 - `usedFraction`: 0..1, when known.
+- `remaining` is an absolute balance in `unit`, not a fraction. Credit or USD balances may be negative. `unlimited: true` is an explicit provider statement, not the absence of a cap.
+- `resetLabel` distinguishes partial replenishment (`tick`, `regen`) or expiry (`expires`) from a full reset.
+- `retryAfter: true` describes a recorded refusal or an unblocked sibling in the same credential pool. There is no numerical quota: `status` and `resetsAt` describe when a retry is possible.
+- `usage.unreportedProviders` contains provider IDs, not account identities. A missing report is neither a zero balance nor proof that the provider cannot report quota.
 - `shared`, `tier`, `modelId` give the omp scope of a limit:
   - `shared`: shared by every model of the account.
   - `tier`: one model family, e.g. opus, sonnet, fable, spark.
@@ -2491,7 +2503,7 @@ UsageReport = { provider, account?, plan?,
 | `connectSharedModels` | `address`, `code` | Connects to another PC's model sharing and saves it as a model server. |
 | `logout` | `provider` | Signs out of every sign-in omp stored for the provider. |
 | `listModels` | | Saved model servers read again (see below), then `get_available_models` → `models` / `modelsError`. |
-| `refreshModels` | | `listModels`, and every other chat tab drops its list so it is read again when shown (the account tab's refresh). |
+| `refreshModels` | | Refresh signed-in providers and saved servers in the running engine, then read `get_available_models`. Other chat tabs reload the shared catalog on their next listing. |
 | `setModel` | `provider`, `modelId` | `set_model` for the current session. |
 | `listThinking` | | `get_available_thinking_levels` → `thinkingLevels`. |
 | `setThinking` | `level` | `set_thinking_level`; one of `thinkingLevels`. |
@@ -2591,14 +2603,17 @@ UsageReport = { provider, account?, plan?,
 - The answer drops that provider's usage.
 - `restartRecommended` is set as for key changes.
 
-**`listModels`, `listThinking`**
+**`listModels`, `refreshModels`, `listThinking`**
 
-- Need a running engine.
+- Need a running engine. Model lists are bounded by the page's message size, not a fixed row count; `modelsError` reports omitted rows.
+- The model picker's refresh and the account refresh both request live discovery, even without saved servers. Normal opens reuse the list.
+  Sign-in and changes from another tab reuse fresh discovery results. A failed refresh keeps the previous list and reports `modelsError`.
+- Live refresh needs the POMP extension and an idle conversation. It does not start a model turn or switch the selected model.
 
 **`setModel`**
 
 - `session/info` reports the new model.
-- omp remembers it as its default.
+- The choice applies to the current session. It does not overwrite the configured default.
 
 **`setEditorModel`**
 
@@ -2614,7 +2629,7 @@ UsageReport = { provider, account?, plan?,
 **`listUsage`**
 
 - Runs hidden, ≤ 45 s; asks each signed-in provider for its limits.
-- `usageLoading` is set while it runs.
+- `usageLoading` is set while it runs. Its command acknowledgement can still contain the previous report. `usage.revision` advances when a lookup finishes (including on error), even when the provider returns the same `fetchedAt`.
 - The page asks for it when the account panel opens, at most once a minute, and on its refresh button.
 
 **After a credential change**

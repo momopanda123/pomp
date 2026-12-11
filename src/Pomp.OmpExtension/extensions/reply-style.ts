@@ -9,10 +9,7 @@
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { isPompHost, readVsState } from "../lib/vs-state.ts";
+import { isPompHost } from "../lib/vs-state.ts";
 
 /** A built-in skill that is a rule for every reply: the heading its instructions go under, and when they apply. */
 export interface StyleSkill {
@@ -26,37 +23,40 @@ export const STYLE_SKILLS: readonly StyleSkill[] = [
 	{ name: "fluent-korean", marker: "## Fluent Korean (pomp)", when: "Follow it whenever you write Korean." },
 ];
 const MAX_BYTES = 32768;
-const BUILTIN = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "catalog", "skills");
 
 /** True when the engine lists the skill in the system prompt's `<skills>` block (a switched-off skill is not listed). */
 export function styleSkillListed(systemPrompt: readonly string[], name: string): boolean {
-	const line = new RegExp(`^- ${name}: `, "m");
-	return systemPrompt.some(part => typeof part === "string" && part.includes("<skills>") && line.test(part));
+	return systemPrompt.some(part => {
+		for (const block of part.matchAll(/^<skills>\r?$\n([\s\S]*?)^<\/skills>\r?$/gm)) {
+			if (block[1].split(/\r?\n/).some(line => line.startsWith(`- ${name}: `) || line === `<skill name="${name}">`)) return true;
+		}
+		return false;
+	});
 }
 
 /** The skill's instructions without the frontmatter, or "" when no readable file is found. */
-export function styleInstructions(name: string, root: string, home = os.homedir()): string {
-	for (const file of [path.join(root, ".pomp", "skills", name, "SKILL.md"), path.join(home, ".pomp", "skills", name, "SKILL.md"), path.join(BUILTIN, name, "SKILL.md")]) {
-		try {
-			const stat = fs.lstatSync(file);
-			if (!stat.isFile() || stat.size > MAX_BYTES) continue;
-			const text = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
-			const body = text.replace(/^---\n[\s\S]*?\n---(?:\n|$)/, "").trim();
-			if (body) return body;
-		} catch {
-			// Missing or unreadable: try the next one.
-		}
+function styleInstructions(file: string): string {
+	try {
+		const stat = fs.lstatSync(file);
+		if (!stat.isFile() || stat.size > MAX_BYTES) return "";
+		return fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/^---\n[\s\S]*?\n---(?:\n|$)/, "").trim();
+	} catch {
+		return "";
 	}
-	return "";
 }
 
 /** The system prompt with the instructions of every style skill that is on, each under its own heading, after everything else. */
-export function withStyles(systemPrompt: readonly string[], root: string, home = os.homedir()): string[] {
-	const others = systemPrompt.filter(part => !(typeof part === "string" && STYLE_SKILLS.some(skill => part.startsWith(skill.marker))));
-	const next = [...others];
+function withStyles(systemPrompt: readonly string[], pi: ExtensionAPI, subagent: boolean): string[] {
+	const base = systemPrompt.filter(part => !STYLE_SKILLS.some(skill => part.startsWith(skill.marker + "\n")));
+	if (subagent) return base;
+	const next = [...base];
+	const commands = pi.getCommands();
 	for (const skill of STYLE_SKILLS) {
-		const body = styleSkillListed(others, skill.name) ? styleInstructions(skill.name, root, home) : "";
-		if (body) next.push(`${skill.marker}\nThe user switched this style on in Tools > Skills (\`${skill.name}\`). ${skill.when}\n\n${body}`);
+		if (!styleSkillListed(base, skill.name)) continue;
+		const command = commands.find(c => c.source === "skill" && c.name === `skill:${skill.name}`);
+		// Slash commands can be disabled independently. Never substitute a guessed file for the engine's winner.
+		const body = command?.path ? styleInstructions(command.path) : "";
+		next.push(`${skill.marker}\n${skill.when}\n\n${body || `Read skill://${skill.name} for its instructions.`}`);
 	}
 	return next;
 }
@@ -65,8 +65,7 @@ export default function replyStyle(pi: ExtensionAPI): void {
 	if (!isPompHost()) return;
 	pi.on("before_agent_start", (event, ctx) => {
 		try {
-			if (ctx?.agent?.kind === "sub") return undefined;
-			const next = withStyles(event.systemPrompt, readVsState()?.solutionRoot ?? ctx.cwd);
+			const next = withStyles(event.systemPrompt, pi, ctx.agent?.kind === "sub");
 			if (next.length === event.systemPrompt.length && next.every((part, index) => part === event.systemPrompt[index])) return undefined;
 			return { systemPrompt: next };
 		} catch {

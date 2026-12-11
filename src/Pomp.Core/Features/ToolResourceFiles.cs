@@ -193,8 +193,7 @@ namespace Pomp.Features
         /// </summary>
         internal static string ExistingFile(string folder, string name, string extension, string invalid)
         {
-            if (string.IsNullOrEmpty(name) || name == "." || name == ".." || name.Length + extension.Length > 255 || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || Array.IndexOf(Devices, name.Split('.')[0].TrimEnd(' ').ToUpperInvariant()) >= 0)
-                throw new ArgumentException(invalid);
+            ValidateFileName(name, extension, invalid);
             string directory, file;
             try
             {
@@ -206,6 +205,11 @@ namespace Pomp.Features
                 throw new ArgumentException(invalid);
             CheckpointStore.CheckDirectPath(file);
             return file;
+        }
+        internal static void ValidateFileName(string name, string extension, string invalid)
+        {
+            if (string.IsNullOrEmpty(name) || name == "." || name == ".." || name.Length + extension.Length > 255 || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || Array.IndexOf(Devices, name.Split('.')[0].TrimEnd(' ').ToUpperInvariant()) >= 0)
+                throw new ArgumentException(invalid);
         }
         internal static string Text(byte[] bytes) => new UTF8Encoding(false, true).GetString(bytes).TrimStart('﻿');
         internal static string Hash(byte[] bytes) { using var sha = SHA256.Create(); return Hex(sha.ComputeHash(bytes)); }
@@ -222,7 +226,7 @@ namespace Pomp.Features
         internal static string? HashOpen(Stream stream, long cap)
         {
             if (stream.Length > cap) return null;
-            using var sha = SHA256.Create(); var buffer = new byte[81920]; long total = 0; int count;
+            using var sha = SHA256.Create(); var buffer = new byte[(int)Math.Max(1, Math.Min(stream.Length, 81920))]; long total = 0; int count;
             while ((count = stream.Read(buffer, 0, buffer.Length)) > 0)
             {
                 total += count; if (total > cap) return null;

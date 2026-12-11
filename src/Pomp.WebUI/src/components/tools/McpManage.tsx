@@ -1,18 +1,18 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { toolsTranslate, type ToolsTranslate } from '../../i18n/toolsStrings';
 import { MASKED_ENV, type McpServer, type ResourceScope } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';
 import { Icon } from '../Icon';
 import { Badge, Cell, DataTable, Field, FormActions, IconButton, Pager, Row, Segmented, Switch, usePaged } from '../ui';
 import { ChoiceField, ConfirmDelete, InPageDialog, ScopeChoice } from './InPageDialog';
-import { HEADER_NAME, headerValueValid, MCP_IMPORT_MAX_CHARS, parseMcpImport } from './mcpImport';
+import { argsValid, commandValid, envNameValid, envValueValid, HEADER_NAME, headerValueValid, MCP_IMPORT_MAX_BYTES, parseMcpImport, serverNameValid, urlValid } from './mcpImport';
 
 /** One environment variable or header in the editor: a stored value shows as the mask and keeps its stored value unless the field is changed. */
-interface PairRow { id: number; name: string; value: string }
+interface PairRow { id: number; name: string; value: string; storedName?: string }
 interface Editor { original?: McpServer; name: string; scope: ResourceScope; type: McpServer['type']; command: string; args: string; env: PairRow[]; headers: PairRow[]; url: string; enabled: boolean }
-const masked = (values?: Record<string, string>): PairRow[] => Object.keys(values ?? {}).map((name, id) => ({ id, name, value: MASKED_ENV }));
+const masked = (values?: Record<string, string>): PairRow[] => Object.keys(values ?? {}).map((name, id) => ({ id, name, storedName: name, value: MASKED_ENV }));
 function editorFor(server?: McpServer): Editor {
-  return { original: server, name: server?.name ?? '', scope: server?.scope ?? 'project', type: server?.type ?? 'stdio', command: server?.command ?? '', args: server?.args?.join('\n') ?? '',
+  return { original: server, name: server?.name ?? '', scope: server?.scope ?? 'project', type: server?.type ?? 'stdio', command: server?.command ?? '', args: JSON.stringify(server?.args ?? []),
     env: masked(server?.env), headers: masked(server?.headers), url: server?.url ?? '', enabled: server?.enabled ?? true };
 }
 
@@ -42,21 +42,29 @@ export function useMcpManager({ controller, locale, disabled, busy, onCreated, o
     if (!editor || locked) return;
     const name = editor.name.trim(); const names = editor.env.map(row => row.name.trim()); const headerNames = editor.headers.map(row => row.name.trim());
     const stdio = editor.type === 'stdio';
-    let validUrl = false;
-    try { const url = new URL(editor.url); validUrl = ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password; } catch { /* validation below */ }
-    // eslint-disable-next-line no-control-regex
-    if (!name || /[\x00-\x1f]/.test(name) || names.some(key => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) || new Set(names).size !== names.length || (stdio ? !editor.command.trim() : !validUrl) ||
-      (!stdio && (headerNames.some(key => !HEADER_NAME.test(key)) || new Set(headerNames.map(key => key.toLowerCase())).size !== headerNames.length || editor.headers.some(row => !headerValueValid(row.value))))) {
+    let args: unknown;
+    if (stdio) {
+      try { args = JSON.parse(editor.args || '[]'); } catch { /* reported below */ }
+      if (!argsValid(args)) { setValidation(t('mcp.invalidArgs')); return; }
+    }
+    if (!serverNameValid(name)) { setValidation(t('mcp.invalidName')); return; }
+    if (!editor.original && controller.mcp.servers.some(s => s.name === name && s.scope === editor.scope)) { setValidation(t('mcp.nameTaken')); return; }
+    const pairs = stdio ? editor.env : editor.headers;
+    if (pairs.some(row => row.value === MASKED_ENV && (stdio ? row.storedName !== row.name.trim() : row.storedName?.toLowerCase() !== row.name.trim().toLowerCase()))) { setValidation(t('mcp.maskRename')); return; }
+    if (pairs.length > 100 || (stdio ? !commandValid(editor.command) || names.some(key => !envNameValid(key)) || new Set(names.map(name => name.toUpperCase())).size !== names.length || editor.env.some(row => !envValueValid(row.value))
+      : !urlValid(editor.url) || headerNames.some(key => !HEADER_NAME.test(key)) || new Set(headerNames.map(key => key.toLowerCase())).size !== headerNames.length || editor.headers.some(row => !headerValueValid(row.value)))) {
       setValidation(t('mcp.invalid')); return;
+    }
+    if (!stdio && editor.headers.some(row => row.value === MASKED_ENV) && (!urlValid(editor.original?.url) || new URL(editor.url).origin !== new URL(editor.original.url).origin)) {
+      setValidation(t('mcp.maskOrigin')); return;
     }
     setValidation('');
     const server: McpServer = { name, scope: editor.scope, type: editor.type, enabled: editor.enabled,
-      env: Object.fromEntries(editor.env.map(row => [row.name.trim(), row.value])),
-      ...(stdio ? { command: editor.command.trim(), args: editor.args.split(/\r?\n/).filter(arg => arg.length > 0) } : { url: editor.url.trim() }),
-      // No headers key when there are none: the host then drops a header block the server had before.
+      ...(stdio ? { command: editor.command, args: args as string[], env: Object.fromEntries(editor.env.map(row => [row.name.trim(), row.value])) }
+        : { url: editor.url, ...(editor.original && editor.original.type !== 'stdio' ? { env: editor.original.env, args: editor.original.args } : {}) }),
       ...(!stdio && editor.headers.length ? { headers: Object.fromEntries(editor.headers.map(row => [row.name.trim(), row.value])) } : {}) };
     const reply = await controller.command('mcp', { action: 'save', scope: server.scope, name, server, expectedHash: editor.original?.hash });
-    if (reply.ok) { if (!editor.original) onCreated(); setEditor(undefined); }
+    if (reply.ok) { if (!editor.original) onCreated(); setEditor(undefined); } else setValidation(reply.error ?? t('tools.failed'));
   }
   async function remove() {
     if (locked || !deleting?.hash) return;
@@ -66,14 +74,18 @@ export function useMcpManager({ controller, locale, disabled, busy, onCreated, o
   // Pasted configurations go through the same per-server save as the editor (no new host command, never an overwrite).
   const [importing, setImporting] = useState<{ text: string; scope: ResourceScope }>(); const [importRunning, setImportRunning] = useState(false);
   const [imported, setImported] = useState<{ done: number; failures: string[] }>();
-  const entries = importing ? parseMcpImport(importing.text, importing.scope, controller.mcp.servers) : null;
+  const stopped = useRef(false);
+  useEffect(() => () => { stopped.current = true; }, []);
+  const entries = useMemo(() => importing ? parseMcpImport(importing.text, importing.scope, controller.mcp.servers) : null, [importing, controller.mcp.servers]);
   const previewPage = usePaged(entries ?? [], importing?.text ?? '');
   const ready = entries?.filter(entry => entry.server && !entry.error) ?? [];
   async function runImport() {
     if (!importing || locked || importRunning || !ready.length) return;
-    setImportRunning(true); let done = 0; const failures: string[] = [];
+    stopped.current = false;
+    setImportRunning(true); let done = imported?.done ?? 0; const failures: string[] = [];
     try {
       for (const entry of ready) {
+        if (stopped.current) break;
         const reply = await controller.command('mcp', { action: 'save', scope: entry.server!.scope, name: entry.server!.name, server: entry.server! });
         if (reply.ok) done++; else failures.push(t('mcp.importFailed', { name: entry.server!.name, error: reply.error ?? '' }));
       }
@@ -86,8 +98,9 @@ export function useMcpManager({ controller, locale, disabled, busy, onCreated, o
   const dialogs = <>
     {importing && <InPageDialog title={t('mcp.importTitle')} testId="mcp-import-dialog" fallback="mcp" onClose={() => { if (!importRunning) setImporting(undefined); }} pending={pending || importRunning}>
       <div className="ui-form tools-form"><fieldset disabled={locked || importRunning}>
-        <ChoiceField label={t('skills.scope')}><ScopeChoice t={t} label={t('skills.scope')} testId="mcp-import-scope" value={importing.scope} onChange={scope => setImporting({ ...importing, scope })} /></ChoiceField>
-        <Field label={t('mcp.importPaste')}>{id => <textarea id={id} className="tools-mono" data-testid="mcp-import-text" rows={8} spellCheck={false} maxLength={MCP_IMPORT_MAX_CHARS} value={importing.text} onChange={event => setImporting({ ...importing, text: event.target.value })} />}</Field>
+        <ChoiceField label={t('skills.scope')}><ScopeChoice t={t} label={t('skills.scope')} testId="mcp-import-scope" value={importing.scope} onChange={scope => { setImported(undefined); setImporting({ ...importing, scope }); }} /></ChoiceField>
+        <Field label={t('mcp.importPaste')}>{id => <textarea id={id} className="tools-mono" data-testid="mcp-import-text" rows={8} spellCheck={false} maxLength={MCP_IMPORT_MAX_BYTES + 1} value={importing.text} onChange={event => { setImported(undefined); setImporting({ ...importing, text: event.target.value }); }} />}</Field>
+        <p className="ui-muted">{t('mcp.importHint')}</p>
       </fieldset>
         {importing.text.trim() && !entries && <p role="alert" className="ui-err" data-testid="mcp-import-unreadable">{t('mcp.importUnreadable')}</p>}
         {entries && <DataTable className="tools-import-preview" columns="minmax(0, 1fr) auto minmax(0, max-content)" label={t('mcp.importTitle')} testId="mcp-import-preview" head={[t('tcol.name'), t('tcol.transport'), t('tcol.state')]}>{previewPage.slice.map(entry => <Row key={entry.name}>
@@ -96,12 +109,13 @@ export function useMcpManager({ controller, locale, disabled, busy, onCreated, o
             {[...Object.keys(entry.server?.env ?? {}), ...Object.keys(entry.server?.headers ?? {})].length > 0 && <span className="ui-sub ui-mono">{[...Object.keys(entry.server?.env ?? {}), ...Object.keys(entry.server?.headers ?? {})].join(', ')}: {MASKED_ENV}</span>}</Cell>
           <Cell>{entry.server && <Badge>{entry.server.type}</Badge>}</Cell>
           <Cell title={entry.error === 'fields' ? (entry.fields ?? []).join(', ') : undefined}>{entry.error
-            ? <Badge tone={entry.error === 'exists' ? 'warn' : 'error'}>{entry.error === 'exists' ? t('mcp.importExists') : entry.error === 'fields' ? t('mcp.importFields', { fields: (entry.fields ?? []).join(', ') }) : t('mcp.importInvalid')}</Badge>
+            ? <Badge tone={entry.error === 'exists' ? 'warn' : 'error'}>{entry.error === 'exists' ? t('mcp.importExists') : entry.error === 'variable' ? t('mcp.importVariable') : entry.error === 'fields' ? t('mcp.importFields', { fields: (entry.fields ?? []).join(', ') }) : t('mcp.importInvalid')}</Badge>
             : <Badge tone="ok">{t('mcp.importReady')}</Badge>}</Cell>
         </Row>)}</DataTable>}
         {entries && <Pager paged={previewPage} testId="mcp-import-pager" />}
-        {imported && imported.failures.map((failure, index) => <p role="alert" className="ui-err" key={index}>{failure}</p>)}
-        <FormActions><button type="button" className="btn" disabled={importRunning} onClick={() => setImporting(undefined)}>{t('tools.cancel')}</button>
+        {imported && <p role="status">{t('mcp.importDone', { count: imported.done })}</p>}
+        {imported?.failures.map((failure, index) => <p role="alert" className="ui-err" key={index}>{failure}</p>)}
+        <FormActions><button type="button" className="btn" data-testid="mcp-import-cancel" onClick={() => { if (importRunning) stopped.current = true; else setImporting(undefined); }}>{t(importRunning ? 'mcp.importStop' : 'tools.cancel')}</button>
           <button type="button" className="btn primary" data-testid="mcp-import-run" disabled={locked || importRunning || !ready.length} onClick={() => { void runImport(); }}>{t('mcp.importRun', { count: ready.length })}</button></FormActions>
       </div>
     </InPageDialog>}
@@ -123,13 +137,13 @@ export function useMcpManager({ controller, locale, disabled, busy, onCreated, o
           <Field label={t('mcp.url')}>{id => <input id={id} className="tools-mono" type="url" value={editor.url} spellCheck={false} data-testid="mcp-url" onChange={event => update({ url: event.target.value })} />}</Field>
           <PairEditor kind="header" title={t('mcp.headers')} rows={editor.headers} labels={{ name: t('mcp.headerName'), value: t('mcp.headerValue'), add: t('mcp.headerAdd'), remove: t('mcp.headerRemove') }} onChange={headers => update({ headers })} />
         </>}
-        <PairEditor kind="env" title={t('mcp.env')} rows={editor.env} labels={{ name: t('mcp.envName'), value: t('mcp.envValue'), add: t('mcp.envAdd'), remove: t('mcp.envRemove') }} onChange={env => update({ env })} />
+        {stdio && <PairEditor kind="env" title={t('mcp.env')} rows={editor.env} labels={{ name: t('mcp.envName'), value: t('mcp.envValue'), add: t('mcp.envAdd'), remove: t('mcp.envRemove') }} onChange={env => update({ env })} />}
       </fieldset>
         {validation && <p role="alert" className="ui-err" data-testid="mcp-validation">{validation}</p>}
         <FormActions><button type="button" className="btn" disabled={pending} onClick={() => setEditor(undefined)}>{t('tools.cancel')}</button><button type="submit" className="btn primary" data-testid="mcp-save" disabled={locked}>{t('tools.save')}</button></FormActions>
       </form>
     </InPageDialog>}
-    {deleting && <ConfirmDelete t={t} testId="mcp-delete-confirm" yesTestId="mcp-delete-yes" fallback="mcp" question={t('mcp.deleteQuestion', { name: deleting.name })} locked={locked} pending={pending} onCancel={() => setDeleting(undefined)} onConfirm={() => { void remove(); }} />}
+    {deleting && <ConfirmDelete t={t} testId="mcp-delete-confirm" yesTestId="mcp-delete-yes" fallback="mcp" question={t('mcp.deleteQuestion', { name: deleting.name, scope: t(`skills.source.${deleting.scope}`) })} locked={locked} pending={pending} onCancel={() => setDeleting(undefined)} onConfirm={() => { void remove(); }} />}
   </>;
   const notices = imported && !importing ? <p className="ui-note" role="status" data-testid="mcp-import-done">{t('mcp.importDone', { count: imported.done })}</p> : null;
   const output = <>
@@ -142,12 +156,12 @@ export function useMcpManager({ controller, locale, disabled, busy, onCreated, o
       <pre tabIndex={0} className="tools-test-output" data-testid="mcp-test-output">{testResult.output}</pre></section>}
   </>;
   return {
-    t, locked, dialogs, editing: !!editor || !!importing || !!deleting, notices, output,
+    t, locked: locked || !!editor || !!importing || !!deleting, dialogs, editing: !!editor || !!importing || !!deleting, notices, output,
     startAdd() { setValidation(''); setEditor(editorFor()); },
     startImport() { setImported(undefined); setImporting({ text: '', scope: 'project' }); },
     edit(server) { setValidation(''); setEditor(editorFor(server)); }, remove: setDeleting,
-    toggle(server) { onControl(`mcp-toggle-${server.name}`); void controller.command('mcp', { action: server.enabled ? 'disable' : 'enable', scope: server.scope, name: server.name, expectedHash: server.hash }); },
-    test(server) { void controller.command('mcp', { action: 'test', scope: server.scope, name: server.name }); },
+    toggle(server) { onControl(`[data-scope="${server.scope}"] [data-testid="mcp-toggle-${CSS.escape(server.name)}"]`); void controller.command('mcp', { action: server.enabled ? 'disable' : 'enable', scope: server.scope, name: server.name, expectedHash: server.hash }); },
+    test(server) { void controller.command('mcp', { action: 'test', scope: server.scope, name: server.name, expectedHash: server.hash }); },
   };
 }
 

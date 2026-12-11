@@ -46,5 +46,5 @@ The chain: a module offers one interface; depth judges that interface; the seam 
 
 ## Companion pages
 
-- `skill://codebase-design/deepening` — folding a cluster of thin modules into one, steered by their dependency kinds. Open when a restructuring is planned.
-- `skill://codebase-design/design-twice` — weighing several sharply different interface designs via parallel subagents. Open when alternatives are wanted for a chosen candidate.
+- `skill://codebase-design/deepening.md` — folding a cluster of thin modules into one, steered by their dependency kinds. Open when a restructuring is planned.
+- `skill://codebase-design/design-twice.md` — weighing several sharply different interface designs via parallel subagents. Open when alternatives are wanted for a chosen candidate.

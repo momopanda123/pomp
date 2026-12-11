@@ -21,7 +21,7 @@ Skill ids below are catalog ids; this skill works when they are absent — apply
 2. Find elements as users do: role, label, or visible text leads; a dedicated test-id attribute backs it up; deep CSS chains and generated class names never. User-like locators weather redesigns and double as accessibility probes (see `skill://accessibility`).
 3. Encapsulate each page or component in a compact object offering intent-level actions (search for, submit order) with locators in one spot; the tests then read as stories holding the assertions.
 4. Wait for states, not seconds: trust auto-waiting and retrying assertions; await a concrete response or element state where the UI hinges on a network call. Fixed sleeps are out, and so is waiting on network idle — pages poll and stream forever.
-5. Isolate: every test provisions or resets its own data — API or database setup (see `skill://api-design`) beats click-through scaffolding — leans on no sibling, and tidies up. Share one saved login session instead of signing in per test.
+5. Isolate: every test provisions or resets its own data — API or database setup (see `skill://api-design`) beats click-through scaffolding — leans on no sibling, and tidies up. Reuse disposable sandbox login state only where account-level writes cannot collide; otherwise isolate accounts per worker or test. Keep saved authentication state out of version control and reports.
 6. Record by default: a trace at the first retry, a screenshot at failure, video kept for failures only. Artefacts land in an ignored output folder.
 7. Anything touching production stays reversible; test accounts, sandboxes, and feature switches only. Money-moving flows await their confirming response patiently and never run against production.
 

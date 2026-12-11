@@ -2,7 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, u
 import { roleTitle } from './bundledDescriptions';
 import { engineAbortText } from './engineAbortText';
 import { emptyComposer } from './composerState';
-import { Composer } from './components/Composer';
+import { withChatUsage } from './chatUsage';
+import { USAGE_REPLY_TIMEOUT_MS } from './usage';
+import { Composer, type AppCommand } from './components/Composer';
 import type { ComposerInputElement } from './components/AttachmentInputElement';
 import { ConnectionBanner } from './components/ConnectionBanner';
 import { EngineNotice } from './components/EngineNotice';
@@ -13,7 +15,7 @@ import { RelayApprovals } from './components/RelayApprovals';
 import { BubbleActionsContext, canActOnBubble } from './components/BubbleFooter';
 import { SessionHistory } from './components/SessionHistory';
 import { SessionHeader } from './components/SessionHeader';
-import { PartnerPicker, type TabSwitch } from './components/PartnerPicker';
+import { PartnerPicker, type OpenPartnerTab, type TabSwitch } from './components/PartnerPicker';
 import { ChatQueue } from './components/ChatQueue';
 import { LiveAgentProgress } from './components/LiveAgentProgress';
 import { BtwPanel } from './components/BtwPanel';
@@ -27,9 +29,9 @@ import { toolsTarget, type ToolsView } from './toolsViews';
 import { newId } from './format';
 import { useGoalCard } from './goalCard';
 import type { ConversationPartner, ConversationPlan } from './conversationProtocol';
-import { useEscapeToComposer, useFileDrops, useGlobalErrorLogging, useHostFocusRedirect, useHostPump } from './hooks';
+import { RemainingQuotaContext, useEscapeToComposer, useFileDrops, useGlobalErrorLogging, useHostFocusRedirect, useHostPump } from './hooks';
 import { I18nContext, LocaleContext, makeTranslate, type MessageKey } from './i18n';
-import { dialogResponseRejection, permissionResponseRejection, promptRejection, type SendResult } from './limits';
+import { dialogResponseRejection, MAX_BTW_CHARS, MAX_GOAL_CHARS, permissionResponseRejection, promptRejection, type SendResult } from './limits';
 import { send, type MessageAction, type MessageTarget, type PermissionDecision, type SendTarget, type WorkspaceFile } from './protocol';
 import { matchesShortcut, normalizeShortcuts, vsKeyChord } from './shortcuts';
 import { sameRoot } from './knowledge';
@@ -37,7 +39,7 @@ import { KnowledgeProvider } from './knowledgeState';
 import { sessionLabel, useSessionHistory } from './sessionHistory';
 import { isSetupRequired } from './setup';
 import { useSetupCommands } from './setupCommands';
-import type { BuiltinCommand } from './slashCommands';
+import { expectedEngineCommand } from './slashCommands';
 import { btwTurns, defaultTabShown, editorSession, initialState, isBusy, reducer, type AppState, type RequestOutcome, type TurnErrorItem } from './state';
 import { useWorkAttention } from './workAttention';
 import { useTabBadges } from './tabBadges';
@@ -58,7 +60,7 @@ const ACTIVITY_LABELS = { review: 'work.view.review', codeReview: 'work.view.cod
 export function App() {
   const [state, dispatch] = useReducer(reducer, initialState);
   const inputRef = useRef<ComposerInputElement>(null);
-  const [tab, setTab] = useState<ShellTab>('chat');
+  const [tab, setTab] = useState<ShellTab | 'login'>('chat');
   const [workView, setWorkView] = useState<RequestedWorkView>('review');
   const [toolsView, setToolsView] = useState<ToolsView>('conversation');
   const [agentsView, setAgentsView] = useState<AgentsView>('roles');
@@ -83,10 +85,8 @@ export function App() {
   const [insertSkill, setInsertSkill] = useState<{ name: string; seq: number }>();
   const [insertText, setInsertText] = useState<{ text: string; seq: number }>();
   const [basketRequest] = useState(0);
-  /** The /computer command: the composer's screen & input control button switches computer use (each revision once). */
-  const [computerRequest, setComputerRequest] = useState<{ revision: number }>();
   /** Agents tab "Message" on a role or team and `/agent name`: open (or switch to) that agent's or team's tab, its own conversation. */
-  const [partnerRequest, setPartnerRequest] = useState<{ partner: ConversationPartner; seq: number }>();
+  const openPartnerTab = useRef<OpenPartnerTab | null>(null);
   const translate = useMemo(() => makeTranslate(state.locale), [state.locale]);
   // One setup-command controller for the Accounts, Remote and Agents pages: an answer that arrives while its page is off screen is kept.
   const setupCmd = useSetupCommands(state.setupReplies, translate);
@@ -163,6 +163,20 @@ export function App() {
   const knownPreview = previewId && (previewRow || roster?.main === previewId) ? previewId : undefined;
   const snapshot = knownPreview ? state.warmTabs?.get(knownPreview) : undefined;
   const shownId = preview ? knownPreview : sessionId;
+  const historyItems = preview ? snapshot?.items ?? initialState.items : state.items;
+  const usageEntry = shownId ? state.chatUsage?.entries.get(shownId) : undefined;
+  const transcriptItems = useMemo(() => withChatUsage(historyItems, usageEntry), [historyItems, usageEntry]);
+  const usageRequest = state.chatUsage?.pending;
+  const usageRequestId = usageRequest?.id, postUsage = usageRequest?.post;
+  useEffect(() => {
+    if (!usageRequestId) return;
+    if (postUsage && !send('setup/command', { action: 'listUsage', requestId: usageRequestId })) {
+      dispatch({ type: 'chatUsageFailed', id: usageRequestId, reason: 'error.hostUnavailable' });
+      return;
+    }
+    const timer = window.setTimeout(() => dispatch({ type: 'chatUsageFailed', id: usageRequestId, reason: 'slash.usageTimedOut' }), USAGE_REPLY_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [usageRequestId, postUsage]);
   const shownPartner = preview ? previewRow?.partner : roster?.sessionId === sessionId ? roster?.partner : roster?.tabs.find(row => row.sessionId === sessionId)?.partner;
   const switchingDraft = preview ? { sessionId: knownPreview, draft: knownPreview === state.composerTab ? state.composer
     : knownPreview && Object.hasOwn(state.drafts, knownPreview) ? state.drafts[knownPreview]! : emptyComposer } : undefined;
@@ -185,19 +199,22 @@ export function App() {
     return canSwitchTab() && postTab(command);
   }
   const pendingPartnerFocus = useRef<ConversationPartner | undefined>(undefined);
-  const openPartner = useCallback((target: SendTarget) => {
+  const openPartner = useCallback((target: SendTarget, defer = true): SendResult => {
     if (target.kind !== 'instance') {
       const partner: ConversationPartner = target.kind === 'main' ? { kind: 'main' } : { kind: target.kind, id: target.id };
+      if (!defer && pendingSwitch.current) return { ok: false, reason: 'busy' };
+      const result: SendResult = openPartnerTab.current?.(partner, defer) ?? { ok: false, reason: 'busy' };
+      if (!result.ok) return result;
       pendingPartnerFocus.current = partner;
-      setPartnerRequest(previous => ({ partner, seq: (previous?.seq ?? 0) + 1 }));
     }
     // A running member of this conversation is a one-message target here.
     else if (!pendingSwitch.current && !latest.current.warmReplaySessionId) dispatch({ type: 'selectTarget', target });
     setTab('chat'); setListOpen(false);
     if (target.kind === 'instance') window.requestAnimationFrame(() => inputRef.current?.focus());
+    return { ok: true };
   }, []);
   const latest = useRef(state); latest.current = state;
-  const activeTab = setupRequired && !availableWhileRequired(tab) ? 'accounts' : tab;
+  const activeTab = tab === 'login' || (setupRequired && !availableWhileRequired(tab)) ? 'accounts' : tab;
   // Approvals and questions of this conversation, and of the tabs in the background (a message sent to another tab can end up waiting there).
   const backgroundWaiting = !state.tabs || !sameRoot(state.tabs.root, workspaceKey) ? 0
     : state.tabs.tabs.filter(item => item.waiting && item.sessionId !== sessionId).length + (state.tabs.mainWaiting && state.tabs.main !== sessionId && state.tabs.sessionId !== state.tabs.main ? 1 : 0);
@@ -250,14 +267,24 @@ export function App() {
   const sendMessage = useCallback((text: string, attachments: WorkspaceFile[] = [], clearDraft = false, target?: SendTarget | null | 'local', preserveDraftTarget = false, includeEditorContext?: boolean, requestFiles: WorkspaceFile[] = [], editorOwner?: string): SendResult => {
     const current = latest.current;
     if (requestFiles.length && !text.trim()) return { ok: false, reason: 'notified' };
+    // Check the actual outgoing text, not just the outer command: /agent, /team and /steer unwrap their message first.
+    if (requestFiles.length && text.trimStart().startsWith('/')) {
+      dispatch({ type: 'localNotice', level: 'warning', message: makeTranslate(current.locale)('composer.filesCommand') });
+      return { ok: false, reason: 'notified' };
+    }
     const destination = target === undefined ? current.selectedTarget : target === 'local' ? undefined : target ?? undefined;
+    const expectedCommand = expectedEngineCommand(text, current.commands.commands);
+    if (expectedCommand && destination) {
+      dispatch({ type: 'localNotice', level: 'warning', message: makeTranslate(current.locale)('slash.remoteTarget') });
+      return { ok: false, reason: 'notified' };
+    }
     const queued = current.phase === 'running' || current.session?.isStreaming === true;
     if (pendingSwitch.current || current.warmReplaySessionId || (!queued && sending.current) || queueSubmitting.current || current.replaying || current.phase === 'sending' || current.pendingNewSession !== undefined || current.permissions.length > 0 || current.dialogs.length > 0) return { ok: false, reason: 'busy' };
     if (current.bridge.state !== 'running') return { ok: false, reason: 'hostUnavailable' };
     if (current.session?.recoveryStatus === 'restoring' || current.session?.recoveryStatus === 'failed') return { ok: false, reason: 'busy' };
     if (editorOwner !== undefined && editorOwner !== editorSession(current)) return { ok: false, reason: 'busy' };
     const id = newId();
-    const message = { clientMessageId: id, sessionId: current.session?.sessionId, text, includeEditorContext: !requestFiles.length && (includeEditorContext ?? current.includeEditorContext),
+    const message = { clientMessageId: id, sessionId: current.session?.sessionId, text, ...(expectedCommand ? { expectedCommand } : {}), includeEditorContext: !requestFiles.length && (includeEditorContext ?? current.includeEditorContext),
       ...(requestFiles.length ? { requestFiles: requestFiles.map(file => ({ path: file.fullPath })) } : {}),
       ...(attachments.length > 0 ? { attachments: attachments.map(file => ({ path: file.fullPath })) } : {}), ...(target === 'local' ? { main: true as const } : targetPayload(destination)) };
     const rejection = promptRejection(text, { type: 'chat/send', payload: message }, attachments.map(file => file.fullPath));
@@ -283,7 +310,8 @@ export function App() {
   const steerMessage = useCallback((text: string, attachments: WorkspaceFile[] = [], requestFiles: WorkspaceFile[] = []): SendResult => {
     const current = latest.current;
     if (requestFiles.length && !text.trim()) return { ok: false, reason: 'notified' };
-    if (!(current.phase === 'running' || current.session?.isStreaming === true)) return sendMessage(text, attachments, true, undefined, false, undefined, requestFiles);
+    // An explicitly chosen one-message recipient must never be redirected to the working agent in this tab.
+    if (current.selectedTarget || text.trimStart().startsWith('/') || !(current.phase === 'running' || current.session?.isStreaming === true)) return sendMessage(text, attachments, true, undefined, false, undefined, requestFiles);
     if (current.bridge.state !== 'running') return { ok: false, reason: 'hostUnavailable' };
     if (pendingSwitch.current || current.warmReplaySessionId || current.replaying || current.pendingNewSession !== undefined || current.session?.recoveryStatus === 'restoring' || current.session?.recoveryStatus === 'failed') return { ok: false, reason: 'busy' };
     const message = { clientMessageId: newId(), sessionId: current.session?.sessionId, text, includeEditorContext: !requestFiles.length && current.includeEditorContext,
@@ -304,6 +332,7 @@ export function App() {
   const openBtw = (question: string): SendResult => {
     if (pendingSwitch.current) return { ok: false, reason: 'busy' };
     if (latest.current.bridge.state !== 'running') return { ok: false, reason: 'hostUnavailable' };
+    if (question.length > MAX_BTW_CHARS) return refuseCommand(translate('slash.btwTooLong'));
     cancelBtw();
     const pending = question ? { requestId: newId(), question } : undefined;
     if (pending && !send('btw/ask', pending)) return { ok: false, reason: 'hostUnavailable' };
@@ -474,29 +503,40 @@ export function App() {
   /** /rename and /compact: they wait only for a session request that changes something; the hook tells their own failures in the chat. */
   const historyCommand = (action: 'rename' | 'compact', value: string): SendResult => {
     if (!connected) return refuseCommand(translate('error.hostUnavailable'));
+    if (!actionSession || pendingSwitch.current) return { ok: false, reason: 'busy' };
     if (history.busyFor(action)) return refuseCommand(translate('slash.historyBusy'));
     return history.command(action, value) ? { ok: true } : { ok: false, reason: 'notified' };
   };
-  const handleCommand = (name: BuiltinCommand, args: string): SendResult => {
+  const handleCommand = (name: AppCommand, args: string): SendResult => {
     switch (name) {
       case 'new':
         if (!canSwitchTab()) return refuseCommand(translate('slash.newBlocked'));
         // newSession tells a failed send itself.
         return newSession() ? { ok: true } : { ok: false, reason: 'notified' };
       case 'sessions': openList(); return { ok: true };
-      case 'accounts': case 'login': case 'usage': changeTab('accounts'); return { ok: true };
+      case 'accounts': changeTab('accounts'); return { ok: true };
+      case 'login': setTab('login'); return { ok: true };
+      case 'usage':
+        if (!connected) return refuseCommand(translate('error.hostUnavailable'));
+        if (!actionSession || pendingSwitch.current) return { ok: false, reason: 'busy' };
+        dispatch({ type: 'chatUsageRequested', id: newId(), sessionId: actionSession }); return { ok: true };
       case 'work': openWork(); return { ok: true };
       case 'agents': changeTab('agents'); return { ok: true };
       case 'rename':
         if (!args) return refuseCommand(translate('slash.syntax', { reason: translate('slash.renameEmpty'), usage: translate('slash.args.rename') }));
         return historyCommand('rename', args);
-      case 'compact': return historyCommand('compact', args.slice(0, 2000));
-      case 'computer':
-        // The button is hidden when the option is off: say so instead of a click nobody sees.
-        if (state.computer?.policy !== 'perConversation') return refuseCommand(translate('slash.computerOff'));
-        setComputerRequest(previous => ({ revision: (previous?.revision ?? 0) + 1 })); return { ok: true };
+      case 'compact':
+        if (busy || state.session?.hasPendingAsyncWork) return refuseCommand(translate('slash.compactBusy'));
+        if (args.length > 2000) return refuseCommand(translate('slash.compactTooLong'));
+        return historyCommand('compact', args);
+      case 'goal':
+        if (!args) return refuseCommand(translate('slash.syntax', { reason: translate('goal.empty'), usage: translate('slash.args.goal') }));
+        if (args.length > MAX_GOAL_CHARS) return refuseCommand(translate('slash.goalTooLong'));
+        if (scopedTabs) return refuseCommand(translate('composer.goalPartnerTab'));
+        if (goal.card) return refuseCommand(translate('slash.goalPending'));
+        if (!actionSession || !workspaceKey) return { ok: false, reason: 'busy' };
+        goal.open(args); return { ok: true };
       case 'btw': return openBtw(args);
-      case 'model': case 'thinking': case 'effort': case 'permissions': case 'agent': case 'team': case 'goal': case 'steer': case 'help': return { ok: true };
     }
   };
   const planTotal = state.session?.planTaskCount ?? 0;
@@ -511,12 +551,13 @@ export function App() {
         ? <GoalCard key={goal.card.key} card={goal.card} root={workspaceKey} sessionId={sessionId ?? ''} busy={busy || newSessionPending} onClose={goal.close} />
         : null;
 
-  return <LocaleContext value={state.locale}><I18nContext value={translate}><KnowledgeProvider root={workspaceKey} sessionId={sessionId} connected={connected}><TeamsContext value={state.agents?.teams ?? NO_ROSTER}><RolesContext value={state.agents?.roles ?? NO_ROSTER}><MainRoleContext value={state.agents?.main}><OpenPartnerContext value={openPartner}><div className="app">
+  return <RemainingQuotaContext value={state.hello?.showRemainingQuota === true}>
+    <LocaleContext value={state.locale}><I18nContext value={translate}><KnowledgeProvider root={workspaceKey} sessionId={sessionId} connected={connected}><TeamsContext value={state.agents?.teams ?? NO_ROSTER}><RolesContext value={state.agents?.roles ?? NO_ROSTER}><MainRoleContext value={state.agents?.main}><OpenPartnerContext value={openPartner}><div className="app">
     <TabBar active={activeTab} onChange={changeTab} bridge={state.bridge} required={setupRequired} badges={tabBadges} accountAttention={accountAttention} inert={false} engine={state.engine} />
     <main className="main">
       <section id="page-chat" className="tab-page chat-page" role="tabpanel" aria-labelledby="tab-chat" hidden={activeTab !== 'chat'} inert={activeTab !== 'chat' || undefined}>
         <SessionHeader sessionId={shownId} name={preview ? snapshot?.title : sessionName} title={preview ? sessionLabel(translate, shownId, snapshot?.title || previewRow?.title) : sessionTitle} history={history} disabled={!actionSession} newDisabled={tabBlocked} onNew={newSession} listOpen={listOpen} onToggleList={() => { if (listOpen) closeList(); else openList(); }}>
-          <PartnerPicker key={workspaceKey} tabs={roster} agents={state.agents} replies={state.conversationReplies} sessionId={sessionId} disabled={!connected || (recovering && !activation) || (navigationPending && !activation)} activating={activation?.desired} replaySessionId={state.warmReplaySessionId} busy={busy || state.session?.hasPendingAsyncWork === true} lockedTitle={newSessionPending ? translate('partner.locked') : undefined} request={partnerRequest} shortcuts={shortcuts} input={inputRef} onSwitch={switchTab} onRefreshRoster={() => { if (connected) send('agents/command', { requestId: newId(), action: 'refresh' }); }} />
+          <PartnerPicker key={workspaceKey} tabs={roster} agents={state.agents} replies={state.conversationReplies} sessionId={sessionId} disabled={!connected || (recovering && !activation) || (navigationPending && !activation)} activating={activation?.desired} replaySessionId={state.warmReplaySessionId} busy={busy || state.session?.hasPendingAsyncWork === true} lockedTitle={newSessionPending ? translate('partner.locked') : undefined} openRef={openPartnerTab} shortcuts={shortcuts} input={inputRef} onSwitch={switchTab} onRefreshRoster={() => { if (connected) send('agents/command', { requestId: newId(), action: 'refresh' }); }} />
         </SessionHeader>
         <div className="conversation-list-anchor">{listOpen && <div ref={listRef} id="conversation-list" className="conversation-list"><SessionHistory locale={state.locale} sessionId={sessionId} sessionName={sessionName} sessionTitle={sessionTitle} partner={scopedTabs?.partner ?? { kind: 'main' }} history={history} renameDisabled={!actionSession} disabled={sessionBlocked} newDisabled={tabBlocked} switchDisabled={tabBlocked} onNew={newSession} onOpened={closeList} onClose={closeList} /></div>}</div>
         <ConnectionBanner bridge={state.bridge} onRestart={() => send('bridge/restart', {})} onOpenLog={() => send('log/open', {})} /><EngineNotice engine={state.engine} /><UndeliveredStatusBanner />
@@ -532,7 +573,7 @@ export function App() {
         <BubbleActionsContext.Provider value={bubbleActions}>
           <Transcript key={shownId} preview={preview} controlsEnabled={conversationReady && !newSessionPending && !state.replaying}
             root={preview ? undefined : workspaceKey} sessionId={preview ? undefined : sessionId} teamId={shownPartner?.kind === 'team' ? shownPartner.id : undefined}
-            items={preview ? snapshot?.items ?? initialState.items : state.items} busy={!preview && busy} replaying={!preview && state.replaying}
+            items={transcriptItems} busy={!preview && busy} replaying={!preview && state.replaying}
             pendingAsyncWork={state.session?.hasPendingAsyncWork !== false}
             replayRevision={state.replayRevision} replayTruncated={preview ? !!snapshot?.truncated : state.replayTruncated} showTurnBenchmarks={state.hello?.showTurnBenchmarks !== false}
             canRetry={conversationReady && !state.replaying && !busy && !newSessionPending && !modal} onRetry={retryTurn} onContinue={continueStopped}
@@ -550,10 +591,10 @@ export function App() {
         <Composer locale={state.locale} workspaceKey={workspaceKey} sessionId={sessionId} model={state.session?.model} session={state.session} setup={state.setup} setupReplies={state.setupReplies} onManageAccounts={() => changeTab('accounts')} inputRef={inputRef} connected={conversationReady && !preview} busy={busy}
           defaultTab={defaultTabShown(state)}
           active={activeTab === 'chat' && !preview} switchingDraft={switchingDraft} composerTab={state.composerTab}
-          queueBlocked={state.phase === 'sending' || state.replaying || state.pendingQueued.some(item => !item.failed)} requestPending={modal || activeTab !== 'chat' || preview} newSessionPending={newSessionPending} draft={state.composer} dispatch={dispatch} includeEditorContext={state.includeEditorContext} onIncludeEditorContextChange={value => dispatch({ type: 'setIncludeEditorContext', value })} onSend={sendMessage} onSteer={steerMessage} onStop={() => { if (!pendingSwitch.current && sessionId) send('chat/stop', { sessionId }); }}
+          queueBlocked={state.phase === 'sending' || state.pendingQueued.some(item => !item.failed)} requestPending={modal || state.replaying || activeTab !== 'chat' || preview} newSessionPending={newSessionPending} draft={state.composer} dispatch={dispatch} includeEditorContext={state.includeEditorContext} onIncludeEditorContextChange={value => dispatch({ type: 'setIncludeEditorContext', value })} onSend={sendMessage} onSteer={steerMessage} onStop={() => { if (!pendingSwitch.current && sessionId) send('chat/stop', { sessionId }); }}
           questionsEnabled={state.hello?.questionsEnabled}
-          commands={state.commands.commands} commandsHidden={state.commands.hidden} onCommand={handleCommand} onGoal={goal.open} skillsOff={goal.skillsOff} prefill={prefill} insertSkill={insertSkill} insertText={insertText} basketRequest={basketRequest} basketTokens={state.basketTokens} agents={state.agents} shortcuts={shortcuts}
-          composerPredictions={state.hello?.composerPredictions === true} wordCompletion={state.hello?.wordCompletion !== false} transcript={state.items} approvalMode={state.hello?.approvalMode} permissionModeReply={state.permissionModeReply} editorFollow={state.editorFollow} computer={state.computer} computerReply={state.computerReply} computerRequest={computerRequest} dictation={state.dictation} dictationReply={state.dictationReply} selectedTarget={state.selectedTarget} onSelectTarget={target => dispatch({ type: 'selectTarget', target })} partnerName={partnerName} partner={scopedTabs?.partner} onOpenPartner={openPartner} />
+          commands={state.commands.commands} commandsHidden={state.commands.hidden} onCommand={handleCommand} skillsOff={goal.skillsOff} prefill={prefill} insertSkill={insertSkill} insertText={insertText} basketRequest={basketRequest} basketTokens={state.basketTokens} agents={state.agents} shortcuts={shortcuts}
+          composerPredictions={state.hello?.composerPredictions === true} wordCompletion={state.hello?.wordCompletion !== false} transcript={state.items} approvalMode={state.hello?.approvalMode} permissionModeReply={state.permissionModeReply} editorFollow={state.editorFollow} computer={state.computer} computerReply={state.computerReply} dictation={state.dictation} dictationReply={state.dictationReply} selectedTarget={state.selectedTarget} onSelectTarget={target => dispatch({ type: 'selectTarget', target })} partnerName={partnerName} partner={scopedTabs?.partner} onOpenPartner={openPartner} />
       </section>
       <section id="page-work" className="tab-page work-page" role="tabpanel" aria-labelledby="tab-work" hidden={activeTab !== 'work'} inert={activeTab !== 'work' || preview || undefined}>
         <WorkTab locale={state.locale} plans={plans} workspaceKey={workspaceKey} sessionId={sessionId} connected={conversationReady} busy={busy} newSessionPending={newSessionPending} inert={activeTab !== 'work' || preview} attention={attention} requestedView={workView} onViewChange={setWorkView} onContinue={continueWork} onSolve={text => {
@@ -571,8 +612,9 @@ export function App() {
         {activeTab === 'remote' && <RemotePanel setup={state.setup} replies={state.setupReplies} cmd={setupCmd} required={setupRequired} connected={connected} />}
       </section>
       <section id="page-accounts" className="tab-page" role="tabpanel" aria-labelledby="tab-accounts" hidden={activeTab !== 'accounts'} inert={activeTab !== 'accounts' || undefined}>
-        {activeTab === 'accounts' && <SetupPanel setup={state.setup} replies={state.setupReplies} cmd={setupCmd} sessionModel={state.session?.model} required={setupRequired} connected={connected} locale={state.locale} inert={false} onOpenRemote={() => changeTab('remote')} />}
+        {activeTab === 'accounts' && <SetupPanel setup={state.setup} replies={state.setupReplies} cmd={setupCmd} sessionModel={state.session?.model} required={setupRequired} showSignIn={tab === 'login'} connected={connected} locale={state.locale} inert={false} onOpenRemote={() => changeTab('remote')} />}
       </section>
     </main>
-  </div></OpenPartnerContext></MainRoleContext></RolesContext></TeamsContext></KnowledgeProvider></I18nContext></LocaleContext>;
+  </div></OpenPartnerContext></MainRoleContext></RolesContext></TeamsContext></KnowledgeProvider></I18nContext></LocaleContext>
+  </RemainingQuotaContext>;
 }

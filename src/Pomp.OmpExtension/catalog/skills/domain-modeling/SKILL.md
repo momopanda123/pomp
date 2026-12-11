@@ -31,8 +31,8 @@ Two small documents carry how the team thinks: (a) a glossary assigning exactly 
 
 ## File shapes
 
-- Glossary: heading with the context's name, a sentence or two on its scope and purpose, then entries. An entry opens with the approved term in bold, follows with a definition of two sentences at most — what the thing IS, never what it does — and closes with an italic line banishing the rival names. See `skill://domain-modeling/glossary-format` when writing.
-- Records: one file each under the decisions folder; a brief context, the choice, the reason — a paragraph can be the whole record. Optional status, rejected alternatives and consequences join only when genuinely informative. See `skill://domain-modeling/adr-format` when writing.
+- Glossary: heading with the context's name, a sentence or two on its scope and purpose, then entries. An entry opens with the approved term in bold, follows with a definition of two sentences at most — what the thing IS, never what it does — and closes with an italic line banishing the rival names. See `skill://domain-modeling/glossary-format.md` when writing.
+- Records: one file each under the decisions folder; a brief context, the choice, the reason — a paragraph can be the whole record. Optional status, rejected alternatives and consequences join only when genuinely informative. See `skill://domain-modeling/adr-format.md` when writing.
 - Draft in the team's working tongue (Korean or English); hold each file's structural labels steady.
 
 ## Writing

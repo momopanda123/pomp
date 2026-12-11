@@ -17,5 +17,6 @@
       redirect it to their own copy; the VS 2019 VSIX ships this copy as a fallback.
     -->
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <EmbeddedResource Include="..\Pomp.WebUI\src\rpc-slash-fallbacks.json" LogicalName="Pomp.Ui.RpcSlashFallbacks" />
   </ItemGroup>
 </Project>

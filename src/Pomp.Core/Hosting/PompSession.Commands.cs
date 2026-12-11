@@ -30,17 +30,22 @@ namespace Pomp.Hosting
                 if (name == null) continue;
                 if (name.StartsWith("/", StringComparison.Ordinal)) name = name.Substring(1);
                 if (name == AdvisorCommand) continue;
-                if (name.Length < 1 || name.Length > 64 || !IsCommandLetterOrDigit(name[0])
-                    || name.Any(c => !IsCommandLetterOrDigit(c) && c != ':' && c != '.' && c != '_' && c != '-')) continue;
+                var source = row.GetString("source");
+                var skill = !subcommands && (source == "skill" || name.StartsWith("skill:", StringComparison.Ordinal));
+                if (!(skill ? IsSkillCommand(name, source) : IsCommandName(name))) continue;
                 if (commands.ContainsKey(name)) continue;
                 var command = new JObject { ["name"] = name };
                 // Where the engine got the command from (builtin, extension, skill, file, custom, mcp_prompt): the page groups skills by it.
-                var source = row.GetString("source");
                 if (source != null && source.Length <= 20 && source.All(c => (c >= 'a' && c <= 'z') || c == '_')) command["source"] = source;
                 var description = CommandText(row.GetString("description"));
                 if (description != null) command["description"] = description;
                 if (!subcommands)
                 {
+                    if (source == "builtin" && row["aliases"] is JArray aliases)
+                    {
+                        var names = new JArray(aliases.Where(a => a.Type == JTokenType.String).Select(a => (string)a!).Where(IsCommandName).Distinct(StringComparer.Ordinal));
+                        if (names.Count > 0) command["aliases"] = names;
+                    }
                     var hint = CommandText(row.GetObject("input").GetString("hint"));
                     if (hint != null) command["hint"] = hint;
                     var children = NormalizeCommands(row["subcommands"], true);
@@ -52,6 +57,13 @@ namespace Pomp.Hosting
         }
 
         private static bool IsCommandLetterOrDigit(char c) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        private static bool IsCommandName(string name) => name.Length is >= 1 and <= 128 && IsCommandLetterOrDigit(name[0])
+            && name.All(c => IsCommandLetterOrDigit(c) || c is ':' or '.' or '_' or '-');
+        private static readonly System.Text.RegularExpressions.Regex SkillCommandName = new System.Text.RegularExpressions.Regex(
+            @"\Askill:[A-Za-z0-9][A-Za-z0-9._:-]*(?:/[A-Za-z0-9._:-]+(?:~[0-9]+)?)?\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        private static bool IsSkillCommand(string? name, string? source) => name != null && name.Length <= 134 && (source == "skill" || source == null) && SkillCommandName.IsMatch(name);
+        private static bool IsBuiltinName(JObject row, string name) => row.GetString("source") == "builtin" &&
+            (row.GetString("name") == name || (row["aliases"] is JArray aliases && aliases.Values<string>().Contains(name, StringComparer.Ordinal)));
         private static string? CommandText(string? value)
         {
             if (value == null) return null;

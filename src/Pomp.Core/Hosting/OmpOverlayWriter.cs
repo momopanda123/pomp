@@ -87,8 +87,11 @@ namespace Pomp.Hosting
 
             if (disabledExtensions != null)
             {
-                text.Append("disabledExtensions:\n");
-                foreach (var entry in disabledExtensions) text.Append("  - ").Append(QuoteKey(entry)).Append('\n');
+                text.Append("disabledExtensions:");
+                var start = text.Length;
+                foreach (var entry in disabledExtensions) text.Append("\n  - ").Append(QuoteKey(entry));
+                if (text.Length == start) text.Append(" []");
+                text.Append('\n');
             }
 
             // Only this key of `tools` is written besides `approval`: omp merges mappings by key, so the user's other tool settings stay.

@@ -179,26 +179,24 @@ namespace Pomp.Features
                 _modelsError = null;
             }
 
-            // The credential is in the omp profile every tab's engine reads: the other tabs' cached model lists are out of date too.
-            _credentialEpoch.NotifyModelListsChanged(this);
-
-            if (_bridgeState() != BridgeState.Running) return true;
+            // Discover account-specific models before other tabs re-read the shared catalog.
+            if (_bridgeState() != BridgeState.Running)
+            {
+                _credentialEpoch.NotifyModelListsChanged(this);
+                return true;
+            }
             JArray? models = null;
-            try { models = await FetchModelsAsync().ConfigureAwait(false); }
+            try { models = await FetchModelsAsync(ModelListRefresh.Reconcile).ConfigureAwait(false); }
             catch (ProviderSetupException) { /* Unknown: recommend a restart below. */ }
             catch (Exception ex) when (!(ex is OperationCanceledException)) { _logger.Debug("The engine's models could not be read after a sign-in: " + ex.GetType().Name); }
 
+            _credentialEpoch.NotifyModelListsChanged(this);
             if (models == null && _bridgeState() != BridgeState.Running) return true;
             // A sign-in method that stores as another provider unlocks that provider's models (StoredUnder).
             var unlocked = StoredUnder.TryGetValue(provider, out var storedAs) ? storedAs : provider;
-            bool listed;
-            lock (_lock)
-            {
-                listed = models != null && models.Any(model =>
-                    string.Equals((string?)model["provider"], provider, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals((string?)model["provider"], unlocked, StringComparison.OrdinalIgnoreCase));
-                if (models != null) _models = models;
-            }
+            var listed = models != null && models.Any(model =>
+                string.Equals((string?)model["provider"], provider, StringComparison.OrdinalIgnoreCase)
+                || string.Equals((string?)model["provider"], unlocked, StringComparison.OrdinalIgnoreCase));
 
             // Not live in this engine: no engine of the window started before the sign-in has it (this one shows the restart notice).
             if (!listed) _credentialEpoch.Advance();
@@ -594,7 +592,7 @@ namespace Pomp.Features
                 return provider;
             }
 
-            if (!LoginProvider.IsMatch(provider))
+            if (!SetupSanitize.IsProviderId(provider))
                 throw new ProviderSetupException(SetupText.Get("로그인 공급자 ID 형식이 올바르지 않습니다.", "Login provider ID is invalid."));
             return provider;
         }

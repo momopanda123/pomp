@@ -24,6 +24,7 @@
  * passive warning for the model afterwards) | `off`.
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { acceptsNoArguments } from "../lib/status-command.ts";
 import { mutationTargets } from "../lib/tool-targets.ts";
 import {
 	buildDirtyIndex,
@@ -130,7 +131,8 @@ export default function preEdit(pi: ExtensionAPI): void {
 
 	pi.registerCommand("pomp-guard", {
 		description: "Show pomp pre-edit guard mode and files with unsaved changes in Visual Studio",
-		handler: async (_args, ctx) => {
+		handler: async (args, ctx) => {
+			if (!acceptsNoArguments("guard", args, ctx)) return;
 			const state = readVsState();
 			const dirty = buildDirtyIndex(state, ctx.cwd).docs.map(doc => doc.display);
 			const mode = preEditMode();

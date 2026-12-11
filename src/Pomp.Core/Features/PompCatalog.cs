@@ -219,20 +219,22 @@ namespace Pomp.Features
             return (JObject)server.DeepClone();
         }
 
-        internal CatalogStatePayload View()
+        internal CatalogStatePayload View(NativeMcpConfig? mcp = null)
         {
             lock (ToolResourceFiles.Gate)
             {
                 var result = new CatalogStatePayload();
                 if (package == null) return result;
-                var files = new NativeMcpConfig(root, home);
+                var files = mcp ?? new NativeMcpConfig(root, home);
+                var project = InstalledIds(files.ProjectMcp());
+                var user = InstalledIds(files.UserMcp());
                 // Skills are built in (switched on the skills list); only MCP entries stay install-based.
                 foreach (var entry in Load().Where(e => e.Kind == "mcp"))
                 {
                     var row = new CatalogEntryPayload { Id = entry.Id, Kind = entry.Kind, Title = Localized(entry.Title, entry.TitleKo), Description = Localized(entry.Description, entry.DescriptionKo), Category = entry.Category, Version = entry.Version, Publisher = entry.Publisher, License = entry.License };
                     row.Scopes.AddRange(entry.Scopes); row.Requires.AddRange(entry.Requires); row.Needs.AddRange(entry.Needs);
                     row.Inputs.AddRange(entry.Inputs.Select(i => new CatalogInputPayload { Key = i.Key, Label = Localized(i.Label, i.LabelKo), Secret = i.Secret, Required = i.Required }));
-                    foreach (var scope in entry.Scopes) if (IsInstalled(scope, entry, files)) row.Installed.Add(scope);
+                    foreach (var scope in entry.Scopes) if ((scope == "project" ? project : user).Contains(entry.Id)) row.Installed.Add(scope);
                     result.Entries.Add(row);
                 }
 
@@ -285,6 +287,14 @@ namespace Pomp.Features
             return rows;
         }
 
+        private static HashSet<string> InstalledIds(JObject? config)
+        {
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            if (config?["mcpServers"] is JObject servers)
+                foreach (var row in servers.Properties())
+                    if (row.Value is JObject server && server["pompCatalog"] is JValue { Type: JTokenType.String } id) ids.Add((string)id!);
+            return ids;
+        }
         /// <summary>Whether the MCP <paramref name="entry"/> is installed in <paramref name="scope"/> (a <c>pompCatalog</c> server entry).</summary>
         internal bool IsInstalled(string scope, Entry entry, NativeMcpConfig? mcp = null)
         {
@@ -292,8 +302,7 @@ namespace Pomp.Features
             {
                 if (entry.Kind != "mcp") return false;
                 var files = mcp ?? new NativeMcpConfig(root, home);
-                var servers = (scope == "project" ? files.ProjectMcp() : files.UserMcp())?["mcpServers"] as JObject;
-                return servers?.Properties().Any(p => p.Value is JObject server && (string?)server["pompCatalog"] == entry.Id) == true;
+                return InstalledIds(scope == "project" ? files.ProjectMcp() : files.UserMcp()).Contains(entry.Id);
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is ArgumentException || ex is System.Security.SecurityException)
             {
@@ -330,9 +339,8 @@ namespace Pomp.Features
                     var server = FillPlaceholders(entry.Server!, _ => "");
                     PruneEmptyInputs(server, entry);
                     server["enabled"] = false;
-                    server["pompCatalog"] = entry.Id;
-                    try { mcp.Mutate(new McpCommandPayload { Action = "save", Scope = "user", Name = entry.Id, Server = server, ExpectedHash = null }); }
-                    catch (InvalidOperationException) { } // the name is taken
+                    try { mcp.Mutate(new McpCommandPayload { Action = "save", Scope = "user", Name = entry.Id, Server = server, ExpectedHash = null }, entry.Id); }
+                    catch (InvalidOperationException) { } // never replace an existing entry or override a force-enabled name
                 }
             }
         }
@@ -362,9 +370,8 @@ namespace Pomp.Features
             // An empty optional input leaves no empty variable or header behind.
             PruneEmptyInputs(server, entry);
             server["enabled"] = false;
-            server["pompCatalog"] = entry.Id;
             var done = new Installed { ServerName = entry.Id };
-            mcp.Mutate(new McpCommandPayload { Action = "save", Scope = scope, Name = entry.Id, Server = server, ExpectedHash = null });
+            mcp.Mutate(new McpCommandPayload { Action = "save", Scope = scope, Name = entry.Id, Server = server, ExpectedHash = null }, entry.Id);
             return done;
         }
 

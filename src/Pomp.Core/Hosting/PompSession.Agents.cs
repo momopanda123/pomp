@@ -465,7 +465,8 @@ namespace Pomp.Hosting
             if (targets > 1 || (targets > 0 && send.Main == true)) throw new InvalidOperationException(PompLanguage.Pick("보낼 대상이 너무 많아요.", "Too many targets."));
             if (!string.IsNullOrWhiteSpace(send.AgentInstance)) throw new InvalidOperationException(PompLanguage.Pick("기존 에이전트에게 직접 보내는 메시지는 메인 턴을 시작하지 않아요.", "A direct message to an existing agent must not start a main turn."));
             if (!string.IsNullOrWhiteSpace(send.Agent)) throw new InvalidOperationException(PompLanguage.Pick("다른 에이전트에게 보내는 메시지는 그 에이전트의 탭에서 실행해요.", "A message to another agent runs in that agent's tab."));
-            if (string.IsNullOrWhiteSpace(send.Team))
+            // A registered slash action belongs to this conversation's engine, even on a team tab. Do not turn it into a task for the members.
+            if (string.IsNullOrWhiteSpace(send.Team) || send.ExpectedCommand != null)
             {
                 _backgroundAgents.SetCurrentTurnTeam(null);
                 return body;

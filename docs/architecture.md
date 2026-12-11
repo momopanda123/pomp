@@ -439,7 +439,7 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
 #### 버전 정의
 
 - `engines/omp/engine.props`가 버전, 패치 빌드 출처, 자산 이름, 크기, SHA-256과 고지 파일 SHA-256을 고정한다.
-- 현재 상위 omp **19.5.0**(커밋 `a5f826f1852f60006122faf97da8a784dee50396`)에 `engines/omp/pomp-v19.5.0.patch`를
+- 현재 상위 omp **19.5.1**(커밋 `1260b67459232c47a4bfacc979d95c929f6e3525`)에 `engines/omp/pomp-v19.5.1.patch`를
   적용하고 공급자 카탈로그를 다시 생성한 빌드다. 실행 파일의 크기와 SHA-256은 [`engine.props`](../engines/omp/engine.props)에서 확인한다.
 - 라이선스는 MIT(`engines/omp/LICENSE.upstream`).
 
@@ -776,7 +776,7 @@ omp --mode rpc --no-session --no-extensions --no-skills --no-rules --model opena
 
 - 현재 Windows 사용자용 DPAPI로 암호화한다.
 - 위치는 `<DataDirectory>\credentials\provider-keys.json`이다. 기본은 `%LOCALAPPDATA%\Pomp\credentials\provider-keys.json`. 원자적으로 저장한다.
-- 키를 저장할 수 있는 공급자는 POMP가 직접 넣은 9개와, 번들된 omp가 API 키만으로 연결하는 항목이다(`OmpProviderCatalog.g.cs`, omp 19.5.0 기준 66개).
+- 키를 저장할 수 있는 공급자는 POMP가 직접 넣은 9개와, 번들된 omp가 API 키만으로 연결하는 항목이다(`OmpProviderCatalog.g.cs`, omp 19.5.1 기준 67개).
 - 그 목록에 있는 공급자별 환경 변수만 다음 omp 시작(엔진·도우미)에 전달한다. omp가 같은 변수를 읽는 항목이 둘이면 목록에서 앞선 것의 키를 쓴다.
 - 목록에 없는 공급자의 키가 파일에 있으면(다른 omp 버전의 빌드가 저장한 키) 지우지 않고 쓰지도 않는다.
 - 키 원문은 UI·로그에 내보내지 않는다.
@@ -1356,7 +1356,7 @@ WebView2 안의 키:
 | 1 | `~/.omp/agent/agents/*.md` (사용자) |
 | 2 | `<작업 영역>/.pomp/agents/*.md` (프로젝트) |
 | 3 | 확장 패키지의 `agents/` |
-| 4 | 엔진 내장 역할: task, sonic, scout, reviewer, security-reviewer |
+| 4 | 엔진 내장 역할: task, developer, sonic, scout, reviewer, security-reviewer |
 
 - 이름이 겹치면 앞의 것이 이긴다. `Role.scope`는 `project`, `user`, `bundled`, `extension` 중 하나다.
 - `.claude/agents`와 `.agents/`는 읽지 않는다.
@@ -1414,6 +1414,8 @@ WebView2 안의 키:
 - 그 파일을 삭제하면 내장 역할로 돌아간다.
 
 ### 8.2 팀 파일과 팀 실행
+
+기본 제공 `code-delivery`는 `developer`의 구현 결과를 `reviewer`에게 넘기는 일반 `pipeline` 팀이다. 사용자 범위에 한 번만 추가하고, 기존 파일·사용자 편집·삭제를 존중한다. 프로젝트 팀의 우선순위와 실행 절차는 다른 팀과 같다.
 
 **파일**
 

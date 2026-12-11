@@ -200,11 +200,12 @@ namespace Pomp.Features
         /// After POMP writes the named file for the user, retain a previously granted trust only if the other files are unchanged
         /// and the old trust still exists. Never create the first trust or restore one revoked during the write.
         /// </summary>
-        internal void KeepAfterOwnWrite(Snapshot before, string relativePath)
+        internal void KeepAfterOwnWrite(Snapshot before, string relativePath, string? writtenHash = null)
         {
             if (!before.Accepted || before.Entries.Count == 0) return;
             var entries = Scan(before.Root, before.IncludeExtensions, out var truncated);
             if (entries.Count == 0 || entries.Count > MaxListed || truncated) return;
+            if (writtenHash != null && !entries.Any(e => string.Equals(e.Path, relativePath, StringComparison.OrdinalIgnoreCase) && e.Hash == writtenHash)) return;
             var fingerprint = Fingerprint(entries);
             var original = Fingerprint(before.Entries);
             if (fingerprint == original) return;

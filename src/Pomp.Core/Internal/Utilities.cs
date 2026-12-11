@@ -75,7 +75,9 @@ namespace Pomp.Internal
             WriteAllText(path, byteOrderMark ? "﻿" + content : content);
 
         /// <summary>Writes a file through a temp file in the same folder and an atomic replace, so readers never see a partial file.</summary>
-        public static void WriteAllText(string path, string content)
+        public static void WriteAllText(string path, string content) => WriteAllText(path, content, null);
+        /// <summary>Recheck an optimistic concurrency guard immediately before every replacement attempt, including a sharing-violation retry.</summary>
+        internal static void WriteAllText(string path, string content, Action? beforeReplace)
         {
             var directory = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(directory))
@@ -91,6 +93,7 @@ namespace Pomp.Internal
                 {
                     try
                     {
+                        beforeReplace?.Invoke();
                         if (File.Exists(path))
                         {
                             File.Replace(temp, path, null);

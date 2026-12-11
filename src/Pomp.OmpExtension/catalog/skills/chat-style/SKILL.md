@@ -6,7 +6,7 @@ description: "Reply formatting for the POMP chat in Visual Studio: bold one-line
 # POMP chat reply style
 
 A reply format that reads well in the POMP chat window. Use it for status reports, findings, options and next steps.
-A short answer of one or two sentences is plain text: no headings, no dividers.
+A short answer of one or two sentences is plain text: no headings, no dividers. If the user asks for a specific output format (such as JSON, a patch, or just a command), return that format without adding headings, status marks or commentary.
 
 ## Structure
 1. Start with a `### 📌` conclusion heading and a bold one-line conclusion. Conclusion first, evidence after.

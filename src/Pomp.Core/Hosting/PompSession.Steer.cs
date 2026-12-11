@@ -136,6 +136,7 @@ namespace Pomp.Hosting
                 if (!string.IsNullOrWhiteSpace(send.Team) || !string.IsNullOrWhiteSpace(send.Agent) || send.Main == true)
                     throw new InvalidOperationException(PompLanguage.Pick("보낼 대상이 너무 많아요.", "Too many targets."));
                 RefuseComputerCommand(text);
+                RefuseRelayCommand(text, send.ExpectedCommand);
                 CancellationToken epoch;
                 OmpConnection? connection;
                 string? session;

@@ -22,14 +22,17 @@ export function parseResource(kind: ResourceKind, text: string, file: string, ba
  const name=metadata.name??fallback;const description=metadata.description??'';
  if(typeof name!=='string'||! /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(name))throw new Error('Invalid resource name');
  if(typeof description!=='string'||description.length>500)throw new Error('Description must contain at most 500 characters');
- if(!body.trim()||body.length>24000)throw new Error('Resource body must contain 1–24,000 characters');
+ if(kind==='skills' && metadata.enabled===false) throw new Error('Skill disabled by its frontmatter');
+ if(!body.trim() || (kind !== 'skills' && body.length > 24000)) throw new Error('Resource body is empty or too large');
  return {kind,name,description,file,base,body:body.trim()};
 }
 /** Reads only bounded Markdown files. Project resources never load JavaScript or automatically execute programs. */
 export function catalogResources(root: string, globalRoot=path.join(os.homedir(),'.pomp')): ResourceCatalog {
  root=path.resolve(root);globalRoot=path.resolve(globalRoot);
- const map=new Map<string,ProjectResource>();const diagnostics:string[]=[];let visited=0;
+ const map=new Map<string,ProjectResource>();const diagnostics:string[]=[];
  for(const [base,config] of [[globalRoot,globalRoot],[root,path.join(root,'.pomp')]]) {
+  // Workspace resources override the global ones: a full global catalog must not prevent the workspace scan.
+  let visited=0;
   for(const kind of ['skills','commands','agents'] as ResourceKind[]) {
    const dir=path.join(config,kind);if(!fs.existsSync(dir))continue;
    function walk(folder:string,depth:number) {
@@ -51,8 +54,8 @@ export function catalogResources(root: string, globalRoot=path.join(os.homedir()
    }
    walk(dir,0);
   }
+  if(visited>100)diagnostics.push(`${config}: resource discovery limited to 100 directory entries`);
  }
- if(visited>100)diagnostics.push('Resource discovery limited to 100 directory entries');
  return {resources:[...map.values()],diagnostics:diagnostics.slice(0,20)};
 }
 export function expandResource(resource: ProjectResource, args:string):string {

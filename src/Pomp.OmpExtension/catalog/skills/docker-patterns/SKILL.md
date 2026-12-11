@@ -5,7 +5,7 @@ description: "Create or review Dockerfiles and Compose stacks: reproducible dev 
 
 # Containers without surprises (pomp catalog)
 
-Author or assess Dockerfiles and Compose setups for repeatable local environments, compact unprivileged production images, sane networking and storage, and a brisk diagnostic routine. Pipeline flow and rollout strategy are `skill://deployment-patterns` (whose orchestration section covers cluster targets); cloud account posture is `skill://security-review/cloud-and-infrastructure`.
+Author or assess Dockerfiles and Compose setups for repeatable local environments, compact unprivileged production images, sane networking and storage, and a brisk diagnostic routine. Pipeline flow and rollout strategy are `skill://deployment-patterns` (whose orchestration section covers cluster targets); cloud account posture is `skill://security-review/cloud-and-infrastructure.md`.
 
 Skill ids below are catalog ids; this skill works when they are absent — apply the named idea directly.
 

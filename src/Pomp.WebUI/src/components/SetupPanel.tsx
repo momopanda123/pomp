@@ -24,6 +24,8 @@ interface SetupPanelProps {
   sessionModel?: ModelInfo;
   /** The engine failed because omp has no model provider: this panel is the main content and cannot be closed. */
   required: boolean;
+  /** /login opens the provider chooser; normal Accounts navigation keeps its disclosure preferences. */
+  showSignIn?: boolean;
   /** omp is running: its models can be listed and switched. */
   connected: boolean;
   locale: string;
@@ -46,7 +48,7 @@ const ACCOUNT_SLOTS: readonly Slot[] = ['refresh', 'providers', 'usage', 'login'
  * carries them; they are cleared as soon as that is posted and are never put into reducer state, storage, a log message or an
  * error text.
  */
-export function SetupPanel({ setup, replies, cmd, sessionModel, required, connected, locale, inert, onOpenRemote }: SetupPanelProps) {
+export function SetupPanel({ setup, replies, cmd, sessionModel, required, showSignIn, connected, locale, inert, onOpenRemote }: SetupPanelProps) {
   const t = useT();
   const id = useId();
   const panelRef = useRef<HTMLElement>(null);
@@ -156,6 +158,7 @@ export function SetupPanel({ setup, replies, cmd, sessionModel, required, connec
 
               <ProvidersSection
                 providers={providers}
+                revealOnMount={showSignIn}
                 state={listState}
                 providersError={providersError}
                 required={required}

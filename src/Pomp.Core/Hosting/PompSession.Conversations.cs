@@ -167,7 +167,7 @@ namespace Pomp.Hosting
         }
         private static ConversationPartnerPayload CopyPartner(ConversationPartnerPayload value) => new ConversationPartnerPayload { Kind = value.Kind, Id = value.Id };
         private static string? Target(string? value) => string.IsNullOrWhiteSpace(value) ? null : value!.Trim();
-        private static ChatSendPayload CopySend(ChatSendPayload value) => new ChatSendPayload { ClientMessageId = value.ClientMessageId, Text = value.Text ?? "", IncludeEditorContext = !(value.RequestFiles?.Count > 0) && value.IncludeEditorContext, Team = Target(value.Team), Agent = Target(value.Agent), AgentInstance = Target(value.AgentInstance), Main = value.Main == true ? true : null, ToMain = value.ToMain == true ? true : null, Attachments = value.Attachments?.Where(a => a != null).Select(a => new ChatAttachment { Path = a.Path }).ToList(), RequestFiles = PromptDisplay.CopyRequestFiles(value.RequestFiles) };
+        private static ChatSendPayload CopySend(ChatSendPayload value) => new ChatSendPayload { ClientMessageId = value.ClientMessageId, Text = value.Text ?? "", ExpectedCommand = value.ExpectedCommand, IncludeEditorContext = !(value.RequestFiles?.Count > 0) && value.IncludeEditorContext, Team = Target(value.Team), Agent = Target(value.Agent), AgentInstance = Target(value.AgentInstance), Main = value.Main == true ? true : null, ToMain = value.ToMain == true ? true : null, Attachments = value.Attachments?.Where(a => a != null).Select(a => new ChatAttachment { Path = a.Path }).ToList(), RequestFiles = PromptDisplay.CopyRequestFiles(value.RequestFiles) };
         private ConversationPartnerPayload ValidatePartner(ConversationPartnerPayload value)
         {
             if (value.Kind == "main") return new ConversationPartnerPayload();
@@ -407,6 +407,7 @@ namespace Pomp.Hosting
             if (empty) _queueSession = _info.SessionId;
             if (_queueSession != _info.SessionId) throw new InvalidOperationException(PompLanguage.Pick("이 대기열은 다른 대화의 항목이에요.", "This queue belongs to another conversation."));
             var item = new QueuedChat { Id = Guid.NewGuid().ToString("N"), Send = CopySend(send), Partner = partner == null ? null : CopyPartner(partner), Relay = relay };
+            item.Send.ExpectedCommand ??= CurrentSlashAction(item.Send.Text);
             _chatQueue.Add(item);
             if (QueueBytes() > 1800 * 1024) { _chatQueue.Remove(item); throw new InvalidOperationException(PompLanguage.Pick("대기열이 너무 커요.", "The queue is too large.")); }
             if (empty && allowResume && generation == _chatStopGeneration) { _queuePaused = false; _queueReason = null; }
@@ -440,6 +441,7 @@ namespace Pomp.Hosting
                         case "edit":
                             if (item == null || command.Text == null) throw new ArgumentException(PompLanguage.Pick("대기열 항목이나 글이 올바르지 않아요.", "The queue item or text is invalid."));
                             var candidate = CopySend(item.Send); candidate.Text = command.Text; ValidateQueuedSend(candidate);
+                            candidate.ExpectedCommand = CurrentSlashAction(command.Text);
                             var previous = item.Send; item.Send = candidate;
                             if (QueueBytes() > 1800 * 1024) { item.Send = previous; throw new InvalidOperationException(PompLanguage.Pick("대기열이 너무 커요.", "The queue is too large.")); }
                             break;

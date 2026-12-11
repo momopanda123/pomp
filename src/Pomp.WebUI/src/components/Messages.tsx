@@ -353,7 +353,7 @@ export const Notice = memo(function Notice({ item }: { item: NoticeItem }) {
   return (
     <div className={item.format === 'pre' ? `notice ${item.level} command-output` : `notice ${item.level}`} role={item.level === 'error' ? 'alert' : 'status'}>
       <Icon name={item.level} size={13} />
-      {item.format === 'pre' ? <pre className="notice-pre">{message}</pre> : <span className="notice-text">{message}</span>}
+      {item.format === 'pre' ? <pre className="notice-pre">{plainControls(message)}</pre> : <span className="notice-text">{message}</span>}
     </div>
   );
 });

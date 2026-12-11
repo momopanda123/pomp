@@ -1,7 +1,7 @@
-import { chromePort } from "./chrome-port.mjs";
+import { chromePath, chromePort, closeChrome, navigate } from "./chrome-port.mjs";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { LINE_ENDS } from "./line-ends.mjs";
@@ -27,21 +27,25 @@ function usage() {
   The angle is the figure's first turn group (window.__isoTurn.set(θ)).`);
 }
 
-function chromePath() {
-  const candidates = [process.env.CHROME_PATH, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"].filter(Boolean);
-  const playwright = join(homedir(), "Library/Caches/ms-playwright");
-  if (existsSync(playwright)) for (const dir of readdirSync(playwright).sort().reverse()) for (const sub of ["chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing", "chrome-mac/Chromium.app/Contents/MacOS/Chromium", "chrome-linux/chrome"]) candidates.push(join(playwright, dir, sub));
-  const linux = join(homedir(), ".cache/ms-playwright");
-  if (existsSync(linux)) for (const dir of readdirSync(linux).sort().reverse()) for (const sub of ["chrome-linux64/chrome", "chrome-linux/chrome"]) candidates.push(join(linux, dir, sub));
-  return candidates.find((path) => existsSync(path));
-}
 
 async function browser(target, { width, height, scale, throttle, noWebgl }) {
+  const binary = chromePath();
   const profile = mkdtempSync(join(tmpdir(), "turn-check-"));
-  const chrome = spawn(chromePath(), ["--headless=new", ...(process.platform === "linux" ? ["--no-sandbox"] : []), ...(process.platform === "win32" ? ["--do-not-de-elevate"] : []), "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--allow-file-access-from-files", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "about:blank"]);
+  const chrome = spawn(binary, ["--headless=new", ...(process.platform === "linux" ? ["--no-sandbox"] : []), ...(process.platform === "win32" ? ["--do-not-de-elevate"] : []), "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--allow-file-access-from-files", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "about:blank"]);
   const port = await chromePort(chrome, profile);
-  const page = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
-  const socket = new WebSocket(page.webSocketDebuggerUrl);
+  let socket;
+  const close = () => closeChrome(chrome, profile, socket);
+  try {
+    const page = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
+    socket = new WebSocket(page.webSocketDebuggerUrl);
+    return await connect(socket, target, { width, height, scale, throttle, noWebgl }, close);
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+async function connect(socket, target, { width, height, scale, throttle, noWebgl }, close) {
   let id = 0;
   const pending = new Map();
   const problems = [];
@@ -72,15 +76,8 @@ async function browser(target, { width, height, scale, throttle, noWebgl }) {
   await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: scale, mobile: width < 600 });
   if (throttle > 1) await send("Emulation.setCPUThrottlingRate", { rate: throttle });
   const url = /^https?:|^file:/.test(target) ? target : pathToFileURL(resolve(target)).href;
-  await send("Page.navigate", { url });
+  await navigate(send, socket, url);
   await new Promise((done) => setTimeout(done, 1500));
-  const close = () => {
-    socket.close();
-    chrome.kill("SIGKILL");
-    try {
-      rmSync(profile, { recursive: true, force: true });
-    } catch {}
-  };
   return { send, evaluate, close, problems };
 }
 
@@ -629,7 +626,7 @@ async function main() {
     console.error(error);
     failed++;
   } finally {
-    page.close();
+    await page.close();
   }
   console.log(failed ? `turn check failed: ${failed}` : "turn check passed");
   process.exit(failed ? 1 : 0);

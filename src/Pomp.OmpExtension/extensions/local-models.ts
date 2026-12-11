@@ -53,7 +53,7 @@ export type CatalogLookup = (provider: string, id: string) => { reasoning?: bool
 type Fetch = (url: string, init: { headers: Record<string, string>; signal: AbortSignal }) => Promise<{ ok: boolean; text(): Promise<string> }>;
 
 const SERVER_ID = /^local-[a-z0-9-]{1,40}$/;
-const REQUEST_ID = /^[a-f0-9]{32}$/;
+const REFRESH_REQUEST = /^([a-f0-9]{32})(?: (online|cached))?$/;
 const FETCH_MS = 3000;
 const MAX_LIST_CHARS = 4_000_000;
 const DEFAULT_CONTEXT = 128_000;
@@ -240,14 +240,24 @@ export default async function localModels(pi: ExtensionAPI): Promise<void> {
 		answers.set(key, found);
 		registerServer(pi, server, found?.baseUrl ?? server.address, found?.models ?? [], false, warn);
 	}));
-	if (servers.length === 0) return;
 	pi.registerCommand("pomp-local-models", {
-		description: "POMP: read the saved model servers' lists again",
+		description: "POMP: refresh model lists",
 		handler: async (args, ctx) => {
-			const id = args.trim();
-			if (!REQUEST_ID.test(id)) return;
+			const request = REFRESH_REQUEST.exec(args.trim());
+			if (!request) return;
+			const [, id, mode] = request;
+			let failed = false;
+			if (mode) {
+				// get_available_models alone only waits for startup. A logged-in provider can add models mid-session.
+				try {
+					await ctx.modelRegistry.awaitBackgroundRefresh();
+					await ctx.modelRegistry.refresh(mode === "online" ? "online" : "online-if-uncached", { keepSuppressedSelectors: true });
+				} catch {
+					failed = true;
+				}
+			}
 			const result = await refreshServers(pi, servers, warn);
-			ctx.ui.notify(REFRESH_RESULT_PREFIX + Buffer.from(JSON.stringify({ id, ...result })).toString("base64"), "info");
+			ctx.ui.notify(REFRESH_RESULT_PREFIX + Buffer.from(JSON.stringify({ id, ...result, ...(failed && { failed }) })).toString("base64"), "info");
 		},
 	});
 }

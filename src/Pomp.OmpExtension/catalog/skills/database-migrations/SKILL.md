@@ -5,7 +5,7 @@ description: "Plan schema and data changes that survive live traffic: expand-the
 
 # Evolving a live database (pomp catalog)
 
-Shape schema and data changes so they land on a busy database, replay identically in every environment, and recover cleanly — with app and schema compatible at each instant of the rollout. Query tuning is elsewhere; backup policy is `skill://security-review/cloud-and-infrastructure`.
+Shape schema and data changes so they land on a busy database, replay identically in every environment, and recover cleanly — with app and schema compatible at each instant of the rollout. Query tuning is elsewhere; backup policy is `skill://security-review/cloud-and-infrastructure.md`.
 
 Skill ids below are catalog ids; this skill works when they are absent — apply the named idea directly.
 
