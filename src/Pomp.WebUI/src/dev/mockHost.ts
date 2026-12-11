@@ -45,6 +45,8 @@ import type {
   AgentsCommand,
   ApprovalMode,
   AgentHookRule,
+  AutomationRun,
+  AutomationSchedule,
   BtwRecord,
   BtwStatus,
   CommandInfo,
@@ -93,6 +95,8 @@ declare global {
       sent: unknown[];
       /** The in-memory knowledge store: `draft` sends the editor's knowledge/draft, `propose` an agent's proposal, the rest control optimize. */
       knowledge: Pick<ReturnType<typeof createMockKnowledge>, 'draft' | 'propose' | 'setOptimizeDelay' | 'failNextOptimize'>;
+      /** The automation run history: change `runs` in place, then `push` posts agentHooks/state as the host does after a run changes. */
+      automation: { runs: AutomationRun[]; push: () => void };
     };
   }
 }
@@ -1484,17 +1488,47 @@ export function installMockHost(): void {
   // ---- Knowledge (in-memory only; nothing here is persisted beyond the page) ----
   const knowledge = createMockKnowledge({ post, root: MOCK_ROOT, sessionId: () => sessionId });
   const advisors = createMockAdvisors({ post, root: MOCK_ROOT, sessionId: () => sessionId, model: () => model ? `${model.provider}/${model.id}` : undefined });
-  // ---- Event rules preview (in-memory only; nothing here is persisted beyond the page) ----
+  // ---- Automation rules preview (in-memory only; nothing here is persisted beyond the page) ----
+  const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+  /** The next weekday 09:00 local time, as the host would plan `0 9 * * 1-5`. */
+  const nextWeekdayNine = () => {
+    const next = new Date(); next.setSeconds(0, 0);
+    if (next.getHours() >= 9) next.setDate(next.getDate() + 1);
+    next.setHours(9, 0);
+    while (next.getDay() === 0 || next.getDay() === 6) next.setDate(next.getDate() + 1);
+    return next.toISOString();
+  };
+  const localDay = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  const daysAgo = (days: number) => { const date = new Date(); date.setDate(date.getDate() - days); return localDay(date); };
   let mockHooks: AgentHookRule[] = [
-    { id: 'hook-1', name: '실패 알림', enabled: true, event: 'agent.failed', sourceKind: 'any', action: 'notify', message: '', revision: 1 },
+    { id: 'hook-1', name: '실패 알림', enabled: true, event: 'agent.failed', sourceKind: 'any', action: 'notify', message: '', revision: 1, until: daysAgo(10) },
     { id: 'hook-2', name: '팀 완료 전달', enabled: true, event: 'team.completed', sourceKind: 'team', sourceId: 'feature-dev', action: 'forward', targetKind: 'main', message: '팀이 끝났어요.', revision: 1 },
+    { id: 'hook-3', name: '아침 코드 점검', enabled: true, event: 'schedule', sourceKind: 'any', schedule: '0 9 * * 1-5', action: 'prompt', targetKind: 'main', message: '어제 바뀐 코드를 점검하고 요약해 주세요.', revision: 1 },
+    { id: 'hook-4', name: '릴리스 메모 초안', enabled: true, event: 'manual', sourceKind: 'any', action: 'prompt', targetKind: 'main', message: '최근 변경으로 릴리스 메모 초안을 써 주세요.', revision: 1 },
+    { id: 'hook-5', name: '주간 정리', enabled: true, event: 'schedule', sourceKind: 'any', schedule: '0 */2 * * 1-5', action: 'workflow', workflow: 'user:weekly-review', message: '', revision: 1 },
+    { id: 'hook-6', name: '빌드 실패 고치기', enabled: true, event: 'ide.build.failed', sourceKind: 'any', action: 'prompt', targetKind: 'main', message: '빌드 오류를 고칠 수정을 제안해 주세요.', revision: 1,
+      access: 'review', tokensPerRun: 300000, tokensPerDay: 1000000, runsPerHour: 2, notify: 'always' },
   ];
   let mockHookAutoForward = false;
   const mockHookLog = [
     { at: '2026-10-05T00:00:00Z', rule: '실패 알림', event: 'agent.failed', source: 'agent architect', outcome: 'notified' },
   ];
-  const postHooks = (requestId?: string | null, error?: string) => post('agentHooks/state', { requestId: requestId ?? null, root: MOCK_ROOT, sessionId, autoForward: mockHookAutoForward, forwards: 3, maxForwards: 10, log: mockHookLog, rules: mockHooks, ...(error ? { error } : {}) });
+  const mockRuns: AutomationRun[] = [
+    { id: 'run-4', ruleId: 'hook-2', rule: '팀 완료 전달', trigger: 'event', status: 'approval', at: minutesAgo(20), sessionId: 'mock-run-event' },
+    { id: 'run-3', ruleId: 'hook-3', rule: '아침 코드 점검', trigger: 'catchup', status: 'done', at: minutesAgo(90), scheduledFor: minutesAgo(24 * 60), endedAt: minutesAgo(80), detail: '놓친 실행 3회 중 마지막 1회', sessionId: 'mock-run-catchup', tokens: 48210, access: 'readOnly' },
+    { id: 'run-2', ruleId: 'hook-5', rule: '주간 정리', trigger: 'schedule', status: 'skipped', at: minutesAgo(180), scheduledFor: minutesAgo(180), detail: '이전 실행이 아직 끝나지 않았어요.' },
+    { id: 'run-5', ruleId: 'hook-6', rule: '빌드 실패 고치기', trigger: 'event', status: 'review', at: minutesAgo(200), endedAt: minutesAgo(190), sessionId: 'mock-run-review', tokens: 12345, access: 'review' },
+    { id: 'run-6', ruleId: 'hook-3', rule: '아침 코드 점검', trigger: 'schedule', status: 'stopped', at: minutesAgo(25 * 60), endedAt: minutesAgo(25 * 60 - 30), detail: '승인을 30분 동안 기다려서 멈췄어요.', sessionId: 'mock-run-stopped' },
+    { id: 'run-1', ruleId: 'hook-4', rule: '릴리스 메모 초안', trigger: 'manual', status: 'failed', at: minutesAgo(26 * 60), endedAt: minutesAgo(26 * 60 - 2), detail: '모델 연결이 끊겼어요.', sessionId: 'mock-run-failed' },
+  ];
+  const mockSchedules = (): AutomationSchedule[] => mockHooks.filter(rule => rule.event === 'schedule' && rule.enabled)
+    .map(rule => rule.id === 'hook-3' ? { id: rule.id, next: nextWeekdayNine() } : rule.schedule?.startsWith('once') ? { id: rule.id } : { id: rule.id, next: new Date(Date.now() + 2 * 3600_000).toISOString() });
+  const postHooks = (requestId?: string | null, error?: string) => post('agentHooks/state', { requestId: requestId ?? null, root: MOCK_ROOT, sessionId, autoForward: mockHookAutoForward, forwards: 3, maxForwards: 10, log: mockHookLog, rules: mockHooks.map(rule => ({ ...rule })),
+    runs: mockRuns.map(run => ({ ...run })), schedules: mockSchedules(), ...(error ? { error } : {}) });
   const slugOk = (value: unknown): value is string => typeof value === 'string' && /^[a-z0-9-]{2,40}$/.test(value);
+  const scheduleOk = (value: unknown) => typeof value === 'string' && (/^once \d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)
+    || (value.split(' ').length === 5 && value.split(' ').every(field => /^(\*|\d{1,2}(-\d{1,2})?)(\/\d{1,2})?(,(\*|\d{1,2}(-\d{1,2})?)(\/\d{1,2})?)*$/.test(field))));
+  let mockRunSeq = 0;
   const handleHooks = (payload: { requestId: string; root?: string; sessionId?: string; action: string; id?: string; revision?: number; rule?: Partial<AgentHookRule>; enabled?: boolean }) => {
     const { requestId, action, id, revision, rule, enabled } = payload;
     const fail = (error: string) => postHooks(requestId, `${error} (mock)`);
@@ -1506,36 +1540,74 @@ export function installMockHost(): void {
       postHooks(requestId);
       return;
     }
+    if (action === 'clearRuns') {
+      // Like the host: this conversation's firings and every finished run go (`review` too: it ended); runs still going stay.
+      mockHookLog.splice(0);
+      for (let index = mockRuns.length - 1; index >= 0; index--)
+        if (!['starting', 'delivered', 'waiting', 'working', 'approval'].includes(mockRuns[index]!.status)) mockRuns.splice(index, 1);
+      postHooks(requestId);
+      return;
+    }
+    if (action === 'runNow') {
+      const row = mockHooks.find(item => item.id === id);
+      if (!row || row.revision !== revision) { fail('규칙이 바뀌었거나 지워졌어요. 새로 고친 뒤 다시 시도해 주세요.'); return; }
+      if (row.action === 'forward') { fail('채팅 전달 규칙은 지금 실행할 수 없어요.'); return; }
+      const run: AutomationRun = { id: `run-now-${++mockRunSeq}`, ruleId: row.id, rule: row.name, trigger: 'manual', status: row.action === 'notify' ? 'notified' : 'starting', at: new Date().toISOString(),
+        ...(row.action === 'notify' ? { endedAt: new Date().toISOString() } : { sessionId: `mock-run-now-${mockRunSeq}` }) };
+      mockRuns.unshift(run);
+      postHooks(requestId);
+      if (row.action !== 'notify') {
+        window.setTimeout(() => { run.status = 'working'; postHooks(); }, 1200);
+        window.setTimeout(() => { run.status = 'done'; run.endedAt = new Date().toISOString(); postHooks(); }, 3000);
+      }
+      return;
+    }
     if (action === 'save' && rule) {
       const name = (rule.name ?? '').trim();
       const message = (rule.message ?? '').trim();
-      const events = ['agent.completed', 'agent.failed', 'team.completed', 'team.failed', 'feedback.waiting'];
+      const events = ['agent.completed', 'agent.failed', 'team.completed', 'team.failed', 'feedback.waiting', 'ide.saved', 'ide.build.succeeded', 'ide.build.failed', 'schedule', 'manual'];
+      const timeEvent = rule.event === 'schedule' || rule.event === 'manual';
       const teamEvent = typeof rule.event === 'string' && rule.event.startsWith('team.');
       let ok = name.length > 0 && name.length <= 60 && !/[\r\n]/.test(rule.name ?? '') && events.includes(rule.event as string);
-      if (rule.sourceKind === 'any') ok &&= rule.sourceId == null;
+      ok &&= rule.event === 'schedule' ? scheduleOk(rule.schedule) : rule.schedule == null;
+      if (timeEvent) ok &&= rule.sourceKind === 'any' && rule.sourceId == null && rule.glob == null && rule.action !== 'forward';
+      else if (rule.sourceKind === 'any') ok &&= rule.sourceId == null;
       else if (rule.sourceKind === 'agent' && !teamEvent && rule.event !== 'feedback.waiting') ok &&= slugOk(rule.sourceId);
       else if (rule.sourceKind === 'team' && teamEvent) ok &&= slugOk(rule.sourceId);
       else ok = false;
-      if (rule.action === 'notify') ok &&= rule.targetKind == null && rule.targetId == null;
-      else if (rule.action === 'forward') {
+      if (rule.action === 'notify') ok &&= rule.targetKind == null && rule.targetId == null && rule.workflow == null;
+      else if (rule.action === 'forward' || rule.action === 'prompt') {
         if (rule.targetKind === 'main') ok &&= rule.targetId == null;
         else if (rule.targetKind === 'agent' || rule.targetKind === 'team') ok &&= slugOk(rule.targetId);
         else ok = false;
-        ok &&= message.length > 0;
-        if (teamEvent && rule.targetKind === 'team' && rule.targetId === rule.sourceId) { fail('팀 실행 결과를 같은 팀에 다시 보내는 규칙은 만들 수 없어요.'); return; }
-      } else ok = false;
+        ok &&= message.length > 0 && rule.workflow == null;
+        if (rule.action === 'forward' && teamEvent && rule.targetKind === 'team' && rule.targetId === rule.sourceId) { fail('팀 실행 결과를 같은 팀에 다시 보내는 규칙은 만들 수 없어요.'); return; }
+      } else if (rule.action === 'workflow') ok &&= rule.targetKind == null && rule.targetId == null && /^(project|user):[^/\\:\0-\x1f]{1,100}$/.test(rule.workflow ?? '');
+      else ok = false;
       ok &&= message.length <= 2000;
+      // Run safety, as the host checks it: access, limits and notify on prompt and workflow rules only, whole numbers in range, never null;
+      // an end date on any rule but a Run now-only one.
+      const safety = [rule.access, rule.tokensPerRun, rule.tokensPerDay, rule.runsPerHour, rule.notify];
+      const wholeIn = (value: unknown, min: number, max: number) => value === undefined || (Number.isInteger(value) && (value as number) >= min && (value as number) <= max);
+      if (rule.action === 'prompt' || rule.action === 'workflow')
+        ok &&= (rule.access === undefined || ['readOnly', 'review', 'mode'].includes(rule.access)) && (rule.notify === undefined || ['failure', 'always'].includes(rule.notify))
+          && wholeIn(rule.tokensPerRun, 10_000, 50_000_000) && wholeIn(rule.tokensPerDay, 10_000, 50_000_000) && wholeIn(rule.runsPerHour, 1, 60);
+      else ok &&= safety.every(value => value === undefined);
+      // A real calendar day: `2026-02-30` reads back as another day.
+      if (rule.until !== undefined) ok &&= rule.event !== 'manual' && typeof rule.until === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rule.until) && localDay(new Date(`${rule.until}T00:00`)) === rule.until;
       if (!ok) { fail('이벤트·출처·동작·대상 조합이 올바르지 않아요.'); return; }
+      const fields = { name, enabled: rule.enabled !== false, event: rule.event!, sourceKind: rule.sourceKind!, sourceId: rule.sourceKind === 'any' ? undefined : rule.sourceId, glob: rule.glob, schedule: rule.schedule,
+        action: rule.action!, targetKind: rule.targetKind, targetId: rule.targetId, workflow: rule.workflow, message,
+        access: rule.access, tokensPerRun: rule.tokensPerRun, tokensPerDay: rule.tokensPerDay, runsPerHour: rule.runsPerHour, until: rule.until, notify: rule.notify };
       if (!id) {
         if (mockHooks.length >= 30) { fail('이벤트 규칙은 30개까지예요.'); return; }
-        const created: AgentHookRule = { id: `hook-${Date.now()}`, name, enabled: rule.enabled !== false, event: rule.event!, sourceKind: rule.sourceKind!, sourceId: rule.sourceKind === 'any' ? undefined : rule.sourceId, action: rule.action!, targetKind: rule.action === 'notify' ? undefined : rule.targetKind, targetId: rule.action === 'notify' || rule.targetKind === 'main' ? undefined : rule.targetId, message, revision: 1 };
-        mockHooks.push(created);
+        mockHooks.push({ id: `hook-${Date.now()}`, ...fields, revision: 1 });
         postHooks(requestId);
         return;
       }
       const row = mockHooks.find((item) => item.id === id);
       if (!row || row.revision !== revision) { fail('규칙이 바뀌었거나 지워졌어요. 새로 고친 뒤 다시 시도해 주세요.'); return; }
-      Object.assign(row, { name, enabled: rule.enabled !== false, event: rule.event!, sourceKind: rule.sourceKind!, sourceId: rule.sourceKind === 'any' ? undefined : rule.sourceId, action: rule.action!, targetKind: rule.action === 'notify' ? undefined : rule.targetKind, targetId: rule.action === 'notify' || rule.targetKind === 'main' ? undefined : rule.targetId, message, revision: row.revision + 1 });
+      Object.assign(row, { ...fields, revision: row.revision + 1 });
       postHooks(requestId);
       return;
     }
@@ -1546,7 +1618,7 @@ export function installMockHost(): void {
       postHooks(requestId);
       return;
     }
-    fail('알 수 없는 이벤트 규칙 동작이에요.');
+    fail('알 수 없는 자동화 규칙 동작이에요.');
   };
   // The PC-wide owner (PompSession.Computer): the conversation that switched it on keeps it while another tab is shown (on there,
   // off elsewhere) until it is switched off or its tab closes. ?computer=owned: another POMP on this PC holds it.
@@ -2371,7 +2443,7 @@ export function installMockHost(): void {
   };
 
   const sent: unknown[] = [];
-  window.pompMockHost = { emit: (message) => deliver(message), replay, sent, knowledge };
+  window.pompMockHost = { emit: (message) => deliver(message), replay, sent, knowledge, automation: { runs: mockRuns, push: () => postHooks() } };
 
   const onReady = (): void => {
     if (ready) return;
@@ -2425,6 +2497,9 @@ export function installMockHost(): void {
     }
     void (async () => {
       await bridgeStart();
+      // The host posts the automation state once shortly after the window starts (about 15 s there), so the Work badge counts the runs
+      // that need the user before Automation is ever shown.
+      window.setTimeout(() => postHooks(), 300);
       const replayOption = new URLSearchParams(window.location.search).get('replay');
       replay(replayOption === 'truncated', replayOption ? REPLAY_FIXTURE : relayFrames.get(sessionId) ?? []);
       if (scenario === 'reconnect') void bridgeCrashAndRecover();
@@ -2453,6 +2528,7 @@ export function installMockHost(): void {
         case 'workspace/hooks': {
           const command = payload as unknown as UiToHost['workspace/hooks'];
           if (command.action === 'enable') projectHooksEnabled = command.enabled === true;
+          if (command.action === 'clear') projectHookRuns.splice(0);
           postProjectHooks(); break;
         }
         case 'workspace/problems': {

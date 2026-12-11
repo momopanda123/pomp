@@ -12,6 +12,7 @@ import type { PendingDialog, PendingPermission, RequestItem } from '../state';
 import { DiffView } from './DiffView';
 import { FormDialog } from './FormDialog';
 import { revealControls } from './RevealControls';
+import { RichOptionText } from './RichOptionText';
 import { Icon } from './Icon';
 import { Pager, usePaged } from './ui';
 import '../styles/requests.css';
@@ -617,7 +618,7 @@ function QuestionDialog({ request, position, total, shortcuts, onRespond, onDraf
               onFocus={() => setSelected(index)}
             >
               <span className="option-mark">{index === selected && <Icon name="check" size={12} />}</span>
-              {option}
+              <RichOptionText text={option} />
             </button>
           ))}
         </div>

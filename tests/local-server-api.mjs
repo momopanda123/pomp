@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once, EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, watch, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -90,15 +90,30 @@ async function turn(t, format, { saved, address }) {
   Object.assign(env, { OMP_SKIP_SETUP: '1', PI_AUTO_QA: '0', PI_AUTO_QA_PUSH: '0', PI_NO_TITLE: '1', POMP_HOST: '1', OMP_DAEMON_DIR: join(temp, 'daemon'),
     POMP_LOCAL_MODELS: JSON.stringify([{ id: 'local-proof', name: 'Loopback', address: root + address, key: KEY, ...(saved ? { api: saved } : {}) }]) });
   const config = join(temp, 'tools.yml'); await writeFile(config, 'tools:\n  commands: false\n');
+  // Own the helper process: a detached daemon may keep its working directory open on Windows after the RPC client exits.
+  await mkdir(env.OMP_DAEMON_DIR);
+  const changes = watch(env.OMP_DAEMON_DIR, { signal: AbortSignal.timeout(20000) });
+  const ready = (async () => { for await (const event of changes) if (event.filename === 'token') return; })();
+  const daemon = spawn(engine, ['__omp_worker_daemon'], {cwd: env.OMP_DAEMON_DIR, env: {...env, OMP_DAEMON_IDLE_GRACE_MS: '120000'}, windowsHide: true, stdio: 'ignore'});
+  const daemonClosed = once(daemon, 'close');
+  let closeClient;
+  t.after(async () => {
+    try { await closeClient?.(); } finally {
+      server.closeAllConnections(); await new Promise(done => server.close(done));
+      daemon.kill(); await daemonClosed;
+      await rm(temp, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+  await Promise.race([ready, daemonClosed.then(() => { throw Error('Private daemon exited before startup'); })]);
   const child = spawn(engine, ['--mode', 'rpc-ui', '--cwd', cwd, '--session-dir', join(temp, 'sessions'), '--config', config, '--no-extensions', '--no-skills', '--no-rules', '--no-context-files',
     '-e', resolve('src/Pomp.OmpExtension/extensions/local-models.ts'), '--model', 'local-proof/test-model'], { cwd, env, windowsHide: true, stdio: 'pipe' });
   const closed = once(child, 'close'); let stderr = ''; child.stderr.on('data', c => stderr = (stderr + c).slice(-1500));
   const frames = [], changed = new EventEmitter();
   createInterface({ input: child.stdout }).on('line', line => { try { frames.push(JSON.parse(line)); } catch { return; } changed.emit('frame'); });
-  t.after(async () => {
+  closeClient = async () => {
     child.stdin.end(); const kill = setTimeout(() => child.kill(), 2000);
-    try { await closed; } finally { clearTimeout(kill); server.closeAllConnections(); await new Promise(done => server.close(done)); await rm(temp, { recursive: true, force: true, maxRetries: 3 }); }
-  });
+    try { await closed; } finally { clearTimeout(kill); }
+  };
   const send = (type, id, payload = {}) => child.stdin.write(JSON.stringify({ type, id, ...payload }) + '\n');
   const wait = async match => {
     const signal = AbortSignal.timeout(40000); let next = 0;

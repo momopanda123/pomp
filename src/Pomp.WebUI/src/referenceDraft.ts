@@ -2,10 +2,12 @@ import { encodeCodeReference, splitCodeReferences, type CodeReference } from './
 import { encodeInlineFile, splitInlineFiles, type InlineFile } from './inlineFileReferences';
 
 export interface SelectionRange { start: number; end: number }
-type ReferenceSpan = SelectionRange & ({ reference: CodeReference } | { file: InlineFile } |
+// `mention`: a file chosen from the `@` list. It is the same chip, but it is sent as that `@` token, which the engine reads itself.
+type ReferenceSpan = SelectionRange & ({ reference: CodeReference } | { file: InlineFile; mention?: string } |
   { pasteId: string; original: ReferenceDraft; files?: readonly InlineFile[] });
 export interface ReferenceDraft { text: string; references?: readonly ReferenceSpan[] }
-export type PendingReference = CodeReference | { pasteId: string; files?: readonly InlineFile[] };
+/** `fragment`: text with its own references, inserted as it is (a message copied from the chat). */
+export type PendingReference = CodeReference | { pasteId: string; files?: readonly InlineFile[] } | { fragment: ReferenceDraft };
 
 /** Labels are only the display: two identical labels can stand for different editor snapshots. */
 function label(ref: CodeReference): string {
@@ -79,10 +81,21 @@ export function insertReferences(draft: ReferenceDraft, range: SelectionRange, r
       spans.push({ ...reference, original, start, end: start + 1 });
       continue;
     }
+    if ('fragment' in reference) {
+      insert += reference.fragment.text;
+      for (const span of reference.fragment.references ?? []) spans.push({ ...span, start: start + span.start, end: start + span.end });
+      continue;
+    }
     insert += label(reference);
     spans.push({ start, end: range.start + insert.length, reference });
   }
   return replace(draft, draft.text.slice(0, range.start) + insert + draft.text.slice(range.end), range.start, range.end, spans);
+}
+
+/** One file chip in place of `range` (the `@query` the file was chosen for), followed by the plain text `after`. */
+export function insertMention(draft: ReferenceDraft, range: SelectionRange, file: InlineFile, mention: string, after = ''): ReferenceDraft {
+  const text = draft.text.slice(0, range.start) + FILE_ATOM + after + draft.text.slice(range.end);
+  return replace(draft, text, range.start, range.end, [{ start: range.start, end: range.start + 1, file, mention }]);
 }
 
 export function resolveFilePaste(draft: ReferenceDraft, span: Extract<ReferenceSpan, { pasteId: string }> & { files: readonly InlineFile[] }): ReferenceDraft {
@@ -105,7 +118,7 @@ export function expandReferenceDraft(draft: ReferenceDraft): string {
   const parts: string[] = [];
   let end = 0;
   for (const span of draft.references) {
-    parts.push(draft.text.slice(end, span.start), 'file' in span ? encodeInlineFile(span.file) : 'reference' in span ? encodeCodeReference(span.reference) : '');
+    parts.push(draft.text.slice(end, span.start), 'file' in span ? span.mention ?? encodeInlineFile(span.file) : 'reference' in span ? encodeCodeReference(span.reference) : '');
     end = span.end;
   }
   parts.push(draft.text.slice(end));

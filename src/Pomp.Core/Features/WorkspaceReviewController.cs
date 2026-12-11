@@ -59,6 +59,8 @@ namespace Pomp.Features
         }
         internal Func<string?>? AdmissionCheck { get; set; }
         internal Action<JObject>? StateObserved { get; set; }
+        /// <summary>An open proposal with changes the user has not applied or discarded yet (an automation run's review end).</summary>
+        internal bool AwaitsReview { get { lock (gate) return id.Length > 0 && status != "empty" && status != "done" && diffs.Values.Any(diff => diff.Hunks.Any()); } }
         public void Publish() { var view = View(); ui.Post(StateMessage, view, UiDelivery.State); StateObserved?.Invoke(view); }
         private void SetStatus(string value, string text = "") { lock (gate) { status = value; message = text; } Publish(); }
 

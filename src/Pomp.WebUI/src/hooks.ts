@@ -98,23 +98,45 @@ export function fileUriPaths(list: string): string[] {
   return paths;
 }
 
+/** A drag that carries files: Explorer files, a `text/uri-list`, or no readable data at all (a Solution Explorer drag). */
+export function isFileDrag(types: readonly string[]): boolean {
+  return types.includes('Files') || types.includes('text/uri-list') || types.length === 0;
+}
+
 /**
- * Files dropped anywhere on the page go into the context basket (`ui/dropFiles`). The drop is always cancelled, which keeps the WebView from
- * navigating to the file. Where the paths come from depends on the drag source:
+ * Sends the files of a drop to the host (`ui/dropFiles`); false when nothing was sent. Where the paths come from depends on the drag source:
  * - Explorer files: the host reads them from the message's additional objects (WebView2 Runtime 113+; an older runtime gets a notice).
  * - A `text/uri-list` drag (Solution Explorer in VS 2017): the page sends the paths, from the `file:` URIs or, as Chromium hides those from
  *   pages, from the absolute paths the same drag carries as plain text lines.
  * - No data the page can read (Solution Explorer in later versions uses Visual Studio's own formats): `projectItems`, and the host takes
  *   Solution Explorer's selection, the dragged items.
+ * `input`: the drop landed on the message input, which reserved a place for the files; the host answers with `ui/pasteFilesResult`
+ * instead of adding them to the basket.
+ */
+export function sendDroppedFiles(data: DataTransfer, unsupported: () => string, input?: { sessionId: string; requestId: string }): boolean {
+  const webview = window.chrome?.webview;
+  if (!webview) return false;
+  if (!data.types.length) return send('ui/dropFiles', { ...input, projectItems: true });
+  if (!data.types.includes('Files')) {
+    const listed = fileUriPaths(data.getData('text/uri-list'));
+    const paths = listed.length ? listed : data.getData('text/plain').split(/\r?\n/).map(line => line.trim()).filter(line => /^([A-Za-z]:\\|\\\\)/.test(line));
+    return paths.length > 0 && send('ui/dropFiles', { ...input, paths: paths.slice(0, 500) });
+  }
+  if (!data.files.length) return false;
+  if (!webview.postMessageWithAdditionalObjects) { send('ui/status', { text: unsupported(), level: 'warning' }); return false; }
+  try { webview.postMessageWithAdditionalObjects({ type: 'ui/dropFiles', payload: { ...input } }, data.files); return true; }
+  catch (error) { console.error('[pomp] postMessageWithAdditionalObjects failed', error); return false; }
+}
+
+/**
+ * Files dropped anywhere on the page go into the context basket (`sendDroppedFiles`); the message input takes its own drops first and
+ * shows them as chips. The drop is always cancelled, which keeps the WebView from navigating to the file.
  * Plain text dragged from the editor still drops into the composer.
  */
 export function useFileDrops(unsupported: () => string, blocked: () => boolean): void {
   const callbacks = useRef({ unsupported, blocked }); callbacks.current = { unsupported, blocked };
   useEffect(() => {
-    const handled = (event: DragEvent): boolean => {
-      const types = event.dataTransfer?.types;
-      return !!types && (types.includes('Files') || types.includes('text/uri-list') || types.length === 0);
-    };
+    const handled = (event: DragEvent): boolean => !!event.dataTransfer && isFileDrag(event.dataTransfer.types);
     const over = (event: DragEvent): void => {
       if (!handled(event)) return;
       event.preventDefault(); event.dataTransfer!.dropEffect = 'copy';
@@ -122,20 +144,7 @@ export function useFileDrops(unsupported: () => string, blocked: () => boolean):
     const drop = (event: DragEvent): void => {
       if (!handled(event)) return;
       event.preventDefault();
-      if (callbacks.current.blocked()) return;
-      const data = event.dataTransfer!; const webview = window.chrome?.webview;
-      if (!webview) return;
-      if (!data.types.length) { send('ui/dropFiles', { projectItems: true }); return; }
-      if (!data.types.includes('Files')) {
-        const listed = fileUriPaths(data.getData('text/uri-list'));
-        const paths = listed.length ? listed : data.getData('text/plain').split(/\r?\n/).map(line => line.trim()).filter(line => /^([A-Za-z]:\\|\\\\)/.test(line));
-        if (paths.length) send('ui/dropFiles', { paths: paths.slice(0, 500) });
-        return;
-      }
-      if (!data.files.length) return;
-      if (!webview.postMessageWithAdditionalObjects) { send('ui/status', { text: callbacks.current.unsupported(), level: 'warning' }); return; }
-      try { webview.postMessageWithAdditionalObjects({ type: 'ui/dropFiles', payload: {} }, data.files); }
-      catch (error) { console.error('[pomp] postMessageWithAdditionalObjects failed', error); }
+      if (!callbacks.current.blocked()) sendDroppedFiles(event.dataTransfer!, callbacks.current.unsupported);
     };
     window.addEventListener('dragover', over);
     window.addEventListener('drop', drop);

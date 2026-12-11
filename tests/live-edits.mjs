@@ -38,6 +38,21 @@ test('a delayed turn end releases only its denied call, not the following write'
   assert.deepEqual(notes[1], {id: held[1].id, path: file, before: original.toString('base64'), afterHash: hash(changed)});
 });
 
+test('a multi-file native edit holds every opened file but not header-like source text', async t => {
+  const {cwd, held, notes, call, result} = fixture(t);
+  const a = join(cwd, 'a.ts'), b = join(cwd, 'b file.ts'), decoy = join(cwd, 'other.ts');
+  for (const file of [a, b, decoy]) writeFileSync(file, 'old');
+  const input = { input: '@@:begin\n@@:open a.ts\n@@:find\nold\n@@:rep\n\\@@:open other.ts\n*** Move to: other.ts\n@@:open "b\\u0020file.ts"\n@@:find\nold\n@@:rep\nsecond' };
+  await call('native', 'edit', input);
+  assert.deepEqual(held.map(h => h.paths), [[a, b]]);
+  writeFileSync(a, '@@:open other.ts\n*** Move to: other.ts'); writeFileSync(b, 'second');
+  await result('native', 'edit', input);
+  assert.deepEqual(notes.map(n => [n.path, n.before, n.afterHash]), [
+    [a, Buffer.from('old').toString('base64'), hash('@@:open other.ts\n*** Move to: other.ts')],
+    [b, Buffer.from('old').toString('base64'), hash('second')],
+  ]);
+});
+
 test('AST glob previews match actual files; only the later resolve reports an edit', async t => {
   const {cwd, held, notes, call, result, fire} = fixture(t);
   const a = join(cwd, 'a.ts'), b = join(cwd, 'b.ts');

@@ -42,6 +42,8 @@ namespace Pomp.Features
                     else{enabled=(bool)args["enabled"]!;message="";if(!enabled)cancel=active;}
                 }
                 else if((string?)args["action"]=="cancel"){if((string?)args["root"]==root&&(string?)args["sessionId"]==session){cancel=active;message=PompLanguage.Pick("훅 취소 요청됨", "Hook cancellation requested");}else message=PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed.");}
+                // The page's "clear history": the finished hook runs go (a running hook is not in the history yet).
+                else if((string?)args["action"]=="clear"){if((string?)args["root"]==root&&(string?)args["sessionId"]==session){history.Clear();message="";}else message=PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed.");}
             }
             try{cancel?.Cancel();}catch(ObjectDisposedException){} Publish();
         }

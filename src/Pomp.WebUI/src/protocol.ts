@@ -460,19 +460,53 @@ export type KnowledgeCommand =
   | { action: 'optimize'; id: string; revision: number }
   | { action: 'assign'; kind: 'role' | 'team'; name: string; ids: string[] }
   | { action: 'select'; ids: string[] };
-/** An event rule between agents and teams (AgentHookStore); forwarding also needs the per-conversation switch. */
+/** An automation rule (AgentHookStore): an event, a schedule or Run now only triggers it. Event-triggered chat, new-conversation and workflow actions also need the per-conversation switch. */
 export interface AgentHookRule {
   id: string; name: string; enabled: boolean;
-  event: 'agent.completed' | 'agent.failed' | 'team.completed' | 'team.failed' | 'feedback.waiting' | 'ide.saved' | 'ide.build.succeeded' | 'ide.build.failed';
+  event: 'agent.completed' | 'agent.failed' | 'team.completed' | 'team.failed' | 'feedback.waiting' | 'ide.saved' | 'ide.build.succeeded' | 'ide.build.failed' | 'schedule' | 'manual';
   sourceKind: 'any' | 'agent' | 'team'; sourceId?: string;
   /** ide.saved only: workspace-relative glob, default `**` (docs/architecture.md §8.10). */
   glob?: string;
-  action: 'notify' | 'forward'; targetKind?: 'main' | 'agent' | 'team'; targetId?: string;
+  /** event `schedule` only: a 5-field local-time cron (`m h dom mon dow`) or `once YYYY-MM-DDTHH:MM`. */
+  schedule?: string;
+  action: 'notify' | 'forward' | 'prompt' | 'workflow';
+  /** forward and prompt only. */
+  targetKind?: 'main' | 'agent' | 'team'; targetId?: string;
+  /** action `workflow` only: `project:<name>` or `user:<name>`. */
+  workflow?: string;
   message: string; revision: number;
+  /** prompt and workflow only: what the run may do. Absent on a prompt/workflow rule = `readOnly`. */
+  access?: AutomationAccess;
+  /** prompt and workflow only, whole numbers: tokens one run / the rule's runs since local midnight may use (10,000–50,000,000), runs an hour
+   * a schedule or an event may start (1–60; Run now is exempt). Absent = no limit. */
+  tokensPerRun?: number; tokensPerDay?: number; runsPerHour?: number;
+  /** Any rule but event `manual`: `YYYY-MM-DD` local date, inclusive; later, schedules and events no longer start it (Run now still does). */
+  until?: string;
+  /** prompt and workflow only: when the chat gets a notice. Absent = `failure`. */
+  notify?: 'failure' | 'always';
 }
+export type AutomationAccess = 'readOnly' | 'review' | 'mode';
+/** One row of the workspace's automation run history (newest first, at most 100). */
+export interface AutomationRun {
+  id: string; ruleId: string; rule: string;
+  trigger: 'schedule' | 'catchup' | 'manual' | 'event';
+  /** `review`: finished, leaving proposals to review. */
+  status: 'starting' | 'delivered' | 'waiting' | 'working' | 'approval' | 'review' | 'done' | 'failed' | 'stopped' | 'skipped' | 'notified';
+  at: string; scheduledFor?: string; endedAt?: string;
+  /** Host text in the UI language: skip reason, error, folded catch-up misses. */
+  detail?: string;
+  /** The run's conversation; the page can open it. */
+  sessionId?: string;
+  /** Tokens the run used. */
+  tokens?: number;
+  access?: AutomationAccess;
+}
+/** The next planned run of an enabled schedule rule; `next` absent = none planned. */
+export interface AutomationSchedule { id: string; next?: string }
 export interface AgentHooksState {
   requestId?: string | null; root: string; sessionId?: string | null; autoForward: boolean; forwards: number; maxForwards: number;
   log: { at: string; rule: string; event: string; source: string; outcome: string }[]; rules: AgentHookRule[]; error?: string;
+  runs?: AutomationRun[]; schedules?: AutomationSchedule[];
 }
 /** Supported statuses: pending, in_progress, completed, abandoned. */
 export interface AgentPlanTask { content: string; status: string }
@@ -1476,7 +1510,7 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
   'workspace/interactive': { action: 'status' | 'start' | 'input' | 'resize' | 'stop'; requestId?: string; root?: string; sessionId?: string; terminalId?: string; generation?: string; command?: string; data?: string; cols?: number; rows?: number; timeoutSeconds?: number };
   /** clear: drop finished jobs from the list; cancelAll: cancel every unfinished job. */
   'workspace/terminal': { action: 'refresh' | 'pause' | 'resume' | 'select' | 'cancel' | 'trace' | 'clear' | 'cancelAll'; id?: string; requestId?: string };
-  'workspace/hooks': { action: 'refresh' | 'enable' | 'cancel'; root?: string; sessionId?: string; enabled?: boolean };
+  'workspace/hooks': { action: 'refresh' | 'enable' | 'cancel' | 'clear'; root?: string; sessionId?: string; enabled?: boolean };
   /** Open a workspace .svg/.html file in the script-free preview document tab (docs/ui-protocol.md, preview). Errors arrive as a chat notice. */
   'preview/open': { path: string };
   'workspace/background': { action: 'refresh' | 'pause' | 'resume' | 'cancel' | 'stop'; requestId?: string; root?: string; sessionId?: string; id?: string; generation?: string };
@@ -1522,7 +1556,7 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
   'workspace/agentPlanEdit': AgentPlanEdit;
   'workspace/agentPlanAction': { requestId: string; root: string; sessionId: string; action: 'continue' | 'run' | 'stop'; task?: string; marked?: boolean };
   'knowledge/command': { requestId: string; root: string } & KnowledgeCommand;
-  'agentHooks/command': { requestId: string; root: string; sessionId: string; action: 'refresh' | 'save' | 'delete' | 'autoForward'; id?: string; revision?: number; rule?: Omit<AgentHookRule, 'id' | 'revision'>; enabled?: boolean };
+  'agentHooks/command': { requestId: string; root: string; sessionId: string; action: 'refresh' | 'save' | 'delete' | 'autoForward' | 'runNow' | 'clearRuns'; id?: string; revision?: number; rule?: Omit<AgentHookRule, 'id' | 'revision'>; enabled?: boolean };
   /** The basket's token count: the draft, the attachment list as a send writes it and the conversation's knowledge; answered by `workspace/tokenCount`. */
   'workspace/countDraftTokens': { requestId: string; root: string; sessionId: string; modelId: string; provider: string; text: string; attachments?: { path: string }[]; requestFiles?: { path: string }[] };
   'workspace/findFiles': { requestId: string; query: string; limit?: number };
@@ -1539,9 +1573,11 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
   /**
    * Files dropped on the page: sent with `postMessageWithAdditionalObjects`, the files as additional objects (only VS reads their paths).
    * `paths`: the files of a `text/uri-list` drag (Solution Explorer in VS 2017). `projectItems`: a Visual Studio drag the page
-   * cannot read (Solution Explorer in later versions); the host adds Solution Explorer's selection.
+   * cannot read (Solution Explorer in later versions); the host takes Solution Explorer's selection.
+   * The host adds the files to the basket. With `requestId` and `sessionId` (dropped on the message input, which reserved a place for
+   * them) it answers with `ui/pasteFilesResult` instead, also when there is no file.
    */
-  'ui/dropFiles': { paths?: string[]; projectItems?: true };
+  'ui/dropFiles': { paths?: string[]; projectItems?: true; requestId?: string; sessionId?: string };
   'workspace/pickFiles': { requestId: string };
   'permission/respond': { requestId: string; decision: PermissionDecision; note?: string };
   /** Answered by `permission/modeResult`; `host/hello` publishes the live setting to all pages. */

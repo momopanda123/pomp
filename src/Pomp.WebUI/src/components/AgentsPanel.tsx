@@ -20,7 +20,6 @@ import type { SetupReply, SetupState } from '../setup';
 import { REPLY_TIMEOUT_MS, type SetupCommands } from '../setupCommands';
 import { effectiveRoles, effectiveTeams } from '../teamsCache';
 import { AgentDialog } from './AgentDialog';
-import { AgentRulesView } from './AgentRulesView';
 import { AdvisorsPanel } from './AdvisorsPanel';
 import { Avatar, RolesCard, TeamsCard } from './AgentsTables';
 import { RunningCard, useObservedAgents } from './AgentsRunning';
@@ -29,10 +28,10 @@ import { MainRoleEditor } from './MainRoleEditor';
 import { Actions, Badge, Cell, DataTable, IconButton, PAGE_SIZE, Pager, Row, SearchBox, Switch, Toolbar, byName, matches, usePaged, type BadgeTone } from './ui';
 import { advisorCount, useAdvisorsController } from '../advisors';
 
-export const agentsViews = ['roles', 'teams', 'advisors', 'hooks', 'running'] as const;
-export type AgentsView = typeof agentsViews[number] | 'history' | 'runs';
-/** Ids older builds used: `history` opens Roles, `runs` the Running view. */
-export function normalizeAgentsView(view: AgentsView): typeof agentsViews[number] { return view === 'history' ? 'roles' : view === 'runs' ? 'running' : view; }
+export const agentsViews = ['roles', 'teams', 'advisors', 'running'] as const;
+export type AgentsView = typeof agentsViews[number] | 'history' | 'runs' | 'hooks';
+/** Ids older builds used: `history` opens Roles, `runs` the Running view; `hooks` (Automation moved to the Work tab) opens Roles. */
+export function normalizeAgentsView(view: AgentsView): typeof agentsViews[number] { return view === 'history' || view === 'hooks' ? 'roles' : view === 'runs' ? 'running' : view; }
 import { RoleModelPicker } from './RoleModelPicker';
 import { Icon } from './Icon';
 import { revealControls } from './RevealControls';
@@ -98,30 +97,24 @@ interface AgentsPanelProps {
   setupReplies: SetupReply[];
   /** The setup commands of the Accounts, Remote and Agents pages (one for all, created in `App`). */
   cmd: SetupCommands;
-  locale: string;
   connected: boolean;
   inert: boolean;
   onSelectTarget: (target: SendTarget) => void;
   sessionId?: string;
   view: AgentsView;
   onViewChange: (view: AgentsView) => void;
-  /** Workspace of the hook definitions (Automation). */
+  /** Workspace of the advisors and of the remembered view. */
   workspaceKey?: string;
-  /** Puts an earlier prompt into the chat input (not sent). */
-  /** A reply is running / a new conversation is starting: the Rules view's hook definitions refuse writes, as the Tools tab does. */
+  /** A reply is running: the roles list refuses changes meanwhile. */
   busy: boolean;
-  newSessionPending: boolean;
-  /** The hook definitions' notice that no valid project policy exists: opens Tools › Permissions. */
-  onShowPermissions: () => void;
 }
 
-export function AgentsPanel({ agents, replies, setup, setupReplies, cmd, locale, connected, inert, onSelectTarget, sessionId, view: requestedView, onViewChange, workspaceKey, busy, newSessionPending, onShowPermissions }: AgentsPanelProps) {
+export function AgentsPanel({ agents, replies, setup, setupReplies, cmd, connected, inert, onSelectTarget, sessionId, view: requestedView, onViewChange, workspaceKey, busy }: AgentsPanelProps) {
   const t = useT();
-  const [automationCount, setAutomationCount] = useState<number | undefined>(undefined);
   const advisors = useAdvisorsController({ root: workspaceKey, sessionId, connected });
   const observed = useObservedAgents(sessionId);
   // POMP's own role heads the roles list. Running: the chip counts what still runs; the view is empty only when nothing ran.
-  const counts = { roles: agents ? agents.roles.length + 1 : 0, teams: agents?.teams.length ?? 0, advisors: advisorCount(advisors.state), hooks: automationCount, running: observed.jobs.length };
+  const counts = { roles: agents ? agents.roles.length + 1 : 0, teams: agents?.teams.length ?? 0, advisors: advisorCount(advisors.state), running: observed.jobs.length };
   const [view, chooseView] = useViewChoice({ views: agentsViews, requested: normalizeAgentsView(requestedView), active: !inert, scope: (workspaceKey ?? '') + ':' + (sessionId ?? ''), count: item => counts[item], onChange: onViewChange });
   const { post: postSetup, feedback: setupFeedback } = cmd;
   const modelsRequested = useRef(false);
@@ -335,8 +328,6 @@ export function AgentsPanel({ agents, replies, setup, setupReplies, cmd, locale,
       </section>
 
       <section id="agents-advisors" role="tabpanel" aria-labelledby="agents-tab-advisors" hidden={view !== 'advisors'}><AdvisorsPanel controller={advisors} setup={setup} setupReplies={setupReplies} connected={connected} selected={view === 'advisors'} inert={inert} root={workspaceKey} sessionId={sessionId} /></section>
-
-      <section id="agents-hooks" role="tabpanel" aria-labelledby="agents-tab-hooks" hidden={view !== 'hooks'}><AgentRulesView onCount={setAutomationCount} locale={locale} workspaceKey={workspaceKey} sessionId={sessionId} agents={agents} connected={connected} busy={busy} newSessionPending={newSessionPending} inert={inert} selected={view === 'hooks'} onShowPermissions={onShowPermissions} /></section>
 
       <section id="agents-running" role="tabpanel" aria-labelledby="agents-tab-running" className="agents-section" data-testid="agents-running-section" hidden={view !== 'running'}><RunningCard observed={observed} sessionId={sessionId} connected={connected} inert={inert} /></section>
 

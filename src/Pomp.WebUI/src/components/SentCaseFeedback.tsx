@@ -7,9 +7,10 @@ import { Icon } from './Icon';
 import { ChatText } from './ChatNames';
 import './caseFeedback.css';
 
-export function UserReferenceText({ text, reveal = false, singleLine = false }: { text: string; reveal?: boolean; singleLine?: boolean }) {
+/** `typed`: the user's own words, where an agent or team name is shown as one only after `@` (ChatText). */
+export function UserReferenceText({ text, reveal = false, singleLine = false, typed = false }: { text: string; reveal?: boolean; singleLine?: boolean; typed?: boolean }) {
   return <>{splitUserReferences(text).map((part, i) => {
-    if (typeof part === 'string') return <ChatText key={i} text={singleLine ? part.replace(/\s+/gu, ' ') : part} reveal={reveal} />;
+    if (typeof part === 'string') return <ChatText key={i} text={singleLine ? part.replace(/\s+/gu, ' ') : part} reveal={reveal} typed={typed} />;
     if ('startLine' in part) return <EditorContextChip key={i} context={part} />;
     return <span key={i} className="editor-context-chip" data-testid="inline-file-chip" role="note" title={plainControls(part.fullPath)} aria-label={plainControls(part.fullPath)}>
       <Icon name="file" size={12} /><span className="editor-context-name">{revealControls(referenceBasename(part.path))}</span>
@@ -21,14 +22,14 @@ export function UserReferenceText({ text, reveal = false, singleLine = false }: 
 export function UserTextPreview({ text, truncated = false }: { text: string; truncated?: boolean }) {
   const t = useT();
   const summary = sentCaseFeedbackSummary(text, t);
-  return summary === null ? <UserReferenceText text={truncated ? omitClippedFile(text) : text} reveal /> : <>{revealControls(summary)}</>;
+  return summary === null ? <UserReferenceText text={truncated ? omitClippedFile(text) : text} reveal typed /> : <>{revealControls(summary)}</>;
 }
 
 /** The user's text in a bubble; the host's case-comment message is shown as the cases and comments the user wrote. */
 export function UserTextBody({ text, reveal = false }: { text: string; reveal?: boolean }) {
   const t = useT();
   const feedback = parseSentCaseFeedback(text);
-  if (!feedback) return <div className="user-text user-text-content" data-testid="user-text-content"><UserReferenceText text={text} reveal={reveal} /></div>;
+  if (!feedback) return <div className="user-text user-text-content" data-testid="user-text-content"><UserReferenceText text={text} reveal={reveal} typed /></div>;
   return (
     <div className="case-sent" data-testid="case-sent">
       <div className="case-sent-head">{t('cases.sent', { count: feedback.count, total: feedback.total })}</div>
@@ -36,8 +37,8 @@ export function UserTextBody({ text, reveal = false }: { text: string; reveal?: 
         {feedback.cases.map(item => (
           <li key={item.caseId} data-testid={`case-sent-${item.caseId}`}>
             <strong className="case-sent-title">{revealControls(item.title)}</strong>
-            <div className="user-text"><ChatText text={item.comment} reveal /></div>
-            {item.extra && <div className="user-text case-sent-extra"><ChatText text={item.extra} reveal /></div>}
+            <div className="user-text"><ChatText text={item.comment} reveal typed /></div>
+            {item.extra && <div className="user-text case-sent-extra"><ChatText text={item.extra} reveal typed /></div>}
           </li>
         ))}
       </ol>

@@ -747,6 +747,10 @@
   font-weight: 600;
 }
 
+.qa-options > li.chosen .rich-detail {
+  font-weight: normal;
+}
+
 .qa-mark {
   display: inline-flex;
   flex: none;

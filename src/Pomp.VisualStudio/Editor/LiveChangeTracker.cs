@@ -15,15 +15,44 @@ namespace Pomp.VisualStudio.Editor
         public bool Conflict;
         public string Left = string.Empty;
         public string Right = string.Empty;
+        // Matches is asked for every change on every redraw of every view of the buffer; its answer holds for one buffer version.
+        private ITextVersion? matchedVersion;
+        private bool matched;
         public int End => Start + Length;
-        public LiveChange Copy() => (LiveChange)MemberwiseClone();
+        public LiveChange Copy()
+        {
+            var copy = (LiveChange)MemberwiseClone();
+            copy.matchedVersion = null; // the copy is moved to another snapshot next
+            return copy;
+        }
         public bool Matches(ITextSnapshot snapshot)
         {
-            if (Conflict || Length != After.Length || Start < 0 || End > snapshot.Length || snapshot.GetText(Start, Length) != After) return false;
+            if (!ReferenceEquals(matchedVersion, snapshot.Version)) { matched = MatchesText(snapshot); matchedVersion = snapshot.Version; }
+            return matched;
+        }
+        private bool MatchesText(ITextSnapshot snapshot)
+        {
+            if (Conflict || Length != After.Length || Start < 0 || End > snapshot.Length || !SameText(snapshot, Start, After)) return false;
             // An empty postimage is not evidence: require the surrounding text as well.
             return After.Length != 0 || (Start >= Left.Length && End + Right.Length <= snapshot.Length
-                && snapshot.GetText(Start - Left.Length, Left.Length) == Left
-                && snapshot.GetText(End, Right.Length) == Right);
+                && SameText(snapshot, Start - Left.Length, Left) && SameText(snapshot, End, Right));
+        }
+        /// <summary>
+        /// Whether the snapshot holds <paramref name="expected"/> at <paramref name="start"/>, compared piece by piece. A change can be
+        /// most of a large file: copying it out of the buffer for each check fills the large object heap, which a 32-bit Visual Studio
+        /// runs out of.
+        /// </summary>
+        private static bool SameText(ITextSnapshot snapshot, int start, string expected)
+        {
+            var piece = new char[Math.Min(4096, expected.Length)];
+            for (var done = 0; done < expected.Length;)
+            {
+                var count = Math.Min(piece.Length, expected.Length - done);
+                snapshot.CopyTo(start + done, piece, 0, count);
+                for (var i = 0; i < count; i++) if (piece[i] != expected[done + i]) return false;
+                done += count;
+            }
+            return true;
         }
         public void CaptureContext(ITextSnapshot snapshot)
         {

@@ -423,16 +423,19 @@ export function App() {
   const closeList = () => { setListOpen(false); window.requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('[data-testid="session-quick"]')?.focus()); };
   const openWork = (view?: RequestedWorkView) => { setWorkView(view ?? workView); setTab('work'); };
   const openRuns = () => { setAgentsView('running'); setTab('agents'); };
-  /** A Tools view id (a chip, an id older builds used, or `hooks`) opens where it lives now: a Tools chip, or the Agents tab's Automation view for the project hooks. Other ids are ignored. */
+  /** A Tools view id (a chip, an id older builds used, or `hooks`) opens where it lives now: a Tools chip, or the Work tab's Automation view for the project hooks. Other ids are ignored. */
   const openTools = (view: string) => {
     const target = toolsTarget(view);
     if (target?.tab === 'tools') { setToolsView(target.view); setTab('tools'); }
-    else if (target) { setAgentsView(target.view); setTab('agents'); if (connected) send('agents/command', { requestId: newId(), action: 'refresh' }); }
+    // The rules name roles and teams: the list is read again, as opening the Agents tab does.
+    else if (target) { openWork(target.view); if (connected) send('agents/command', { requestId: newId(), action: 'refresh' }); }
   };
+  /** An automation run's conversation (a background tab): switched to like a history entry, then Chat shows it. */
+  const openConversation = (id: string) => { if (switchSession(newId(), workspaceKey, id)) { setTab('chat'); setListOpen(false); } };
   const workRequest = state.workRequest;
   useEffect(() => {
     if (!workRequest || modal) return;
-    if (['review', 'progress', 'plan', 'workflow', 'codeReview', 'terminal', 'history'].includes(workRequest.view)) openWork(workRequest.view as RequestedWorkView);
+    if (['review', 'progress', 'plan', 'workflow', 'codeReview', 'automation', 'terminal', 'history'].includes(workRequest.view)) openWork(workRequest.view as RequestedWorkView);
     else if (workRequest.view === 'background') openRuns();
     else openTools(workRequest.view);
   }, [workRequest?.seq]);
@@ -539,7 +542,7 @@ export function App() {
         {!preview && (planOpen > 0 || workCount > 0 || attention.hooks > 0) && <div className="activity-chips" data-testid="activity-chips">
           {planOpen > 0 && <button className="activity-chip" type="button" data-testid="activity-plan" onClick={() => openWork('progress')}>{translate('work.view.progress')} {completed}/{planTotal}</button>}
           {(['review', 'codeReview', 'workflow', 'history'] as const).filter(view => attention[view] > 0).map(view => <button className="activity-chip" type="button" key={view} data-testid={`activity-${view}`} onClick={() => openWork(view)}>{translate(ACTIVITY_LABELS[view])} {attention[view]}</button>)}
-          {attention.hooks > 0 && <button className="activity-chip" type="button" data-testid="activity-hooks" onClick={() => openTools('hooks')}>{translate('agents.view.hooks')} {attention.hooks}</button>}
+          {attention.hooks > 0 && <button className="activity-chip" type="button" data-testid="activity-hooks" onClick={() => openTools('hooks')}>{translate('work.view.automation')} {attention.hooks}</button>}
         </div>}
         {!preview && state.btw && <BtwPanel panel={state.btw} name={partnerName ?? 'POMP'} connected={conversationReady && !newSessionPending} onAsk={askBtw} onClose={closeBtw} />}
         {!preview && <LiveAgentProgress disabled={!conversationReady || newSessionPending || state.replaying} sessionId={sessionId} promptId={state.activePromptId} items={state.items} />}
@@ -556,10 +559,10 @@ export function App() {
         <WorkTab locale={state.locale} plans={plans} workspaceKey={workspaceKey} sessionId={sessionId} connected={conversationReady} busy={busy} newSessionPending={newSessionPending} inert={activeTab !== 'work' || preview} attention={attention} requestedView={workView} onViewChange={setWorkView} onContinue={continueWork} onSolve={text => {
           const result = sendMessage(text, [], false, undefined, true, false); if (result.ok) setTab('chat');
           return result;
-        }} onOpenWorkflows={() => openTools('workflows')} />
+        }} onOpenWorkflows={() => openTools('workflows')} agents={state.agents} onShowPermissions={() => openTools('permissions')} onOpenConversation={openConversation} />
       </section>
       <section id="page-agents" className="tab-page agents-page" role="tabpanel" aria-labelledby="tab-agents" hidden={activeTab !== 'agents'} inert={activeTab !== 'agents' || preview || undefined}>
-        <AgentsPanel agents={state.agents} replies={state.agentsReplies} setup={state.setup} setupReplies={state.setupReplies} cmd={setupCmd} locale={state.locale} connected={connected} inert={activeTab !== 'agents' || preview} sessionId={sessionId} view={agentsView} onViewChange={setAgentsView} onSelectTarget={openPartner} workspaceKey={workspaceKey} busy={busy} newSessionPending={newSessionPending} onShowPermissions={() => openTools('permissions')} />
+        <AgentsPanel agents={state.agents} replies={state.agentsReplies} setup={state.setup} setupReplies={state.setupReplies} cmd={setupCmd} connected={connected} inert={activeTab !== 'agents' || preview} sessionId={sessionId} view={agentsView} onViewChange={setAgentsView} onSelectTarget={openPartner} workspaceKey={workspaceKey} busy={busy} />
       </section>
       <section id="page-tools" className="tab-page" role="tabpanel" aria-labelledby="tab-tools" hidden={activeTab !== 'tools'} inert={activeTab !== 'tools' || preview || undefined}>
         <ToolsTab active={activeTab === 'tools' && !preview} locale={state.locale} workspaceKey={workspaceKey} sessionId={sessionId} connected={connected} busy={busy} newSessionPending={newSessionPending} inert={activeTab !== 'tools' || preview} requestedView={toolsView} onViewChange={setToolsView} onUseSkill={name => { setTab('chat'); setListOpen(false); setInsertSkill(previous => ({ name, seq: (previous?.seq ?? 0) + 1 })); }} knowledgeDraft={state.knowledgeDraft} onInsertText={insertIntoChat} />

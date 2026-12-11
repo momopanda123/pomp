@@ -14,7 +14,7 @@ export function useProjectHooks({ sessionId, workspaceKey, disabled, inert }: { 
   }), [workspaceKey, sessionId]);
   useRefreshOnShow(!disabled && !inert, () => { send('workspace/hooks', { action: 'refresh' }); });
   /** False when nothing was sent (no state yet, hidden, or no host). */
-  function command(action: 'enable' | 'cancel' | 'refresh', enabled?: boolean): boolean {
+  function command(action: 'enable' | 'cancel' | 'clear' | 'refresh', enabled?: boolean): boolean {
     if (disabled || inert) return false;
     if (action === 'refresh') return send('workspace/hooks', { action });
     if (!state) return false;

@@ -54,7 +54,10 @@ namespace Pomp.VisualStudio.Editor
         internal void Reserve(SnapshotPoint end, double width)
         {
             if (snapshot != end.Snapshot) Clear();
-            if (slots.TryGetValue(end.Position, out var slot) && slot.Tag.Width == width) return;
+            // A slot only grows until the next Clear. Changing it makes the formatter lay its line out again, which takes the Live mark
+            // of that line away until Live redraws it; the caption is measured both before and after that redraw, so on such a line its
+            // width alternates between two values. A slot that followed both would have the line laid out again without end.
+            if (slots.TryGetValue(end.Position, out var slot) && slot.Tag.Width >= width) return;
             var tag = CaptionPlacement.CreateSlot(width);
             slots[end.Position] = new TagSpan<SpaceNegotiatingAdornmentTag>(new SnapshotSpan(end, 0), tag);
             var line = end.GetContainingLine();

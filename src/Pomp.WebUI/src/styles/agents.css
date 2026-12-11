@@ -283,7 +283,7 @@
 
 /* Send target chip in Composer */
 .send-target-anchor {
-  position: relative;
+  anchor-name: --send-target;
   display: flex;
   flex: 1 0 auto;
 }
@@ -425,7 +425,16 @@
 .role-model-picker .picker-pop.inline { margin-top: 4px; max-height: 260px; }
 .selected-member-row { flex-wrap: wrap; }
 .member-slug { min-width: 0; overflow-wrap: anywhere; }
-.composer-bar .send-target-anchor .picker-pop.up { left: 0; right: auto; width: max-content; min-width: 120px; max-width: min(240px, calc(100vw - 24px)); bottom: calc(100% + 4px); }
+/* Keep the list above its chip; shift it left only when it would run past the composer's right edge. */
+.composer-bar .send-target-anchor .picker-pop.up {
+  --target-list-width: min(240px, calc(100% - 16px));
+  position-anchor: --send-target;
+  left: clamp(8px, anchor(left, 8px), calc(100% - var(--target-list-width) - 8px));
+  right: auto;
+  bottom: calc(anchor(top, 100%) + 4px);
+  width: var(--target-list-width);
+  min-width: 0;
+}
 .composer-bar .send-target-anchor .chip-text { min-width: 0; max-width: 8em; }
 .permission-mode-anchor { position: relative; display: flex; flex: 1 0 auto; min-width: 0; }
 .permission-mode-chip { width: 100%; min-height: var(--pomp-bar-height); padding: 1px 4px; gap: 3px; font-size: .82em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

@@ -102,6 +102,7 @@ namespace Pomp.Hosting
             session.AgentRosterChanged += OnAgentRosterChanged;
             session.KnowledgeStoreMutated += OnKnowledgeStoreMutated;
             session.RelayHost = this;
+            session.AutomationHost = this;
             session.RelayChanged += OnRelayChanged;
             _channels.Add(session, new Channel(this, session));
             return session;
@@ -509,6 +510,7 @@ namespace Pomp.Hosting
                 }
             }
             if (initialized != null) HandOrigin(initialized, root);
+            StartAutomationTimer();
             await ActiveSession.EnsureStartedAsync(token).ConfigureAwait(false);
         }
 
@@ -689,8 +691,9 @@ namespace Pomp.Hosting
         /// <paramref name="partner"/>, for that agent or team. The child is not selected and gets no page: a conversation can work in the
         /// background. With <paramref name="startLater"/> the caller starts the engine after selecting it.
         /// </summary>
+        /// <param name="unattended">An automation run's new tab: its engine starts without Q&amp;A (<see cref="PompSession.PrepareUnattended"/>).</param>
         private async Task<(PompSession Session, bool Created)> OpenChildAsync(string root, string? id, ConversationPartnerPayload? partner,
-            PompSession? existing, bool startLater, CancellationToken epoch, string? slot = null, string? file = null)
+            PompSession? existing, bool startLater, CancellationToken epoch, string? slot = null, string? file = null, bool unattended = false)
         {
             var destination = existing ?? (id == null ? null : Find(root, id));
             epoch.ThrowIfCancellationRequested();
@@ -710,6 +713,7 @@ namespace Pomp.Hosting
             try
             {
                 destination.InitializeConversation(root, id, file, partner, slot);
+                if (unattended) destination.PrepareUnattended();
                 HandOrigin(destination, root);
                 if (!startLater)
                 {
@@ -834,7 +838,7 @@ namespace Pomp.Hosting
 
         public void Dispose()
         {
-            PompSession[] children;
+            PompSession[] children; Timer? automation;
             lock (_gate)
             {
                 if (_disposed) return;
@@ -844,7 +848,10 @@ namespace Pomp.Hosting
                 if (_page != null) _page.MessageReceived -= Receive;
                 _page = null;
                 children = _channels.Keys.ToArray();
+                automation = _automationTimer; _automationTimer = null;
             }
+            automation?.Dispose();
+            StopAutomationRuns();
             _credentialEpoch.Advanced -= OnCredentialsAdvanced;
             _credentialEpoch.ModelListsChanged -= OnModelListsChanged;
             try { _adapters.Solution.SolutionChanged -= OnSolutionChanged; }

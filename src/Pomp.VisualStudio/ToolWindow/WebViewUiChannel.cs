@@ -137,8 +137,8 @@ namespace Pomp.VisualStudio.ToolWindow
         /// <summary>Raised on the UI thread when files or an image were pasted into the chat input.</summary>
         public event EventHandler<UiMessage>? PasteFilesRequested;
 
-        /// <summary>Raised on the UI thread with the full paths of the files dropped on the page; empty for a Solution Explorer drag (the handler reads the selection).</summary>
-        public event EventHandler<IReadOnlyList<string>>? FilesDropped;
+        /// <summary>Raised on the UI thread with the files dropped on the page.</summary>
+        public event EventHandler<DroppedFiles>? FilesDropped;
 
         public event EventHandler<UiMessage>? EditorFollowRequested;
 
@@ -405,7 +405,15 @@ namespace Pomp.VisualStudio.ToolWindow
                 if (payload?["paths"] is Newtonsoft.Json.Linq.JArray listed)
                     paths = listed.Where(token => token.Type == Newtonsoft.Json.Linq.JTokenType.String).Select(token => (string)token!).Where(path => path.Length > 0 && path.Length < 2048).Take(500).ToList();
                 else paths = projectItems ? new List<string>() : DroppedPaths(args);
-                if (projectItems || paths.Count > 0) FilesDropped?.Invoke(this, paths);
+                // A drop on the message input: the input holds a place for the files until it is answered, so it is told also when there are none.
+                string? Id(string name)
+                {
+                    var token = payload?[name];
+                    return token?.Type == Newtonsoft.Json.Linq.JTokenType.String && ((string)token!).Length is > 0 and <= 128 ? (string)token! : null;
+                }
+                var requestId = Id("requestId"); var sessionId = Id("sessionId");
+                if (requestId != null && sessionId != null) FilesDropped?.Invoke(this, new DroppedFiles(paths, requestId, sessionId));
+                else if (projectItems || paths.Count > 0) FilesDropped?.Invoke(this, new DroppedFiles(paths, null, null));
                 return;
             }
 
@@ -825,5 +833,26 @@ namespace Pomp.VisualStudio.ToolWindow
 
             public TaskCompletionSource<bool> Completion { get; } = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         }
+    }
+
+    /// <summary>
+    /// Files dragged onto the chat page: their full paths, none for a Solution Explorer drag (the handler reads the selection).
+    /// <see cref="RequestId"/> and <see cref="SessionId"/> are set for a drop on the message input: the input waits for the files as a
+    /// <c>ui/pasteFilesResult</c> for that request instead of having them added to the basket.
+    /// </summary>
+    internal sealed class DroppedFiles
+    {
+        public DroppedFiles(IReadOnlyList<string> paths, string? requestId, string? sessionId)
+        {
+            Paths = paths;
+            RequestId = requestId;
+            SessionId = sessionId;
+        }
+
+        public IReadOnlyList<string> Paths { get; }
+
+        public string? RequestId { get; }
+
+        public string? SessionId { get; }
     }
 }

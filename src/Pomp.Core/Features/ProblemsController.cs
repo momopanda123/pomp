@@ -134,11 +134,16 @@ namespace Pomp.Features
                 if (!string.IsNullOrWhiteSpace(root))
                 {
                     var guard = new WorkspacePaths(root);
+                    // A build leaves thousands of rows for a handful of files, and a path is checked against the file system directory by
+                    // directory: each distinct file is resolved once.
+                    var relative = new Dictionary<string, string>(StringComparer.Ordinal);
                     var rows = await adapters.ErrorList.ReadAsync(new ErrorListFilter { Severities = new List<ErrorSeverity> { ErrorSeverity.Error, ErrorSeverity.Warning }, MaxItems = 0, OrderByLocation = true, WorkspaceRoot = root }, token).ConfigureAwait(false);
                     foreach (var row in rows)
                     {
                         if (row.Severity != ErrorSeverity.Error && row.Severity != ErrorSeverity.Warning || string.IsNullOrWhiteSpace(row.Description) && string.IsNullOrWhiteSpace(row.Code)) continue;
-                        var path = RelativePath(guard, row.File);
+                        string path;
+                        if (string.IsNullOrWhiteSpace(row.File)) path = "";
+                        else if (!relative.TryGetValue(row.File!, out path!)) relative[row.File!] = path = RelativePath(guard, row.File);
                         if (!string.IsNullOrWhiteSpace(row.File) && path.Length == 0) continue;
                         var item = new ProblemItemPayload { Source = "compiler", Severity = row.Severity == ErrorSeverity.Error ? "error" : "warning", Code = Bound(row.Code, 100), Message = Bound(row.Description, 3000), Path = path,
                             Line = Math.Max(0, Math.Min(10000000, row.Line ?? 0)), Column = row.Column > 0 ? Math.Min(10000000, row.Column.Value) : (int?)null, Project = string.IsNullOrEmpty(row.Project) ? null : Bound(row.Project, 200) };

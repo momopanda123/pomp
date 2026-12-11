@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Microsoft.VisualStudio;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.TextManager.Interop;
+using Microsoft.VisualStudio.Threading;
 using Pomp.Adapters;
 using Task = System.Threading.Tasks.Task;
 
@@ -85,13 +86,36 @@ namespace Pomp.VisualStudio.Adapters
         public async Task<bool> AddAsync(string file, int line, CancellationToken cancellationToken)
         {
             var fullPath = VsAdapterContext.NormalizePath(file);
-            if (fullPath == null || line < 1 || !await EditorAdapter.OpenDocumentAsync(context, fullPath, null, cancellationToken))
+            if (fullPath == null || line < 1)
             {
                 return false;
             }
 
             await context.Jtf.SwitchToMainThreadAsync(cancellationToken);
+            // The toggle needs the document active; the keyboard goes back to whoever had it (a message being typed in the chat).
+            var focus = Editor.EditorFollowService.KeepKeyboardFocus(context);
+            try
+            {
+                if (!await EditorAdapter.OpenDocumentAsync(context, fullPath, null, cancellationToken))
+                {
+                    return false;
+                }
 
+                await context.Jtf.SwitchToMainThreadAsync(cancellationToken);
+                return Toggle(fullPath, line, cancellationToken);
+            }
+            finally
+            {
+                // Visual Studio moves the keyboard into the shown document in later UI turns: give it back once the UI thread is idle.
+                await TaskScheduler.Default;
+                await context.Jtf.WithPriority(VsTaskRunContext.UIThreadIdlePriority).SwitchToMainThreadAsync();
+                focus.Dispose();
+            }
+        }
+
+        private bool Toggle(string fullPath, int line, CancellationToken cancellationToken)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
             var frame = DocumentTable.FindFrame(context, fullPath);
             var view = frame == null ? null : VsShellUtilities.GetTextView(frame);
             if (view == null || !LineExists(view, line))

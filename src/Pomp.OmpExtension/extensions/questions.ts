@@ -5,7 +5,12 @@ import { pick, workflowScope } from '../lib/vs-state.ts';
 
 // Tool use is not a Q&A topic: the enabled tools and the permission mode decide it, and the host asks when an approval is due.
 const toolUse = 'Never ask whether to use a tool, run a command or control the screen, neither through ask nor as a question in the reply: the enabled tools and the permission mode already decide that. Call the tool when the step serves the request; the host asks the user when an approval is required.';
-const interactive = `Q&A is ON. It covers how to change code, not tool use. Before changing files on each user request, inspect what is needed, then call ${EDIT_PLAN_TOOL} alone. Supply concrete implementation plans in the user's language: say what each changes and why the alternatives differ. Wait for the user's answer in the chat card, then in a later tool batch implement only the plan they selected, or the plan they typed there instead of yours. Never change files by other means (shell, scripts, eval or delegation) before the user answers. No edit card is needed for requests that do not change files. Call ask only when the task itself is ambiguous, and wait for the answer. ${toolUse}`;
+// How a plan reads in the card: a title line, then short detail lines (the card shows `code` and **bold**).
+const PLAN_CHARS = 1200;
+const PLAN_LINES = 7;
+const PLAN_TITLE_CHARS = 120;
+const PLAN_FORMAT = `Write each plan as a short title line (up to ${PLAN_TITLE_CHARS} characters), then up to ${PLAN_LINES - 1} lines starting with "- " that name the files or symbols in \`backticks\`, what changes, and how it differs from the other plans.`;
+const interactive = `Q&A is ON. It covers how to change code, not tool use. Before changing files on each user request, inspect what is needed, then call ${EDIT_PLAN_TOOL} alone. Supply concrete implementation plans in the user's language: say what each changes and why the alternatives differ. ${PLAN_FORMAT} Wait for the user's answer in the chat card, then in a later tool batch implement only the plan they selected, or the plan they typed there instead of yours. Never change files by other means (shell, scripts, eval or delegation) before the user answers. No edit card is needed for requests that do not change files. Call ask only when the task itself is ambiguous, and wait for the answer. ${toolUse}`;
 const textOnly = `Interactive questions are off. If the task itself is ambiguous, ask in ordinary chat text and end the turn; do not choose for the user. ${toolUse}`;
 const needsPlan = `Before changing files, call ${EDIT_PLAN_TOOL} alone with concrete implementation plans and wait for the user's choice. Do not change files via shell, scripts, eval or delegation instead.`;
 const stopped = 'No edit plan was selected. Do not ask again or change files, including via shell, scripts, eval or delegation.';
@@ -103,9 +108,9 @@ export default function questions(pi: ExtensionAPI): void {
   pi.registerTool({
     name: EDIT_PLAN_TOOL,
     label: pick('수정 방안 선택', 'Choose an edit plan'),
-    description: 'Present one to four concrete implementation plans in the chat and wait for a person to pick one. Include distinct alternatives when meaningful. A free-text row for the person\'s own plan and a no-change choice are added automatically. Call alone before edits, never for general clarification.',
+    description: `Present one to four concrete implementation plans in the chat and wait for a person to pick one. Include distinct alternatives when meaningful. ${PLAN_FORMAT} A free-text row for the person's own plan and a no-change choice are added automatically. Call alone before edits, never for general clarification.`,
     parameters: { type: 'object', properties: { plans: { type: 'array', minItems: 1, maxItems: 4, uniqueItems: true,
-      items: { type: 'string', minLength: 1, maxLength: 400 } } }, required: ['plans'], additionalProperties: false },
+      items: { type: 'string', minLength: 1, maxLength: PLAN_CHARS } } }, required: ['plans'], additionalProperties: false },
     approval: 'read', loadMode: 'essential',
     async execute(_id: string, params: { plans?: unknown }, signal: AbortSignal | undefined, _update: unknown, ctx: ExtensionContext) {
       const result = (text: string) => ({ content: [{ type: 'text', text }], details: {} });
@@ -119,9 +124,14 @@ export default function questions(pi: ExtensionAPI): void {
       const decline = pick('변경하지 않기', 'Make no changes');
       const own = pick('직접 입력', 'Other: type your own');
       const plans = params?.plans;
-      if (!Array.isArray(plans) || plans.length < 1 || plans.length > 4 ||
-          plans.some(p => typeof p !== 'string' || !p.trim() || p !== p.trim() || p.length > 400 || /[\x00-\x1f\x7f]/.test(p) || p === decline || p === own) ||
-          new Set(plans).size !== plans.length) return result('Supply one to four distinct, nonempty, single-line implementation plans of up to 400 characters each.');
+      // Line breaks separate the title from its details; any other control character (a tab, a carriage return) is refused.
+      const valid = (p: unknown): boolean => {
+        if (typeof p !== 'string' || !p.trim() || p !== p.trim() || p.length > PLAN_CHARS || /[\x00-\x09\x0b-\x1f\x7f]/.test(p) || p === decline || p === own) return false;
+        const lines = p.split('\n');
+        return lines.length <= PLAN_LINES && lines[0]!.trim().length > 0 && lines[0]!.length <= PLAN_TITLE_CHARS;
+      };
+      if (!Array.isArray(plans) || plans.length < 1 || plans.length > 4 || !plans.every(valid) || new Set(plans).size !== plans.length)
+        return result(`Supply one to four distinct implementation plans: a title line of up to ${PLAN_TITLE_CHARS} characters, then at most ${PLAN_LINES - 1} detail lines, up to ${PLAN_CHARS} characters in all, without tabs or other control characters.`);
       const controller = new AbortController();
       turn.pending = controller;
       const abort = () => controller.abort();

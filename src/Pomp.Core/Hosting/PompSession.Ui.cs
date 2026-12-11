@@ -81,13 +81,16 @@ namespace Pomp.Hosting
                     if (send == null) break;
                     // A message for another agent or team runs in that partner's tab: this conversation's goal run goes on.
                     if (RelayTarget(send) == null)
+                    {
                         _goalRunner?.Stop(PompLanguage.Pick("채팅을 직접 입력해서 목표 실행을 중지했어요.", "Goal execution stopped by manual chat input."));
+                        TakeOverAutomationRun();
+                    }
                     QueueChatInput(send, steer: false, selectedSession: message.Payload.GetString("sessionId"));
 
                     break;
                 case UiMessageTypes.ChatSteer:
                     var steer = message.PayloadAs<ChatSendPayload>();
-                    if (steer != null) QueueChatInput(steer, steer: true, selectedSession: message.Payload.GetString("sessionId"));
+                    if (steer != null) { TakeOverAutomationRun(); QueueChatInput(steer, steer: true, selectedSession: message.Payload.GetString("sessionId")); }
 
                     break;
                 case UiMessageTypes.BtwAsk:
@@ -852,7 +855,9 @@ namespace Pomp.Hosting
             {
                 if (currentLocked != null && !currentLocked()) throw StaleBubble();
                 open = _turns.Keys.ToList();
+                foreach (var turn in _turns.Values) turn.StopRequested = true;
             }
+            _logger.Info("Stopping the reply: " + open.Count + " open turn(s).");
 
             // omp's approval prompts have no abort signal of their own: unblock whatever it still waits for.
             CancelPendingOmpRequests();

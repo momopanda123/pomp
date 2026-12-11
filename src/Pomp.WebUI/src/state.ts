@@ -142,6 +142,8 @@ export interface AbortedItem {
   kind: 'aborted';
   key: string;
   promptId: string;
+  /** omp ended the turn as aborted although POMP never sent it a stop (`chat/turnEnd` error `engine_aborted`). */
+  byEngine?: boolean;
 }
 
 /** How a permission request or question ended; 'handled' = the host closed it without an answer from this page. */
@@ -1282,7 +1284,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
           ended.items,
         );
       }
-      if (status === 'aborted') ended = withItem(ended, (key) => ({ kind: 'aborted', key, promptId }));
+      if (status === 'aborted') ended = withItem(ended, (key) => ({ kind: 'aborted', key, promptId, ...(error?.code === 'engine_aborted' ? { byEngine: true } : {}) }));
       if (!rejected && benchmark && Number.isFinite(benchmark.durationMs) && benchmark.durationMs >= 0) {
         const index = findLastIndex(ended.items, it => it.kind === 'assistant' && it.promptId === promptId);
         const answer = ended.items[index];

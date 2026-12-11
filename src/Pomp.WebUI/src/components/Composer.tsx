@@ -1,9 +1,11 @@
 import { reportStatus, useStatusReport } from '../statusBar';
-import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CompositionEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject } from 'react';
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CompositionEvent, type Dispatch, type DragEvent, type FormEvent, type KeyboardEvent, type RefObject } from 'react';
 import { parseClipboardReference } from '../codeReferences';
+import { copiedMessage } from '../copiedMessage';
+import { isFileDrag, sendDroppedFiles } from '../hooks';
 import { editReferenceDraft, expandReferenceDraft, hasFileChips, insertReferences, removeDraftRanges, resolveFilePaste, restoreReferenceDraft, type ReferenceDraft, type SelectionRange } from '../referenceDraft';
 import { useInputSelection } from '../useInputSelection';
-import { addAttachments, mentionSelectionToken, MENTION_LIMIT, type ComposerState } from '../composerState';
+import { addAttachments, MENTION_LIMIT, restoreRequestFiles, type ComposerState } from '../composerState';
 import { COMPOSER_CONTROLS, focusControlOrInput, setComposerControlHidden, showAllComposerControls, useHiddenComposerControls } from '../composerControls';
 import { applyDictation, startDictationAnchor, type DictationAnchor } from '../dictation';
 import { newId } from '../format';
@@ -598,13 +600,23 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     dispatch({ type: 'applyDraftReferences', sessionId: shownTab, previous: shownDraft, draft: edit });
     setFailure(null); setTargetError(null); setHelpOpen(false);
   }, [shownDraft, shownTab, dictating, switchingDraft, dispatch, inputRef]);
+  /** Gives a reserved place back when no host answer will come for it. */
+  const releaseFiles = (owner: string, requestId: string, error?: string): void => dispatch({ type: 'host', batch: [{ at: Date.now(),
+    msg: { type: 'ui/pasteFilesResult', payload: { sessionId: owner, requestId, files: [], error } } }] });
   const onPaste = (event: ClipboardEvent<ComposerInputElement>): void => {
     if (event.currentTarget.readOnly || shownTab === undefined) return;
     const data = event.clipboardData;
     const reference = parseClipboardReference(data);
+    const message = reference || switchingDraft ? undefined : copiedMessage(data.getData('text/plain'));
     if (reference) {
       event.preventDefault(); discardPrediction();
       dispatch({ type: 'queueDraftReference', sessionId: shownTab, reference });
+    } else if (message) {
+      // The clipboard holds only the readable text of a message copied from the chat: its chips and attached files come back with it.
+      event.preventDefault(); discardPrediction();
+      dispatch({ type: 'queueDraftReference', sessionId: shownTab, reference: { fragment: restoreReferenceDraft(message.text) } });
+      if (message.attachments.length) dispatch({ type: 'attachmentsAdd', files: [...message.attachments] });
+      if (message.requestFiles.length) dispatch({ type: 'requestFilesSet', files: restoreRequestFiles(draft, message.requestFiles).requestFiles ?? [] });
     } else if (!switchingDraft && !data.types.includes('text/plain') && (data.files.length > 0 || data.types.includes('Files'))) {
       event.preventDefault();
       if (!shownTab || !connected) return;
@@ -612,9 +624,29 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       const requestId = newId();
       // Read the clipboard now, but reserve its DOM position only when the IME releases the selection.
       dispatch({ type: 'queueDraftReference', sessionId: shownTab, reference: { pasteId: requestId } });
-      if (!send('ui/pasteFiles', { sessionId: shownTab, requestId })) dispatch({ type: 'host', batch: [{ at: Date.now(),
-        msg: { type: 'ui/pasteFilesResult', payload: { sessionId: shownTab, requestId, files: [], error: t('error.hostUnavailable') } } }] });
+      if (!send('ui/pasteFiles', { sessionId: shownTab, requestId })) releaseFiles(shownTab, requestId, t('error.hostUnavailable'));
     }
+  };
+  // Files dropped on the input become chips where they were dropped, like a paste. Anywhere else on the page they only go into the
+  // basket (useFileDrops), which also takes this drop when the input cannot.
+  const onDrop = (event: DragEvent<ComposerInputElement>): void => {
+    const el = event.currentTarget;
+    if (!isFileDrag(event.dataTransfer.types) || el.readOnly || switchingDraft || !shownTab || !connected) return;
+    event.preventDefault(); event.stopPropagation();
+    discardPrediction();
+    if (!ime.current) {
+      if (el instanceof AttachmentInputElement) el.placeCaretAt(event);
+      else {
+        const at = document.caretPositionFromPoint?.(event.clientX, event.clientY);
+        if (at?.offsetNode === el) el.setSelectionRange(at.offset, at.offset);
+      }
+      // Where the browser cannot tell the place, the files follow a selection instead of replacing it.
+      if (el.selectionStart !== el.selectionEnd) el.setSelectionRange(el.selectionEnd, el.selectionEnd);
+      el.focus({ preventScroll: true });
+    }
+    const requestId = newId();
+    dispatch({ type: 'queueDraftReference', sessionId: shownTab, reference: { pasteId: requestId } });
+    if (!sendDroppedFiles(event.dataTransfer, () => t('composer.dropUnsupported'), { sessionId: shownTab, requestId })) releaseFiles(shownTab, requestId);
   };
   const mentionTargets = useMemo(() => {
     if (!mention) return [];
@@ -759,21 +791,29 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   // An editor command is independent of the typed draft and its one-message recipient. Only a refused
   // send is appended for the user to review and submit; it must never retry in another conversation.
   const consumedPrefill = useRef<ComposerPrefill | undefined>(undefined);
+  const attemptedPrefill = useRef<ComposerPrefill | undefined>(undefined);
   useEffect(() => {
-    if (!prefill || consumedPrefill.current === prefill || !active || newSessionPending || ime.current || draft.composing || !sessionId
+    if (!prefill || consumedPrefill.current === prefill || !active || newSessionPending || !sessionId
       || prefill.sessionId !== sessionId || composerTab !== sessionId) return;
-    consumedPrefill.current = prefill;
-    if (!requestPending) inputRef.current?.focus({ preventScroll: true });
+    const composing = !!ime.current || draft.composing;
     // Naming the tab's own partner continues this conversation; only a different recipient is a relay.
     const named = prefill.target;
     const own = named && partnerTab && named.kind === partnerTab.kind && (named.kind === 'team'
       ? named.id.toLowerCase() === partnerTab.id.toLowerCase() : named.id === partnerTab.id);
     const target = own ? undefined : named;
     let sent = false;
-    if (!prefill.requestFiles?.length && prefill.text && prefill.send && connected) {
-      const files = prefill.files?.length ? addAttachments(draft, prefill.files).attachments : draft.attachments;
-      sent = onSend(prefill.text, files, false, target ?? null, true, prefill.includeEditorContext || includeEditorContext, undefined, sessionId).ok;
+    if (!prefill.requestFiles?.length && !prefill.codeReference && prefill.text && prefill.send && attemptedPrefill.current !== prefill) {
+      attemptedPrefill.current = prefill;
+      if (connected) {
+        const files = prefill.files?.length ? addAttachments(draft, prefill.files).attachments : draft.attachments;
+        sent = onSend(prefill.text, files, false, target ?? null, true, prefill.includeEditorContext || includeEditorContext, undefined, sessionId).ok;
+      }
     }
+    // An independent send needs no input edit. Stage a refused request only after the IME commits,
+    // even if the chat becomes available in the meantime: the host must not get a second attempt.
+    if (composing && !sent) return;
+    consumedPrefill.current = prefill;
+    if (!composing && !requestPending) inputRef.current?.focus({ preventScroll: true });
     dispatch({ type: 'consumeEditorPrefill', payload: prefill, sent, target });
     if (!sent && !prefill.requestFiles?.length && prefill.pickTarget) { setBasketOpen(false); setTargetOpen(true); }
   }, [prefill, active, newSessionPending, sessionId, composerTab, connected, requestPending, draft, partnerTab?.kind, partnerTab?.id, includeEditorContext, onSend, dispatch, inputRef]);
@@ -861,7 +901,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
 
   const choose = (file: WorkspaceFile): void => {
     if (ime.current || !connected || !draft.mention) return;
-    const caret = draft.mention.start + mentionSelectionToken(file).length + (draft.text.slice(draft.mention.end).startsWith(' ') ? 0 : 1);
+    const caret = draft.mention.start + 1 + (draft.text.slice(draft.mention.end).startsWith(' ') ? 0 : 1);
     dispatch({ type: 'mentionSelect', file });
     setFailure(null);
     window.requestAnimationFrame(() => {
@@ -1005,16 +1045,9 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       event.preventDefault();
       return;
     }
-    if (!isSendKey(event)) {
-      // Escape in the input stops a running reply like the stop button (only when no popup handled it above).
-      // With a request card waiting, Escape from the empty input answers the card (Dialogs); it must not also stop the run.
-      if (event.key === 'Escape' && busy && connected && !stopping && !(requestPending && draft.text.trim() === '')) {
-        event.preventDefault();
-        setStopping(true);
-        onStop();
-      }
-      return;
-    }
+    // Escape never stops a running reply: it is Visual Studio's key for leaving a tool window and the key that dismisses popups and
+    // request cards, so a press meant for those stopped replies by accident. The stop button stops a reply.
+    if (!isSendKey(event)) return;
     event.preventDefault();
     submit();
   };
@@ -1152,7 +1185,8 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
             </div>
           </div>
           <LiveEditorControls state={editorFollow} disabled={!active || newSessionPending || draft.composing} shortcuts={shortcuts} inputRef={inputRef} t={t} />
-          <ComputerToggle computer={computer} reply={computerReply} request={computerRequest} onCommandNotice={computerNotice} connected={connected} blocked={newSessionPending} inputRef={inputRef} />
+          {/* Keyed like the microphone: a switch request belongs to the conversation it was sent in, whose reply no longer reaches the page once another conversation is shown. */}
+          <ComputerToggle key={dictationScope} computer={computer} reply={computerReply} request={computerRequest} onCommandNotice={computerNotice} connected={connected} blocked={newSessionPending} inputRef={inputRef} />
           <button type="button" className="icon-btn" data-testid="editor-context" disabled={scoped} aria-pressed={!scoped && includeEditorContext} title={t('composer.includeContext')} aria-label={t('composer.includeContext')} onClick={() => onIncludeEditorContextChange(!includeEditorContext)}><Icon name="context" size={14} /></button>
         </span>
         <ContextMeter session={session} basketTokens={basketTokens} workspaceKey={workspaceKey} sessionId={sessionId} includeEditorContext={!scoped && includeEditorContext} attachmentPaths={attachmentPaths} requestFiles={requestPaths} connected={connected} />
@@ -1215,7 +1249,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
           role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded={slash !== null || mention !== null} aria-controls={slash ? slashId : mention ? popupId : undefined}
           aria-activedescendant={slash?.length ? `${slashId}-${slashIndex}` : mentionCount > 0 ? `${popupId}-${mentionIndex}` : undefined}
           onFocus={() => setInputFocused(true)} onPointerDown={discardPrediction}
-          onPaste={onPaste} onInput={onInput} onCompositionStart={onCompositionStart} onCompositionEnd={onCompositionEnd}
+          onPaste={onPaste} onDrop={onDrop} onInput={onInput} onCompositionStart={onCompositionStart} onCompositionEnd={onCompositionEnd}
           onSelect={(event) => {
             const el = event.currentTarget;
             if (el.selectionStart !== caret.start || el.selectionEnd !== caret.end) discardPrediction();
@@ -1230,11 +1264,13 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
             if (slash) { setHelpOpen(false); setSlashDismissed(draft.text); }
           }} onKeyDown={onKeyDown} />
         </div>
-        {/* Send (Enter) sits next to the text it sends; Stop joins it while a reply runs, and the microphone dictates into that text. */}
+        {/* Send (Enter) sits next to the text it sends, the microphone that dictates into that text after it; Stop joins them while a
+            reply runs. Stop is shown first but comes last in the tab order: a Tab from the message (a completion that had just gone
+            away) must not put the focus on it, where the next Enter or Space would stop the reply. */}
         <div className="composer-send">
-          {busy && <button type="button" className="btn stop composer-send-btn" data-testid="stop" title={stopping ? t('composer.stopping') : t('composer.stop')} aria-label={stopping ? t('composer.stopping') : t('composer.stop')} disabled={!connected || stopping} onClick={() => { setStopping(true); onStop(); }}><Icon name="stop" size={11} /><span className="sr-only">{stopping ? t('composer.stopping') : t('composer.stop')}</span></button>}
-          <DictationButton key={dictationScope} dictation={dictation} reply={dictationReply} connected={connected} blocked={requestPending || newSessionPending || draft.composing} inputRef={inputRef} onStart={beginDictation} onStartFailed={refuseDictation} />
           <button type="button" className="btn primary composer-send-btn" data-testid="send" disabled={!canSend} title={t(busy ? 'queue.send' : 'composer.send')} aria-label={t(busy ? 'queue.send' : 'composer.send')} onClick={() => submit()}><Icon name="arrowUp" size={14} /><span className="sr-only">{t(busy ? 'queue.send' : 'composer.send')}</span></button>
+          <DictationButton key={dictationScope} dictation={dictation} reply={dictationReply} connected={connected} blocked={requestPending || newSessionPending || draft.composing} inputRef={inputRef} onStart={beginDictation} onStartFailed={refuseDictation} />
+          {busy && <button type="button" className="btn stop composer-send-btn" data-testid="stop" title={stopping ? t('composer.stopping') : t('composer.stop')} aria-label={stopping ? t('composer.stopping') : t('composer.stop')} disabled={!connected || stopping} onClick={() => { setStopping(true); onStop(); }}><Icon name="stop" size={11} /><span className="sr-only">{stopping ? t('composer.stopping') : t('composer.stop')}</span></button>}
         </div>
       </div>
       <div className="composer-bar">
