@@ -74,11 +74,11 @@ namespace Pomp.Features
         {
             var path=PortableRelativePath.Validate(entry.RelativePath);
             if(path.Length==0||path.Length>1024||Path.IsPathRooted(path)||path.Contains(':')||path.Split('/').Any(p=>p==".."||p=="."||p.Length==0)||!path.EndsWith(".md",StringComparison.OrdinalIgnoreCase))throw new ArgumentException("Installed skills must name relative Markdown files.");
-            var directory=Path.GetFullPath(entry.Directory);CheckpointStore.CheckDirectPath(directory);
+            var directory=Path.GetFullPath(entry.Directory);ProjectData.CheckDirectPath(directory);
             var full=Path.GetFullPath(Path.Combine(directory,path.Replace('/',Path.DirectorySeparatorChar)));
             var comparison=Path.DirectorySeparatorChar=='\\'?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
             if(!full.StartsWith(directory.TrimEnd(Path.DirectorySeparatorChar)+Path.DirectorySeparatorChar,comparison))throw new ArgumentException("Skill escaped its installed package.");
-            CheckpointStore.CheckDirectPath(full);return full;
+            ProjectData.CheckDirectPath(full);return full;
         }
         internal async Task<SkillsStatePayload> ViewAsync(CancellationToken token)
         {

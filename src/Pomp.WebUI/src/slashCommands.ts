@@ -19,15 +19,15 @@ export function managedSlashNotice(text: string): MessageKey | undefined {
 }
 
 /** The page's own commands: it handles them itself and never sends the typed text on (`goal` opens the goal card; `steer` and `btw` post their own messages). */
-export const BUILTIN_COMMANDS = ['new', 'sessions', 'rename', 'model', 'thinking', 'effort', 'permissions', 'compact', 'accounts', 'login', 'usage', 'work', 'agents', 'computer', 'agent', 'team', 'goal', 'steer', 'btw', 'help'] as const;
+export const BUILTIN_COMMANDS = ['new', 'sessions', 'goal', 'rename', 'model', 'thinking', 'persistent', 'ultra', 'permissions', 'compact', 'accounts', 'login', 'usage', 'work', 'agents', 'computer', 'agent', 'team', 'steer', 'btw', 'help'] as const;
 export type BuiltinCommand = typeof BUILTIN_COMMANDS[number];
 export const isBuiltinCommand = (name: string): name is BuiltinCommand => (BUILTIN_COMMANDS as readonly string[]).includes(name);
 /** POMP's plumbing commands: the host sends them programmatically, so the command list never offers them (typed text still goes to the host as written). */
 export const isHiddenCommand = (name: string): boolean => name.startsWith('pomp-');
 
 /**
- * Commands the bundled agent ships outside its builtins (by name and source) that the palette leaves out. POMP's /goal and the onboarding
- * skill do the jobs of `autoresearch` and `init`; `annotate` (omp 18.12.1) shows its annotation views only in omp's terminal UI (over RPC
+ * Commands the bundled agent ships outside its builtins (by name and source) that the palette leaves out. `autoresearch` is the
+ * engine's benchmark loop, not a POMP goal run. `annotate` (omp 18.12.1) shows its annotation views only in omp's terminal UI (over RPC
  * the engine draws nothing), so the bundled annotation command is also refused when typed.
  */
 const ENGINE_SHIPPED: ReadonlyMap<string, string> = new Map([['autoresearch', 'extension'], ['init', 'file'], ['annotate', 'custom']]);
@@ -39,7 +39,6 @@ const isEngineShipped = (command: CommandInfo): boolean => command.source !== un
  * conversation. Typing the registered name still works, it is just not listed (docs/ui-protocol.md, slash commands).
  */
 export const POMP_COMMANDS: Readonly<Record<string, { engine: string; label: MessageKey }>> = {
-  workflow: { engine: 'pomp-workflow', label: 'slash.workflow' },
   plan: { engine: 'pomp-plan', label: 'slash.plan' },
   map: { engine: 'pomp-map', label: 'slash.map' },
   review: { engine: 'pomp-review', label: 'slash.review' },
@@ -54,7 +53,7 @@ export const POMP_COMMANDS: Readonly<Record<string, { engine: string; label: Mes
 };
 const POMP_ENGINE_NAMES = new Set(Object.values(POMP_COMMANDS).map(command => command.engine));
 /** Alternate typed spellings run the canonical built-in; the palette lists each action only once. */
-export const COMMAND_ALIASES: Readonly<Record<string, BuiltinCommand>> = { 'pomp-compact': 'compact', stear: 'steer' };
+export const COMMAND_ALIASES: Readonly<Record<string, BuiltinCommand>> = { 'pomp-compact': 'compact', stear: 'steer', effort: 'thinking' };
 
 /** One palette entry: `group` is set for the skills, which are listed after the commands under their own heading. */
 export interface PaletteCommand extends CommandInfo { group?: 'skills' }
@@ -121,7 +120,7 @@ export function commandCatalog(host: readonly CommandInfo[], t: Translate, skill
 }
 
 /** POMP's commands that hand their text to the model (engine names): the context basket's checked references go with them. */
-const REFERENCE_COMMANDS: ReadonlySet<string> = new Set(['pomp-workflow', 'pomp-plan', 'pomp-map', 'pomp-review', 'pomp-skill', 'pomp-command', 'pomp-recipe']);
+const REFERENCE_COMMANDS: ReadonlySet<string> = new Set(['pomp-plan', 'pomp-map', 'pomp-review', 'pomp-skill', 'pomp-command', 'pomp-recipe']);
 
 /** Match the host's dispatch precedence. Unknown ordinary text is not an error, but an unavailable explicit action must never become inference. */
 export function resolveEngineCommand(name: string, commands: readonly CommandInfo[], skillsOff: readonly string[] = []): string | undefined {
@@ -138,7 +137,7 @@ export function resolveEngineCommand(name: string, commands: readonly CommandInf
   const colon = name.indexOf(':');
   if (colon > 0) {
     const prefix = name.slice(0, colon);
-    if (nativeName(prefix)) return isBuiltinCommand(prefix) ? undefined : prefix;
+    if (nativeName(prefix)) return isBuiltinCommand(prefix) || Object.hasOwn(COMMAND_ALIASES, prefix) ? undefined : prefix;
   }
   if (commands.some(c => c.name === `skill:${name}` && skillName(c) === name)) return skillsOff.includes(name) ? undefined : `skill:${name}`;
   return pomp || POMP_ENGINE_NAMES.has(name) || noPromptFallback.has(name) || skillsOff.includes(name) ? undefined : name;
@@ -161,7 +160,7 @@ export function slashTakesReferences(text: string, commands: readonly CommandInf
   const match = slashToken.exec(text);
   if (!match) return false;
   const engine = resolveEngineCommand(match[1]!, commands);
-  if (!engine || (!text.slice(match[0].length).trim() && ['pomp-workflow', 'pomp-plan', 'pomp-skill', 'pomp-command', 'pomp-recipe'].includes(engine))) return false;
+  if (!engine || (!text.slice(match[0].length).trim() && ['pomp-plan', 'pomp-skill', 'pomp-command', 'pomp-recipe'].includes(engine))) return false;
   if (REFERENCE_COMMANDS.has(engine) || engine.startsWith('skill:')) return true;
   return commands.some(command => command.name === engine && command.source === 'file');
 }

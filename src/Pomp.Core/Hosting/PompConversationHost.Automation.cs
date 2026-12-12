@@ -13,7 +13,7 @@ using Pomp.Ui;
 namespace Pomp.Hosting
 {
     // Automation runs (docs/screen-guide.md 자동화): schedule slots this window's timer finds due, Run now, and event rules whose action
-    // opens a new conversation. A prompt or workflow run opens a new conversation tab in the background (the visible tab stays) and sends
+    // opens a new conversation. A prompt or workflow opens a new conversation tab in the background (the visible tab stays) and sends
     // its message there as an ordinary message, through the same delivery as a message to another tab; the run history follows its
     // states. Each window has one scheduler; a slot is claimed in the workspace's schedule state, so two windows never both run it.
     public sealed partial class PompConversationHost : IAutomationHost
@@ -39,7 +39,7 @@ namespace Pomp.Hosting
         private sealed class ActiveRun
         {
             public string Rule = "", Name = "", Root = "", Notify = "failure";
-            /// <summary>readOnly, review or mode; notify runs never get here.</summary>
+            /// <summary>readOnly or mode; notify runs never get here.</summary>
             public string Access = "readOnly";
             /// <summary>The conversation the run opened, once it is open.</summary>
             public PompSession? Session;
@@ -121,7 +121,7 @@ namespace Pomp.Hosting
 
         JArray IAutomationHost.Runs(string root)
         {
-            try { return new AutomationRunStore(_environment.DataDirectory, root).List(); }
+            try { return new AutomationRunStore(_environment.DataDirectory, root).View(); }
             catch (Exception ex) { _logger.Warn("The automation run history could not be read: " + ex.Message); return new JArray(); }
         }
 
@@ -138,6 +138,7 @@ namespace Pomp.Hosting
 
         private void Launch(string root, AgentHookStore.Rule rule, string trigger, DateTimeOffset? slot, string? detail, string? eventContext)
         {
+            if (!AgentHookStore.Runnable(rule)) throw new ArgumentException(PompLanguage.Pick("실행할 수 없는 규칙이에요.", "This rule cannot run."), nameof(rule));
             if (rule.Action == "notify")
             {
                 if (Record(root, NewRun(rule, trigger, "notified", slot, detail))) ActiveSession.PostAutomationNotice("⏰ " + rule.Name);
@@ -156,7 +157,12 @@ namespace Pomp.Hosting
             run["access"] = access;
             var runId = (string)run["id"]!;
             lock (_gate) _automationActive[runId] = new ActiveRun { Rule = rule.Id, Name = rule.Name, Root = root, Access = access, Notify = rule.Notify ?? "failure" };
-            if (!Record(root, run)) { lock (_gate) _automationActive.Remove(runId); return; }
+            if (!Record(root, run))
+            {
+                lock (_gate) _automationActive.Remove(runId);
+                if (trigger == "manual") throw new InvalidOperationException(PompLanguage.Pick("실행 기록을 저장하지 못해 시작하지 않았어요.", "Could not save the run history. The run was not started."));
+                return;
+            }
             PublishAutomation();
             // With the tab commands: tabs open one at a time, never in the middle of another tab change.
             _tabCommands.Enqueue(() => RunAutomationAsync(root, rule, runId, trigger, slot, eventContext, budget)).Forget(_logger, "automation run");
@@ -228,33 +234,31 @@ namespace Pomp.Hosting
                     if (!SameRoot(root, _root) || _workspaceEpoch.IsCancellationRequested) throw new OperationCanceledException();
                     epoch = _workspaceEpoch.Token;
                 }
-                var partner = rule.Action == "prompt" && (rule.TargetKind == "agent" || rule.TargetKind == "team")
+                var partner = rule.TargetKind is "agent" or "team"
                     ? new ConversationPartnerPayload { Kind = rule.TargetKind!, Id = rule.TargetId } : null;
                 if (partner != null) ActiveSession.CheckConversationPartner(partner);
-                WorkflowInfoPayload? workflow = null;
-                if (rule.Action == "workflow")
-                {
-                    var (scope, name) = AgentHookStore.WorkflowParts(rule.Workflow);
-                    workflow = new WorkflowCatalog(root, _options.UserHome).Get(scope, name);
-                    if (workflow.Note != null || string.IsNullOrWhiteSpace(workflow.Task))
-                        throw new InvalidOperationException(workflow.Note ?? PompLanguage.Pick("워크플로의 작업 내용이 비어 있어요.", "The workflow has no task."));
-                }
                 RetireAutomationTab(root, rule.Id, runId);
                 var slotId = Guid.NewGuid().ToString("N");
                 var (target, created) = await OpenChildAsync(root, null, partner, null, false, epoch, slotId, unattended: true).ConfigureAwait(false);
-                if (created) opened = target;
+                if (!created) throw new InvalidOperationException(PompLanguage.Pick("새 대화를 열지 못했어요.", "Could not open a new conversation."));
+                opened = target;
                 var sessionId = target.ConversationId ?? throw new InvalidOperationException(PompLanguage.Pick("새 대화를 시작하지 못했어요.", "The new conversation did not start."));
                 // Before anything runs in it: what the run may do and spend there.
                 target.BeginAutomationRun(AgentHookStore.AccessOf(rule), budget);
                 lock (_gate) if (_automationActive.TryGetValue(runId, out var active)) active.Session = target;
+                await target.NameConversationAsync(PompLanguage.Pick("자동화 · ", "Automation · ") + rule.Name, epoch).ConfigureAwait(false);
+                JObject? workflow = null;
+                if (rule.Action == "workflow")
+                {
+                    workflow = new AgentHookStore(_environment.DataDirectory, root).ResolveWorkflow(rule);
+                    await target.InstallWorkflowAsync(sessionId, workflow, epoch).ConfigureAwait(false);
+                }
+                epoch.ThrowIfCancellationRequested();
                 _tabs.Observe(root, sessionId, partner, slotId);
                 opened = null; // An open tab: it stays until the user closes it or the rule's next run replaces it.
                 PublishTabs();
                 UpdateRun(root, runId, row => row["sessionId"] = sessionId);
                 PublishAutomation();
-                await target.NameConversationAsync(PompLanguage.Pick("자동화 · ", "Automation · ") + rule.Name, epoch).ConfigureAwait(false);
-                PublishTabs();
-                if (workflow != null) await target.StartAutomationWorkflowAsync(workflow.Task!, workflow.Steps ?? new List<string>(), epoch).ConfigureAwait(false);
                 var relay = new PartnerRelay
                 {
                     Id = Guid.NewGuid().ToString("N"), Target = partner ?? new ConversationPartnerPayload(), FromHook = true,
@@ -285,10 +289,9 @@ namespace Pomp.Hosting
         }
 
         /// <summary>
-        /// The message of a run: what started it and when (the model can tell a late catch-up from an on-time run), the event that started it,
-        /// the workflow's continue instruction with its task and steps, and the rule's own text.
+        /// What started the run and when (so a late catch-up differs from an on-time run), its access, event context and prompt.
         /// </summary>
-        private string AutomationMessage(AgentHookStore.Rule rule, string trigger, DateTimeOffset? slot, string? eventContext, WorkflowInfoPayload? workflow)
+        private string AutomationMessage(AgentHookStore.Rule rule, string trigger, DateTimeOffset? slot, string? eventContext, JObject? workflow)
         {
             string Local(DateTimeOffset at) => TimeZoneInfo.ConvertTime(at, AutomationZone).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
             var why = trigger switch
@@ -304,21 +307,19 @@ namespace Pomp.Hosting
                     + " local time. This is a new conversation for this run.",
             };
             // The run's access is enforced by the host; saying it up front spares the model refused calls.
-            switch (AgentHookStore.AccessOf(rule))
-            {
-                case "readOnly": parts.Add("Permission for this run: read-only. Do not change files or run commands; tools that do are refused. Report what you found."); break;
-                case "review": parts.Add("Permission for this run: proposals only. Do not edit files directly or run commands; stage every change with propose_workspace_edits so the user can review it."); break;
-            }
+            if (AgentHookStore.AccessOf(rule) == "readOnly")
+                parts.Add("Permission for this run: read-only. Do not change files or run commands; tools that do are refused. Report what you found.");
             if (eventContext != null) parts.Add(eventContext);
-            if (workflow != null)
-            {
-                parts.Add(PompLanguage.Pick("현재 작업 계획을 확인하고 미완료 단계부터 이어서 진행해 주세요. 기존 변경과 검증 결과를 먼저 확인하고, 완료하지 않은 작업을 완료했다고 보고하지 마세요.",
-                    "Review the current work plan and continue from the unfinished step. Check existing changes and verification evidence first; do not report unverified work as complete."));
-                parts.Add(workflow.Task + (workflow.Steps?.Count > 0 ? "\n" + string.Join("\n", workflow.Steps) : ""));
-            }
-            if (rule.Message.Length > 0) parts.Add(rule.Message);
+            if (workflow != null) parts.Add(WorkflowContinuation(workflow));
+            if (rule.Message.Length != 0) parts.Add(rule.Message);
             return string.Join("\n\n", parts);
         }
+
+        // Include the steps for a delegated agent or team too. The message always starts with host text, never a task or slash command.
+        internal static string WorkflowContinuation(JObject workflow) =>
+            "Continue the workflow already installed in the live todo plan. View it with the todo tool and carry out the unfinished tasks in order, starting now. " +
+            "Keep their statuses up to date, verify results before marking tasks complete, and report any blockers. Respect the run's permissions.\n" +
+            string.Join("\n", ((JArray)workflow["tasks"]!).Select((task, i) => (i + 1) + ". " + (string)task!));
 
         /// <summary>
         /// The tab of the rule's previous run closes before its next run opens one, when nobody is looking at it and it has nothing left
@@ -399,7 +400,7 @@ namespace Pomp.Hosting
 
         /// <summary>
         /// The run's end: its status, and its outcome (the answer's start, the error, why its limits stopped it) after the note it started with;
-        /// the tokens it used; a review run that left proposals ends as review. The chat hears of it as the rule asks (failures always), and a
+        /// the tokens it used. The chat hears of it as the rule asks (failures always), and a
         /// rule that failed <see cref="FailuresBeforeSwitchOff"/> times in a row is switched off.
         /// </summary>
         private void FinishRun(string root, string runId, string status, string? outcome)
@@ -413,11 +414,6 @@ namespace Pomp.Hosting
             var session = run?.Session;
             var tokens = session?.AutomationRunTokens() ?? 0;
             if (status == "stopped" && session?.AutomationStopReason is string why) outcome = why;
-            if (status == "done" && run?.Access == "review" && session?.HasProposalAwaitingReview == true)
-            {
-                status = "review";
-                outcome = PompLanguage.Pick("검토할 제안이 있어요.", "Proposals are waiting for your review.") + (string.IsNullOrEmpty(outcome) ? "" : " " + outcome);
-            }
             var ended = AutomationScheduleState.Stamp(AutomationClock());
             UpdateRun(root, runId, row =>
             {
@@ -426,7 +422,7 @@ namespace Pomp.Hosting
                 row["detail"] = string.IsNullOrEmpty(note) ? outcome : string.IsNullOrEmpty(outcome) ? note : note + " · " + outcome;
                 if (tokens > 0) row["tokens"] = tokens;
             });
-            var switchedOff = status == "failed" && run != null && SwitchOffAfterFailures(root, run.Rule);
+            var switchedOff = status == "failed" && run != null && !run.Rule.StartsWith(AgentHookStore.DirectRunPrefix, StringComparison.Ordinal) && SwitchOffAfterFailures(root, run.Rule);
             if (switchedOff)
                 UpdateRun(root, runId, row => row["detail"] = (string?)row["detail"] + " · " + PompLanguage.Pick(FailuresBeforeSwitchOff + "번 연속 실패해서 규칙을 껐어요.", "The rule was switched off after " + FailuresBeforeSwitchOff + " failures in a row."));
             if (run != null)
@@ -435,7 +431,6 @@ namespace Pomp.Hosting
                 if (switchedOff) RunNotice(run.Name, PompLanguage.Pick(FailuresBeforeSwitchOff + "번 연속 실패해서 규칙을 껐어요.", "Switched off after " + FailuresBeforeSwitchOff + " failures in a row.") + reason, "warning");
                 else if (status == "failed") RunNotice(run.Name, PompLanguage.Pick("실패했어요.", "Failed.") + reason, "warning");
                 else if (status == "stopped") RunNotice(run.Name, PompLanguage.Pick("멈췄어요.", "Stopped.") + reason, "warning");
-                else if (status == "review") RunNotice(run.Name, PompLanguage.Pick("검토할 제안이 있어요.", "Proposals are waiting for your review."), "info");
                 else if (run.Notify == "always") RunNotice(run.Name, PompLanguage.Pick("끝났어요.", "Finished.") + reason, "info");
             }
             PublishAutomation();

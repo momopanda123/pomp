@@ -40,7 +40,8 @@ try {
     ];
     const fetchedAt = new Date().toISOString();
     let model = { provider: codex, id: 'codex-fixture' }, session = 'Source', usage = { fetchedAt, revision: 1, reports: limits(37) }, loading = false;
-    const setup = requestId => emit('setup/state', { ...(requestId ? { requestId } : {}), login: { state: 'idle' }, keys: [], apiKeyProviders: [], providers: [ultra, codex].map(id => ({ id, name: id, kind: 'signIn', authenticated: true, available: true })), currentModel: model, usageLoading: loading, usage });
+    let login = { state: 'idle' };
+    const setup = requestId => emit('setup/state', { ...(requestId ? { requestId } : {}), login, keys: [], apiKeyProviders: [], providers: [ultra, codex].map(id => ({ id, name: id, kind: 'signIn', authenticated: true, available: true })), currentModel: model, usageLoading: loading, usage });
     const info = () => emit('session/info', { sessionId: session, sessionName: session, workingDirectory: root, model, isStreaming: false, hasPendingAsyncWork: false });
     const tabs = () => emit('conversation/tabsState', { root, sessionId: session, partner: { kind: 'main' }, main: 'Source', plans: [], tabs: session === 'Source' ? [] : [{ sessionId: session, partner: { kind: 'main' }, title: session }] });
     bridge.postMessage = frame => {
@@ -52,6 +53,7 @@ try {
     (window.chrome ??= {}).webview = bridge;
     window.fixture = {
       requests: () => sent.filter(m => m.type === 'setup/command' && m.payload.action === 'listUsage').length,
+      login(state) { login = { state, provider: ultra }; setup(); },
       locale(locale, showRemainingQuota) { emit('host/hello', { version: 'test', locale, ...(showRemainingQuota === undefined ? {} : { showRemainingQuota }) }); },
       expireLookup() { for (const [id, done] of [...deadlines]) { window.clearTimeout(id); done(); } },
       modelCalls: () => sent.filter(m => m.type === 'chat/send' || m.type === 'chat/steer').length,
@@ -83,7 +85,7 @@ try {
   await begin(); const pendingCount = await requests();
   await command('/usage'); assert.equal(await requests(), pendingCount, 'repeat submissions share a pending lookup');
   assert.doesNotMatch(await text(transcript), /37%|24%/, 'acknowledgement must not print the cached quotas');
-  await complete(62); await show(transcript, '62%');
+  await complete(61.7); await show(transcript, '62%');
   const result = await text(transcript); for (const field of ['Google AI Ultra', 'Hydrogen', 'Neon', '19%', '24%']) assert.ok(result.includes(field), field);
   assert.match(result, /reset/i); assert.equal(await page.$eval('#page-chat', el => el.hidden), false);
 
@@ -98,6 +100,27 @@ try {
   await complete(78); await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.doesNotMatch(await text(transcript), /78%/, 'late quota results must not appear in a different chat');
   for (const name of ['/accounts', '/login']) { await command(name); await page.waitForSelector('#page-accounts:not([hidden])'); await page.click(id('tab-chat')); }
+  const ultra = 'google-ai-ultra', neon = 'gemini-4-neon';
+  const report = data => page.evaluate((p, m, u) => window.fixture.report(p, m, u), ultra, neon, { fetchedAt: new Date().toISOString(), ...data });
+  const denied = { reports: [], unreportedProviders: [ultra], reauthProviders: [ultra] };
+  await report(denied);
+  await show(id('quota-meter'), 'Sign in again');
+  await begin(); await report({ ...denied, revision: 100 });
+  await show(transcript, 'Google AI Ultra · Sign in again');
+  await command('/accounts'); await show(id('account-google-ai-ultra'), 'Sign in again');
+  const n = await requests();
+  await page.click(id('usage-refresh')); await page.waitForSelector(`${id('usage-refresh')}:disabled`);
+  await page.evaluate(() => window.fixture.login('running'));
+  await page.waitForSelector(`${id('logout-google-ai-ultra')}:disabled`);
+  await page.evaluate(() => window.fixture.login('succeeded'));
+  await page.waitForSelector(`${id('logout-google-ai-ultra')}:enabled`);
+  assert.equal(await requests(), n + 1, 'do not race a running pre-login lookup');
+  await report(denied);
+  await page.waitForFunction(count => window.fixture.requests() === count + 2, {}, n);
+  await report({ reports: [{ provider: ultra, limits: [{ label: 'Monthly', window: 'Monthly', shared: true, usedFraction: 0.375, status: 'ok' }] }] });
+  await show(id('account-google-ai-ultra'), '38%');
+  await page.click(id('tab-chat')); await show(id('quota-open'), '38%');
+  assert.equal(await requests(), n + 2, 'the new login gets exactly one fresh lookup');
   await checkBottomMeter(page, process.argv[2]);
   assert.equal(await page.evaluate(() => window.fixture.modelCalls()), 0);
   // A new document receives the host's saved preference in its first hello, before setup/state.

@@ -82,7 +82,7 @@ namespace Pomp.VisualStudio.Options
     /// </summary>
     [Guid(PompGuids.OptionsPageGuidString)]
     [ComVisible(true)]
-    public class PompOptionsPage : DialogPage, IPompSettings, IModelContextSettings, IInlineModelSettings, IInlineModelSettingsWriter, IApprovalModeWriter, IUiShortcutSettings, IEditorShortcutSettings, ILocalEmbeddingSettings, IIsolatedExecutionSettings, IInteractiveTerminalSettings, IComputerUseSettings, IDictationSettings, IKnowledgeSettings, IEditorContextSettings
+    public class PompOptionsPage : DialogPage, IPompSettings, IModelContextSettings, IPompModeSettings, IInlineModelSettings, IInlineModelSettingsWriter, IApprovalModeWriter, IUiShortcutSettings, IEditorShortcutSettings, ILocalEmbeddingSettings, IIsolatedExecutionSettings, IInteractiveTerminalSettings, IComputerUseSettings, IDictationSettings, IKnowledgeSettings, IEditorContextSettings
     {
         static PompOptionsPage() => TypeDescriptor.AddProvider(new PompOptionsDescriptionProvider(TypeDescriptor.GetProvider(typeof(PompOptionsPage))), typeof(PompOptionsPage));
 
@@ -131,6 +131,36 @@ namespace Pomp.VisualStudio.Options
         [PompDisplayName("추론 수준", "Thinking level")]
         [Description("")]
         public string ThinkingLevel { get; set; } = string.Empty;
+
+        [PompCategory("추론 모드", "Reasoning modes")]
+        [PompDisplayName("새 대화에서 Persistent 사용", "Start new conversations in Persistent")]
+        [PompDescription("지원하는 모델의 새 대화에만 적용합니다. 기존 대화는 자동으로 전환하지 않습니다.", "Only for new conversations with supported models. Existing conversations do not switch automatically.")]
+        public bool DefaultPersistent { get; set; }
+
+        [PompCategory("추론 모드", "Reasoning modes")]
+        [PompDisplayName("Persistent 최대 시간(분)", "Persistent time limit (minutes)")]
+        [PompDescription("기본값 및 상한(1~1440분)입니다. 대화에서 더 짧게 설정할 수 있습니다. 자동 연장하지 않습니다.", "Default and upper limit (1–1440 minutes). Choose a shorter limit in chat. Never extends automatically.")]
+        public int PersistentMaxMinutes { get; set; } = PompModePolicy.MaxDurationMinutes;
+
+        [PompCategory("추론 모드", "Reasoning modes")]
+        [PompDisplayName("Persistent 토큰 한도", "Persistent token limit")]
+        [PompDescription("다음 Persistent 활성화부터 적용합니다. 0이면 추가 한도를 적용하지 않습니다.", "Applies on the next Persistent activation. Zero means no additional token limit.")]
+        public int ModeTokenLimit { get; set; }
+
+        [PompCategory("추론 모드", "Reasoning modes")]
+        [PompDisplayName("활성화 전 확인", "Confirm before activation")]
+        [PompDescription("Persistent 또는 Ultra를 켜기 전에 확인합니다.", "Ask before enabling Persistent or Ultra.")]
+        public bool ConfirmReasoningMode { get; set; } = true;
+
+        [PompCategory("추론 모드", "Reasoning modes")]
+        [PompDisplayName("작업 종료 시 Windows 알림", "Windows notification when work ends")]
+        [PompDescription("Persistent 또는 Ultra 작업이 끝나거나 한도에 도달하면 알립니다.", "Notify when Persistent or Ultra finishes or reaches a limit.")]
+        public bool NotifyReasoningMode { get; set; } = true;
+
+        [PompCategory("추론 모드", "Reasoning modes")]
+        [PompDisplayName("하위 에이전트에 Persistent 상속", "Allow subagents to inherit Persistent")]
+        [PompDescription("다음 활성화부터 같은 모델을 사용하는 지원 대상 하위 에이전트에만 적용합니다. Ultra는 상속하지 않습니다. 사용량과 비용이 늘 수 있습니다.", "Applies on the next activation to supported subagents using the same model. Ultra is not inherited. May increase usage and cost.")]
+        public bool InheritReasoningMode { get; set; }
 
         [PompCategory("고급", "Advanced")]
         [PompDisplayName("추가 실행 인자", "Extra launch arguments")]
@@ -579,11 +609,6 @@ namespace Pomp.VisualStudio.Options
         [Description("")]
         public string ShortcutDeny { get; set; } = "Alt+D";
 
-        [PompCategory("단축키", "Shortcuts")]
-        [PompDisplayName("권한 보기", "Permissions view")]
-        [Description("")]
-        public string ShortcutPermissionsView { get; set; } = "Ctrl+Alt+P";
-
         // Visual Studio commands (applied to the IDE key bindings by VsKeyBindings; VS orders modifiers Ctrl, Shift, Alt).
         [PompCategory("단축키", "Shortcuts")]
         [PompDisplayName("POMP 열기", "Open POMP")]
@@ -621,9 +646,9 @@ namespace Pomp.VisualStudio.Options
         public string ShortcutAddFileToContext { get; set; } = "Shift+Alt+I";
 
         [PompCategory("단축키", "Shortcuts")]
-        [PompDisplayName("파일 전체에 요청", "Request whole files")]
-        [PompDescription("편집기 파일 또는 솔루션 탐색기에서 선택한 파일 전체를 요청 대상으로 채팅에 넣어요. 초안을 유지하고 자동 전송하지 않아요. 비워 두면 단축키를 사용하지 않아요.",
-            "Prepare a request for the whole editor file or selected Solution Explorer files. Keeps your draft and never sends automatically. Leave blank to disable.")]
+        [PompDisplayName("요청 범위 지정", "Set request scope")]
+        [PompDescription("편집기 파일 전체 또는 솔루션 탐색기의 솔루션·프로젝트·폴더·파일을 채팅 초안에 지정해요. 비워 두면 단축키를 사용하지 않아요.",
+            "Target the whole editor file or a Solution Explorer selection in the chat draft. Leave blank to disable.")]
         public string ShortcutRequestFiles { get; set; } = "Shift+Alt+L";
 
         // A new name, so a value saved for the former Alt+K default does not keep the key off its new default.
@@ -647,7 +672,7 @@ namespace Pomp.VisualStudio.Options
             get
             {
                 var values = Applied;
-                return UiShortcutChords.NormalizePayload(values.ShortcutSend, values.ShortcutSendTargetPicker, values.ShortcutPermissionMode, values.ShortcutAllow, values.ShortcutDeny, values.ShortcutPermissionsView, values.ShortcutToggleFocus,
+                return UiShortcutChords.NormalizePayload(values.ShortcutSend, values.ShortcutSendTargetPicker, values.ShortcutPermissionMode, values.ShortcutAllow, values.ShortcutDeny, values.ShortcutToggleFocus,
                     values.ShortcutPreviousTarget, values.ShortcutNextTarget, values.ShortcutContextBasket, values.ShortcutEditorContext, values.ShortcutLiveFollow, values.ShortcutLiveBookmarks,
                     values.ShortcutPreviousChatTab, values.ShortcutNextChatTab);
             }
@@ -700,6 +725,8 @@ namespace Pomp.VisualStudio.Options
         string? IPompSettings.Model => Applied.Model;
 
         bool IModelContextSettings.ExtendedContext => Applied.ExtendedContext;
+
+        PompModePolicy IPompModeSettings.ModePolicy => Applied.ModePolicy;
 
         string? IPompSettings.ThinkingLevel => Applied.ThinkingLevel;
 
@@ -1203,7 +1230,6 @@ namespace Pomp.VisualStudio.Options
                 ShortcutPermissionMode = page.ShortcutPermissionMode;
                 ShortcutAllow = page.ShortcutAllow;
                 ShortcutDeny = page.ShortcutDeny;
-                ShortcutPermissionsView = page.ShortcutPermissionsView;
                 ShortcutOpenPomp = page.ShortcutOpenPomp;
                 ShortcutNewConversation = page.ShortcutNewConversation;
                 ShortcutExplainCode = page.ShortcutExplainCode;
@@ -1217,6 +1243,8 @@ namespace Pomp.VisualStudio.Options
                 ShortcutToggleFocus = page.ShortcutToggleFocus;
                 Model = NullIfBlank(page.Model);
                 ExtendedContext = page.ExtendedContext;
+                ModePolicy = new PompModePolicy(page.DefaultPersistent, page.PersistentMaxMinutes, page.ModeTokenLimit,
+                    page.ConfirmReasoningMode, page.NotifyReasoningMode, page.InheritReasoningMode);
                 ThinkingLevel = NullIfBlank(page.ThinkingLevel);
                 ExtraArguments = NullIfBlank(page.ExtraArguments);
                 LoadOmpExtensions = page.LoadOmpExtensions;
@@ -1277,7 +1305,6 @@ namespace Pomp.VisualStudio.Options
                 ShortcutPermissionMode = source.ShortcutPermissionMode;
                 ShortcutAllow = source.ShortcutAllow;
                 ShortcutDeny = source.ShortcutDeny;
-                ShortcutPermissionsView = source.ShortcutPermissionsView;
                 ShortcutOpenPomp = source.ShortcutOpenPomp;
                 ShortcutNewConversation = source.ShortcutNewConversation;
                 ShortcutExplainCode = source.ShortcutExplainCode;
@@ -1291,6 +1318,7 @@ namespace Pomp.VisualStudio.Options
                 ShortcutToggleFocus = source.ShortcutToggleFocus;
                 Model = source.Model;
                 ExtendedContext = source.ExtendedContext;
+                ModePolicy = source.ModePolicy;
                 ThinkingLevel = source.ThinkingLevel;
                 ExtraArguments = source.ExtraArguments;
                 LoadOmpExtensions = source.LoadOmpExtensions;
@@ -1351,7 +1379,6 @@ namespace Pomp.VisualStudio.Options
             public string? ShortcutPermissionMode { get; }
             public string? ShortcutAllow { get; }
             public string? ShortcutDeny { get; }
-            public string? ShortcutPermissionsView { get; }
             public string? ShortcutOpenPomp { get; }
             public string? ShortcutNewConversation { get; }
             public string? ShortcutExplainCode { get; }
@@ -1367,6 +1394,7 @@ namespace Pomp.VisualStudio.Options
             public string? Model { get; }
 
             public bool ExtendedContext { get; }
+            public PompModePolicy ModePolicy { get; }
 
             public string? ThinkingLevel { get; }
 

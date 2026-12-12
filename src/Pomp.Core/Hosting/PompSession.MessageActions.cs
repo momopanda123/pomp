@@ -41,7 +41,9 @@ namespace Pomp.Hosting
                 if (session == null || session != _info.SessionId || !ReferenceEquals(connection, _epochConnection)) return;
                 SetBubbleScopeLocked(connection, session); _bubbleEntries[(role, bubble)] = entry;
             }
-            _ui.Post(UiMessageTypes.ChatMessageTarget, new { sessionId = session, role, bubbleId = bubble, entryId = entry, canRetry = ChatMessageBranch.CanRetry(branch.RequestFor(entry)) });
+            var request = branch.RequestFor(entry);
+            _ui.Post(UiMessageTypes.ChatMessageTarget, new { sessionId = session, role, bubbleId = bubble, entryId = entry,
+                retryEntryId = request?.GetString("id"), canRetry = ChatMessageBranch.CanRetry(request) });
         }
 
         private void ObserveBubbleEnd(OmpFrame frame)
@@ -230,7 +232,7 @@ namespace Pomp.Hosting
                 if (!ChatMessageBranch.CanRetry(target)) throw new InvalidOperationException(PompLanguage.Pick("이 요청을 원래 형식 그대로 다시 보낼 수 없어요.", "This request cannot be safely resubmitted in its original form."));
                 var message = target.GetObject("message")!;
                 var raw = ChatMessageBranch.RequestText(message)!;
-                replay = new StoredPrompt { Text = raw, Images = ChatMessageBranch.Images(message), RequestFiles = PromptDisplay.RequestFiles(raw), EditorContext = PromptDisplay.EditorContext(raw, root) };
+                replay = new StoredPrompt { Text = raw, Images = ChatMessageBranch.Images(message), RequestFiles = PromptDisplay.RequestFiles(raw, retry: true), EditorContext = PromptDisplay.EditorContext(raw, root) };
                 var probe = OmpCommands.Prompt(raw); probe["id"] = "prompt-9223372036854775807";
                 if (replay.Images != null) probe["images"] = replay.Images;
                 if (Pomp.Transport.NdjsonWriter.Encode(probe).Length > MaxPromptFrameBytes) throw new InvalidOperationException(PompLanguage.Pick("원본 요청이 너무 커서 재시도할 수 없어요.", "The original request exceeds the prompt size limit."));
@@ -276,7 +278,7 @@ namespace Pomp.Hosting
                 {
                     long generation; lock (_stateLock) { if (next != _info.SessionId || !ReferenceEquals(connection, _epochConnection)) throw StaleBubble(); generation = _chatStopGeneration; }
                     var team = partner.Kind == "team" && partner.Id != null;
-                    var send = new ChatSendPayload { Text = PromptDisplay.UserText(replay.Text, keepRoutingBrief: !team), Attachments = PromptDisplay.ReferenceAttachments(replay.Text), IncludeEditorContext = false, Main = !team };
+                    var send = new ChatSendPayload { Text = PromptDisplay.UserText(replay.Text, keepRoutingBrief: !team), Attachments = PromptDisplay.ReferenceAttachments(replay.Text), RequestFiles = replay.RequestFiles, IncludeEditorContext = false, Main = !team };
                     if (team) replay.Text = PromptDisplay.TeamRequestBody(replay.Text, partner.Id!) ?? replay.Text;
                     if (!await HandleChatSendAsync(send, generation, epoch, next, bypassQueue: true, replay: replay).ConfigureAwait(false)) throw new InvalidOperationException(PompLanguage.Pick("원래 요청을 보내지 못했어요.", "The original request was not sent."));
                 }

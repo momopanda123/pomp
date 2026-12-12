@@ -39,9 +39,9 @@ namespace Pomp.Features
         {
             lock (WriteGate)
             {
-                CheckpointStore.CheckDirectPath(file);
+                ProjectData.CheckDirectPath(file);
                 if (!File.Exists(file)) return;
-                CheckpointStore.CheckDirectPath(file + ".lock");
+                ProjectData.CheckDirectPath(file + ".lock");
                 using var lease = new FileStream(file + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
                 // A store that cannot be used has no reference to move; the next visited conversation writes it anew.
                 if (!TryRead(out var rows)) return;
@@ -63,12 +63,12 @@ namespace Pomp.Features
             if (string.IsNullOrWhiteSpace(sessionId) || sessionId.Length > 256 || !Path.IsPathRooted(sessionPath) || sessionPath.Length > 4096 || sessionPath.Any(char.IsControl)) throw new ArgumentException("Invalid session reference.");
             var path = Path.GetFullPath(sessionPath);
             if (!string.Equals(Path.GetExtension(path), ".jsonl", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Expected a JSONL session file.");
-            CheckpointStore.CheckDirectPath(path);
+            ProjectData.CheckDirectPath(path);
             if (!File.Exists(path)) return false; // omp may not have persisted an empty session yet
             lock (WriteGate)
             {
-                CheckpointStore.CheckDirectPath(file); Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-                CheckpointStore.CheckDirectPath(file + ".lock");
+                ProjectData.CheckDirectPath(file); Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                ProjectData.CheckDirectPath(file + ".lock");
                 using var lease = new FileStream(file + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
                 // Runs whenever an engine starts or restores a conversation: a damaged store is replaced, never a reason to fail there.
                 TryRead(out var rows);
@@ -147,7 +147,7 @@ namespace Pomp.Features
             catch (Exception ex) when (IsFileFailure(ex)) { unavailable = ex; }
 
             var folder = Path.Combine(ProjectData.LocalFolder(root), "sessions");
-            CheckpointStore.CheckDirectPath(folder);
+            ProjectData.CheckDirectPath(folder);
             var nativeSuffix = "_" + sessionId;
             try
             {
@@ -163,7 +163,7 @@ namespace Pomp.Features
         // Read only those lines, with a bound even if a damaged file contains no newline.
         private static JObject ReadHeader(string path)
         {
-            CheckpointStore.CheckDirectPath(path);
+            ProjectData.CheckDirectPath(path);
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var reader = new StreamReader(stream, Encoding.UTF8, true);
             var line = new StringBuilder();
@@ -192,7 +192,7 @@ namespace Pomp.Features
             var row = Read().FirstOrDefault(r => (string?)r["id"] == id);
             var path = row == null ? FolderFiles(currentSessionFile).FirstOrDefault(candidate => ContentHash.Compute(candidate) == id) : (string?)row["path"];
             if (path == null) throw new InvalidOperationException("Session is not in this workspace's session list.");
-            CheckpointStore.CheckDirectPath(path);
+            ProjectData.CheckDirectPath(path);
             if (!File.Exists(path)) throw new FileNotFoundException("The recorded session file is unavailable.");
             return path;
         }
@@ -220,7 +220,7 @@ namespace Pomp.Features
             var path = Resolve(root, id, currentSessionFile);
             var folder = Path.GetDirectoryName(Path.GetFullPath(currentSessionFile))!;
             if (!string.Equals(Path.GetDirectoryName(path), folder, Comparison)) throw new InvalidOperationException(PompLanguage.Pick("대화 파일이 현재 대화 폴더 밖에 있어요.", "The conversation file is outside the active conversation folder."));
-            CheckpointStore.CheckDirectPath(path);
+            ProjectData.CheckDirectPath(path);
             // Read the real header again; a cached title or remembered reference is not deletion authority. The engine keeps the
             // active conversation's file open for appending: read it shared, as Preview does, or the current conversation cannot be deleted.
             var header = ReadHeader(path);
@@ -238,8 +238,8 @@ namespace Pomp.Features
         {
             lock (WriteGate)
             {
-                CheckpointStore.CheckDirectPath(file); Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-                CheckpointStore.CheckDirectPath(file + ".lock");
+                ProjectData.CheckDirectPath(file); Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                ProjectData.CheckDirectPath(file + ".lock");
                 using var lease = new FileStream(file + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
                 var rows = Read();
                 foreach (var row in rows.OfType<JObject>().Where(r => (string?)r["sessionId"] == sessionId || string.Equals((string?)r["path"], path, Comparison)).ToArray()) row.Remove();
@@ -251,7 +251,7 @@ namespace Pomp.Features
         public JObject Preview(string id, string? currentSessionFile = null)
         {
             var path = Resolve(root, id, currentSessionFile);
-            CheckpointStore.CheckDirectPath(path);
+            ProjectData.CheckDirectPath(path);
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var length = stream.Length;
             var bytes = new byte[(int)Math.Min(length, 1024 * 1024)]; var read = 0;
@@ -295,7 +295,7 @@ namespace Pomp.Features
                 if (!string.IsNullOrEmpty(currentSessionFile) && (currentSessionFile!.Length > 4096 || currentSessionFile.Any(char.IsControl) || !Path.IsPathRooted(currentSessionFile))) return Array.Empty<string>();
                 var folder = string.IsNullOrEmpty(currentSessionFile) ? Path.Combine(ProjectData.LocalFolder(root), "sessions") : Path.GetDirectoryName(Path.GetFullPath(currentSessionFile!));
                 if (string.IsNullOrEmpty(folder)) return Array.Empty<string>();
-                CheckpointStore.CheckDirectPath(folder!);
+                ProjectData.CheckDirectPath(folder!);
                 if (!Directory.Exists(folder)) return Array.Empty<string>();
                 foreach (var path in Directory.EnumerateFiles(folder, "*", SearchOption.TopDirectoryOnly))
                 {
@@ -303,7 +303,7 @@ namespace Pomp.Features
                     {
                         if (!string.Equals(Path.GetExtension(path), ".jsonl", StringComparison.OrdinalIgnoreCase)) continue;
                         // No directory descent and no file links, including dangling ones.
-                        CheckpointStore.CheckDirectPath(path);
+                        ProjectData.CheckDirectPath(path);
                         var info = new FileInfo(path);
                         if ((info.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) continue;
                         newest.Add(info);
@@ -320,7 +320,7 @@ namespace Pomp.Features
         {
             try
             {
-                CheckpointStore.CheckDirectPath(path);
+                ProjectData.CheckDirectPath(path);
                 var info = new FileInfo(path);
                 var length = info.Length; var modified = info.LastWriteTimeUtc;
                 lock (CacheLock)
@@ -445,7 +445,7 @@ namespace Pomp.Features
         /// <summary>The remembered rows. Content that cannot be used is always an <see cref="InvalidOperationException"/>; the user's own actions (list, switch, delete) report it.</summary>
         private JArray Read()
         {
-            CheckpointStore.CheckDirectPath(file);
+            ProjectData.CheckDirectPath(file);
             if (!File.Exists(file)) return new JArray();
             using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             if (stream.Length > MaxStoreBytes) throw new InvalidOperationException("The session-reference store is too large.");

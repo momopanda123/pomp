@@ -95,7 +95,7 @@ namespace Pomp.Hosting
         private static readonly HashSet<string> PageCommandNames = new HashSet<string>(StringComparer.Ordinal)
         {
             "new", "sessions", "rename", "model", "thinking", "effort", "permissions", "compact", "accounts", "login", "usage", "work",
-            "agents", "computer", "agent", "team", "goal", "steer", "btw", "help", "pomp-compact", "stear",
+            "agents", "computer", "agent", "team", "goal", "persistent", "ultra", "steer", "btw", "help", "pomp-compact", "stear",
         };
 
         /// <summary>Set by the conversation host for each of its conversations; a conversation without one cannot reach another tab.</summary>
@@ -270,11 +270,11 @@ namespace Pomp.Hosting
                     ["v"] = 1, ["kind"] = "sent", ["relayId"] = relayId, ["target"] = new JObject { ["kind"] = target.Kind, ["id"] = target.Id },
                     ["text"] = text.Length > RestoredTextLimit ? text.Substring(0, RestoredTextLimit) : text,
                     ["attachments"] = attachments.Count == 0 ? null : new JArray(attachments.Take(50).ToArray<object>()),
-                    ["requestFiles"] = send.RequestFiles?.Count > 0 ? new JArray(send.RequestFiles.Select(file => new JObject { ["path"] = file.Path })) : null,
+                    ["requestFiles"] = PromptDisplay.RequestFilesJson(send.RequestFiles),
                     ["at"] = DateTimeOffset.UtcNow.ToString("O"),
                 };
                 if (send.RequestFiles?.Count > 0 && Pomp.Transport.NdjsonWriter.Encode(RelayRecordCommand(session, record, new string('0', 32))).Length > MaxPromptFrameBytes)
-                    throw new InvalidOperationException(PompLanguage.Pick("전체 파일 요청의 전달 기록이 너무 커요.", "The whole-file request is too large to preserve in relay history."));
+                    throw new InvalidOperationException(PompLanguage.Pick("요청 범위가 너무 커서 전달 기록에 저장할 수 없어요.", "The request scope is too large to preserve in relay history."));
             }
             catch (Exception ex)
             {
@@ -530,6 +530,10 @@ namespace Pomp.Hosting
             var id = RelayRecordId(details);
             if (id == null || details.GetString("kind") != "sent" || RelayRecordTarget(details!) is not ConversationPartnerPayload target) return null;
             var text = details.GetString("text") ?? "";
+            // A stale path still describes the original request. A malformed record must not break the rest of the transcript.
+            List<ChatAttachment>? requestFiles;
+            try { requestFiles = PromptDisplay.RequestFilesArgument(details!["requestFiles"], requireExisting: false); }
+            catch (InvalidOperationException) { return null; }
             var files = (details!["attachments"] as JArray)?.Where(item => item.Type == JTokenType.String).Select(item => (string)item!)
                 .Where(path => path.Length > 0 && path.Length <= 4096 && !path.Any(char.IsControl)).Take(50).Select(path => new ChatAttachment { Path = path }).ToList();
             return new ChatRelaySentPayload
@@ -537,8 +541,7 @@ namespace Pomp.Hosting
                 RelayId = id, Text = text.Length > RestoredTextLimit ? text.Substring(0, RestoredTextLimit) : text, Target = target,
                 Timestamp = DateTimeOffset.TryParse((string?)details!["at"], out var at) ? at.ToUnixTimeMilliseconds() : (long?)null,
                 Attachments = files == null || files.Count == 0 ? null : files, Status = "unknown",
-                // Restoring intent does not depend on whether a file still exists; a retry validates it afresh.
-                RequestFiles = PromptDisplay.RequestFilesArgument(details!["requestFiles"], requireExisting: false),
+                RequestFiles = requestFiles,
             };
         }
 

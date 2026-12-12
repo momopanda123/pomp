@@ -1,85 +1,158 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { roleTitle } from '../bundledDescriptions';
 import { formatDuration } from '../format';
 import { useNow } from '../hooks';
-import { useT, type MessageKey } from '../i18n';
-import type { BackgroundAgentJob, BackgroundAgentState } from '../protocol';
-import { useRoleTitle, useTeamTitle } from '../teamsCache';
+import { useT } from '../i18n';
+import { canDeleteBackgroundJob, type BackgroundAgentJob, type BackgroundAgentState } from '../protocol';
+import { useRoster } from '../teamsCache';
 import { useWorkState } from '../work/store';
-import { BackgroundRunControls, isRunningJob } from './BackgroundRunControls';
+import { BackgroundRunControls, isRunningJob, useBackgroundControl } from './BackgroundRunControls';
+import { Icon } from './Icon';
+import { TaskIdentity, TaskProgress, TaskStatus } from './LiveAgentProgress';
 import { plainControls, revealControls } from './RevealControls';
 import { ViewSection } from './ViewSection';
-import { Actions, Badge, Cell, DataTable, Pager, Row, usePaged, type BadgeTone } from './ui';
+import { Cell, DataTable, IconButton, Pager, Row, SearchBox, Toolbar, matches, refocus, usePaged } from './ui';
 
-const STATUS_TONES: Record<string, BadgeTone> = { pending: 'neutral', running: 'info', completed: 'ok', failed: 'error', error: 'error', aborted: 'warn', unknown: 'neutral' };
-
-export type ObservedAgents = { state: BackgroundAgentState | undefined; jobs: BackgroundAgentJob[]; running: number };
-/**
- * The subagents POMP observes in this conversation (`workspace/backgroundState`): running ones first in the engine's order, then ended ones,
- * the latest first. A live snapshot of another conversation is not shown; an archived one is (its message says so).
- */
-export function useObservedAgents(sessionId: string | undefined): ObservedAgents {
-  const state = useWorkState('background');
-  return useMemo(() => {
-    const all = state && (state.state !== 'live' || state.sessionId === sessionId) ? state.jobs : [];
-    const running = all.filter(isRunningJob);
-    for (const job of running) noteStart(job);
-    const ended = all.filter(job => !isRunningJob(job)).sort((a, b) => (b.lastUpdate ?? 0) - (a.lastUpdate ?? 0));
-    return { state, jobs: [...running, ...ended], running: running.length };
-  }, [state, sessionId]);
+export interface ObservedAgents {
+  state?: BackgroundAgentState;
+  active: BackgroundAgentJob[];
+  recent: BackgroundAgentJob[];
+  counts: ReadonlyMap<string, number>;
+  starts: ReadonlyMap<string, number>;
 }
 
-export function RunningCard({ observed: { state, jobs, running }, sessionId, connected, inert }: { observed: ObservedAgents; sessionId?: string; connected: boolean; inert: boolean }) {
-  const t = useT();
-  const paged = usePaged(jobs, sessionId);
-  return <ViewSection sectionKey="agents-running" headingLevel="h2" title={t('running.title')} status={<span data-testid="running-count">{running}</span>} active={running > 0} bodyClassName="ui-flush">
+/** Only a live snapshot of this conversation contributes to activity. Archives have no live clocks or run controls. */
+export function useObservedAgents(sessionId: string | undefined, connected: boolean): ObservedAgents {
+  const snapshot = useWorkState('background');
+  const state = snapshot?.state === 'live' && (!sessionId || snapshot.sessionId !== sessionId) ? undefined : snapshot;
+  const live = connected && state?.state === 'live';
+  const observed = useMemo(() => {
+    const active: BackgroundAgentJob[] = [], recent: BackgroundAgentJob[] = [];
+    const counts = new Map<string, number>();
+    for (const job of state?.jobs ?? []) {
+      if (live && isRunningJob(job)) {
+        active.push(job);
+        counts.set(job.agent, (counts.get(job.agent) ?? 0) + 1);
+      } else recent.push(job);
+    }
+    recent.sort((a, b) => (b.lastUpdate ?? 0) - (a.lastUpdate ?? 0));
+    return { state, active, recent, counts };
+  }, [state, live]);
+
+  // The final duration may be from an earlier progress report. Remember start estimates even for jobs off the current page.
+  const starts = useMemo(() => new Map<string, number>(), [state?.root, sessionId, live]);
+  useEffect(() => {
+    for (const job of observed.active) {
+      const reported = job.progress?.durationMs;
+      if (reported == null || job.lastUpdate == null) continue;
+      const start = job.lastUpdate - reported;
+      starts.set(job.id, Math.min(starts.get(job.id) ?? start, start));
+    }
+  }, [observed.active, starts]);
+  return { ...observed, starts };
+}
+
+export function RunningCard({ observed, sessionId, role, onClearRole }: {
+  observed: ObservedAgents; sessionId?: string; role?: string; onClearRole: () => void;
+}) {
+  const t = useT(); const { state } = observed;
+  const [query, setQuery] = useState(''); const search = useRef<HTMLInputElement>(null);
+  const { role: findRole, teams } = useRoster();
+  const nameOf = (name: string) => roleTitle(findRole(name), t, name);
+  const teamNames = useMemo(() => new Map(teams.map(team => [team.id.toLowerCase(), team.title])), [teams]);
+  function filter(jobs: BackgroundAgentJob[]) {
+    if (!role && !query) return jobs;
+    return jobs.filter(job => (!role || job.agent === role) && matches(query, job.description, job.id, job.agent, nameOf(job.agent),
+      job.team, job.team && teamNames.get(job.team.toLowerCase()), job.parentToolCallId, job.progress?.recentTools?.[0]));
+  }
+  const reset = `${role ?? ''}:${query}`;
+  const active = usePaged(filter(observed.active), reset);
+  const recent = usePaged(filter(observed.recent), reset);
+  const roleName = role && nameOf(role);
+  const { blocked, pending, error, run } = useBackgroundControl(state);
+  const [deleting, setDeleting] = useState<{ action: 'clear' } | { action: 'delete'; id: string } | null>(null);
+  const mode = state?.state;
+  const count = useMemo(() => mode ? observed.recent.reduce((n, job) => n + Number(canDeleteBackgroundJob(mode, job)), 0) : 0, [mode, observed.recent]);
+  const target = deleting?.action === 'delete' && mode ? recent.slice.find(job => job.id === deleting.id && canDeleteBackgroundJob(mode, job)) : undefined;
+  const confirming = deleting?.action === 'clear' ? count > 0 : !!target;
+  useEffect(() => { if (deleting && !confirming) setDeleting(null); }, [deleting, confirming]);
+  function cancel() {
+    refocus(target ? `running-delete-${target.id}` : 'running-clear');
+    setDeleting(null);
+  }
+  function remove() {
+    if (!deleting || !confirming || blocked || (mode !== 'live' && mode !== 'archived')) return;
+    run({ ...deleting, state: mode });
+    setDeleting(null);
+    search.current?.focus();
+  }
+
+  function group(paged: typeof active, live: boolean) {
+    if (!paged.total) return null;
+    const label = t(live ? 'running.active' : 'running.recent');
+    const prefix = live ? 'running' : 'running-recent';
+    return <>
+      <h3 className="agents-task-group">{label} <span data-testid={`${prefix}-count`}>{paged.total}</span></h3>
+      <DataTable columns="minmax(0, 1fr)" label={label} testId={`${prefix}-table`}>
+        {paged.slice.map(job => <Row key={job.id} testId={`running-row-${job.id}`}>
+          <Cell wrap className="agents-name-cell">
+            <TaskIdentity job={job} role={nameOf(job.agent)} team={job.team && (teamNames.get(job.team.toLowerCase()) || job.team)} />
+            <span className="agents-task-details">
+              <TaskStatus job={job} live={live} />
+              <TaskProgress job={job} />
+              <TaskTime job={job} live={live} start={observed.starts.get(job.id)} />
+              {live && <span className="run-row-actions"><BackgroundRunControls state={state} job={job} sessionId={sessionId} disabled={pending} /></span>}
+              {!live && mode && canDeleteBackgroundJob(mode, job) && <span className="run-row-actions">
+                <IconButton icon="trash" tone="danger" label={plainControls(t('running.delete', { id: job.id }))} testId={`running-delete-${job.id}`}
+                  disabled={blocked || confirming} onClick={() => setDeleting({ action: 'delete', id: job.id })} />
+              </span>}
+            </span>
+          </Cell>
+        </Row>)}
+      </DataTable>
+      <Pager paged={paged} testId={`${prefix}-pager`} />
+    </>;
+  }
+
+  return <ViewSection sectionKey="agents-running" headingLevel="h2" title={t('agents.view.running')} active={active.total > 0} revealOnMount={!!role} bodyClassName="ui-flush">
     {state?.message && <p className="ui-note ui-muted" role="status" data-testid="running-message">{revealControls(state.message)}</p>}
     {state?.controlMessage && <p className="ui-note ui-muted" role="status" data-testid="running-control-message">{revealControls(state.controlMessage)}</p>}
-    <DataTable columns="minmax(0, 1fr) auto auto auto" label={t('running.title')} testId="running-table" empty={!jobs.length} emptyRows={2}
-      head={[t('running.agent'), t('running.status'), t('running.time'), '']}>
-      {paged.slice.map(job => <RunningRow key={job.id} job={job} state={state} sessionId={sessionId} disabled={!connected || inert} />)}
-    </DataTable>
-    <Pager paged={paged} testId="running-pager" />
+    <Toolbar>
+      <SearchBox value={query} onChange={setQuery} inputRef={search} label={t('running.search')} testId="running-search" />
+      {roleName && <button type="button" className="btn small subtle agents-task-filter" data-testid="running-clear-role"
+        aria-label={plainControls(t('running.clearRole', { role: roleName }))} onClick={() => { onClearRole(); search.current?.focus(); }}>
+        <span>{revealControls(roleName)}</span><Icon name="x" size={12} />
+      </button>}
+      <button type="button" className="btn small subtle" data-testid="running-clear" disabled={!count || blocked || confirming}
+        onClick={() => setDeleting({ action: 'clear' })}><Icon name="trash" size={11} />{t('running.clear')}</button>
+    </Toolbar>
+    {pending && <p className="ui-note ui-muted" role="status">{t('running.clearing')}</p>}
+    {error && <p className="ui-note" role="alert">{error}</p>}
+    {confirming && <div className="ui-card-foot agents-task-confirm" role="group" aria-labelledby="running-question" data-testid="running-confirm"
+      onKeyDown={event => {
+        if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.preventDefault(); event.stopPropagation(); cancel(); }
+      }}>
+      <span id="running-question" className="ui-grow">{target ? revealControls(t('running.deleteQuestion', { name: target.description?.trim() || target.id }))
+        : t(mode === 'archived' ? 'running.clearArchive' : 'running.clearQuestion', { count })}
+        {!target && recent.total < observed.recent.length && <span className="ui-muted"> ({t('running.includeHidden')})</span>}
+      </span>
+      <div className="ui-actions">
+        <button type="button" className="btn small subtle" data-testid="running-cancel" autoFocus onClick={cancel}>{t('dialog.cancel')}</button>
+        <button type="button" className="btn small danger" data-testid="running-confirm-yes" disabled={blocked} onClick={remove}>{t(target ? 'ui.delete' : 'running.clear')}</button>
+      </div>
+    </div>}
+    {group(active, true)}
+    {group(recent, false)}
+    {!active.total && !recent.total && <p className="ui-note ui-muted" role="status" data-testid="running-empty">{t(role || query.trim() ? 'running.noMatches' : 'running.empty')}</p>}
   </ViewSection>;
 }
 
-/**
- * When each job started, as estimated from its running updates (last update minus the duration reported with it). The engine's duration
- * stays at its last progress report, so an ended job's own figure can be shorter than the time it ran; the estimate keeps the two views consistent.
- */
-const startedAt = new Map<string, number>();
-function noteStart(job: BackgroundAgentJob): void {
-  const reported = job.progress?.durationMs; const update = job.lastUpdate;
-  if (reported == null || update == null) return;
-  const start = update - reported; startedAt.set(job.id, Math.min(startedAt.get(job.id) ?? start, start));
-}
-function elapsedMs(job: BackgroundAgentJob, live: boolean, now: number): number | undefined {
-  const reported = job.progress?.durationMs; const update = job.lastUpdate;
-  if (reported == null) return undefined;
-  if (update == null) return reported;
-  if (live) { noteStart(job); return reported + Math.max(0, now - update); }
-  const start = startedAt.get(job.id);
-  return start != null ? Math.max(reported, update - start) : reported;
-}
-
-function RunningRow({ job, state, sessionId, disabled }: { job: BackgroundAgentJob; state: BackgroundAgentState | undefined; sessionId?: string; disabled: boolean }) {
-  const t = useT(); const title = useRoleTitle(job.agent); const team = useTeamTitle(job.team ?? '');
-  const code = job.status === 'cancelled' ? 'aborted' : job.status === 'queued' ? 'pending' : job.status === 'inProgress' ? 'running' : job.status;
-  const status = ['pending', 'running', 'completed', 'failed', 'error', 'aborted'].includes(code) ? code : 'unknown';
-  const live = isRunningJob(job);
-  // A running job keeps counting from its last update until the next one arrives.
-  const now = useNow(live, 1000);
-  const durationMs = elapsedMs(job, live, now);
-  const duration = durationMs != null ? formatDuration(durationMs) : '';
-  const ended = !live && job.lastUpdate ? new Date(job.lastUpdate) : undefined;
+function TaskTime({ job, live, start }: { job: BackgroundAgentJob; live: boolean; start?: number }) {
+  const t = useT(); const reported = job.progress?.durationMs; const update = job.lastUpdate;
+  const now = useNow(live && reported != null && update != null, 1000);
+  const duration = reported == null || update == null ? reported : live ? reported + Math.max(0, now - update) : Math.max(reported, update - (start ?? update));
+  const ended = !isRunningJob(job) && update ? new Date(update) : undefined;
+  if (!ended && duration == null) return null;
   const endedLabel = ended ? t('running.endedAt', { time: ended.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) }) : '';
-  return <Row testId={`running-row-${job.id}`}>
-    <Cell className="agents-name-cell">
-      <span className="agents-name-line"><strong>{revealControls(title)}</strong><span className="ui-mono ui-muted agents-id">{revealControls(job.id)}</span></span>
-      {job.description && <span className="ui-sub" title={plainControls(job.description)}>{revealControls(job.description)}</span>}
-      {job.team && <span className="agents-badges"><Badge tone="accent" title={t('running.team')} testId={`running-team-${job.id}`}>{revealControls(team)}</Badge></span>}
-    </Cell>
-    <Cell><Badge tone={STATUS_TONES[status]} testId={`running-status-${job.id}`}>{t(`agents.status.${status}` as MessageKey)}</Badge></Cell>
-    <Cell className="ui-muted" title={ended?.toLocaleString()}>{[duration, endedLabel].filter(Boolean).join(' · ')}</Cell>
-    <Actions><BackgroundRunControls state={state} job={job} sessionId={sessionId} disabled={disabled} /></Actions>
-  </Row>;
+  return <span className="ui-muted" data-testid={`running-time-${job.id}`} title={ended?.toLocaleString()}>{[duration != null && formatDuration(duration), endedLabel].filter(Boolean).join(' · ')}</span>;
 }

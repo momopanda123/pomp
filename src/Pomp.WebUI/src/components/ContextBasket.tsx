@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type Dispatch, type DragEvent } from 'react';
 import { copyText, newId } from '../format';
-import type { KnowledgeItem, WorkspaceFile, ModelInfo } from '../protocol';
+import type { KnowledgeItem, WorkspaceFile, ModelInfo, RequestFile } from '../protocol';
 import type { Action } from '../state';
 import { DraftTokenCounter } from './DraftTokenCounter';
 import { markMenuHandled, useContextMenu, type ContextMenuItem } from './ContextMenu';
@@ -19,7 +19,7 @@ import { Icon } from './Icon';
  * defaults and picks, kept for every message of the conversation). The header counts the selected context, not the typed message.
  */
 export function ContextBasket({ files, requestFiles, dispatch, locale, workspaceKey, sessionId, model, connected, disabled, visible = false }: {
-  visible?: boolean; files: WorkspaceFile[]; requestFiles?: string[];
+  visible?: boolean; files: WorkspaceFile[]; requestFiles?: RequestFile[];
   dispatch: Dispatch<Action>; locale: string; workspaceKey?: string; sessionId?: string; model?: ModelInfo; connected: boolean; disabled: boolean;
 }) {
   const t = useT();

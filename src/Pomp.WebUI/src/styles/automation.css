@@ -28,6 +28,13 @@
 .automation-hint { margin: 0; color: var(--pomp-muted-fg); font-size: 11px; line-height: 1.4; }
 /* A rule past its end date: a badge on its own line under the name. */
 .automation-ended { display: flex; margin-top: 3px; }
-/* 실행 안전 of prompt and workflow rules: access, limits and notify, set apart from what the rule runs. */
+/* 실행 안전 of prompt rules: access, limits and notify, set apart from what the rule runs. */
 .automation-safety { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--pomp-border); }
 .automation-section-title { font-size: 12px; font-weight: 600; }
+.workflow-steps { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.workflow-step { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.workflow-step > label { font-variant-numeric: tabular-nums; min-width: 1.5em; text-align: right; color: var(--pomp-muted-fg); }
+.workflow-step > textarea.ui-input { flex: 1 1 9em; min-width: 0; height: auto; min-height: var(--pomp-control-height); max-height: 10em; padding: 4px 7px; font: inherit; line-height: 1.4; resize: vertical; field-sizing: content; }
+.workflow-step > .ui-actions { margin-left: auto; }
+.workflow-steps > button { align-self: flex-start; }
+.workflow-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -136,7 +136,6 @@ namespace Pomp.Features
         private readonly string _home;
         private readonly IPompLogger _logger;
         private readonly object _gate = new object();
-        internal event Action<string>? Revoked;
 
         /// <param name="dataDirectory">POMP's data folder: the trust list lives there, outside every workspace.</param>
         /// <param name="home">The user profile (what <c>~</c> means in an include).</param>
@@ -232,29 +231,6 @@ namespace Pomp.Features
             }
 
             _logger.Info("Kept the trust of " + before.Root + " after the user changed " + relativePath + " in POMP.");
-        }
-
-        /// <summary>Forgets the trust of <paramref name="root"/>; true when there was one.</summary>
-        internal bool Revoke(string root)
-        {
-            var normalized = Normalize(root);
-            lock (_gate)
-            {
-                var all = Load();
-                var kept = all.Where(w => !Same(w.Root, normalized)).ToList();
-                if (kept.Count == all.Count) return false;
-                Save(kept);
-            }
-
-            _logger.Info("The trust of " + normalized + " was revoked.");
-            Revoked?.Invoke(normalized);
-            return true;
-        }
-
-        /// <summary>Trusted workspaces, newest first (for Tools › 권한).</summary>
-        internal IReadOnlyList<TrustedWorkspace> List()
-        {
-            lock (_gate) return Load();
         }
 
         /// <summary>The full path of a file the last scan listed for <paramref name="root"/> (for opening it in the editor); null for anything else.</summary>
@@ -515,7 +491,7 @@ namespace Pomp.Features
 
         // ---- the trust list --------------------------------------------------------------------------------------------------
 
-        internal sealed class TrustedWorkspace
+        private sealed class TrustedWorkspace
         {
             public string Root { get; set; } = string.Empty;
             public string Fingerprint { get; set; } = string.Empty;
@@ -527,7 +503,7 @@ namespace Pomp.Features
         {
             try
             {
-                CheckpointStore.CheckDirectPath(_store);
+                ProjectData.CheckDirectPath(_store);
                 if (!File.Exists(_store)) return new List<TrustedWorkspace>();
                 var json = JObject.Parse(File.ReadAllText(_store));
                 return (json["workspaces"] as JArray ?? new JArray()).OfType<JObject>()
@@ -544,7 +520,7 @@ namespace Pomp.Features
 
         private void Save(List<TrustedWorkspace> all)
         {
-            CheckpointStore.CheckDirectPath(_store);
+            ProjectData.CheckDirectPath(_store);
             Directory.CreateDirectory(Path.GetDirectoryName(_store)!);
             string Compose() => new JObject
             {

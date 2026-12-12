@@ -79,12 +79,78 @@ export function usePaged<T>(items: readonly T[], resetKey: unknown = '', size = 
 }
 export function Pager({ paged, testId }: { paged: { page: number; pages: number; total: number; from: number; to: number; setPage: (page: number) => void }; testId?: string }) {
   const t = useT();
-  if (paged.pages <= 1) return null;
-  return <div className="ui-pager" data-testid={testId}>
+  const bar = useRef<HTMLDivElement>(null);
+  const navigating = useRef<'button' | 'forward' | 'backward' | null>(null);
+  const gesture = useRef({ last: -Infinity, distance: 0, scrolling: false, turned: false });
+  const { page, pages, setPage } = paged;
+  useEffect(() => {
+    // Only a card's own pager, never a nested preview or dialog. Sibling cards share the panel.
+    const section = bar.current?.parentElement?.parentElement;
+    const panel = section?.parentElement;
+    if (!section?.classList.contains('ui-page-section') || !panel) return;
+    const state = gesture.current;
+    const scroll = (event: Event) => {
+      state.last = event.timeStamp;
+      state.scrolling = true;
+    };
+    const wheel = (event: WheelEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element) || event.defaultPrevented || !event.cancelable || !event.deltaY ||
+          event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY) ||
+          target.closest('input, textarea, select, [contenteditable], [role="dialog"], [role="listbox"], .knowledge-text, .tools-test-output')) return;
+      if (!section.contains(target) && !(target === panel && panel.childElementCount === 1)) return;
+      // Only a fresh gesture starting at an edge may page. Momentum from scrolling to the
+      // edge, or from turning a page, must not skip rows on either side of the boundary.
+      if (event.timeStamp - state.last > 220) { state.distance = 0; state.scrolling = false; state.turned = false; }
+      state.last = event.timeStamp;
+      if (state.turned) { event.preventDefault(); return; }
+      if (state.scrolling) return;
+      const direction = Math.sign(event.deltaY);
+      const remaining = direction > 0 ? panel.scrollHeight - panel.clientHeight - panel.scrollTop : panel.scrollTop;
+      if (remaining > 1) { state.scrolling = true; return; }
+      if (page + direction < 0 || page + direction >= pages || panel.querySelector('[role="dialog"]')) return;
+      // Accumulate small touchpad deltas; a line/page wheel notch is already deliberate.
+      state.distance += event.deltaMode === WheelEvent.DOM_DELTA_PIXEL ? event.deltaY : direction * 40;
+      if (Math.abs(state.distance) < 40) return;
+      event.preventDefault();
+      state.turned = true;
+      navigating.current = direction > 0 ? 'forward' : 'backward';
+      setPage(page + direction);
+    };
+    panel.addEventListener('scroll', scroll);
+    panel.addEventListener('wheel', wheel, { passive: false });
+    return () => {
+      panel.removeEventListener('scroll', scroll);
+      panel.removeEventListener('wheel', wheel);
+    };
+  }, [page, pages, setPage]);
+  useLayoutEffect(() => {
+    const action = navigating.current;
+    navigating.current = null;
+    const pager = bar.current;
+    if (!action || !pager) return;
+    const section = pager.parentElement?.parentElement;
+    const panel = section?.parentElement;
+    if (section?.classList.contains('ui-page-section') && panel) {
+      const card = section.getBoundingClientRect();
+      const top = panel.getBoundingClientRect().top + panel.clientTop;
+      panel.scrollTop += (action === 'backward' ? card.bottom - panel.clientHeight : card.top) - top;
+    }
+    // At either end the just-activated arrow becomes disabled. Wheel navigation never takes focus.
+    if (action === 'button' && (page === 0 || page === pages - 1)) pager.querySelector<HTMLButtonElement>('button:enabled')?.focus({ preventScroll: true });
+  }, [page, pages]);
+  if (pages <= 1) return null;
+  function move(page: number) {
+    navigating.current = 'button';
+    setPage(page);
+  }
+  return <div ref={bar} className="ui-pager" data-testid={testId}>
     <span className="ui-pager-range">{paged.from}–{paged.to} / {paged.total}</span>
-    <IconButton icon="chevronLeft" value="previous" label={t('ui.pager.previous')} disabled={paged.page === 0} onClick={() => paged.setPage(paged.page - 1)} testId={testId && `${testId}-prev`} />
-    <span className="ui-pager-page">{paged.page + 1} / {paged.pages}</span>
-    <IconButton icon="chevron" value="next" label={t('ui.pager.next')} disabled={paged.page >= paged.pages - 1} onClick={() => paged.setPage(paged.page + 1)} testId={testId && `${testId}-next`} />
+    <span className="ui-pager-controls">
+      <IconButton icon="chevronLeft" value="previous" label={t('ui.pager.previous')} disabled={paged.page === 0} onClick={() => move(paged.page - 1)} testId={testId && `${testId}-prev`} />
+      <span className="ui-pager-page" aria-live="polite" aria-atomic="true">{paged.page + 1} / {paged.pages}</span>
+      <IconButton icon="chevron" value="next" label={t('ui.pager.next')} disabled={paged.page >= paged.pages - 1} onClick={() => move(paged.page + 1)} testId={testId && `${testId}-next`} />
+    </span>
   </div>;
 }
 

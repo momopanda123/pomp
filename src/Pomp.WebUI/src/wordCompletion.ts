@@ -1,6 +1,7 @@
 // Word completion in the chat input: the rest of the word being typed, from this workspace's own words (sent prompts, the
 // conversation, file paths the page has seen, words taken with Tab). Local and synchronous: a prefix lookup in a bounded index.
 import type { WorkspaceFile } from './protocol';
+import type { PromptEntry } from './promptHistory';
 import type { TranscriptItem } from './state';
 
 const WORD = /[\p{L}\p{M}][\p{L}\p{M}\p{N}_]*/gu;
@@ -137,12 +138,12 @@ export class WordStore {
   }
 
   /** Reads what is new in the conversation; a different conversation (or the first call) starts the index over. */
-  sync(history: readonly string[], sessionId: string | undefined, items: readonly TranscriptItem[]): void {
+  sync(history: readonly PromptEntry[], sessionId: string | undefined, items: readonly TranscriptItem[]): void {
     if (this.session !== sessionId) {
       this.session = sessionId;
       this.ingested.clear();
       this.index = new WordIndex();
-      for (const prompt of history) this.index.addText(prompt);
+      for (const prompt of history) this.index.addText(typeof prompt === 'string' ? prompt : prompt.text);
       for (const path of this.paths) this.index.addText(path);
       for (const { word, count } of this.accepted.values()) this.index.add(word, count);
     }

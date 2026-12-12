@@ -112,6 +112,7 @@ Payload: `{ chord }`, for example `"F5"`, `"Ctrl+F5"`, `"Ctrl+Shift+B"`, `"Ctrl+
 - The originating page receives `ui/pasteFilesResult { requestId, sessionId, files: [{ path, fullPath }], error? }`. Each result belongs to its own inline slot, even if the user keeps typing or changes tabs. A cancelled slot ignores a late result.
 - An image is saved as a unique PNG under `<root>/.pomp/local/clipboard/`. On send, inline files occur at their original positions as `<pomp_file_reference>` JSON records in the prompt. Only files explicitly added to the basket are sent in the separate attachment list.
 - A file chosen from the `@` list is the same chip in the input and is in the basket while a chip of it is in the text. It is sent as its `@path` token (`@"path with spaces"`, `@path#L<line>` for a symbol), which the engine reads itself, not as a `<pomp_file_reference>` record.
+- An agent or team chosen from that list stays in the message text as `@[agent:developer]` or `@[team:feature-dev]`. The kind and roster ID distinguish identically named roles, teams and files. Mentions never set or clear the one-message recipient.
 - A message copied from the chat (its copy button or **Copy message**) puts only readable text on the clipboard. The page remembers that message: pasting exactly that text into the chat input inserts the message as it was sent, with its file chips and code snapshots, and adds its attached files and whole-file requests. Any other clipboard text is pasted as text.
 - Folders and missing files are left out.
 
@@ -266,7 +267,7 @@ States: `draft → submitted → dispatching → accepted`.
 - Final submission preserves the cases and selections as one prompt to the stored target.
 - A durable dispatch claim precedes queue admission.
 - `accepted` means host queue admission, **not** model success or permission to change files.
-- Existing approval and workflow checks remain in force.
+- Existing approval checks remain in force.
 - A `submitted` record can retry identical content if no dispatch claim was taken.
 - `dispatching` after interruption is uncertain and is never automatically resent.
 - Accepted records are not resent.
@@ -305,7 +306,7 @@ Host text the page shows says what happened, the current state or a reason.
 | `chat/assistantNarration` | `{ messageId, text }` | The ended thinking block was narration. See "chat/assistantNarration" below. |
 | `chat/assistantEnd` | `{ messageId, stopReason?, errorMessage?, outputTokens?, generationDurationMs? }` | Finalize one bubble. Throughput is its reported output tokens divided by model-call seconds, excluding later tools, approval waits and other calls. |
 | `chat/toolStart` | `{ toolCallId, toolName, args?, isHostTool }` | Collapsible tool card inside the current turn. |
-| `chat/messageTarget` | `{ sessionId, role, bubbleId, promptId?, entryId?, canRetry? }` | Binds a live/replayed bubble to its active turn or persisted entry on the current branch. Identical text does not identify a target. |
+| `chat/messageTarget` | `{ sessionId, role, bubbleId, promptId?, entryId?, retryEntryId?, canRetry? }` | Binds a live/replayed bubble to its active turn or persisted entry on the current branch. Bubbles with the same `retryEntryId` share one retry action; each keeps its own fork point. Identical text does not identify a target. |
 | `chat/messageActionResult` | `{ requestId, ok, error? }` | Reply to `chat/messageAction {requestId, sessionId, role, bubbleId, action, promptId?, entryId?}`. `cancel` targets the active run; `retry` branches before the associated user entry and resubmits its original payload; `fork` includes the selected entry. `{requestId, sessionId, action: "continue", promptId}` appends a follow-up only for the latest stopped turn on the current branch, without resending the original prompt or draining a paused queue. |
 | `chat/toolUpdate` | `{ toolCallId, text }` | Progress text; replace, not append. |
 | `chat/toolEnd` | `{ toolCallId, toolName, isError, resultText?, durationMs? }` | `resultText` is already truncated by the host. |
@@ -318,8 +319,9 @@ Host text the page shows says what happened, the current state or a reason.
 | `dialog/request` | `{ requestId, method: "select"\|"confirm"\|"input"\|"editor"\|"form", title?, message?, options?, placeholder?, defaultValue?, html?, timeoutMs? }` | Question from omp: an extension dialog, or the `ask` tool's whole form (`method: "form"`, the HTML `<form>` in `html`). See "Request cards". |
 | `dialog/dismiss` | `{ requestId, reason? }` | |
 | `session/fastResult` | `{ requestId?, ok, error?, enabled, active }` | Exactly one answer per `session/fast`. |
+| `session/modeResult` | `{ requestId, ok, error? }` | Correlated acknowledgement for `session/mode`. |
 | `knowledge/draft` | `{ root, path, startLine, endLine, text }` | The editor's POMP ▸ Add to Knowledge. See "Knowledge". |
-| `composer/prefill` | `{ sessionId?, text?, codeReference?, files?: [{ path, fullPath }], requestFiles?: [{ path, fullPath }], includeEditorContext, send, target?, pickTarget? }` | Input from the editor or Solution Explorer's POMP menu. See "composer/prefill" below. |
+| `composer/prefill` | `{ sessionId?, text?, codeReference?, inlinePaths?, files?: [{ path, fullPath }], requestFiles?: [{ path, fullPath, kind? }], includeEditorContext, send, target?, pickTarget? }` | Input from the editor or Solution Explorer's POMP menu. See "composer/prefill" below. |
 | `work/open` | `{ view }` | Open that view of the work tab. See "work/open" below. |
 | `engine/info` | `{ source: "bundled"\|"settings"\|"installed", version?, verified, expectedVersion?, path? }` | Which omp runs. See "Engine version" below. |
 | `session/newResult` | `{ requestId?, status: "completed"\|"failed"\|"cancelled", message?, replaySessionId? }` | Exactly one answer per `session/new`. See "session/newResult" below. |
@@ -353,7 +355,7 @@ shows that the answer was cut.
 - `locale` is `ko-KR`/`en-US` for an explicit choice, else VS's UI culture.
 - `approvalMode` is the applied POMP approval policy: `alwaysAsk` \| `write` \| `yolo`.
   The composer's permission-mode chip shows it. `permission/mode` changes it.
-- `chat/questions {requestId, root, sessionId, enabled}` changes the interactive question policy. With it on, an edit approach must be selected through a chat `dialog/request` (`select`) before the agent can change files: the engine's `edit`, `write` to a file, `ast_edit`, `apply_patch` and mutating `lsp` actions, `resolve` (which applies a staged `ast_edit`), and the host's buffer and project-item edits. The list ends with a free-text row and a no-change row; the free-text row is followed by an `input` request, and the text entered there is the selected approach. Commands, builds, tests, delegation, screen control and other tools are not gated; the normal approvals apply. An active POMP Workflow, including `/goal` follow-up runs, uses its own plan and review steps instead of the card. A tool approval, a clarification answer, or cancellation is not an edit choice. Neither state makes the agent ask about tool use: `approvalMode` and the enabled tools decide that. `chat/questionsResult {requestId, root, sessionId, enabled, ok, error?}` acknowledges the preference; `host/hello.questionsEnabled` publishes it. No engine restart or permission-mode change.
+- `chat/questions {requestId, root, sessionId, enabled}` changes the interactive question policy. With it on, an edit approach must be selected through a chat `dialog/request` (`select`) before the agent can change files: the engine's `edit`, `write` to a file, `ast_edit`, `apply_patch` and mutating `lsp` actions, `resolve` (which applies a staged `ast_edit`), and the host's buffer and project-item edits. The list ends with a free-text row and a no-change row; the free-text row is followed by an `input` request, and the text entered there is the selected approach. Commands, builds, tests, delegation, screen control and other tools are not gated; the normal approvals apply. A tool approval, a clarification answer, or cancellation is not an edit choice. Neither state makes the agent ask about tool use: `approvalMode` and the enabled tools decide that. `chat/questionsResult {requestId, root, sessionId, enabled, ok, error?}` acknowledges the preference; `host/hello.questionsEnabled` publishes it. No engine restart or permission-mode change.
 - `wordCompletion` is Tools > Options > Pomp > General > Chat > Word completion (default on; absent from an older host means on).
   While it is true, the page shows the rest of the word being typed and Tab inserts it. See "Word completion".
 - `showTurnBenchmarks` is Tools > Options > Pomp > General > Chat > Show turn benchmarks (default on).
@@ -381,7 +383,6 @@ shows that the answer was cut.
 | `permissionMode` | `Alt+Q` |
 | `allow` | `Alt+A` |
 | `deny` | `Alt+D` |
-| `permissionsView` | `Ctrl+Alt+P` |
 | `toggleFocus` | `Alt+J` |
 
 ### host/editorFollow
@@ -425,6 +426,7 @@ Payload:
 | `isStreaming` | a turn is streaming |
 | `workingDirectory` | working directory |
 | `fastMode` | `{ available, enabled, active }` |
+| `mode?` | `{ mode, persistentAvailable, persistentManaged?, ultraAvailable, ultraManaged?, ultraWorker?, ultraThinking?, phase?, startedAt?, deadline?, tokens?, sentMode?, sentTier?, responseTier?, effort?, delegated?, warning?, confirm, defaultPersistent, maxMinutes, durationMinutes?, tokenLimit }` |
 
 It feeds the composer: the context meter, the model / effort chips and the fast toggle.
 
@@ -461,6 +463,14 @@ When the host measures:
 - `fastMode` comes from `get_state` (`fastModeEnabled`/`fastModeActive`).
 - `available` is true when the model's provider family has a priority tier, or when fast mode is on.
   Families with a priority tier: openai, openai-codex, google, anthropic-messages, openrouter of those classes.
+
+**Reasoning modes**
+
+- `session/mode` is an idle-only selection, not a prompt. Wait for both the correlated success and matching `session/info` before submitting a temporary task. `restoreMode` on the selection and corresponding `chat/send` identifies the prior mode to restore after that task.
+- `mode` is the selection (`normal`, `persistent`, `ultra`); `sentMode` and `sentTier` describe the last outgoing request. A missing tier after dispatch means it was omitted, not `default`. `responseTier` is the raw recognized server echo when present, never a claimed performance improvement.
+- `persistentManaged` means Persistent uses POMP clock tools and limits with the model's ordinary reasoning level. It does not imply a native provider mode. Without a wire observer, `sentMode` and tier evidence are absent.
+- Ultra uses the model to divide work and POMP to launch `task` workers. `ultraManaged` means ordinary provider reasoning instead of a dedicated Ultra effort. `ultraWorker` selects `agent:role-name` or `model:provider/model-id` for this conversation and model; omit it for automatic selection. `ultraThinking` selects an independent worker level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); omission keeps normal worker defaults. Temporary Persistent tasks retain both settings for restoration. `effort` still describes the parent request.
+- `startedAt` and `deadline` are UTC epoch milliseconds. `expired` and `limited` do not schedule another turn. `delegated` records an actual task launch, not the availability of a tool.
 
 **Session change**
 
@@ -549,15 +559,16 @@ Payload fields:
 
 ### composer/prefill
 
-It comes from the code editor or Solution Explorer's POMP menu: explain, review, ask, add references, request whole files, and "to agent or team".
+It comes from the code editor or Solution Explorer's POMP menu: ask, explain, review, fix, write tests, add references and choose a recipient.
 
 | field | meaning |
 |---|---|
 | `sessionId` | originating chat, not the recipient; optional when opening the first chat before the engine has assigned an ID |
 | `text` | text for the input |
 | `codeReference` | `{ path, startLine, endLine, text }`: snapshot of the live editor selection (or current line), with inclusive one-based line numbers |
+| `inlinePaths` | absolute paths from Solution Explorer inserted as inline path chips at the saved draft selection, not request targets or basket files |
 | `files: [{ path, fullPath }]` | files for the context basket |
-| `requestFiles: [{ path, fullPath }]` | replace whole-file targets, distinct from reference attachments |
+| `requestFiles: [{ path, fullPath, kind? }]` | replace request targets, distinct from reference attachments; display path, absolute path and optional `solution`, `project` or `folder` kind |
 | `includeEditorContext` | turn the editor context on |
 | `send` | send once, right away |
 | `target` | `{ kind: "agent"\|"team", id }`, sent by "to agent or team" |
@@ -565,7 +576,7 @@ It comes from the code editor or Solution Explorer's POMP menu: explain, review,
 
 - With `target`, the page selects it as the one-message send target for the originating chat and focuses the input. This does not activate another conversation.
   The chip then shows that target's picture and name.
-- Past the menu's 15 entries, its "show all" sends `pickTarget`.
+- For large rosters, "Find Agent or Team" sends `pickTarget`.
   The send-target picker opens in the same conversation.
 - The page shows the chat and adds `files` to the context basket.
 - It turns the editor context on when asked.
@@ -576,19 +587,19 @@ It comes from the code editor or Solution Explorer's POMP menu: explain, review,
 - `send` sends the editor's text once, right away, if the chat can take a message. It does not commit or replace an IME composition in the chat draft. If the request cannot be sent, its text is staged after composition ends; it is not automatically retried.
 - A page that was not ready gets it once, at the end of its `ui/ready` snapshot, if within a minute.
 - Text is bounded to 4000 characters. Reference paths are at most 1024 characters, target paths 4096; there is no file-count truncation. Oversized prefill payloads are refused.
-- A nonempty `requestFiles` preserves the draft and references, replaces only the target set, disables editor selection context and never auto-sends, even if `send` was set.
+- A nonempty `requestFiles` disables editor selection context. A confirmed **Ask in chat** from Solution Explorer sends only its question and captured scope, keeping the current draft, its targets and its recipient. If unavailable, the question and scope are staged instead. A request combining explicit targets with editor context or a recipient choice is draft-only.
+- **Move to chat input** and Solution Explorer presets replace the draft's targets and append their `text` without sending. `pickTarget` opens the recipient picker with the scope applied.
 - Scope is conversation-local. Ordinary reference additions do not clear it; an explicit editor-context request does.
 
 ### work/open
 
-- It opens that view of the work tab: `review`, `plan`, and others.
+- It opens the requested Work view, such as `plan`.
 - It is an event, not state.
 - It is sent once when the user started something outside the page.
-  Today that is after an inline edit proposal is staged; the review opens at once.
 - It is ignored while a permission/dialog is up, and for unknown views.
-- The page also accepts the Tools ids: `extensions`, `instructions`, `index`, and the older `skills`, `mcp`, `rules`, `workflows`.
-- `hooks` opens Agents › 규칙.
-- `background` opens Agents › 실행 중 (Running).
+- The page also accepts the Tools ids: `extensions`, `instructions`, `index`, and the older `skills`, `mcp`, `rules`.
+- `hooks` opens Work › 자동화.
+- `background` opens Agents › 작업기록 (Task history).
 
 ### Engine version
 
@@ -688,8 +699,8 @@ A host-level error not tied to a turn. It is sent when:
 | `chat/steer` | same as `chat/send` | Send to the running agent now; an ordinary send when nothing runs. See "Steering". |
 | `btw/ask` | `{ requestId, question, recordId? }` | Ask a side question about this conversation. See "Side questions (/btw)". |
 | `btw/cancel` | `{ recordId? }` | Cancel the running side question. |
-| `workspace/countDraftTokens` | `{ requestId, root, sessionId, modelId, provider, text, attachments?: [{ path }], requestFiles?: [{ path }] }` | Count the draft, reference/target path metadata and knowledge with the local tokenizer. |
-| `workspace/countBasketTokens` | `{ requestId, root, sessionId?, includeEditorContext, attachments?: [{ path }], requestFiles?: [{ path }] }` | Estimate what the next message adds beyond its text. |
+| `workspace/countDraftTokens` | `{ requestId, root, sessionId, modelId, provider, text, attachments?: [{ path }], requestFiles?: [{ path, kind? }] }` | Count the draft, reference/target metadata and knowledge with the local tokenizer. |
+| `workspace/countBasketTokens` | `{ requestId, root, sessionId?, includeEditorContext, attachments?: [{ path }], requestFiles?: [{ path, kind? }] }` | Estimate what the next message adds beyond its text. |
 | `workspace/findFiles` | `{ requestId, query, limit? }` | Files for the `@` mention list. |
 | `workspace/pickFiles` | `{ requestId }` | Show a multi-select file dialog. |
 | `chat/stop` | `{}` | Abort the running turn (design: cancel). |
@@ -697,6 +708,8 @@ A host-level error not tied to a turn. It is sent when:
 | `permission/respond` | `{ requestId, decision: "allow"\|"allowForSession"\|"alwaysAllow"\|"deny", note? }` | Answer one approval request. |
 | `dialog/respond` | `{ requestId, value?, confirmed?, cancelled?, data? }` | Answer one dialog. |
 | `session/fast` | `{ requestId, enabled }` | Toggle omp fast mode. |
+| `session/mode` | `{ requestId, sessionId, mode, restoreMode?, ultraWorker?, ultraThinking?, maxMinutes? }` | Select normal, persistent or ultra for this conversation. Only ultra accepts a worker or worker level. Persistent accepts whole minutes up to the configured `maxMinutes` and reports the chosen limit as `durationMinutes`. |
+| `ui/composerIme` | `{ action: "sample" \| "hangul" \| "latin" \| "resume" }` | Local WebView host only. Preserve Korean IME mode across external focus loss on the same composer. Never includes preedit or draft text. |
 | `session/new` | `{ requestId }` | Start a fresh omp session. |
 | `bridge/restart` | `{}` | Restart the omp process after `failed`. |
 | `workspace/trust` | `{ requestId, action: "refresh"\|"trust"\|"open", root?, fingerprint?, path? }` | Workspace trust actions. |
@@ -728,7 +741,7 @@ A host-level error not tied to a turn. It is sent when:
 Payload:
 
 ```
-{ clientMessageId, text, includeEditorContext, attachments?: [{ path }], requestFiles?: [{ path }],
+{ clientMessageId, text, includeEditorContext, attachments?: [{ path }], requestFiles?: [{ path, kind? }],
   team?: string, agent?: string, agentInstance?: string, toMain?: true, main?: true }
 ```
 
@@ -742,13 +755,13 @@ Payload:
 - `attachments` are full paths, taken from `workspace/files`.
 - The host lists them in the prompt for omp to read.
 
-**Whole-file targets**
+**Request targets**
 
-- `requestFiles` are existing physical files with absolute paths, separate from `attachments`. The host validates every path and refuses oversized prompts rather than truncating targets.
-- The prompt requests complete current contents, bounded reads as needed, and modifications limited to these targets. It omits active-selection context. `read_buffer` is preferred when available; disk-only recipients must disclose that unsaved changes are excluded.
+- Each `requestFiles` path is absolute. A missing `kind` means the whole physical file, even if it is a project or solution descriptor. `solution` and `project` use the saved descriptor to identify logical membership, not the containing directory. `folder` targets a physical directory. The host validates the paths and refuses oversized prompts rather than truncating targets.
+- Scope replaces active-selection context. The model is asked to read whole-file targets, and to inspect relevant members of broader targets as needed. `read_buffer` is preferred when available; disk-only recipients must disclose that unsaved changes are excluded.
 - This is task intent, not a sandbox or permission grant. Reference attachments are context, not extra targets.
-- Targets survive queue edit/reorder/dispatch, steering, direct delivery, cross-tab relay, history restoration and retry. Transcript metadata, relay records and run history carry `requestFiles: [{ path }]`.
-- Engine slash-command sends with whole-file targets are rejected; correlated rejection restores the draft and scope.
+- Targets survive queue edit/reorder/dispatch, steering, direct delivery, cross-tab relay, history restoration and retry. Transcript metadata, relay records and run history carry `requestFiles: [{ path, kind? }]`.
+- Engine slash-command sends with request targets are rejected; correlated rejection restores the draft and scope.
 
 **Targets**
 
@@ -756,7 +769,7 @@ Payload:
 - `agent` is a role name. A message with a team or agent target other than the sending tab's own partner is not run by the sending conversation: the host delivers it to that partner's own tab (opened in the background if needed) as an ordinary message, and the sender gets `chat/relaySent`, `chat/relayStatus` and `chat/relayResult` (below). A first token that is a known slash command is refused with `queue_rejected`.
 - `agentInstance` is a running subagent id from this conversation's `workspace/backgroundState` jobs.
 - `agentInstance` sends the message through omp `steer_subagent`, not a main-model relay; the child may reject it, particularly with native Codex in-flight restrictions.
-- `toMain: true` addresses the workspace's canonical Default (POMP) conversation. From another tab it is a relay with `target: { kind: "main" }`. On Default itself it stays local. At most one of `toMain`/`team`/`agent`/`agentInstance` may be set.
+- Selecting **POMP** explicitly from another tab sends `toMain: true` to the workspace's Default chat as a relay with `target: { kind: "main" }`. Selecting **None** clears the recipient and continues the current chat without `toMain`, `main`, `team`, `agent` or `agentInstance`. At most one of `toMain`/`team`/`agent`/`agentInstance` may be set.
 - An unknown child target ends the failed turn with `subagent_rejected`; other invalid targets end with `send_failed` (docs/architecture.md §8.3).
 - `main: true` makes the conversation answer itself, without a team conversation's team routing.
 - Uses of `main: true`: page actions such as work plan continue and code-review discuss; retries of such answers.
@@ -784,7 +797,7 @@ Payload:
 
 #### `workspace/countBasketTokens`
 
-- It covers what the next message adds beyond its text: the editor context and reference/whole-file target metadata. File contents are not pre-attached or counted.
+- It covers what the next message adds beyond its text: the editor context and reference/target metadata. File contents are not pre-attached or counted.
 - The editor context is gathered exactly as a send would, when it is on.
 - The result is a characters-based estimate: ASCII counts four per token, other characters one each.
 - It is not the model's tokenizer.
@@ -1011,7 +1024,7 @@ Payload:
 
 ### Conversation tabs
 
-Each open chat tab owns a separate omp process and conversation: the Default (POMP) tab and one per open agent or team.
+Each open chat tab owns a separate omp process and conversation: the Default chat tab and one per open agent or team.
 
 | type | direction | payload |
 |---|---|---|
@@ -1261,11 +1274,11 @@ between turns, the message starts a new child turn. Codex children use the same 
 
 **Tools tab layout**
 
-- The Tools tab has the sub-screens **대화 설정 · 권한 · 스킬 · MCP · 규칙 · 워크플로 · 지식**.
-  These are conversation settings, permissions, skills, MCP, rules, workflows and knowledge.
+- The Tools tab has the sub-screens **대화 설정 · 스킬 · MCP · 지식 · 규칙**.
+  These are conversation settings, skills, MCP, knowledge and rules.
 - Conversation settings hold the tools to use and the screen-input control.
 - A skill row's **채팅에서 사용** action puts the command into the chat input. It does not send it.
-- Each instruction rule has an enable switch in the rules list. Its matching conditions are independent of its enabled state. Tool execution policy stays in Permissions.
+- Each instruction rule has an enable switch in the rules list. Its matching conditions are independent of its enabled state. Project execution policy is enforced independently of these settings.
 - MCP is ordered **MCP 서버 → 추가할 수 있는 서버**.
 - The code search index handles lexical refresh automatically.
 - It also rebuilds or stops the vector index automatically when the local embedding option changes.
@@ -1301,20 +1314,19 @@ between turns, the message starts a new child turn. Codex children use the same 
 
 ```
 { sessionId?,
-  tools: [{ name, group: "files"|"edit"|"exec"|"web"|"agents"|"host"|"mcp"|"other",
+  tools: [{ name, group: "planning"|"files"|"edit"|"exec"|"web"|"agents"|"host"|"mcp"|"autoresearch"|"other",
             server?, description?, active, defaultActive }],
   pending, available, message? }
 ```
 
-- At most 300 registered tools are listed.
-- Tools are grouped and sorted by server and name.
+- The first group, `planning`, opens expanded with `goal` first. `autoresearch` groups the benchmark tools separately. Grouping does not change activation.
+- MCP tools are grouped by server. Unclassified tools appear under `other`.
 - Descriptions are bounded to 200 characters.
 
 #### `tools/command`
 
 - `action` is `"refresh"`, `"set"` or `"reset"`. `active` is a `string[]`.
 - `set` replaces the visible selection.
-- Active registered tools beyond the 300-row catalog remain unchanged by `set`.
 
 **Engine side: `/pomp-tools`**
 
@@ -1556,7 +1568,7 @@ Writing:
 ### In-page resource editing
 
 Every item a user writes is created, edited and deleted in the page.
-This covers skills, rules, saved workflows, project hooks and the project policy.
+This covers skills, rules, project hooks and the project policy.
 The file stays the source of truth. "Open in VS" is a secondary action.
 
 **Common rules**
@@ -1574,7 +1586,7 @@ The file stays the source of truth. "Open in VS" is a secondary action.
 
 - Every write is refused when the file it would write exceeds the limit its reader applies.
 - The limit is counted in UTF-8 bytes. A Korean character is 3 bytes.
-- Skills, rules and workflows: 32,768 bytes. Hooks: 65,536 bytes.
+- Skills and rules: 32,768 bytes. Hooks: 65,536 bytes.
 - The page blocks such a save with a short "too large" error. It shows no byte counter.
 
 **Unreadable rows**
@@ -1590,7 +1602,7 @@ The file stays the source of truth. "Open in VS" is a secondary action.
 **Caps**
 
 - Lists show every file a create can produce.
-- Caps: skills 100 per scope, rules 100 per scope, hooks 20. Workflows have no cap.
+- Caps: skills 100 per scope, rules 100 per scope, hooks 20.
 - A scope at its cap refuses create and import with a message.
 - Files beyond a cap are counted in `diagnostics`.
 
@@ -1608,40 +1620,6 @@ The file stays the source of truth. "Open in VS" is a secondary action.
 - With form fields, the host writes the frontmatter as `create` does.
 - `content` is validated as `import` is: same limits, and a skill's declared name must stay the same.
 - The page copies a built-in skill by `read` and `create` with the body.
-
-#### Workflows
-
-| type | payload | meaning |
-| --- | --- | --- |
-| `workflows/state` | `{ workflows, diagnostics }` | Saved workflow files of both scopes. |
-| `workflows/command` | see below | Manage, edit or fetch one workflow. |
-| `workflows/reply` | `{ workflow }` for `get` | Result of one `workflows/command`. |
-
-```
-workflows/state:   { workflows: [{ name, scope, file, hash, description, stepCount,
-                                   task?, steps?, summary?, note?, unreadable? }],
-                     diagnostics }
-workflows/command: { requestId, action: "refresh"|"create"|"update"|"delete"|"open"|"get",
-                     scope?, name?, workflow?: { description, task, steps }, expectedHash? }
-```
-
-- `workflows/state` lists every file.
-- Only when the summaries alone would pass 1.75 MiB are trailing ones left out and counted in `diagnostics`.
-- `task` and `steps` ride along while the message stays under 1 MiB.
-- Later entries are sent with `summary: true`.
-- `get { scope, name }` answers `workflows/reply { workflow }` with the full file.
-  The page uses it when a workflow is started or edited.
-- Files are `<workspace>/.pomp/workflows/<name>.json` and `~/.pomp/workflows/<name>.json`, each ≤ 32 KiB.
-- Starting a workflow is `workspace/composer` `start`, described below. The page then sends the chat message.
-
-| file key | rule |
-| --- | --- |
-| `version` | `1` |
-| `description` | At most 500 single-line characters. |
-| `task` | 1–16,000 characters. |
-| `steps` | Array of at most 32 single-line steps of 1–500 characters each. |
-
-- Any other key or shape gives a `note`. Such a row allows open and delete only.
 
 #### Project hooks
 
@@ -1669,60 +1647,13 @@ hooks/command: { requestId, action: "refresh"|"create"|"update"|"setEnabled"|"de
 - Running a hook is unchanged.
   It needs the conversation switch, a valid project policy and a one-time approval per run.
 
-#### Project policy and persistent permissions
+#### Opening role files
 
-**`permission/rules` `savePolicy`**
-
-```
-savePolicy { policy: { requireReviewedEdits, requireSandbox,
-                       rules: [{ tool, effect, paths?, commands? }] },
-             expectedHash }
-```
-
-- Writes `.pomp/permissions.json` with `version: 1` and `default: "deny"`.
-- It applies the same validation as ProjectExecutionPolicy first.
-- `expectedHash: null` means the file must not exist yet.
-- `deletePolicy { expectedHash }` removes the file.
-- `projectPolicy.hash` is the hash of the file's bytes whenever the file exists.
-- The policy is read for every tool check, so a save applies to the next call.
-- The first save writes only the permissions the user selected. No wildcard allow is silently added.
-- The page sends the hash of the file its draft or delete confirmation was made from, never a newer one.
-- When any reply shows a different file, the draft turns stale. It can then only be reloaded from the current file.
-
-**`permission/rules` persistent keys and trusted workspaces**
-
-- `persistent` keys are `<host|omp>:<tool>@<workspace>`.
-- In the workspace path, `%`, `;`, `,`, space and control characters are escaped as `%XX`.
-- A key without `@<workspace>` is from an older version and no longer answers anything.
-- `trustedWorkspaces: [{ root, trustedUtc, files }]` lists the trusted workspaces.
-- `untrust { workspace }` forgets one. All conversation tabs running that workspace's configuration restart and must pass the trust gate again.
-
-#### Starting a workflow and opening role files
-
-- `workspace/composer` `start { root, sessionId, id, revision, task, steps }` begins a new run from a saved workflow.
-- It works only when no run is active.
-- It uses the same guards as a new saved task, but the run is not paused.
-- The run starts with discovery when steps are given, otherwise with planning.
-- It sends no model request.
-- A run belongs to the conversation tab whose engine started it. The Default tab keeps its unfinished run in `.pomp/local/composer-workflows.json`; an agent or team tab keeps its own in `.pomp/local/composer-workflows-<hash>.json`. Another tab's engine never shows, blocks on, resumes or cancels it.
-- Inside one tab, a run left behind by a new conversation is published as paused with its own `sessionId`; the page offers Resume and Cancel for it and disables editing.
 - `agents/command` `openRole { scope, name }` opens a project or user role file in the VS editor.
   It is used for a role file the form cannot edit.
 
-#### Applied changes, terminal jobs and review runs
+#### Terminal jobs and code checks
 
-- Applied changes are listed a page at a time.
-- `workspace/history` `refresh { page, size, query? }` answers `workspace/historyState`.
-- `workspace/historyState` is `{ root, entries, total, page, size, query, message }`.
-- Entries are newest first. `query` matches file paths.
-- The last view is kept for later pushes.
-- Records are no longer limited to the newest 20. Only the 500 MB checkpoint size limit removes the oldest.
-- `delete { ids }` removes finished records.
-- A prepared record is refused unless it was last written over an hour ago, which means an interrupted apply.
-- `restore { ids }` stages one combined undo proposal.
-- `restore` refuses records that changed the same file, or more than 10 files.
-- The single `id` form still works.
-- Edit proposals from an inline edit take the document's line ending, so a CRLF file never gets LF lines and only real changes show as hunks.
 - `workspace/terminal` `clear` drops finished jobs. `cancelAll` cancels unfinished ones.
 - `workspace/codeReview` `deleteRun { runId }` removes one previous run.
 
@@ -1970,11 +1901,11 @@ catalog/command: { requestId, action: "refresh"|"install", id?, scope?: "project
 **One entry per function, under one plain name.** The palette shows, in this order:
 
 1. The page's own commands, which it handles itself and never sends on:
-   `/new /sessions /rename /model /thinking /effort /permissions /compact /accounts /login /usage /work /agents /computer /agent /team /goal /steer /btw /help`.
+   `/goal /new /sessions /rename /model /thinking /effort /persistent /ultra /permissions /compact /accounts /login /usage /work /agents /computer /agent /team /steer /btw /help`.
    `/goal` opens the goal card, see "Goal runs". `/steer` (also `/stear`) posts `chat/steer`; `/btw` opens the side panel and posts `btw/ask` only when a question is supplied. See "Steering" and "Side questions (/btw)".
 2. POMP's engine commands under plain names, each with a short label, and only when the engine lists the registered name.
-3. The engine's other commands, by name only, with no description and no argument syntax. Left out: `autoresearch` (extension) and
-   `init` (file), whose jobs `/goal` and the onboarding skill do, and `annotate` (custom), whose annotation views omp 18.12.1 draws only in
+3. The engine's other commands, by name only, with no description and no argument syntax. Left out: `autoresearch` (the engine's benchmark loop, distinct from `/goal`),
+   `init` (file), and `annotate` (custom), whose annotation views omp 18.12.1 draws only in
    its terminal UI. A typed `/annotate` for this terminal-only command is refused; the registered `init` and `autoresearch` are callable directly.
 4. The enabled skills, plain names, after a "스킬" / "Skills" heading. The heading is a row of the list, not an option.
 
@@ -1986,11 +1917,11 @@ catalog/command: { requestId, action: "refresh"|"install", id?, scope?: "project
 ### Attachments with commands
 
 - A command that hands its text to the model takes the context basket's files.
-- Such commands are: POMP's `workflow`, `plan`, `map`, `review`, `skill`, `command` and `recipe`, a skill, or a prompt file (source `file`).
+- Such commands are: POMP's `plan`, `map`, `review`, `skill`, `command` and `recipe`, a skill, or a prompt file (source `file`).
 - The page sends the basket's paths as `attachments` with such a command only, then empties the basket, as for a message.
 - The host puts them after the command's own text under "Work only on these workspace references…".
 - The host keeps a space after the name.
-- Any other command goes without attachments, and the basket stays. A reference cannot fill in a missing required workflow/plan task or resource name.
+- Any other command goes without attachments, and the basket stays. A reference cannot fill in a missing required plan task or resource name.
 
 ### POMP engine commands
 
@@ -1999,7 +1930,6 @@ The palette lists the plain name; the host sends the registered one.
 
 | plain name | registered as | does |
 |---|---|---|
-| `/workflow <task>` | `pomp-workflow` | Starts a staged POMP Workflow: plan, discover, edit through change review, verify. |
 | `/plan <task>` | `pomp-plan` | A plan-only turn, see "Plan-only turns". |
 | `/map [focus]` | `pomp-map` | Explains a bounded structural map of the codebase. |
 | `/review [focus]` | `pomp-review` | Reviews the source with the host's diagnostics and evidence-backed findings. |
@@ -2018,7 +1948,7 @@ The palette lists the plain name; the host sends the registered one.
   Examples: `file`, `custom`, `mcp_prompt`, another extension.
 - For `builtin` entries, the POMP counterpart wins.
 - A short name the user defined is kept; the POMP counterpart is then not listed under that name.
-- The registered names, such as `/pomp-workflow`, keep working when typed, and are not listed.
+- The registered names, such as `/pomp-review`, keep working when typed, and are not listed.
 - POMP's plumbing commands are never listed; typing them still sends them.
   They include `pomp-tools`, `pomp-inline`, `pomp-stop`, `pomp-feedback-guard`, `pomp-relay`, `pomp-team` and `pomp-plan-note`.
 - `/pomp-compact` no longer exists.
@@ -2029,7 +1959,7 @@ The palette lists the plain name; the host sends the registered one.
 
 ### Mapping at send
 
-- `chat/send` carries the text exactly as typed; the transcript and its replay show `/workflow ship it`. For a registered action the page also sends `expectedCommand` (its engine name). The host verifies it at dispatch, including after queueing: removal or a changed target is an error, not a model prompt.
+- `chat/send` carries the text exactly as typed; the transcript and its replay show `/plan ship it`. For a registered action the page also sends `expectedCommand` (its engine name). The host verifies it at dispatch, including after queueing: removal or a changed target is an error, not a model prompt.
 - Registered commands run in the current tab's engine, including on a team tab. They are not delegated as tasks to team members or forwarded to another conversation or running subagent.
 - Only the prompt that goes to the engine is rewritten, by the host (`PompSession.ResolveSlashCommand`), when the text starts with `/name`:
   - A plain name of the table becomes its registered command only if that handler is loaded. A file, extension, custom or MCP command with the same plain name takes precedence.
@@ -2047,7 +1977,7 @@ The palette lists the plain name; the host sends the registered one.
 - The other page refusals: `/new` or `/permissions` behind another session request; `/rename` and `/compact` behind
   another session request (see "Sessions"); `/computer` with the option off or while it cannot switch; a send that failed.
 - POMP's engine commands refuse in the engine and tell it with a `notify` warning, which the host shows as a chat notice, in the
-  POMP language: an empty `/workflow` or `/plan` task, an empty or unknown `/skill`, `/command` or `/recipe` name.
+  POMP language: an empty `/plan` task, an empty or unknown `/skill`, `/command` or `/recipe` name.
 
 ### Skills in the palette
 
@@ -2081,7 +2011,7 @@ It is typed; the palette lists it when the engine lists `pomp-plan`.
 
 - Every other `tool_call` is refused with a short reason.
 - This includes edits, `bash`, `eval`, `task` (no subagent starts), MCP and extension tools.
-- It also includes the host's edit, build, test, Git, debugger, terminal and workflow tools.
+- It also includes the host's edit, build, test, Git, debugger and terminal tools.
 
 **Lifting the guard**
 
@@ -2094,9 +2024,7 @@ It is typed; the palette lists it when the engine lists `pomp-plan`.
 
 ## Goal runs
 
-A **goal run** (`/goal <text>`) starts a POMP Workflow on the text.
-Only the user's explicit confirmation authorizes its goal-only runner, with at most six follow-up runs and an optional token budget. Ordinary chats and workflows do not start that runner.
-The count starts at the start of the goal; its first run belongs to the goal.
+A **goal run** (`/goal <text>`) is a separate chat request. Only explicit confirmation on the card authorizes the initial model call and up to six follow-ups, with an optional token budget. Ordinary chat and Persistent do not enable these follow-ups.
 
 | type | direction | payload |
 |---|---|---|
@@ -2109,12 +2037,12 @@ The count starts at the start of the goal; its first run belongs to the goal.
 - `tokenBudget` is an optional whole number from 10,000 to 50,000,000; digit strings with thousands commas are accepted. Invalid budgets are refused.
 - Usage starts before the initial goal prompt. Finished assistant messages contribute `input + output + cacheWrite`, excluding cache reads; `totalTokens` is used when the provider supplies only that total. Subagent usage is not included.
 - The runner checks once per second while a confirmed goal is pending or active. The six-follow-up cap and optional budget stop new dispatches, not an already-running turn.
-- Review waits, pause, cancellation, changed workflow identity, conversation changes and recovery guards remain enforced. There is no standalone continuation toggle, status panel or enable command.
+- At idle after each turn, another prompt is allowed only for newly observed `todo` progress with unfinished work. No new progress or no remaining work ends the run.
 
 
 **The goal card**
 
-- Typing `/goal <text>` opens the **goal card**. `/goal` is the page's command.
+- Typing `/goal <text>` opens the **goal card** without invoking the native `goal` tool. Tools › Conversation settings only controls tool availability.
 - `/goal` without text is an inline composer error.
 - `/goal` in an agent or team tab is refused.
 - The card is a request card at the end of the conversation.
@@ -2135,23 +2063,14 @@ The count starts at the start of the goal; its first run belongs to the goal.
   - `root`/`sessionId` are not the current ones;
   - there is no workspace or conversation;
   - the conversation is busy: a reply, a pending question, unfinished terminal or agent work;
-  - a workflow is already active, or a goal is starting;
-  - the engine does not list `pomp-workflow`.
+  - a goal is already starting or running.
 - Otherwise the host registers the goal, with token baseline = now.
-- The host sends the prompt with the user's bubble `/goal <text>`, and `/pomp-workflow <text>` to the engine.
-  That is exactly what `/workflow` sends.
+- The user sees `/goal <text>`. The host dispatches a chat prompt with the goal and the usual question and permission controls.
 - The host answers `{ requestId, ok: true, stage: "started" }`.
 - `cancel` only clears the card the model asked for (`fromRequest`).
 
-**Binding**
+**Cancellation**
 
-- The first active workflow of this conversation that appears after the start, with a new id, is the bound one.
-- The goal-only runner binds to it: `tokenBudget`, at most six follow-ups, the first only after the initial turn is over.
-- Nothing is armed when:
-  - no workflow appears within ten minutes;
-  - the goal's turn ended without one;
-  - the workflow is paused or belongs to another conversation.
-- In that case the reason is reported as a chat notice.
 - These cancel a goal that is still waiting or running:
   a manual chat message, Stop, a conversation switch, a new conversation, an engine restart.
 
@@ -2168,9 +2087,7 @@ The count starts at the start of the goal; its first run belongs to the goal.
   - the epoch connection;
   - a ready conversation;
   - the engine's `pomp-feedback-guard`, which keeps subagents from calling it: `ctx.agent.kind` must be `main`;
-  - the engine's `pomp-workflow`;
   - an open chat window;
-  - no active workflow;
   - no goal starting.
 
 ## Composer predictions
@@ -2410,9 +2327,9 @@ While it runs, omp sends `extension_ui_request`s:
            prompt?: { id, message, placeholder?, kind?: "consent"|"authorizationCode" } },
   apiKeyProviders: [{ id, label, envVar }],  // the only providers a key can be saved for: POMP's own, then omp's API-key entries
   keys: [{ provider, envVar, savedUtc }],    // saved keys; the key itself never leaves the host
-  models?: [{ provider, id, name? }], modelsError?, currentModel?: { provider, id },
+  models?: [{ provider, id, name?, thinkingLevels?: string[] }], modelsError?, currentModel?: { provider, id },
   thinkingLevels?: string[], currentThinking?, // get_available_thinking_levels for the current model; session level
-  usage?: { fetchedAt, revision?, reports: [UsageReport], unreportedProviders?: [providerId], error? },
+  usage?: { fetchedAt, revision?, reports: [UsageReport], unreportedProviders?: [providerId], reauthProviders?: [providerId], error? },
   usageLoading?: boolean,
   editorModel: { choice: "auto"|"chat"|"model",
                  model?: { provider, id },
@@ -2445,6 +2362,7 @@ UsageReport = { provider, account?, plan?, fetchedAt?,
 | `login.prompt` | The sign-in waits for this input. |
 | `apiKeyProviders` | The only providers a key can be saved for: POMP's own nine, then every API-key sign-in entry of the bundled omp that a key alone connects, with the variable omp reads its key from. |
 | `keys` | Saved keys; the key itself never leaves the host. |
+| `models[].thinkingLevels` | Explicit levels offered by that worker model. Empty for models without controllable effort. |
 | `thinkingLevels` | `get_available_thinking_levels` for the current model. |
 | `currentThinking` | The session's thinking level. |
 | `localServers` | Saved model servers, never the key. `api`: the format requests to it go out in (`openai-completions`, `openai-responses` or `anthropic-messages`). `shared`: saved by connecting to another PC's model sharing (a pinned certificate). |
@@ -2475,6 +2393,7 @@ UsageReport = { provider, account?, plan?, fetchedAt?,
 - `resetLabel` distinguishes partial replenishment (`tick`, `regen`) or expiry (`expires`) from a full reset.
 - `retryAfter: true` describes a recorded refusal or an unblocked sibling in the same credential pool. There is no numerical quota: `status` and `resetsAt` describe when a retry is possible.
 - `usage.unreportedProviders` contains provider IDs, not account identities. A missing report is neither a zero balance nor proof that the provider cannot report quota.
+- `usage.reauthProviders` is the subset with an OAuth usage refusal (401 or 403). Prompt for sign-in without hiding a second account's measured quota.
 - `shared`, `tier`, `modelId` give the omp scope of a limit:
   - `shared`: shared by every model of the account.
   - `tier`: one model family, e.g. opus, sonnet, fable, spark.
@@ -2774,7 +2693,6 @@ The page's own chords come from `host/hello.shortcuts`, set in Tools > Options >
 | One-message send-target picker | `Ctrl+Alt+T` |
 | Permission-mode picker | none |
 | Allow / deny of the active request card | `Alt+A` / `Alt+D` |
-| Tools › Permissions | `Ctrl+Alt+P` |
 | `liveFollow` | `Alt+L` |
 | `liveBookmarks` | `Alt+K` |
 
@@ -2814,16 +2732,12 @@ The page's own chords come from `host/hello.shortcuts`, set in Tools > Options >
 
 - All are single-stroke chords, every one changeable in the same options page.
 
-## Workspace review messages
+## Work views and code checks
 
 **Work tabs**
 
-- The work tabs are **진행 · 변경 · 코드 점검**: progress, changes, code check.
-- Changes toggles between **대기 중** and **적용됨**.
-- **대기 중** (pending) holds proposals and isolated results.
-- **적용됨** (applied) holds apply records whose revert can be reviewed.
-- The chip counts pending items only.
-- Progress holds each connected conversation's task plan and the workflow. The plan selector is inside its card; phase-management and standalone continuation controls are not exposed.
+- The Work views are **워크플로 · 코드 점검 · 자동화**: Workflows, Code check and Automation.
+- Workflows shows isolated team results, each connected conversation's task plan (`workspace/agentPlan`) and reusable workflows (`agentHooks/command`).
 - The interactive terminal card at the bottom shows only when both the option and engine support are present.
 - The bundled engine does not support it.
 - An approved command job attaches to its tool card in the chat via `origin.sessionId` and `origin.toolCallId`.
@@ -2854,40 +2768,6 @@ Item fields: `{ id, source: "agent"|"compiler", severity: "error"|"warning", cod
 - The whole request is limited to 12,000 characters.
 - It goes to the current send target.
 - Editor context, attachments and the basket are not attached.
-
-**Review proposals**
-
-| type | payload | meaning |
-|---|---|---|
-| `workspace/reviewState` | proposal state | Host → UI: the current proposal. |
-| `workspace/review` | `action`, `id`, `revision`, `path?`, `selected?` | UI → host: act on a proposal. |
-| `workspace/editorChanges` | `{ requestId, action, ok, error?, files: [{ path, unsaved }] }` | Host → UI: answer to `editorChanges`. |
-
-- `workspace/reviewState` carries the proposal id, revision, status, complete bounded file/hunk previews.
-  It also carries selected hunk IDs, diagnostics and per-file outcomes.
-- `workspace/review` `action`: `refresh`, `select`, `validate`, `apply`, `discard`.
-- It sends the proposal `id` and the exact `revision`.
-- `select` includes `path` and integer `selected` IDs.
-
-**Proposals from the user's own edits**
-
-- With no open proposal, the user can make one from their own edits.
-- `editorChanges { requestId }` is answered by `workspace/editorChanges`.
-- Its `files` are workspace files whose editor or disk text differs from git HEAD, or from the saved file when untracked.
-- `fromEditor { requestId, paths }`, with 1–10 paths, stages a proposal with `origin: "editor"`.
-- That proposal goes from the original to the current text.
-- Applying it leaves the original plus the selected changes in the editor; unselected changes are taken out.
-- It records a checkpoint like any apply.
-- Discarding it changes nothing.
-
-**Rules**
-
-- The UI never supplies replacement source during acceptance.
-- Stale revisions are ignored and refreshed.
-- Validation does not grant write permission; apply requests a separate one-time host approval.
-- A completed proposal cannot be applied twice.
-- A new page requests `refresh`.
-- The host also republishes the current proposal on page-ready.
 
 ## Agents and teams
 
@@ -3223,7 +3103,7 @@ Payload:
 ```
 { supported, sessionId?, enabled, status,
   advisors: [{ name, model?, status, contextTokens?, contextWindow?, cost? }],
-  files: [{ scope, path }], roster: [{ name, scope, enabled, model? }], implicitDefault, updatedUtc }
+  files: [{ scope, path }], roster: [{ name, scope, enabled, model?, definition? }], rosterHidden?, updatedUtc }
 ```
 
 - Posted whenever it changes. The `status` command asks for it.
@@ -3231,7 +3111,7 @@ Payload:
 - Allowed values: exactly `"off" | "no-model" | "active" | "paused" | "unknown"`.
 - Engine mapping: running → active; no_model → no-model; disabled/stopped → off; idle/waiting/suspended → paused.
 - Any other engine value → unknown.
-- `implicitDefault`: no file defines an advisor, so the engine's default advisor runs.
+- `roster` contains the effective advisors for the main conversation. A `bundled` row includes its `definition` for editing. Files are always `project` or `user`.
 - `contextTokens`, `contextWindow` and `cost` are the figures the engine's advisor status reports. `cost` is in US dollars.
 - The page shows them as context percent and spend.
 
@@ -3259,7 +3139,7 @@ Reply payload: `{ requestId, ok, error?, scope?, path?, exists?, hash?, document
 
 ```
 { instructions?, maxNotesPerUpdate?,
-  advisors: [{ name, enabled?, model?, reviewMode?: "turn"|"agent-end", reviewInterval?,
+  advisors: [{ name, enabled?, scope?: "main"|"subagent"|"all", includeReasoning?, model?, reviewMode?: "turn"|"agent-end", reviewInterval?,
                syncBacklog?: "off"|"1"|"3"|"5"|"strict", tools?: string[], instructions?, maxNotesPerUpdate? }] }
 ```
 
@@ -3280,7 +3160,7 @@ Reply payload: `{ requestId, ok, error?, scope?, path?, exists?, hash?, document
 - The extension also sets the conversation's on/off.
 - Turned on while the conversation runs none, only that advisor starts.
 - With none left on, the conversation's advisors stop.
-- Without advisor files, it switches the engine's own `default` advisor.
+- Bundled advisors can be selected even when there are no files.
 - Every other command carries the choices too, so a `save` re-applies the files with them.
 
 **`enable` / `disable`**
@@ -3317,11 +3197,10 @@ Payload: `{ notes: [{ advisor, severity?, note }] }`.
 - Shown as one card and restored with the conversation.
 - The host refreshes `advisors/state` after every run.
 
-#### Built-in advisor and page behavior
+#### Built-in advisors and page behavior
 
-- The built-in advisor is the entry named `default`.
-- Like the engine's own editor, the page saves a lone `default` entry with no other settings as no entry at all.
-- So saving the built-in advisor without changes, or resuming it after a pause, leaves the built-in advisor in place.
+- `Code Review` and `Test Coverage` are off until selected. Each reviews the end of an agent run.
+- Files override built-ins by advisor slug; a project takes precedence over the user file. Editing a built-in saves a copy to the selected file. Deleting the override reveals the underlying entry.
 - Each advisor row's switch, `select`, is the page's on/off control.
 - An entry's `enabled: false` is edited as **일시 정지** in its form.
 - Requests carry the session and a 15-second expiry, so a request queued past the host's timeout never runs.
@@ -3334,13 +3213,15 @@ Payload: `{ notes: [{ advisor, severity?, note }] }`.
 | `agentHooks/command` | UI → host | Lists, saves, deletes rules, sets `autoForward` or runs a rule now. |
 | `agentHooks/state` | host → UI | Rules, forward state, log, the workspace's automation runs and the next scheduled runs. |
 
-- `agentHooks/command` payload: `{ requestId, root, sessionId, action, id?, revision?, rule?, enabled? }`.
-- `action` is `"refresh"|"save"|"delete"|"autoForward"|"runNow"|"clearRuns"`.
+- `agentHooks/command` payload: `{ requestId, root, sessionId, action, id?, revision?, rule?, workflow?, enabled? }`.
+- `action` is `"refresh"|"save"|"delete"|"autoForward"|"runNow"|"clearRuns"|"saveWorkflow"|"deleteWorkflow"|"runWorkflow"`.
+- `saveWorkflow` takes `workflow: { name, tasks: string[] }`. Updating, deleting and running a saved workflow require its `id` and current `revision`. A workflow referenced by any rule cannot be deleted.
+- `runWorkflow` starts a separate conversation with the saved tasks as its initial plan. Saving alone never starts a run.
 - `runNow` takes `id` and `revision`. It runs a `notify`, `prompt` or `workflow` rule once, whether or not it is enabled, without `autoForward`. A `forward` rule or a stale revision is refused in `error`.
 - `clearRuns` empties this conversation's `log` and removes the finished rows of the workspace's `runs` (rows of runs still going stay). The page sends `workspace/hooks` `{ action: "clear" }` with it, which empties the hook runtime's `history`.
-- `agentHooks/state` payload: `{ requestId, root, sessionId, autoForward, forwards, maxForwards, log: [{ at, rule, event, source, outcome }], rules, runs?, schedules?, error? }`.
+- `agentHooks/state` payload: `{ requestId, root, sessionId, autoForward, forwards, maxForwards, log: [{ at, rule, event, source, outcome }], rules, workflows?: [{ id, revision, name, tasks: string[] }], runs?, schedules?, error? }`.
 - `runs`: the workspace's automation run history, newest first, at most 100: `[{ id, ruleId, rule, trigger: "schedule"|"catchup"|"manual"|"event", status, at, scheduledFor?, endedAt?, detail?, sessionId?, access?, tokens? }]`. It is kept in `.pomp/local/automation-runs.json`, the same for every conversation and window.
-- `status` is `"starting"|"delivered"|"waiting"|"working"|"approval"|"done"|"review"|"failed"|"stopped"|"skipped"|"notified"`. `review`: a `review` run ended and left proposals for the user to review (finished, like `done`). `detail` holds the run's note (the missed slots of a catch-up) and its outcome (the start of the final answer, the error, the reason it was skipped or stopped).
+- `status` is `"starting"|"delivered"|"waiting"|"working"|"approval"|"done"|"failed"|"stopped"|"skipped"|"notified"`. `detail` holds the run's note (the missed slots of a catch-up) and its outcome (the start of the final answer, the error, the reason it was skipped or stopped).
 - `access` is the run's access (`prompt` and `workflow` runs). `tokens` is the model tokens the run used, when known.
 - `schedules`: `[{ id, next? }]` for each enabled `schedule` rule; `next` is the next run (UTC), absent when none is planned.
 - `agentHooks/state` answers each command. It is also sent unsolicited after rules fire, whenever a run changes, and once about 15 seconds after the window starts (the Work badge counts runs that need the user without opening Automation).
@@ -3352,19 +3233,20 @@ Payload: `{ notes: [{ advisor, severity?, note }] }`.
   event: "agent.completed"|"agent.failed"|"team.completed"|"team.failed"|"feedback.waiting"
        |"ide.saved"|"ide.build.succeeded"|"ide.build.failed"|"schedule"|"manual",
   sourceKind: "any"|"agent"|"team", sourceId?, glob?, schedule?,
-  action: "notify"|"forward"|"prompt"|"workflow", targetKind?: "main"|"agent"|"team", targetId?, workflow?, message,
-  access?: "readOnly"|"review"|"mode", tokensPerRun?, tokensPerDay?, runsPerHour?, until?, notify?: "failure"|"always" }
+  action: "notify"|"forward"|"prompt"|"workflow", workflowId?, targetKind?: "main"|"agent"|"team", targetId?, message,
+  access?: "readOnly"|"mode", tokensPerRun?, tokensPerDay?, runsPerHour?, until?, notify?: "failure"|"always" }
 ```
 
 - `schedule` (event `schedule` only): a 5-field cron expression `m h dom mon dow` in local time, or `once YYYY-MM-DDTHH:MM`. Fields take `*`, `*/n`, `a`, `a-b`, `a-b/n` and comma lists; day of week is 0–7 with 0 and 7 Sunday; when both day fields are restricted either one matches.
 - `schedule` and `manual` rules take `sourceKind: "any"` and never `forward`.
-- `prompt` needs a target (whose new conversation runs it) and a message. `workflow` needs `workflow`, `"project:<name>"` or `"user:<name>"` of a saved workflow, and no target; its message is optional extra instructions.
-- Run safety, `prompt` and `workflow` only (other actions refuse these fields): `access` (absent = `readOnly`) — `readOnly` refuses every omp approval, the interactive terminal and every VS tool that needs a permission or stages a proposal; `review` refuses the same but lets `propose_workspace_edits` stage proposals; `mode` follows the chat's approval mode. The limits hold in the run's conversation until the user sends a message there. `tokensPerRun` and `tokensPerDay` are whole numbers from 10,000 to 50,000,000 (absent = no limit); a run past `tokensPerRun` is stopped, and schedules and events skip a rule whose runs used `tokensPerDay` since local midnight. `runsPerHour` (1–60) caps the runs schedules and events start in the last hour; Run now is held to `tokensPerRun` only. `notify` (absent = `failure`): `failure` posts a chat notice when a run fails, stops or ends for review; `always` also when it is done.
+- `prompt` needs a target (whose new conversation runs it) and a message.
+- `workflow` requires a saved `workflowId` and a target. `message` may be empty or supply additional instructions.
+- Run safety, `prompt` and `workflow` only (other actions refuse these fields): `access` (absent = `readOnly`) — `readOnly` refuses every omp approval, the interactive terminal and every VS tool that needs a permission; `mode` follows the chat's approval mode. The limits hold in the run's conversation until the user sends a message there. `tokensPerRun` and `tokensPerDay` are whole numbers from 10,000 to 50,000,000 (absent = no limit); a run past `tokensPerRun` is stopped, and schedules and events skip a rule whose runs used `tokensPerDay` since local midnight. `runsPerHour` (1–60) caps the runs schedules and events start in the last hour; Run now is held to `tokensPerRun` only. `notify` (absent = `failure`): `failure` posts a chat notice when a run fails, stops or ends for review; `always` also when it is done.
 - `until` (any rule but `manual`): `YYYY-MM-DD`, the last local day schedules and events start the rule; later slots are not caught up. Run now still works.
 - A run waiting for an approval or an answer posts a notice and is stopped after 30 minutes. A rule whose last 3 finished runs failed is switched off (`enabled: false`, a new revision). While a `mode` run is going and for 60 seconds after it, IDE save and build events start no rules (logged as skipped).
 
 - There is no rule count limit. The rules file is at most 256 KiB.
-- Stored in the workspace's `.pomp/local/agent-hooks.json`.
+- Workflow definitions and their automation rules are stored together in the user's POMP data directory, scoped to the workspace. Other automation rules use the workspace's `.pomp/local/agent-hooks.json`.
 - They are separate from the IDE save/build hooks of `.pomp/hooks`.
 
 **Actions**
@@ -3405,10 +3287,10 @@ Payload: `{ notes: [{ advisor, severity?, note }] }`.
 - A slot found within 5 minutes runs as `schedule`. A later one is a `catchup`: only the latest missed slot runs, the earlier ones are counted in its `detail`. A slot older than 7 days is recorded as `skipped`.
 - While the rule's previous run is still going, a slot is recorded as `skipped`.
 - `notify` posts the notice in the shown conversation.
-- `prompt` and `workflow` open a new conversation tab in the background (a new slot of the target partner; `workflow` always POMP's), name it after the rule and deliver the message there the way a message to another tab is delivered. The visible tab does not change. A workflow run first starts the saved workflow in that tab's own journal.
+- `prompt` opens a new conversation tab for the target partner in the background, names it after the rule and delivers the message there. The visible tab does not change.
 - The message starts with the rule, the trigger, the slot and the start time (local). Its `clientMessageId` has the `hook-` prefix, so the run's turns never fire rules again.
 - Before a rule's next run opens a tab, the previous run's tab closes when it is idle and not shown; its conversation stays in the list.
-- An event rule with `prompt` or `workflow` is admitted like `forward` (`autoForward`, the forward limit, chain depth 1; IDE events also need an idle conversation and the cooldown).
+- An event rule with `prompt` is admitted like `forward` (`autoForward`, the forward limit, chain depth 1; IDE events also need an idle conversation and the cooldown).
 - Runs still going when the window closes are recorded as `stopped`.
 
 ### Isolated team runs
@@ -3464,14 +3346,13 @@ Payload: `{ action: "refresh"|"apply"|"discard"|"openPatch", requestId, root?, i
 
 **`apply`**
 
-- Checks the project policy for `pomp_stage_workspace_edit`.
+- Checks the project policy before applying the patch.
 - Refuses files with unsaved editor changes.
 - Refuses non-UTF-8 files, missing files to change, existing files to create, and any context mismatch.
 - Then shows one approval card with the patch.
 - After approval it plans again and writes nothing if a file changed meanwhile.
 - Files are written directly. BOM and line endings are kept.
 - Written files are restored on failure.
-- A checkpoint is added to the change history.
 
 **`discard`**
 
@@ -3501,9 +3382,16 @@ Payload: `{ action: "refresh"|"apply"|"discard"|"openPatch", requestId, root?, i
 - The card shows status, tool count, time, recent tools and an individual stop.
 - The same card is also visible in the partner tab.
 - Only current members without such a call card appear in the collapsible progress row.
-- Agents › 실행 중 (Running) lists every job of the snapshot: running ones first, ended ones by `lastUpdate`, latest first.
-  A `live` snapshot of another conversation is not listed. Each row shows the role, id, description, `team`, status, `progress.durationMs`, the end time (`lastUpdate`) and the same individual stop.
+- Agents › 작업기록 (Task history) lists one row per job ID, not per role. A role's active-job count opens that role's tasks.
+  A `live` snapshot of another conversation is not listed. Each row leads with the task description, then role, ID and available progress. Active jobs can be stopped individually.
+  While the engine generates the label, the first line of the individual assignment (up to 160 characters) serves as its title. The shared prompt is not a title.
   Opening the view sends `workspace/background { action: "refresh" }`.
+
+### Deleting task history
+
+- `workspace/background { action: "delete" | "clear", requestId, root, sessionId, state, id? }` uses the displayed snapshot's scope. `delete` requires the job ID. `clear` applies across pages and filters.
+- In a `live` snapshot, only completed, failed, aborted, cancelled, error or stopped jobs can be deleted. A disconnected `archived` snapshot contains only records; its last known states do not imply live jobs.
+- The reply is `workspace/backgroundState` with the matching `controlRequestId`, `controlPending: false`, updated jobs and an error in `controlMessage` if refused. Neither action stops a member, deletes chat messages or removes a role.
 
 ### Stopping one member
 

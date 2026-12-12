@@ -158,8 +158,45 @@ try {
   await chord('Control', 'v');
   await page.waitForFunction(css => document.querySelector(css)?.value === 'just text', {}, input);
   assert.equal(await basket(), 0);
+  // 4. Mentioning a different role in a message addressed to a team must not redirect delivery.
+  await page.reload();
+  await page.waitForSelector(`textarea${input}:enabled`);
+  await page.click('[data-testid="send-target-chip"]');
+  await page.locator('[data-testid="send-target-popover"] [role="option"][title="feature-dev"]').click();
+  await page.waitForSelector('[data-testid="send-target-chip"].highlighted');
+  const target = () => page.$eval('[data-testid="send-target-chip"]', el => el.textContent);
+  const recipient = await target();
+  await page.type(input, 'Review with @tester');
+  await page.waitForSelector('[data-testid="mention-target-agent-tester"][aria-selected="true"]');
+  await page.keyboard.press('Enter');
+  const tag = `${input} [data-testid="draft-mention-chip"]`;
+  await page.waitForSelector(`${tag} .agents-avatar`); await frames();
+  assert.equal(await target(), recipient);
+  assert.equal(await basket(), 0);
+  await page.keyboard.type('and @architect');
+  await page.waitForSelector('[data-testid="mention-target-agent-architect"][aria-selected="true"]');
+  await page.keyboard.press('Tab'); await frames();
+  const labels = css => page.$$eval(css, els => els.map(el => el.querySelector('bdi').textContent));
+  const names = await labels(tag);
+  assert.equal(names.length, 2);
+  assert.match(names[0], /^@.+/u); assert.notEqual(names[1], names[0]);
+  await page.keyboard.type('today');
+  await page.click('[data-testid="send"]');
+  await page.waitForSelector('.msg.user [data-testid="inline-mention-chip"]');
+  const [withTags] = await sent('chat/send');
+  assert.deepEqual([withTags.team, withTags.agent, withTags.agentInstance, withTags.attachments], ['feature-dev', undefined, undefined, undefined]);
+  assert.equal(withTags.text, 'Review with @[agent:tester] and @[agent:architect] today');
+  assert.deepEqual(await labels('.msg.user [data-testid="inline-mention-chip"]'), names);
+  assert.notEqual(await target(), recipient, 'the explicit recipient still resets after a successful send');
+  await page.click('.msg.user [data-testid="bubble-copy"]');
+  await page.waitForFunction(() => navigator.clipboard.readText().then(text => text === 'Review with @tester and @architect today'));
+  await page.focus(input);
+  await chord('Control', 'v');
+  await page.waitForSelector(`${tag} .agents-avatar`);
+  assert.deepEqual(await labels(tag), names, 'copying restores both roles but never the message recipient');
+  assert.notEqual(await target(), recipient);
   assert.deepEqual(errors, []);
-  console.log('PASS: @ files, dropped files and a copied message show as chips in the input; wire text, basket and plain paste stay right.');
+  console.log('PASS: file and role chips, basket, explicit team delivery, copied messages and plain text.');
 } finally {
   try { await browser?.close(); } finally { await server.close(); await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }); }
 }

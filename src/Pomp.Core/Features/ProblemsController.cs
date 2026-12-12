@@ -85,7 +85,7 @@ namespace Pomp.Features
                     full = Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(Root, path));
                     var prefix = Root.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal) ? Root : Root + Path.DirectorySeparatorChar;
                     if (!full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) || string.Equals(full, Root, StringComparison.OrdinalIgnoreCase)) return false;
-                    CheckpointStore.CheckDirectPath(full); return true;
+                    ProjectData.CheckDirectPath(full); return true;
                 }
                 catch (Exception) { full = ""; return false; }
             }

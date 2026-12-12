@@ -5,7 +5,6 @@ import { useT, type MessageKey } from '../i18n';
 import {
   send,
   type AgentsReplyPayload,
-  type AgentsStatePayload,
   type KnowledgeItem,
   type Role,
   type SendTarget,
@@ -18,7 +17,7 @@ import {
 } from '../protocol';
 import type { SetupReply, SetupState } from '../setup';
 import { REPLY_TIMEOUT_MS, type SetupCommands } from '../setupCommands';
-import { effectiveRoles, effectiveTeams } from '../teamsCache';
+import { useRoster } from '../teamsCache';
 import { AgentDialog } from './AgentDialog';
 import { AdvisorsPanel } from './AdvisorsPanel';
 import { Avatar, RolesCard, TeamsCard } from './AgentsTables';
@@ -30,7 +29,7 @@ import { advisorCount, useAdvisorsController } from '../advisors';
 
 export const agentsViews = ['roles', 'teams', 'advisors', 'running'] as const;
 export type AgentsView = typeof agentsViews[number] | 'history' | 'runs' | 'hooks';
-/** Ids older builds used: `history` opens Roles, `runs` the Running view; `hooks` (Automation moved to the Work tab) opens Roles. */
+/** Ids older builds used: `history` opens Roles, `runs` opens Tasks; `hooks` (Automation moved to the Work tab) opens Roles. */
 export function normalizeAgentsView(view: AgentsView): typeof agentsViews[number] { return view === 'history' || view === 'hooks' ? 'roles' : view === 'runs' ? 'running' : view; }
 import { RoleModelPicker } from './RoleModelPicker';
 import { Icon } from './Icon';
@@ -89,7 +88,6 @@ function TooLong({ label, length, max, testId }: { label: string; length: number
 }
 
 interface AgentsPanelProps {
-  agents: AgentsStatePayload | null;
   replies: AgentsReplyPayload[];
   setup: SetupState | null;
   setupReplies: SetupReply[];
@@ -107,12 +105,15 @@ interface AgentsPanelProps {
   busy: boolean;
 }
 
-export function AgentsPanel({ agents, replies, setup, setupReplies, cmd, connected, inert, onSelectTarget, sessionId, view: requestedView, onViewChange, workspaceKey, busy }: AgentsPanelProps) {
+export function AgentsPanel({ replies, setup, setupReplies, cmd, connected, inert, onSelectTarget, sessionId, view: requestedView, onViewChange, workspaceKey, busy }: AgentsPanelProps) {
   const t = useT();
   const advisors = useAdvisorsController({ root: workspaceKey, sessionId, connected });
-  const observed = useObservedAgents(sessionId);
-  // POMP's own role heads the roles list. Running: the chip counts what still runs; the view is empty only when nothing ran.
-  const counts = { roles: agents ? agents.roles.length + 1 : 0, teams: agents?.teams.length ?? 0, advisors: advisorCount(advisors.state), running: observed.jobs.length };
+  const observed = useObservedAgents(sessionId, connected);
+  const [taskRole, setTaskRole] = useState<string>();
+  useEffect(() => setTaskRole(undefined), [sessionId, workspaceKey]);
+  // The Tasks chip counts only live assignments, but history alone also keeps the view available.
+  const { source: agents, listedRoles: listed } = useRoster();
+  const counts = { roles: agents ? listed.length + 1 : 0, teams: agents?.teams.length ?? 0, advisors: advisorCount(advisors.state), running: observed.active.length + observed.recent.length };
   const [view, chooseView] = useViewChoice({ views: agentsViews, requested: normalizeAgentsView(requestedView), active: !inert, scope: (workspaceKey ?? '') + ':' + (sessionId ?? ''), count: item => counts[item], onChange: onViewChange });
   const { post: postSetup, feedback: setupFeedback } = cmd;
   const modelsRequested = useRef(false);
@@ -123,15 +124,6 @@ export function AgentsPanel({ agents, replies, setup, setupReplies, cmd, connect
     postSetup('models', requestId => ({ requestId, action: 'listModels' }));
   }, [connected, inert, view, setup?.models, setup?.modelsError, postSetup]);
   const catalogReady = !!setup?.models && !setup.modelsError && !modelsAnswer.pending && !modelsAnswer.error;
-  // Warn only when the role names explicit provider/model entries and none of them is in the catalog. omp also accepts a ":level"
-  // thinking suffix, comma-separated fallbacks, patterns and any letter case: patterns and aliases are never flagged.
-  const configuredModelUnavailable = (model?: string) => {
-    if (!catalogReady || !model) return false;
-    const entries = model.split(',').map(entry => entry.trim().replace(/:[a-z]+$/iu, '')).filter(Boolean);
-    if (!entries.length || entries.some(entry => entry.startsWith('@') || !entry.includes('/') || /[*?]/u.test(entry))) return false;
-    const available = new Set(setup!.models!.map(item => `${item.provider}/${item.id}`.toLowerCase()));
-    return !entries.some(entry => available.has(entry.toLowerCase()));
-  };
 
   // App refreshes the roster on tab activation. Only sub-view changes/reconnects need an additional request here.
   const previousRoster = useRef({ view, connected });
@@ -141,10 +133,9 @@ export function AgentsPanel({ agents, replies, setup, setupReplies, cmd, connect
     if (connected && !inert && (view === 'roles' || view === 'teams') && (previous.view !== view || !previous.connected))
       send('agents/command', { requestId: newId(), action: 'refresh' });
   }, [view, connected, inert]);
-  // The Running view asks for a fresh snapshot of the engine's subagents whenever it is shown.
   useEffect(() => {
     if (connected && !inert && view === 'running') send('workspace/background', { action: 'refresh' });
-  }, [view, connected, inert]);
+  }, [view, connected, inert, sessionId]);
 
   // Editor states
   const [editingRole, setEditingRole] = useState<{ isNew: boolean; role: Partial<Role> & { scope: RoleScope } } | null>(null);
@@ -160,8 +151,6 @@ export function AgentsPanel({ agents, replies, setup, setupReplies, cmd, connect
   const [deletePending, setDeletePending] = useState(false);
   const [avatarRole, setAvatarRole] = useState<Role | null>(null);
   const [editingMain, setEditingMain] = useState(false);
-  const effective = useMemo(() => effectiveRoles(agents?.roles ?? []), [agents?.roles]);
-  const teams = useMemo(() => effectiveTeams(agents?.teams ?? []), [agents?.teams]);
   const [openPending, setOpenPending] = useState(false);
   const dialogOpenerRef = useRef<HTMLElement | null>(null);
 
@@ -270,7 +259,8 @@ export function AgentsPanel({ agents, replies, setup, setupReplies, cmd, connect
     <div className="agents-panel" data-testid="agents-panel" inert={inert || undefined} onClickCapture={event => {
       if (event.target instanceof Element && !event.target.closest('.agents-dialog')) dialogOpenerRef.current = event.target.closest<HTMLElement>('button');
     }}>
-      <ViewChips prefix="agents" label={t('tab.agents')} views={agentsViews.map(id => ({ id, label: t(`agents.view.${id}`), badge: id === 'running' ? observed.running : counts[id] }))} active={view} onChange={chooseView} inert={inert} />
+      <ViewChips prefix="agents" label={t('tab.agents')} views={agentsViews.map(id => ({ id, label: t(`agents.view.${id}`), badge: id === 'running' ? observed.active.length : counts[id] }))} active={view}
+        onChange={id => { setTaskRole(undefined); chooseView(id); }} inert={inert} />
       <div className="agents-scroll">
       {actionError && (
         <div className="agents-banner error" role="alert" data-testid="agents-action-error">
@@ -285,7 +275,7 @@ export function AgentsPanel({ agents, replies, setup, setupReplies, cmd, connect
       )}
 
       <section id="agents-teams" role="tabpanel" aria-labelledby="agents-tab-teams" className="agents-section" data-testid="agents-teams-section" hidden={view !== 'teams'}>
-        <TeamsCard agents={agents} teams={teams} effective={effective} connected={connected} inert={inert}
+        <TeamsCard connected={connected} inert={inert}
           editorOpen={editingTeam !== null} exportOpen={exportingTeam !== null} importOpen={importingTeam}
           onNew={() => setEditingTeam({ isNew: true, team: { scope: 'project', mode: 'lead', members: [], membersOnly: true, instructions: '' } })}
           onImport={() => setImportingTeam(true)}
@@ -296,8 +286,9 @@ export function AgentsPanel({ agents, replies, setup, setupReplies, cmd, connect
       </section>
 
       <section id="agents-roles" role="tabpanel" aria-labelledby="agents-tab-roles" className="agents-section" data-testid="agents-roles-section" hidden={view !== 'roles'}>
-        <RolesCard roles={agents?.roles ?? []} hidden={agents?.rolesHidden} effective={effective} main={agents?.main} setup={setup} connected={connected} inert={inert} busy={busy}
-          dialogOpen={editingRole !== null || avatarRole !== null || editingMain || openPending} openPending={openPending} modelUnavailable={configuredModelUnavailable}
+        <RolesCard models={setup?.models} catalogReady={catalogReady} connected={connected} inert={inert} busy={busy}
+          taskCounts={observed.counts} onShowTasks={name => { setTaskRole(name); chooseView('running'); }}
+          dialogOpen={editingRole !== null || avatarRole !== null || editingMain || openPending} openPending={openPending}
           onEditMain={() => setEditingMain(true)}
           onNew={() => setEditingRole({ isNew: true, role: { scope: 'project', tools: 'all', instructions: '' } })}
           onMessage={role => onSelectTarget({ kind: 'agent', id: role.name })}
@@ -327,7 +318,10 @@ export function AgentsPanel({ agents, replies, setup, setupReplies, cmd, connect
 
       <section id="agents-advisors" role="tabpanel" aria-labelledby="agents-tab-advisors" hidden={view !== 'advisors'}><AdvisorsPanel controller={advisors} setup={setup} setupReplies={setupReplies} connected={connected} selected={view === 'advisors'} inert={inert} root={workspaceKey} sessionId={sessionId} /></section>
 
-      <section id="agents-running" role="tabpanel" aria-labelledby="agents-tab-running" className="agents-section" data-testid="agents-running-section" hidden={view !== 'running'}><RunningCard observed={observed} sessionId={sessionId} connected={connected} inert={inert} /></section>
+      <section id="agents-running" role="tabpanel" aria-labelledby="agents-tab-running" className="agents-section" data-testid="agents-running-section" hidden={view !== 'running'}>
+        {view === 'running' && !inert && <RunningCard key={JSON.stringify([workspaceKey, sessionId, observed.state?.root, observed.state?.sessionId, observed.state?.state])}
+          observed={observed} sessionId={sessionId} role={taskRole} onClearRole={() => setTaskRole(undefined)} />}
+      </section>
 
       {editingMain && <MainRoleEditor returnFocus={dialogOpenerRef.current} disabled={!connected || inert} replies={replies} onClose={() => setEditingMain(false)} />}
 
@@ -341,7 +335,7 @@ export function AgentsPanel({ agents, replies, setup, setupReplies, cmd, connect
           setup={setup}
           setupReplies={setupReplies}
           disabled={!connected || inert}
-          existingNames={agents?.roles.map(role => `${role.scope}:${role.name}`) || []}
+          roles={agents?.roles ?? []}
           replies={replies}
           onClose={() => setEditingRole(null)}
           onAssignFailed={setActionError}
@@ -353,9 +347,7 @@ export function AgentsPanel({ agents, replies, setup, setupReplies, cmd, connect
         <TeamEditorDialog
           editingTeam={editingTeam}
           returnFocus={dialogOpenerRef.current}
-          roles={effective}
           disabled={!connected || inert}
-          existingIds={agents?.teams.map(team => `${team.scope}:${team.id}`) || []}
           replies={replies}
           onClose={() => setEditingTeam(null)}
           onAssignFailed={setActionError}
@@ -454,7 +446,7 @@ function RoleEditorDialog({
   setup,
   setupReplies,
   disabled,
-  existingNames,
+  roles,
   replies,
   onClose,
   onAssignFailed,
@@ -464,7 +456,7 @@ function RoleEditorDialog({
   setup: SetupState | null;
   setupReplies: SetupReply[];
   disabled: boolean;
-  existingNames: string[];
+  roles: Role[];
   replies: AgentsReplyPayload[];
   onClose: () => void;
   /** The role was saved, but its knowledge could not be assigned. */
@@ -476,7 +468,7 @@ function RoleEditorDialog({
   const [name, setName] = useState(editingRole.role.name || '');
   const [nameEdited, setNameEdited] = useState(!editingRole.isNew || (editingRole.role as Partial<Role> & { nameLocked?: boolean }).nameLocked === true);
   // An edited built-in role: its name stays, and the host writes its file from the engine's definition.
-  const builtinEdit = (editingRole.role as Partial<Role> & { builtin?: boolean }).builtin === true;
+  const builtinEdit = editingRole.isNew && (editingRole.role as Partial<Role> & { builtin?: boolean }).builtin === true;
   const initialModel = editingRole.role.model;
   // An engine model role (@task, @slow, ...) other than the fast one stays selectable as it is.
   const modelAlias = initialModel?.startsWith('@') && initialModel !== '@smol' ? initialModel : undefined;
@@ -547,10 +539,12 @@ function RoleEditorDialog({
     setTools(tpl.tools);
   };
 
+  // Existing files keep their identity, including when editing a hidden project file. New names are global across both scopes.
   const nameError = useMemo(() => {
-    const names = existingNames.filter(value => value.startsWith(`${scope}:`)).map(value => value.slice(scope.length + 1));
-    return validateSlug(name, editingRole.isNew ? names : names.filter(value => value !== editingRole.role.name), builtinEdit || !editingRole.isNew);
-  }, [name, scope, existingNames, editingRole, builtinEdit]);
+    const invalid = validateSlug(name, [], builtinEdit || !editingRole.isNew);
+    if (invalid || !editingRole.isNew) return invalid;
+    return roles.some(role => role.name === name && (!builtinEdit || role.scope !== 'bundled' || role.otherScopes?.length)) ? 'slugDuplicate' : null;
+  }, [name, roles, editingRole.isNew, builtinEdit]);
   const descriptionError = !description.trim();
   // What a save would write (trimmed), against the host's limits: text over a limit is never cut off, the save waits until it fits.
   const lengths: Record<RoleTextField, number> = { title: title.trim().length, job: job.trim().length, description: description.trim().length, instructions: instructions.trim().length };
@@ -603,7 +597,6 @@ function RoleEditorDialog({
     <AgentDialog testId="role-editor" labelledBy="role-editor-title" returnFocus={returnFocus} onClose={() => { if (!saving) onClose(); }}>
         <div className="dialog-head">
           <h4 id="role-editor-title">{editingRole.isNew && !builtinEdit ? t('agents.createRole') : t('agents.editRole')}</h4>
-          <IconButton icon="x" label={t('agents.close')} disabled={saving} onClick={onClose} />
         </div>
 
         {editingRole.isNew && !builtinEdit && (
@@ -816,8 +809,6 @@ function TeamMemberPicker({ roles, onAdd }: { roles: Role[]; onAdd: (name: strin
 function TeamEditorDialog({
   editingTeam,
   returnFocus,
-  roles,
-  existingIds,
   disabled,
   replies,
   onClose,
@@ -825,8 +816,6 @@ function TeamEditorDialog({
 }: {
   editingTeam: { isNew: boolean; team: Partial<Team> & { scope: TeamScope } };
   returnFocus: HTMLElement | null;
-  roles: Role[];
-  existingIds: string[];
   disabled: boolean;
   replies: AgentsReplyPayload[];
   onClose: () => void;
@@ -834,6 +823,7 @@ function TeamEditorDialog({
   onAssignFailed: (message: string) => void;
 }) {
   const t = useT();
+  const roster = useRoster();
   const [scope, setScope] = useState<TeamScope>(editingTeam.team.scope || 'project');
   const [title, setTitle] = useState(editingTeam.team.title || '');
   const [id, setId] = useState(editingTeam.team.id || '');
@@ -889,17 +879,12 @@ function TeamEditorDialog({
     }
   };
 
-  const idError = useMemo(() => {
-    const ids = existingIds.filter(value => value.startsWith(`${scope}:`)).map(value => value.slice(scope.length + 1));
-    return validateSlug(id, editingTeam.isNew ? ids : ids.filter(value => value !== editingTeam.team.id));
-  }, [id, scope, existingIds, editingTeam]);
-
-  const membersError = useMemo(() => {
-    if (members.length < 2) return t('agents.membersMin');
-    if (new Set(members).size !== members.length) return t('agents.membersDuplicate');
-    if (members.some(name => !roles.some(role => role.name === name && !role.error))) return t('agents.missingMember');
-    return null;
-  }, [members, roles, t]);
+  const existingIds = useMemo(() => roster.source?.teams
+    .filter(team => team.scope === scope && (editingTeam.isNew || team.id !== editingTeam.team.id))
+    .map(team => team.id) ?? [], [roster, scope, editingTeam]);
+  const idError = useMemo(() => validateSlug(id, existingIds), [id, existingIds]);
+  const memberProblem = useMemo(() => roster.memberError(members), [members, roster]);
+  const membersError = memberProblem ? t(`agents.${memberProblem}`) : null;
 
   const addMember = (roleName: string) => {
     if (members.includes(roleName)) return;
@@ -965,13 +950,16 @@ function TeamEditorDialog({
     })) { savingIdRef.current = null; setSaving(false); setError(t('error.hostUnavailable')); }
   };
 
-  const availableRolesToAdd = useMemo(() => roles.filter((r) => !members.includes(r.name) && !r.error), [roles, members]);
+  const availableRolesToAdd = useMemo(() => {
+    if (!members.length) return roster.roles;
+    const assigned = new Set(members);
+    return roster.roles.filter(role => !assigned.has(role.name));
+  }, [roster, members]);
 
   return (
     <AgentDialog testId="team-editor" labelledBy="team-editor-title" returnFocus={returnFocus} onClose={() => { if (!saving) onClose(); }}>
         <div className="dialog-head">
           <h4 id="team-editor-title">{editingTeam.isNew ? t('agents.createTeam') : t('agents.editTeam')}</h4>
-          <IconButton icon="x" label={t('agents.close')} disabled={saving} onClick={onClose} />
         </div>
 
         {error && (
@@ -1054,7 +1042,7 @@ function TeamEditorDialog({
             <div className="selected-members-list">
               {membersPaged.slice.map((memName, at) => {
                 const idx = membersPaged.from - 1 + at;
-                const memberTitle = roleTitle(roles.find((r) => r.name === memName), t, memName);
+                const memberTitle = roleTitle(roster.role(memName), t, memName);
                 return (
                   <div key={memName} className="selected-member-row" data-testid={`team-selected-member-${idx}`} data-member-id={memName}>
                     <span className="member-index">{idx + 1}.</span>
@@ -1210,7 +1198,6 @@ function TeamExportDialog({
     <AgentDialog testId="team-export-dialog" labelledBy="team-export-title" returnFocus={returnFocus} onClose={() => { if (!pending) onClose(); }}>
       <div className="dialog-head">
         <h4 id="team-export-title">{t('agents.exportTitle')}</h4>
-        <IconButton icon="x" label={t('agents.close')} disabled={pending} onClick={onClose} />
       </div>
       {error && <div className="dialog-error" role="alert"><Icon name="error" size={12} /><span>{revealControls(error)}</span></div>}
       {template === null ? (
@@ -1319,7 +1306,6 @@ function TeamImportDialog({
     <AgentDialog testId="team-import-dialog" labelledBy="team-import-title" returnFocus={returnFocus} onClose={() => { if (!pending) onClose(); }}>
       <div className="dialog-head">
         <h4 id="team-import-title">{t('agents.importTitle')}</h4>
-        <IconButton icon="x" label={t('agents.close')} disabled={pending} onClick={onClose} />
       </div>
       {error && <div className="dialog-error" role="alert"><Icon name="error" size={12} /><span>{revealControls(error)}</span></div>}
       <div className="dialog-form">

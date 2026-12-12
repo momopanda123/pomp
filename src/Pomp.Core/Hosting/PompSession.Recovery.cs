@@ -91,6 +91,9 @@ namespace Pomp.Hosting
             _recoveryStatus = "restoring";
             _sessionSwitchUncertain = true;
             _info = CloneInfo(_info);
+            _info.Mode = null;
+            _offerPersistent = false;
+            _modeRevision++;
             _info.RecoveryStatus = "restoring"; _info.RecoveryMessage = null;
         }
 
@@ -106,7 +109,7 @@ namespace Pomp.Hosting
                 info.RecoveryStatus = status; info.RecoveryMessage = message;
                 _info = info; _infoJson = "";
             }
-            _ui.Post(UiMessageTypes.SessionInfo, info, UiDelivery.State);
+            PostSessionInfo(info);
             return true;
         }
 
@@ -148,7 +151,7 @@ namespace Pomp.Hosting
                 {
                     // A lazy conversation with no journal has nothing to restore. A journal that was found but then disappeared
                     // during this launch is different: fail recovery rather than substituting the new engine's conversation.
-                    unsaved = string.IsNullOrEmpty(path) || !await Task.Run(() => { CheckpointStore.CheckDirectPath(path!); return File.Exists(path); }, token).ConfigureAwait(false);
+                    unsaved = string.IsNullOrEmpty(path) || !await Task.Run(() => { ProjectData.CheckDirectPath(path!); return File.Exists(path); }, token).ConfigureAwait(false);
                     if (unsaved && restoreInitial && path != null) throw new FileNotFoundException("The previous conversation file is unavailable.");
                 }
                 if (unsaved)
@@ -160,7 +163,7 @@ namespace Pomp.Hosting
                 {
                     if (state.GetBool("isStreaming") == true || state.GetBool("hasPendingAsyncWork") == true || _ui.PendingRequestCount > 0)
                         throw new InvalidOperationException("The conversation is not idle; the previous conversation cannot be restored safely.");
-                    CheckpointStore.CheckDirectPath(path!);
+                    ProjectData.CheckDirectPath(path!);
                     var switched = await SwitchSessionAsync(connection, path!, token).ConfigureAwait(false);
                     if (!switched.Success || switched.Data.GetBool("cancelled") == true) throw new InvalidOperationException("The previous conversation could not be restored." + (switched.Error != null ? " " + switched.Error : ""));
                     reply = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(15), token).ConfigureAwait(false);
@@ -182,7 +185,8 @@ namespace Pomp.Hosting
                     if (restoreInitial && unsaved) _managedInitialSession = null; // Assign the unsaved tab's partner to its successor.
                     else if (restoreInitial) _newConversationPartner = null; // A restored partner retains its model, permissions and tab position.
                 }
-                if (!ApplyState(state, acceptRecovery: true, currentLocked: () => !token.IsCancellationRequested && ReferenceEquals(connection, _epochConnection) && root == _workingDirectory, confirmSession: true))
+                if (!ApplyState(state, acceptRecovery: true, currentLocked: () => !token.IsCancellationRequested && ReferenceEquals(connection, _epochConnection) && root == _workingDirectory,
+                    confirmSession: true, newConversation: id == null && !unsaved))
                     throw new OperationCanceledException(token);
                 // Applied: a later restart for another reason keeps the conversation's model and level again.
                 if (modelSettingChanged || thinkingSettingChanged)

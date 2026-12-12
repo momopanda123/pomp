@@ -1,6 +1,6 @@
 // Real React forms in a disposable Edge profile; only the WebView2/VS boundary is simulated. No executable or MCP endpoint is contacted.
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -35,7 +35,10 @@ try {
     try {
       await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/?scenario=chat&locale=${locale}&autosend=0&speed=3&${options}`);
       await page.waitForSelector(`${id('composer-input')}:enabled`, { timeout: 30000 });
-      await click('tab-tools'); await click(`tools-tab-${section}`); await visible(`${id(section === 'skills' ? 'skills-create' : 'mcp-add')}:enabled`);
+      if (section) {
+        const ready = { skills: 'skills-create', mcp: 'mcp-add', conversation: 'tool-group-files' };
+        await click('tab-tools'); await click(`tools-tab-${section}`); await visible(`${id(ready[section])}:enabled`);
+      }
       await run(); assert.deepEqual(errors, []); console.log(`PASS ${name}`);
     } catch (cause) { throw new Error(`${name}: ${errors.join('; ')}`, { cause }); }
   };
@@ -55,9 +58,16 @@ try {
     await click('skills-edit-project-deep-local'); const raw = await value('skills-edit-content'); assert.match(raw, /extra: nested-only/);
     await fill('skills-edit-content', `${raw}\nAdditional guidance`); await click('skills-edit-save'); await gone('skills-editor'); assert.equal((await last('skills', 'update')).content, `${raw}\nAdditional guidance`);
     await click('skill-open-visual-studio'); await visible(`${id('skills-create')}:enabled`); assert.equal((await last('skills', 'open')).scope, 'installed'); assert.equal(await page.$(id('skill-toggle-visual-studio')), null);
-    await click(`skill-toggle-${name}`, 'user'); await visible(`${scoped(`skill-reset-${name}`, 'project')}:enabled`);
-    assert.equal(await page.$eval(scoped(`skill-manage-use-${name}`, 'project'), b => b.disabled), true);
-    await click(`skill-reset-${name}`, 'project'); await gone(`skill-reset-${name}`);
+    assert.equal(await page.$$eval(id(`skill-toggle-${name}`), buttons => buttons.length), 1);
+    await click(`skill-open-${name}`, 'user'); await visible(`${id('skills-create')}:enabled`); assert.equal((await last('skills', 'open')).scope, 'user');
+    await click(`skill-toggle-${name}`); await visible(`${id(`skill-toggle-${name}`)}:focus`);
+    assert.deepEqual((await frames('skills', 'disable')).map(p => [p.name, p.scope]), [[name, undefined]]);
+    assert.equal(await page.$$eval(id(`skill-reset-${name}`), buttons => buttons.length), 1);
+    for (const scope of ['project', 'user']) assert.equal(await page.$eval(scoped(`skill-manage-use-${name}`, scope), b => b.disabled), true);
+    await fill('skills-search', 'Updated user notes'); await visible(scoped(`skill-reset-${name}`, 'user'));
+    await click(`skill-reset-${name}`); await gone(`skill-reset-${name}`); await visible(`${scoped(`skill-toggle-${name}`, 'user')}:focus`);
+    assert.deepEqual((await frames('skills', 'reset')).map(p => [p.name, p.scope]), [[name, undefined]]);
+    await fill('skills-search', name);
     await click(`skill-delete-${name}`, 'user'); await shown('skills-delete-confirm', 'All my projects'); await page.keyboard.press('Escape'); assert.deepEqual(await frames('skills', 'delete'), []);
     await click(`skill-delete-${name}`, 'user'); await click('skills-delete-yes'); await gone('skills-delete-confirm');
     assert.equal((await last('skills', 'delete')).scope, 'user'); assert.equal(await page.$(`${id(`skill-row-${name}`)}[data-scope="user"]`), null);
@@ -69,6 +79,114 @@ try {
     await emit('skills/state', { skills: [{ name: 'custom/name~2', source: 'omp', description: 'Second command', invocable: true }], diagnostics: [] });
     await fill('skills-search', 'Second command'); await shown('skill-row-custom/name~2', 'Second command');
     await click('skill-manage-use-custom/name~2'); assert.match(await value('composer-input'), /\/skill:custom\/name~2/);
+  });
+  await test('shared skill controls follow the eligible rows across pages, filters and search', 'skills', async () => {
+    const name = 'shared-recipe';
+    const skills = Array.from({ length: 18 }, (_, i) => ({ name: `extra-${i}`, source: 'user', description: '', invocable: true }));
+    for (const source of ['project', 'user', 'installed', 'omp', 'pomp']) skills.push({
+      name, source, description: `copy from ${source}`, unreadable: source === 'omp', enabled: false, overridden: true, invocable: false,
+    });
+    await emit('skills/state', { skills, diagnostics: [] });
+    await visible(scoped(`skill-toggle-${name}`, 'project'));
+    await click('skills-pager-next'); await visible(scoped(`skill-toggle-${name}`, 'pomp'));
+    for (const control of ['toggle', 'reset']) {
+      assert.deepEqual(await page.$$eval(id(`skill-${control}-${name}`), buttons => buttons.map(b => b.closest('[data-scope]').dataset.scope)), ['pomp']);
+    }
+    await click('skills-filter-off'); await visible(scoped(`skill-toggle-${name}`, 'project'));
+    assert.equal(await page.$$eval(id(`skill-toggle-${name}`), buttons => buttons.length), 1);
+    assert.equal(await page.$$eval(id(`skill-reset-${name}`), buttons => buttons.length), 1);
+    await fill('skills-search', 'copy from installed'); await visible(scoped(`skill-open-${name}`, 'installed'));
+    assert.equal(await page.$(id(`skill-toggle-${name}`)), null); assert.equal(await page.$(id(`skill-reset-${name}`)), null);
+    await fill('skills-search', 'copy from user'); await visible(scoped(`skill-toggle-${name}`, 'user')); await shown(`skill-row-${name}`, 'all scopes');
+  });
+  await test('Tools keyboard navigation goes straight to Skills and places Knowledge before Rules', 'conversation', async () => {
+    await page.focus(id('tools-tab-conversation'));
+    for (const [key, view] of [['ArrowRight', 'skills'], ['End', 'rules'], ['ArrowLeft', 'knowledge']]) {
+      await page.keyboard.press(key);
+      await visible(`${id(`tools-tab-${view}`)}[aria-selected="true"]:focus`);
+    }
+  });
+  for (const kind of ['dark', 'light']) {
+    await test(`conversation toggles stay distinct with a gray VS tab color (${kind})`, null, async () => {
+      await emit('theme/changed', { kind, colors: { '--pomp-button-bg': '#3f3f46', '--pomp-button-fg': '#ffffff' } });
+      const fillColor = key => page.$eval(id(key), button => getComputedStyle(button.querySelector('.ui-switch-track') ?? button).backgroundColor);
+      await visible(`${id('live-follow')}[aria-pressed="false"]:enabled`);
+      await visible(`${id('questions-switch')}[aria-checked="true"]:enabled`);
+      const off = await fillColor('live-follow'), on = await fillColor('questions-switch');
+      assert.notEqual(off, on);
+      assert.notEqual(off, 'rgba(0, 0, 0, 0)');
+      await click('live-follow');
+      await visible(`${id('live-follow')}[aria-pressed="true"]:enabled`);
+      await click('questions-switch');
+      await visible(`${id('questions-switch')}[aria-checked="false"]:enabled`);
+      await page.mouse.move(1, 1);
+      assert.equal(await fillColor('live-follow'), on);
+      assert.equal(await fillColor('questions-switch'), off);
+      await click('tab-tools'); await click('tools-tab-conversation');
+      const group = 'tool-group-files';
+      await visible(`${id(group)}:enabled`);
+      const checked = await page.$eval(id(group), el => el.getAttribute('aria-checked') === 'true');
+      assert.equal(await fillColor(group), checked ? on : off);
+      await click(group); await page.mouse.move(1, 1);
+      await visible(`${id(group)}[aria-checked="${!checked}"]`);
+      assert.equal(await fillColor(group), checked ? off : on);
+    }, 'ko', `theme=${kind}`);
+  }
+  await test('conversation groups offer one switch when expanded to a single tool or match', 'conversation', async () => {
+    await fill('tools-search', 'mcp_docs_'); await visible(`${id('tool-group-mcp:docs')}:enabled`);
+    await fill('tools-search', 'mcp_docs_read'); await visible(id('tool-mcp_docs_read'));
+    assert.equal(await page.$(id('tool-group-mcp:docs')), null);
+    await click('tool-mcp_docs_read'); await click('tools-apply'); await visible(`${id('tool-mcp_docs_read')}:enabled`);
+    const { active } = await last('tools', 'set');
+    assert.ok(!active.includes('mcp_docs_read') && active.includes('mcp_docs_search'));
+    await click('tools-search-clear');
+    await emit('tools/state', { available: true, pending: false, tools: [{ name: 'fetch', group: 'web', active: true, defaultActive: true, description: 'Fetch' }] });
+    await shown('tool-count-web', '1/1'); await click('tool-group-web'); await shown('tool-count-web', '0/1');
+    await click('tool-expand-web'); await visible(id('tool-fetch'));
+    assert.equal(await page.$(id('tool-group-web')), null);
+    await click('tool-fetch'); await shown('tool-count-web', '1/1');
+    await click('tool-expand-web'); await visible(`${id('tool-group-web')}:enabled`); await gone('tool-fetch');
+  });
+  await test('conversation group search exposes all four AutoResearch tools and the Git risk', 'conversation', async () => {
+    const list = id('tool-list-autoresearch');
+    for (const query of ['자동 연구', 'AutoResearch']) {
+      await fill('tools-search', query);
+      await visible(id('tool-log_experiment'));
+      assert.equal(await page.$eval(id('tool-expand-autoresearch'), button => button.innerText), '자동 연구');
+      assert.deepEqual(await page.$$eval(`${list} .conv-tool-name`, names => names.map(name => name.innerText)),
+        ['init_experiment', 'run_experiment', 'log_experiment', 'update_notes']);
+    }
+    await shown('tool-list-autoresearch', 'Git');
+    await click('tools-search-clear');
+    await visible(id('tool-goal')); await visible(id('tool-request_goal_run'));
+    assert.equal(await page.$$eval('#tools-conversation button', buttons => buttons.some(b => b.innerText.trim() === '목표 실행')), false);
+    const shots = path.join(root, 'artifacts/screenshots');
+    await mkdir(shots, { recursive: true });
+    const viewport = page.viewport();
+    await page.setViewport({ width: 475, height: 900 });
+    await (await visible('#tools-conversation .conv-tools')).screenshot({ path: path.join(shots, 'tools-groups-ko.png') });
+    await page.setViewport(viewport);
+  }, 'ko');
+  await test('startup trust retains every detail with one open action per path and rejects stale consent', null, async () => {
+    await emit('bridge/state', { state: 'failed', reason: 'workspaceTrustRequired' });
+    await visible(id('workspace-trust-files'));
+    const path = '.mcp.json', root = 'C:\\repo\\Pomp';
+    await emit('workspace/trustState', { root, required: true, trusted: false, fingerprint: 'fixture', files: [
+      { path, kind: 'mcp', detail: 'first endpoint' }, { path: '.omp/config.yml', kind: 'settings', detail: 'project defaults' },
+      { path, kind: 'mcp', detail: 'second endpoint' },
+    ] });
+    for (const detail of ['first endpoint', 'second endpoint', 'project defaults']) await shown('workspace-trust-files', detail);
+    assert.equal(await page.$$eval(id(`workspace-trust-open-${path}`), buttons => buttons.length), 1);
+    await visible(id('workspace-trust-open-.omp/config.yml')); await click(`workspace-trust-open-${path}`);
+    assert.deepEqual(await page.evaluate(() => window.pompMockHost.sent.filter(m => m.type === 'workspace/trust' && m.payload.action === 'open').map(m => m.payload.path)), [path]);
+    await shown('workspace-trust-error', 'Opening this file requires Visual Studio.');
+    await emit('workspace/trustState', { root, required: true, trusted: false, fingerprint: 'old', files: [{ path, kind: 'mcp', detail: 'old endpoint' }] });
+    await shown('workspace-trust-files', 'old endpoint');
+    await click('workspace-trust-accept');
+    await shown('workspace-trust-error', 'The configuration changed.');
+    await click('workspace-trust-accept');
+    await gone('workspace-trust');
+    await visible(`${id('composer-input')}:enabled`);
   });
   await test('skill pick cancellation, preview, conflict and scoped import', 'skills', async () => {
     await click('skills-import'); await shown('skills-import-summary', 'release-notes'); await shown('skills-import-summary', '3');
@@ -86,6 +204,31 @@ try {
     await click('skills-create-save'); await gone('skills-create-form'); await visible(id('skill-row-zzz-new-skill'));
     assert.equal(await value('skills-search'), ''); assert.equal(await page.evaluate(() => document.activeElement.dataset.testid), 'skill-row-zzz-new-skill');
   }, 'en', 'bulk=1');
+  await test('MCP entry and refresh load the catalog once and keep installation locked until the reply', 'mcp', async () => {
+    const before = (await frames('mcp', 'refresh')).length;
+    await emit('catalog/state', { entries: [] }); await gone('catalog-row-github');
+    await click('tools-tab-skills'); await click('tools-tab-mcp'); await visible(`${id('catalog-install-github')}:enabled`);
+    assert.equal((await frames('mcp', 'refresh')).length, before + 1);
+    await page.evaluate(() => {
+      const bridge = window.chrome.webview, deliver = bridge.postMessage.bind(bridge);
+      bridge.postMessage = frame => {
+        if (frame.type !== 'mcp/command' || frame.payload.action !== 'refresh') return deliver(frame);
+        bridge.postMessage = deliver;
+        window.rejectRefresh = () => window.pompMockHost.emit({ type: 'mcp/reply', payload: { requestId: frame.payload.requestId, ok: false, error: 'Fixture refresh failed' } });
+      };
+    });
+    await click('mcp-refresh'); await visible(`${id('mcp-refresh')}:disabled`);
+    assert.equal(await page.$eval(id('catalog-install-github'), b => b.disabled), true);
+    await page.evaluate(() => window.rejectRefresh()); await shown('mcp-view', 'Fixture refresh failed');
+    await emit('catalog/state', { entries: [] }); await gone('catalog-row-github');
+    await click('mcp-refresh'); await visible(`${id('catalog-install-github')}:enabled`);
+    assert.equal((await frames('mcp', 'refresh')).length, before + 2);
+    assert.deepEqual(await frames('catalog', 'refresh'), []);
+    assert.doesNotMatch(await page.$eval(id('mcp-view'), el => el.innerText), /Fixture refresh failed/);
+    await click('catalog-install-github'); await fill('catalog-input-token', 'fixture'); await click('catalog-install-run');
+    await gone('catalog-install'); await visible(scoped('mcp-edit-github', 'user')); assert.equal(await page.$(id('catalog-install-github')), null);
+    assert.deepEqual((await frames('catalog', 'install')).map(p => [p.id, p.scope]), [['github', 'user']]);
+  });
   await test('MCP transport editor, masks, scope collisions, test, toggle, delete and restart', 'mcp', async () => {
     const name = 'audit-server', args = ['--fixture', '', 'two\nlines', ' spaced '];
     await click('mcp-add'); await fill('mcp-name', 'bad/name'); await click('mcp-save'); await shown('mcp-validation', 'single spaces');

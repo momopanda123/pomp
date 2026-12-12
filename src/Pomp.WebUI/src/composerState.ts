@@ -1,5 +1,6 @@
 import { insertMention, removeDraftRanges, type PendingReference, type ReferenceDraft } from './referenceDraft';
-import type { WorkspaceFile, WorkspaceFilesPayload } from './protocol';
+import type { DraftRequestFile, RequestFile, WorkspaceFile, WorkspaceFilesPayload } from './protocol';
+import type { PartnerMention } from './inlineFileReferences';
 
 export const MENTION_LIMIT = 30;
 
@@ -24,7 +25,7 @@ export interface ComposerState extends ReferenceDraft {
   /** A rejected send returns after the native edit finishes, without replacing its preedit or selection. */
   pendingRecovery?: readonly string[];
   attachments: (WorkspaceFile & { inlineOnly?: true })[];
-  requestFiles?: WorkspaceFile[];
+  requestFiles?: DraftRequestFile[];
   fileError?: string;
   pickerRequestId?: string;
   composing: boolean;
@@ -100,14 +101,23 @@ export function applyReferenceEdit(state: ComposerState, edit: ReferenceDraft): 
   return next;
 }
 
-/** A refused send returns its targets without dropping a newer draft's file scope. */
-export function restoreRequestFiles(state: ComposerState, incoming?: readonly WorkspaceFile[]): ComposerState {
+/** A descriptor and the logical project or solution it describes are distinct targets. */
+export function requestFileIdentity(file: DraftRequestFile): string {
+  return `${file.kind ?? ''}:${fileIdentity(file.fullPath)}`;
+}
+
+export function requestFileFromPayload(file: RequestFile): DraftRequestFile {
+  return { ...file, fullPath: file.path };
+}
+
+/** A refused send returns its targets without dropping a newer draft's scope. */
+export function restoreRequestFiles(state: ComposerState, incoming?: readonly DraftRequestFile[]): ComposerState {
   if (!incoming?.length) return state;
   if (!state.requestFiles?.length) return { ...state, requestFiles: [...incoming] };
   const requestFiles = [...state.requestFiles];
-  const seen = new Set(requestFiles.map(file => fileIdentity(file.fullPath)));
+  const seen = new Set(requestFiles.map(requestFileIdentity));
   for (const file of incoming) {
-    const id = fileIdentity(file.fullPath);
+    const id = requestFileIdentity(file);
     if (!seen.has(id)) { seen.add(id); requestFiles.push(file); }
   }
   return { ...state, requestFiles };
@@ -146,16 +156,16 @@ export function receiveFiles(state: ComposerState, payload: WorkspaceFilesPayloa
   };
 }
 
-/** The `@query` becomes the file's chip. Like a pasted file it is in the basket for as long as a chip of it is in the text. */
-export function selectMention(state: ComposerState, file: WorkspaceFile): ComposerState {
+/** Only file mentions join the basket. Partner mentions belong to the sentence, not the recipient picker. */
+export function selectMention(state: ComposerState, item: WorkspaceFile | PartnerMention): ComposerState {
   const range = state.mention;
   if (!range) return state;
-  const spacer = state.text.slice(range.end).startsWith(' ') ? '' : ' ';
+  const chip = 'path' in item ? { file: item, mention: mentionSelectionToken(item) } : { partner: item };
   return {
-    ...applyReferenceEdit(state, insertMention(state, range, file, mentionSelectionToken(file), spacer)),
+    ...applyReferenceEdit(state, insertMention(state, range, chip)),
     mention: null,
     dismissedMention: undefined,
-    fileError: undefined,
+    fileError: 'path' in item ? undefined : state.fileError,
   };
 }
 

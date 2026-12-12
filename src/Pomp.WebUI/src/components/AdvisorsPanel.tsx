@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { ADVISOR_TOOLS, DEFAULT_ADVISOR, advisorCount, advisorSlug, splitAdvisorModel, validAdvisorDocument, type AdvisorsController } from '../advisors';
+import { ADVISOR_TOOLS, advisorSlug, splitAdvisorModel, validAdvisorDocument, type AdvisorsController } from '../advisors';
 import { useT, type Translate } from '../i18n';
 import { onMessage, type AdvisorDocument, type AdvisorEntry, type AdvisorNote, type AdvisorScope, type AdvisorsReplyPayload, type AdvisorsStatePayload } from '../protocol';
 import { formatCount } from '../format';
@@ -41,7 +41,13 @@ function shortPath(path: string, root: string | undefined): string {
   return normal.replace(/^(?:[A-Za-z]:\/Users\/[^/]+|\/home\/[^/]+|\/Users\/[^/]+)(?=\/)/i, '~');
 }
 const optionalNumber = (value: string): number | undefined => value === '' ? undefined : Number(value);
-const DEFAULT_NAME = DEFAULT_ADVISOR;
+function presetTitle(name: string, t: Translate): string {
+  switch (name) {
+    case 'Code Review': return t('advisors.codeReview');
+    case 'Test Coverage': return t('advisors.testCoverage');
+    default: return name;
+  }
+}
 /** When a note came: the time, with the date when it was not today. */
 function noteTime(at: string | undefined): { label: string; title: string } {
   const time = at ? new Date(at) : undefined;
@@ -49,9 +55,6 @@ function noteTime(at: string | undefined): { label: string; title: string } {
   const clock = time.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
   return { label: time.toDateString() === new Date().toDateString() ? clock : `${time.toLocaleDateString(undefined, { month: 'numeric', day: 'numeric' })} ${clock}`, title: time.toLocaleString() };
 }
-/** Like the engine's own editor, a lone plain "default" entry is the built-in advisor itself, so it is saved as no entry at all. */
-const plainDefault = (entry: AdvisorEntry): boolean => entry.name === DEFAULT_NAME && entry.enabled !== false && !entry.model && (entry.reviewMode ?? 'turn') === 'turn'
-  && (entry.reviewInterval ?? 1) === 1 && !entry.syncBacklog && entry.tools === undefined && !entry.instructions && entry.maxNotesPerUpdate === undefined;
 type RunningAdvisor = AdvisorsStatePayload['advisors'][number];
 const known = (value: number | null | undefined): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 /** Context use and spend, as the engine's advisor status reports them. */
@@ -77,9 +80,7 @@ export function AdvisorsPanel({ controller, setup, connected, selected, inert, r
   const [sharedInstructions, setSharedInstructions] = useState(''); const [sharedNotes, setSharedNotes] = useState('');
   const [warnings, setWarnings] = useState<string[]>([]); const [error, setError] = useState(''); const [conflict, setConflict] = useState(false);
   const [notApplied, setNotApplied] = useState<Partial<Record<AdvisorScope, boolean>>>({});
-  // keepDefault: a new advisor added while the built-in advisor runs (no advisor defined) is saved next to it as a "default" entry, so adding never
-  // removes the built-in advisor without a trace; deleting that row is how it goes.
-  const [editor, setEditor] = useState<{ index: number; entry: AdvisorEntry; keepDefault?: boolean } | null>(null);
+  const [editor, setEditor] = useState<{ index: number; entry: AdvisorEntry } | null>(null);
   const [deleting, setDeleting] = useState<number | null>(null);
   const [query, setQuery] = useState(''); const [runningQuery, setRunningQuery] = useState('');
   // A row's history: the notes that advisor gave in this conversation, newest first, under the table.
@@ -131,7 +132,6 @@ export function AdvisorsPanel({ controller, setup, connected, selected, inert, r
   };
   const save = async (advisors: AdvisorEntry[]) => {
     if (!canSave || !loaded) return;
-    if (advisors.length === 1 && plainDefault(advisors[0]!)) advisors = [];
     const next: AdvisorDocument = { advisors, ...(sharedInstructions ? { instructions: sharedInstructions } : {}), ...(sharedNotes !== '' ? { maxNotesPerUpdate: optionalNumber(sharedNotes) } : {}) };
     if (!validAdvisorDocument(next)) { setError(t('advisors.invalid')); return; }
     const current = version.current; setError(''); setConflict(false);
@@ -188,23 +188,30 @@ export function AdvisorsPanel({ controller, setup, connected, selected, inert, r
 
   // Every defined advisor, with what the engine reports for it in this conversation: on (its switch) when the conversation runs it.
   const running = new Map((state?.advisors ?? []).map(advisor => [advisor.name, advisor]));
-  const conversationRows: (RunningAdvisor & { on: boolean })[] = (state?.implicitDefault ? [{ name: DEFAULT_NAME, model: undefined }] : state?.roster ?? []).map(entry => {
+  const conversationRows = (state?.roster ?? []).map((entry, index) => {
     const live = running.get(entry.name);
     const status = state?.enabled ? live?.status ?? 'paused' : 'off';
-    return { ...live, name: entry.name, model: live?.model ?? entry.model, status, on: state?.enabled === true && status !== 'paused' && status !== 'off' };
+    const title = entry.scope === 'bundled' ? presetTitle(entry.name, t) : entry.name;
+    const advisor = { ...live, name: entry.name, model: live?.model ?? entry.model, status, on: state?.enabled === true && status !== 'paused' && status !== 'off' };
+    return { advisor, index, title };
   });
-  const runningShown = conversationRows.map((advisor, index) => ({ advisor, index })).filter(({ advisor }) => matches(runningQuery, advisor.name, advisor.model))
-    .sort((a, b) => byName(a.advisor.name, b.advisor.name));
+  const runningShown = conversationRows.filter(({ advisor, title }) => matches(runningQuery, title, advisor.name, advisor.model))
+    .sort((a, b) => byName(a.title, b.title));
   const notesShown = (notes ?? []).map((note, index) => ({ note, index })).filter(({ note }) => note.advisor === historyFor && matches(noteQuery, note.note, note.severity)).reverse();
   const notesPaged = usePaged(notesShown, `${historyFor}:${noteQuery}`, ADVISOR_PAGE);
   const toggleNote = (index: number) => setOpenNotes(previous => { const next = new Set(previous); if (next.has(index)) next.delete(index); else next.add(index); return next; });
   const transcriptOpen = (name: string) => state?.enabled === true && running.get(name)?.status === 'active';
   const runningPaged = usePaged(runningShown, runningQuery, ADVISOR_PAGE);
-  const rosterShown = (document?.advisors ?? []).map((advisor, index) => ({ advisor, index })).filter(({ advisor }) => matches(query, advisor.name, advisor.model, advisor.instructions))
-    .sort((a, b) => byName(a.advisor.name, b.advisor.name));
+  // Presets are virtual rows. Only a deliberate edit writes a copy to the selected file.
+  const roster = (document?.advisors ?? []).map((advisor, index) => ({ advisor, index, title: advisor.name }));
+  for (const row of state?.roster ?? []) {
+    if (row.scope === 'bundled' && !document?.advisors.some(entry => advisorSlug(entry.name) === advisorSlug(row.name))) {
+      roster.push({ advisor: row.definition, index: -1, title: presetTitle(row.name, t) });
+    }
+  }
+  const rosterShown = roster.filter(({ advisor, title }) => matches(query, title, advisor.name, advisor.model, advisor.instructions))
+    .sort((a, b) => byName(a.title, b.title));
   const rosterPaged = usePaged(rosterShown, `${scope}:${query}`, ADVISOR_PAGE);
-  const showDefault = !!state?.implicitDefault && !document?.advisors.length;
-  const defaultModel = state?.advisors.find(item => item.name === DEFAULT_NAME)?.model;
   const status = state?.status === 'active' ? t('advisors.status.active', { count: state.advisors.filter(item => item.status === 'active' || item.status === 'running').length })
     : runningStatus(state?.status ?? 'unknown');
   const files = state?.files.map((file, index) => ({ ...file, index })).filter(file => file.scope === scope) ?? [];
@@ -218,15 +225,15 @@ export function AdvisorsPanel({ controller, setup, connected, selected, inert, r
       {conversationRows.length > ADVISOR_PAGE && <Toolbar><SearchBox value={runningQuery} onChange={setRunningQuery} testId="advisors-running-search" /></Toolbar>}
       <div className="advisor-table-wrap"><DataTable className="advisor-table advisor-running" label={t('advisors.conversation')} columns="minmax(88px, 1fr) minmax(0, 120px) auto" empty={!runningShown.length} emptyRows={1}
         head={[t('advisors.title'), t('advisors.model'), '']}>
-        {runningPaged.slice.map(({ advisor, index }) => {
-          const usage = usageText(advisor); const title = advisor.name;
+        {runningPaged.slice.map(({ advisor, index, title }) => {
+          const usage = usageText(advisor);
           return <Row key={`${advisor.name}:${index}`} testId={`advisor-running-${index}`} selected={historyFor === advisor.name}>
             <Cell><strong>{revealControls(title)}</strong>
               {advisor.on && (advisor.status === 'no-model' || advisor.status === 'unknown') && <Badge tone={statusTone(advisor.status)} testId={`advisor-state-${index}`}>{runningStatus(advisor.status)}</Badge>}
               {usage.label && <span className="advisor-sub ui-muted" title={usage.title} data-testid={`advisor-usage-${index}`}>{usage.label}</span>}</Cell>
             <Cell><AdvisorModel value={advisor.model} setup={setup} /></Cell>
             <Actions>
-              <IconButton icon="log" label={t('advisors.historyOf', { name: title })} testId={`advisor-history-${index}`} disabled={locked}
+              <IconButton icon="log" label={t('advisors.historyOf', { name: title })} testId={`advisor-history-${index}`} pressed={historyFor === advisor.name} disabled={locked}
                 onClick={() => { if (historyFor === advisor.name) closeHistory(); else void loadHistory(advisor.name); }} />
               <Switch label={t('advisors.useOf', { name: title })} showLabel={false} testId={`advisor-use-${index}`} checked={advisor.on} disabled={locked} onChange={next => { void select(advisor.name, next); }} />
             </Actions>
@@ -237,7 +244,7 @@ export function AdvisorsPanel({ controller, setup, connected, selected, inert, r
       {(state?.rosterHidden ?? 0) > 0 && <p className="ui-note ui-muted" role="status" data-testid="advisors-hidden">{t('advisors.hidden', { count: state!.rosterHidden! })}</p>}
       {historyFor !== null && <div className="advisor-history" data-testid="advisors-history">
         <Toolbar>
-          <strong className="advisor-history-name" data-testid="advisors-history-name">{revealControls(historyFor)}</strong>
+          <strong className="advisor-history-name" data-testid="advisors-history-name">{revealControls(conversationRows.find(row => row.advisor.name === historyFor)?.title ?? historyFor)}</strong>
           <SearchBox value={noteQuery} onChange={setNoteQuery} testId="advisors-notes-search" />
           <IconButton icon="restart" label={t('tools.refresh')} testId="advisors-history-reload" disabled={locked} onClick={() => { void loadHistory(historyFor); }} />
           <IconButton icon="external" label={t('advisors.openTranscript')} testId="advisors-history-transcript" disabled={locked || !transcriptOpen(historyFor)} onClick={() => { void openTranscript(historyFor); }} />
@@ -257,9 +264,9 @@ export function AdvisorsPanel({ controller, setup, connected, selected, inert, r
         <Pager paged={notesPaged} testId="advisors-notes-pager" />
       </div>}
     </ViewSection>
-    <ViewSection sectionKey="advisors-roster" title={t('advisors.title')} status={advisorCount(state)} bodyClassName="ui-flush"
+    <ViewSection sectionKey="advisors-roster" title={t('advisors.settings')} status={roster.length} bodyClassName="ui-flush"
       actions={<>
-        <button type="button" className="btn small" data-testid="advisor-new" disabled={!canSave || !!editor || deleting !== null} onClick={() => { setError(''); setEditor({ index: -1, entry: { name: '' }, keepDefault: state?.implicitDefault === true && !document?.advisors.length }); }}><Icon name="plus" size={12} />{t('advisors.new')}</button>
+        <button type="button" className="btn small" data-testid="advisor-new" disabled={!canSave || !!editor || deleting !== null} onClick={() => { setError(''); setEditor({ index: -1, entry: { name: '' } }); }}><Icon name="plus" size={12} />{t('advisors.new')}</button>
         <SectionRefresh testId="advisors-reload" disabled={locked} onClick={() => { void reload(); }} />
       </>}>
       {state?.supported === false && <p className="ui-note" role="alert">{t('advisors.unsupported')}</p>}
@@ -269,27 +276,27 @@ export function AdvisorsPanel({ controller, setup, connected, selected, inert, r
       <Toolbar><Segmented<AdvisorScope> label={t('advisors.scope')} testId="advisors-scope" value={scope} disabled={locked || dirty || !!editor || deleting !== null} onChange={changeScope}
         options={[{ id: 'project', label: t('advisors.scope.project'), testId: 'advisors-scope-project' }, { id: 'user', label: t('advisors.scope.user'), testId: 'advisors-scope-user' }]} />
         <SearchBox value={query} onChange={setQuery} testId="advisors-search" disabled={!!editor} /></Toolbar>
-      {editor && document ? <AdvisorForm key={`${scope}:${editor.index}`} entry={editor.entry} names={[...document.advisors.filter((_, index) => index !== editor.index).map(item => item.name), ...(editor.keepDefault ? [DEFAULT_NAME] : [])]} setup={setup} disabled={locked} canSave={canSave} onCancel={() => setEditor(null)} onSave={entry => {
-        const advisors = document.advisors.slice(); if (editor.index >= 0) advisors[editor.index] = entry; else advisors.push(...(editor.keepDefault ? [{ name: DEFAULT_NAME }, entry] : [entry])); void save(advisors);
+      {editor && document ? <AdvisorForm key={`${scope}:${editor.index}`} entry={editor.entry} names={document.advisors.filter((_, index) => index !== editor.index).map(item => item.name)} setup={setup} disabled={locked} canSave={canSave} onCancel={() => setEditor(null)} onSave={entry => {
+        const advisors = document.advisors.slice(); if (editor.index >= 0) advisors[editor.index] = entry; else advisors.push(entry); void save(advisors);
       }} /> : <><div className="advisor-table-wrap"><DataTable className="advisor-table advisor-roster" testId="advisors-roster" label={t('advisors.title')} columns="minmax(88px, 1fr) minmax(0, 120px) 88px 56px"
-        empty={!rosterShown.length && !showDefault} head={[t('advisors.name'), <span className="advisor-col">{t('advisors.model')}</span>, <span className="advisor-col">{t('advisors.mode')}</span>, '']}>
-        {showDefault && <Row testId="advisor-default">
-          <Cell><strong>{DEFAULT_ADVISOR}</strong><span className="advisor-sub"><AdvisorModel value={defaultModel} setup={setup} /><span className="ui-muted">{t('advisors.mode.turn')}</span></span></Cell>
-          <Cell className="advisor-col"><AdvisorModel value={defaultModel} setup={setup} /></Cell>
-          <Cell className="advisor-col ui-muted">{t('advisors.mode.turn')}</Cell>
-          <Actions>
-            <IconButton icon="edit" label={t('agents.edit')} testId="advisor-default-edit" disabled={busyRow || !canSave} onClick={() => { setError(''); setEditor({ index: -1, entry: { name: DEFAULT_NAME } }); }} />
-          </Actions>
-        </Row>}
-        {rosterPaged.slice.map(({ advisor, index }) => <Row key={index} testId={`advisor-card-${index}`} selected={deleting === index}>
-          <Cell title={advisor.instructions}><strong>{revealControls(advisor.name)}</strong>{advisor.enabled === false && <Badge tone="warn" testId={`advisor-paused-${index}`}>{t('advisors.status.paused')}</Badge>}<span className="advisor-sub"><AdvisorModel value={advisor.model} setup={setup} /><span className="ui-muted">{modeLabel(advisor)}</span></span></Cell>
-          <Cell className="advisor-col"><AdvisorModel value={advisor.model} setup={setup} /></Cell>
-          <Cell className="advisor-col ui-muted" title={modeTitle(advisor)}>{modeLabel(advisor)}</Cell>
-          <Actions>
-            <IconButton icon="edit" label={t('agents.edit')} testId={`advisor-edit-${index}`} disabled={busyRow} onClick={() => { setError(''); setEditor({ index, entry: { ...advisor, tools: advisor.tools?.slice() } }); }} />
-            <IconButton icon="trash" tone="danger" label={t('agents.delete')} testId={`advisor-delete-${index}`} disabled={busyRow} onClick={() => setDeleting(index)} />
-          </Actions>
-        </Row>)}
+        empty={!rosterShown.length} head={[t('advisors.name'), <span className="advisor-col">{t('advisors.model')}</span>, <span className="advisor-col">{t('advisors.mode')}</span>, '']}>
+        {rosterPaged.slice.map(({ advisor, index, title }) => {
+          const bundled = index < 0;
+          const key = bundled ? `preset-${advisorSlug(advisor.name)}` : String(index);
+          const editLabel = bundled ? t('advisors.customize', { scope: t(scope === 'project' ? 'advisors.scope.project' : 'advisors.scope.user') }) : t('agents.edit');
+          return <Row key={key} testId={`advisor-card-${key}`} selected={deleting === index}>
+            <Cell><strong>{revealControls(title)}</strong>
+              {bundled ? <Badge>{t('advisors.bundled')}</Badge> : advisor.enabled === false && <Badge tone="warn" testId={`advisor-paused-${index}`}>{t('advisors.status.paused')}</Badge>}
+              <span className="advisor-sub"><AdvisorModel value={advisor.model} setup={setup} /><span className="ui-muted">{modeLabel(advisor)}</span></span>
+            </Cell>
+            <Cell className="advisor-col"><AdvisorModel value={advisor.model} setup={setup} /></Cell>
+            <Cell className="advisor-col ui-muted" title={modeTitle(advisor)}>{modeLabel(advisor)}</Cell>
+            <Actions>
+              <IconButton icon="edit" label={editLabel} testId={`advisor-edit-${key}`} disabled={busyRow || !canSave} onClick={() => { setError(''); setEditor({ index, entry: advisor }); }} />
+              {!bundled && <IconButton icon="trash" tone="danger" label={t('agents.delete')} testId={`advisor-delete-${index}`} disabled={busyRow} onClick={() => setDeleting(index)} />}
+            </Actions>
+          </Row>;
+        })}
       </DataTable></div>
       <Pager paged={rosterPaged} testId="advisors-roster-pager" /></>}
       {deleting !== null && document?.advisors[deleting] && <div className="ui-card-foot advisor-confirm" role="group" data-testid="advisor-delete-confirm" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); refocus(`advisor-delete-${deleting}`); setDeleting(null); } }}>
@@ -329,7 +336,9 @@ function AdvisorForm({ entry, names, setup, disabled, canSave, onCancel, onSave 
   const [backlog, setBacklog] = useState(entry.syncBacklog ?? ''); const [toolsMode, setToolsMode] = useState<'default' | 'none' | 'custom'>(entry.tools === undefined ? 'default' : entry.tools.length ? 'custom' : 'none');
   const [tools, setTools] = useState<string[]>(entry.tools ?? ['read', 'grep', 'glob', 'recall']); const [instructions, setInstructions] = useState(entry.instructions ?? ''); const [notes, setNotes] = useState(String(entry.maxNotesPerUpdate ?? ''));
   const invalidName = !name.trim() || name.trim().length > 64; const duplicate = clash !== undefined;
-  const draft: AdvisorEntry = { name: name.trim(), enabled: !paused, reviewMode: mode, reviewInterval: Number(interval), ...(selector ? { model: `${selector}${level ? `:${level}` : ''}` } : {}), ...(backlog ? { syncBacklog: backlog as AdvisorEntry['syncBacklog'] } : {}), ...(toolsMode === 'none' ? { tools: [] } : toolsMode === 'custom' ? { tools } : {}), ...(instructions ? { instructions } : {}), ...(notes !== '' ? { maxNotesPerUpdate: optionalNumber(notes) } : {}) };
+  const draft: AdvisorEntry = { name: name.trim(), enabled: !paused, reviewMode: mode, reviewInterval: Number(interval),
+    ...(entry.scope ? { scope: entry.scope } : {}), ...(entry.includeReasoning !== undefined ? { includeReasoning: entry.includeReasoning } : {}),
+    ...(selector ? { model: `${selector}${level ? `:${level}` : ''}` } : {}), ...(backlog ? { syncBacklog: backlog as AdvisorEntry['syncBacklog'] } : {}), ...(toolsMode === 'none' ? { tools: [] } : toolsMode === 'custom' ? { tools } : {}), ...(instructions ? { instructions } : {}), ...(notes !== '' ? { maxNotesPerUpdate: optionalNumber(notes) } : {}) };
   const valid = !duplicate && validAdvisorDocument({ advisors: [draft] });
   const labelId = useId();
   return <form className="advisor-form ui-form" data-testid="advisor-form" onSubmit={event => { event.preventDefault(); if (!disabled && canSave && valid) onSave(draft); }} onKeyDown={event => {

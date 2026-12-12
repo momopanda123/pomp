@@ -41,10 +41,19 @@ namespace Pomp.VisualStudio.Commands
 
         internal static void Copy(CodeReference reference)
         {
+            var metadata = Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(reference, ClipboardJson)));
+            CopyReference(reference.Text, "data-pomp-code-ref=\"" + metadata + "\"");
+        }
+
+        // Paste reads the paths only from the visible text. Do not place real files on the clipboard.
+        internal static void CopyPaths(string[] paths) => CopyReference(string.Join("\r\n", paths), "data-pomp-paths=\"1\"");
+
+        private static void CopyReference(string text, string attribute)
+        {
             ThreadHelper.ThrowIfNotOnUIThread();
             var data = new DataObject();
-            data.SetData(DataFormats.UnicodeText, reference.Text);
-            using var html = new MemoryStream(ClipboardHtml(reference), writable: false);
+            data.SetData(DataFormats.UnicodeText, text);
+            using var html = new MemoryStream(ClipboardHtml(text, attribute), writable: false);
             data.SetData(DataFormats.Html, html, autoConvert: false);
             Clipboard.SetDataObject(data, copy: true); // Flush both formats while their data is still available.
         }
@@ -61,11 +70,10 @@ namespace Pomp.VisualStudio.Commands
         private const string Before = "<html><body><!--StartFragment-->";
         private const string After = "<!--EndFragment--></body></html>";
 
-        private static byte[] ClipboardHtml(CodeReference reference)
+        private static byte[] ClipboardHtml(string text, string attribute)
         {
             var utf8 = Encoding.UTF8;
-            var metadata = Convert.ToBase64String(utf8.GetBytes(JsonConvert.SerializeObject(reference, ClipboardJson)));
-            var fragment = "<span data-pomp-code-ref=\"" + metadata + "\" style=\"white-space: pre-wrap\">" + WebUtility.HtmlEncode(reference.Text) + "</span>";
+            var fragment = "<span " + attribute + " style=\"white-space: pre-wrap\">" + WebUtility.HtmlEncode(text) + "</span>";
             // Header and surrounding HTML are ASCII. CF_HTML offsets count UTF-8 bytes from the start of the header,
             // not UTF-16 characters. The terminating NUL is not part of the HTML.
             int start = HeaderBytes + Before.Length, end = start + utf8.GetByteCount(fragment), htmlEnd = end + After.Length;

@@ -78,6 +78,41 @@ namespace Pomp.Hosting
         bool ExtendedContext { get; }
     }
 
+    /// <summary>Applied options for explicit, per-conversation reasoning mode changes.</summary>
+    public interface IPompModeSettings
+    {
+        PompModePolicy ModePolicy { get; }
+    }
+
+    public sealed class PompModePolicy
+    {
+        public const int MaxDurationMinutes = 24 * 60;
+        public static readonly PompModePolicy Default = new PompModePolicy();
+
+        public PompModePolicy(bool defaultPersistent = false, int maxMinutes = MaxDurationMinutes, int tokenLimit = 0,
+            bool confirm = true, bool notify = true, bool inherit = false)
+        {
+            DefaultPersistent = defaultPersistent;
+            MaxMinutes = Math.Max(1, Math.Min(MaxDurationMinutes, maxMinutes));
+            TokenLimit = Math.Max(0, tokenLimit);
+            Confirm = confirm;
+            Notify = notify;
+            Inherit = inherit;
+        }
+
+        public bool DefaultPersistent { get; }
+        public int MaxMinutes { get; }
+        public int TokenLimit { get; }
+        public bool Confirm { get; }
+        public bool Notify { get; }
+        public bool Inherit { get; }
+    }
+
+    public interface IPompModeNotifications
+    {
+        Task NotifyModeEndedAsync(string message, CancellationToken cancellationToken);
+    }
+
     /// <summary>Settings that carry the chat page's keyboard shortcuts (Tools > Options > Pomp > Shortcuts); a host without them gets the defaults.</summary>
     public interface IUiShortcutSettings
     {

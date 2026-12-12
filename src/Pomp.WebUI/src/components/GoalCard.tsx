@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useContext, useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { ModeContext } from '../modeContext';
 import { newId } from '../format';
 import { useT } from '../i18n';
 import { MAX_GOAL_CHARS } from '../limits';
@@ -14,7 +15,7 @@ export interface GoalCardState { key: number; text: string; tokenBudget?: number
 /**
  * The confirmation of a goal run (typed `/goal`, or asked for by the model): the goal text and an optional token budget, start or cancel.
  * A goal run can make bounded follow-up model requests, so nothing starts before the answer. The card sits at the end of the
- * conversation like other requests (Enter starts, Esc cancels); the host starts the workflow after confirmation.
+ * conversation like other requests (Enter starts, Esc cancels); the host sends the goal after confirmation.
  */
 export function GoalCard({ card, root, sessionId, busy, onClose }: { card: GoalCardState; root: string; sessionId: string; busy: boolean; onClose: () => void }) {
   const t = useT();
@@ -37,7 +38,9 @@ export function GoalCard({ card, root, sessionId, busy, onClose }: { card: GoalC
     return () => window.clearTimeout(timer);
   }, [pending, t]);
 
-  const locked = !armed || pending || busy;
+  const modes = useContext(ModeContext);
+  const persistent = modes?.info?.mode === 'persistent';
+  const locked = !armed || pending || busy || persistent || modes?.pending;
   const start = (): void => {
     if (locked) return;
     const goal = text.trim();
@@ -88,7 +91,7 @@ export function GoalCard({ card, root, sessionId, busy, onClose }: { card: GoalC
       <label className="note"><span>{t('goal.budget')}</span>
         <input className="field" type="text" inputMode="numeric" autoComplete="off" spellCheck={false} data-testid="goal-budget" value={budget} onChange={event => { setBudget(event.target.value); setError(''); }} onKeyDown={onField} />
       </label>
-      <div className="dialog-message">{t('goal.question')}</div>
+      <div className="dialog-message">{t(persistent ? 'mode.goal' : 'goal.question')}</div>
     </RequestCard>
   );
 }

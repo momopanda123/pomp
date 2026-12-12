@@ -61,9 +61,6 @@ namespace Pomp.VisualStudio.Adapters
             }
         }
 
-        /// <summary>The repository of the current workspace, or null outside git (read-only callers such as the editor change source).</summary>
-        internal Task<GitRepository?> OpenRepositoryAsync(CancellationToken cancellationToken) => OpenAsync(cancellationToken);
-
         private async Task<GitRepository?> OpenAsync(CancellationToken cancellationToken)
         {
             // This is the host environment's shared resolver, not an independently inferred solution directory.

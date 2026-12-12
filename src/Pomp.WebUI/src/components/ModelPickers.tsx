@@ -1,4 +1,5 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
+import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
+import { ModeContext, ultraHint } from '../modeContext';
 import { useRemainingQuota, useUsageNow } from '../hooks';
 import { focusControlOrInput } from '../composerControls';
 import { useT } from '../i18n';
@@ -39,8 +40,8 @@ interface PickerItem {
   testId?: string;
   /** A picture before the label (the send-target list's role and team pictures). */
   icon?: ReactNode;
-  /** The row of where the user already is (the send-target list's own conversation): tinted; choosing it means "stay here". */
-  own?: boolean;
+  /** Keep the first option available to clear the choice, even while filtering. */
+  reset?: boolean;
 }
 
 interface PopoverProps {
@@ -81,9 +82,10 @@ export function PickerPopover({ placement, anchorRef, id, testId, label, items, 
   const [picked, setPicked] = useState<number | null>(null);
 
   const count = items.length;
-  const ownIndex = items.findIndex((item) => item.own);
-  const currentIndex = items.findIndex((item) => item.current);
-  const defaultIndex = search?.value ? 0 : Math.max(0, currentIndex >= 0 ? currentIndex : ownIndex);
+  const hasReset = items[0]?.reset === true;
+  // Enter after typing chooses the first match, never an implicit reset (even with no matches).
+  const firstMatch = hasReset ? (count > 1 ? 1 : -1) : 0;
+  const defaultIndex = search?.value ? firstMatch : Math.max(0, items.findIndex(item => item.current));
   const activeIndex = count === 0 ? -1 : Math.min(picked ?? defaultIndex, count - 1);
   const activeId = activeIndex >= 0 ? optionId(id, activeIndex) : undefined;
 
@@ -167,7 +169,7 @@ export function PickerPopover({ placement, anchorRef, id, testId, label, items, 
         go(activeIndex - PAGE_STEP);
         break;
       case 'Home':
-        if (target === listRef.current) go(0); // in the search box Home moves the caret
+        if (target === listRef.current || (hasReset && !search?.value)) go(0);
         break;
       case 'End':
         if (target === listRef.current) go(count - 1);
@@ -231,7 +233,7 @@ export function PickerPopover({ placement, anchorRef, id, testId, label, items, 
               tabIndex={-1}
               key={item.id}
               id={optionId(id, index)}
-              className={`picker-option${index === activeIndex ? ' active' : ''}${item.disabled ? ' disabled' : ''}${item.own ? ' own' : ''}${markCurrent === 'background' && item.current ? ' current' : ''}`}
+              className={`picker-option${index === activeIndex ? ' active' : ''}${item.disabled ? ' disabled' : ''}${item.reset ? ' reset' : ''}${markCurrent === 'background' && item.current ? ' current' : ''}`}
               aria-selected={item.current === true}
               aria-disabled={item.disabled || undefined}
               data-testid={item.testId ?? 'picker-option'}
@@ -374,6 +376,14 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
   const sessionName = sessionModel?.name;
   const currentName = known ? sessionName || listedName || known.id : undefined;
   const currentLevel = session?.thinkingLevel || setup?.currentThinking || undefined;
+  const modes = useContext(ModeContext);
+  const selected = modes?.info?.mode ?? 'normal';
+  const ultra = selected === 'ultra';
+  const ultraManaged = modes?.info?.ultraManaged;
+  const ultraWorker = modes?.info?.ultraWorker;
+  const locked = ultra ? !ultraManaged : selected === 'persistent' && !modes?.info?.persistentManaged;
+  const modeDisabled = !connected || !!pendingModel || !!pendingLevel || !modes || modes.disabled;
+  const ultraAvailable = modes?.info?.ultraAvailable === true;
 
   const modelAnswer = feedback('setModel');
   const levelAnswer = feedback('setThinking');
@@ -483,7 +493,9 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
   };
 
   const chooseLevel = (item: PickerItem): void => {
-    if (item.id !== currentLevel) {
+    if (item.id === 'mode:normal' || item.id === 'mode:ultra') {
+      if (!modeDisabled) modes.change(item.id === 'mode:normal' ? 'normal' : 'ultra');
+    } else if (!locked && item.id !== currentLevel) {
       const posted = post('setThinking', (requestId) => ({ requestId, action: 'setThinking', level: item.id }));
       if (posted) setPendingLevel(item.id);
     }
@@ -520,9 +532,11 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
           <strong>{t('picker.loadFailed')}</strong>
           <ClampedText text={modelsError} />
         </span>
-        <button type="button" className="btn subtle" data-testid="picker-retry" onClick={() => requestModels(sent.models?.tag === 'refreshModels' ? 'refreshModels' : 'listModels')}>
-          {t('picker.retry')}
-        </button>
+        {sent.models?.tag !== 'refreshModels' && (
+          <button type="button" className="btn subtle" data-testid="picker-retry" onClick={() => requestModels('listModels')}>
+            {t('picker.retry')}
+          </button>
+        )}
       </div>
     ) : null;
 
@@ -565,22 +579,29 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
   // ---- the thinking list ----
   const levels = setup?.thinkingLevels;
   const levelItems = useMemo<PickerItem[]>(() => {
-    if (!levels) return [];
-    // A reasoning model shows every standard level (max included); the ones omp does not offer for it are greyed out.
-    const all = levels.length > 1 ? [...STANDARD_LEVELS.filter((level) => level !== 'auto' || levels.includes(level)), ...levels.filter((level) => !STANDARD_LEVELS.includes(level))] : levels;
-    return all.map((level) => {
+    // Special modes are not thinking levels, even if an engine lists them alongside fixed efforts.
+    const fixed = levels?.filter(level => level !== 'ultra' && level !== 'persistent') ?? [];
+    const all = fixed.length > 1 ? [...STANDARD_LEVELS.filter(level => level !== 'auto' || fixed.includes(level)), ...fixed.filter(level => !STANDARD_LEVELS.includes(level))] : fixed;
+    const items = all.map<PickerItem>((level) => {
       const shown = thinkingLabel(t, level);
-      const offered = levels.includes(level);
+      const offered = fixed.includes(level);
       return {
         id: level,
         label: shown,
-        title: offered ? level : `${level}: ${t('picker.levelUnsupported')}`,
-        current: level === currentLevel,
-        disabled: !offered,
+        title: locked ? t('mode.locked', { mode: t(`mode.${selected}`) }) : offered ? level : `${level}: ${t('picker.levelUnsupported')}`,
+        current: !locked && !ultra && level === currentLevel,
+        disabled: locked || !offered,
         hint: !offered ? t('picker.levelUnsupported') : shown.toLowerCase() === level.toLowerCase() ? undefined : level,
       };
     });
-  }, [levels, currentLevel, t]);
+    if (locked || ultra) items.unshift({ id: 'mode:normal', testId: 'mode-normal', label: t('mode.restore'), hint: currentLevel, disabled: modeDisabled });
+    if (ultraAvailable) {
+      const hint = ultraHint(t, ultraManaged, ultraWorker);
+      items.push({ id: 'mode:ultra', testId: 'mode-ultra', label: t('mode.ultra'), title: hint,
+        hint, current: ultra, disabled: modeDisabled });
+    }
+    return items;
+  }, [levels, currentLevel, t, selected, locked, modeDisabled, ultraAvailable, ultra, ultraManaged, ultraWorker]);
   let levelStatus: ReactNode = null;
   if (!levels) {
     levelStatus = levelsAnswer.error ? (
@@ -599,7 +620,7 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
         <span>{t('picker.thinkingLoading')}</span>
       </div>
     );
-  } else if (levels.length <= 1) {
+  } else if (levels.length <= 1 && !ultraAvailable && !locked && !ultra) {
     levelStatus = (
       <div className="picker-status" role="status" data-testid="picker-fixed">
         <span>{t('picker.thinkingFixed')}</span>
@@ -611,11 +632,12 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
   const shownModel = pendingModel ? pendingModel.name : currentName;
   const shownLevel = pendingLevel ?? currentLevel;
   const modelText = shownModel ?? t('status.noModel');
-  const levelText = shownLevel ? thinkingLabel(t, shownLevel) : t('picker.thinkingShort');
+  const effortText = shownLevel ? thinkingLabel(t, shownLevel) : t('picker.thinkingShort');
+  const levelText = locked ? t(`mode.${selected}`) : ultra ? (shownLevel ? `${t('mode.ultra')} · ${effortText}` : t('mode.ultra')) : effortText;
   // Attributes cannot carry markup: host text in them gets its control characters shown as markers (plainControls).
   // The model chip names the model only; the context usage has its own meter (and tooltip) above the input.
   const modelTitle = plainControls(known ? `${t('status.model')}: ${known.provider}/${known.id}` : t('status.noModel'));
-  const levelTitle = plainControls(`${t('status.thinking')}: ${shownLevel ?? '-'}`);
+  const levelTitle = plainControls(locked ? t('mode.locked', { mode: levelText }) : `${t('status.thinking')}: ${shownLevel ?? '-'}`);
   const modelListId = `${baseId}-models`;
   const levelListId = `${baseId}-levels`;
   const inline = placement === 'inline';
@@ -735,6 +757,15 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
           <div className="picker-row">
             <div className="picker picker-model">{modelChipView}</div>
             <div className="picker picker-thinking">{levelChipView}</div>
+            {modes?.info && <button type="button" className="icon-btn persistent-toggle" data-testid="persistent-toggle"
+              aria-pressed={selected === 'persistent'} aria-label={t('mode.persistent')}
+              aria-disabled={modeDisabled || (!modes.info.persistentAvailable && selected !== 'persistent')}
+              title={selected !== 'persistent' && !modes.info.persistentAvailable ? `${t('mode.persistent')} · ${t('picker.levelUnsupported')}`
+                : modeDisabled ? t('mode.busyTip') : t(selected === 'persistent' ? 'mode.disable' : 'mode.enable')}
+              onClick={() => {
+                if (modeDisabled || (!modes.info?.persistentAvailable && selected !== 'persistent')) return;
+                setOpen(null); modes.change(selected === 'persistent' ? 'normal' : 'persistent');
+              }}><Icon name="infinity" size={16} /></button>}
             <FastToggle fast={session?.fastMode} connected={connected} />
           </div>
           {modelPopover}

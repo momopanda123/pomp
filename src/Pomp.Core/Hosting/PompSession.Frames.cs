@@ -46,6 +46,9 @@ namespace Pomp.Hosting
             {
                 switch (frame.Type)
                 {
+                    case "pomp_mode":
+                        ObserveMode(frame);
+                        break;
                     case "pomp_terminal_state":
                         _interactiveTerminal.Observe(frame.Json);
                         break;
@@ -145,6 +148,9 @@ namespace Pomp.Hosting
                         HandleStrayResponse(frame);
                         break;
                     case OmpFrameTypes.ModelChanged:
+                        ClearMode(_bridge.OriginOf(frame));
+                        RequestInfoRefresh();
+                        break;
                     case OmpFrameTypes.ThinkingLevelChanged:
                     case OmpFrameTypes.SessionInfoUpdate:
                     case OmpFrameTypes.ConfigUpdate:
@@ -746,6 +752,7 @@ namespace Pomp.Hosting
                 // so the page never sees an end before its start.
                 if (!announced) turn.PendingEnd = end;
             }
+            if (status != "completed") _goalRunner.Stop(PompLanguage.Pick("응답이 중단되어 목표 실행을 중지했어요.", "Goal execution stopped because the response was interrupted."));
 
             if (!announced)
             {
@@ -862,7 +869,7 @@ namespace Pomp.Hosting
                 }
 
                 _streamingRevision++;
-                if (streaming) _chatEngineSettled = false;
+                if (streaming) { _chatEngineSettled = false; _offerPersistent = false; }
                 // The run is over: a steer it took was delivered (or taken back by SteerAsync), so Stop needs no withdrawal any more.
                 if (!streaming) _steersSent.Clear();
                 if (_info.IsStreaming == streaming)
@@ -876,7 +883,7 @@ namespace Pomp.Hosting
                 _infoJson = PompJson.Serialize(updated);
             }
 
-            _ui.Post(UiMessageTypes.SessionInfo, updated, UiDelivery.State);
+            PostSessionInfo(updated);
             PublishTabs();
             if (!streaming) ScheduleQueueDispatch();
         }
@@ -885,13 +892,14 @@ namespace Pomp.Hosting
 
         /// <summary>
         /// Applies a <c>get_state</c> payload and posts <c>session/info</c> when something changed; false when it was not applied.
-        /// With <paramref name="streamingRevision"/> (taken when the request was sent), activity flags are ignored if a prompt
-        /// admission/completion or agent_start/agent_end was handled since: that activity is newer than the reply.
+        /// With <paramref name="revision"/> (taken when the request was sent), activity flags and mode progress are ignored
+        /// independently when newer events have already been handled.
         /// <paramref name="currentLocked"/> is checked under the state lock in the same section that commits the snapshot. <paramref name="confirmSession"/> also ends an
         /// uncertain switch and, with <paramref name="acceptRecovery"/>, records this conversation as the recovered one. Never call
         /// this (or post to the page) while holding the state lock: the page's ready handler takes that lock while holding the hub's.
         /// </summary>
-        private bool ApplyState(JObject state, long? streamingRevision = null, bool acceptRecovery = false, Func<bool>? currentLocked = null, bool confirmSession = false)
+        private bool ApplyState(JObject state, (long Streaming, long Mode)? revision = null, bool acceptRecovery = false, Func<bool>? currentLocked = null,
+            bool confirmSession = false, bool newConversation = false)
         {
             lock (_stateLock) if ((!acceptRecovery && _recoveryStatus != "ready") || (currentLocked != null && !currentLocked())) return false;
             ModelInfoPayload? model = null;
@@ -967,18 +975,35 @@ namespace Pomp.Hosting
 
             SessionInfoPayload updated;
             bool modelChanged, thinkingChanged, changed, planChanged, settlementChanged;
+            PompModePayload? previousMode;
             lock (_stateLock)
             {
                 // While a switch of conversation is unconfirmed, only the switch itself (confirmSession) may change what the page shows: a
                 // background refresh sent after new_session would otherwise publish the engine's new id before the host confirmed it (or
                 // after it refused it). A bubble transition takes no other state at all.
                 if ((!acceptRecovery && (_recoveryStatus != "ready" || (_sessionSwitchUncertain && (_bubbleTransition || !confirmSession)))) || (currentLocked != null && !currentLocked())) return false;
-                var currentActivity = !streamingRevision.HasValue || streamingRevision.Value == _streamingRevision;
+                var currentActivity = !revision.HasValue || revision.Value.Streaming == _streamingRevision;
+                var currentMode = !revision.HasValue || revision.Value.Mode == _modeRevision;
+                modelChanged = _info.Model?.Provider != model?.Provider || _info.Model?.Id != model?.Id;
+                var scopeChanged = modelChanged || _info.SessionId != state.GetString("sessionId");
+                if (scopeChanged && !currentMode)
+                {
+                    // A concurrent snapshot/event changed the binding. Let a fresh read resolve it.
+                    if (_refreshRunning) _refreshQueued = true;
+                    return false;
+                }
+                previousMode = scopeChanged ? null : _info.Mode;
+                if (scopeChanged || confirmSession)
+                {
+                    _modeRevision++;
+                    _offerPersistent = newConversation && ModePolicy.DefaultPersistent && state.GetLong("messageCount") == 0;
+                    _oneShotRestore = null;
+                }
+                if (state.GetBool("isStreaming") == true || state.GetLong("messageCount") > 0) _offerPersistent = false;
                 var settled = currentActivity ? state.GetBool("isSettled") == true : _chatEngineSettled;
                 settlementChanged = settled != _chatEngineSettled;
                 _chatEngineSettled = settled;
                 if (settled) _awaitingTurnSettlement = false;
-                modelChanged = _info.Model?.Provider != model?.Provider || _info.Model?.Id != model?.Id;
                 // A live policy toggle can change the window without changing the provider or model ID.
                 // The previous /context measurement includes the old free space and compaction buffer.
                 var previousWindow = _info.Model?.ContextWindow ?? _info.ContextUsage?.ContextWindow;
@@ -1016,6 +1041,7 @@ namespace Pomp.Hosting
                     IsStreaming = currentActivity ? state.GetBool("isStreaming") ?? _info.IsStreaming : _info.IsStreaming,
                     WorkingDirectory = string.IsNullOrEmpty(_workingDirectory) ? null : _workingDirectory,
                     FastMode = fastMode,
+                    Mode = currentMode ? ReadModeLocked(state.GetObject("pompMode"), previousMode?.DurationMinutes) : previousMode,
                 };
                 // A request parked before the first launch belongs to the first confirmed conversation, not a later idle "+" in this child.
                 if (confirmSession && _pendingPrefill != null && _pendingPrefill.SessionId == null) _pendingPrefill.SessionId = updated.SessionId;
@@ -1051,7 +1077,8 @@ namespace Pomp.Hosting
                 return true;
             }
 
-            _ui.Post(UiMessageTypes.SessionInfo, updated, UiDelivery.State);
+            PostSessionInfo(updated);
+            NotifyModeEnd(previousMode, updated.Mode);
             // The engine setup shows the model and the thinking level (and re-reads the levels a model offers).
             // Provider publication reads the host state under its own publication lock. Do not invert
             // that order when recovery applies a snapshot while holding the host state lock.
@@ -1091,10 +1118,10 @@ namespace Pomp.Hosting
                 {
                     if (_bridge.State == BridgeState.Running && Volatile.Read(ref _disposed) == 0)
                     {
-                        long revision; OmpConnection? connection; CancellationToken token; string? session;
+                        (long Streaming, long Mode) revision; OmpConnection? connection; CancellationToken token; string? session;
                         lock (_stateLock)
                         {
-                            revision = _streamingRevision; connection = _epochConnection; token = _epoch.Token;
+                            revision = SnapshotRevisionLocked; connection = _epochConnection; token = _epoch.Token;
                             session = _info.SessionId;
                         }
 
@@ -1150,6 +1177,7 @@ namespace Pomp.Hosting
             IsStreaming = source.IsStreaming,
             WorkingDirectory = source.WorkingDirectory,
             FastMode = source.FastMode,
+            Mode = source.Mode,
         };
 
         /// <summary>
@@ -1218,6 +1246,7 @@ namespace Pomp.Hosting
             _interactiveTerminal.ProbeAsync(_disposeCts.Token).Forget(_logger, "terminal capability");
             DictationSettingsChanged();
             ApplyExtendedContextSetting();
+            if (ReferenceEquals(sender, _settings) && _bridge.State == BridgeState.Running) RequestInfoRefresh();
             PostHelloIfChanged();
         }
 
@@ -1275,7 +1304,6 @@ namespace Pomp.Hosting
             yield return new UiMessage(UiMessageTypes.McpState, McpView());
             yield return new UiMessage(UiMessageTypes.CatalogState, CatalogView());
             yield return new UiMessage(UiMessageTypes.RulesState, RulesView());
-            yield return new UiMessage(UiMessageTypes.WorkflowsState, WorkflowsView());
             yield return new UiMessage(UiMessageTypes.HooksState, HooksView());
             yield return ComputerStateMessage();
             yield return DictationStateMessage();
@@ -1565,7 +1593,7 @@ namespace Pomp.Hosting
         }
 
         private string? ApprovalBlock(PermissionKind kind) =>
-            WorkspaceSwitchBlock() ?? Pomp.Features.ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, kind) ?? _composerWorkflow?.CheckApproval(kind) ?? AutomationApprovalBlock();
+            WorkspaceSwitchBlock() ?? Pomp.Features.ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, kind) ?? AutomationApprovalBlock();
 
         /// <summary>omp's tool-approval prompt: ask the gate (which may answer from its rules) and reply Approve/Deny.</summary>
         private async Task HandleApprovalAsync(ExtensionUiRequestFrame request, PermissionRequest permission, Pomp.Bridge.OmpConnection? origin)

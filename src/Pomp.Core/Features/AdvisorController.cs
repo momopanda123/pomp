@@ -40,7 +40,7 @@ namespace Pomp.Features
         // Publications never take the host state lock, avoiding the UI hub's snapshot lock inversion.
         private readonly object gate = new object();
         private readonly Dictionary<string, string> selected = new Dictionary<string, string>(StringComparer.Ordinal);
-        // The advisors each conversation turned on or off for itself (session id → advisor slug → on), over the files' `enabled`.
+        // Once the user selects rows, that exact set takes precedence over file defaults for this conversation.
         private readonly Dictionary<string, Dictionary<string, bool>> choices = new Dictionary<string, Dictionary<string, bool>>(StringComparer.Ordinal);
         private readonly string? exportsDirectory;
         private AdvisorsStatePayload state = new AdvisorsStatePayload();
@@ -69,32 +69,25 @@ namespace Pomp.Features
             lock (gate) return choices.TryGetValue(session, out var map) ? JObject.FromObject(map) : new JObject();
         }
 
-        /// <summary>
-        /// The engine command that turns one advisor on or off in this conversation. Turned on while the conversation runs no advisor, only
-        /// that one starts; the conversation's advisors stop when none is left on. Without advisor files the engine's own advisor is the
-        /// conversation's only one.
-        /// </summary>
+        /// <summary>Change just one switch in the live conversation, not the defaults declared in its files.</summary>
         private JObject SelectCommand(AdvisorOperationContext context, string name, bool on, out Dictionary<string, bool> next)
         {
             var slug = Slug(name);
-            List<AdvisorRosterPayload> roster; bool enabled, implicitDefault;
+            AdvisorsStatePayload current;
             lock (gate)
             {
                 if (!Matches(context)) throw new InvalidOperationException("stale-session");
-                roster = state.Roster.ToList(); enabled = state.Enabled; implicitDefault = state.ImplicitDefault;
-                next = choices.TryGetValue(context.SessionId, out var saved) ? new Dictionary<string, bool>(saved, StringComparer.Ordinal) : new Dictionary<string, bool>(StringComparer.Ordinal);
+                current = state;
             }
-            bool nextEnabled;
-            if (implicitDefault || roster.Count == 0) nextEnabled = on;
-            else
-            {
-                if (!roster.Any(row => Slug(row.Name) == slug)) throw new InvalidOperationException("unknown-advisor");
-                next[slug] = on;
-                if (on && !enabled) foreach (var other in roster) { var key = Slug(other.Name); if (key != slug) next[key] = false; }
-                var chosen = next;
-                nextEnabled = roster.Any(row => chosen.TryGetValue(Slug(row.Name), out var value) ? value : row.Enabled);
-            }
-            return new JObject { ["action"] = "apply", ["choices"] = JObject.FromObject(next), ["enabled"] = nextEnabled };
+            next = new Dictionary<string, bool>(StringComparer.Ordinal);
+            foreach (var row in current.Roster) next[Slug(row.Name)] = false;
+            if (!next.ContainsKey(slug)) throw new InvalidOperationException("unknown-advisor");
+            // A selected advisor with no model is still switched on. Native disabled entries are reported as paused.
+            if (current.Enabled)
+                foreach (var row in current.Advisors)
+                    if (row.Status != "off" && row.Status != "paused") next[Slug(row.Name)] = true;
+            next[slug] = on;
+            return new JObject { ["action"] = "apply", ["choices"] = JObject.FromObject(next), ["enabled"] = next.ContainsValue(true) };
         }
 
         /// <summary>The notes the extension read from the conversation, checked for shape and size; they are shown to the user as data.</summary>
@@ -126,7 +119,7 @@ namespace Pomp.Features
         {
             if (exportsDirectory == null) throw new InvalidOperationException("unsupported");
             var folder = Path.GetFullPath(exportsDirectory);
-            CheckpointStore.CheckDirectPath(folder);
+            ProjectData.CheckDirectPath(folder);
             Directory.CreateDirectory(folder);
             var file = Path.Combine(folder, "advisor-" + Slug(name) + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture) + ".md");
             AtomicFile.WriteAllText(file, text);
@@ -201,7 +194,7 @@ namespace Pomp.Features
                             if (!Matches(context) || !state.Files.Any(file => string.Equals(file.Path, full, StringComparison.OrdinalIgnoreCase))) throw new InvalidOperationException("unsafe-path");
                         }
                         if (!File.Exists(full)) throw new InvalidOperationException("missing-file");
-                        Check(context, linked.Token); CheckpointStore.CheckDirectPath(full);
+                        Check(context, linked.Token); ProjectData.CheckDirectPath(full);
                         if (!await editor.OpenDocumentAsync(full, null, linked.Token).ConfigureAwait(false)) throw new InvalidOperationException("open-failed");
                         Check(context, linked.Token); reply["ok"] = true;
                     }
@@ -283,12 +276,23 @@ namespace Pomp.Features
         {
             if (result["state"] is not JObject raw) return;
             if ((string?)raw["sessionId"] != context.SessionId || raw["supported"]?.Type != JTokenType.Boolean || raw["enabled"]?.Type != JTokenType.Boolean
-                || raw["implicitDefault"]?.Type != JTokenType.Boolean || raw["status"]?.Type != JTokenType.String) throw new InvalidOperationException("invalid-result");
+                || raw["status"]?.Type != JTokenType.String) throw new InvalidOperationException("invalid-result");
             foreach (var field in new[] { "files", "advisors", "roster" }) if (raw[field] is not JArray) throw new InvalidOperationException("invalid-result");
             var next = raw.ToObject<AdvisorsStatePayload>() ?? throw new InvalidOperationException("invalid-result");
             foreach (var file in next.Files) { if (file.Scope != "project" && file.Scope != "user") throw new InvalidOperationException("invalid-result"); file.Path = DirectFile(file.Path); }
             bool BadCount(double? value) => value != null && (double.IsNaN(value.Value) || double.IsInfinity(value.Value) || value < 0);
-            if (next.Advisors.Any(a => a.Name.Length > 200 || a.Status.Length > 64 || a.Model?.Length > 200 || BadCount(a.ContextTokens) || BadCount(a.ContextWindow) || BadCount(a.Cost)) || next.Roster.Any(a => a.Name.Length > 200 || a.Model?.Length > 200 || a.Scope != "project" && a.Scope != "user")) throw new InvalidOperationException("invalid-result");
+            if (next.Advisors.Any(a => a.Name.Length > 200 || a.Status.Length > 64 || a.Model?.Length > 200 || BadCount(a.ContextTokens) || BadCount(a.ContextWindow) || BadCount(a.Cost))) throw new InvalidOperationException("invalid-result");
+            for (var i = 0; i < next.Roster.Count; i++)
+            {
+                var row = next.Roster[i];
+                if (row.Name.Length > 200 || row.Model?.Length > 200) throw new InvalidOperationException("invalid-result");
+                if (row.Scope == "bundled")
+                {
+                    if (row.Definition?.Name != row.Name || raw["roster"]![i]!["definition"] is not JObject definition) throw new InvalidOperationException("invalid-result");
+                    ValidateDocument(new JObject { ["advisors"] = new JArray(definition) });
+                }
+                else if (row.Scope != "project" && row.Scope != "user" || row.Definition != null) throw new InvalidOperationException("invalid-result");
+            }
             // The page knows exactly five states: engine words (running, no_model, disabled, …) never reach it.
             next.Status = NormalizeStatus(next.Status);
             foreach (var advisor in next.Advisors) advisor.Status = NormalizeStatus(advisor.Status);
@@ -322,7 +326,7 @@ namespace Pomp.Features
             var full = Path.GetFullPath(path);
             var name = Path.GetFileName(full);
             if (!string.Equals(name, "WATCHDOG.yml", StringComparison.OrdinalIgnoreCase) && !string.Equals(name, "WATCHDOG.yaml", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("unsafe-path");
-            CheckpointStore.CheckDirectPath(full); return full;
+            ProjectData.CheckDirectPath(full); return full;
         }
         internal static JObject ValidateCommand(JObject args)
         {
@@ -364,7 +368,18 @@ namespace Pomp.Features
                 var row = new JObject { ["name"] = name };
                 CopyText(entry, row, "model", 200, false); CopyText(entry, row, "instructions", 16000, true);
                 CopyInteger(entry, row, "reviewInterval", 1000000); CopyInteger(entry, row, "maxNotesPerUpdate", 32);
-                if (entry["enabled"] != null && entry["enabled"]!.Type != JTokenType.Null) { if (entry["enabled"]!.Type != JTokenType.Boolean) throw new ArgumentException("invalid-document"); row["enabled"] = entry["enabled"]!.DeepClone(); }
+                foreach (var key in new[] { "enabled", "includeReasoning" })
+                {
+                    if (entry[key] == null || entry[key]!.Type == JTokenType.Null) continue;
+                    if (entry[key]!.Type != JTokenType.Boolean) throw new ArgumentException("invalid-document");
+                    row[key] = entry[key]!.DeepClone();
+                }
+                var scope = Text(entry, "scope", 16, false);
+                if (scope != null)
+                {
+                    if (scope != "main" && scope != "subagent" && scope != "all") throw new ArgumentException("invalid-document");
+                    row["scope"] = scope;
+                }
                 foreach (var key in new[] { "reviewMode", "syncBacklog" })
                 {
                     var v = Text(entry, key, 16, false); if (v == null) continue;

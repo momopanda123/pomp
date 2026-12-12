@@ -108,7 +108,7 @@ namespace Pomp.Hosting
         /// default otherwise (also when it lacks Ctrl/Alt and is not an F key, see <see cref="IsPageChord"/>); <c>send</c> is "Enter"
         /// or "Ctrl+Enter".
         /// </summary>
-        public static UiShortcutsPayload NormalizePayload(string? send, string? sendTargetPicker, string? permissionMode, string? allow, string? deny, string? permissionsView, string? toggleFocus = null,
+        public static UiShortcutsPayload NormalizePayload(string? send, string? sendTargetPicker, string? permissionMode, string? allow, string? deny, string? toggleFocus = null,
             string? previousTarget = null, string? nextTarget = null, string? contextBasket = null, string? editorContext = null, string? liveFollow = null, string? liveBookmarks = null,
             string? previousChatTab = null, string? nextChatTab = null)
         {
@@ -128,7 +128,6 @@ namespace Pomp.Hosting
                 PermissionMode = Chord(permissionMode, defaults.PermissionMode),
                 Allow = Chord(allow, defaults.Allow),
                 Deny = Chord(deny, defaults.Deny),
-                PermissionsView = Chord(permissionsView, defaults.PermissionsView),
                 ToggleFocus = toggleFocus == null ? defaults.ToggleFocus : Chord(toggleFocus, defaults.ToggleFocus),
             };
         }

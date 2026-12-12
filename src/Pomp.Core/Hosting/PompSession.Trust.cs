@@ -5,7 +5,6 @@ using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using Pomp.Bridge;
 using Pomp.Diagnostics;
-using Pomp.Features;
 using Pomp.Internal;
 using Pomp.Ui;
 
@@ -77,31 +76,6 @@ namespace Pomp.Hosting
             {
                 _trustCommands.Release();
             }
-        }
-
-        /// <summary>
-        /// Tools › 권한: forgets the trust of a workspace. For the workspace omp runs in now, omp restarts, so the configuration it loaded
-        /// stops applying and the chat asks again.
-        /// </summary>
-        private void RevokeWorkspaceTrust(string root)
-        {
-            if (string.IsNullOrWhiteSpace(root)) throw new ArgumentException(PompLanguage.Pick("작업 영역이 비어 있어요.", "The workspace is empty."));
-            _workspaceTrust.Revoke(root);
-        }
-
-        // All conversations in this host use the same trust store. Restart even a background tab that loaded this configuration.
-        private void OnWorkspaceTrustRevoked(string root)
-        {
-            if (Volatile.Read(ref _disposed) == 0 && string.Equals(root, Volatile.Read(ref _launchTrustRoot), StringComparison.OrdinalIgnoreCase) && _bridge.State != BridgeState.Stopped)
-                RestartAsync(_disposeCts.Token).Forget(_logger, "restart after revoking trust");
-        }
-
-        /// <summary>The trusted workspaces for the permission/rules reply.</summary>
-        private JArray TrustedWorkspacesView()
-        {
-            var list = new JArray();
-            foreach (var entry in _workspaceTrust.List()) list.Add(new JObject { ["root"] = entry.Root, ["trustedUtc"] = entry.TrustedUtc, ["files"] = entry.Files });
-            return list;
         }
     }
 }

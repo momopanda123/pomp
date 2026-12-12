@@ -140,13 +140,13 @@ namespace Pomp.Features
                 var drop = state.Entries.FindLastIndex(e => !e.Pinned); if (drop < 0) drop = state.Entries.Count - 1;
                 state.Entries.RemoveAt(drop); state.Truncated = true; encoded = Encode();
             }
-            CheckpointStore.CheckDirectPath(file); AtomicFile.WriteAllText(file, encoded);
+            ProjectData.CheckDirectPath(file); AtomicFile.WriteAllText(file, encoded);
         }
         private AgentsHistoryStatePayload Read()
         {
             try
             {
-                CheckpointStore.CheckDirectPath(file); if (!File.Exists(file)) return new AgentsHistoryStatePayload();
+                ProjectData.CheckDirectPath(file); if (!File.Exists(file)) return new AgentsHistoryStatePayload();
                 using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 if (stream.Length > MaxFileBytes) throw new InvalidDataException("Run history exceeds its byte budget.");
                 using var text = new StreamReader(stream, Encoding.UTF8, true);

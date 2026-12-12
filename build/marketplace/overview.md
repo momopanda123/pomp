@@ -27,17 +27,17 @@ to install.
 * Each role chooses its own model, thinking level and tool scope, from any provider you connected.
 * Teams of 2–6 roles run with a goal and a mode (leader decides, in parallel, in order). Member status, tool count, time,
   recent tools and individual stop controls appear on the chat task card, in the partner tab and in **Agents > Running**.
-  Manage definitions and event handling in **Agents > Roles · Teams · Advisors · Automation** (advisors watch the main agent's work and comment).
-* **Work > Progress · Changes · Code check** brings together plans/workflows/automatic continuation, pending proposals and
-  isolated results with applied history/restore, and agent findings with Visual Studio compiler errors/warnings. Select
-  items to send one request to the current target without editor context (50 items / 12,000 characters).
-* **Tools > Conversation · Permissions · Skills · MCP · Rules · Workflows · Knowledge** manages conversation tools and
-  screen input control, approvals, skills, MCP servers (plus the prepared GitHub and Context7 servers), prompt rules, workflows and knowledge. **Applied now** shows the next prompt
+  Manage definitions in **Agents > Roles · Teams · Advisors** (advisors watch the main agent's work and comment).
+* **Work > Progress** shows each conversation's task plan in the **Workflow** card alongside isolated team results. **Code check** combines agent findings with
+  Visual Studio compiler errors and warnings. Select items to send one request to the current target without editor context
+  (50 items / 12,000 characters). **Automation** manages event rules, schedules, manual runs and project hooks.
+* **Tools > Conversation settings · Permissions · Skills · MCP · Rules · Knowledge** manages conversation tools and
+  screen input control, approvals, skills, MCP servers (plus the prepared GitHub and Context7 servers), prompt rules and knowledge. **Applied now** shows the next prompt
   rules. Use skills from their rows; search indexes are maintained automatically.
 * Sub-view chips show item counts; zero is dimmed but clickable. Before a choice is made in this conversation, an empty
   current view yields to the first view with items. Lists are tables with switches, badges and row icons, search and pages of
   20; an empty list shows its column header and empty rows without guidance text. Creation actions stay in the card header and
-  file-backed lists, including applied changes, keep refresh.
+  file-backed lists keep refresh.
 
 ## You stay in control
 

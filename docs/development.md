@@ -216,7 +216,7 @@ VS 2026 UI를 수동 검증할 때는 `/rootSuffix POMP` 프로필을 사용한�
 | `%LOCALAPPDATA%\Pomp\` | 로그, 오버레이, VS 상태 파일, WebView2 데이터 |
 | `%LOCALAPPDATA%\Pomp\logs\pomp-vs.log` | 로그 파일 |
 | `%LOCALAPPDATA%\Pomp\workspace\` | 솔루션이 없을 때의 작업 폴더 |
-| `<작업 영역>\.pomp\local\` | 프로젝트별 데이터. 대화, 체크포인트 등. 지식은 커밋되는 `.pomp\knowledge.json`에 있다. |
+| `<작업 영역>\.pomp\local\` | 프로젝트별 데이터. 대화, 실행 기록 등. 지식은 커밋되는 `.pomp\knowledge.json`에 있다. |
 
 ## 현재 구현 범위
 
@@ -365,7 +365,6 @@ omp 하위 에이전트(`task`)는 omp 안에서 개별 승인 없이 실행된�
   - 채팅으로 질문
   - 채팅 입력창으로 옮겨 이어서 질문
   - 수정 제안
-- 줄별 변경 검토와 Shadow 컴파일
 - 편집기 버퍼 적용
 - 선택적 자동완성. Tab 또는 Ctrl+Right로 받는다.
 
@@ -415,12 +414,10 @@ POMP 하위 메뉴는 다음 순서로 묶는다.
 
 정책 파일은 다음 순서로 적용한다.
 
-1. `src/Pomp.OmpExtension/examples/`의 예제 중 하나를 고르고 내용을 검토한다.
-   - `permissions.readonly.json`
-   - `permissions.reviewed-src.json`: 검토 편집 예제. `src` 아래의 제안만 허용한다.
+1. `src/Pomp.OmpExtension/examples/permissions.readonly.json`의 내용을 검토한다.
 2. 필요한 작업공간의 `.pomp/permissions.json`에 직접 적용한다.
 
-- 두 예제 모두 임의 셸 실행은 허용하지 않는다.
+- 이 예제는 임의 셸 실행은 허용하지 않는다.
 - 기존 정책을 덮어쓰거나 `*` 전체 허용으로 바꾸는 자동 동작은 없다.
 - 승인 UI는 프로젝트의 명시적 거부를 무시하지 않는다.
 - 이 정책이 OS sandbox를 제공한다는 뜻은 아니다.

@@ -84,7 +84,7 @@ function linkDestination(href: string): string {
 }
 
 /** Trusted post-processing of the already sanitized fragment: safe links, code block chrome, scrollable tables. */
-function decorate(root: DocumentFragment, copyLabel: string, stageLabel?: string, stageHint?: string): void {
+function decorate(root: DocumentFragment, copyLabel: string): void {
   for (const a of Array.from(root.querySelectorAll('a'))) {
     const href = a.getAttribute('href') ?? '';
     if (/^https?:/i.test(href)) {
@@ -113,12 +113,6 @@ function decorate(root: DocumentFragment, copyLabel: string, stageLabel?: string
     copy.dataset.copy = '';
     copy.textContent = copyLabel;
     head.append(label, copy);
-    if (stageLabel) {
-      const stage = element('button', 'codeblock-stage') as HTMLButtonElement;
-      stage.type = 'button'; stage.dataset.stage = ''; stage.textContent = stageLabel; stage.title = stageHint ?? stageLabel;
-      stage.disabled = !pre.textContent?.trim() || (pre.textContent?.length ?? 0) > 40000;
-      head.append(stage);
-    }
     pre.replaceWith(wrap);
     wrap.append(head, pre);
   }
@@ -131,10 +125,10 @@ function decorate(root: DocumentFragment, copyLabel: string, stageLabel?: string
 }
 
 /** Sanitized DOM for one block; callers may decorate prose without reparsing or bypassing sanitization. */
-export function renderBlock(token: Token, copyLabel: string, stageLabel?: string, stageHint?: string): DocumentFragment {
+export function renderBlock(token: Token, copyLabel: string): DocumentFragment {
   try {
     const fragment = DOMPurify.sanitize(marked.parser([token]), PURIFY_CONFIG);
-    decorate(fragment, copyLabel, stageLabel, stageHint);
+    decorate(fragment, copyLabel);
     return fragment;
   } catch {
     // One malformed block must not take the whole transcript down: fall back to escaped plain text.

@@ -85,7 +85,48 @@ namespace Pomp.VisualStudio.Interop
             return thread != 0 ? GetKeyboardLayout(thread) : IntPtr.Zero;
         }
 
-        private static IntPtr FocusWithin(IntPtr container)
+        [DllImport("imm32.dll")]
+        private static extern IntPtr ImmGetDefaultIMEWnd(IntPtr window);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        private static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam,
+            uint flags, uint timeout, out UIntPtr result);
+
+        private const uint WmImeControl = 0x0283, GetConversion = 1, SetConversion = 2, GetOpen = 5, SetOpen = 6;
+        private const int NativeConversion = 1; // IME_CMODE_NATIVE: Hangul on a Korean layout.
+        internal static bool IsKorean(IntPtr layout) => (layout.ToInt64() & 0xffff) == 0x0412;
+
+        // ImmGetContext cannot address Chromium's cross-thread input context. Use its default
+        // IME window, with a bounded send and a fresh foreground check before every operation.
+        private static bool ImeControl(IntPtr container, IntPtr layout, uint action, int value, out int answer)
+        {
+            answer = 0;
+            if (!IsKorean(layout)) return false;
+            var focus = FocusWithin(container);
+            if (focus == IntPtr.Zero) return false;
+            var thread = GetWindowThreadProcessId(focus, out _);
+            if (thread == 0 || layout != GetKeyboardLayout(thread)) return false;
+            var ime = ImmGetDefaultIMEWnd(focus);
+            if (ime == IntPtr.Zero || FocusWithin(container) != focus ||
+                SendMessageTimeoutW(ime, WmImeControl, (UIntPtr)action, (IntPtr)value,
+                    0x0003 /* SMTO_BLOCK | SMTO_ABORTIFHUNG */, 40, out var result) == IntPtr.Zero) return false;
+            answer = unchecked((int)result.ToUInt64());
+            return answer >= 0;
+        }
+
+        internal static bool HangulEnabled(IntPtr container, IntPtr layout) =>
+            ImeControl(container, layout, GetOpen, 0, out var open) && open == 1 &&
+            ImeControl(container, layout, GetConversion, 0, out var mode) && (mode & NativeConversion) != 0;
+
+        internal static void RestoreHangul(IntPtr container, IntPtr layout)
+        {
+            if (!ImeControl(container, layout, GetOpen, 0, out var open)) return;
+            if (open == 0 && !ImeControl(container, layout, SetOpen, 1, out _)) return;
+            if (ImeControl(container, layout, GetConversion, 0, out var mode) && (mode & NativeConversion) == 0)
+                ImeControl(container, layout, SetConversion, mode | NativeConversion, out _);
+        }
+
+        internal static IntPtr FocusWithin(IntPtr container)
         {
             if (container == IntPtr.Zero)
             {
@@ -137,6 +178,9 @@ namespace Pomp.VisualStudio.Interop
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr SendMessageW(IntPtr window, int message, IntPtr wParam, ref TreeViewItem item);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW", ExactSpelling = true)]
+        private static extern IntPtr GetTreeItem(IntPtr window, int message, IntPtr wParam, [In, Out] ref TreeViewItem item);
+
         [DllImport("kernel32.dll")]
         private static extern uint GetCurrentThreadId();
 
@@ -156,8 +200,9 @@ namespace Pomp.VisualStudio.Interop
         }
 
         private const int TvmGetNextItem = 0x110A, TvmSelectItem = 0x110B, TvmSetItemW = 0x113F;
-        private const int TvgnRoot = 0, TvgnNext = 1, TvgnChild = 4, TvgnCaret = 9;
-        private const uint TvifText = 1;
+        private const int TvmGetItemW = 0x113E, TvmGetEditControl = 0x110F;
+        private const int TvgnRoot = 0, TvgnNext = 1, TvgnParent = 3, TvgnChild = 4, TvgnCaret = 9;
+        private const uint TvifText = 1, TvifParam = 4, TvifState = 8, TvisSelected = 2;
 
         /// <summary>
         /// The tree view of this (UI) thread that holds <paramref name="item"/>, or zero. Items are matched by walking each tree
@@ -185,17 +230,51 @@ namespace Pomp.VisualStudio.Interop
 
         internal static bool TreeContains(IntPtr tree, IntPtr item)
         {
+            foreach (var node in TreeItems(tree))
+                if (node == item) return true;
+            return false;
+        }
+
+        internal static bool IsTreeRoot(IntPtr tree, IntPtr item) =>
+            SendMessageW(tree, TvmGetNextItem, (IntPtr)TvgnParent, item) == IntPtr.Zero;
+
+        internal static bool IsEditingTreeLabel(IntPtr tree) =>
+            SendMessageW(tree, TvmGetEditControl, IntPtr.Zero, IntPtr.Zero) != IntPtr.Zero;
+
+        /// <summary>A caret alone does not prove an exclusive selection; other rows can also be selected.</summary>
+        internal static bool IsOnlyTreeSelection(IntPtr tree, IntPtr item, IntPtr itemData)
+        {
+            if (GetTreeSelection(tree) != item || IsEditingTreeLabel(tree)) return false;
+            var found = false;
+            foreach (var node in TreeItems(tree))
+            {
+                var data = new TreeViewItem { Mask = TvifState | TvifParam, StateMask = TvisSelected, Item = node };
+                if (GetTreeItem(tree, TvmGetItemW, IntPtr.Zero, ref data) == IntPtr.Zero) return false;
+                if ((data.State & TvisSelected) == 0) continue;
+                if (node != item || data.Param != itemData) return false;
+                found = true;
+            }
+            return found;
+        }
+
+        internal static IntPtr TreeItemData(IntPtr tree, IntPtr item)
+        {
+            var data = new TreeViewItem { Mask = TvifParam, Item = item };
+            return GetTreeItem(tree, TvmGetItemW, IntPtr.Zero, ref data) == IntPtr.Zero ? IntPtr.Zero : data.Param;
+        }
+
+        private static IEnumerable<IntPtr> TreeItems(IntPtr tree)
+        {
             var pending = new Stack<IntPtr>();
             for (var node = SendMessageW(tree, TvmGetNextItem, (IntPtr)TvgnRoot, IntPtr.Zero); node != IntPtr.Zero; node = SendMessageW(tree, TvmGetNextItem, (IntPtr)TvgnNext, node))
                 pending.Push(node);
             while (pending.Count > 0)
             {
                 var node = pending.Pop();
-                if (node == item) return true;
+                yield return node;
                 for (var child = SendMessageW(tree, TvmGetNextItem, (IntPtr)TvgnChild, node); child != IntPtr.Zero; child = SendMessageW(tree, TvmGetNextItem, (IntPtr)TvgnNext, child))
                     pending.Push(child);
             }
-            return false;
         }
 
         internal static IntPtr GetTreeSelection(IntPtr tree) => SendMessageW(tree, TvmGetNextItem, (IntPtr)TvgnCaret, IntPtr.Zero);

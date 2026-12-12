@@ -7,7 +7,6 @@ import type { ConversationPartner } from '../conversationProtocol';
 import { ConfirmPopover } from './ConfirmPopover';
 import { Icon } from './Icon';
 import { revealControls } from './RevealControls';
-import { SessionRename } from './SessionHeader';
 import { Pager, SearchBox, usePaged } from './ui';
 
 /**
@@ -15,41 +14,49 @@ import { Pager, SearchBox, usePaged } from './ui';
  * expand under their row. It lists only the conversations with the tab's partner (POMP conversations in the Default tab), and a chosen one
  * opens in this tab.
  */
-export function SessionHistory({ locale, sessionId, sessionName, sessionTitle, partner, history, disabled, renameDisabled, newDisabled, switchDisabled, onNew, onOpened, onClose }: {
-  locale: string; sessionId?: string; sessionName?: string; sessionTitle: string; partner: ConversationPartner; history: SessionHistoryController;
-  disabled: boolean; renameDisabled: boolean; newDisabled: boolean; switchDisabled: boolean; onNew: () => void; onOpened: () => void; onClose?: () => void;
+export function SessionHistory({ locale, sessionId, sessionTitle, partner, history, disabled, switchDisabled, onClose }: {
+  locale: string; sessionId?: string; sessionTitle: string; partner: ConversationPartner; history: SessionHistoryController;
+  disabled: boolean; switchDisabled: boolean; onClose: () => void;
 }) {
-  const t = useT(); const [query, setQuery] = useState(''); const [editing, setEditing] = useState(false);
+  const t = useT(); const [query, setQuery] = useState('');
   const [deleting, setDeleting] = useState<{ id: string; name: string; root: string; sessionId: string }>();
   const deleteAnchor = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState<string>(); const [previewId, setPreviewId] = useState<string>();
   const opener = useRef<HTMLButtonElement | null>(null);
   const cancelDelete = () => { setDeleting(undefined); window.requestAnimationFrame(() => opener.current?.focus()); };
   const closeMenu = () => { setMenu(undefined); window.requestAnimationFrame(() => opener.current?.focus()); };
-  useEffect(() => { if (menu) document.querySelector<HTMLButtonElement>('[data-testid="sessions-panel"] [role="menuitem"]:not(:disabled)')?.focus(); }, [menu]);
   // A short list needs no filter field (like the other pickers): the search appears only past ten conversations. Opening puts the
   // keyboard on the search when there is one, else on the current conversation's row.
   // A filter in use keeps its field, so a list that shrinks to ten or fewer while filtered can still be cleared.
   const tabEntries = history.state.entries.filter(entry => (entry.partner?.kind ?? 'main') === partner.kind && (partner.kind === 'main' || entry.partner?.id === partner.id));
   const searchable = tabEntries.length > 10 || query !== '';
   const panel = useRef<HTMLDivElement>(null);
+  const opening = useRef(true);
+  useEffect(() => { if (menu) panel.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:enabled')?.focus(); }, [menu]);
   useEffect(() => {
     const root = panel.current;
-    (root?.querySelector<HTMLElement>('[data-testid="session-search"]') ?? root?.querySelector<HTMLElement>('li.current [data-testid="session-open"]') ?? root?.querySelector<HTMLElement>('[data-testid="session-open"]'))?.focus({ preventScroll: true });
-  }, [searchable]);
-  useEffect(() => { setEditing(false); setDeleting(undefined); setMenu(undefined); setPreviewId(undefined); }, [sessionId, history.state.root]);
+    if (!root || (!opening.current && document.activeElement !== root && document.activeElement !== document.body)) return;
+    opening.current = false;
+    // Refresh and preview briefly disable the row buttons. Keep Escape available until the request finishes.
+    const button = opener.current;
+    if (button?.isConnected && button.disabled) { root.focus({ preventScroll: true }); return; }
+    const target = button?.isConnected ? button : root.querySelector<HTMLElement>('[data-testid="session-search"]')
+      ?? root.querySelector<HTMLElement>('li.current .session-row-open:enabled') ?? root.querySelector<HTMLElement>('.session-list button:enabled')
+      ?? root.querySelector<HTMLElement>('.sessions-toolbar button:enabled');
+    (target ?? root).focus();
+  }, [searchable, history.pending]);
+  useEffect(() => { setDeleting(undefined); setMenu(undefined); setPreviewId(undefined); }, [sessionId, history.state.root]);
   // The confirmation sits under the list: in a long or scrolled list it would open out of sight, and the delete would seem to do nothing.
   useEffect(() => { if (deleting) deleteAnchor.current?.scrollIntoView?.({ block: 'nearest' }); }, [deleting]);
   const entries = tabEntries.filter(entry => `${entry.title ?? ''} ${entry.name ?? ''} ${entry.sessionId ?? ''}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
   const paged = usePaged(entries, query);
   const date = (value?: string) => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString(locale) : '';
-  return <div ref={panel} className="sessions-panel" data-testid="sessions-panel" onKeyDown={event => {
+  return <div ref={panel} className="sessions-panel" data-testid="sessions-panel" tabIndex={-1} onKeyDown={event => {
     if (event.nativeEvent.isComposing || event.keyCode === 229 || event.key !== 'Escape') return;
-    event.preventDefault(); event.stopPropagation(); if (deleting) cancelDelete(); else if (menu) closeMenu(); else onClose?.();
+    event.preventDefault(); event.stopPropagation(); if (deleting) cancelDelete(); else if (menu) closeMenu(); else onClose();
   }}>
     <div className="sessions-toolbar"><strong>{t('session.list')}</strong>
-      <button className="icon-btn" type="button" disabled={history.pending} title={t('session.refresh')} aria-label={t('session.refresh')} onClick={() => history.command('refresh')}><Icon name="restart" /></button>
-      <button className="icon-btn" type="button" data-testid="sessions-new" disabled={newDisabled} onClick={onNew} title={t('status.newSession')} aria-label={t('status.newSession')}><Icon name="plus" /></button>
+      <button className="icon-btn" type="button" disabled={history.pending} title={t('session.refresh')} aria-label={t('session.refresh')} onClick={event => { opener.current = event.currentTarget; history.command('refresh'); }}><Icon name="restart" /></button>
     </div>
     {searchable && <SearchBox value={query} onChange={setQuery} label={t('session.search')} testId="session-search" />}
     {switchDisabled && <p className="hint" data-testid="session-switch-blocked">{t('session.blocked')}</p>}
@@ -62,13 +69,13 @@ export function SessionHistory({ locale, sessionId, sessionName, sessionTitle, p
       const preview = previewId === entry.id && history.state.preview?.id === entry.id ? history.state.preview : undefined;
       return <li key={entry.id} className={current ? 'current' : ''} data-testid={`session-row-${entry.id}`} aria-busy={history.pendingId === entry.id || undefined}>
         <div className="session-row-main">
-          <button className="session-row-open" type="button" data-testid="session-open" disabled={history.pending || (!current && switchDisabled)} onClick={() => { if (current) onOpened(); else if (history.command('switch', entry.id)) onOpened(); }}>
+          <button className="session-row-open" type="button" data-testid="session-open" disabled={history.pending || (!current && switchDisabled)} onClick={() => { if (current || history.command('switch', entry.id)) onClose(); }}>
             <strong className="session-title">{current && <Icon name="check" size={12} />}{revealControls(title)}</strong>
             <span className="session-meta">{date(entry.modifiedUtc || entry.visitedUtc)}{entry.messageCount !== undefined && <> · {t('session.messages', { count: entry.messageCount })}</>}</span>
           </button>
           <button type="button" className="icon-btn" data-testid="session-row-menu" disabled={history.pending} title={t('session.actions')} aria-label={t('session.actions')} aria-expanded={menu === entry.id} aria-haspopup="menu" onClick={event => { opener.current = event.currentTarget; setMenu(menu === entry.id ? undefined : entry.id); }}><Icon name="more" /></button>
         </div>
-        {menu === entry.id && <div className="session-row-actions" role="menu" onKeyDown={event => {
+        {menu === entry.id && <div className="session-row-actions" role="menu" aria-label={t('session.actions')} onKeyDown={event => {
           if (event.nativeEvent.isComposing || event.keyCode === 229) return;
           const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'));
           if (!items.length || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
@@ -78,7 +85,6 @@ export function SessionHistory({ locale, sessionId, sessionName, sessionTitle, p
           <button className="btn subtle" type="button" role="menuitem" data-testid="session-preview" disabled={history.pending} onClick={() => {
             closeMenu(); if (previewId === entry.id) setPreviewId(undefined); else if (history.command('preview', entry.id)) setPreviewId(entry.id);
           }}>{t('session.preview')}</button>
-          {current && <button className="btn subtle" type="button" role="menuitem" data-testid="session-rename" disabled={renameDisabled || history.busyFor('rename')} onClick={() => { setMenu(undefined); setEditing(true); }}>{t('session.rename')}</button>}
           <button className="btn subtle danger" type="button" role="menuitem" data-testid="session-delete" disabled={disabled || history.pending || emptyCurrent || !entry.sessionId}
             title={emptyCurrent ? t('session.alreadyEmpty') : undefined}
             onClick={() => { if (!entry.sessionId) return; setMenu(undefined); setDeleting({ id: entry.id, name: title, root: history.state.root, sessionId: entry.sessionId }); }}>{t('session.delete')}</button>
@@ -87,7 +93,7 @@ export function SessionHistory({ locale, sessionId, sessionName, sessionTitle, p
           {preview.messages.map((message, index) => <article key={index}>
             <strong>{message.role === 'user' ? t('session.roleUser') : t('session.roleAssistant')}</strong>
             <p>{message.role === 'user' ? <UserTextPreview text={message.text} truncated={message.truncated} /> : revealControls(message.text)}</p>
-            {!!message.requestFiles?.length && <AttachmentSummary files={message.requestFiles} wholeFiles testId="history-request-files" />}
+            {!!message.requestFiles?.length && <AttachmentSummary files={message.requestFiles} requestScope testId="history-request-files" />}
             {message.truncated && <span className="hint">{t('session.messageTruncated')}</span>}
           </article>)}
           {preview.truncated && <p className="hint">{t('history.truncated')}</p>}
@@ -103,6 +109,5 @@ export function SessionHistory({ locale, sessionId, sessionName, sessionTitle, p
         cancelTestId="session-delete-cancel" confirmTestId="session-delete-accept" className="session-delete-confirm" enterConfirms
         confirmDisabled={disabled || history.pending} onCancel={cancelDelete} onConfirm={() => { if (history.command('delete', deleting.id, deleting)) setDeleting(undefined); }} />
     </div>}
-    {editing && <SessionRename name={sessionName || history.state.current?.name || ''} disabled={renameDisabled || history.busyFor('rename')} onSave={value => history.command('rename', value)} onDone={restoreFocus => { setEditing(false); if (restoreFocus) window.requestAnimationFrame(() => opener.current?.focus()); }} />}
   </div>;
 }

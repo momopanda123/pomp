@@ -21,51 +21,59 @@ namespace Pomp.VisualStudio.Adapters
         private readonly IErrorListAdapter errors;
         private readonly ITextBufferAdapter buffers;
         private readonly IEditorAdapter editor;
-        public RoslynCodeReviewSource(VsAdapterContext context, IErrorListAdapter errors, ITextBufferAdapter buffers, IEditorAdapter editor)
-        { this.context = context; this.errors = errors; this.buffers = buffers; this.editor = editor; }
+        private readonly ISolutionAdapter projects;
+        public RoslynCodeReviewSource(VsAdapterContext context, IErrorListAdapter errors, ITextBufferAdapter buffers, IEditorAdapter editor, ISolutionAdapter projects)
+        { this.context = context; this.errors = errors; this.buffers = buffers; this.editor = editor; this.projects = projects; }
         public async Task<CodeReviewResult> ReviewAsync(string root, string? path, CancellationToken token)
         {
-            await context.Jtf.SwitchToMainThreadAsync(token);
-            var workspace = context.ComponentModel.GetService<VisualStudioWorkspace>();
-            if (workspace == null) throw new InvalidOperationException(PompLanguage.Pick("Roslyn 작업 영역 없음", "Roslyn workspace unavailable"));
-            var solution = workspace.CurrentSolution;
             await TaskScheduler.Default;
-            var guard = new PathGuard(root); var target = path == null ? null : guard.Resolve(path);
-            var findings = new List<ReviewFinding>(); var notices = new List<string>(); var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            int files = 0; long characters = 0;
+            var scan = new CodeReviewScan(root, path, buffers);
+            if (!scan.IsCppTarget)
+            {
+                await context.Jtf.SwitchToMainThreadAsync(token);
+                var solution = context.ComponentModel.GetService<VisualStudioWorkspace>()?.CurrentSolution;
+                await TaskScheduler.Default;
+                if (solution == null)
+                    scan.Notices.Add(PompLanguage.Pick("Roslyn 작업 영역이 없어 구문 검사를 건너뛰었어요.", "Roslyn workspace unavailable; syntax checks skipped."));
+                else
+                    await ReadSyntaxAsync(solution, scan, token).ConfigureAwait(false);
+            }
+            return await scan.FinishAsync(projects, editor, errors, token).ConfigureAwait(false);
+        }
+
+        private static async Task ReadSyntaxAsync(Solution solution, CodeReviewScan scan, CancellationToken token)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int files = 0, characters = 0, oversized = 0;
             foreach (var document in solution.Projects.SelectMany(p => p.Documents))
             {
                 token.ThrowIfCancellationRequested();
-                if (files >= 2000 || characters > 8000000 || findings.Count >= 150) { notices.Add(PompLanguage.Pick("검토 한도 초과", "Review limit reached")); break; }
-                if (!document.SupportsSyntaxTree || !guard.TryResolve(document.FilePath, out var file, out _) || (target != null && !string.Equals(file, target, StringComparison.OrdinalIgnoreCase)) || !seen.Add(file)) continue;
+                if (!document.SupportsSyntaxTree || !scan.TryResolveSyntaxPath(document.FilePath, out var file) || !seen.Add(file)) continue;
+                if (files >= 2000 || characters >= 8000000 || scan.Findings.Count >= 150) { scan.Limited = true; break; }
                 var text = await document.GetTextAsync(token).ConfigureAwait(false);
-                if (text.Length > 500000) { notices.Add(PompLanguage.Pick("큰 소스 제외 · ", "Large source omitted · ") + file); continue; }
-                files++; characters += text.Length;
+                if (text.Length > 500000) { oversized++; continue; }
+                if (characters + text.Length > 8000000) { scan.Limited = true; break; }
                 var tree = await document.GetSyntaxTreeAsync(token).ConfigureAwait(false);
                 if (tree == null) continue;
-                var hash = ContentHash.Compute(text.ToString());
-                foreach (var diagnostic in tree.GetDiagnostics(token).Where(d => d.Severity != DiagnosticSeverity.Hidden).Take(150 - findings.Count))
+                files++; characters += text.Length;
+                string? hash = null;
+                foreach (var diagnostic in tree.GetDiagnostics(token))
                 {
+                    if (diagnostic.Severity == DiagnosticSeverity.Hidden) continue;
+                    if (scan.Findings.Count >= 150) { scan.Limited = true; break; }
+                    hash ??= ContentHash.Compute(text.ToString());
                     var location = diagnostic.Location.GetLineSpan();
-                    findings.Add(new ReviewFinding("syntax", Severity(diagnostic.Severity), diagnostic.Id, Bound(diagnostic.GetMessage(), 1000), file, location.StartLinePosition.Line + 1, hash));
+                    scan.Findings.Add(new ReviewFinding("syntax", Severity(diagnostic.Severity), diagnostic.Id, Bound(diagnostic.GetMessage(), 1000), file, location.StartLinePosition.Line + 1, hash));
                 }
+                if (scan.Target != null) break;
             }
-            foreach (var severity in new[] { ErrorSeverity.Error, ErrorSeverity.Warning, ErrorSeverity.Message })
+            scan.Notices.Add(PompLanguage.Pick("Roslyn 구문 검사 · 문서 " + files + "개", "Roslyn syntax checks · " + files + " documents"));
+            if (scan.Limited) scan.Notices.Add(PompLanguage.Pick("Roslyn 검토 한도에 도달했어요.", "Roslyn review limit reached."));
+            if (oversized > 0)
             {
-                if (findings.Count >= 200) break;
-                var rows = await errors.ReadAsync(new ErrorListFilter { Severities = new List<ErrorSeverity> { severity }, MaxItems = 201 }, token).ConfigureAwait(false);
-                foreach (var row in rows.Where(r => r.Severity == severity && !(string.IsNullOrWhiteSpace(r.Description) && string.IsNullOrWhiteSpace(r.Code))))
-                {
-                    if (findings.Count >= 200) { notices.Add(PompLanguage.Pick("추가 IDE 진단 제외", "Additional IDE diagnostics omitted")); break; }
-                    var file = "";
-                    if (!string.IsNullOrWhiteSpace(row.File) && !guard.TryResolve(row.File, out file, out _)) continue;
-                    if (target != null && !string.Equals(file, target, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (findings.Any(f => f.Path == file && f.Line == row.Line && f.Code == row.Code)) continue;
-                    findings.Add(new ReviewFinding("ide", severity == ErrorSeverity.Error ? "error" : severity == ErrorSeverity.Warning ? "warning" : "suggestion", row.Code ?? "", Bound(row.Description, 1000), file, row.Line ?? 0));
-                }
+                scan.Limited = true;
+                scan.Notices.Add(PompLanguage.Pick("큰 Roslyn 문서 " + oversized + "개 제외", "Oversized Roslyn documents omitted: " + oversized));
             }
-            notices.Add(PompLanguage.Pick("구문 점검 · 문서 " + files + "개", "Syntax review · " + files + " documents"));
-            return new CodeReviewResult(findings, notices.Take(20));
         }
         public async Task<bool> VerifyEvidenceAsync(string root, string path, string hash, int line, string evidence, CancellationToken token)
         {

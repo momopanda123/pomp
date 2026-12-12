@@ -16,7 +16,7 @@ namespace Pomp.Features
         internal const int MaxRuns = 100;
         internal const int MaxDetailChars = 500;
         internal static readonly string[] Triggers = { "schedule", "catchup", "manual", "event" };
-        internal static readonly string[] Statuses = { "starting", "delivered", "waiting", "working", "approval", "done", "review", "failed", "stopped", "skipped", "notified" };
+        internal static readonly string[] Statuses = { "starting", "delivered", "waiting", "working", "approval", "done", "failed", "stopped", "skipped", "notified" };
 
         private static readonly WorkspaceJsonFile.Shape Shape = new WorkspaceJsonFile.Shape
         {
@@ -33,6 +33,15 @@ namespace Pomp.Features
         internal AutomationRunStore(string dataDirectory, string workspaceRoot) => store = new WorkspaceJsonFile(dataDirectory, workspaceRoot, Shape);
 
         internal JArray List() => store.Read();
+
+        /// <summary>Retired runs stay on disk and still count toward limits, but cannot prompt the user for action.</summary>
+        internal JArray View()
+        {
+            var rows = List();
+            for (var i = rows.Count - 1; i >= 0; i--)
+                if ((string?)rows[i]["access"] == "review" || (string?)rows[i]["status"] == "review") rows.RemoveAt(i);
+            return rows;
+        }
 
         /// <summary>A new row on top; the oldest rows give way.</summary>
         internal void Add(JObject run) => store.Mutate(rows =>
@@ -90,7 +99,8 @@ namespace Pomp.Features
             foreach (var field in new[] { "scheduledFor", "endedAt", "detail", "sessionId", "access" })
                 if (row[field] != null && row[field]!.Type != JTokenType.String) throw new InvalidDataException("Invalid run entry.");
             if (row["tokens"] != null && (row["tokens"]!.Type != JTokenType.Integer || (long)row["tokens"]! < 0)) throw new InvalidDataException("Invalid run entry.");
-            if (!Triggers.Contains((string)row["trigger"]!) || !Statuses.Contains((string)row["status"]!)) throw new InvalidDataException("Invalid run entry.");
+            var status = (string)row["status"]!;
+            if (!Triggers.Contains((string)row["trigger"]!) || (status != "review" && !Statuses.Contains(status))) throw new InvalidDataException("Invalid run entry.");
         }
     }
 

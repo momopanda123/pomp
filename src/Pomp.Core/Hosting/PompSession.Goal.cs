@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -16,24 +15,12 @@ using Pomp.Ui;
 
 namespace Pomp.Hosting
 {
-    // Goal runs (docs/ui-protocol.md "Goal runs"): /goal starts a bounded POMP Workflow run, optionally with a
+    // A confirmed /goal may continue the conversation's own work plan, optionally within a
     // token budget. The page shows a confirmation card first (typed /goal, or the model's request_goal_run); only its answer starts anything.
     public sealed partial class PompSession
     {
         internal const string GoalCommandMessage = "workspace/goal", GoalStateMessage = "workspace/goalState", GoalRequestMessage = "workspace/goalRequest";
         private const int MaxGoalChars = 16000;
-
-        /// <summary>
-        /// Which workflow journal this engine owns (<see cref="ComposerWorkflow"/>): the workspace's for the Default tab's engine (""),
-        /// its own for a partner's tab ("kind:id") or an additional conversation tab ("tab:slot"). Sharing the journal
-        /// would allow one engine's workflow to pause or admit work in a different engine.
-        /// The conversation host says which tab an engine is for when it creates it (<see cref="InitializeConversation"/>), and that stays
-        /// through new conversations and engine restarts in the tab. It is never derived from the current conversation's partner: that is
-        /// only known some time after the conversation itself, when a page may already have asked for the workflow. A session without a
-        /// host (one engine for every conversation) has the workspace's journal.
-        /// </summary>
-        private string _workflowJournalScope = "";
-        private string WorkflowJournalScope() { lock (_stateLock) return _workflowJournalScope; }
 
         /// <summary>The conversation's model tokens so far, summed over the finished assistant messages the engine reported (see <see cref="MessageUsage"/>). Only ever grows.</summary>
         private long _usageTokens;
@@ -96,39 +83,40 @@ namespace Pomp.Hosting
             var text = (args.GetString("text") ?? "").Trim();
             if (text.Length == 0 || text.Length > MaxGoalChars) throw new ArgumentException(PompLanguage.Pick("목표가 비어 있거나 너무 길어요.", "The goal is empty or too long."));
             var budget = GoalRunner.ReadTokenBudget(args["tokenBudget"]);
-            if (_goalRunner == null || _composerWorkflow == null) throw new InvalidOperationException(PompLanguage.Pick("목표 실행을 쓸 수 없어요.", "Goal runs are not available."));
             var root = await TryGetWorkspaceRootAsync().ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(root)) throw new InvalidOperationException(PompLanguage.Pick("열린 작업 영역이 없어요.", "No workspace is open."));
             string session; OmpConnection? connection;
-            lock (_stateLock) { session = _sessionSwitchUncertain ? "" : _info.SessionId ?? ""; connection = _epochConnection; }
-            if (string.IsNullOrWhiteSpace(session)) throw new InvalidOperationException(PompLanguage.Pick("연결된 대화가 없어요.", "No conversation is connected."));
+            lock (_stateLock)
+            {
+                if (_info.Mode?.Mode == "persistent") throw new InvalidOperationException(PompLanguage.Pick(
+                    "목표 실행을 시작하려면 먼저 Persistent를 꺼 주세요.", "Turn Persistent off before starting a goal run."));
+                session = _sessionSwitchUncertain ? "" : _info.SessionId ?? ""; connection = _epochConnection;
+            }
+            if (connection == null || string.IsNullOrWhiteSpace(session)) throw new InvalidOperationException(PompLanguage.Pick("연결된 대화가 없어요.", "No conversation is connected."));
             var wantedRoot = args.GetString("root"); var wantedSession = args.GetString("sessionId");
             if (!string.IsNullOrEmpty(wantedRoot) && !string.Equals(NormalizePath(wantedRoot), NormalizePath(root), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "Workspace changed."));
             if (!string.IsNullOrEmpty(wantedSession) && wantedSession != session) throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed."));
             // Goal dispatch needs an idle conversation, no pending question and no unfinished terminal work.
             if (!GoalContinuationReady()) throw new InvalidOperationException(PompLanguage.Pick("대화가 응답 중이거나 작업이 진행 중이에요.", "A reply or other work is in progress."));
-            await RequireEngineCommandsAsync(connection, _disposeCts.Token, "pomp-workflow").ConfigureAwait(false);
-            var refusal = _goalRunner.BeginGoal(root!, session, budget);
-            if (refusal != null) throw new InvalidOperationException(refusal);
-            bool accepted;
+            var goal = _goalRunner.BeginGoal(root!, session, text, budget);
             try
             {
-                // Typed like the user would: "/goal <text>" reaches the engine as "/pomp-workflow <text>" (docs/ui-protocol.md, slash commands).
-                accepted = await HandleChatSendAsync(new ChatSendPayload { Text = "/goal " + text, ClientMessageId = "goal-" + Guid.NewGuid().ToString("N"), IncludeEditorContext = false },
-                    generation, default, session, bypassQueue: true, capturedPartner: new ConversationPartnerPayload(), engineText: "/pomp-workflow " + text).ConfigureAwait(false);
+                var state = await ReadPlanStateAsync(connection, _disposeCts.Token, session).ConfigureAwait(false);
+                goal.Revision = PlanRevisionOf(state["todoPhases"]);
+                var prompt = "[POMP goal confirmed by the user]\nWork on the goal below in this conversation. Use the regular todo work plan to track this goal's steps, keeping unrelated tasks intact. " +
+                    "Start the work now, not just a plan. Update progress as you work, verify the result, and finish the plan when done. Follow the project's permissions and ask the user when necessary. " +
+                    "If blocked, explain the blocker; do not invent progress or approval. Do not ask to start this goal again.\n\n" + text;
+                if (!_goalRunner.IsCurrent(goal) || !await HandleChatSendAsync(new ChatSendPayload
+                    { Text = "/goal " + text, ClientMessageId = "goal-" + Guid.NewGuid().ToString("N"), IncludeEditorContext = false },
+                    generation, default, session, bypassQueue: true, capturedPartner: new ConversationPartnerPayload(), engineText: prompt).ConfigureAwait(false))
+                    throw new InvalidOperationException(PompLanguage.Pick("목표를 보내지 못했어요.", "The goal could not be sent."));
+                _goalRunner.GoalSent(goal);
             }
             catch (Exception ex)
             {
-                _goalRunner.CancelGoal(ex.Message);
+                _goalRunner.Stop(ex.Message);
                 throw;
             }
-            if (!accepted)
-            {
-                var reason = PompLanguage.Pick("목표를 보내지 못했어요.", "The goal could not be sent.");
-                _goalRunner.CancelGoal(reason);
-                throw new InvalidOperationException(reason);
-            }
-            _goalRunner.GoalSent();
         }
 
         /// <summary>The model's request for a goal run: shows the same confirmation card as typing /goal, and starts nothing by itself.</summary>
@@ -139,7 +127,7 @@ namespace Pomp.Hosting
             public HostToolDefinition Definition { get; } = new HostToolDefinition
             {
                 Name = "request_goal_run", Label = "Ask the user to start a goal run", LoadMode = "essential",
-                Description = "Ask the user to start a POMP goal run: an autonomous workflow on the goal you describe that continues by itself for up to six follow-up runs, optionally within a token budget. Use it when the user asks you to keep working on a larger goal on its own, or agrees to it. It only shows the goal, with an optional token budget, in a confirmation card (start / cancel); nothing starts unless the user confirms. After calling it, end your reply and wait: if the user confirms, the goal run starts as the next message. Never call it again for the same goal, and do not begin the goal's work yourself in this reply.",
+                Description = "Ask the user to start a POMP goal run: a task in this chat that continues as its work plan progresses for up to six follow-up runs, optionally within a token budget. Use it when the user asks you to keep working on a larger goal on its own, or agrees to it. It only shows the goal, with an optional token budget, in a confirmation card (start / cancel); nothing starts unless the user confirms. After calling it, end your reply and wait: if the user confirms, the goal run starts as the next message. Never call it again for the same goal, and do not begin the goal's work yourself in this reply.",
                 Parameters = JObject.Parse("{\"type\":\"object\",\"properties\":{\"goal\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":16000,\"description\":\"The goal in the user's words: what must be true when it is done.\"},\"tokenBudget\":{\"type\":\"integer\",\"minimum\":10000,\"maximum\":50000000,\"description\":\"Optional token budget for the whole run; omit when the user gave none.\"}},\"required\":[\"goal\"],\"additionalProperties\":false}"),
             };
             public PermissionKind ResolvePermission(HostToolInvocation invocation) => PermissionKind.None;
@@ -164,11 +152,8 @@ namespace Pomp.Hosting
                         if (owner._turns.Count != 1) throw new InvalidOperationException("Ask for a goal run during one active conversation turn.");
                     }
                     // The engine extension checks that only the main conversation calls this tool; no model-supplied caller field is trusted.
-                    await owner.RequireEngineCommandsAsync(connection, token, "pomp-feedback-guard", "pomp-workflow").ConfigureAwait(false);
-                    if (owner._composerWorkflow == null || owner._goalRunner == null) throw new InvalidOperationException("Goal runs are not available.");
-                    var view = owner._composerWorkflow.View();
-                    if (!string.IsNullOrEmpty((string?)view["id"]) && !new[] { "empty", "done", "cancelled" }.Contains((string?)view["phase"])) throw new InvalidOperationException("A POMP Workflow is already active; a goal run cannot start now.");
-                    if (owner._goalRunner.GoalPending) throw new InvalidOperationException("A goal run is already starting.");
+                    await owner.RequireEngineCommandsAsync(connection, token, "pomp-feedback-guard").ConfigureAwait(false);
+                    if (owner._goalRunner.IsExecuting) throw new InvalidOperationException("A goal run is already in progress.");
                     if (!owner._ui.IsReady) throw new InvalidOperationException("The chat window is not open, so the user cannot be asked.");
                     var request = new JObject { ["requestId"] = "goal-" + Guid.NewGuid().ToString("N"), ["root"] = root, ["sessionId"] = session, ["text"] = goal };
                     if (budget != null) request["tokenBudget"] = budget;

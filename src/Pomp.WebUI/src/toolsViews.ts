@@ -1,5 +1,5 @@
 /** The Tools tab's sub-views, in chip order. */
-export const toolsViews = ['conversation', 'permissions', 'skills', 'mcp', 'rules', 'workflows', 'knowledge'] as const;
+export const toolsViews = ['conversation', 'skills', 'mcp', 'knowledge', 'rules'] as const;
 export type ToolsView = typeof toolsViews[number];
 
 /** Ids earlier builds used for sub-views that were merged or split; a host message, a remembered view or a harness may still name them. */

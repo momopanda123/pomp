@@ -259,7 +259,7 @@ namespace Pomp.Hosting
                 if (info.ContextUsage.Percent <= 0 && info.ContextUsage.ContextWindow > 0) info.ContextUsage.Percent = info.ContextUsage.Tokens * 100.0 / info.ContextUsage.ContextWindow;
                 _info = info; _infoJson = PompJson.Serialize(info);
             }
-            _ui.Post(UiMessageTypes.SessionInfo, info, UiDelivery.State);
+            PostSessionInfo(info);
         }
 
         /// <summary>
@@ -304,9 +304,9 @@ namespace Pomp.Hosting
                     .Where(path => path.Length > 0 && path.Length <= 4096 && !path.Any(char.IsControl)).ToList();
                 if (paths.Count > 0)
                     reply.Attachments = EstimateTokens(PromptDisplay.AttachmentsHeader(CanReadBuffer()) + "\n" + string.Join("\n", paths.Select(path => "- " + path)) + "\n\n");
-                var requestFiles = PromptDisplay.RequestFilesArgument(args["requestFiles"]);
-                if (requestFiles?.Count > 0) reply.Attachments += EstimateTokens(PromptDisplay.RequestFilesPrefix(requestFiles, CanReadBuffer()) + "\n\n");
-                if (!(requestFiles?.Count > 0) && args.GetBool("includeEditorContext") == true && _bridge.State == BridgeState.Running)
+                var scope = args["requestFiles"] == null ? "" : PromptDisplay.RequestPrefixArgument(args["requestFiles"], CanReadBuffer());
+                if (scope.Length > 0) reply.Attachments += EstimateTokens(scope + "\n\n");
+                else if (args.GetBool("includeEditorContext") == true && _bridge.State == BridgeState.Running)
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
                     // The builder may wait the editor-context timeout twice (the parallel queries, then the buffer read).

@@ -34,7 +34,7 @@ export type Slot =
   | 'connectSharedModels'
   | 'logout'
   | 'models'
-  | 'refreshModels'
+  | 'accountModels'
   | 'setModel'
   | 'setEditorModel'
   | 'resolveEditorModel'

@@ -14,7 +14,7 @@
  * labels by name only).
  *
  * Fail-open: the handler never throws, never blocks, and touches nothing else, so
- * existing features that read tool results (case cards, the composer workflow) see
+ * existing features that read tool results (such as case cards) see
  * exactly what they saw before.
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";

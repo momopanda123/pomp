@@ -1,0 +1,334 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type RefObject } from 'react';
+import { ultraHint, type ModeControls } from './modeContext';
+import { UltraWorkerPicker } from './components/UltraWorkerPicker';
+import { Icon } from './components/Icon';
+import { formatCount, newId } from './format';
+import { useT, type Translate } from './i18n';
+import { send, type SessionMode, type SetupModel } from './protocol';
+import { thinkingLabel } from './setup';
+import { useSetupCommands } from './setupCommands';
+import type { Action, AppState } from './state';
+import { plainControls } from './components/RevealControls';
+
+type Mode = SessionMode['mode'];
+type WorkerSettings = Pick<SessionMode, 'ultraWorker' | 'ultraThinking'>;
+interface Change extends WorkerSettings {
+  scope: string;
+  mode: Mode;
+  automatic?: boolean;
+  requestId?: string;
+  acknowledged?: boolean;
+  immediate?: boolean;
+  minutes?: string;
+  restoreMode?: 'normal' | 'ultra';
+  restoreWorker?: WorkerSettings;
+  command?: { draft: AppState['composer']; done: () => boolean };
+}
+
+function active(info: SessionMode) {
+  return info.phase === 'requesting' || info.phase === 'running' || info.phase === 'resting';
+}
+
+function validMinutes(value: string, max: number) {
+  const minutes = Number(value);
+  return /^\d+$/.test(value) && minutes >= 1 && minutes <= max;
+}
+
+function needsRearm(info: SessionMode) {
+  return info.mode === 'persistent' && (info.phase === 'expired' || info.phase === 'limited');
+}
+
+function matches(info: SessionMode, target: WorkerSettings & { mode: Mode }) {
+  return info.mode === target.mode && (target.mode !== 'ultra' ||
+    (info.ultraWorker === target.ultraWorker && info.ultraThinking === target.ultraThinking));
+}
+
+const workerLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+// Auto and role routes resolve at delegation time. Only a direct route has a known range here.
+function offeredLevels(worker: string | undefined, models?: SetupModel[]) {
+  if (!worker?.startsWith('model:')) return workerLevels;
+  if (!models) return undefined;
+  const slash = worker.indexOf('/', 6);
+  const provider = worker.slice(6, slash), id = worker.slice(slash + 1);
+  const levels = models.find(model => model.provider === provider && model.id === id)?.thinkingLevels;
+  return levels ? workerLevels.filter(level => levels.includes(level)) : [];
+}
+
+function wireSummary(t: Translate, info: SessionMode) {
+  const unknown = t('mode.unknown');
+  const ultra = info.mode === 'ultra';
+  const managed = ultra ? info.ultraManaged : info.mode === 'persistent' && info.persistentManaged;
+  const selected = [t('mode.requested', { mode: t(`mode.${info.mode}`) }), managed && t('mode.managed'),
+    ultra && ultraHint(t, info.ultraManaged, info.ultraWorker),
+    ultra && t('mode.workerThinking', { level: thinkingLabel(t, info.ultraThinking ?? 'auto') })].filter(Boolean).join(' · ');
+  const delegated = info.delegated !== undefined && t(info.delegated ? 'mode.delegated' : 'mode.notDelegated');
+  if ((managed || ultra) && !info.sentMode) return delegated ? `${selected} · ${delegated}` : selected;
+  return [selected, t('mode.wire', { mode: info.sentMode || unknown }),
+    t('mode.effort', { effort: info.effort || unknown }), delegated,
+    t('mode.tiers', { sent: info.sentTier ?? (info.sentMode ? t('mode.omitted') : unknown),
+      received: info.responseTier ?? (info.sentMode ? t('mode.noEcho') : unknown) })].filter(Boolean).join(' · ');
+}
+
+function modeDetails(t: Translate, info: SessionMode) {
+  if (info.mode === 'persistent' && info.persistentManaged) return t('mode.managedInfo');
+  if (info.mode !== 'ultra') return t('mode.noGuarantee');
+  return info.sentMode ? `${t('mode.ultraInfo')} ${t('mode.noGuarantee')}` : t('mode.ultraInfo');
+}
+
+function clock(ms: number) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${hours ? `${hours}:${pad(minutes)}` : minutes}:${pad(seconds % 60)}`;
+}
+
+function progress(t: Translate, info: SessionMode, now: number) {
+  const live = active(info);
+  return {
+    phase: info.phase && t(`mode.${info.phase}`),
+    elapsed: live && info.startedAt !== undefined && t('mode.elapsed', { time: clock(now - info.startedAt) }),
+    remaining: live && info.deadline !== undefined && t('mode.remaining', { time: clock(info.deadline - now) }),
+    tokens: info.tokens !== undefined && t('mode.tokens', { count: formatCount(info.tokens) }),
+  };
+}
+
+function ModeTimeline({ info, children }: { info: SessionMode; children?: ReactNode }) {
+  const t = useT();
+  const tick = active(info) && (info.startedAt !== undefined || info.deadline !== undefined);
+  const [, setNow] = useState(0);
+  useEffect(() => {
+    if (!tick) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [tick]);
+  const { phase, elapsed, remaining, tokens } = progress(t, info, Date.now());
+  const ultra = info.mode === 'ultra';
+  return <div className="mode-timeline" data-testid="mode-timeline">
+    <strong>{t(`mode.${info.mode}`)} {phase}</strong>
+    {info.warning && <span className="mode-warning" role="alert">{plainControls(info.warning)}</span>}
+    {ultra && info.delegated !== undefined && <span>{t(info.delegated ? 'mode.delegated' : 'mode.notDelegated')}</span>}
+    {elapsed && <span>{elapsed}</span>}
+    {remaining && <span className={elapsed ? 'mode-remaining' : undefined}>{remaining}</span>}
+    {tokens && <span className="mode-tokens">{tokens}</span>}
+    {children}
+  </div>;
+}
+
+/** Keep the synchronous send lock until BOTH the correlated acknowledgement and the matching session snapshot arrive. */
+export function useReasoningMode(state: AppState, dispatch: Dispatch<Action>, t: Translate, idle: boolean,
+  locked: RefObject<boolean>, otherRequest: () => boolean) {
+  const session = state.session, info = session?.mode;
+  const scope = useMemo(() => JSON.stringify([session?.workingDirectory, session?.sessionId, session?.model?.provider, session?.model?.id]),
+    [session?.workingDirectory, session?.sessionId, session?.model?.provider, session?.model?.id]);
+  const [change, setChange] = useState<Change>();
+  const workerButton = useRef<HTMLButtonElement>(null);
+  const selected = change ?? info;
+  const worker = selected?.mode === 'ultra' ? selected.ultraWorker : undefined;
+  const levels = useMemo(() => offeredLevels(worker, state.setup?.models), [worker, state.setup?.models]);
+  const { post: postSetup, feedback } = useSetupCommands(state.setupReplies, t);
+  const models = feedback('models');
+  const requestModels = useCallback(() => postSetup('models', requestId => ({ requestId, action: 'listModels' })), [postSetup]);
+  // A restored session or /ultra model can select a direct worker before the picker has ever been opened.
+  const loadingLevels = !levels && !models.done && !models.error && !state.setup?.modelsError;
+  useEffect(() => {
+    if (loadingLevels && !models.pending && !change?.requestId) requestModels();
+  }, [loadingLevels, models.pending, change?.requestId, requestModels]);
+  const automatic = useRef(new Set<string>());
+  const disabled = !idle || !session?.sessionId || !info || active(info) || !!change;
+  const notice = (message: string, level: 'warning' | 'error' | 'info' = 'warning') => dispatch({ type: 'localNotice', level, message });
+  const finish = () => { locked.current = false; setChange(undefined); };
+  const post = (next: Change) => {
+    const requestId = newId();
+    if (!send('session/mode', { requestId, mode: next.mode, sessionId: session?.sessionId,
+      ...(next.mode === 'persistent' ? { maxMinutes: Number(next.minutes) } : {}),
+      ...(next.restoreMode ? { restoreMode: next.restoreMode } : {}),
+      ...(next.ultraWorker ? { ultraWorker: next.ultraWorker } : {}),
+      ...(next.ultraThinking ? { ultraThinking: next.ultraThinking } : {}) })) {
+      finish(); notice(t('error.hostUnavailable'), 'error'); return;
+    }
+    setChange({ ...next, requestId });
+  };
+  const restore = (previous: Change) => {
+    if (!previous.restoreMode) return;
+    locked.current = true;
+    post({ scope: previous.scope, mode: previous.restoreMode, ...previous.restoreWorker });
+  };
+  const start = (next: Change) => {
+    if (disabled || locked.current || otherRequest()) { notice(t('mode.idle')); return; }
+    locked.current = true;
+    if (next.mode === 'ultra') {
+      // Even without confirmation, reconcile an inherited level against the selected model before posting.
+      setChange({ ...next, immediate: info.confirm === false });
+      return;
+    }
+    if (next.mode === 'persistent') {
+      next.minutes = String(info.durationMinutes ?? info.maxMinutes);
+      // Reopening the idle limit is an explicit edit even if confirmations are off.
+      if (info.mode === 'persistent' || !validMinutes(next.minutes, info.maxMinutes)) { setChange(next); return; }
+    }
+    if (next.mode !== 'normal' && info.confirm !== false) setChange(next);
+    else post(next);
+  };
+  const report = (ultraStatus = false) => {
+    if (!info) return;
+    const explainUltra = ultraStatus && info.ultraAvailable && info.mode !== 'ultra';
+    const stats = Object.values(progress(t, info, Date.now())).filter(Boolean).join(' · ');
+    const duration = info.durationMinutes && t('mode.selectedDuration', { count: info.durationMinutes });
+    notice([wireSummary(t, info), duration, stats, needsRearm(info) && t('mode.rearm'), info.warning, modeDetails(t, info),
+      explainUltra && `${t('mode.ultra')} · ${ultraHint(t, info.ultraManaged, info.ultraWorker)}`, explainUltra && t('mode.ultraInfo'),
+      ultraStatus && t('mode.syntax')].filter(Boolean).join('\n'), 'info');
+  };
+  const unsupported = (mode: Mode) => notice(mode === 'ultra' ? t('mode.ultraUnavailable') : t('mode.unsupported', { mode: t(`mode.${mode}`) }));
+  const choose = (mode: Mode, done?: () => boolean, options: WorkerSettings & Pick<Change, 'restoreMode'> = {}) => {
+    if (!info || (mode === 'persistent' && !info.persistentAvailable) || (mode === 'ultra' && !info.ultraAvailable)) {
+      unsupported(mode); return;
+    }
+    const next = { scope, mode, ...options };
+    if (matches(info, next)) { done?.(); return; }
+    start({ ...next, restoreWorker: options.restoreMode === 'ultra'
+      ? { ultraWorker: info.ultraWorker, ultraThinking: info.ultraThinking } : undefined,
+      command: done ? { draft: state.composer, done } : undefined });
+  };
+  const command: ModeControls['command'] = (name, args, done) => {
+    const verb = args.toLowerCase();
+    if (verb === 'status') {
+      report(name === 'ultra');
+      if (!(name === 'persistent' ? info?.persistentAvailable : info?.ultraAvailable)) unsupported(name);
+      done(); return;
+    }
+    const ultraThinking = info?.mode === 'ultra' ? info.ultraThinking : undefined;
+    if (!verb || verb === 'on' || verb === 'off') {
+      const off = verb === 'off' || (!verb && info?.mode === name);
+      const mode = off ? (info?.mode === name ? 'normal' : info?.mode ?? name) : name;
+      choose(mode, done, mode === 'ultra' && info?.mode === 'ultra' ? { ultraWorker: info.ultraWorker, ultraThinking } : {}); return;
+    }
+    if (name === 'ultra') {
+      if (verb === 'auto') { choose(name, done, { ultraThinking }); return; }
+      const selector = /^(?:agent[ \t]+([\w.-]+)|model[ \t]+([^/\s]+\/[^/\s]\S*))$/iu.exec(args);
+      if (!selector) { notice(t('mode.syntax')); return; }
+      const ultraWorker = selector[1] ? `agent:${selector[1]}` : `model:${selector[2]}`;
+      choose(name, done, { ultraWorker, ultraThinking }); return;
+    }
+    if (args.startsWith('/') || state.selectedTarget) { notice(t('mode.task')); return; }
+    if (disabled || otherRequest()) { notice(info ? t('mode.idle') : t('mode.unsupported', { mode: t('mode.persistent') })); return; }
+    if (needsRearm(info)) { notice(t('mode.rearm')); return; }
+    const restoreMode = info.mode === 'persistent' ? undefined : info.mode;
+    choose(name, () => done(args, restoreMode), { restoreMode });
+  };
+
+  useLayoutEffect(() => {
+    if (!change) {
+      if (!disabled && info.defaultPersistent && info.persistentAvailable && info.mode === 'normal' && !locked.current && !otherRequest() && !automatic.current.has(scope)) {
+        automatic.current.add(scope);
+        start({ scope, mode: 'persistent', automatic: true });
+      }
+      return;
+    }
+    if (!locked.current) return;
+    if (scope !== change.scope || !info || state.bridge.state !== 'running') {
+      finish(); notice(t('mode.changed')); return;
+    }
+    const draft = change.command?.draft;
+    const interrupted = !idle || otherRequest() || !!draft && (state.composer.text !== draft.text ||
+      state.composer.attachments !== draft.attachments || state.composer.requestFiles !== draft.requestFiles ||
+      state.composer.references !== draft.references || state.composer.composing || (!!change.restoreMode && !!state.selectedTarget));
+    if (!change.requestId) {
+      if (interrupted || active(info)) { finish(); notice(t('mode.changed')); }
+      else if (change.mode === 'ultra' && !info.ultraAvailable) { finish(); unsupported('ultra'); }
+      else if (change.mode === 'ultra') {
+        if (change.ultraThinking && loadingLevels) return;
+        const next = change.ultraThinking && !levels?.includes(change.ultraThinking)
+          ? { ...change, ultraThinking: undefined } : change;
+        if (change.immediate) post(next);
+        else if (next !== change) setChange(next);
+      }
+      else if (change.mode === 'persistent' && !info.persistentAvailable) { finish(); unsupported('persistent'); }
+      else if (change.mode === 'persistent' && needsRearm(info)) { finish(); notice(t('mode.rearm')); }
+      return;
+    }
+    if (!change.acknowledged) {
+      const reply = state.modeResult;
+      if (reply?.requestId !== change.requestId) return;
+      if (!reply.ok) { finish(); notice(t('mode.failed', { error: reply.error || t('mode.unknown') }), 'error'); return; }
+    }
+    if (!matches(info, change) ||
+        (change.mode === 'persistent' && info.durationMinutes !== Number(change.minutes))) {
+      // A later unrelated reply must not erase this acknowledgement while the matching snapshot is in flight.
+      if (!change.acknowledged) setChange({ ...change, acknowledged: true });
+      return;
+    }
+    finish();
+    if (interrupted) notice(t('mode.changed'));
+    // The host owns restoration once chat/send is accepted. Before that point the page must undo a temporary selection.
+    const completed = !interrupted && (change.command?.done() ?? true);
+    if (!completed) restore(change);
+  });
+  useEffect(() => {
+    if (!change?.requestId) return;
+    const timer = window.setTimeout(() => {
+      notice(t('mode.failed', { error: t('setup.noReply') }), 'error');
+      if (change.restoreMode) restore(change);
+      else finish();
+    }, 15_000);
+    return () => window.clearTimeout(timer);
+  }, [change?.requestId]);
+
+  const controls: ModeControls = { info, pending: !!change, disabled, command, change: mode => {
+    if (mode === 'ultra' && info?.mode === 'ultra') workerButton.current?.click();
+    else choose(mode);
+  } };
+  const changing = change?.requestId || change?.immediate;
+  const picker = selected?.mode === 'ultra' && <UltraWorkerPicker key={scope} button={workerButton}
+    setup={state.setup} models={models} requestModels={requestModels} worker={worker}
+    thinking={selected.ultraThinking} levels={levels}
+    disabled={!info?.ultraAvailable || (change ? !!changing : disabled)}
+    onChoose={(ultraWorker, ultraThinking) => {
+      if (change) setChange({ ...change, ultraWorker, ultraThinking });
+      else choose('ultra', undefined, { ultraWorker, ultraThinking });
+    }} />;
+  const invalid = change?.mode === 'ultra' ? !!change.ultraThinking && loadingLevels
+    : change?.mode === 'persistent' && !!info && !validMinutes(change.minutes ?? '', info.maxMinutes);
+  const unchanged = info && (change?.mode === 'ultra' ? matches(info, change)
+    : change?.mode === 'persistent' && info.durationMinutes === Number(change.minutes));
+  const cancel = () => {
+    if (change?.automatic) post({ scope, mode: 'normal' });
+    else finish();
+  };
+  const panel = change && info ? <div className="mode-pending" data-testid="mode-pending" role="status">
+    {changing ? <>{t('mode.changing')}{picker}</> : <>
+      <strong>{t(`mode.${change.mode}`)}{change.restoreMode && ` · ${t('mode.once')}`}</strong>
+      {picker}
+      {change.mode === 'persistent' && <>
+        <label className="mode-duration">{t('mode.duration')}
+          <input className="field" data-testid="persistent-minutes" inputMode="numeric" value={change.minutes}
+            title={t('mode.range', { max: info.maxMinutes })} aria-invalid={invalid}
+            onFocus={event => event.currentTarget.select()}
+            onChange={event => setChange({ ...change, minutes: event.target.value })}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancel(); }
+            }} />
+          {t('mode.minutes')}
+        </label>
+        {invalid && <span className="mode-warning" role="alert">{t('mode.range', { max: info.maxMinutes })}</span>}
+        {!!info.tokenLimit && <span>{t('mode.limit', { count: formatCount(info.tokenLimit) })}</span>}
+      </>}
+      <div className="mode-actions">
+        <button type="button" className="btn small primary" data-testid="mode-confirm"
+          disabled={invalid || unchanged} onClick={() => post(change)}>{t('mode.apply')}</button>
+        <button type="button" className="btn small" data-testid="mode-cancel" onClick={cancel}>{t('mode.cancel')}</button>
+      </div>
+    </>}
+  </div> : info && (info.mode !== 'normal' || info.warning) ? <ModeTimeline info={info}>
+    {picker}
+    {info.mode === 'persistent' && !active(info) && !needsRearm(info) &&
+      <button type="button" className="btn small mode-duration-edit" data-testid="persistent-edit"
+        disabled={disabled || !info.persistentAvailable} onClick={() => start({ scope, mode: 'persistent' })}>
+        {info.durationMinutes ? t('mode.selectedDuration', { count: info.durationMinutes }) : t('mode.duration')}
+        <Icon name="edit" size={12} />
+      </button>}
+  </ModeTimeline> : null;
+  return { controls, panel };
+}

@@ -73,7 +73,7 @@ namespace Pomp.Features
             var local = PathFor(dataDirectory, shape.Folder, workspaceRoot, shape.FileName);
             try
             {
-                CheckpointStore.CheckDirectPath(target);
+                ProjectData.CheckDirectPath(target);
                 if (!File.Exists(target) && File.Exists(local)) File.Move(local, target);
             }
             catch (IOException) { } // Another window moved it first, or it cannot move: the next use tries again.
@@ -149,7 +149,7 @@ namespace Pomp.Features
 
         private FileStream Lease()
         {
-            CheckpointStore.CheckDirectPath(lockFile);
+            ProjectData.CheckDirectPath(lockFile);
             Directory.CreateDirectory(Path.GetDirectoryName(lockFile)!);
             try { return new FileStream(lockFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
@@ -168,14 +168,14 @@ namespace Pomp.Features
 
         private void Write(string text)
         {
-            CheckpointStore.CheckDirectPath(file);
+            ProjectData.CheckDirectPath(file);
             Directory.CreateDirectory(Path.GetDirectoryName(file)!);
             AtomicFile.WriteAllText(file, text);
         }
 
         private JArray ReadLocked()
         {
-            CheckpointStore.CheckDirectPath(file);
+            ProjectData.CheckDirectPath(file);
             if (!File.Exists(file)) return new JArray();
             try
             {

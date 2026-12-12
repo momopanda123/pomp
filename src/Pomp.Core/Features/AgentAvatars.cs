@@ -71,7 +71,7 @@ namespace Pomp.Features
             try
             {
                 if (!File.Exists(file)) return new JObject();
-                CheckpointStore.CheckDirectPath(file);
+                ProjectData.CheckDirectPath(file);
                 if (new FileInfo(file).Length > MaxFileBytes) return new JObject();
                 using var reader = new JsonTextReader(new StreamReader(file, Encoding.UTF8, true)) { MaxDepth = 8, DateParseHandling = DateParseHandling.None };
                 var data = JObject.Load(reader);
@@ -115,7 +115,7 @@ namespace Pomp.Features
                     roles[name] = stored;
                 }
                 var directory = Path.GetDirectoryName(file)!;
-                CheckpointStore.CheckDirectPath(directory);
+                ProjectData.CheckDirectPath(directory);
                 Directory.CreateDirectory(directory);
                 AtomicFile.WriteAllText(file, new JObject { ["version"] = 1, ["roles"] = roles }.ToString(Formatting.None));
             }

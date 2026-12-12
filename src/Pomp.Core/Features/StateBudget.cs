@@ -6,7 +6,7 @@ namespace Pomp.Features
     /// <summary>
     /// How big a list state message may grow. Lists have no count limit: every row is sent while the whole message stays under
     /// <see cref="Limit"/> (a message above 2 MiB is dropped by the UI hub, and the page's whole queue with it). Rows past it are left out
-    /// and the list's diagnostics say how many; a list that needs more room sends summaries of its rows (see WorkflowCatalog).
+    /// and the list's diagnostics say how many.
     /// </summary>
     internal static class StateBudget
     {

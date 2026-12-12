@@ -1,11 +1,9 @@
 import type { Token } from 'marked';
-import { memo, useCallback, useContext, useMemo, useEffect, useLayoutEffect, useRef, useState, type ContextType, type MouseEvent, type ReactPortal } from 'react';
+import { memo, useCallback, useContext, useMemo, type ContextType, type MouseEvent, type ReactPortal } from 'react';
 import { createPortal } from 'react-dom';
 import { ChatName, ChatNames } from './ChatNames';
-import { copyText, newId } from '../format';
-import { onMessage, send } from '../protocol';
+import { copyText } from '../format';
 import { markMenuHandled, useContextMenu, type ContextMenuItem } from './ContextMenu';
-import { revealControls } from './RevealControls';
 import { useT } from '../i18n';
 import { lexBlocks, renderBlock } from '../markdown';
 
@@ -15,8 +13,8 @@ import { lexBlocks, renderBlock } from '../markdown';
  * definition that may arrive later, which changes the output without changing the block's source text.
  */
 const Block = memo(
-  function Block({ token, copyLabel, stageLabel, names }: { token: Token; copyLabel: string; definitions: string; stageLabel?: string; names?: ContextType<typeof ChatNames> }) {
-    const root = renderBlock(token, copyLabel, stageLabel);
+  function Block({ token, copyLabel, names }: { token: Token; copyLabel: string; definitions: string; names?: ContextType<typeof ChatNames> }) {
+    const root = renderBlock(token, copyLabel);
     const portals: ReactPortal[] = [];
     if (names) {
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -45,71 +43,26 @@ const Block = memo(
     }} />{portals}</>;
   },
   (prev, next) =>
-    prev.names === next.names && prev.copyLabel === next.copyLabel && prev.stageLabel === next.stageLabel && prev.definitions === next.definitions && prev.token.raw === next.token.raw,
+    prev.names === next.names && prev.copyLabel === next.copyLabel && prev.definitions === next.definitions && prev.token.raw === next.token.raw,
 );
 
 /** Sanitized markdown; safe to call with partial (still streaming) text. */
-export const Markdown = memo(function Markdown({ text, allowStage = false, canStage = false, root = '', sessionId = '' }: { text: string; allowStage?: boolean; canStage?: boolean; root?: string; sessionId?: string }) {
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
   const t = useT();
   const names = useContext(ChatNames);
   const { blocks, definitions } = useMemo(() => lexBlocks(text), [text]);
   const copyLabel = t('code.copy');
   const copiedLabel = t('code.copied');
-  const stageLabel = allowStage ? t('code.stage') : undefined;
-  const latestT = useRef(t); latestT.current = t;
-  const element = useRef<HTMLDivElement>(null);
   const { menuProps, renderMenu } = useContextMenu();
-  const codeMenu = (block: Element | null): ContextMenuItem[] => {
-    if (!block) return [];
-    const code = block.querySelector('pre')?.textContent ?? '';
-    if (!code) return [];
-    const items: ContextMenuItem[] = [{ id: 'copy-code', label: latestT.current('menu.copyCode'), testId: 'context-menu-copy-code', onSelect: () => { void copyText(code); } }];
-    const stage = block.querySelector<HTMLButtonElement>('button[data-stage]');
-    // 'Send to review' only where the block already renders an enabled stage button:
-    // it clicks that same button, reusing its existing validation and host message path.
-    if (stage && !stage.disabled) items.push({ id: 'send-review', label: latestT.current('menu.sendReview'), testId: 'context-menu-send-review', onSelect: () => { stage.click(); } });
-    return items;
+  const codeMenu = (block: Element): ContextMenuItem[] => {
+    const code = block.querySelector('pre')?.textContent;
+    return code ? [{ id: 'copy-code', label: t('menu.copyCode'), testId: 'context-menu-copy-code', onSelect: () => { void copyText(code); } }] : [];
   };
-  const pending = useRef<string | undefined>(undefined);
-  const timeout = useRef<number | undefined>(undefined);
-  const [staging, setStaging] = useState(false);
-  const [stageStatus, setStageStatus] = useState('');
-  useLayoutEffect(() => {
-    for (const button of element.current?.querySelectorAll<HTMLButtonElement>('button[data-stage]') ?? []) {
-      const code = button.closest('.codeblock')?.querySelector('pre')?.textContent ?? '';
-      button.disabled = !canStage || staging || !sessionId || !root || !code.trim() || code.length > 40000;
-    }
-  }, [text, canStage, staging, allowStage, root, sessionId, stageLabel, names]);
-  // A long transcript must not install one WebView message listener per bubble just to await a button nobody has pressed.
-  const offSnippet = useRef<(() => void) | undefined>(undefined);
-  const finishSnippet = useCallback(() => {
-    offSnippet.current?.(); offSnippet.current = undefined;
-    window.clearTimeout(timeout.current); pending.current = undefined;
-  }, []);
-  useEffect(() => finishSnippet, [finishSnippet]);
 
   // Delegated clicks: code block "copy" buttons and links (which must never navigate the chat page itself).
   const onClick = useCallback(
     (event: MouseEvent<HTMLDivElement>) => {
       const target = event.target as Element;
-      const stage = target.closest<HTMLButtonElement>('button[data-stage]');
-      if (stage) {
-        if (stage.disabled || !canStage || !allowStage || pending.current || !sessionId || !root) return;
-        const code = stage.closest('.codeblock')?.querySelector('pre')?.textContent ?? '';
-        if (!code.trim() || code.length > 40000) return;
-        const requestId = newId(); pending.current = requestId;
-        offSnippet.current = onMessage(message => {
-          if (message.type !== 'workspace/snippetResult' || message.payload.requestId !== requestId) return;
-          finishSnippet(); setStaging(false);
-          setStageStatus(message.payload.staged === true ? latestT.current('code.staged') : message.payload.error ?? latestT.current('code.stageUnknown'));
-        });
-        setStaging(true); setStageStatus(t('code.staging'));
-        timeout.current = window.setTimeout(() => { finishSnippet(); setStaging(false); setStageStatus(latestT.current('code.stageUnknown')); }, 20000);
-        if (!send('workspace/snippet', { requestId, root, sessionId, code })) {
-          finishSnippet(); setStaging(false); setStageStatus(t('error.hostUnavailable'));
-        }
-        return;
-      }
       const button = target.closest('button[data-copy]');
       if (button) {
         const code = button.closest('.codeblock')?.querySelector('pre');
@@ -126,12 +79,11 @@ export const Markdown = memo(function Markdown({ text, allowStage = false, canSt
       const anchor = target.closest('a');
       if (anchor && !anchor.hasAttribute('target')) event.preventDefault();
     },
-    [copyLabel, copiedLabel, canStage, allowStage, root, sessionId, finishSnippet, t],
+    [copyLabel, copiedLabel],
   );
 
   return (
     <div
-      ref={element}
       className="md"
       onClick={onClick}
       onContextMenu={(event) => {
@@ -148,9 +100,8 @@ export const Markdown = memo(function Markdown({ text, allowStage = false, canSt
       }}
     >
       {blocks.map((token, index) => (
-        <Block key={index} token={token} copyLabel={copyLabel} definitions={definitions} stageLabel={stageLabel} names={token.type === 'code' ? undefined : names} />
+        <Block key={index} token={token} copyLabel={copyLabel} definitions={definitions} names={token.type === 'code' ? undefined : names} />
       ))}
-      {stageStatus && <p role="status" className="code-stage-status">{revealControls(stageStatus)}</p>}
       {renderMenu()}
     </div>
   );

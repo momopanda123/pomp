@@ -373,7 +373,7 @@ namespace Pomp.Hosting
         private bool ResourcesBusy() { var pending = _ui.PendingRequestCount > 0; lock (_stateLock) return pending || ResourcesBusyLocked(); }
         private bool ResourcesBusyLocked() => _turns.Count > 0 || _info.IsStreaming || _sessionSwitchUncertain || inlineSlot.CurrentCount == 0;
         private static string ResourceBusyMessage() => PompLanguage.Pick("응답이나 승인 요청이 진행 중이에요.", "A reply or approval request is in progress.");
-        // These files supply future prompts and new workflows. A write still needs an unambiguous session.
+        // These files supply future prompts. A write still needs an unambiguous session.
         private void RequireResourceScope()
         {
             lock (_stateLock) if (_sessionSwitchUncertain) throw new InvalidOperationException(ResourceBusyMessage());
@@ -466,7 +466,10 @@ namespace Pomp.Hosting
                     var servers = _mcpView.Servers.Select(s => s.Name).Distinct().OrderByDescending(s => s.Length).ToArray();
                     var rows = (result["all"] as JArray ?? throw new JsonException()).OfType<JObject>().Where(t => PlainToolName(t.GetString("name"))).GroupBy(t => t.GetString("name")!, StringComparer.Ordinal).Select(group =>
                     {
-                        var tool = group.First(); var name = tool.GetString("name")!; var server = McpServerOf(name, servers); var kind = host.Contains(name) ? "host" : tool.GetString("source") == "mcp" || name.StartsWith("mcp__", StringComparison.Ordinal) ? "mcp" : BuiltinToolGroup(name);
+                        var tool = group.First(); var name = tool.GetString("name")!; var server = McpServerOf(name, servers);
+                        var kind = host.Contains(name) ? (name == "request_goal_run" ? "planning" : "host")
+                            : tool.GetString("source") == "mcp" || name.StartsWith("mcp__", StringComparison.Ordinal) ? "mcp"
+                            : BuiltinToolGroup(name);
                         return new ToolSelectionPayload { Name = name, Group = kind, Server = kind == "mcp" ? server : null, Description = Bound(new string((tool.GetString("description") ?? "").Where(c => !char.IsControl(c)).ToArray()), 200), Active = active.Contains(name), DefaultActive = defaults.Contains(name) };
                     }).OrderBy(t => t.Group, StringComparer.Ordinal).ThenBy(t => t.Server, StringComparer.Ordinal).ThenBy(t => t.Name, StringComparer.Ordinal).ToList();
                     _toolsSession = session ?? _info.SessionId;
@@ -518,10 +521,12 @@ namespace Pomp.Hosting
         internal static string BuiltinToolGroup(string name) => name switch
         {
             "read" or "find" or "grep" or "ls" or "glob" or "search" or "code_search" or "lsp" or "ast_grep" or "ast_grep_search" => "files",
-            "edit" or "write" or "apply_patch" or "notebook" => "edit",
-            "bash" or "exec" or "eval" or "python" or "terminal" => "exec",
+            "edit" or "write" or "apply_patch" or "notebook" or "ast_edit" => "edit",
+            "bash" or "exec" or "eval" or "python" or "terminal" or "debug" => "exec",
             "web_search" or "fetch" or "web_fetch" or "browser" => "web",
-            "task" or "agent" or "subagent" or "send_message" or "agent_message" or "wait" or "ask" or "todo_write" => "agents",
+            "task" or "agent" or "subagent" or "send_message" or "agent_message" or "wait" or "ask" => "agents",
+            "goal" or "todo" or "todo_write" or "enter_plan_only" => "planning",
+            "init_experiment" or "run_experiment" or "log_experiment" or "update_notes" => "autoresearch",
             _ => "other"
         };
         private async Task RefreshSkillsAsync()
@@ -599,7 +604,7 @@ namespace Pomp.Hosting
                 if (command.Action != "read" && command.Action != "open") await RefreshSkillsAsync().ConfigureAwait(false);
                 if (open != null)
                 {
-                    CheckpointStore.CheckDirectPath(open);
+                    ProjectData.CheckDirectPath(open);
                     if (!File.Exists(open)) throw new FileNotFoundException(PompLanguage.Pick("스킬 파일이 더 이상 없어요.", "The skill file no longer exists."));
                     var opened = await AdapterGuard.TryRunAsync(token => _adapters.Editor.OpenDocumentAsync(open, null, token), _options.AdapterTimeout, _logger, "open skill", _disposeCts.Token).ConfigureAwait(false);
                     if (!opened.Succeeded || !opened.Value) throw new InvalidOperationException(PompLanguage.Pick("스킬 파일을 VS 편집기에서 열지 못했어요.", "Could not open the skill in the VS editor."));
@@ -957,7 +962,7 @@ namespace Pomp.Hosting
         }
         private async Task RefreshResourcesAsync()
         {
-            SeedMcp(); RefreshMcp(); RefreshRules(); RefreshWorkflows(); RefreshHooks(); RefreshCatalog(); await RefreshSkillsAsync().ConfigureAwait(false);
+            SeedMcp(); RefreshMcp(); RefreshRules(); RefreshHooks(); RefreshCatalog(); await RefreshSkillsAsync().ConfigureAwait(false);
             bool available; lock (_stateLock) available = _availableCommands.OfType<JObject>().Any(c => c.GetString("name") == "pomp-tools");
             if (available && !ResourcesBusy()) try { await SendToolsAsync("refresh").ConfigureAwait(false); } catch (Exception ex) { _logger.Debug("Could not refresh tool selection: " + ResourceError(ex)); }
         }

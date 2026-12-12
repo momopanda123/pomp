@@ -75,7 +75,7 @@ namespace Pomp.Features
                 var workspace=await environment.GetWorkspaceRootAsync(token).ConfigureAwait(false);
                 if(!string.Equals(workspace,value.Root,StringComparison.OrdinalIgnoreCase))return;
                 var relative="";
-                if(value.Name=="onFileSave") {var prefix=Path.GetFullPath(workspace).TrimEnd('\\','/')+Path.DirectorySeparatorChar; var path=Path.GetFullPath(value.Path); if(!Path.IsPathRooted(value.Path)||!path.StartsWith(prefix,StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException(PompLanguage.Pick("저장된 파일이 이 작업 영역 밖에 있어요.", "Saved file is outside this workspace.")); CheckpointStore.CheckDirectPath(path); relative=path.Substring(prefix.Length);if(relative.Split('/','\\').Any(p=>new[]{".pomp",".agents",".git","bin","obj"}.Contains(p,StringComparer.OrdinalIgnoreCase)))return;}
+                if(value.Name=="onFileSave") {var prefix=Path.GetFullPath(workspace).TrimEnd('\\','/')+Path.DirectorySeparatorChar; var path=Path.GetFullPath(value.Path); if(!Path.IsPathRooted(value.Path)||!path.StartsWith(prefix,StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException(PompLanguage.Pick("저장된 파일이 이 작업 영역 밖에 있어요.", "Saved file is outside this workspace.")); ProjectData.CheckDirectPath(path); relative=path.Substring(prefix.Length);if(relative.Split('/','\\').Any(p=>new[]{".pomp",".agents",".git","bin","obj"}.Contains(p,StringComparer.OrdinalIgnoreCase)))return;}
                 var diagnostics=new List<string>();var hooks=await Task.Run(()=>ProjectHook.Load(workspace,diagnostics,token),token).ConfigureAwait(false);
                 lock(gate)message=string.Join("\n",diagnostics.Take(5));
                 foreach(var hook in hooks.Where(h=>h.Matches(value,relative)).Take(3))

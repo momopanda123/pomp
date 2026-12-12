@@ -45,10 +45,6 @@ namespace Pomp.Hosting
                         _commands.Enqueue(() => HandleGoalAsync(goal, goalGeneration));
                     }
                     break;
-                case ComposerWorkflow.CommandMessage:
-                    if ((string?)message.Payload?["action"] != "refresh") _goalRunner?.Stop(PompLanguage.Pick("워크플로 제어가 바뀌어서 목표 실행을 중지했어요.", "Goal execution stopped because workflow control changed."));
-                    _composerWorkflow?.HandleAsync(message.Payload ?? new JObject(), _disposeCts.Token).Forget(_logger, "composer control");
-                    break;
                 case CodeSearchTool.CommandMessage:
                     _codeSearch?.HandleAsync(message.Payload ?? new JObject(), _disposeCts.Token).Forget(_logger, "code index");
                     break;
@@ -67,17 +63,11 @@ namespace Pomp.Hosting
                 case "workspace/countDraftTokens":
                     CountDraftTokensAsync(message.Payload ?? new JObject()).Forget(_logger, "draft token count");
                     break;
-                case WorkspaceReviewController.HistoryCommandMessage:
-                    _workspaceReview?.HandleHistoryAsync(message.Payload ?? new JObject(), _disposeCts.Token).Forget(_logger, "workspace history");
-                    break;
-                case WorkspaceReviewController.CommandMessage:
-                    _workspaceReview?.HandleAsync(message.Payload ?? new JObject(), _disposeCts.Token).Forget(_logger, "workspace review");
-                    break;
                 case IsolationResults.CommandMessage:
                     _isolationResults?.HandleAsync(message.Payload ?? new JObject()).Forget(_logger, "isolation results");
                     break;
                 case UiMessageTypes.ChatSend:
-                    var send = message.PayloadAs<ChatSendPayload>();
+                    var send = ReadChatInput(message);
                     if (send == null) break;
                     // A message for another agent or team runs in that partner's tab: this conversation's goal run goes on.
                     if (RelayTarget(send) == null)
@@ -89,7 +79,7 @@ namespace Pomp.Hosting
 
                     break;
                 case UiMessageTypes.ChatSteer:
-                    var steer = message.PayloadAs<ChatSendPayload>();
+                    var steer = ReadChatInput(message);
                     if (steer != null) { TakeOverAutomationRun(); QueueChatInput(steer, steer: true, selectedSession: message.Payload.GetString("sessionId")); }
 
                     break;
@@ -139,9 +129,6 @@ namespace Pomp.Hosting
                 case UiMessageTypes.RulesCommand:
                     _commands.Enqueue(() => HandleRulesAsync(message.Payload ?? new JObject()));
                     break;
-                case UiMessageTypes.WorkflowsCommand:
-                    _commands.Enqueue(() => HandleWorkflowsAsync(message.Payload ?? new JObject()));
-                    break;
                 case UiMessageTypes.HooksCommand:
                     QueueResourceCommand(message, UiMessageTypes.HooksReply, HandleHooksAsync);
                     break;
@@ -174,9 +161,6 @@ namespace Pomp.Hosting
                     // Not through the command queue: voice input types into the draft while a reply runs or a chat send waits.
                     HandleDictationSetAsync(message.Payload ?? new JObject()).Forget(_logger, "voice input");
                     break;
-                case "workspace/snippet":
-                    _commands.Enqueue(() => HandleSnippetAsync(message.Payload ?? new JObject()));
-                    break;
                 case ProjectHookController.CommandMessage:
                     _projectHooks?.Handle(message.Payload ?? new JObject());
                     break;
@@ -188,9 +172,6 @@ namespace Pomp.Hosting
                     break;
                 case "feedback/image":
                     HandleFeedbackImageAsync(message.Payload ?? new JObject()).Forget(_logger, "feedback image");
-                    break;
-                case "permission/rules":
-                    _commands.Enqueue(() => HandlePermissionRulesAsync(message.Payload ?? new JObject()));
                     break;
                 case UiMessageTypes.ChatQuestions:
                     // Apply independently of pending dialogs. Also put a barrier on chat input so even an immediate send
@@ -214,6 +195,9 @@ namespace Pomp.Hosting
                     if ((string?)message.Payload?["action"] == "delete") _goalRunner?.Stop(PompLanguage.Pick("대화 삭제를 요청해서 목표 실행을 중지했어요.", "Goal execution stopped for conversation deletion."));
                     if ((string?)message.Payload?["action"] == "switch") _goalRunner?.Stop(PompLanguage.Pick("대화 전환을 요청해서 목표 실행을 중지했어요.", "Goal execution stopped for conversation switching."));
                     _commands.Enqueue(() => HandleRecentSessionsAsync(message.Payload ?? new JObject()));
+                    break;
+                case UiMessageTypes.SessionMode:
+                    QueueModeChange(message.PayloadAs<SessionModePayload>() ?? new SessionModePayload());
                     break;
                 case UiMessageTypes.SessionFast:
                     var fast = message.PayloadAs<SessionFastPayload>();
@@ -265,6 +249,20 @@ namespace Pomp.Hosting
             }
         }
 
+        private ChatSendPayload? ReadChatInput(UiMessage message)
+        {
+            try { return message.PayloadAs<ChatSendPayload>(); }
+            catch (Newtonsoft.Json.JsonException)
+            {
+                _ui.Post(UiMessageTypes.Error, new UiErrorInfo
+                {
+                    Code = "queue_rejected", ClientMessageId = message.Payload.GetString("clientMessageId"), Retryable = false,
+                    Message = PompLanguage.Pick("메시지 또는 요청 범위 형식이 올바르지 않아요.", "The message or request scope has an invalid format."),
+                }, UiDelivery.State);
+                return null;
+            }
+        }
+
         /// <summary><paramref name="relay"/>: the message came from another conversation (<see cref="AcceptRelay"/>); its admission is reported to it.</summary>
         private void QueueChatInput(ChatSendPayload send, bool steer, InboundRelay? relay = null, string? selectedSession = null)
         {
@@ -286,6 +284,7 @@ namespace Pomp.Hosting
                                 || (connection != null && epoch.IsCancellationRequested);
                         if (changed) { RejectChangedConversation(send.ClientMessageId, relay); return; }
                         if (steer) await HandleChatSteerAsync(send, generation).ConfigureAwait(false);
+                        else if (send.RestoreMode != null && relay == null) await SendOneShotAsync(send, generation, session, wasBusy).ConfigureAwait(false);
                         else await HandleChatSendAsync(send, generation, expectedSession: session, forceQueue: wasBusy, relay: relay).ConfigureAwait(false);
                     }
                     finally
@@ -426,7 +425,7 @@ namespace Pomp.Hosting
                 try
                 {
                     ValidateQueuedSend(send);
-                    if (engineText != null) throw new InvalidOperationException("Whole-file requests cannot override an internal command.");
+                    if (engineText != null) throw new InvalidOperationException("Scoped requests cannot override an internal command.");
                 }
                 catch (Exception ex)
                 {
@@ -451,8 +450,9 @@ namespace Pomp.Hosting
             lock (_stateLock)
             {
                 expectedSession ??= _info.SessionId;
-                conversationChanged = expectedSession != _info.SessionId;
+                conversationChanged = expectedSession != _info.SessionId || _oneShotRestore != send.RestoreMode;
             }
+            var restoreMode = send.RestoreMode;
             if (conversationChanged) { RejectChangedConversation(send.ClientMessageId, relay); return false; }
             send = CopySend(send);
             if (relay == null && RelayTarget(send) is ConversationPartnerPayload foreign) return RelayOut(send, foreign, queuedItemId);
@@ -535,6 +535,7 @@ namespace Pomp.Hosting
                     if (busy)
                     {
                         // A host send that skips the queue (a goal run's start or follow-up) is refused, never parked to run later.
+                        if (restoreMode != null) throw new InvalidOperationException(ModeBusyMessage);
                         if (bypassQueue && queuedItemId == null && !queueFirstWhenBusy) return false;
                         queued = EnqueueChatLocked(send, partner, generation, allowResume: !stopped, relay: relay);
                         // The queue's "send now" keeps its priority: it goes out first once the engine has settled.
@@ -590,7 +591,7 @@ namespace Pomp.Hosting
                 ClientMessageId = send.ClientMessageId,
                 Text = text,
                 Attachments = attachments.Count == 0 ? null : attachments.Select(path => new ChatAttachment { Path = path }).ToList(),
-                RequestFiles = replay?.RequestFiles ?? PromptDisplay.CopyRequestFiles(send.RequestFiles),
+                RequestFiles = PromptDisplay.CopyRequestFiles(send.RequestFiles),
                 EditorContext = replay?.EditorContext ?? editorContext?.EditorContext,
                 Team = string.IsNullOrWhiteSpace(send.Team) ? null : send.Team!.Trim(),
                 Agent = string.IsNullOrWhiteSpace(send.Agent) ? null : send.Agent!.Trim(),
@@ -664,7 +665,11 @@ namespace Pomp.Hosting
                     return false;
                 }
 
-                lock (_stateLock) if (expectedSession != null && _info.SessionId != expectedSession) throw new InvalidOperationException("POMP Workflow conversation changed before dispatch.");
+                lock (_stateLock)
+                {
+                    if (expectedSession != null && _info.SessionId != expectedSession) throw new InvalidOperationException(PompLanguage.Pick("보내기 전에 대화가 바뀌었어요.", "Conversation changed before dispatch."));
+                    if (restoreMode != null && (_oneShotRestore != restoreMode || _info.Mode?.Mode != "persistent")) throw new InvalidOperationException(ModeChangedMessage);
+                }
                 // What this conversation sent to other tabs meanwhile is kept in the engine's conversation before the next message.
                 if (connection != null) await FlushRelayRecordsAsync(connection, sending.Token).ConfigureAwait(false);
                 sending.Token.ThrowIfCancellationRequested();
@@ -689,6 +694,7 @@ namespace Pomp.Hosting
                     lock (_stateLock) { _chatEngineSettled = false; _streamingRevision++; }
                     EndTurn(promptId, "completed", null);
                     RequestInfoRefresh();
+                    if (restoreMode != null) return false;
                 }
             }
             catch (OperationCanceledException) when (epoch.IsCancellationRequested && !_disposeCts.IsCancellationRequested)
@@ -779,11 +785,10 @@ namespace Pomp.Hosting
         private Task<string> ComposeMessageAsync(string? editorContext, string text, IReadOnlyList<string> attachments, CancellationToken cancellationToken, IReadOnlyList<ChatAttachment>? requestFiles = null, bool childSession = false, string? expectedCommand = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            PromptDisplay.ValidateRequestFiles(requestFiles);
-            if (requestFiles?.Count > 0 && text.TrimStart().StartsWith("/", StringComparison.Ordinal))
-                throw new InvalidOperationException(PompLanguage.Pick("전체 파일 요청은 슬래시 명령과 함께 사용할 수 없어요. 일반 요청으로 보내 주세요.", "Whole-file requests cannot be combined with slash commands. Send a plain-language request instead."));
             if (expectedCommand != null || text.TrimStart().StartsWith("/", StringComparison.Ordinal))
             {
+                if (requestFiles?.Count > 0)
+                    throw new InvalidOperationException(PompLanguage.Pick("대상을 지정한 요청은 슬래시 명령과 함께 사용할 수 없어요. 일반 요청으로 보내 주세요.", "Scoped requests cannot be combined with slash commands. Send a plain-language request instead."));
                 return Task.FromResult(ComposeSlashCommand(text, attachments, expectedCommand));
             }
 
@@ -791,7 +796,7 @@ namespace Pomp.Hosting
             if (requestFiles?.Count > 0)
             {
                 // A child's tool set is not the parent's: give it the conditional buffer/disk instructions.
-                parts.Add(PromptDisplay.RequestFilesPrefix(requestFiles, childSession || CanReadBuffer()));
+                parts.Add(PromptDisplay.ValidateRequestFiles(requestFiles, readBuffer: childSession || CanReadBuffer()));
             }
             else if (!string.IsNullOrEmpty(editorContext))
             {
@@ -994,7 +999,7 @@ namespace Pomp.Hosting
                         || currentState.GetString("sessionId") == previousSession || SameSessionPath(currentState.GetString("sessionFile"), previousFile))
                         throw new InvalidOperationException(PompLanguage.Pick("새 대화를 확인하지 못했어요.", "Could not confirm the new conversation."));
                     epoch.ThrowIfCancellationRequested();
-                    if (!ApplyState(currentState, acceptRecovery: true, currentLocked: () => ReferenceEquals(connection, _epochConnection), confirmSession: true))
+                    if (!ApplyState(currentState, acceptRecovery: true, currentLocked: () => ReferenceEquals(connection, _epochConnection), confirmSession: true, newConversation: true))
                         throw new OperationCanceledException(epoch);
                     _gate.ResetSession();
                     EndAllTurns("aborted", null);

@@ -1,8 +1,10 @@
-import { createContext, useContext, useMemo, type ReactNode } from 'react';
+import { createContext, memo, useContext, useMemo, type ReactNode } from 'react';
 import { roleTitle } from '../bundledDescriptions';
 import { useT } from '../i18n';
 import type { TranscriptItem } from '../state';
-import { effectiveRoles, effectiveTeams, isTeamRoundAddress, MAIN_ROLE, RolesContext, TeamsContext } from '../teamsCache';
+import { MAIN_ROLE } from '../agentRoster';
+import { isTeamRoundAddress, useRoster, useRoleTitle, useTeamTitle } from '../teamsCache';
+import type { PartnerMention } from '../inlineFileReferences';
 import { DestinationAvatar } from './AgentsTables';
 import { revealControls } from './RevealControls';
 
@@ -14,11 +16,12 @@ export const ChatNames = createContext<Matcher | undefined>(undefined);
 
 // Use only catalogued names and host-attributed participants, never labels claimed by a model in prose.
 export function useChatNames(items: readonly TranscriptItem[], teamId?: string): Matcher {
-  const roles = useContext(RolesContext), teams = useContext(TeamsContext), t = useT();
+  const directory = useRoster(), t = useT();
   // Keep the matcher stable when another token streams in without changing the team roster.
   const peers = useMemo(() => {
+    if (!teamId) return '';
     const roster = new Map<string, string>();
-    if (teamId) for (const item of items) {
+    for (const item of items) {
       if (item.kind !== 'teamMessage' || item.teamId !== teamId) continue;
       if (item.fromRole || !roster.has(item.from)) roster.set(item.from, item.fromRole || item.from);
       if (item.messageKind !== 'result' && (item.toRole || !roster.has(item.to))) roster.set(item.to, item.toRole || item.to);
@@ -33,20 +36,17 @@ export function useChatNames(items: readonly TranscriptItem[], teamId?: string):
       const old = names.get(key);
       names.set(key, old === undefined || (old?.kind === partner.kind && old.id === partner.id) ? partner : null);
     };
-    const titles = new Map<string, string>();
-    for (const role of effectiveRoles(roles)) {
+    for (const role of directory.roles) {
       const partner: Partner = { kind: 'agent', id: role.name };
-      const title = roleTitle(role, t);
-      titles.set(role.name, title);
-      add(role.name, partner); add(title, partner);
+      add(role.name, partner); add(roleTitle(role, t), partner);
     }
-    for (const team of effectiveTeams(teams)) if (!team.error) {
+    for (const team of directory.teams) if (!team.error) {
       const partner: Partner = { kind: 'team', id: team.id };
       add(team.id, partner); add(team.title, partner);
     }
     names.set(MAIN_ROLE.title.toLowerCase(), { kind: 'main', id: MAIN_ROLE.name });
-    for (const [nick, role] of JSON.parse(peers) as [string, string][])
-      names.set(nick.toLowerCase(), { kind: 'agent', id: role, displayName: isTeamRoundAddress(nick, role) ? titles.get(role) || role : undefined });
+    if (peers) for (const [nick, role] of JSON.parse(peers) as [string, string][])
+      names.set(nick.toLowerCase(), { kind: 'agent', id: role, displayName: isTeamRoundAddress(nick, role) ? roleTitle(directory.role(role), t, role) : undefined });
     const alternatives = [...names.keys()].filter(n => names.get(n)).sort((a, b) => b.length - a.length).map(n => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
     const word = '[\\p{L}\\p{M}\\p{N}_-]';
     // Korean postpositions are attached to names (ScoutOne과, 설계자에게는); longer identifiers are not names.
@@ -65,8 +65,16 @@ export function useChatNames(items: readonly TranscriptItem[], teamId?: string):
         if (name) yield { start: match.index, name, partner: names.get(name.toLowerCase())! };
       }
     };
-  }, [roles, teams, t, peers]);
+  }, [directory, t, peers]);
 }
+
+/** The same roster picture and title in a draft, a sent message, and the queue. */
+export const PartnerMentionLabel = memo(function PartnerMentionLabel({ partner }: { partner: PartnerMention }) {
+  const role = useRoleTitle(partner.id);
+  const team = useTeamTitle(partner.id);
+  return <><DestinationAvatar kind={partner.kind} id={partner.id} size={14} decorativeInitial />
+    <bdi className="editor-context-name">@{revealControls(partner.kind === 'agent' ? role : team)}</bdi></>;
+});
 
 export function ChatName({ name, partner }: Pick<Match, 'name' | 'partner'>) {
   return <strong className="chat-name"><span className="chat-name-icon" aria-hidden="true"><DestinationAvatar kind={partner.kind} id={partner.id} size={14} decorativeInitial /></span><bdi>{revealControls(partner.displayName ?? name)}</bdi></strong>;

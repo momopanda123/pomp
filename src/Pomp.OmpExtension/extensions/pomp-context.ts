@@ -59,7 +59,6 @@ export function guidance(mode: PreEditMode = "block", tools: ReadonlySet<string>
 	if (has("run_terminal") && has("terminal_status")) facts.push("`run_terminal`: queue a noninteractive PowerShell process after explicit approval; prefer dedicated IDE tools for builds/tests. `terminal_status`: poll its bounded output and exit code. Queued/running is not completion; zero shell exit is not proof the requested task succeeded. Commands are not OS-sandboxed.");
 	if (has("build_codebase_context")) facts.push("`build_codebase_context`: bounded folder/file/symbol outline and selected source excerpts for broad tasks. State omissions; character budget is not exact tokens. Read the target file before editing.");
 	if (has("search_codebase")) facts.push("`search_codebase`: local symbol/BM25 search of live loaded source, including unsaved buffers. Cite returned path and line ranges; disclose coverage notices. Read the target file before editing.");
-	if (has("propose_workspace_edits")) facts.push("`propose_workspace_edits`: stage complete existing-source edits for per-line review and shadow compilation; use the contentHash from read_buffer. Staging does not apply changes. Read all source ranges before proposing complete replacement text.");
 	if (has("get_editor_context")) facts.push("`get_editor_context`: active file, selection, open documents.");
 	if (has("query_solution")) facts.push("`query_solution`: projects, files, references.");
 	if (has("rename_project_file")) facts.push("`rename_project_file`: rename a project item with host approval; do not rename it on disk behind the project system.");
@@ -70,7 +69,7 @@ export function guidance(mode: PreEditMode = "block", tools: ReadonlySet<string>
 	if (has("manage_git")) facts.push("`manage_git`: inspect repository state and request approved commit/push operations.");
 	if (has("manage_breakpoints")) facts.push("`manage_breakpoints`: approved breakpoint changes, conditions (when true) and tracepoints.");
 	if (has("control_debugger")) facts.push("`control_debugger`: approved debugger commands.");
-	if (has("add_bookmark")) facts.push("`add_bookmark`: add a bookmark in an open document with approval.");
+	if (has("add_bookmark")) facts.push("`add_bookmark`: with approval, add a [POMP] bookmark only if the workspace line has no bookmark. Never change an existing bookmark.");
 	if (has("read_error_list")) facts.push("`read_error_list`: current diagnostics.");
 	if (has("build_solution")) facts.push("`build_solution`: build and verify after edits (prefer it to `dotnet build`/`msbuild` in bash).");
 	const state = ["list_breakpoints", "get_debug_state", "list_bookmarks"].filter(has);

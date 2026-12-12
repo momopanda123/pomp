@@ -1,19 +1,19 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useT } from '../i18n';
 import type { EditorModelChoice, ModelInfo, SetupModel } from '../protocol';
-import { filterModels, groupModels, modelKey, parseModelKey, providerName, localizedProviderName, type SetupReply, type SetupState } from '../setup';
-import { useSetupCommands } from '../setupCommands';
+import { filterModels, groupModels, modelKey, parseModelKey, providerName, localizedProviderName, type SetupState } from '../setup';
+import type { SetupCommands } from '../setupCommands';
 import { ClampedText } from './ClampedText';
 import { Icon } from './Icon';
 import { PickerPopover } from './ModelPickers';
 import { Note } from './Note';
 import { plainControls, revealControls } from './RevealControls';
-import { ViewSection } from './ViewSection';
+import { SectionRefresh, ViewSection } from './ViewSection';
 import { Badge } from './ui';
 
 interface EditorModelSectionProps {
   setup: SetupState;
-  replies: SetupReply[];
+  cmd: SetupCommands;
   sessionModel?: ModelInfo;
   connected: boolean;
   inert: boolean;
@@ -24,13 +24,13 @@ interface EditorModelSectionProps {
 const CHOICES: readonly EditorModelChoice[] = ['auto', 'chat', 'model'];
 
 /** Editor-only preference: never sends setModel or changes the composer/chat model. Mounted only in visible Accounts. */
-export function EditorModelSection({ setup, replies, sessionModel, connected, inert, defaultCollapsed = false }: EditorModelSectionProps) {
+export function EditorModelSection({ setup, cmd, sessionModel, connected, inert, defaultCollapsed = false }: EditorModelSectionProps) {
   const t = useT();
   const id = useId();
   const rootRef = useRef<HTMLElement>(null);
   const choicesRef = useRef<HTMLDivElement>(null);
   const specificRef = useRef<HTMLButtonElement>(null);
-  const { post, feedback, sent } = useSetupCommands(replies);
+  const { post, feedback, sent } = cmd;
   const [open, setOpen] = useState(false);
   const [firstRunExpanded, setFirstRunExpanded] = useState(false);
   const [query, setQuery] = useState('');
@@ -45,7 +45,8 @@ export function EditorModelSection({ setup, replies, sessionModel, connected, in
   const chatKey = choice === 'chat' && chatModel ? modelKey(chatModel) : '';
   const setAnswer = feedback('setEditorModel');
   const resolveAnswer = feedback('resolveEditorModel');
-  const modelsAnswer = feedback('models');
+  const modelsAnswer = feedback('accountModels');
+  const lastWasRefresh = sent.accountModels?.tag === 'refreshModels';
   const disabled = inert || setAnswer.pending;
 
   // One resolution per visible choice/identity or running bridge. Effective/resolving/error replies do not retrigger it.
@@ -64,8 +65,8 @@ export function EditorModelSection({ setup, replies, sessionModel, connected, in
     if (!connected) { requestedModels.current = false; return; }
     if (requestedModels.current) return;
     requestedModels.current = true;
-    if (!models && !setup.modelsError) post('models', (requestId) => ({ requestId, action: 'listModels' }));
-  }, [connected, models, setup.modelsError, post]);
+    if (!models && !setup.modelsError && !modelsAnswer.pending && !modelsAnswer.error) post('accountModels', (requestId) => ({ requestId, action: 'listModels' }));
+  }, [connected, models, setup.modelsError, modelsAnswer.pending, modelsAnswer.error, post]);
 
   useEffect(() => { if (!connected || disabled) setOpen(false); }, [connected, disabled]);
   useEffect(() => {
@@ -78,7 +79,7 @@ export function EditorModelSection({ setup, replies, sessionModel, connected, in
   }, [open]);
 
   const requestModels = (action: 'listModels' | 'refreshModels'): void => {
-    if (connected && !disabled && !modelsAnswer.pending) post('models', (requestId) => ({ requestId, action }), action);
+    if (connected && !disabled && !modelsAnswer.pending) post('accountModels', (requestId) => ({ requestId, action }), action);
   };
   const refreshModels = { busy: modelsAnswer.pending, onClick: () => requestModels('refreshModels') };
   const choose = (next: EditorModelChoice): void => {
@@ -124,7 +125,10 @@ export function EditorModelSection({ setup, replies, sessionModel, connected, in
   const shownProvider = shown ? label(shown.provider) : '';
 
   return (
-    <ViewSection sectionKey="setup-editor-model" expanded={defaultCollapsed ? firstRunExpanded : undefined} onExpandedChange={defaultCollapsed ? setFirstRunExpanded : undefined} title={t('setup.editorModel.title')} headingId={`${id}-title`} className="setup-section editor-model" panelRef={rootRef} aria-labelledby={`${id}-title`} data-testid="setup-editor-model"
+    <ViewSection sectionKey="setup-editor-model" expanded={defaultCollapsed ? firstRunExpanded : undefined}
+      onExpandedChange={(expanded) => { if (defaultCollapsed) setFirstRunExpanded(expanded); if (!expanded) setOpen(false); }}
+      title={t('setup.editorModel.title')} headingId={`${id}-title`} className="setup-section editor-model" panelRef={rootRef} aria-labelledby={`${id}-title`} data-testid="setup-editor-model"
+      actions={!open ? <SectionRefresh testId="editor-model-refresh" label={t('setup.key.refresh')} disabled={disabled || !connected} {...refreshModels} /> : undefined}
       onKeyDown={(event) => {
         if (event.key !== 'Escape' || !open || event.nativeEvent.isComposing || event.keyCode === 229) return;
         event.preventDefault(); event.stopPropagation(); setOpen(false); specificRef.current?.focus();
@@ -155,7 +159,7 @@ export function EditorModelSection({ setup, replies, sessionModel, connected, in
             : !modelsError && items.length === 0 ? <div className="picker-status" role="status">{t(models?.length ? 'picker.noMatch' : 'picker.empty')}</div> : null}
           {modelsError && !modelsAnswer.pending && <div className="picker-status error" role="alert" data-testid="editor-model-list-error">
             <span className="picker-status-text"><strong>{t('picker.loadFailed')}</strong><ClampedText text={modelsError} /></span>
-            <button type="button" className="btn subtle" data-testid="editor-model-retry" disabled={disabled} onClick={() => requestModels(sent.models?.tag === 'refreshModels' ? 'refreshModels' : 'listModels')}>{t('picker.retry')}</button>
+            {!lastWasRefresh && <button type="button" className="btn subtle" data-testid="editor-model-retry" disabled={disabled} onClick={() => requestModels('listModels')}>{t('picker.retry')}</button>}
           </div>}
         </>}
         onChoose={(item) => {
@@ -164,6 +168,7 @@ export function EditorModelSection({ setup, replies, sessionModel, connected, in
           if (model && (choice !== 'model' || item.id !== selectedKey)) post('setEditorModel', (requestId) => ({ requestId, action: 'setEditorModel', choice: 'model', provider: model.provider, modelId: model.id }));
           setOpen(false); specificRef.current?.focus();
         }} />}
+      {!open && lastWasRefresh && !modelsAnswer.pending && modelsError && <Note tone="error" text={t('picker.loadFailed')} detail={modelsError} />}
       {resolving && <span className="sr-only" role="status" data-testid="editor-model-resolving">{t('setup.editorModel.resolving')}</span>}
       {error && <div data-testid="editor-model-error"><Note tone="error" text={t('setup.editorModel.failed')} detail={error} /></div>}
     </ViewSection>

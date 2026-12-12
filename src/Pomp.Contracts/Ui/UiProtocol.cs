@@ -122,10 +122,8 @@ namespace Pomp.Ui
         public const string CommandsState = "commands/state";
         public const string SessionHistoryState = "session/historyState";
         public const string SessionFastResult = "session/fastResult";
+        public const string SessionModeResult = "session/modeResult";
         public const string EngineInfo = "engine/info";
-
-        /// <summary>Host → UI: open a view of the work tab (after an action the user started outside the page, e.g. an inline edit).</summary>
-        public const string WorkOpen = "work/open";
 
         /// <summary>Host → UI: fill the chat input from the editor's POMP menu (explain, review, ask, add file); optionally send it.</summary>
         public const string ComposerPrefill = "composer/prefill";
@@ -169,10 +167,6 @@ namespace Pomp.Ui
         /// <summary>Host → UI: the project and user rule files (<c>.pomp/rules/*.mdc</c>), and the reply to one rules/command.</summary>
         public const string RulesState = "rules/state";
         public const string RulesReply = "rules/reply";
-
-        /// <summary>Host → UI: saved workflows (<c>.pomp/workflows/*.json</c>, project and user), and the reply to one workflows/command.</summary>
-        public const string WorkflowsState = "workflows/state";
-        public const string WorkflowsReply = "workflows/reply";
 
         /// <summary>Host → UI: the project hook files (<c>.pomp/hooks/*.md</c>), and the reply to one hooks/command.</summary>
         public const string HooksState = "hooks/state";
@@ -238,6 +232,7 @@ namespace Pomp.Ui
         public const string SetupCommand = "setup/command";
         public const string SessionHistory = "session/history";
         public const string SessionFast = "session/fast";
+        public const string SessionMode = "session/mode";
         public const string AgentsCommand = "agents/command";
         public const string ConversationTab = "conversation/tab";
         public const string ChatQueue = "chat/queue";
@@ -280,7 +275,6 @@ namespace Pomp.Ui
         /// <summary>UI → host: open a workspace .svg/.html file in the script-free preview document tab.</summary>
         public const string PreviewOpen = "preview/open";
         public const string RulesCommand = "rules/command";
-        public const string WorkflowsCommand = "workflows/command";
         public const string HooksCommand = "hooks/command";
         public const string KnowledgeCommand = "knowledge/command";
         public const string AgentHooksCommand = "agentHooks/command";
@@ -387,9 +381,6 @@ namespace Pomp.Ui
         /// Visual Studio); the same chord is the IDE binding of the Toggle Editor ↔ Chat Focus command.
         /// </summary>
         public string ToggleFocus { get; set; } = "Alt+J";
-
-        /// <summary>Opens Tools › Permissions.</summary>
-        public string PermissionsView { get; set; } = "Ctrl+Alt+P";
     }
 
     /// <summary>
@@ -643,6 +634,39 @@ namespace Pomp.Ui
 
         /// <summary>omp's fast mode (priority service tier) for the current model; null before the first get_state.</summary>
         public FastModePayload? FastMode { get; set; }
+
+        /// <summary>Present only when the connected engine reports mode capabilities for this conversation.</summary>
+        public PompModePayload? Mode { get; set; }
+    }
+
+    public sealed class PompModePayload
+    {
+        public string Mode { get; set; } = "normal";
+        public bool PersistentAvailable { get; set; }
+        public bool PersistentManaged { get; set; }
+        public bool UltraAvailable { get; set; }
+        public bool UltraManaged { get; set; }
+        public string? UltraWorker { get; set; }
+        public string? UltraThinking { get; set; }
+        public string? Phase { get; set; }
+        public long? StartedAt { get; set; }
+        public long? Deadline { get; set; }
+        public long? Tokens { get; set; }
+        public string? SentMode { get; set; }
+        public string? SentTier { get; set; }
+        public string? ResponseTier { get; set; }
+        public string? Effort { get; set; }
+        public bool? Delegated { get; set; }
+        public string? Warning { get; set; }
+
+        /// <summary>A one-time offer on a new conversation; never permission to send a task.</summary>
+        public bool DefaultPersistent { get; set; }
+        public bool Confirm { get; set; }
+        /// <summary>Configured default and ceiling for the next selection.</summary>
+        public int MaxMinutes { get; set; }
+        /// <summary>Selected Persistent budget, independent of an earlier provider deadline.</summary>
+        public int? DurationMinutes { get; set; }
+        public int TokenLimit { get; set; }
     }
 
     /// <summary>Fast mode as <c>get_state</c> reports it, plus whether the current model has a service tier to switch.</summary>
@@ -1043,6 +1067,10 @@ namespace Pomp.Ui
     public sealed class ChatAttachment
     {
         public string Path { get; set; } = string.Empty;
+
+        /// <summary>In requestFiles only: solution, project or folder. Omitted for a literal whole file, even a descriptor.</summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore, Required = Required.DisallowNull)]
+        public string? Kind { get; set; }
     }
 
     public sealed class ChatSendPayload
@@ -1055,11 +1083,14 @@ namespace Pomp.Ui
         /// <summary>The registered command this submission selected. Refuse if it changes or disappears before dispatch.</summary>
         public string? ExpectedCommand { get; set; }
 
+        /// <summary>Previous mode of a one-shot /persistent task. Never inherited by queue entries or replays.</summary>
+        public string? RestoreMode { get; set; }
+
         /// <summary>Prepend the active editor/solution/error-list summary (design: addAdditionalContext).</summary>
         public bool IncludeEditorContext { get; set; } = true;
 
         public List<ChatAttachment>? Attachments { get; set; }
-        /// <summary>Whole-file request targets, distinct from reference attachments. Native OMP only.</summary>
+        /// <summary>Explicit request targets, distinct from reference attachments. Native OMP only.</summary>
         public List<ChatAttachment>? RequestFiles { get; set; }
 
         /// <summary>
@@ -1219,6 +1250,8 @@ namespace Pomp.Ui
     {
         public string Name { get; set; } = string.Empty;
         public bool? Enabled { get; set; }
+        public string? Scope { get; set; }
+        public bool? IncludeReasoning { get; set; }
         public string? Model { get; set; }
         public string? ReviewMode { get; set; }
         public int? ReviewInterval { get; set; }
@@ -1255,7 +1288,6 @@ namespace Pomp.Ui
         public List<AdvisorRosterPayload> Roster { get; set; } = new List<AdvisorRosterPayload>();
         /// <summary>Roster rows left out because the message would pass the UI hub's size (no count limit; null when none were).</summary>
         public int? RosterHidden { get; set; }
-        public bool ImplicitDefault { get; set; }
         public string UpdatedUtc { get; set; } = string.Empty;
     }
     public sealed class AdvisorStatusPayload
@@ -1281,7 +1313,7 @@ namespace Pomp.Ui
 
     public sealed class ChatAdvisorNotePayload
     {
-        /// <summary>The advisor's name as its file names it ("default" for the engine's own advisor).</summary>
+        /// <summary>The name of the advisor that issued the note.</summary>
         public string Advisor { get; set; } = string.Empty;
 
         /// <summary>The engine's weight: "nit", "concern" or "blocker"; absent when it gave none.</summary>
@@ -1295,6 +1327,8 @@ namespace Pomp.Ui
         public string Scope { get; set; } = string.Empty;
         public bool Enabled { get; set; }
         public string? Model { get; set; }
+        /// <summary>Only bundled rows supply an editable starting point; project and user definitions live in their files.</summary>
+        public AdvisorEntryPayload? Definition { get; set; }
     }
 
     public sealed class ProblemsStatePayload
@@ -1344,16 +1378,19 @@ namespace Pomp.Ui
         /// <summary>The conversation that owns this draft, not its one-message recipient. Absent before the first conversation is known.</summary>
         public string? SessionId { get; set; }
 
-        /// <summary>The message text. An unsent draft in the input is kept: the text is appended to it and nothing is sent automatically.</summary>
+        /// <summary>Text to send independently or append to the draft. Never sends the user's existing draft text.</summary>
         public string? Text { get; set; }
 
         /// <summary>Insert this editor snapshot at the active draft selection without sending or changing conversations.</summary>
         public CodeReference? CodeReference { get; set; }
 
+        /// <summary>Solution Explorer paths to insert at the draft caret as references, not task targets.</summary>
+        public string[]? InlinePaths { get; set; }
+
         /// <summary>Files added to the context basket (<c>{ path, fullPath }</c> like <c>workspace/files</c>).</summary>
         public System.Collections.Generic.List<ComposerPrefillFile>? Files { get; set; }
 
-        /// <summary>Whole-file task targets, distinct from reference attachments. Replaces the prior file scope, preserves the draft, and never auto-sends.</summary>
+        /// <summary>Task targets for an explicit question, or the draft's new scope. These are not reference attachments.</summary>
         public System.Collections.Generic.List<ComposerPrefillFile>? RequestFiles { get; set; }
 
         /// <summary>Turns "include editor context" on (the selection or the code around the caret goes with the message).</summary>
@@ -1394,6 +1431,10 @@ namespace Pomp.Ui
         public string Path { get; set; } = string.Empty;
 
         public string FullPath { get; set; } = string.Empty;
+
+        /// <summary>In requestFiles only: solution, project or folder. Omitted for a literal whole file.</summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore, Required = Required.DisallowNull)]
+        public string? Kind { get; set; }
     }
 
     /// <summary>A send target of <see cref="ComposerPrefillPayload"/>: an agent role name or a team id.</summary>
@@ -1444,12 +1485,6 @@ namespace Pomp.Ui
         public string? Error { get; set; }
     }
 
-    /// <summary>Host → UI <c>work/open</c>: show this view of the work tab ("review" for a staged proposal).</summary>
-    public sealed class WorkOpenPayload
-    {
-        public string View { get; set; } = "review";
-    }
-
     /// <summary>UI → host <c>session/fast</c>: turn omp's fast mode on or off for the current model.</summary>
     public sealed class SessionFastPayload
     {
@@ -1470,6 +1505,26 @@ namespace Pomp.Ui
         public bool Enabled { get; set; }
 
         public bool Active { get; set; }
+    }
+
+    public sealed class SessionModePayload
+    {
+        public string RequestId { get; set; } = string.Empty;
+        public string Mode { get; set; } = string.Empty;
+        // Keep the JSON type: a fractional minute must not be rounded into an accepted duration.
+        [JsonProperty(NullValueHandling = NullValueHandling.Include)]
+        public JToken? MaxMinutes { get; set; }
+        public string? UltraWorker { get; set; }
+        public string? UltraThinking { get; set; }
+        public string? RestoreMode { get; set; }
+        public string? SessionId { get; set; }
+    }
+
+    public sealed class SessionModeResultPayload
+    {
+        public string RequestId { get; set; } = string.Empty;
+        public bool Ok { get; set; }
+        public string? Error { get; set; }
     }
 
     public sealed class ToolsStatePayload
@@ -1602,61 +1657,6 @@ namespace Pomp.Ui
         /// <summary>create/update: the Markdown body under the frontmatter (create: empty means a starter body).</summary>
         public string? Body { get; set; }
         public string? Content { get; set; }
-        public string? ExpectedHash { get; set; }
-    }
-
-    public sealed class WorkflowsStatePayload
-    {
-        public List<WorkflowInfoPayload> Workflows { get; set; } = new List<WorkflowInfoPayload>();
-        public List<string> Diagnostics { get; set; } = new List<string>();
-    }
-
-    /// <summary>
-    /// One saved workflow file; <see cref="Note"/> says why the page cannot edit it (then it can be opened or deleted).
-    /// The list message has to stay under the UI message limit: an entry marked <see cref="Summary"/> leaves out <see cref="Task"/> and
-    /// <see cref="Steps"/> (the page reads them with a <c>get</c> command).
-    /// </summary>
-    public sealed class WorkflowInfoPayload
-    {
-        public string Name { get; set; } = string.Empty;
-        public string Scope { get; set; } = "project";
-        public string File { get; set; } = string.Empty;
-        public string Hash { get; set; } = string.Empty;
-        public string Description { get; set; } = string.Empty;
-
-        /// <summary>Null (left out of the message) in a <see cref="Summary"/> entry.</summary>
-        public string? Task { get; set; } = string.Empty;
-
-        /// <summary>Null (left out of the message) in a <see cref="Summary"/> entry.</summary>
-        public List<string>? Steps { get; set; } = new List<string>();
-
-        /// <summary>How many steps the workflow has, also when <see cref="Steps"/> is left out.</summary>
-        public int StepCount { get; set; }
-
-        /// <summary>True when <see cref="Task"/> and <see cref="Steps"/> are left out of this entry; null (left out) otherwise.</summary>
-        public bool? Summary { get; set; }
-        public string? Note { get; set; }
-
-        /// <summary>True when the file cannot be read at all (over the size limit, not valid UTF-8): open and delete only, no duplicate.</summary>
-        public bool Unreadable { get; set; }
-    }
-
-    public sealed class WorkflowDraftPayload
-    {
-        public string Description { get; set; } = string.Empty;
-        public string Task { get; set; } = string.Empty;
-        public List<string> Steps { get; set; } = new List<string>();
-    }
-
-    public sealed class WorkflowsCommandPayload
-    {
-        public string RequestId { get; set; } = string.Empty;
-
-        /// <summary>refresh, create, update, delete, open or get (the workflow with its task and steps, answered on workflows/reply).</summary>
-        public string Action { get; set; } = string.Empty;
-        public string? Scope { get; set; }
-        public string? Name { get; set; }
-        public WorkflowDraftPayload? Workflow { get; set; }
         public string? ExpectedHash { get; set; }
     }
 

@@ -91,9 +91,9 @@ namespace Pomp.Features
         }
         public static IReadOnlyList<ProjectHook> Load(string root,IList<string> diagnostics,CancellationToken token)
         {
-            var dir=System.IO.Path.Combine(root,".pomp","hooks");CheckpointStore.CheckDirectPath(dir);if(!Directory.Exists(dir))return Array.Empty<ProjectHook>();
+            var dir=System.IO.Path.Combine(root,".pomp","hooks");ProjectData.CheckDirectPath(dir);if(!Directory.Exists(dir))return Array.Empty<ProjectHook>();
             var result=new List<ProjectHook>();var files=Directory.EnumerateFiles(dir,"*.md",SearchOption.TopDirectoryOnly).OrderBy(p=>p,StringComparer.OrdinalIgnoreCase).ToArray();
-            foreach(var file in files) {token.ThrowIfCancellationRequested();try {CheckpointStore.CheckDirectPath(file);using var stream=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);if(stream.Length>64000)throw new ArgumentException(PompLanguage.Pick("훅 파일이 너무 커요.", "The hook file is too large."));using var reader=new StreamReader(stream,new UTF8Encoding(false,true),true);var hook=Parse(file,reader.ReadToEnd());CheckpointStore.CheckDirectPath(file);result.Add(hook);}catch(Exception ex)when(!(ex is OperationCanceledException)){diagnostics.Add(System.IO.Path.GetFileName(file)+": "+(ex.Message.Length>500?ex.Message.Substring(0,500):ex.Message));}}
+            foreach(var file in files) {token.ThrowIfCancellationRequested();try {ProjectData.CheckDirectPath(file);using var stream=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);if(stream.Length>64000)throw new ArgumentException(PompLanguage.Pick("훅 파일이 너무 커요.", "The hook file is too large."));using var reader=new StreamReader(stream,new UTF8Encoding(false,true),true);var hook=Parse(file,reader.ReadToEnd());ProjectData.CheckDirectPath(file);result.Add(hook);}catch(Exception ex)when(!(ex is OperationCanceledException)){diagnostics.Add(System.IO.Path.GetFileName(file)+": "+(ex.Message.Length>500?ex.Message.Substring(0,500):ex.Message));}}
             return result.AsReadOnly();
         }
     }

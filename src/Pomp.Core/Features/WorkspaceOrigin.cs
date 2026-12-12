@@ -122,7 +122,7 @@ namespace Pomp.Features
 
         private static async Task<FileStream> AcquireAsync(string path, CancellationToken token)
         {
-            CheckpointStore.CheckDirectPath(path);
+            ProjectData.CheckDirectPath(path);
             for (var attempt = 0; ; attempt++)
             {
                 try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
@@ -133,7 +133,7 @@ namespace Pomp.Features
         private static string? ReadMarker(string marker, out List<string> previous)
         {
             previous = new List<string>();
-            CheckpointStore.CheckDirectPath(marker);
+            ProjectData.CheckDirectPath(marker);
             if (!File.Exists(marker)) return null;
             var data = JObject.Parse(File.ReadAllText(marker));
             if ((int?)data["version"] != 1 || !(data["root"] is JValue rootValue) || rootValue.Type != JTokenType.String) return null;
@@ -145,7 +145,7 @@ namespace Pomp.Features
 
         private static void WriteMarker(string marker, string root, IEnumerable<string> previous)
         {
-            CheckpointStore.CheckDirectPath(marker);
+            ProjectData.CheckDirectPath(marker);
             AtomicFile.WriteAllText(marker, new JObject { ["version"] = 1, ["root"] = Normalize(root), ["previousRoots"] = new JArray(previous.Cast<object>().ToArray()) }.ToString(Formatting.Indented));
         }
 
@@ -193,7 +193,7 @@ namespace Pomp.Features
             var leaf = Path.GetFileName(Normalize(recorded));
             var safe = new string((leaf.Length == 0 ? "workspace" : leaf).Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c).ToArray());
             var quarantine = Path.Combine(local, "pomp-records-of-" + safe + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture));
-            CheckpointStore.CheckDirectPath(quarantine);
+            ProjectData.CheckDirectPath(quarantine);
             Directory.CreateDirectory(quarantine);
             foreach (var entry in entries)
             {
@@ -213,7 +213,7 @@ namespace Pomp.Features
             {
                 try
                 {
-                    CheckpointStore.CheckDirectPath(file);
+                    ProjectData.CheckDirectPath(file);
                     if (new FileInfo(file).Length > MaxRebaseBytes) continue;
                     var data = JToken.Parse(File.ReadAllText(file));
                     var changed = RebaseValues(data, old, to);
@@ -251,7 +251,7 @@ namespace Pomp.Features
 
         private static void RebaseSessionHeader(string file, string old, string root)
         {
-            CheckpointStore.CheckDirectPath(file);
+            ProjectData.CheckDirectPath(file);
             string? replaced = null; var prefix = 0L; var headerBytes = 0;
             using (var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {

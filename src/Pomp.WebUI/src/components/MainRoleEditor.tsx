@@ -1,14 +1,15 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { newId } from '../format';
 import { useT } from '../i18n';
 import { send, type AgentsReplyPayload, type MainInstructionsFile } from '../protocol';
 import { REPLY_TIMEOUT_MS } from '../setupCommands';
-import { MAIN_ROLE, MainRoleContext } from '../teamsCache';
+import { MAIN_ROLE } from '../agentRoster';
+import { useRoster } from '../teamsCache';
 import { AgentDialog } from './AgentDialog';
 import { Avatar } from './AgentsTables';
 import { Icon } from './Icon';
 import { revealControls } from './RevealControls';
-import { Badge, IconButton, Segmented } from './ui';
+import { Badge, Segmented } from './ui';
 
 type Scope = 'project' | 'user';
 type Loaded = { scope?: Scope | null; project?: MainInstructionsFile; user: MainInstructionsFile };
@@ -22,7 +23,7 @@ const MAX_INSTRUCTIONS = 24000;
 export function MainRoleEditor({ returnFocus, disabled, replies, onClose }: {
   returnFocus: HTMLElement | null; disabled: boolean; replies: AgentsReplyPayload[]; onClose: () => void;
 }) {
-  const t = useT(); const main = useContext(MainRoleContext);
+  const t = useT(); const main = useRoster().source?.main;
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [scope, setScope] = useState<Scope>('project');
   const [texts, setTexts] = useState<Record<Scope, string>>({ project: '', user: '' });
@@ -70,7 +71,6 @@ export function MainRoleEditor({ returnFocus, disabled, replies, onClose }: {
   return <AgentDialog testId="main-role-editor" labelledBy="main-role-editor-title" returnFocus={returnFocus} onClose={() => { if (!saving) onClose(); }}>
     <div className="dialog-head">
       <h4 id="main-role-editor-title">{t('agents.editRole')}</h4>
-      <IconButton icon="x" label={t('agents.close')} disabled={saving} onClick={onClose} />
     </div>
     {error && <div className="dialog-error" role="alert">
       <Icon name="error" size={12} /><span>{revealControls(error)}</span>
@@ -97,7 +97,7 @@ export function MainRoleEditor({ returnFocus, disabled, replies, onClose }: {
     <div className="dialog-foot">
       <button type="button" className="btn subtle" disabled={saving} onClick={onClose}>{t('dialog.cancel')}</button>
       <button type="button" className="btn primary" data-testid="main-role-save" disabled={!dirty || !!pending || disabled} onClick={save}>
-        {saving ? <span className="spinner" /> : t('agents.save')}
+        {saving ? <span className="spinner" role="status" aria-label={t('tools.pending')} /> : t('agents.save')}
       </button>
     </div>
   </AgentDialog>;

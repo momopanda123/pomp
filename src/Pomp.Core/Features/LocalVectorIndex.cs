@@ -141,7 +141,7 @@ namespace Pomp.Features
         {
             var result = new Dictionary<string, float[]>(StringComparer.Ordinal);
             if (!File.Exists(file)) return result;
-            CheckpointStore.CheckDirectPath(file);
+            ProjectData.CheckDirectPath(file);
             using var stream = File.OpenRead(file); if (stream.Length > 34 * 1024 * 1024) return result;
             using var reader = new BinaryReader(stream, Encoding.UTF8);
             if (reader.ReadInt32() != 0x504F4D50 || reader.ReadInt32() != 1 || reader.ReadString() != signature) return result;
@@ -157,7 +157,7 @@ namespace Pomp.Features
         }
         private static void WriteCache(string file, string signature, IReadOnlyDictionary<string, float[]> vectors, CancellationToken token)
         {
-            CheckpointStore.CheckDirectPath(file); Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            ProjectData.CheckDirectPath(file); Directory.CreateDirectory(Path.GetDirectoryName(file)!);
             var temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {

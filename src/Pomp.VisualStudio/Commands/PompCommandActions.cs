@@ -43,10 +43,17 @@ namespace Pomp.VisualStudio.Commands
             fileCommandComponents = await package.GetServiceAsync(typeof(SComponentModel)) as IComponentModel;
         }
 
-        internal bool CanSelectFiles(FileCommandOrigin origin)
+        internal bool CanRequestSelection(FileCommandOrigin origin)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            return SelectedFilePaths(origin).Count > 0;
+            return SelectedTargets(origin).Count > 0;
+        }
+
+        internal bool CanAddExplorerFiles()
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            var targets = SelectedTargets(FileCommandOrigin.SolutionExplorerMenu);
+            return targets.Count > 0 && targets.TrueForAll(target => target.Kind == null);
         }
 
         internal async Task UseCodeReferenceAsync(bool copy)
@@ -87,40 +94,77 @@ namespace Pomp.VisualStudio.Commands
             }
         }
 
-        /// <summary>Captures targets before opening chat; this only prepares a draft and never sends a prompt.</summary>
-        internal async Task RequestFilesAsync(FileCommandOrigin origin)
+        /// <summary>Capture the chat and selection before opening any window. Only an explicit Ask in the dialog sends.</summary>
+        internal async Task RequestFilesAsync(FileCommandOrigin origin, string? text = null, bool pickTarget = false, ComposerPrefillTarget? target = null, bool ask = false)
         {
             await services.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
             var chat = SelectedChat();
-            var paths = SelectedFilePaths(origin);
-            if (paths.Count == 0) { await ReportNoFilesAsync(); return; }
-            var files = await PrefillFilesAsync(paths);
-            await PrefillChatAsync(chat, new ComposerPrefillPayload { RequestFiles = files });
+            var targets = SelectedTargets(origin);
+            if (targets.Count == 0)
+            {
+                await SetStatusAsync(PompLanguage.Pick(
+                    "POMP: 저장된 솔루션·프로젝트·파일 또는 실제 폴더를 선택하세요.",
+                    "POMP: select a saved solution, project, file or physical folder."));
+                return;
+            }
+            var prefill = new ComposerPrefillPayload { RequestFiles = targets, Text = text, PickTarget = pickTarget, Target = target };
+            if (ask)
+            {
+                var result = InlineEditPrompt.AskExplorer();
+                if (result == null) return;
+                prefill.Text = result.Text;
+                prefill.Send = result.Action == PromptAction.Ask;
+            }
+            await SetDisplayPathsAsync(targets);
+            await PrefillChatAsync(chat, prefill);
+        }
+
+        internal async Task UseExplorerReferenceAsync(bool copy)
+        {
+            await services.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
+            var targets = SelectedTargets(FileCommandOrigin.SolutionExplorerMenu);
+            if (targets.Count == 0)
+            {
+                await SetStatusAsync(PompLanguage.Pick("POMP: 참조할 항목을 선택하세요.", "POMP: select an item to reference."));
+                return;
+            }
+            var paths = new string[targets.Count];
+            for (var i = 0; i < targets.Count; i++) paths[i] = targets[i].FullPath;
+            if (!copy)
+            {
+                await PrefillChatAsync(SelectedChat(), new ComposerPrefillPayload { InlinePaths = paths });
+                return;
+            }
+            try
+            {
+                EditorCodeReference.CopyPaths(paths);
+                await SetStatusAsync(PompLanguage.Pick("POMP: 경로 참조를 복사했어요.", "POMP: path references copied."));
+            }
+            catch (System.Runtime.InteropServices.ExternalException ex)
+            {
+                services.Logger.Warn("Writing paths to the clipboard failed: " + ex.Message);
+                await SetStatusAsync(PompLanguage.Pick("POMP: 클립보드에 복사하지 못했어요.", "POMP: could not write to the clipboard."));
+            }
         }
 
         internal async Task AddExplorerFilesToContextAsync()
         {
             await services.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
             var chat = SelectedChat();
-            var paths = SelectedFilePaths(FileCommandOrigin.SolutionExplorerMenu);
-            if (paths.Count == 0) { await ReportNoFilesAsync(); return; }
-            var files = await PrefillFilesAsync(paths);
+            var files = SelectedTargets(FileCommandOrigin.SolutionExplorerMenu);
+            if (files.Count == 0 || files.Exists(file => file.Kind != null))
+            {
+                await SetStatusAsync(PompLanguage.Pick("POMP: 참고할 파일만 선택하세요.", "POMP: select only files to attach as references."));
+                return;
+            }
+            await SetDisplayPathsAsync(files);
             await PrefillChatAsync(chat, new ComposerPrefillPayload { Files = files });
         }
 
-        private Task ReportNoFilesAsync() => SetStatusAsync(PompLanguage.Pick(
-            "POMP: 솔루션 탐색기에서 실제 파일을 선택하거나 저장된 파일의 편집기를 활성화하세요. 폴더와 프로젝트는 요청 대상이 아니에요.",
-            "POMP: select physical files in Solution Explorer or activate a saved file's text editor. Folders and projects are not file targets."));
-
-        private async Task<List<ComposerPrefillFile>> PrefillFilesAsync(IReadOnlyList<string> paths)
+        private async Task SetDisplayPathsAsync(List<ComposerPrefillFile> targets)
         {
             var prefix = await WorkspacePrefixAsync();
-            var files = new List<ComposerPrefillFile>(paths.Count);
-            foreach (var full in paths)
-            {
-                files.Add(new ComposerPrefillFile { Path = WorkspacePath(full, prefix), FullPath = full });
-            }
-            return files;
+            foreach (var target in targets) target.Path = WorkspacePath(target.FullPath, prefix);
         }
 
         private async Task<string?> WorkspacePrefixAsync()
@@ -143,7 +187,30 @@ namespace Pomp.VisualStudio.Commands
             return (view, document.FilePath);
         }
 
-        private List<string> SelectedFilePaths(FileCommandOrigin origin)
+        private static (string Path, string? Kind)? ExplorerTarget(object entry)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (!(entry is UIHierarchyItem item)) return null;
+            switch (item.Object)
+            {
+                case EnvDTE.Solution solution:
+                    return (solution.FullName, "solution");
+                case Project project:
+                    if (Guid.TryParse(project.Kind, out var projectKind) && projectKind == SolutionAdapter.SolutionFolderTypeGuid) return null;
+                    return (project.FullName, "project");
+                case ProjectItem node:
+                    var kind = node.Kind;
+                    var folder = string.Equals(kind, EnvDTE.Constants.vsProjectItemKindPhysicalFolder, StringComparison.OrdinalIgnoreCase);
+                    if (!folder && !string.Equals(kind, EnvDTE.Constants.vsProjectItemKindPhysicalFile, StringComparison.OrdinalIgnoreCase)) return null;
+                    // Some project systems expose folders through FullPath but not FileNames.
+                    var path = node.FileCount > 0 ? node.FileNames[1] : node.Properties?.Item("FullPath")?.Value as string;
+                    return path == null ? null : (path, folder ? "folder" : null);
+                default:
+                    return null;
+            }
+        }
+
+        private List<ComposerPrefillFile> SelectedTargets(FileCommandOrigin origin)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             try
@@ -161,23 +228,17 @@ namespace Pomp.VisualStudio.Commands
                 if (origin == FileCommandOrigin.SolutionExplorerMenu)
                 {
                     var items = fileCommandDte?.ToolWindows.SolutionExplorer.SelectedItems as Array;
-                    return items == null ? new List<string>() : FileCommandSelection.Collect(items, entry =>
-                    {
-                        ThreadHelper.ThrowIfNotOnUIThread();
-                        if (!(entry is UIHierarchyItem item) || !(item.Object is ProjectItem projectItem)
-                            || !string.Equals(projectItem.Kind, EnvDTE.Constants.vsProjectItemKindPhysicalFile, StringComparison.OrdinalIgnoreCase)
-                            || projectItem.FileCount < 1) return null;
-                        return projectItem.FileNames[1];
-                    }, ex => services.Logger.Debug("Reading a selected Solution Explorer file failed: " + ex.Message));
+                    return items == null ? new List<ComposerPrefillFile>() : FileCommandSelection.Collect(items, ExplorerTarget,
+                        ex => services.Logger.Debug("Reading a selected Solution Explorer target failed: " + ex.Message));
                 }
                 if (origin == FileCommandOrigin.EditorMenu && EditorDocument(requireEditorFocus) is { } active)
-                    return FileCommandSelection.Collect(new[] { active.Path }, entry => (string)entry);
+                    return FileCommandSelection.Collect(new[] { active.Path }, entry => ((string)entry, null));
             }
             catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException || ex is ArgumentException || ex is InvalidCastException)
             {
                 services.Logger.Debug("Reading the file command selection failed: " + ex.Message);
             }
-            return new List<string>();
+            return new List<ComposerPrefillFile>();
         }
 
         public PompCommandActions(PompPackage package, PompServices services)
@@ -236,7 +297,7 @@ namespace Pomp.VisualStudio.Commands
         }
 
         /// <summary>
-        /// The POMP prompt at the selection with "ask in chat" as its main action (its other action proposes an edit, unavailable where
+        /// The POMP prompt at the selection with "ask in chat" as its main action (its other action previews an edit, unavailable where
         /// the code cannot be edited). Without a selection the question's code is selected first (<see cref="CodeScopeSelection"/>).
         /// Without an editor to show it in the chat opens with the editor context switched on, for the user's own question.
         /// </summary>
@@ -269,15 +330,15 @@ namespace Pomp.VisualStudio.Commands
             "에디터에서 선택한 코드를 리뷰해 줘. 버그, 예외 처리, 보안, 성능 문제를 근거와 함께 알려 주고, 코드는 직접 바꾸지 마.",
             "Review the code selected in the editor: point out bugs, error handling, security and performance problems with reasons. Do not change the code.");
 
-        /// <summary>Asks the chat to fix the selected code as a review proposal; sent at once with the editor context.</summary>
+        /// <summary>Asks the chat to fix the selected code; sent at once with the editor context.</summary>
         public Task FixCodeAsync() => SendCodeRequestAsync(
-            "에디터에서 선택한 코드의 문제를 찾아 고쳐 줘. 원인을 먼저 짧게 설명하고, 바꾼 내용은 내가 검토할 수 있게 변경 제안으로 올려 줘.",
-            "Find and fix the problem in the code selected in the editor. Briefly explain the cause first, and stage the change as a proposal for me to review.");
+            "에디터에서 선택한 코드의 문제를 찾아 원인을 먼저 짧게 설명하고 고쳐 줘.",
+            "Find and fix the problem in the code selected in the editor. Briefly explain the cause first.");
 
-        /// <summary>Asks the chat to write unit tests for the selected code as a review proposal; sent at once with the editor context.</summary>
+        /// <summary>Asks the chat to write unit tests for the selected code; sent at once with the editor context.</summary>
         public Task WriteTestsAsync() => SendCodeRequestAsync(
-            "에디터에서 선택한 코드의 단위 테스트를 작성해 줘. 이 솔루션의 테스트 프레임워크와 기존 테스트 위치·스타일을 따르고, 정상·경계·오류 경우를 다뤄 줘. 바꾼 내용은 내가 검토할 수 있게 변경 제안으로 올려 줘.",
-            "Write unit tests for the code selected in the editor. Follow this solution's test framework and the existing test locations and style, and cover normal, edge and error cases. Stage the change as a proposal for me to review.");
+            "에디터에서 선택한 코드의 단위 테스트를 작성해 줘. 이 솔루션의 테스트 프레임워크와 기존 테스트 위치·스타일을 따르고, 정상·경계·오류 경우를 다뤄 줘.",
+            "Write unit tests for the code selected in the editor. Follow this solution's test framework and the existing test locations and style, and cover normal, edge and error cases.");
 
         /// <summary>One of the code requests: the question's code is selected when nothing is, then the request is sent with the editor context.</summary>
         private async Task SendCodeRequestAsync(string korean, string english)
@@ -556,7 +617,10 @@ namespace Pomp.VisualStudio.Commands
                     return Array.Empty<string>();
             }
             catch (System.Runtime.InteropServices.COMException) { return Array.Empty<string>(); }
-            return SelectedFilePaths(FileCommandOrigin.SolutionExplorerMenu);
+            // Dropping items into the basket still adds reference files, never a task scope.
+            var targets = SelectedTargets(FileCommandOrigin.SolutionExplorerMenu);
+            targets.RemoveAll(target => target.Kind != null);
+            return targets.ConvertAll(target => target.FullPath);
         }
 
         /// <summary>The active document as a context-basket file (workspace-relative path with forward slashes when inside the workspace).</summary>

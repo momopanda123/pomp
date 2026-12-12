@@ -1,122 +1,160 @@
 using System;
-using System.Threading;
-using System.Collections.Generic;
 using System.Globalization;
+using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
-using Pomp.Internal;
 using Pomp.Hosting;
+using Pomp.Internal;
+
 namespace Pomp.Features
 {
-    internal enum GoalContinuationOutcome { Deferred, Accepted, Failed }
+    internal enum GoalContinuationOutcome { Deferred, Accepted, Finished, Unchanged, Failed }
+
+    /// <summary>In-memory authorization for one confirmed goal in one conversation.</summary>
     internal sealed class GoalContinuation
     {
-        public string Root="",SessionId="",WorkflowId="",Task="",Phase="";
-        public long Revision,Arm;
-    }
-    /// <summary>Runs only a user-confirmed goal, with at most six follow-up runs. Never restores authorization after restart.</summary>
-    /// <remarks>The optional token budget includes the initial goal prompt and all follow-up model usage.</remarks>
-    internal sealed partial class GoalRunner : IDisposable
-    {
-        public const long MinTokenBudget=10000,MaxTokenBudget=50000000;
-        private readonly Func<JObject> workflow;
-        private readonly Func<bool> ready;
-        private readonly Func<GoalContinuation,CancellationToken,Task<GoalContinuationOutcome>> send;
-        private readonly Func<long>? usage;
-        private readonly Action<string,string>? notice;
-        private readonly object gate=new object();
-        private readonly Timer? timer;
-        private CancellationTokenSource armCancellation=new CancellationTokenSource();
-        private bool running,dispatching,disposed;
-        internal bool IsExecuting { get { lock (gate) return goal != null || running || dispatching; } }
-        private string root="",session="",id="";
-        private int remaining;
-        private long? tokenBudget;
-        private long tokenBase;
-        private long arm,lastRevision=-1;
-        /// <param name="usage">The conversation's cumulative model tokens; null means token budgets are unavailable.</param>
-        public GoalRunner(Func<JObject> workflow,Func<bool> ready,Func<GoalContinuation,CancellationToken,Task<GoalContinuationOutcome>> send,bool startTimer=true,Func<long>? usage=null,Action<string,string>? notice=null)
-        {this.workflow=workflow;this.ready=ready;this.send=send;this.usage=usage;this.notice=notice;if(startTimer)timer=new Timer(_=>TickAsync().Observe(),null,Timeout.Infinite,Timeout.Infinite);}
-        private static bool Active(JObject view)
+        public GoalContinuation(string root, string sessionId, string task, long? budget, long baseline)
         {
-            var phase=(string?)view["phase"];
-            return !string.IsNullOrEmpty((string?)view["id"])&&phase!="empty"&&phase!="done"&&phase!="cancelled";
+            Root = root; SessionId = sessionId; Task = task; Budget = budget; TokenBase = baseline;
         }
-        private long UsedLocked()=>usage==null?0:Math.Max(0,usage()-tokenBase);
-        private bool OverBudgetLocked()=>running&&tokenBudget!=null&&UsedLocked()>=tokenBudget;
-        private static string BudgetText(long value)=>value.ToString("N0",CultureInfo.InvariantCulture);
-        private static string BudgetUsedUp(long budget)=>PompLanguage.Pick("토큰 예산("+BudgetText(budget)+")을 모두 써서 목표 실행을 중지했어요.", "Goal execution stopped: token budget ("+BudgetText(budget)+") used up.");
-        /// <summary>The optional whole-number token budget; empty means no budget.</summary>
+        public string Root { get; }
+        public string SessionId { get; }
+        public string Task { get; }
+        public long? Budget { get; }
+        public long TokenBase { get; }
+        public int Remaining = 6;
+        // Accessed only on the session command queue. Never adopt an unrelated plan that predates confirmation.
+        public string? Revision;
+    }
+
+    internal sealed class GoalRunner : IDisposable
+    {
+        public const long MinTokenBudget = 10000, MaxTokenBudget = 50000000;
+        private readonly Func<bool> ready;
+        private readonly Func<GoalContinuation, CancellationToken, Task<GoalContinuationOutcome>> send;
+        private readonly Func<long> usage;
+        private readonly Action<string, string> notice;
+        private readonly object gate = new object();
+        private readonly Timer? timer;
+        private CancellationTokenSource? cancellation;
+        private GoalContinuation? current;
+        private bool sent, dispatching, disposed;
+        internal bool IsExecuting { get { lock (gate) return current != null || dispatching; } }
+
+        public GoalRunner(Func<bool> ready, Func<GoalContinuation, CancellationToken, Task<GoalContinuationOutcome>> send,
+            Func<long> usage, Action<string, string> notice, bool startTimer = true)
+        {
+            this.ready = ready; this.send = send; this.usage = usage; this.notice = notice;
+            if (startTimer) timer = new Timer(_ => TickAsync().Observe(), null, Timeout.Infinite, Timeout.Infinite);
+        }
+
         internal static long? ReadTokenBudget(JToken? value)
         {
-            if(value==null||value.Type==JTokenType.Null)return null;
-            if(value.Type==JTokenType.String&&string.IsNullOrWhiteSpace((string?)value))return null;
+            if (value == null || value.Type == JTokenType.Null) return null;
+            if (value.Type == JTokenType.String && string.IsNullOrWhiteSpace((string?)value)) return null;
             long budget;
             try
             {
-                if(value.Type==JTokenType.Integer)budget=checked((long)value);
-                else if(value.Type==JTokenType.String&&long.TryParse(((string)value!).Replace(",","").Trim(),NumberStyles.None,CultureInfo.InvariantCulture,out var parsed))budget=parsed;
-                else budget=-1;
+                if (value.Type == JTokenType.Integer) budget = checked((long)value);
+                else if (value.Type == JTokenType.String && long.TryParse(((string)value!).Replace(",", "").Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var parsed)) budget = parsed;
+                else budget = -1;
             }
-            catch(Exception ex) when (ex is ArgumentException||ex is OverflowException||ex is InvalidCastException){budget=-1;}
-            if(budget<MinTokenBudget||budget>MaxTokenBudget)throw new ArgumentException(PompLanguage.Pick("토큰 예산은 "+BudgetText(MinTokenBudget)+"에서 "+BudgetText(MaxTokenBudget)+" 사이의 정수여야 해요.", "The token budget must be a whole number from "+BudgetText(MinTokenBudget)+" to "+BudgetText(MaxTokenBudget)+"."));
+            catch (Exception ex) when (ex is ArgumentException || ex is OverflowException || ex is InvalidCastException) { budget = -1; }
+            if (budget < MinTokenBudget || budget > MaxTokenBudget) throw new ArgumentException(PompLanguage.Pick(
+                "토큰 예산은 10,000에서 50,000,000 사이의 정수여야 해요.", "The token budget must be a whole number from 10,000 to 50,000,000."));
             return budget;
         }
-        private void StopLocked()
-        {running=false;remaining=0;tokenBudget=null;tokenBase=0;goal=null;arm++;timer?.Change(Timeout.Infinite,Timeout.Infinite);armCancellation.Cancel();armCancellation.Dispose();armCancellation=new CancellationTokenSource();}
-        /// <summary>Stops a pending or running goal. An ordinary conversation has nothing to stop.</summary>
-        public void Stop(string reason){lock(gate){if(disposed||(!running&&goal==null))return;StopLocked();}notice?.Invoke("info",reason);}
-        public bool IsCurrent(GoalContinuation request)
+
+        public GoalContinuation BeginGoal(string root, string sessionId, string task, long? budget)
         {
-            var current=workflow();
-            lock(gate)return !disposed&&running&&request.Arm==arm&&request.Root==(string?)current["root"]&&request.SessionId==(string?)current["sessionId"]&&request.WorkflowId==(string?)current["id"]&&request.Revision==(long?)current["revision"]&&(bool?)current["paused"]!=true&&Active(current)&&!OverBudgetLocked();
+            lock (gate)
+            {
+                if (disposed) throw new ObjectDisposedException(nameof(GoalRunner));
+                if (current != null || dispatching) throw new InvalidOperationException(PompLanguage.Pick("목표를 이미 실행 중이에요.", "A goal run is already in progress."));
+                cancellation = new CancellationTokenSource();
+                return current = new GoalContinuation(root, sessionId, task, budget, usage());
+            }
         }
+
+        public void GoalSent(GoalContinuation goal)
+        {
+            lock (gate)
+            {
+                if (current != goal) return;
+                sent = true;
+                timer?.Change(1000, 1000);
+            }
+            notice("info", PompLanguage.Pick("목표 실행을 시작했어요. 워크플로가 진행되면 최대 6회 이어서 실행해요.",
+                "Goal execution started. Up to six follow-ups can run as the workflow progresses."));
+        }
+
+        private bool OverBudget(GoalContinuation goal) => goal.Budget is long limit && usage() - goal.TokenBase >= limit;
+        public bool IsCurrent(GoalContinuation goal) { lock (gate) return current == goal && !OverBudget(goal); }
+
+        private void EndLocked()
+        {
+            current = null;
+            sent = false;
+            timer?.Change(Timeout.Infinite, Timeout.Infinite);
+            cancellation?.Cancel();
+            cancellation?.Dispose();
+            cancellation = null;
+        }
+
+        public void Stop(string reason)
+        {
+            lock (gate)
+            {
+                if (current == null) return;
+                EndLocked();
+            }
+            notice("info", reason);
+        }
+
         internal async Task TickAsync()
         {
-            GoalContinuation? request=null;CancellationToken token=default;List<(string Level,string Text)> notices;
-            lock(gate)
+            GoalContinuation goal;
+            CancellationToken token;
+            lock (gate)
             {
-                if(disposed||dispatching||(!running&&goal==null))return;
-                var current=workflow();
-                notices=new List<(string Level,string Text)>();
-                if(goal!=null)ObserveGoalLocked(current,notices);
-                if(running)request=PlanLocked(current,out token,notices);
+                if (!sent || current == null || dispatching) return;
+                goal = current;
+                token = cancellation!.Token;
+                dispatching = true;
             }
-            foreach(var item in notices)notice?.Invoke(item.Level,item.Text);
-            if(request==null)return;
-            GoalContinuationOutcome outcome;
-            try{outcome=await send(request,token).ConfigureAwait(false);}catch{outcome=GoalContinuationOutcome.Failed;}
-            string? stopped=null;
-            lock(gate)
+            // Never hold the runner lock while entering the UI hub, session or command queue.
+            var outcome = GoalContinuationOutcome.Deferred;
+            try
             {
-                dispatching=false;
-                if(!disposed&&request.Arm==arm)
-                {
-                    if(outcome==GoalContinuationOutcome.Accepted)
-                    {
-                        remaining--;lastRevision=request.Revision;
-                        if(remaining<=0)stopped=PompLanguage.Pick("후속 에이전트 실행 6회를 모두 써서 목표 실행을 중지했어요.", "Goal execution stopped after six follow-up agent runs.");
-                    }
-                    else if(outcome==GoalContinuationOutcome.Failed)stopped=PompLanguage.Pick("목표 실행 결과를 확인하지 못해서 중지했어요. 자동으로 다시 시도하지 않아요.", "Goal execution stopped because the follow-up was not confirmed. It will not be retried automatically.");
-                    if(stopped!=null)StopLocked();
-                }
+                if (!OverBudget(goal) && ready()) outcome = await send(goal, token).ConfigureAwait(false);
             }
-            if(stopped!=null)notice?.Invoke("info",stopped);
+            catch (Exception) { outcome = GoalContinuationOutcome.Failed; }
+
+            string reason;
+            lock (gate)
+            {
+                dispatching = false;
+                if (current != goal) return;
+                if (OverBudget(goal)) reason = PompLanguage.Pick("토큰 예산을 모두 써서 목표 실행을 중지했어요.", "Goal execution stopped: token budget used up.");
+                else if (outcome == GoalContinuationOutcome.Finished) reason = PompLanguage.Pick("워크플로에 남은 항목이 없어 목표 실행을 마쳤어요.", "Goal execution ended: no open tasks remain in the workflow.");
+                else if (outcome == GoalContinuationOutcome.Unchanged) reason = PompLanguage.Pick("워크플로에 진척이 없어 자동으로 이어가지 않아요.", "No new progress in the workflow. Automatic continuation stopped.");
+                else if (outcome == GoalContinuationOutcome.Failed) reason = PompLanguage.Pick("목표 실행을 확인하지 못해 중지했어요. 자동으로 다시 시도하지 않아요.", "Goal execution could not be confirmed. It will not be retried automatically.");
+                else if (outcome == GoalContinuationOutcome.Accepted && --goal.Remaining == 0) reason = PompLanguage.Pick("후속 실행 6회를 모두 써서 목표 실행을 중지했어요.", "Goal execution stopped after six follow-up runs.");
+                else return;
+                EndLocked();
+            }
+            notice(outcome == GoalContinuationOutcome.Failed ? "warning" : "info", reason);
         }
-        private GoalContinuation? PlanLocked(JObject current,out CancellationToken token,List<(string Level,string Text)> notices)
+
+        public void Dispose()
         {
-            token=default;
-            string? stopped=null;
-            if(!Active(current)||(bool?)current["paused"]==true||root!=(string?)current["root"]||session!=(string?)current["sessionId"]||id!=(string?)current["id"])stopped=PompLanguage.Pick("워크플로가 끝났거나 일시 중지되었거나 바뀌어서 목표 실행을 중지했어요.", "Goal execution stopped because the workflow ended, paused or changed.");
-            else if(OverBudgetLocked())stopped=BudgetUsedUp(tokenBudget!.Value);
-            if(stopped!=null){StopLocked();notices.Add(("info",stopped));return null;}
-            if((string?)current["phase"]=="awaitingReview"||lastRevision==(long?)current["revision"])return null;
-            bool hostReady;
-            try { hostReady=ready(); } catch { StopLocked();notices.Add(("warning",PompLanguage.Pick("상태를 확인하지 못해서 목표 실행을 중지했어요.", "Goal execution stopped because the state could not be confirmed.")));return null; }
-            if(!hostReady)return null;
-            dispatching=true;token=armCancellation.Token;
-            return new GoalContinuation{Root=root,SessionId=session,WorkflowId=id,Revision=(long?)current["revision"]??0,Arm=arm,Task=(string?)current["task"]??"",Phase=(string?)current["phase"]??""};
+            lock (gate)
+            {
+                if (disposed) return;
+                disposed = true;
+                EndLocked();
+                timer?.Dispose();
+            }
         }
-        public void Dispose(){lock(gate){if(disposed)return;StopLocked();disposed=true;timer?.Dispose();armCancellation.Dispose();}}
     }
 }

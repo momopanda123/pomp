@@ -301,7 +301,7 @@ namespace Pomp.Features
                 if (!Directory.Exists(root)) return; // A workspace that is gone is not brought back by a late job.
                 JObject data;
                 lock (gate) data = new JObject { ["jobs"] = new JArray(jobs.Where(j => string.Equals(j.Root, root, StringComparison.OrdinalIgnoreCase)).Select(j => new JObject { ["id"] = j.Id, ["root"] = j.Root, ["state"] = j.State, ["origin"] = j.Origin.DeepClone(), ["createdUtc"] = j.Created.ToString("O"), ["exitCode"] = j.ExitCode })) };
-                var file = ProjectData.File(root, "terminal-jobs.json", Path.Combine(environment.DataDirectory, "terminal-jobs.json")); CheckpointStore.CheckDirectPath(file); AtomicFile.WriteAllText(file, data.ToString());
+                var file = ProjectData.File(root, "terminal-jobs.json", Path.Combine(environment.DataDirectory, "terminal-jobs.json")); ProjectData.CheckDirectPath(file); AtomicFile.WriteAllText(file, data.ToString());
             }
             catch { lock (gate) persistenceWarning = "Terminal metadata could not be saved; keep this session open to inspect its results."; }
         }

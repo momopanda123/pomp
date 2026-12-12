@@ -38,7 +38,7 @@ namespace Pomp.Features
                     {
                         try
                         {
-                            CheckpointStore.CheckDirectPath(file);
+                            ProjectData.CheckDirectPath(file);
                             var id = Path.GetFileNameWithoutExtension(file);
                             if (id.Length == 0) { Diagnostic(Path.GetFileName(file) + ": " + PompLanguage.Pick("이름이 없는 파일은 표시하지 않아요.", "A file without a name is not shown.")); continue; }
                             var probe = ToolResourceFiles.Examine(file, MaxBytes);
@@ -202,7 +202,7 @@ namespace Pomp.Features
         {
             if (root.Length == 0) throw new InvalidOperationException(PompLanguage.Pick("열린 작업 영역이 없어요.", "No workspace is open."));
             var folder = Path.GetFullPath(Path.Combine(root, ".pomp", "hooks"));
-            CheckpointStore.CheckDirectPath(folder);
+            ProjectData.CheckDirectPath(folder);
             return folder;
         }
 

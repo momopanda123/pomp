@@ -9,11 +9,9 @@ import type { KnowledgeDraft } from '../../protocol';
 import { ConversationTools } from './ConversationTools';
 import { KnowledgeView } from './KnowledgeView';
 import { McpView } from './McpView';
-import { PermissionRules } from './PermissionRules';
 import { RulesView } from './RulesView';
 import { SkillsView } from './SkillsView';
 import { ViewChips } from './ViewChips';
-import { WorkflowsView } from './WorkflowsView';
 import './tools.css';
 
 export { normalizeToolsView, toolsViews, type ToolsView };
@@ -25,19 +23,17 @@ export interface ToolsTabProps {
   knowledgeDraft?: { payload: KnowledgeDraft; seq: number } | null;
   /** Puts the text into the chat input and opens Chat. */
   onInsertText?: (text: string) => void;
-  /** Sends a started workflow's task to the chat (the same continuation Work › Progress uses). */
-  onStartWorkflow?: (text: string) => void;
 }
 export function ToolsTab({ locale, workspaceKey, sessionId, connected, busy, active, newSessionPending = false, inert = false,
-  requestedView, onViewChange, onUseSkill, knowledgeDraft, onInsertText, onStartWorkflow }: ToolsTabProps) {
-  const knowledge = useKnowledge(); const [permissionsCount, setPermissionsCount] = useState(0);
+  requestedView, onViewChange, onUseSkill, knowledgeDraft, onInsertText }: ToolsTabProps) {
+  const knowledge = useKnowledge();
   const [controllerView, setControllerView] = useState<ToolsView>(() => normalizeToolsView(requestedView));
   const t = toolsTranslate(locale);
   // The last knowledge draft that is done with. It lives here, outside the sub-views that are rebuilt for every conversation, so a draft
   // whose form was saved or cancelled does not open that form again in the next conversation.
   const knowledgeDraftDone = useRef(0);
   const controller = useToolsState({ locale, workspaceKey, sessionId, connected, busy, active, view: controllerView, disabled: inert || newSessionPending, domains: toolsTabDomains });
-  const counts: Partial<Record<ToolsView, number>> = { permissions: permissionsCount, conversation: controller.tools.tools.length, skills: controller.skills.skills.length, mcp: controller.mcp.servers.length, rules: controller.rules.rules.length, workflows: controller.workflows.workflows.length, knowledge: knowledge.items.filter(item => !item.candidate).length };
+  const counts: Record<ToolsView, number> = { conversation: controller.tools.tools.length, skills: controller.skills.skills.length, mcp: controller.mcp.servers.length, knowledge: knowledge.items.filter(item => !item.candidate).length, rules: controller.rules.rules.length };
   const [view, change] = useViewChoice({ views: toolsViews, requested: normalizeToolsView(requestedView), active: active && !inert, scope: workspaceKey + ':' + (sessionId ?? ''), count: item => counts[item], onChange: next => { setControllerView(next); onViewChange?.(next); } });
   useEffect(() => { setControllerView(view); }, [view]);
   // The editor's "Add to Knowledge" chose Knowledge: it stays open even while its list is still empty (a draft waiting when the page starts).
@@ -51,12 +47,10 @@ export function ToolsTab({ locale, workspaceKey, sessionId, connected, busy, act
       views={toolsViews.map(id => ({ id, label: t(`tools.${id}`), badge: counts[id] }))} />
     <div className="tools-view-stack" key={`${workspaceKey}:${sessionId ?? ''}`}>{toolsViews.map(item => <section key={item} id={`tools-${item}`} role="tabpanel" aria-labelledby={`tools-tab-${item}`} hidden={view !== item} inert={inert || view !== item || undefined} className="tools-view">
       {item === 'conversation' && <ConversationTools controller={controller} locale={locale} disabled={disabled} busy={busy} />}
-      {item === 'permissions' && <PermissionRules onCount={setPermissionsCount} locale={locale} root={workspaceKey} sessionId={sessionId} active={active && !inert && view === item} countActive={active && !inert} tools={controller.tools} />}
       {item === 'skills' && <SkillsView controller={controller} locale={locale} disabled={disabled} busy={busy} onUseSkill={onUseSkill} />}
       {item === 'mcp' && <McpView controller={controller} locale={locale} disabled={disabled} busy={busy} />}
-      {item === 'rules' && <RulesView controller={controller} locale={locale} disabled={disabled} />}
-      {item === 'workflows' && <WorkflowsView controller={controller} locale={locale} disabled={disabled} busy={busy} workspaceKey={workspaceKey} sessionId={sessionId} onStart={onStartWorkflow} />}
       {item === 'knowledge' && <KnowledgeView locale={locale} workspaceKey={workspaceKey} active={active && !inert && view === item} disabled={disabled} draft={knowledgeDraft} draftDone={knowledgeDraftDone} onInsertText={onInsertText} />}
+      {item === 'rules' && <RulesView controller={controller} locale={locale} disabled={disabled} />}
     </section>)}</div>
   </div>;
 }

@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
 import { useT } from '../i18n';
 import { newId } from '../format';
-import { onMessage, send, type HostToUi, type ModelInfo, type WorkspaceFile } from '../protocol';
+import { onMessage, send, type HostToUi, type ModelInfo, type RequestFile, type WorkspaceFile } from '../protocol';
 import { plainControls } from './RevealControls';
 
 /** Mounted only while the basket is open. The host renders the session's actual selected knowledge and file references together. */
 export function DraftTokenCounter({ files, requestFiles, selectionVersion, root, sessionId, model, connected, locale }: {
-  files: WorkspaceFile[]; requestFiles?: string[]; selectionVersion: string; root?: string; sessionId?: string; model?: ModelInfo; connected: boolean; locale: string;
+  files: WorkspaceFile[]; requestFiles?: RequestFile[]; selectionVersion: string; root?: string; sessionId?: string; model?: ModelInfo; connected: boolean; locale: string;
 }) {
   const [result, setResult] = useState<HostToUi['workspace/tokenCount']>();
   const t = useT();
@@ -32,7 +32,7 @@ export function DraftTokenCounter({ files, requestFiles, selectionVersion, root,
     const debounce = window.setTimeout(() => {
       timeout = window.setTimeout(() => setResult({ requestId, error: t('setup.noReply') }), 12000);
       if (!send('workspace/countDraftTokens', { requestId, root, sessionId, modelId, provider, text: '', attachments: files.map(file => ({ path: file.fullPath })),
-        ...(requestFiles?.length ? { requestFiles: requestFiles.map(path => ({ path })) } : {}) })) {
+        ...(requestFiles?.length ? { requestFiles } : {}) })) {
         window.clearTimeout(timeout); setResult({ requestId, error: t('error.hostUnavailable') });
       }
     }, 180);

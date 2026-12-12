@@ -1,8 +1,8 @@
-import { memo, useContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
+import { memo, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { useCountdown } from '../hooks';
 import { useT } from '../i18n';
 import { roleTitle } from '../bundledDescriptions';
-import { effectiveRoles, RolesContext } from '../teamsCache';
+import { useRoster } from '../teamsCache';
 import { MAX_DIALOG_CHARS, MAX_NOTE_CHARS, type SendFailure, type SendResult } from '../limits';
 import { parseTaskApproval } from '../permissionSummary';
 import type { DialogFormData, PageShortcuts, PermissionDecision, PermissionKind } from '../protocol';
@@ -295,7 +295,7 @@ export function PermissionDialog({ request, position, total, shortcuts, onRespon
   const allowLocked = locked || !diffShown;
   const answered = useRef(false); // exactly one answer per request, even if a click is delivered twice
 
-  const roles = effectiveRoles(useContext(RolesContext));
+  const roster = useRoster();
   const tasks = request.toolName === 'task' && Array.isArray(request.tasks) ? request.tasks.filter(task => typeof task.agent === 'string' && typeof task.task === 'string') : undefined;
   // A team run may hand out any number of tasks: the full request lists them a page at a time.
   const pagedTasks = usePaged(tasks ?? [], request.requestId, 10);
@@ -410,7 +410,7 @@ export function PermissionDialog({ request, position, total, shortcuts, onRespon
         <span className={`badge kind ${tone}`}>{kindLabel}</span>
         <span className="badge source">{source}</span>
         <code className="perm-tool" title={t('perm.tool')}>
-          {request.toolName === 'composer_workflow' ? t('tool.workflow') : request.toolName}
+          {request.toolName}
         </code>
       </div>
       {request.target && (
@@ -423,7 +423,7 @@ export function PermissionDialog({ request, position, total, shortcuts, onRespon
         <>
           <dl className="perm-summary" data-testid="perm-task-summary">
             {(tasks?.length || taskSummary.agents) && (
-              <div><dt>{t('perm.task.agents')}</dt><dd>{revealControls(tasks ? [...new Set(tasks.map(task => roleTitle(roles.find(role => role.name === task.agent), t, task.agent)))].join(', ') : taskSummary.agents ?? '')}</dd></div>
+              <div><dt>{t('perm.task.agents')}</dt><dd>{revealControls(tasks ? [...new Set(tasks.map(task => roleTitle(roster.role(task.agent), t, task.agent)))].join(', ') : taskSummary.agents ?? '')}</dd></div>
             )}
             {taskSummary.name && (
               <div><dt>{t('perm.task.name')}</dt><dd>{revealControls(taskSummary.name)}</dd></div>
@@ -440,7 +440,7 @@ export function PermissionDialog({ request, position, total, shortcuts, onRespon
           <details className="perm-details" data-testid="perm-full-request" open={taskSummary.ambiguous || undefined}>
             <summary>{t('perm.showFullRequest')}</summary>
             {tasks ? pagedTasks.slice.map((task, index) => <div className="perm-full-task" data-testid="perm-full-task" key={pagedTasks.from + index}>
-              <dl className="perm-summary"><div><dt>{t('perm.task.agents')}</dt><dd>{revealControls(roleTitle(roles.find(role => role.name === task.agent), t, task.agent))}</dd></div></dl>
+              <dl className="perm-summary"><div><dt>{t('perm.task.agents')}</dt><dd>{revealControls(roleTitle(roster.role(task.agent), t, task.agent))}</dd></div></dl>
               <div className="perm-key">{t('perm.task.fullTask')}</div><pre className="perm-message">{revealControls(task.task)}</pre>
             </div>) : <pre className="perm-message">{revealControls(request.message ?? '')}</pre>}
             {tasks && <Pager paged={pagedTasks} testId="perm-task-pager" />}

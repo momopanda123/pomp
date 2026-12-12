@@ -61,6 +61,34 @@ try {
   const body = '.user-text-content:has(.editor-context-chip)';
   assert.deepEqual(await page.$$eval(body + ' .editor-context-chip', els => els.map(el => el.title)), [first.path, second.path]);
   assert.doesNotMatch(await page.$eval(body, el => el.textContent), /Second\(|pomp_code_reference/);
+  // Explorer references use the saved insertion point, not the currently open file, basket or request scope.
+  await page.reload();
+  await page.waitForSelector(`textarea${input}:enabled`);
+  await page.type(input, 'a|b'); await page.keyboard.press('Home'); await page.keyboard.press('ArrowRight');
+  await page.keyboard.down('Shift'); await page.keyboard.press('ArrowRight'); await page.keyboard.up('Shift');
+  await page.focus('[data-testid="send-target-chip"]');
+  const paths = ['C:\\repo\\App.slnx', 'C:\\repo\\src\\App.csproj', 'C:\\repo\\한글 폴더'];
+  await page.evaluate(inlinePaths => window.pompMockHost.emit({ type: 'composer/prefill', payload: { inlinePaths, send: true, text: 'not a request' } }), paths);
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="draft-file-chip"]').length === 3);
+  const pastePaths = plain => page.$eval('[data-testid="composer-input"]', (el, value) => {
+    const data = new DataTransfer();
+    data.setData('text/plain', value);
+    data.setData('text/html', '<span data-pomp-paths="1">C:\\hidden</span>');
+    return el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }, plain);
+  await pastePaths('not a path');
+  assert.equal(await page.$eval(input, el => el.value.endsWith('not a pathb')), true, 'an invalid path is pasted as plain text at the caret');
+  const copied = ['C:\\repo\\a.cpp', 'C:\\repo\\b.cpp'];
+  assert.equal(await pastePaths(copied.join('\r\n')), false);
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="draft-file-chip"]').length === 5);
+  assert.equal((await sendFrames()).length, 0);
+  await page.click('[data-testid="send"]');
+  await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
+  const [{ payload: explorer }] = await sendFrames();
+  assert.match(explorer.text, /^a<pomp_file_reference>.*<\/pomp_file_reference>not a path<pomp_file_reference>.*<\/pomp_file_reference>b$/u);
+  assert.deepEqual([...explorer.text.matchAll(/<pomp_file_reference>([^<]*)<\/pomp_file_reference>/gu)].map(m => JSON.parse(m[1]).fullPath), [...paths, ...copied]);
+  assert.equal(explorer.requestFiles?.length ?? 0, 0);
+  assert.equal(explorer.attachments?.length ?? 0, 0);
   // A fresh conversation uses the real system paste shortcut and Chromium IME, not synthetic input events.
   await page.setViewport({ width: 320, height: 710 });
   await page.reload();

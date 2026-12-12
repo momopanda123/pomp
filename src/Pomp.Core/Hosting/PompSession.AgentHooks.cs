@@ -294,24 +294,28 @@ namespace Pomp.Hosting
 
         private JObject AgentHooksView(string? requestId, string? error = null)
         {
-            JObject view;
+            JObject view; string root;
             lock (_stateLock)
             {
                 ResetHooksIfSessionChangedLocked(_info.SessionId ?? "");
+                root = _workingDirectory;
                 view = new JObject
                 {
-                    ["requestId"] = requestId, ["root"] = _workingDirectory, ["sessionId"] = _info.SessionId,
+                    ["requestId"] = requestId, ["root"] = root, ["sessionId"] = _info.SessionId,
                     ["autoForward"] = _hookAutoForward, ["forwards"] = _hookForwards, ["maxForwards"] = MaxHookForwards,
-                    ["log"] = new JArray(_hookLog.Select(row => row.DeepClone())), ["rules"] = new JArray(),
+                    ["log"] = new JArray(_hookLog.Select(row => row.DeepClone())), ["rules"] = new JArray(), ["workflows"] = new JArray(),
                 };
             }
 
-            string root; lock (_stateLock) root = _workingDirectory;
             try
             {
-                var rules = AgentHooks()?.List() ?? new List<AgentHookStore.Rule>();
-                view["rules"] = JArray.FromObject(rules, JsonSerializer.Create(PompJson.Settings));
-                view["schedules"] = ScheduleView(rules, DateTimeOffset.UtcNow);
+                if (root.Length > 0)
+                {
+                    var rules = new AgentHookStore(_environment.DataDirectory, root).List(out var workflows);
+                    view["rules"] = JArray.FromObject(rules, JsonSerializer.Create(PompJson.Settings));
+                    view["workflows"] = workflows;
+                    view["schedules"] = ScheduleView(rules, DateTimeOffset.UtcNow);
+                }
             }
             catch (Exception ex) { error ??= ex.Message; }
             // The workspace's run history: the same in every conversation and window.
@@ -327,24 +331,36 @@ namespace Pomp.Hosting
             var requestId = args.GetString("requestId"); string? error = null;
             try
             {
+                string root;
                 lock (_stateLock)
                 {
-                    if (_workingDirectory.Length == 0 || args.GetString("root") != _workingDirectory || args.GetString("sessionId") != (_info.SessionId ?? ""))
+                    root = _workingDirectory;
+                    if (root.Length == 0 || args.GetString("root") != root || args.GetString("sessionId") != (_info.SessionId ?? ""))
                         throw new InvalidOperationException(PompLanguage.Pick("대화나 작업 영역이 바뀌었어요.", "The conversation or workspace changed."));
                 }
 
-                var store = AgentHooks()!;
-                var revision = args["revision"]?.Type == JTokenType.Integer ? (int)args["revision"]! : -1;
+                var store = new AgentHookStore(_environment.DataDirectory, root);
+                var id = args.GetString("id");
+                if ((args["id"] != null && string.IsNullOrEmpty(id)) || (args["revision"] != null && args["revision"]!.Type != JTokenType.Integer))
+                    throw new ArgumentException(PompLanguage.Pick("식별자나 버전이 올바르지 않아요.", "Invalid id or revision."));
+                var revision = (int?)args["revision"] ?? -1;
                 switch (args.GetString("action") ?? "refresh")
                 {
                     case "refresh": break;
+                    case "saveWorkflow":
+                        if (args["workflow"] is not JObject workflow)
+                            throw new ArgumentException(PompLanguage.Pick("워크플로 형식이 올바르지 않아요.", "The workflow is invalid."));
+                        store.SaveWorkflow(workflow, id, (int?)args["revision"]);
+                        break;
+                    case "deleteWorkflow": store.DeleteWorkflow(id ?? "", revision); break;
                     case "save":
-                        if (args["rule"] is not JObject rule || rule.Properties().Any(p => p.Name is not ("name" or "enabled" or "event" or "sourceKind" or "sourceId" or "glob" or "schedule" or "action" or "targetKind" or "targetId" or "workflow" or "message"
+                        if (args["rule"] is not JObject rule || (rule["workflowId"] != null && rule["workflowId"]!.Type != JTokenType.String)
+                            || rule.Properties().Any(p => p.Name is not ("name" or "enabled" or "event" or "sourceKind" or "sourceId" or "glob" or "schedule" or "action" or "targetKind" or "targetId" or "workflowId" or "message"
                             or "access" or "tokensPerRun" or "tokensPerDay" or "runsPerHour" or "until" or "notify")))
                             throw new ArgumentException(PompLanguage.Pick("규칙 형식이 올바르지 않아요.", "The rule is invalid."));
-                        store.Save(rule.ToObject<AgentHookStore.Rule>(JsonSerializer.Create(PompJson.Settings))!, args.GetString("id"), revision);
+                        store.Save(rule.ToObject<AgentHookStore.Rule>(JsonSerializer.Create(PompJson.Settings))!, id, revision);
                         break;
-                    case "delete": store.Delete(args.GetString("id") ?? "", revision); break;
+                    case "delete": store.Delete(id ?? "", revision); break;
                     case "clearRuns":
                     {
                         // The page's "clear history": this conversation's rule firings and the workspace's finished runs.
@@ -353,16 +369,17 @@ namespace Pomp.Hosting
                         AutomationHost?.ClearRuns(workspace);
                         break;
                     }
+                    case "runWorkflow":
                     case "runNow":
                     {
                         // Run now: once, whether or not the rule is on, without this conversation's switch (the user asked for it).
-                        var ruleId = args.GetString("id") ?? "";
-                        var chosen = store.List().FirstOrDefault(r => r.Id == ruleId && r.Revision == revision)
-                            ?? throw new InvalidOperationException(PompLanguage.Pick("규칙이 바뀌었거나 지워졌어요.", "The rule changed or was deleted."));
+                        var chosen = args.GetString("action") == "runWorkflow"
+                            ? store.DirectWorkflowRun(id ?? "", revision)
+                            : store.List().FirstOrDefault(r => r.Id == id && r.Revision == revision)
+                                ?? throw new InvalidOperationException(PompLanguage.Pick("규칙이 바뀌었거나 지워졌어요.", "The rule changed or was deleted."));
                         if (!AgentHookStore.Runnable(chosen)) throw new InvalidOperationException(PompLanguage.Pick("채팅 전달 규칙은 이벤트가 있을 때만 실행돼요.", "A forward rule runs only on its event."));
                         var host = AutomationHost ?? throw new InvalidOperationException(PompLanguage.Pick("이 창에서는 자동화를 실행할 수 없어요.", "Automation cannot run in this window."));
-                        string workspace; lock (_stateLock) workspace = _workingDirectory;
-                        host.StartRun(workspace, chosen, "manual", null);
+                        host.StartRun(root, chosen, "manual", null);
                         break;
                     }
                     case "autoForward":
@@ -476,7 +493,7 @@ namespace Pomp.Hosting
         }
 
         /// <summary>
-        /// An event rule whose action opens a new conversation (prompt, workflow): admitted like a forward (this conversation's switch, the
+        /// An event rule whose prompt opens a new conversation: admitted like a forward (this conversation's switch, the
         /// forward limit, never from a rule's own turn; an IDE event also needs an idle conversation and the cooldown), then the conversation
         /// host opens the tab and records the run.
         /// </summary>

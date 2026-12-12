@@ -62,8 +62,8 @@ const FORMATS = {
   },
 };
 
-/** One turn through the bundled engine against a loopback server of `format`; returns what the server was asked and what the engine showed. */
-async function turn(t, format, { saved, address }) {
+/** Real bundled engine, private profile and only a loopback model server. */
+async function loopback(t, format, { saved, address, extensions = [] }) {
   const version = (await readFile('engines/omp/engine.props', 'utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
   const engine = process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp', version, 'omp.exe');
   await access(engine);
@@ -74,12 +74,13 @@ async function turn(t, format, { saved, address }) {
     env[key] = join(temp, dir); await mkdir(env[key], { recursive: true });
   }
   const text = `reply through ${format}`;
-  const requests = [];
+  const requests = [], changed = new EventEmitter();
   const server = createServer(async (req, res) => {
     let body = ''; for await (const chunk of req) body += chunk;
     // The path without its query: the engine adds one of its own to Anthropic turns (`?beta=true`).
     const path = new URL(req.url, 'http://loopback').pathname;
     requests.push({ method: req.method, path, headers: req.headers, body: body ? JSON.parse(body) : undefined });
+    changed.emit('frame');
     if (req.method === 'GET' && path === '/v1/models') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify(FORMATS[format].models)); }
     // Only this format's endpoint exists: a turn sent in another format gets a 404 and never a reply.
     if (req.method === 'POST' && path === FORMATS[format].path) return FORMATS[format].reply(res, text);
@@ -106,9 +107,10 @@ async function turn(t, format, { saved, address }) {
   });
   await Promise.race([ready, daemonClosed.then(() => { throw Error('Private daemon exited before startup'); })]);
   const child = spawn(engine, ['--mode', 'rpc-ui', '--cwd', cwd, '--session-dir', join(temp, 'sessions'), '--config', config, '--no-extensions', '--no-skills', '--no-rules', '--no-context-files',
-    '-e', resolve('src/Pomp.OmpExtension/extensions/local-models.ts'), '--model', 'local-proof/test-model'], { cwd, env, windowsHide: true, stdio: 'pipe' });
+    ...['local-models', ...extensions].flatMap(name => ['-e', resolve(`src/Pomp.OmpExtension/extensions/${name}.ts`)]),
+    '--model', 'local-proof/test-model'], { cwd, env, windowsHide: true, stdio: 'pipe' });
   const closed = once(child, 'close'); let stderr = ''; child.stderr.on('data', c => stderr = (stderr + c).slice(-1500));
-  const frames = [], changed = new EventEmitter();
+  const frames = [];
   createInterface({ input: child.stdout }).on('line', line => { try { frames.push(JSON.parse(line)); } catch { return; } changed.emit('frame'); });
   closeClient = async () => {
     child.stdin.end(); const kill = setTimeout(() => child.kill(), 2000);
@@ -123,11 +125,70 @@ async function turn(t, format, { saved, address }) {
     }
   };
   await wait(f => f.type === 'ready'); send('negotiate_protocol', 'hello', { protocolVersion: 2 }); await wait(f => f.id === 'hello' && f.success);
+  return { send, wait, frames, requests, text, changed };
+}
+
+async function turn(t, format, options) {
+  const { send, wait, frames, requests, text } = await loopback(t, format, options);
   send('get_available_models', 'models'); const listed = await wait(f => f.id === 'models');
   send('prompt', 'p1', { message: 'Say something.' }); await wait(f => f.type === 'prompt_result' && f.id === 'p1');
   const model = (listed.data?.models ?? listed.data ?? []).find(row => row.provider === 'local-proof');
   return { requests, model, shown: frames.some(frame => JSON.stringify(frame).includes(text)), text };
 }
+
+test('bundled advisors review on a local chat model without WATCHDOG files or a configured advisor model', async t => {
+  const { send, wait, requests, changed } = await loopback(t, 'openai-completions', { address: '/v1', extensions: ['advisor'] });
+  send('get_state', 'session');
+  let { sessionId } = (await wait(f => f.id === 'session')).data;
+  let serial = 0;
+  async function advisor(action, options = {}) {
+    const request = (++serial).toString(16).padStart(32, '0');
+    const encoded = Buffer.from(JSON.stringify({ action, sessionId, expires: Date.now() + 15000, ...options })).toString('base64');
+    const prefix = 'pomp-advisor-result:';
+    send('prompt', request, { message: `/pomp-advisor ${encoded} --request ${request}` });
+    const reply = await wait(f => f.type === 'response' && f.id === request);
+    assert.ok(reply.success, reply.error);
+    // An extension prompt receives a bare acknowledgement. Require its correlated
+    // notification below and check actual model traffic, not a builtin-only field.
+    const decode = f => JSON.parse(Buffer.from(f.message.slice(prefix.length), 'base64'));
+    const result = decode(await wait(f => f.method === 'notify' && f.message?.startsWith(prefix) && decode(f).request === request));
+    assert.equal(result.ok, true, result.error);
+    return result.state;
+  }
+  const initial = await advisor('status');
+  assert.equal(initial.enabled, false);
+  assert.deepEqual(initial.files, []);
+  assert.equal(initial.roster.length, 2);
+  const names = ['Code Review', 'Test Coverage'];
+  for (const name of names) assert.ok(initial.roster.some(r => r.name === name && r.scope === 'bundled' && !r.enabled));
+  const onlyCode = await advisor('apply', { enabled: true, choices: { 'code-review': true } });
+  assert.deepEqual(onlyCode.advisors.filter(a => a.model).map(a => a.name), ['Code Review']);
+  const both = await advisor('apply', { enabled: true, choices: { 'code-review': true, 'test-coverage': true } });
+  assert.deepEqual(both.advisors.filter(a => a.model === 'local-proof/test-model').map(a => a.name).sort(), names);
+  assert.ok(!requests.some(r => r.method === 'POST'), 'loading and toggling must not invoke a model');
+  send('prompt', 'review-turn', { message: 'Review the empty input branch and test plan.' });
+  await wait(f => f.type === 'prompt_result' && f.id === 'review-turn');
+  const signal = AbortSignal.timeout(6000);
+  for (const { name, definition } of initial.roster) {
+    const review = () => requests.find(r => r.body?.messages?.some(m => ['system', 'developer'].includes(m.role) && JSON.stringify(m.content).includes(JSON.stringify(definition.instructions).slice(1, -1))));
+    while (!review()) {
+      try { await once(changed, 'frame', { signal }); } catch { assert.fail(`${name} never reached the local model (${requests.filter(r => r.body).length} turns)`); }
+    }
+    assert.ok(!review().body.tools?.some(t => ['bash', 'write', 'edit'].includes(t.function?.name)));
+  }
+  const off = await advisor('apply', { enabled: false, choices: { 'code-review': false, 'test-coverage': false } });
+  assert.equal(off.enabled, false);
+  assert.deepEqual(off.files, []);
+  await advisor('apply', { enabled: true, choices: { 'test-coverage': true } });
+  send('new_session', 'new');
+  const switched = await wait(f => f.id === 'new' && f.type === 'response');
+  assert.ok(switched.success && !switched.data.cancelled, switched.error);
+  send('get_state', 'next');
+  const next = (await wait(f => f.id === 'next')).data;
+  assert.notEqual(next.sessionId, sessionId);
+  sessionId = next.sessionId;
+  assert.equal((await advisor('status')).enabled, false, 'a new conversation must not inherit the previous paid review');
+});
 
 for (const [name, format, options] of [
   ['a server saved without a format is asked in Chat Completions', 'openai-completions', { saved: undefined, address: '/v1' }],

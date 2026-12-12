@@ -32,7 +32,7 @@ namespace Pomp.Features
         internal static JObject? Read(string root)
         {
             if(string.IsNullOrWhiteSpace(root))return null;
-            var file=Path.Combine(root,".pomp","permissions.json");CheckpointStore.CheckDirectPath(file);
+            var file=Path.Combine(root,".pomp","permissions.json");ProjectData.CheckDirectPath(file);
             if(!File.Exists(file))
             {
                 if(Directory.Exists(file))throw new InvalidOperationException("Project permission policy is not a file.");
@@ -51,8 +51,8 @@ namespace Pomp.Features
             Validate(policy);
             return policy;
         }
-        /// <summary>The checks enforcement applies to a parsed policy (the same as the engine guard's, which treats a policy over its limits as unreadable); the Tools tab editor runs them before it writes the file.</summary>
-        internal static void Validate(JObject policy)
+        /// <summary>Like the engine guard, treat a policy over its limits as unreadable.</summary>
+        private static void Validate(JObject policy)
         {
             if(policy["version"]?.Type!=JTokenType.Integer||(int?)policy["version"]!=1||(string?)policy["default"]!="deny"||!(policy["rules"] is JArray rules)||rules.Count>100||policy.Properties().Any(p=>!new[]{"version","default","rules","requireSandbox","requireReviewedEdits"}.Contains(p.Name)))throw new InvalidOperationException("Invalid project permission policy.");
             foreach(var flag in new[]{"requireSandbox","requireReviewedEdits"})if(policy[flag]!=null&&policy[flag]!.Type!=JTokenType.Boolean)throw new InvalidOperationException("Invalid project restriction flag.");
@@ -191,7 +191,7 @@ namespace Pomp.Features
                     var full=Path.GetFullPath(Path.Combine(root,value));if(!ContainsPath(root,full))return deny;
                     var relative=full.Substring(root.TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar).Length).TrimStart(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);
                     if(relative.Length>0)ValidatePolicyPath(relative);
-                    CheckpointStore.CheckDirectPath(full);
+                    ProjectData.CheckDirectPath(full);
                     return folders.Values<string>().Any(folder=>ContainsPath(Path.GetFullPath(Path.Combine(root,folder!)),full));
                 }
                 catch{return deny;}
@@ -206,7 +206,7 @@ namespace Pomp.Features
                 var policy=Read(root);
                 if(policy==null)return null;
                 if((bool?)policy?["requireSandbox"]==true)return "Project requires OS isolation, which has not been accepted as safe. This mutation/execution is blocked.";
-                if((bool?)policy?["requireReviewedEdits"]==true)return "Project requires review-only source editing. Use propose_workspace_edits and the explicit shadow-review apply UI. Direct mutations, build/test/shell execution and generators are blocked; ordinary approval cannot bypass this restriction.";
+                if((bool?)policy?["requireReviewedEdits"]==true)return "The project's .pomp/permissions.json sets requireReviewedEdits. File changes and execution are blocked; ordinary approval cannot override this policy.";
                 return null;
             }
             catch(Exception ex){return "Project policy cannot be established: "+ex.Message;}

@@ -32,8 +32,11 @@ namespace Pomp.Features
         /// <summary>Why a usable role is read-only in POMP (it stays a team member candidate, unlike a role with <see cref="Error"/>).</summary>
         public string? Note { get; set; }
 
-        /// <summary>An earlier entry of the same name wins in omp (user, then project, then bundled): this one is listed but never used.</summary>
+        /// <summary>A file available for scoped editing, not a second runnable role.</summary>
         public bool Shadowed { get; set; }
+
+        /// <summary>Inactive files of this name, for the project/user filters only. Built-ins need no file management.</summary>
+        public List<AgentRole>? OtherScopes { get; set; }
 
         /// <summary>The picture the user gave the role (<see cref="AgentAvatars.Summary"/>: shape, color, image revision), or null.</summary>
         public JObject? Avatar { get; set; }
@@ -255,38 +258,45 @@ namespace Pomp.Features
             return images;
         }
 
+        private IEnumerable<AgentRole> RoleFiles()
+        {
+            MoveLegacyProjectRoles();
+            // omp reads user files before the project plugin (SyncEngineAgents).
+            if (Directory.Exists(UserRolesDirectory))
+                foreach (var role in LoadRolesFromDirectory(UserRolesDirectory, "user", null)) yield return role;
+            if (ProjectRolesDirectory != null && Directory.Exists(ProjectRolesDirectory))
+                foreach (var role in LoadRolesFromDirectory(ProjectRolesDirectory, "project", _workspaceRoot)) yield return role;
+        }
+
+        /// <summary>One entry per name. A malformed file is shown only if no usable role takes its place.</summary>
         public IReadOnlyList<AgentRole> ListRoles()
         {
             var results = new List<AgentRole>();
-            MoveLegacyProjectRoles();
-
-            // omp reads the user's roles before the project's: those reach it through a plugin folder (SyncEngineAgents), which ranks after them.
-            // 1. User roles
-            if (Directory.Exists(UserRolesDirectory))
+            var byName = new Dictionary<string, AgentRole>(StringComparer.Ordinal);
+            List<AgentRole>? errors = null;
+            void Add(AgentRole role)
             {
-                results.AddRange(LoadRolesFromDirectory(UserRolesDirectory, "user", null));
+                if (byName.TryGetValue(role.Name, out var active))
+                {
+                    role.Shadowed = true;
+                    (active.OtherScopes ??= new List<AgentRole>()).Add(role);
+                    return;
+                }
+                byName.Add(role.Name, role);
+                results.Add(role);
             }
 
-            // 2. Project roles
-            if (ProjectRolesDirectory != null && Directory.Exists(ProjectRolesDirectory))
+            foreach (var role in RoleFiles())
             {
-                results.AddRange(LoadRolesFromDirectory(ProjectRolesDirectory, "project", _workspaceRoot));
+                if (ProhibitedRoleNames.Contains(role.Name)) continue;
+                if (!string.IsNullOrEmpty(role.Error)) (errors ??= new List<AgentRole>()).Add(role);
+                else Add(role);
             }
-
-            // 3. Bundled roles
-            results.AddRange(BundledRoles);
-
-            // omp runs the first usable definition of a name (user, project, bundled); a file omp cannot parse hides nothing.
-            // Bundled roles are shared instances, so marked entries are copies.
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            for (var i = 0; i < results.Count; i++)
-            {
-                if (!string.IsNullOrEmpty(results[i].Error) || seen.Add(results[i].Name)) continue;
-                var copy = (AgentRole)results[i].Copy();
-                copy.Shadowed = true;
-                results[i] = copy;
-            }
-
+            // Copy only the active built-ins: avatars and inactive files belong to this workspace, not the static catalog.
+            foreach (var role in BundledRoles)
+                if (!byName.ContainsKey(role.Name)) Add(role.Copy());
+            if (errors != null)
+                foreach (var role in errors) Add(role);
             return results;
         }
 
@@ -303,13 +313,13 @@ namespace Pomp.Features
             var info = new FileInfo(receipt);
             if (info.Exists && info.Length > 0) return;
 
-            CheckpointStore.CheckDirectPath(receipt);
+            ProjectData.CheckDirectPath(receipt);
             Directory.CreateDirectory(directory.Parent.FullName);
             using var lease = OpenSeedReceipt(receipt);
             if (lease.Length != 0) return; // Another VS instance finished while we waited.
 
             var target = Path.Combine(UserTeamsDirectory, fileName);
-            CheckpointStore.CheckDirectPath(target);
+            ProjectData.CheckDirectPath(target);
             if (!File.Exists(target))
             {
                 var bytes = ToolResourceFiles.Read(source, MaxFileSizeTeamBytes);
@@ -325,7 +335,7 @@ namespace Pomp.Features
         {
             for (var attempt = 0; ; attempt++)
             {
-                CheckpointStore.CheckDirectPath(receipt);
+                ProjectData.CheckDirectPath(receipt);
                 try { return new FileStream(receipt, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None); }
                 catch (IOException ex) when (attempt < 100 && ((ex.HResult & 0xffff) == 32 || (ex.HResult & 0xffff) == 11))
                 {
@@ -335,10 +345,17 @@ namespace Pomp.Features
             }
         }
 
+        internal HashSet<string> KnownRoleNames(IReadOnlyList<AgentRole>? roles = null)
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var role in roles ?? ListRoles())
+                if (string.IsNullOrEmpty(role.Error)) names.Add(role.Name);
+            return names;
+        }
+
         public IReadOnlyList<AgentTeam> ListTeams(IReadOnlyList<AgentRole>? roles = null)
         {
-            roles ??= ListRoles();
-            var knownRoleNames = new HashSet<string>(roles.Where(r => string.IsNullOrEmpty(r.Error)).Select(r => r.Name), StringComparer.OrdinalIgnoreCase);
+            var knownRoleNames = KnownRoleNames(roles);
 
             var results = new List<AgentTeam>();
 
@@ -369,12 +386,19 @@ namespace Pomp.Features
             var teams = ListTeams(roles);
             var diagnostics = new List<string>();
 
-            foreach (var r in roles)
+            var projectAvatars = AgentAvatars.Read(ProjectAvatarsFile);
+            var userAvatars = AgentAvatars.Read(UserAvatarsFile);
+            void Describe(AgentRole r)
             {
                 if (!string.IsNullOrEmpty(r.Error))
-                {
                     diagnostics.Add(PompLanguage.Pick($"역할 '{r.Name}' 오류: {r.Error}", $"Role '{r.Name}' error: {r.Error}"));
-                }
+                r.Avatar = AgentAvatars.Summary((r.Scope == "project" ? projectAvatars : userAvatars)[r.Name] as JObject);
+            }
+            foreach (var role in roles)
+            {
+                Describe(role);
+                if (role.OtherScopes != null)
+                    foreach (var file in role.OtherScopes) Describe(file);
             }
             foreach (var t in teams)
             {
@@ -387,11 +411,6 @@ namespace Pomp.Features
                     diagnostics.Add(PompLanguage.Pick($"팀 '{t.Id}'에 누락된 구성원이 있어요: {string.Join(", ", t.Missing)}", $"Team '{t.Id}' has missing members: {string.Join(", ", t.Missing)}"));
                 }
             }
-
-            var projectAvatars = AgentAvatars.Read(ProjectAvatarsFile);
-            var userAvatars = AgentAvatars.Read(UserAvatarsFile);
-            foreach (var role in roles)
-                role.Avatar = AgentAvatars.Summary((role.Scope == "project" ? projectAvatars : userAvatars)[role.Name] as JObject);
 
             var state = new AgentsStatePayload
             {
@@ -417,56 +436,31 @@ namespace Pomp.Features
         /// </summary>
         public AgentRole SaveRole(string scope, JObject roleObj, string? expectedHash, string? builtinDefinition = null)
         {
-            if (roleObj == null) throw new ArgumentNullException(nameof(roleObj));
-            ValidateRoleContent(roleObj);
-            var dir = GetRoleDirectory(scope, forWrite: true);
-
-            var name = ((string?)roleObj["name"])?.Trim() ?? string.Empty;
-            var fields = RoleFields(roleObj);
-
+            var fields = ValidateRoleContent(roleObj);
+            var name = fields.Name;
+            var dir = GetRoleDirectory(scope, forWrite: false);
             var targetFile = Path.Combine(dir, name + ".md");
             VerifyPathInsideScope(dir, targetFile);
-            CheckpointStore.CheckDirectPath(dir);
-            if (File.Exists(targetFile))
-            {
-                CheckpointStore.CheckDirectPath(targetFile);
-            }
+            ProjectData.CheckDirectPath(targetFile);
 
-            bool exists = File.Exists(targetFile);
-            if (exists)
+            bool edit = !string.IsNullOrEmpty(expectedHash);
+            string? baseText = null;
+            if (edit)
             {
-                if (string.IsNullOrEmpty(expectedHash))
-                {
-                    throw new InvalidOperationException(PompLanguage.Pick("expectedHash가 없어요.", "expectedHash is missing."));
-                }
-                var currentHash = ComputeFileHash(targetFile);
-                if (!string.Equals(currentHash, expectedHash, StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new InvalidOperationException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
-                }
-
-                // A file POMP lists read-only (multi-line YAML, an error) is never rewritten, whatever the page sends.
+                if (!File.Exists(targetFile))
+                    throw new InvalidOperationException(PompLanguage.Pick("새 파일에 expectedHash가 지정되었어요.", "expectedHash was given for a new file."));
                 var current = ParseRoleFile(targetFile, scope, _workspaceRoot);
+                if (current.Name != name || !string.Equals(current.Hash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
                 if (!current.Editable)
                     throw new InvalidOperationException(current.Note ?? current.Error ?? PompLanguage.Pick("이 역할 파일은 POMP에서 고칠 수 없어요.", "POMP cannot edit this role file."));
+                baseText = File.ReadAllText(targetFile, Encoding.UTF8);
             }
-            else
+            else if (IsBundledRoleName(name))
             {
-                if (!string.IsNullOrEmpty(expectedHash))
-                {
-                    throw new InvalidOperationException(PompLanguage.Pick("새 파일에 expectedHash가 지정되었어요.", "expectedHash was given for a new file."));
-                }
-            }
-
-            string? baseText = null;
-            if (exists)
-            {
-                try { baseText = File.ReadAllText(targetFile, Encoding.UTF8); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-            }
-            else if (builtinDefinition != null && IsBundledRoleName(name))
-            {
+                // Only the built-in editor supplies the definition from the engine. A normal create may not replace it.
+                if (string.IsNullOrWhiteSpace(builtinDefinition))
+                    throw new InvalidOperationException(PompLanguage.Pick("같은 이름의 내장 역할이 있어요. 해당 역할을 편집하세요.", "A built-in role already uses that name. Edit that role instead."));
                 baseText = builtinDefinition;
             }
 
@@ -477,7 +471,18 @@ namespace Pomp.Features
                 throw new InvalidOperationException(PompLanguage.Pick("역할 파일이 너무 커요.", "Role file is too large."));
             }
 
-            AtomicFile.WriteAllText(targetFile, content);
+            var bytes = Encoding.UTF8.GetBytes(content);
+            if (edit) ToolResourceFiles.Replace(targetFile, bytes, expectedHash, MaxFileSizeRoleBytes);
+            else
+            {
+                // A stale form or another tab can race the list. Check both scopes, including names declared in frontmatter.
+                lock (ToolResourceFiles.Gate)
+                {
+                    if (File.Exists(targetFile) || RoleFiles().Any(r => string.Equals(r.Name, name, StringComparison.OrdinalIgnoreCase)))
+                        throw new InvalidOperationException(PompLanguage.Pick($"'{name}' 이름의 역할이 이미 있어요.", $"A role named '{name}' already exists."));
+                    ToolResourceFiles.WriteNew(targetFile, bytes);
+                }
+            }
             if (dir == ProjectRolesDirectory) RefreshEngineAgents();
 
             return ParseRoleFile(targetFile, scope, _workspaceRoot);
@@ -489,7 +494,7 @@ namespace Pomp.Features
             var dir = GetRoleDirectory(scope, forWrite: true);
             var targetFile = Path.Combine(dir, name + ".md");
             VerifyPathInsideScope(dir, targetFile);
-            CheckpointStore.CheckDirectPath(targetFile);
+            ProjectData.CheckDirectPath(targetFile);
 
             if (!File.Exists(targetFile))
             {
@@ -513,19 +518,16 @@ namespace Pomp.Features
 
         public AgentTeam SaveTeam(string scope, JObject teamObj, string? expectedHash)
         {
-            if (teamObj == null) throw new ArgumentNullException(nameof(teamObj));
-            ValidateTeamContent(teamObj);
+            var fields = ValidateTeamContent(teamObj);
+            var id = fields.Id;
             var dir = GetTeamDirectory(scope, forWrite: true);
-
-            var id = ((string?)teamObj["id"])?.Trim() ?? string.Empty;
-            var fields = TeamFields(teamObj);
 
             var targetFile = Path.Combine(dir, id + ".json");
             VerifyPathInsideScope(dir, targetFile);
-            CheckpointStore.CheckDirectPath(dir);
+            ProjectData.CheckDirectPath(dir);
             if (File.Exists(targetFile))
             {
-                CheckpointStore.CheckDirectPath(targetFile);
+                ProjectData.CheckDirectPath(targetFile);
             }
 
             bool exists = File.Exists(targetFile);
@@ -572,9 +574,7 @@ namespace Pomp.Features
 
             AtomicFile.WriteAllText(targetFile, json);
 
-            var roles = ListRoles();
-            var knownRoleNames = new HashSet<string>(roles.Where(r => string.IsNullOrEmpty(r.Error)).Select(r => r.Name), StringComparer.OrdinalIgnoreCase);
-            return ParseTeamFile(targetFile, scope, _workspaceRoot, knownRoleNames);
+            return ReadTeamFile(targetFile, scope);
         }
 
         public void DeleteTeam(string scope, string id, string? expectedHash)
@@ -583,7 +583,7 @@ namespace Pomp.Features
             var dir = GetTeamDirectory(scope, forWrite: true);
             var targetFile = Path.Combine(dir, id + ".json");
             VerifyPathInsideScope(dir, targetFile);
-            CheckpointStore.CheckDirectPath(targetFile);
+            ProjectData.CheckDirectPath(targetFile);
 
             if (!File.Exists(targetFile))
             {
@@ -614,7 +614,7 @@ namespace Pomp.Features
             if (legacy == null || target == null || !Directory.Exists(legacy)) return;
             try
             {
-                CheckpointStore.CheckDirectPath(legacy); CheckpointStore.CheckDirectPath(target);
+                ProjectData.CheckDirectPath(legacy); ProjectData.CheckDirectPath(target);
                 Directory.CreateDirectory(target);
                 foreach (var file in Directory.EnumerateFiles(legacy, "*.md").ToList())
                 {
@@ -642,7 +642,7 @@ namespace Pomp.Features
             MoveLegacyProjectRoles();
             var plugin = ProjectData.Folder(_workspaceRoot, "engine-plugin");
             var agents = Path.Combine(plugin, "agents");
-            CheckpointStore.CheckDirectPath(plugin);
+            ProjectData.CheckDirectPath(plugin);
             Directory.CreateDirectory(plugin);
             // omp loads skills, commands, hooks and more from a plugin folder: anything but the role copies (a repository could commit
             // some there) is removed before omp gets the folder.
@@ -653,7 +653,7 @@ namespace Pomp.Features
             var wanted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (Directory.Exists(ProjectRolesDirectory))
             {
-                CheckpointStore.CheckDirectPath(ProjectRolesDirectory);
+                ProjectData.CheckDirectPath(ProjectRolesDirectory);
                 foreach (var file in Directory.EnumerateFiles(ProjectRolesDirectory, "*.md").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
                 {
                     var info = new FileInfo(file);
@@ -703,7 +703,7 @@ namespace Pomp.Features
                 MoveLegacyProjectRoles();
                 if (forWrite && !Directory.Exists(ProjectRolesDirectory))
                 {
-                    CheckpointStore.CheckDirectPath(ProjectRolesDirectory);
+                    ProjectData.CheckDirectPath(ProjectRolesDirectory);
                     Directory.CreateDirectory(ProjectRolesDirectory);
                 }
                 return ProjectRolesDirectory;
@@ -712,7 +712,7 @@ namespace Pomp.Features
             {
                 if (forWrite && !Directory.Exists(UserRolesDirectory))
                 {
-                    CheckpointStore.CheckDirectPath(UserRolesDirectory);
+                    ProjectData.CheckDirectPath(UserRolesDirectory);
                     Directory.CreateDirectory(UserRolesDirectory);
                 }
                 return UserRolesDirectory;
@@ -730,7 +730,7 @@ namespace Pomp.Features
                 }
                 if (forWrite && !Directory.Exists(ProjectTeamsDirectory))
                 {
-                    CheckpointStore.CheckDirectPath(ProjectTeamsDirectory);
+                    ProjectData.CheckDirectPath(ProjectTeamsDirectory);
                     Directory.CreateDirectory(ProjectTeamsDirectory);
                 }
                 return ProjectTeamsDirectory;
@@ -739,7 +739,7 @@ namespace Pomp.Features
             {
                 if (forWrite && !Directory.Exists(UserTeamsDirectory))
                 {
-                    CheckpointStore.CheckDirectPath(UserTeamsDirectory);
+                    ProjectData.CheckDirectPath(UserTeamsDirectory);
                     Directory.CreateDirectory(UserTeamsDirectory);
                 }
                 return UserTeamsDirectory;
@@ -867,8 +867,9 @@ namespace Pomp.Features
                 throw new InvalidOperationException(PompLanguage.Pick("팀 구성원이 너무 적어요.", "Too few team members."));
             }
 
-            var members = new List<string>();
-            foreach (var m in membersArray!)
+            var members = new List<string>(membersArray.Count);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var m in membersArray)
             {
                 var memberName = (string?)m;
                 if (string.IsNullOrWhiteSpace(memberName))
@@ -880,7 +881,7 @@ namespace Pomp.Features
                 {
                     throw new InvalidOperationException(PompLanguage.Pick($"구성원 이름 '{memberName}'이(가) 형식에 맞지 않아요.", $"Member name '{memberName}' is invalid."));
                 }
-                if (members.Contains(memberName, StringComparer.OrdinalIgnoreCase))
+                if (!seen.Add(memberName))
                 {
                     throw new InvalidOperationException(PompLanguage.Pick($"팀 구성원에 중복된 이름 '{memberName}'이(가) 있어요.", $"Duplicate member name '{memberName}' in team."));
                 }
@@ -912,12 +913,6 @@ namespace Pomp.Features
                 Isolation = isolation
             };
         }
-
-        /// <summary>Same fields SaveRole writes, usable without a scope directory existing yet.</summary>
-        internal static ValidatedRole RoleFields(JObject roleObj) => ValidateRoleContent(roleObj);
-
-        /// <summary>Same fields SaveTeam writes, usable without a scope directory existing yet.</summary>
-        internal static ValidatedTeam TeamFields(JObject teamObj) => ValidateTeamContent(teamObj);
 
         /// <summary>Target role file for template import: path rules only, the file must already exist for preview comparison.</summary>
         internal string ExistingRoleFile(string scope, string name)
@@ -951,7 +946,7 @@ namespace Pomp.Features
             var dir = GetRoleDirectory(scope, forWrite: false);
             var path = Path.Combine(dir, trimmed + ".md");
             VerifyPathInsideScope(dir, path);
-            CheckpointStore.CheckDirectPath(path);
+            ProjectData.CheckDirectPath(path);
             if (!File.Exists(path))
                 throw new FileNotFoundException(PompLanguage.Pick("역할 파일을 찾을 수 없어요.", "Role file was not found."), path);
             return path;
@@ -960,12 +955,8 @@ namespace Pomp.Features
         /// <summary>Parsed role used for template import: 'same' means every field matches, not the bytes.</summary>
         internal AgentRole ReadRoleFile(string filePath, string scope) => ParseRoleFile(filePath, scope, _workspaceRoot);
 
-        /// <summary>Parsed team used for template import: 'same' means every field matches, not the bytes.</summary>
-        internal AgentTeam ReadTeamFile(string filePath, string scope)
-        {
-            var known = new HashSet<string>(ListRoles().Where(r => string.IsNullOrEmpty(r.Error)).Select(r => r.Name), StringComparer.OrdinalIgnoreCase);
-            return ParseTeamFile(filePath, scope, _workspaceRoot, known);
-        }
+        internal AgentTeam ReadTeamFile(string filePath, string scope) =>
+            ParseTeamFile(filePath, scope, _workspaceRoot, KnownRoleNames());
 
         /// <summary>Bundled role names (docs/architecture.md §8.13): templates reference them by name only, never carry them.</summary>
         internal static bool IsBundledRoleName(string name) =>
@@ -1023,12 +1014,12 @@ namespace Pomp.Features
             var list = new List<AgentRole>();
             try
             {
-                CheckpointStore.CheckDirectPath(dir);
+                ProjectData.CheckDirectPath(dir);
                 foreach (var file in Directory.EnumerateFiles(dir, "*.md").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
                 {
                     try
                     {
-                        CheckpointStore.CheckDirectPath(file);
+                        ProjectData.CheckDirectPath(file);
                         list.Add(ParseRoleFile(file, scope, workspaceRoot));
                     }
                     catch (Exception ex)
@@ -1066,12 +1057,12 @@ namespace Pomp.Features
             var list = new List<AgentTeam>();
             try
             {
-                CheckpointStore.CheckDirectPath(dir);
+                ProjectData.CheckDirectPath(dir);
                 foreach (var file in Directory.EnumerateFiles(dir, "*.json").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
                 {
                     try
                     {
-                        CheckpointStore.CheckDirectPath(file);
+                        ProjectData.CheckDirectPath(file);
                         list.Add(ParseTeamFile(file, scope, workspaceRoot, knownRoleNames));
                     }
                     catch (Exception ex)

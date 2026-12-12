@@ -14,10 +14,10 @@ const CHAT_ACTIONS: Partial<Record<HistoryAction, true>> = { rename: true, compa
 
 /** A display label, never a rename: an empty session stays eligible for empty-session handling. */
 export function sessionLabel(t: Translate, id: string | undefined, title?: string): string {
-  if (title?.includes('<pomp_')) {
+  if (title && (title.includes('<pomp_') || title.includes('@['))) {
     // The live first question and the host's history title are both capped at 120; the host also trims trailing space.
     const preview = title.length >= 119 ? omitClippedFile(title) : title;
-    return splitUserReferences(preview).map(part => typeof part === 'string' ? part : referenceBasename(part.path)).join('');
+    return splitUserReferences(preview).map(part => typeof part === 'string' ? part : 'kind' in part ? `@${part.id}` : referenceBasename(part.path)).join('');
   }
   return title || (id ? t('session.unnamedId', { id: id.slice(-8) }) : t('session.untitled'));
 }

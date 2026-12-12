@@ -25,7 +25,7 @@ namespace Pomp.VisualStudio.Adapters
     /// </summary>
     internal sealed partial class SolutionAdapter : ISolutionAdapter, IProjectFilePreparationAdapter, IDisposable
     {
-        private static readonly Guid SolutionFolderTypeGuid = new Guid("66A26720-8FB5-11D2-AA7E-00C04F688DDE");
+        internal static readonly Guid SolutionFolderTypeGuid = new Guid("66A26720-8FB5-11D2-AA7E-00C04F688DDE");
 
         private const int MaxVisitedNodes = 50000;
 
@@ -616,7 +616,7 @@ namespace Pomp.VisualStudio.Adapters
                 var remainingDepth = depth - levelOfProject;
                 if (remainingDepth > 0)
                 {
-                    AddItems(entry.Hierarchy, VSConstants.VSITEMID_ROOT, nodes[entry.Hierarchy], entry.Name, remainingDepth, ref visited, cancellationToken);
+                    AddItems(entry, VSConstants.VSITEMID_ROOT, nodes[entry.Hierarchy], remainingDepth, ref visited, cancellationToken);
                 }
             }
 
@@ -669,9 +669,10 @@ namespace Pomp.VisualStudio.Adapters
             }
         }
 
-        private void AddItems(IVsHierarchy hierarchy, uint parentItemId, SolutionNode parentNode, string projectName, int depthLeft, ref int visited, CancellationToken cancellationToken)
+        private void AddItems(ProjectEntry project, uint parentItemId, SolutionNode parentNode, int depthLeft, ref int visited, CancellationToken cancellationToken)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
+            var hierarchy = project.Hierarchy;
 
             if (depthLeft <= 0)
             {
@@ -692,7 +693,11 @@ namespace Pomp.VisualStudio.Adapters
                     cancellationToken.ThrowIfCancellationRequested();
                 }
 
-                var kind = ClassifyItem(hierarchy, item);
+                var type = HierarchyHelper.GetGuid(hierarchy, item, __VSHPROPID.VSHPROPID_TypeGuid);
+                // VC++ groups physical files under logical filters such as Source Files and Header Files.
+                var filter = project.Kind == "C++" && type == VSConstants.GUID_ItemType_VirtualFolder;
+                var kind = type == VSConstants.GUID_ItemType_PhysicalFile ? "file"
+                    : type == VSConstants.GUID_ItemType_PhysicalFolder || filter ? "folder" : null;
                 if (kind == null)
                 {
                     continue;
@@ -708,33 +713,14 @@ namespace Pomp.VisualStudio.Adapters
                 {
                     Name = name!,
                     Kind = kind,
-                    Path = HierarchyHelper.GetMkDocument(hierarchy, item),
-                    ProjectName = projectName,
+                    Path = filter ? null : HierarchyHelper.GetMkDocument(hierarchy, item),
+                    ProjectName = project.Name,
                     Children = new List<SolutionNode>(),
                 };
 
                 parentNode.Children!.Add(node);
-                AddItems(hierarchy, item, node, projectName, depthLeft - 1, ref visited, cancellationToken);
+                AddItems(project, item, node, depthLeft - 1, ref visited, cancellationToken);
             }
-        }
-
-        /// <summary>"file" / "folder" for physical items; null for virtual nodes (Dependencies, References...) that are not part of the source tree.</summary>
-        private static string? ClassifyItem(IVsHierarchy hierarchy, uint item)
-        {
-            ThreadHelper.ThrowIfNotOnUIThread();
-
-            var typeGuid = HierarchyHelper.GetGuid(hierarchy, item, __VSHPROPID.VSHPROPID_TypeGuid);
-            if (typeGuid == VSConstants.GUID_ItemType_PhysicalFile)
-            {
-                return "file";
-            }
-
-            if (typeGuid == VSConstants.GUID_ItemType_PhysicalFolder)
-            {
-                return "folder";
-            }
-
-            return null;
         }
 
         private static string DescribeKind(string? path, Guid? typeGuid)
@@ -805,7 +791,7 @@ namespace Pomp.VisualStudio.Adapters
 
                 var name = Path.GetFileName(entry);
                 var isDirectory = Directory.Exists(entry);
-                // .pomp/local is POMP's own data (conversations, checkpoints, work trees), not part of the project.
+                // .pomp/local is POMP's own data (conversations, work trees), not part of the project.
                 if (isDirectory && (IgnoredDirectoryNames.Contains(name) || (string.Equals(name, "local", StringComparison.OrdinalIgnoreCase) && string.Equals(Path.GetFileName(directory), ".pomp", StringComparison.OrdinalIgnoreCase))))
                 {
                     continue;

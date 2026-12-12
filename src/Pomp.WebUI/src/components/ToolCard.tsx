@@ -95,7 +95,7 @@ function PlainToolCard({ item, sessionId, controlsEnabled = false }: ToolCardPro
             <Icon name="check" size={12} />
           )}
         </span>
-        <span className="tool-name">{item.toolName === 'composer_workflow' ? t('tool.workflow') : item.toolName}</span>
+        <span className="tool-name">{item.toolName}</span>
         {item.isHostTool && (
           <span className="badge vs" title={t('tool.hostTitle')}>
             {t('tool.hostBadge')}

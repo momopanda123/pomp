@@ -49,13 +49,22 @@ namespace Pomp.VisualStudio
         public const int RequestFiles = 0x0115;
         // Separate menu commands carry their origin even when opening a context menu changes ActiveWindow.
         public const int RequestEditorFiles = 0x0116;
-        public const int RequestExplorerFiles = 0x0117;
         public const int AddExplorerFilesToContext = 0x0118;
         public const int CopyCodeReference = 0x0119;
         public const int InsertCodeReference = 0x011A;
+        public const int ExplainExplorerSelection = 0x011B;
+        public const int ReviewExplorerSelection = 0x011C;
+        public const int FixExplorerSelection = 0x011D;
+        public const int WriteExplorerTests = 0x011E;
+        public const int AskExplorer = 0x011F;
+        public const int CopyExplorerPaths = 0x0120;
+        public const int InsertExplorerPaths = 0x0121;
+        public const int ExplorerMenu = 0x1103;
+        public const int ExplorerTargetMenu = 0x1104;
 
-        // The editor menu's "to agent or team" submenu and its dynamic items (DynamicItemStart: one id per entry, every id from this start on, so it stays above all other ids).
+        // Separate dynamic ranges preserve the command's origin when a popup changes the active window.
         public const int SendToTargetMenu = 0x1102;
         public const int SendToTargetStart = 0x2000;
+        public const int ExplorerTargetStart = 0x2100;
     }
 }

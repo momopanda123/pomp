@@ -21,12 +21,12 @@ namespace Pomp.Features
         public IReadOnlyList<string> Paths => Directory.Exists(Artifacts) ? new[] { Artifacts, Path } : new[] { Path };
         public void Validate()
         {
-            CheckpointStore.CheckDirectPath(Path);
+            ProjectData.CheckDirectPath(Path);
             if (!File.Exists(Path) || (File.GetAttributes(Path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
                 throw new InvalidOperationException(PompLanguage.Pick("대화 파일을 확인할 수 없어요.", "The conversation file is unavailable."));
             var info = new FileInfo(Path);
             if (info.Length != length || info.LastWriteTimeUtc != modified) throw new IOException("Conversation file changed before recycling.");
-            CheckpointStore.CheckDirectPath(Artifacts);
+            ProjectData.CheckDirectPath(Artifacts);
             if (File.Exists(Artifacts)) throw new InvalidOperationException(PompLanguage.Pick("대화 자료 폴더가 올바르지 않아요.", "The conversation artifacts folder is invalid."));
             if (!Directory.Exists(Artifacts)) return;
             var folders = new Stack<string>(); folders.Push(Artifacts); var count = 0;

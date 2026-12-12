@@ -1,11 +1,11 @@
 import { roleTitle as bundledRoleTitle } from '../../bundledDescriptions';
 import { useLocale, useT, type Translate } from '../../i18n';
-import { useContext, useEffect, useId, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { KNOWLEDGE_SWATCHES, anchorLabel, candidatePieces, defaultKnowledgeColor, isKnowledgeColor, knowledgeUse, normalizeKnowledgeText, sameRoot, savedPieces, usedContent } from '../../knowledge';
 import { useKnowledge } from '../../knowledgeState';
 import { newId } from '../../format';
 import type { KnowledgeDraft, KnowledgeItem, KnowledgePiece, KnowledgeScope, KnowledgeUse } from '../../protocol';
-import { RolesContext, TeamsContext, effectiveRoles, effectiveTeams } from '../../teamsCache';
+import { useRoster } from '../../teamsCache';
 import { useRefreshOnShow } from '../../useRefreshOnShow';
 import { Icon } from '../Icon';
 import { KnowledgeDot } from '../KnowledgeChecklist';
@@ -65,7 +65,7 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
   const t = useT();
   const locale = useLocale();
   const knowledge = useKnowledge();
-  const roles = effectiveRoles(useContext(RolesContext)); const teams = effectiveTeams(useContext(TeamsContext));
+  const roster = useRoster();
   const [query, setQuery] = useState('');
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [editor, setEditor] = useState<Editor>(); const [pieceEditor, setPieceEditor] = useState<PieceEditor>(); const [deleting, setDeleting] = useState<KnowledgeItem>();
@@ -249,8 +249,8 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
     if (reply.ok) setDeleting(undefined); else setFormError(reply.error || t('tools.failed'));
   }
   const toggle = (id: string, open?: boolean) => setExpanded(previous => { const next = new Set(previous); if (open ?? !next.has(id)) next.add(id); else next.delete(id); return next; });
-  const roleTitle = (name: string) => bundledRoleTitle(roles.find(role => role.name === name), t, name);
-  const teamTitle = (id: string) => teams.find(team => team.id.toLowerCase() === id.toLowerCase())?.title || id;
+  const roleTitle = (name: string) => bundledRoleTitle(roster.role(name), t, name);
+  const teamTitle = (id: string) => roster.team(id)?.title || id;
 
   const message = error || knowledge.notice;
   const formAlert = (testId: string) => (validation || formError) ? <p className="ui-err" role="alert" data-testid={testId}>{revealControls(validation || formError)}</p> : null;
@@ -280,7 +280,7 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
         </Row>)}
       </DataTable>
     </ViewSection>}
-    <ViewSection sectionKey="tools-knowledge" title={t('tools.knowledge')} bodyClassName="ui-flush"
+    <ViewSection sectionKey="tools-knowledge" className="ui-page-section" title={t('tools.knowledge')} bodyClassName="ui-flush"
       status={usage && <><span>{t('knowledge.total', { count: usage.total.toLocaleString(locale) })}</span>
         <span className="knowledge-stat" data-testid="knowledge-selected-count">{t('knowledge.selectedCount', { count: usage.enabled.toLocaleString(locale) })}</span>
         <span className="knowledge-stat" role="status" data-testid="knowledge-auto-usage" title={t('knowledge.autoUsageHint', { enabled: usage.enabled, included: usage.included })}>

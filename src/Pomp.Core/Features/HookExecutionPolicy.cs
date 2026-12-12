@@ -17,7 +17,7 @@ namespace Pomp.Features
         {
             var policy=ProjectExecutionPolicy.Read(root);if(policy==null)throw new InvalidOperationException(ProjectExecutionPolicy.MissingPolicy);
             if((bool?)policy["requireSandbox"]==true)throw new InvalidOperationException(PompLanguage.Pick("정책이 요구하는 OS 샌드박스가 없어 실행하지 않았어요.", "The policy requires an OS sandbox, which is unavailable; nothing ran."));
-            if((bool?)policy["requireReviewedEdits"]==true)throw new InvalidOperationException(PompLanguage.Pick("검토 전용 프로젝트라 실행하지 않았어요.", "Review-only project; nothing ran."));
+            if ((bool?)policy["requireReviewedEdits"] == true) throw new InvalidOperationException(PompLanguage.Pick("프로젝트의 requireReviewedEdits 설정으로 실행이 차단됐어요.", "The project's requireReviewedEdits setting blocks execution."));
             var rules=(JArray)policy["rules"]!;
             var allowHook=false;var allowTerminal=false;var denied=false;
             foreach(var item in rules)

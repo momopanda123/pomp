@@ -2,13 +2,15 @@
 
 POMP에 포함된 **omp 19.5.1** 기준입니다. 모델을 호출하며 센 토큰 수와, 공급자가 알려 준 계정의 잔여 한도는 다른 값입니다. 키로 대화할 수 있어도 그 키로 잔액을 조회할 수 있다는 뜻은 아닙니다. 공급자가 답하지 않은 값은 0%가 아닙니다.
 
+새로 고칠 때 길이가 0 이하인 사용 구간은 표시하지 않습니다. 실제 사용량이 0%인 구간, 기간이 정해지지 않은 모델별 한도와 잔액은 그대로 표시합니다.
+
 ## 어떤 계정에 한도가 있는가
 
 다음 23개 조회 경로는 조건이 맞으면 수치를 돌려줍니다. 여러 로그인 방법이 같은 계정으로 저장될 때는 한 줄에 묶었습니다. **수치**는 백분율뿐 아니라 금액·남은 크레딧·요청 수일 수 있습니다. 전체 한도가 없어 계산할 수 없는 백분율은 추정하지 않습니다.
 
 | 공급자 ID (같은 계정으로 저장되는 로그인 ID) | 필요한 자격 증명과 확인 가능한 값 |
 |---|---|
-| `google-ai-ultra` | 플랜 OAuth 전용. `/v1alpha/models/{id}:getUsagePerUserQuota`가 답한 모델의 남은 비율과 초기화 시각. `google` 키와 별개. |
+| `google-ai-ultra` | 플랜 OAuth 전용. `/v1alpha:getUsagePerUserQuota`가 알려 주는 계정의 월간 잔여율과 초기화 시각. [지원 앱과 모델이 한 한도를 공유](https://aistudio.google.com/docs/google-ai-plan-in-other-apps)하며 Gemini API 키·Antigravity 한도와는 별개. |
 | `openai-codex` (`openai-codex-device`) | ChatGPT OAuth 전용. `wham/usage`의 구간별 한도. 활성 OAuth 응답 헤더도 반영. `openai` API 키와 별개. |
 | `anthropic` (`anthropic-long-lived`) | Claude OAuth 또는 OAuth 형식 토큰. `/api/oauth/usage` 및 활성 OAuth 응답 헤더. 일반 Anthropic API 키는 제외. |
 | `zai` (`zai-coding-plan`) | 플랜 키 또는 로그인으로 발급된 키. 할당량과 사용 구간. 중국 `zhipu-coding-plan`은 별도 ID. |

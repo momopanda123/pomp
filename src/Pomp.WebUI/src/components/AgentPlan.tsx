@@ -74,7 +74,7 @@ export function AgentPlan({ root, session, sessionId, locale, disabled, busy, on
   }), [t]);
   useEffect(() => {
     if (!pending) return;
-    const timer = window.setTimeout(() => { editRequest.current = undefined; setPending(false); setError(t('workflows.unconfirmed')); }, 30000);
+    const timer = window.setTimeout(() => { editRequest.current = undefined; setPending(false); setError(t('setup.noReply')); }, 30000);
     return () => window.clearTimeout(timer);
   }, [pending, t]);
   useEffect(() => () => window.clearTimeout(armTimer.current), []);

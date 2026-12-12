@@ -28,6 +28,7 @@ export interface SetupUsage {
   revision?: number;
   reports: UsageReport[];
   unreportedProviders?: string[];
+  reauthProviders?: string[];
   error?: string;
 }
 
@@ -76,6 +77,15 @@ function rows<T>(value: unknown, pick: (row: Record<string, unknown>) => T | nul
     if (picked) out.push(picked);
   }
   return out;
+}
+
+function normalizeThinkingLevels(source: unknown[]): string[] {
+  const levels: string[] = [];
+  for (const level of source) {
+    if (typeof level === 'string' && level && level.length <= 64 && !levels.includes(level)) levels.push(level);
+    if (levels.length === MAX_LEVELS) break;
+  }
+  return levels;
 }
 
 /** `fetchedAt` as milliseconds since the epoch: ISO text, or a number (seconds are told apart from milliseconds by magnitude). */
@@ -164,6 +174,14 @@ function normalizeUsage(value: unknown): SetupUsage | undefined {
       if (ids.size === MAX_PROVIDERS) break;
     }
     if (ids.size) usage.unreportedProviders = [...ids];
+    if (Array.isArray(value.reauthProviders)) {
+      const rejected = new Set<string>();
+      for (const id of value.reauthProviders) {
+        if (typeof id === 'string' && ids.has(id)) rejected.add(id);
+        if (rejected.size === ids.size) break;
+      }
+      if (rejected.size) usage.reauthProviders = [...rejected];
+    }
   }
   const fetchedAt = parseFetchedAt(value.fetchedAt);
   if (fetchedAt !== undefined) usage.fetchedAt = fetchedAt;
@@ -302,8 +320,11 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
       source.models,
       (row): SetupModel | null => {
         if (typeof row.provider !== 'string' || typeof row.id !== 'string' || !row.id) return null;
+        const model: SetupModel = { provider: row.provider, id: row.id };
         const name = text(row.name);
-        return name ? { provider: row.provider, id: row.id, name } : { provider: row.provider, id: row.id };
+        if (name) model.name = name;
+        if (Array.isArray(row.thinkingLevels)) model.thinkingLevels = normalizeThinkingLevels(row.thinkingLevels);
+        return model;
       },
     );
   }
@@ -314,13 +335,7 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
     next.currentModel = { provider: current.provider, id: current.id };
   }
 
-  if (Array.isArray(source.thinkingLevels)) {
-    const levels: string[] = [];
-    for (const level of source.thinkingLevels) {
-      if (typeof level === 'string' && level && level.length <= 64 && !levels.includes(level) && levels.length < MAX_LEVELS) levels.push(level);
-    }
-    next.thinkingLevels = levels;
-  }
+  if (Array.isArray(source.thinkingLevels)) next.thinkingLevels = normalizeThinkingLevels(source.thinkingLevels);
   const currentThinking = text(source.currentThinking);
   if (currentThinking) next.currentThinking = currentThinking;
 

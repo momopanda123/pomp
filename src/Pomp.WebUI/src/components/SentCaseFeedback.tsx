@@ -4,7 +4,7 @@ import { EditorContextChip } from './EditorContextChip';
 import { useT } from '../i18n';
 import { plainControls, revealControls } from './RevealControls';
 import { Icon } from './Icon';
-import { ChatText } from './ChatNames';
+import { ChatText, PartnerMentionLabel } from './ChatNames';
 import './caseFeedback.css';
 
 /** `typed`: the user's own words, where an agent or team name is shown as one only after `@` (ChatText). */
@@ -12,6 +12,7 @@ export function UserReferenceText({ text, reveal = false, singleLine = false, ty
   return <>{splitUserReferences(text).map((part, i) => {
     if (typeof part === 'string') return <ChatText key={i} text={singleLine ? part.replace(/\s+/gu, ' ') : part} reveal={reveal} typed={typed} />;
     if ('startLine' in part) return <EditorContextChip key={i} context={part} />;
+    if ('kind' in part) return <span key={i} data-testid="inline-mention-chip" className="partner-mention-label inline-mention-chip" title={`@${part.id}`}><PartnerMentionLabel partner={part} /></span>;
     return <span key={i} className="editor-context-chip" data-testid="inline-file-chip" role="note" title={plainControls(part.fullPath)} aria-label={plainControls(part.fullPath)}>
       <Icon name="file" size={12} /><span className="editor-context-name">{revealControls(referenceBasename(part.path))}</span>
     </span>;

@@ -19,7 +19,7 @@ type Scoped = 'requestId' | 'root' | 'sessionId';
  * `onState` gets every accepted state. `answered` holds the tag given to `run` when the state answers that request, and
  * is null for a push. The hook keeps `error` for answers; pushes leave it alone.
  */
-export function useHostCommand<K extends UiMessageType, M extends HostMessageType, Tag extends string = never>(
+export function useHostCommand<K extends UiMessageType, M extends HostMessageType, Tag = never>(
   command: K,
   stateType: M,
   scope: HostCommandScope,

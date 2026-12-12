@@ -9,7 +9,8 @@ using Pomp.Bridge;
 using Pomp.Diagnostics;
 using Pomp.Features;
 using Pomp.Internal;
-using Pomp.Ui;
+using Pomp.Permissions;
+using Pomp.Tools;
 
 namespace Pomp.Hosting
 {
@@ -144,23 +145,42 @@ namespace Pomp.Hosting
             ["message"] = "/pomp-inline " + Convert.ToBase64String(Encoding.UTF8.GetBytes(payload.ToString(Formatting.None)))
         };
 
-        public async Task StageInlineEditAsync(string path, string beforeHash, string after, CancellationToken cancellationToken)
+        /// <summary>One explicit decision for the editor's frozen selection replacements, even in automatic approval modes.</summary>
+        public async Task<bool> RequestInlineEditAsync(string root, string path, string preview, CancellationToken cancellationToken)
         {
-            if (_workspaceReview == null) throw new InvalidOperationException(PompLanguage.Pick("변경 검토를 사용할 수 없어요.", "Workspace review is unavailable."));
-            var result = await _workspaceReview.StageAsync(new JObject { ["files"] = new JArray(new JObject {
-                ["path"] = path, ["beforeHash"] = beforeHash, ["after"] = after }) }, cancellationToken).ConfigureAwait(false);
-            if (result.IsError) throw new InvalidOperationException(result.Content[0].Text);
-        }
+            const string tool = "apply_inline_edit";
+            var guard = new PathGuard(root);
+            var args = new JObject { ["path"] = path };
+            CancellationToken epoch;
+            long revision;
+            lock (_stateLock) { epoch = _epoch.Token; revision = _inlineSessionRevision; }
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, epoch);
+            async Task CheckAsync()
+            {
+                var current = await _environment.GetWorkspaceRootAsync(linked.Token).ConfigureAwait(false);
+                linked.Token.ThrowIfCancellationRequested();
+                lock (_stateLock)
+                    if (_sessionSwitchUncertain || revision != _inlineSessionRevision ||
+                        !string.Equals(root, current, StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(root, _workingDirectory, StringComparison.OrdinalIgnoreCase))
+                        throw new OperationCanceledException();
+                guard.Resolve(path);
+                var block = ApprovalBlock(PermissionKind.FileWrite);
+                if (block != null) throw new InvalidOperationException(block);
+                ProjectExecutionPolicy.RequireTool(root, tool, args);
+            }
 
-        public async Task StageInlineSnapshotAsync(string path, string before, string after, CancellationToken cancellationToken)
-        {
-            if (before.Length > 500000 || after.Length > 500000) throw new ArgumentException(PompLanguage.Pick("편집기 변경 내용이 너무 커요.", "The inline snapshot is too large."));
-            if (_workspaceReview == null) throw new InvalidOperationException(PompLanguage.Pick("변경 검토를 사용할 수 없어요.", "Workspace review is unavailable."));
-            var root = await _environment.GetWorkspaceRootAsync(cancellationToken).ConfigureAwait(false);
-            var result = await _workspaceReview.StageCapturedAsync(root, new ShadowFile(path, before, after), cancellationToken).ConfigureAwait(false);
-            if (result.IsError) throw new InvalidOperationException(result.Content[0].Text);
-            // The user asked for this edit from the editor: show its proposal at once (the page opens the review view).
-            OpenWorkView("review");
+            await CheckAsync().ConfigureAwait(false);
+            var answer = await _gate.RequestAsync(new PermissionRequest
+            {
+                Kind = PermissionKind.FileWrite, Source = PermissionSource.HostTool, ToolName = tool, Target = path,
+                Title = PompLanguage.Pick("편집기에 수정을 적용할까요?", "Apply the inline edit?"),
+                Message = PompLanguage.Pick("편집기에서 한 번에 실행 취소할 수 있어요. 파일은 저장하지 않아요.", "One undoable editor edit. The file will not be saved."),
+                Diff = preview, CanRemember = false, RequiresUserDecision = true,
+            }, linked.Token).ConfigureAwait(false);
+            if (!answer.IsAllowed) return false;
+            await CheckAsync().ConfigureAwait(false);
+            return true;
         }
 
         private bool HandleInlineNotification(string? message, OmpConnection? origin)

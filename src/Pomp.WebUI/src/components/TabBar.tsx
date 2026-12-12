@@ -48,6 +48,7 @@ export function TabBar({ active, onChange, bridge, required, badges, accountAtte
   };
   const engineLine = engine ? engineSummary(t, engine) : null;
   const status = required ? t('bridge.setupRequired') : bridge.state === 'failed' && bridge.reason === WORKSPACE_TRUST_REQUIRED ? t('bridge.trustRequired') : t(`bridge.${bridge.state}`);
+  const reconnect = !required && bridge.state === 'failed' && bridge.reason !== WORKSPACE_TRUST_REQUIRED;
   return <div className="tabbar" ref={root} inert={inert || undefined}>
     <div className="shell-tabs" role="tablist" aria-label="POMP" onKeyDown={keys}>
       {tabs.map(tab => {
@@ -68,7 +69,9 @@ export function TabBar({ active, onChange, bridge, required, badges, accountAtte
       })}
     </div>
     <div className="tab-actions">
-      <button className={`icon-btn state-${required ? 'setup' : bridge.state}`} type="button" data-testid="connection-dot" title={`${status} · ${t('tab.reconnect')}`} aria-label={`${status} · ${t('tab.reconnect')}`} onClick={() => send('bridge/restart', {})}><span className="dot" /></button>
+      {reconnect
+        ? <button className="icon-btn state-failed" type="button" data-testid="connection-dot" title={`${status} · ${t('tab.reconnect')}`} aria-label={`${status} · ${t('tab.reconnect')}`} onClick={() => send('bridge/restart', {})}><span className="dot" /></button>
+        : <span className={`connection-state state-${required ? 'setup' : bridge.state}`} data-testid="connection-dot" role="img" title={status} aria-label={status}><span className="dot" /></span>}
       <button ref={more} className="icon-btn" type="button" data-testid="shell-more" title={t('tab.more')} aria-label={t('tab.more')} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><Icon name="more" /></button>
       <button className="icon-btn" type="button" data-testid="settings" title={t('status.settings')} aria-label={t('status.settings')} onClick={() => send('settings/open', {})}><Icon name="settings" /></button>
     </div>

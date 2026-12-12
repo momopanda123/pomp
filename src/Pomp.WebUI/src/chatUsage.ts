@@ -61,6 +61,9 @@ function formatChatUsage(usage: SetupUsage, setup: SetupState, locale: Locale, a
         !percent && !amount && usageStatusText(limit, t, at), limitTimeText(limit, at, locale, t)].filter(Boolean).join(' · '));
     }
   }
+  for (const provider of usage.reauthProviders ?? []) {
+    lines.push(`${providerLabel(provider, setup.providers?.find(row => row.id === provider)?.name)} · ${t('meter.quotaReauth')}`);
+  }
   const time = usage.fetchedAt === undefined ? undefined : t('setup.usage.updated', { time: new Date(usage.fetchedAt).toLocaleString(locale) });
   const heading = [t('slash.usageTitle'), time].filter(Boolean).join(' · ');
   return `${heading}\n${lines.length ? lines.join('\n') : t('slash.usageEmpty')}`;

@@ -6,7 +6,8 @@
 .advisor-table .ui-cell > strong + .ui-badge { margin-top: 3px; }
 .advisor-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .advisor-sub { display: none; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 3px; font-size: 11px; }
-/* Narrow panes: model and review timing (usage in the conversation table) move under the name. */
+.advisor-running .advisor-sub { display: flex; }
+/* Narrow panes: the roster model and review timing move under the name. */
 @container (max-width: 460px) {
   .advisor-roster { grid-template-columns: 2px minmax(0, 1fr) 56px 0px; }
   .advisor-running { grid-template-columns: 2px minmax(0, 1fr) minmax(0, 110px) auto 0px; }

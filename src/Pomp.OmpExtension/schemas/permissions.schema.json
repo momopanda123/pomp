@@ -20,7 +20,9 @@
       "type": "boolean"
     },
     "requireReviewedEdits": {
-      "type": "boolean"
+      "type": "boolean",
+      "deprecated": true,
+      "description": "Legacy restriction. When true, writes and execution are blocked even under wildcard allow rules."
     },
     "rules": {
       "type": "array",

@@ -33,7 +33,7 @@ namespace Pomp.Features
         internal static string Fingerprint(CodeChunk[] members) => ContentHash.Compute(string.Join("\n", members.Select(Signature).OrderBy(s => s, StringComparer.Ordinal)));
         private JArray Read()
         {
-            CheckpointStore.CheckDirectPath(file); if (!File.Exists(file)) return new JArray();
+            ProjectData.CheckDirectPath(file); if (!File.Exists(file)) return new JArray();
             using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             if (stream.Length > 1024 * 1024) throw new InvalidDataException("Summary cache exceeds its byte budget.");
             using var reader = new JsonTextReader(new StreamReader(stream)) { MaxDepth = 8 };
@@ -56,7 +56,7 @@ namespace Pomp.Features
                 var quote = (string?)item["quote"] ?? ""; var sourcePath = (string?)item["path"]; var hash = (string?)item["contentHash"];
                 if (quote.Length < 8 || quote.Length > 1000 || !members.Any(c => string.Equals(c.Path, sourcePath, StringComparison.OrdinalIgnoreCase) && c.Hash == hash && c.Text.IndexOf(quote, StringComparison.Ordinal) >= 0)) throw new InvalidOperationException("Evidence quote/hash does not match the requested scope's live indexed source.");
             }
-            CheckpointStore.CheckDirectPath(file); Directory.CreateDirectory(Path.GetDirectoryName(file)!); CheckpointStore.CheckDirectPath(file + ".lock");
+            ProjectData.CheckDirectPath(file); Directory.CreateDirectory(Path.GetDirectoryName(file)!); ProjectData.CheckDirectPath(file + ".lock");
             using var lease = new FileStream(file + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             var entries = Read();
             foreach (var row in entries.Where(r => (string?)r["kind"] == kind && string.Equals((string?)r["path"], path, StringComparison.OrdinalIgnoreCase)).ToArray()) row.Remove();

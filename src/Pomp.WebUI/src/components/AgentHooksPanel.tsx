@@ -1,10 +1,8 @@
 import { roleTitle } from '../bundledDescriptions';
-import { useContext, useEffect, useRef, useState } from 'react';
-import { TeamsContext, effectiveRoles, effectiveTeams } from '../teamsCache';
-import { onMessage, type AgentHookRule, type AgentsStatePayload, type AutomationAccess, type AutomationRun, type AutomationSchedule } from '../protocol';
+import { useEffect, useRef, useState } from 'react';
+import { useRoster } from '../teamsCache';
+import type { AgentHookRule, AutomationAccess, AutomationRun, AutomationSchedule, SavedWorkflow } from '../protocol';
 import { useT, type Translate } from '../i18n';
-import { newId } from '../format';
-import { sendToolsCommand, type WorkflowInfo } from '../toolsProtocol';
 import { useHostCommand } from '../useHostCommand';
 import { useRefreshOnShow } from '../useRefreshOnShow';
 import { Field, Segmented } from './ui';
@@ -101,35 +99,12 @@ export function scheduleSummary(value: string | undefined, locale: string, t: Tr
   }
 }
 
-const WORKFLOW_NAME_LIMIT = 100;
-/** Mirrors the host's workflow reference check: `project:` or `user:` and a file-safe name. */
-export function workflowRefValid(value: string): boolean {
-  const match = /^(project|user):(.*)$/s.exec(value);
-  const name = match?.[2] ?? '';
-  return !!match && name.length >= 1 && name.length <= WORKFLOW_NAME_LIMIT && !/[\0-\x1f\x7f/\\:]/.test(name) && name !== '.' && name !== '..';
-}
-export const workflowRef = (row: Pick<WorkflowInfo, 'scope' | 'name'>) => `${row.scope}:${row.name}`;
-
-/** Saved workflows (Tools › 워크플로) a workflow rule can start: read on show and when the workspace or conversation changes, as the Work tab does. */
-export function useSavedWorkflows({ workspaceKey, sessionId, connected, active }: { workspaceKey?: string; sessionId?: string; connected: boolean; active: boolean }) {
-  const [rows, setRows] = useState<WorkflowInfo[]>([]);
-  const scopeKey = `${workspaceKey ?? ''}|${sessionId ?? ''}`; const lastScope = useRef(scopeKey);
-  useEffect(() => {
-    setRows([]);
-    if (lastScope.current !== scopeKey) { lastScope.current = scopeKey; if (connected && active && workspaceKey) sendToolsCommand('workflows', { requestId: newId(), action: 'refresh' }); }
-    return onMessage(message => {
-      if (message.type !== 'workflows/state') return;
-      if (Array.isArray(message.payload.workflows)) setRows(message.payload.workflows);
-    });
-  }, [workspaceKey, sessionId]);
-  useRefreshOnShow(connected && active && !!workspaceKey, () => sendToolsCommand('workflows', { requestId: newId(), action: 'refresh' }));
-  return rows;
-}
-
 export interface RuleFire { at: string; rule: string; event: string; source: string; outcome: string }
 
-/** The automation rules of this conversation (`agentHooks/*`): rules, recent firings, the workspace's run history and next runs, and the auto-forward switch. `onSaved` runs when a save is answered without error. */
-export function useAgentHookRules({ workspaceKey, sessionId, connected, inert, onSaved }: { workspaceKey?: string; sessionId?: string; connected: boolean; inert: boolean; onSaved: () => void }) {
+/** Workflows and their rules come from the same snapshot and share a single in-flight command. */
+export function useAgentHookRules({ workspaceKey, sessionId, connected, inert }: { workspaceKey: string; sessionId?: string; connected: boolean; inert: boolean }) {
+  const [workflows, setWorkflows] = useState<SavedWorkflow[]>([]);
+  const [workflowCommand, setWorkflowCommand] = useState(false);
   const [rules, setRules] = useState<AgentHookRule[]>([]);
   const [log, setLog] = useState<RuleFire[]>([]);
   const [runs, setRuns] = useState<AutomationRun[]>([]);
@@ -139,19 +114,23 @@ export function useAgentHookRules({ workspaceKey, sessionId, connected, inert, o
   const [maxForwards, setMaxForwards] = useState(10);
   // False until this workspace and conversation's rules were read: the Work tab's Automation chip shows no count and keeps the view meanwhile.
   const [loaded, setLoaded] = useState(false);
-  const saved = useRef(onSaved); saved.current = onSaved;
-  const { pending, error, run } = useHostCommand<'agentHooks/command', 'agentHooks/state', 'save'>('agentHooks/command', 'agentHooks/state', { root: workspaceKey, sessionId }, connected && !inert, (payload, answered) => {
+  const { pending, error, run: post } = useHostCommand<'agentHooks/command', 'agentHooks/state', () => void>('agentHooks/command', 'agentHooks/state', { root: workspaceKey, sessionId }, connected && !inert, (payload, answered) => {
     if (!Array.isArray(payload.rules) || !Array.isArray(payload.log)) return;
+    setWorkflows(payload.workflows ?? []);
     setRules(payload.rules); setLog(payload.log); setLoaded(true);
     setRuns(Array.isArray(payload.runs) ? payload.runs : []); setSchedules(Array.isArray(payload.schedules) ? payload.schedules : []);
     setAutoForward(payload.autoForward === true);
     setForwards(typeof payload.forwards === 'number' ? payload.forwards : 0);
     setMaxForwards(typeof payload.maxForwards === 'number' ? payload.maxForwards : 10);
     // Error replies keep the form text (revision conflict, invalid combination); success closes the form the reply answers.
-    if (answered?.tag === 'save' && !payload.error) saved.current();
+    if (!payload.error) answered?.tag?.();
   });
+  const run = (request: Parameters<typeof post>[0], success?: () => void) => {
+    setWorkflowCommand(request.action === 'saveWorkflow' || request.action === 'deleteWorkflow' || request.action === 'runWorkflow');
+    return post(request, success);
+  };
   // The auto-forward switch is per conversation: a new session starts switched off.
-  useEffect(() => { setRules([]); setLog([]); setRuns([]); setSchedules([]); setAutoForward(false); setForwards(0); setLoaded(false); }, [workspaceKey, sessionId]);
+  useEffect(() => { setWorkflows([]); setRules([]); setLog([]); setRuns([]); setSchedules([]); setAutoForward(false); setForwards(0); setLoaded(false); }, [workspaceKey, sessionId]);
   useRefreshOnShow(connected && !inert && !!workspaceKey && !!sessionId, () => { void run({ action: 'refresh' }); });
   // Another conversation or workspace while shown: the host does not push its rules, so they are read again.
   const scopeKey = `${workspaceKey ?? ''}|${sessionId ?? ''}`; const lastScope = useRef(scopeKey);
@@ -160,17 +139,16 @@ export function useAgentHookRules({ workspaceKey, sessionId, connected, inert, o
     lastScope.current = scopeKey;
     if (connected && !inert && workspaceKey && sessionId) void run({ action: 'refresh' });
   }, [scopeKey]);
-  return { rules, log, runs, schedules, autoForward, forwards, maxForwards, pending, error, run, loaded };
+  return { workflows, rules, log, runs, schedules, autoForward, forwards, maxForwards, pending, run, loaded,
+    workflowError: workflowCommand || !loaded ? error : '', error: workflowCommand ? '' : error };
 }
 
-/** Run safety of prompt and workflow rules: what a run may do, its limits (form text; empty = no limit) and when the chat is told. */
-const AUTOMATION_ACCESS: readonly AutomationAccess[] = ['readOnly', 'review', 'mode'];
+/** Run safety of prompt rules: what a run may do, its limits (form text; empty = no limit) and when the chat is told. */
+const AUTOMATION_ACCESS: readonly AutomationAccess[] = ['readOnly', 'mode'];
 type RuleNotify = NonNullable<AgentHookRule['notify']>;
 const RULE_NOTIFY: readonly RuleNotify[] = ['failure', 'always'];
 /** Mirrors the host's limit ranges. */
 const TOKEN_LIMIT = [10_000, 50_000_000] as const, RUN_LIMIT = [1, 60] as const;
-/** Prompt and workflow rules start an agent: only they carry access, limits and notify. */
-const isAgentAction = (action: AgentHookRule['action']) => action === 'prompt' || action === 'workflow';
 /** A rule's end date applies to schedules and events: Run now-only rules have none. */
 const hasUntil = (event: RuleEvent) => event !== 'manual';
 /** A stored `until` before today (local): schedules and events no longer start the rule. */
@@ -178,14 +156,15 @@ export const ruleEnded = (rule: AgentHookRule) => !!rule.until && hasUntil(rule.
 
 /** The rule part of the automation form. */
 export interface RuleDraft {
-  event: RuleEvent; sourceKind: SourceKind; sourceId: string; glob: string; schedule: ScheduleDraft; targetKind: TargetKind; targetId: string; workflow: string; message: string;
+  workflowId: string;
+  event: RuleEvent; sourceKind: SourceKind; sourceId: string; glob: string; schedule: ScheduleDraft; targetKind: TargetKind; targetId: string; message: string;
   access: AutomationAccess; tokensPerRun: string; tokensPerDay: string; runsPerHour: string; notify: RuleNotify; until: string;
 }
-export const emptyRuleDraft = (): RuleDraft => ({ event: 'agent.completed', sourceKind: 'any', sourceId: '', glob: '', schedule: emptySchedule(), targetKind: 'main', targetId: '', workflow: '', message: '',
+export const emptyRuleDraft = (): RuleDraft => ({ event: 'agent.completed', sourceKind: 'any', sourceId: '', glob: '', schedule: emptySchedule(), targetKind: 'main', targetId: '', message: '', workflowId: '',
   access: 'readOnly', tokensPerRun: '500000', tokensPerDay: '2000000', runsPerHour: '4', notify: 'failure', until: '' });
 const limitText = (value: number | undefined) => typeof value === 'number' ? String(value) : '';
 export const ruleDraftOf = (rule: AgentHookRule): RuleDraft => ({ event: rule.event, sourceKind: rule.sourceKind, sourceId: rule.sourceId ?? '', glob: rule.glob ?? '', schedule: parseSchedule(rule.schedule ?? ''),
-  targetKind: rule.targetKind ?? 'main', targetId: rule.targetId ?? '', workflow: rule.workflow ?? '', message: rule.message,
+  targetKind: rule.targetKind ?? 'main', targetId: rule.targetId ?? '', message: rule.message, workflowId: rule.workflowId ?? '',
   access: rule.access ?? 'readOnly', tokensPerRun: limitText(rule.tokensPerRun), tokensPerDay: limitText(rule.tokensPerDay), runsPerHour: limitText(rule.runsPerHour),
   notify: rule.notify ?? 'failure', until: rule.until ?? '' });
 /** Empty = no limit; otherwise a whole number inside the host's range. */
@@ -198,10 +177,10 @@ const dateValid = (value: string) => {
 /**
  * Mirrors AgentHookStore.Validate so invalid rules are refused before they reach the host: source must fit the event, a schedule or Run now
  * rule has no source and never forwards, a schedule needs a valid expression, notify carries no target, forward and prompt need a target and
- * a message, workflow needs a saved workflow, and a team result cannot be forwarded back to the same team. Null when valid.
+ * a message, and a team result cannot be forwarded back to the same team. Null when valid.
  */
-export function validateRule(name: string, action: AgentHookRule['action'], draft: RuleDraft, t: Translate): string | null {
-  const { event, sourceKind, sourceId, glob, targetKind, targetId, workflow, message } = draft;
+export function validateRule(name: string, action: AgentHookRule['action'], draft: RuleDraft, t: Translate, workflows: SavedWorkflow[]): string | null {
+  const { event, sourceKind, sourceId, glob, targetKind, targetId, message } = draft;
   const teamEvent = event.startsWith('team.');
   if (!name.trim() || name.trim().length > RULE_NAME_LIMIT || /[\r\n]/.test(name)) return t('agentHooks.nameInvalid');
   if (isTimeEvent(event)) {
@@ -216,15 +195,15 @@ export function validateRule(name: string, action: AgentHookRule['action'], draf
     else if (sourceKind === 'team' && teamEvent) { if (!SLUG_REGEX.test(sourceId)) return t('agentHooks.sourceRequired'); }
     else return t('agentHooks.invalidCombination');
   }
-  if (action === 'forward' || action === 'prompt') {
+  if (action === 'workflow' && !workflows.some(item => item.id === draft.workflowId)) return t('workflow.required');
+  if (action !== 'notify') {
     if (targetKind === 'main') { if (targetId) return t('agentHooks.invalidCombination'); }
     else if (!SLUG_REGEX.test(targetId)) return t(action === 'forward' ? 'agentHooks.targetRequired' : 'agentHooks.promptTargetRequired');
-    if (!message.trim()) return t(action === 'forward' ? 'agentHooks.messageRequired' : 'agentHooks.promptRequired');
+    if (action !== 'workflow' && !message.trim()) return t(action === 'forward' ? 'agentHooks.messageRequired' : 'agentHooks.promptRequired');
     if (action === 'forward' && teamEvent && targetKind === 'team' && targetId === sourceId) return t('agentHooks.sameTeam');
   }
-  if (action === 'workflow' && !workflowRefValid(workflow)) return t('agentHooks.workflowRequired');
   if (message.length > MESSAGE_LIMIT || CONTROL_REGEX.test(message)) return t('agentHooks.messageInvalid');
-  if (isAgentAction(action)) {
+  if (action === 'prompt' || action === 'workflow') {
     if (!limitValid(draft.tokensPerRun, TOKEN_LIMIT) || !limitValid(draft.tokensPerDay, TOKEN_LIMIT)) return t('automation.tokensInvalid');
     if (!limitValid(draft.runsPerHour, RUN_LIMIT)) return t('automation.runsInvalid');
   }
@@ -232,7 +211,7 @@ export function validateRule(name: string, action: AgentHookRule['action'], draf
   return null;
 }
 export function ruleInput(name: string, enabled: boolean, action: AgentHookRule['action'], draft: RuleDraft): AgentHookRuleInput {
-  const time = isTimeEvent(draft.event), targeted = action === 'forward' || action === 'prompt';
+  const time = isTimeEvent(draft.event), targeted = action !== 'notify';
   const limit = (text: string) => text.trim() ? Number(text) : undefined;
   const tokensPerRun = limit(draft.tokensPerRun), tokensPerDay = limit(draft.tokensPerDay), runsPerHour = limit(draft.runsPerHour);
   // The safety fields are left out rather than sent empty: the host refuses them on notify and forward rules, and null anywhere.
@@ -241,9 +220,9 @@ export function ruleInput(name: string, enabled: boolean, action: AgentHookRule[
     glob: draft.event === 'ide.saved' ? (draft.glob.trim() || '**') : undefined,
     schedule: draft.event === 'schedule' ? composeSchedule(draft.schedule) : undefined, action,
     targetKind: targeted ? draft.targetKind : undefined, targetId: targeted && draft.targetKind !== 'main' ? draft.targetId : undefined,
-    workflow: action === 'workflow' ? draft.workflow : undefined,
     message: draft.message.trim(),
-    ...(isAgentAction(action) ? {
+    ...(action === 'workflow' ? { workflowId: draft.workflowId } : {}),
+    ...(action === 'prompt' || action === 'workflow' ? {
       access: draft.access, notify: draft.notify,
       ...(tokensPerRun !== undefined ? { tokensPerRun } : {}), ...(tokensPerDay !== undefined ? { tokensPerDay } : {}), ...(runsPerHour !== undefined ? { runsPerHour } : {}),
     } : {}),
@@ -252,18 +231,20 @@ export function ruleInput(name: string, enabled: boolean, action: AgentHookRule[
 }
 
 /** Role/team titles for rule sources and targets. */
-export function useRuleNames(agents: AgentsStatePayload | null) {
-  const t = useT(); const knownTeams = useContext(TeamsContext);
-  const roles = effectiveRoles(agents?.roles ?? []); const teams = effectiveTeams(agents?.teams ?? []);
+export function useRuleNames() {
+  const t = useT(); const roster = useRoster();
   const label = (kind: string, id: string) => kind === 'team'
-    ? teams.find(team => team.id.toLowerCase() === id.toLowerCase())?.title || knownTeams.find(team => team.id.toLowerCase() === id.toLowerCase())?.title || t('agentHooks.target.team')
-    : kind === 'agent' ? roleTitle(roles.find(role => role.name === id), t, t('agentHooks.target.agent')) : t('agentHooks.target.main');
-  return { roles, teams, label };
+    ? roster.team(id)?.title || roster.source?.teams.find(team => team.id.toLowerCase() === id.toLowerCase())?.title || t('agentHooks.target.team')
+    : kind === 'agent' ? roleTitle(roster.role(id), t, t('agentHooks.target.agent')) : t('agentHooks.target.main');
+  return { roles: roster.roles, teams: roster.teams, label };
 }
 
-/** Trigger, source, schedule, target, workflow and message fields of a rule; the name, action and on/off live in the shared form. */
-export function RuleFields({ draft, action, onChange, agents, workflows, locale }: { draft: RuleDraft; action: AgentHookRule['action']; onChange: (patch: Partial<RuleDraft>) => void; agents: AgentsStatePayload | null; workflows: readonly WorkflowInfo[]; locale: string }) {
-  const t = useT(); const names = useRuleNames(agents);
+/** Trigger, source, schedule, target and message fields of a rule; the name, action and on/off live in the shared form. */
+export function RuleFields({ draft, action, onChange, locale, workflows }: {
+  draft: RuleDraft; action: AgentHookRule['action']; onChange: (patch: Partial<RuleDraft>) => void;
+  locale: string; workflows: SavedWorkflow[];
+}) {
+  const t = useT(); const names = useRuleNames();
   const ideEvent = isIdeEvent(draft.event);
   const timeEvent = isTimeEvent(draft.event);
   const sourceIds = draft.sourceKind === 'agent' ? names.roles.map(role => role.name) : draft.sourceKind === 'team' ? names.teams.map(team => team.id) : [];
@@ -272,8 +253,6 @@ export function RuleFields({ draft, action, onChange, agents, workflows, locale 
   const events = action === 'forward' ? RULE_EVENTS.filter(value => !isTimeEvent(value)) : RULE_EVENTS;
   const schedule = draft.schedule;
   const setSchedule = (patch: Partial<ScheduleDraft>) => onChange({ schedule: { ...schedule, ...patch } });
-  const saved = workflows.filter(row => !row.note);
-  const missingWorkflow = draft.workflow && !saved.some(row => workflowRef(row) === draft.workflow) ? draft.workflow : '';
   return <>
     <div className="ui-field-row">
       <Field label={t('agentHooks.eventLabel')}>{id => <select id={id} data-testid="hooks-event" value={draft.event} onChange={event => {
@@ -304,28 +283,29 @@ export function RuleFields({ draft, action, onChange, agents, workflows, locale 
       </>}</Field>}
       <p className="automation-hint" data-testid="hooks-schedule-note">{t('automation.scheduleNote')}</p>
     </>}
-    {(action === 'forward' || action === 'prompt') && <div className="ui-field-row">
-      <Field label={t(action === 'prompt' ? 'automation.promptTarget' : 'agentHooks.targetLabel')}>{id => <select id={id} data-testid="hooks-target-kind" value={draft.targetKind} onChange={event => onChange({ targetKind: event.target.value as TargetKind, targetId: '' })}>
+    {action === 'workflow' && <Field label={t('hooks.kind.workflow')}>{id =>
+      <select id={id} data-testid="hooks-workflow" disabled={!workflows.length} value={draft.workflowId}
+        onChange={event => onChange({ workflowId: event.target.value })}>
+        <option value="">{t(workflows.length ? 'workflow.choose' : 'workflow.empty')}</option>
+        {workflows.map(workflow => <option value={workflow.id} key={workflow.id}>{workflow.name}</option>)}
+      </select>}</Field>}
+    {action !== 'notify' && <div className="ui-field-row">
+      <Field label={t(action === 'forward' ? 'agentHooks.targetLabel' : 'automation.promptTarget')}>{id => <select id={id} data-testid="hooks-target-kind" value={draft.targetKind} onChange={event => onChange({ targetKind: event.target.value as TargetKind, targetId: '' })}>
         {(['main', 'agent', 'team'] as const).map(kind => <option key={kind} value={kind}>{t(`agentHooks.target.${kind}`)}</option>)}</select>}</Field>
       {draft.targetKind !== 'main' && <Field label={t('agentHooks.targetIdLabel')}>{id => <select id={id} data-testid="hooks-target-id" value={draft.targetId} onChange={event => onChange({ targetId: event.target.value })}>
         <option value="">{t('agentHooks.choose')}</option>{targetIds.map(value => <option key={value} value={value}>{names.label(draft.targetKind, value)}</option>)}</select>}</Field>}
     </div>}
-    {action === 'workflow' && <Field label={t('automation.workflow')}>{id => <select id={id} data-testid="hooks-workflow" value={draft.workflow} onChange={event => onChange({ workflow: event.target.value })}>
-      <option value="">{t('agentHooks.choose')}</option>
-      {saved.map(row => <option key={workflowRef(row)} value={workflowRef(row)}>{row.name} · {t(row.scope === 'project' ? 'ui.scope.project' : 'ui.scope.user')}</option>)}
-      {missingWorkflow && <option value={missingWorkflow}>{missingWorkflow.slice(missingWorkflow.indexOf(':') + 1)}</option>}
-    </select>}</Field>}
-    {action !== 'notify' && <Field label={t(action === 'prompt' ? 'automation.promptLabel' : action === 'workflow' ? 'automation.extraLabel' : 'agentHooks.messageLabel')}>{id =>
+    {action !== 'notify' && <Field label={t(action === 'workflow' ? 'workflow.extra' : action === 'prompt' ? 'automation.promptLabel' : 'agentHooks.messageLabel')}>{id =>
       <textarea id={id} data-testid="hooks-message" value={draft.message} rows={4} maxLength={MESSAGE_LIMIT} onChange={event => onChange({ message: event.target.value })} />}</Field>}
     {hasUntil(draft.event) && <Field label={t('automation.until')}>{id => <>
       <input id={id} data-testid="hooks-until" type="date" value={draft.until} aria-describedby={`${id}-hint`} onChange={event => onChange({ until: event.target.value })} />
       <span id={`${id}-hint`} className="automation-hint">{t('automation.untilHint')}</span>
     </>}</Field>}
-    {isAgentAction(action) && <RuleSafetyFields draft={draft} onChange={onChange} />}
+    {(action === 'prompt' || action === 'workflow') && <RuleSafetyFields draft={draft} onChange={onChange} />}
   </>;
 }
 
-/** 실행 안전: access, limits and notify of a prompt or workflow rule. */
+/** 실행 안전: access, limits and notify of a prompt rule. */
 function RuleSafetyFields({ draft, onChange }: { draft: RuleDraft; onChange: (patch: Partial<RuleDraft>) => void }) {
   const t = useT();
   const limit = (key: 'tokensPerRun' | 'tokensPerDay' | 'runsPerHour', range: readonly [number, number]) => <Field label={t(`automation.${key}`)}>{id =>

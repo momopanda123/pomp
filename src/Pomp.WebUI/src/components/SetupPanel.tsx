@@ -1,14 +1,15 @@
-import { useEffect, useId, useRef } from 'react';
+import { useEffect, useId, useMemo, useRef } from 'react';
 import { useT } from '../i18n';
 import { send, type ModelInfo } from '../protocol';
 import { EditorModelSection } from './EditorModelSection';
-import { isProviderId, type SetupReply, type SetupState } from '../setup';
+import { isProviderId, type SetupState } from '../setup';
 import { useRetireSeenOnLeave, type SetupCommands, type Slot } from '../setupCommands';
 import { claimUsageRequest } from '../usage';
 import { AccountsSection, type ListState } from './AccountsSection';
 import { ApiKeySection } from './ApiKeySection';
 import { Icon } from './Icon';
 import { CONSOLE_TAG, LoginCard } from './LoginCard';
+import { Note } from './Note';
 import { USAGE_REPLY_TIMEOUT_MS } from '../usage';
 import { ProvidersSection } from './ProvidersSection';
 import { revealControls } from './RevealControls';
@@ -17,8 +18,6 @@ import { useRefreshOnShow } from '../useRefreshOnShow';
 interface SetupPanelProps {
   /** Latest `setup/state` of the host; null until the first one arrives. */
   setup: SetupState | null;
-  /** Answers to setup commands (see `AppState.setupReplies`): the editor-model section matches its own with them. */
-  replies: SetupReply[];
   /** The setup commands of the Accounts, Remote and Agents pages (one for all, created in `App`). */
   cmd: SetupCommands;
   sessionModel?: ModelInfo;
@@ -37,7 +36,7 @@ interface SetupPanelProps {
 }
 
 /** What this page posts through the shared commands: an answer the user has seen here is forgotten when the page goes off screen. */
-const ACCOUNT_SLOTS: readonly Slot[] = ['refresh', 'providers', 'usage', 'login', 'cancel', 'answer', 'saveKey', 'removeKey', 'saveLocalServer', 'removeLocalServer', 'refreshModels', 'logout'];
+const ACCOUNT_SLOTS: readonly Slot[] = ['refresh', 'providers', 'usage', 'login', 'cancel', 'answer', 'saveKey', 'removeKey', 'saveLocalServer', 'removeLocalServer', 'accountModels', 'setEditorModel', 'resolveEditorModel', 'logout'];
 
 /**
  * Accounts: connected accounts with their usage, adding an account (sign-in in the browser, no terminal), connecting
@@ -48,7 +47,7 @@ const ACCOUNT_SLOTS: readonly Slot[] = ['refresh', 'providers', 'usage', 'login'
  * carries them; they are cleared as soon as that is posted and are never put into reducer state, storage, a log message or an
  * error text.
  */
-export function SetupPanel({ setup, replies, cmd, sessionModel, required, showSignIn, connected, locale, inert, onOpenRemote }: SetupPanelProps) {
+export function SetupPanel({ setup, cmd, sessionModel, required, showSignIn, connected, locale, inert, onOpenRemote }: SetupPanelProps) {
   const t = useT();
   const id = useId();
   const panelRef = useRef<HTMLElement>(null);
@@ -70,24 +69,28 @@ export function SetupPanel({ setup, replies, cmd, sessionModel, required, showSi
     if (!required && claimUsageRequest(setup?.usage, setup?.usageLoading === true, Date.now())) loadUsage();
   });
 
-  // A new account has new limits: ask again once a sign-in has succeeded (not on a first run: the engine starts and this panel goes).
+  const usageAnswer = feedback('usage');
+  const usageBusy = setup?.usageLoading === true || usageAnswer.pending;
+
+  // A lookup started before sign-in cannot include the new account. Wait for it before requesting the new limits.
   const loginState = setup?.login.state;
   const previousLogin = useRef(loginState);
   useEffect(() => {
-    if (previousLogin.current === 'running' && loginState === 'succeeded' && !required && !feedback('usage').pending && setup?.usageLoading !== true) loadUsage();
+    if (previousLogin.current === 'running' && loginState === 'succeeded' && !required) {
+      if (usageBusy) return;
+      loadUsage();
+    }
     previousLogin.current = loginState;
-  }, [loginState]);
+  }, [loginState, usageBusy, required]);
 
   // ---- Providers / accounts ----
   const providers = setup?.providers;
   const providersAnswer = feedback('providers');
-  const providersError = setup?.providersError ?? providersAnswer.error ?? (providersAnswer.done && !providers ? t('setup.add.failed') : undefined);
-  const listState: ListState = providers ? 'ready' : providersError ? 'error' : 'loading';
+  const providersError = setup?.providersError ?? (!providers ? providersAnswer.error : undefined);
+  const listState: ListState = providers ? 'ready' : providersError || providersAnswer.done ? 'error' : 'loading';
+  const signIns = useMemo(() => providers?.filter((provider) => provider.kind !== 'apiKey') ?? [], [providers]);
+  const consoleFallback = listState !== 'loading' && signIns.length === 0;
   const hasAccount = (providers?.some((provider) => provider.authenticated) ?? false) || (setup?.keys.length ?? 0) > 0;
-
-  // ---- Usage ----
-  const usageAnswer = feedback('usage');
-  const usageBusy = setup?.usageLoading === true || usageAnswer.pending;
 
   // ---- Sign in ----
   const login = setup?.login;
@@ -105,10 +108,11 @@ export function SetupPanel({ setup, replies, cmd, sessionModel, required, showSi
 
   const refreshAnswer = feedback('refresh');
   const showAccounts = !required || hasAccount;
-  const accountsSection = setup && showAccounts ? <AccountsSection setup={setup} cmd={cmd} state={listState} providersError={providersError}
+  const accountsSection = setup && showAccounts ? <AccountsSection setup={setup} cmd={cmd} state={listState}
     usageBusy={usageBusy} usageError={usageAnswer.error} locale={locale} inert={inert}
-    onRefreshUsage={() => { if (!usageBusy) loadUsage(); }} onRetryProviders={loadProviders} /> : null;
-  const editorSection = setup ? <EditorModelSection setup={setup} replies={replies} sessionModel={sessionModel} connected={connected} inert={inert} defaultCollapsed={required} /> : null;
+    onRefreshUsage={() => { if (!usageBusy) loadUsage(); }} /> : null;
+  const editorSection = setup ? <EditorModelSection setup={setup} cmd={cmd} sessionModel={sessionModel} connected={connected} inert={inert} defaultCollapsed={required} /> : null;
+  const loginCard = login && <LoginCard login={login} providers={providers} cmd={cmd} inert={inert} onSignIn={signIn} onConsole={signInConsole} consoleFallback={consoleFallback} />;
 
   return (
     <div className={required ? 'setup-page required' : 'setup-page'} inert={inert || undefined}>
@@ -154,26 +158,37 @@ export function SetupPanel({ setup, replies, cmd, sessionModel, required, showSi
 
           {setup && login && (
             <>
+              {/* Both sections use the same list. Its recovery must stay accessible even when both are collapsed. */}
+              {(providersError || listState === 'error') && (
+                <div className="setup-stack" data-testid="providers-error">
+                  <Note tone="error" text={t('setup.add.failed')} detail={providersError} />
+                  <div className="setup-actions">
+                    <button type="button" className="btn subtle" data-testid="providers-retry" disabled={inert || providersAnswer.pending}
+                      aria-busy={providersAnswer.pending || undefined} onClick={loadProviders}>
+                      {providersAnswer.pending && <span className="spinner" aria-hidden="true" />}
+                      {t('setup.retry')}
+                    </button>
+                  </div>
+                </div>
+              )}
               {!required && <>{accountsSection}{editorSection}</>}
 
               <ProvidersSection
-                providers={providers}
+                signIns={signIns}
                 revealOnMount={showSignIn}
-                state={listState}
-                providersError={providersError}
+                loading={listState === 'loading'}
                 required={required}
                 busy={loginBusy}
                 inert={inert}
                 onSignIn={signIn}
-                onConsole={() => signInConsole()}
-                onRetry={loadProviders}
+                onConsole={consoleFallback ? () => signInConsole() : undefined}
               />
 
-              {!required && <LoginCard login={login} providers={providers} cmd={cmd} inert={inert} onSignIn={signIn} onConsole={signInConsole} />}
+              {!required && loginCard}
 
               <ApiKeySection setup={setup} cmd={cmd} locale={locale} inert={inert} defaultOpen={!hasAccount && (providers !== undefined || required)} />
 
-              {required && <><LoginCard login={login} providers={providers} cmd={cmd} inert={inert} onSignIn={signIn} onConsole={signInConsole} />{accountsSection}{editorSection}</>}
+              {required && <>{loginCard}{accountsSection}{editorSection}</>}
 
             </>
           )}

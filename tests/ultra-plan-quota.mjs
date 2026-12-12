@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 const provider = 'google-ai-ultra';
-const models = ['gemini-3.5-flash-lite', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon'];
+const quotaPath = '/v1alpha:getUsagePerUserQuota';
 const access = 'unused-fake-ultra-access', refresh = 'unused-fake-ultra-refresh', brokerToken = 'unused-fake-broker-token';
 const accountId = 'ultra-fixture', email = 'ultra@example.invalid';
 const brokerProvider = 'openai-codex', brokerAccount = 'broker-fixture';
@@ -40,16 +40,17 @@ test('bundled omp reads Google AI Ultra plan quota, without generation, from the
     const json = (body, status = 200) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
     const host = `127.0.0.1:${server.address().port}`;
     if (req.headers.host === host && req.method === 'GET') {
-      const match = /^\/v1alpha\/models\/([^/:]+):getUsagePerUserQuota$/.exec(req.url);
-      if (match && models.includes(match[1]) && req.headers.authorization === `Bearer ${access}`) {
-        const id = match[1];
-        requests.push(id);
-        if (mode === 'malformed' && id === models[0]) return res.writeHead(200, { 'content-type': 'application/json' }).end('{');
-        if (mode === 'error' || (mode === 'partial' && id === models[0])) return json({ error: { code: 403 } }, 403);
-        if (mode === 'empty' || (mode === 'partial' && id === models[1])) return json({ quotaItems: [] });
-        // Proto3 omits the zero-valued percentage on an exhausted bucket.
-        const remaining = mode === 'partial' ? (id === models[2] ? {} : { remainingPercentage: 10 }) : { remainingPercentage: 62.5 };
-        return json({ quotaItems: [{ type: 'TOKENS', resetTime: reset, ...remaining }] });
+      if (req.url === quotaPath && req.headers.authorization === `Bearer ${access}`) {
+        requests.push(req.url);
+        if (mode === 'malformed') return res.writeHead(200, { 'content-type': 'application/json' }).end('{');
+        if (mode === 'denied') return json({ error: { code: 403 } }, 403);
+        if (mode === 'outage') return json({}, 503);
+        if (mode === 'empty') return json({ resetTime: reset });
+        if (mode === 'invalid') return json({ remainingPercentage: '0' });
+        const remainingPercentage = mode === 'exhausted' ? 0 : mode === 'unused' ? 100 : 62.5;
+        return json({ remainingPercentage, resetTime: reset, modelUsages: [
+          { modelId: 'gemini-4-neon', usedPercentage: 80 }, { modelId: 'gemini-4-carbon', usedPercentage: 20 },
+        ] });
       }
       if (mode.startsWith('hybrid') && req.headers.authorization === `Bearer ${brokerToken}`) {
         const path = new URL(req.url, `http://${host}`).pathname;
@@ -82,7 +83,7 @@ test('bundled omp reads Google AI Ultra plan quota, without generation, from the
   t.after(async () => { server.closeAllConnections(); await new Promise(done => server.close(done)); });
   const origin = `http://127.0.0.1:${server.address().port}`;
 
-  for (const scenario of ['missing', 'success', 'partial', 'malformed', 'error', 'empty', 'hybrid', 'hybrid-outage']) await t.test(scenario, async () => {
+  for (const scenario of ['missing', 'success', 'exhausted', 'unused', 'malformed', 'denied', 'outage', 'empty', 'invalid', 'hybrid', 'hybrid-outage']) await t.test(scenario, async () => {
     mode = scenario; requests.length = 0; unexpected.length = 0; brokerPaths.length = 0;
     const cwd = join(root, scenario, 'workspace'); await mkdir(cwd, { recursive: true });
     const env = Object.fromEntries(['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT'].filter(k => process.env[k]).map(k => [k, process.env[k]]));
@@ -102,15 +103,15 @@ test('bundled omp reads Google AI Ultra plan quota, without generation, from the
     if (scenario.startsWith('hybrid')) Object.assign(env, { OMP_AUTH_BROKER_URL: origin, OMP_AUTH_BROKER_TOKEN: brokerToken, OMP_AUTH_BROKER_SNAPSHOT_TTL_MS: '0' });
     const raw = await run(engine, ['usage', '--json'], cwd, env);
     assert.deepEqual(unexpected, [], 'unexpected network requests');
-    assert.deepEqual(requests.sort(), scenario === 'missing' ? [] : models);
+    assert.deepEqual(requests, scenario === 'missing' ? [] : [quotaPath], 'one account-wide quota request, no per-model probes');
     for (const secret of [access, refresh, brokerToken]) assert.ok(!raw.includes(secret), 'no credentials in raw report');
     const { generatedAt, reports, accountsWithoutUsage, disabledCredentials } = JSON.parse(raw);
     assert.ok(generatedAt > 0);
     assert.deepEqual(disabledCredentials, []);
-    if (['missing', 'error', 'empty'].includes(scenario)) {
+    if (['missing', 'denied', 'outage', 'empty', 'invalid', 'malformed'].includes(scenario)) {
       assert.deepEqual(reports, []);
       assert.deepEqual(accountsWithoutUsage.map(a => [a.provider, a.accountId]), scenario === 'missing' ? [] : [[provider, accountId]]);
-      if (scenario !== 'missing') assert.equal(accountsWithoutUsage[0].usageAuthRejected, scenario === 'error' ? 403 : undefined);
+      if (scenario !== 'missing') assert.equal(accountsWithoutUsage[0].usageAuthRejected, scenario === 'denied' ? 403 : undefined);
       return;
     }
     assert.deepEqual(accountsWithoutUsage.map(a => [a.provider, a.accountId]), scenario === 'hybrid-outage' ? [[brokerProvider, brokerAccount]] : []);
@@ -119,17 +120,18 @@ test('bundled omp reads Google AI Ultra plan quota, without generation, from the
     const { limits, metadata } = reports.find(r => r.provider === provider);
     assert.equal(metadata.accountId, accountId);
     assert.equal(metadata.email, email);
-    const expectedModels = scenario === 'partial' ? models.slice(2) : scenario === 'malformed' ? models.slice(1) : models;
-    assert.deepEqual(limits.map(l => l.scope.modelId).sort(), expectedModels);
-    for (const limit of limits) {
-      assert.equal(limit.scope.provider, provider);
-      assert.equal(limit.scope.accountId, accountId);
-      assert.equal(limit.window.id, 'allowance');
-      assert.equal(limit.window.resetsAt, Date.parse(reset));
-      const used = scenario !== 'partial' ? 0.375 : limit.scope.modelId === models[2] ? 1 : 0.9;
-      assert.equal(limit.amount.usedFraction, used);
-      assert.equal(limit.status, used === 1 ? 'exhausted' : used >= 0.9 ? 'warning' : 'ok');
-    }
+    assert.equal(limits.length, 1, 'per-model usage shares are not quota windows');
+    const [limit] = limits;
+    assert.equal(limit.scope.provider, provider);
+    assert.equal(limit.scope.accountId, accountId);
+    assert.equal(limit.scope.shared, true);
+    assert.equal(limit.scope.modelId, undefined);
+    assert.equal(limit.window.id, 'monthly');
+    assert.equal(limit.window.resetsAt, Date.parse(reset));
+    const used = scenario === 'exhausted' ? 1 : scenario === 'unused' ? 0 : 0.375;
+    assert.equal(limit.amount.usedFraction, used);
+    assert.equal(limit.amount.remainingFraction, 1 - used);
+    assert.equal(limit.status, used === 1 ? 'exhausted' : 'ok');
     if (scenario.startsWith('hybrid')) assert.ok(brokerPaths.includes('/v1/usage'), 'broker queried, but Ultra came from the local device');
     if (scenario === 'success' && process.env.POMP_ULTRA_QUOTA_CAPTURE) {
       const path = resolve(process.env.POMP_ULTRA_QUOTA_CAPTURE);

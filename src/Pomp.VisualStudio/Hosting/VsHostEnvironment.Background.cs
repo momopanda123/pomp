@@ -9,11 +9,27 @@ using Pomp.Hosting;
 using Task = System.Threading.Tasks.Task;
 namespace Pomp.VisualStudio.Hosting
 {
-    internal sealed partial class VsHostEnvironment
+    internal sealed partial class VsHostEnvironment : IPompModeNotifications
     {
         private IVsInfoBarUIElement? taskNotice;
         private uint taskNoticeCookie;
         private string? statusText;
+        public async Task NotifyModeEndedAsync(string message, CancellationToken cancellationToken)
+        {
+            await joinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            // Windows owns the notification timeout. Keep the tray icon alive while the balloon is visible,
+            // independently of the status bar and InfoBar used for background agents.
+            using var icon = new System.Windows.Forms.NotifyIcon
+            {
+                Text = "POMP",
+                Icon = System.Drawing.SystemIcons.Information,
+                Visible = true,
+            };
+            icon.ShowBalloonTip(8000, "POMP", message, System.Windows.Forms.ToolTipIcon.Info);
+            await Task.Delay(TimeSpan.FromSeconds(15), cancellationToken);
+        }
+
         public async Task UpdateBackgroundTasksAsync(string summary, string? notice, CancellationToken cancellationToken)
         {
             await joinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);

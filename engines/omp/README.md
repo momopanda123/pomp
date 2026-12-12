@@ -33,6 +33,8 @@ POMP는 엔진이 광고하는 경우에만 쓰는 선택 기능(`pompControlVer
 ## 19.5.1로 올릴 때
 
 - GPT-6.3 Astra(`openai-codex/gpt-6.3-astra`)는 로그인한 Codex 계정의 모델 목록에 있을 때 선택할 수 있다. 오프라인 카탈로그에 별도로 추가하지 않는다.
+- Codex 구독은 계정이 광고한 Persistent·Ultra 기능을 사용한다. 공개 OpenAI Responses API 키의 `openai/gpt-6.3-astra`는 별도 모델이다. [Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)의 24시간 서버 한도보다 짧은 제한을 POMP 옵션에서 정할 수 있다.
+- Fast는 추론 모드가 아니라 서비스 등급이다. POMP는 마지막으로 전송한 등급과 서버가 반환한 등급을 따로 표시한다. Ultra의 자동 위임은 기존 역할과 도구 권한을 따른다.
 - [상위 19.5.1](https://github.com/can1357/oh-my-pi/releases/tag/v19.5.1)의 CoralBricks Subscription은 종량제 CoralBricks와 다른 키를 쓴다. **API 키로 연결**에서 구독 키(`CORAL_SUBSCRIPTION_KEY`)를 등록한다.
 - 상위가 추가한 일반 권한 요청 표시(`approval`)와 POMP의 컴퓨터 제어 승인 출처(`pompComputerApproval`)는 별개다. 일반 권한 요청을 컴퓨터 제어 승인으로 처리하지 않는다.
 

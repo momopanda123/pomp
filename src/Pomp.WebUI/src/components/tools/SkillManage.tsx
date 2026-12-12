@@ -32,7 +32,7 @@ export interface SkillManager {
  * `onCreated` runs after a skill was created or imported (the view clears its search); `onControl` after a row control was used (the view keeps focus on it).
  */
 export function useSkillManager({ controller, locale, disabled, busy, onUseSkill, onCreated, onControl }: {
-  controller: ToolsController; locale: string; disabled: boolean; busy: boolean; onUseSkill: (name: string) => void; onCreated: (scope: ResourceScope, name: string) => void; onControl: (testId: string) => void;
+  controller: ToolsController; locale: string; disabled: boolean; busy: boolean; onUseSkill: (name: string) => void; onCreated: (scope: ResourceScope, name: string) => void; onControl: (name: string) => void;
 }): SkillManager {
   const t = toolsTranslate(locale);
   const [imported, setImported] = useState<{ preview: SkillImportPreview; scope: ResourceScope }>(); const [importError, setImportError] = useState('');
@@ -120,14 +120,14 @@ export function useSkillManager({ controller, locale, disabled, busy, onUseSkill
   }
   async function toggle(skill: SkillInfo) {
     const enabling = !skillOn(skill);
-    onControl(`[data-scope="${skill.source}"] [data-testid="skill-toggle-${CSS.escape(skill.name)}"]`); setTogether([]);
+    onControl(skill.name); setTogether([]);
     watch.current = enabling ? { name: skill.name, before: new Set(controller.skills.skills.filter(skillOn).map(item => item.name)), snapshot: controller.skills, replied: false } : undefined;
     const reply = await controller.command('skills', { action: enabling ? 'enable' : 'disable', name: skill.name });
     if (reply.ok && watch.current) { watch.current.replied = true; setReplied(count => count + 1); } else watch.current = undefined;
   }
   function reset(skill: SkillInfo) {
-    // The reset control leaves the row once the state is the default: the focus goes to the row's switch.
-    onControl(`[data-scope="${skill.source}"] [data-testid="skill-toggle-${CSS.escape(skill.name)}"]`); setTogether([]); watch.current = undefined;
+    // Reset disappears once the state is the default: return focus to the shared switch.
+    onControl(skill.name); setTogether([]); watch.current = undefined;
     void controller.command('skills', { action: 'reset', name: skill.name });
   }
   const dialogs = <>

@@ -3,11 +3,9 @@ import { newId } from './format';
 import { useT } from './i18n';
 import { onMessage, send, type AdvisorDocument, type AdvisorsCommand, type AdvisorsReplyPayload, type AdvisorsStatePayload } from './protocol';
 
-export const ADVISOR_TOOLS = ['read', 'bash', 'edit', 'ast_grep', 'ast_edit', 'ask', 'debug', 'ida', 'eval', 'github', 'glob', 'grep', 'find', 'lsp', 'checkpoint', 'rewind', 'context_notes', 'new_context', 'security_scan', 'task', 'wait', 'todo', 'web_search', 'write', 'memory_edit', 'retain', 'recall', 'reflect', 'learn', 'manage_skill'] as const;
+export const ADVISOR_TOOLS = ['read', 'bash', 'edit', 'ast_grep', 'ast_edit', 'ask', 'debug', 'eval', 'github', 'gitlab', 'glob', 'grep', 'find', 'lsp', 'checkpoint', 'rewind', 'context_notes', 'new_context', 'security_scan', 'task', 'wait', 'todo', 'web_search', 'write', 'memory_edit', 'retain', 'recall', 'reflect', 'learn', 'manage_skill'] as const;
 export const advisorSlug = (name: string): string => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'advisor';
-export const advisorCount = (state: AdvisorsStatePayload | null): number => state?.implicitDefault ? 1 : state?.roster.length ?? 0;
-/** The engine runs its own advisor under this name when no file defines any advisor. */
-export const DEFAULT_ADVISOR = 'default';
+export const advisorCount = (state: AdvisorsStatePayload | null): number => state?.roster.length ?? 0;
 
 /** Engine selectors carry their optional thinking level in the final suffix, not a separate field. */
 export function splitAdvisorModel(value: string | undefined): { selector: string; level: string } {

@@ -26,8 +26,10 @@ test('palette spellings invoke the chosen skill, without taking an alias from a 
   for (const shadowed of ['tools:explain','models:explain']) { assert.ok(!names(entries).includes(shadowed)); assert.equal(resolveEngineCommand(shadowed, rows), undefined); }
   assert.equal(resolveEngineCommand('review', rows), 'review'); assert.equal(resolveEngineCommand('plan', rows), 'pomp-plan');
   assert.equal(resolveEngineCommand('plan', [skill('plan')]), 'skill:plan');
-  for (const unavailable of ['resources','pomp-resources','skill:absent','hotkeys','annotate','green','mcp','fast','off','skill:off'])
+  for (const unavailable of ['resources','pomp-resources','workflow','pomp-workflow','skill:absent','hotkeys','annotate','green','mcp','fast','off','skill:off'])
     assert.equal(resolveEngineCommand(unavailable, rows, ['off']), undefined, unavailable);
+  assert.equal(resolveEngineCommand('workflow', [file('workflow')]), 'workflow');
+  assert.equal(resolveEngineCommand('workflow', [skill('workflow')]), 'skill:workflow');
   assert.equal(resolveEngineCommand('hotkeys', [file('hotkeys')]), 'hotkeys');
   assert.equal(resolveEngineCommand('green', [{ name: 'green', source: 'custom' }]), 'green');
   assert.equal(resolveEngineCommand('unrelated', rows), 'unrelated');
@@ -43,7 +45,7 @@ test('palette spellings invoke the chosen skill, without taking an alias from a 
 });
 
 test('basket follows the selected implementation and cannot replace a required task or name', () => {
-  for (const n of ['plan','workflow','skill','command','recipe']) {
+  for (const n of ['plan','skill','command','recipe']) {
     const rows = [extension('pomp-' + n)];
     assert.equal(slashTakesReferences(' /' + n + '\t ', rows), false, n);
     assert.equal(slashTakesReferences(' /' + n + '\nreal argument', rows), true, n);

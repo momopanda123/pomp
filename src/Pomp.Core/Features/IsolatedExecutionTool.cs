@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
+using Pomp.Adapters;
 using Pomp.Hosting;
 using Pomp.Permissions;
 using Pomp.Tools;
@@ -11,11 +12,11 @@ namespace Pomp.Features
 {
     internal sealed class IsolatedExecutionTool : IPreparedHostTool
     {
-        private readonly IWorkspaceFeatureAdapters source;
+        private readonly ITextBufferAdapter source;
         private readonly IIsolatedProcessRunner runner;
         private readonly IPompHostEnvironment environment;
         private readonly Func<bool> enabled;
-        public IsolatedExecutionTool(IWorkspaceFeatureAdapters source, IIsolatedProcessRunner runner, IPompHostEnvironment environment, Func<bool> enabled) { this.source = source; this.runner = runner; this.environment = environment; this.enabled = enabled; }
+        public IsolatedExecutionTool(ITextBufferAdapter source, IIsolatedProcessRunner runner, IPompHostEnvironment environment, Func<bool> enabled) { this.source = source; this.runner = runner; this.environment = environment; this.enabled = enabled; }
         public HostToolDefinition Definition { get; } = new HostToolDefinition {
             Name = "run_sandboxed_command", Label = "Run in experimental Windows AppContainer", LoadMode = "discoverable",
             Description = "Experimental Windows AppContainer command runner, never ordinary-process fallback. Copies up to 20 explicitly named current source snapshots into a temporary per-run AppContainer profile; no live workspace mount. No network capabilities or inherited parent environment/handles; a private kill-on-close process job bounds lifetime. Normal OS AppContainer ACL rules apply; this is not a VM or an absolute filesystem whitelist. Requests one-use approval, including ephemeral security profile creation/deletion. Runtime compatibility/security acceptance still requires Windows validation. SDKs/packages are not installed. Input paths/hash must come from read_buffer. Output is untrusted and exit zero is not semantic verification. No source changes are imported automatically.",
@@ -29,13 +30,16 @@ namespace Pomp.Features
             if (!runner.Available) throw new InvalidOperationException("Windows AppContainer execution is unavailable; ordinary execution will not be substituted.");
             var root = await environment.GetWorkspaceRootAsync(token).ConfigureAwait(false);
             if (!(invocation.Arguments["files"] is JArray rows) || rows.Count > 20) throw new ArgumentException("Choose at most twenty source files.");
-            var copies = new List<IsolatedInput>();
+            var guard = new PathGuard(root);
+            var copies = new List<IsolatedInput>(rows.Count);
             foreach (var row in rows)
             {
-                var captured = await source.CaptureForReviewAsync(root, (string?)row["path"] ?? "", (string?)row["beforeHash"] ?? "", "", token).ConfigureAwait(false);
-                var prefix = root.Replace('\\', '/').TrimEnd('/') + "/"; var path = captured.Path.Replace('\\', '/');
-                if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Sandbox input is outside the workspace.");
-                copies.Add(new IsolatedInput(path.Substring(prefix.Length), captured.Before));
+                var path = guard.Resolve((string?)row["path"]);
+                var captured = await source.ReadAsync(path, token).ConfigureAwait(false);
+                if (captured == null || string.IsNullOrEmpty(captured.ContentHash) ||
+                    !string.Equals(captured.ContentHash, (string?)row["beforeHash"], StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Source changed or is unavailable; use read_buffer again before running the command: " + path);
+                copies.Add(new IsolatedInput(guard.ToDisplayPath(path), captured.Text));
             }
             var request = new IsolatedRequest((string?)invocation.Arguments["command"] ?? "", copies.AsReadOnly(), (int?)invocation.Arguments["timeoutSeconds"] ?? 120);
             if (!string.Equals(root, await environment.GetWorkspaceRootAsync(token).ConfigureAwait(false), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Workspace changed during capture.");

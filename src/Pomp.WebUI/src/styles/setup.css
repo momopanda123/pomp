@@ -81,6 +81,7 @@
 .editor-model-choice[aria-checked="true"] { border-color: var(--pomp-focus-border); background: var(--pomp-active-bg); }
 .editor-model-choice:disabled { opacity: .55; cursor: default; }
 .editor-model-label { flex: 1 1 6em; min-width: 0; overflow-wrap: anywhere; }
+.editor-model-choice > .ui-badge { color: inherit; }
 .editor-model-radio { flex: none; width: 12px; height: 12px; border: 1px solid var(--pomp-muted-fg); border-radius: 50%; }
 /* Selected: the ring takes the colour of the row's outline and the dot the text colour. Not the accent: the host maps it from the selected document
    tab's background, which in some themes is about as pale or as dark as the row and the circle would vanish into it. The gap between ring and dot

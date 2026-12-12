@@ -96,12 +96,10 @@ export interface PageShortcuts {
   allow: string;
   /** Answers the pending request card: deny / cancel. */
   deny: string;
-  /** Opens Tools › Permissions. */
-  permissionsView: string;
   /** Moves the focus back to the editor; the page sends `ui/toggleFocus` itself (keys inside the WebView never reach Visual Studio). */
   toggleFocus: string;
 }
-export const DEFAULT_SHORTCUTS: PageShortcuts = { send: 'Enter', sendTargetPicker: 'Ctrl+Alt+T', previousTarget: 'Alt+,', nextTarget: 'Alt+.', previousChatTab: 'Ctrl+PageUp', nextChatTab: 'Ctrl+PageDown', contextBasket: 'Alt+;', editorContext: "Alt+'", liveFollow: 'Alt+L', liveBookmarks: 'Alt+K', permissionMode: 'Alt+Q', allow: 'Alt+A', deny: 'Alt+D', permissionsView: 'Ctrl+Alt+P', toggleFocus: 'Alt+J' };
+export const DEFAULT_SHORTCUTS: PageShortcuts = { send: 'Enter', sendTargetPicker: 'Ctrl+Alt+T', previousTarget: 'Alt+,', nextTarget: 'Alt+.', previousChatTab: 'Ctrl+PageUp', nextChatTab: 'Ctrl+PageDown', contextBasket: 'Alt+;', editorContext: "Alt+'", liveFollow: 'Alt+L', liveBookmarks: 'Alt+K', permissionMode: 'Alt+Q', allow: 'Alt+A', deny: 'Alt+D', toggleFocus: 'Alt+J' };
 
 /** `bridge/state.reason` of a failed bridge whose cause is a missing model provider: the page shows the engine setup panel. */
 export const SETUP_REQUIRED = 'setupRequired';
@@ -217,6 +215,8 @@ export interface SetupModel {
   provider: string;
   id: string;
   name?: string;
+  /** Explicit worker levels for this model, not the current chat. */
+  thinkingLevels?: string[];
 }
 
 export type EditorModelChoice = 'auto' | 'chat' | 'model';
@@ -277,6 +277,8 @@ export interface SetupUsagePayload {
   fetchedAt?: string | number;
   reports: UsageReport[];
   unreportedProviders?: string[];
+  /** OAuth providers that rejected a usage request with HTTP 401/403. */
+  reauthProviders?: string[];
   error?: string;
 }
 
@@ -388,23 +390,6 @@ export interface ContextBreakdown {
 /** Host → UI answer to `workspace/countBasketTokens`: a characters-based estimate (not the model's tokenizer). */
 export interface BasketTokens { requestId: string; ok: boolean; tokens: number; editorContext: number; attachments: number; error?: string }
 
-/** `.pomp/permissions.json` as the host enforces it; an invalid policy blocks project tools (fails closed). */
-export interface ProjectPolicyRule { tool: string; effect: 'allow' | 'deny'; paths?: string[]; commands?: string[] }
-/** `hash`: of the file's bytes when one exists (valid or invalid); a save or delete names it so a changed file is never overwritten. */
-export interface ProjectPolicyView {
-  file: string; status: 'none' | 'valid' | 'invalid'; error?: string; requireSandbox?: boolean; requireReviewedEdits?: boolean;
-  rules?: ProjectPolicyRule[]; hash?: string;
-}
-/** What the in-page policy editor saves; the host adds `version: 1` and `default: "deny"`. */
-export interface ProjectPolicyDraft { requireReviewedEdits: boolean; requireSandbox: boolean; rules: ProjectPolicyRule[] }
-export interface PermissionRulesState {
-  requestId?: string; root: string; sessionId: string; session: string[]; persistent: string[];
-  approvalMode: string; discoveredExtensions: boolean; blockNetworkTools: boolean; error?: string; projectPolicy?: ProjectPolicyView;
-  /** Workspaces whose engine configuration the user trusted (newest first); `untrust` forgets one. */
-  trustedWorkspaces?: TrustedWorkspace[];
-}
-export interface TrustedWorkspace { root: string; trustedUtc: string; files: number }
-
 /**
  * workspace/trustState (docs/ui-protocol.md "작업 영역 신뢰"): what omp would load from the workspace that runs code, starts processes,
  * changes approvals or pulls outside files into the conversation. `required && !trusted`: omp is not started (bridge reason
@@ -473,7 +458,9 @@ export type KnowledgeCommand =
   | { action: 'optimize'; id: string; revision: number }
   | { action: 'assign'; kind: 'role' | 'team'; name: string; ids: string[] }
   | { action: 'select'; ids: string[] };
-/** An automation rule (AgentHookStore): an event, a schedule or Run now only triggers it. Event-triggered chat, new-conversation and workflow actions also need the per-conversation switch. */
+/** An ordered, reusable workspace workflow. Each run gets its own conversation plan and task statuses. */
+export interface SavedWorkflow { id: string; revision: number; name: string; tasks: string[] }
+/** An automation rule (AgentHookStore): an event, a schedule or Run now only triggers it. Event-driven actions that send messages need the per-conversation switch. */
 export interface AgentHookRule {
   id: string; name: string; enabled: boolean;
   event: 'agent.completed' | 'agent.failed' | 'team.completed' | 'team.failed' | 'feedback.waiting' | 'ide.saved' | 'ide.build.succeeded' | 'ide.build.failed' | 'schedule' | 'manual';
@@ -483,28 +470,27 @@ export interface AgentHookRule {
   /** event `schedule` only: a 5-field local-time cron (`m h dom mon dow`) or `once YYYY-MM-DDTHH:MM`. */
   schedule?: string;
   action: 'notify' | 'forward' | 'prompt' | 'workflow';
-  /** forward and prompt only. */
+  /** Saved definition, never the running conversation's plan. */
+  workflowId?: string;
+  /** All actions except notify. */
   targetKind?: 'main' | 'agent' | 'team'; targetId?: string;
-  /** action `workflow` only: `project:<name>` or `user:<name>`. */
-  workflow?: string;
   message: string; revision: number;
-  /** prompt and workflow only: what the run may do. Absent on a prompt/workflow rule = `readOnly`. */
+  /** New conversation and workflow: what the run may do. Absent = `readOnly`. */
   access?: AutomationAccess;
-  /** prompt and workflow only, whole numbers: tokens one run / the rule's runs since local midnight may use (10,000–50,000,000), runs an hour
+  /** New conversation and workflow, whole numbers: tokens one run / the rule's runs since local midnight may use (10,000–50,000,000), runs an hour
    * a schedule or an event may start (1–60; Run now is exempt). Absent = no limit. */
   tokensPerRun?: number; tokensPerDay?: number; runsPerHour?: number;
   /** Any rule but event `manual`: `YYYY-MM-DD` local date, inclusive; later, schedules and events no longer start it (Run now still does). */
   until?: string;
-  /** prompt and workflow only: when the chat gets a notice. Absent = `failure`. */
+  /** New conversation and workflow: when the chat gets a notice. Absent = `failure`. */
   notify?: 'failure' | 'always';
 }
-export type AutomationAccess = 'readOnly' | 'review' | 'mode';
+export type AutomationAccess = 'readOnly' | 'mode';
 /** One row of the workspace's automation run history (newest first, at most 100). */
 export interface AutomationRun {
   id: string; ruleId: string; rule: string;
   trigger: 'schedule' | 'catchup' | 'manual' | 'event';
-  /** `review`: finished, leaving proposals to review. */
-  status: 'starting' | 'delivered' | 'waiting' | 'working' | 'approval' | 'review' | 'done' | 'failed' | 'stopped' | 'skipped' | 'notified';
+  status: 'starting' | 'delivered' | 'waiting' | 'working' | 'approval' | 'done' | 'failed' | 'stopped' | 'skipped' | 'notified';
   at: string; scheduledFor?: string; endedAt?: string;
   /** Host text in the UI language: skip reason, error, folded catch-up misses. */
   detail?: string;
@@ -519,7 +505,7 @@ export interface AutomationSchedule { id: string; next?: string }
 export interface AgentHooksState {
   requestId?: string | null; root: string; sessionId?: string | null; autoForward: boolean; forwards: number; maxForwards: number;
   log: { at: string; rule: string; event: string; source: string; outcome: string }[]; rules: AgentHookRule[]; error?: string;
-  runs?: AutomationRun[]; schedules?: AutomationSchedule[];
+  runs?: AutomationRun[]; schedules?: AutomationSchedule[]; workflows?: SavedWorkflow[];
 }
 /** Supported statuses: pending, in_progress, completed, abandoned. */
 export interface AgentPlanTask { content: string; status: string }
@@ -545,8 +531,6 @@ export type AgentPlanEdit = { requestId: string; root: string; sessionId: string
   | { op: 'moveTask'; phase: number; task: number; toPhase: number; toTask: number }
   /** Makes the task the one in progress (any other goes back to pending); refused while the agent works. */
   | { op: 'startTask'; phase: number; task: number });
-/** Answer to workspace/review editorChanges (the candidate files) and fromEditor (staging). */
-export interface EditorChangesReply { requestId: string; action: 'editorChanges' | 'fromEditor'; ok: boolean; error?: string; files?: { path: string; unsaved: boolean }[] }
 
 /** Host-only editor settings; receiving this payload advertises support (independent of engine readiness). */
 export interface EditorFollowState {
@@ -575,6 +559,37 @@ export interface SessionInfoPayload {
   workingDirectory?: string;
   /** omp's fast mode (priority service tier); absent before the first engine state. */
   fastMode?: FastMode;
+  mode?: SessionMode;
+}
+
+export interface SessionMode {
+  mode: 'normal' | 'persistent' | 'ultra';
+  persistentAvailable: boolean;
+  persistentManaged?: boolean;
+  ultraAvailable: boolean;
+  /** POMP workers with the ordinary thinking level instead of a native effort override. */
+  ultraManaged?: boolean;
+  /** agent:<role> or model:<provider>/<id>; absent for automatic worker selection. */
+  ultraWorker?: string;
+  /** Omitted to use each worker's ordinary effort selection. */
+  ultraThinking?: string;
+  defaultPersistent?: boolean;
+  confirm?: boolean;
+  /** VS option: default and ceiling for a Persistent selection. */
+  maxMinutes: number;
+  /** Active selection, not the elapsed time or the engine's live deadline. */
+  durationMinutes?: number;
+  tokenLimit?: number;
+  phase?: 'ready' | 'requesting' | 'running' | 'resting' | 'completed' | 'cancelled' | 'expired' | 'error' | 'limited';
+  startedAt?: number;
+  deadline?: number;
+  tokens?: number;
+  sentMode?: string;
+  sentTier?: string;
+  responseTier?: string;
+  effort?: string;
+  delegated?: boolean;
+  warning?: string;
 }
 
 export interface FastMode {
@@ -586,7 +601,19 @@ export interface FastMode {
   active: boolean;
 }
 
-/** Which omp engine runs: the one the POMP package ships and pins (verified), or another one (options path, installed omp). */
+/** An absolute request path on the wire. No kind means the file itself, even when it is a project or solution descriptor. */
+export interface RequestFile { path: string; kind?: 'solution' | 'project' | 'folder' }
+/** In the composer, `path` is the display name and `fullPath` is the wire path. */
+export interface DraftRequestFile extends RequestFile { fullPath: string }
+
+export function isRequestKind(kind: unknown): kind is NonNullable<RequestFile['kind']> {
+  return kind === 'solution' || kind === 'project' || kind === 'folder';
+}
+
+export function requestFilePayload({ fullPath, kind }: DraftRequestFile): RequestFile {
+  return kind ? { path: fullPath, kind } : { path: fullPath };
+}
+
 /**
  * Host → UI: the editor menu addresses the selected chat. Files go into its basket; text without `send` is appended to its draft.
  * A request to send is a separate message, leaving any typed draft alone. If the chat cannot accept it, the text stays in that draft.
@@ -597,9 +624,11 @@ export interface ComposerPrefill {
   text?: string;
   /** Editor snapshot inserted at the active draft's selection, never sent automatically. */
   codeReference?: CodeReference;
+  /** Solution Explorer references inserted at the caret, not task scope or basket attachments. */
+  inlinePaths?: string[];
   files?: WorkspaceFile[];
-  /** Whole-file prompt targets, distinct from reference attachments; never auto-sent. */
-  requestFiles?: WorkspaceFile[];
+  /** Explicit targets for a confirmed Explorer question or the draft, distinct from reference attachments. */
+  requestFiles?: DraftRequestFile[];
   includeEditorContext?: boolean;
   send?: boolean;
   /** Selects a one-message recipient in the originating chat (the editor menu's "to agent or team"). */
@@ -608,11 +637,7 @@ export interface ComposerPrefill {
   pickTarget?: boolean;
 }
 
-/** Host → UI: show a view of the work tab (the host sends it after an action started outside the page, e.g. an inline edit). */
-export interface WorkOpen {
-  view: string;
-}
-
+/** Which omp engine runs: the one the POMP package ships and pins (verified), or another one (options path, installed omp). */
 export interface EngineInfo {
   source: 'bundled' | 'settings' | 'installed';
   /** Known for the bundled engine (its manifest) and, after `omp --version`, for others. */
@@ -641,7 +666,7 @@ export interface TurnStartedPayload {
   /** Original user input, without injected editor context; used when rebuilding a replayed bubble. */
   text?: string;
   attachments?: { path: string }[];
-  requestFiles?: { path: string }[];
+  requestFiles?: RequestFile[];
   /** Active editor reference actually included in this turn's prompt, also restored on replay. */
   editorContext?: { path: string; startLine?: number; endLine?: number; caretLine?: number };
   team?: string | null;
@@ -658,6 +683,8 @@ export interface MessageTarget {
   bubbleId: string;
   promptId?: string;
   entryId?: string;
+  /** Original request shared by replies, not the entry at which a fork would cut. */
+  retryEntryId?: string;
   canRetry?: boolean;
 }
 export type MessageAction = 'cancel' | 'retry' | 'fork';
@@ -669,7 +696,7 @@ export interface SteeredPayload {
   clientMessageId?: string;
   text: string;
   attachments?: { path: string }[];
-  requestFiles?: { path: string }[];
+  requestFiles?: RequestFile[];
   editorContext?: TurnStartedPayload['editorContext'];
 }
 /** The subagent accepted a direct message; its reply continues in the agent's conversation, not this chat turn. */
@@ -680,7 +707,7 @@ export interface SubagentAcceptedPayload {
   text: string;
   agentInstance: string;
   attachments?: { path: string }[];
-  requestFiles?: { path: string }[];
+  requestFiles?: RequestFile[];
   editorContext?: TurnStartedPayload['editorContext'];
 }
 /** Where a message sent to another agent or team stands in that partner's tab; `unknown`: restored without a recorded outcome. */
@@ -692,7 +719,7 @@ export interface RelaySentPayload {
   clientMessageId?: string;
   text: string;
   attachments?: { path: string }[];
-  requestFiles?: { path: string }[];
+  requestFiles?: RequestFile[];
   target: { kind: 'agent' | 'team'; id: string } | { kind: 'main'; id?: string | null };
   status: RelayStatus;
   detail?: string;
@@ -888,23 +915,6 @@ export interface TerminalState {
   jobs: { id: string; origin: { sessionId: string; toolCallId?: string }; root: string; command: string; state: string; background: boolean; output: string; truncated: boolean; error?: string; exitCode?: number | null; createdUtc?: string; startedUtc?: string }[];
 }
 
-export interface WorkspaceHistoryState {
-  root?: string; message?: string; error?: string;
-  /** The page the host sent (newest first): matching records, page index, page size and the path query. */
-  total?: number; page?: number; size?: number; query?: string;
-  entries?: { id: string; createdUtc?: string; state: string; files: string[]; error?: string }[];
-}
-
-export interface WorkspaceReviewState {
-  nativeDiffAvailable?: boolean;
-  id: string; revision: number; status: string; message: string; canApply: boolean;
-  /** editor: made by the user from their own edits in VS (apply keeps the selected changes). */
-  origin?: 'agent' | 'editor';
-  files: { path: string; coarse: boolean; hunks: { id: number; oldLine: number; newLine: number; before: string; after: string; selected: boolean }[] }[];
-  diagnostics: { message: string; isError: boolean; path?: string; line?: number }[];
-  outcomes: { path: string; state: string; error?: string }[];
-}
-
 /** Results of isolated team members (docs/architecture.md §8.11): files change only when one is applied after approval. */
 export interface IsolationResult {
   id: string; root: string; agent: string; job: string;
@@ -946,7 +956,7 @@ export interface SessionEntry {
   partner?: ConversationPartner;
 }
 
-export interface SessionHistoryMessage { role: 'user' | 'assistant'; text: string; truncated?: boolean; requestFiles?: { path: string }[] }
+export interface SessionHistoryMessage { role: 'user' | 'assistant'; text: string; truncated?: boolean; requestFiles?: RequestFile[] }
 
 export interface SessionHistoryState {
   requestId?: string;
@@ -1043,8 +1053,14 @@ function normalizeHistoryMessages(value: unknown): SessionHistoryMessage[] {
     if ((row.role !== 'user' && row.role !== 'assistant') || typeof row.text !== 'string') continue;
     const message: SessionHistoryMessage = { role: row.role, text: row.text.slice(0, 16_000) };
     if (Array.isArray(row.requestFiles)) {
-      const files = row.requestFiles.map(protocolRecord).filter(file => typeof file.path === 'string' && file.path.length > 0);
-      if (files.length) message.requestFiles = files.map(file => ({ path: file.path as string }));
+      const files: RequestFile[] = [];
+      for (const value of row.requestFiles) {
+        const { path, kind } = protocolRecord(value);
+        if (typeof path !== 'string' || !path) continue;
+        if (kind == null) files.push({ path });
+        else if (isRequestKind(kind)) files.push({ path, kind });
+      }
+      if (files.length) message.requestFiles = files;
     }
     if (typeof row.truncated === 'boolean') message.truncated = row.truncated;
     if (row.text.length > 16_000) message.truncated = true;
@@ -1147,12 +1163,18 @@ export interface BackgroundAgentState { root: string; sessionId: string; state: 
   stopAvailable?: boolean;
   jobs: BackgroundAgentJob[]; }
 
+const ENDED_JOB_STATES: Record<string, true> = { completed: true, failed: true, aborted: true, cancelled: true, error: true, stopped: true };
+export function canDeleteBackgroundJob(state: string, job: BackgroundAgentJob): boolean {
+  return state === 'archived' || (state === 'live' && Object.hasOwn(ENDED_JOB_STATES, job.status));
+}
+
 // ---- Agents & Teams (docs/architecture.md §8) ----------------------------------------------------
 
 export type RoleScope = 'project' | 'user' | 'bundled' | 'extension';
 export type RoleTools = 'all' | 'readOnly' | 'custom';
 
 export interface Role {
+  otherScopes?: Role[];
   name: string;
   title: string;
   job: string;
@@ -1195,7 +1217,7 @@ export interface Team {
   mode: TeamMode;
   instructions: string;
   membersOnly: boolean;
-  /** Members work in isolated copies; their changes come back as review proposals (docs/architecture.md §8.11). */
+  /** Members work in isolated copies; their results can be applied after approval. */
   isolation?: boolean;
   scope: TeamScope;
   file: string;
@@ -1292,6 +1314,8 @@ export type AdvisorStatus = 'off' | 'no-model' | 'active' | 'paused' | 'unknown'
 export interface AdvisorEntry {
   name: string;
   enabled?: boolean;
+  scope?: 'main' | 'subagent' | 'all';
+  includeReasoning?: boolean;
   model?: string;
   reviewMode?: 'turn' | 'agent-end';
   reviewInterval?: number;
@@ -1330,10 +1354,12 @@ export interface AdvisorsStatePayload {
   /** contextTokens, contextWindow and cost (US dollars): the figures the engine's advisor status reports. */
   advisors: { name: string; model?: string; status: string; contextTokens?: number | null; contextWindow?: number | null; cost?: number | null }[];
   files: { scope: AdvisorScope; path: string }[];
-  roster: { name: string; scope: AdvisorScope; enabled: boolean; model?: string }[];
+  roster: ({ name: string; enabled: boolean; model?: string } & (
+    { scope: AdvisorScope } | { scope: 'bundled'; definition: AdvisorEntry }
+  ))[];
   /** Roster rows the host left out because the message would pass its size (no count limit). */
   rosterHidden?: number;
-  implicitDefault: boolean; updatedUtc: string;
+  updatedUtc: string;
 }
 
 // ---- Computer use (docs/architecture.md §8.5, §8.7) -----------------------------------------------
@@ -1387,11 +1413,6 @@ export interface DictationReplyPayload {
   error?: string | null;
 }
 export interface ProjectHookState { root: string; sessionId: string; enabled: boolean; running: boolean; attempts: number; skipped: number; message: string; history: { name: string; event: string; path: string; status: string; createdUtc: string; jobId?: string; error?: string }[] }
-export interface ComposerWorkflowState {
-  root: string; sessionId: string; id: string; revision: number; phase: string; paused: boolean;
-  task: string; steps: string[]; message: string; proposalId: string;
-  outcomes: { path: string; state: string }[]; discoveryObserved: boolean; applied: boolean; verificationObserved: boolean; controlRequestId?: string; controlError?: string | null;
-}
 export interface InteractiveTerminalState {
   root: string; sessionId: string; enabled: boolean; supported: boolean; connected: boolean; uncertain?: boolean; warning?: string; requestId?: string;
   state: string; terminalId?: string; generation?: string; shell?: string; command?: string; output?: string;
@@ -1421,16 +1442,11 @@ export interface HostToUi extends ConversationHostToUi, ToolsHostToUi {
   'workspace/goalState': GoalState;
   'workspace/goalRequest': GoalRequest;
   'workspace/interactiveState': InteractiveTerminalState;
-  'workspace/snippetResult': { requestId: string; staged?: boolean; path?: string; error?: string };
   'workspace/hooksState': ProjectHookState;
   'workspace/backgroundState': BackgroundAgentState;
   'commands/state': CommandsState;
   'session/historyState': SessionHistoryState;
-  'workspace/reviewState': WorkspaceReviewState;
   'workspace/isolationState': IsolationResultsState;
-  'workspace/historyState': WorkspaceHistoryState;
-  'workspace/historyReply': { requestId?: string; root?: string; proposalId?: string; ok: boolean; error?: string; deleted?: number };
-  'workspace/editorChanges': EditorChangesReply;
   'workspace/terminalState': TerminalState;
   'workspace/terminalTrace': { requestId: string; id: string; root?: string; state?: string; truncated?: boolean; error?: string; frames: { atMs: number; text: string }[] };
   'workspace/problemsState': WorkspaceProblemsState;
@@ -1442,15 +1458,14 @@ export interface HostToUi extends ConversationHostToUi, ToolsHostToUi {
   'setup/state': SetupStatePayload;
   'theme/changed': ThemePayload;
   'session/info': SessionInfoPayload;
-  'permission/rulesState': PermissionRulesState;
   'permission/modeResult': PermissionModeResult;
   'chat/questionsResult': { requestId: string; root: string; sessionId: string; ok: boolean; enabled: boolean; error?: string };
   'workspace/basketTokens': BasketTokens;
   'workspace/trustState': WorkspaceTrustState;
   'session/newResult': SessionNewResultPayload;
   'session/fastResult': SessionFastResult;
+  'session/modeResult': { requestId: string; ok: boolean; error?: string };
   'engine/info': EngineInfo;
-  'work/open': WorkOpen;
   'composer/prefill': ComposerPrefill;
   'ui/pasteFilesResult': { requestId: string; sessionId: string; files: WorkspaceFile[]; error?: string };
   'composer/prediction': { requestId: string; text?: string; error?: string };
@@ -1482,7 +1497,6 @@ export interface HostToUi extends ConversationHostToUi, ToolsHostToUi {
   'btw/delta': { recordId: string; delta: string };
   'btw/reply': { requestId: string; ok: boolean; error?: string; record?: BtwRecord };
   'workspace/files': WorkspaceFilesPayload;
-  'workspace/composerState': ComposerWorkflowState;
   'workspace/agentPlanResult': { requestId: string; ok: boolean; error?: string };
   'workspace/agentPlanPageResult': AgentPlanPage;
   'knowledge/state': KnowledgeState;
@@ -1520,7 +1534,6 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
   'composer/predict': { requestId: string; sessionId: string; text: string };
   'feedback/image': { requestId: string; root: string; sessionId: string; proposalId: string; caseId: string };
   'feedback/command': { action: 'refresh' | 'open' | 'draft' | 'submit' | 'delete'; requestId: string; root: string; sessionId?: string; proposalId?: string; revision?: number; draftRevision?: number; selections?: CaseFeedbackSelection[] };
-  'workspace/snippet': { requestId: string; root: string; sessionId: string; code: string };
   /** deleteRun: remove one previous run (runId) from the history; never the run being shown as latest. */
   'workspace/problems': { requestId: string; action: 'refresh' | 'open' | 'dismiss'; id?: string };
   'workspace/codeReview': { action: 'refresh' | 'scan' | 'cancel' | 'auto' | 'open' | 'acknowledge' | 'openRun' | 'deleteRun'; reviewId?: string; findingId?: string; runId?: string; enabled?: boolean; value?: boolean };
@@ -1532,11 +1545,8 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
   'workspace/hooks': { action: 'refresh' | 'enable' | 'cancel' | 'clear'; root?: string; sessionId?: string; enabled?: boolean };
   /** Open a workspace .svg/.html file in the script-free preview document tab (docs/ui-protocol.md, preview). Errors arrive as a chat notice. */
   'preview/open': { path: string };
-  'workspace/background': { action: 'refresh' | 'pause' | 'resume' | 'cancel' | 'stop'; requestId?: string; root?: string; sessionId?: string; id?: string; generation?: string };
+  'workspace/background': { action: 'refresh' | 'pause' | 'resume' | 'cancel' | 'stop' | 'delete' | 'clear'; requestId?: string; root?: string; sessionId?: string; state?: 'live' | 'archived'; id?: string; generation?: string };
   'session/history': SessionHistoryCommand;
-  /** delete: remove one finished checkpoint record (id); a prepared (in-flight) record is refused. */
-  'workspace/history': { action: 'refresh' | 'restore' | 'delete'; root?: string; id?: string; ids?: string[]; requestId?: string; page?: number; size?: number; query?: string };
-  'workspace/review': { action: 'refresh' | 'select' | 'amend' | 'nativeDiff' | 'validate' | 'apply' | 'discard' | 'editorChanges' | 'fromEditor'; requestId?: string; paths?: string[]; hunkId?: number; after?: string; allowSourceGenerators?: boolean; id?: string; revision?: number; path?: string; selected?: number[] };
   'workspace/isolation': { action: 'refresh' | 'apply' | 'discard' | 'openPatch'; requestId: string; root?: string; id?: string };
   'ui/ready': Empty;
   'ui/editorFollow': { requestId: string; action: 'set'; live?: boolean; bookmarks?: boolean };
@@ -1547,12 +1557,14 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
   'dictation/set': DictationSetCommand;
   'chat/send': {
     clientMessageId: string;
+    /** Return to the previous mode after a one-shot /persistent task. */
+    restoreMode?: 'normal' | 'ultra';
     sessionId?: string;
     text: string;
     expectedCommand?: string;
     includeEditorContext: boolean;
     attachments?: { path: string }[];
-    requestFiles?: { path: string }[];
+    requestFiles?: RequestFile[];
     team?: string;
     agent?: string;
     agentInstance?: string;
@@ -1569,23 +1581,28 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
   'btw/ask': { requestId: string; question: string; recordId?: string };
   /** Cancels the running side question (of that topic only, when given). */
   'btw/cancel': { recordId?: string };
-  /** start: begin a new run from a saved workflow's task/steps (no active run; unpaused; sends no model request — the page sends the chat message). */
-  'workspace/composer': { action: 'refresh' | 'pause' | 'resume' | 'cancel' | 'save' | 'start'; requestId: string; root?: string; sessionId?: string; id?: string; revision?: number; task?: string; steps?: string[] };
   'workspace/agentPlan': { requestId: string; root: string; sessionId: string; base: AgentPlanPhase[]; phases: AgentPlanPhase[] };
   'workspace/agentPlanPage': { requestId: string; root: string; sessionId: string; page: number; size: number; query?: string };
   'workspace/agentPlanEdit': AgentPlanEdit;
   'workspace/agentPlanAction': { requestId: string; root: string; sessionId: string; action: 'continue' | 'run' | 'stop'; task?: string; marked?: boolean };
   'knowledge/command': { requestId: string; root: string } & KnowledgeCommand;
-  'agentHooks/command': { requestId: string; root: string; sessionId: string; action: 'refresh' | 'save' | 'delete' | 'autoForward' | 'runNow' | 'clearRuns'; id?: string; revision?: number; rule?: Omit<AgentHookRule, 'id' | 'revision'>; enabled?: boolean };
+  'agentHooks/command': {
+    requestId: string; root: string; sessionId: string;
+    action: 'refresh' | 'save' | 'delete' | 'autoForward' | 'runNow' | 'clearRuns' | 'saveWorkflow' | 'deleteWorkflow' | 'runWorkflow';
+    id?: string; revision?: number; rule?: Omit<AgentHookRule, 'id' | 'revision'>; enabled?: boolean;
+    workflow?: Pick<SavedWorkflow, 'name' | 'tasks'>;
+  };
   /** The basket's token count: the draft, the attachment list as a send writes it and the conversation's knowledge; answered by `workspace/tokenCount`. */
-  'workspace/countDraftTokens': { requestId: string; root: string; sessionId: string; modelId: string; provider: string; text: string; attachments?: { path: string }[]; requestFiles?: { path: string }[] };
+  'workspace/countDraftTokens': { requestId: string; root: string; sessionId: string; modelId: string; provider: string; text: string; attachments?: { path: string }[]; requestFiles?: RequestFile[] };
   'workspace/findFiles': { requestId: string; query: string; limit?: number };
   /** What the next message adds beyond its text (the editor context when on, the attachment list); answered by `workspace/basketTokens`. */
-  'workspace/countBasketTokens': { requestId: string; root: string; sessionId?: string; includeEditorContext: boolean; attachments?: { path: string }[]; requestFiles?: { path: string }[] };
+  'workspace/countBasketTokens': { requestId: string; root: string; sessionId?: string; includeEditorContext: boolean; attachments?: { path: string }[]; requestFiles?: RequestFile[] };
   /** Host-chrome: move the focus from the page to the editor (the VS host handles it; never reaches the session). */
   'ui/toggleFocus': Record<string, never>;
   /** Host-chrome: a Visual Studio key the page does not use (F5, Ctrl+Shift+B); the VS host runs the command bound to it (never reaches the session). */
   'ui/vsKey': { chord: string };
+  /** Native IME mode only, never the user's text. Scoped to the message field and its current WebView. */
+  'ui/composerIme': { action: 'sample' | 'hangul' | 'latin' | 'resume' };
   /** Host-chrome: a short notice (a control action that failed, a draft warning) shown in the VS status bar, not inside the page. */
   'ui/status': { text: string; level: 'error' | 'warning' | 'info' };
   /** Resolve the files/image for one inline paste, addressed to its original draft and caret slot. */
@@ -1609,12 +1626,11 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
   /** `requestId` comes back in `session/newResult`. */
   'session/new': { requestId: string };
   'session/recover': Record<string, never>;
-  /** savePolicy: write `policy` (expectedHash null = the file must not exist yet); deletePolicy: remove the file (expectedHash required). */
-  'permission/rules': { requestId: string; action: 'refresh' | 'revoke' | 'openPolicy' | 'createPolicy' | 'savePolicy' | 'deletePolicy' | 'untrust'; root?: string; sessionId?: string; scope?: 'session' | 'persistent'; key?: string; policy?: ProjectPolicyDraft; expectedHash?: string | null; workspace?: string };
   /** refresh (re-scan) | trust (the fingerprint shown; omp then starts) | open (a listed file in VS); answered by workspace/trustState. */
   'workspace/trust': { requestId: string; action: 'refresh' | 'trust' | 'open'; root?: string; fingerprint?: string; path?: string };
   /** Turn omp's fast mode on or off; `requestId` comes back in `session/fastResult`. */
   'session/fast': { requestId: string; enabled: boolean };
+  'session/mode': { requestId: string; mode: SessionMode['mode']; sessionId?: string; restoreMode?: 'normal' | 'ultra'; ultraWorker?: string; ultraThinking?: string; maxMinutes?: number };
   'bridge/restart': Empty;
   'log/open': Empty;
   'settings/open': Empty;
@@ -1646,7 +1662,6 @@ const HOST_TYPES: Record<HostMessageType, true> = {
   'mcp/state': true, 'mcp/reply': true,
   'catalog/state': true, 'catalog/reply': true,
   'rules/state': true, 'rules/reply': true,
-  'workflows/state': true, 'workflows/reply': true,
   'hooks/state': true, 'hooks/reply': true,
   'conversation/tabsState': true,
   'conversation/tabReply': true,
@@ -1655,15 +1670,11 @@ const HOST_TYPES: Record<HostMessageType, true> = {
   'chat/queueReply': true,
   'agents/historyState': true,
   'agents/historyReply': true,
-  'workspace/reviewState': true,
   'workspace/isolationState': true,
-  'workspace/snippetResult': true,
   'workspace/hooksState': true,
   'workspace/backgroundState': true,
   'commands/state': true,
   'session/historyState': true,
-  'workspace/historyState': true,
-  'workspace/historyReply': true,
   'workspace/terminalState': true,
   'workspace/interactiveState': true,
   'workspace/goalState': true,
@@ -1680,15 +1691,14 @@ const HOST_TYPES: Record<HostMessageType, true> = {
   'setup/state': true,
   'theme/changed': true,
   'session/info': true,
-  'permission/rulesState': true,
   'permission/modeResult': true,
   'chat/questionsResult': true,
   'workspace/basketTokens': true,
   'workspace/trustState': true,
   'session/newResult': true,
   'session/fastResult': true,
+  'session/modeResult': true,
   'engine/info': true,
-  'work/open': true,
   'composer/prefill': true,
   'ui/pasteFilesResult': true,
   'composer/prediction': true,
@@ -1727,10 +1737,8 @@ const HOST_TYPES: Record<HostMessageType, true> = {
   'btw/delta': true,
   'btw/reply': true,
   'workspace/files': true,
-  'workspace/composerState': true,
   'workspace/agentPlanResult': true,
   'workspace/agentPlanPageResult': true,
-  'workspace/editorChanges': true,
   'knowledge/state': true,
   'knowledge/draft': true,
   'agentHooks/state': true,

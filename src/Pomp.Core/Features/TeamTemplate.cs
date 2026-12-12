@@ -21,6 +21,10 @@ namespace Pomp.Features
         private const string TemplateFormat = "pomp-team-template";
         private const int TemplateVersion = 1;
 
+        private static readonly HashSet<string> TemplateKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "format", "version", "team", "roles"
+        };
         private static readonly HashSet<string> RoleKeys = new HashSet<string>(StringComparer.Ordinal)
         {
             "name", "title", "job", "description", "instructions", "model", "thinkingLevel", "tools"
@@ -40,8 +44,13 @@ namespace Pomp.Features
         /// <summary>Exports a team and its resolvable user-defined member roles; bundled members stay name-only.</summary>
         public string Export(string scope, string teamId)
         {
-            var team = FindTeam(scope, teamId);
+            teamId = teamId?.Trim() ?? string.Empty;
+            if (teamId.Length == 0)
+            {
+                throw new InvalidOperationException(PompLanguage.Pick("팀 ID가 비어 있어요.", "Team ID is empty."));
+            }
             var roles = _roster.ListRoles();
+            var team = FindTeam(scope, teamId, roles);
             var byName = new Dictionary<string, AgentRole>(StringComparer.OrdinalIgnoreCase);
             foreach (var r in roles)
             {
@@ -109,14 +118,14 @@ namespace Pomp.Features
         public JObject Preview(string text, string scope)
         {
             var parsed = Parse(text, scope);
-            return BuildPreview(parsed, scope, includeHash: true);
+            return BuildPreview(parsed, scope);
         }
 
         /// <summary>Creates the new roles, then the team; refuses on hash drift, conflicts, or problems; rolls back its own files.</summary>
         public string Import(string text, string scope, string previewHash)
         {
             var parsed = Parse(text, scope);
-            var preview = BuildPreview(parsed, scope, includeHash: true);
+            var preview = BuildPreview(parsed, scope);
             var hash = (string?)preview["hash"];
             if (string.IsNullOrEmpty(previewHash) || !string.Equals(hash, previewHash, StringComparison.OrdinalIgnoreCase))
             {
@@ -142,19 +151,19 @@ namespace Pomp.Features
             var created = new List<CreatedFile>();
             try
             {
-                foreach (var roleObj in parsed.Roles)
+                foreach (var role in parsed.Roles)
                 {
-                    var name = (string?)roleObj["name"] ?? string.Empty;
-                    if (AgentRoster.IsBundledRoleName(name)) continue;
-                    if (_roster.HasUsableRole(name)) continue;
-                    _roster.SaveRole(scope, roleObj, null);
-                    var path = _roster.ExistingRoleFile(scope, name);
+                    if (AgentRoster.IsBundledRoleName(role.RawName)) continue;
+                    // Recheck the live roster before each write, not the preview's snapshot.
+                    if (_roster.HasUsableRole(role.RawName)) continue;
+                    _roster.SaveRole(scope, role.Json, null);
+                    var path = _roster.ExistingRoleFile(scope, role.RawName);
                     created.Add(new CreatedFile(path, AgentRoster.ComputeFileHash(path)));
                 }
-                _roster.SaveTeam(scope, parsed.Team, null);
-                var teamPath = _roster.ExistingTeamFile(scope, parsed.TeamId);
+                _roster.SaveTeam(scope, parsed.TeamJson, null);
+                var teamPath = _roster.ExistingTeamFile(scope, parsed.Team.Id);
                 created.Add(new CreatedFile(teamPath, AgentRoster.ComputeFileHash(teamPath)));
-                return parsed.TeamId;
+                return parsed.Team.Id;
             }
             catch
             {
@@ -175,14 +184,9 @@ namespace Pomp.Features
             }
         }
 
-        private AgentTeam FindTeam(string scope, string teamId)
+        private AgentTeam FindTeam(string scope, string teamId, IReadOnlyList<AgentRole> roles)
         {
-            if (teamId != null) teamId = teamId.Trim();
-            if (string.IsNullOrEmpty(teamId))
-            {
-                throw new InvalidOperationException(PompLanguage.Pick("팀 ID가 비어 있어요.", "Team ID is empty."));
-            }
-            var teams = _roster.ListTeams();
+            var teams = _roster.ListTeams(roles);
             var match = teams.FirstOrDefault(t => string.Equals(t.Scope, scope, StringComparison.OrdinalIgnoreCase) && string.Equals(t.Id, teamId, StringComparison.OrdinalIgnoreCase));
             if (match == null)
             {
@@ -221,12 +225,28 @@ namespace Pomp.Features
 
         private sealed class ParsedTemplate
         {
-            public string TeamId { get; set; } = string.Empty;
-            public string TeamTitle { get; set; } = string.Empty;
-            public string TeamMode { get; set; } = "lead";
-            public List<string> TeamMembers { get; set; } = new List<string>();
-            public JObject Team { get; set; } = new JObject();
-            public List<JObject> Roles { get; set; } = new List<JObject>();
+            private readonly HashSet<string> _carriedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            public ParsedTemplate(JObject team, int roleCount)
+            {
+                TeamJson = team;
+                Team = AgentRoster.ValidateTeamContent(team);
+                Roles = new List<(JObject, string, AgentRoster.ValidatedRole)>(roleCount);
+            }
+
+            public JObject TeamJson { get; }
+            public AgentRoster.ValidatedTeam Team { get; }
+            public List<(JObject Json, string RawName, AgentRoster.ValidatedRole Fields)> Roles { get; }
+
+            public void AddRole(JObject json, AgentRoster.ValidatedRole fields)
+            {
+                // Duplicates and comparisons use the trimmed name; membership, hash and import use the original spelling.
+                var rawName = (string?)json["name"] ?? string.Empty;
+                Roles.Add((json, rawName, fields));
+                _carriedNames.Add(rawName);
+            }
+
+            public bool Carries(string member) => _carriedNames.Contains(member);
         }
 
         private sealed class CreatedFile
@@ -276,7 +296,7 @@ namespace Pomp.Features
                 throw new InvalidOperationException(PompLanguage.Pick("템플릿 형식이 올바르지 않아요: " + ex.Message, "Template is not valid: " + ex.Message));
             }
 
-            CheckKeys(doc, "template", new HashSet<string>(StringComparer.Ordinal) { "format", "version", "team", "roles" });
+            CheckKeys(doc, "template", TemplateKeys);
             if ((string?)doc["format"] != TemplateFormat || doc["version"]?.Type != JTokenType.Integer || (int)doc["version"]! != TemplateVersion)
             {
                 throw new InvalidOperationException(PompLanguage.Pick("지원되지 않는 템플릿 형식이에요.", "Unsupported template format."));
@@ -285,12 +305,7 @@ namespace Pomp.Features
             CheckKeys(teamObj, "team", TeamKeys);
             var rolesArray = doc["roles"] as JArray ?? throw new InvalidOperationException(PompLanguage.Pick("템플릿에 역할이 없어요.", "Template has no roles."));
 
-            var parsed = new ParsedTemplate { Team = teamObj };
-            var teamFields = AgentRoster.TeamFields(teamObj);
-            parsed.TeamId = teamFields.Id;
-            parsed.TeamTitle = teamFields.Title;
-            parsed.TeamMode = teamFields.Mode;
-            parsed.TeamMembers = teamFields.Members;
+            var parsed = new ParsedTemplate(teamObj, rolesArray.Count);
 
             // Members reference bundled roles by name: only listed roles need full validation.
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -308,7 +323,7 @@ namespace Pomp.Features
                     var carriedName = (string?)roleObj["name"] ?? "?";
                     throw new InvalidOperationException(PompLanguage.Pick($"템플릿 역할 '{carriedName}'은(는) 사용자 지정 도구라 가져올 수 없어요.", $"Template role '{carriedName}' uses custom tools and cannot be imported."));
                 }
-                var fields = AgentRoster.RoleFields(roleObj);
+                var fields = AgentRoster.ValidateRoleContent(roleObj);
                 if (!seen.Add(fields.Name))
                 {
                     throw new InvalidOperationException(PompLanguage.Pick($"템플릿에 중복된 역할 '{fields.Name}'이(가) 있어요.", $"Template has a duplicate role '{fields.Name}'."));
@@ -322,11 +337,18 @@ namespace Pomp.Features
                 {
                     throw new InvalidOperationException(PompLanguage.Pick($"템플릿 역할 '{fields.Name}'은(는) 사용자 지정 도구라 가져올 수 없어요.", $"Template role '{fields.Name}' uses custom tools and cannot be imported."));
                 }
-                parsed.Roles.Add(roleObj);
+                parsed.AddRole(roleObj, fields);
             }
 
-            var missingRefs = parsed.TeamMembers.Where(m => !parsed.Roles.Any(r => string.Equals((string?)r["name"], m, StringComparison.OrdinalIgnoreCase)) && !AgentRoster.IsBundledRoleName(m) && !_roster.HasUsableRole(m)).ToList();
-            if (missingRefs.Count > 0)
+            HashSet<string>? localNames = null;
+            List<string>? missingRefs = null;
+            foreach (var member in parsed.Team.Members)
+            {
+                if (parsed.Carries(member) || AgentRoster.IsBundledRoleName(member)) continue;
+                localNames ??= _roster.KnownRoleNames();
+                if (!localNames.Contains(member)) (missingRefs ??= new List<string>()).Add(member);
+            }
+            if (missingRefs != null)
             {
                 throw new InvalidOperationException(PompLanguage.Pick($"템플릿에 없는 구성원이 있어요: {string.Join(", ", missingRefs)}", $"Template is missing members: {string.Join(", ", missingRefs)}"));
             }
@@ -345,19 +367,20 @@ namespace Pomp.Features
             }
         }
 
-        private JObject BuildPreview(ParsedTemplate parsed, string scope, bool includeHash)
+        private JObject BuildPreview(ParsedTemplate parsed, string scope)
         {
             var problems = new JArray();
-            var teamStatus = CompareTeam(parsed, scope, problems);
+            var team = parsed.Team;
+            var teamStatus = CompareTeam(team, scope, problems);
             var roleEntries = new JArray();
-            foreach (var roleObj in parsed.Roles)
+            foreach (var role in parsed.Roles)
             {
-                roleEntries.Add(CompareRole(roleObj, problems));
+                roleEntries.Add(CompareRole(role.Fields, problems));
             }
             // Referenced but not carried: bundled by name, otherwise whatever resolves locally counts as existing.
-            foreach (var member in parsed.TeamMembers)
+            foreach (var member in team.Members)
             {
-                if (parsed.Roles.Any(r => string.Equals((string?)r["name"], member, StringComparison.OrdinalIgnoreCase))) continue;
+                if (parsed.Carries(member)) continue;
                 roleEntries.Add(new JObject
                 {
                     ["name"] = member,
@@ -366,32 +389,28 @@ namespace Pomp.Features
                 });
             }
 
-            var preview = new JObject
+            return new JObject
             {
                 ["team"] = new JObject
                 {
-                    ["id"] = parsed.TeamId,
-                    ["title"] = parsed.TeamTitle,
-                    ["mode"] = parsed.TeamMode,
-                    ["members"] = new JArray(parsed.TeamMembers),
+                    ["id"] = team.Id,
+                    ["title"] = team.Title,
+                    ["mode"] = team.Mode,
+                    ["members"] = new JArray(team.Members),
                     ["status"] = teamStatus
                 },
                 ["roles"] = roleEntries,
-                ["problems"] = problems
+                ["problems"] = problems,
+                ["hash"] = ComputePreviewHash(parsed, scope)
             };
-            if (includeHash)
-            {
-                preview["hash"] = ComputePreviewHash(parsed, scope);
-            }
-            return preview;
         }
 
-        private string CompareTeam(ParsedTemplate parsed, string scope, JArray problems)
+        private string CompareTeam(AgentRoster.ValidatedTeam fields, string scope, JArray problems)
         {
             string target;
             try
             {
-                target = _roster.ExistingTeamFile(scope, parsed.TeamId);
+                target = _roster.ExistingTeamFile(scope, fields.Id);
             }
             catch (Exception ex)
             {
@@ -406,15 +425,14 @@ namespace Pomp.Features
             }
             catch (Exception ex)
             {
-                problems.Add(PompLanguage.Pick($"팀 '{parsed.TeamId}' 파일을 읽을 수 없어요: {ex.Message}", $"Cannot read team '{parsed.TeamId}': {ex.Message}"));
+                problems.Add(PompLanguage.Pick($"팀 '{fields.Id}' 파일을 읽을 수 없어요: {ex.Message}", $"Cannot read team '{fields.Id}': {ex.Message}"));
                 return "conflict";
             }
             if (!string.IsNullOrEmpty(current.Error))
             {
-                problems.Add(PompLanguage.Pick($"팀 '{parsed.TeamId}' 파일에 오류가 있어요: {current.Error}", $"Team file '{parsed.TeamId}' has an error: {current.Error}"));
+                problems.Add(PompLanguage.Pick($"팀 '{fields.Id}' 파일에 오류가 있어요: {current.Error}", $"Team file '{fields.Id}' has an error: {current.Error}"));
                 return "conflict";
             }
-            var fields = AgentRoster.TeamFields(parsed.Team);
             if (string.Equals(current.Title, fields.Title, StringComparison.Ordinal) &&
                 string.Equals(current.Goal, fields.Goal, StringComparison.Ordinal) &&
                 string.Equals(current.Mode, fields.Mode, StringComparison.Ordinal) &&
@@ -428,13 +446,12 @@ namespace Pomp.Features
             return "conflict";
         }
 
-        private JObject CompareRole(JObject roleObj, JArray problems)
+        private JObject CompareRole(AgentRoster.ValidatedRole fields, JArray problems)
         {
-            var fields = AgentRoster.RoleFields(roleObj);
             var entry = new JObject { ["name"] = fields.Name, ["title"] = fields.Title ?? fields.Name };
 
-            // Both scopes shadow like the roster lists them: a project file of any state wins over the user file.
-            foreach (var scope in new[] { "project", "user" })
+            // Match the engine and roster: a personal role takes precedence over a project role.
+            foreach (var scope in new[] { "user", "project" })
             {
                 string target;
                 try
@@ -490,10 +507,10 @@ namespace Pomp.Features
         {
             var sb = new StringBuilder();
             sb.Append(scope.ToLowerInvariant()).Append('\n');
-            sb.Append(parsed.Team.ToString(Formatting.None)).Append('\n');
-            foreach (var roleObj in parsed.Roles.OrderBy(r => (string?)r["name"], StringComparer.Ordinal))
+            sb.Append(parsed.TeamJson.ToString(Formatting.None)).Append('\n');
+            foreach (var role in parsed.Roles.OrderBy(r => r.RawName, StringComparer.Ordinal))
             {
-                sb.Append(((string?)roleObj["name"])?.ToLowerInvariant()).Append(':').Append(roleObj.ToString(Formatting.None)).Append('\n');
+                sb.Append(role.RawName.ToLowerInvariant()).Append(':').Append(role.Json.ToString(Formatting.None)).Append('\n');
             }
             foreach (var file in TargetFiles(parsed, scope).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
             {
@@ -512,11 +529,11 @@ namespace Pomp.Features
 
         private List<string> TargetFiles(ParsedTemplate parsed, string scope)
         {
-            var files = new List<string>();
-            try { files.Add(_roster.ExistingTeamFile(scope, parsed.TeamId)); } catch { }
-            foreach (var roleObj in parsed.Roles)
+            var files = new List<string>(parsed.Roles.Count + 1);
+            try { files.Add(_roster.ExistingTeamFile(scope, parsed.Team.Id)); } catch { }
+            foreach (var role in parsed.Roles)
             {
-                try { files.Add(_roster.ExistingRoleFile(scope, (string?)roleObj["name"] ?? string.Empty)); } catch { }
+                try { files.Add(_roster.ExistingRoleFile(scope, role.RawName)); } catch { }
             }
             return files;
         }

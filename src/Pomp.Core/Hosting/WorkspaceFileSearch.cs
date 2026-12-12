@@ -70,7 +70,7 @@ namespace Pomp.Hosting
             };
         }
 
-        private static IEnumerable<string?> Flatten(IEnumerable<SolutionNode> nodes)
+        internal static IEnumerable<string?> Flatten(IEnumerable<SolutionNode> nodes)
         {
             var stack = new Stack<SolutionNode>(nodes.Where(n => n != null).Reverse());
             while (stack.Count > 0)

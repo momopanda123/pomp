@@ -30,7 +30,7 @@ namespace Pomp.Features
         private static readonly string[] Devices = { "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9" };
         internal static byte[] Read(string file, int limit)
         {
-            CheckpointStore.CheckDirectPath(file);
+            ProjectData.CheckDirectPath(file);
             using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (stream.Length > limit) throw new IOException(PompLanguage.Pick("파일이 너무 커요.", "The file is too large."));
             using var memory = new MemoryStream(); var buffer = new byte[4096]; int count;
@@ -39,7 +39,7 @@ namespace Pomp.Features
                 if (memory.Length + count > limit) throw new IOException(PompLanguage.Pick("파일이 너무 커요.", "The file is too large."));
                 memory.Write(buffer, 0, count);
             }
-            CheckpointStore.CheckDirectPath(file); return memory.ToArray();
+            ProjectData.CheckDirectPath(file); return memory.ToArray();
         }
         /// <summary>
         /// A file for listing: its text and hash when the editor can load it (at most <paramref name="limit"/> bytes of valid UTF-8),
@@ -48,7 +48,7 @@ namespace Pomp.Features
         /// </summary>
         internal static ExaminedFile Examine(string file, int limit, bool folderChecked = false)
         {
-            if (folderChecked) CheckNotLinked(file); else CheckpointStore.CheckDirectPath(file);
+            if (folderChecked) CheckNotLinked(file); else ProjectData.CheckDirectPath(file);
             var result = new ExaminedFile();
             using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
@@ -69,7 +69,7 @@ namespace Pomp.Features
                 }
             }
 
-            if (folderChecked) CheckNotLinked(file); else CheckpointStore.CheckDirectPath(file);
+            if (folderChecked) CheckNotLinked(file); else ProjectData.CheckDirectPath(file);
             return result;
         }
         private static byte[] ReadUpTo(Stream stream, int max)
@@ -89,9 +89,9 @@ namespace Pomp.Features
             lock (Gate)
             {
                 var folder = Path.GetDirectoryName(file)!;
-                CheckpointStore.CheckDirectPath(file);
+                ProjectData.CheckDirectPath(file);
                 Directory.CreateDirectory(folder);
-                CheckpointStore.CheckDirectPath(file);
+                ProjectData.CheckDirectPath(file);
                 var temporary = Path.Combine(folder, ".import-" + Guid.NewGuid().ToString("N") + ".tmp");
                 try
                 {
@@ -101,8 +101,8 @@ namespace Pomp.Features
                         stream.Flush(true);
                     }
 
-                    CheckpointStore.CheckDirectPath(file);
-                    CheckpointStore.CheckDirectPath(temporary);
+                    ProjectData.CheckDirectPath(file);
+                    ProjectData.CheckDirectPath(temporary);
                     File.Move(temporary, file);
                 }
                 finally { if (File.Exists(temporary)) File.Delete(temporary); }
@@ -117,7 +117,7 @@ namespace Pomp.Features
         {
             lock (Gate)
             {
-                CheckpointStore.CheckDirectPath(file);
+                ProjectData.CheckDirectPath(file);
                 byte[] current;
                 try { current = Read(file, limit); }
                 catch (IOException) when (File.Exists(file) && new FileInfo(file).Length > limit)
@@ -137,8 +137,8 @@ namespace Pomp.Features
                         stream.Flush(true);
                     }
 
-                    CheckpointStore.CheckDirectPath(file);
-                    CheckpointStore.CheckDirectPath(temporary);
+                    ProjectData.CheckDirectPath(file);
+                    ProjectData.CheckDirectPath(temporary);
                     if (File.Exists(file)) File.Replace(temporary, file, null);
                     else File.Move(temporary, file);
                 }
@@ -153,12 +153,12 @@ namespace Pomp.Features
         {
             lock (Gate)
             {
-                CheckpointStore.CheckDirectPath(file);
+                ProjectData.CheckDirectPath(file);
                 if (string.IsNullOrEmpty(expectedHash) || !File.Exists(file)) throw new InvalidOperationException(changed);
                 using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
                 var hash = HashOpen(stream, MaxHashBytes);
                 if (hash == null || !string.Equals(hash, expectedHash, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException(changed);
-                CheckpointStore.CheckDirectPath(file);
+                ProjectData.CheckDirectPath(file);
                 File.Delete(file);
             }
         }
@@ -203,7 +203,7 @@ namespace Pomp.Features
             catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException) { throw new ArgumentException(invalid); }
             if (!string.Equals(Path.GetDirectoryName(file), directory, StringComparison.OrdinalIgnoreCase) || !string.Equals(Path.GetFileName(file), name + extension, StringComparison.Ordinal))
                 throw new ArgumentException(invalid);
-            CheckpointStore.CheckDirectPath(file);
+            ProjectData.CheckDirectPath(file);
             return file;
         }
         internal static void ValidateFileName(string name, string extension, string invalid)
@@ -217,10 +217,10 @@ namespace Pomp.Features
         /// <summary>The same hash as <see cref="Hash(byte[])"/>, streamed; null above <paramref name="cap"/> bytes.</summary>
         internal static string? HashFile(string file, long cap = MaxHashBytes)
         {
-            CheckpointStore.CheckDirectPath(file);
+            ProjectData.CheckDirectPath(file);
             using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
             var hash = HashOpen(stream, cap);
-            CheckpointStore.CheckDirectPath(file);
+            ProjectData.CheckDirectPath(file);
             return hash;
         }
         internal static string? HashOpen(Stream stream, long cap)

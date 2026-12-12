@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { AgentHookRule, AgentsStatePayload, AutomationRun } from '../protocol';
+import type { AgentHookRule, AutomationRun } from '../protocol';
 import type { HookInfo } from '../toolsProtocol';
 import { useT } from '../i18n';
 import { hookDefinitionDomains, useToolsState } from '../toolsState';
 import { stateLabel } from '../stateLabels';
-import { emptyRuleDraft, isTimeEvent, ruleDraftOf, ruleEnded, ruleInput, RuleFields, RULE_EVENTS, RULE_NAME_LIMIT, scheduleSummary, useAgentHookRules, useRuleNames, useSavedWorkflows, validateRule, type RuleDraft, type RuleEvent } from './AgentHooksPanel';
+import { emptyRuleDraft, isTimeEvent, ruleDraftOf, ruleEnded, ruleInput, RuleFields, RULE_EVENTS, RULE_NAME_LIMIT, scheduleSummary, useAgentHookRules, useRuleNames, validateRule, type RuleDraft, type RuleEvent } from './AgentHooksPanel';
 import { useProjectHooks } from './ProjectHooks';
 import { emptyHookDraft, hookDraftOf, HookFields, saveHook, type HookDraftFields } from './tools/HookDefinitions';
 import { Icon, type IconName } from './Icon';
@@ -15,27 +15,27 @@ import './tools/tools.css';
 import '../styles/automation.css';
 
 export interface AgentRulesViewProps {
-  locale: string; workspaceKey?: string; sessionId?: string; agents: AgentsStatePayload | null; connected: boolean;
+  rules: ReturnType<typeof useAgentHookRules>;
+  locale: string; workspaceKey?: string; sessionId?: string; connected: boolean;
   /** A reply is running / a new conversation is starting: the hook files refuse writes, as in the Tools tab. */
   busy: boolean; newSessionPending: boolean;
   /** The Work tab is not the shown tab / this Automation view is the selected view of the Work tab. */
   inert: boolean; selected: boolean;
-  /** The project policy is missing or invalid, so scripts do not run: opens Tools › Permissions. */
-  onShowPermissions: () => void; onCount?: (count: number | undefined) => void;
+  onCount?: (count: number | undefined) => void;
   /** Opens a run's conversation (a background tab a schedule, Run now or an event rule started). */
   onOpenConversation: (sessionId: string) => void;
 }
 
-/** What an automation item does: notify, chat, new conversation and workflow are rules (agentHooks), a script is a hook file (.pomp/hooks). */
+/** Existing items stay in their own store: local rules, private workflows or script files. */
 type RuleKind = AgentHookRule['action'];
 type Kind = RuleKind | 'script';
-const RULE_KINDS: readonly RuleKind[] = ['notify', 'forward', 'prompt', 'workflow'];
+const RULE_KINDS: readonly RuleKind[] = ['notify', 'forward', 'prompt'];
 type Item = { type: 'rule'; key: string; name: string; rule: AgentHookRule } | { type: 'hook'; key: string; name: string; hook: HookInfo };
 interface Editing { kind: Kind; name: string; enabled: boolean; rule: RuleDraft; hook: HookDraftFields; originalRule?: AgentHookRule; originalHook?: HookInfo }
 
 const ruleSignalIcon = (event: RuleEvent): IconName => event.startsWith('team.') ? 'users' : event.startsWith('agent.') ? 'bot' : event === 'feedback.waiting' ? 'message' : event === 'ide.saved' ? 'file' : 'zap';
 const runTones: Record<AutomationRun['status'], BadgeTone> = {
-  done: 'ok', notified: 'ok', failed: 'error', starting: 'info', delivered: 'info', working: 'info', waiting: 'warn', approval: 'warn', review: 'warn', skipped: 'neutral', stopped: 'warn',
+  done: 'ok', notified: 'ok', failed: 'error', starting: 'info', delivered: 'info', working: 'info', waiting: 'warn', approval: 'warn', skipped: 'neutral', stopped: 'warn',
 };
 /** Runs still going: clearing the history keeps them, their rows still follow them. */
 const ACTIVE_RUN = new Set<string>(['starting', 'delivered', 'waiting', 'working', 'approval']);
@@ -54,9 +54,8 @@ const when = (value: string, locale: string) => {
   return date.toLocaleString(locale, { ...(today ? {} : { month: 'numeric', day: 'numeric' }), hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 };
 
-/** Work › Automation: one list of everything that runs on a schedule, on demand or on an event — rules (notify, chat, new conversation,
- * workflow) and PowerShell hooks (script) — and one run history. */
-export function AgentRulesView({ locale, workspaceKey, sessionId, agents, connected, busy, newSessionPending, inert, selected, onShowPermissions, onCount, onOpenConversation }: AgentRulesViewProps) {
+/** Work › Automation: one list of everything that runs on a schedule, on demand or on an event — rules and PowerShell hooks — and one run history. */
+export function AgentRulesView({ rules, locale, workspaceKey, sessionId, connected, busy, newSessionPending, inert, selected, onCount, onOpenConversation }: AgentRulesViewProps) {
   const t = useT();
   const shown = !inert && selected;
   const [editing, setEditing] = useState<Editing | null>(null);
@@ -67,41 +66,37 @@ export function AgentRulesView({ locale, workspaceKey, sessionId, agents, connec
   // The hooks domain is this instance's alone: the Tools tab's controller ignores `hooks` messages, so nothing is tracked or refreshed twice.
   // The lists are read whenever the Work tab shows (not only this view), so the Automation chip's count is right on every view.
   const controller = useToolsState({ locale, workspaceKey: workspaceKey ?? '', sessionId, connected, busy, active: !inert, disabled: inert || newSessionPending, view: 'hooks', domains: hookDefinitionDomains });
-  const rules = useAgentHookRules({ workspaceKey, sessionId, connected, inert, onSaved: () => { setEditing(null); setValidation(''); } });
+  const workflowNames = useMemo(() => new Map(rules.workflows.map(w => [w.id, w.name])), [rules.workflows]);
   const runtime = useProjectHooks({ sessionId, workspaceKey: workspaceKey ?? '', disabled: !connected || newSessionPending, inert: !shown });
-  const names = useRuleNames(agents);
-  const workflows = useSavedWorkflows({ workspaceKey, sessionId, connected, active: shown });
+  const names = useRuleNames();
   const hooks = controller.hooks.hooks;
   useEffect(() => { onCount?.(rules.loaded ? rules.rules.length + hooks.length : undefined); }, [rules.loaded, rules.rules.length, hooks.length, onCount]);
   useEffect(() => { setEditing(null); setDeleting(null); setClearing(false); setValidation(''); setQuery(''); }, [workspaceKey, sessionId]);
 
   const hooksPending = controller.pending('hooks');
-  const rulesLocked = !connected || !shown || rules.pending || !sessionId;
+  const rulesLocked = !connected || !shown || newSessionPending || rules.pending || !sessionId;
   const hooksLocked = !connected || !shown || newSessionPending || busy || hooksPending;
   const items = useMemo<Item[]>(() => [
     ...rules.rules.map(rule => ({ type: 'rule' as const, key: `rule:${rule.id}`, name: rule.name, rule })),
     ...hooks.map(hook => ({ type: 'hook' as const, key: `hook:${hook.id}`, name: hook.name, hook })),
   ], [rules.rules, hooks]);
-  const visible = items.filter(item => matches(query, item.name, item.type === 'hook' ? item.hook.description : item.rule.message)).sort((a, b) => byName(a.name, b.name));
+  const visible = items.filter(item => item.type === 'hook' ? matches(query, item.name, item.hook.description)
+    : matches(query, item.name, item.rule.message, workflowNames.get(item.rule.workflowId ?? ''))).sort((a, b) => byName(a.name, b.name));
   const paged = usePaged(visible, `${workspaceKey}:${sessionId}:${query}`);
 
-  // One switch for this conversation: event rules may send chat messages, open conversations or start workflows, and hook scripts listen to
+  // One switch for this conversation: event rules may send chat messages or open conversations, and hook scripts listen to
   // saves and builds. Schedules and Run now do not need it.
   const runtimeOn = runtime.state ? runtime.state.enabled : true;
   const using = rules.autoForward && runtimeOn;
   const setUsing = (next: boolean) => { if (rules.run({ action: 'autoForward', enabled: next })) runtime.command('enable', next); };
 
   const kindLabel = (kind: Kind) => t(`hooks.kind.${kind}`);
-  const kindIcon = (kind: Kind): IconName => kind === 'notify' ? 'bell' : kind === 'forward' ? 'send' : kind === 'prompt' ? 'chat' : kind === 'workflow' ? 'work' : 'terminal';
+  const kindIcon = (kind: Kind): IconName => kind === 'notify' ? 'bell' : kind === 'forward' ? 'send' : kind === 'prompt' ? 'chat' : kind === 'workflow' ? 'branch' : 'terminal';
   const kindTone = (kind: Kind): BadgeTone => kind === 'notify' ? 'warn' : kind === 'forward' ? 'info' : kind === 'prompt' ? 'ok' : 'accent';
-  const workflowLabel = (value: string) => {
-    const scope = value.slice(0, value.indexOf(':'));
-    return `${value.slice(value.indexOf(':') + 1)} · ${t(scope === 'project' ? 'ui.scope.project' : 'ui.scope.user')}`;
-  };
   const actionBadge = (item: Item) => {
     const kind: Kind = item.type === 'hook' ? 'script' : item.rule.action;
     const rule = item.type === 'rule' ? item.rule : undefined;
-    const title = rule?.action === 'forward' || rule?.action === 'prompt' ? names.label(rule.targetKind ?? 'main', rule.targetId ?? '') : rule?.action === 'workflow' && rule.workflow ? workflowLabel(rule.workflow) : undefined;
+    const title = rule && rule.action !== 'notify' ? names.label(rule.targetKind ?? 'main', rule.targetId ?? '') : undefined;
     return <Badge tone={kindTone(kind)} icon={kindIcon(kind)} title={title}>{kindLabel(kind)}</Badge>;
   };
   const signalBadge = (item: Item) => {
@@ -143,11 +138,12 @@ export function AgentRulesView({ locale, workspaceKey, sessionId, agents, connec
       return;
     }
     if (rulesLocked) return;
-    const problem = validateRule(editing.name, editing.kind, editing.rule, t);
+    const problem = validateRule(editing.name, editing.kind, editing.rule, t, rules.workflows);
     if (problem) { setValidation(problem); return; }
     // A new rule is saved switched off: the list switch turns it on once Run now showed what it does.
     const rule = ruleInput(editing.name, editing.originalRule ? editing.enabled : false, editing.kind, editing.rule);
-    rules.run(editing.originalRule ? { action: 'save', id: editing.originalRule.id, revision: editing.originalRule.revision, rule } : { action: 'save', rule }, 'save');
+    rules.run(editing.originalRule ? { action: 'save', id: editing.originalRule.id, revision: editing.originalRule.revision, rule } : { action: 'save', rule },
+      () => { setEditing(null); setValidation(''); });
   }
   function toggle(item: Item) {
     if (item.type === 'rule') {
@@ -163,6 +159,7 @@ export function AgentRulesView({ locale, workspaceKey, sessionId, agents, connec
   }
   // Cancel and Escape close the editor without saving; the focus goes back to the control that opened it.
   const cancelEdit = () => {
+    if (editing?.kind === 'script' ? hooksPending : rules.pending) return;
     const opener = editing?.originalRule ? `hooks-open-${editing.originalRule.id}` : editing?.originalHook ? `pshooks-edit-${editing.originalHook.id}` : 'hooks-create';
     setEditing(null); setValidation(''); refocus(opener);
   };
@@ -186,8 +183,9 @@ export function AgentRulesView({ locale, workspaceKey, sessionId, agents, connec
   const isScript = editing?.kind === 'script';
   const formLocked = isScript ? hooksLocked : rulesLocked;
   // Changing what an existing item does would leave the old one behind: a rule switches only among the rule kinds, a hook file stays a script.
-  const kinds: Kind[] = editing?.originalHook ? ['script'] : editing?.originalRule ? [...RULE_KINDS] : [...RULE_KINDS, 'script'];
-  const kindLocked = kinds.every(kind => kind === 'script' ? hooksLocked : rulesLocked);
+  const kinds: Kind[] = editing?.originalHook ? ['script'] : editing?.originalRule?.action === 'workflow' ? ['workflow']
+    : editing?.originalRule ? [...RULE_KINDS] : [...RULE_KINDS, 'workflow', 'script'];
+  const kindLocked = kinds.length === 1 || rules.pending || hooksPending || (rulesLocked && hooksLocked);
   const policyWarning = hooks.length > 0 && controller.hooks.policy !== 'valid';
   return <div className="automation" data-testid="automation-view">
     <ViewSection sectionKey="agents-automation" title={t('hooks.rulesTitle')} status={items.length} bodyClassName="ui-flush"
@@ -212,7 +210,8 @@ export function AgentRulesView({ locale, workspaceKey, sessionId, agents, connec
           disabled={kindLocked} />}</Field>
         <fieldset disabled={formLocked} className="automation-fieldset">
           {editing.kind === 'script' ? <HookFields draft={editing.hook} locale={locale} onChange={patch => setEditing({ ...editing, hook: { ...editing.hook, ...patch } })} />
-            : <RuleFields draft={editing.rule} action={editing.kind} agents={agents} workflows={workflows} locale={locale} onChange={patch => setEditing({ ...editing, rule: { ...editing.rule, ...patch } })} />}
+            : <RuleFields draft={editing.rule} action={editing.kind} locale={locale} workflows={rules.workflows}
+                onChange={patch => { setValidation(''); setEditing({ ...editing, rule: { ...editing.rule, ...patch } }); }} />}
           {isScript || editing.originalRule
             ? <Switch label={t('hooks.enabled')} testId={isScript ? 'pshooks-enabled' : 'hooks-enabled'} checked={editing.enabled} onChange={enabled => setEditing({ ...editing, enabled })} />
             : <p className="automation-hint" data-testid="hooks-new-off">{t('automation.newRuleOff')}</p>}
@@ -220,12 +219,11 @@ export function AgentRulesView({ locale, workspaceKey, sessionId, agents, connec
         {validation && <span className="ui-field-error" role="alert" data-testid={isScript ? 'pshooks-validation' : 'hooks-validation'}>{validation}</span>}
         {(isScript ? controller.errors('hooks') : rules.error ? [rules.error] : []).map((error, index) => <span key={index} className="ui-field-error" role="alert">{revealControls(error)}</span>)}
         <FormActions>
-          <button type="button" className="btn" data-testid="automation-cancel" onClick={cancelEdit}>{t('ui.cancel')}</button>
+          <button type="button" className="btn" data-testid="automation-cancel" disabled={isScript ? hooksPending : rules.pending} onClick={cancelEdit}>{t('ui.cancel')}</button>
           <button type="button" className="btn primary" data-testid={isScript ? 'pshooks-save' : 'hooks-save'} disabled={formLocked} onClick={() => { void save(); }}>{t('ui.save')}</button>
         </FormActions>
       </Form> : <>
-        {policyWarning && <div className="automation-policy" data-testid="pshooks-policy-note"><Icon name="warning" size={13} className="ui-warn" /><span className="ui-grow" role="status">{t('hooks.policyNote')}</span>
-          <button type="button" className="btn small subtle" data-testid="pshooks-show-permissions" disabled={!connected} onClick={onShowPermissions}><Icon name="shield" size={12} />{t('hooks.goPermissions')}</button></div>}
+        {policyWarning && <div className="automation-policy" data-testid="pshooks-policy-note"><Icon name="warning" size={13} className="ui-warn" /><span className="ui-grow" role="status">{t('hooks.policyNote')}</span></div>}
         <Toolbar><SearchBox value={query} onChange={setQuery} testId="automation-search" /></Toolbar>
         <div className="automation-list-wrap"><DataTable className="automation-list" testId="automation-table" label={t('hooks.rulesTitle')} columns="minmax(0, 1fr) 96px 84px 34px 88px" empty={!visible.length}
           head={[t('hooks.name'), <span className="automation-col">{t('hooks.signal')}</span>, <span className="automation-col">{t('hooks.action')}</span>, t('hooks.col.on'), '']}>
@@ -238,6 +236,7 @@ export function AgentRulesView({ locale, workspaceKey, sessionId, agents, connec
               <Cell title={item.type === 'hook' ? item.hook.description || item.hook.note : undefined}>
                 <strong>{revealControls(item.name)}</strong>
                 <span className="automation-badges">{signalBadge(item)}{actionBadge(item)}</span>
+                {item.type === 'rule' && item.rule.action === 'workflow' && <span className="ui-sub">{revealControls(workflowNames.get(item.rule.workflowId ?? '') ?? t('workflow.empty'))}</span>}
                 {item.type === 'rule' && ruleEnded(item.rule) && <span className="automation-ended"><Badge testId={`hooks-ended-${id}`} title={item.rule.until}>{t('automation.ended')}</Badge></span>}
                 {item.type === 'rule' && item.rule.event === 'schedule' && <span className="ui-sub" data-testid={`hooks-next-${id}`}>{nextRun(item.rule)}</span>}
                 {broken && item.type === 'hook' && <span role="note" className="ui-sub ui-warn" title={item.hook.note || t('tools.unreadable')}>{revealControls(item.hook.note || t('tools.unreadable'))}</span>}

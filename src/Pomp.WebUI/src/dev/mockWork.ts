@@ -1,16 +1,14 @@
 /**
- * Dev-only Work tab data for the mock host (`?work=1`, `?work=active` for a running workflow, `?work=many` for thousands of plan
- * tasks and applied-change records): a plan, a change proposal, an isolated member result, applied-change records, problems and
- * editor changes, all answering their commands the way the real host does (pages, queries, revisions).
+ * Dev-only Work tab data (`?work=1`, `?work=many` for thousands of tasks): conversation plans, isolated results and problems.
  */
-import type { AgentPlanPhase, ComposerWorkflowState, HostToUi, IsolationResult, UiToHost, WorkspaceHistoryState, WorkspaceProblem, WorkspaceReviewState } from '../protocol';
+import type { AgentPlanPhase, HostToUi, IsolationResult, UiToHost, WorkspaceProblem } from '../protocol';
 
 type Post = <K extends keyof HostToUi>(type: K, payload: HostToUi[K]) => void;
 
 export function createMockWork(post: Post, root: string, session: () => string, onPlanChanged: () => void, liveSessions: () => readonly string[]) {
   const mode = new URLSearchParams(window.location.search).get('work') ?? '';
   const many = mode === 'many';
-  const enabled = mode === '1' || mode === 'active' || many;
+  const enabled = mode === '1' || many;
   const ko = !new URLSearchParams(window.location.search).get('locale')?.startsWith('en');
   let initialPlan: AgentPlanPhase[] = enabled ? [
     { name: ko ? '할인 규칙 정리' : 'Discount rules', tasks: [
@@ -40,27 +38,11 @@ export function createMockWork(post: Post, root: string, session: () => string, 
     const first = plan.slice(0, 20).map(phase => { const taken = phase.tasks.slice(0, Math.max(0, left)); left -= taken.length; return { name: phase.name, tasks: taken }; }).filter(phase => phase.tasks.length);
     return { todoPhases: first, planTruncated: tasks.length > 200, planTaskCount: tasks.length, planOpenCount: tasks.filter(task => !['completed', 'abandoned'].includes(task.status)).length, planRevision: tasks.length ? 'r' + planRevision : undefined };
   };
-  const editorFiles = Array.from({ length: many ? 1200 : 14 }, (_, i) => ({ path: `${root}\\src\\${['Services', 'Models', 'Tests', 'Data'][i % 4]}\\File${i + 1}.cs`, unsaved: i % 5 === 0 }));
-  let revision = 1;
-  const file = (path: string, hunks: Array<[number, number, string, string]>) => ({ path: `${root}\\${path}`, coarse: false, hunks: hunks.map(([oldLine, newLine, before, after], id) => ({ id, oldLine, newLine, before, after, selected: true })) });
-  let review: WorkspaceReviewState | undefined = enabled ? {
-    id: 'proposal-1', revision, status: 'ready', message: '', canApply: true, nativeDiffAvailable: true,
-    files: [
-      file('Services\\OrderService.cs', [[31, 31, '        var total = items.Sum(i => i.Price);\n', '        var total = items.Sum(i => i.Price * i.Quantity);\n        total -= discount.For(customer, total);\n'], [58, 59, '        return total;\n', '        return Math.Max(0, total);\n']]),
-      file('Tests\\DiscountTests.cs', [[0, 1, '', 'public class DiscountTests\n{\n    [Fact]\n    public void Member_discount_applies_after_bulk() { }\n}\n']]),
-    ],
-    diagnostics: [], outcomes: [],
-  } : undefined;
   let isolation: IsolationResult[] = enabled ? [{
     id: 'iso-1', root, agent: ko ? '구현자' : 'implementer', job: 'job-1', status: 'pending', message: '', createdAt: new Date(Date.now() - 600_000).toISOString(),
     patchPath: `${root}\\.pomp\\isolation\\iso-1.patch`,
     files: [{ path: 'Models/Order.cs', kind: 'modify', added: 6, removed: 2 }, { path: 'Models/Coupon.cs', kind: 'create', added: 40, removed: 0 }],
   }] : [];
-  const names = ['OrderService.cs', 'Program.cs', 'Order.cs', 'DiscountTests.cs', 'Coupon.cs', 'Startup.cs'];
-  let history: NonNullable<WorkspaceHistoryState['entries']> = enabled ? Array.from({ length: many ? 2500 : 26 }, (_, i) => ({
-    id: `h${i}`, createdUtc: new Date(Date.now() - (i + 1) * 3_700_000).toISOString(), state: i === 2 ? 'restored' : 'applied',
-    files: names.slice(0, 1 + (i % 3)).map(name => `${root}\\src\\${name}`),
-  })) : [];
   let problems: WorkspaceProblem[] = enabled ? [
     { id: 'p1', source: 'compiler', severity: 'error', code: 'CS0103', message: ko ? "'discount' 이름이 현재 컨텍스트에 없습니다." : "The name 'discount' does not exist in the current context", path: `${root}\\Services\\OrderService.cs`, line: 31 },
     { id: 'p2', source: 'compiler', severity: 'warning', code: 'CS0168', message: ko ? "'unusedProbe' 변수가 선언되었지만 사용되지 않았습니다." : "The variable 'unusedProbe' is declared but never used", path: `${root}\\Services\\OrderService.cs`, line: 22 },
@@ -70,24 +52,9 @@ export function createMockWork(post: Post, root: string, session: () => string, 
     { id: 'p5', source: 'agent', severity: 'warning', code: 'agent-review', message: ko ? '주문이 비어 있을 때 할인 계산이 0으로 나눕니다.' : 'The discount divides by zero for an empty order.', path: `${root}\\Services\\OrderService.cs`, line: 52,
       evidence: 'var average = total / order.Lines.Count;', reporter: 'main' },
   ] : [];
-  let workflow: ComposerWorkflowState = { root, sessionId: '', id: '', revision: 0, phase: 'empty', paused: false, task: '', steps: [], message: '', proposalId: '', outcomes: [], discoveryObserved: false, applied: false, verificationObserved: false };
-  if (mode === 'active') workflow = { ...workflow, id: 'wf-1', revision: 3, phase: 'editing', task: ko ? '주문 할인 계산을 회원·대량 구매 규칙에 맞게 고치고 테스트를 추가한다.' : 'Fix the order discount for member and bulk rules and add tests.', steps: ko ? ['규칙 정리', '테스트 작성', '코드 수정', '빌드와 테스트 실행'] : ['Collect rules', 'Write tests', 'Change code', 'Build and test'], outcomes: [{ path: 'Services/OrderService.cs', state: 'pending' }] };
 
-  const postReview = () => { if (review) post('workspace/reviewState', review); };
   const postIsolation = (requestId?: string) => post('workspace/isolationState', { requestId: requestId ?? null, items: isolation });
-  let historyView = { page: 0, size: 20, query: '' };
-  const postHistory = () => {
-    const matching = history.filter(entry => !historyView.query || entry.files.some(path => path.toLowerCase().includes(historyView.query.toLowerCase())));
-    const page = Math.min(historyView.page, Math.max(0, Math.ceil(matching.length / historyView.size) - 1));
-    post('workspace/historyState', { root, entries: matching.slice(page * historyView.size, page * historyView.size + historyView.size), total: matching.length, page, size: historyView.size, query: historyView.query });
-  };
   const postProblems = () => post('workspace/problemsState', { root, items: problems, truncated: false, updatedUtc: new Date().toISOString() });
-  // Like the host, a workflow keeps the conversation that owns it: the first conversation to see a preset run, then whoever saves, starts or resumes it.
-  const postWorkflow = (controlRequestId?: string, controlError?: string) => {
-    if (workflow.id && !workflow.sessionId) workflow = { ...workflow, sessionId: session() };
-    post('workspace/composerState', { ...workflow, ...(controlRequestId ? { controlRequestId, controlError: controlError ?? null } : {}) });
-  };
-  const bump = () => { if (review) review = { ...review, revision: ++revision }; };
 
   function handle(type: string, payload: unknown): boolean {
     const planCommand = type.startsWith('workspace/agentPlan');
@@ -97,41 +64,13 @@ export function createMockWork(post: Post, root: string, session: () => string, 
       const id = 'sessionId' in fields && typeof fields.sessionId === 'string' ? fields.sessionId : '';
       const requestId = 'requestId' in fields && typeof fields.requestId === 'string' ? fields.requestId : '';
       if (!('root' in fields) || fields.root !== root || !liveSessions().includes(id)) {
-        const error = ko ? '작업 계획의 대화나 작업 영역이 바뀌었어요.' : 'The plan conversation or workspace changed.';
+        const error = ko ? '워크플로의 대화나 작업 영역이 바뀌었어요.' : 'The workflow conversation or workspace changed.';
         if (type === 'workspace/agentPlanPage') post('workspace/agentPlanPageResult', { requestId, ok: false, error, page: 0, size: 20, total: 0, completedCount: 0, phases: [], rows: [] });
         else post('workspace/agentPlanResult', { requestId, ok: false, error });
         return true;
       }
     }
     switch (type) {
-      case 'workspace/review': {
-        const command = payload as UiToHost['workspace/review'];
-        if (command.action === 'editorChanges') { window.setTimeout(() => post('workspace/editorChanges', { requestId: command.requestId ?? '', action: 'editorChanges', ok: true, files: editorFiles }), 150); return true; }
-        if (command.action === 'fromEditor') {
-          if (review && !['done', 'empty', 'discarded', 'cancelled'].includes(review.status)) { post('workspace/editorChanges', { requestId: command.requestId ?? '', action: 'fromEditor', ok: false, error: ko ? '검토 중인 제안이 있어요.' : 'A proposal is already awaiting review.' }); return true; }
-          review = { id: 'editor-' + (++revision), revision, status: 'ready', origin: 'editor', message: '', canApply: true, nativeDiffAvailable: true, diagnostics: [], outcomes: [],
-            files: (command.paths ?? []).map(path => ({ path, coarse: false, hunks: [{ id: 0, oldLine: 12, newLine: 12, before: '        return items.Count;\n', after: '        return items.Count(i => i.IsActive);\n', selected: true }, { id: 1, oldLine: 40, newLine: 40, before: '', after: '        // TODO: cache\n', selected: true }] })) };
-          // The host publishes the staged proposal first and answers the request after it.
-          postReview(); window.setTimeout(() => post('workspace/editorChanges', { requestId: command.requestId ?? '', action: 'fromEditor', ok: true }), 120); return true;
-        }
-        if (!review) return true;
-        if (command.action === 'select') { review = { ...review, files: review.files.map(f => f.path === command.path ? { ...f, hunks: f.hunks.map(h => ({ ...h, selected: (command.selected ?? []).includes(h.id) })) } : f) }; bump(); }
-        else if (command.action === 'amend') { review = { ...review, files: review.files.map(f => f.path === command.path ? { ...f, hunks: f.hunks.map(h => h.id === command.hunkId ? { ...h, after: command.after ?? h.after } : h) } : f) }; bump(); }
-        else if (command.action === 'validate') { review = { ...review, status: 'ready', diagnostics: [{ message: ko ? '컴파일 검사 통과' : 'Compilation passed', isError: false }] }; bump(); }
-        else if (command.action === 'apply') {
-          const applied = review.files.filter(f => f.hunks.some(h => h.selected));
-          history = [{ id: `h-new-${revision}`, createdUtc: new Date().toISOString(), state: 'applied', files: applied.map(f => f.path) }, ...history];
-          review = { ...review, status: 'done', outcomes: applied.map(f => ({ path: f.path, state: 'applied' })) }; bump(); postHistory();
-        } else if (command.action === 'discard') { review = { ...review, status: 'discarded' }; bump(); }
-        window.setTimeout(postReview, 120); return true;
-      }
-      case 'workspace/history': {
-        const command = payload as UiToHost['workspace/history'];
-        if (command.action === 'refresh') historyView = { page: Math.max(0, command.page ?? historyView.page), size: Math.min(100, Math.max(1, command.size ?? historyView.size)), query: (command.query ?? '').trim() };
-        if (command.action === 'delete') { const ids = command.ids ?? (command.id ? [command.id] : []); history = history.filter(entry => !ids.includes(entry.id)); post('workspace/historyReply', { requestId: command.requestId, root, ok: true, deleted: ids.length }); }
-        else if (command.action === 'restore') post('workspace/historyReply', { requestId: command.requestId, root, ok: false, error: ko ? '미리보기에서는 되돌릴 수 없어요.' : 'Restoring needs the real host.' });
-        window.setTimeout(postHistory, 80); return true;
-      }
       case 'workspace/isolation': {
         const command = payload as UiToHost['workspace/isolation'];
         if (command.action === 'apply') isolation = isolation.map(item => item.id === command.id ? { ...item, status: 'applied' } : item);
@@ -142,14 +81,6 @@ export function createMockWork(post: Post, root: string, session: () => string, 
         const command = payload as UiToHost['workspace/problems'];
         if (command.action === 'dismiss') problems = problems.filter(item => item.id !== command.id);
         post('workspace/problemsReply', { requestId: command.requestId, ok: true }); postProblems(); return true;
-      }
-      case 'workspace/composer': {
-        const command = payload as UiToHost['workspace/composer'];
-        if (command.action === 'save' || command.action === 'start') workflow = { ...workflow, sessionId: session(), id: workflow.id || 'wf-new', revision: workflow.revision + 1, phase: command.action === 'start' ? 'discovery' : 'planning', task: command.task ?? workflow.task, steps: command.steps ?? workflow.steps };
-        else if (command.action === 'pause') workflow = { ...workflow, revision: workflow.revision + 1, paused: true };
-        else if (command.action === 'resume') workflow = { ...workflow, sessionId: session(), revision: workflow.revision + 1, paused: false };
-        else if (command.action === 'cancel') workflow = { ...workflow, revision: workflow.revision + 1, phase: 'cancelled' };
-        window.setTimeout(() => postWorkflow(command.requestId), 100); return true;
       }
       case 'workspace/agentPlanPage': {
         const command = payload as UiToHost['workspace/agentPlanPage']; const q = (command.query ?? '').toLowerCase();
@@ -167,7 +98,7 @@ export function createMockWork(post: Post, root: string, session: () => string, 
         const model = planFor(command.sessionId);
         const { phases: plan, revision: planRevision } = model;
         const fail = (error: string) => window.setTimeout(() => post('workspace/agentPlanResult', { requestId: command.requestId, ok: false, error }), 80);
-        if (command.revision !== 'r' + planRevision) { fail(ko ? '그 사이 계획이 바뀌었어요.' : 'The plan changed meanwhile.'); return true; }
+        if (command.revision !== 'r' + planRevision) { fail(ko ? '그 사이 워크플로가 바뀌었어요.' : 'The workflow changed meanwhile.'); return true; }
         const next = plan.map(phase => ({ name: phase.name, tasks: phase.tasks.map(task => ({ ...task })) }));
         if (command.op === 'addTask') next[command.phase]?.tasks.push({ content: command.content, status: command.status ?? 'pending' });
         else if (command.op === 'updateTask') { const task = next[command.phase]?.tasks[command.task]; if (task) { if (command.content !== undefined) task.content = command.content; if (command.status) task.status = command.status; } }
@@ -181,7 +112,7 @@ export function createMockWork(post: Post, root: string, session: () => string, 
         }
         else if (command.op === 'moveTask') {
           const from = next[command.phase]; const into = next[command.toPhase]; const task = from?.tasks[command.task];
-          if (!from || !into || !task) { fail(ko ? '계획에 없는 단계나 작업이에요.' : 'That phase or task is not in the plan.'); return true; }
+          if (!from || !into || !task) { fail(ko ? '워크플로에 없는 단계나 작업이에요.' : 'That phase or task is not in the workflow.'); return true; }
           from.tasks.splice(command.task, 1); into.tasks.splice(command.toTask, 0, task);
           if (!from.tasks.length) next.splice(next.indexOf(from), 1);
         }
@@ -205,7 +136,7 @@ export function createMockWork(post: Post, root: string, session: () => string, 
         const command = payload as Record<string, unknown>;
         const model = planFor(String(command.sessionId));
         if (command.action !== 'stop' && command.action !== 'continue' && (command.action !== 'run' || typeof command.task !== 'string' || !command.task.trim())) {
-          post('workspace/agentPlanResult', { requestId: String(command.requestId), ok: false, error: 'Invalid plan action.' }); return true;
+          post('workspace/agentPlanResult', { requestId: String(command.requestId), ok: false, error: ko ? '워크플로 작업이 올바르지 않아요.' : 'Invalid workflow action.' }); return true;
         }
         model.running = command.action !== 'stop';
         onPlanChanged();
@@ -217,7 +148,7 @@ export function createMockWork(post: Post, root: string, session: () => string, 
   }
   function snapshot(): void {
     if (!enabled) return;
-    postReview(); postIsolation(); postHistory(); postProblems(); postWorkflow();
+    postIsolation(); postProblems();
   }
   return { enabled, handle, snapshot, sessionInfo: planInfo, isPlanRunning: (id: string) => planFor(id).running };
 }

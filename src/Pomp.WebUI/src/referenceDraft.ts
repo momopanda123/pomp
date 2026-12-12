@@ -1,9 +1,9 @@
-import { encodeCodeReference, splitCodeReferences, type CodeReference } from './codeReferences';
-import { encodeInlineFile, splitInlineFiles, type InlineFile } from './inlineFileReferences';
+import { encodeCodeReference, type CodeReference } from './codeReferences';
+import { encodeInlineFile, mentionText, splitUserReferences, validInlineFile, type InlineFile, type PartnerMention } from './inlineFileReferences';
 
 export interface SelectionRange { start: number; end: number }
 // `mention`: a file chosen from the `@` list. It is the same chip, but it is sent as that `@` token, which the engine reads itself.
-type ReferenceSpan = SelectionRange & ({ reference: CodeReference } | { file: InlineFile; mention?: string } |
+type ReferenceSpan = SelectionRange & ({ reference: CodeReference } | { file: InlineFile; mention?: string } | { partner: PartnerMention } |
   { pasteId: string; original: ReferenceDraft; files?: readonly InlineFile[] });
 export interface ReferenceDraft { text: string; references?: readonly ReferenceSpan[] }
 /** `fragment`: text with its own references, inserted as it is (a message copied from the chat). */
@@ -16,11 +16,24 @@ function label(ref: CodeReference): string {
 }
 
 // Draft offsets are UTF-16 offsets. One object replacement character is one editable atom;
-// its file/span metadata, never the character or display name, determines what is sent.
-const FILE_ATOM = '\uFFFC';
+// its span metadata, never the character or display name, determines what is sent.
+const ATOM = '\uFFFC';
 
-export function hasFileChips(draft: ReferenceDraft): boolean {
-  return draft.references?.some(span => 'file' in span || 'pasteId' in span) ?? false;
+/** Both the native insert button and clipboard paste use exactly the visible absolute paths. */
+export function pathReferences(paths: string[]): PendingReference | undefined {
+  if (!Array.isArray(paths) || !paths.length) return undefined;
+  const references: ReferenceSpan[] = [];
+  for (const path of paths) {
+    const file = { path, fullPath: path };
+    if (!validInlineFile(file) || !/^(?:[a-z]:[\\/]|\\\\)/iu.test(path)) return undefined;
+    const start = references.length;
+    references.push({ start, end: start + 1, file });
+  }
+  return { fragment: { text: ATOM.repeat(references.length), references } };
+}
+
+export function hasInlineChips(draft: ReferenceDraft): boolean {
+  return draft.references?.some(span => !('reference' in span)) ?? false;
 }
 
 function replace(draft: ReferenceDraft, text: string, start: number, end: number, inserted: ReferenceSpan[] = []): ReferenceDraft {
@@ -77,7 +90,7 @@ export function insertReferences(draft: ReferenceDraft, range: SelectionRange, r
         // Replacing an unresolved paste cancels it; a late reply must not resurrect its marker.
         original = removeDraftRanges(original, original.references?.filter(span => 'pasteId' in span) ?? []);
       }
-      insert += FILE_ATOM;
+      insert += ATOM;
       spans.push({ ...reference, original, start, end: start + 1 });
       continue;
     }
@@ -92,10 +105,11 @@ export function insertReferences(draft: ReferenceDraft, range: SelectionRange, r
   return replace(draft, draft.text.slice(0, range.start) + insert + draft.text.slice(range.end), range.start, range.end, spans);
 }
 
-/** One file chip in place of `range` (the `@query` the file was chosen for), followed by the plain text `after`. */
-export function insertMention(draft: ReferenceDraft, range: SelectionRange, file: InlineFile, mention: string, after = ''): ReferenceDraft {
-  const text = draft.text.slice(0, range.start) + FILE_ATOM + after + draft.text.slice(range.end);
-  return replace(draft, text, range.start, range.end, [{ start: range.start, end: range.start + 1, file, mention }]);
+/** Every selection in the @ list replaces only its query with one editable atom. */
+export function insertMention(draft: ReferenceDraft, range: SelectionRange, chip: { file: InlineFile; mention: string } | { partner: PartnerMention }): ReferenceDraft {
+  const after = draft.text.startsWith(' ', range.end) ? '' : ' ';
+  const text = draft.text.slice(0, range.start) + ATOM + after + draft.text.slice(range.end);
+  return replace(draft, text, range.start, range.end, [{ start: range.start, end: range.start + 1, ...chip }]);
 }
 
 export function resolveFilePaste(draft: ReferenceDraft, span: Extract<ReferenceSpan, { pasteId: string }> & { files: readonly InlineFile[] }): ReferenceDraft {
@@ -103,7 +117,7 @@ export function resolveFilePaste(draft: ReferenceDraft, span: Extract<ReferenceS
   const spans: ReferenceSpan[] = [];
   for (const file of span.files) {
     const start = span.start + insert.length;
-    insert += FILE_ATOM;
+    insert += ATOM;
     spans.push({ start, end: span.start + insert.length, file });
   }
   if (!span.files.length) {
@@ -118,7 +132,8 @@ export function expandReferenceDraft(draft: ReferenceDraft): string {
   const parts: string[] = [];
   let end = 0;
   for (const span of draft.references) {
-    parts.push(draft.text.slice(end, span.start), 'file' in span ? span.mention ?? encodeInlineFile(span.file) : 'reference' in span ? encodeCodeReference(span.reference) : '');
+    parts.push(draft.text.slice(end, span.start), 'partner' in span ? mentionText(span.partner)
+      : 'file' in span ? span.mention ?? encodeInlineFile(span.file) : 'reference' in span ? encodeCodeReference(span.reference) : '');
     end = span.end;
   }
   parts.push(draft.text.slice(end));
@@ -129,21 +144,15 @@ export function expandReferenceDraft(draft: ReferenceDraft): string {
 export function restoreReferenceDraft(wire: string, preceding?: ReferenceDraft): ReferenceDraft {
   let text = preceding?.text ? preceding.text + '\n\n' : '';
   const references = preceding?.references?.slice() ?? [];
-  for (const part of splitCodeReferences(wire)) {
-    if (typeof part === 'string') {
-      for (const item of splitInlineFiles(part)) {
-        if (typeof item === 'string') text += item;
-        else {
-          const start = text.length;
-          text += FILE_ATOM;
-          references.push({ start, end: text.length, file: item });
-        }
-      }
-    }
-    else {
-      const start = text.length;
+  for (const part of splitUserReferences(wire)) {
+    if (typeof part === 'string') { text += part; continue; }
+    const start = text.length;
+    if ('startLine' in part) {
       text += label(part);
       references.push({ start, end: text.length, reference: part });
+    } else {
+      text += ATOM;
+      references.push({ start, end: text.length, ...('kind' in part ? { partner: part } : { file: part }) });
     }
   }
   return { text, references: references.length ? references : undefined };

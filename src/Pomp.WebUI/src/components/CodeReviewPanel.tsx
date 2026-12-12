@@ -1,7 +1,8 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { roleTitle } from '../bundledDescriptions';
 import { useT, type Translate } from '../i18n';
-import { MAIN_ROLE, MainRoleContext, RolesContext, effectiveRoles } from '../teamsCache';
+import { MAIN_ROLE } from '../agentRoster';
+import { useRoster } from '../teamsCache';
 import { Avatar } from './AgentsTables';
 import { newId } from '../format';
 import type { SendResult } from '../limits';
@@ -40,12 +41,13 @@ export function ProblemsPanel({ locale, inert, connected = true, onSolve }: {
 }) {
   const state = useWorkState('problems'); const t = useT();
   // An agent finding shows the agent that reported it with its picture: the chat's POMP, or the member's role as the Agents tab has it.
-  const roles = effectiveRoles(useContext(RolesContext)); const main = useContext(MainRoleContext);
+  const roster = useRoster();
+  const { roles, source } = roster;
   const reporterOf = (item: WorkspaceProblem) => {
     const name = item.reporter && item.reporter !== MAIN_ROLE.name ? item.reporter : undefined;
-    const role = name ? roles.find(candidate => candidate.name === name) : undefined;
+    const role = name ? roster.role(name) : undefined;
     return name ? { name, title: role ? roleTitle(role, t, name) : name, look: role?.avatar, scope: role?.scope }
-      : { name: MAIN_ROLE.name, title: MAIN_ROLE.title, look: main?.avatar, scope: MAIN_ROLE.scope };
+      : { name: MAIN_ROLE.name, title: MAIN_ROLE.title, look: source?.main?.avatar, scope: MAIN_ROLE.scope };
   };
   // A member's finding needs the roles; when the page has none yet, they are asked for once.
   const namesMember = state.items.some(item => item.source === 'agent' && !!item.reporter && item.reporter !== 'main');
@@ -129,7 +131,7 @@ export function ProblemsPanel({ locale, inert, connected = true, onSolve }: {
             : <Cell title={t(`problems.${kind}`)} className={`ui-status-icon ${kind === 'error' ? 'ui-err' : 'ui-warn'}`}>
               <Icon name={kind === 'error' ? 'error' : 'warning'} size={14} /></Cell>}
           {reporter ? <Cell title={reporter.title}>{revealControls(reporter.title)}</Cell> : <Cell className="ui-mono">{revealControls(item.code)}</Cell>}
-          <Cell title={item.message}><button type="button" className="review-file-toggle problem-toggle" aria-expanded={shown} data-testid={`problem-toggle-${item.id}`} onClick={() => toggleOpen(item.id)}>
+          <Cell title={item.message}><button type="button" className="work-row-toggle problem-toggle" aria-expanded={shown} data-testid={`problem-toggle-${item.id}`} onClick={() => toggleOpen(item.id)}>
             <Icon name={shown ? 'chevronDown' : 'chevron'} size={12} /><span>{revealControls(item.message)}</span></button>
             <span className="ui-sub ui-mono problem-path">{revealControls(problemPath(state.root, item.path))}:{item.line}</span></Cell>
           <span role="cell" className="ui-cell ui-actions" aria-busy={pending === item.id || undefined}>

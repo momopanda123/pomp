@@ -1,6 +1,13 @@
 import { splitCodeReferences, type CodeReference } from './codeReferences';
 
 export interface InlineFile { path: string; fullPath: string }
+/** A named reference in the user's sentence, never a delivery instruction. */
+export interface PartnerMention { kind: 'agent' | 'team'; id: string }
+
+export function mentionText({ kind, id }: PartnerMention): string {
+  // Keep the stable roster ID, not a possibly localized or ambiguous display name.
+  return `@[${kind}:${id}]`;
+}
 
 export function referenceBasename(path: string): string {
   return path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1) || path;
@@ -47,11 +54,25 @@ export function splitInlineFiles(text: string): (string | InlineFile)[] {
   return parts;
 }
 
-/** A snapshot is opaque, even if its selected source code contains the syntax of a file reference. */
-export function splitUserReferences(text: string): (string | CodeReference | InlineFile)[] {
-  const parts = splitCodeReferences(text);
-  if (!text.includes(open)) return parts;
-  return parts.flatMap<string | CodeReference | InlineFile>(part => typeof part === 'string' ? splitInlineFiles(part) : [part]);
+/** Only explicit tags carry identity. A file named @developer, an email, and code/file payloads stay untouched. */
+export function splitUserReferences(text: string): (string | CodeReference | InlineFile | PartnerMention)[] {
+  const code = splitCodeReferences(text);
+  const parts = text.includes(open)
+    ? code.flatMap<string | CodeReference | InlineFile>(part => typeof part === 'string' ? splitInlineFiles(part) : [part])
+    : code;
+  if (!text.includes('@[')) return parts;
+  const result: (string | CodeReference | InlineFile | PartnerMention)[] = [];
+  for (const part of parts) {
+    if (typeof part !== 'string') { result.push(part); continue; }
+    let at = 0;
+    for (const match of part.matchAll(/@\[(agent|team):([a-z0-9-]{2,40})\]/gu)) {
+      if (at < match.index) result.push(part.slice(at, match.index));
+      result.push({ kind: match[1] === 'team' ? 'team' : 'agent', id: match[2]! });
+      at = match.index + match[0].length;
+    }
+    if (!at || at < part.length) result.push(part.slice(at));
+  }
+  return result;
 }
 
 /** The host can clip a display-only title or preview in the middle of an encoded file. Never guess its missing path. */

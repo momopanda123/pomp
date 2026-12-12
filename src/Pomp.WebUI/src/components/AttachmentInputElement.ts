@@ -1,4 +1,4 @@
-import { referenceBasename, validInlineFile, type InlineFile } from '../inlineFileReferences';
+import { referenceBasename, validInlineFile, type InlineFile, type PartnerMention } from '../inlineFileReferences';
 import { localeFromHost, makeTranslate } from '../i18n';
 import { resolveFilePaste, type ReferenceDraft, type SelectionRange } from '../referenceDraft';
 import { plainControls } from './RevealControls';
@@ -109,6 +109,7 @@ class EditorText {
 
 function sameAttachment(a: Attachment, b: Attachment): boolean {
   return 'file' in a ? 'file' in b && a.file.path === b.file.path && a.file.fullPath === b.file.fullPath && a.mention === b.mention
+    : 'partner' in a ? 'partner' in b && a.partner.kind === b.partner.kind && a.partner.id === b.partner.id
     : 'pasteId' in b && a.pasteId === b.pasteId;
 }
 
@@ -309,7 +310,7 @@ export class AttachmentInputElement extends BrowserElement {
       if (i < start) continue;
       if (i >= end) break;
       const span = this.attachments.get(element.dataset.attachmentKey!);
-      chunks.push(value.slice(at, i), span && 'file' in span ? span.mention ?? span.file.path : ''); at = i + 1;
+      chunks.push(value.slice(at, i), span && 'partner' in span ? `@${span.partner.id}` : span && 'file' in span ? span.mention ?? span.file.path : ''); at = i + 1;
     }
     chunks.push(value.slice(at, end));
     event.preventDefault(); event.clipboardData.setData('text/plain', chunks.join(''));
@@ -362,27 +363,46 @@ export class AttachmentInputElement extends BrowserElement {
 
   private makeChip(span: Attachment, node = this.ownerDocument.createElement('span')): HTMLElement {
     const doc = this.ownerDocument;
-    node.className = 'draft-file-chip'; node.contentEditable = 'false'; node.dataset.testid = 'draft-file-chip';
-    const identity = 'file' in span ? span.file : span.original;
+    node.contentEditable = 'false';
+    node.dataset.testid = 'partner' in span ? 'draft-mention-chip' : 'draft-file-chip';
+    node.className = `draft-chip ${node.dataset.testid}`;
+    const identity = 'file' in span ? span.file : 'partner' in span ? span.partner : span.original;
     const key = this.keys.get(identity) ?? String(this.attachments.size + 1);
     this.keys.set(identity, key);
     node.dataset.attachmentKey = key; this.attachments.set(key, span);
     const t = translations[localeFromHost(doc.documentElement.lang)];
+    const remove = doc.createElement('button'); remove.type = 'button'; remove.textContent = '×';
+    remove.disabled = this.disabled || this.readOnly;
+    if ('partner' in span) {
+      node.title = `@${span.partner.id}`;
+      remove.setAttribute('aria-label', t('composer.removeMention', { name: node.title }));
+      const label = doc.createElement('span'); label.className = 'partner-mention-label';
+      node.replaceChildren(label, remove);
+      return node;
+    }
     // A symbol chosen from the `@` list names its line (`@path#L12`): the chip says so too.
     const line = 'file' in span ? /#L(\d+)$/u.exec(span.mention ?? '')?.[1] : undefined;
     const name = 'file' in span ? plainControls(referenceBasename(span.file.path)) + (line ? `:${line}` : '') : t('composer.filesLoading');
     node.title = 'file' in span ? plainControls(span.file.fullPath) : name;
     const label = doc.createElement('span'); label.className = 'editor-context-name'; label.textContent = name;
-    const remove = doc.createElement('button'); remove.type = 'button'; remove.textContent = '×';
     remove.setAttribute('aria-label', t('composer.removeFile', { name }));
-    remove.disabled = this.disabled || this.readOnly;
     node.replaceChildren(icon(doc, /\.(?:avif|bmp|gif|heic|ico|jpe?g|png|svg|tiff?|webp)$/iu.test(name)), label, remove);
     return node;
   }
 
   static get observedAttributes(): string[] { return ['aria-readonly', 'aria-disabled']; }
   attributeChangedCallback() {
-    for (const button of this.querySelectorAll<HTMLButtonElement>('.draft-file-chip > button')) button.disabled = this.disabled || this.readOnly;
+    for (const button of this.querySelectorAll<HTMLButtonElement>('.draft-chip > button')) button.disabled = this.disabled || this.readOnly;
+  }
+
+  /** The browser owns the atomic wrapper and its undo history. React owns only the avatar and title inside. */
+  mentionSlots(): { node: Element; partner: PartnerMention }[] {
+    const slots: { node: Element; partner: PartnerMention }[] = [];
+    for (const { element } of this.index.chips) {
+      const span = this.attachments.get(element.dataset.attachmentKey!);
+      if (span && 'partner' in span) slots.push({ node: element.firstElementChild!, partner: span.partner });
+    }
+    return slots;
   }
 
   /** Keep the reducer's code spans; DOM atoms, not identical marker characters, identify files.
