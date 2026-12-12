@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { readFileSync, statSync } from 'node:fs';
-import { changesProjectFiles, EDIT_PLAN_TOOL, WORKFLOW_EDIT_PLAN_REASON } from '../lib/tool-targets.ts';
-import { pick, workflowScope } from '../lib/vs-state.ts';
+import { changesProjectFiles, EDIT_PLAN_TOOL } from '../lib/tool-targets.ts';
+import { pick } from '../lib/vs-state.ts';
 
 // Tool use is not a Q&A topic: the enabled tools and the permission mode decide it, and the host asks when an approval is due.
 const toolUse = 'Never ask whether to use a tool, run a command or control the screen, neither through ask nor as a question in the reply: the enabled tools and the permission mode already decide that. Call the tool when the step serves the request; the host asks the user when an approval is required.';
@@ -14,15 +14,9 @@ const interactive = `Q&A is ON. It covers how to change code, not tool use. Befo
 const textOnly = `Interactive questions are off. If the task itself is ambiguous, ask in ordinary chat text and end the turn; do not choose for the user. ${toolUse}`;
 const needsPlan = `Before changing files, call ${EDIT_PLAN_TOOL} alone with concrete implementation plans and wait for the user's choice. Do not change files via shell, scripts, eval or delegation instead.`;
 const stopped = 'No edit plan was selected. Do not ask again or change files, including via shell, scripts, eval or delegation.';
-const clarification = `Call ask only when the task itself is ambiguous, and wait for the answer. ${toolUse}`;
 // The card's free-text row: how often an empty or cancelled text returns to the plans, and how much typed text is kept.
 const OWN_PLAN_ROUNDS = 8;
 const OWN_PLAN_CHARS = 2000;
-
-function workflowOwnsEdits(ctx: ExtensionContext, event?: object): boolean {
-  const scope = workflowScope(ctx.cwd, process.env, event);
-  return scope === 'active' || scope === 'paused';
-}
 
 // The host atomically replaces this file. A round trip OFF → ON, even between tool calls,
 // must not make an old selection (or an outstanding card) effective again.
@@ -68,15 +62,13 @@ export default function questions(pi: ExtensionAPI): void {
     if (ctx.agent?.kind === 'sub') childTurn = mainTurn;
     else if (!mainTurn) reset(ctx);
     const on = refresh(current(ctx));
-    const workflow = on && workflowOwnsEdits(ctx);
     // Standalone policy and restricted native agent roles do not run the POMP tool picker.
-    if (on && !workflow && typeof pi.getActiveTools === 'function' && typeof pi.setActiveTools === 'function') {
+    if (on && typeof pi.getActiveTools === 'function' && typeof pi.setActiveTools === 'function') {
       const active = pi.getActiveTools();
       if (!active.includes(EDIT_PLAN_TOOL) && active.some(name => changesProjectFiles(name)) && pi.getAllTools().some(t => t.name === EDIT_PLAN_TOOL))
         await pi.setActiveTools([...active, EDIT_PLAN_TOOL]);
     }
-    const guidance = !on ? textOnly : workflow ? clarification : interactive;
-    return { systemPrompt: [...event.systemPrompt.filter(part => part !== interactive && part !== clarification && part !== textOnly), guidance] };
+    return { systemPrompt: [...event.systemPrompt.filter(part => part !== interactive && part !== textOnly), on ? interactive : textOnly] };
   });
   pi.on('message_start', ({ message }, ctx) => {
     if (ctx.agent?.kind === 'sub') return;
@@ -99,7 +91,6 @@ export default function questions(pi: ExtensionAPI): void {
       return;
     }
     if (name === 'ask') return;
-    if (workflowOwnsEdits(ctx, event)) return name === EDIT_PLAN_TOOL ? { block: true, reason: WORKFLOW_EDIT_PLAN_REASON } : undefined;
     if (name === EDIT_PLAN_TOOL) return turn?.stopped ? { block: true, reason: stopped } : undefined;
     if (turn?.selected && turn.selected.batch !== batch) return;
     return { block: true, reason: turn?.stopped ? stopped : needsPlan };
@@ -117,7 +108,6 @@ export default function questions(pi: ExtensionAPI): void {
       const turn = current(ctx);
       const stamp = refresh(turn);
       if (!stamp) return result(textOnly);
-      if (workflowOwnsEdits(ctx)) return result(WORKFLOW_EDIT_PLAN_REASON);
       if (!turn?.ui || turn.stopped || signal?.aborted) return result(stopped);
       if (turn.pending) return result('An edit plan card is already waiting for the user.');
       if (turn.selected) return result(`Use the plan already selected: ${turn.selected.plan}`);
@@ -136,10 +126,9 @@ export default function questions(pi: ExtensionAPI): void {
       turn.pending = controller;
       const abort = () => controller.abort();
       signal?.addEventListener('abort', abort, { once: true });
-      // Why an answered card can no longer decide: the turn or the preference moved on, or a workflow took over the edits.
       const superseded = () => current(ctx) !== turn || refresh(turn) !== stamp
         ? 'The turn or Q&A preference changed; this card cannot authorize edits.'
-        : workflowOwnsEdits(ctx) ? WORKFLOW_EDIT_PLAN_REASON : undefined;
+        : undefined;
       try {
         // The free-text row opens a text card; leaving that empty or cancelling it returns to the plans.
         for (let round = 0; round < OWN_PLAN_ROUNDS; round++) {

@@ -82,20 +82,34 @@ namespace Pomp.Features
             try
             {
                 var workspace = await environment.GetWorkspaceRootAsync(linked.Token).ConfigureAwait(false);
-                lock (gate) { status = "reviewing"; message = "Reading syntax and existing IDE diagnostics; no build is started."; }
+                lock (gate) { status = "reviewing"; message = PompLanguage.Pick("Roslyn 구문, C/C++ 소스와 기존 VS 오류 목록을 읽고 있어요. 빌드하지 않아요.", "Reading Roslyn syntax, C/C++ sources and the existing VS Error List. No build is started."); }
                 Publish();
                 var result = await source.ReviewAsync(workspace, path, linked.Token).ConfigureAwait(false);
                 if (!string.Equals(workspace, await environment.GetWorkspaceRootAsync(linked.Token).ConfigureAwait(false), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException(PompLanguage.Pick("검토 중 작업 영역 변경", "Workspace changed during review"));
                 lock (gate)
                 {
-                    root = workspace; id = Guid.NewGuid().ToString("N"); status = "ready"; findings = result.Findings.Where(f => !string.IsNullOrWhiteSpace(f.Message) || !string.IsNullOrWhiteSpace(f.Code)).Take(200).ToList(); notices = result.Notices.Take(20).ToArray(); message = "Review results are available. Agent findings need independent confirmation.";
+                    root = workspace; id = Guid.NewGuid().ToString("N"); status = "ready"; findings = result.Findings.Where(f => !string.IsNullOrWhiteSpace(f.Message) || !string.IsNullOrWhiteSpace(f.Code)).Take(200).ToList(); notices = result.Notices.Take(20).ToArray();
+                    message = PompLanguage.Pick("VS 오류 목록은 필터링됐거나 오래된 정보일 수 있어요. 진단이 없어도 코드가 올바르다는 뜻은 아니에요.", "The VS Error List may be filtered or stale. Zero diagnostics does not establish correctness.");
                 }
                 Publish(); Save();
-                var state = View(); state.Remove("history"); state.Remove("prior"); state.Remove("viewedId");
+                var state = View();
+                if (result.CppSourceHashes is { Count: > 0 } hashes)
+                    state["cppSources"] = new JArray(hashes.Select(pair => new JObject { ["path"] = pair.Key, ["sourceHash"] = pair.Value }));
                 var shown = (JArray)state["findings"]!;
-                while (state.ToString().Length > 100000 && shown.Count > 0) shown.Last!.Remove();
-                state["resultLimited"] = shown.Count < result.Findings.Count;
-                return HostToolResult.Text(state.ToString(), state);
+                state["resultLimited"] = result.Limited || shown.Count < result.Findings.Count;
+                var output = state.ToString(Formatting.None);
+                if (output.Length > 100000)
+                {
+                    var length = output.Length;
+                    while (length > 100000 && shown.Last is JToken last)
+                    {
+                        length -= last.ToString(Formatting.None).Length + (shown.Count > 1 ? 1 : 0);
+                        last.Remove();
+                    }
+                    state["resultLimited"] = true;
+                    output = state.ToString(Formatting.None);
+                }
+                return HostToolResult.Text(output, state);
             }
             catch (OperationCanceledException) { lock (gate) { status = "cancelled"; message = "Review cancelled or timed out; previous results are not a new successful review."; } Publish(); return HostToolResult.Error(message); }
             catch (Exception ex) { lock (gate) { status = "failed"; message = ex.Message; } Publish(); return HostToolResult.Error(ex.Message); }
@@ -144,7 +158,7 @@ namespace Pomp.Features
                 var file = SnapshotPath(workspace);
                 if (!File.Exists(file)) return;
                 var data = await Task.Run(() => {
-                    CheckpointStore.CheckDirectPath(file);
+                    ProjectData.CheckDirectPath(file);
                     if (new FileInfo(file).Length > 2 * 1024 * 1024) throw new InvalidOperationException(PompLanguage.Pick("저장된 검토가 너무 커요.", "Saved review is too large."));
                     using var stream = File.OpenRead(file);
                     using var reader = new Newtonsoft.Json.JsonTextReader(new StreamReader(stream)) { MaxDepth = 12 };
@@ -181,7 +195,7 @@ namespace Pomp.Features
 
         private void Save()
         {
-            try { var file = SnapshotPath(root); CheckpointStore.CheckDirectPath(file); var state = View(); state.Remove("prior"); AtomicFile.WriteAllText(file, state.ToString()); }
+            try { var file = SnapshotPath(root); ProjectData.CheckDirectPath(file); var state = View(); state.Remove("prior"); AtomicFile.WriteAllText(file, state.ToString()); }
             catch (Exception ex) { lock (gate) message = PompLanguage.Pick("검토 저장 실패 · ", "Review save failed · ") + ex.Message; Publish(); }
         }
         public void Dispose() { lifetime.Cancel(); }
@@ -192,7 +206,7 @@ namespace Pomp.Features
             {
                 this.owner = owner; this.report = report;
                 Definition = new HostToolDefinition { Name = report ? "report_review_findings" : "review_source", Label = report ? "Report code-review findings" : "Review source diagnostics",
-                    Description = report ? "Add agent hypotheses to the current review with exact read_buffer sourceHash, line and quoted evidence. Evidence is checked against live source; a matching quote does not prove the bug. No file edits. Fixes must use the normal reviewed edit workflow." : "Review loaded source syntax plus existing IDE Error List diagnostics, optionally limited to a path. Read-only: no build or explicit analyzer/generator execution. Returns reviewId and severity/path/line findings; IDE diagnostics may be stale and zero findings is not a correctness guarantee.",
+                    Description = report ? "Add agent hypotheses to the current review with the read_buffer contentHash as sourceHash, line and quoted evidence. Evidence is checked against live source; a matching quote does not prove the bug. No file edits." : "Read-only review of one file or the workspace. Checks syntax of loaded Roslyn documents. For C/C++ sources and headers, returns live source hashes (cppSources) and existing VS Error List diagnostics, not a fresh syntax check. No build or analyzer/generator run. Inspect notices and read_buffer even when there are no findings: IDE diagnostics may be filtered or stale. Use the returned id as reviewId.",
                     Parameters = report ? JObject.Parse("{\"type\":\"object\",\"properties\":{\"reviewId\":{\"type\":\"string\"},\"findings\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"sourceHash\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"},\"evidence\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"severity\":{\"type\":\"string\",\"enum\":[\"error\",\"warning\",\"suggestion\"]}},\"required\":[\"path\",\"sourceHash\",\"line\",\"evidence\",\"message\"]}}},\"required\":[\"reviewId\",\"findings\"],\"additionalProperties\":false}") : JObject.Parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"additionalProperties\":false}") };
             }
             public HostToolDefinition Definition { get; }

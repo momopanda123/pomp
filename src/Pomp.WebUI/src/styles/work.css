@@ -45,15 +45,9 @@ button.view-section-toggle { display: flex; align-items: center; gap: 6px; width
 .view-section-body :is(button, input, select, textarea) { min-width: 0; max-width: 100%; }
 .view-section-body :is(button, select) { white-space: normal; overflow-wrap: anywhere; }
 .view-section-body :is(input:not([type='checkbox']):not([type='radio']), select, textarea) { box-sizing: border-box; }
-.view-section-body .review-actions { gap: 6px; }
-.view-section-body .review-actions > :is(input:not([type='checkbox']), select) { flex: 1 1 8em; width: 100%; }
-.view-section-body .review-actions > label { flex: 1 1 100%; }
-.composer-auto-budget { display: flex; flex-direction: column; gap: 3px; color: var(--pomp-muted-fg); font-size: 0.9em; }
-.view-section-body :is(pre, .terminal-command, .review-diagnostics, .code-review-findings) { min-width: 0; max-width: 100%; }
+.view-section-body :is(pre, .terminal-command, .code-review-findings) { min-width: 0; max-width: 100%; }
 .view-section-body pre { padding: 8px; border-radius: var(--pomp-radius); background: var(--pomp-code-bg); color: var(--pomp-fg);
   white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; tab-size: 4; }
-.view-section-body .review-before { background: var(--pomp-diff-del-bg); }
-.view-section-body .review-after { background: var(--pomp-diff-add-bg); }
 .work-empty, .section-note { color: var(--pomp-muted-fg); }
 .section-note { font-size: .9em; margin: 0 0 6px; }
 .view-section-body > .view-section { margin-top: 8px; }
@@ -66,7 +60,7 @@ button.view-section-toggle { display: flex; align-items: center; gap: 6px; width
 .work-terminal-screen .xterm { height: 100%; }
 .work-terminal-screen .xterm-viewport { max-width: 100%; }
 .view-section-body :is(button, input, select, textarea, [tabindex]) { scroll-margin-top: var(--pomp-section-sticky-height, var(--pomp-section-header-height)); }
-@media (max-width: 300px) { .view-section-header { gap: 4px; } .view-section-body .review-comparison { display: block; } .view-section-body .review-hunk-editor { padding: 6px; } }
+@media (max-width: 300px) { .view-section-header { gap: 4px; } }
 
 /* Problems stay readable at the host's smallest tool-window width. */
 .problems-toolbar, .problems-solve, .problem-heading, .problem-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }

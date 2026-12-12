@@ -91,7 +91,7 @@ test('an options broadcast in the same render batch keeps the Live toggle acknow
   const { createServer } = await import('../src/Pomp.WebUI/node_modules/vite/dist/node/index.js');
   const root = fileURLToPath(new URL('../src/Pomp.WebUI/', import.meta.url));
   const cacheDir = mkdtempSync(join(tmpdir(), 'pomp-live-web-'));
-  const server = await createServer({root, cacheDir, server:{middlewareMode:true}, appType:'custom', logLevel:'error'});
+  const server = await createServer({root, cacheDir, optimizeDeps:{noDiscovery:true}, server:{middlewareMode:true}, appType:'custom', logLevel:'error'});
   try {
     const { reducer, initialState } = await server.ssrLoadModule('/src/state.ts');
     const action = (...payloads) => ({type:'host', batch:payloads.map(payload => ({msg:{type:'host/editorFollow', payload}, at:1}))});

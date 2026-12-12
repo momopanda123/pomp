@@ -245,9 +245,8 @@ namespace Pomp.Hosting
                 }
                 private void CheckRuntimePolicy()
                 {
-                    // A queued action is not a workflow verification result. Do not mark a workflow verified before a process ran.
-                    if (owner._composerWorkflow?.CheckApproval(PermissionKind.FileWrite) != null || owner.AutomationApprovalBlock() != null || ProjectExecutionPolicy.CheckTool(context.Root, Name, new JObject { ["action"] = action }) != null || ProjectExecutionPolicy.CheckHostPermission(context.Root, PermissionKind.ProcessExec) != null)
-                        throw new Refusal("Current project, workflow or automation policy blocks this MCP runtime action.");
+                    if (owner.AutomationApprovalBlock() != null || ProjectExecutionPolicy.CheckTool(context.Root, Name, new JObject { ["action"] = action }) != null || ProjectExecutionPolicy.CheckHostPermission(context.Root, PermissionKind.ProcessExec) != null)
+                        throw new Refusal("Current project or automation policy blocks this MCP runtime action.");
                 }
                 public PermissionRequest Permission { get; }
                 public void Dispose() { }

@@ -96,7 +96,7 @@ function ComputerToggleView({ computer, reply, commandRef, onCommandNotice, conn
 
   if (!computer || computer.policy === 'off') return null;
   return <span className="computer-toggle-wrapper" ref={anchorRef} title={title}>
-    <button ref={buttonRef} type="button" className="icon-btn computer-toggle" data-testid="computer-toggle" aria-pressed={desktop} aria-label={title} title={title}
+    <button ref={buttonRef} type="button" className="icon-btn" data-testid="computer-toggle" aria-pressed={desktop} aria-label={title} title={title}
       disabled={disabled} aria-busy={isPending || undefined} onMouseDown={event => event.preventDefault()} onClick={() => toggle()}>
       {isPending ? <span className="spinner" aria-hidden="true" /> : <Icon name="screen" size={14} />}
     </button>

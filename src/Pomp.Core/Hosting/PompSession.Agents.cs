@@ -271,7 +271,7 @@ namespace Pomp.Hosting
                         var name = (string?)payload["name"] ?? (string?)payload["id"] ?? throw new InvalidOperationException(PompLanguage.Pick("팀 ID가 비어 있어요.", "The team id is empty."));
                         var template = new TeamTemplate(roster).Export(scope, name);
                         var exportsDir = Path.Combine(Path.GetFullPath(_environment.DataDirectory), "exports");
-                        CheckpointStore.CheckDirectPath(exportsDir);
+                        ProjectData.CheckDirectPath(exportsDir);
                         Directory.CreateDirectory(exportsDir);
                         var file = Path.Combine(exportsDir, name.Trim() + ".pomp-team.json");
                         AtomicFile.WriteAllText(file, template);
@@ -503,7 +503,7 @@ namespace Pomp.Hosting
             try { policy = ProjectExecutionPolicy.Read(currentRoot!); }
             catch (Exception ex) { throw new InvalidOperationException(PompLanguage.Pick("프로젝트 정책을 확인할 수 없어 실행하지 않았어요: " + ex.Message, "Cannot verify the project policy: " + ex.Message)); }
             if ((bool?)policy?["requireReviewedEdits"] == true)
-                throw new InvalidOperationException(PompLanguage.Pick("검토 전용 모드에서는 하위 에이전트와 팀을 실행할 수 없어요.", "Subagents and teams cannot run in a review-only workspace."));
+                throw new InvalidOperationException(PompLanguage.Pick(".pomp/permissions.json의 requireReviewedEdits 설정으로 하위 에이전트와 팀 실행이 차단됐어요.", "The requireReviewedEdits setting in .pomp/permissions.json blocks subagents and teams."));
         }
 
         /// <summary>The team a message can go to, as the roster has it; throws with the reason when it cannot run.</summary>

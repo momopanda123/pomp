@@ -78,7 +78,7 @@ namespace Pomp.Tools
 
         public event EventHandler<HostToolCompletedEventArgs>? Completed;
 
-        /// <summary>Optional workflow admission check, repeated after approval before execution.</summary>
+        /// <summary>Project and automation policies are checked again after approval, before execution.</summary>
         internal Func<HostToolInvocation, PermissionKind, string?>? AdmissionCheck { get; set; }
 
         /// <summary>The conversation that owns this dispatcher's calls, read when a tool starts executing: editor adapters shared by several conversations attribute the tool's edits to it (<see cref="EditorSessionScope"/>).</summary>

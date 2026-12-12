@@ -192,7 +192,7 @@ namespace Pomp.VisualStudio.Adapters
         /// the system ANSI code page (Visual Studio's own fallback; think Korean CP949 sources). Runs off the UI thread.
         /// Files above <see cref="MaxDiskFileBytes"/> are refused with an <see cref="IOException"/> before they are read.
         /// </summary>
-        internal static string ReadDiskText(string fullPath)
+        private static string ReadDiskText(string fullPath)
         {
             var bytes = ReadDiskBytes(fullPath, out var count);
             return DecodeText(bytes, count);
@@ -329,14 +329,33 @@ namespace Pomp.VisualStudio.Adapters
             }
 
             replaced = plan.ConvertAll(change => new Span(change.Start, change.Length));
+            return Commit(buffer, snapshot, plan, request.Path, request.UndoDescription, currentHash);
+        }
 
+        /// <summary>Applies the approved selections only to the exact open editor snapshot used for the preview.</summary>
+        internal BufferEditResult ApplyInlineEdit(string root, string path, ITextSnapshot snapshot, List<PlannedChange> plan)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (!context.IsCurrentWorkspaceRoot(root)) return WorkspaceChanged();
+            var buffer = DocumentTable.TryGetTextBuffer(context, path);
+            if (buffer == null || buffer.CurrentSnapshot != snapshot || !buffer.CheckEditAccess())
+                return new BufferEditResult { Stale = true, Error = Pomp.Hosting.PompLanguage.Pick("편집기가 바뀌었어요.", "The editor changed.") };
+            var result = Commit(buffer, snapshot, plan, path, "Pomp inline edit", null);
+            if (result.Applied && string.IsNullOrEmpty(result.Error))
+                NotifyApplied(path, buffer, snapshot, plan.ConvertAll(change => new Span(change.Start, change.Length)));
+            return result;
+        }
+
+        private BufferEditResult Commit(ITextBuffer buffer, ITextSnapshot snapshot, List<PlannedChange> plan, string path, string description, string? currentHash)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
             // The buffer's undo manager (created on demand for a buffer that only lives in the Running Document Table) listens to its
             // changes and records them; a bare registry history would stay empty and leave nothing to undo.
             var history = context.UndoManagers.GetTextBufferUndoManager(buffer).TextBufferUndoHistory;
 
             try
             {
-                using (var undo = history.CreateTransaction(string.IsNullOrWhiteSpace(request.UndoDescription) ? "Pomp edit" : request.UndoDescription))
+                using (var undo = history.CreateTransaction(string.IsNullOrWhiteSpace(description) ? "Pomp edit" : description))
                 {
                     // The plan replaces whole lines, and the editor deletes every line marker (bookmark, breakpoint) whose line a change
                     // covers. Minimal change makes the editor apply only the differing text, as its own reload of a changed file does.
@@ -381,7 +400,7 @@ namespace Pomp.VisualStudio.Adapters
             catch (Exception ex) when (!(ex is OperationCanceledException) && Changed(buffer, snapshot))
             {
                 // The text already changed (only completing the undo step or an event handler failed): never report "nothing changed".
-                context.LogUnexpected("Completing an edit of '" + request.Path + "'", ex);
+                context.LogUnexpected("Completing an edit of '" + path + "'", ex);
                 string? hash = null;
                 try
                 {
@@ -395,8 +414,7 @@ namespace Pomp.VisualStudio.Adapters
                 return new BufferEditResult { Applied = true, NewContentHash = hash, Error = "The edit was applied, but completing it failed: " + ex.Message };
             }
 
-            var newText = buffer.CurrentSnapshot.GetText();
-            return new BufferEditResult { Applied = true, NewContentHash = TextContent.ComputeHash(newText) };
+            return new BufferEditResult { Applied = true, NewContentHash = currentHash == null ? null : TextContent.ComputeHash(buffer.CurrentSnapshot.GetText()) };
         }
 
         /// <summary>Records the applied edit for Live; <paramref name="replaced"/> are the spans it asked to replace, in <paramref name="before"/>.</summary>

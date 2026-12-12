@@ -1,12 +1,11 @@
 /**
  * The page's copy of how the host composes the files the in-page forms write, so a form can count the UTF-8 bytes the host will
- * write. The host limits bytes (32 KiB for skills, rules and workflows, 64 KiB for hooks), not characters: a Korean body of
+ * write. The host limits bytes (32 KiB for skills and rules, 64 KiB for hooks), not characters: a Korean body of
  * 11,000 characters already makes a 33 KB file. Each compose function mirrors its C# counterpart in src/Pomp.Core/Features
- * (SkillCatalog / RuleCatalog / WorkflowCatalog / HookCatalog `Compose`); whole-text editors and imports count the text itself.
+ * (SkillCatalog / RuleCatalog / HookCatalog `Compose`); whole-text editors and imports count the text itself.
  */
 export const SKILL_BYTES = 32768;
 export const RULE_BYTES = 32768;
-export const WORKFLOW_BYTES = 32768;
 export const HOOK_BYTES = 65536;
 
 const encoder = new TextEncoder();
@@ -46,12 +45,6 @@ export function composeRule(name: string, description: string, alwaysApply: bool
   const text = csTrim(body.replace(/\r\n/g, '\n')) || `# ${name}\n\nWrite the guidance for the agent here. Rules add guidance only; they never grant tool permissions.`;
   return `---\n${description.length > 0 ? `description: ${jsonString(description)}\n` : ''}alwaysApply: ${alwaysApply ? 'true' : 'false'}\n` +
     `${globs.length > 0 ? `globs: [${globs.map(glob => jsonString(csTrim(glob))).join(',')}]\n` : ''}---\n\n${text}\n`;
-}
-
-/** WorkflowCatalog.Compose: Newtonsoft's indented JSON (two spaces, "\n" line ends, an empty list as `[]`) plus a final "\n". */
-export function composeWorkflow(description: string, task: string, steps: string[]): string {
-  const list = steps.length > 0 ? `[\n${steps.map(step => `    ${jsonString(step)}`).join(',\n')}\n  ]` : '[]';
-  return `{\n  "version": 1,\n  "description": ${jsonString(description)},\n  "task": ${jsonString(task)},\n  "steps": ${list}\n}\n`;
 }
 
 /** HookCatalog.Compose: scalar frontmatter and the (CRLF → LF, trimmed) script in one powershell fence. */

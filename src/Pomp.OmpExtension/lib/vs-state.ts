@@ -14,35 +14,6 @@ const MAX_STATE_BYTES = 4 * 1024 * 1024;
 
 export type Env = Record<string, string | undefined>;
 
-/** Shared host-written composer-guard.json; the compaction summary needs only active/phase. */
-export function readWorkflowSnapshot(env: Env): { active: boolean; phase: string; paused?: unknown; root?: unknown } | undefined {
-	try {
-		const dir = env.POMP_STATE_DIR?.trim();
-		if (!dir) return;
-		const file = path.join(dir, "composer-guard.json");
-		const stat = fs.lstatSync(file);
-		if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 16384) return;
-		const data = JSON.parse(fs.readFileSync(file, "utf8"));
-		if (data?.version === 1 && typeof data.active === "boolean" && typeof data.phase === "string") return data;
-	} catch { /* no valid host snapshot */ }
-}
-
-type WorkflowScope = "off" | "unavailable" | "inactive" | "other-root" | "active" | "paused";
-// omp passes the same event to every tool_call handler. Both policies must apply
-// the same snapshot to that call, even if VS changes phase between the handlers.
-const workflowAtDispatch = new WeakMap<object, WorkflowScope>();
-export function workflowScope(cwd: string, env: Env = process.env, event?: object): WorkflowScope {
-	if (env.POMP_COMPOSER_GUARD !== "1") return "off";
-	const cached = event && workflowAtDispatch.get(event);
-	if (cached) return cached;
-	const state = readWorkflowSnapshot(env);
-	const normalized = (v: string) => v.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
-	const scope = !state || typeof state.root !== "string" || typeof state.paused !== "boolean" ? "unavailable" :
-		!state.active ? "inactive" : !cwd || !state.root.trim() || normalized(cwd) !== normalized(state.root) ? "other-root" : state.paused ? "paused" : "active";
-	if (event) workflowAtDispatch.set(event, scope);
-	return scope;
-}
-
 export interface VsDocument {
 	path: string;
 	isDirty: boolean;

@@ -134,6 +134,9 @@ namespace Pomp.VisualStudio.ToolWindow
         /// <summary>Raised on the UI thread with the chord of a Visual Studio key pressed in the page (<see cref="VsKeyMessageType"/>).</summary>
         public event EventHandler<string>? VsKeyRequested;
 
+        /// <summary>Composer IME transitions only. No input text or keystrokes leave the WebView.</summary>
+        public event EventHandler<string>? ComposerImeChanged;
+
         /// <summary>Raised on the UI thread when files or an image were pasted into the chat input.</summary>
         public event EventHandler<UiMessage>? PasteFilesRequested;
 
@@ -379,6 +382,13 @@ namespace Pomp.VisualStudio.ToolWindow
             if (message.Type == ToggleFocusMessageType)
             {
                 ToggleFocusRequested?.Invoke(this, EventArgs.Empty);
+                return;
+            }
+
+            if (message.Type == "ui/composerIme")
+            {
+                if (message.Payload?["action"] is JValue { Value: string action } &&
+                    action is "sample" or "hangul" or "latin" or "resume") ComposerImeChanged?.Invoke(this, action);
                 return;
             }
 

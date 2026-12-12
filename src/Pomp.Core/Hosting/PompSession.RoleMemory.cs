@@ -128,7 +128,7 @@ namespace Pomp.Hosting
             {
                 var file = Path.Combine(directory, fileName);
                 Directory.CreateDirectory(directory);
-                CheckpointStore.CheckDirectPath(file);
+                ProjectData.CheckDirectPath(file);
                 AtomicFile.WriteAllText(file, content.ToString(Formatting.None));
             }
             catch (Exception ex) { _logger.Warn(fileName + " was not written: " + ex.Message); }

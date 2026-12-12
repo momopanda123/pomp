@@ -184,6 +184,13 @@ namespace Pomp.Adapters
         Task<DebugState> ControlAsync(DebugAction action, CancellationToken cancellationToken);
     }
 
+    public enum BookmarkAddResult
+    {
+        Unavailable,
+        AlreadyPresent,
+        Added,
+    }
+
     /// <summary>Bookmarks (design: BookmarkAdapter).</summary>
     public interface IBookmarkAdapter
     {
@@ -191,7 +198,7 @@ namespace Pomp.Adapters
 
         Task<bool> NavigateAsync(BookmarkInfo bookmark, CancellationToken cancellationToken);
 
-        Task<bool> AddAsync(string file, int line, CancellationToken cancellationToken);
+        Task<BookmarkAddResult> AddAsync(string file, int line, CancellationToken cancellationToken);
     }
 
     /// <summary>Error List window.</summary>

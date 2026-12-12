@@ -769,13 +769,13 @@ namespace Pomp.Hosting
             var id = (string?)message.Payload?["sessionId"];
             if (epoch.IsCancellationRequested || string.IsNullOrEmpty(requestedRoot) || !SameRoot(requestedRoot!, root) || string.IsNullOrEmpty(id))
             {
-                Refuse(PompLanguage.Pick("작업 계획의 대화나 작업 영역이 바뀌었어요.", "The work plan's conversation or workspace changed."));
+                Refuse(PompLanguage.Pick("워크플로의 대화나 작업 영역이 바뀌었어요.", "The workflow's conversation or workspace changed."));
                 return;
             }
             var owner = Find(root, id!);
             if (owner == null)
             {
-                Refuse(PompLanguage.Pick("작업 계획의 대화가 닫혔어요.", "The work plan's conversation is closed."));
+                Refuse(PompLanguage.Pick("워크플로의 대화가 닫혔어요.", "The workflow's conversation is closed."));
                 return;
             }
             async Task Dispatch()

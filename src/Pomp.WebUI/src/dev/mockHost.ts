@@ -24,6 +24,7 @@
  *   permissionMode = ok (default) | error   how the host answers a permission-mode change (error: a failed correlated reply)
  *   commands  = ok (default) | empty   engine slash-command list (empty also while the bridge is stopped)
  *   sessions  = ok (default) | error | slow | empty   session list/operations (slow: 3 s, error: a correlated reply)
+ *   background = ok (default) | error   task history deletion
  *   preview   = ok (default) | error | slow   preview any listed entry without switching
  *   rename    = ok (default) | error | slow   rename the current session/header
  *   compact   = ok (default) | error | slow   compression (1.2 s normally; 3 s when slow)
@@ -40,11 +41,13 @@
  * zai-coding-plan are sign-in methods that store as openai-codex / zai: they sign that provider in and are never listed as authenticated.
  */
 import type { ComposerInputElement } from '../components/AttachmentInputElement';
-import { DEFAULT_SHORTCUTS, LOCAL_SERVER_APIS } from '../protocol';
+import { canDeleteBackgroundJob, DEFAULT_SHORTCUTS, LOCAL_SERVER_APIS } from '../protocol';
+import { resolveRoles } from '../agentRoster';
 import type {
   AgentsCommand,
   ApprovalMode,
   AgentHookRule,
+  SavedWorkflow,
   AutomationRun,
   AutomationSchedule,
   BtwRecord,
@@ -1477,11 +1480,17 @@ export function installMockHost(): void {
   const mainScope = () => mockMain.files.project.text ? 'project' : mockMain.files.user.text ? 'user' : null;
   const mainFile = (scope: 'project' | 'user') => { const file = mockMain.files[scope]; return file.text ? { exists: true, text: file.text, hash: `main-${scope}-${file.rev}` } : { exists: false, text: '' }; };
   const postAgents = () => {
-    const rank = { user: 0, project: 1, extension: 2, bundled: 2 };
-    for (const role of mockRoles) role.shadowed = mockRoles.some(other => !other.error && other.name === role.name && rank[other.scope] < rank[role.scope]);
+    const active = resolveRoles(mockRoles, true);
+    const roles = new Map<string, Role>();
+    for (const role of active.values()) roles.set(role.name, { ...role });
+    for (const file of mockRoles) {
+      if (active.get(file.name) === file || (file.scope !== 'project' && file.scope !== 'user')) continue;
+      const winner = roles.get(file.name);
+      if (winner) (winner.otherScopes ??= []).push({ ...file, shadowed: true });
+    }
     for (const team of mockTeams) team.shadowed = team.scope === 'user' && mockTeams.some(other => other.scope === 'project' && other.id.toLowerCase() === team.id.toLowerCase());
     // Copies, as the real host sends fresh JSON: the page keeps memos keyed by the arrays.
-    post('agents/state', { root: MOCK_ROOT, roles: mockRoles.map(role => ({ ...role })), teams: mockTeams.map(team => ({ ...team })), diagnostics: [],
+    post('agents/state', { root: MOCK_ROOT, roles: [...roles.values()], teams: mockTeams.map(team => ({ ...team })), diagnostics: [],
       main: { avatar: mockMain.avatar, scope: mainScope(), restartRequired: mockMain.restartRequired } });
   };
 
@@ -1505,10 +1514,11 @@ export function installMockHost(): void {
     { id: 'hook-2', name: '팀 완료 전달', enabled: true, event: 'team.completed', sourceKind: 'team', sourceId: 'feature-dev', action: 'forward', targetKind: 'main', message: '팀이 끝났어요.', revision: 1 },
     { id: 'hook-3', name: '아침 코드 점검', enabled: true, event: 'schedule', sourceKind: 'any', schedule: '0 9 * * 1-5', action: 'prompt', targetKind: 'main', message: '어제 바뀐 코드를 점검하고 요약해 주세요.', revision: 1 },
     { id: 'hook-4', name: '릴리스 메모 초안', enabled: true, event: 'manual', sourceKind: 'any', action: 'prompt', targetKind: 'main', message: '최근 변경으로 릴리스 메모 초안을 써 주세요.', revision: 1 },
-    { id: 'hook-5', name: '주간 정리', enabled: true, event: 'schedule', sourceKind: 'any', schedule: '0 */2 * * 1-5', action: 'workflow', workflow: 'user:weekly-review', message: '', revision: 1 },
+    { id: 'hook-5', name: '주간 정리', enabled: true, event: 'schedule', sourceKind: 'any', schedule: '0 */2 * * 1-5', action: 'prompt', targetKind: 'main', message: '이번 주 작업을 요약해 주세요.', revision: 1 },
     { id: 'hook-6', name: '빌드 실패 고치기', enabled: true, event: 'ide.build.failed', sourceKind: 'any', action: 'prompt', targetKind: 'main', message: '빌드 오류를 고칠 수정을 제안해 주세요.', revision: 1,
-      access: 'review', tokensPerRun: 300000, tokensPerDay: 1000000, runsPerHour: 2, notify: 'always' },
+      access: 'readOnly', tokensPerRun: 300000, tokensPerDay: 1000000, runsPerHour: 2, notify: 'always' },
   ];
+  const mockWorkflows: SavedWorkflow[] = [];
   let mockHookAutoForward = false;
   const mockHookLog = [
     { at: '2026-10-05T00:00:00Z', rule: '실패 알림', event: 'agent.failed', source: 'agent architect', outcome: 'notified' },
@@ -1517,19 +1527,19 @@ export function installMockHost(): void {
     { id: 'run-4', ruleId: 'hook-2', rule: '팀 완료 전달', trigger: 'event', status: 'approval', at: minutesAgo(20), sessionId: 'mock-run-event' },
     { id: 'run-3', ruleId: 'hook-3', rule: '아침 코드 점검', trigger: 'catchup', status: 'done', at: minutesAgo(90), scheduledFor: minutesAgo(24 * 60), endedAt: minutesAgo(80), detail: '놓친 실행 3회 중 마지막 1회', sessionId: 'mock-run-catchup', tokens: 48210, access: 'readOnly' },
     { id: 'run-2', ruleId: 'hook-5', rule: '주간 정리', trigger: 'schedule', status: 'skipped', at: minutesAgo(180), scheduledFor: minutesAgo(180), detail: '이전 실행이 아직 끝나지 않았어요.' },
-    { id: 'run-5', ruleId: 'hook-6', rule: '빌드 실패 고치기', trigger: 'event', status: 'review', at: minutesAgo(200), endedAt: minutesAgo(190), sessionId: 'mock-run-review', tokens: 12345, access: 'review' },
+    { id: 'run-5', ruleId: 'hook-6', rule: '빌드 실패 고치기', trigger: 'event', status: 'done', at: minutesAgo(200), endedAt: minutesAgo(190), sessionId: 'mock-run-build', tokens: 12345, access: 'readOnly' },
     { id: 'run-6', ruleId: 'hook-3', rule: '아침 코드 점검', trigger: 'schedule', status: 'stopped', at: minutesAgo(25 * 60), endedAt: minutesAgo(25 * 60 - 30), detail: '승인을 30분 동안 기다려서 멈췄어요.', sessionId: 'mock-run-stopped' },
     { id: 'run-1', ruleId: 'hook-4', rule: '릴리스 메모 초안', trigger: 'manual', status: 'failed', at: minutesAgo(26 * 60), endedAt: minutesAgo(26 * 60 - 2), detail: '모델 연결이 끊겼어요.', sessionId: 'mock-run-failed' },
   ];
   const mockSchedules = (): AutomationSchedule[] => mockHooks.filter(rule => rule.event === 'schedule' && rule.enabled)
     .map(rule => rule.id === 'hook-3' ? { id: rule.id, next: nextWeekdayNine() } : rule.schedule?.startsWith('once') ? { id: rule.id } : { id: rule.id, next: new Date(Date.now() + 2 * 3600_000).toISOString() });
   const postHooks = (requestId?: string | null, error?: string) => post('agentHooks/state', { requestId: requestId ?? null, root: MOCK_ROOT, sessionId, autoForward: mockHookAutoForward, forwards: 3, maxForwards: 10, log: mockHookLog, rules: mockHooks.map(rule => ({ ...rule })),
-    runs: mockRuns.map(run => ({ ...run })), schedules: mockSchedules(), ...(error ? { error } : {}) });
+    runs: mockRuns.map(run => ({ ...run })), schedules: mockSchedules(), workflows: structuredClone(mockWorkflows), ...(error ? { error } : {}) });
   const slugOk = (value: unknown): value is string => typeof value === 'string' && /^[a-z0-9-]{2,40}$/.test(value);
   const scheduleOk = (value: unknown) => typeof value === 'string' && (/^once \d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)
     || (value.split(' ').length === 5 && value.split(' ').every(field => /^(\*|\d{1,2}(-\d{1,2})?)(\/\d{1,2})?(,(\*|\d{1,2}(-\d{1,2})?)(\/\d{1,2})?)*$/.test(field))));
   let mockRunSeq = 0;
-  const handleHooks = (payload: { requestId: string; root?: string; sessionId?: string; action: string; id?: string; revision?: number; rule?: Partial<AgentHookRule>; enabled?: boolean }) => {
+  const handleHooks = (payload: UiToHost['agentHooks/command']) => {
     const { requestId, action, id, revision, rule, enabled } = payload;
     const fail = (error: string) => postHooks(requestId, `${error} (mock)`);
     if (payload.root !== MOCK_ROOT || payload.sessionId !== sessionId) { fail('대화나 작업 영역이 바뀌었어요. 새로 고친 뒤 다시 시도해 주세요.'); return; }
@@ -1541,15 +1551,32 @@ export function installMockHost(): void {
       return;
     }
     if (action === 'clearRuns') {
-      // Like the host: this conversation's firings and every finished run go (`review` too: it ended); runs still going stay.
+      // Like the host: this conversation's firings and every finished run go; runs still going stay.
       mockHookLog.splice(0);
       for (let index = mockRuns.length - 1; index >= 0; index--)
         if (!['starting', 'delivered', 'waiting', 'working', 'approval'].includes(mockRuns[index]!.status)) mockRuns.splice(index, 1);
       postHooks(requestId);
       return;
     }
-    if (action === 'runNow') {
-      const row = mockHooks.find(item => item.id === id);
+    if (action === 'saveWorkflow' || action === 'deleteWorkflow') {
+      const index = mockWorkflows.findIndex(row => row.id === id && row.revision === revision);
+      if (id && index < 0) return fail('워크플로가 변경됐어요.');
+      if (action === 'deleteWorkflow') {
+        if (index < 0 || mockHooks.some(row => row.workflowId === id)) return fail('연결된 규칙을 확인하세요.');
+        mockWorkflows.splice(index, 1);
+      } else {
+        const draft = payload.workflow;
+        if (!draft?.name.trim() || !draft.tasks.length || mockWorkflows.some(w => w.id !== id && w.name.toLowerCase() === draft.name.toLowerCase())) return fail('워크플로를 확인하세요.');
+        const updated = { ...draft, id: id ?? crypto.randomUUID(), revision: (revision ?? 0) + 1 };
+        if (index < 0) mockWorkflows.push(updated);
+        else mockWorkflows[index] = updated;
+      }
+      return postHooks(requestId);
+    }
+    if (action === 'runNow' || action === 'runWorkflow') {
+      const workflow = action === 'runWorkflow' && mockWorkflows.find(item => item.id === id);
+      const row = workflow ? { id: `workflow:${workflow.id}`, name: workflow.name, revision: workflow.revision, action: 'workflow' }
+        : action === 'runNow' ? mockHooks.find(item => item.id === id) : undefined;
       if (!row || row.revision !== revision) { fail('규칙이 바뀌었거나 지워졌어요. 새로 고친 뒤 다시 시도해 주세요.'); return; }
       if (row.action === 'forward') { fail('채팅 전달 규칙은 지금 실행할 수 없어요.'); return; }
       const run: AutomationRun = { id: `run-now-${++mockRunSeq}`, ruleId: row.id, rule: row.name, trigger: 'manual', status: row.action === 'notify' ? 'notified' : 'starting', at: new Date().toISOString(),
@@ -1575,29 +1602,28 @@ export function installMockHost(): void {
       else if (rule.sourceKind === 'agent' && !teamEvent && rule.event !== 'feedback.waiting') ok &&= slugOk(rule.sourceId);
       else if (rule.sourceKind === 'team' && teamEvent) ok &&= slugOk(rule.sourceId);
       else ok = false;
-      if (rule.action === 'notify') ok &&= rule.targetKind == null && rule.targetId == null && rule.workflow == null;
-      else if (rule.action === 'forward' || rule.action === 'prompt') {
+      if (rule.action === 'notify') ok &&= rule.targetKind == null && rule.targetId == null;
+      else if (rule.action === 'forward' || rule.action === 'prompt' || rule.action === 'workflow') {
         if (rule.targetKind === 'main') ok &&= rule.targetId == null;
         else if (rule.targetKind === 'agent' || rule.targetKind === 'team') ok &&= slugOk(rule.targetId);
         else ok = false;
-        ok &&= message.length > 0 && rule.workflow == null;
+        ok &&= rule.action === 'workflow' ? mockWorkflows.some(w => w.id === rule.workflowId) : message.length > 0;
         if (rule.action === 'forward' && teamEvent && rule.targetKind === 'team' && rule.targetId === rule.sourceId) { fail('팀 실행 결과를 같은 팀에 다시 보내는 규칙은 만들 수 없어요.'); return; }
-      } else if (rule.action === 'workflow') ok &&= rule.targetKind == null && rule.targetId == null && /^(project|user):[^/\\:\0-\x1f]{1,100}$/.test(rule.workflow ?? '');
+      }
       else ok = false;
       ok &&= message.length <= 2000;
-      // Run safety, as the host checks it: access, limits and notify on prompt and workflow rules only, whole numbers in range, never null;
-      // an end date on any rule but a Run now-only one.
+      // Access, limits and notifications apply to new conversations and workflows.
       const safety = [rule.access, rule.tokensPerRun, rule.tokensPerDay, rule.runsPerHour, rule.notify];
       const wholeIn = (value: unknown, min: number, max: number) => value === undefined || (Number.isInteger(value) && (value as number) >= min && (value as number) <= max);
       if (rule.action === 'prompt' || rule.action === 'workflow')
-        ok &&= (rule.access === undefined || ['readOnly', 'review', 'mode'].includes(rule.access)) && (rule.notify === undefined || ['failure', 'always'].includes(rule.notify))
+        ok &&= (rule.access === undefined || ['readOnly', 'mode'].includes(rule.access)) && (rule.notify === undefined || ['failure', 'always'].includes(rule.notify))
           && wholeIn(rule.tokensPerRun, 10_000, 50_000_000) && wholeIn(rule.tokensPerDay, 10_000, 50_000_000) && wholeIn(rule.runsPerHour, 1, 60);
       else ok &&= safety.every(value => value === undefined);
       // A real calendar day: `2026-02-30` reads back as another day.
       if (rule.until !== undefined) ok &&= rule.event !== 'manual' && typeof rule.until === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rule.until) && localDay(new Date(`${rule.until}T00:00`)) === rule.until;
       if (!ok) { fail('이벤트·출처·동작·대상 조합이 올바르지 않아요.'); return; }
       const fields = { name, enabled: rule.enabled !== false, event: rule.event!, sourceKind: rule.sourceKind!, sourceId: rule.sourceKind === 'any' ? undefined : rule.sourceId, glob: rule.glob, schedule: rule.schedule,
-        action: rule.action!, targetKind: rule.targetKind, targetId: rule.targetId, workflow: rule.workflow, message,
+        action: rule.action!, targetKind: rule.targetKind, targetId: rule.targetId, workflowId: rule.workflowId, message,
         access: rule.access, tokensPerRun: rule.tokensPerRun, tokensPerDay: rule.tokensPerDay, runsPerHour: rule.runsPerHour, until: rule.until, notify: rule.notify };
       if (!id) {
         if (mockHooks.length >= 30) { fail('이벤트 규칙은 30개까지예요.'); return; }
@@ -1656,8 +1682,10 @@ export function installMockHost(): void {
       }, 450);
     }, dictationQuery === 'slow' ? 4000 : 600);
   };
-  const postBackground = () =>
-    post('workspace/backgroundState', {
+  type Background = HostToUi['workspace/backgroundState'];
+  const backgroundBySession = new Map<string, Background>();
+  const backgroundError = new URLSearchParams(window.location.search).get('background') === 'error';
+  const background = (): Background => backgroundBySession.get(sessionId) ?? ({
       root: MOCK_ROOT,
       sessionId,
       state: 'live',
@@ -1698,6 +1726,20 @@ export function installMockHost(): void {
         },
       ],
     });
+  const postBackground = () => post('workspace/backgroundState', background());
+  const handleBackground = (command: UiToHost['workspace/background']) => {
+    if (command.action === 'refresh') { postBackground(); return; }
+    if (command.action !== 'delete' && command.action !== 'clear') return;
+    const snapshot = background();
+    const scoped = command.root === snapshot.root && command.sessionId === snapshot.sessionId && command.state === snapshot.state;
+    const jobs = scoped && !backgroundError ? snapshot.jobs.filter(job =>
+      (command.action === 'delete' && command.id !== job.id) || !canDeleteBackgroundJob(snapshot.state, job)) : snapshot.jobs;
+    const failed = jobs.length === snapshot.jobs.length;
+    const reply = { ...snapshot, jobs, controlRequestId: command.requestId, controlPending: false,
+      controlMessage: failed ? (opts.locale.startsWith('ko') ? '작업기록을 삭제하지 못했어요.' : 'Could not delete task records.') : '' };
+    if (!failed) backgroundBySession.set(sessionId, { ...snapshot, jobs });
+    post('workspace/backgroundState', reply);
+  };
 
   // ---- Bridge state scripts ----
   const bridgeStart = async (): Promise<void> => {
@@ -2443,7 +2485,12 @@ export function installMockHost(): void {
   };
 
   const sent: unknown[] = [];
-  window.pompMockHost = { emit: (message) => deliver(message), replay, sent, knowledge, automation: { runs: mockRuns, push: () => postHooks() } };
+  window.pompMockHost = { emit: message => {
+    // Refreshes and history edits operate on the same snapshot as externally scripted job updates.
+    if (message.type === 'workspace/backgroundState' && message.payload.root === MOCK_ROOT &&
+        (message.payload.state !== 'live' || message.payload.sessionId === sessionId)) backgroundBySession.set(sessionId, message.payload);
+    deliver(message);
+  }, replay, sent, knowledge, automation: { runs: mockRuns, push: () => postHooks() } };
 
   const onReady = (): void => {
     if (ready) return;
@@ -2488,7 +2535,7 @@ export function installMockHost(): void {
     if (seededFiles) post('composer/prefill', { files: Array.from({ length: seededFiles }, (_, i) => { const path = `src/Module${String(i % 50).padStart(2, '0')}/File${String(i + 1).padStart(5, '0')}.cs`; return { path, fullPath: MOCK_ROOT + '\\' + path.replaceAll('/', '\\') }; }) });
     // ?requestFiles=1 stages a whole-file request without sending; existing attachment fixtures stay separate.
     if (new URLSearchParams(window.location.search).get('requestFiles') === '1')
-      post('composer/prefill', { requestFiles: WORKSPACE_FILES.slice(0, 3), send: true });
+      post('composer/prefill', { requestFiles: WORKSPACE_FILES.slice(0, 3).map(({ path, fullPath }) => ({ path, fullPath })), send: true });
 
     const { scenario } = opts;
     if (scenario === 'failed') {
@@ -2525,6 +2572,19 @@ export function installMockHost(): void {
           post('host/editorFollow', { ...editorFollow, requestId: command.requestId });
           break;
         }
+        case 'workspace/trust': {
+          const { requestId, action, root, path, fingerprint } = payload as unknown as UiToHost['workspace/trust'];
+          const config = 'mock-mcp-config-1';
+          const files = [{ path: '.mcp.json', kind: 'mcp' }];
+          let error: string | undefined;
+          if (action !== 'refresh' && root !== MOCK_ROOT) error = 'The workspace changed.';
+          else if (action === 'trust' && fingerprint !== config) error = 'The configuration changed.';
+          else if (action === 'open') error = files.some(file => file.path === path) ? 'Opening this file requires Visual Studio.' : 'The file is not listed.';
+          const trusted = action === 'trust' && !error;
+          post('workspace/trustState', { requestId, root: MOCK_ROOT, required: true, trusted, files, fingerprint: config, error });
+          if (trusted) void bridgeStart();
+          break;
+        }
         case 'workspace/hooks': {
           const command = payload as unknown as UiToHost['workspace/hooks'];
           if (command.action === 'enable') projectHooksEnabled = command.enabled === true;
@@ -2539,6 +2599,9 @@ export function installMockHost(): void {
           post('workspace/problemsReply', { requestId: command.requestId, ok, ...(!ok ? { error: opts.locale.startsWith('ko') ? '문제를 찾지 못했어요.' : 'Problem not found.' } : {}) });
           postProblems(); break;
         }
+        case 'workspace/background':
+          handleBackground(payload as unknown as UiToHost['workspace/background']);
+          break;
         case 'workspace/interactive':
           handleInteractive(payload as unknown as UiToHost['workspace/interactive']);
           break;
@@ -2766,7 +2829,7 @@ export function installMockHost(): void {
           break;
         }
         case 'agentHooks/command': {
-          handleHooks(payload as unknown as { requestId: string; root?: string; sessionId?: string; action: string; id?: string; revision?: number; rule?: Partial<AgentHookRule>; enabled?: boolean });
+          handleHooks(payload as unknown as UiToHost['agentHooks/command']);
           break;
         }
         case 'chat/questions': {
@@ -2823,6 +2886,7 @@ export function installMockHost(): void {
           }
           break;
         }
+        case 'ui/composerIme': break;
         case 'ui/vsKey':
         case 'ui/log':
         case 'log/open':

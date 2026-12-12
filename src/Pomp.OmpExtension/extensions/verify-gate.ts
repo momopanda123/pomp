@@ -17,8 +17,7 @@
  *
  * Continuation rules: at most once per user turn; never in subagents; never when the
  * turn was aborted or ended in error; never when the edited files are only docs
- * (*.md, *.txt) or when no VS solution is open; never when a POMP Workflow run is
- * active (its Verification phase owns the follow-up), and never when the last
+ * (*.md, *.txt) or when no VS solution is open; never when the last
  * assistant message already carries fresh build/test evidence. The gate never approves
  * anything: the build/test tools still ask as usual.
  *
@@ -34,7 +33,6 @@
  * as `POMP_VERIFY_GATE=1/0`. The option controls only the automatic nudge.
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { readComposerRuntime } from "./compaction-context.ts";
 import { mutationTargets } from "../lib/tool-targets.ts";
 import { isPompHost, readVsState, type Env } from "../lib/vs-state.ts";
 
@@ -167,10 +165,9 @@ export interface NudgeDecision {
 /**
  * Decides whether the settling turn needs the verification nudge. `lastText` is the
  * last assistant message's text (evidence check); `solutionOpen` whether VS has a
- * solution; `workflowActive` whether a POMP Workflow run is active (its Verification
- * phase owns the follow-up, never the gate).
+ * solution.
  */
-export function shouldNudge(state: TurnState, lastText: string, solutionOpen: boolean, workflowActive: boolean): NudgeDecision {
+export function shouldNudge(state: TurnState, lastText: string, solutionOpen: boolean): NudgeDecision {
 	if (state.nudged) return { nudge: false, reason: "already nudged this turn" };
 	if (state.aborted) return { nudge: false, reason: "turn aborted" };
 	if (state.errored) return { nudge: false, reason: "turn ended in error" };
@@ -178,7 +175,6 @@ export function shouldNudge(state: TurnState, lastText: string, solutionOpen: bo
 	if (state.verified) return { nudge: false, reason: "verified after last edit" };
 	if (!solutionOpen) return { nudge: false, reason: "no solution open" };
 	if (state.edits.every(file => DOC_EXTENSIONS.has(extensionOf(file)))) return { nudge: false, reason: "docs only" };
-	if (workflowActive) return { nudge: false, reason: "workflow run owns verification" };
 	if (hasEvidence(lastText)) return { nudge: false, reason: "evidence already reported" };
 	return { nudge: true, reason: "unverified source edits" };
 }
@@ -263,11 +259,9 @@ export default function verifyGate(pi: ExtensionAPI): void {
 			}
 			const state = readVsState();
 			const solutionOpen = (state?.solutionPath ?? null) !== null;
-			// A POMP Workflow run owns its Verification phase: never nudge into it.
 			// The engine's own plan/todo continuation runs before this hook and settles with willContinue, so when this
 			// hook fires no engine continuation follows.
-			const workflowActive = readComposerRuntime()?.active === true;
-			const decision = shouldNudge(turn, lastAssistantText(event.last_assistant_message), solutionOpen, workflowActive);
+			const decision = shouldNudge(turn, lastAssistantText(event.last_assistant_message), solutionOpen);
 			if (!decision.nudge) {
 				logOnce(`pomp verify-gate: hook active (${decision.reason})`);
 				return undefined;

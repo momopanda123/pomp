@@ -26,8 +26,8 @@ export async function checkBottomMeter(page, auditDir) {
   const before = await requestCount(), compact = await gauge(rows), expanded = await gauge(detail);
   assert.equal(compact.percent, 87.5); assert.equal(expanded.percent, 87.5);
   for (const [mode, locale, label, percent] of [
-    [true, 'en-US', '12.5% left', 12.5], [true, 'ko-KR', '12.5% 남음', 12.5],
-    [false, 'ko-KR', '87.5%', 87.5], [true, 'en-US', '12.5% left', 12.5], [undefined, 'en-US', '87.5%', 87.5],
+    [true, 'en-US', '12% left', 12.5], [true, 'ko-KR', '12% 남음', 12.5],
+    [false, 'ko-KR', '88%', 87.5], [true, 'en-US', '12% left', 12.5], [undefined, 'en-US', '88%', 87.5],
   ]) {
     await preference(mode, locale);
     assert.deepEqual(await values(), [label]);
@@ -44,7 +44,7 @@ export async function checkBottomMeter(page, auditDir) {
   assert.equal(await requestCount(), before, 'changing display mode must reuse the retained measurement');
   await page.keyboard.press('Escape');
   await preference(true);
-  for (const [usedFraction, expected] of [[0, '100% left'], [1, '0% left'], [0.375, '62.5% left']]) {
+  for (const [usedFraction, expected] of [[0, '100% left'], [1, '0% left'], [0.375, '62% left']]) {
     await show('openai-codex', [{ label: 'Weekly', usedFraction, status: 'ok' }]);
     assert.deepEqual(await values(), [expected]); assert.equal((await gauge(rows)).percent, (1 - usedFraction) * 100);
   }
@@ -61,13 +61,17 @@ export async function checkBottomMeter(page, auditDir) {
   assert.deepEqual(await values(), ['Unlimited']); assert.equal(await barCount(), 0);
   for (const [provider, resetLabel, event] of [['umans', 'tick', 'Replenishment'], ['synthetic', 'regen', 'Replenishment'], ['kiro', 'expires', 'Expiry']]) {
     await show(provider, [{ label: 'Quota', resetLabel, resetsAt: new Date(time - 1800000).toISOString(), usedFraction: 0.625, status: 'warning' }]);
-    assert.deepEqual(await values(), ['62.5%'], `${provider}: a partial refill or expiry is not a full reset`);
+    assert.deepEqual(await values(), ['63%'], `${provider}: a partial refill or expiry is not a full reset`);
     await page.click(open); await page.waitForSelector('[data-testid="quota-popover"] .usage-reset');
     assert.match(await page.$eval('[data-testid="quota-popover"] .usage-reset', e => e.textContent), new RegExp(event)); await page.keyboard.press('Escape');
   }
-  for (const [fraction, expected] of [[0, '0%'], [0.001, '0.1%'], [0.00001, '<0.1%'], [0.99999, '>99.9%'], [1, '100%']]) {
+  for (const [fraction, used, left] of [[0, '0%', '100%'], [0.001, '<1%', '>99%'], [0.145, '15%', '85%'],
+    [0.375, '38%', '62%'], [0.99999, '>99%', '<1%'], [1, '100%', '0%']]) {
     await show('google-ai-ultra', [{ label: 'Allowance', modelId: 'model-a', usedFraction: fraction, status: 'ok' }]);
-    assert.deepEqual(await values(), [expected]);
+    assert.deepEqual(await values(), [used]);
+    await preference(true, 'ko-KR');
+    assert.deepEqual(await values(), [`${left} 남음`]);
+    await preference(false);
   }
   const deadline = new Date(time - 60_000).toISOString();
   for (const [observedAt, expected] of [[time - 120_000, '0%'], [time, '64%']]) {
@@ -83,6 +87,24 @@ export async function checkBottomMeter(page, auditDir) {
   assert.deepEqual(await values(), []); await page.click(`${meter} [data-testid="quota-next"]`); await frame();
   assert.match(await page.$eval(`${meter} .quota-slide`, el => el.innerText), /Google AI Ultra[\s\S]*No usage returned/);
   const shared = usedFraction => ({ label: 'Weekly', usedFraction, status: 'ok' });
+  // A refresh replaces the windows. Do not carry a short one into a weekly-only report,
+  // or hide a genuine 0% window when another plan reports it.
+  const refresh = `${meter} [data-testid="quota-refresh"]`;
+  for (const provider of ['openai-codex', 'anthropic', 'kimi-code', 'kimi-code-global', 'zai']) {
+    const short = { label: '1 hour', window: '1h', usedFraction: 0, status: 'ok' };
+    const week = { ...shared(0.93), window: '7 days' };
+    await show(provider, [{ ...week, usedFraction: 0.92 }, short]);
+    for (const includeHour of [false, false, true, false]) {
+      const previous = await requestCount();
+      await page.click(refresh);
+      await page.waitForSelector(`${refresh}:disabled`);
+      assert.equal(await requestCount(), previous + 1);
+      await show(provider, includeHour ? [short, week] : [week]);
+      await page.waitForSelector(`${refresh}:enabled`);
+      const visible = await page.$$eval(rows, els => els.map(el => [el.querySelector('.meter-name').textContent, el.querySelector('.meter-value').textContent]));
+      assert.deepEqual(visible, includeHour ? [['Weekly', '93%'], ['1 h', '0%']] : [['Weekly', '93%']], provider);
+    }
+  }
   await send('openai-codex', 'model-a', { fetchedAt, reports: [{ provider: 'openai-codex', account: 'first', limits: [shared(0.1)] }, { provider: 'openai-codex', account: 'second', limits: [shared(0.45)] }] });
   assert.deepEqual(await values(), ['10%', '45%']);
   assert.deepEqual(await page.$$eval(`${rows} .meter-name`, els => els.map(e => e.textContent)), ['Weekly · first', 'Weekly · second']);
@@ -92,23 +114,28 @@ export async function checkBottomMeter(page, auditDir) {
   const read = async file => JSON.parse((await readFile(path.join(auditDir, file), 'utf8')).replace(/^\uFEFF/, ''));
   const native = await read('ultra-host.json');
   assert.deepEqual(native.reports.map(r => r.provider), ['google-ai-ultra']);
-  for (const [model, label] of [['gemini-3.5-flash-lite', 'Flash Lite'], ['gemini-4-carbon', 'Carbon'], ['gemini-4-hydrogen', 'Hydrogen'], ['gemini-4-neon', 'Neon']]) {
+  for (const model of ['gemini-3.5-flash-lite', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon']) {
     await send('google-ai-ultra', model, native);
-    assert.deepEqual(await values(), ['37.5%'], model);
-    assert.equal(await page.$eval(`${rows} .meter-name`, e => e.textContent), label);
+    assert.deepEqual(await values(), ['38%'], model);
+    assert.equal(await page.$eval(`${rows} .meter-name`, e => e.textContent), 'Monthly');
+    assert.equal(await barCount(), 1);
   }
   const inputBox = await (await page.$('[data-testid="composer-input"]')).boundingBox();
   const meterBox = await (await page.$(meter)).boundingBox(); assert.ok(meterBox.y >= inputBox.y + inputBox.height);
   await page.evaluate(() => window.fixture.locale('ko-KR')); await frame();
-  assert.deepEqual(await values(), ['37.5%']);
+  assert.deepEqual(await values(), ['38%']);
+  assert.equal(await page.$eval(`${rows} .meter-name`, e => e.textContent), '월간');
   assert.equal(await page.$eval(`${meter} [data-testid="quota-refresh"]`, e => e.getAttribute('aria-label')), '사용량 새로 고침');
   await (await page.$('.composer')).screenshot({ path: path.join(auditDir, 'ultra-bottom-meter.png') });
   await preference(true, 'ko-KR');
-  assert.deepEqual(await values(), ['62.5% 남음']);
+  assert.deepEqual(await values(), ['62% 남음']);
   await (await page.$('.composer')).screenshot({ path: path.join(auditDir, 'ultra-remaining-meter.png') });
   await send('google-ai-ultra', 'gemini-4-neon', { fetchedAt, unreportedProviders: ['google-ai-ultra'], reports: [] });
   assert.match(await page.$eval(`${meter} .quota-slide`, e => e.innerText), /이번 조회에서 이 공급자의 사용량을 받지 못했어요/);
   assert.deepEqual(await values(), []);
+  await send('google-ai-ultra', 'gemini-4-neon', { fetchedAt, unreportedProviders: ['google-ai-ultra'], reauthProviders: ['google-ai-ultra'], reports: [] });
+  assert.match(await page.$eval(`${meter} .quota-slide`, e => e.innerText), /다시 로그인 필요/);
+  assert.equal(await barCount(), 0);
   await page.evaluate(() => window.fixture.locale('en-US')); await frame();
   // Independent oracle on the native provider responses, before C# normalization. A report may be older than today;
   // only a full reset clears its gauge. The popover must preserve EVERY limit, not just the ones fitting the compact row.
@@ -124,8 +151,8 @@ export async function checkBottomMeter(page, auditDir) {
     const ratio = a.usedFraction ?? (a.limit > 0 && a.used != null ? a.used / a.limit : a.remainingFraction != null ? 1 - a.remainingFraction : a.unit === 'percent' && a.used != null ? a.used / 100 : undefined);
     if (ratio != null) {
       const p = w?.resetsAt <= Date.now() && w.resetsAt > observedAt && !w.resetLabel ? 0 : Math.min(100, Math.max(0, ratio * 100));
-      const v = Math.round(p * 10) / 10;
-      return v === 0 && p > 0 ? '<0.1%' : v === 100 && p < 100 ? '>99.9%' : `${v}%`;
+      const v = Math.round(p);
+      return v === 0 && p > 0 ? '<1%' : v === 100 && p < 100 ? '>99%' : `${v}%`;
     }
     if (notes?.includes('Unlimited')) return 'Unlimited';
     const unit = a.unit === 'usd' ? ' USD' : a.unit && a.unit !== 'unknown' ? ` ${a.unit}` : '';
@@ -172,5 +199,5 @@ export async function checkBottomMeter(page, auditDir) {
     return { failures, withQuota, withoutQuota };
   }, providers);
   assert.deepEqual(result.failures, []);
-  console.log(`PASS native Ultra -> C# -> bottom GUI: four models 37.5%. Catalog GUI routing ${providers.length}/${providers.length}: queried quota ${result.withQuota}, no polled quota ${result.withoutQuota}.`);
+  console.log(`PASS native Ultra -> C# -> bottom GUI: four models 38%. Catalog GUI routing ${providers.length}/${providers.length}: queried quota ${result.withQuota}, no polled quota ${result.withoutQuota}.`);
 }

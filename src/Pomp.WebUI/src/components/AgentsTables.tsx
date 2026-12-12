@@ -1,10 +1,10 @@
-import { useContext, useMemo, useState, type CSSProperties } from 'react';
+import { useMemo, useState, type CSSProperties } from 'react';
 import { useT, type MessageKey } from '../i18n';
 import { roleDescription, roleJob, roleTitle } from '../bundledDescriptions';
-import { send, type AgentsStatePayload, type MainRole, type Role, type RoleAvatar, type Team } from '../protocol';
+import { send, type Role, type RoleAvatar, type SetupModel, type Team } from '../protocol';
 import { useAvatarImage } from '../avatarImages';
-import type { SetupState } from '../setup';
-import { MAIN_ROLE, MainRoleContext, RolesContext, TeamsContext, effectiveRoles, effectiveTeams, isRunnableTeam } from '../teamsCache';
+import { MAIN_ROLE } from '../agentRoster';
+import { useRoster } from '../teamsCache';
 import { Icon } from './Icon';
 import { plainControls, revealControls } from './RevealControls';
 import { ViewSection } from './ViewSection';
@@ -40,17 +40,15 @@ export function Avatar({ name, label, size = 24, missing = false, look, scope, i
  */
 export function DestinationAvatar({ kind, id, size = 16, decorativeInitial }: { kind: 'main' | 'agent' | 'team'; id?: string; size?: number; decorativeInitial?: boolean }) {
   const t = useT();
-  const main = useContext(MainRoleContext);
-  const roles = effectiveRoles(useContext(RolesContext));
-  const teams = useContext(TeamsContext);
-  if (kind === 'main' || !id) return <Avatar name={MAIN_ROLE.name} label={MAIN_ROLE.title} size={size} look={main?.avatar} scope={MAIN_ROLE.scope} decorativeInitial={decorativeInitial} />;
+  const roster = useRoster();
+  if (kind === 'main' || !id) return <Avatar name={MAIN_ROLE.name} label={MAIN_ROLE.title} size={size} look={roster.source?.main?.avatar} scope={MAIN_ROLE.scope} decorativeInitial={decorativeInitial} />;
   const roleAvatar = (name: string) => {
-    const role = roles.find(item => item.name === name);
+    const role = roster.role(name);
     return <Avatar key={name} name={name} label={roleTitle(role, t, name)} size={size} look={role?.avatar} scope={role?.scope} decorativeInitial={decorativeInitial} />;
   };
   if (kind === 'agent') return roleAvatar(id);
-  const members = effectiveTeams(teams).find(team => team.id.toLowerCase() === id.toLowerCase())?.members ?? [];
-  return members.length ? <span className="agents-avatar-stack destination-avatar-stack">{members.slice(0, 3).map(roleAvatar)}</span> : <Icon name="users" size={size} />;
+  const members = roster.team(id)?.members;
+  return members?.length ? <span className="agents-avatar-stack destination-avatar-stack">{members.slice(0, 3).map(roleAvatar)}</span> : <Icon name="users" size={size} />;
 }
 
 type RoleScopeFilter = 'all' | 'project' | 'user';
@@ -59,28 +57,32 @@ const isFileRole = (role: Role) => role.scope === 'project' || role.scope === 'u
 /** The page form rewrites only plain role files (a custom tool list is kept as it is); anything else is edited in VS. */
 export const formEditable = (role: Role) => role.editable && !role.error && !role.note && isFileRole(role);
 
-/** The model a role runs on, as a short label (the raw value stays in the tooltip). */
-function modelLabel(role: Role, setup: SetupState | null, t: ReturnType<typeof useT>): string {
-  const raw = role.model?.trim();
-  if (!raw) return t('agents.modelChat');
+const engineRoleNames: Record<string, MessageKey> = { '@default': 'agents.modelChat', '@smol': 'agents.modelFastSmol', '@slow': 'agents.modelThinking', '@plan': 'agents.modelArchitect', '@task': 'agents.modelSubtask', '@commit': 'agents.modelCommit' };
+
+/** Use the first entry for the badge, but check all explicit fallbacks before warning. */
+function describeModel(model: string | undefined, catalog: ReadonlyMap<string, SetupModel>, ready: boolean, t: ReturnType<typeof useT>) {
+  const raw = model?.trim();
+  if (!raw) return { label: t('agents.modelChat'), unavailable: false };
   const entries = raw.split(',').map(entry => entry.trim()).filter(Boolean);
   const first = (entries[0] ?? raw).replace(/:[a-z]+$/iu, '');
-  let label: string;
-  // The engine's model roles (smol, slow, plan, task, commit) by what they are for.
-  const roleNames: Record<string, MessageKey> = { '@default': 'agents.modelChat', '@smol': 'agents.modelFastSmol', '@slow': 'agents.modelThinking', '@plan': 'agents.modelArchitect', '@task': 'agents.modelSubtask', '@commit': 'agents.modelCommit' };
-  const engineRole = roleNames[first.toLowerCase()];
-  if (engineRole) label = t(engineRole);
-  else if (first.startsWith('@')) label = first.slice(1);
-  else {
-    const known = setup?.models?.find(model => `${model.provider}/${model.id}`.toLowerCase() === first.toLowerCase());
-    label = known?.name || first.slice(first.indexOf('/') + 1) || first;
+  const key = first.toLowerCase();
+  const alias = engineRoleNames[key];
+  const label = alias ? t(alias) : first.startsWith('@') ? first.slice(1)
+    : catalog.get(key)?.name || first.slice(first.indexOf('/') + 1) || first;
+  // Patterns, aliases, and bare model names are resolved by the engine, not the provider catalog.
+  let unavailable = false;
+  if (ready) for (const entry of entries) {
+    const id = entry.replace(/:[a-z]+$/iu, '');
+    if (!id) continue;
+    unavailable = !id.startsWith('@') && id.includes('/') && !/[*?]/u.test(id) && !catalog.has(id.toLowerCase());
+    if (!unavailable) break;
   }
-  return entries.length > 1 ? `${label} +${entries.length - 1}` : label;
+  return { label: entries.length > 1 ? `${label} +${entries.length - 1}` : label, unavailable };
 }
 
-export function RolesCard({ roles, hidden = 0, effective, main, setup, connected, inert, busy, dialogOpen, openPending, modelUnavailable, onNew, onMessage, onCopy, onEdit, onEditBuiltin, onEditAvatar, onEditMain, onDelete, onOpen }: {
-  roles: Role[]; hidden?: number; effective: Role[]; main?: MainRole; setup: SetupState | null; connected: boolean; inert: boolean; busy: boolean; dialogOpen: boolean; openPending: boolean;
-  modelUnavailable: (model?: string) => boolean;
+export function RolesCard({ models, catalogReady, connected, inert, busy, dialogOpen, openPending, taskCounts, onShowTasks, onNew, onMessage, onCopy, onEdit, onEditBuiltin, onEditAvatar, onEditMain, onDelete, onOpen }: {
+  taskCounts: ReadonlyMap<string, number>; onShowTasks: (name: string) => void;
+  models?: SetupModel[]; catalogReady: boolean; connected: boolean; inert: boolean; busy: boolean; dialogOpen: boolean; openPending: boolean;
   onNew: () => void; onMessage: (role: Role) => void; onCopy: (role: Role) => void; onEdit: (role: Role) => void; onEditBuiltin: (role: Role) => void;
   onEditAvatar: (role: Role) => void; onEditMain: () => void; onDelete: (role: Role) => void; onOpen: (role: Role) => void;
 }) {
@@ -88,25 +90,37 @@ export function RolesCard({ roles, hidden = 0, effective, main, setup, connected
   const [query, setQuery] = useState(''); const [scope, setScope] = useState<RoleScopeFilter>('all');
   // Project roles first, then the user's, then the engine's own; by name inside.
   const rank = (role: Role) => isBuiltin(role) ? 2 : role.scope === 'user' ? 1 : 0;
-  const ordered = useMemo(() => [...roles].sort((a, b) => rank(a) - rank(b) || byName(roleTitle(a, t), roleTitle(b, t)) || byName(a.name, b.name)), [roles, t]);
-  const inScope = (role: Role, filter: RoleScopeFilter) => filter === 'all' || (isFileRole(role) && role.scope === filter);
+  const { source, listedRoles: listed, files: { project, user }, role: findRole } = useRoster();
+  const main = source?.main, hidden = source?.rolesHidden ?? 0;
+  const catalog = useMemo(() => {
+    const index = new Map<string, SetupModel>();
+    for (const model of models ?? []) {
+      const id = `${model.provider}/${model.id}`.toLowerCase();
+      if (!index.has(id)) index.set(id, model);
+    }
+    return index;
+  }, [models]);
+  const ordered = useMemo(() => [...(scope === 'all' ? listed : scope === 'user' ? user.values() : project.values())]
+    .sort((a, b) => rank(a) - rank(b) || byName(roleTitle(a, t), roleTitle(b, t)) || byName(a.name, b.name)), [scope, listed, user, project, t]);
   // POMP's own role, the chat agent, heads the list; it is not a file, so only the whole list shows it, and it cannot be deleted.
-  const count = (filter: RoleScopeFilter) => ordered.filter(role => inScope(role, filter)).length + (filter === 'all' ? 1 : 0);
   const mainShown = scope === 'all' && matches(query, MAIN_ROLE.title, MAIN_ROLE.name);
-  const visible: (Role | typeof MAIN_ROLE)[] = [...(mainShown ? [MAIN_ROLE] : []), ...ordered.filter(role => inScope(role, scope)
-    && matches(query, roleTitle(role, t), role.name, roleJob(role, t), roleDescription(role, t), role.model))];
+  const visible = useMemo(() => {
+    const filtered = query.trim() ? ordered.filter(role =>
+      matches(query, roleTitle(role, t), role.name, roleJob(role, t), roleDescription(role, t), role.model)) : ordered;
+    return mainShown ? [MAIN_ROLE, ...filtered] : filtered;
+  }, [mainShown, ordered, query, t]);
   const paged = usePaged(visible, `${scope}:${query}`);
   const blocked = !connected || inert;
   // The picture editor takes POMP as a role of the user's, like a built-in role.
   const mainAsRole: Role = { name: MAIN_ROLE.name, title: MAIN_ROLE.title, job: '', description: '', instructions: '', tools: 'all', scope: MAIN_ROLE.scope, editable: false, avatar: main?.avatar };
-  return <ViewSection sectionKey="agents-roles" headingLevel="h2" title={t('agents.roles')} status={<span data-testid="roles-count">{roles.length + 1}</span>} bodyClassName="ui-flush"
+  return <ViewSection sectionKey="agents-roles" headingLevel="h2" title={t('agents.roles')} status={<span data-testid="roles-count">{listed.length + 1}</span>} bodyClassName="ui-flush"
     actions={<button type="button" className="btn small" data-testid="new-role-btn" disabled={blocked || dialogOpen} onClick={onNew}><Icon name="plus" size={12} />{t('agents.newRole')}</button>}>
     <Toolbar>
       <SearchBox value={query} onChange={setQuery} testId="roles-search" />
       <Segmented<RoleScopeFilter> label={t('agents.scopeLabel')} testId="roles-scope" value={scope} onChange={setScope} options={[
-        { id: 'all', label: t('skills.filterAll'), badge: count('all'), testId: 'roles-scope-all' },
-        { id: 'project', label: t('ui.scope.project'), badge: count('project'), testId: 'roles-scope-project' },
-        { id: 'user', label: t('ui.scope.user'), badge: count('user'), testId: 'roles-scope-user' },
+        { id: 'all', label: t('skills.filterAll'), badge: listed.length + 1, testId: 'roles-scope-all' },
+        { id: 'project', label: t('ui.scope.project'), badge: project.size, testId: 'roles-scope-project' },
+        { id: 'user', label: t('ui.scope.user'), badge: user.size, testId: 'roles-scope-user' },
       ]} />
     </Toolbar>
     {main?.restartRequired && <div className="ui-card-foot tools-banner-row" role="status" data-testid="main-role-restart-banner">
@@ -135,8 +149,11 @@ export function RolesCard({ roles, hidden = 0, effective, main, setup, connected
         </Row>;
         const role = entry as Role;
         const title = roleTitle(role, t); const job = roleJob(role, t); const description = roleDescription(role, t);
-        const usable = !role.error && effective.find(item => item.name === role.name) === role;
-        const shadowed = !role.error && (role.shadowed || !effective.includes(role));
+        const usable = findRole(role.name) === role;
+        const model = describeModel(role.model, catalog, catalogReady, t);
+        const tasks = usable ? taskCounts.get(role.name) : undefined;
+        const taskLabel = tasks ? plainControls(t('running.roleCount', { role: title, count: tasks })) : undefined;
+        const shadowed = !role.error && !usable;
         const editable = formEditable(role);
         const sub = role.error ? role.error : job || description;
         const scopeTone = role.scope === 'project' ? 'accent' : 'neutral';
@@ -146,16 +163,21 @@ export function RolesCard({ roles, hidden = 0, effective, main, setup, connected
             <Avatar name={role.name} label={title} look={role.avatar} scope={role.scope} />
           </button></Cell>
           <Cell className="agents-name-cell">
-            <span className="agents-name-line"><strong>{revealControls(title)}</strong><span className="ui-mono ui-muted agents-id">{revealControls(role.name)}</span></span>
+            <span className="agents-name-line">
+              <strong>{revealControls(title)}</strong>
+              {tasks && <button type="button" className="ui-badge ui-badge-info agents-task-count" data-testid={`role-tasks-${role.name}`}
+                aria-label={taskLabel} title={taskLabel} onClick={() => onShowTasks(role.name)}>{tasks}</button>}
+              <span className="ui-mono ui-muted agents-id">{revealControls(role.name)}</span>
+            </span>
             {sub && <span className={`ui-sub${role.error ? ' ui-err' : ''}`} title={plainControls(role.error ? role.error : job && description && job !== description ? description : sub)}>{revealControls(sub)}</span>}
             <span className="agents-badges">
-              {!role.error && <Badge tone={role.model ? 'info' : 'neutral'} icon="cpu" title={[role.model, role.thinkingLevel].filter(Boolean).join(' · ') || undefined} testId={`role-model-${role.name}`}>{revealControls(modelLabel(role, setup, t))}</Badge>}
+              {!role.error && <Badge tone={role.model ? 'info' : 'neutral'} icon="cpu" title={[role.model, role.thinkingLevel].filter(Boolean).join(' · ') || undefined} testId={`role-model-${role.name}`}>{revealControls(model.label)}</Badge>}
               {isFileRole(role) && <Badge tone={scopeTone}>{role.scope === 'user' ? t('ui.scope.user') : t('ui.scope.project')}</Badge>}
               {!role.error && <Badge>{t(`agents.tools.${role.tools}`)}</Badge>}
               {role.error && <Badge tone="error" icon="error">{t('agents.fileError')}</Badge>}
               {!role.error && role.note && <Badge title={plainControls(role.note)} testId={`role-note-${role.name}`}>{t('agents.editInVs')}</Badge>}
               {shadowed && <Badge title={t('agents.shadowed')} testId={`role-shadowed-${role.scope}-${role.name}`}>{t('agents.hidden')}</Badge>}
-              {modelUnavailable(role.model) && <Badge tone="warn" icon="warning" title={t('agents.modelUnavailableWarning')} testId={`role-model-warning-${role.name}`}>{t('status.noModel')}</Badge>}
+              {model.unavailable && <Badge tone="warn" icon="warning" title={t('agents.modelUnavailableWarning')} testId={`role-model-warning-${role.name}`}>{t('status.noModel')}</Badge>}
             </span>
           </Cell>
           <Actions>
@@ -174,17 +196,22 @@ export function RolesCard({ roles, hidden = 0, effective, main, setup, connected
   </ViewSection>;
 }
 
-export function TeamsCard({ agents, teams, effective, connected, inert, editorOpen, exportOpen, importOpen, onNew, onImport, onMessage, onEdit, onExport, onDelete }: {
-  agents: AgentsStatePayload | null; teams: Team[]; effective: Role[]; connected: boolean; inert: boolean; editorOpen: boolean; exportOpen: boolean; importOpen: boolean;
+export function TeamsCard({ connected, inert, editorOpen, exportOpen, importOpen, onNew, onImport, onMessage, onEdit, onExport, onDelete }: {
+  connected: boolean; inert: boolean; editorOpen: boolean; exportOpen: boolean; importOpen: boolean;
   onNew: () => void; onImport: () => void; onMessage: (team: Team) => void; onEdit: (team: Team) => void; onExport: (team: Team) => void; onDelete: (team: Team) => void;
 }) {
   const t = useT();
   const [query, setQuery] = useState('');
-  const all = agents?.teams ?? [];
-  const roleOf = (name: string) => effective.find(item => item.name === name) ?? agents?.roles.find(item => item.name === name);
-  const titleOf = (name: string) => { const role = roleOf(name); return role ? roleTitle(role, t) : name; };
-  const visible = all.filter(team => matches(query, team.title, team.id, team.goal, ...team.members.map(titleOf)))
-    .sort((a, b) => byName(a.title || a.id, b.title || b.id) || byName(a.id, b.id) || a.scope.localeCompare(b.scope));
+  const { source: agents, teamRows: all, role } = useRoster();
+  const roleOf = (name: string) => role(name) ?? agents?.roles.find(item => item.name === name);
+  const titleOf = (name: string) => roleTitle(roleOf(name), t, name);
+  const ordered = useMemo(() => [...all].sort(({ team: a }, { team: b }) =>
+    byName(a.title || a.id, b.title || b.id) || byName(a.id, b.id) || a.scope.localeCompare(b.scope)), [all]);
+  const visible = useMemo(() => {
+    if (!query.trim()) return ordered;
+    return ordered.filter(({ team }) => matches(query, team.title, team.id, team.goal)
+      || team.members.some(name => matches(query, titleOf(name))));
+  }, [ordered, query, agents, role, t]);
   const paged = usePaged(visible, query);
   const blocked = !connected || inert;
   return <ViewSection sectionKey="agents-teams" headingLevel="h2" title={t('agents.teams')} status={<span data-testid="teams-count">{all.length}</span>} bodyClassName="ui-flush"
@@ -195,9 +222,7 @@ export function TeamsCard({ agents, teams, effective, connected, inert, editorOp
     <Toolbar><SearchBox value={query} onChange={setQuery} testId="teams-search" /></Toolbar>
     <DataTable columns="minmax(0, 1fr) auto auto" label={t('agents.teams')} testId="teams-table" empty={!visible.length} emptyRows={3}
       head={[t('ui.col.name'), t('agents.membersLabel'), '']}>
-      {paged.slice.map(team => {
-        const shadowed = team.shadowed || !teams.includes(team);
-        const runnable = isRunnableTeam(team, agents);
+      {paged.slice.map(({ team, shadowed, runnable }) => {
         const flow = team.members.map(titleOf).join(team.mode === 'pipeline' ? ' → ' : ' · ');
         return <Row key={`${team.scope}:${team.id}`} testId={`team-card-${team.id}`} className={`agents-team-row${team.error ? ' has-error' : ''}${shadowed ? ' is-shadowed' : ''}`}>
           <Cell className="agents-name-cell">
@@ -214,7 +239,7 @@ export function TeamsCard({ agents, teams, effective, connected, inert, editorOp
             </span>
           </Cell>
           <Cell><span className="agents-avatar-stack" title={plainControls(flow)}>
-            {team.members.map(name => { const role = roleOf(name); return <Avatar key={name} name={name} label={titleOf(name)} size={20} missing={team.missing?.includes(name)} look={role?.avatar} scope={role?.scope} />; })}
+            {team.members.map(name => { const member = roleOf(name); return <Avatar key={name} name={name} label={roleTitle(member, t, name)} size={20} missing={team.missing?.includes(name)} look={member?.avatar} scope={member?.scope} />; })}
           </span></Cell>
           <Actions>
             <IconButton icon="message" label={t('agents.message')} testId={`team-message-${team.id}`} disabled={blocked || !runnable} onClick={() => { if (runnable) onMessage(team); }} />

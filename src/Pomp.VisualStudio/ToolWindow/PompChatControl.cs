@@ -86,6 +86,7 @@ namespace Pomp.VisualStudio.ToolWindow
         private ThemeBridge? themeBridge;
         private WebView2? webView;
         private Action? detachEditingKeys;
+        private ChatIme? composerIme;
         private FrameworkElement? fallbackPanel;
         private CancellationTokenSource? readyWatchdog;
         private ulong lastOwnNavigationId;
@@ -113,6 +114,7 @@ namespace Pomp.VisualStudio.ToolWindow
             channel = new WebViewUiChannel(joinableTaskFactory, logger, VirtualHost);
             channel.ToggleFocusRequested += OnToggleFocusRequested;
             channel.VsKeyRequested += OnVsKeyRequested;
+            channel.ComposerImeChanged += OnComposerImeChanged;
             channel.PasteFilesRequested += OnPasteFilesRequested;
             channel.FilesDropped += OnFilesDropped;
             channel.PageReady += OnPageReady;
@@ -366,6 +368,7 @@ namespace Pomp.VisualStudio.ToolWindow
             occlusionClip.Dispose();
             channel.ToggleFocusRequested -= OnToggleFocusRequested;
             channel.VsKeyRequested -= OnVsKeyRequested;
+            channel.ComposerImeChanged -= OnComposerImeChanged;
             channel.PasteFilesRequested -= OnPasteFilesRequested;
             channel.FilesDropped -= OnFilesDropped;
             channel.PageReady -= OnPageReady;
@@ -554,6 +557,7 @@ namespace Pomp.VisualStudio.ToolWindow
             }
 
             detachEditingKeys = ChatWebViewKeys.Attach(view, out var routingWarning);
+            composerIme = new ChatIme();
             if (routingWarning != null) logger.Warn(routingWarning);
             var core = view.CoreWebView2;
             await ConfigureCoreAsync(core, webUiFolder, generation);
@@ -1030,6 +1034,12 @@ namespace Pomp.VisualStudio.ToolWindow
             });
         }
 
+        private void OnComposerImeChanged(object? sender, string action)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (!disposed && IsVisible && webView != null) composerIme?.Observe(action, webView.Handle);
+        }
+
         private void OnToggleFocusRequested(object? sender, EventArgs e)
         {
             focusKeeper.UserLeftChat();
@@ -1260,6 +1270,7 @@ namespace Pomp.VisualStudio.ToolWindow
             CancelReadyWatchdog();
             channel.Detach();
             themeBridge?.Detach();
+            composerIme = null;
             lastOwnNavigationId = 0;
             var view = webView;
             webView = null;

@@ -93,7 +93,7 @@ export function RulesView({ controller, locale, disabled }: { controller: ToolsC
     : rule.globs.length ? <Badge mono title={rule.globs.join('\n')}>{rule.globs.join(', ')}</Badge> : <Badge tone="warn" title={t('rules.noTarget')}>{t('rules.noTargetShort')}</Badge>;
   const scopeBadge = (scope: ResourceScope) => <Badge tone={scope === 'project' ? 'accent' : 'neutral'}>{t(scope === 'project' ? 'skills.kind.project' : 'skills.kind.user')}</Badge>;
   return <div className="tools-scroll-body" data-testid="rules-view">
-    <ViewSection sectionKey="tools-rules-files" title={t('tools.rules')} status={controller.rules.rules.length} bodyClassName="ui-flush"
+    <ViewSection sectionKey="tools-rules-files" className="ui-page-section" title={t('tools.rules')} status={controller.rules.rules.length} bodyClassName="ui-flush"
       actions={<>
         <button type="button" className="btn small subtle" data-testid="rules-import" disabled={locked} onClick={() => { setValidation(''); setEditor(undefined); setDraft(blank('import')); }}><Icon name="download" size={12} />{t('tools.import')}</button>
         <button type="button" className="btn small" data-testid="rules-create" data-tools-dialog-fallback disabled={locked} onClick={() => { setValidation(''); setEditor(undefined); setDraft(blank('create')); }}><Icon name="plus" size={12} />{t('rules.create')}</button>

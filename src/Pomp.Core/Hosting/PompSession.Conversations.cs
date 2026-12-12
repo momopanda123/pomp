@@ -61,7 +61,7 @@ namespace Pomp.Hosting
             get
             {
                 lock (_stateLock) if (_admittingChat > 0 || _chatQueue.Count > 0) return true;
-                return SessionChangeBusy() || _goalRunner?.GoalPending == true;
+                return SessionChangeBusy() || _goalRunner.IsExecuting;
             }
         }
 
@@ -345,13 +345,12 @@ namespace Pomp.Hosting
                 return " --new";
             }
 
-            var view = _backgroundAgents.View(); bool partnerChanged = false; string continuation;
+            bool partnerChanged = false; string continuation;
             lock (_stateLock)
             {
                 SyncTeamInstancesLocked(); _teamInstances.TryGetValue(team.Id, out var members);
                 var hadMembers = members?.Count > 0 || _unavailableTeams.Contains(team.Id);
-                var jobs = (string?)view["sessionId"] == _info.SessionId ? (view["jobs"] as JArray)?.OfType<JObject>().Select(j => (string?)j["id"]).ToArray() : null;
-                var available = (members ?? new Dictionary<string, string>()).Where(m => team.Members.Contains(m.Key) && AgentRoster.IsValidName(m.Key) && !m.Key.Any(char.IsControl) && AgentInstanceId.IsMatch(m.Value) && !m.Value.Any(char.IsControl) && jobs?.Contains(m.Value) == true).Take(6).ToArray();
+                var available = (members ?? new Dictionary<string, string>()).Where(m => team.Members.Contains(m.Key) && AgentRoster.IsValidName(m.Key) && !m.Key.Any(char.IsControl) && AgentInstanceId.IsMatch(m.Value) && !m.Value.Any(char.IsControl) && _backgroundAgents.HasTeamMember(_info.SessionId, m.Value)).Take(6).ToArray();
                 if (members != null) { members.Clear(); foreach (var member in available) members[member.Key] = member.Value; }
                 // Always one marker, so a user message that itself starts with "--continue" is never read as continuation metadata.
                 continuation = available.Length == 0 ? " --new" : " --continue " + string.Join(",", available.Select(m => m.Key + "=" + m.Value));
@@ -382,16 +381,16 @@ namespace Pomp.Hosting
         }
         private static void ValidateQueuedSend(ChatSendPayload send)
         {
-            PromptDisplay.ValidateRequestFiles(send.RequestFiles);
-            if (send.RequestFiles?.Count > 0 && (send.Text ?? "").TrimStart().StartsWith("/", StringComparison.Ordinal))
-                throw new InvalidOperationException(PompLanguage.Pick("전체 파일 요청은 슬래시 명령과 함께 사용할 수 없어요. 일반 요청으로 보내 주세요.", "Whole-file requests cannot be combined with slash commands. Send a plain-language request instead."));
+            var scope = PromptDisplay.ValidateRequestFiles(send.RequestFiles);
+            if (scope.Length > 0 && (send.ExpectedCommand != null || (send.Text ?? "").TrimStart().StartsWith("/", StringComparison.Ordinal)))
+                throw new InvalidOperationException(PompLanguage.Pick("대상을 지정한 요청은 슬래시 명령과 함께 사용할 수 없어요. 일반 요청으로 보내 주세요.", "Scoped requests cannot be combined with slash commands. Send a plain-language request instead."));
             if (string.IsNullOrWhiteSpace(send.Text) && (send.Attachments == null || send.Attachments.Count == 0) && !(send.RequestFiles?.Count > 0)) throw new ArgumentException(PompLanguage.Pick("메시지가 비어 있어요.", "Message is empty."));
             if (send.Attachments?.Any(a => a.Path == null || a.Path.Length > 4096 || a.Path.Any(char.IsControl)) == true) throw new ArgumentException(PompLanguage.Pick("첨부 파일 경로가 올바르지 않아요.", "An attachment path is invalid."));
             // The attached paths go into the same prompt, so their number is bounded only by the frame size. The read_buffer header is the
             // longer of the two (PromptDisplay.AttachmentsHeader), so it bounds either.
             var paths = send.Attachments?.Select(a => "- " + a.Path).ToList() ?? new List<string>();
             var message = paths.Count == 0 ? send.Text : PromptDisplay.AttachmentsHeader(true) + "\n" + string.Join("\n", paths) + "\n\n" + send.Text;
-            if (send.RequestFiles?.Count > 0) message = PromptDisplay.RequestFilesPrefix(send.RequestFiles, true) + "\n\n" + message;
+            if (scope.Length > 0) message = scope + "\n\n" + message;
             var probe = new JObject { ["type"] = "prompt", ["id"] = "prompt-queue", ["message"] = message };
             if (Pomp.Transport.NdjsonWriter.Encode(probe).Length > MaxPromptFrameBytes) throw new ArgumentException(PompLanguage.Pick("메시지가 너무 커요.", "Message is too large."));
             if (new[] { send.Team, send.Agent, send.AgentInstance }.Count(t => !string.IsNullOrWhiteSpace(t)) > 1) throw new ArgumentException(PompLanguage.Pick("보낼 대상이 너무 많아요.", "Too many targets."));

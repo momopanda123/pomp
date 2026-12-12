@@ -63,7 +63,7 @@ namespace Pomp.Features
         {
             string Digest(string file)
             {
-                CheckpointStore.CheckDirectPath(file);
+                ProjectData.CheckDirectPath(file);
                 return File.Exists(file) ? ToolResourceFiles.HashFile(file, MaximumBytes) ?? throw new IOException("Cannot fingerprint the MCP settings.") : "missing";
             }
             lock (ToolResourceFiles.Gate) return ToolResourceFiles.Hash(Digest(project) + "\n" + Digest(user));
@@ -116,7 +116,7 @@ namespace Pomp.Features
         }
         private static FileState Read(string path)
         {
-            CheckpointStore.CheckDirectPath(path); var state = new FileState { Path = path };
+            ProjectData.CheckDirectPath(path); var state = new FileState { Path = path };
             if (!File.Exists(path)) return state;
             var bytes = ToolResourceFiles.Read(path, MaximumBytes); state.Hash = ToolResourceFiles.Hash(bytes);
             state.Json = McpConfigJson.Read(bytes);
@@ -258,7 +258,7 @@ namespace Pomp.Features
             var text = file.Json.ToString(Formatting.Indented) + "\n";
             var bytes = new UTF8Encoding(false, true).GetBytes(text);
             if (bytes.Length > MaximumBytes) throw new IOException(PompLanguage.Pick("MCP 설정이 너무 커요.", "The MCP configuration is too large."));
-            CheckpointStore.CheckDirectPath(file.Path);
+            ProjectData.CheckDirectPath(file.Path);
             if (file.Hash == "missing") ToolResourceFiles.WriteNew(file.Path, bytes);
             else AtomicFile.WriteAllText(file.Path, text, () =>
             {

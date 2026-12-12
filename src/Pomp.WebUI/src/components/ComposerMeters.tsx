@@ -1,7 +1,8 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { useStatusReport } from '../statusBar';
 import { useRemainingQuota, useUsageNow } from '../hooks';
 import { useT, type MessageKey } from '../i18n';
-import { onMessage, send, type BasketTokens, type FastMode, type SessionInfoPayload, type UsageLimit, type UsageStatus } from '../protocol';
+import { onMessage, send, type BasketTokens, type FastMode, type RequestFile, type SessionInfoPayload, type UsageLimit, type UsageStatus } from '../protocol';
 import { newId } from '../format';
 import { breakdownTokens, CONTEXT_SEGMENT_KEYS, gapFor, layoutSegments, type ContextSegmentKey } from '../contextSegments';
 import '../styles/context-meter.css';
@@ -34,7 +35,7 @@ interface BasketInputs {
   sessionId?: string;
   includeEditorContext?: boolean;
   attachmentPaths?: readonly string[];
-  requestFiles?: readonly string[];
+  requestFiles?: RequestFile[];
   connected?: boolean;
   /** The context was measured again (after a turn): the basket is estimated again too. */
   measuredAt?: string;
@@ -49,7 +50,6 @@ function useBasketEstimate({ workspaceKey, sessionId, includeEditorContext, atta
   const latestId = useRef<string | null>(null);
   const [accepted, setAccepted] = useState<BasketTokens | null>(null);
   const pathsKey = JSON.stringify(attachmentPaths ?? []);
-  const requestFilesKey = JSON.stringify(requestFiles ?? []);
   useEffect(() => { latestId.current = null; setAccepted(null); }, [workspaceKey, sessionId, connected]);
   useEffect(() => {
     if (!connected) return;
@@ -58,10 +58,10 @@ function useBasketEstimate({ workspaceKey, sessionId, includeEditorContext, atta
       latestId.current = requestId;
       const attachments = (JSON.parse(pathsKey) as string[]).map((path) => ({ path }));
       send('workspace/countBasketTokens', { requestId, root: workspaceKey ?? '', ...(sessionId ? { sessionId } : {}), includeEditorContext: includeEditorContext === true, attachments,
-        ...(requestFilesKey !== '[]' ? { requestFiles: (JSON.parse(requestFilesKey) as string[]).map(path => ({ path })) } : {}) });
+        ...(requestFiles?.length ? { requestFiles } : {}) });
     }, BASKET_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [connected, workspaceKey, sessionId, includeEditorContext, pathsKey, requestFilesKey, measuredAt]);
+  }, [connected, workspaceKey, sessionId, includeEditorContext, pathsKey, requestFiles, measuredAt]);
   useEffect(() => {
     if (reply && reply.requestId === latestId.current) setAccepted(reply);
   }, [reply]);
@@ -451,6 +451,7 @@ function QuotaMeterView({ session, setup, replies, connected, busy, locale, onMa
 
   const empty = items.length > 0 ? null : loading ? <span className="meter-muted">{t('meter.quotaChecking')}</span>
     : error ? <span className="meter-muted error" title={plainControls(error)}>{t('meter.quotaFailed')}</span>
+    : shownProvider && usage?.reauthProviders?.includes(shownProvider) ? <span className="meter-muted">{t('meter.quotaReauth')}</span>
     : <span className="meter-muted">{t(!usage ? 'meter.quota' : shownProvider && usage.unreportedProviders?.includes(shownProvider) ? 'meter.quotaUnreported' : 'meter.quotaNone')}</span>;
   const body = reports.length > 0 ? (
       <button
@@ -574,17 +575,11 @@ function FastToggleView({ fast, connected }: { fast: FastMode | undefined; conne
     if (!connected) setPending(null);
   }, [connected]);
 
+  useStatusReport(error && plainControls(error));
   const available = fast?.available === true;
   const enabled = fast?.enabled === true;
-  const title = error
-    ? `${t('fast.failed')}: ${error}`
-    : !available
-      ? t('fast.unavailable')
-      : enabled
-        ? fast?.active
-          ? t('fast.on')
-          : `${t('fast.on')}\n${t('fast.requested')}`
-        : t('fast.off');
+  const title = t(error ? 'fast.failed' : !available ? 'fast.unavailable'
+    : !enabled ? 'fast.off' : fast?.active ? 'fast.on' : 'fast.requested');
   // Unavailable stays hoverable (aria-disabled, not disabled) so its tooltip can say why; WebView2 shows no tooltip on a disabled button.
   const inactive = !connected || !available || pending !== null;
   return (
@@ -595,7 +590,7 @@ function FastToggleView({ fast, connected }: { fast: FastMode | undefined; conne
       aria-pressed={enabled}
       aria-label={t('fast.label')}
       aria-disabled={inactive}
-      title={plainControls(title)}
+      title={title}
       onClick={() => {
         if (inactive) return;
         const requestId = newId();

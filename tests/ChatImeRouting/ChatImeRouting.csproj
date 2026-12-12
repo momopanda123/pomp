@@ -8,8 +8,12 @@
     <Reference Include="PresentationCore" />
     <Reference Include="PresentationFramework" />
     <Reference Include="System.Xaml" />
+    <Reference Include="System.Web.Extensions" />
+    <Reference Include="UIAutomationClient" />
+    <Reference Include="UIAutomationTypes" />
     <Compile Include="../../src/Pomp.VisualStudio/Interop/NativeMethods.cs" />
     <Compile Include="../../src/Pomp.VisualStudio/ToolWindow/ChatWebViewKeys.cs" />
+    <Compile Include="../../src/Pomp.VisualStudio/ToolWindow/ChatIme.cs" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.1901.177" Condition="'$(WebViewSdkDir)' == ''" />
   </ItemGroup>
   <ItemGroup Condition="'$(WebViewSdkDir)' != ''">

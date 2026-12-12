@@ -6,6 +6,7 @@ import { isPompHost, offeredHostTools } from '../lib/vs-state.ts';
 import { readBounded } from '../lib/project-rules.ts';
 import { validatePolicyRelativePath } from '../lib/policy-path.ts';
 import { EDIT_PLAN_TOOL, mutationTargets } from '../lib/tool-targets.ts';
+import { PLAN_HOST_TOOLS } from './plan-guard.ts';
 interface Rule { tool: string; effect: 'allow' | 'deny'; paths?: string[]; commands?: string[] }
 interface Policy { version: 1; default: 'deny'; requireSandbox?: boolean; requireReviewedEdits?: boolean; rules: Rule[] }
 export interface PolicyDecision { configured: boolean; allowed: boolean; reason: string; fingerprint?: string }
@@ -75,11 +76,13 @@ export function evaluatePolicy(root:string,tool:string,input:unknown,policyRoot?
  try{
   const text=readBounded(policyDir,file);const policy=parsePolicy(text);const fingerprint=createHash('sha256').update(text).digest('hex');
   if(policy.requireSandbox)return{configured:true,allowed:false,fingerprint,reason:'An OS-enforced sandbox was required, but this host does not provide one. Execution is blocked.'};
-  if(policy.requireReviewedEdits && !offeredHostTools().has(tool)) {
+  if(policy.requireReviewedEdits && !(PLAN_HOST_TOOLS.has(tool) && offeredHostTools().has(tool))) {
    const action=input&&typeof input==='object'&&'action' in input?input.action:undefined;
    const readOnly=['read','grep','glob','find','ls','todo'].includes(tool)||(tool==='lsp'&&typeof action==='string'&&['diagnostics','definition','references','symbols','hover'].includes(action));
-   if(!readOnly)return{configured:true,allowed:false,fingerprint,reason:'Review-only project: raw writes, processes, child spawning and unknown extension tools are blocked. Use advertised host source tools and approved shadow review. This cooperative dispatch filter is not OS isolation.'};
+   if(!readOnly)return{configured:true,allowed:false,fingerprint,reason:'This project sets requireReviewedEdits. Writes, execution, child spawning and unknown tools are blocked.'};
   }
+  // Applying an already admitted ast_edit needs no separate rule, but a newly imposed restriction still wins.
+  if(tool==='resolve')return{configured:true,allowed:true,fingerprint,reason:'Applying an admitted edit.'};
   const cwd=(input as {cwd?:unknown;workdir?:unknown})?.cwd??(input as {workdir?:unknown})?.workdir;
   if(cwd!==undefined&&(typeof cwd!=='string'||path.relative(root,path.resolve(root,cwd))!==''))return{configured:true,allowed:false,fingerprint,reason:'Project policy does not allow a tool-specific working-directory override.'};
   const matches=policy.rules.filter(rule=>{
@@ -101,8 +104,7 @@ export default function projectPermissions(pi:ExtensionAPI):void {
  pi.on('tool_call',(event,ctx)=>{
   // The POMP plan card only asks the user; it has no project access. The subsequent edit still goes through every rule.
   if(event.toolName===EDIT_PLAN_TOOL)return;
-  // omp's `resolve`/`reject` only apply or discard what an earlier tool call staged (`ast_edit`), and that call was judged here.
-  if(event.toolName==='resolve'||event.toolName==='reject')return;
+  if(event.toolName==='reject')return;
   const hostRoot=process.env.POMP_SOLUTION_ROOT;
   // A member's isolated copy is not the workspace, but its own folder: never the copy's policy file, which the member could edit.
   const isolated=!!hostRoot&&isolatedCopy(ctx.cwd,process.env.POMP_WORKTREE_BASE,(ctx as {agent?:{kind?:unknown}}).agent?.kind);

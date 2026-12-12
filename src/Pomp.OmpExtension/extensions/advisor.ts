@@ -1,9 +1,10 @@
-import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
+import type { AgentSession, ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { createHash } from 'node:crypto';
 import { isPompHost } from '../lib/vs-state.ts';
+import { BUNDLED_ADVISORS, type AdvisorEntry } from '../lib/bundled-advisors.ts';
 
 const RESULT = 'pomp-advisor-result:';
 const MAX_BYTES = 256 * 1024;
@@ -11,19 +12,29 @@ const MAX_BYTES = 256 * 1024;
 const HISTORY_BYTES = 256 * 1024;
 // The notes ride in the same notice as the transcript.
 const NOTES_BYTES = 160 * 1024;
-export const TOOLS = new Set(['read', 'bash', 'edit', 'ast_grep', 'ast_edit', 'ask', 'debug', 'ida', 'eval', 'github', 'glob', 'grep', 'find', 'lsp', 'checkpoint', 'rewind', 'context_notes', 'new_context', 'security_scan', 'task', 'wait', 'todo', 'web_search', 'write', 'memory_edit', 'retain', 'recall', 'reflect', 'learn', 'manage_skill']);
+export const TOOLS = new Set(['read', 'bash', 'edit', 'ast_grep', 'ast_edit', 'ask', 'debug', 'eval', 'github', 'gitlab', 'glob', 'grep', 'find', 'lsp', 'checkpoint', 'rewind', 'context_notes', 'new_context', 'security_scan', 'task', 'wait', 'todo', 'web_search', 'write', 'memory_edit', 'retain', 'recall', 'reflect', 'learn', 'manage_skill']);
 const BACKLOG = new Set(['off', '1', '3', '5', 'strict']);
-export interface AdvisorEntry { name: string; enabled?: boolean; model?: string; reviewMode?: 'turn' | 'agent-end'; reviewInterval?: number; syncBacklog?: string; tools?: string[]; instructions?: string; maxNotesPerUpdate?: number }
+const validScope = (v: unknown): v is NonNullable<AdvisorEntry['scope']> => v === 'main' || v === 'subagent' || v === 'all';
 export interface AdvisorDocument { advisors: AdvisorEntry[]; instructions?: string; maxNotesPerUpdate?: number }
 interface FileRow { scope: 'project' | 'user'; path: string; depth: number }
+interface DiscoveredAdvisors {
+  advisors: AdvisorEntry[];
+  sharedInstructions?: string;
+  sharedMaxNotesPerUpdate?: number;
+  files: Pick<FileRow, 'scope' | 'path'>[];
+  roster: { name: string; scope: FileRow['scope'] | 'bundled'; enabled: boolean; model?: string; definition?: AdvisorEntry }[];
+  warnings: string[];
+  safe: boolean;
+}
 export interface Engine {
   mainId: string;
-  session: any;
+  session: AgentSession;
   agentDir: string;
   projectDir: string;
   cwd: string;
   vcsRoot?: string;
   yaml: { parse(text: string): unknown };
+  formatModel: (model: NonNullable<AgentSession['model']>) => string;
 }
 export const slug = (name: string): string => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'advisor';
 const hash = (content: Uint8Array): string => createHash('sha256').update(content).digest('hex');
@@ -32,10 +43,11 @@ const optional = (value: any, key: string, check: (v: any) => boolean): boolean 
 const budget = (value: any): number | undefined => typeof value === 'number' && Number.isFinite(value) && value >= 1 ? Math.trunc(value) : undefined;
 const strings = (value: any): boolean => Array.isArray(value) && value.every(v => typeof v === 'string');
 
-/** Only imports retained by the pinned engine's virtual-module registry (18.8.6, 18.10.3, 18.10.4, 18.12.1) are used. */
+/** These modules are provided by the engine's virtual registry only; static imports would break standalone loading. */
 export async function loadEngine(): Promise<Engine | null> {
   try {
     const registry: any = await import('@oh-my-pi/pi-coding-agent/registry/agent-registry');
+    const { formatModelStringWithRouting } = await import('@oh-my-pi/pi-coding-agent/config/model-resolver');
     const utils: any = await import('@oh-my-pi/pi-utils');
     const vcs: any = await import('@oh-my-pi/pi-natives/vcs');
     const session = registry?.AgentRegistry?.global?.()?.get?.(registry.MAIN_AGENT_ID)?.session;
@@ -43,6 +55,7 @@ export async function loadEngine(): Promise<Engine | null> {
     if (typeof registry.MAIN_AGENT_ID !== 'string' || typeof utils.getAgentDir !== 'function' || typeof vcs.repo !== 'function'
       || !session || typeof session.sessionManager?.getCwd !== 'function' || typeof session.sessionManager?.getSessionId !== 'function'
       || typeof session.setAdvisorEnabled !== 'function' || typeof session.isAdvisorEnabled !== 'function'
+      || typeof session.settings?.getModelRole !== 'function' || typeof formatModelStringWithRouting !== 'function'
       || typeof session.getAdvisorStatusOverview !== 'function' || typeof session.getAdvisorStats !== 'function' || typeof yaml?.parse !== 'function') return null;
     const cwd = path.resolve(session.sessionManager.getCwd());
     const agent = utils.getAgentDir();
@@ -50,7 +63,7 @@ export async function loadEngine(): Promise<Engine | null> {
     let vcsRoot: string | undefined;
     try { const repo = vcs.repo(cwd); if (repo && typeof repo.root === 'function') vcsRoot = path.resolve(repo.root()); }
     catch { /* The native selector likewise falls back to cwd. */ }
-    return { mainId: registry.MAIN_AGENT_ID, session, cwd, agentDir: path.resolve(agent), projectDir: vcsRoot ?? cwd, vcsRoot, yaml };
+    return { mainId: registry.MAIN_AGENT_ID, session, cwd, agentDir: path.resolve(agent), projectDir: vcsRoot ?? cwd, vcsRoot, yaml, formatModel: formatModelStringWithRouting };
   } catch { return null; }
 }
 
@@ -91,6 +104,10 @@ export async function selectedPath(scope: string, engine: Engine): Promise<strin
   return !await exists(yml) && await exists(yaml) ? yaml : yml;
 }
 
+function copyFields<K extends keyof AdvisorEntry>(row: AdvisorEntry, source: AdvisorEntry, keys: K[]) {
+  for (const key of keys) if (source[key] !== undefined) row[key] = source[key];
+}
+
 /** Reproduces the native recognized schema; diagnostics never contain YAML/instructions or parser exception text. */
 export function parseDocument(text: string, yaml: Engine['yaml']): { document: AdvisorDocument; warnings: string[] } {
   const warnings: string[] = [];
@@ -106,6 +123,7 @@ export function parseDocument(text: string, yaml: Engine['yaml']): { document: A
     const valid = entry && typeof entry === 'object' && !Array.isArray(entry) && typeof entry.name === 'string'
       && optional(entry, 'model', v => typeof v === 'string') && optional(entry, 'instructions', v => typeof v === 'string')
       && optional(entry, 'tools', strings) && optional(entry, 'enabled', v => typeof v === 'boolean')
+      && optional(entry, 'scope', validScope) && optional(entry, 'includeReasoning', v => typeof v === 'boolean')
       && optional(entry, 'reviewMode', v => v === 'turn' || v === 'agent-end')
       && optional(entry, 'reviewInterval', v => Number.isSafeInteger(v) && v >= 1)
       && optional(entry, 'syncBacklog', v => BACKLOG.has(v) || v === 1 || v === 3 || v === 5)
@@ -114,8 +132,8 @@ export function parseDocument(text: string, yaml: Engine['yaml']): { document: A
     const row: AdvisorEntry = { name: entry.name };
     if (entry.model?.trim()) row.model = entry.model;
     if (entry.instructions?.trim()) row.instructions = entry.instructions;
-    for (const key of ['tools', 'enabled', 'reviewMode', 'reviewInterval'] as const) if (entry[key] !== undefined) (row as any)[key] = entry[key];
-    if (entry.syncBacklog !== undefined) row.syncBacklog = String(entry.syncBacklog);
+    copyFields(row, entry, ['tools', 'enabled', 'reviewMode', 'reviewInterval', 'scope', 'includeReasoning']);
+    if (entry.syncBacklog !== undefined) row.syncBacklog = String(entry.syncBacklog) as AdvisorEntry['syncBacklog'];
     if (budget(entry.maxNotesPerUpdate) !== undefined) row.maxNotesPerUpdate = budget(entry.maxNotesPerUpdate);
     document.advisors.push(row);
   }
@@ -135,12 +153,12 @@ export function validateDocument(value: any): AdvisorDocument {
     if (!entry || typeof entry.name !== 'string' || !entry.name.trim() || entry.name.trim().length > 64 || /[\x00-\x1f\x7f]/.test(entry.name)
       || !optional(entry, 'enabled', v => typeof v === 'boolean') || !optional(entry, 'model', v => typeof v === 'string' && v.length <= 200 && !/[\x00-\x1f\x7f]/.test(v))
       || !optional(entry, 'reviewMode', v => v === 'turn' || v === 'agent-end') || !optional(entry, 'reviewInterval', v => Number.isInteger(v) && v >= 1 && v <= 1000000)
+      || !optional(entry, 'scope', validScope) || !optional(entry, 'includeReasoning', v => typeof v === 'boolean')
       || !optional(entry, 'syncBacklog', v => BACKLOG.has(v)) || !optional(entry, 'instructions', validInstructions) || !optional(entry, 'maxNotesPerUpdate', validBudget)
       || !optional(entry, 'tools', v => strings(v) && v.length <= TOOLS.size && v.every((name: string) => TOOLS.has(name)))) throw new Error('invalid-document');
     const key = slug(entry.name.trim()); if (names.has(key)) throw new Error('duplicate-name'); names.add(key);
     const row: AdvisorEntry = { name: entry.name.trim() };
-    for (const key of ['enabled', 'model', 'reviewMode', 'reviewInterval', 'syncBacklog', 'tools', 'instructions', 'maxNotesPerUpdate'] as const)
-      if (entry[key] !== undefined) (row as any)[key] = entry[key];
+    copyFields(row, entry, ['enabled', 'model', 'reviewMode', 'reviewInterval', 'syncBacklog', 'tools', 'instructions', 'maxNotesPerUpdate', 'scope', 'includeReasoning']);
     doc.advisors.push(row);
   }
   return doc;
@@ -173,6 +191,8 @@ export function serializeDocument(doc: AdvisorDocument): string {
     if (row.syncBacklog !== undefined) lines.push(`    syncBacklog: ${JSON.stringify(row.syncBacklog)}`);
     if (row.instructions?.trim()) text('    ', 'instructions', row.instructions);
     if (row.enabled !== undefined) lines.push(`    enabled: ${row.enabled}`);
+    if (row.scope !== undefined) lines.push(`    scope: ${JSON.stringify(row.scope)}`);
+    if (row.includeReasoning !== undefined) lines.push(`    includeReasoning: ${row.includeReasoning}`);
     if (row.maxNotesPerUpdate !== undefined) lines.push(`    maxNotesPerUpdate: ${row.maxNotesPerUpdate}`);
     if (row.reviewInterval !== undefined && row.reviewInterval !== 1) lines.push(`    reviewInterval: ${row.reviewInterval}`);
   }
@@ -192,7 +212,7 @@ export function hasImports(text: string | undefined): boolean {
   }
   return false;
 }
-export async function discover(engine: Engine, check: () => void = () => {}): Promise<any> {
+export async function discover(engine: Engine, check: () => void = () => {}): Promise<DiscoveredAdvisors> {
   const candidates = new Map<string, { path: string; user: boolean }>();
   const add = (file: string, user: boolean) => { const full = path.resolve(file); const key = process.platform === 'win32' ? full.toLowerCase() : full; if (!candidates.has(key)) candidates.set(key, { path: full, user }); };
   for (const name of ['WATCHDOG.yml', 'WATCHDOG.yaml']) add(path.join(engine.agentDir, name), true);
@@ -213,7 +233,7 @@ export async function discover(engine: Engine, check: () => void = () => {}): Pr
     } catch { safe = false; if (warnings.length < 100) warnings.push(`${candidate.path}: Cannot read advisor file.`); }
   }
   files.sort((a, b) => a.scope !== b.scope ? a.scope === 'user' ? -1 : 1 : b.depth - a.depth);
-  const merged = new Map<string, { config: AdvisorEntry; scope: string }>(); const instructions: string[] = []; let sharedMaxNotesPerUpdate;
+  const merged = new Map<string, { config: AdvisorEntry; scope: FileRow['scope'] | 'bundled' }>(); const instructions: string[] = []; let sharedMaxNotesPerUpdate;
   for (const file of files) {
     check(); const parsed = parseDocument(file.text, engine.yaml);
     for (const warning of parsed.warnings) if (warnings.length < 100) warnings.push(`${file.path}: ${warning}`);
@@ -228,10 +248,17 @@ export async function discover(engine: Engine, check: () => void = () => {}): Pr
   }
   // Native-sized files can exceed the host transport/editor limits; preserve files but never claim a partial apply.
   if (Buffer.byteLength(instructions.join('\n\n')) > 1024 * 1024) safe = false;
-  const rows = [...merged.values()];
+  for (const config of BUNDLED_ADVISORS) {
+    const key = slug(config.name);
+    if (!merged.has(key)) merged.set(key, { config, scope: 'bundled' });
+  }
+  // Native precedence is by slug first, then session kind. An override for subagents still owns its slug.
+  const rows = [...merged.values()].filter(row => row.config.scope !== 'subagent');
   return { advisors: rows.map(row => row.config), sharedInstructions: instructions.length ? instructions.join('\n\n') : undefined, sharedMaxNotesPerUpdate,
-    files: files.map(({ scope, path }) => ({ scope, path })), roster: fitBytes(rows.map(({ config, scope }) => ({ name: config.name, scope, enabled: config.enabled !== false, ...(config.model ? { model: config.model } : {}) })), REPLY_LIST_BYTES),
-    implicitDefault: merged.size === 0, warnings, safe };
+    files: files.map(({ scope, path }) => ({ scope, path })), roster: fitBytes(rows.map(({ config, scope }) => ({
+      name: config.name, scope, enabled: config.enabled !== false, ...(config.model ? { model: config.model } : {}),
+      ...(scope === 'bundled' ? { definition: config } : {}),
+    })), REPLY_LIST_BYTES), warnings, safe };
 }
 /** No count limit on the lists a reply carries: the host fits them to the page's message size; this only keeps one reply under the host's line limit. */
 const REPLY_LIST_BYTES = 3 * 1024 * 1024;
@@ -240,26 +267,61 @@ function fitBytes<T>(rows: T[], limit: number): T[] {
   for (const row of rows) { total += Buffer.byteLength(JSON.stringify(row) ?? '') + 1; if (total > limit) break; count++; }
   return count === rows.length ? rows : rows.slice(0, count);
 }
-function status(engine: Engine, merged: any): any {
-  const session = engine.session; const enabled = session.isAdvisorEnabled(); const overview = session.getAdvisorStatusOverview(); const stats = session.getAdvisorStats();
-  if (typeof enabled !== 'boolean' || typeof overview?.configured !== 'boolean' || !Array.isArray(overview.advisors) || !Array.isArray(stats?.advisors)) throw new Error('unsupported');
-  const count = (value: any): number | undefined => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
-  const advisors = fitBytes(overview.advisors.map((row: any) => {
-    const stat = stats.advisors.find((item: any) => item.name === row.name); const model = stat?.model;
-    // The figures /advisor status prints: context use and spend.
+function liveStatuses(engine: Engine, merged: DiscoveredAdvisors) {
+  const overview = engine.session.getAdvisorStatusOverview();
+  const stats = engine.session.getAdvisorStats();
+  if (typeof overview?.configured !== 'boolean' || !Array.isArray(overview.advisors) || !Array.isArray(stats?.advisors)) throw new Error('unsupported');
+  const count = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+  // A roster-less engine can report a synthetic "default"; a user-defined advisor with that name is valid.
+  const names = new Set(merged.advisors.map(row => row.name));
+  const byName = new Map(stats.advisors.map(item => [item.name, item]));
+  return fitBytes(overview.advisors.filter(row => names.has(row.name)).map(row => {
+    const stat = byName.get(row.name); const model = stat?.model;
     const usage = Object.entries({ contextTokens: count(stat?.contextTokens), contextWindow: count(stat?.contextWindow), cost: count(stat?.cost) }).filter(([, value]) => value !== undefined);
-    return { name: String(row.name).slice(0, 200), status: String(row.status).slice(0, 64), ...(typeof model?.provider === 'string' && typeof model.id === 'string' ? { model: `${model.provider}/${model.id}`.slice(0, 200) } : {}), ...Object.fromEntries(usage) };
+    return { name: String(row.name).slice(0, 200), status: String(row.status).slice(0, 64), ...(typeof model?.provider === 'string' && typeof model.id === 'string' ? { model: engine.formatModel(model).slice(0, 200) } : {}), ...Object.fromEntries(usage) };
   }), REPLY_LIST_BYTES);
-  const active = advisors.filter((row: any) => row.status === 'running').length;
+}
+function status(engine: Engine, merged: DiscoveredAdvisors) {
+  const session = engine.session; const enabled = session.isAdvisorEnabled();
+  if (typeof enabled !== 'boolean') throw new Error('unsupported');
+  // The native status map survives a stop. Only a running session can have live rows.
+  const advisors = enabled ? liveStatuses(engine, merged) : [];
+  const active = advisors.some(row => row.status === 'running');
   return { supported: true, sessionId: session.sessionManager.getSessionId(), enabled,
-    status: !enabled ? 'off' : active ? 'active' : advisors.some((row: any) => row.status === 'no_model') ? 'no-model' : advisors.length ? 'paused' : 'unknown',
-    advisors, files: merged.files, roster: merged.roster, implicitDefault: merged.implicitDefault, updatedUtc: new Date().toISOString() };
+    status: !enabled ? 'off' : active ? 'active' : advisors.some(row => row.status === 'no_model') ? 'no-model' : advisors.length ? 'paused' : 'unknown',
+    advisors, files: merged.files, roster: merged.roster, updatedUtc: new Date().toISOString() };
 }
 
-/** The conversation's own on/off per advisor (slug → on), over the files' `enabled`; the files themselves are never changed. */
+/** A row selection is an exact set. New file entries must not join a running conversation on save. */
 export function withChoices(advisors: AdvisorEntry[], choices: unknown): AdvisorEntry[] {
-  const map = choices && typeof choices === 'object' && !Array.isArray(choices) ? choices as Record<string, unknown> : {};
-  return advisors.map(row => { const on = Object.hasOwn(map, slug(row.name)) ? map[slug(row.name)] : undefined; return typeof on === 'boolean' ? { ...row, enabled: on } : row; });
+  if (!choices || typeof choices !== 'object' || Array.isArray(choices) || !Object.keys(choices).length) return advisors;
+  const map = choices as Record<string, unknown>;
+  return advisors.map(row => ({ ...row, enabled: map[slug(row.name)] === true }));
+}
+
+interface LiveRoster {
+  engine: Engine;
+  sessionId: string;
+  advisors: AdvisorEntry[];
+  sharedInstructions?: string;
+  sharedMaxNotesPerUpdate?: number;
+  chatModel?: string;
+}
+
+// The native unconfigured advisor role picks a separate slow model, not the user's current chat model.
+// Leave explicit per-entry selectors and configured advisor roles to native resolution.
+function chatModel(engine: Engine): string | undefined {
+  const { session } = engine;
+  return !session.settings.getModelRole('advisor') && session.model ? engine.formatModel(session.model) : undefined;
+}
+
+function applyRoster(roster: LiveRoster): number {
+  const { engine, advisors, sharedInstructions, sharedMaxNotesPerUpdate } = roster;
+  const model = advisors.some(row => row.enabled !== false && !row.model) ? chatModel(engine) : undefined;
+  const configs = model ? advisors.map(row => row.enabled !== false && !row.model ? { ...row, model } : row) : advisors;
+  const active = engine.session.applyAdvisorConfigs(configs, sharedInstructions, sharedMaxNotesPerUpdate);
+  roster.chatModel = model;
+  return active;
 }
 
 /**
@@ -306,7 +368,21 @@ export function historyTail(text: string): { history: string; truncated: boolean
   return { history, truncated };
 }
 
-export async function execute(command: any, engine: Engine, ctx: any): Promise<any> {
+interface AdvisorCommand {
+  action: string;
+  sessionId: string;
+  expires: number;
+  scope?: string;
+  name?: string;
+  enabled?: boolean;
+  choices?: unknown;
+  document?: unknown;
+  expectedPath?: string;
+  projectTrusted?: boolean;
+  baseHash?: string;
+}
+
+export async function execute(command: AdvisorCommand, engine: Engine, ctx: ExtensionContext, onChange?: (roster?: LiveRoster) => void) {
   const check = () => {
     if (!Number.isSafeInteger(command.expires) || Date.now() >= command.expires) throw new Error('expired');
     const id = engine.session.sessionManager.getSessionId();
@@ -316,7 +392,8 @@ export async function execute(command: any, engine: Engine, ctx: any): Promise<a
   };
   check();
   if (!['load', 'save', 'enable', 'disable', 'status', 'history', 'apply'].includes(command.action)) throw new Error('invalid-action');
-  const result: any = { ok: true };
+  if (command.action === 'apply' && typeof command.enabled !== 'boolean') throw new Error('invalid-command');
+  const result: Record<string, unknown> = { ok: true };
   if (command.action === 'load' || command.action === 'save') {
     if (command.scope !== 'user' && command.scope !== 'project') throw new Error('invalid-scope');
     const file = await selectedPath(command.scope, engine); check();
@@ -348,26 +425,36 @@ export async function execute(command: any, engine: Engine, ctx: any): Promise<a
     Object.assign(result, { scope: command.scope, path: file, exists: data.exists, hash: data.hash, document: parsed.document, warnings: parsed.warnings });
   }
   const merged = await discover(engine, check); check();
-  if (command.action === 'save') {
-    if (merged.safe && typeof engine.session.applyAdvisorConfigs === 'function') {
-      try { const active = engine.session.applyAdvisorConfigs(withChoices(merged.advisors, command.choices), merged.sharedInstructions, merged.sharedMaxNotesPerUpdate); result.applied = Number.isInteger(active) && active >= 0; if (result.applied) result.active = active; }
-      catch { result.applied = false; }
+  const session = engine.session;
+  const stop = () => { if (session.isAdvisorEnabled()) session.setAdvisorEnabled(false); onChange?.(); };
+  const apply = (requested: boolean) => {
+    if (!merged.safe || typeof session.applyAdvisorConfigs !== 'function') throw new Error('unsupported');
+    const advisors = withChoices(merged.advisors, command.choices);
+    const enable = requested && advisors.some(row => row.enabled !== false);
+    // Never start unselected or fallback advisors while replacing a roster.
+    if (!enable) stop();
+    const roster: LiveRoster = { engine, sessionId: command.sessionId, advisors, sharedInstructions: merged.sharedInstructions, sharedMaxNotesPerUpdate: merged.sharedMaxNotesPerUpdate };
+    const active = applyRoster(roster);
+    if (enable) {
+      if (!session.isAdvisorEnabled()) session.setAdvisorEnabled(true);
+      onChange?.(roster);
     }
-    result.warnings = [...new Set([...(result.warnings ?? []), ...merged.warnings])].slice(0, 100);
+    return active;
+  };
+  if (command.action === 'save') {
+    try { const active = apply(session.isAdvisorEnabled()); result.applied = Number.isInteger(active) && active >= 0; if (result.applied) result.active = active; }
+    catch { result.applied = false; }
+    result.warnings = [...new Set([...(Array.isArray(result.warnings) ? result.warnings : []), ...merged.warnings])].slice(0, 100);
   }
-  if (command.action === 'enable' || command.action === 'disable') { check(); engine.session.setAdvisorEnabled(command.action === 'enable'); }
-  if (command.action === 'apply') {
-    // The advisors this conversation runs: the files' set with the conversation's own choices, then the conversation's on/off.
-    if (!merged.safe || typeof engine.session.applyAdvisorConfigs !== 'function') throw new Error('unsupported');
-    check(); engine.session.applyAdvisorConfigs(withChoices(merged.advisors, command.choices), merged.sharedInstructions, merged.sharedMaxNotesPerUpdate);
-    if (typeof command.enabled === 'boolean' && engine.session.isAdvisorEnabled() !== command.enabled) engine.session.setAdvisorEnabled(command.enabled);
-  }
+  // The last switch must still stop the session when a changed file cannot be re-applied safely.
+  if (command.action === 'disable' || command.action === 'apply' && command.enabled === false) stop();
+  else if (command.action === 'enable' || command.action === 'apply') apply(true);
   if (command.action === 'history') {
     // The compact transcript /advisor dump prints; null while no advisor runs in this conversation.
     if (typeof engine.session.formatAdvisorHistoryAsText !== 'function') throw new Error('unsupported');
     const text = engine.session.formatAdvisorHistoryAsText({ compact: true });
     // One advisor's part when the page asks for that advisor.
-    const running = (engine.session.getAdvisorStatusOverview()?.advisors ?? []).filter((row: any) => row.status === 'running').map((row: any) => String(row.name));
+    const running = session.getAdvisorStatusOverview().advisors.filter(row => row.status === 'running').map(row => row.name);
     const part = typeof text === 'string' && typeof command.name === 'string' ? advisorSection(text, command.name, running) : text;
     Object.assign(result, typeof part === 'string' ? historyTail(part) : { history: null, truncated: false });
     result.notes = advisorNotes(engine.session.sessionManager?.getEntries?.());
@@ -379,6 +466,22 @@ export async function execute(command: any, engine: Engine, ctx: any): Promise<a
 export default function advisor(pi: ExtensionAPI, load: () => Promise<Engine | null> = loadEngine): void {
   if (!isPompHost()) return;
   let queue = Promise.resolve();
+  // The engine may reuse an AgentSession across conversation changes. Never carry a paid review into another one.
+  let live: LiveRoster | undefined;
+  const reconcile = (_event: unknown, ctx: ExtensionContext) => {
+    if (!live || ctx.agent?.kind === 'sub') return;
+    const { engine, sessionId } = live;
+    if (ctx.sessionManager.getSessionId() !== sessionId) {
+      engine.session.setAdvisorEnabled(false);
+      live = undefined;
+    } else if (!engine.session.isAdvisorEnabled()) live = undefined;
+    else if (live.advisors.some(row => row.enabled !== false && !row.model) && live.chatModel !== chatModel(engine)) applyRoster(live);
+  };
+  pi.on('session_switch', reconcile);
+  pi.on('session_clear', reconcile);
+  pi.on('session_branch', reconcile);
+  pi.on('session_tree', reconcile);
+  pi.on('before_agent_start', reconcile);
   pi.registerCommand('pomp-advisor', {
     description: 'Advisor settings (POMP host only)',
     handler: async (args: string, ctx: any) => {
@@ -394,7 +497,7 @@ export default function advisor(pi: ExtensionAPI, load: () => Promise<Engine | n
           const bytes = Buffer.from(match[1], 'base64'); if (bytes.length > 512 * 1024) throw new Error('invalid-command');
           const command = JSON.parse(bytes.toString('utf8'));
           const engine = await load(); if (!engine) { report({ ok: false, error: 'unsupported' }); return; }
-          report(await execute(command, engine, ctx));
+          report(await execute(command, engine, ctx, roster => { live = roster; }));
         } catch (error: any) {
           // Never forward arbitrary filesystem/parser/runtime errors: they can contain instructions or secrets.
           const allowed = new Set(['invalid-command', 'main-only', 'unsupported', 'expired', 'stale-session', 'invalid-action', 'invalid-scope', 'invalid-document', 'duplicate-name', 'conflict', 'untrusted', 'unsafe-path', 'file-too-large-or-unsafe', 'document-too-large']);

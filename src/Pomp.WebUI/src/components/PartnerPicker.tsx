@@ -1,11 +1,11 @@
 import { roleTitle } from '../bundledDescriptions';
 import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import type { SendResult } from '../limits';
-import type { AgentsStatePayload, PageShortcuts, UiToHost } from '../protocol';
+import type { PageShortcuts, UiToHost } from '../protocol';
 import type { CommandReply, ConversationPartner, ConversationTab, TabsState } from '../conversationProtocol';
 import { useConversationCommands } from '../conversationCommands';
 import { useT } from '../i18n';
-import { effectiveRoles, isRunnableTeam } from '../teamsCache';
+import { useRoster } from '../teamsCache';
 import { PickerPopover } from './ModelPickers';
 import { matches } from './ui';
 import { Icon } from './Icon';
@@ -22,8 +22,8 @@ export type TabSwitch = Omit<UiToHost['conversation/tab'], 'requestId'>;
 export type OpenPartnerTab = (partner: ConversationPartner, defer: boolean) => SendResult;
 
 /** Chat tabs have independent engines. An in-flight open takes time to initialize, but never waits for the current run to finish. */
-export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, activating, replaySessionId, lockedTitle, busy, openRef, shortcuts, input, onSwitch, onRefreshRoster }: {
-  tabs: TabsState | null; agents: AgentsStatePayload | null; replies: CommandReply[]; sessionId?: string; disabled: boolean; busy: boolean;
+export function PartnerPicker({ tabs, replies, sessionId, disabled, activating, replaySessionId, lockedTitle, busy, openRef, shortcuts, input, onSwitch, onRefreshRoster }: {
+  tabs: TabsState | null; replies: CommandReply[]; sessionId?: string; disabled: boolean; busy: boolean;
   /** Latest locally requested existing tab; null = Default, undefined = no activation in flight. */
   activating?: string | null;
   /** The switch is confirmed but its history is still arriving: navigation stays usable, mutations do not. */
@@ -53,17 +53,17 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, acti
   const { post, pending: closing, error } = useConversationCommands(replies, sessionId);
   const scoped = tabs && sessionId && tabs.sessionId === sessionId ? tabs : null;
   const partner = scoped?.partner ?? { kind: 'main' as const };
-  const roles = effectiveRoles(agents?.roles ?? []).filter(role => !role.error);
-  const teams = (agents?.teams ?? []).filter(team => isRunnableTeam(team, agents));
+  const { source, roles, runnableTeams: teams, role, runnableTeam } = useRoster();
+  const partnerLabel = ({ kind, id }: ConversationPartner) => kind === 'agent' ? roleTitle(role(id), t, id) : runnableTeam(id)?.title || id;
   // The current conversation is always a tab (also one whose tab was closed while it stayed open). Until the roster is known every tab
   // stays; afterwards a tab whose agent or team no longer exists is left out, unless it is the current one.
   const listed = tabs?.tabs ?? [];
   const current = listed.find(tab => tab.sessionId === sessionId) ??
     (scoped && sessionId && sessionId !== scoped.main && (partner.kind !== 'main' || scoped.main)
       ? { sessionId, partner, title: scoped.title } : undefined);
-  const known = (tab: ConversationTab) => tab.partner.kind === 'main' || tab.isRunning || tab.waiting || !agents || tab.sessionId === current?.sessionId
-    || (tab.partner.kind === 'agent' ? roles.some(role => role.name === tab.partner.id) : teams.some(team => team.id === tab.partner.id));
-  const extras = [...listed.filter(known), ...(current && !listed.some(tab => tab.sessionId === current.sessionId) ? [current] : [])];
+  const extras = listed.filter(tab => tab.partner.kind === 'main' || tab.isRunning || tab.waiting || !source || tab.sessionId === current?.sessionId
+    || (tab.partner.kind === 'agent' ? role(tab.partner.id) : runnableTeam(tab.partner.id)));
+  if (current && !listed.includes(current)) extras.push(current);
   const firstForPartner = new Map<string, ConversationTab>();
   const sharedPartner = new Set<string>();
   for (const tab of extras) {
@@ -72,8 +72,7 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, acti
   }
   const name = (tab: ConversationTab) => {
     if (tab.partner.kind === 'main') return sessionLabel(t, tab.sessionId, tab.title);
-    const label = (tab.partner.kind === 'agent' ? roleTitle(roles.find(role => role.name === tab.partner.id), t, tab.partner.id)
-      : teams.find(team => team.id === tab.partner.id)?.title) || tab.partner.id || '';
+    const label = partnerLabel(tab.partner) || '';
     if (!sharedPartner.has(partnerKey(tab.partner))) return label;
     return `${label} · ${tab.title && tab.title !== label && tab.title !== tab.partner.id ? sessionLabel(t, tab.sessionId, tab.title) : tab.sessionId.slice(-8)}`;
   };
@@ -85,8 +84,7 @@ export function PartnerPicker({ tabs, agents, replies, sessionId, disabled, acti
   const pendingRow = pendingTab && pendingTab !== MAIN ? extras.find(tab => tab.sessionId === pendingTab) : undefined;
   const pendingPartner = activating === undefined ? tabs?.pendingPartner : undefined;
   const pendingName = pendingPartner ? pendingPartner.kind === 'main' ? t('partner.main')
-    : pendingPartner.kind === 'agent' ? roleTitle(roles.find(role => role.name === pendingPartner.id), t, pendingPartner.id)
-    : teams.find(team => team.id === pendingPartner.id)?.title || pendingPartner.id
+    : partnerLabel(pendingPartner)
     : pendingRow ? name(pendingRow) : t('partner.main');
 
   useEffect(() => { if (locked) setOpen(false); }, [locked]);

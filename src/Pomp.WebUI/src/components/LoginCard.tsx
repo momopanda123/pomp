@@ -22,6 +22,8 @@ interface LoginCardProps {
   /** Starts the sign-in again (a failed one) / the console sign-in. */
   onSignIn: (provider: string) => void;
   onConsole: (provider?: string) => void;
+  /** The subscription section already offers the terminal's own provider chooser. */
+  consoleFallback: boolean;
 }
 
 /**
@@ -150,7 +152,7 @@ function LoginLink({ url }: { url: string }) {
  * there when the panel opened is old news and is not shown again, unless it is the result of a sign-in this page started (it arrived
  * while another tab was on screen); the user can dismiss a result.
  */
-export function LoginCard({ login, providers, cmd, inert, onSignIn, onConsole }: LoginCardProps) {
+export function LoginCard({ login, providers, cmd, inert, onSignIn, onConsole, consoleFallback }: LoginCardProps) {
   const t = useT();
   const { feedback, sent } = cmd;
   const start = feedback('login');
@@ -181,7 +183,7 @@ export function LoginCard({ login, providers, cmd, inert, onSignIn, onConsole }:
   const showResult = result !== undefined && !starting && dismissed !== resultKey;
   // The host reports some failures twice (in the login state and as the answer): show the text once.
   const startNote = startError !== undefined && !(login.state === 'failed' && startError === login.message) ? startError : undefined;
-  const canRetry = login.provider !== undefined && isProviderId(login.provider);
+  const retryProvider = login.provider && isProviderId(login.provider) ? login.provider : undefined;
 
   // The card is at the top of the panel, the button that started the sign-in may be far below: bring the card into view when
   // it appears and when a prompt comes up (nothing moves if it is visible already).
@@ -255,9 +257,9 @@ export function LoginCard({ login, providers, cmd, inert, onSignIn, onConsole }:
             </button>
           </div>
           {login.message && <ClampedText className="login-detail" text={login.message} />}
-          <div className="setup-actions">
-            {canRetry && (
-              <button type="button" className="btn" data-testid="login-retry" disabled={inert} onClick={() => login.provider && onSignIn(login.provider)}>
+          {(retryProvider || !consoleFallback) && <div className="setup-actions">
+            {retryProvider && (
+              <button type="button" className="btn" data-testid="login-retry" disabled={inert} onClick={() => onSignIn(retryProvider)}>
                 {t('setup.retry')}
               </button>
             )}
@@ -266,12 +268,12 @@ export function LoginCard({ login, providers, cmd, inert, onSignIn, onConsole }:
               className={loginNeedsTerminal(login.message) ? 'btn primary' : 'btn subtle'}
               data-testid="login-console"
               disabled={inert}
-              onClick={() => onConsole(login.provider && isProviderId(login.provider) ? login.provider : undefined)}
+              onClick={() => onConsole(retryProvider)}
             >
               <Icon name="terminal" size={12} />
               {t('setup.add.console')}
             </button>
-          </div>
+          </div>}
         </div>
       )}
 

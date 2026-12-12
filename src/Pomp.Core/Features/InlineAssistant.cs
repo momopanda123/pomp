@@ -36,7 +36,7 @@ namespace Pomp.Features
         /// <summary>
         /// Fits a model's replacement for a selection to the document: its line breaks become the document's (<paramref name="lineEnding"/>),
         /// and the selection's own trailing line break is kept or left out as it was — models trim or add one, and a CRLF file must not get
-        /// LF lines (every line of the region would show as changed in the review and the file would end up with mixed line endings).
+        /// LF lines (the file would end up with mixed line endings).
         /// </summary>
         public static string FitReplacement(string replacement, string selection, string lineEnding)
         {
@@ -56,7 +56,5 @@ namespace Pomp.Features
     public interface IInlineAssistant
     {
         Task<string> CompleteInlineAsync(InlineRequest request, CancellationToken cancellationToken);
-        Task StageInlineEditAsync(string path, string beforeHash, string after, CancellationToken cancellationToken);
-        Task StageInlineSnapshotAsync(string path, string before, string after, CancellationToken cancellationToken);
     }
 }

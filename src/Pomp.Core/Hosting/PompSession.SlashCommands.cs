@@ -17,12 +17,9 @@ namespace Pomp.Hosting
         /// <summary>
         /// POMP's user-facing commands: the plain name in the palette → the name the POMP extension registers in the engine (the pomp-
         /// prefix keeps them clear of the engine's own commands). Typing the engine name still works; it is just not listed.
-        /// <c>goal</c> is the host's own start of a goal run (<see cref="HandleGoalAsync"/>): it runs as the workflow command.
         /// </summary>
         internal static readonly IReadOnlyDictionary<string, string> PompCommandNames = new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            ["workflow"] = "pomp-workflow",
-            ["goal"] = "pomp-workflow",
             ["plan"] = "pomp-plan",
             ["map"] = "pomp-map",
             ["review"] = "pomp-review",
@@ -39,7 +36,7 @@ namespace Pomp.Hosting
         /// <summary>POMP's commands that hand their text to the model: the context basket's checked references go with them.</summary>
         private static readonly HashSet<string> ReferenceCommands = new HashSet<string>(StringComparer.Ordinal)
         {
-            "pomp-workflow", "pomp-plan", "pomp-map", "pomp-review", "pomp-skill", "pomp-command", "pomp-recipe",
+            "pomp-plan", "pomp-map", "pomp-review", "pomp-skill", "pomp-command", "pomp-recipe",
         };
 
         // Terminal-only spellings in the pinned engine and public actions gated by discovery. A real registered
@@ -74,6 +71,8 @@ namespace Pomp.Hosting
             var match = SlashToken.Match(text);
             if (!match.Success) return expected == null ? text : throw UnavailableAction(expected);
             var name = match.Groups[2].Value;
+            if (name is "persistent" or "ultra") throw new InvalidOperationException(PompLanguage.Pick(
+                "추론 모드는 채팅 입력창에서 변경하세요.", "Change reasoning modes in the chat composer."));
             if (name == "fresh" || name.StartsWith("fresh:", StringComparison.Ordinal)) throw new InvalidOperationException(PompLanguage.Pick(
                 "이 대화에서는 공급자 세션만 초기화할 수 없어요. 새 대화는 /new로 시작하세요.", "Resetting only the provider session is not available here. Use /new to start a new conversation."));
             if (NativeSessionDelete.IsMatch(text)) throw new InvalidOperationException(PompLanguage.Pick(
@@ -139,7 +138,7 @@ namespace Pomp.Hosting
             if (!match.Success || !TakesReferences(match.Groups[2].Value)) return resolved;
             var args = resolved.Substring(match.Length).Trim();
             var name = match.Groups[2].Value;
-            if (args.Length == 0 && name is "pomp-workflow" or "pomp-plan" or "pomp-skill" or "pomp-command" or "pomp-recipe") return resolved;
+            if (args.Length == 0 && name is "pomp-plan" or "pomp-skill" or "pomp-command" or "pomp-recipe") return resolved;
             return "/" + name + " " + (args.Length > 0 ? args + "\n\n" : "\n") + PromptDisplay.CommandReferencesHeader(CanReadBuffer()) + "\n" + string.Join("\n", attachments.Select(path => "- " + path));
         }
 

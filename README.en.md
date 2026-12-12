@@ -7,7 +7,7 @@ runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+)
 
 | Component | Version | What it does |
 |---|---|---|
-| POMP | 0.6.8 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
+| POMP | 0.7.0 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
 | omp | 19.5.1 | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT), including GPT-6.3 Astra for Codex accounts that offer it |
 
 ![POMP intro](docs/media/pomp-intro.gif)
@@ -65,8 +65,8 @@ runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+)
     <td align="center" valign="top" width="50%"><img src="docs/media/howto-team.gif" width="100%" alt="Creating a team"></td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><b>Automation rules</b><br>Attach a notice, a chat message or a script to events such as a failed build.</td>
-    <td align="center" valign="top" width="50%"><b>Tools tab</b><br>Conversation tools, permissions, skills, MCP, rules, workflows and knowledge in one place.</td>
+    <td align="center" valign="top" width="50%"><b>Automation rules</b><br>Run saved workflows, start conversations, notify, forward messages or run scripts on events such as a failed build.</td>
+    <td align="center" valign="top" width="50%"><b>Tools tab</b><br>Conversation tools, skills, MCP, knowledge and rules in one place.</td>
   </tr>
   <tr>
     <td align="center" valign="top" width="50%"><img src="docs/media/howto-automation.gif" width="100%" alt="Automation rules"></td>
@@ -100,7 +100,7 @@ runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+)
 | Context basket · knowledge | Put files, folders and symbols in the basket as the scope of a question; keep selected lines as knowledge to send along. |
 | Steer · BTW | While the agent works, **Send now** on a queued message (or `/steer`) delivers it to the running turn; `/btw` asks a side question without touching the work. |
 | Agents · teams · advisors | Hand work to role agents and teams; advisors watch the work and comment. |
-| Work and Tools tabs | Plan, change history and code check; permissions, skills, MCP, rules, workflows and knowledge. |
+| Work and Tools tabs | Conversation plans, saved workflows, code checks and automation; conversation tools, skills, MCP, knowledge and rules. |
 | Accounts · models | Subscription sign-in, API keys or your own model server; pick a model per chat and agent and see usage. |
 | Remote tab | A PC without internet borrows the models of a signed-in PC on the same network, with a connection code; editing and builds stay in its own Visual Studio. |
 | draw.io diagrams | Draw diagrams from the code, and apply edits made in the diagram back to the code. |
@@ -158,8 +158,8 @@ Steps
    says so). Applied edits undo with one `Ctrl+Z` per file; POMP never saves for you.
 5. **Hand work to an agent.** Click `+` in the partner tab row of the chat and pick a role (for example **reviewer**). The tab is its own
    conversation with that agent: you talk to it directly, its `+` starts a new conversation with it and its list keeps its earlier ones.
-   Running agents show in **Agents > Running**. Create roles and teams in **Agents > Roles / Teams**; advisors live in **Advisors**,
-   event rules and project hooks in **Automation**.
+   Track delegated jobs in **Agents > Task history**. Delete finished jobs individually or clear all finished jobs in the conversation. Create roles and teams in **Agents > Roles / Teams** and turn on **Code Review** or **Test Coverage** in **Advisors**.
+   Set up event rules and project hooks in **Automation**.
 
 ## Shortcuts
 

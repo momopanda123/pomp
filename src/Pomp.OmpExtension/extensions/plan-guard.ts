@@ -2,7 +2,7 @@
  * pomp plan-only turn (omp extension module: `tool_call` guard, the `pomp-plan` command and the `enter_plan_only` tool).
  *
  * `/plan <task>` (the composer lists it as `/plan`; the host sends `pomp-plan`) asks the agent for a plan and nothing else. In that one
- * turn the agent may read, search, use the web and keep the engine's todo list (which shows in Work > Progress, where the user edits and
+ * turn the agent may read, search, use the web and keep the engine's todo list (shown as Workflow in Work > Progress, where the user edits and
  * runs it); every other tool call is refused with a short reason, so no file is edited, no command runs and no agent is started. The
  * model can put the turn it is already in under the same guard with `enter_plan_only`.
  *
@@ -23,7 +23,7 @@ export const PLAN_TOOL = "enter_plan_only";
 export const PLAN_ENGINE_TOOLS: ReadonlySet<string> = new Set(["read", "glob", "grep", "find", "ast_grep", "todo", "web_search", "fetch", "web_fetch", "ask", "think", "recall"]);
 /** `lsp` actions that do not change files. */
 const LSP_READ_ACTIONS: ReadonlySet<string> = new Set(["diagnostics", "definition", "references", "symbols", "hover", "type_definition", "implementation"]);
-/** POMP host tools that only read, analyse or show a card. Edits, builds, tests, Git, debugger, terminals and workflows are not here. */
+/** POMP host tools that only read, analyse or show a card. */
 export const PLAN_HOST_TOOLS: ReadonlySet<string> = new Set([
 	"get_editor_context", "read_buffer", "query_solution", "get_msbuild_properties", "read_error_list", "read_output_window",
 	"list_breakpoints", "get_debug_state", "list_bookmarks", "search_codebase", "build_codebase_context", "review_source",
@@ -70,7 +70,7 @@ export function planGuardDecision(toolName: string, input: unknown, env: Env = p
 /** The message the plan-only command sends. Static apart from the task; it never grants a tool the guard refuses. */
 export function planPrompt(task: string): string {
 	if (!task.trim() || task.length > 16000) throw new Error(pick("계획할 작업을 1–16,000자로 써 주세요. 사용법: /plan 작업", "Write a task of 1–16,000 characters. Usage: /plan task"));
-	return `POMP plan-only task:\n${task.trim()}\n\nPlan this task; do not carry it out. In this turn you may read files, search the code, use the web and keep the todo list; editing files, running commands, starting agents and every other tool call are refused until the turn ends. Look at the actual code first, then write the plan with the todo tool as phases with concrete tasks (each names the files or symbols it touches and how it is checked). Finish with a short message that lists open questions and risks, then stop: do not start implementing. The user reviews and edits the plan in Work > Progress and runs it from there.`;
+	return `POMP plan-only task:\n${task.trim()}\n\nPlan this task; do not carry it out. In this turn you may read files, search the code, use the web and keep the todo list; editing files, running commands, starting agents and every other tool call are refused until the turn ends. Look at the actual code first, then write the plan with the todo tool as phases with concrete tasks (each names the files or symbols it touches and how it is checked). Finish with a short message that lists open questions and risks, then stop: do not start implementing. The todo list appears as Workflow in Work > Progress. The user reviews, edits and runs it there.`;
 }
 
 export default function planGuard(pi: ExtensionAPI): void {
@@ -112,7 +112,7 @@ export default function planGuard(pi: ExtensionAPI): void {
 				if (ctx.agent?.kind === "sub") throw new Error(pick("계획만 세우기는 기본 대화에서 시작해요.", "Plan-only turns start from the main conversation."));
 				if (!ctx.isIdle()) throw new Error(pick("응답이 끝난 뒤 계획을 시작해 주세요.", "Wait until the current turn ends before starting a plan."));
 				const prompt = planPrompt(args);
-				if (enabledTools(pi)?.has("todo") === false) throw new Error(pick("이 대화에서는 편집 가능한 작업 계획 도구를 사용할 수 없어요.", "The editable task plan tool is unavailable in this conversation."));
+				if (enabledTools(pi)?.has("todo") === false) throw new Error(pick("이 대화에서는 워크플로를 편집할 수 없어요.", "Workflow editing is unavailable in this conversation."));
 				armPlanOnly(false);
 				armed = state;
 				await pi.sendUserMessage(prompt);
@@ -127,7 +127,7 @@ export default function planGuard(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: PLAN_TOOL,
 		label: "Plan only for this turn",
-		description: "Put the rest of this turn under POMP's plan-only guard when the user wants a plan and no changes (\"just plan it\", \"don't change anything yet\"). Call it first and alone. Afterwards you may only read, search, use the web and keep the todo list; edits, commands and agents are refused until the turn ends, and you cannot lift the guard. Write the plan with the todo tool (the user edits and runs it in Work > Progress), then end with a short summary of open questions.",
+		description: "Put the rest of this turn under POMP's plan-only guard when the user wants a plan and no changes (\"just plan it\", \"don't change anything yet\"). Call it first and alone. Afterwards you may only read, search, use the web and keep the todo list; edits, commands and agents are refused until the turn ends, and you cannot lift the guard. Write the plan with the todo tool (the user edits and runs it as Workflow in Work > Progress), then end with a short summary of open questions.",
 		parameters: { type: "object", properties: {}, additionalProperties: false },
 		loadMode: "essential",
 		approval: "read",

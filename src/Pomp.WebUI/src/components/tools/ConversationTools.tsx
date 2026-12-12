@@ -1,92 +1,143 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useT } from '../../i18n';
 import type { ToolsTranslate } from '../../i18n/toolsStrings';
-import type { ConversationTool } from '../../toolsProtocol';
+import { toolDescription } from '../../toolDescriptions';
+import { TOOL_GROUPS, type ConversationTool } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';
 import { Icon } from '../Icon';
 import { ViewSection } from '../ViewSection';
-import { Cell, DataTable, Row, Switch } from '../ui';
+import { Cell, DataTable, IconButton, Row, SearchBox, Switch, Toolbar } from '../ui';
 import './conversation.css';
 
-// Only an MCP server's own text is shown; the built-in and VS tool descriptions are instructions for the model, not labels.
-function meaningfulDescription(tool: ConversationTool, groupLabel: string): string | undefined {
-  if (tool.group !== 'mcp') return undefined;
-  const description = tool.description?.trim();
-  if (!description) return undefined;
-  const normalize = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-  const name = normalize(tool.name);
-  const groups = [tool.group, groupLabel, tool.server ?? ''].map(normalize).filter(Boolean);
-  const repeated = [name, ...groups, ...groups.flatMap(group => [`${name} ${group}`, `${group} ${name}`])];
-  return repeated.includes(normalize(description)) ? undefined : description;
+// Put the goal controls first and show the experiment loop in execution order.
+const toolOrder: Partial<Record<ConversationTool['group'], readonly string[]>> = {
+  planning: ['goal', 'request_goal_run', 'todo', 'todo_write', 'enter_plan_only'],
+  autoresearch: ['init_experiment', 'run_experiment', 'log_experiment', 'update_notes'],
+};
+
+// Keep punctuation in tool IDs and server names, but accept both spellings of C++.
+const searchText = (text: string) => text.toLowerCase().replaceAll('c++', 'cpp');
+
+interface Group {
+  id: string; label: string; category: string;
+  entries: { tool: ConversationTool; description: string; text: string }[];
 }
-/** One group of the tool table: its row (expand, name, n/m, a switch for the whole group) and, expanded, one row per tool with its own switch. */
-function ToolGroup({ id, label, entries, selected, disabled, t, onChange }: {
-  id: string; label: string; entries: ConversationTool[]; selected: Set<string>; disabled: boolean; t: ToolsTranslate;
+
+function groupedTools(tools: ConversationTool[], locale: string, t: ToolsTranslate): Group[] {
+  const groups = new Map<string, ConversationTool[]>();
+  for (const tool of tools) {
+    const key = tool.group === 'mcp' ? `mcp:${tool.server ?? ''}` : tool.group;
+    const entries = groups.get(key);
+    if (entries) entries.push(tool); else groups.set(key, [tool]);
+  }
+  for (const entries of groups.values()) {
+    const order = toolOrder[entries[0].group];
+    entries.sort((a, b) => (order && order.indexOf(a.name) - order.indexOf(b.name)) || a.name.localeCompare(b.name));
+  }
+  return [...groups].sort(([a, left], [b, right]) => TOOL_GROUPS.indexOf(left[0].group) - TOOL_GROUPS.indexOf(right[0].group) || a.localeCompare(b))
+    .map(([id, tools]) => {
+      const { group, server } = tools[0];
+      const label = group === 'mcp' ? t('tools.group.mcp', { server: server ?? '' }) : t(`tools.group.${group}`);
+      const category = searchText(`${id} ${label}${group === 'host' ? ' Visual Studio' : ''}`);
+      const entries = tools.map(tool => {
+        const description = toolDescription(tool, locale);
+        return { tool, description, text: searchText(`${tool.name} ${description}`) };
+      });
+      return { id, label, category, entries };
+    });
+}
+
+function ToolGroup({ group, matches, selected, disabled, onChange }: {
+  group: Group; matches?: Group['entries']; selected: Set<string>; disabled: boolean;
   onChange: (names: string[], checked: boolean) => void;
 }) {
+  const { id, label, entries } = group;
   const bodyId = useId();
-  const hasChanges = entries.some(tool => selected.has(tool.name) !== tool.active);
-  const [expanded, setExpanded] = useState(hasChanges);
-  // Selecting a collapsed group reveals its pending changes; an explicit collapse remains possible.
-  useEffect(() => { if (hasChanges) setExpanded(true); }, [hasChanges]);
-  const count = entries.filter(tool => selected.has(tool.name)).length;
-  const all = count === entries.length;
+  const hasChanges = entries.some(({ tool }) => selected.has(tool.name) !== tool.active);
+  const [expanded, setExpanded] = useState(id === 'planning' || hasChanges);
+  // Filtering temporarily opens matches, without discarding disclosure choices or the controller's full draft.
+  const [collapsedMatch, setCollapsedMatch] = useState(false);
+  useEffect(() => { setCollapsedMatch(false); }, [matches]);
+  // Opening a singleton would remove the very switch the user just activated.
+  useEffect(() => { if (hasChanges && entries.length > 1) setExpanded(true); }, [hasChanges, entries.length]);
+  const rows = matches ?? entries;
+  const open = matches ? !collapsedMatch : expanded;
+  if (!rows.length) return null;
+  const count = rows.reduce((sum, { tool }) => sum + Number(selected.has(tool.name)), 0);
+  const all = count === rows.length;
   return <div role="rowgroup" className="conv-tool-group">
     <Row className={`conv-group-row${count > 0 && !all ? ' conv-partial' : ''}`} testId={`tool-group-row-${id}`}>
-      <Cell><button type="button" className="conv-group-toggle" data-testid={`tool-expand-${id}`} aria-expanded={expanded} aria-controls={bodyId}
-        title={t(expanded ? 'section.collapse' : 'section.expand')} onClick={() => setExpanded(value => !value)}>
-        <Icon name={expanded ? 'chevronDown' : 'chevron'} size={12} /><strong>{label}</strong>
-      </button></Cell>
-      <Cell className="conv-count"><span data-testid={`tool-count-${id}`}>{count}/{entries.length}</span></Cell>
-      <Cell className="conv-switch"><Switch label={label} showLabel={false} checked={all} disabled={disabled} testId={`tool-group-${id}`}
-        onChange={() => onChange(entries.map(tool => tool.name), !all)} /></Cell>
+      <Cell>
+        <button type="button" className="conv-group-toggle" data-testid={`tool-expand-${id}`} aria-expanded={open} aria-controls={bodyId}
+          title={label} onClick={() => matches ? setCollapsedMatch(open) : setExpanded(!open)}>
+          <Icon name={open ? 'chevronDown' : 'chevron'} size={12} /><strong>{label}</strong>
+        </button>
+      </Cell>
+      <Cell className="conv-count"><span data-testid={`tool-count-${id}`}>{count}/{rows.length}</span></Cell>
+      <Cell className="conv-switch">{(!open || rows.length > 1) && <Switch label={label} showLabel={false} checked={all} disabled={disabled || (!!matches && !open)} testId={`tool-group-${id}`}
+        onChange={() => onChange(rows.map(({ tool }) => tool.name), !all)} />}</Cell>
     </Row>
-    <div id={bodyId} role="rowgroup" data-testid={`tool-list-${id}`} hidden={!expanded}>
-      {entries.map(tool => {
-        const description = meaningfulDescription(tool, label);
+    <div id={bodyId} role="rowgroup" data-testid={`tool-list-${id}`} hidden={!open}>
+      {rows.map(({ tool, description }) => {
         const on = selected.has(tool.name);
         return <Row key={tool.name} className={`conv-tool-row${on !== tool.active ? ' conv-changed' : ''}`}>
-          <Cell title={description ?? tool.name}><span className="ui-mono conv-tool-name">{tool.name}</span>{description && <span className="ui-sub">{description}</span>}</Cell>
-          <Cell />
+          <Cell wrap title={tool.name}><span className="ui-mono conv-tool-name">{tool.name}</span><span className="ui-sub">{description}</span></Cell>
           <Cell className="conv-switch"><Switch label={tool.name} showLabel={false} checked={on} disabled={disabled} testId={`tool-${tool.name}`} onChange={next => onChange([tool.name], next)} /></Cell>
         </Row>;
       })}
     </div>
   </div>;
 }
-export function ConversationTools({ controller, disabled, busy }: {
+export function ConversationTools({ controller, locale, disabled, busy }: {
   controller: ToolsController; locale: string; disabled: boolean; busy: boolean;
 }) {
   const { tools } = controller; const t = useT();
   const selected = controller.selectedTools;
   const changes = tools.tools.filter(tool => selected.has(tool.name) !== tool.active).length;
-  // Reset restores the defaults, so it stays available after a custom set was applied.
-  const resettable = changes > 0 || tools.tools.some(tool => tool.active !== tool.defaultActive);
   const locked = disabled || busy || tools.pending || !tools.available || controller.pending('tools');
-  const groups = new Map<string, ConversationTool[]>();
-  for (const tool of [...tools.tools].sort((a, b) => a.name.localeCompare(b.name))) {
-    const key = tool.group === 'mcp' ? `mcp:${tool.server ?? ''}` : tool.group;
-    groups.set(key, [...(groups.get(key) ?? []), tool]);
+  const ordered = useMemo(() => groupedTools(tools.tools, locale, t), [tools.tools, locale, t]);
+  const [query, setQuery] = useState('');
+  const search = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const matches = useMemo(() => {
+    const normalized = searchText(query.trim());
+    if (!normalized) return undefined;
+    const terms = normalized.split(/\s+/);
+    return ordered.map(({ category, entries }) => entries.filter(({ text }) => terms.every(term => category.includes(term) || text.includes(term))));
+  }, [ordered, query]);
+  // Reset is a host command for the entire set, not a per-match switch.
+  const resettable = !matches && (changes > 0 || tools.tools.some(tool => tool.active !== tool.defaultActive));
+  function filter(value: string) {
+    setQuery(value);
+    list.current?.scrollTo(0, 0);
   }
-  const order = ['files', 'edit', 'exec', 'web', 'agents', 'host', 'mcp', 'other'];
-  const ordered = [...groups].sort(([a], [b]) => order.indexOf(a.split(':')[0]) - order.indexOf(b.split(':')[0]) || a.localeCompare(b));
   const active = tools.tools.filter(tool => tool.active).length;
   function toggle(names: string[], checked: boolean) {
     if (locked) return;
     controller.toggleTools(names, checked);
   }
-  return <div className="tools-scroll-body tools-conversation-body">
+  return <div className="tools-scroll-body tools-list-panel" ref={list}>
     <ViewSection sectionKey="tools-selection" className="tools-section conv-tools" title={t('tools.title')} bodyClassName="ui-flush"
       status={<span data-testid="tools-active-count">{active}/{tools.tools.length}</span>}>
-      {busy && <p className="ui-note ui-muted" role="status">{t('tools.busy')}</p>}
-      {!tools.available && <p className="ui-note ui-muted" role="status">{t('tools.unavailable')}</p>}
-      {tools.message && <p className="ui-note ui-muted" role="status">{tools.message}</p>}
-      <DataTable columns="minmax(0, 1fr) 48px 40px" label={t('tools.title')} testId="tools-table" empty={!tools.tools.length} emptyRows={3}
-        head={[t('perm.tool'), t('ui.on'), '']}>
-        {ordered.map(([key, entries]) => <ToolGroup key={key} id={key} label={entries[0].group === 'mcp' ? t('tools.group.mcp', { server: entries[0].server ?? '' }) : t(`tools.group.${entries[0].group}`)}
-          entries={entries} selected={selected} disabled={locked} t={t} onChange={toggle} />)}
-      </DataTable>
-      {controller.errors('tools').map((error, index) => <p className="ui-note" role="alert" key={index}>{error}</p>)}
+      <Toolbar>
+        <SearchBox label={t('tools.search')} inputRef={search} value={query} onChange={filter} testId="tools-search"
+          onKeyDown={event => {
+            if (event.key === 'Escape' && !event.nativeEvent.isComposing && query) { event.preventDefault(); event.stopPropagation(); filter(''); }
+          }} />
+        {query && <IconButton icon="x" label={t('tools.clearSearch')} testId="tools-search-clear" onClick={() => { filter(''); search.current?.focus(); }} />}
+      </Toolbar>
+      <div className="ui-page-content">
+        {busy && <p className="ui-note ui-muted" role="status">{t('tools.busy')}</p>}
+        {!tools.available && <p className="ui-note ui-muted" role="status">{t('tools.unavailable')}</p>}
+        {tools.message && <p className="ui-note ui-muted" role="status">{tools.message}</p>}
+        <DataTable columns="minmax(0, 1fr) 48px 40px" label={t('tools.title')} testId="tools-table" empty={!tools.tools.length && !matches} emptyRows={3}
+          head={[t('perm.tool'), t('ui.on'), '']}>
+          {ordered.map((group, index) => <ToolGroup key={group.id} group={group} matches={matches?.[index]}
+            selected={selected} disabled={locked} onChange={toggle} />)}
+        </DataTable>
+        {matches && !matches.some(rows => rows.length) && <p className="ui-note ui-muted" role="status" data-testid="tools-search-empty">{t('tools.noMatch')}</p>}
+        {controller.errors('tools').map((error, index) => <p className="ui-note" role="alert" key={index}>{error}</p>)}
+      </div>
       <div className="ui-card-foot conv-foot" data-testid="tools-action-bar">
         <span className="ui-grow ui-muted" data-testid="tools-change-count" role="status" aria-live="polite">{t('tools.changes', { count: changes })}</span>
         <button type="button" className="btn small subtle" data-testid="tools-reset" disabled={locked || !resettable} onClick={() => { if (!locked && resettable) void controller.command('tools', { action: 'reset' }); }}>{t('tools.defaults')}</button>

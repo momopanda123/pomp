@@ -102,9 +102,7 @@ namespace Pomp.Hosting
         private readonly UiHub _ui;
         private readonly ProviderCredentialStore _providerCredentials;
         private readonly ProviderSetup _providerSetup;
-        private readonly WorkspaceReviewController? _workspaceReview;
-        private readonly ComposerWorkflow? _composerWorkflow;
-        private readonly GoalRunner? _goalRunner;
+        private readonly GoalRunner _goalRunner;
         private readonly TerminalJobs _terminalJobs;
         private readonly InteractiveTerminal _interactiveTerminal;
         private readonly BackgroundAgents _backgroundAgents;
@@ -185,7 +183,7 @@ namespace Pomp.Hosting
                 lock (_stateLock)
                     if (_admittingChat > 0 || _turns.Count > 0 || _chatQueue.Count > 0 || _awaitingTurnSettlement || _info.HasPendingAsyncWork) return true;
                 return ConversationWaiting || _dispatcher.ActiveCount != 0 || _terminalJobs.HasUnfinishedWork || _interactiveTerminal.HasUnfinishedWork ||
-                    _goalRunner?.IsExecuting == true || Volatile.Read(ref _explicitEditorRequests) != 0;
+                    _goalRunner.IsExecuting || Volatile.Read(ref _explicitEditorRequests) != 0;
             }
         }
         internal string? ConversationName { get { lock (_stateLock) return _info.SessionName; } }
@@ -203,9 +201,7 @@ namespace Pomp.Hosting
                 _recoverySession = id;
                 _recoveryFile = file;
                 _newConversationPartner = partner == null ? null : CopyPartner(partner);
-                // Known from here on, before the engine starts and before a page is attached: nothing can load the workflow journal earlier.
                 ConversationSlot = slot;
-                _workflowJournalScope = slot != null ? "tab:" + slot : partner == null || partner.Kind == "main" || string.IsNullOrEmpty(partner.Id) ? "" : partner.Kind + ":" + partner.Id;
                 _managedInitialSession = id;
                 _managedInitialTranscriptReady = id == null;
             }
@@ -309,17 +305,9 @@ namespace Pomp.Hosting
             registry.Register(_terminalJobs.RunTool()); registry.Register(_terminalJobs.StatusTool());
             // POMP's own shortcuts and settings for the model (read-only), so "which key / where is the setting" has an answer.
             registry.Register(new PompSettingsTool(settings, environment));
-            if (adapters is IWorkspaceFeatureAdapters featureAdapters)
-            {
-                _workspaceReview = new WorkspaceReviewController(featureAdapters, environment, _gate, _ui);
-                registry.Register(_workspaceReview.CreateTool());
-                _isolationResults = CreateIsolationResults(adapters, environment);
-                if (adapters is IIsolatedExecutionAdapters isolated) registry.Register(new IsolatedExecutionTool(featureAdapters, isolated.IsolatedRunner, environment, () => (settings as IIsolatedExecutionSettings)?.EnableExperimentalIsolation == true));
-                _composerWorkflow = new ComposerWorkflow(environment, _ui, () => { lock (_stateLock) return _sessionSwitchUncertain ? "" : _info.SessionId ?? ""; }, () => { lock (_stateLock) return _terminalJobs.HasUnfinishedWork || (_interactiveTerminal?.HasUnfinishedWork ?? false) || _info.HasPendingAsyncWork; }, () => _dispatcher?.ActiveCount ?? 0, () => { lock (_stateLock) return _turns.Count > 0 || _info.IsStreaming || _sessionSwitchUncertain; }, WorkflowJournalScope);
-                registry.Register(_composerWorkflow);
-                _workspaceReview.StateObserved = _composerWorkflow.ObserveReview;
-                _workspaceReview.AdmissionCheck = _composerWorkflow.CheckReview;
-            }
+            _isolationResults = CreateIsolationResults(adapters, environment);
+            if (adapters is IIsolatedExecutionAdapters isolated)
+                registry.Register(new IsolatedExecutionTool(adapters.TextBuffers, isolated.IsolatedRunner, environment, () => (settings as IIsolatedExecutionSettings)?.EnableExperimentalIsolation == true));
             if (adapters is ICodeIndexAdapters codeAdapters)
             {
                 _codeSearch = new CodeSearchTool(codeAdapters.CodeSource, environment, settings, _ui);
@@ -354,9 +342,8 @@ namespace Pomp.Hosting
             };
             _interactiveTerminal = new InteractiveTerminal((command, token) => _bridge.SendCommandAsync(command, TimeSpan.FromSeconds(10), token), environment, _ui, _gate,
                 () => (settings as IInteractiveTerminalSettings)?.EnableInteractiveTerminal == true,
-                () => { lock (_stateLock) { if (_sessionSwitchUncertain) return "Conversation switch is unconfirmed."; } return _composerWorkflow?.CheckApproval(Pomp.Permissions.PermissionKind.ProcessExec) ?? AutomationApprovalBlock(); });
+                () => { lock (_stateLock) { if (_sessionSwitchUncertain) return "Conversation switch is unconfirmed."; } return AutomationApprovalBlock(); });
             registry.Register(_interactiveTerminal);
-            if (_composerWorkflow != null) _interactiveTerminal.StateObserved = _composerWorkflow.ObserveInteractive;
             _backgroundAgents = new BackgroundAgents((command, token) => _bridge.SendCommandAsync(command, TimeSpan.FromSeconds(10), token), environment, _ui);
             _backgroundAgents.JobObserved = ObserveRunJob;
             _backgroundAgents.StopMember = StopMemberAsync;
@@ -367,8 +354,10 @@ namespace Pomp.Hosting
             registry.Register(new ManageSkillsTool(this));
             registry.Register(new ManageMcpTool(this));
             _dispatcher = new HostToolDispatcher(registry, _gate, (frame, token) => _bridge.SendFrameAsync(frame, token), _logger);
-            _dispatcher.AdmissionCheck = (invocation, kind) => WorkspaceSwitchBlock() ?? ProjectExecutionPolicy.CheckTool(_workingDirectory, invocation.ToolName, invocation.Arguments) ?? ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, kind) ?? _composerWorkflow?.CheckTool(invocation, kind)
-                ?? AutomationToolBlock(invocation.ToolName, kind);
+            _dispatcher.AdmissionCheck = (invocation, kind) => WorkspaceSwitchBlock()
+                ?? ProjectExecutionPolicy.CheckTool(_workingDirectory, invocation.ToolName, invocation.Arguments)
+                ?? ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, kind)
+                ?? (kind == Pomp.Permissions.PermissionKind.None ? null : AutomationApprovalBlock());
             _dispatcher.OwnerContext = () => EditorSessionContext;
             _contextBuilder = new EditorContextBuilder(adapters, _logger, CurrentEditorContextLimits);
             _vsState = new VsStateWriter(adapters, _logger, _options.AdapterTimeout);
@@ -379,12 +368,8 @@ namespace Pomp.Hosting
                 _projectEvents = events.ProjectEvents;
                 _projectEvents.Occurred += OnProjectEventForRules;
             }
-            if (_composerWorkflow != null)
-            {
-                _goalRunner = new GoalRunner(_composerWorkflow.View, GoalContinuationReady, QueueGoalContinuationAsync, usage: ConversationTokens, notice: (level, text) => PostNotice(level, text));
-                // The model can ask for a goal run; the page's confirmation card decides (docs/ui-protocol.md "Goal runs").
-                registry.Register(new GoalRequestTool(this));
-            }
+            _goalRunner = new GoalRunner(GoalContinuationReady, QueueGoalContinuationAsync, ConversationTokens, (level, text) => PostNotice(level, text));
+            registry.Register(new GoalRequestTool(this));
             _ui.SnapshotProvider = BuildSnapshot;
             _ui.PanelSnapshotProvider = () => BuildPanelSnapshot(includeTabs: false);
             _ui.CommandReceived += OnUiCommand;
@@ -405,7 +390,6 @@ namespace Pomp.Hosting
                 catch (Exception ex) { _logger.Warn("Could not subscribe to solution changes: " + ex.Message); }
             }
             SubscribeSharedResources();
-            _workspaceTrust.Revoked += OnWorkspaceTrustRevoked;
         }
 
         /// <inheritdoc />
@@ -430,6 +414,9 @@ namespace Pomp.Hosting
         {
             _ui.Detach(channel);
             StopUnattendedDictation();
+            // A page can disappear between its one-shot activation and the matching chat/send.
+            lock (_stateLock)
+                if (_oneShotRestore != null || _modeRequestPending) _commands.Enqueue(RestoreUnusedModeAsync);
         }
 
         /// <inheritdoc />
@@ -517,7 +504,6 @@ namespace Pomp.Hosting
             _ui.PageReady -= OnPageReady;
             _ui.Ready -= OnUiReady;
             _ui.PendingRequestsChanged -= OnPendingRequestsChanged;
-            _workspaceTrust.Revoked -= OnWorkspaceTrustRevoked;
             UnsubscribeSharedResources();
             // An explicit stop is queued behind the prompt. Let omp record its partial message and close
             // the journal on stdin EOF before Dispose kills the process. Never wait indefinitely for a tool.
@@ -538,8 +524,7 @@ namespace Pomp.Hosting
             _providerSetup.Dispose();
             CancelEpoch();
             DisposeComputerOwner();
-            _goalRunner?.Dispose();
-            _workspaceReview?.Dispose();
+            _goalRunner.Dispose();
             _isolationResults?.Dispose();
             _projectHooks?.Dispose();
             if (_projectEvents != null) _projectEvents.Occurred -= OnProjectEventForRules;
@@ -585,11 +570,8 @@ namespace Pomp.Hosting
         private void OnUiReady(object? sender, bool resumeTab)
         {
             _providerSetup.Publish();
-            _workspaceReview?.Publish();
             _isolationResults?.Publish();
             var resumedRoot = resumeTab ? ConversationRoot : "";
-            if (resumedRoot.Length != 0) _composerWorkflow?.PublishForWorkspace(resumedRoot);
-            else _composerWorkflow?.RefreshAsync(_disposeCts.Token).Forget(_logger, "composer state");
             _terminalJobs.Publish();
             _interactiveTerminal.Publish();
             _projectHooks?.Publish();
@@ -612,7 +594,6 @@ namespace Pomp.Hosting
         /// <summary>Host tool metrics, including per-file outcomes of buffer edits (the design's edit-accuracy metric).</summary>
         private void OnHostToolCompleted(object? sender, HostToolCompletedEventArgs e)
         {
-            _composerWorkflow?.Observe(e);
             if (e.Cancelled)
             {
                 _metrics.Count("tool." + e.ToolName + ".cancelled");
@@ -692,8 +673,6 @@ namespace Pomp.Hosting
             // A project policy is enforced inside omp by the extension's guard: never start without it for such a workspace.
             if (ProjectExecutionPolicy.Exists(root) && (extensionArguments.Count == 0 || !OmpExtensionArguments.ContainsModule(_environment.ExtensionDirectory, "./extensions/permissions.ts")))
                 throw new OmpBridgeException(PompLanguage.Pick("이 작업 영역의 .pomp/permissions.json을 적용할 수 없어요.", "The .pomp/permissions.json of this workspace cannot be enforced."));
-            var composerGuardInstalled = extensionArguments.Count > 0 && OmpExtensionArguments.ContainsModule(_environment.ExtensionDirectory, "./extensions/composer-guard.ts");
-            _composerWorkflow?.ConfigureRuntimeGuard(stateDirectory, composerGuardInstalled);
             // Subagents cannot ask for approval: without the extension's guard keeping them away, neither computer nor browser use runs.
             var computerGuardInstalled = extensionArguments.Count > 0 && OmpExtensionArguments.ContainsModule(_environment.ExtensionDirectory, "./extensions/computer-guard.ts");
             var computer = PrepareComputerUse(stateDirectory, computerGuardInstalled, blockNetwork);
@@ -772,7 +751,6 @@ namespace Pomp.Hosting
             if (_questionPolicyInstalled) launch.Environment["POMP_QUESTIONS_FILE"] = _unattended ? ChatQuestionPreference.UnattendedFilePath(dataDirectory) : ChatQuestionPreference.FilePath(dataDirectory);
             // Isolated members work in copies under this folder; the permission guard accepts exactly those as their working directory.
             if (worktreeBase != null) launch.Environment["POMP_WORKTREE_BASE"] = worktreeBase;
-            if (_composerWorkflow != null && composerGuardInstalled) launch.Environment["POMP_COMPOSER_GUARD"] = "1";
 
             // The omp-side package only recommends host tools that this host really offers (the same list as set_host_tools).
             launch.Environment["POMP_HOST_TOOLS"] = string.Join(",", hostTools);
@@ -1026,7 +1004,6 @@ namespace Pomp.Hosting
         /// <summary>The omp process went away: everything that depended on it is finished.</summary>
         private void OnConnectionEnded(object? sender, ConnectionEndedEventArgs e)
         {
-            _composerWorkflow?.Interrupt(PompLanguage.Pick("연결이 끊겼어요.", "Disconnected."));
             if (!e.StoppedByHost)
             {
                 _metrics.Count("omp.lost");
@@ -1039,6 +1016,7 @@ namespace Pomp.Hosting
             _interactiveTerminal.Disconnect();
             _projectHooks?.SetSession(_workingDirectory, "");
             CancelEpoch();
+            ClearMode();
             ClearCommands();
             _dispatcher.CancelAll();
 
@@ -1085,7 +1063,7 @@ namespace Pomp.Hosting
             }
 
             // Not under the state lock: the page's ready handler takes that lock while holding the hub's.
-            _ui.Post(UiMessageTypes.SessionInfo, info, UiDelivery.State);
+            PostSessionInfo(info);
             ObserveAdvisorContext();
             Cancel(old);
         }
@@ -1130,7 +1108,6 @@ namespace Pomp.Hosting
         private void OnSolutionChanged(object? sender, EventArgs e)
         {
             _goalRunner?.Stop(PompLanguage.Pick("작업 영역이 바뀌어서 목표 실행을 중지했어요.", "Goal execution stopped because the workspace changed."));
-            _composerWorkflow?.Interrupt(PompLanguage.Pick("작업 영역이 바뀌었어요.", "Workspace changed."));
             if (Volatile.Read(ref _disposed) == 1)
             {
                 return;

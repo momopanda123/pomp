@@ -84,7 +84,7 @@ namespace Pomp.Hosting
                     string.IsNullOrEmpty(args.GetString("root")) ||
                     !string.Equals(args.GetString("root")!.TrimEnd('\\', '/'), _workingDirectory.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase) ||
                     string.IsNullOrEmpty(args.GetString("sessionId")) || args.GetString("sessionId") != _info.SessionId)
-                    throw new InvalidOperationException(PompLanguage.Pick("작업 계획의 대화나 작업 영역이 바뀌었어요.", "The work plan's conversation or workspace changed."));
+                    throw new InvalidOperationException(PompLanguage.Pick("워크플로의 대화나 작업 영역이 바뀌었어요.", "The workflow's conversation or workspace changed."));
             }
         }
 
@@ -101,18 +101,18 @@ namespace Pomp.Hosting
             }
             string text;
             if (action == "continue")
-                text = PompLanguage.Pick("현재 작업 계획을 확인하고 미완료 단계부터 이어서 진행해 주세요. 기존 변경과 검증 결과를 먼저 확인하고, 완료하지 않은 작업을 완료했다고 보고하지 마세요.", "Review the current work plan and continue from the unfinished step. Check existing changes and verification evidence first; do not report unverified work as complete.");
+                text = PompLanguage.Pick("현재 워크플로를 확인하고 미완료 단계부터 이어서 진행해 주세요. 기존 변경과 검증 결과를 먼저 확인하고, 완료하지 않은 작업을 완료했다고 보고하지 마세요.", "Review the current workflow and continue from the unfinished step. Check existing changes and verification evidence first; do not report unverified work as complete.");
             else if (action == "run")
             {
                 var task = args.GetString("task");
                 if (string.IsNullOrWhiteSpace(task)) throw new ArgumentException(PompLanguage.Pick("작업 내용이 비어 있어요.", "The task is empty."));
                 var instruction = args.GetBool("marked") == true
-                    ? PompLanguage.Pick("작업 계획에서 아래 작업을 지금 진행해 주세요. 계획에 진행 중으로 표시해 두었어요. 기존 변경과 검증 결과를 먼저 확인하고, 완료하지 않은 작업을 완료했다고 보고하지 마세요.", "Work on the task below from the work plan now; it is marked in progress in the plan. Check existing changes and verification evidence first; do not report unverified work as complete.")
-                    : PompLanguage.Pick("지금 단계를 마치면 작업 계획의 아래 작업으로 넘어가 주세요. todo 도구의 start로 이 작업을 진행 중으로 바꾼 뒤 진행해 주세요. 기존 변경과 검증 결과를 먼저 확인하고, 완료하지 않은 작업을 완료했다고 보고하지 마세요.", "When you finish the current step, switch to the task below from the work plan: mark it in progress with the todo tool (start), then work on it. Check existing changes and verification evidence first; do not report unverified work as complete.");
+                    ? PompLanguage.Pick("워크플로에서 아래 작업을 지금 진행해 주세요. 계획에 진행 중으로 표시해 두었어요. 기존 변경과 검증 결과를 먼저 확인하고, 완료하지 않은 작업을 완료했다고 보고하지 마세요.", "Work on the task below from the workflow now; it is marked in progress in the plan. Check existing changes and verification evidence first; do not report unverified work as complete.")
+                    : PompLanguage.Pick("지금 단계를 마치면 워크플로의 아래 작업으로 넘어가 주세요. todo 도구의 start로 이 작업을 진행 중으로 바꾼 뒤 진행해 주세요. 기존 변경과 검증 결과를 먼저 확인하고, 완료하지 않은 작업을 완료했다고 보고하지 마세요.", "When you finish the current step, switch to the task below from the workflow: mark it in progress with the todo tool (start), then work on it. Check existing changes and verification evidence first; do not report unverified work as complete.");
                 text = instruction + "\n\n" + task;
             }
             else throw new ArgumentException("Unknown plan action.");
-            _goalRunner?.Stop(PompLanguage.Pick("작업 계획에서 직접 실행해서 목표 실행을 중지했어요.", "Goal execution stopped because work was started from the plan."));
+            _goalRunner?.Stop(PompLanguage.Pick("워크플로에서 직접 실행해서 목표 실행을 중지했어요.", "Goal execution stopped because work was started from the workflow."));
             var send = new ChatSendPayload { ClientMessageId = "plan-" + args.GetString("requestId"), Text = text, IncludeEditorContext = false };
             long generation; bool continuePastPausedQueue;
             lock (_stateLock)

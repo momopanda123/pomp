@@ -6,14 +6,29 @@ namespace Pomp.Features
 {
     /// <summary>
     /// Where a workspace keeps what POMP knows about it: everything lives in <c>&lt;root&gt;/.pomp/</c>, so deleting that one folder resets
-    /// POMP for the project. The shared project files (rules, workflows, skills, hooks, teams, agents, permissions.json, knowledge.json) sit directly in
-    /// it; POMP's own data (conversations, checkpoints, ...) in <c>.pomp/local/</c>, which its own <c>.gitignore</c>
+    /// POMP for the project. The shared project files (rules, skills, hooks, teams, agents, permissions.json, knowledge.json) sit directly in
+    /// it; POMP's own data (conversations, command logs, ...) in <c>.pomp/local/</c>, which its own <c>.gitignore</c>
     /// keeps out of commits. Data an earlier POMP kept for the workspace under <c>%LOCALAPPDATA%\Pomp</c> is moved (not copied) on first
     /// use, so it does not come back after the folder is deleted. Workspace trust and remembered tool approvals stay outside the project:
     /// a repository must not be able to ship them.
     /// </summary>
     internal static class ProjectData
     {
+        internal static void CheckDirectPath(string file)
+        {
+            for (var current = file; !string.IsNullOrEmpty(current); current = Path.GetDirectoryName(current))
+            {
+                try
+                {
+                    // File.Exists follows links and returns false for dangling ones; inspect the entry itself instead.
+                    if ((System.IO.File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                        throw new IOException("The path traverses a symbolic link or junction.");
+                }
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
+            }
+        }
+
         internal const string FolderName = ".pomp";
         internal const string LocalName = "local";
 
@@ -89,7 +104,7 @@ namespace Pomp.Features
             var local = LocalFolder(workspaceRoot);
             try
             {
-                CheckpointStore.CheckDirectPath(local);
+                ProjectData.CheckDirectPath(local);
                 Directory.CreateDirectory(local);
                 var ignore = Path.Combine(local, ".gitignore");
                 if (!System.IO.File.Exists(ignore)) AtomicFile.WriteAllText(ignore, "*\n");

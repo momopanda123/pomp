@@ -47,7 +47,7 @@ namespace Pomp.VisualStudio.Editor
             this.services = services;
             ThreadHelper.ThrowIfNotOnUIThread();
             context = new VsAdapterContext(services.Package, services.JoinableTaskFactory, services.Logger);
-            bookmarks = new LiveBookmarkManager(context);
+            bookmarks = services.Adapters.NativeBookmarks;
             bookmarksEnabled = services.Settings.AppliedLiveBookmarksEnabled;
             follow = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(400) };
             follow.Tick += OnFollow;
@@ -77,7 +77,7 @@ namespace Pomp.VisualStudio.Editor
         }
 
         /// <summary>A conversation's key for its marks and bookmarks: its workspace and session id; empty without a session id.</summary>
-        private static string ConversationKey(string? workspace, string? sessionId) =>
+        internal static string ConversationKey(string? workspace, string? sessionId) =>
             string.IsNullOrEmpty(sessionId) ? string.Empty : (VsAdapterContext.NormalizePath(workspace) ?? workspace) + "\n" + sessionId;
 
         /// <summary>Whose edit is recorded: the conversation's key, its request (task) and its title.</summary>

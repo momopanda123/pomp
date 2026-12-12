@@ -51,18 +51,20 @@ const SEVERITY: Record<UsageStatus, number> = { unknown: 0, ok: 1, warning: 2, e
 const hasUsageValue = (limit: UsageLimit): boolean => limit.status !== 'unknown' || limit.usedFraction !== undefined
   || limit.remaining !== undefined || limit.used !== undefined || limit.limit !== undefined || !!limit.resetsAt || limit.unlimited === true;
 
-export function usagePercent(fraction: number): string {
-  const tenths = Math.round(fraction * 1000);
-  if (fraction > 0 && tenths === 0) return '<0.1%';
-  if (fraction < 1 && tenths === 1000) return '>99.9%';
-  return `${tenths / 10}%`;
+/** Round once so used and remaining agree, without labelling a partial quota empty or full. */
+export function usagePercent(fraction: number, remaining = false): string {
+  const used = Math.round((fraction + Number.EPSILON) * 100);
+  if (fraction > 0 && used === 0) return remaining ? '>99%' : '<1%';
+  if (fraction < 1 && used === 100) return remaining ? '<1%' : '>99%';
+  return `${remaining ? 100 - used : used}%`;
 }
 
 /** Without a known denominator, show the units the provider supplied, never a made-up progress bar. */
 export function usageAmountText(limit: UsageLimit, locale: string, t: Translate): string | undefined {
   if (limit.unlimited) return t('usage.unlimited');
-  const unit = limit.unit === 'usd' ? ' USD' : limit.unit === 'percent' ? '%' : limit.unit && limit.unit !== 'unknown' ? ` ${limit.unit}` : '';
-  const amount = (value: number): string => value.toLocaleString(locale, { maximumSignificantDigits: 9 }) + unit;
+  const unit = limit.unit === 'usd' ? ' USD' : limit.unit && limit.unit !== 'unknown' ? ` ${limit.unit}` : '';
+  const amount = (value: number): string => limit.unit === 'percent' ? usagePercent(value / 100)
+    : value.toLocaleString(locale, { maximumSignificantDigits: 9 }) + unit;
   if (limit.used !== undefined && limit.limit !== undefined) return `${limit.used.toLocaleString(locale)} / ${amount(limit.limit)}`;
   if (limit.remaining !== undefined) return t('usage.remainingAmount', { amount: amount(limit.remaining) });
   if (limit.used !== undefined) return t('slash.usageUsed', { amount: amount(limit.used) });
@@ -83,7 +85,7 @@ export function quotaGauge(limit: UsageLimit, observedAt: string | undefined, no
   const used = limitFraction(limit, now, observedAt);
   if (used === undefined) return { fraction: undefined, text: usageAmountText(limit, locale, t) ?? usageStatusText(limit, t, now) };
   const fraction = remaining ? 1 - used : used;
-  const amount = usagePercent(fraction);
+  const amount = usagePercent(used, remaining);
   return { fraction, text: remaining ? t('usage.remainingAmount', { amount }) : amount };
 }
 

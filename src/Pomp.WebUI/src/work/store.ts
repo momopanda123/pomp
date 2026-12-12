@@ -1,23 +1,20 @@
 import { useLayoutEffect, useSyncExternalStore } from 'react';
 import { normalizeProblems } from '../problems';
-import { onMessage, type AutomationRun, type BackgroundAgentState, type CodeReviewState, type ComposerWorkflowState, type HostMessage, type InteractiveTerminalState, type IsolationResult, type ProjectHookState, type TerminalState, type WorkspaceHistoryState, type WorkspaceReviewState, type WorkspaceProblemsState } from '../protocol';
+import { onMessage, type AutomationRun, type BackgroundAgentState, type CodeReviewState, type HostMessage, type InteractiveTerminalState, type IsolationResult, type ProjectHookState, type TerminalState, type WorkspaceProblemsState } from '../protocol';
 
 export interface WorkState {
-  review?: WorkspaceReviewState;
-  /** Isolated member results of the current workspace only. */
+  /** Isolated member results of the current workspace and conversation. */
   isolation: IsolationResult[];
   /** Results the host left out of its message (too large to send them all). */
   isolationHidden: number;
   codeReview: CodeReviewState;
   problems: WorkspaceProblemsState;
-  workflow?: ComposerWorkflowState;
   terminal: TerminalState;
   interactive: InteractiveTerminalState;
   background?: BackgroundAgentState;
   hooks?: ProjectHookState;
   /** The workspace's automation runs, read passively from every `agentHooks/state` (the host also posts one shortly after the window starts). */
   automationRuns: AutomationRun[];
-  history: WorkspaceHistoryState;
 }
 
 const emptyState = (): WorkState => ({
@@ -28,7 +25,6 @@ const emptyState = (): WorkState => ({
   codeReview: { id: '', root: '', status: 'empty', autoReview: false, message: '', findings: [], notices: [], history: [], viewedId: '', prior: null },
   terminal: { jobs: [], paused: false },
   interactive: { root: '', sessionId: '', enabled: false, supported: false, connected: false, state: 'empty' },
-  history: { entries: [] },
 });
 let state = emptyState();
 let scope: { root: string; sessionId?: string } | undefined;
@@ -39,7 +35,7 @@ const notify = () => listeners.forEach(listener => listener());
 
 /**
  * In-memory only. Another workspace invalidates every panel snapshot. Another conversation in the same workspace keeps what belongs to
- * the workspace (proposal, problems, code review, command jobs, applied records, workflow, automation runs): the host publishes those only when the page
+ * the workspace (problems, code review, command jobs, automation runs): the host publishes those only when the page
  * starts, not again for each conversation.
  */
 export function setWorkScope(root: string, sessionId?: string): void {
@@ -48,7 +44,7 @@ export function setWorkScope(root: string, sessionId?: string): void {
   scope = { root, sessionId };
   const previous = state;
   state = emptyState();
-  if (sameRoot) state = { ...state, review: previous.review, problems: previous.problems, codeReview: previous.codeReview, terminal: previous.terminal, history: previous.history, workflow: previous.workflow, automationRuns: previous.automationRuns };
+  if (sameRoot) state = { ...state, problems: previous.problems, codeReview: previous.codeReview, terminal: previous.terminal, automationRuns: previous.automationRuns };
   notify();
 }
 
@@ -65,13 +61,6 @@ function receive(message: HostMessage): void {
     case 'session/info':
       setWorkScope(message.payload.workingDirectory ?? '', message.payload.sessionId);
       return;
-    case 'workspace/reviewState': {
-      const data = message.payload;
-      if (typeof data.id !== 'string' || !Number.isSafeInteger(data.revision) || !Array.isArray(data.files) || !Array.isArray(data.diagnostics) || !Array.isArray(data.outcomes)) return;
-      // The host writes a file outcome's state as its enum name ("Applied"); the page compares lowercase.
-      state = { ...state, review: { ...data, outcomes: data.outcomes.map((item) => ({ ...item, state: String(item.state).toLowerCase() })) } };
-      break;
-    }
     case 'workspace/isolationState': {
       const items = message.payload.items;
       if (!Array.isArray(items)) return;
@@ -90,14 +79,6 @@ function receive(message: HostMessage): void {
       if (!Array.isArray(message.payload.findings) || !matchesWorkScope(message.payload.root)) return;
       state = { ...state, codeReview: message.payload };
       break;
-    case 'workspace/composerState': {
-      const data = message.payload;
-      // A workflow belongs to the workspace: one that another conversation owns is still shown, so that this conversation can resume or cancel it.
-      if (!matchesWorkScope(data.root) || !Number.isSafeInteger(data.revision) || data.revision < 0 || !Array.isArray(data.steps) || data.steps.length > 32 || !data.steps.every(step => typeof step === 'string' && step.length <= 500) || !Array.isArray(data.outcomes)) return;
-      if (state.workflow?.id === data.id && state.workflow.revision > data.revision) return;
-      state = { ...state, workflow: data };
-      break;
-    }
     case 'workspace/terminalState':
       if (!Array.isArray(message.payload.jobs)) return;
       state = { ...state, terminal: message.payload };
@@ -118,10 +99,6 @@ function receive(message: HostMessage): void {
       // The run history belongs to the workspace; a reply without runs (an error) leaves the last one.
       if (!Array.isArray(message.payload.runs) || !matchesWorkScope(message.payload.root, message.payload.sessionId ?? undefined)) return;
       state = { ...state, automationRuns: message.payload.runs.filter(run => typeof run?.id === 'string' && typeof run.status === 'string') };
-      break;
-    case 'workspace/historyState':
-      if (message.payload.error || !Array.isArray(message.payload.entries) || (message.payload.root && !matchesWorkScope(message.payload.root))) return;
-      state = { ...state, history: message.payload };
       break;
     default: return;
   }

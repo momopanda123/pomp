@@ -1,15 +1,17 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.VisualStudio;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Shell.Interop;
 using Microsoft.VisualStudio.Text;
 using Microsoft.VisualStudio.TextManager.Interop;
+using Pomp.Adapters;
+using Pomp.Hosting;
 using Pomp.VisualStudio.Adapters;
 using Pomp.VisualStudio.Interop;
+using Claim = Pomp.VisualStudio.Editor.BookmarkClaim<Microsoft.VisualStudio.TextManager.Interop.IVsTextLineMarker>;
 
 namespace Pomp.VisualStudio.Editor
 {
@@ -45,18 +47,42 @@ namespace Pomp.VisualStudio.Editor
 
             var lines = context.EditorAdapters.GetBufferAdapter(buffer) as IVsTextLines;
             if (lines == null) throw new NotSupportedException("This editor has no native text buffer for Bookmarks.");
-            var existing = Enumerate(lines);
-            // One owned entry per conversation/request/file, and never two owned entries on one line of a conversation.
-            // Native CreateItem creates a separate marker without toggling any user's bookmark.
-            var span = new TextSpan[1];
-            foreach (var entry in owned)
-            {
-                if (entry.Conversation != conversation || !SameIdentity(entry.Lines, lines) || !Contains(existing, entry.Marker)) continue;
-                if (entry.TaskId == taskId) return;
-                ErrorHandler.ThrowOnFailure(entry.Marker.GetCurrentSpan(span));
-                if (span[0].iStartLine == oneBasedLine - 1) return;
-            }
+            Create(fullPath, lines, oneBasedLine, conversation, taskId, title);
+        }
 
+        /// <summary>Explicit requests are independent of Live's switch and may mark several lines in one file.</summary>
+        internal BookmarkAddResult Add(string path, IVsTextLines lines, int line, EditorSessionContext? owner)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (disposed) throw new ObjectDisposedException(nameof(LiveBookmarkManager));
+            var conversation = EditorFollowService.ConversationKey(owner?.WorkspaceRoot, owner?.SessionId);
+            var title = conversation.Length == 0 ? PompLanguage.Pick("책갈피", "Bookmarks") : owner!.Value.SessionTitle;
+            return Create(path, lines, line, conversation, null, title);
+        }
+
+        internal void List(IVsTextLines lines, string path, List<BookmarkInfo> into)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            var span = new TextSpan[1];
+            foreach (var marker in Enumerate(lines))
+            {
+                ErrorHandler.ThrowOnFailure(marker.GetCurrentSpan(span));
+                var info = new BookmarkInfo { File = path, Line = span[0].iStartLine + 1 };
+                into.Add(info);
+                // The public marker has no name. Read the actual label only where we also have its native item.
+                foreach (var entry in owned)
+                {
+                    if (!Claim.SameIdentity(marker, entry.Marker) || !Attached(entry.Item, marker)) continue;
+                    ErrorHandler.ThrowOnFailure(entry.Item.GetText(out var name));
+                    info.Name = name;
+                    break;
+                }
+            }
+        }
+
+        private BookmarkAddResult Create(string fullPath, IVsTextLines lines, int oneBasedLine, string conversation, string? taskId, string title)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
             var nativeManager = GetManager();
             var automation = context.GetService<EnvDTE.IVsExtensibility>(typeof(EnvDTE.IVsExtensibility));
             var rdt = (IVsRunningDocumentTable)context.Rdt;
@@ -64,7 +90,7 @@ namespace Pomp.VisualStudio.Editor
             if (cookie == VSConstants.VSCOOKIE_NIL)
                 throw new InvalidOperationException("The bookmark document is not registered in the running document table.");
             var registeredLines = DocumentTable.TryGetTextLines((object)context.Rdt.GetDocumentData(cookie));
-            if (registeredLines == null || !SameIdentity(registeredLines, lines))
+            if (registeredLines == null || !Claim.SameIdentity(registeredLines, lines))
                 throw new InvalidOperationException("The bookmark buffer does not match the registered document data.");
             // A read lock retains docdata, not a visible editor window or an edit lock. Thus closing/reopening
             // a view cannot replace the marker identity we own; normal save-on-last-edit-lock behavior remains.
@@ -78,32 +104,55 @@ namespace Pomp.VisualStudio.Editor
             {
                 automation.EnterAutomationFunction();
                 automationEntered = true;
-                var folder = GetFolder(nativeManager, conversation, title, out var newFolder);
-                // The conversation got (or changed) its title after the folder was created.
-                if (!newFolder) Relabel(folder, FolderText(title, folder.Created));
+                // No folder or name changes on an occupied line, even for another conversation or a look-alike user label.
+                var existing = Enumerate(lines);
+                var span = new TextSpan[1];
+                foreach (var marker in existing)
+                {
+                    ErrorHandler.ThrowOnFailure(marker.GetCurrentSpan(span));
+                    if (span[0].iStartLine == oneBasedLine - 1) return BookmarkAddResult.AlreadyPresent;
+                }
+                if (taskId != null)
+                {
+                    foreach (var entry in owned)
+                        if (entry.Folder.Conversation == conversation && entry.TaskId == taskId && Claim.Contains(existing, entry.Marker))
+                            return BookmarkAddResult.AlreadyPresent;
+                }
+
                 ErrorHandler.ThrowOnFailure(nativeManager.CreateItem(oneBasedLine - 1, lines, fullPath, -1, out var item));
                 if (item == null) throw new InvalidOperationException("The native bookmark manager returned no item.");
-                IVsTextLineMarker? created = null;
-                foreach (var marker in Enumerate(lines))
+                ErrorHandler.ThrowOnFailure(item.GetChecked(out var state));
+                var claim = new Claim(MarkerOf(item), existing, Enumerate(lines), fullPath, oneBasedLine, state);
+                ErrorHandler.ThrowOnFailure(item.GetText(out var initialName));
+                try
                 {
-                    if (Contains(existing, marker)) continue;
-                    ErrorHandler.ThrowOnFailure(marker.GetType(out var markerType));
-                    if (markerType != (int)MARKERTYPE.MARKER_BOOKMARK) continue;
-                    if (created != null)
-                        throw new InvalidOperationException("Native bookmark creation produced ambiguous marker identities; no user marker was removed.");
-                    created = marker;
+                    ErrorHandler.ThrowOnFailure(claim.Marker.GetCurrentSpan(span));
+                    if (span[0].iStartLine != oneBasedLine - 1)
+                        throw new InvalidOperationException("Visual Studio did not bookmark the requested line.");
+                    ErrorHandler.ThrowOnFailure(item.SetText(claim.Name));
+                    var folder = GetFolder(nativeManager, conversation, title, item);
+                    ErrorHandler.ThrowOnFailure(nativeManager.MoveItem(item, folder.Item, 1));
+                    var entry = new OwnedBookmark(lines, claim, item, folder, cookie, taskId);
+                    if (!Unchanged(entry))
+                        throw new InvalidOperationException("The native bookmark changed during creation.");
+                    // Native insertion can already have put the new item in this folder, making MoveItem a no-op.
+                    RefreshLabel(item, claim.Name);
+                    owned.Add(entry);
                 }
-                if (created == null)
-                    throw new InvalidOperationException("The native Bookmarks item has no newly created marker identity.");
-                var entry = new OwnedBookmark(lines, created, item, cookie, conversation, taskId);
-                owned.Add(entry);
+                catch
+                {
+                    // Roll back an incomplete creation only while the new item and its unchanged marker still agree.
+                    if (Claim.Contains(Enumerate(lines), claim.Marker) && Attached(item, claim.Marker))
+                    {
+                        ErrorHandler.ThrowOnFailure(item.GetText(out var current));
+                        ErrorHandler.ThrowOnFailure(item.GetChecked(out var currentState));
+                        if (state == currentState && (current == initialName || current == claim.Name))
+                            ErrorHandler.ThrowOnFailure(nativeManager.RemoveItem(claim.Marker));
+                    }
+                    throw;
+                }
                 keepLock = true;
-                // Keep ownership even if naming fails, so Cleanup can still remove the newly created entry.
-                ErrorHandler.ThrowOnFailure(item.SetText("pomp:" + Path.GetFileName(fullPath) + ":" + oneBasedLine.ToString(CultureInfo.InvariantCulture)));
-                // put_Text changes the model, not the tree's copied label. Moving the new folder
-                // past our new root item refreshes that label without selecting/renaming in the UI.
-                if (newFolder) ErrorHandler.ThrowOnFailure(nativeManager.MoveItem(folder.Item, item, 0));
-                ErrorHandler.ThrowOnFailure(nativeManager.MoveItem(item, folder.Item, 1));
+                return BookmarkAddResult.Added;
             }
             finally
             {
@@ -121,28 +170,29 @@ namespace Pomp.VisualStudio.Editor
             var text = (title ?? string.Empty).Replace('\r', ' ').Replace('\n', ' ').Trim();
             if (text.Length > 60) text = text.Substring(0, 59) + "…";
             if (text.Length == 0)
-                text = Pomp.Hosting.PompLanguage.Pick("대화 ", "Conversation ") + created.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
-            return FolderPrefix + text;
+                text = PompLanguage.Pick("대화 ", "Conversation ") + created.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
+            return Claim.Prefix + text;
         }
 
-        private const string FolderPrefix = "POMP · ";
-
-        private OwnedFolder GetFolder(INativeBookmarkManager nativeManager, string conversation, string title, out bool created)
+        private OwnedFolder GetFolder(INativeBookmarkManager nativeManager, string conversation, string title, INativeBookmarkItem pending)
         {
-            created = false;
-            if (folders.TryGetValue(conversation, out var existing) && HasLiveOwnedChild(existing.Item, conversation)) return existing;
+            if (folders.TryGetValue(conversation, out var existing) && CanReuse(existing, pending))
+            {
+                Relabel(existing, FolderText(title, existing.Created));
+                return existing;
+            }
             // CBookmarkManager::CreateItem / CBookmarkItem::InitItem: null buffer means a real folder
             // (type 1), not a document item. -1 requests an unused native ID, never a user's existing ID.
             ErrorHandler.ThrowOnFailure(nativeManager.CreateItem(0, null, null, -1, out var item));
             if (item == null) throw new InvalidOperationException("Visual Studio returned no native bookmark folder.");
             ErrorHandler.ThrowOnFailure(item.GetItemType(out var type));
             if (type != 1) throw new InvalidOperationException("Visual Studio did not create a native bookmark folder.");
-            var folder = new OwnedFolder(item, DateTime.Now);
+            var folder = new OwnedFolder(item, DateTime.Now, conversation);
             folder.Text = FolderText(title, folder.Created);
             ErrorHandler.ThrowOnFailure(item.SetText(folder.Text));
             // CreateItem follows the current native item; explicitly keep conversation folders at the root.
             ErrorHandler.ThrowOnFailure(nativeManager.MoveItem(item, null, 0));
-            created = true;
+            RefreshLabel(item, folder.Text);
             folders[conversation] = folder;
             return folder;
         }
@@ -153,8 +203,7 @@ namespace Pomp.VisualStudio.Editor
             ThreadHelper.ThrowIfNotOnUIThread();
             if (disposed || !folders.TryGetValue(conversation, out var folder)) return;
             var text = FolderText(title, folder.Created);
-            // Only a folder still proven ours (a live owned child) is renamed; never one the user deleted or rebuilt.
-            if (folder.Text == text || !HasLiveOwnedChild(folder.Item, conversation)) return;
+            if (folder.Text == text || !CanReuse(folder)) return;
             var automation = context.GetService<EnvDTE.IVsExtensibility>(typeof(EnvDTE.IVsExtensibility));
             automation.EnterAutomationFunction();
             try { Relabel(folder, text); }
@@ -166,25 +215,81 @@ namespace Pomp.VisualStudio.Editor
             if (folder.Text == text) return;
             ErrorHandler.ThrowOnFailure(folder.Item.SetText(text));
             folder.Text = text;
-            // put_Text changes the model; the Bookmarks tree keeps its own copy of the label. Update that label in place
-            // (no move, so the folder keeps its position). Without a Bookmarks tree yet, it is built from the model later.
-            ErrorHandler.ThrowOnFailure(folder.Item.GetItemHandle(out var handle));
-            var tree = NativeMethods.FindTreeViewContaining(handle);
-            if (tree != IntPtr.Zero) NativeMethods.SetTreeItemText(tree, handle, text);
+            RefreshLabel(folder.Item, text);
         }
 
-        private bool HasLiveOwnedChild(INativeBookmarkItem folder, string conversation)
+        private static void RefreshLabel(INativeBookmarkItem item, string text)
         {
-            // A user can delete/reorganize our folder. Only reuse it when a live owned child proves membership.
-            // The native getters return BORROWED pointers (no AddRef); do not marshal them as owned COM outs.
-            ErrorHandler.ThrowOnFailure(folder.GetObjList(out var pointer));
+            // put_Text changes the model; the Bookmarks tree keeps its own copy. Update in place, without selecting.
+            ErrorHandler.ThrowOnFailure(item.GetItemHandle(out var handle));
+            var tree = NativeMethods.FindTreeViewContaining(handle);
+            if (tree != IntPtr.Zero && IsNativeRow(item, NativeMethods.TreeItemData(tree, handle)))
+                NativeMethods.SetTreeItemText(tree, handle, text);
+        }
+
+        // GetMarker, GetObjList and GetNext return borrowed pointers. A COM out interface would release a reference we don't own.
+        private static IVsTextLineMarker? MarkerOf(INativeBookmarkItem item)
+        {
+            ErrorHandler.ThrowOnFailure(item.GetMarker(out var pointer));
+            return pointer == IntPtr.Zero ? null : (IVsTextLineMarker)Marshal.GetObjectForIUnknown(pointer);
+        }
+
+        private static bool Attached(INativeBookmarkItem item, IVsTextLineMarker marker) =>
+            MarkerOf(item) is IVsTextLineMarker current && Claim.SameIdentity(current, marker);
+
+        private static IEnumerable<INativeBookmarkItem> Children(OwnedFolder folder)
+        {
+            ErrorHandler.ThrowOnFailure(folder.Item.GetObjList(out var pointer));
             while (pointer != IntPtr.Zero)
             {
                 var child = (INativeBookmarkItem)Marshal.GetObjectForIUnknown(pointer);
-                foreach (var entry in owned)
-                    if (entry.Conversation == conversation && SameIdentity(entry.Item, child) && Contains(Enumerate(entry.Lines), entry.Marker)) return true;
+                yield return child;
                 ErrorHandler.ThrowOnFailure(child.GetNext(out pointer));
             }
+        }
+
+        private static bool OriginalFolder(OwnedFolder folder)
+        {
+            ErrorHandler.ThrowOnFailure(folder.Item.GetText(out var label));
+            if (label != folder.Text) return false;
+            ErrorHandler.ThrowOnFailure(folder.Item.GetItemHandle(out var handle));
+            if (handle == IntPtr.Zero) return true; // Bookmarks window not created yet
+            var tree = NativeMethods.FindTreeViewContaining(handle);
+            if (tree != IntPtr.Zero && NativeMethods.IsEditingTreeLabel(tree))
+                throw new InvalidOperationException("Finish editing the bookmark label before modifying bookmarks.");
+            return tree != IntPtr.Zero && NativeMethods.IsTreeRoot(tree, handle);
+        }
+
+        private static bool Unchanged(OwnedBookmark entry)
+        {
+            ErrorHandler.ThrowOnFailure(entry.Item.GetText(out var name));
+            ErrorHandler.ThrowOnFailure(entry.Item.GetChecked(out var state));
+            return entry.Claim.Matches(MarkerOf(entry.Item), name, state);
+        }
+
+        private bool CanReuse(OwnedFolder folder, INativeBookmarkItem? pending = null)
+        {
+            // Never rename or populate a folder the user renamed, moved, emptied or populated with their own items.
+            if (!OriginalFolder(folder)) return false;
+            var found = false;
+            foreach (var child in Children(folder))
+            {
+                // Native insertion may have put the just-created bookmark in this folder already.
+                if (pending != null && Claim.SameIdentity(child, pending)) continue;
+                OwnedBookmark? entry = null;
+                foreach (var candidate in owned)
+                    if (candidate.Folder == folder && Claim.SameIdentity(candidate.Item, child)) { entry = candidate; break; }
+                if (entry == null || !Unchanged(entry)) return false;
+                if (!found) found = Claim.Contains(Enumerate(entry.Lines), entry.Marker);
+            }
+            return found;
+        }
+
+        private static bool CanRemove(OwnedBookmark entry)
+        {
+            if (!Claim.Contains(Enumerate(entry.Lines), entry.Marker) || !OriginalFolder(entry.Folder)) return false;
+            foreach (var child in Children(entry.Folder))
+                if (Claim.SameIdentity(entry.Item, child)) return Unchanged(entry);
             return false;
         }
 
@@ -199,17 +304,19 @@ namespace Pomp.VisualStudio.Editor
             if (disposed) throw new ObjectDisposedException(nameof(LiveBookmarkManager));
             List<Exception>? failures = null;
             var removed = 0;
+            var cleaned = new HashSet<OwnedFolder>();
             for (var index = owned.Count - 1; index >= 0; index--)
             {
                 var entry = owned[index];
                 try
                 {
                     // If a user removed/replaced our entry, its replacement is not ours even at the same line.
-                    if (!entry.Removed && Contains(Enumerate(entry.Lines), entry.Marker))
+                    if (!entry.Removed && CanRemove(entry))
                     {
                         ErrorHandler.ThrowOnFailure(GetManager().RemoveItem(entry.Marker));
-                        if (Contains(Enumerate(entry.Lines), entry.Marker))
+                        if (Claim.Contains(Enumerate(entry.Lines), entry.Marker))
                             throw new InvalidOperationException("The native bookmark manager did not remove the owned marker.");
+                        cleaned.Add(entry.Folder);
                         removed++;
                     }
                     entry.Removed = true;
@@ -222,7 +329,9 @@ namespace Pomp.VisualStudio.Editor
                     (failures ??= new List<Exception>()).Add(ex);
                 }
             }
-            try { DeleteEmptyFolders(); }
+            // Never select a stale tree handle from a folder whose children disappeared outside this cleanup.
+            folders.Clear();
+            try { DeleteEmptyFolders(cleaned); }
             catch (Exception ex)
             {
                 context.LogUnexpected("Deleting empty POMP bookmark folders", ex);
@@ -244,10 +353,10 @@ namespace Pomp.VisualStudio.Editor
         /// deleted; the previous selection is restored. A Bookmarks window that was not on screen is hidden again and keyboard
         /// focus goes back to the window that had it (creating the window shows and activates it).
         /// </summary>
-        private void DeleteEmptyFolders()
+        private void DeleteEmptyFolders(HashSet<OwnedFolder> cleaned)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            if (folders.Count == 0) return;
+            if (cleaned.Count == 0) return;
             var shell = context.GetService<IVsUIShell>(typeof(SVsUIShell));
             var slot = BookmarkWindow;
             var hadFrame = shell.FindToolWindow((uint)__VSFINDTOOLWIN.FTW_fFindFirst, ref slot, out var frame) == VSConstants.S_OK && frame != null;
@@ -258,7 +367,7 @@ namespace Pomp.VisualStudio.Editor
                 // The tree (and the folder items in it) exists only once the window is created.
                 if (!hadFrame) ErrorHandler.ThrowOnFailure(shell.FindToolWindow((uint)__VSFINDTOOLWIN.FTW_fForceCreate, ref slot, out frame));
                 if (frame == null) throw new InvalidOperationException("Visual Studio has no Bookmarks window.");
-                DeleteEmptyFolders(frame);
+                DeleteEmptyFolders(frame, cleaned);
             }
             finally
             {
@@ -267,36 +376,63 @@ namespace Pomp.VisualStudio.Editor
             }
         }
 
-        private void DeleteEmptyFolders(IVsWindowFrame frame)
+        // A deleted item's HTREEITEM can be reused. Never dereference arbitrary row data: compare it with the
+        // actual native object's interfaces. If the host does not expose such a row, leave it alone.
+        private static bool IsNativeRow(INativeBookmarkItem item, IntPtr data)
+        {
+            if (data == IntPtr.Zero) return false;
+            var unknown = Marshal.GetIUnknownForObject(item);
+            try
+            {
+                return data == unknown || IsInterface(unknown, typeof(INativeBookmarkItem).GUID, data)
+                    || IsInterface(unknown, typeof(IVsTextMarkerClient).GUID, data);
+            }
+            finally { Marshal.Release(unknown); }
+        }
+
+        private static bool IsInterface(IntPtr unknown, Guid iid, IntPtr data)
+        {
+            if (Marshal.QueryInterface(unknown, ref iid, out var pointer) != VSConstants.S_OK) return false;
+            try { return pointer == data; }
+            finally { Marshal.Release(pointer); }
+        }
+
+        private static void DeleteEmptyFolders(IVsWindowFrame frame, HashSet<OwnedFolder> cleaned)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             ErrorHandler.ThrowOnFailure(frame.GetProperty((int)__VSFPROPID.VSFPROPID_DocView, out var view));
             var target = view as Microsoft.VisualStudio.OLE.Interop.IOleCommandTarget
                 ?? throw new NotSupportedException("The Bookmarks window does not accept commands.");
-            foreach (var pair in new List<KeyValuePair<string, OwnedFolder>>(folders))
+            foreach (var candidate in cleaned)
             {
-                var folder = pair.Value.Item;
+                if (!OriginalFolder(candidate)) continue;
+                var folder = candidate.Item;
                 ErrorHandler.ThrowOnFailure(folder.GetObjList(out var child));
                 if (child != IntPtr.Zero) continue; // the user's own items keep the folder
                 ErrorHandler.ThrowOnFailure(folder.GetItemHandle(out var handle));
                 var tree = NativeMethods.FindTreeViewContaining(handle);
-                if (tree == IntPtr.Zero)
-                {
-                    // Not in the Bookmarks tree any more: the user already deleted it.
-                    folders.Remove(pair.Key);
-                    continue;
-                }
+                if (tree == IntPtr.Zero) continue;
+                var row = NativeMethods.TreeItemData(tree, handle);
+                if (!IsNativeRow(folder, row)) continue;
                 var previous = NativeMethods.GetTreeSelection(tree);
-                NativeMethods.SelectTreeItem(tree, handle);
-                if (NativeMethods.GetTreeSelection(tree) != handle)
-                    throw new InvalidOperationException("The empty POMP folder could not be selected; nothing was deleted.");
-                var group = VSConstants.VSStd2K;
-                ErrorHandler.ThrowOnFailure(target.Exec(ref group, DeleteBookmarkCommand, 0, IntPtr.Zero, IntPtr.Zero));
-                if (NativeMethods.TreeContains(tree, handle))
-                    throw new InvalidOperationException("The Bookmarks window did not delete the empty POMP folder.");
-                if (previous != IntPtr.Zero && previous != handle && NativeMethods.TreeContains(tree, previous))
-                    NativeMethods.SelectTreeItem(tree, previous);
-                folders.Remove(pair.Key);
+                try
+                {
+                    NativeMethods.SelectTreeItem(tree, handle);
+                    // Selection notifications can cause other extensions to change the folder or the selection.
+                    ErrorHandler.ThrowOnFailure(folder.GetObjList(out child));
+                    ErrorHandler.ThrowOnFailure(folder.GetItemHandle(out var current));
+                    if (child != IntPtr.Zero || current != handle || !OriginalFolder(candidate)
+                        || !NativeMethods.IsOnlyTreeSelection(tree, handle, row)) continue;
+                    var group = VSConstants.VSStd2K;
+                    ErrorHandler.ThrowOnFailure(target.Exec(ref group, DeleteBookmarkCommand, 0, IntPtr.Zero, IntPtr.Zero));
+                    if (NativeMethods.TreeContains(tree, handle))
+                        throw new InvalidOperationException("The Bookmarks window did not delete the empty POMP folder.");
+                }
+                finally
+                {
+                    if (previous != IntPtr.Zero && previous != handle && NativeMethods.TreeContains(tree, previous))
+                        NativeMethods.SelectTreeItem(tree, previous);
+                }
             }
         }
 
@@ -341,7 +477,7 @@ namespace Pomp.VisualStudio.Editor
 
         private static List<IVsTextLineMarker> Enumerate(IVsTextLines lines)
         {
-            const uint flags = (uint)(ENUMMARKERFLAGS.EM_ENTIREBUFFER | ENUMMARKERFLAGS.EM_INCLUDEINVISIBLE | ENUMMARKERFLAGS.EM_ALLTYPES);
+            const uint flags = (uint)(ENUMMARKERFLAGS.EM_ENTIREBUFFER | ENUMMARKERFLAGS.EM_INCLUDEINVISIBLE);
             ErrorHandler.ThrowOnFailure(lines.EnumMarkers(0, 0, 0, 0, (int)MARKERTYPE.MARKER_BOOKMARK, flags, out var enumerator));
             if (enumerator == null) throw new InvalidOperationException("Visual Studio returned no native bookmark enumeration.");
             ErrorHandler.ThrowOnFailure(enumerator.GetCount(out var count));
@@ -355,55 +491,36 @@ namespace Pomp.VisualStudio.Editor
             return markers;
         }
 
-        private static bool Contains(List<IVsTextLineMarker> markers, IVsTextLineMarker candidate)
-        {
-            foreach (var marker in markers)
-            {
-                if (SameIdentity(marker, candidate)) return true;
-            }
-            return false;
-        }
-
-        private static bool SameIdentity(object first, object second)
-        {
-            if (ReferenceEquals(first, second)) return true;
-            var firstIdentity = Marshal.GetIUnknownForObject(first);
-            try
-            {
-                var secondIdentity = Marshal.GetIUnknownForObject(second);
-                try { return firstIdentity == secondIdentity; }
-                finally { Marshal.Release(secondIdentity); }
-            }
-            finally { Marshal.Release(firstIdentity); }
-        }
-
         private sealed class OwnedBookmark
         {
-            public OwnedBookmark(IVsTextLines lines, IVsTextLineMarker marker, INativeBookmarkItem item, uint cookie, string conversation, string taskId)
+            public OwnedBookmark(IVsTextLines lines, Claim claim, INativeBookmarkItem item, OwnedFolder folder, uint cookie, string? taskId)
             {
                 Lines = lines;
-                Marker = marker;
+                Claim = claim;
+                Folder = folder;
                 Item = item;
                 Cookie = cookie;
-                Conversation = conversation;
                 TaskId = taskId;
             }
             public IVsTextLines Lines { get; }
-            public IVsTextLineMarker Marker { get; }
+            public Claim Claim { get; }
+            public IVsTextLineMarker Marker => Claim.Marker;
+            public OwnedFolder Folder { get; }
             public INativeBookmarkItem Item { get; }
             public uint Cookie { get; }
-            public string Conversation { get; }
-            public string TaskId { get; }
+            public string? TaskId { get; }
             public bool Removed { get; set; }
         }
 
         private sealed class OwnedFolder
         {
-            public OwnedFolder(INativeBookmarkItem item, DateTime created)
+            public OwnedFolder(INativeBookmarkItem item, DateTime created, string conversation)
             {
                 Item = item;
                 Created = created;
+                Conversation = conversation;
             }
+            public string Conversation { get; }
             public INativeBookmarkItem Item { get; }
             public DateTime Created { get; }
             public string Text { get; set; } = string.Empty;
@@ -411,7 +528,7 @@ namespace Pomp.VisualStudio.Editor
 
         // IUnknown prefixes inspected in VS 15.9, 16.11 and 18 Editor.Implementation metadata.
         // Native msenv public symbols/disassembly additionally establish folder creation and borrowed
-        // GetObjList/GetNext outputs; the managed editor metadata incorrectly declares those by-value.
+        // GetMarker/GetObjList/GetNext outputs; the managed editor metadata incorrectly declares those by-value.
         [ComImport, Guid("F584B25E-AC79-48AC-933F-CF285F8882A4"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface INativePrivateTextManager
         {
@@ -439,7 +556,7 @@ namespace Pomp.VisualStudio.Editor
             [PreserveSig] int GetItemHandle(out IntPtr handle);
             [PreserveSig] int NavigateTo();
             [PreserveSig] int GetItemType(out int type);
-            [PreserveSig] int GetMarker([MarshalAs(UnmanagedType.Interface)] IVsTextLineMarker marker);
+            [PreserveSig] int GetMarker(out IntPtr borrowedMarker);
             [PreserveSig] int GetID(out int id);
             [PreserveSig] int GetObjList(out IntPtr borrowedItem);
             [PreserveSig] int GetNext(out IntPtr borrowedItem);

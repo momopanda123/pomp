@@ -53,7 +53,7 @@ namespace Pomp.Features
             if (!IsPreviewable(full)) throw Refuse("SVG와 HTML 파일만 미리 볼 수 있어요.", "Only SVG and HTML files can be previewed.");
             try
             {
-                CheckpointStore.CheckDirectPath(full);
+                ProjectData.CheckDirectPath(full);
                 var info = new FileInfo(full);
                 if (!info.Exists) throw Refuse("파일이 없어요.", "The file does not exist.");
                 if (info.Length > MaxBytes) throw Refuse("파일이 너무 커요.", "The file is too large.");

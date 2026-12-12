@@ -16,6 +16,8 @@ namespace Pomp.VisualStudio.Commands
     {
         internal static readonly (string Korean, string English) CopyLabel = ("POMP용 코드 참조 복사", "Copy Code Reference for POMP");
         internal static readonly (string Korean, string English) InsertLabel = ("POMP 입력창에 코드 참조 삽입", "Insert Code Reference into POMP Input");
+        internal static readonly (string Korean, string English) CopyPathsLabel = ("POMP용 경로 참조 복사", "Copy Path Reference for POMP");
+        internal static readonly (string Korean, string English) InsertPathsLabel = ("POMP 입력창에 경로 참조 삽입", "Insert Path Reference into POMP Input");
         private const double Gutter = 24, ButtonWidth = 32;
         private static ControlTemplate? copyIcon, insertIcon;
         private static bool installed;
@@ -38,8 +40,9 @@ namespace Pomp.VisualStudio.Commands
                 var containers = menu.ItemContainerGenerator;
                 for (int i = 0; i + 1 < menu.Items.Count; i++)
                 {
-                    if (!(containers.ContainerFromIndex(i) is MenuItem copy) || !Named(copy, CopyLabel) ||
-                        !(containers.ContainerFromIndex(i + 1) is MenuItem insert) || !Named(insert, InsertLabel)) continue;
+                    if (!(containers.ContainerFromIndex(i) is MenuItem copy) || !(containers.ContainerFromIndex(i + 1) is MenuItem insert)) continue;
+                    if (!(Named(copy, CopyLabel) && Named(insert, InsertLabel)) &&
+                        !(Named(copy, CopyPathsLabel) && Named(insert, InsertPathsLabel))) continue;
                     // Leave both real commands in the menu. The second item uses the unused space to
                     // the right of the first, not a second vertical slot. VS retains both native peers,
                     // hit targets, keyboard bindings and command routing.

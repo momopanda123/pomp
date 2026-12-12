@@ -1,4 +1,4 @@
-import type { WorkspaceFile } from './protocol';
+import type { DraftRequestFile, WorkspaceFile } from './protocol';
 
 /**
  * The user message last copied from the chat (its copy button, or "Copy message"). The clipboard carries only `plain`, the readable
@@ -9,7 +9,7 @@ export interface CopiedMessage {
   plain: string;
   text: string;
   attachments: readonly WorkspaceFile[];
-  requestFiles: readonly WorkspaceFile[];
+  requestFiles: readonly DraftRequestFile[];
 }
 
 let copied: CopiedMessage | undefined;

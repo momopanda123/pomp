@@ -158,7 +158,7 @@ function DeckCard({ card, verdict, onChange, children }: { card: FormCard; verdi
   const t = useT();
   const title = card.blocks.find((block) => block.kind === 'text');
   const side = (value: boolean, label: string): ReactNode => (
-    <button type="button" className={verdict === value ? 'btn primary' : 'btn'} aria-pressed={verdict === value} disabled={!card.name}
+    <button type="button" className="btn" aria-pressed={verdict === value} disabled={!card.name}
       data-testid={value ? 'ask-card-yes' : 'ask-card-no'} onClick={() => onChange(verdict === value ? null : value)}>
       {label}
     </button>
@@ -169,7 +169,7 @@ function DeckCard({ card, verdict, onChange, children }: { card: FormCard; verdi
       <div className="ask-card-actions">
         {side(true, card.yes ?? t('askForm.yes'))}
         {side(false, card.no ?? t('askForm.no'))}
-        <button type="button" className="btn subtle" aria-pressed={verdict === null} data-testid="ask-card-skip" onClick={() => onChange(null)}>{t('askForm.skip')}</button>
+        <button type="button" className="btn" aria-pressed={verdict === null} data-testid="ask-card-skip" onClick={() => onChange(null)}>{t('askForm.skip')}</button>
       </div>
     </div>
   );

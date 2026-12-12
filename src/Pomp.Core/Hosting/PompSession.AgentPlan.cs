@@ -22,7 +22,7 @@ namespace Pomp.Hosting
         private const int MaxPlanPhases = 20;
         private const int MaxPlanTasks = 200;
         private const int MaxPlanNameChars = 200;
-        private const int MaxPlanContentChars = 600;
+        private const int MaxPlanContentChars = Pomp.Features.AgentHookStore.MaxTaskChars;
         private const string PlanNoteCommand = "pomp-plan-note";
 
         private static readonly HashSet<string> PlanStatuses = new HashSet<string>(StringComparer.Ordinal) { "pending", "in_progress", "completed", "abandoned" };
@@ -161,7 +161,7 @@ namespace Pomp.Hosting
         private static async Task<JObject> ReadPlanStateAsync(OmpConnection connection, CancellationToken epoch, string session, bool idle = true)
         {
             var current = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), epoch).ConfigureAwait(false);
-            if (!current.Success || current.Data is not JObject state) throw new InvalidOperationException(PompLanguage.Pick("현재 작업 계획을 읽지 못했어요.", "Could not read the current work plan."));
+            if (!current.Success || current.Data is not JObject state) throw new InvalidOperationException(PompLanguage.Pick("현재 워크플로를 읽지 못했어요.", "Could not read the current workflow."));
             if (idle && PlanStateWorking(state)) throw new InvalidOperationException(PompLanguage.Pick("에이전트가 작업 중이에요.", "The agent is working."));
             if (state.GetString("sessionId") != session) throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었어요.", "The conversation changed."));
             return state;
@@ -178,12 +178,13 @@ namespace Pomp.Hosting
             RequirePlanEditable(session, connection, whileWorking);
             var response = await connection.SendCommandAsync(command, TimeSpan.FromSeconds(10), epoch).ConfigureAwait(false);
             if (!response.Success) throw new InvalidOperationException(PompLanguage.Pick("계획 변경이 적용되지 않았어요: ", "The plan change was not applied: ") + TextUtil.Truncate(response.Error ?? "", 300));
+            _goalRunner.Stop(PompLanguage.Pick("워크플로를 직접 수정해 자동 목표 실행을 중지했어요.", "A manual change to the workflow stopped automatic goal execution."));
         }
 
         /// <summary>Reads the state after a set_todos (the plan the engine now holds) and applies it.</summary>
         private async Task RefreshAfterPlanSetAsync(OmpConnection connection, CancellationToken epoch)
         {
-            long revision; lock (_stateLock) revision = _streamingRevision;
+            (long Streaming, long Mode) revision; lock (_stateLock) revision = SnapshotRevisionLocked;
             var after = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), epoch).ConfigureAwait(false);
             // With the revision, an agent_start handled after this reply keeps its streaming state.
             if (after.Success && after.Data is JObject afterState) ApplyState(afterState, revision, currentLocked: () => ReferenceEquals(connection, _epochConnection));

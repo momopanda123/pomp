@@ -3,16 +3,13 @@ import { useT } from '../i18n';
 import type { SetupProvider } from '../protocol';
 import { isProviderId, POPULAR_PROVIDERS, providerLabel, providerMethod } from '../setup';
 import { Icon } from './Icon';
-import { Note } from './Note';
 import { plainControls, revealControls } from './RevealControls';
-import type { ListState } from './AccountsSection';
 import { ViewSection } from './ViewSection';
 import { Badge, Pager, SearchBox, Toolbar, usePaged } from './ui';
 
 interface ProvidersSectionProps {
-  providers: readonly SetupProvider[] | undefined;
-  state: ListState;
-  providersError?: string;
+  signIns: readonly SetupProvider[];
+  loading: boolean;
   revealOnMount?: boolean;
   /** The first run: adding an account is all the page is for. */
   required: boolean;
@@ -20,8 +17,7 @@ interface ProvidersSectionProps {
   busy: boolean;
   inert: boolean;
   onSignIn: (provider: string) => void;
-  onConsole: () => void;
-  onRetry: () => void;
+  onConsole?: () => void;
 }
 
 const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
@@ -34,12 +30,11 @@ const canSignIn = (provider: SetupProvider, busy: boolean, inert: boolean): bool
  * shows the provider's name and whether it is connected already, and a click starts its sign-in.
  * Entries omp signs in to with a pasted API key are not tiles here: "Connect with an API key" offers them.
  */
-export function ProvidersSection({ providers, state, providersError, required, revealOnMount, busy, inert, onSignIn, onConsole, onRetry }: ProvidersSectionProps) {
+export function ProvidersSection({ signIns, loading, required, revealOnMount, busy, inert, onSignIn, onConsole }: ProvidersSectionProps) {
   const t = useT();
   const titleId = useId();
   const [query, setQuery] = useState('');
 
-  const signIns = useMemo(() => (providers ?? []).filter((provider) => provider.kind !== 'apiKey'), [providers]);
   // Popular providers first, then the rest by the name the tile shows; the search matches that name, the host's name and the id.
   const ordered = useMemo(() => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
@@ -56,29 +51,14 @@ export function ProvidersSection({ providers, state, providersError, required, r
   return (
     <ViewSection sectionKey="setup-add" className={`setup-section prov-section${required ? ' required' : ''}`} title={t('setup.add.title')} headingId={titleId} aria-labelledby={titleId} data-testid="setup-add"
       revealOnMount={revealOnMount} bodyClassName="ui-flush">
-      {state === 'loading' && (
+      {loading && (
         <div className="setup-loading acct-inset" role="status" data-testid="providers-loading">
           <span className="spinner" aria-hidden="true" />
           <span className="setup-running-text">{t('setup.add.loading')}</span>
         </div>
       )}
 
-      {state === 'error' && (
-        <div className="setup-stack acct-inset" data-testid="providers-error">
-          <Note tone="error" text={t('setup.add.failed')} detail={providersError} />
-          <div className="setup-actions">
-            <button type="button" className="btn subtle" data-testid="providers-retry-add" disabled={inert} onClick={onRetry}>
-              {t('setup.retry')}
-            </button>
-            <button type="button" className="btn subtle" data-testid="providers-console" disabled={inert || busy} onClick={onConsole}>
-              <Icon name="terminal" size={12} />
-              {t('setup.add.console')}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {state === 'ready' && total === 0 && (
+      {onConsole && (
         <div className="setup-stack acct-inset" data-testid="providers-empty">
           <div className="setup-actions">
             <button type="button" className="btn subtle" data-testid="providers-console" disabled={inert || busy} onClick={onConsole}>

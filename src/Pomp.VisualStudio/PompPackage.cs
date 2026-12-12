@@ -20,12 +20,11 @@ namespace Pomp.VisualStudio
     /// binding path, and owns <see cref="PompServices"/>. Loads in the background (async package).
     /// </summary>
     [PackageRegistration(UseManagedResourcesOnly = true, AllowsBackgroundLoading = true)]
-    [InstalledProductRegistration("Pomp", "AI coding partner for Visual Studio.", "0.6.8")]
+    [InstalledProductRegistration("Pomp", "AI coding partner for Visual Studio.", "0.7.0")]
     [ProvideMenuResource("Menus.ctmenu", 1)]
     [ProvideBindingPath]
     // The chat opens as a tab of the Solution Explorer group (right edge, full height), like other assistant panes.
     [ProvideToolWindow(typeof(PompChatToolWindow), Style = VsDockStyle.Tabbed, Window = ToolWindowGuids80.SolutionExplorer)]
-    [ProvideToolWindow(typeof(PompDiffToolWindow), Style = VsDockStyle.Tabbed, Window = "DocumentWell")]
     [ProvideToolWindow(typeof(PompPreviewToolWindow), Style = VsDockStyle.Tabbed, Window = "DocumentWell", MultiInstances = true, Transient = true)]
     [ProvideOptionPage(typeof(PompOptionsPage), "Pomp", "General", 0, 110, true)]
     [Guid(PompGuids.PackageGuidString)]

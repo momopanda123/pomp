@@ -277,36 +277,6 @@ namespace Pomp.VisualStudio.Adapters
             return result;
         }
 
-        /// <summary>Whether <paramref name="fullPath"/> lies inside both the workspace and its repository.</summary>
-        public bool Contains(string fullPath) => workspace.IsInsideRoot(fullPath) && repository.IsInsideRoot(fullPath);
-
-        /// <summary>
-        /// The HEAD version of a workspace file as the work tree would check it out (eol and filters applied, byte order mark removed),
-        /// or null when HEAD has no such file (an added file, or a repository without commits).
-        /// </summary>
-        public async Task<string?> ReadHeadTextAsync(string fullPath, CancellationToken cancellationToken)
-        {
-            var relative = ResolvePathspec(fullPath);
-            var result = await cli.RunAsync(RepositoryRoot, new[] { "cat-file", "--filters", "HEAD:" + relative }, GitCli.ReadTimeout, cancellationToken).ConfigureAwait(false);
-            if (result.ExitCode != 0)
-            {
-                if (result.Stderr.IndexOf("does not exist", StringComparison.OrdinalIgnoreCase) >= 0 || result.Stderr.IndexOf("not a valid object name", StringComparison.OrdinalIgnoreCase) >= 0
-                    || result.Stderr.IndexOf("invalid object name", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    return null;
-                }
-
-                result.EnsureSucceeded("reading the committed file");
-            }
-
-            if (result.StdoutTruncated)
-            {
-                throw new InvalidOperationException(Pomp.Hosting.PompLanguage.Pick("파일이 너무 커요: ", "The file is too large: ") + relative);
-            }
-
-            return result.Stdout.Length > 0 && result.Stdout[0] == '\uFEFF' ? result.Stdout.Substring(1) : result.Stdout;
-        }
-
         private string ResolvePathspec(string path)
         {
             var fullPath = workspace.Resolve(path);

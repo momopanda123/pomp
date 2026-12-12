@@ -46,12 +46,12 @@ namespace Pomp.Hosting
             {
                 var directory = FindPackageDirectory(extensionRoot); if (directory == null) return false;
                 var file = Path.Combine(directory, "package.json");
-                Pomp.Features.CheckpointStore.CheckDirectPath(file);
+                Pomp.Features.ProjectData.CheckDirectPath(file);
                 if (new FileInfo(file).Length > 65536) return false;
                 var manifest = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(file));
                 if (!(manifest["omp"]?["extensions"] is Newtonsoft.Json.Linq.JArray modules) || !modules.Any(m => m.Type == Newtonsoft.Json.Linq.JTokenType.String && (string?)m == relative)) return false;
                 var target = Path.Combine(directory, relative.Replace('/', Path.DirectorySeparatorChar));
-                Pomp.Features.CheckpointStore.CheckDirectPath(target);
+                Pomp.Features.ProjectData.CheckDirectPath(target);
                 return File.Exists(target);
             }
             catch { return false; }

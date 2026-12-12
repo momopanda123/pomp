@@ -28,7 +28,7 @@ export interface RelayRecord {
 	target: { kind: "main"; id?: null } | { kind: "agent" | "team"; id: string };
 	text?: string | null;
 	attachments?: string[] | null;
-	requestFiles?: { path: string }[] | null;
+	requestFiles?: { path: string; kind?: "solution" | "project" | "folder" }[] | null;
 	status?: "done" | "failed" | "stopped";
 	error?: string | null;
 	truncated?: boolean | null;
@@ -38,6 +38,19 @@ export interface RelayRecord {
 
 const NAME = /^[a-z0-9-]{1,128}$/i;
 const ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/** History describes intent, not access. Do not stat targets here: they may have moved since dispatch. */
+function validRequestTarget(file: NonNullable<RelayRecord["requestFiles"]>[number]): boolean {
+	if (!file || typeof file.path !== "string" || !file.path || file.path.length > 4096) return false;
+	const { path, kind } = file;
+	if (/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u.test(path)) return false;
+	const windows = /^[a-z]:[\\/]/i.test(path) || /^[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$)/.test(path);
+	if (windows ? /[<>"|?*:]|[. ](?:[\\/]|$)/.test(path.slice(path[1] === ":" ? 2 : 0)) : !path.startsWith("/") || /\/\.{1,2}(?:\/|$)/.test(path)) return false;
+	if (kind === "folder") return true;
+	if (/[\\/]$/.test(path)) return false;
+	const solution = /\.slnx?$/i.test(path);
+	return kind === undefined || (kind === "solution" && solution) || (kind === "project" && !solution);
+}
 
 /** The record of a request for the conversation `currentSession`, or the reason it is not one (exported for tests). */
 export function parseRelayRecord(encoded: string, currentSession: string | undefined): RelayRecord | string {
@@ -55,8 +68,7 @@ export function parseRelayRecord(encoded: string, currentSession: string | undef
 	if (record.text != null && typeof record.text !== "string") return "invalid";
 	if (record.kind === "result" && record.status !== "done" && record.status !== "failed" && record.status !== "stopped") return "invalid";
 	if (record.error != null && typeof record.error !== "string") return "invalid";
-	if (record.requestFiles != null && (!Array.isArray(record.requestFiles) || record.requestFiles.some(file =>
-		!file || typeof file.path !== "string" || !file.path.trim() || file.path.length > 4096 || /[\u0000-\u001f\u007f-\u009f]/u.test(file.path)))) return "invalid";
+	if (record.requestFiles != null && (!Array.isArray(record.requestFiles) || !record.requestFiles.every(validRequestTarget))) return "invalid";
 	return record as RelayRecord;
 }
 

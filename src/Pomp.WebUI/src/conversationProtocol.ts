@@ -1,3 +1,5 @@
+import type { RequestFile } from './protocol';
+
 export interface ConversationPartner { kind: 'main' | 'agent' | 'team'; id?: string }
 /** An open conversation other than the Default tab, identified by sessionId even when several tabs share a partner. */
 export interface ConversationTab { sessionId: string; partner: ConversationPartner; title?: string; isRunning?: boolean; waiting?: boolean }
@@ -13,7 +15,7 @@ export interface TabsState { root: string; plans: ConversationPlan[]; sessionId?
 export interface CommandReply { requestId: string; ok: boolean; error?: string }
 export interface QueueItem {
   id: string; text: string; attachments?: { path: string }[]; includeEditorContext: boolean;
-  requestFiles?: { path: string }[];
+  requestFiles?: RequestFile[];
   team?: string; agent?: string; agentInstance?: string; createdAt: string;
   /** Message text for this conversation (including a /steer or /stear wrapper), not a targeted message or engine command. */
   canSteer?: boolean;
@@ -24,7 +26,7 @@ export interface AgentHistoryMember { agent: string; jobId: string; status: stri
 export interface AgentHistoryEntry {
   id: string; sessionId: string; promptId?: string; target: { kind: 'main' | 'team' | 'agent' | 'dm'; id: string; title: string };
   text: string; startedAt: string; endedAt?: string; status: string; pinned: boolean; label?: string; members: AgentHistoryMember[];
-  requestFiles?: { path: string }[];
+  requestFiles?: RequestFile[];
 }
 export interface AgentHistoryState { entries: AgentHistoryEntry[]; truncated: boolean }
 export interface ConversationHostToUi {

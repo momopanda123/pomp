@@ -1,4 +1,5 @@
-// Windows: dotnet run --project tests/ChatImeRouting. No browser, VS, focus changes, layout activation or injected keys.
+// Windows: dotnet run --project tests/ChatImeRouting. By default, no browser, focus changes or injected keys.
+// Optional -- --webview runs the native focus return test on a Korean desktop after the WebUI build.
 // Pass -- --require-hangul to require an already-loaded layout mapping a physical modifier to the Hangul switch.
 // Use -p:WebViewSdkDir=<absolute folder> to check a particular IDE's WPF/Core wrapper pair instead of the shipped SDK.
 using System;
@@ -22,6 +23,12 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args.Length == 1 && (args[0] == "--webview" || args[0] == "--popup"))
+        {
+            try { FocusReturn.Run(args[0] == "--popup"); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
+            return;
+        }
         // Instantiate the actual WPF wrapper without creating an HWND or a runtime. The handler must bind on the
         // same instance that owns the controller; otherwise RemoveHandler would leave the lossy original in place.
         using (var view = new WebView2())
@@ -62,6 +69,22 @@ internal static class Program
         Keys(Owner.Wpf, ctrlShift, 'A', 'C', 'X', 'Y', 0x2d, 0x2e, 0x08, 0x21, 0x22);
         foreach (var modifiers in new[] { alt, alt | shift, ctrl | alt, ctrlShift | alt, win, win | ctrl, win | shift })
             Keys(Owner.Wpf, modifiers, 'A', 'V', 'Z', 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2d, 0x2e, 0x79);
+
+        var memory = new ChatIme();
+        var ko = (IntPtr)0x04120412;
+        memory.Remember(ko, true);
+        Check(memory.CanResume(ko), "A Korean composition lost its Hangul input mode on application return.");
+        Check(!memory.CanResume(IntPtr.Zero) && !memory.CanResume((IntPtr)0x04090409) && !memory.CanResume((IntPtr)0x04130412),
+            "A pending Hangul restore could escape to another layout or an unfocused window.");
+        memory.Observe("latin", IntPtr.Zero);
+        Check(!memory.CanResume(ko), "Typing English before leaving must supersede the earlier composition.");
+        memory.Remember(ko, true);
+        memory.Remember(ko, false);
+        Check(!memory.CanResume(ko), "An explicit 한/영 switch was undone.");
+        memory.Observe("hangul", IntPtr.Zero);
+        Check(memory.CanResume(ko), "A composition delivered just after foreground loss forgot the composer's layout.");
+        memory.Remember((IntPtr)0x04110411, true);
+        Check(!memory.CanResume((IntPtr)0x04110411), "Non-Korean input was changed.");
 
         const int extendedAlt = 0x01380001, extendedControl = 0x011d0001, leftAlt = 0x00380001;
         Check(!ChatWebViewKeys.IsImeScanCode(extendedAlt, IntPtr.Zero), "Unknown layout claimed Right Alt");

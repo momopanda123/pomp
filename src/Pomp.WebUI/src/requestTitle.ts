@@ -7,8 +7,7 @@ export function permissionTitle(request: PermissionRequestPayload, t: Translate)
   const isOmpApproval = request.source === 'ompApproval';
   if (isOmpApproval && request.toolName === 'task' && (request.tasks || parseTaskApproval(request.message))) return t('perm.task.title');
   if (!isOmpApproval) return request.title;
-  // The name users see for the tool (the workflow has a display name); the remembered key itself is the raw name.
-  return t('perm.omp.title', { tool: request.toolName === 'composer_workflow' ? t('tool.workflow') : request.toolName });
+  return t('perm.omp.title', { tool: request.toolName });
 }
 
 export function dialogTitle(request: DialogRequestPayload, t: Translate): string {

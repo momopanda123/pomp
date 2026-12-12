@@ -1,15 +1,43 @@
-/* Shared page controls (components/ui.tsx). Colors come from the theme variables, so dark and light themes both work. */
+/* VS can supply a gray selected-tab color for --pomp-button-bg. Give every toggle a distinct
+   off/on pair, including the track inside a labelled switch. Recording has its own stop cue. */
+:root {
+  --pomp-toggle-bg: #3f3f46;
+  --pomp-toggle-hover-bg: #505058;
+  --pomp-toggle-fg: #e4e4e7;
+}
+button:is([aria-pressed='true'], [aria-checked='true']) {
+  --pomp-toggle-bg: light-dark(#005fb8, #007acc);
+  --pomp-toggle-hover-bg: light-dark(#0258a8, #006bb3);
+  --pomp-toggle-fg: #fff;
+}
+button:is([aria-pressed]:not(.dictation-btn), .questions-chip, .ui-seg > button), .ui-switch-track {
+  background: var(--pomp-toggle-bg);
+  color: var(--pomp-toggle-fg);
+}
+button:is([aria-pressed]:not(.dictation-btn), .questions-chip, .ui-seg > button):enabled:hover:not([aria-disabled='true']),
+.ui-switch:enabled:hover .ui-switch-track {
+  background: var(--pomp-toggle-hover-bg);
+  color: var(--pomp-toggle-fg);
+}
+@media (forced-colors: active) {
+  :root { --pomp-toggle-bg: ButtonFace; --pomp-toggle-hover-bg: ButtonFace; --pomp-toggle-fg: ButtonText; }
+  button:is([aria-pressed='true'], [aria-checked='true']) {
+    --pomp-toggle-bg: Highlight; --pomp-toggle-hover-bg: Highlight; --pomp-toggle-fg: HighlightText;
+  }
+  button:is([aria-pressed]:not(.dictation-btn), .questions-chip, .ui-seg > button), .ui-switch-track {
+    forced-color-adjust: none;
+    box-shadow: inset 0 0 0 1px currentColor;
+  }
+}
 
 .ui-switch { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-height: var(--pomp-bar-height); padding: 0 2px; border: 0; background: transparent;
   color: var(--pomp-fg); font-size: .92em; cursor: pointer; white-space: nowrap; }
 /* A long label wraps inside a narrow view instead of pushing the track out of it. */
 .ui-switch-label { min-width: 0; white-space: normal; overflow-wrap: anywhere; text-align: left; }
 .ui-switch:disabled { opacity: .45; cursor: default; }
-.ui-switch-track { position: relative; flex: none; width: 28px; height: 16px; border-radius: 8px;
-  background: color-mix(in srgb, var(--pomp-fg) 32%, var(--pomp-bg)); transition: background .12s; }
-.ui-switch-thumb { position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--pomp-bg); transition: left .12s; }
-.ui-switch[aria-checked='true'] .ui-switch-track { background: var(--pomp-button-bg); }
-.ui-switch[aria-checked='true'] .ui-switch-thumb { left: 14px; background: var(--pomp-button-fg); }
+.ui-switch-track { position: relative; flex: none; width: 28px; height: 16px; border-radius: 8px; }
+.ui-switch-thumb { position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: currentColor; transition: left .12s; }
+.ui-switch[aria-checked='true'] .ui-switch-thumb { left: 14px; }
 .ui-switch:focus-visible { outline: 1px solid var(--pomp-focus-border); outline-offset: 1px; border-radius: var(--pomp-radius); }
 
 .ui-badge { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; height: 18px; padding: 0 6px; border-radius: 9px;
@@ -64,6 +92,7 @@
 .ui-pager { display: flex; align-items: center; justify-content: flex-end; gap: 2px; min-height: 30px; padding: 0 6px 0 10px;
   border-top: 1px solid var(--pomp-border); color: var(--pomp-muted-fg); font-size: 12px; }
 .ui-pager-range { flex: 1; min-width: 0; }
+.ui-pager-controls { display: contents; }
 .ui-pager-page { min-width: 44px; text-align: center; color: var(--pomp-fg); }
 
 .ui-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 6px 6px 10px; border-bottom: 1px solid var(--pomp-border); min-width: 0; }
@@ -75,10 +104,10 @@
 
 .ui-seg { display: inline-flex; flex-wrap: wrap; max-width: 100%; border: 1px solid var(--pomp-input-border); border-radius: var(--pomp-radius); overflow: hidden; }
 .ui-seg > button { display: inline-flex; align-items: center; gap: 4px; min-height: var(--pomp-bar-height); padding: 0 9px; border: 0;
-  border-right: 1px solid var(--pomp-input-border); background: transparent; color: var(--pomp-fg); font-size: .92em; cursor: pointer; white-space: nowrap; }
+  border-right: 1px solid var(--pomp-input-border); font-size: .92em; cursor: pointer; white-space: nowrap; }
 .ui-seg > button:last-child { border-right: 0; }
-.ui-seg > button:hover:not(:disabled) { background: var(--pomp-hover-bg); }
-.ui-seg > button.on { background: color-mix(in srgb, var(--pomp-button-bg) 28%, transparent); color: var(--pomp-fg); font-weight: 600; }
+.ui-seg > button.on { font-weight: 600; }
+.ui-seg .tab-badge { background: rgb(0 0 0 / 18%); color: inherit; }
 .ui-seg > button:disabled { opacity: .45; cursor: default; }
 
 .ui-form { display: flex; flex-direction: column; gap: 10px; padding: 10px; min-width: 0; }

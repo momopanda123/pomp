@@ -2,10 +2,12 @@ import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 import { partnerRole } from '../lib/conversation-partner.ts';
 import { isPompHost, pick, readVsState } from '../lib/vs-state.ts';
 import { changesProjectFiles, EDIT_PLAN_TOOL } from '../lib/tool-targets.ts';
+import { CLOCK_TOOLS, registerPersistentClock } from '../lib/mode-tools.ts';
 
 /** Local RPC commands only: selecting tools never starts inference or changes subagent definitions. */
 export default function tools(pi: ExtensionAPI): void {
  if (!isPompHost()) return;
+ registerPersistentClock(pi);
  let defaults: string[] | undefined;
  let registered = new Set<string>();
  let forced = new Set<string>();
@@ -14,7 +16,7 @@ export default function tools(pi: ExtensionAPI): void {
  // Follow-up tools the engine switches on and off by itself (apply or discard a staged edit, submit a plan, report a tool
  // issue). They are not capabilities to choose, so they are neither listed nor counted in a selection.
  const ENGINE_MANAGED: ReadonlySet<string> = new Set(['resolve', 'reject', 'propose', 'report_issue']);
- const hidden = (name: string): boolean => name === EDIT_PLAN_TOOL || ENGINE_MANAGED.has(name);
+ const hidden = (name: string): boolean => name === EDIT_PLAN_TOOL || CLOCK_TOOLS.includes(name) || ENGINE_MANAGED.has(name);
  const names = (value: string[]): string[] => [...new Set(value)].filter(n => typeof n === 'string' && n.length > 0 && n.length <= 256 && !/[\x00-\x1f\x7f]/.test(n)).sort();
  const supported = (): boolean => typeof pi.getAllTools === 'function' && typeof pi.getActiveTools === 'function' && typeof pi.setActiveTools === 'function';
  // The plan card is a policy control, not a workspace capability. Keep it reachable
@@ -71,7 +73,7 @@ export default function tools(pi: ExtensionAPI): void {
      if (input === 'reset') active = conversationDefaults(ctx.sessionManager?.getSessionId());
      else if (input.startsWith('set ')) {
       const value: unknown = JSON.parse(input.slice(4));
-      if (!Array.isArray(value) || value.some(n => typeof n !== 'string' || n === EDIT_PLAN_TOOL || !known.has(n))) throw new Error('Choose registered tool names only.');
+      if (!Array.isArray(value) || value.some(n => typeof n !== 'string' || n === EDIT_PLAN_TOOL || CLOCK_TOOLS.includes(n) || !known.has(n))) throw new Error('Choose registered tool names only.');
       active = names(value);
       if (active.length !== new Set(value).size) throw new Error('Invalid tool name.');
       // A bounded UI catalog must not silently disable active tools the user cannot see.

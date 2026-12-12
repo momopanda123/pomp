@@ -35,11 +35,10 @@ export function McpView({ controller, locale, disabled, busy }: { controller: To
   const refreshing = controller.pending('mcp') || controller.pending('catalog');
   function refresh() {
     if (disabled || refreshing) return;
-    void controller.command('catalog', { action: 'refresh' });
     void controller.command('mcp', { action: 'refresh' });
   }
   return <div className="tools-scroll-body" ref={root} data-testid="mcp-view">
-    <ViewSection sectionKey="tools-mcp" title={t('tools.mcpServers')} status={controller.mcp.servers.length} bodyClassName="ui-flush"
+    <ViewSection sectionKey="tools-mcp" className="ui-page-section" title={t('tools.mcpServers')} status={controller.mcp.servers.length} bodyClassName="ui-flush"
       actions={<>
         <button type="button" className="btn small subtle" data-testid="mcp-import" disabled={mcp.locked} onClick={mcp.startImport}><Icon name="download" size={12} />{t('tools.import')}</button>
         <button type="button" className="btn small" data-testid="mcp-add" data-tools-dialog-fallback="mcp" disabled={mcp.locked} onClick={mcp.startAdd}><Icon name="plus" size={12} />{t('mcp.addShort')}</button>
@@ -83,8 +82,8 @@ export function McpView({ controller, locale, disabled, busy }: { controller: To
           })}
         </DataTable>
       </div>
-      <Pager paged={paged} testId="mcp-pager" />
       {mcp.output}
+      <Pager paged={paged} testId="mcp-pager" />
     </ViewSection>
     <CatalogSection controller={controller} locale={locale} locked={disabled || busy || mcp.editing || controller.pending('mcp')} onEditing={setCatalogEditing} />
   </div>;

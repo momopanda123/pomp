@@ -9,7 +9,7 @@ import { ColorPicker } from './ColorPicker';
 import { AVATAR_COLORS, Avatar, avatarColor } from './AgentsTables';
 import { Icon } from './Icon';
 import { revealControls } from './RevealControls';
-import { IconButton, Segmented } from './ui';
+import { Segmented } from './ui';
 
 const SHAPES: readonly AvatarShape[] = ['circle', 'rounded', 'square', 'hexagon'];
 /** Pictures are stored as a small square: big enough for every place a picture is shown, small enough to send on demand. */
@@ -92,7 +92,6 @@ export function AvatarEditor({ role, title, returnFocus, disabled, replies, onCl
   return <AgentDialog testId="avatar-editor" className="avatar-editor" labelledBy="avatar-editor-title" returnFocus={returnFocus} onClose={() => { if (!saving) onClose(); }}>
     <div className="dialog-head">
       <h4 id="avatar-editor-title">{revealControls(t('avatar.title', { name: title }))}</h4>
-      <IconButton icon="x" label={t('agents.close')} disabled={!!saving} onClick={onClose} />
     </div>
     {error && <div className="dialog-error" role="alert"><Icon name="error" size={12} /><span>{revealControls(error)}</span></div>}
     <div className="dialog-form">
@@ -136,7 +135,7 @@ export function AvatarEditor({ role, title, returnFocus, disabled, replies, onCl
       <button type="button" className="btn subtle" data-testid="avatar-reset" disabled={!!saving || disabled || !role.avatar} onClick={() => save(true)}>{t('avatar.reset')}</button>
       <span className="ui-grow" />
       <button type="button" className="btn subtle" disabled={!!saving} onClick={onClose}>{t('dialog.cancel')}</button>
-      <button type="button" className="btn primary" data-testid="avatar-save" disabled={!!saving || disabled} onClick={() => save(false)}>{saving ? <span className="spinner" /> : t('agents.save')}</button>
+      <button type="button" className="btn primary" data-testid="avatar-save" disabled={!!saving || disabled} onClick={() => save(false)}>{saving ? <span className="spinner" role="status" aria-label={t('tools.pending')} /> : t('agents.save')}</button>
     </div>
   </AgentDialog>;
 }

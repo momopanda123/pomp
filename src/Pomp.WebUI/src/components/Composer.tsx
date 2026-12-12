@@ -1,21 +1,22 @@
 import { reportStatus, useStatusReport } from '../statusBar';
-import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CompositionEvent, type Dispatch, type DragEvent, type FormEvent, type KeyboardEvent, type RefObject } from 'react';
+import { Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CompositionEvent, type Dispatch, type DragEvent, type FormEvent, type KeyboardEvent, type RefObject } from 'react';
+import { ModeContext } from '../modeContext';
 import { parseClipboardReference } from '../codeReferences';
 import { copiedMessage } from '../copiedMessage';
 import { isFileDrag, sendDroppedFiles } from '../hooks';
-import { editReferenceDraft, expandReferenceDraft, hasFileChips, insertReferences, removeDraftRanges, resolveFilePaste, restoreReferenceDraft, type ReferenceDraft, type SelectionRange } from '../referenceDraft';
+import { editReferenceDraft, expandReferenceDraft, hasInlineChips, insertReferences, pathReferences, removeDraftRanges, resolveFilePaste, restoreReferenceDraft, type ReferenceDraft, type SelectionRange } from '../referenceDraft';
 import { useInputSelection } from '../useInputSelection';
-import { addAttachments, MENTION_LIMIT, restoreRequestFiles, type ComposerState } from '../composerState';
+import { addAttachments, MENTION_LIMIT, requestFileFromPayload, restoreRequestFiles, type ComposerState } from '../composerState';
 import { COMPOSER_CONTROLS, focusControlOrInput, setComposerControlHidden, showAllComposerControls, useHiddenComposerControls } from '../composerControls';
 import { applyDictation, startDictationAnchor, type DictationAnchor } from '../dictation';
 import { newId } from '../format';
-import { roleTitle } from '../bundledDescriptions';
+import type { ConversationPartner } from '../conversationProtocol';
 import { useT, type MessageKey, type Translate } from '../i18n';
 import { usableKnowledge } from '../knowledge';
 import { useKnowledge } from '../knowledgeState';
 import { promptRejection, type SendFailure, type SendResult } from '../limits';
-import { onMessage, send, APPROVAL_MODES, DEFAULT_SHORTCUTS, MAIN_TARGET, type AgentsStatePayload, type CommandInfo, type ComposerPrefill, type ApprovalMode, type PageShortcuts, type BackgroundAgentJob, type BackgroundAgentState, type PermissionModeResult, type BasketTokens, type ModelInfo, type SendTarget, type SessionInfoPayload, type WorkspaceFile } from '../protocol';
-import type { ComputerReplyPayload, ComputerStatePayload, DictationReplyPayload, DictationStatePayload, EditorFollowState, UiToHost } from '../protocol';
+import { onMessage, send, APPROVAL_MODES, DEFAULT_SHORTCUTS, type CommandInfo, type ComposerPrefill, type ApprovalMode, type PageShortcuts, type PermissionModeResult, type BasketTokens, type ModelInfo, type SendTarget, type SessionInfoPayload, type WorkspaceFile } from '../protocol';
+import { requestFilePayload, type DraftRequestFile, type ComputerReplyPayload, type ComputerStatePayload, type DictationReplyPayload, type DictationStatePayload, type EditorFollowState, type UiToHost } from '../protocol';
 import { matchesShortcut } from '../shortcuts';
 import { useComposerPrediction } from '../useComposerPrediction';
 import { useHostCommand } from '../useHostCommand';
@@ -25,8 +26,8 @@ import { AttachmentInputElement, type ComposerInputElement } from './AttachmentI
 import { commandCatalog, managedSlashNotice, isBuiltinCommand, COMMAND_ALIASES, resolveEngineCommand, slashMatches, slashTakesReferences, type BuiltinCommand, type SlashMatch, type PaletteCommand } from '../slashCommands';
 import type { SetupReply, SetupState } from '../setup';
 import type { Action, TranscriptItem } from '../state';
-import { effectiveRoles, isRunnableTeam, targetKey, targetPayload } from '../teamsCache';
-import { useWorkState } from '../work/store';
+import { targetKey, targetPayload } from '../teamsCache';
+import { relayTarget, useRecipients } from './useRecipients';
 import { ComputerToggle } from './ComputerToggle';
 import { DictationButton } from './DictationButton';
 import { ConfirmPopover } from './ConfirmPopover';
@@ -34,20 +35,21 @@ import { markMenuHandled, useContextMenu, type ContextMenuItem } from './Context
 import { PickerPopover } from './ModelPickers';
 import { plainControls, revealControls } from './RevealControls';
 import { ContextBasket } from './ContextBasket';
+import { RequestScope } from './AttachmentSummary';
 import { DestinationAvatar } from './AgentsTables';
 import { Icon } from './Icon';
 import { ModelPickers } from './ModelPickers';
 import { ContextMeter, FAST_REPLY_TIMEOUT_MS, QuotaMeter } from './ComposerMeters';
-import { byName, matches as matchesQuery } from './ui';
-import { promptHistory } from '../promptHistory';
+import { matches as matchesQuery } from './ui';
+import { promptHistory, type PromptEntry } from '../promptHistory';
 
 const MAX_HEIGHT_PX = 200;
 const STOP_FEEDBACK_MS = 4000;
 // Popups inside the composer keep their own right-click and keyboard menus; the composer's control menu skips them.
 const COMPOSER_POPUPS = '.context-popover, .context-breakdown, .picker-pop, .mention-popup, .quota-popover, .confirm-popover, .context-menu';
 const MENTION_DEBOUNCE_MS = 150;
-const WITH_ARGS: Partial<Record<BuiltinCommand, true>> = { compact: true, rename: true, goal: true, steer: true, btw: true, agent: true, team: true };
-export type AppCommand = Exclude<BuiltinCommand, 'model' | 'thinking' | 'effort' | 'permissions' | 'agent' | 'team' | 'computer' | 'steer' | 'help'>;
+const WITH_ARGS: Partial<Record<BuiltinCommand, true>> = { compact: true, rename: true, goal: true, persistent: true, ultra: true, steer: true, btw: true, agent: true, team: true };
+export type AppCommand = Exclude<BuiltinCommand, 'model' | 'thinking' | 'persistent' | 'ultra' | 'permissions' | 'agent' | 'team' | 'computer' | 'steer' | 'help'>;
 
 interface ComposerProps {
   locale: string;
@@ -85,19 +87,18 @@ interface ComposerProps {
   switchingDraft?: { sessionId?: string; draft: ComposerState };
   dispatch: Dispatch<Action>;
   /** `target` undefined: the chosen one-message target; null: the conversation itself. Editor sends also name the draft owner. */
-  onSend: (text: string, attachments: WorkspaceFile[], clearDraft?: boolean, target?: SendTarget | null, preserveDraftTarget?: boolean, includeEditorContext?: boolean, requestFiles?: WorkspaceFile[], editorOwner?: string) => SendResult;
+  onSend: (text: string, attachments: WorkspaceFile[], clearDraft?: boolean, target?: SendTarget | null, preserveDraftTarget?: boolean, includeEditorContext?: boolean, requestFiles?: DraftRequestFile[], editorOwner?: string, restoreMode?: 'normal' | 'ultra') => SendResult;
   onStop: () => void;
   commands: CommandInfo[];
   /** Commands the host left out because the list passed its message size. */
   commandsHidden?: number;
   onCommand: (name: AppCommand, args: string) => SendResult;
   /** `/steer <text>`: to the running agent now (with nothing running, an ordinary send) with the draft's attachments. */
-  onSteer: (text: string, attachments: WorkspaceFile[], requestFiles?: WorkspaceFile[]) => SendResult;
+  onSteer: (text: string, attachments: WorkspaceFile[], requestFiles?: DraftRequestFile[]) => SendResult;
   /** Skills the Tools tab switched off: the command list leaves them out. */
   skillsOff?: readonly string[];
   /** The next editor request for this confirmed conversation. */
   prefill?: ComposerPrefill;
-  agents?: AgentsStatePayload | null;
   /** The page's shortcuts (host/hello); absent = DEFAULT_SHORTCUTS. */
   shortcuts?: PageShortcuts;
   /** Applied host approval mode shown by the permission chip. */
@@ -114,11 +115,9 @@ interface ComposerProps {
   dictationReply?: DictationReplyPayload | null;
   selectedTarget?: SendTarget;
   onSelectTarget: (target?: SendTarget) => void;
-  /** The active partner tab's name (undefined = Default (POMP)): where a message without a one-message target goes. */
-  partnerName?: string;
   defaultTab?: boolean;
-  /** The active partner tab's agent or team (undefined = Default (POMP)), for its picture on the send-target chip. */
-  partner?: { kind: 'main' | 'agent' | 'team'; id?: string };
+  /** The current partner is reached by clearing the one-message target, not by relaying to itself. */
+  partner?: ConversationPartner;
   /** `/agent name` and `/team id` without a message open that partner tab instead of a one-message target. */
   onOpenPartner: (target: SendTarget, defer: false) => SendResult;
 }
@@ -190,14 +189,14 @@ function LiveEditorControls({ state, disabled, shortcuts, inputRef, t }: { state
   // A failed Live/bookmark change is reported in the VS status bar, not between the buttons.
   useStatusReport(error);
   return <span className="live-editor-controls" role="group" aria-label={t('composer.liveControls')}>
-    <button type="button" className="icon-btn live-editor-toggle" data-testid="live-bookmarks" aria-pressed={state?.bookmarks === true} aria-label={bookmarksLabel} aria-keyshortcuts={shortcuts.liveBookmarks.replace(/^Ctrl\+/, 'Control+').replace(/\bEsc$/, 'Escape') || undefined} disabled={unavailable}
+    <button type="button" className="icon-btn" data-testid="live-bookmarks" aria-pressed={state?.bookmarks === true} aria-label={bookmarksLabel} aria-keyshortcuts={shortcuts.liveBookmarks.replace(/^Ctrl\+/, 'Control+').replace(/\bEsc$/, 'Escape') || undefined} disabled={unavailable}
       title={bookmarksLabel} onMouseDown={event => event.preventDefault()} onClick={() => request({ action: 'set', bookmarks: !state?.bookmarks })}><Icon name="bookmark" size={14} /></button>
-    <button type="button" className="icon-btn live-editor-toggle" data-testid="live-follow" aria-pressed={state?.live === true} aria-label={liveLabel} aria-keyshortcuts={shortcuts.liveFollow.replace(/^Ctrl\+/, 'Control+').replace(/\bEsc$/, 'Escape') || undefined} disabled={unavailable}
+    <button type="button" className="icon-btn" data-testid="live-follow" aria-pressed={state?.live === true} aria-label={liveLabel} aria-keyshortcuts={shortcuts.liveFollow.replace(/^Ctrl\+/, 'Control+').replace(/\bEsc$/, 'Escape') || undefined} disabled={unavailable}
       title={liveLabel} onMouseDown={event => event.preventDefault()} onClick={() => request({ action: 'set', live: !state?.live })}><Icon name="live" size={14} /></button>
   </span>;
 }
 
-export function Composer({ locale, workspaceKey, sessionId, model, session, setup, setupReplies, onManageAccounts, inputRef, connected, composerPredictions = false, wordCompletion = false, transcript, busy, queueBlocked = false, insertSkill, insertText, basketRequest = 0, basketTokens, active, requestPending, newSessionPending, includeEditorContext, onIncludeEditorContextChange, draft, composerTab, switchingDraft, dispatch, onSend, onStop, commands, commandsHidden, onCommand, onSteer, skillsOff, prefill, agents, shortcuts = DEFAULT_SHORTCUTS, approvalMode, permissionModeReply, questionsEnabled, editorFollow, computer, computerReply, dictation, dictationReply, selectedTarget, onSelectTarget, partnerName, defaultTab, partner, onOpenPartner }: ComposerProps) {
+export function Composer({ locale, workspaceKey, sessionId, model, session, setup, setupReplies, onManageAccounts, inputRef, connected, composerPredictions = false, wordCompletion = false, transcript, busy, queueBlocked = false, insertSkill, insertText, basketRequest = 0, basketTokens, active, requestPending, newSessionPending, includeEditorContext, onIncludeEditorContextChange, draft, composerTab, switchingDraft, dispatch, onSend, onStop, commands, commandsHidden, onCommand, onSteer, skillsOff, prefill, shortcuts = DEFAULT_SHORTCUTS, approvalMode, permissionModeReply, questionsEnabled, editorFollow, computer, computerReply, dictation, dictationReply, selectedTarget, onSelectTarget, defaultTab, partner, onOpenPartner }: ComposerProps) {
   const t = useT();
   const focusInput = useCallback(() => inputRef.current?.focus(), [inputRef]);
   const [failure, setFailure] = useState<SendFailure | null>(null);
@@ -216,7 +215,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   const changedTab = shownTab !== editor.current.tab && !(editor.current.tab === '' && shownTab && !switchingDraft);
   const newEditor = resetEditor.current || interrupted || changedTab || (!!editor.current.workspace && editor.current.workspace !== workspaceKey);
   const editorKey = editor.current.key + Number(newEditor);
-  const rich = composing ? composition.rich : hasFileChips(shownDraft) || (!newEditor && editor.current.rich);
+  const rich = composing ? composition.rich : hasInlineChips(shownDraft) || (!newEditor && editor.current.rich);
   const previousSelection = useInputSelection(inputRef, editorKey, rich);
   useEffect(() => {
     if (!rich || !shownTab) return;
@@ -281,83 +280,19 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   const [permissionError, setPermissionError] = useState<string | null>(null);
   const permissionRef = useRef<HTMLDivElement>(null);
   const permissionButton = useRef<HTMLButtonElement>(null);
-  const settingsLocked = !active || !connected || newSessionPending;
+  const modes = useContext(ModeContext);
+  const settingsLocked = !active || !connected || newSessionPending || !!modes?.pending;
   const permissionDisabled = settingsLocked || permissionPending !== null;
   const canSetQuestions = !settingsLocked && !!workspaceKey && !!sessionId && typeof questionsEnabled === 'boolean';
   const questions = useHostCommand('chat/questions', 'chat/questionsResult', { root: workspaceKey, sessionId }, canSetQuestions, () => {});
   const [targetError, setTargetError] = useState<string | null>(null);
-  // A one-message target that was cleared because it is gone, and where the next message goes now (set by the effect below).
-  const [targetLost, setTargetLost] = useState<string | null>(null);
-  const lostAtText = useRef('');
-  const background = useWorkState('background') as BackgroundAgentState | undefined;
-  const runnableTeams = useMemo(() => agents?.teams.filter(team => isRunnableTeam(team, agents)) ?? [], [agents]);
-  const runnableRoles = useMemo(() => effectiveRoles(agents?.roles ?? []).filter(role => !role.error), [agents?.roles]);
-  // The running members the picker offers are the live ones of this conversation. A snapshot that is only temporarily not live ('unavailable' after a
-  // failed get_subagents, 'loading', none yet) keeps the last live list, so a member chosen as the target is not dropped by a hiccup; 'archived'
-  // (disconnected) or another conversation empties it.
-  const knownInstances = useRef<{ scope: string; jobs: BackgroundAgentJob[] }>({ scope: '', jobs: [] });
-  const instances = useMemo(() => {
-    const scope = `${workspaceKey ?? ''}\n${sessionId ?? ''}`;
-    if (background?.state === 'live' && background.sessionId === sessionId) knownInstances.current = { scope, jobs: background.jobs.filter(job => job.status === 'running') };
-    else if (background?.state === 'archived' || knownInstances.current.scope !== scope) knownInstances.current = { scope, jobs: [] };
-    return knownInstances.current.jobs;
-  }, [background, sessionId, workspaceKey]);
-  const destinations = useMemo<{ target: SendTarget; name: string; label: string; chip?: string; title: string; groupKey?: string; group?: string; avatar: { kind: 'main' | 'agent' | 'team'; id?: string } }[]>(() => [
-    ...[...runnableTeams].sort((a, b) => byName(a.title || a.id, b.title || b.id)).map(team => ({ target: { kind: 'team', id: team.id } as SendTarget, name: team.title || team.id, label: team.title || team.id, title: team.id, groupKey: 'teams', group: t('composer.targetTeams'), avatar: { kind: 'team' as const, id: team.id } })),
-    ...[...runnableRoles].sort((a, b) => byName(roleTitle(a, t), roleTitle(b, t))).map(role => ({ target: { kind: 'agent', id: role.name } as SendTarget, name: roleTitle(role, t), label: roleTitle(role, t), title: role.name, groupKey: 'agents', group: t('composer.targetAgents'), avatar: { kind: 'agent' as const, id: role.name } })),
-    ...instances.map(job => {
-      const title = roleTitle(runnableRoles.find(role => role.name === job.agent), t, job.agent);
-      const name = `${title} #${job.id.slice(-8)}`;
-      const status = t('agents.status.running');
-      return { target: { kind: 'instance', id: job.id } as SendTarget, name, label: `${name} · ${status}`, chip: name, title: `${job.agent} · ${job.id}`, groupKey: 'instances', group: t('composer.targetInstances'), avatar: { kind: 'agent' as const, id: job.agent } };
-    }),
-  ], [runnableTeams, runnableRoles, instances, t]);
-  // Only the current recipient is a local send. A general sibling and an agent/team tab can
-  // all address the workspace's Default (POMP) conversation without changing tabs.
-  const partnerTab = partner?.id && partner.kind !== 'main' ? { kind: partner.kind, id: partner.id } : undefined;
-  const listed = useMemo(() => {
-    const own = (item: (typeof destinations)[number]) => !partnerTab ? defaultTab === true && item.target.kind === 'main'
-      : partnerTab.kind === 'team' ? item.target.kind === 'team' && item.target.id.toLowerCase() === partnerTab.id.toLowerCase()
-      : item.target.kind === 'agent' && item.target.id === partnerTab.id;
-    const main: (typeof destinations)[number] = { target: MAIN_TARGET, name: t('partner.main'), label: t('partner.main'), chip: 'POMP', title: 'POMP', groupKey: 'agents', group: t('composer.targetAgents'), avatar: { kind: 'main' } };
-    const ownFirst = (items: (typeof destinations)[number][]) => [...items.filter(own), ...items.filter(item => !own(item))];
-    return [
-      ...ownFirst(destinations.filter(item => item.target.kind === 'team')),
-      ...ownFirst([main, ...destinations.filter(item => item.target.kind === 'agent')]),
-      ...destinations.filter(item => item.target.kind === 'instance' && !(partnerTab?.kind === 'agent' && item.avatar.id === partnerTab.id)),
-    ].map(item => ({ ...item, own: own(item) }));
-  }, [destinations, defaultTab, partnerTab?.kind, partnerTab?.id, t]);
-  const choices = useMemo(() => listed.filter(item => !item.own), [listed]);
-  const hasTargets = choices.length > 0;
-  const selectedDestination = choices.find(item => targetKey(item.target) === targetKey(selectedTarget));
-  // Where a message without a one-message target goes: the active tab's conversation (named when a lost target is reported).
-  const partnerLabel = partnerName || t('partner.main');
-  // The chip names only a target other than the conversation the user is in; without one it is just the send-target button (a picked POMP
-  // in the Default tab, or this tab's own partner, would read as a message to itself).
-  const targetLabel = selectedDestination ? (selectedDestination.chip ?? selectedDestination.label) : t('composer.sendTarget');
+  const { mentions, resolve: resolveRecipient, choices, selected: selectedDestination, stepTarget, targetLost, clearTargetLost } = useRecipients({
+    workspaceKey, sessionId, partner, defaultTab, selectedTarget, onSelectTarget, newSessionPending, text: draft.text,
+  });
+  const hasTargets = choices.length > 0 || !!selectedTarget;
+  const targetLabel = selectedDestination?.name ?? t('composer.sendTarget');
   // An agent or team runs the message in its own tab and only the result comes back; a running member of this conversation is steered here.
   const targetTitle = selectedDestination ? t(selectedDestination.target.kind === 'instance' ? 'composer.targetPartnerTitle' : 'composer.targetRelayTitle', { name: selectedDestination.label }) : t('composer.sendTarget');
-  // What the chosen target is called, to name it if it disappears later.
-  const selectedName = useRef<{ key: string; name: string }>(undefined);
-  if (selectedDestination) selectedName.current = { key: targetKey(selectedTarget), name: selectedDestination.name };
-  // The notice of a lost target goes away with the next edit, send or target change (a target that does not resolve is not a change).
-  useEffect(() => { if (targetLost !== null && draft.text !== lostAtText.current) setTargetLost(null); }, [draft.text]);
-  useEffect(() => { if (selectedDestination) setTargetLost(null); }, [selectedTarget]);
-  useEffect(() => { setTargetLost(null); }, [partnerName, sessionId]); // it names where the next message goes: another partner tab or conversation makes it stale
-  useEffect(() => {
-    if (!selectedTarget || selectedDestination || defaultTab === undefined || newSessionPending || (!agents && selectedTarget.kind !== 'main')) return;
-    onSelectTarget(undefined);
-    // POMP in its own tab, the tab's own partner, or a running member of the tab's own role (left out of an agent tab's list on purpose)
-    // is where the message goes anyway: nothing to tell.
-    if (selectedTarget.kind === 'main' || (partnerTab && selectedTarget.kind === partnerTab.kind && selectedTarget.id.toLowerCase() === partnerTab.id.toLowerCase())) return;
-    if (partnerTab?.kind === 'agent' && selectedTarget.kind === 'instance' && destinations.some(item => item.target.kind === 'instance' && item.target.id === selectedTarget.id && item.avatar.id === partnerTab.id)) return;
-    // Cleared without a word, the next message would go to a partner the user did not pick: name the target that went and where the message goes now.
-    const remembered = selectedName.current?.key === targetKey(selectedTarget) ? selectedName.current.name : undefined;
-    const name = remembered ?? (selectedTarget.kind === 'team' ? agents?.teams.find(team => team.id === selectedTarget.id)?.title || selectedTarget.id
-      : selectedTarget.kind === 'agent' ? roleTitle(agents?.roles.find(role => role.name === selectedTarget.id), t, selectedTarget.id) : `#${selectedTarget.id.slice(-8)}`);
-    lostAtText.current = draft.text;
-    setTargetLost(t('composer.targetLost', { name, partner: partnerLabel }));
-  }, [selectedTarget, selectedDestination, onSelectTarget, defaultTab, newSessionPending, agents]);
   useEffect(() => { if (settingsLocked) { setTargetOpen(false); setBasketOpen(false); } }, [settingsLocked]);
 
   useEffect(() => {
@@ -526,15 +461,15 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   // An inline file's full path is already in the prompt, at its caret position. Only explicit basket files need the host's path list.
   const basketFiles = useMemo(() => draft.attachments.filter(file => !file.inlineOnly), [draft.attachments]);
   const sendPaths = useMemo(() => basketFiles.map(file => file.fullPath), [basketFiles]);
-  const scoped = !!draft.requestFiles?.length;
-  const requestPaths = useMemo(() => draft.requestFiles?.map(file => file.fullPath), [draft.requestFiles]);
+  const requestFiles = useMemo(() => draft.requestFiles?.map(requestFilePayload), [draft.requestFiles]);
+  const scoped = !!requestFiles?.length;
   const checkSize = (raw: string, message: string) => promptRejection(raw, {
-    type: 'chat/send', payload: { clientMessageId: 'draft', text: message, includeEditorContext: !scoped && includeEditorContext, ...targetPayload(selectedTarget), attachments: sendPaths.map(path => ({ path })), ...(requestPaths?.length ? { requestFiles: requestPaths.map(path => ({ path })) } : {}) },
+    type: 'chat/send', payload: { clientMessageId: 'draft', text: message, includeEditorContext: !scoped && includeEditorContext, ...targetPayload(selectedTarget), attachments: sendPaths.map(path => ({ path })), ...(scoped ? { requestFiles } : {}) },
   }, sendPaths);
-  const rejection = useMemo(() => checkSize(draft.text, text), [text, draft.text, sendPaths, includeEditorContext, selectedTarget, scoped, requestPaths]);
+  const rejection = useMemo(() => checkSize(draft.text, text), [text, draft.text, sendPaths, includeEditorContext, selectedTarget, requestFiles]);
   // Waiting for delivery of an earlier chat message blocks another send, not reading usage/help or opening a page or picker.
   const localWhileSending = queueBlocked && /^\/(?:usage|help|accounts|login|work|agents|sessions|model|thinking|effort|permissions)(?=\s|$)/u.test(text);
-  const canSend = connected && !questions.pending && (!queueBlocked || localWhileSending) && !requestPending && !newSessionPending && !draft.composing && !draft.pendingReferences?.length && !draft.references?.some(span => 'pasteId' in span) && !dictating && (text.length > 0 || !scoped && draft.attachments.length > 0);
+  const canSend = connected && !modes?.pending && !questions.pending && (!queueBlocked || localWhileSending) && !requestPending && !newSessionPending && !draft.composing && !draft.pendingReferences?.length && !draft.references?.some(span => 'pasteId' in span) && !dictating && (text.length > 0 || !scoped && draft.attachments.length > 0);
   const failureMessage = failure ? failureText(t, failure) : rejection ? failureText(t, rejection) : null;
   // The composer's notices go to the VS status bar (with errors in the POMP log), not as text between its controls.
   useStatusReport(failureMessage);
@@ -609,7 +544,8 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   const onPaste = (event: ClipboardEvent<ComposerInputElement>): void => {
     if (event.currentTarget.readOnly || shownTab === undefined) return;
     const data = event.clipboardData;
-    const reference = parseClipboardReference(data);
+    const reference = parseClipboardReference(data) ?? (data.types.includes('text/html') && /<span\b[^<>]*?\sdata-pomp-paths="1"/i.test(data.getData('text/html'))
+      ? pathReferences(data.getData('text/plain').split(/\r\n?|\n/u)) : undefined);
     const message = reference || switchingDraft ? undefined : copiedMessage(data.getData('text/plain'));
     if (reference) {
       event.preventDefault(); discardPrediction();
@@ -651,12 +587,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     dispatch({ type: 'queueDraftReference', sessionId: shownTab, reference: { pasteId: requestId } });
     if (!sendDroppedFiles(event.dataTransfer, () => t('composer.dropUnsupported'), { sessionId: shownTab, requestId })) releaseFiles(shownTab, requestId);
   };
-  const mentionTargets = useMemo(() => {
-    if (!mention) return [];
-    const query = mention.query.toLocaleLowerCase();
-    // Agents and teams by name (not POMP, not running members, not the tab's own partner).
-    return choices.filter(item => item.target.kind !== 'instance' && item.target.kind !== 'main' && `${item.target.id} ${item.label}`.toLocaleLowerCase().includes(query)).slice(0, 8);
-  }, [mention?.query, choices]);
+  const mentionTargets = useMemo(() => mentions(mention?.query), [mentions, mention?.query]);
   const mentionCount = mentionTargets.length + (mention?.files.length ?? 0);
   const mentionIndex = mentionCount ? Math.min(mention?.selected ?? 0, mentionCount - 1) : 0;
 
@@ -708,10 +639,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       } else if (forContext) {
         if (!scoped) onIncludeEditorContextChange(!includeEditorContext);
       } else if (step) {
-        // -1 is the chat's partner (no one-message target).
-        const index = choices.findIndex(item => targetKey(item.target) === targetKey(selectedTarget));
-        const next = index < 0 ? (step > 0 ? 0 : choices.length - 1) : index + step;
-        onSelectTarget(next < 0 || next >= choices.length ? undefined : choices[next]!.target);
+        onSelectTarget(stepTarget(step));
         setTargetOpen(false);
       } else if (forTarget) {
         setTargetOpen(previous => {
@@ -725,7 +653,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hasTargets, shortcuts.sendTargetPicker, shortcuts.previousTarget, shortcuts.nextTarget, shortcuts.permissionMode, shortcuts.contextBasket, shortcuts.editorContext, settingsLocked, draft.composing, mention, slash, permissionDisabled, permissionOpen, permissionConfirm, choices, selectedTarget, onSelectTarget, basketOpen, includeEditorContext, onIncludeEditorContextChange, scoped]);
+  }, [hasTargets, shortcuts.sendTargetPicker, shortcuts.previousTarget, shortcuts.nextTarget, shortcuts.permissionMode, shortcuts.contextBasket, shortcuts.editorContext, settingsLocked, draft.composing, mention, slash, permissionDisabled, permissionOpen, permissionConfirm, choices, stepTarget, onSelectTarget, basketOpen, includeEditorContext, onIncludeEditorContextChange, scoped]);
 
   const [stopping, setStopping] = useState(false);
   useEffect(() => {
@@ -789,27 +717,24 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     apply();
     window.addEventListener('resize', apply);
     return () => window.removeEventListener('resize', apply);
-  }, [basketOpen, draft.text, draft.attachments.length]);
+  }, [basketOpen, draft.text, draft.attachments.length, draft.requestFiles]);
 
-  // An editor command is independent of the typed draft and its one-message recipient. Only a refused
-  // send is appended for the user to review and submit; it must never retry in another conversation.
+  // A confirmed question sends separately from the draft. A refused send is staged with its
+  // original scope, never retried in another conversation.
   const consumedPrefill = useRef<ComposerPrefill | undefined>(undefined);
   const attemptedPrefill = useRef<ComposerPrefill | undefined>(undefined);
   useEffect(() => {
     if (!prefill || consumedPrefill.current === prefill || !active || newSessionPending || !sessionId
       || prefill.sessionId !== sessionId || composerTab !== sessionId) return;
     const composing = !!ime.current || draft.composing;
-    // Naming the tab's own partner continues this conversation; only a different recipient is a relay.
-    const named = prefill.target;
-    const own = named && partnerTab && named.kind === partnerTab.kind && (named.kind === 'team'
-      ? named.id.toLowerCase() === partnerTab.id.toLowerCase() : named.id === partnerTab.id);
-    const target = own ? undefined : named;
+    const target = relayTarget(prefill.target, partner);
     let sent = false;
-    if (!prefill.requestFiles?.length && !prefill.codeReference && prefill.text && prefill.send && attemptedPrefill.current !== prefill) {
+    if (prefill.text && prefill.send && attemptedPrefill.current !== prefill) {
       attemptedPrefill.current = prefill;
       if (connected) {
         const files = prefill.files?.length ? addAttachments(draft, prefill.files).attachments : draft.attachments;
-        sent = onSend(prefill.text, files, false, target ?? null, true, prefill.includeEditorContext || includeEditorContext, undefined, sessionId).ok;
+        const context = !prefill.requestFiles && (prefill.includeEditorContext || includeEditorContext);
+        sent = onSend(prefill.text, files, false, target ?? null, true, context, prefill.requestFiles, sessionId).ok;
       }
     }
     // An independent send needs no input edit. Stage a refused request only after the IME commits,
@@ -818,8 +743,8 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     consumedPrefill.current = prefill;
     if (!composing && !requestPending) inputRef.current?.focus({ preventScroll: true });
     dispatch({ type: 'consumeEditorPrefill', payload: prefill, sent, target });
-    if (!sent && !prefill.requestFiles?.length && prefill.pickTarget) { setBasketOpen(false); setTargetOpen(true); }
-  }, [prefill, active, newSessionPending, sessionId, composerTab, connected, requestPending, draft, partnerTab?.kind, partnerTab?.id, includeEditorContext, onSend, dispatch, inputRef]);
+    if (!sent && prefill.pickTarget) { setBasketOpen(false); setTargetOpen(true); }
+  }, [prefill, active, newSessionPending, sessionId, composerTab, connected, requestPending, draft, partner?.kind, partner?.id, includeEditorContext, onSend, dispatch, inputRef]);
 
   /** A slash command's refusal: a warning in the chat (with the command's syntax when an argument is missing); the typed command stays in the input. */
   const refuseCommand = (reason: string, usage?: MessageKey): void => {
@@ -835,7 +760,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
 
   const submit = (): void => {
     if (!canSend || ime.current) return;
-    setTargetLost(null);
+    clearTargetLost();
     const wire = draft.references?.length ? expandReferenceDraft(draft) : text;
     const commandText = wire.trim();
     const command = /^\/([^\s]+)(?:\s+([\s\S]*))?$/u.exec(commandText);
@@ -850,10 +775,24 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       const name = typed;
       const args = command[2]?.trim() ?? '';
       if (args && !WITH_ARGS[name]) {
-        refuseCommand(t('slash.noArguments', { command: `/${name}` })); return;
+        refuseCommand(t('slash.noArguments', { command: `/${command[1]}` })); return;
+      }
+      if (name === 'persistent' || name === 'ultra') {
+        if (!modes) { refuseCommand(t('error.hostUnavailable')); return; }
+        setFailure(null);
+        modes.command(name, args, (task, restoreMode) => {
+          if (task) {
+            const result = onSend(task, basketFiles, true, null, false, includeEditorContext, draft.requestFiles, undefined, restoreMode);
+            if (!result.ok) { commandFailed(result); return false; }
+          } else dispatch({ type: 'composerEdit', text: '', caret: 0, selectionEnd: 0 });
+          recalled.current = null; resetEditor.current = true;
+          inputRef.current?.focus();
+          return true;
+        });
+        return;
       }
       let result: SendResult;
-      if (name === 'model' || name === 'thinking' || name === 'effort') { setPickerRequest(previous => ({ kind: name === 'model' ? 'model' : 'thinking', revision: (previous?.revision ?? 0) + 1 })); result = { ok: true }; }
+      if (name === 'model' || name === 'thinking') { setPickerRequest(previous => ({ kind: name, revision: (previous?.revision ?? 0) + 1 })); result = { ok: true }; }
       else if (name === 'permissions') {
         if (permissionDisabled) { refuseCommand(t(connected ? 'slash.permissionsBlocked' : 'error.hostUnavailable')); return; }
         else { setTargetOpen(false); setBasketOpen(false); setPermissionConfirm(false); setPermissionOpen(true); result = { ok: true }; }
@@ -866,7 +805,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       }
       else if (name === 'agent' || name === 'team') {
         const args = /^(\S+)(?:\s+([\s\S]*))?$/u.exec(command[2]?.trim() ?? '');
-        const target = args ? destinations.find(item => item.target.kind === name && (name === 'team' ? item.target.id.toLowerCase() === args[1]!.toLowerCase() : item.target.id === args[1]))?.target : undefined;
+        const target = args ? resolveRecipient(name, args[1]!) : undefined;
         if (!target) {
           refuseCommand(args ? t('composer.targetUnknown', { name: args[1]! }) : t('composer.targetRequired'), name === 'team' ? 'slash.args.team' : 'slash.args.agent');
           return;
@@ -878,8 +817,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
         else if (!message) result = onOpenPartner(target, false);
         else {
           // An explicit address applies only to this send. A refusal must not change the next message's recipient.
-          const local = partnerTab && target.kind === partnerTab.kind && (name === 'team' ? target.id.toLowerCase() === partnerTab.id.toLowerCase() : target.id === partnerTab.id);
-          result = onSend(message, basketFiles, true, local ? null : target, false, undefined, draft.requestFiles);
+          result = onSend(message, basketFiles, true, relayTarget(target, partner) ?? null, false, undefined, draft.requestFiles);
         }
       }
       else result = onCommand(name, args);
@@ -907,10 +845,12 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     if (!(command && typed === 'permissions')) inputRef.current?.focus();
   };
 
-  const choose = (file: WorkspaceFile): void => {
+  const choose = (item: WorkspaceFile | SendTarget): void => {
     if (ime.current || !connected || !draft.mention) return;
-    const caret = draft.mention.start + 1 + (draft.text.slice(draft.mention.end).startsWith(' ') ? 0 : 1);
-    dispatch({ type: 'mentionSelect', file });
+    const caret = draft.mention.start + 1 + (draft.text.startsWith(' ', draft.mention.end) ? 0 : 1);
+    if ('path' in item) dispatch({ type: 'mentionSelect', file: item });
+    else if (item.kind === 'agent' || item.kind === 'team') dispatch({ type: 'mentionSelect', partner: { kind: item.kind, id: item.id } });
+    else return;
     setFailure(null);
     window.requestAnimationFrame(() => {
       const el = inputRef.current;
@@ -921,16 +861,6 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       // WebView2 emits no selectionchange for setSelectionRange.
       dispatch({ type: 'composerCaret', caret, selectionEnd: caret });
     });
-  };
-
-  const chooseTargetMention = (target: SendTarget): void => {
-    if (ime.current || !connected || !draft.mention) return;
-    const range = draft.mention;
-    const value = draft.text.slice(0, range.start) + draft.text.slice(range.end);
-    onSelectTarget(target); setTargetError(null); setTargetLost(null);
-    dispatch({ type: 'composerEdit', text: value, caret: range.start, selectionEnd: range.start });
-    dispatch({ type: 'mentionDismiss' });
-    window.requestAnimationFrame(() => { inputRef.current?.focus(); inputRef.current?.setSelectionRange(range.start, range.start); });
   };
 
   const chooseSlash = (item: SlashMatch): void => {
@@ -947,15 +877,19 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
 
   // The prompts sent before, newest last: ↑ in an empty input brings back the newest, ↑/↓ on a prompt brought back unchanged step
   // through them, and ↓ past the newest empties the input again. A prompt being written is never replaced.
-  const recalled = useRef<{ index: number; draft: ReferenceDraft; tab: string } | null>(null);
+  const recalled = useRef<{ index: number; draft: ReferenceDraft; tab: string; scope?: DraftRequestFile[]; staged?: DraftRequestFile[] } | null>(null);
   const recall = (by: -1 | 1): boolean => {
     const entries = promptHistory(workspaceKey ?? '');
     const last = recalled.current;
-    const browsing = last?.tab === composerTab && last.draft.text === draft.text && last.draft.references === draft.references ? last.index : null;
-    const put = (wire: string, index: number | null): void => {
-      const restored = restoreReferenceDraft(wire);
+    const browsing = last?.tab === composerTab && last.draft.text === draft.text && last.draft.references === draft.references && last.scope === draft.requestFiles ? last : null;
+    // A scope explicitly picked before browsing wins. Changing or clearing it ends recall just like editing the text.
+    const staged = browsing ? browsing.staged : draft.requestFiles;
+    const put = (entry: PromptEntry, index: number | null): void => {
+      const restored = restoreReferenceDraft(typeof entry === 'string' ? entry : entry.text);
+      const scope = staged ?? (typeof entry === 'string' ? undefined : entry.requestFiles.map(requestFileFromPayload));
       const value = restored.text;
-      recalled.current = index === null ? null : { index, draft: restored, tab: composerTab };
+      recalled.current = index === null ? null : { index, draft: restored, tab: composerTab, scope, staged };
+      if (scope !== draft.requestFiles) dispatch({ type: 'requestFilesSet', files: scope ?? [] });
       dispatch({ type: 'composerReplace', draft: restored, caret: value.length });
       dispatch({ type: 'mentionDismiss' });
       if (value.startsWith('/')) setSlashDismissed(value);
@@ -969,7 +903,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       put(entries[entries.length - 1]!, entries.length - 1);
       return true;
     }
-    const index = browsing + by;
+    const index = browsing.index + by;
     if (index < 0) return true;
     if (index >= entries.length) put('', null);
     else put(entries[index]!, index);
@@ -1046,7 +980,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
         event.preventDefault();
         const target = mentionTargets[mentionIndex]?.target;
         const file = mention.files[mentionIndex - mentionTargets.length];
-        if (target) chooseTargetMention(target);
+        if (target) choose(target);
         else if (file) choose(file);
         return; // loading/empty list must never accidentally send @query
       }
@@ -1098,7 +1032,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       id: control, label: t(`composerControl.${control}` as MessageKey), checked: !hiddenControls.includes(control), testId: `composer-control-${control}`,
       onSelect: () => setComposerControlHidden(control, !hiddenControls.includes(control)),
     })),
-    ...(hiddenControls.length > 0 ? [{ id: 'show-all', label: t('composerControl.showAll'), testId: 'composer-control-show-all', onSelect: showAllComposerControls }] : []),
+    ...(hiddenControls.length > 1 ? [{ id: 'show-all', label: t('composerControl.showAll'), testId: 'composer-control-show-all', onSelect: showAllComposerControls }] : []),
   ]);
 
   // Preview and confirmed views share these handlers and the same editor for the same draft.
@@ -1191,7 +1125,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
                 setBasketOpen(!basketOpen);
               }}><Icon name="paperclip" size={12} /><span className="context-count-value">{basketCount}</span></button>
             <div ref={basketPop} className="context-popover" data-testid="context-popover" hidden={!basketOpen} tabIndex={-1}>
-              <ContextBasket visible={basketOpen} files={draft.attachments} requestFiles={requestPaths} dispatch={dispatch} locale={locale} workspaceKey={workspaceKey} sessionId={sessionId} model={model} connected={connected} disabled={settingsLocked || draft.composing} />
+              <ContextBasket visible={basketOpen} files={draft.attachments} requestFiles={requestFiles} dispatch={dispatch} locale={locale} workspaceKey={workspaceKey} sessionId={sessionId} model={model} connected={connected} disabled={settingsLocked || draft.composing} />
             </div>
           </div>
           <LiveEditorControls state={editorFollow} disabled={!active || newSessionPending || draft.composing} shortcuts={shortcuts} inputRef={inputRef} t={t} />
@@ -1199,16 +1133,9 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
           <ComputerToggle key={dictationScope} computer={computer} reply={computerReply} commandRef={computerCommand} onCommandNotice={computerNotice} connected={connected} blocked={newSessionPending} inputRef={inputRef} />
           <button type="button" className="icon-btn" data-testid="editor-context" disabled={scoped} aria-pressed={!scoped && includeEditorContext} title={t('composer.includeContext')} aria-label={t('composer.includeContext')} onClick={() => onIncludeEditorContextChange(!includeEditorContext)}><Icon name="context" size={14} /></button>
         </span>
-        <ContextMeter session={session} basketTokens={basketTokens} workspaceKey={workspaceKey} sessionId={sessionId} includeEditorContext={!scoped && includeEditorContext} attachmentPaths={attachmentPaths} requestFiles={requestPaths} connected={connected} />
+        <ContextMeter session={session} basketTokens={basketTokens} workspaceKey={workspaceKey} sessionId={sessionId} includeEditorContext={!scoped && includeEditorContext} attachmentPaths={attachmentPaths} requestFiles={requestFiles} connected={connected} />
       </div>
-      {scoped && <div className="request-files" data-testid="request-files" role="group" aria-label={t('composer.wholeFiles')}>
-        <strong>{t('composer.wholeFiles')}</strong>
-        {draft.requestFiles!.map(file => <span className="request-file" key={file.fullPath} title={file.fullPath} data-testid="request-file">
-          <span>{file.path.split(/[\\/]/u).pop() || file.path}</span>
-          <button type="button" className="icon-btn" data-testid="request-file-remove" aria-label={t('composer.removeFile', { name: file.path })} onClick={() => dispatch({ type: 'requestFilesSet', files: draft.requestFiles!.filter(other => other.fullPath !== file.fullPath) })}><Icon name="x" size={10} /></button>
-        </span>)}
-        <button type="button" className="icon-btn" data-testid="request-files-clear" title={t('composer.clearFiles')} aria-label={t('composer.clearFiles')} onClick={() => dispatch({ type: 'requestFilesSet', files: [] })}><Icon name="x" size={12} /></button>
-      </div>}
+      {scoped && <RequestScope files={draft.requestFiles!} dispatch={dispatch} />}
       {/* The notices are shown in the VS status bar; screen readers get them here (not drawn), and the input refers to the reason. */}
       <div className="sr-only" id={noticeId} role="alert" data-testid="composer-notice">
         {[failureMessage, draft.fileError, targetLost, targetError, permissionError, questions.error].filter(Boolean).join(' ')}
@@ -1230,12 +1157,12 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
         </div>}
         {mention && !slash && (
           <div className="mention-popup" data-testid="mention-popup">
-            <div className="mention-head">{t('composer.mentionFiles')}</div>
-            <div id={popupId} className="mention-list" role="listbox" aria-label={t('composer.mentionFiles')}>
+            <div className="mention-head">{t('composer.mention')}</div>
+            <div id={popupId} className="mention-list" role="listbox" aria-label={t('composer.mention')}>
               {mentionTargets.length > 0 && <div className="mention-group" data-testid="mention-targets-group">{t('composer.mentionTargets')}</div>}
-              {mentionTargets.map((item, index) => <button type="button" role="option" tabIndex={-1} id={`${popupId}-${index}`} key={targetKey(item.target)} data-testid={`mention-target-${item.target.kind}-${item.target.id}`}
+              {mentionTargets.map((item, index) => <button type="button" role="option" tabIndex={-1} id={`${popupId}-${index}`} key={item.key} data-testid={`mention-target-${item.target.kind}-${item.target.id}`}
                 aria-selected={index === mentionIndex} className={index === mentionIndex ? 'mention-option selected' : 'mention-option'} title={item.title}
-                onMouseDown={event => event.preventDefault()} onClick={() => chooseTargetMention(item.target)}><span className="mention-avatar" aria-hidden="true"><DestinationAvatar kind={item.avatar.kind} id={item.avatar.id} size={14} /></span><strong>{revealControls(item.label)}</strong><span className="hint">{revealControls(item.target.id)}</span></button>)}
+                onMouseDown={event => event.preventDefault()} onClick={() => choose(item.target)}><span className="mention-avatar" aria-hidden="true"><DestinationAvatar kind={item.avatar.kind} id={item.avatar.id} size={14} /></span><strong>{revealControls(item.label)}</strong><span className="hint">{revealControls(item.target.id)}</span></button>)}
               {mentionTargets.length > 0 && mention.files.length > 0 && <div className="mention-group">{t('composer.mentionFiles')}</div>}
               {mention.files.map((file, index) => (
                 <button type="button" role="option" tabIndex={-1} id={`${popupId}-${index + mentionTargets.length}`} key={`${file.fullPath}:${index}`} aria-selected={index + mentionTargets.length === mentionIndex}
@@ -1317,7 +1244,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
             <button
               ref={targetButton}
               type="button"
-              className={`chip send-target-chip${selectedTarget ? ' highlighted active' : ''}`}
+              className={`chip send-target-chip${selectedDestination ? ' highlighted active' : ''}`}
               data-testid="send-target-chip"
               disabled={!connected || draft.composing}
               title={plainControls(targetTitle)}
@@ -1330,12 +1257,22 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
               <span className="chip-text">{revealControls(targetLabel)}</span>
               <Icon name="chevronDown" size={11} className="chip-caret" />
             </button>
-            {targetOpen && <PickerPopover placement="up" anchorRef={targetRef} id={`${popupId}-target`} testId="send-target-popover" label={t('composer.sendTargetThisChat')}
+            {targetOpen && <PickerPopover placement="up" anchorRef={targetRef} id={`${popupId}-target`} testId="send-target-popover" label={t('composer.sendTarget')}
               markCurrent="background"
-              items={listed.filter(item => matchesQuery(targetQuery, item.label)).map(item => ({ ...item, id: targetKey(item.target), current: item.own ? !selectedDestination : item.target === selectedDestination?.target, icon: <DestinationAvatar kind={item.avatar.kind} id={item.avatar.id} /> }))}
-              search={listed.length > 10 ? { value: targetQuery, onChange: setTargetQuery, placeholder: t('ui.search'), label: t('ui.search') } : undefined}
-              // The own row clears the one-message target: the next message continues this conversation, never a relay to its own tab.
-              onChoose={item => { onSelectTarget(choices.find(entry => targetKey(entry.target) === item.id)?.target); setTargetLost(null); setTargetOpen(false); focusControlOrInput(targetButton.current, inputRef.current); }} />}
+              items={[
+                { id: targetKey(), reset: true, testId: 'send-target-none', label: t('composer.targetNone'), current: !selectedDestination, icon: <Icon name="users" size={14} /> },
+                ...choices.filter(item => matchesQuery(targetQuery, item.label, item.title)).map(item => {
+                  const team = item.target.kind === 'team';
+                  return { id: item.key, label: item.label, title: item.title, current: item === selectedDestination,
+                    groupKey: team ? 'teams' : 'agents', group: t(team ? 'composer.targetTeams' : 'composer.targetAgents'),
+                    icon: <DestinationAvatar kind={item.avatar.kind} id={item.avatar.id} /> };
+                }),
+              ]}
+              search={choices.length > 10 ? { value: targetQuery, onChange: setTargetQuery, placeholder: t('ui.search'), label: t('ui.search') } : undefined}
+              onChoose={item => {
+                onSelectTarget(item.reset ? undefined : choices.find(entry => entry.key === item.id)?.target);
+                clearTargetLost(); setTargetOpen(false); focusInput();
+              }} />}
           </div>
         )}
         <ModelPickers

@@ -27,7 +27,7 @@ namespace Pomp.Features
         internal static void Append(string root, string session, ChatTeamMessagePayload message)
         {
             var path = FileName(root, session);
-            CheckpointStore.CheckDirectPath(path);
+            ProjectData.CheckDirectPath(path);
             ProjectData.Prepare(root);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var bytes = Utf8.GetBytes(PompJson.ToJObject(message).ToString(Formatting.None) + "\n");
@@ -45,7 +45,7 @@ namespace Pomp.Features
         {
             var records = new Queue<ChatTeamMessagePayload>();
             var path = FileName(root, session);
-            CheckpointStore.CheckDirectPath(path);
+            ProjectData.CheckDirectPath(path);
             if (!File.Exists(path)) return records;
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var tail = Math.Max(0, file.Length - ReplayBytes);
@@ -74,7 +74,7 @@ namespace Pomp.Features
         internal static void Forget(string root, string session)
         {
             var path = FileName(root, session);
-            CheckpointStore.CheckDirectPath(path);
+            ProjectData.CheckDirectPath(path);
             if (File.Exists(path)) File.Delete(path);
         }
     }

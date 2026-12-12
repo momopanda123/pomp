@@ -1,4 +1,4 @@
-/* Agents page (roles, teams, running agents, their dialogs), the composer's send target and computer use, and team brief styling */
+/* Agents page (roles, teams, tasks, their dialogs), the composer's send target and computer use, and team brief styling */
 
 /* The chip row stays put; .agents-scroll below it scrolls with the same 8px gutter as the Work and Tools tabs. */
 .agents-panel {
@@ -26,7 +26,23 @@
 .agents-scroll { display: flex; flex: 1; flex-direction: column; gap: 8px; min-height: 0; min-width: 0; padding: 8px; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
 /* Every view keeps its own height while the page scrolls. */
 .agents-scroll > * { flex-shrink: 0; }
-/* A member's controls sit at the end of its line (chat progress list, running table). */
+/* A role links to its assignments. Tasks in both the monitor and chat keep the full row width for their title. */
+.agents-task-count { flex: none; cursor: pointer; border: 0; }
+.agents-task-count:hover, .agents-task-count:focus-visible { outline: 1px solid var(--pomp-focus-border); outline-offset: -1px; }
+.agents-task-group { margin: 0; padding: 4px 10px; font-size: .92em; font-weight: 600; border-bottom: 1px solid var(--pomp-border); background: color-mix(in srgb, var(--pomp-fg) 3%, transparent); }
+.agents-task-group > span { color: var(--pomp-muted-fg); font-weight: normal; }
+.btn.agents-task-filter { min-width: 0; max-width: 100%; }
+.agents-task-filter > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agents-task-filter > .icon { flex: none; }
+.agents-task-confirm { justify-content: flex-end; background: color-mix(in srgb, var(--pomp-error) 7%, transparent); }
+.agents-task-confirm > .ui-grow { overflow-wrap: anywhere; min-width: min(10em, 100%); }
+.agents-task-confirm > .ui-actions { gap: 6px; }
+.agents-task-title { font-weight: 600; overflow-wrap: anywhere; white-space: normal; }
+.agents-task-meta, .agents-task-details { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; font-size: 11px; overflow-wrap: anywhere; white-space: normal; }
+.agents-task-meta > span + span::before { content: '·'; margin-right: 6px; }
+.agents-task-details > * { min-width: 0; max-width: 100%; }
+.agents-task-details > .run-row-actions { margin-left: auto; }
+.run-row-actions:empty, .agents-task-meta:empty { display: none; }
 .run-row-actions {
   display: flex;
   flex-wrap: wrap;
@@ -113,14 +129,7 @@
   overflow: hidden;
   box-sizing: border-box;
 }
-.agents-dialog .dialog-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--pomp-border);
-  gap: 8px;
-}
+.agents-dialog .dialog-head { padding: 8px 10px; }
 .agents-dialog .dialog-head h4 {
   margin: 0;
   font-size: 1em;
@@ -173,6 +182,8 @@
 .agents-dialog .dialog-status { margin: 0; padding: 0 10px 8px; color: var(--pomp-muted-fg); }
 .agents-dialog .switch-field .ui-switch { max-width: 100%; white-space: normal; text-align: left; }
 .agents-dialog .dialog-error {
+  max-height: 20vh;
+  overflow-y: auto;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -192,6 +203,8 @@
   border-top: 1px solid var(--pomp-border);
 }
 .templates-bar {
+  max-height: 25vh;
+  overflow-y: auto;
   display: flex;
   align-items: center;
   flex-wrap: wrap;

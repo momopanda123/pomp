@@ -32,6 +32,9 @@ namespace Pomp.Features
         { Findings = findings.ToArray(); Notices = notices.ToArray(); }
         public IReadOnlyList<ReviewFinding> Findings { get; }
         public IReadOnlyList<string> Notices { get; }
+        // Live coverage metadata for review_source, not findings or part of the persisted review.
+        internal IReadOnlyDictionary<string, string>? CppSourceHashes { get; init; }
+        internal bool Limited { get; init; }
     }
     public interface ICodeReviewSource
     {

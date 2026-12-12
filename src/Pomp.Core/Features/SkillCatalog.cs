@@ -42,7 +42,7 @@ namespace Pomp.Features
                 try
                 {
                     // The scope folder is checked in full; a deeper folder was checked as an entry of its parent just before.
-                    if (depth == 0) CheckpointStore.CheckDirectPath(folder);
+                    if (depth == 0) ProjectData.CheckDirectPath(folder);
                     if (!Directory.Exists(folder)) return;
                     entries = Directory.EnumerateFileSystemEntries(folder).Take(MaxEntries + 1).OrderBy(p => p, StringComparer.Ordinal).ToArray();
                 }
@@ -194,7 +194,7 @@ namespace Pomp.Features
                 if (Path.DirectorySeparatorChar == '\\' ? !Regex.IsMatch(path, @"\A[A-Za-z]:[\\/]") : !Path.IsPathRooted(path)) return null;
                 var full = Path.GetFullPath(path);
                 if (!string.Equals(Path.GetFileName(full), "SKILL.md", PathComparison)) return null;
-                CheckpointStore.CheckDirectPath(full);
+                ProjectData.CheckDirectPath(full);
                 return File.Exists(full) ? full : null;
             }
             catch (Exception ex) when (ex is IOException || ex is ArgumentException || ex is UnauthorizedAccessException || ex is NotSupportedException || ex is System.Security.SecurityException) { return null; }
@@ -305,7 +305,7 @@ namespace Pomp.Features
         private static ImportPlan ReadImport(string file, bool hashResources)
         {
             file = Path.GetFullPath(file);
-            CheckpointStore.CheckDirectPath(file);
+            ProjectData.CheckDirectPath(file);
             var whole = string.Equals(Path.GetFileName(file), "SKILL.md", StringComparison.OrdinalIgnoreCase);
             if (!whole && !string.Equals(Path.GetExtension(file), ".md", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException(PompLanguage.Pick("SKILL.md나 Markdown(.md) 파일을 골라 주세요.", "Choose a SKILL.md or Markdown (.md) file."));
             var probe = ToolResourceFiles.Examine(file, MaxBytes);
@@ -324,7 +324,7 @@ namespace Pomp.Features
                 foreach (var entry in Directory.EnumerateFileSystemEntries(current))
                 {
                     if (string.Equals(Path.GetFileName(entry), ".git", StringComparison.OrdinalIgnoreCase)) continue;
-                    CheckpointStore.CheckDirectPath(entry);
+                    ProjectData.CheckDirectPath(entry);
                     var relative = entry.Substring(folder.Length).TrimStart('\\', '/');
                     if (Directory.Exists(entry))
                     {
@@ -369,23 +369,23 @@ namespace Pomp.Features
                     foreach (var folder in plan.Folders)
                     {
                         var destination = Path.Combine(staging, folder);
-                        CheckpointStore.CheckDirectPath(destination);
+                        ProjectData.CheckDirectPath(destination);
                         Directory.CreateDirectory(destination);
                     }
                     foreach (var (relative, size, hash) in plan.Others)
                     {
                         var full = Path.Combine(Path.GetDirectoryName(plan.File)!, relative);
-                        CheckpointStore.CheckDirectPath(full);
+                        ProjectData.CheckDirectPath(full);
                         using var input = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read);
                         // Same open handle from hash to copy (no writers on Windows). Never copy enlarged resources.
                         if (input.Length != size || ToolResourceFiles.HashOpen(input, size) != hash) throw ImportChanged();
                         input.Position = 0;
                         var destination = Path.Combine(staging, relative);
-                        CheckpointStore.CheckDirectPath(destination);
+                        ProjectData.CheckDirectPath(destination);
                         using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                         input.CopyTo(output);
                     }
-                    CheckpointStore.CheckDirectPath(target);
+                    ProjectData.CheckDirectPath(target);
                     Directory.Move(staging, target);
                 }
                 finally { if (Directory.Exists(staging)) Directory.Delete(staging, true); }
@@ -428,7 +428,7 @@ namespace Pomp.Features
             RequireWritableScope(scope);
             var rows = View(new JArray()).Skills.Where(s => s.Source == scope && s.Name == name && s.File != null).ToArray();
             if (rows.Length != 1) throw new InvalidOperationException(PompLanguage.Pick("스킬이 바뀌었거나 모호해요.", "Skill changed or is ambiguous."));
-            CheckpointStore.CheckDirectPath(rows[0].File!);
+            ProjectData.CheckDirectPath(rows[0].File!);
             return rows[0];
         }
         /// <summary>The SKILL.md of the one listed project/user row with this name (also a row the editor cannot load: it can still be opened).</summary>

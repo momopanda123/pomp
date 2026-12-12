@@ -6,7 +6,7 @@ import { useSyncExternalStore } from 'react';
  */
 export const COMPOSER_CONTROLS = [
   'mention', 'slash', 'attach', 'basket', 'bookmarks', 'live', 'computer', 'editorContext', 'contextMeter', 'dictation',
-  'permission', 'target', 'model', 'thinking', 'fast', 'quota',
+  'permission', 'target', 'model', 'thinking', 'persistent', 'fast', 'quota',
 ] as const;
 export type ComposerControl = (typeof COMPOSER_CONTROLS)[number];
 

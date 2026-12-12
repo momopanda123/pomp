@@ -30,7 +30,9 @@ try {
     const cached = [{ provider, id: 'gpt-6.2-astra' }, { provider, id: 'gpt-6.3-other' }];
     let model = cached[0], thinkingLevel = 'medium', models, thinkingLevels, editorModel, pending;
     const info = () => emit('session/info', { sessionId: 'picker', workingDirectory: root, model, thinkingLevel, isStreaming: false, hasPendingAsyncWork: false });
-    const setup = (requestId, error) => emit('setup/state', { requestId, error, login: { state: 'idle' }, keys: [], apiKeyProviders: [], providers: [{ id: provider, name: 'Fixture', authenticated: true, available: true }], currentModel: model, models, editorModel, thinkingLevels });
+    const accounts = [{ id: provider, name: 'Fixture', authenticated: true, available: true }];
+    let providers = accounts, providersError, login = { state: 'idle' };
+    const setup = (requestId, error) => emit('setup/state', { requestId, error, login, keys: [], apiKeyProviders: [], providers, providersError, currentModel: model, models, editorModel, thinkingLevels });
     bridge.postMessage = ({ type, payload }) => {
       if (type === 'ui/ready') setTimeout(() => {
         emit('host/hello', { version: 'test', locale: 'en-US' });
@@ -47,17 +49,29 @@ try {
         if (action === 'setEditorModel') editorModel = { choice: payload.choice, model: { provider, id: modelId } };
         if (action === 'listThinking') thinkingLevels = model.id === target.id ? levels : ['off'];
         if (action === 'setThinking') { thinkingLevel = payload.level; info(); }
+        if (action === 'loginConsole' || action === 'login') login = { state: 'failed', provider: provider ?? '', message: 'Sign-in failed' };
+        if (action === 'listProviders' && providersError) { providersError = undefined; providers = accounts; }
         setup(requestId);
       }, 0);
     };
     (window.chrome ??= {}).webview = bridge;
-    window.fixture = { commands, reply(error, large) {
-      // A late discovery must still be selectable past the former 5,000-row cutoff.
-      const extra = large ? Array.from({ length: 5000 }, (_, i) => ({ provider, id: `other-${i}` })) : [];
-      if (!error) models = pending.action === 'listModels' ? cached : [...cached, ...extra, target];
-      setup(pending.requestId, error);
-      pending = undefined;
-    } };
+    window.fixture = {
+      commands,
+      clearModels() { models = undefined; setup(); },
+      failProviders(required) {
+        providers = undefined; providersError = 'Helper unavailable'; login = { state: 'idle' };
+        if (required) emit('bridge/state', { state: 'failed', reason: 'setupRequired' });
+        setup();
+      },
+      emptyProviders() { providers = []; providersError = undefined; setup(); },
+      reply(error, large) {
+        // A late discovery must still be selectable past the former 5,000-row cutoff.
+        const extra = large ? Array.from({ length: 5000 }, (_, i) => ({ provider, id: `other-${i}` })) : [];
+        if (!error) models = pending.action === 'listModels' ? cached : [...cached, ...extra, target];
+        setup(pending.requestId, error);
+        pending = undefined;
+      },
+    };
   }, target, levels);
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/`);
   const id = name => `[data-testid="${name}"]`;
@@ -77,18 +91,23 @@ try {
   await click(`${id('model-chip')}:enabled`);
   await click(refresh + busy);
   assert.deepEqual(await requests(), ['listModels']);
+  await reply('Cannot read cached models');
+  await click(id('picker-retry'));
+  await page.waitForSelector(refresh + busy);
+  assert.deepEqual(await requests(), ['listModels', 'listModels'], 'retrying a list must not start online discovery');
   await reply();
   await page.waitForSelector(refresh + ':enabled');
   await page.keyboard.press('Escape');
   await click(id('model-chip'));
   assert.deepEqual(await search(model, 'astra-6.3'), []);
-  assert.deepEqual(await requests(), ['listModels'], 'reopening a cached picker must not rediscover models');
+  assert.deepEqual(await requests(), ['listModels', 'listModels'], 'reopening a cached picker must not rediscover models');
   await click(`${refresh}[aria-label="Refresh model lists"]`);
   await click(refresh + busy);
-  assert.deepEqual(await requests(), ['listModels', 'refreshModels']);
+  assert.deepEqual(await requests(), ['listModels', 'listModels', 'refreshModels']);
   await reply('Discovery offline');
   await page.waitForSelector(id('picker-error'));
-  await click(id('picker-retry'));
+  assert.equal(await page.$(id('picker-retry')), null, 'the online refresh is its own retry');
+  await click(refresh);
   await page.waitForSelector(refresh + busy);
   await reply();
   await page.waitForSelector(`${id(model)} ${tip(title)}`);
@@ -104,19 +123,75 @@ try {
   await page.waitForSelector(`${id('thinking-chip')}${tip('max')}:not([aria-busy])`);
 
   await click(id('model-chip')); await click(id('picker-manage'));
+  const accountRefresh = `${id('setup-panel')} button[aria-label="Refresh model lists"]`;
+  const count = selector => page.$$eval(selector, nodes => nodes.length);
+  await click(id('editor-model-refresh'));
+  await page.waitForSelector(id('editor-model-refresh') + busy);
+  assert.equal(await count(accountRefresh), 1);
+  await click(id('editor-model-model'));
+  await page.waitForSelector(id(`${editor}-refresh`) + busy);
+  assert.equal(await count(accountRefresh), 1, 'opening the picker moves the pending action instead of creating another');
+  assert.deepEqual(await search(editor, 'astra-6.3'), [title]);
+  assert.deepEqual(await requests(), ['listModels', 'listModels', 'refreshModels', 'refreshModels', 'refreshModels']);
+  await reply('Discovery unavailable');
+  await page.waitForSelector(id('editor-model-list-error'));
+  assert.equal(await page.$(id('editor-model-retry')), null);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector(`${id('editor-model-model')}:focus`);
+  assert.match(await page.$eval(`${id('setup-editor-model')} [role="alert"]`, el => el.textContent), /Discovery unavailable/);
   await click(id('editor-model-model'));
   assert.deepEqual(await search(editor, 'astra-6.3'), [title]);
-  assert.deepEqual(await requests(), ['listModels', 'refreshModels', 'refreshModels']);
   await click(id(`${editor}-refresh`));
   await page.waitForSelector(id(`${editor}-refresh`) + busy);
   await reply(undefined, true);
   await page.waitForSelector(id(`${editor}-refresh`) + ':enabled');
   await click(`${id(editor)} ${tip(title)}`);
   await page.waitForSelector(`${id('editor-model-model')}[aria-checked="true"]`);
-  assert.deepEqual(await requests(), ['listModels', 'refreshModels', 'refreshModels', 'refreshModels']);
+  assert.deepEqual(await requests(), ['listModels', 'listModels', 'refreshModels', 'refreshModels', 'refreshModels', 'refreshModels']);
   assert.deepEqual(await page.evaluate(() => window.fixture.commands.filter(c => ['setModel', 'setEditorModel'].includes(c.action)).map(c => [c.action, c.provider, c.modelId])), [['setModel', target.provider, target.id], ['setEditorModel', target.provider, target.id]]);
+  await page.evaluate(() => window.fixture.clearModels());
+  await click(id('editor-model-model'));
+  await page.waitForSelector(id(`${editor}-refresh`) + busy);
+  await reply('Saved servers unavailable');
+  await click(id('editor-model-retry'));
+  await page.waitForSelector(id(`${editor}-refresh`) + busy);
+  assert.deepEqual((await requests()).slice(-2), ['listModels', 'listModels']);
+  await reply();
+  await page.waitForSelector(id(`${editor}-refresh`) + ':enabled');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector(id('editor-model-refresh') + ':enabled');
+
+  const terminal = `${id('providers-console')}, ${id('login-console')}`;
+  for (const required of [false, true]) {
+    await page.evaluate(required => window.fixture.failProviders(required), required);
+    await page.waitForSelector(id('providers-error'), { visible: true });
+    assert.equal(await count(`${id('setup-panel')} [role="alert"]`), 1);
+    assert.equal(await count(`[data-testid^="providers-retry"]`), 1);
+    await click(id('providers-console'));
+    await page.waitForSelector(id('login-failed'), { visible: true });
+    assert.equal(await count(terminal), 1, 'only one providerless console action after login fails');
+    if (required) {
+      await page.waitForSelector(id('editor-model-refresh') + ':disabled');
+      await click(`${id('setup-editor-model')} .view-section-toggle[aria-expanded="false"]`);
+      await page.waitForSelector(id('editor-model-model') + ':disabled', { visible: true });
+      await click(id('editor-model-chat') + ':enabled');
+      await page.waitForSelector(`${id('editor-model-chat')}[aria-checked="true"]`);
+      await page.evaluate(() => window.fixture.emptyProviders());
+      await page.waitForSelector(id('providers-error'), { hidden: true });
+      assert.equal(await count(terminal), 1, 'an empty list still offers exactly one console action');
+    } else {
+      await click(id('providers-retry'));
+      await page.waitForSelector(id('provider-list'), { visible: true });
+      assert.equal(await page.$(id('providers-error')), null);
+      await click(`${id('provider-list')} [data-provider="${target.provider}"]`);
+      await click(id('login-retry'));
+      await click(id('login-console'));
+      await page.waitForSelector(id('login-failed'), { visible: true });
+      assert.deepEqual(await page.evaluate(() => window.fixture.commands.filter(c => c.action === 'loginConsole').map(c => c.provider ?? null)), [null, target.provider]);
+    }
+  }
   assert.deepEqual(errors, []);
-  console.log('PASS: cached listing, pending refresh, retry, search variants, exact chat/editor choices and active thinking levels.');
+  console.log('PASS: model listing, discovery and retries, search, exact chat/editor choices, thinking levels and account recovery.');
 } finally {
   try { await browser?.close(); } finally { await server.close(); await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }); }
 }

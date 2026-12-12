@@ -57,13 +57,13 @@ function TargetBadge({ target }: { target: SendTarget }) {
 const RELAY_TONES: Record<RelayStatus, BadgeTone> = { sending: 'info', delivered: 'info', working: 'accent', waiting: 'warn', approval: 'warn', done: 'ok', failed: 'error', stopped: 'neutral', unknown: 'neutral' };
 
 /** Sent messages and their results use the same first row throughout the relay. */
-export function RelayHeader({ target, status, result = false }: { target: SendTarget; status: RelayStatus; result?: boolean }) {
+export function RelayHeader({ target, status, result = false, showOpen = true }: { target: SendTarget; status: RelayStatus; result?: boolean; showOpen?: boolean }) {
   const t = useT();
   const open = useContext(OpenPartnerContext);
   return <div className="relay-header" data-testid={result ? undefined : 'relay-status'} data-relay-status={status}>
     <TargetBadge target={target} />
     <Badge tone={RELAY_TONES[status]} testId={result ? 'relay-result-status' : 'relay-status-badge'}>{t(`relay.status.${status}` as MessageKey)}</Badge>
-    {open && target.kind !== 'instance' && <button type="button" className="btn subtle small relay-open" data-testid="relay-open-tab" title={t('relay.openTitle')} onClick={() => open(target)}><Icon name="external" size={12} />{t('relay.open')}</button>}
+    {showOpen && open && target.kind !== 'instance' && <button type="button" className="btn subtle small relay-open" data-testid="relay-open-tab" title={t('relay.openTitle')} onClick={() => open(target)}><Icon name="external" size={12} />{t('relay.open')}</button>}
   </div>;
 }
 
@@ -117,7 +117,7 @@ function TeamSpeaker({ avatar, name, role, children }: { avatar: ReactNode; name
   </header>;
 }
 
-export const UserMessage = memo(function UserMessage({ item, teamChat }: { item: UserItem; teamChat: boolean }) {
+export const UserMessage = memo(function UserMessage({ item, teamChat, showRetry, hasRelayResult }: { item: UserItem; teamChat: boolean; showRetry: boolean; hasRelayResult: boolean }) {
   const t = useT();
   const { menuProps, renderMenu } = useContextMenu();
   const bubbleRef = useRef<HTMLDivElement>(null);
@@ -129,7 +129,7 @@ export const UserMessage = memo(function UserMessage({ item, teamChat }: { item:
     const readable = (text: string): string => {
       const feedback = parseSentCaseFeedback(text);
       return feedback ? sentCaseFeedbackText(feedback, t) : splitUserReferences(text).map(part => typeof part === 'string'
-        ? part : 'startLine' in part ? `${part.path}:${part.startLine}–${part.endLine}\n${part.text}` : part.fullPath).join('');
+        ? part : 'kind' in part ? `@${part.id}` : 'startLine' in part ? `${part.path}:${part.startLine}–${part.endLine}\n${part.text}` : part.fullPath).join('');
     };
     // A routing brief is the host's text, not the user's: "Copy message" copies what the user wrote around it (everything when that is nothing).
     const own = teamMatch ? [item.text.slice(0, teamMatch.index), item.text.slice(teamMatch.index + teamMatch[0].length)].map(part => part.trim()).filter(Boolean) : [item.text];
@@ -161,6 +161,11 @@ export const UserMessage = memo(function UserMessage({ item, teamChat }: { item:
   };
   // Dimmed until the host confirms the prompt with chat/turnStarted; marked when its turn ended without running.
   const state = item.failed ? 'failed' : item.promptId === undefined ? 'pending' : '';
+  const relayHeader = item.target && item.relay && <>
+    <RelayHeader target={item.target} status={item.relay.status} showOpen={!hasRelayResult} />
+    {item.relay.detail && <div className="relay-status-detail">{revealControls(item.relay.detail)}</div>}
+  </>;
+  const footer = <BubbleFooter item={item} copyBody={copyBody} showRetry={showRetry} />;
 
   // Check for IRC message: [IRC `a` → `b`]\n\n<body>
   const ircMatch = !teamChat && /^\[IRC `([^`\r\n]+)` → `([^`\r\n]+)`\]\r?\n\r?\n([\s\S]*)$/.exec(item.text.trim());
@@ -170,13 +175,14 @@ export const UserMessage = memo(function UserMessage({ item, teamChat }: { item:
     const body = ircMatch[3]!.trim();
     return (
       <div className={state ? `msg user irc ${state}` : 'msg user irc'}>
+        {relayHeader}
         <div className="irc-line" data-testid="irc-line">
           <span className="irc-agents"><ChatText text={from} reveal /> → <ChatText text={to} reveal />:</span>{' '}
           <span className="irc-body"><UserReferenceText text={body} reveal singleLine /></span>
         </div>
-        {!!item.requestFiles?.length && <AttachmentSummary files={item.requestFiles} wholeFiles testId="user-request-files" />}
+        {!!item.requestFiles?.length && <AttachmentSummary files={item.requestFiles} requestScope testId="user-request-files" />}
         <EditorContextChip context={item.editorContext} />
-        <BubbleFooter item={item} copyBody={copyBody} />
+        {footer}
       </div>
     );
   }
@@ -189,11 +195,12 @@ export const UserMessage = memo(function UserMessage({ item, teamChat }: { item:
     const after = item.text.slice(teamMatch.index + teamMatch[0].length).trim();
     return (
       <div className={state ? `msg user ${state}` : 'msg user'} role="article" aria-label={t('msg.yourMessage')} ref={bubbleRef} tabIndex={-1} {...bubbleHandlers}>
+        {relayHeader}
         {before && <UserTextBody text={before} reveal />}
         <TeamBriefCard kind={kind} teamId={teamId} content={teamContent} findKey={item.key} />
         {after && <UserTextBody text={after} reveal />}
         {item.attachments && item.attachments.length > 0 && <AttachmentSummary files={item.attachments} testId="user-attachments" />}
-        {!!item.requestFiles?.length && <AttachmentSummary files={item.requestFiles} wholeFiles testId="user-request-files" />}
+        {!!item.requestFiles?.length && <AttachmentSummary files={item.requestFiles} requestScope testId="user-request-files" />}
         <EditorContextChip context={item.editorContext} />
         {item.failed && (
           <div className="user-failed" role="alert">
@@ -201,7 +208,7 @@ export const UserMessage = memo(function UserMessage({ item, teamChat }: { item:
             <span>{item.failed.message ? `${t('msg.notSent')} — ${engineAbortText(item.failed.message, t)}` : t('msg.notSent')}</span>
           </div>
         )}
-        <BubbleFooter item={item} copyBody={copyBody} />
+        {footer}
         {renderMenu()}
       </div>
     );
@@ -210,15 +217,12 @@ export const UserMessage = memo(function UserMessage({ item, teamChat }: { item:
   return (
     <div className={state ? `msg user ${state}` : 'msg user'} role="article" aria-label={t('msg.yourMessage')} ref={bubbleRef} tabIndex={-1} {...bubbleHandlers}>
       {/* No badge = the conversation itself answered; a badge names the one-message target (an agent, team or running member). */}
-      {item.target && (item.relay ? <>
-        <RelayHeader target={item.target} status={item.relay.status} />
-        {item.relay.detail && <div className="relay-status-detail">{revealControls(item.relay.detail)}</div>}
-      </> : item.target.kind !== 'main' && <TargetBadge target={item.target} />)}
+      {relayHeader ?? (item.target && item.target.kind !== 'main' && <TargetBadge target={item.target} />)}
       {item.steered && <div className={item.withdrawn ? 'message-steered-badge withdrawn' : 'message-steered-badge'} data-testid="message-steered" title={t(item.withdrawn ? 'msg.steerWithdrawnTitle' : 'msg.steeredTitle')}><Icon name={item.withdrawn ? 'stop' : 'zap'} size={12} /><span>{t(item.withdrawn ? 'msg.steerWithdrawn' : 'msg.steered')}</span></div>}
       {item.subagentAccepted && <div className="message-steered-badge" data-testid="message-subagent-accepted" title={t('msg.subagentAcceptedTitle')}><Icon name="check" size={12} /><span>{t('msg.subagentAccepted')}</span></div>}
       <UserTextBody text={item.text} />
       {item.attachments && item.attachments.length > 0 && <AttachmentSummary files={item.attachments} testId="user-attachments" />}
-      {!!item.requestFiles?.length && <AttachmentSummary files={item.requestFiles} wholeFiles testId="user-request-files" />}
+      {!!item.requestFiles?.length && <AttachmentSummary files={item.requestFiles} requestScope testId="user-request-files" />}
       <EditorContextChip context={item.editorContext} />
       {item.failed && (
         <div className="user-failed" role="alert">
@@ -226,13 +230,11 @@ export const UserMessage = memo(function UserMessage({ item, teamChat }: { item:
           <span>{item.failed.message ? `${t('msg.notSent')} — ${engineAbortText(item.failed.message, t)}` : t('msg.notSent')}</span>
         </div>
       )}
-      <BubbleFooter item={item} copyBody={copyBody} />
+      {footer}
       {renderMenu()}
     </div>
   );
 });
-
-interface ResponseScope { canStage?: boolean; root?: string; sessionId?: string }
 
 function useTeamSpeaker(address: string, role?: string) {
   const title = useRoleTitle(role ?? '');
@@ -243,12 +245,12 @@ function useTeamSpeaker(address: string, role?: string) {
   return { name, badge, label: badge ? `${name} (${badge})` : name };
 }
 
-export const TeamMessage = memo(function TeamMessage({ item, ...scope }: { item: TeamMessageItem } & ResponseScope) {
+export const TeamMessage = memo(function TeamMessage({ item }: { item: TeamMessageItem }) {
   const t = useT();
   const from = useTeamSpeaker(item.from, item.fromRole);
   const to = useTeamSpeaker(item.to, item.toRole);
   const result = item.messageKind === 'result';
-  return <ResponseBubble item={item} {...scope} label={result ? t('msg.teamResultFrom', { from: from.label }) : t('msg.teamMessage', { from: from.label, to: to.label })} speaker={
+  return <ResponseBubble item={item} label={result ? t('msg.teamResultFrom', { from: from.label }) : t('msg.teamMessage', { from: from.label, to: to.label })} speaker={
     <TeamSpeaker name={from.name} role={from.badge} avatar={item.fromRole
       ? <DestinationAvatar kind="agent" id={item.fromRole} size={18} />
       : <Avatar name={item.from} label={item.from} size={18} />}>
@@ -302,7 +304,7 @@ function Thinking({ text, live }: { text: string; live: boolean }) {
 }
 
 /** All authored replies use one body, footer and context menu. Only host metadata supplies a team speaker. */
-export function ResponseBubble({ item, speaker, label, canStage, root, sessionId }: { item: AssistantItem | TeamMessageItem; speaker?: ReactNode; label?: string } & ResponseScope) {
+export function ResponseBubble({ item, speaker, label, showRetry }: { item: AssistantItem | TeamMessageItem; speaker?: ReactNode; label?: string; showRetry?: boolean }) {
   const t = useT();
   const { menuProps, renderMenu } = useContextMenu();
   const bubbleRef = useRef<HTMLDivElement>(null);
@@ -326,13 +328,12 @@ export function ResponseBubble({ item, speaker, label, canStage, root, sessionId
 
   const assistant = item.kind === 'assistant' ? item : undefined;
   const member = item.kind === 'teamMessage';
-  const complete = member || (assistant?.done && !assistant.errorMessage && !['length', 'error', 'aborted'].includes(assistant.stopReason ?? ''));
 
   return (
     <div className={member ? 'msg assistant team-message' : 'msg assistant'} role={label ? 'article' : undefined} aria-label={label && plainControls(label)} data-testid={member ? 'team-message' : undefined} ref={bubbleRef} tabIndex={-1} {...bubbleHandlers}>
       {speaker}
       {assistant?.thinking && <Thinking text={assistant.thinking} live={!assistant.done && !assistant.text} />}
-      {item.text && <Markdown text={member ? plainControls(item.text) : item.text} allowStage={!!complete && !!root && !!sessionId} canStage={canStage} root={root} sessionId={sessionId} />}
+      {item.text && <Markdown text={member ? plainControls(item.text) : item.text} />}
       {assistant?.errorMessage && (
         <div className="inline-error" role="alert">
           <Icon name="error" size={13} />
@@ -341,7 +342,7 @@ export function ResponseBubble({ item, speaker, label, canStage, root, sessionId
       )}
       {assistant?.stopReason === 'length' && <div className="msg-note">{t('msg.lengthCut')}</div>}
       {(assistant?.textTruncated || assistant?.thinkingTruncated) && <div className="msg-note" data-testid="msg-truncated">{t('msg.truncated')}</div>}
-      <BubbleFooter item={item} />
+      <BubbleFooter item={item} showRetry={showRetry} />
       {renderMenu()}
     </div>
   );

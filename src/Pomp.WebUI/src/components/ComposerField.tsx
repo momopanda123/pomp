@@ -1,5 +1,7 @@
-import { createElement, useCallback, useLayoutEffect, useRef, type ClipboardEvent, type HTMLAttributes, type RefObject } from 'react';
-import { editTextareaDraft, hasFileChips, type ReferenceDraft, type SelectionRange } from '../referenceDraft';
+import { createElement, useCallback, useLayoutEffect, useRef, useState, type ClipboardEvent, type HTMLAttributes, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
+import { editTextareaDraft, hasInlineChips, type ReferenceDraft, type SelectionRange } from '../referenceDraft';
+import { PartnerMentionLabel } from './ChatNames';
 import { AttachmentInputElement, type ComposerInputElement } from './AttachmentInputElement';
 import { ComposerGhost } from './ComposerGhost';
 
@@ -24,7 +26,8 @@ interface Props extends HTMLAttributes<ComposerInputElement> {
 }
 
 /** Plain drafts start in a textarea. Keep its text and directed selection when the first paste promotes it. */
-export function ComposerField({ inputRef, draft, editorKey, rich = hasFileChips(draft), composing = false, hint, disabled, readOnly, rows = 1, placeholder, onPaste, ...attrs }: Props) {
+export function ComposerField({ inputRef, draft, editorKey, rich = hasInlineChips(draft), composing = false, hint, disabled, readOnly, rows = 1, placeholder, onPaste, ...attrs }: Props) {
+  const [slots, setSlots] = useState<ReturnType<AttachmentInputElement['mentionSlots']>>([]);
   const handover = useRef<(SelectionRange & { direction: HTMLTextAreaElement['selectionDirection']; element: ComposerInputElement; focused: boolean; editorKey?: number }) | null>(null);
   const bind = useCallback((next: ComposerInputElement | null) => {
     const old = inputRef.current;
@@ -47,10 +50,18 @@ export function ComposerField({ inputRef, draft, editorKey, rich = hasFileChips(
       el.setSelectionRange(previous.start, previous.end, previous.direction);
     }
     if (!composing) {
-      if (el instanceof AttachmentInputElement) el.syncDraft(draft);
-      else if (el.value !== draft.text) {
-        const value = draft.text.includes('\r') ? draft.text.replace(/\r\n?/gu, '\n') : draft.text;
-        if (el.value !== value) el.value = value;
+      if (el instanceof AttachmentInputElement) {
+        el.syncDraft(draft);
+        if (slots.length || draft.references?.some(span => 'partner' in span)) {
+          const next = el.mentionSlots();
+          if (next.length !== slots.length || next.some((slot, i) => slot.node !== slots[i]?.node)) setSlots(next);
+        }
+      } else {
+        if (slots.length) setSlots([]);
+        if (el.value !== draft.text) {
+          const value = draft.text.includes('\r') ? draft.text.replace(/\r\n?/gu, '\n') : draft.text;
+          if (el.value !== value) el.value = value;
+        }
       }
     }
     if (previous && !promotion) {
@@ -60,7 +71,7 @@ export function ComposerField({ inputRef, draft, editorKey, rich = hasFileChips(
     if (el instanceof AttachmentInputElement) el.showHint(hint?.text ?? '', hint?.at ?? 0);
   }, [inputRef, editorKey, rich, draft, composing, hint?.text, hint?.at]);
 
-  if (rich) return createElement('pomp-attachment-input', {
+  if (rich) return <>{createElement('pomp-attachment-input', {
     ...attrs, key: editorKey, 'data-pomp-composing': composing ? '' : undefined, className: attrs.className ?? 'composer-input', ref: bind, role: attrs.role ?? 'textbox', 'aria-multiline': 'true',
     'aria-expanded': attrs['aria-expanded']?.toString(), 'aria-invalid': attrs['aria-invalid']?.toString(),
     'aria-disabled': disabled ? 'true' : undefined, 'aria-readonly': readOnly ? 'true' : undefined, 'data-placeholder': placeholder,
@@ -75,7 +86,7 @@ export function ComposerField({ inputRef, draft, editorKey, rich = hasFileChips(
       const plain = event.clipboardData.getData('text/plain');
       if (plain) event.currentTarget.ownerDocument.execCommand('insertText', false, plain);
     },
-  });
+  })}{slots.map(({ node, partner }, index) => createPortal(<PartnerMentionLabel partner={partner} />, node, String(index)))}</>;
   // A controlled value lets React write back an older render between the native preedit and its input event.
   return <><textarea key={editorKey} {...attrs} ref={bind} data-pomp-composing={composing ? '' : undefined} rows={rows} autoComplete="off" disabled={disabled} readOnly={readOnly} placeholder={placeholder} onPaste={onPaste} />
     {(hint?.text || draft.references?.length) ? <ComposerGhost inputRef={inputRef} text={hint ? draft.text.slice(0, hint.at) : draft.text}

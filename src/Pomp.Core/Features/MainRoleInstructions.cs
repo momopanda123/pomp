@@ -89,7 +89,7 @@ namespace Pomp.Features
                 : throw new ArgumentException(PompLanguage.Pick($"알 수 없는 범위예요: '{scope}'", $"Unknown scope: '{scope}'"), nameof(scope));
             text ??= string.Empty;
             if (text.Length > MaxChars) throw new InvalidOperationException(PompLanguage.Pick("지시가 너무 길어요.", "The instructions are too long."));
-            CheckpointStore.CheckDirectPath(path);
+            ProjectData.CheckDirectPath(path);
             if (File.Exists(path))
             {
                 if (string.IsNullOrEmpty(expectedHash) || !string.Equals(AgentRoster.ComputeFileHash(path), expectedHash, StringComparison.OrdinalIgnoreCase))

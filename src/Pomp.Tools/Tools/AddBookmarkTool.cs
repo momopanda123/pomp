@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
+using Pomp.Adapters;
 using Pomp.Hosting;
 using Pomp.Permissions;
 
@@ -22,7 +23,7 @@ namespace Pomp.Tools
             {
                 Name = HostToolNames.AddBookmark,
                 Label = "Add Bookmark",
-                Description = "Add a Visual Studio bookmark at an existing line of a workspace text file. Opens the file and moves the caret; an existing bookmark is kept, not toggled off. Checks the editor buffer, including unsaved changes, before bookmarking. Does not change or save the file's text. Requires user approval.",
+                Description = "Add a [POMP] Visual Studio bookmark at a workspace text line. Opens the file and moves the caret. An existing bookmark is left unchanged, regardless of its name. Checks the editor buffer, including unsaved changes. Does not change or save the file's text. Requires user approval.",
                 Parameters = new SchemaBuilder()
                     .String("path", "Workspace-relative or absolute path of the file.", required: true)
                     .Integer("line", "1-based line to bookmark.", 1, required: true)
@@ -38,7 +39,7 @@ namespace Pomp.Tools
             Parse(invocation?.Arguments, out var args, out var path, out var line);
             if (args.HasProblems)
             {
-                return GenericPermission();
+                return Permission();
             }
 
             try
@@ -46,15 +47,15 @@ namespace Pomp.Tools
                 var guard = await Context.TryGetPathGuardAsync(cancellationToken).ConfigureAwait(false);
                 if (guard == null || !guard.TryResolve(path, out var fullPath, out _))
                 {
-                    return GenericPermission();
+                    return Permission();
                 }
 
                 var location = IdeWriteToolText.Exact(guard.ToDisplayPath(fullPath)) + ":" + line!.Value.ToString(CultureInfo.InvariantCulture);
-                return NewPermissionRequest(PermissionKind.BookmarkChange, PompLanguage.Pick("책갈피를 추가할까요?", "Add a bookmark?"), null, location);
+                return Permission(location);
             }
             catch (Exception)
             {
-                return GenericPermission();
+                return Permission();
             }
         }
 
@@ -91,18 +92,20 @@ namespace Pomp.Tools
                 return Fail("line " + line.Value.ToString(CultureInfo.InvariantCulture) + " does not exist in '" + display + "' (" + totalLines.ToString(CultureInfo.InvariantCulture) + " line(s)).");
             }
 
-            var added = await Adapters.Bookmarks.AddAsync(fullPath, line.Value, cancellationToken).ConfigureAwait(false);
-            if (!added)
+            var result = await Adapters.Bookmarks.AddAsync(fullPath, line.Value, cancellationToken).ConfigureAwait(false);
+            if (result == BookmarkAddResult.Unavailable)
             {
                 return Fail("Visual Studio could not add the bookmark at " + display + ":" + line.Value.ToString(CultureInfo.InvariantCulture) + "; the line may have changed or the editor may not support bookmarks.");
             }
 
-            return HostToolResult.Text("Bookmark present at " + display + ":" + line.Value.ToString(CultureInfo.InvariantCulture) + " (added if absent; an existing bookmark was kept).",
-                new JObject { ["path"] = display, ["line"] = line.Value, ["bookmarked"] = true });
+            var added = result == BookmarkAddResult.Added;
+            var message = added ? "Added a [POMP] bookmark at " : "Kept the existing bookmark unchanged at ";
+            return HostToolResult.Text(message + display + ":" + line.Value.ToString(CultureInfo.InvariantCulture) + ".",
+                new JObject { ["path"] = display, ["line"] = line.Value, ["bookmarked"] = true, ["added"] = added });
         }
 
-        private PermissionRequest GenericPermission() => NewPermissionRequest(PermissionKind.BookmarkChange,
-            PompLanguage.Pick("책갈피를 추가할까요?", "Add a bookmark?"), null, null);
+        private PermissionRequest Permission(string? location = null) => NewPermissionRequest(PermissionKind.BookmarkChange,
+            PompLanguage.Pick("[POMP] 책갈피를 추가할까요?", "Add a [POMP] bookmark?"), null, location);
 
         private static void Parse(JObject? arguments, out ToolArguments args, out string path, out int? line)
         {

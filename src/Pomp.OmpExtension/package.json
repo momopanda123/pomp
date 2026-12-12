@@ -8,7 +8,7 @@
   "omp": {
     "extensions": [
       "./extensions/questions.ts",
-      "./extensions/composer-guard.ts",
+      "./extensions/feedback-guard.ts",
       "./extensions/permissions.ts",
       "./extensions/pre-edit.ts",
       "./extensions/live-edits.ts",
@@ -18,7 +18,7 @@
       "./extensions/token-count.ts",
       "./extensions/tools.ts",
       "./extensions/resources.ts",
-      "./extensions/workflows.ts",
+      "./extensions/commands.ts",
       "./extensions/teams.ts",
       "./extensions/delegation.ts",
       "./extensions/computer-guard.ts",

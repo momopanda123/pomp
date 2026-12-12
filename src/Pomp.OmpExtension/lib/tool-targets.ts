@@ -163,11 +163,10 @@ const REMOTE_READ_URL = /^(?:issue|pr|mr|ssh):\/\//i;
 
 /** POMP's decision card is a policy control; enabling it adds no workspace capability. */
 export const EDIT_PLAN_TOOL = 'choose_edit_plan';
-export const WORKFLOW_EDIT_PLAN_REASON = 'POMP Workflow uses its own plan and review steps instead of an edit-plan card.';
 
-/** VS host tools whose purpose is to stage or make changes to project files. */
+/** VS host tools that change project files. */
 export const HOST_FILE_EDIT_TOOLS: ReadonlySet<string> = new Set([
-	'edit_buffer_hashline', 'propose_workspace_edits', 'add_project_file', 'remove_project_file', 'rename_project_file',
+	'edit_buffer_hashline', 'add_project_file', 'remove_project_file', 'rename_project_file',
 ]);
 
 /**

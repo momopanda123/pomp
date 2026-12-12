@@ -238,13 +238,19 @@
   background: var(--pomp-hover-bg);
 }
 
-/* The conversation the user is in (the send-target list): always tinted; choosing it keeps the message in this conversation. */
-.picker-option.own {
-  background: var(--pomp-active-bg);
+/* Keep the reset row visible when the selected recipient is far down the list. */
+.picker-list:has(> .picker-option.reset) {
+  scroll-padding-top: max(26px, 1.45em + 7px);
 }
-
-.picker-option.own.active {
-  background: var(--pomp-hover-bg);
+.picker-option.reset {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  border-bottom: 1px solid var(--pomp-border);
+  background: var(--pomp-panel-bg);
+}
+.picker-option.reset.active {
+  background: color-mix(in srgb, var(--pomp-fg) 9%, var(--pomp-panel-bg));
 }
 
 /* The current item's check in the text colour, not the accent: the host maps the accent from the selected document tab's background,
@@ -273,6 +279,8 @@
 
 .picker-hint {
   flex: none;
+  max-width: 75%;
+  overflow-wrap: anywhere;
   color: var(--pomp-muted-fg);
   font-size: 0.88em;
 }

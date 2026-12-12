@@ -1,7 +1,7 @@
 /**
  * pomp plan edits (omp extension module: the `pomp-plan-note` command, `tool_result` and `before_agent_start`).
  *
- * The user edits the agent's todo plan in Work > Progress and the host replaces the engine's plan with `set_todos`. The model names its
+ * The user edits the Workflow in Work > Progress and the host replaces the engine's plan with `set_todos`. The model names its
  * tasks by their text and remembers the plan it wrote, so without a word it takes a changed or missing task for a fault and writes its
  * old plan back. The host therefore sends each edit here in words; the note reaches the main agent with its next tool result while it
  * works, or before its next run when it is idle, and is then dropped.
@@ -18,7 +18,7 @@ const pending = new Map<string, string[]>();
 
 /** The note the model gets for the edits made since it last heard of one (exported for tests). */
 export function planNoteText(changes: readonly string[]): string {
-	return `## POMP: the user edited your work plan\n${changes.map(change => `- ${change}`).join("\n")}\n` +
+	return `## POMP: the user edited the Workflow in Work > Progress\n${changes.map(change => `- ${change}`).join("\n")}\n` +
 		"The plan as it is now is the user's: do not restore, re-create or re-add what was changed or removed. Check it with the todo tool (view) and continue from it.";
 }
 
@@ -48,7 +48,7 @@ export default function planEdits(pi: ExtensionAPI): void {
 	if (!isPompHost()) return;
 
 	pi.registerCommand(PLAN_NOTE_COMMAND, {
-		description: "POMP: the user's edit of the work plan, told to the model (invoked by the VS host)",
+		description: "POMP: tell the model about a user edit to the Workflow (invoked by the VS host)",
 		handler: async (args, ctx) => {
 			try { addPlanNote(args, ctx.sessionManager?.getSessionId()); } catch { /* a malformed note is dropped */ }
 		},

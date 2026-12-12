@@ -26,7 +26,6 @@ interface AccountsSectionProps {
   cmd: SetupCommands;
   /** Whether the provider list (which says who is signed in) is loading, ready or failed. */
   state: ListState;
-  providersError?: string;
   /** A usage request is running (the host's flag, or this page's command waiting for its answer). */
   usageBusy: boolean;
   /** The answer to the page's own `listUsage` was an error. */
@@ -34,7 +33,6 @@ interface AccountsSectionProps {
   locale: string;
   inert: boolean;
   onRefreshUsage: () => void;
-  onRetryProviders: () => void;
 }
 
 interface Account {
@@ -44,6 +42,7 @@ interface Account {
   kind: AccountKind;
   /** Signed in as far as the provider list knows: a row that only has usage numbers has nothing to sign out of. */
   authenticated: boolean;
+  reauth?: boolean;
   reports: UsageReport[];
 }
 
@@ -174,6 +173,7 @@ function AccountItem({ account, cmd, disabled, current, modelId, loading, now, l
           </span>
           {!open && top && <LimitSummary limit={top.limit} observedAt={top.report.fetchedAt} now={now} locale={locale} testId={`account-summary-${account.id}`} />}
           {!open && account.reports.length === 0 && loading && <span className="acct-summary usage-row unknown" role="status"><span className="acct-summary-name">{t('setup.usage.loading')}</span></span>}
+          {account.reauth && !loading && <span className="acct-summary usage-row unknown" role="status"><span className="acct-summary-name">{t('meter.quotaReauth')}</span></span>}
         </button>
         {account.authenticated && <AccountLogout account={account} cmd={cmd} disabled={disabled} />}
       </div>
@@ -193,7 +193,7 @@ function AccountItem({ account, cmd, disabled, current, modelId, loading, now, l
   );
 }
 
-export function AccountsSection({ setup, cmd, state, providersError, usageBusy, usageError, locale, inert, onRefreshUsage, onRetryProviders }: AccountsSectionProps) {
+export function AccountsSection({ setup, cmd, state, usageBusy, usageError, locale, inert, onRefreshUsage }: AccountsSectionProps) {
   const t = useT();
   const titleId = useId();
   const usage = setup.usage;
@@ -211,7 +211,9 @@ export function AccountsSection({ setup, cmd, state, providersError, usageBusy, 
       .filter((provider) => provider.authenticated)
       .map((provider) => {
         const apiKey = provider.kind === 'apiKey';
-        return { id: provider.id, name: providerLabel(provider.id, provider.name), kind: apiKey ? 'apiKey' as const : 'subscription' as const, authenticated: !(apiKey && savedKeys.has(provider.id)), reports: reports.filter((report) => report.provider === provider.id) };
+        return { id: provider.id, name: providerLabel(provider.id, provider.name), kind: apiKey ? 'apiKey' as const : 'subscription' as const,
+          authenticated: !(apiKey && savedKeys.has(provider.id)), reauth: usage?.reauthProviders?.includes(provider.id),
+          reports: reports.filter((report) => report.provider === provider.id) };
       });
     for (const report of reports) {
       if (!list.some((account) => account.id === report.provider)) {
@@ -232,24 +234,13 @@ export function AccountsSection({ setup, cmd, state, providersError, usageBusy, 
   const usageFailure = usage?.error ?? usageError;
 
   return (
-    <ViewSection sectionKey="setup-accounts" className="setup-section acct-section" headingId={titleId} aria-labelledby={titleId} data-testid="setup-accounts" title={t('setup.accounts.title')} status={accounts.length}
+    <ViewSection sectionKey="setup-accounts" className="setup-section acct-section" headingId={titleId} aria-labelledby={titleId} data-testid="setup-accounts" title={t('setup.accounts.title')} status={state === 'ready' ? accounts.length : undefined}
       bodyClassName="ui-flush" actions={<SectionRefresh testId="usage-refresh" label={t('setup.usage.refresh')} disabled={inert} busy={usageBusy} onClick={onRefreshUsage} />}>
 
       {state === 'loading' && (
         <div className="setup-loading acct-inset" role="status" data-testid="accounts-loading">
           <span className="spinner" aria-hidden="true" />
           <span className="setup-running-text">{t('setup.accounts.loading')}</span>
-        </div>
-      )}
-
-      {state === 'error' && (
-        <div className="setup-stack acct-inset" data-testid="accounts-error">
-          <Note tone="error" text={t('setup.accounts.failed')} detail={providersError} />
-          <div className="setup-actions">
-            <button type="button" className="btn subtle" data-testid="providers-retry" disabled={inert} onClick={onRetryProviders}>
-              {t('setup.retry')}
-            </button>
-          </div>
         </div>
       )}
 

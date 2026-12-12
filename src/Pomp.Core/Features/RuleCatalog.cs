@@ -44,10 +44,10 @@ namespace Pomp.Features
                     var folder = DirectoryFor(scope);
                     try
                     {
-                        CheckpointStore.CheckDirectPath(folder);
+                        ProjectData.CheckDirectPath(folder);
                         if (!Directory.Exists(folder)) continue;
                         var switchFolder = Path.Combine(folder, ".disabled");
-                        CheckpointStore.CheckDirectPath(switchFolder);
+                        ProjectData.CheckDirectPath(switchFolder);
                         if (File.Exists(switchFolder)) throw new IOException(InvalidSwitchFolder());
                         var hasSwitchFolder = Directory.Exists(switchFolder);
                         var files = FilesIn(folder);
@@ -55,7 +55,7 @@ namespace Pomp.Features
                         {
                             try
                             {
-                                CheckpointStore.CheckDirectPath(file);
+                                ProjectData.CheckDirectPath(file);
                                 var name = Path.GetFileNameWithoutExtension(file);
                                 if (name.Length == 0) { Diagnostic(Path.GetFileName(file) + ": " + PompLanguage.Pick("이름이 없는 파일은 표시하지 않아요.", "A file without a name is not shown.")); continue; }
                                 var probe = ToolResourceFiles.Examine(file, MaxBytes);
@@ -324,7 +324,7 @@ namespace Pomp.Features
         private static string InvalidSwitchFolder() => PompLanguage.Pick("규칙 스위치 폴더 경로에 파일이 있어요.", "The rule switches directory is a file.");
         private static bool HasOffMarker(string marker)
         {
-            CheckpointStore.CheckDirectPath(marker);
+            ProjectData.CheckDirectPath(marker);
             if (File.Exists(Path.GetDirectoryName(marker))) throw new IOException(InvalidSwitchFolder());
             if (Directory.Exists(marker)) throw new IOException(PompLanguage.Pick("규칙 스위치 경로에 폴더가 있어요.", "The rule switch path is a directory."));
             return File.Exists(marker);
@@ -342,7 +342,7 @@ namespace Pomp.Features
                 using var pin = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
                 if (string.IsNullOrEmpty(expectedHash) || !string.Equals(ToolResourceFiles.HashOpen(pin, ToolResourceFiles.MaxHashBytes), expectedHash, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException(Changed());
-                CheckpointStore.CheckDirectPath(file);
+                ProjectData.CheckDirectPath(file);
                 var marker = OffMarker(file);
                 var currentlyEnabled = !HasOffMarker(marker);
                 if (currentlyEnabled == enabled) return;
@@ -386,7 +386,7 @@ namespace Pomp.Features
             lock (ToolResourceFiles.Gate)
             {
                 var folder = DirectoryFor(scope);
-                CheckpointStore.CheckDirectPath(folder);
+                ProjectData.CheckDirectPath(folder);
                 var file = Path.Combine(folder, name + ".mdc");
                 ToolResourceFiles.WriteNew(file, bytes);
                 return file;

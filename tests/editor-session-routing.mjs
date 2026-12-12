@@ -71,7 +71,27 @@ try {
       // The editor sent a separate request. The IME must still own the same preedit range, not just show the old text.
       await ime.send('Input.imeSetComposition', { text: '한', selectionStart: 1, selectionEnd: 1 });
       assert.deepEqual(await page.$eval(input, el => [el === document.activeElement, el.value]), [true, 'draft: 한']);
-      await ime.send('Input.insertText', { text: '한' }); await ime.detach();
+      await ime.send('Input.insertText', { text: '한' });
+      const switchAway = async () => {
+        const other = await browser.newPage(); await other.bringToFront();
+        await page.waitForFunction(() => !document.hasFocus(), { polling: 20, timeout: 3000 });
+        await page.bringToFront(); await page.waitForFunction(() => document.hasFocus());
+        await other.close();
+      };
+      const transitions = () => page.evaluate(() => window.editorFixture.sent.filter(m => m.type === 'ui/composerIme').map(m => m.payload.action));
+      await switchAway();
+      assert.deepEqual((await transitions()).slice(-2), ['hangul', 'resume']);
+      await ime.send('Input.imeSetComposition', { text: '글', selectionStart: 1, selectionEnd: 1 });
+      await switchAway();
+      assert.equal((await transitions()).filter(action => action === 'resume').length, 2, 'one IME restore per application return, even with preedit active');
+      assert.deepEqual(await page.$eval(input, el => [el === document.activeElement, el.value]), [true, 'draft: 한글']);
+      await ime.send('Input.insertText', { text: ' ' }); await page.keyboard.type('a');
+      assert.equal((await transitions()).at(-1), 'latin');
+      await switchAway(); await page.keyboard.type('b');
+      assert.equal(await page.$eval(input, el => el.value), 'draft: 한글 ab');
+      await page.keyboard.press('Tab'); await page.focus(input);
+      assert.equal((await transitions()).at(-1), 'sample', 'ordinary field navigation must not restore a previous mode');
+      await ime.detach();
     }
     // A late post from the old session must neither queue behind the new request nor reselect the old tab.
     await page.evaluate(() => {

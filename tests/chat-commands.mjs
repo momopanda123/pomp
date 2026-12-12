@@ -54,9 +54,13 @@ try {
     // Keyboard completion is not execution. Mouse choosing from /help is not execution either.
     await fill('/hel'); await page.keyboard.press('Tab'); assert.equal(await draft(), '/help ');
     await page.keyboard.press('Enter'); await visible(id('slash-popup'));
+    const names = await page.$$eval(`${id('slash-popup')} [role="option"] strong`, nodes => nodes.map(n => n.innerText));
+    assert.ok(names.includes('/thinking') && !names.includes('/effort'));
     await click(`${id('slash-popup')} ::-p-text(/sessions)`);
     assert.equal(await draft(), '/sessions '); assert.equal(await page.$(id('sessions-panel')), null);
-    await page.keyboard.press('Enter'); await visible(`${id('session-list')} li`); await page.keyboard.press('Escape');
+    await page.keyboard.press('Enter'); await visible(`${id('session-list')} li`);
+    assert.equal(await page.$$eval('#page-chat button[aria-label="New conversation" i]', buttons => buttons.length), 1);
+    await page.keyboard.press('Escape');
     await command('/rename Slash fixture', true); await shown(id('session-name'), 'Slash fixture');
     for (const text of ['/compact retain tests', '/pomp-compact retain docs']) {
       const n = (await frames('session/history')).filter(f => f.action === 'compact').length;
@@ -96,6 +100,29 @@ try {
     await click(id('login-cancel')); assert.equal((await frames('chat/send')).length, 0);
   });
 
+  await test('healthy connection is read-only; only failure offers recovery', async () => {
+    const dot = id('connection-dot');
+    await click(dot);
+    await emit('bridge/state', { state: 'reconnecting' }); await click(dot);
+    await emit('bridge/state', { state: 'failed', reason: 'workspaceTrustRequired' }); await click(dot);
+    assert.deepEqual(await frames('bridge/restart'), []);
+    await emit('bridge/state', { state: 'failed' });
+    await click(`button${dot}`);
+    assert.equal((await frames('bridge/restart')).length, 1);
+  });
+
+  await test('restore-all only appears for several hidden composer controls', async () => {
+    const open = async () => {
+      await page.click(id('mention'), { button: 'right' });
+      await visible(id('composer-control-live'));
+    };
+    await open(); await click(id('composer-control-live'));
+    await open(); assert.equal(await page.$(id('composer-control-show-all')), null);
+    await click(id('composer-control-bookmarks'));
+    await open(); await click(id('composer-control-show-all'));
+    await visible(id('live-follow')); await visible(id('live-bookmarks'));
+  });
+
   await test('selectors and computer consent', async () => {
     await command('/model'); await click(`${id('model-popover')} [title="openai-codex/gpt-6-luna"]`);
     await shown(`${id('pickers-composer')} ${id('model-chip')}`, 'Luna'); assert.equal((await frames('setup/command')).findLast(m => m.action === 'setModel').modelId, 'gpt-6-luna');
@@ -111,6 +138,33 @@ try {
     await command('/computer'); await visible(`${id('computer-toggle')}[aria-pressed="false"]`);
     assert.deepEqual((await frames('computer/set')).map(f => f.desktop), [true, false]);
     assert.equal((await frames('chat/send')).length, 0);
+  });
+
+  await test('tools only configures goal tools; chat confirms the goal and budget', async () => {
+    await fill('Keep this draft');
+    await click(id('tab-tools')); await click(id('tools-tab-conversation'));
+    await visible(`${id('tool-request_goal_run')}:enabled`);
+    assert.equal(await page.$$eval('#tools-conversation button', buttons => buttons.some(b => b.innerText.trim() === 'Goal run')), false);
+    await click(`${id('tool-goal')}:enabled`); await click(`${id('tools-apply')}:enabled`);
+    await visible(`${id('tool-goal')}[aria-checked="false"]:enabled`);
+    const active = (await frames('tools/command')).findLast(f => f.action === 'set').active;
+    assert.ok(!active.includes('goal') && active.includes('request_goal_run'));
+    await click(id('tab-chat'));
+    assert.equal(await draft(), 'Keep this draft');
+    assert.equal(await page.$(id('goal-text')), null);
+    await command('/goal Audit the build', true);
+    await visible(id('goal-text'));
+    await click(id('tab-tools')); await visible(id('tool-goal')); await click(id('tab-chat'));
+    assert.equal(await page.$eval(id('goal-text'), el => el.value), 'Audit the build');
+    await page.focus(id('goal-text')); await page.keyboard.down('Control'); await page.keyboard.press('A'); await page.keyboard.up('Control'); await page.keyboard.press('Backspace');
+    await click(`${id('goal-start')}:enabled`); await visible(id('goal-error'));
+    assert.deepEqual(await frames('workspace/goal'), []);
+    await page.type(id('goal-text'), 'Check the build'); await page.type(id('goal-budget'), '12000');
+    await click(`${id('goal-start')}:enabled`);
+    const requests = await frames('workspace/goal');
+    assert.equal(requests.length, 1); assert.equal(requests[0].action, 'start');
+    assert.equal(requests[0].text, 'Check the build'); assert.equal(requests[0].tokenBudget, 12000);
+    assert.deepEqual(await frames('chat/send'), []);
   });
 
   await test('goal confirmation and side questions', async () => {
@@ -203,6 +257,24 @@ try {
     assert.equal((await draft()).trim(), '/skill:vs-project');
   });
 
+  await test('request scope survives a conversation history preview', async () => {
+    const original = await page.$eval('.partner-tab.active', el => el.dataset.sessionId);
+    await command('/new');
+    await page.waitForFunction(before => { const current = document.querySelector('.partner-tab.active')?.dataset.sessionId; return current && current !== before; }, {}, original);
+    const project = { path: 'src/App.csproj', fullPath: 'C:\\workspace\\src\\App.csproj', kind: 'project' };
+    await emit('composer/prefill', { requestFiles: [project], text: 'Review this project.', send: false });
+    await visible(id('request-file'));
+    assert.equal(await draft(), 'Review this project.');
+    await click(`${id('send')}:enabled`);
+    await shown(id('user-request-files'), 'Project');
+    await click(id('session-quick'));
+    await click(`.session-list li.current ${id('session-row-menu')}:enabled`);
+    await click(id('session-preview'));
+    await shown(id('history-request-files'), 'Project');
+    await click(id('history-request-files-toggle'));
+    await shown(`${id('history-request-files')} [data-attachment-menu]`, project.fullPath);
+  });
+
   await test('guarded catalog and whole-file draft routing', async () => {
     await emit('commands/state', { commands: [{ name: 'pomp-plan', source: 'extension' }, { name: 'skill:demo', source: 'skill' }] });
     for (const cmd of ['/plan', '/pomp-plan']) await warning(cmd, 'Usage: /plan');
@@ -211,9 +283,14 @@ try {
     await warning('/demo go', '/demo is not available'); await warning('/map go', '/map is not available');
     await emit('composer/prefill', { requestFiles: [{ path: 'sample.cs', fullPath: 'C:\\workspace\\sample.cs' }] });
     await visible(id('request-file'));
-    for (const cmd of ['/context', '/steer /context', '/agent architect /context', '/btw What changed?', '/goal Verify files']) await warning(cmd, 'Clear the file scope');
+    for (const cmd of ['/context', '/steer /context', '/agent architect /context', '/btw What changed?', '/goal Verify files']) await warning(cmd, 'Clear the request scope');
     await command('/work'); await visible('#page-work:not([hidden])'); await click(id('tab-chat')); await visible(id('request-file'));
-    assert.equal((await frames('chat/send')).length, 0); await click(id('request-files-clear'));
+    assert.equal((await frames('chat/send')).length, 0);
+    assert.equal(await page.$(id('request-files-clear')), null);
+    await click(id('request-file-remove'));
+    await emit('composer/prefill', { requestFiles: ['a.cs', 'b.cs'].map(path => ({ path, fullPath: `C:\\workspace\\${path}` })) });
+    await click(id('request-files-clear'));
+    await page.waitForSelector(id('request-files'), { hidden: true });
     await emit('commands/state', { commands: [{ name: 'plan', source: 'file' }, { name: 'pomp-plan', source: 'extension' }] });
     await warning('/agent architect /plan', 'recipient’s conversation tab'); assert.equal((await frames('chat/send')).length, 0);
     await command('/plan'); const plan = (await frames('chat/send')).at(-1);

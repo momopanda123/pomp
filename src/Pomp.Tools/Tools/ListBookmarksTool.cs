@@ -28,7 +28,7 @@ namespace Pomp.Tools
                 Name = HostToolNames.ListBookmarks,
                 Label = "List Bookmarks",
                 Description =
-                    "List Visual Studio bookmarks, one per line as `file:line \"name\"`. " +
+                    "List Visual Studio bookmarks, one per line as `file:line` with a quoted name when available. Names, including [POMP], do not prove ownership. " +
                     "Only bookmarks in documents that are currently open in the editor are reported. Read-only.",
                 Parameters = new SchemaBuilder().Build(),
                 LoadMode = EssentialLoadMode,

@@ -8,6 +8,7 @@ import { ViewSection } from './ViewSection';
 import { Icon } from './Icon';
 import { Actions, Badge, Cell, DataTable, IconButton, Pager, Row, usePaged, type BadgeTone } from './ui';
 import { useWorkState } from '../work/store';
+import { isolationNeedsAttention } from '../workAttention';
 import { useRefreshOnShow } from '../useRefreshOnShow';
 import { stateLabel } from '../stateLabels';
 import '../styles/work-tab.css';
@@ -17,7 +18,7 @@ const COLUMNS = 'minmax(0, 1fr) auto auto auto';
 
 /**
  * Results of isolated team members (docs/architecture.md §8.11). Nothing here writes files: Apply asks the host, which shows
- * its approval card and writes after approval with a checkpoint. One request at a time; pushes refresh the list only.
+ * its approval card and writes after approval. One request at a time; pushes refresh the list only.
  */
 export function IsolationResultsPanel({ locale, inert, connected = true }: { locale: string; inert: boolean; connected?: boolean; layout?: WorkLayout }) {
   const items = useWorkState('isolation').filter(item => item.status !== 'applied'); const hidden = useWorkState('isolationHidden');
@@ -58,14 +59,14 @@ export function IsolationResultsPanel({ locale, inert, connected = true }: { loc
   const busy = !!pending || applying;
   const toggle = (id: string) => setOpen(before => { const next = new Set(before); if (next.has(id)) next.delete(id); else next.add(id); return next; });
   return <ViewSection sectionKey="work-isolation" headingLevel="h2" title={t('work.isolation.title')} bodyClassName="ui-flush" inert={inert || undefined}
-    status={items.filter(item => item.status === 'pending' || item.status === 'blocked').length}>
+    status={items.reduce((count, item) => isolationNeedsAttention(item) ? count + 1 : count, 0)}>
     <DataTable columns={COLUMNS} label={t('work.isolation.title')} head={[t('work.isolation.member'), t('ui.col.status'), t('work.lines'), '']}>
       {paged.slice.map(item => {
         const shown = open.has(item.id) || item.status === 'blocked' || item.status === 'failed';
         const added = item.files.reduce((n, file) => n + file.added, 0); const removed = item.files.reduce((n, file) => n + file.removed, 0);
         return <div key={item.id} role="rowgroup" data-testid="isolation-item" data-status={item.status}>
           <Row>
-            <Cell><button type="button" className="review-file-toggle" aria-expanded={shown} onClick={() => toggle(item.id)}>
+            <Cell><button type="button" className="work-row-toggle" aria-expanded={shown} onClick={() => toggle(item.id)}>
               <Icon name={shown ? 'chevronDown' : 'chevron'} size={12} /><strong>{revealControls(item.agent || t('work.isolation.memberFallback'))}</strong>
             </button><span className="ui-sub">{t('work.isolation.fileCount', { count: item.files.length })}{item.createdAt ? ` · ${new Date(item.createdAt).toLocaleString(locale, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : ''}</span></Cell>
             <Cell><Badge tone={tone(item.status)} title={item.status}>{stateLabel(item.status, locale)}</Badge></Cell>

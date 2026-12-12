@@ -23,16 +23,18 @@ import { availableWhileRequired, TabBar, type ShellTab } from './components/TabB
 import { SetupPanel } from './components/SetupPanel';
 import { RemotePanel } from './components/RemotePanel';
 import { AgentsPanel, type AgentsView } from './components/AgentsPanel';
-import { WorkTab, type RequestedWorkView } from './components/work/WorkTab';
+import { WorkTab, type WorkView } from './components/work/WorkTab';
 import { ToolsTab } from './components/tools/ToolsTab';
 import { toolsTarget, type ToolsView } from './toolsViews';
 import { newId } from './format';
 import { useGoalCard } from './goalCard';
+import { ModeContext } from './modeContext';
+import { useReasoningMode } from './reasoningMode';
 import type { ConversationPartner, ConversationPlan } from './conversationProtocol';
 import { RemainingQuotaContext, useEscapeToComposer, useFileDrops, useGlobalErrorLogging, useHostFocusRedirect, useHostPump } from './hooks';
-import { I18nContext, LocaleContext, makeTranslate, type MessageKey } from './i18n';
+import { I18nContext, LocaleContext, makeTranslate } from './i18n';
 import { dialogResponseRejection, MAX_BTW_CHARS, MAX_GOAL_CHARS, permissionResponseRejection, promptRejection, type SendResult } from './limits';
-import { send, type MessageAction, type MessageTarget, type PermissionDecision, type SendTarget, type WorkspaceFile } from './protocol';
+import { requestFilePayload, send, type DraftRequestFile, type MessageAction, type MessageTarget, type PermissionDecision, type SendTarget, type WorkspaceFile } from './protocol';
 import { matchesShortcut, normalizeShortcuts, vsKeyChord } from './shortcuts';
 import { sameRoot } from './knowledge';
 import { KnowledgeProvider } from './knowledgeState';
@@ -43,7 +45,8 @@ import { expectedEngineCommand } from './slashCommands';
 import { btwTurns, defaultTabShown, editorSession, initialState, isBusy, reducer, type AppState, type RequestOutcome, type TurnErrorItem } from './state';
 import { useWorkAttention } from './workAttention';
 import { useTabBadges } from './tabBadges';
-import { effectiveRoles, MainRoleContext, OpenPartnerContext, RolesContext, targetPayload, TeamsContext } from './teamsCache';
+import { createRoster } from './agentRoster';
+import { OpenPartnerContext, RosterContext, targetPayload } from './teamsCache';
 import { rememberPrompt } from './promptHistory';
 import { useStatusReport } from './statusBar';
 import { UndeliveredStatusBanner } from './components/UndeliveredStatusBanner';
@@ -53,15 +56,12 @@ import { Icon } from './components/Icon';
 /** What a permission decision leaves in the transcript. */
 const PERMISSION_OUTCOME: Record<PermissionDecision, RequestOutcome> = { allow: 'allow', deny: 'deny', alwaysAllow: 'always', allowForSession: 'session' };
 const NO_PLANS: ConversationPlan[] = [];
-const NO_ROSTER = [] as const;
-/** The chat's activity chips are named like the views they open. */
-const ACTIVITY_LABELS = { review: 'work.view.review', codeReview: 'work.view.codeReview', workflow: 'work.workflow', history: 'work.history.title' } as const satisfies Record<string, MessageKey>;
 
 export function App() {
   const [state, dispatch] = useReducer(reducer, initialState);
   const inputRef = useRef<ComposerInputElement>(null);
   const [tab, setTab] = useState<ShellTab | 'login'>('chat');
-  const [workView, setWorkView] = useState<RequestedWorkView>('review');
+  const [workView, setWorkView] = useState<WorkView>('progress');
   const [toolsView, setToolsView] = useState<ToolsView>('conversation');
   const [agentsView, setAgentsView] = useState<AgentsView>('roles');
   const [listOpen, setListOpen] = useState(false);
@@ -73,10 +73,6 @@ export function App() {
       if (target instanceof Node && listRef.current?.contains(target)) return;
       // Let the opener's click toggle the list once, including clicks on its SVG.
       if (target instanceof Element && target.closest('[aria-controls="conversation-list"]')) return;
-      // Unlike Escape/Close, an outside press must keep focus on the clicked control. Whatever is focused in the list blurs first, while
-      // it is still mounted: an inline rename saves on blur, and an unmounted input gets no blur event.
-      const active = document.activeElement;
-      if (active instanceof HTMLElement && listRef.current?.contains(active)) active.blur();
       setListOpen(false);
     };
     document.addEventListener('pointerdown', outside, true);
@@ -104,20 +100,11 @@ export function App() {
   const workspaceKey = state.session?.workingDirectory ?? '';
   const plans = state.tabs && sameRoot(state.tabs.root, workspaceKey) ? state.tabs.plans : NO_PLANS;
   const attention = useWorkAttention(state.session, plans);
-  const workCount = attention.review + attention.codeReview + attention.workflow + attention.history;
   const accountAttention = setupRequired || state.setup?.restartRecommended === true || state.setup?.usage?.reports.some(report => report.limits.some(limit => limit.status === 'exhausted')) === true;
   const permission = state.permissions[0]; const dialog = state.dialogs[0];
   const modal = permission !== undefined || dialog !== undefined;
   // The page's shortcuts (Tools > Options > Pomp > Shortcuts), with defaults for an older host.
   const shortcuts = useMemo(() => normalizeShortcuts(state.hello?.shortcuts), [state.hello?.shortcuts]);
-  useEffect(() => {
-    function permissionShortcut(event: KeyboardEvent) {
-      if (!matchesShortcut(event, shortcuts.permissionsView)) return;
-      event.preventDefault(); setToolsView('permissions'); setTab('tools');
-    }
-    window.addEventListener('keydown', permissionShortcut);
-    return () => window.removeEventListener('keydown', permissionShortcut);
-  }, [shortcuts.permissionsView]);
   // Editor ↔ chat focus: keystrokes inside the WebView never reach Visual Studio's key bindings, so the page sends the host-chrome
   // message itself for the same chord the IDE binding uses (Tools > Options > Pomp > Shortcuts).
   useEffect(() => {
@@ -152,9 +139,14 @@ export function App() {
   const sessionId = state.session?.sessionId;
   const goal = useGoalCard(workspaceKey, sessionId ?? '');
   const scopedTabs = state.tabs && sameRoot(state.tabs.root, workspaceKey) && sessionId && state.tabs.sessionId === sessionId && state.tabs.partner.kind !== 'main' ? state.tabs : null;
-  const partnerName = scopedTabs ? (scopedTabs.partner.kind === 'agent'
-    ? roleTitle(effectiveRoles(state.agents?.roles ?? []).find(role => role.name === scopedTabs.partner.id), translate, scopedTabs.partner.id)
-    : scopedTabs.title || state.agents?.teams.find(team => team.id === scopedTabs.partner.id)?.title || scopedTabs.partner.id) : undefined;
+  const agents = useMemo(() => createRoster(state.agents), [state.agents]);
+  const partnerName = useMemo(() => {
+    if (!scopedTabs) return;
+    const { kind, id } = scopedTabs.partner;
+    return kind === 'agent' ? roleTitle(agents.role(id), translate, id)
+      : scopedTabs.title || agents.source?.teams.find(team => team.id === id)?.title || id;
+  }, [agents, scopedTabs, translate]);
+  const selectTarget = useCallback((target?: SendTarget) => dispatch({ type: 'selectTarget', target }), []);
   // Only the display follows the click. Commands, request IDs, live events and draft ownership keep using real host state.
   const roster = state.tabs && sameRoot(state.tabs.root, workspaceKey) ? state.tabs : null;
   const preview = !!activation || !!state.warmReplaySessionId;
@@ -250,7 +242,7 @@ export function App() {
     if (!connected || activeTab !== 'chat') { focused.current = false; return; }
     if (focused.current) return;
     focused.current = true;
-    if (byKeys) return;
+    if (byKeys || goal.card) return;
     const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
     return () => { window.cancelAnimationFrame(frame); focused.current = false; };
   }, [connected, activeTab]);
@@ -264,8 +256,15 @@ export function App() {
 
   /** A message while a reply runs is queued, also a question sent from the code editor. */
   const sending = useRef(false); const queueSubmitting = useRef<string | undefined>(undefined);
-  const sendMessage = useCallback((text: string, attachments: WorkspaceFile[] = [], clearDraft = false, target?: SendTarget | null | 'local', preserveDraftTarget = false, includeEditorContext?: boolean, requestFiles: WorkspaceFile[] = [], editorOwner?: string): SendResult => {
+  const modeLocked = useRef(false);
+  const modes = useReasoningMode(state, dispatch, translate,
+    conversationReady && !busy && !modal && !newSessionPending && !state.pendingMessageAction && !state.tabs?.pendingAction
+      && !state.session?.hasPendingAsyncWork && !state.pendingQueued.some(item => !item.failed) && !state.queue.items.length
+      && !goal.card && !attention.terminal && (!roster || roster.sessionId === sessionId),
+    modeLocked, () => !!pendingSwitch.current || sending.current || !!queueSubmitting.current);
+  const sendMessage = useCallback((text: string, attachments: WorkspaceFile[] = [], clearDraft = false, target?: SendTarget | null | 'local', preserveDraftTarget = false, includeEditorContext?: boolean, requestFiles: DraftRequestFile[] = [], editorOwner?: string, restoreMode?: 'normal' | 'ultra'): SendResult => {
     const current = latest.current;
+    if (modeLocked.current) return { ok: false, reason: 'busy' };
     if (requestFiles.length && !text.trim()) return { ok: false, reason: 'notified' };
     // Check the actual outgoing text, not just the outer command: /agent, /team and /steer unwrap their message first.
     if (requestFiles.length && text.trimStart().startsWith('/')) {
@@ -285,14 +284,15 @@ export function App() {
     if (editorOwner !== undefined && editorOwner !== editorSession(current)) return { ok: false, reason: 'busy' };
     const id = newId();
     const message = { clientMessageId: id, sessionId: current.session?.sessionId, text, ...(expectedCommand ? { expectedCommand } : {}), includeEditorContext: !requestFiles.length && (includeEditorContext ?? current.includeEditorContext),
-      ...(requestFiles.length ? { requestFiles: requestFiles.map(file => ({ path: file.fullPath })) } : {}),
+      ...(restoreMode ? { restoreMode } : {}),
+      ...(requestFiles.length ? { requestFiles: requestFiles.map(requestFilePayload) } : {}),
       ...(attachments.length > 0 ? { attachments: attachments.map(file => ({ path: file.fullPath })) } : {}), ...(target === 'local' ? { main: true as const } : targetPayload(destination)) };
     const rejection = promptRejection(text, { type: 'chat/send', payload: message }, attachments.map(file => file.fullPath));
     if (rejection) return { ok: false, ...rejection };
     if (queued) queueSubmitting.current = id; else sending.current = true;
     if (!send('chat/send', message)) { sending.current = false; queueSubmitting.current = undefined; return { ok: false, reason: 'hostUnavailable' }; }
     dispatch({ type: 'userSend', id, at: Date.now(), text, attachments, requestFiles, clearDraft, target: destination, preserveDraftTarget, queued });
-    rememberPrompt(current.session?.workingDirectory ?? '', text); // every sent prompt, also one an editor command composed
+    rememberPrompt(current.session?.workingDirectory ?? '', text, message.requestFiles); // every sent prompt, also one an editor command composed
     return { ok: true };
   }, []);
   useEffect(() => { if (!busy) sending.current = false; }, [busy]);
@@ -307,7 +307,7 @@ export function App() {
    * `/steer`: while the agent works the text goes to it now (`chat/steer`), else it is an ordinary send. No bubble before the host's
    * `chat/steered`; until then the message is tracked like a queued send, so a refusal or a lost answer gives the text and files back.
    */
-  const steerMessage = useCallback((text: string, attachments: WorkspaceFile[] = [], requestFiles: WorkspaceFile[] = []): SendResult => {
+  const steerMessage = useCallback((text: string, attachments: WorkspaceFile[] = [], requestFiles: DraftRequestFile[] = []): SendResult => {
     const current = latest.current;
     if (requestFiles.length && !text.trim()) return { ok: false, reason: 'notified' };
     // An explicitly chosen one-message recipient must never be redirected to the working agent in this tab.
@@ -315,13 +315,13 @@ export function App() {
     if (current.bridge.state !== 'running') return { ok: false, reason: 'hostUnavailable' };
     if (pendingSwitch.current || current.warmReplaySessionId || current.replaying || current.pendingNewSession !== undefined || current.session?.recoveryStatus === 'restoring' || current.session?.recoveryStatus === 'failed') return { ok: false, reason: 'busy' };
     const message = { clientMessageId: newId(), sessionId: current.session?.sessionId, text, includeEditorContext: !requestFiles.length && current.includeEditorContext,
-      ...(requestFiles.length ? { requestFiles: requestFiles.map(file => ({ path: file.fullPath })) } : {}),
+      ...(requestFiles.length ? { requestFiles: requestFiles.map(requestFilePayload) } : {}),
       ...(attachments.length > 0 ? { attachments: attachments.map(file => ({ path: file.fullPath })) } : {}) };
     const rejection = promptRejection(text, { type: 'chat/send', payload: message }, attachments.map(file => file.fullPath));
     if (rejection) return { ok: false, ...rejection };
     if (!send('chat/steer', message)) return { ok: false, reason: 'hostUnavailable' };
     dispatch({ type: 'userSend', id: message.clientMessageId, at: Date.now(), text, attachments, requestFiles, clearDraft: true, queued: true, preserveDraftTarget: true });
-    rememberPrompt(current.session?.workingDirectory ?? '', text);
+    rememberPrompt(current.session?.workingDirectory ?? '', text, message.requestFiles);
     return { ok: true };
   }, [sendMessage]);
   /** Whether the side panel's topic has an answer on its way (or a question omp has not taken yet). */
@@ -376,7 +376,7 @@ export function App() {
   const dropDialog = useCallback((requestId: string) => dispatch({ type: 'dialogAnswered', requestId, outcome: 'expired', at: Date.now() }), []);
   const canSwitchTab = useCallback(() => {
     const current = latest.current;
-    return !pendingSwitch.current && !current.pendingNewSession && !current.pendingMessageAction && !current.tabActivation
+    return !modeLocked.current && !pendingSwitch.current && !current.pendingNewSession && !current.pendingMessageAction && !current.tabActivation
       && current.bridge.state === 'running' && current.session?.recoveryStatus !== 'restoring';
   }, []);
   const newSession = useCallback((): boolean => {
@@ -404,9 +404,9 @@ export function App() {
     const before = historyScope.current; historyScope.current = { workspaceKey, sessionId };
     if (before.workspaceKey !== workspaceKey || (before.sessionId !== sessionId && !history.pendingId)) setListOpen(false);
   }, [workspaceKey, sessionId, history.pendingId]);
-  const sessionBlocked = !connected || recovering || busy || newSessionPending || modal || state.session?.hasPendingAsyncWork === true || attention.terminal > 0 || state.pendingQueued.some(item => !item.failed);
-  const tabBlocked = !connected || recovering || newSessionPending;
-  const actionSession = conversationReady && !newSessionPending && !state.replaying ? sessionId : undefined;
+  const sessionBlocked = modes.controls.pending || !connected || recovering || busy || newSessionPending || modal || state.session?.hasPendingAsyncWork === true || attention.terminal > 0 || state.pendingQueued.some(item => !item.failed);
+  const tabBlocked = modes.controls.pending || !connected || recovering || newSessionPending;
+  const actionSession = conversationReady && !modes.controls.pending && !newSessionPending && !state.replaying ? sessionId : undefined;
   // Commands stay on the live sending page and never use a tab preview, a restored title, or a partner-name lookup.
   const approvalSource = activeTab === 'chat' && workspaceKey && actionSession && roster?.sessionId === actionSession && !roster.pendingAction ? actionSession : undefined;
   const canPostApproval = useCallback((root: string, source: string, approval: AppState['relayApprovals'][number]) => {
@@ -418,7 +418,6 @@ export function App() {
         : tabs.tabs.some(row => row.sessionId === approval.sessionId && row.partner.kind === approval.target.kind && row.partner.id === approval.target.id))
       && current.relayApprovals.includes(approval);
   }, [canSwitchTab]);
-  const actionPrompt = state.phase === 'running' && state.activePromptId !== state.cancellingPromptId ? state.activePromptId : undefined;
   const continueStopped = useCallback((promptId: string) => {
     if (!actionSession || pendingSwitch.current || sending.current || queueSubmitting.current) return;
     const requestId = newId();
@@ -431,27 +430,24 @@ export function App() {
     dispatch({ type: 'messageActionRequested', requestId });
   }, [actionSession]);
   const bubbleActions = useMemo(() => {
-    const scope = { sessionId: actionSession, activePromptId: actionPrompt, idle: !sessionBlocked };
-    return { ...scope, run(target: MessageTarget, action: MessageAction) {
-      if (!canActOnBubble(scope, target, action) || pendingSwitch.current
-        || (action !== 'cancel' && (sending.current || queueSubmitting.current))
+    const scope = { sessionId: actionSession, idle: !sessionBlocked };
+    return { ...scope, run(target: MessageTarget, action: Exclude<MessageAction, 'cancel'>) {
+      if (!canActOnBubble(scope, target, action) || pendingSwitch.current || sending.current || queueSubmitting.current
         || !latest.current.items.some(item => (item.kind === 'user' || item.kind === 'assistant') && item.actionTarget === target)) return;
       // Take the same synchronous lock as Send/New/Tab before posting; only host events change the transcript.
       const requestId = newId();
       pendingSwitch.current = { id: requestId };
-      if (!send('chat/messageAction', { requestId, action, sessionId: target.sessionId, role: target.role, bubbleId: target.bubbleId,
-        ...(action === 'cancel' ? { promptId: target.promptId } : { entryId: target.entryId }) })) {
+      if (!send('chat/messageAction', { requestId, action, sessionId: target.sessionId, role: target.role, bubbleId: target.bubbleId, entryId: target.entryId })) {
         pendingSwitch.current = undefined;
         dispatch({ type: 'localNotice', level: 'error', message: makeTranslate(latest.current.locale)('error.hostUnavailable') });
         return;
       }
-      dispatch({ type: 'messageActionRequested', requestId, cancelPromptId: action === 'cancel' ? target.promptId : undefined });
+      dispatch({ type: 'messageActionRequested', requestId });
     } };
-  }, [actionSession, actionPrompt, sessionBlocked]);
+  }, [actionSession, sessionBlocked]);
   const openList = () => { if (!preview) { setTab('chat'); setListOpen(true); history.command('refresh'); } };
   const closeList = () => { setListOpen(false); window.requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('[data-testid="session-quick"]')?.focus()); };
-  const openWork = (view?: RequestedWorkView) => { setWorkView(view ?? workView); setTab('work'); };
-  const openRuns = () => { setAgentsView('running'); setTab('agents'); };
+  const openWork = (view?: WorkView) => { if (view) setWorkView(view); setTab('work'); };
   /** A Tools view id (a chip, an id older builds used, or `hooks`) opens where it lives now: a Tools chip, or the Work tab's Automation view for the project hooks. Other ids are ignored. */
   const openTools = (view: string) => {
     const target = toolsTarget(view);
@@ -461,13 +457,6 @@ export function App() {
   };
   /** An automation run's conversation (a background tab): switched to like a history entry, then Chat shows it. */
   const openConversation = (id: string) => { if (switchSession(newId(), workspaceKey, id)) { setTab('chat'); setListOpen(false); } };
-  const workRequest = state.workRequest;
-  useEffect(() => {
-    if (!workRequest || modal) return;
-    if (['review', 'progress', 'plan', 'workflow', 'codeReview', 'automation', 'terminal', 'history'].includes(workRequest.view)) openWork(workRequest.view as RequestedWorkView);
-    else if (workRequest.view === 'background') openRuns();
-    else openTools(workRequest.view);
-  }, [workRequest?.seq]);
   // The editor's "Add to Knowledge ▸ New": Tools › Knowledge opens its new-knowledge form with the lines (a draft for another workspace is not ours).
   const draftSeq = state.knowledgeDraft?.seq;
   useEffect(() => {
@@ -475,11 +464,6 @@ export function App() {
     if (!draft || (workspaceKey && !sameRoot(draft.payload.root, workspaceKey))) return;
     setToolsView('knowledge'); setTab('tools');
   }, [draftSeq]);
-  /** A started workflow (Work or Tools) sends its task to the current conversation and opens Chat. */
-  const continueWork = (task?: string) => {
-    const instruction = state.locale.startsWith('ko') ? '현재 작업 계획을 확인하고 미완료 단계부터 이어서 진행해 주세요. 기존 변경과 검증 결과를 먼저 확인하고, 완료하지 않은 작업을 완료했다고 보고하지 마세요.' : 'Review the current work plan and continue from the unfinished step. Check existing changes and verification evidence first; do not report unverified work as complete.';
-    const result = sendMessage(task ? instruction + '\n\n' + task : instruction, [], false, 'local'); if (result.ok) setTab('chat');
-  };
   /** Puts the text into the chat input (not sent) and shows Chat. */
   const insertIntoChat = (text: string) => { setTab('chat'); setListOpen(false); setInsertText(previous => ({ text, seq: (previous?.seq ?? 0) + 1 })); };
   const head = state.editorPrefills[0];
@@ -532,9 +516,11 @@ export function App() {
       case 'goal':
         if (!args) return refuseCommand(translate('slash.syntax', { reason: translate('goal.empty'), usage: translate('slash.args.goal') }));
         if (args.length > MAX_GOAL_CHARS) return refuseCommand(translate('slash.goalTooLong'));
+        if (state.session?.mode?.mode === 'persistent') return refuseCommand(translate('mode.goal'));
         if (scopedTabs) return refuseCommand(translate('composer.goalPartnerTab'));
+        if (state.composer.requestFiles?.length) return refuseCommand(translate('composer.filesCommand'));
         if (goal.card) return refuseCommand(translate('slash.goalPending'));
-        if (!actionSession || !workspaceKey) return { ok: false, reason: 'busy' };
+        if (!actionSession || !workspaceKey || modal) return refuseCommand(translate('slash.busy'));
         goal.open(args); return { ok: true };
       case 'btw': return openBtw(args);
     }
@@ -551,15 +537,15 @@ export function App() {
         ? <GoalCard key={goal.card.key} card={goal.card} root={workspaceKey} sessionId={sessionId ?? ''} busy={busy || newSessionPending} onClose={goal.close} />
         : null;
 
-  return <RemainingQuotaContext value={state.hello?.showRemainingQuota === true}>
-    <LocaleContext value={state.locale}><I18nContext value={translate}><KnowledgeProvider root={workspaceKey} sessionId={sessionId} connected={connected}><TeamsContext value={state.agents?.teams ?? NO_ROSTER}><RolesContext value={state.agents?.roles ?? NO_ROSTER}><MainRoleContext value={state.agents?.main}><OpenPartnerContext value={openPartner}><div className="app">
+  return <ModeContext value={modes.controls}><RemainingQuotaContext value={state.hello?.showRemainingQuota === true}>
+    <LocaleContext value={state.locale}><I18nContext value={translate}><KnowledgeProvider root={workspaceKey} sessionId={sessionId} connected={connected}><RosterContext value={agents}><OpenPartnerContext value={openPartner}><div className="app">
     <TabBar active={activeTab} onChange={changeTab} bridge={state.bridge} required={setupRequired} badges={tabBadges} accountAttention={accountAttention} inert={false} engine={state.engine} />
     <main className="main">
       <section id="page-chat" className="tab-page chat-page" role="tabpanel" aria-labelledby="tab-chat" hidden={activeTab !== 'chat'} inert={activeTab !== 'chat' || undefined}>
         <SessionHeader sessionId={shownId} name={preview ? snapshot?.title : sessionName} title={preview ? sessionLabel(translate, shownId, snapshot?.title || previewRow?.title) : sessionTitle} history={history} disabled={!actionSession} newDisabled={tabBlocked} onNew={newSession} listOpen={listOpen} onToggleList={() => { if (listOpen) closeList(); else openList(); }}>
-          <PartnerPicker key={workspaceKey} tabs={roster} agents={state.agents} replies={state.conversationReplies} sessionId={sessionId} disabled={!connected || (recovering && !activation) || (navigationPending && !activation)} activating={activation?.desired} replaySessionId={state.warmReplaySessionId} busy={busy || state.session?.hasPendingAsyncWork === true} lockedTitle={newSessionPending ? translate('partner.locked') : undefined} openRef={openPartnerTab} shortcuts={shortcuts} input={inputRef} onSwitch={switchTab} onRefreshRoster={() => { if (connected) send('agents/command', { requestId: newId(), action: 'refresh' }); }} />
+          <PartnerPicker key={workspaceKey} tabs={roster} replies={state.conversationReplies} sessionId={sessionId} disabled={!connected || (recovering && !activation) || (navigationPending && !activation)} activating={activation?.desired} replaySessionId={state.warmReplaySessionId} busy={busy || state.session?.hasPendingAsyncWork === true} lockedTitle={newSessionPending ? translate('partner.locked') : undefined} openRef={openPartnerTab} shortcuts={shortcuts} input={inputRef} onSwitch={switchTab} onRefreshRoster={() => { if (connected) send('agents/command', { requestId: newId(), action: 'refresh' }); }} />
         </SessionHeader>
-        <div className="conversation-list-anchor">{listOpen && <div ref={listRef} id="conversation-list" className="conversation-list"><SessionHistory locale={state.locale} sessionId={sessionId} sessionName={sessionName} sessionTitle={sessionTitle} partner={scopedTabs?.partner ?? { kind: 'main' }} history={history} renameDisabled={!actionSession} disabled={sessionBlocked} newDisabled={tabBlocked} switchDisabled={tabBlocked} onNew={newSession} onOpened={closeList} onClose={closeList} /></div>}</div>
+        <div className="conversation-list-anchor">{listOpen && <div ref={listRef} id="conversation-list" className="conversation-list"><SessionHistory locale={state.locale} sessionId={sessionId} sessionTitle={sessionTitle} partner={scopedTabs?.partner ?? { kind: 'main' }} history={history} disabled={sessionBlocked} switchDisabled={tabBlocked} onClose={closeList} /></div>}</div>
         <ConnectionBanner bridge={state.bridge} onRestart={() => send('bridge/restart', {})} onOpenLog={() => send('log/open', {})} /><EngineNotice engine={state.engine} /><UndeliveredStatusBanner />
         {!preview && (recovering || recoveryFailed) && <div className={recoveryFailed ? 'banner error' : 'banner warning'} role="status" data-testid="session-recovery">
           {recoveryFailed ? <Icon name="error" size={14} /> : <span className="spinner" aria-hidden="true" />}
@@ -580,12 +566,17 @@ export function App() {
             request={preview ? null : requestCard} findEnabled={activeTab === 'chat' && !preview} shortcuts={shortcuts} />
         </BubbleActionsContext.Provider>
         {approvalSource && roster && <RelayApprovals approvals={state.relayApprovals} root={workspaceKey} sourceSessionId={approvalSource} tabs={roster} canPost={canPostApproval} />}
-        {!preview && (planOpen > 0 || workCount > 0 || attention.hooks > 0) && <div className="activity-chips" data-testid="activity-chips">
-          {planOpen > 0 && <button className="activity-chip" type="button" data-testid="activity-plan" onClick={() => openWork('progress')}>{translate('work.view.progress')} {completed}/{planTotal}</button>}
-          {(['review', 'codeReview', 'workflow', 'history'] as const).filter(view => attention[view] > 0).map(view => <button className="activity-chip" type="button" key={view} data-testid={`activity-${view}`} onClick={() => openWork(view)}>{translate(ACTIVITY_LABELS[view])} {attention[view]}</button>)}
+        {!preview && (planOpen > 0 || attention.isolation > 0 || attention.codeReview > 0 || attention.hooks > 0) && <div className="activity-chips" data-testid="activity-chips">
+          {(planOpen > 0 || attention.isolation > 0) && <button className="activity-chip" type="button" data-testid="activity-progress" onClick={() => openWork('progress')}>
+            {planOpen > 0 && `${translate('work.view.progress')} ${completed}/${planTotal}`}
+            {planOpen > 0 && attention.isolation > 0 && ' · '}
+            {attention.isolation > 0 && `${translate('work.isolation.title')} ${attention.isolation}`}
+          </button>}
+          {attention.codeReview > 0 && <button className="activity-chip" type="button" data-testid="activity-codeReview" onClick={() => openWork('codeReview')}>{translate('work.view.codeReview')} {attention.codeReview}</button>}
           {attention.hooks > 0 && <button className="activity-chip" type="button" data-testid="activity-hooks" onClick={() => openTools('hooks')}>{translate('work.view.automation')} {attention.hooks}</button>}
         </div>}
         {!preview && state.btw && <BtwPanel panel={state.btw} name={partnerName ?? 'POMP'} connected={conversationReady && !newSessionPending} onAsk={askBtw} onClose={closeBtw} />}
+        {!preview && modes.panel}
         {!preview && <LiveAgentProgress disabled={!conversationReady || newSessionPending || state.replaying} sessionId={sessionId} promptId={state.activePromptId} items={state.items} />}
         {!preview && <ChatQueue state={state.queue} replies={state.conversationReplies} sessionId={sessionId} disabled={!conversationReady || newSessionPending || modal} pendingSends={state.pendingQueued} onRecover={item => { dispatch({ type: 'recoverQueueSend', id: item.clientMessageId }); inputRef.current?.focus(); }} />}
         <Composer locale={state.locale} workspaceKey={workspaceKey} sessionId={sessionId} model={state.session?.model} session={state.session} setup={state.setup} setupReplies={state.setupReplies} onManageAccounts={() => changeTab('accounts')} inputRef={inputRef} connected={conversationReady && !preview} busy={busy}
@@ -593,17 +584,17 @@ export function App() {
           active={activeTab === 'chat' && !preview} switchingDraft={switchingDraft} composerTab={state.composerTab}
           queueBlocked={state.phase === 'sending' || state.pendingQueued.some(item => !item.failed)} requestPending={modal || state.replaying || activeTab !== 'chat' || preview} newSessionPending={newSessionPending} draft={state.composer} dispatch={dispatch} includeEditorContext={state.includeEditorContext} onIncludeEditorContextChange={value => dispatch({ type: 'setIncludeEditorContext', value })} onSend={sendMessage} onSteer={steerMessage} onStop={() => { if (!pendingSwitch.current && sessionId) send('chat/stop', { sessionId }); }}
           questionsEnabled={state.hello?.questionsEnabled}
-          commands={state.commands.commands} commandsHidden={state.commands.hidden} onCommand={handleCommand} skillsOff={goal.skillsOff} prefill={prefill} insertSkill={insertSkill} insertText={insertText} basketRequest={basketRequest} basketTokens={state.basketTokens} agents={state.agents} shortcuts={shortcuts}
-          composerPredictions={state.hello?.composerPredictions === true} wordCompletion={state.hello?.wordCompletion !== false} transcript={state.items} approvalMode={state.hello?.approvalMode} permissionModeReply={state.permissionModeReply} editorFollow={state.editorFollow} computer={state.computer} computerReply={state.computerReply} dictation={state.dictation} dictationReply={state.dictationReply} selectedTarget={state.selectedTarget} onSelectTarget={target => dispatch({ type: 'selectTarget', target })} partnerName={partnerName} partner={scopedTabs?.partner} onOpenPartner={openPartner} />
+          commands={state.commands.commands} commandsHidden={state.commands.hidden} onCommand={handleCommand} skillsOff={goal.skillsOff} prefill={prefill} insertSkill={insertSkill} insertText={insertText} basketRequest={basketRequest} basketTokens={state.basketTokens} shortcuts={shortcuts}
+          composerPredictions={state.hello?.composerPredictions === true} wordCompletion={state.hello?.wordCompletion !== false} transcript={state.items} approvalMode={state.hello?.approvalMode} permissionModeReply={state.permissionModeReply} editorFollow={state.editorFollow} computer={state.computer} computerReply={state.computerReply} dictation={state.dictation} dictationReply={state.dictationReply} selectedTarget={state.selectedTarget} onSelectTarget={selectTarget} partner={scopedTabs?.partner} onOpenPartner={openPartner} />
       </section>
       <section id="page-work" className="tab-page work-page" role="tabpanel" aria-labelledby="tab-work" hidden={activeTab !== 'work'} inert={activeTab !== 'work' || preview || undefined}>
-        <WorkTab locale={state.locale} plans={plans} workspaceKey={workspaceKey} sessionId={sessionId} connected={conversationReady} busy={busy} newSessionPending={newSessionPending} inert={activeTab !== 'work' || preview} attention={attention} requestedView={workView} onViewChange={setWorkView} onContinue={continueWork} onSolve={text => {
+        <WorkTab locale={state.locale} plans={plans} workspaceKey={workspaceKey} sessionId={sessionId} connected={conversationReady} busy={busy} newSessionPending={newSessionPending} inert={activeTab !== 'work' || preview} attention={attention} requestedView={workView} onViewChange={setWorkView} onSolve={text => {
           const result = sendMessage(text, [], false, undefined, true, false); if (result.ok) setTab('chat');
           return result;
-        }} onOpenWorkflows={() => openTools('workflows')} agents={state.agents} onShowPermissions={() => openTools('permissions')} onOpenConversation={openConversation} />
+        }} onOpenConversation={openConversation} />
       </section>
       <section id="page-agents" className="tab-page agents-page" role="tabpanel" aria-labelledby="tab-agents" hidden={activeTab !== 'agents'} inert={activeTab !== 'agents' || preview || undefined}>
-        <AgentsPanel agents={state.agents} replies={state.agentsReplies} setup={state.setup} setupReplies={state.setupReplies} cmd={setupCmd} connected={connected} inert={activeTab !== 'agents' || preview} sessionId={sessionId} view={agentsView} onViewChange={setAgentsView} onSelectTarget={openPartner} workspaceKey={workspaceKey} busy={busy} />
+        <AgentsPanel replies={state.agentsReplies} setup={state.setup} setupReplies={state.setupReplies} cmd={setupCmd} connected={connected} inert={activeTab !== 'agents' || preview} sessionId={sessionId} view={agentsView} onViewChange={setAgentsView} onSelectTarget={openPartner} workspaceKey={workspaceKey} busy={busy} />
       </section>
       <section id="page-tools" className="tab-page" role="tabpanel" aria-labelledby="tab-tools" hidden={activeTab !== 'tools'} inert={activeTab !== 'tools' || preview || undefined}>
         <ToolsTab active={activeTab === 'tools' && !preview} locale={state.locale} workspaceKey={workspaceKey} sessionId={sessionId} connected={connected} busy={busy} newSessionPending={newSessionPending} inert={activeTab !== 'tools' || preview} requestedView={toolsView} onViewChange={setToolsView} onUseSkill={name => { setTab('chat'); setListOpen(false); setInsertSkill(previous => ({ name, seq: (previous?.seq ?? 0) + 1 })); }} knowledgeDraft={state.knowledgeDraft} onInsertText={insertIntoChat} />
@@ -612,9 +603,9 @@ export function App() {
         {activeTab === 'remote' && <RemotePanel setup={state.setup} replies={state.setupReplies} cmd={setupCmd} required={setupRequired} connected={connected} />}
       </section>
       <section id="page-accounts" className="tab-page" role="tabpanel" aria-labelledby="tab-accounts" hidden={activeTab !== 'accounts'} inert={activeTab !== 'accounts' || undefined}>
-        {activeTab === 'accounts' && <SetupPanel setup={state.setup} replies={state.setupReplies} cmd={setupCmd} sessionModel={state.session?.model} required={setupRequired} showSignIn={tab === 'login'} connected={connected} locale={state.locale} inert={false} onOpenRemote={() => changeTab('remote')} />}
+        {activeTab === 'accounts' && <SetupPanel setup={state.setup} cmd={setupCmd} sessionModel={state.session?.model} required={setupRequired} showSignIn={tab === 'login'} connected={connected} locale={state.locale} inert={false} onOpenRemote={() => changeTab('remote')} />}
       </section>
     </main>
-  </div></OpenPartnerContext></MainRoleContext></RolesContext></TeamsContext></KnowledgeProvider></I18nContext></LocaleContext>
-  </RemainingQuotaContext>;
+  </div></OpenPartnerContext></RosterContext></KnowledgeProvider></I18nContext></LocaleContext>
+  </RemainingQuotaContext></ModeContext>;
 }

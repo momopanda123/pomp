@@ -7,7 +7,6 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using Microsoft.VisualStudio.PlatformUI;
 using Microsoft.VisualStudio.Shell;
-using Microsoft.VisualStudio.Text.Editor;
 using Pomp.Hosting;
 
 namespace Pomp.VisualStudio.Editor
@@ -15,13 +14,13 @@ namespace Pomp.VisualStudio.Editor
     /// <summary>What the POMP prompt at the selection does with the text.</summary>
     internal enum PromptAction
     {
-        /// <summary>A review proposal that changes the selection (the inline edit).</summary>
+        /// <summary>Preview a replacement for the selection and ask before applying it.</summary>
         Edit,
 
-        /// <summary>A chat message about the selection, sent at once with the editor context.</summary>
+        /// <summary>A chat message about the selection, sent at once.</summary>
         Ask,
 
-        /// <summary>The text goes into the chat input (editor context on), to be continued there.</summary>
+        /// <summary>The text goes into the chat input, to be continued there.</summary>
         ToChatInput,
     }
 
@@ -35,7 +34,7 @@ namespace Pomp.VisualStudio.Editor
     }
 
     /// <summary>
-    /// The POMP prompt at the selection or the caret (Pomp.InlineEdit: main action "ask in chat", other action "propose an edit").
+    /// The POMP prompt at the selection or the caret (Pomp.InlineEdit: main action "ask in chat", other action "preview edit").
     /// Enter runs the main action, Ctrl+Enter the other one, Shift+Enter moves the text into the chat input, Esc cancels; Enter while
     /// an IME composes is the IME's. It is a small modal VS dialog next to the selection, not a popup over the editor: while a text
     /// view is the active pane, Visual Studio turns Enter, Escape, Backspace, Tab and the arrows into editor commands before a popup's
@@ -79,7 +78,7 @@ namespace Pomp.VisualStudio.Editor
             var buttons = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(8, 0, 4, 8), MaxWidth = 600 };
             Button AddAction(PromptAction action, string keys, bool primary)
             {
-                var label = action == PromptAction.Edit ? PompLanguage.Pick("코드 수정 제안", "Propose an edit")
+                var label = action == PromptAction.Edit ? PompLanguage.Pick("수정 미리 보기", "Preview edit")
                     : action == PromptAction.Ask ? PompLanguage.Pick("채팅으로 질문", "Ask in chat")
                     : PompLanguage.Pick("채팅 입력창으로", "Move to chat input");
                 var button = new Button { Content = label, MinWidth = 96, Margin = new Thickness(0, 0, 6, 4), Style = style, Tag = primary ? "primary" : null };
@@ -92,7 +91,7 @@ namespace Pomp.VisualStudio.Editor
                 return button;
             }
 
-            // A fixed order whatever the main action is: ask in chat, move to the chat input, propose an edit, cancel.
+            // A fixed order whatever the main action is: ask in chat, move to the chat input, preview edit, cancel.
             AddAction(PromptAction.Ask, main == PromptAction.Ask ? "Enter" : "Ctrl+Enter", primary: main == PromptAction.Ask);
             AddAction(PromptAction.ToChatInput, "Shift+Enter", primary: false);
             AddAction(PromptAction.Edit, main == PromptAction.Edit ? "Enter" : "Ctrl+Enter", primary: main == PromptAction.Edit);
@@ -126,18 +125,26 @@ namespace Pomp.VisualStudio.Editor
             }
         }
 
-        /// <summary>
-        /// Asks for the text and what to do with it; null when cancelled. <paramref name="anchor"/> is in screen pixels (below the caret
-        /// line). <paramref name="canEdit"/> false disables "propose an edit" (the document or the selections are too large or unsaved).
-        /// </summary>
-        public static PromptResult? Ask(IWpfTextView view, Point anchor, PromptAction main, bool canEdit)
+        internal static PromptResult? AskExplorer()
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            // Explorer targets have no editable text span. Never borrow the last editor's caret or selection.
+            var cursor = System.Windows.Forms.Cursor.Position;
+            return Ask(Keyboard.FocusedElement as Visual ?? Application.Current.MainWindow,
+                new Point(cursor.X, cursor.Y), PromptAction.Ask, canEdit: false);
+        }
+
+        /// <summary>Ask at a screen-pixel anchor. A selection without an editable span disables preview; cancellation returns null.</summary>
+        public static PromptResult? Ask(Visual surface, Point anchor, PromptAction main, bool canEdit)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             var prompt = new InlineEditPrompt(main, canEdit);
-            var source = PresentationSource.FromVisual(view.VisualElement);
-            var place = source?.CompositionTarget != null ? source.CompositionTarget.TransformFromDevice.Transform(anchor) : anchor;
-            // Keep the dialog on the work area; its size is known only after layout, so this uses a generous estimate.
-            var area = SystemParameters.WorkArea;
+            var transform = PresentationSource.FromVisual(surface)?.CompositionTarget?.TransformFromDevice ?? Matrix.Identity;
+            var place = transform.Transform(anchor);
+            // The Explorer can be docked on another monitor. Use the work area containing the invocation.
+            var screen = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point((int)anchor.X, (int)anchor.Y));
+            var work = screen.WorkingArea;
+            var area = Rect.Transform(new Rect(work.X, work.Y, work.Width, work.Height), transform);
             prompt.Left = Math.Max(area.Left, Math.Min(place.X, area.Right - 640));
             prompt.Top = Math.Max(area.Top, Math.Min(place.Y + 4, area.Bottom - 200));
             return prompt.ShowModal() == true ? new PromptResult(prompt.input.Text.Trim(), prompt.chosen) : null;

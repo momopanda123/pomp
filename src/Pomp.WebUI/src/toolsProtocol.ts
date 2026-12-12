@@ -1,7 +1,8 @@
 import { send } from './protocol';
 
 /** docs/ui-protocol.md (tools/skills/mcp); these maps can be extended by the shared protocol. */
-export type ToolGroup = 'files' | 'edit' | 'exec' | 'web' | 'agents' | 'host' | 'mcp' | 'other';
+export const TOOL_GROUPS = ['planning', 'files', 'edit', 'exec', 'web', 'agents', 'host', 'mcp', 'autoresearch', 'other'] as const;
+export type ToolGroup = typeof TOOL_GROUPS[number];
 export type ResourceScope = 'project' | 'user';
 export interface ConversationTool { name: string; group: ToolGroup; server?: string; description?: string; active: boolean; defaultActive: boolean }
 export interface ToolsStatePayload { sessionId?: string; tools: ConversationTool[]; pending: boolean; available: boolean; message?: string }
@@ -29,7 +30,7 @@ export interface RuleForm { description: string; alwaysApply: boolean; globs: st
 export interface ResourceDocument { content: string; hash: string; form?: SkillForm | RuleForm }
 /** What a skills `import` with `ticket` would copy: a chosen SKILL.md brings its whole folder, any other Markdown file only itself. */
 export interface SkillImportPreview { ticket: string; name: string; description: string; file: string; files: number; bytes: number }
-export interface ToolsReply { requestId: string; ok: boolean; error?: string; output?: string; document?: ResourceDocument; workflow?: Partial<WorkflowInfo>; skillImport?: SkillImportPreview }
+export interface ToolsReply { requestId: string; ok: boolean; error?: string; output?: string; document?: ResourceDocument; skillImport?: SkillImportPreview }
 export interface ToolsCommand { requestId: string; action: 'refresh' | 'set' | 'reset'; active?: string[] }
 /**
  * create: name, scope, description and an optional body (empty: a starter body). read: the file of one row (scope is the listed source) → reply.document. update: expectedHash plus either the form fields (description, body) or the whole text (content).
@@ -44,13 +45,6 @@ export interface RuleInfo { name: string; scope: ResourceScope; file: string; ha
 export interface RulesStatePayload { rules: RuleInfo[]; diagnostics: string[] }
 /** As SkillsCommand: create takes an optional body; read → reply.document; update takes the form fields or the whole text. */
 export interface RulesCommand { requestId: string; action: 'refresh' | 'create' | 'import' | 'open' | 'delete' | 'read' | 'update' | 'enable' | 'disable'; scope?: ResourceScope; name?: string; description?: string; alwaysApply?: boolean; globs?: string[]; body?: string; content?: string; expectedHash?: string }
-/** A saved workflow (`<scope>/.pomp/workflows/<name>.json`); `note` says why it cannot be edited here (then task/steps may be empty). */
-/** summary: the host left task/steps out to keep workflows/state small; workflows/command get answers the full file. */
-export interface WorkflowInfo { name: string; scope: ResourceScope; file: string; hash: string; description: string; task: string; steps: string[]; stepCount?: number; summary?: boolean; note?: string; unreadable?: boolean }
-export interface WorkflowsStatePayload { workflows: WorkflowInfo[]; diagnostics: string[] }
-export interface WorkflowDraft { description: string; task: string; steps: string[] }
-/** create: scope, name, workflow. update/delete: scope, name, expectedHash (+ workflow for update). open: scope, name (VS editor). */
-export interface WorkflowsCommand { requestId: string; action: 'refresh' | 'create' | 'update' | 'delete' | 'open' | 'get'; scope?: ResourceScope; name?: string; workflow?: WorkflowDraft; expectedHash?: string }
 export type HookEvent = 'onFileSave' | 'onBuild';
 /** A project hook file `.pomp/hooks/<id>.md`; a file that does not parse has `note`, event '' and no script, and can only be opened or deleted. */
 export interface HookInfo { id: string; name: string; file: string; hash: string; description: string; event: HookEvent | ''; glob: string; timeoutSeconds: number; enabled: boolean; script: string; note?: string; unreadable?: boolean }
@@ -65,11 +59,10 @@ export interface ToolsHostToUi {
   'mcp/state': McpStatePayload; 'mcp/reply': ToolsReply;
   'catalog/state': CatalogStatePayload; 'catalog/reply': ToolsReply;
   'rules/state': RulesStatePayload; 'rules/reply': ToolsReply;
-  'workflows/state': WorkflowsStatePayload; 'workflows/reply': ToolsReply;
   'hooks/state': HooksStatePayload; 'hooks/reply': ToolsReply;
 }
-export interface ToolsUiToHost { 'tools/command': ToolsCommand; 'skills/command': SkillsCommand; 'mcp/command': McpCommand; 'catalog/command': CatalogCommand; 'rules/command': RulesCommand; 'workflows/command': WorkflowsCommand; 'hooks/command': HooksCommand }
-export type ToolsDomain = 'tools' | 'skills' | 'mcp' | 'catalog' | 'rules' | 'workflows' | 'hooks';
+export interface ToolsUiToHost { 'tools/command': ToolsCommand; 'skills/command': SkillsCommand; 'mcp/command': McpCommand; 'catalog/command': CatalogCommand; 'rules/command': RulesCommand; 'hooks/command': HooksCommand }
+export type ToolsDomain = 'tools' | 'skills' | 'mcp' | 'catalog' | 'rules' | 'hooks';
 export type ToolsCommandFor<D extends ToolsDomain> = Omit<ToolsUiToHost[`${D}/command`], 'requestId'>;
 export type ToolsHostMessage = { [K in keyof ToolsHostToUi]: { type: K; payload: ToolsHostToUi[K] } }[keyof ToolsHostToUi];
 

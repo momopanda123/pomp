@@ -17,7 +17,7 @@ using Task = System.Threading.Tasks.Task;
 namespace Pomp.VisualStudio.Hosting
 {
     /// <summary>Facts about the hosting Visual Studio and the installed extension (see <see cref="IPompHostEnvironment"/>).</summary>
-    internal sealed partial class VsHostEnvironment : IPompHostEnvironment, IPompFilePicker, IProviderLoginClipboard, Pomp.Features.IBackgroundTaskNotifications, Pomp.Features.IWorkspaceDiffPresenter
+    internal sealed partial class VsHostEnvironment : IPompHostEnvironment, IPompFilePicker, IProviderLoginClipboard, Pomp.Features.IBackgroundTaskNotifications
     {
         private readonly AsyncPackage package;
         private readonly JoinableTaskFactory joinableTaskFactory;

@@ -78,7 +78,7 @@ namespace Pomp.Features
             var file = CatalogFile();
             try
             {
-                CheckpointStore.CheckDirectPath(file);
+                ProjectData.CheckDirectPath(file);
                 if (package == null || !File.Exists(file)) return Array.Empty<Entry>();
                 var bytes = ToolResourceFiles.Read(file, MaxBytes);
                 using var reader = new JsonTextReader(new StringReader(ToolResourceFiles.Text(bytes))) { MaxDepth = 10, DateParseHandling = DateParseHandling.None };
@@ -267,7 +267,7 @@ namespace Pomp.Features
                 try
                 {
                     var file = Path.Combine(SkillFolder(entry.Id), "SKILL.md");
-                    CheckpointStore.CheckDirectPath(file);
+                    ProjectData.CheckDirectPath(file);
                     if (!File.Exists(file)) continue;
                     var probe = ToolResourceFiles.Examine(file, SkillCatalog.MaxBytes);
                     if (probe.Unreadable) continue;

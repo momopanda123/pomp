@@ -7,7 +7,7 @@ import { Icon } from './Icon';
 import { Note } from './Note';
 import { plainControls, revealControls } from './RevealControls';
 import { AccountKindBadge } from './AccountsSection';
-import { SectionRefresh, ViewSection } from './ViewSection';
+import { ViewSection } from './ViewSection';
 import { Actions, Badge, Cell, DataTable, Field, FormActions, IconButton, Pager, Row, SearchBox, Toolbar, matches, refocus, usePaged } from './ui';
 
 interface ApiKeySectionProps {
@@ -159,20 +159,15 @@ export function ApiKeySection({ setup, cmd, locale, inert, defaultOpen }: ApiKey
     : matches(query, row.server.name, row.server.address, row.server.api === LOCAL_SERVER_APIS[0] ? undefined : LOCAL_SERVER_API_LABELS[row.server.api])), [savedRows, query]);
   const paged = usePaged(shownRows, query, SAVED_PAGE);
   const saved = cmd.feedback('saveKey').done || cmd.feedback('saveLocalServer').done;
-  // Reads the saved servers' model lists again (another PC that stopped sharing a provider, a server that loaded a model) and the
-  // saved keys; the other chat tabs read theirs when their model list is next shown.
-  const refreshing = cmd.feedback('refreshModels').pending;
 
   return (
     <ViewSection sectionKey="setup-key" className="setup-section key-section" title={t('setup.key.title')} headingId={titleId} aria-labelledby={titleId} data-testid="setup-key"
       status={savedCount} bodyClassName="ui-flush"
-      actions={<>
+      actions={
         <button type="button" className="btn small" data-testid="key-toggle" aria-expanded={open} disabled={inert || open} onClick={openForm}>
           <Icon name="plus" size={12} />{t('apikey.add')}
         </button>
-        <SectionRefresh testId="key-refresh" label={t('setup.key.refresh')} disabled={inert || refreshing}
-          onClick={() => cmd.post('refreshModels', (requestId) => ({ requestId, action: 'refreshModels' }))} />
-      </>}>
+      }>
 
       {open && !keyProvider && !local && (
         <div className="key-picker" data-testid="key-picker" onKeyDown={closeOnEscape}>

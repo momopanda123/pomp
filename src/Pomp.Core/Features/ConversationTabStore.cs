@@ -188,7 +188,7 @@ namespace Pomp.Features
                 length = Encoding.UTF8.GetByteCount(json);
             }
             if (length > MaxBytes) throw new InvalidDataException("Chat tab store exceeds its byte budget.");
-            CheckpointStore.CheckDirectPath(file);
+            ProjectData.CheckDirectPath(file);
             AtomicFile.WriteAllText(file, json);
         }
         private Snapshot Load(string file)
@@ -196,7 +196,7 @@ namespace Pomp.Features
             var data = new Snapshot();
             try
             {
-                CheckpointStore.CheckDirectPath(file); if (!File.Exists(file)) return data;
+                ProjectData.CheckDirectPath(file); if (!File.Exists(file)) return data;
                 using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 if (stream.Length > MaxBytes) throw new InvalidDataException("Chat tab store exceeds its byte budget.");
                 using var text = new StreamReader(stream, Encoding.UTF8, true);

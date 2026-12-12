@@ -10,7 +10,7 @@ import { useStatusReport } from '../statusBar';
  * empty name) leaves it as it was. No confirm/cancel buttons. `onDone(restoreFocus)`: true after Enter/Escape (the keyboard stays in
  * the header), false after a click elsewhere (focus stays where the user clicked). Empty names remain placeholders.
  */
-export function SessionRename({ name, disabled, onSave, onDone }: { name: string; disabled: boolean; onSave: (name: string) => boolean; onDone: (restoreFocus: boolean) => void }) {
+function SessionRename({ name, disabled, onSave, onDone }: { name: string; disabled: boolean; onSave: (name: string) => boolean; onDone: (restoreFocus: boolean) => void }) {
   const t = useT(); const [value, setValue] = useState(name); const finished = useRef(false);
   const finish = (save: boolean, restoreFocus: boolean): void => {
     if (finished.current) return;
@@ -33,13 +33,20 @@ export function SessionHeader({ sessionId, name, title, history, disabled, newDi
   listOpen: boolean; onToggleList: () => void; children?: ReactNode;
 }) {
   const t = useT(); const [editing, setEditing] = useState(false); const nameButton = useRef<HTMLButtonElement>(null);
-  useEffect(() => { setEditing(false); }, [sessionId]);
+  const returnToName = useRef(false);
+  const renameDisabled = disabled || !sessionId || history.busyFor('rename');
+  useEffect(() => { returnToName.current = false; setEditing(false); }, [sessionId]);
+  useEffect(() => {
+    if (!returnToName.current || editing || renameDisabled) return;
+    returnToName.current = false;
+    if (document.activeElement === document.body) nameButton.current?.focus();
+  }, [editing, renameDisabled]);
   // A failed rename or conversation-list request is reported in the VS status bar, not as a line under the header (the open list
   // shows its own error).
   useStatusReport(listOpen ? null : history.error);
   return <div className="session-header" data-testid="session-header">
-    {editing ? <SessionRename name={name || ''} disabled={disabled || history.busyFor('rename')} onSave={value => history.command('rename', value)} onDone={restoreFocus => { setEditing(false); if (restoreFocus) window.requestAnimationFrame(() => nameButton.current?.focus()); }} />
-      : <button ref={nameButton} className="session-name" type="button" disabled={disabled || !sessionId || history.busyFor('rename')} title={t('session.rename')} data-testid="session-name" onClick={() => setEditing(true)}>{revealControls(title)}</button>}
+    {editing ? <SessionRename name={name || ''} disabled={renameDisabled} onSave={value => history.command('rename', value)} onDone={restoreFocus => { returnToName.current = restoreFocus; setEditing(false); }} />
+      : <button ref={nameButton} className="session-name" type="button" disabled={renameDisabled} title={t('session.rename')} data-testid="session-name" onClick={() => setEditing(true)}>{revealControls(title)}</button>}
     <button className="icon-btn" type="button" data-testid="session-quick" aria-label={t('session.quick')} title={t('session.quick')} aria-controls="conversation-list" aria-expanded={listOpen} onClick={onToggleList}><Icon name="chevronDown" size={12} /></button>
     <button className="icon-btn" type="button" data-testid="new-session" disabled={newDisabled} title={t('status.newSession')} aria-label={t('status.newSession')} onClick={onNew}><Icon name="plus" /></button>
     {children}

@@ -1,3 +1,5 @@
+import { send } from './protocol';
+
 /**
  * Remembers the element the user put the focus on (`data-pomp-last-focus`), so the host can put the focus back there
  * (`PompChatControl.RestoreFocus`, after a build or run). While Visual Studio moves its own windows around, the WebView gets and loses
@@ -12,6 +14,7 @@ const USER_INPUT_MS = 1000;
 const NAVIGATION_KEYS: ReadonlySet<string> = new Set(['Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End']);
 
 export function installFocusMemory(): void {
+  rememberComposerIme();
   let pressed: { target: Node; at: number } | undefined;
   let navigated = Number.NEGATIVE_INFINITY;
   window.addEventListener('pointerdown', event => { if (event.target instanceof Node) pressed = { target: event.target, at: performance.now() }; }, true);
@@ -24,6 +27,50 @@ export function installFocusMemory(): void {
     if (!isTextField(target) && !byPointer && now - navigated > USER_INPUT_MS) return;
     document.querySelectorAll(`[${ATTRIBUTE}]`).forEach(element => { if (element !== target) element.removeAttribute(ATTRIBUTE); });
     target.setAttribute(ATTRIBUTE, '');
+  }, true);
+}
+
+// Losing the *window* is different from choosing another field. Chromium keeps activeElement
+// across an application switch, but its Windows IME context can come back in Latin mode.
+function rememberComposerIme(): void {
+  let field: HTMLElement | undefined;
+  let suspended = false;
+  let mode: 'sample' | 'hangul' | 'latin' | undefined;
+  function observe(action: NonNullable<typeof mode>) {
+    if (action !== 'sample' && mode === action) return;
+    mode = action;
+    send('ui/composerIme', { action });
+  }
+  function focused() {
+    const target = document.activeElement;
+    if (!document.hasFocus() || !(target instanceof HTMLElement)) return;
+    if (target.hasAttribute('data-pomp-composer')) {
+      if (target !== field) { field = target; observe('sample'); }
+      else if (suspended) send('ui/composerIme', { action: 'resume' });
+      suspended = false;
+    } else if (isTextField(target) || !suspended) field = undefined;
+  }
+  function suspend() {
+    if (field && !document.hasFocus()) suspended = true;
+  }
+  window.addEventListener('blur', suspend);
+  window.addEventListener('focus', focused);
+  document.addEventListener('focusout', event => {
+    if (event.target !== field) return;
+    if (!document.hasFocus()) suspend();
+    else field = undefined;
+  }, true);
+  document.addEventListener('focusin', focused, true);
+  document.addEventListener('compositionupdate', event => {
+    if (event.target === field && !suspended && /\p{Script=Hangul}/u.test(event.data)) observe('hangul');
+  }, true);
+  // An intentional 한/영 switch wins, even if the user leaves before typing another syllable.
+  document.addEventListener('keyup', event => {
+    if (event.target === field && !suspended && (event.key === 'HangulMode' || event.code === 'Lang1' || event.code === 'AltRight')) observe('sample');
+  }, true);
+  document.addEventListener('input', event => {
+    if (event.target === field && !suspended && event instanceof InputEvent && !event.isComposing &&
+        event.inputType === 'insertText' && /^[A-Za-z]$/.test(event.data ?? '')) observe('latin');
   }, true);
 }
 

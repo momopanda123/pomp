@@ -40,7 +40,7 @@ namespace Pomp.Hosting
         /// with <c>/computer on</c>), browser control follows the option but never runs with the network tools denied, and the computer
         /// helpers get <see cref="ComputerUse.ApprovalPolicy"/>.
         /// With <paramref name="worktreeBase"/> (docs/architecture.md §8.11): task isolation is available, and an isolated task's changes
-        /// stay a patch under that folder (never applied by omp) for the host to stage as change-review proposals.
+        /// stay a patch under that folder (never applied by omp) until the user accepts the isolated result.
         /// With <paramref name="dictation"/> (docs/architecture.md "음성 입력"): omp's speech-to-text is on (its RPC dictation commands refuse
         /// otherwise), with the spoken language and the on-device model of the options as omp's <c>dictation</c> model role. Only that
         /// role is written: omp merges <c>modelRoles</c> by key, so the user's other roles stay.

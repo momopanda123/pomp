@@ -10,8 +10,6 @@ namespace Pomp.Hosting
     {
         private ComposerPrefillPayload? _pendingPrefill;
         private DateTime _pendingPrefillAt;
-        private WorkOpenPayload? _pendingWorkOpen;
-        private DateTime _pendingWorkOpenAt;
 
         /// <summary>
         /// Puts <paramref name="prefill"/> into the chat input. A page that is not ready yet (the tool window was just opened) gets it with its
@@ -31,23 +29,35 @@ namespace Pomp.Hosting
             var reference = prefill.CodeReference;
             if (reference != null && !reference.IsValid())
                 throw new ArgumentException(PompLanguage.Pick("코드 참조의 경로, 범위 또는 길이가 올바르지 않아요.", "The code reference has an invalid path, range or length."), nameof(prefill));
-            var requested = prefill.RequestFiles?.Select(file => new ChatAttachment { Path = file?.FullPath! }).ToList();
+            var paths = prefill.InlinePaths;
+            if (paths != null && (paths.Length == 0 || paths.Any(path => string.IsNullOrWhiteSpace(path) || path.Length > 32767
+                || PromptDisplay.UnsafePathText(path) || !System.IO.Path.IsPathRooted(path))))
+                throw new ArgumentException(PompLanguage.Pick("참조 경로가 올바르지 않아요.", "Invalid reference path."), nameof(prefill));
+            var requested = prefill.RequestFiles?.Select(file => new ChatAttachment { Path = file?.FullPath!, Kind = file?.Kind }).ToList();
             PromptDisplay.ValidateRequestFiles(requested);
             var bounded = new ComposerPrefillPayload
             {
                 SessionId = sessionId,
                 Text = prefill.Text == null ? null : prefill.Text.Length <= 4000 ? prefill.Text : prefill.Text.Substring(0, 4000),
                 CodeReference = reference,
+                InlinePaths = paths,
                 Files = prefill.Files?.Where(file => file != null && file.FullPath.Length > 0 && file.FullPath.Length <= 1024 && file.Path.Length <= 1024).ToList(),
-                RequestFiles = prefill.RequestFiles?.Select(file => new ComposerPrefillFile { FullPath = file.FullPath, Path = string.IsNullOrEmpty(file.Path) || file.Path.Length > 4096 ? file.FullPath : file.Path }).ToList(),
+                RequestFiles = prefill.RequestFiles?.Select(file => new ComposerPrefillFile
+                {
+                    FullPath = file.FullPath, Kind = file.Kind,
+                    Path = string.IsNullOrWhiteSpace(file.Path) || file.Path.Length > 4096 || PromptDisplay.UnsafePathText(file.Path) ? file.FullPath : file.Path,
+                }).ToList(),
                 IncludeEditorContext = requested?.Count > 0 ? false : prefill.IncludeEditorContext,
-                Send = reference == null && !(requested?.Count > 0) && prefill.Send,
+                // Only the confirmed Explorer question has text and an unambiguous scope, without a recipient picker.
+                Send = prefill.Send && reference == null && paths == null && (requested == null ||
+                    (requested.Count > 0 && !string.IsNullOrWhiteSpace(prefill.Text) && !prefill.IncludeEditorContext &&
+                     !prefill.PickTarget && prefill.Target == null)),
                 Target = prefill.Target != null && (prefill.Target.Kind == "agent" || prefill.Target.Kind == "team") && prefill.Target.Id.Length > 0 && prefill.Target.Id.Length <= 200
                     ? new ComposerPrefillTarget { Kind = prefill.Target.Kind, Id = prefill.Target.Id } : null,
             };
             bounded.PickTarget = prefill.PickTarget && bounded.Target == null;
             if (System.Text.Encoding.UTF8.GetByteCount(Pomp.Json.PompJson.Serialize(bounded)) > MaxPromptFrameBytes)
-                throw new InvalidOperationException(PompLanguage.Pick("전체 파일 요청이 너무 커요.", "The whole-file request is too large."));
+                throw new InvalidOperationException(PompLanguage.Pick("요청 범위가 너무 커요.", "The request scope is too large."));
             // Parked first, then taken back if the page is ready: the hub's lock (IsReady) is never taken inside the state
             // lock, because the page's ready handler takes the state lock (TakePendingUiRequests) inside the hub's.
             lock (_stateLock)
@@ -76,50 +86,16 @@ namespace Pomp.Hosting
             return true;
         }
 
-        /// <summary>
-        /// Opens a view of the work tab after something the user started outside the page (an inline edit proposal). A page that is
-        /// reloading gets it with its <c>ui/ready</c> snapshot, if that comes within a minute.
-        /// </summary>
-        private void OpenWorkView(string view)
-        {
-            var open = new WorkOpenPayload { View = view };
-            // Same parking order as PrefillComposer.
-            lock (_stateLock)
-            {
-                _pendingWorkOpen = open;
-                _pendingWorkOpenAt = DateTime.UtcNow;
-            }
-
-            if (!_ui.IsReady)
-            {
-                return;
-            }
-
-            lock (_stateLock)
-            {
-                if (!ReferenceEquals(_pendingWorkOpen, open))
-                {
-                    return;
-                }
-
-                _pendingWorkOpen = null;
-            }
-
-            _ui.Post(UiMessageTypes.WorkOpen, open, UiDelivery.State);
-        }
-
-        /// <summary>The requests waiting for the page (each once; dropped when older than a minute): the work view, then the chat input.</summary>
+        /// <summary>The pending chat input, once and only within a minute of the editor action.</summary>
         private IEnumerable<UiMessage> TakePendingUiRequests()
         {
             var messages = new List<UiMessage>();
             lock (_stateLock)
             {
                 var now = DateTime.UtcNow;
-                if (_pendingWorkOpen != null && now - _pendingWorkOpenAt < TimeSpan.FromMinutes(1)) messages.Add(new UiMessage(UiMessageTypes.WorkOpen, _pendingWorkOpen));
                 if (_pendingPrefill != null && now - _pendingPrefillAt < TimeSpan.FromMinutes(1) &&
                     (_pendingPrefill.SessionId == null || (!_sessionSwitchUncertain && _pendingPrefill.SessionId == _info.SessionId)))
                     messages.Add(new UiMessage(UiMessageTypes.ComposerPrefill, _pendingPrefill));
-                _pendingWorkOpen = null;
                 _pendingPrefill = null;
             }
 

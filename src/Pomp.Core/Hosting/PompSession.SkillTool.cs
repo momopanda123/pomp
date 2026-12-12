@@ -110,7 +110,7 @@ namespace Pomp.Hosting
                     (Path.IsPathRooted(path) && (path.Length < 3 || path[1] != ':' || path[2] != '/')) || new DriveInfo(drive).DriveType == DriveType.Network))
                     throw new SkillRequestError("Network, drive-relative and device paths are not supported.");
                 PortableRelativePath.Validate(full.Substring(drive.Length), 4096);
-                CheckpointStore.CheckDirectPath(full);
+                ProjectData.CheckDirectPath(full);
                 return Directory.Exists(full) ? Path.Combine(full, "SKILL.md") : full;
             }
 

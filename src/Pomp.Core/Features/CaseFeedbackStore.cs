@@ -154,10 +154,10 @@ namespace Pomp.Features
         /// </summary>
         private FileStream AcquireLease()
         {
-            CheckpointStore.CheckDirectPath(lockFile);
+            ProjectData.CheckDirectPath(lockFile);
             var dir = Path.GetDirectoryName(lockFile);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            CheckpointStore.CheckDirectPath(lockFile);
+            ProjectData.CheckDirectPath(lockFile);
             try
             {
                 return new FileStream(lockFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
@@ -509,7 +509,7 @@ namespace Pomp.Features
             try
             {
                 // CheckDirectPath inspects the entry itself (never follows a dangling link): reparse points anywhere on the path refuse first.
-                CheckpointStore.CheckDirectPath(full);
+                ProjectData.CheckDirectPath(full);
                 var info = new FileInfo(full);
                 if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("The path contains a symbolic link or junction.");
@@ -530,7 +530,7 @@ namespace Pomp.Features
                         offset += read;
                     }
                 }
-                CheckpointStore.CheckDirectPath(full);
+                ProjectData.CheckDirectPath(full);
             }
             catch (InvalidOperationException) { throw; }
             catch (ArgumentException ex)
@@ -696,7 +696,7 @@ namespace Pomp.Features
             if (!File.Exists(full))
                 throw new ArgumentException(PompLanguage.Pick("사례 이미지 파일을 찾을 수 없어요: " + image, "Case image file was not found: " + image), "cases");
             // Refuse any reparse point (symlink/junction) in the path from the root down, including the file itself.
-            try { CheckpointStore.CheckDirectPath(full); }
+            try { ProjectData.CheckDirectPath(full); }
             catch (IOException)
             {
                 throw new ArgumentException(PompLanguage.Pick("사례 이미지 경로에 심볼릭 링크나 정션이 있어요.", "The case image path contains a symbolic link or junction."), "cases");
@@ -807,7 +807,7 @@ namespace Pomp.Features
             var encoded = new JObject { ["version"] = 1, ["proposals"] = state }.ToString(Formatting.None);
             if (Encoding.UTF8.GetByteCount(encoded) > MaxBytes)
                 throw new InvalidOperationException(PompLanguage.Pick("제안 보관함이 가득 찼어요.", "The proposal store is full."));
-            CheckpointStore.CheckDirectPath(file);
+            ProjectData.CheckDirectPath(file);
             // Called only with the filesystem lease held (see AcquireLease): the read+validate+save sequence is
             // serialized across processes, so no compare-then-write race remains.
             AtomicFile.WriteAllText(file, encoded);
@@ -819,7 +819,7 @@ namespace Pomp.Features
         /// </summary>
         private JArray ReadLocked()
         {
-            CheckpointStore.CheckDirectPath(file);
+            ProjectData.CheckDirectPath(file);
             if (!File.Exists(file))
             {
                 return new JArray();

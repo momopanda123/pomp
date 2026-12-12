@@ -59,6 +59,8 @@ namespace Pomp.Features
                 if (_usage?["reports"] is JArray reports)
                 {
                     foreach (var report in reports.OfType<JObject>().Where(item => item.GetString("provider") == provider).ToList()) report.Remove();
+                    (_usage["unreportedProviders"] as JArray)?.Remove(provider);
+                    (_usage["reauthProviders"] as JArray)?.Remove(provider);
                 }
             }
 

@@ -56,7 +56,7 @@ namespace Pomp.Features
             var result = new Overrides();
             try
             {
-                CheckpointStore.CheckDirectPath(file);
+                ProjectData.CheckDirectPath(file);
                 if (!File.Exists(file)) return result;
                 var bytes = ToolResourceFiles.Read(file, MaxBytes);
                 using var reader = new JsonTextReader(new StringReader(ToolResourceFiles.Text(bytes))) { MaxDepth = 5, DateParseHandling = DateParseHandling.None };

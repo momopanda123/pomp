@@ -184,7 +184,7 @@ namespace Pomp.Permissions
                 var root = _workspaceRoot?.Invoke();
                 if (string.IsNullOrWhiteSpace(root)) return false;
                 var file = System.IO.Path.GetFullPath(System.IO.Path.Combine(root!, target));
-                Pomp.Features.CheckpointStore.CheckDirectPath(file);
+                Pomp.Features.ProjectData.CheckDirectPath(file);
                 return System.IO.File.Exists(file) && !TouchesProtectedConfig(file);
             }
             catch (Exception ex) when (ex is System.IO.IOException || ex is UnauthorizedAccessException || ex is ArgumentException

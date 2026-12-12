@@ -1,6 +1,6 @@
 import { memo, useCallback, useDeferredValue, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useT } from '../i18n';
-import type { TranscriptItem, TurnErrorItem } from '../state';
+import type { AssistantItem, TranscriptItem, TurnErrorItem, UserItem } from '../state';
 import { Icon } from './Icon';
 import {
   AbortedNote,
@@ -23,23 +23,31 @@ import { formatChord } from '../shortcuts';
 import type { PageShortcuts } from '../protocol';
 import { ChatNames, useChatNames } from './ChatNames';
 
+// Prompt identity covers older live frames; even a truncated leading turn with neither
+// identity gets one fallback action, not a new request for every assistant entry.
+function retryRequest(item: UserItem | AssistantItem) {
+  return item.actionTarget?.retryEntryId ?? item.promptId ?? item.actionTarget?.promptId;
+}
+
 interface ItemViewProps {
   root?: string; sessionId?: string; controlsEnabled?: boolean;
   item: TranscriptItem;
   teamId?: string;
+  showRetry: boolean;
+  hasRelayResult: boolean;
   canRetry: boolean;
   onRetry: (item: TurnErrorItem) => void;
   onContinue?: (promptId: string) => void;
 }
 
-const ItemView = memo(function ItemView({ item, teamId, canRetry, onRetry, onContinue, root, sessionId, controlsEnabled }: ItemViewProps) {
+const ItemView = memo(function ItemView({ item, teamId, showRetry, hasRelayResult, canRetry, onRetry, onContinue, root, sessionId, controlsEnabled }: ItemViewProps) {
   switch (item.kind) {
     case 'user':
-      return <UserMessage item={item} teamChat={!!teamId} />;
+      return <UserMessage item={item} teamChat={!!teamId} showRetry={showRetry} hasRelayResult={hasRelayResult} />;
     case 'assistant':
-      return <ResponseBubble item={item} canStage={canRetry} root={root} sessionId={sessionId} />;
+      return <ResponseBubble item={item} showRetry={showRetry} />;
     case 'teamMessage':
-      return <TeamMessage item={item} canStage={canRetry} root={root} sessionId={sessionId} />;
+      return <TeamMessage item={item} />;
     case 'tool': {
       // Cases the assistant presented appear as cards in its reply, in place of the plain tool row.
       const proposalId = item.toolName === 'present_case_feedback' && item.state === 'done' && !item.isError ? caseProposalId(item.resultText) : null;
@@ -143,6 +151,21 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
   const firstScreen = useMemo(() => preview && items.length > 24 ? items.slice(-24) : items, [preview, items]);
   const deferred = useDeferredValue(preview ? items : null, preview ? firstScreen : null);
   const paintedItems = preview ? deferred ?? firstScreen : items;
+  // A request can have many saved replies. Prefer the question, otherwise its last visible
+  // reply (e.g. a trimmed replay). Fork still uses each bubble's own entry.
+  const { retryOwners, relayResults } = useMemo(() => {
+    const retryOwners = new Map<string | undefined, TranscriptItem>();
+    const relayResults = new Set<string>();
+    for (const item of paintedItems) {
+      if (item.kind === 'relayResult') relayResults.add(item.relayId);
+      if (item.kind !== 'user' && item.kind !== 'assistant') continue;
+      const target = item.actionTarget;
+      if (!target?.entryId || !target.canRetry) continue;
+      const request = retryRequest(item);
+      if (item.kind === 'user' || retryOwners.get(request)?.kind !== 'user') retryOwners.set(request, item);
+    }
+    return { retryOwners, relayResults };
+  }, [paintedItems]);
   const wrapRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -215,7 +238,10 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
           <ChatNames.Provider value={names}>
           {paintedItems.map((item) => (
             <div key={item.key} className={FIND_ITEM} data-find-key={item.key}>
-              <ItemView item={item} teamId={teamId} canRetry={canRetry} onRetry={onRetry} onContinue={item.kind === 'aborted' && item === lastTurnItem ? onContinue : undefined} root={root} sessionId={sessionId} controlsEnabled={controlsEnabled} />
+              <ItemView item={item} teamId={teamId} canRetry={canRetry} onRetry={onRetry} onContinue={item.kind === 'aborted' && item === lastTurnItem ? onContinue : undefined}
+                showRetry={(item.kind === 'user' || item.kind === 'assistant') && retryOwners.get(retryRequest(item)) === item}
+                hasRelayResult={item.kind === 'user' && !!item.relay && relayResults.has(item.relay.id)}
+                root={root} sessionId={sessionId} controlsEnabled={controlsEnabled} />
             </div>
           ))}
           </ChatNames.Provider>

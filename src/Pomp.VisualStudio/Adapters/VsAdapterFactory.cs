@@ -5,64 +5,42 @@ using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Threading;
 using Pomp.Adapters;
 using Pomp.Features;
-using Pomp.Tools;
 using Pomp.Diagnostics;
+using Pomp.VisualStudio.Editor;
 using Task = System.Threading.Tasks.Task;
 
 namespace Pomp.VisualStudio.Adapters
 {
     /// <summary>Single access point to all Visual Studio adapters (design: adapter factory).</summary>
-    internal sealed class VsAdapterFactory : IVsAdapterFactory, IWorkspaceFeatureAdapters, IEditorChangeSource, ICodeIndexAdapters, ICodeReviewAdapters, IEditorCaptionAdapters, IProjectEventAdapters, ICodeSnippetAdapters, IIsolatedExecutionAdapters, IInstalledSkillAdapters, IDisposable
+    internal sealed class VsAdapterFactory : IVsAdapterFactory, ICodeIndexAdapters, ICodeReviewAdapters, IEditorCaptionAdapters, IProjectEventAdapters, IIsolatedExecutionAdapters, IInstalledSkillAdapters, IDisposable
     {
         private readonly SolutionAdapter solution;
         private readonly ProjectEventSource projectEvents;
-        private readonly EditorChangeSource editorChanges;
 
         private VsAdapterFactory(VsAdapterContext context)
         {
             projectEvents = new ProjectEventSource(context);
             InstalledSkills = new InstalledSkillSource(context);
-            SnippetCapture = new SnippetCapture(context);
             Editor = new EditorAdapter(context);
-            var buffers = new TextBufferAdapter(context);
-            TextBuffers = buffers;
-            WorkspaceEdits = buffers;
-            ShadowValidator = new RoslynShadowValidator(context);
+            TextBuffers = new TextBufferAdapter(context);
             CodeSource = new RoslynCodeWorkspaceSource(context);
             EditorCaptions = new EditorCaptionSource(context);
             solution = new SolutionAdapter(context);
             Debugger = new DebuggerAdapter(context);
-            Bookmarks = new BookmarkAdapter(context);
+            NativeBookmarks = new LiveBookmarkManager(context);
+            Bookmarks = new BookmarkAdapter(context, NativeBookmarks);
             var errorList = new ErrorListAdapter(context);
             ErrorList = errorList;
-            CodeReview = new RoslynCodeReviewSource(context, errorList, buffers, Editor);
+            CodeReview = new RoslynCodeReviewSource(context, errorList, TextBuffers, Editor, solution);
             Build = new BuildAdapter(context, errorList);
             Output = new OutputWindowAdapter(context);
-            var git = new GitAdapter(context);
-            Git = git;
-            editorChanges = new EditorChangeSource(context, git, buffers);
+            Git = new GitAdapter(context);
             Tests = new TestAdapter(context);
         }
-
-        public async Task<ShadowFile> CaptureForReviewAsync(string workspaceRoot, string path, string expectedHash, string after, CancellationToken cancellationToken)
-        {
-            await TaskScheduler.Default;
-            var resolved = new PathGuard(workspaceRoot).Resolve(path);
-            var snapshot = await TextBuffers.ReadAsync(resolved, cancellationToken).ConfigureAwait(false);
-            if (snapshot == null || !string.Equals(snapshot.ContentHash, expectedHash, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("Source changed or is unavailable; read_buffer again before proposing edits: " + path);
-            return new ShadowFile(resolved, snapshot.Text, after);
-        }
-
-        Task<System.Collections.Generic.IReadOnlyList<EditorChangeEntry>> IEditorChangeSource.ListAsync(string workspaceRoot, CancellationToken cancellationToken) => editorChanges.ListAsync(workspaceRoot, cancellationToken);
-
-        Task<System.Collections.Generic.IReadOnlyList<EditorChangeText>> IEditorChangeSource.ReadAsync(string workspaceRoot, System.Collections.Generic.IReadOnlyList<string> paths, CancellationToken cancellationToken) => editorChanges.ReadAsync(workspaceRoot, paths, cancellationToken);
 
         public IInstalledSkillSource InstalledSkills { get; }
 
         public IIsolatedProcessRunner IsolatedRunner { get; } = new Pomp.VisualStudio.Isolation.AppContainerRunner();
-
-        public IShadowValidator ShadowValidator { get; }
 
         public ICodeWorkspaceSource CodeSource { get; }
 
@@ -72,17 +50,17 @@ namespace Pomp.VisualStudio.Adapters
 
         public IProjectEventSource ProjectEvents => projectEvents;
 
-        public ICodeSnippetCapture SnippetCapture { get; }
-
-        public IWorkspaceEditApplier WorkspaceEdits { get; }
-
         public IEditorAdapter Editor { get; }
 
-        public ITextBufferAdapter TextBuffers { get; }
+        public TextBufferAdapter TextBuffers { get; }
+
+        ITextBufferAdapter IVsAdapterFactory.TextBuffers => TextBuffers;
 
         public ISolutionAdapter Solution => solution;
 
         public IDebuggerAdapter Debugger { get; }
+
+        internal LiveBookmarkManager NativeBookmarks { get; }
 
         public IBookmarkAdapter Bookmarks { get; }
 

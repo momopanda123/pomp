@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { newId } from '../format';
 import { useT } from '../i18n';
-import { onMessage, send, type BackgroundAgentJob, type BackgroundAgentState } from '../protocol';
+import { onMessage, send, type BackgroundAgentJob, type BackgroundAgentState, type UiToHost } from '../protocol';
 import { revealControls } from './RevealControls';
 
 const STOPPABLE = ['running', 'pending', 'queued', 'inProgress'];
@@ -13,29 +13,44 @@ export const isRunningJob = (job: BackgroundAgentJob) => STOPPABLE.includes(job.
  * engine's control protocol; without it, Stop (one member only, after confirmation) appears when the engine offers POMP's stop command.
  */
 export function BackgroundRunControls({ state, job, sessionId, disabled }: { state: BackgroundAgentState | undefined; job: BackgroundAgentJob; sessionId?: string; disabled: boolean }) {
+  if (!sessionId || state?.state !== 'live' || state.sessionId !== sessionId || !isRunningJob(job)) return null;
+  const controlled = state.controlVersion === 1 && !!job.control;
+  if (!controlled && !state.stopAvailable) return null;
+  // Unmount confirmations and pending requests whenever their actual target changes, even for reused job IDs.
+  return <JobControls key={JSON.stringify([state.root, sessionId, job.id, controlled && job.control?.generation])}
+    state={state} job={job} controlled={controlled} disabled={disabled} />;
+}
+
+/** Mount in a component keyed by the snapshot's scope. A refresh or another control's reply must not unlock this request. */
+export function useBackgroundControl(state: BackgroundAgentState | undefined) {
+  const root = state?.root, sessionId = state?.sessionId;
   const t = useT(); const request = useRef<string | null>(null); const [pending, setPending] = useState(false); const [error, setError] = useState('');
-  const [confirming, setConfirming] = useState(false); const stopButton = useRef<HTMLButtonElement>(null); const confirmButton = useRef<HTMLButtonElement>(null);
-  useEffect(() => { request.current = null; setPending(false); setError(''); setConfirming(false); }, [sessionId, job.control?.generation]);
   useEffect(() => onMessage(message => {
-    if (message.type !== 'workspace/backgroundState' || message.payload.sessionId !== sessionId || message.payload.root !== state?.root) return;
+    if (message.type !== 'workspace/backgroundState' || message.payload.sessionId !== sessionId || message.payload.root !== root) return;
     if (request.current && message.payload.controlRequestId === request.current && !message.payload.controlPending) { request.current = null; setPending(false); }
-  }), [sessionId, state?.root]);
+  }), [sessionId, root]);
   useEffect(() => {
     if (!pending) return;
     const timer = window.setTimeout(() => { request.current = null; setPending(false); setError(t('setup.noReply')); }, 20000);
     return () => window.clearTimeout(timer);
   }, [pending, t]);
-  useEffect(() => { if (confirming) confirmButton.current?.focus(); }, [confirming]);
-  if (state?.state !== 'live' || state.sessionId !== sessionId || !sessionId) return null;
-  const controlled = state.controlVersion === 1 && !!job.control;
-  const stoppable = !controlled && state.stopAvailable === true && isRunningJob(job);
-  if (!controlled && !stoppable) return null;
-  const blocked = disabled || pending || state.controlPending;
-  const post = (action: 'pause' | 'resume' | 'cancel' | 'stop') => {
+  const blocked = !state || pending || !!state.controlPending;
+  const run = (command: Pick<UiToHost['workspace/background'], 'action' | 'id' | 'generation' | 'state'>) => {
     if (blocked || request.current) return;
     const requestId = newId(); request.current = requestId; setPending(true); setError('');
-    const target = action === 'stop' ? { id: job.id } : { id: job.id, generation: job.control!.generation };
-    if (!send('workspace/background', { action, requestId, root: state.root, sessionId, ...target })) { request.current = null; setPending(false); setError(t('error.hostUnavailable')); }
+    if (!send('workspace/background', { ...command, requestId, root, sessionId })) { request.current = null; setPending(false); setError(t('error.hostUnavailable')); }
+  };
+  return { blocked, pending, error, run };
+}
+
+function JobControls({ state, job, controlled, disabled }: { state: BackgroundAgentState; job: BackgroundAgentJob; controlled: boolean; disabled: boolean }) {
+  const t = useT();
+  const { blocked: busy, error, run } = useBackgroundControl(state);
+  const [confirming, setConfirming] = useState(false); const stopButton = useRef<HTMLButtonElement>(null); const confirmButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (confirming) confirmButton.current?.focus(); }, [confirming]);
+  const blocked = disabled || busy;
+  const post = (action: 'pause' | 'resume' | 'cancel' | 'stop') => {
+    if (!disabled) run(action === 'stop' ? { action, id: job.id } : { action, id: job.id, generation: job.control!.generation });
   };
   const cancelStop = () => { setConfirming(false); stopButton.current?.focus(); };
   const failure = error && <span className="ui-note run-control-error" role="alert">{revealControls(error)}</span>;

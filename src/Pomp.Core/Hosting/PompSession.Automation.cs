@@ -8,7 +8,7 @@ using Newtonsoft.Json.Linq;
 using Pomp.Bridge;
 using Pomp.Diagnostics;
 using Pomp.Features;
-using Pomp.Permissions;
+using Pomp.Internal;
 using Pomp.Protocol;
 
 namespace Pomp.Hosting
@@ -54,10 +54,48 @@ namespace Pomp.Hosting
 
         private AutomationRunLimits? _automationRun;
 
-        /// <summary>Limits this conversation to the run's access (readOnly, review or mode) and token budget (null = none).</summary>
+        /// <summary>Limits this conversation to the run's access (readOnly or mode) and token budget (null = none).</summary>
         internal void BeginAutomationRun(string access, long? budget)
         {
             lock (_stateLock) _automationRun = new AutomationRunLimits { Conversation = _info.SessionId ?? "", Access = access, Budget = budget, Base = ConversationTokens() };
+        }
+
+        // Only a new, empty engine can receive a workflow. A non-array plan is not evidence of an empty plan.
+        internal static JArray WorkflowPlan(JObject state, JObject workflow)
+        {
+            if (state.GetLong("messageCount") != 0 || (state["todoPhases"] != null && state["todoPhases"] is not JArray { Count: 0 }))
+                throw new InvalidOperationException(PompLanguage.Pick("새 대화에 이미 메시지나 계획이 있어 워크플로를 시작하지 않았어요.", "The new conversation already has messages or a plan. The workflow was not started."));
+            return new JArray(new JObject
+            {
+                ["name"] = (string)workflow["name"]!,
+                ["tasks"] = new JArray(((JArray)workflow["tasks"]!).Select(t => new JObject { ["content"] = (string)t!, ["status"] = "pending" })),
+            });
+        }
+
+        // Serialize with plan edits and chat admission. The host must learn about failures (SerialQueue logs and
+        // consumes exceptions), and must not deliver a continuation until the engine confirms every task.
+        internal Task InstallWorkflowAsync(string session, JObject workflow, CancellationToken token)
+        {
+            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _commands.Enqueue(async () =>
+            {
+                try
+                {
+                    var connection = RequirePlanEditable(session);
+                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, CurrentEpochToken());
+                    var before = await ReadPlanStateAsync(connection, linked.Token, session).ConfigureAwait(false);
+                    var plan = WorkflowPlan(before, workflow);
+                    await SetPlanAsync(session, connection, linked.Token, plan).ConfigureAwait(false);
+                    (long Streaming, long Mode) revision; lock (_stateLock) revision = SnapshotRevisionLocked;
+                    var after = await ReadPlanStateAsync(connection, linked.Token, session).ConfigureAwait(false);
+                    if (!JToken.DeepEquals(plan, after["todoPhases"]) ||
+                        !ApplyState(after, revision, currentLocked: () => ReferenceEquals(connection, _epochConnection) && AutomationLimitsLocked() != null))
+                        throw new InvalidOperationException(PompLanguage.Pick("워크플로가 계획에 적용되지 않았어요.", "The workflow was not applied to the conversation plan."));
+                    completion.TrySetResult(true);
+                }
+                catch (Exception ex) { completion.TrySetException(ex); }
+            });
+            return completion.Task.WithCancellation(token);
         }
 
         /// <summary>The model tokens the run's conversation used since the run started.</summary>
@@ -68,9 +106,6 @@ namespace Pomp.Hosting
 
         /// <summary>Why the run was stopped by its own limits (its token budget, a long wait), or null.</summary>
         internal string? AutomationStopReason { get { lock (_stateLock) return _automationRun?.StopReason; } }
-
-        /// <summary>Whether the run left proposals for the user to review.</summary>
-        internal bool HasProposalAwaitingReview => _workspaceReview?.AwaitsReview == true;
 
         /// <summary>Stops the run like the stop button, once, and keeps why for its history row; not once the user took the conversation over.</summary>
         internal void StopAutomationRun(string reason)
@@ -95,24 +130,11 @@ namespace Pomp.Hosting
         }
 
         private const string ReadOnlyRun = "This automation run is read-only: tools that change files or run commands are refused. Report what you found instead.";
-        private const string ReviewRun = "This automation run may only propose edits: stage them with propose_workspace_edits for the user's review. Tools that change files directly or run commands are refused.";
 
-        /// <summary>omp approvals and the terminal: a read-only or review run gets none (each would change something or run a command).</summary>
+        /// <summary>Only runs following the chat's permission mode can change files or execute commands.</summary>
         private string? AutomationApprovalBlock()
         {
-            string? access;
-            lock (_stateLock) access = AutomationLimitsLocked()?.Access;
-            return access == "readOnly" ? ReadOnlyRun : access == "review" ? ReviewRun : null;
-        }
-
-        /// <summary>VS tools: a read-only run may call only those that change nothing (not even a proposal); a review run also stages proposals.</summary>
-        private string? AutomationToolBlock(string tool, PermissionKind kind)
-        {
-            string? access;
-            lock (_stateLock) access = AutomationLimitsLocked()?.Access;
-            if (access == "readOnly" && (kind != PermissionKind.None || tool == WorkspaceReviewController.ToolName)) return ReadOnlyRun;
-            if (access == "review" && kind != PermissionKind.None) return ReviewRun;
-            return null;
+            lock (_stateLock) return AutomationLimitsLocked() is { Access: not "mode" } ? ReadOnlyRun : null;
         }
 
         /// <summary>After each finished assistant message: a run past its token budget stops.</summary>
@@ -150,11 +172,6 @@ namespace Pomp.Hosting
         /// <summary>An automation notice in this conversation's chat (a notify rule, a run that needs the user or ended).</summary>
         internal void PostAutomationNotice(string text, string level = "info") => PostNotice(level, text);
 
-        /// <summary>Starts a saved workflow in this tab's own journal before an automation run's message continues it.</summary>
-        internal Task StartAutomationWorkflowAsync(string task, IReadOnlyList<string> steps, CancellationToken token) =>
-            _composerWorkflow?.StartForAutomationAsync(task, steps, token)
-            ?? throw new InvalidOperationException(PompLanguage.Pick("이 대화에서는 워크플로를 쓸 수 없어요.", "Workflows are not available in this conversation."));
-
         /// <summary>Names this conversation (an automation run's tab shows the rule). A failure only leaves the default title.</summary>
         internal async Task NameConversationAsync(string name, CancellationToken token)
         {
@@ -165,7 +182,7 @@ namespace Pomp.Hosting
             {
                 var response = await connection.SendCommandAsync(new JObject { ["type"] = "set_session_name", ["name"] = name }, TimeSpan.FromSeconds(15), token).ConfigureAwait(false);
                 if (!response.Success) { _logger.Warn("Could not name the automation conversation: " + response.Error); return; }
-                long revision; lock (_stateLock) revision = _streamingRevision;
+                (long Streaming, long Mode) revision; lock (_stateLock) revision = SnapshotRevisionLocked;
                 var current = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
                 if (current.Success && current.Data is JObject state) ApplyState(state, revision, currentLocked: () => ReferenceEquals(connection, _epochConnection));
             }

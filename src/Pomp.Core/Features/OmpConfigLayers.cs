@@ -31,7 +31,7 @@ namespace Pomp.Features
         {
             try
             {
-                CheckpointStore.CheckDirectPath(path);
+                ProjectData.CheckDirectPath(path);
                 if (!File.Exists(path)) return new LayerValues();
                 var doc = ResourceYaml.Mapping(ToolResourceFiles.Text(ToolResourceFiles.Read(path, MaxBytes)));
                 var values = new LayerValues();

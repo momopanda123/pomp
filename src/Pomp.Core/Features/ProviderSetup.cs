@@ -36,6 +36,8 @@ namespace Pomp.Features
 
         private static readonly string[] ThinkingAllowlist = { "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto" };
 
+        internal static bool IsExplicitThinkingLevel(string level) => level != "auto" && ThinkingAllowlist.Contains(level);
+
         private readonly object _lock = new object();
         private readonly object _publishLock = new object();
         private readonly SemaphoreSlim _commands = new SemaphoreSlim(1, 1);
@@ -581,6 +583,21 @@ namespace Pomp.Features
 
         // ---- models -----------------------------------------------------------------------------------------------------
 
+        // A worker can use a different provider from the current chat. Do not change the chat model to discover its levels.
+        private static JArray ModelThinkingLevels(JObject model)
+        {
+            var levels = new JArray();
+            if (model["reasoning"] is not JValue { Value: true } ||
+                model["thinking"] is not JObject thinking || thinking["efforts"] is not JArray efforts) return levels;
+            foreach (var level in ThinkingAllowlist)
+            {
+                if (level is "off" or "auto" || !efforts.Any(e => e.Type == JTokenType.String && (string?)e == level)) continue;
+                if (levels.Count == 0) levels.Add("off");
+                levels.Add(level);
+            }
+            return levels;
+        }
+
         private async Task<JArray> FetchModelsAsync(ModelListRefresh refresh)
         {
             if (_bridgeState() != BridgeState.Running) throw new ProviderSetupException(SetupText.Get("연결되어 있지 않습니다.", "Not connected."));
@@ -595,7 +612,7 @@ namespace Pomp.Features
                 var provider = Text(item, "provider");
                 var id = Text(item, "id");
                 if (!ValidModelPart(provider) || !ValidModelPart(id)) continue;
-                var model = new JObject { ["provider"] = provider, ["id"] = id };
+                var model = new JObject { ["provider"] = provider, ["id"] = id, ["thinkingLevels"] = ModelThinkingLevels(item) };
                 var name = Text(item, "name");
                 if (!string.IsNullOrEmpty(name) && name!.Length <= 200 && !name.Any(char.IsControl)) model["name"] = name;
                 rows.Add(model);

@@ -147,7 +147,7 @@ namespace Pomp.Hosting
                 }
                 if (action != "preview" && engineWorkspaceMatches && _bridge.State == BridgeState.Running && connection != null)
                 {
-                    long revision; lock (_stateLock) revision = _streamingRevision;
+                    (long Streaming, long Mode) revision; lock (_stateLock) revision = SnapshotRevisionLocked;
                     var latest = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), token.Token).ConfigureAwait(false);
                     if (!latest.Success || !(latest.Data is JObject latestState)) throw new InvalidOperationException(PompLanguage.Pick("현재 세션 상태를 확인할 수 없어요.", "Cannot establish the current session state."));
                     token.Token.ThrowIfCancellationRequested();
@@ -222,7 +222,7 @@ namespace Pomp.Hosting
                     if (action == "compact") PostNotice("info", PompLanguage.Pick("컨텍스트 압축 중", "Compacting context"));
                     var response = await connection!.SendCommandAsync(command, action == "compact" ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(15), token.Token).ConfigureAwait(false);
                     if (!response.Success) throw new InvalidOperationException(response.Error ?? PompLanguage.Pick("현재 세션을 업데이트하지 못했어요.", "Could not update the current session."));
-                    long revision; lock (_stateLock) revision = _streamingRevision;
+                    (long Streaming, long Mode) revision; lock (_stateLock) revision = SnapshotRevisionLocked;
                     var current = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), token.Token).ConfigureAwait(false);
                     if (!current.Success || current.Data is not JObject currentState) throw new InvalidOperationException(PompLanguage.Pick("현재 세션 상태를 새로고침하지 못했어요.", "Could not refresh the current session state."));
                     token.Token.ThrowIfCancellationRequested();
@@ -247,7 +247,7 @@ namespace Pomp.Hosting
                         var requestFiles = role == "user" ? PromptDisplay.RequestFiles(text) : null;
                         if (role == "user") text = PromptDisplay.UserPreview(text);
                         var length = Math.Min(remaining, Math.Min(text?.Length ?? 0, 12000));
-                        var item = new JObject { ["role"] = role, ["text"] = (text ?? "").Substring(0,length), ["truncated"] = length < (text?.Length ?? 0), ["requestFiles"] = requestFiles == null ? null : new JArray(requestFiles.Select(file => new JObject { ["path"] = file.Path })) };
+                        var item = new JObject { ["role"] = role, ["text"] = (text ?? "").Substring(0,length), ["truncated"] = length < (text?.Length ?? 0), ["requestFiles"] = PromptDisplay.RequestFilesJson(requestFiles) };
                         messageBytes += System.Text.Encoding.UTF8.GetByteCount(item.ToString(Newtonsoft.Json.Formatting.None)) + 1;
                         if (messageBytes > 1800 * 1024) throw new InvalidOperationException(PompLanguage.Pick("파일 범위를 포함한 기록 페이지가 너무 커요.", "This history page is too large to display with its complete file scopes."));
                         texts.Add(item); remaining -= length;

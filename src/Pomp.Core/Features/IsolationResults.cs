@@ -17,14 +17,14 @@ namespace Pomp.Features
 {
     /// <summary>
     /// Results of isolated team members (docs/architecture.md §8.11). omp keeps each one as a git patch next to the member's session
-    /// file and never applies it (<c>task.isolation.apply: false</c>). A result waits here and is shown in the review view; files
-    /// change only when the user applies it through the approval card, and an applied result is a checkpoint in the change
-    /// history like any reviewed edit. Strict throughout: a patch that does not fit exactly is shown with its reason, never forced.
+    /// file and never applies it (<c>task.isolation.apply: false</c>). A result waits in Progress until explicitly approved.
+    /// A patch that does not fit exactly is shown with its reason, never forced.
     /// </summary>
     internal sealed class IsolationResults : IDisposable
     {
         public const string StateMessage = "workspace/isolationState";
         public const string CommandMessage = "workspace/isolation";
+        public const string ApplyToolName = "apply_isolation_result";
         /// <summary>The patches held in memory (each one at most GitPatch.MaxBytes): results have no count limit; the oldest applied or failed ones make room first.</summary>
         private const long MaxHeldBytes = 64L * 1024 * 1024;
         private const int MaxFileChars = 1_000_000;
@@ -80,9 +80,6 @@ namespace Pomp.Features
 
         /// <summary>How long a patch may take to appear after its member ended (omp writes it about a second later).</summary>
         internal TimeSpan PatchWait { get; set; } = TimeSpan.FromSeconds(20);
-
-        /// <summary>After an applied result: the change history view refreshes.</summary>
-        internal Func<CancellationToken, Task>? Applied { get; set; }
 
         public IsolationResults(ITextBufferAdapter buffers, IPompHostEnvironment environment, IPermissionGate permissions, UiHub ui, IPompLogger logger,
             Action<string, string> notice, Func<string, Task> openFile)
@@ -276,11 +273,11 @@ namespace Pomp.Features
                 Publish();
                 var plan = await PlanAsync(item, token).ConfigureAwait(false);
                 var policyArgs = new JObject { ["files"] = new JArray(plan.Select(f => new JObject { ["path"] = f.Path })) };
-                ProjectExecutionPolicy.RequireTool(root, WorkspaceReviewController.ToolName, policyArgs);
+                RequireApplyPermission(root, policyArgs);
                 var created = plan.Count(f => !f.Existed); var deleted = plan.Count(f => f.Change.Kind == GitPatch.ChangeKind.Delete);
                 var answer = await permissions.RequestAsync(new PermissionRequest
                 {
-                    Source = PermissionSource.HostTool, Kind = PermissionKind.FileWrite, ToolName = WorkspaceReviewController.ToolName, Target = root, CanRemember = false,
+                    Source = PermissionSource.HostTool, Kind = PermissionKind.FileWrite, ToolName = ApplyToolName, Target = root, CanRemember = false, RequiresUserDecision = true,
                     Title = PompLanguage.Pick("구성원 " + item.Agent + "의 격리 결과를 적용할까요?", "Apply member " + item.Agent + "'s isolated result?"),
                     Message = PompLanguage.Pick("파일 " + plan.Count + "개 · 추가 " + created + "개 · 삭제 " + deleted + "개",
                         plan.Count + " files · " + created + " added · " + deleted + " deleted"),
@@ -298,23 +295,24 @@ namespace Pomp.Features
                     throw new InvalidOperationException(PompLanguage.Pick("승인하는 동안 파일이 바뀌었어요.", "Files changed while the approval was open."));
                 if (!string.Equals(root, await environment.GetWorkspaceRootAsync(token).ConfigureAwait(false), StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException(PompLanguage.Pick("승인 후 작업 영역이 바뀌었어요.", "The workspace changed after approval."));
-                ProjectExecutionPolicy.RequireTool(root, WorkspaceReviewController.ToolName, policyArgs);
+                RequireApplyPermission(root, policyArgs);
 
-                var history = new CheckpointStore(environment.DataDirectory, root);
-                var checkpoint = history.Prepare(new ShadowSnapshot(0, again.Select(f => new ShadowFile(f.Path, f.Before, f.After)).ToList().AsReadOnly()));
                 token.ThrowIfCancellationRequested();
-                var result = Write(again);
-                string warning = "";
-                try { history.Complete(checkpoint, result); } catch (Exception ex) { warning = PompLanguage.Pick(" 체크포인트 결과를 기록하지 못했어요: " + ex.Message, " The checkpoint outcome could not be recorded: " + ex.Message); }
+                var error = Write(again);
                 lock (gate)
                 {
-                    item.Status = result.Succeeded ? "applied" : "failed";
-                    item.Message = (result.Succeeded ? PompLanguage.Pick("적용했어요.", "Applied.") : result.Error ?? PompLanguage.Pick("적용하지 못했어요. 바꾼 파일은 되돌렸어요.", "Not applied; written files were restored.")) + warning;
+                    item.Status = error == null ? "applied" : "failed";
+                    item.Message = error ?? PompLanguage.Pick("적용했어요.", "Applied.");
                 }
-
-                if (Applied != null) await Applied(token).ConfigureAwait(false);
             }
             finally { applying.Release(); }
+        }
+
+        private static void RequireApplyPermission(string root, JObject args)
+        {
+            var blocked = ProjectExecutionPolicy.CheckHostPermission(root, PermissionKind.FileWrite);
+            if (blocked != null) throw new InvalidOperationException(blocked);
+            ProjectExecutionPolicy.RequireTool(root, ApplyToolName, args);
         }
 
         /// <summary>What applying the result would write now: unsaved editor changes and files that no longer fit refuse it.</summary>
@@ -324,7 +322,7 @@ namespace Pomp.Features
             foreach (var change in item.Changes)
             {
                 var full = FullPath(item, change);
-                CheckpointStore.CheckDirectPath(full);
+                ProjectData.CheckDirectPath(full);
                 var buffer = await buffers.ReadAsync(full, token).ConfigureAwait(false);
                 if (buffer?.IsDirty == true) throw new InvalidOperationException(PompLanguage.Pick("저장하지 않은 변경이 있는 파일이에요: " + change.Path, "This file has unsaved changes: " + change.Path));
                 var planned = new PlannedFile { Path = full, Display = change.Path, Change = change, Existed = File.Exists(full) };
@@ -346,37 +344,42 @@ namespace Pomp.Features
             return plan;
         }
 
-        /// <summary>Writes every file or none: a failure restores what was already written (and removes created files).</summary>
-        private WorkspaceApplyResult Write(IReadOnlyList<PlannedFile> plan)
+        /// <summary>Returns null on success. On failure restore earlier files in reverse order and report any rollback errors.</summary>
+        private string? Write(IReadOnlyList<PlannedFile> plan)
         {
-            var done = new List<PlannedFile>();
+            var written = 0;
             try
             {
                 foreach (var file in plan)
                 {
-                    CheckpointStore.CheckDirectPath(file.Path);
+                    ProjectData.CheckDirectPath(file.Path);
                     if (file.Change.Kind == GitPatch.ChangeKind.Delete) File.Delete(file.Path);
                     else AtomicFile.WriteAllText(file.Path, file.After, file.Bom);
-                    done.Add(file);
+                    written++;
                 }
 
-                return new WorkspaceApplyResult(plan.Select(f => new WorkspaceFileOutcome(f.Path, WorkspaceFileState.Applied)));
+                return null;
             }
             catch (Exception ex)
             {
-                var outcomes = new List<WorkspaceFileOutcome>();
-                foreach (var file in done.AsEnumerable().Reverse())
+                var error = new StringBuilder(ex.Message);
+                while (written > 0)
                 {
+                    var file = plan[--written];
                     try
                     {
+                        ProjectData.CheckDirectPath(file.Path);
                         if (file.Existed) AtomicFile.WriteAllText(file.Path, file.Before, file.Bom); else File.Delete(file.Path);
-                        outcomes.Add(new WorkspaceFileOutcome(file.Path, WorkspaceFileState.RolledBack));
                     }
-                    catch (Exception rollback) { outcomes.Add(new WorkspaceFileOutcome(file.Path, WorkspaceFileState.Conflict, rollback.Message)); }
+                    catch (Exception rollback)
+                    {
+                        error.AppendLine().Append(PompLanguage.Pick("복원 실패: ", "Restore failed: ")).Append(file.Display).Append(": ").Append(rollback.Message);
+                    }
                 }
 
-                logger.Warn("Isolated result was not applied: " + ex.Message);
-                return new WorkspaceApplyResult(outcomes, ex.Message);
+                var message = error.ToString();
+                logger.Warn("Isolated result was not applied: " + message);
+                return message;
             }
         }
 
@@ -396,7 +399,7 @@ namespace Pomp.Features
             {
                 try
                 {
-                    CheckpointStore.CheckDirectPath(path);
+                    ProjectData.CheckDirectPath(path);
                     var info = new FileInfo(path);
                     if (info.Length > GitPatch.MaxBytes) throw new InvalidDataException(PompLanguage.Pick("패치가 너무 커요.", "The patch is too large."));
                     return StrictUtf8.GetString(File.ReadAllBytes(path));

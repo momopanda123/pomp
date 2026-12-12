@@ -152,7 +152,7 @@ export function useMcpManager({ controller, locale, disabled, busy, onCreated, o
       <div className="tools-test-head"><Icon name="plug" size={13} /><strong>{t('mcp.output')}</strong><span className="ui-muted">{testResult.testServer.name}</span>
         <Badge tone={testResult.testServer.scope === 'project' ? 'accent' : 'neutral'}>{t(testResult.testServer.scope === 'project' ? 'skills.kind.project' : 'skills.kind.user')}</Badge>
         {testResult.stale && <Badge tone="warn" testId="mcp-test-stale">{t('mcp.testStale')}</Badge>}
-        <span className="ui-grow" /><IconButton icon="x" label={t('review.close')} testId="mcp-test-close" onClick={() => setClosedTest(testResult.requestId)} /></div>
+        <span className="ui-grow" /><IconButton icon="x" label={t('tools.close')} testId="mcp-test-close" onClick={() => setClosedTest(testResult.requestId)} /></div>
       <pre tabIndex={0} className="tools-test-output" data-testid="mcp-test-output">{testResult.output}</pre></section>}
   </>;
   return {

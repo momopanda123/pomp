@@ -148,27 +148,37 @@ namespace Pomp.Features
             var result = new JArray();
             var unreported = new JArray();
             var seen = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string>? reauth = null;
             var size = 0;
             void WithoutQuota(JObject account)
             {
                 var id = account.GetString("provider");
-                if (id == null || seen.Count >= 128 || !SetupSanitize.IsProviderId(id) || size + id.Length + 3 > MaxResultChars || !seen.Add(id)) return;
-                unreported.Add(id);
-                size += id.Length + 3;
+                if (id == null || !SetupSanitize.IsProviderId(id) || size + id.Length + 3 > MaxResultChars) return;
+                if (seen.Count < 128 && seen.Add(id))
+                {
+                    unreported.Add(id);
+                    size += id.Length + 3;
+                }
+
+                // The CLI records 401/403 per credential. Expose only the provider, never the identity or error body.
+                if (account.GetString("type") != "oauth" || account.GetDouble("usageAuthRejected") is not (401 or 403)
+                    || !seen.Contains(id) || size + id.Length + 3 > MaxResultChars) return;
+                reauth ??= new HashSet<string>(StringComparer.Ordinal);
+                if (reauth.Add(id)) size += id.Length + 3;
             }
 
             if (root["accountsWithoutUsage"] is JArray accounts)
                 foreach (var account in accounts.OfType<JObject>()) WithoutQuota(account);
             foreach (var item in reports.OfType<JObject>())
             {
-                // Ollama and some Factory accounts deliberately report no quota windows.
-                if (item["limits"] is JArray nativeLimits && nativeLimits.Count == 0)
+                if (!(item["limits"] is JArray nativeLimits)) continue;
+                var report = nativeLimits.Count == 0 ? null : ParseReport(item, nativeLimits);
+                if (report == null)
                 {
+                    // Some accounts have no windows; others send only empty placeholders.
                     WithoutQuota(item);
                     continue;
                 }
-                var report = ParseReport(item);
-                if (report == null) continue;
                 var length = report.ToString(Formatting.None).Length;
                 if (size + length > MaxResultChars) break;
                 size += length;
@@ -176,7 +186,9 @@ namespace Pomp.Features
                 if (result.Count == MaxReports) break;
             }
 
-            return new JObject { ["fetchedAt"] = Time(root["generatedAt"]) ?? Iso(now), ["reports"] = result, ["unreportedProviders"] = unreported };
+            var usage = new JObject { ["fetchedAt"] = Time(root["generatedAt"]) ?? Iso(now), ["reports"] = result, ["unreportedProviders"] = unreported };
+            if (reauth != null) usage["reauthProviders"] = new JArray(reauth);
+            return usage;
         }
 
         /// <summary>The previous usage (or an empty one) carrying the reason the latest run failed.</summary>
@@ -205,12 +217,12 @@ namespace Pomp.Features
             catch (JsonException) { return null; }
         }
 
-        private static JObject? ParseReport(JObject report)
+        private static JObject? ParseReport(JObject report, JArray nativeLimits)
         {
             var provider = SetupSanitize.Line(report.GetString("provider"), MaxText);
             if (provider == null) return null;
             var limits = new JArray();
-            foreach (var item in (report["limits"] as JArray ?? new JArray()).OfType<JObject>())
+            foreach (var item in nativeLimits.OfType<JObject>())
             {
                 var limit = ParseLimit(item);
                 if (limit != null) limits.Add(limit);
@@ -235,9 +247,12 @@ namespace Pomp.Features
 
         private static JObject? ParseLimit(JObject limit)
         {
+            var window = limit["window"] as JObject;
+            // Stale or brokered reports may label an empty window "1 hour". A missing duration
+            // (calendar periods, balances, model allowances) is different from an explicit zero.
+            if (window.GetDouble("durationMs") <= 0) return null;
             var label = SetupSanitize.Line(limit.GetString("label"), MaxText) ?? SetupSanitize.Line(limit.GetString("id"), MaxText);
             if (label == null) return null;
-            var window = limit["window"] as JObject;
             // Retry-after refusal reports encode blocked/unblocked as 1/0; neither is a quota observation.
             var retryAfter = window?.GetString("id") == "retry-after";
             var amount = retryAfter ? null : limit["amount"] as JObject;

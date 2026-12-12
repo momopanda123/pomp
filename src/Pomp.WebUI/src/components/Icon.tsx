@@ -43,6 +43,7 @@ const PATHS = {
     </>
   ),
   shield: <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />,
+  infinity: <path d="M12 12C9 8 8 7 6 7a5 5 0 0 0 0 10c2 0 3-1 6-5s4-5 6-5a5 5 0 0 1 0 10c-2 0-3-1-6-5Z" />,
   zap: <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />,
   // Not in Feather; adapted from Lucide's "brain" (ISC): thinking effort.
   brain: (

@@ -23,7 +23,7 @@ namespace Pomp.Hosting
         {
             if(kind!="folder" && kind!="document")throw new ArgumentException(PompLanguage.Pick("알 수 없는 참조 종류예요.", "Unknown reference kind."));
             if(string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))return new WorkspaceFilesPayload{Error=PompLanguage.Pick("작업 영역이 열려 있지 않아요.", "No workspace is open.")};
-            root=Path.GetFullPath(root!);CheckpointStore.CheckDirectPath(root);
+            root=Path.GetFullPath(root!);ProjectData.CheckDirectPath(root);
             query=(query??"").Trim().Replace('\\','/');if(query.Length>300)return new WorkspaceFilesPayload{Error=PompLanguage.Pick("참조 검색어가 너무 길어요.", "Reference query is too long.")};
             limit=Math.Max(1,Math.Min(WorkspaceFileSearch.MaxLimit,limit));
             var matches=new List<WorkspaceFileEntry>();var pending=new Queue<string>();pending.Enqueue(root);

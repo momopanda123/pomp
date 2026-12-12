@@ -1,8 +1,9 @@
 import { validCodeReference } from './codeReferences';
 import { finishChatUsage, receiveChatUsage, requestChatUsage, type ChatUsage } from './chatUsage';
-import { editReferenceDraft, editTextareaDraft, restoreReferenceDraft, type PendingReference, type ReferenceDraft, type SelectionRange } from './referenceDraft';
-import { addAttachments, applyReferenceEdit, dismissMention, emptyComposer, fileFromAttachment, fileIdentity, receiveFiles, restoreRequestFiles, selectMention, updateMention, withoutMentions, type ComposerState } from './composerState';
-import { validInlineFile } from './inlineFileReferences';
+import { editReferenceDraft, editTextareaDraft, pathReferences, restoreReferenceDraft, type PendingReference, type ReferenceDraft, type SelectionRange } from './referenceDraft';
+import { addAttachments, applyReferenceEdit, dismissMention, emptyComposer, fileFromAttachment, fileIdentity, receiveFiles, requestFileFromPayload, requestFileIdentity, restoreRequestFiles, selectMention, updateMention, withoutMentions, type ComposerState } from './composerState';
+import { isRequestKind, type DraftRequestFile } from './protocol';
+import { validInlineFile, type PartnerMention } from './inlineFileReferences';
 import { localeFromHost, makeTranslate, type Locale } from './i18n';
 import { sameRoot } from './knowledge';
 import { dialogTitle, permissionTitle } from './requestTitle';
@@ -57,7 +58,7 @@ export interface UserItem {
   /** Page-selected or host-replayed destination badge. */
   target?: SendTarget;
   attachments?: WorkspaceFile[];
-  requestFiles?: WorkspaceFile[];
+  requestFiles?: DraftRequestFile[];
   /** Editor snapshot the host prepended to the composed prompt. */
   editorContext?: TurnStartedPayload['editorContext'];
   /** Set once the host reported `chat/turnStarted` for this message. */
@@ -134,7 +135,7 @@ export interface TurnErrorItem {
   /** Text of that user message: what "Retry" resends. Absent when it cannot be resolved (Retry is then disabled). */
   retryText?: string;
   retryAttachments?: WorkspaceFile[];
-  retryRequestFiles?: WorkspaceFile[];
+  retryRequestFiles?: DraftRequestFile[];
   /** The failed message's destination; undefined means this conversation, never the current draft target. */
   retryTarget?: SendTarget;
 }
@@ -234,14 +235,13 @@ export interface AppState {
   hello: HostHelloPayload | null;
   /** Which omp engine runs (`engine/info`); null until the host has started one. */
   engine: EngineInfo | null;
-  /** The latest `work/open` from the host; `seq` makes a repeated request for the same view count again. */
-  workRequest: { view: string; seq: number } | null;
   /** Editor requests in arrival order, delivered only to the selected conversation's confirmed draft. */
   editorPrefills: ComposerPrefill[];
   /** The latest `knowledge/draft` (lines of a file on their way into a new knowledge, bounded); `seq` makes every request count. */
   knowledgeDraft: { payload: KnowledgeDraft; seq: number } | null;
   bridge: BridgeStatePayload & { since: number };
   session: SessionInfoPayload | null;
+  modeResult?: HostToUi['session/modeResult'];
   firstQuestionTitle?: string;
   items: TranscriptItem[];
   /** Active outgoing approvals only, so streaming in this conversation never scans the transcript for them. */
@@ -283,8 +283,6 @@ export interface AppState {
   /** `session/newResult` promised this exact session's replay; its last line is not authoritative until replayEnd. */
   warmReplaySessionId?: string;
   pendingMessageAction?: string;
-  /** A successful stop acknowledgement may precede turnEnd. Do not offer a second stop for that turn. */
-  cancellingPromptId?: string;
   /** The pending request when it starts a new conversation (session/new: /new, New conversation), not a tab or saved-conversation switch. */
   newConversationRequest: string | undefined;
   permissions: PendingPermission[];
@@ -337,7 +335,6 @@ export const initialState: AppState = {
   locale: 'ko',
   hello: null,
   engine: null,
-  workRequest: null,
   editorPrefills: [],
   knowledgeDraft: null,
   bridge: { state: 'starting', since: 0 },
@@ -391,8 +388,8 @@ export interface Stamped {
 
 export type Action =
   | { type: 'host'; batch: Stamped[] }
-  | { type: 'messageActionRequested'; requestId: string; cancelPromptId?: string }
-  | { type: 'userSend'; id: string; at?: number; text: string; attachments?: WorkspaceFile[]; requestFiles?: WorkspaceFile[]; clearDraft?: boolean; target?: SendTarget; preserveDraftTarget?: boolean; queued?: boolean }
+  | { type: 'messageActionRequested'; requestId: string }
+  | { type: 'userSend'; id: string; at?: number; text: string; attachments?: WorkspaceFile[]; requestFiles?: DraftRequestFile[]; clearDraft?: boolean; target?: SendTarget; preserveDraftTarget?: boolean; queued?: boolean }
   | { type: 'queueSendUnconfirmed'; id: string }
   | { type: 'recoverQueueSend'; id: string }
   | { type: 'composerEdit' | 'composerInput'; text: string; caret: number; selectionEnd: number; previous?: SelectionRange; richDraft?: ReferenceDraft }
@@ -405,10 +402,11 @@ export type Action =
   | { type: 'mentionMove'; offset: number; count?: number }
   | { type: 'mentionDismiss' }
   | { type: 'mentionSelect'; file: WorkspaceFile }
+  | { type: 'mentionSelect'; partner: PartnerMention }
   | { type: 'pickerRequested'; requestId: string }
   | { type: 'workspaceFailed'; requestId: string; message: string }
   | { type: 'attachmentsAdd'; files: WorkspaceFile[] }
-  | { type: 'requestFilesSet'; files: WorkspaceFile[] }
+  | { type: 'requestFilesSet'; files: DraftRequestFile[] }
   | { type: 'attachmentReorder'; fullPath: string; beforePath?: string }
   | { type: 'attachmentRemove'; fullPath: string }
   | { type: 'dialogDraft'; requestId: string; text: string }
@@ -505,9 +503,6 @@ function findLastIndex(items: TranscriptItem[], predicate: (item: TranscriptItem
 }
 
 // Host ids may repeat across turns (or after an omp restart), so events only ever target the *open* item with that id.
-const findOpenAssistant = (items: TranscriptItem[], messageId: string): number =>
-  findLastIndex(items, (it) => it.kind === 'assistant' && !it.done && it.messageId === messageId);
-
 const findRunningTool = (items: TranscriptItem[], toolCallId: string): number =>
   findLastIndex(items, (it) => it.kind === 'tool' && it.state === 'running' && it.toolCallId === toolCallId);
 
@@ -521,16 +516,6 @@ const findUnfinishedTool = (items: TranscriptItem[], toolCallId: string): number
 /** The newest user message the host announced as prompt `promptId`. */
 const findUserByPrompt = (items: TranscriptItem[], promptId: string): number =>
   findLastIndex(items, (it) => it.kind === 'user' && it.promptId === promptId);
-
-const newAssistant = (key: string, messageId: string, promptId?: string): AssistantItem => ({
-  kind: 'assistant',
-  key,
-  messageId,
-  promptId,
-  text: '',
-  thinking: '',
-  done: false,
-});
 
 /** Ends streaming messages and running tools whose turn is over (or whose omp session vanished). */
 function finalizeInFlight(items: TranscriptItem[]): TranscriptItem[] {
@@ -711,7 +696,6 @@ function clearedForNewSession(state: AppState, fresh: boolean): AppState {
     replayTruncated: false,
     phase: 'idle',
     activePromptId: undefined,
-    cancellingPromptId: undefined,
     selectedTarget: undefined,
     dictation: null,
     dictationReply: null,
@@ -722,9 +706,121 @@ function clearedForNewSession(state: AppState, fresh: boolean): AppState {
   };
 }
 
+// ---- Assistant stream ------------------------------------------------------------------------
+
+const findOpenAssistant = (items: TranscriptItem[], messageId: string): number =>
+  findLastIndex(items, (it) => it.kind === 'assistant' && !it.done && it.messageId === messageId);
+
+const newAssistant = (key: string, messageId: string, promptId?: string): AssistantItem => ({
+  kind: 'assistant',
+  key,
+  messageId,
+  promptId,
+  text: '',
+  thinking: '',
+  done: false,
+});
+
+function startAssistant(state: AppState, { messageId, timestamp }: HostToUi['chat/assistantStart']): AppState {
+  if (!messageId || findOpenAssistant(state.items, messageId) >= 0) return state;
+  return withItem(state, key => ({ ...newAssistant(key, messageId, state.activePromptId), timestamp }));
+}
+
+/** Only mutate a fresh item. Clip each piece independently: an exact fit is not a cut, even at a high surrogate. */
+function appendAssistantPiece(draft: AssistantItem, kind: 'text' | 'thinking', piece: string, room = MAX_ASSISTANT_CHARS - draft[kind].length): void {
+  if (piece.length > room) {
+    piece = piece.slice(0, room);
+    if (piece.length > 0) {
+      const last = piece.charCodeAt(piece.length - 1);
+      if (last >= 0xd800 && last <= 0xdbff) piece = piece.slice(0, -1);
+    }
+    if (kind === 'thinking') draft.thinkingTruncated = true;
+    else draft.textTruncated = true;
+  }
+  draft[kind] += piece;
+}
+
+function narrateAssistant(state: AppState, { messageId, text }: HostToUi['chat/assistantNarration']): AppState {
+  if (!messageId || typeof text !== 'string' || !text) return state;
+  const index = findOpenAssistant(state.items, messageId);
+  if (index < 0) return state;
+  const item = state.items[index] as AssistantItem;
+  // Move only the exact suffix from thinking to the answer; a capped answer keeps both unchanged.
+  if (item.textTruncated || !item.thinking.endsWith(text)) return state;
+  const thinking = item.thinking.slice(0, item.thinking.length - text.length).trimEnd();
+  const next = { ...item, thinking };
+  const answer = text.trim();
+  if (answer) {
+    const joined = item.text ? `\n\n${answer}` : answer;
+    appendAssistantPiece(next, 'text', joined, Math.max(0, MAX_ASSISTANT_CHARS - item.text.length));
+  }
+  return { ...state, items: replaceAt(state.items, index, next) };
+}
+
+function endAssistant(state: AppState, payload: HostToUi['chat/assistantEnd']): AppState {
+  const { messageId, stopReason, errorMessage, outputTokens, generationDurationMs } = payload;
+  if (!messageId) return state;
+  const index = findOpenAssistant(state.items, messageId);
+  if (index < 0) {
+    if (!errorMessage && outputTokens === undefined && generationDurationMs === undefined) return state;
+    // Turn end / bridge state may have finalized the bubble before its final metadata arrived.
+    const last = findLastIndex(state.items, it => it.kind === 'assistant' && it.messageId === messageId);
+    if (last >= 0) {
+      const prev = state.items[last] as AssistantItem;
+      const patched: AssistantItem = {
+        ...prev,
+        outputTokens: outputTokens ?? prev.outputTokens,
+        generationDurationMs: generationDurationMs ?? prev.generationDurationMs,
+        stopReason: stopReason ?? prev.stopReason,
+        errorMessage: prev.errorMessage ?? errorMessage,
+      };
+      return { ...state, items: replaceAt(state.items, last, patched) };
+    }
+    return errorMessage ? withItem(state, key => ({ ...newAssistant(key, messageId, state.activePromptId), done: true, stopReason, errorMessage, outputTokens, generationDurationMs })) : state;
+  }
+  const item = state.items[index] as AssistantItem;
+  // A message that only carried tool calls has nothing to show: drop the empty shell.
+  if (!item.text && !item.thinking && !errorMessage) {
+    return { ...state, items: state.items.filter((_, i) => i !== index) };
+  }
+  return { ...state, items: replaceAt(state.items, index, { ...item, done: true, stopReason, errorMessage, outputTokens, generationDurationMs }) };
+}
+
+/** A draft belongs exclusively to one contiguous run. Release it before any other event can snapshot the transcript. */
+function applyHostBatch(state: AppState, batch: Stamped[]): AppState {
+  let draft: AssistantItem | undefined;
+  return batch.reduce((current, { msg, at }) => {
+    if (msg.type !== 'chat/assistantDelta') {
+      draft = undefined;
+      return applyHost(current, msg, at);
+    }
+
+    const { messageId, kind, delta } = msg.payload;
+    if (draft && draft.messageId !== messageId) draft = undefined;
+    if (!messageId || !delta || (kind !== 'text' && kind !== 'thinking')) return current;
+    if (!draft) {
+      const index = findOpenAssistant(current.items, messageId);
+      if (index < 0) {
+        // A delta without a preceding assistantStart opens the message implicitly.
+        current = withItem(current, key => newAssistant(key, messageId, current.activePromptId));
+        draft = current.items[current.items.length - 1] as AssistantItem;
+      } else {
+        const item = current.items[index] as AssistantItem;
+        if (kind === 'thinking' ? item.thinkingTruncated : item.textTruncated) return current;
+        draft = { ...item };
+        current = { ...current, items: replaceAt(current.items, index, draft) };
+      }
+    } else if (kind === 'thinking' ? draft.thinkingTruncated : draft.textTruncated) {
+      return current;
+    }
+    appendAssistantPiece(draft, kind, delta);
+    return current;
+  }, state);
+}
+
 // ---- Reducer ---------------------------------------------------------------------------------
 
-function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
+function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assistantDelta' }>, at: number): AppState {
   switch (msg.type) {
     case 'chat/relayApprovalReply': // Live request bodies are consumed only by their mounted permission card.
     case 'composer/prediction': return state;
@@ -742,7 +838,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
     case 'chat/messageActionResult': {
       const { requestId, ok, error } = msg.payload;
       if (!requestId || requestId !== state.pendingMessageAction) return state;
-      const next = { ...state, pendingMessageAction: undefined, cancellingPromptId: ok ? state.cancellingPromptId : undefined };
+      const next = { ...state, pendingMessageAction: undefined };
       return ok ? next : withItem(next, key => ({ kind: 'notice', key, level: 'error', message: error || makeTranslate(state.locale)('bubble.failed') }));
     }
     case 'chat/queueState': return { ...state, queue: msg.payload };
@@ -759,20 +855,17 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       return !state.tabActivation && msg.payload.error && msg.payload.requestId != null && msg.payload.requestId === state.pendingNewSession
         ? { ...state, pendingNewSession: undefined, switchingFrom: undefined, editorPrefills: [], newConversationRequest: undefined } : state;
     case 'tools/state': case 'tools/reply': case 'skills/state': case 'skills/reply': case 'mcp/state': case 'mcp/reply': case 'catalog/state': case 'catalog/reply': case 'rules/state': case 'rules/reply':
-    case 'workflows/state': case 'workflows/reply': case 'hooks/state': case 'hooks/reply':
+    case 'hooks/state': case 'hooks/reply':
       return state; // ToolsTab owns these correlated snapshots.
     case 'commands/state':
       return { ...state, commands: msg.payload };
-    case 'workspace/composerState':
     case 'workspace/agentPlanResult':
     case 'workspace/agentPlanPageResult':
-    case 'workspace/editorChanges':
     case 'knowledge/state':
     case 'agentHooks/state':
     case 'workspace/goalState':
     case 'workspace/goalRequest':
     case 'workspace/tokenCount':
-    case 'workspace/snippetResult':
     case 'workspace/hooksState':
     case 'workspace/backgroundState':
     case 'advisors/state':
@@ -783,22 +876,18 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
     case 'workspace/terminalTrace':
     case 'workspace/terminalState':
     case 'workspace/interactiveState':
-    case 'workspace/historyState':
-    case 'workspace/historyReply':
-    case 'permission/rulesState':
     case 'workspace/trustState':
     case 'feedback/state':
     case 'feedback/imageResult':
-    case 'workspace/reviewState':
     case 'workspace/isolationState':
-      return state; // The isolated review panel owns this snapshot.
+      return state; // The corresponding panels own these snapshots.
     case 'engine/info':
       return { ...state, engine: msg.payload };
     case 'composer/prefill': {
       const source = msg.payload?.sessionId;
       if (source != null && (typeof source !== 'string' || !source.trim())) return state;
       const payload = boundedPrefill(msg.payload);
-      if (msg.payload?.codeReference !== undefined && !payload.codeReference) return state;
+      if (!payload) return state;
       const confirmed = editorSession(state);
       if (source && confirmed && source !== confirmed) return state;
       const intended = state.tabActivation ? state.tabActivation.desired ?? state.tabs?.main : state.warmReplaySessionId;
@@ -809,10 +898,10 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       const payload = boundedKnowledgeDraft(msg.payload);
       return payload ? { ...state, knowledgeDraft: { payload, seq: (state.knowledgeDraft?.seq ?? 0) + 1 } } : state;
     }
-    case 'work/open':
-      return { ...state, workRequest: { view: msg.payload.view, seq: (state.workRequest?.seq ?? 0) + 1 } };
     case 'session/fastResult':
       return state; // The fast-mode toggle waits for its own answer; session/info carries the state.
+    case 'session/modeResult':
+      return { ...state, modeResult: msg.payload };
     case 'host/editorFollow':
       // VS also broadcasts these options without a request ID. Keep the acknowledgement if a broadcast
       // follows it in the same host batch, or the toolbar stays disabled until its reply timeout.
@@ -851,7 +940,6 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
         tabActivation: undefined,
         warmTabs: undefined, warmReplaySessionId: undefined,
         pendingMessageAction: undefined,
-        cancellingPromptId: undefined,
         newConversationRequest: undefined,
         dictation: state.dictation ? { ...state.dictation, state: 'idle' } : null,
         dictationReply: null,
@@ -962,7 +1050,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
             kind: 'user', key, clientMessageId: clientMessageId ?? promptId, promptId, text: text ?? '', target, editorContext,
             timestamp: msg.payload.timestamp,
             attachments: attachments?.filter((entry) => typeof entry?.path === 'string').map((entry) => fileFromAttachment(entry.path)),
-            requestFiles: requestFiles?.map(entry => fileFromAttachment(entry.path)),
+            requestFiles: requestFiles?.map(requestFileFromPayload),
           }));
         }
       }
@@ -987,7 +1075,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
         ? { ...state.items[index] as UserItem, timestamp: msg.payload.timestamp ?? (state.items[index] as UserItem).timestamp, promptId: messageId, target, editorContext, subagentAccepted: true, failed: undefined }
         : { ...(pending ?? { kind: 'user', key: `u:${messageId}`, clientMessageId: clientMessageId ?? messageId, text, target,
           attachments: attachments?.filter(entry => typeof entry?.path === 'string').map(entry => fileFromAttachment(entry.path)),
-          requestFiles: requestFiles?.map(entry => fileFromAttachment(entry.path)) }),
+          requestFiles: requestFiles?.map(requestFileFromPayload) }),
           timestamp: msg.payload.timestamp ?? pending?.timestamp, promptId: messageId, target, editorContext, subagentAccepted: true, failed: undefined };
       const pendingSends = state.pendingSends.filter(item => item.clientMessageId !== clientMessageId);
       const pendingQueued = state.pendingQueued.filter(item => item.clientMessageId !== clientMessageId);
@@ -1016,7 +1104,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       const pending = clientMessageId ? [...state.pendingSends, ...state.pendingQueued].find(item => item.clientMessageId === clientMessageId) : undefined;
       const base: UserItem = index >= 0 ? state.items[index] as UserItem : pending ?? { kind: 'user', key: `u:${relayId}`, clientMessageId: clientMessageId ?? relayId, text,
         attachments: attachments?.filter(entry => typeof entry?.path === 'string').map(entry => fileFromAttachment(entry.path)),
-        requestFiles: requestFiles?.map(entry => fileFromAttachment(entry.path)) };
+        requestFiles: requestFiles?.map(requestFileFromPayload) };
       // Its own id as promptId: never dimmed as pending and never matched by a turn's end. This conversation started no turn for it.
       const relay = { id: relayId, status, detail: relayDetail(status, detail), sessionId: typeof sessionId === 'string' && sessionId ? sessionId : undefined };
       const sent: UserItem = { ...base, timestamp: msg.payload.timestamp ?? base.timestamp, promptId: relayId, target, failed: undefined, relay };
@@ -1065,7 +1153,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
         kind: 'user', key, clientMessageId: clientMessageId ?? steerId, promptId: steerId, text, editorContext, steered: true,
         timestamp: msg.payload.timestamp ?? pending?.timestamp,
         attachments: attachments?.filter((entry) => typeof entry?.path === 'string').map((entry) => fileFromAttachment(entry.path)),
-        requestFiles: requestFiles?.map(entry => fileFromAttachment(entry.path)) ?? pending?.requestFiles,
+        requestFiles: requestFiles?.map(requestFileFromPayload) ?? pending?.requestFiles,
       }));
     }
 
@@ -1111,88 +1199,9 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       return { ...state, btw: { ...panel, record: next } };
     }
 
-    case 'chat/assistantStart': {
-      const { messageId } = msg.payload;
-      if (!messageId || findOpenAssistant(state.items, messageId) >= 0) return state;
-      return withItem(state, (key) => ({ ...newAssistant(key, messageId, state.activePromptId), timestamp: msg.payload.timestamp }));
-    }
-
-    case 'chat/assistantDelta': {
-      const { messageId, kind, delta } = msg.payload;
-      if (!messageId || !delta || (kind !== 'text' && kind !== 'thinking')) return state;
-      let current = state;
-      let index = findOpenAssistant(current.items, messageId);
-      if (index < 0) {
-        // A delta without a preceding assistantStart opens the message implicitly.
-        current = withItem(current, (key) => newAssistant(key, messageId, state.activePromptId));
-        index = current.items.length - 1;
-      }
-      const item = current.items[index] as AssistantItem;
-      const thinking = kind === 'thinking';
-      // Once a kind reached the cap its deltas are ignored without touching the state (no re-render per dropped delta).
-      if (thinking ? item.thinkingTruncated : item.textTruncated) return state;
-      const room = MAX_ASSISTANT_CHARS - (thinking ? item.thinking : item.text).length;
-      const cut = delta.length > room;
-      let piece = cut ? delta.slice(0, room) : delta;
-      // A cut must not leave half of a surrogate pair at the end.
-      if (cut && piece.length > 0) { const last = piece.charCodeAt(piece.length - 1); if (last >= 0xd800 && last <= 0xdbff) piece = piece.slice(0, -1); }
-      const next: AssistantItem = thinking
-        ? { ...item, thinking: item.thinking + piece, ...(cut ? { thinkingTruncated: true } : {}) }
-        : { ...item, text: item.text + piece, ...(cut ? { textTruncated: true } : {}) };
-      return { ...current, items: replaceAt(current.items, index, next) };
-    }
-
-    case 'chat/assistantNarration': {
-      // The thinking block that just ended was prose addressed to the user: move it from the thinking to the answer text. Only a
-      // thinking that ends with exactly that text is changed (a capped thinking keeps what it has).
-      const { messageId, text } = msg.payload;
-      if (!messageId || typeof text !== 'string' || !text) return state;
-      const index = findOpenAssistant(state.items, messageId);
-      if (index < 0) return state;
-      const item = state.items[index] as AssistantItem;
-      if (item.textTruncated || !item.thinking.endsWith(text)) return state;
-      const thinking = item.thinking.slice(0, item.thinking.length - text.length).trimEnd();
-      const answer = text.trim();
-      if (!answer) return { ...state, items: replaceAt(state.items, index, { ...item, thinking }) };
-      const room = Math.max(0, MAX_ASSISTANT_CHARS - item.text.length);
-      const joined = item.text ? `\n\n${answer}` : answer;
-      const cut = joined.length > room;
-      let piece = cut ? joined.slice(0, room) : joined;
-      // A cut must not leave half of a surrogate pair at the end.
-      if (cut && piece.length > 0) { const last = piece.charCodeAt(piece.length - 1); if (last >= 0xd800 && last <= 0xdbff) piece = piece.slice(0, -1); }
-      const next: AssistantItem = { ...item, thinking, text: item.text + piece, ...(cut ? { textTruncated: true } : {}) };
-      return { ...state, items: replaceAt(state.items, index, next) };
-    }
-
-    case 'chat/assistantEnd': {
-      const { messageId, stopReason, errorMessage, outputTokens, generationDurationMs } = msg.payload;
-      if (!messageId) return state;
-      const index = findOpenAssistant(state.items, messageId);
-      if (index < 0) {
-        if (!errorMessage && outputTokens === undefined && generationDurationMs === undefined) return state;
-        // The bubble was already finalized (turn end / bridge state came first): attach the error to it instead of adding an
-        // empty bubble that carries only the error.
-        const last = findLastIndex(state.items, (it) => it.kind === 'assistant' && it.messageId === messageId);
-        if (last >= 0) {
-          const prev = state.items[last] as AssistantItem;
-          const patched: AssistantItem = {
-            ...prev,
-            outputTokens: outputTokens ?? prev.outputTokens,
-            generationDurationMs: generationDurationMs ?? prev.generationDurationMs,
-            stopReason: stopReason ?? prev.stopReason,
-            errorMessage: prev.errorMessage ?? errorMessage,
-          };
-          return { ...state, items: replaceAt(state.items, last, patched) };
-        }
-        return errorMessage ? withItem(state, (key) => ({ ...newAssistant(key, messageId, state.activePromptId), done: true, stopReason, errorMessage, outputTokens, generationDurationMs })) : state;
-      }
-      const item = state.items[index] as AssistantItem;
-      // A message that only carried tool calls has nothing to show: drop the empty shell.
-      if (!item.text && !item.thinking && !errorMessage) {
-        return { ...state, items: state.items.filter((_, i) => i !== index) };
-      }
-      return { ...state, items: replaceAt(state.items, index, { ...item, done: true, stopReason, errorMessage, outputTokens, generationDurationMs }) };
-    }
+    case 'chat/assistantStart': return startAssistant(state, msg.payload);
+    case 'chat/assistantNarration': return narrateAssistant(state, msg.payload);
+    case 'chat/assistantEnd': return endAssistant(state, msg.payload);
 
     case 'chat/toolStart': {
       const { toolCallId, toolName, args, isHostTool } = msg.payload;
@@ -1269,7 +1278,7 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
       // A prompt the host rejected as busy never ran: what is in flight belongs to the agent run that made it answer "busy".
       const rejected = status === 'error' && error?.code === 'busy';
       const items = rejected ? state.items : finalizeInFlight(state.items);
-      let ended: AppState = { ...state, items, phase: !state.replaying && state.pendingSends.length > 0 ? 'sending' : 'idle', activePromptId: undefined, cancellingPromptId: undefined };
+      let ended: AppState = { ...state, items, phase: !state.replaying && state.pendingSends.length > 0 ? 'sending' : 'idle', activePromptId: undefined };
       if (status === 'completed' && owner === promptId && own >= 0 && state.session?.hasPendingAsyncWork === false && !state.permissions.length && !state.dialogs.length) {
         ended.items = replaceAt(ended.items, own, { ...(ended.items[own] as UserItem), settled: true });
       }
@@ -1429,7 +1438,6 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
         next = {
           ...next,
           pendingMessageAction: undefined, tabActivation: undefined, warmTabs: undefined, warmReplaySessionId: undefined,
-          cancellingPromptId: undefined,
           phase: 'idle',
           activePromptId: undefined,
           pendingSends: [],
@@ -1458,22 +1466,34 @@ function applyHost(state: AppState, msg: HostMessage, at: number): AppState {
 }
 
 /** The editor menu's prefill as the page uses it: plain strings of bounded size, files with both paths. */
-function boundedPrefill(payload: ComposerPrefill): ComposerPrefill {
-  if (payload?.codeReference !== undefined) return validCodeReference(payload.codeReference) ? { codeReference: payload.codeReference } : {};
+function boundedPrefill(payload: ComposerPrefill): ComposerPrefill | undefined {
+  if (payload?.codeReference !== undefined) return validCodeReference(payload.codeReference) ? { codeReference: payload.codeReference } : undefined;
+  if (payload?.inlinePaths !== undefined) return { inlinePaths: payload.inlinePaths };
   const text = typeof payload?.text === 'string' ? payload.text.slice(0, 4000) : undefined;
   const files = Array.isArray(payload?.files)
     ? payload.files.filter((file) => file && typeof file.path === 'string' && typeof file.fullPath === 'string' && file.fullPath.length > 0 && file.fullPath.length <= 1024 && file.path.length <= 1024)
       .map((file) => ({ path: file.path, fullPath: file.fullPath }))
     : undefined;
-  const requestFiles = Array.isArray(payload?.requestFiles)
-    ? payload.requestFiles.filter(file => file && typeof file.path === 'string' && typeof file.fullPath === 'string' && file.fullPath.length > 0)
-      .filter((file, index, all) => all.findIndex(other => fileIdentity(other.fullPath) === fileIdentity(file.fullPath)) === index)
-      .map(file => ({ path: file.path, fullPath: file.fullPath }))
-    : undefined;
+  let requestFiles: DraftRequestFile[] | undefined;
+  if (payload?.requestFiles != null) {
+    // Never turn a malformed scoped draft into a different (possibly automatic) request.
+    if (!Array.isArray(payload.requestFiles) || !payload.requestFiles.length) return undefined;
+    const seen = new Set<string>();
+    requestFiles = [];
+    for (const file of payload.requestFiles) {
+      if (!file || typeof file.path !== 'string' || typeof file.fullPath !== 'string' || !file.fullPath ||
+          (file.kind != null && !isRequestKind(file.kind))) return undefined;
+      const key = requestFileIdentity(file);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      requestFiles.push({ path: file.path || file.fullPath, fullPath: file.fullPath, ...(file.kind ? { kind: file.kind } : {}) });
+    }
+  }
   const rawTarget = payload?.target;
   const target = rawTarget && (rawTarget.kind === 'agent' || rawTarget.kind === 'team') && typeof rawTarget.id === 'string' && rawTarget.id.length > 0 && rawTarget.id.length <= 200
     ? { kind: rawTarget.kind, id: rawTarget.id } : undefined;
-  return { text: text || undefined, files: files?.length ? files : undefined, requestFiles: requestFiles?.length ? requestFiles : undefined, includeEditorContext: payload?.includeEditorContext === true, send: payload?.send === true, target, ...(payload?.pickTarget === true && !target ? { pickTarget: true } : {}) };
+  const send = payload?.send === true && (!requestFiles || (!!text?.trim() && !payload.includeEditorContext && !rawTarget && !payload.pickTarget));
+  return { text: text || undefined, files: files?.length ? files : undefined, requestFiles, includeEditorContext: payload?.includeEditorContext === true, send, target, ...(payload?.pickTarget === true && !target ? { pickTarget: true } : {}) };
 }
 
 /** The editor's knowledge draft as the page uses it: a workspace path, a line range and the text of those lines, kept verbatim so the anchor stays true; null when it is not usable. */
@@ -1487,7 +1507,7 @@ function boundedKnowledgeDraft(payload: KnowledgeDraft): KnowledgeDraft | null {
 export function reducer(state: AppState, action: Action): AppState {
   switch (action.type) {
     case 'host':
-      return settleEditorSession(settleTabActivation(action.batch.reduce((s, { msg, at }) => applyHost(s, msg, at), state)));
+      return settleEditorSession(settleTabActivation(applyHostBatch(state, action.batch)));
 
     case 'userSend': {
       const item: UserItem = { kind: 'user', key: `u:${action.id}`, clientMessageId: action.id, timestamp: action.at, text: action.text, target: action.target, attachments: action.attachments?.slice(), requestFiles: action.requestFiles?.slice() };
@@ -1569,7 +1589,7 @@ export function reducer(state: AppState, action: Action): AppState {
       return { ...state, composer: dismissMention(state.composer) };
 
     case 'mentionSelect':
-      return { ...state, composer: selectMention(state.composer, action.file) };
+      return { ...state, composer: selectMention(state.composer, 'partner' in action ? action.partner : action.file) };
 
     case 'pickerRequested':
       return { ...state, composer: { ...state.composer, pickerRequestId: action.requestId, fileError: undefined } };
@@ -1604,7 +1624,7 @@ export function reducer(state: AppState, action: Action): AppState {
       return { ...state, dialogs: state.dialogs.map((dialog) => dialog.requestId === action.requestId ? { ...dialog, draft: action.text } : dialog) };
 
     case 'messageActionRequested':
-      return { ...state, pendingMessageAction: action.requestId, cancellingPromptId: action.cancelPromptId };
+      return { ...state, pendingMessageAction: action.requestId };
 
     case 'newSessionRequested':
       // One request at a time (the button is disabled meanwhile, and the handler checks before posting).
@@ -1626,17 +1646,26 @@ export function reducer(state: AppState, action: Action): AppState {
     case 'consumeEditorPrefill': {
       const { payload } = action;
       if (state.editorPrefills[0] !== payload) return state;
-      const next = { ...state, editorPrefills: state.editorPrefills.slice(1) };
+      let next: AppState = { ...state, editorPrefills: state.editorPrefills.slice(1) };
       if (!payload.sessionId || payload.sessionId !== editorSession(state)) return next;
       if (payload.codeReference) return queueReference(next, payload.sessionId, payload.codeReference);
-      if (payload.requestFiles?.length) return reducer(next, { type: 'requestFilesSet', files: payload.requestFiles });
+      if (payload.inlinePaths) {
+        const reference = pathReferences(payload.inlinePaths);
+        return reference ? queueReference(next, payload.sessionId, reference) : next;
+      }
       if (payload.files?.length) next.composer = addAttachments(next.composer, payload.files);
-      if ((payload.includeEditorContext || payload.send) && next.composer.requestFiles) next.composer = { ...next.composer, requestFiles: undefined };
-      if (action.sent) return next;
+      if (payload.requestFiles?.length) {
+        if (action.sent) return next;
+        next = reducer(next, { type: 'requestFilesSet', files: payload.requestFiles });
+      } else {
+        if ((payload.includeEditorContext || payload.send) && next.composer.requestFiles) next.composer = { ...next.composer, requestFiles: undefined };
+        if (action.sent) return next;
+        if (payload.includeEditorContext && !next.includeEditorContext) { next.includeEditorContext = true; next.contextChosen = true; }
+      }
       if (payload.target) next.selectedTarget = action.target;
-      if (payload.includeEditorContext && !next.includeEditorContext) { next.includeEditorContext = true; next.contextChosen = true; }
       if (!payload.text) return next;
-      const text = next.composer.text.trim() ? `${next.composer.text.replace(/\s+$/u, '')}\n\n${payload.text}` : payload.text;
+      const draft = next.composer.text;
+      const text = draft ? `${draft}${draft.endsWith('\n\n') ? '' : draft.endsWith('\n') ? '\n' : '\n\n'}${payload.text}` : payload.text;
       return reducer(next, { type: 'composerEdit', text, caret: text.length, selectionEnd: text.length });
     }
 

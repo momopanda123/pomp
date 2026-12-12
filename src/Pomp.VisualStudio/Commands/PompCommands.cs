@@ -7,6 +7,7 @@ using Microsoft.VisualStudio.Shell;
 using Pomp.Diagnostics;
 using Pomp.Features;
 using Pomp.Hosting;
+using Pomp.Ui;
 using Pomp.VisualStudio.Composition;
 using Task = System.Threading.Tasks.Task;
 
@@ -42,18 +43,13 @@ namespace Pomp.VisualStudio.Commands
             Register(commandService, services, PompCommandIds.FixCode, "Fix code", () => actions.FixCodeAsync(), ("이 코드 고치기", "Fix This Code"));
             Register(commandService, services, PompCommandIds.WriteTests, "Write tests", () => actions.WriteTestsAsync(), ("테스트 작성", "Write Tests"));
             Register(commandService, services, PompCommandIds.AddFileToContext, "Add file to context", () => actions.AddFileToContextAsync(), ("컨텍스트 바구니에 추가", "Add to Context Basket"));
-            Register(commandService, services, PompCommandIds.RequestFiles, "Request whole files",
-                () => actions.RequestFilesAsync(FileCommandOrigin.ActiveWindow), ("파일 전체에 요청", "Request Whole Files"),
-                isEnabled: () => actions.CanSelectFiles(FileCommandOrigin.ActiveWindow));
+            Register(commandService, services, PompCommandIds.RequestFiles, "Set request scope",
+                () => actions.RequestFilesAsync(FileCommandOrigin.ActiveWindow), ("요청 범위 지정", "Set Request Scope"),
+                isEnabled: () => actions.CanRequestSelection(FileCommandOrigin.ActiveWindow));
             Register(commandService, services, PompCommandIds.RequestEditorFiles, "Request whole editor file",
                 () => actions.RequestFilesAsync(FileCommandOrigin.EditorMenu), ("파일 전체에 요청", "Request Whole Files"),
-                isEnabled: () => actions.CanSelectFiles(FileCommandOrigin.EditorMenu));
-            Register(commandService, services, PompCommandIds.RequestExplorerFiles, "Request selected whole files",
-                () => actions.RequestFilesAsync(FileCommandOrigin.SolutionExplorerMenu), ("선택한 파일 전체에 요청", "Request Selected Whole Files"),
-                isEnabled: () => actions.CanSelectFiles(FileCommandOrigin.SolutionExplorerMenu));
-            Register(commandService, services, PompCommandIds.AddExplorerFilesToContext, "Add selected files to context",
-                () => actions.AddExplorerFilesToContextAsync(), ("컨텍스트 바구니에 추가", "Add to Context Basket"),
-                isEnabled: () => actions.CanSelectFiles(FileCommandOrigin.SolutionExplorerMenu));
+                isEnabled: () => actions.CanRequestSelection(FileCommandOrigin.EditorMenu));
+            RegisterExplorerCommands(commandService, services, actions);
             // The selected lines open the chat window's knowledge form, where the knowledge is picked by name or named.
             Register(commandService, services, PompCommandIds.KnowledgeTag, "Add to knowledge", () => actions.AddToKnowledgeAsync(),
                 ("지식에 추가", "Add to Knowledge"), isEnabled: () => services.KnowledgeEditor != null);
@@ -73,7 +69,60 @@ namespace Pomp.VisualStudio.Commands
                 ("POMP 책갈피 정리", "Clean up POMP bookmarks"));
             // The command keys come from Tools > Options > Pomp > Shortcuts (applied now and after every options apply).
             VsKeyBindings.Install(package, services);
-            RegisterSendToTargets(commandService, services, actions);
+            RegisterSendToTargets(commandService, services, actions, FileCommandOrigin.EditorMenu);
+            RegisterSendToTargets(commandService, services, actions, FileCommandOrigin.SolutionExplorerMenu);
+        }
+
+        private static void RegisterExplorerCommands(OleMenuCommandService commands, PompServices services, PompCommandActions actions)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            const FileCommandOrigin origin = FileCommandOrigin.SolutionExplorerMenu;
+            // Menu status may be requested repeatedly within one shell dispatch. Never reuse paths on invocation.
+            bool? available = null;
+            bool HasSelection()
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                if (!available.HasValue)
+                {
+                    available = actions.CanRequestSelection(origin);
+                    _ = System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeAsync(() => { available = null; },
+                        System.Windows.Threading.DispatcherPriority.Background);
+                }
+                return available.Value;
+            }
+            var menu = new OleMenuCommand((sender, args) => { }, new CommandID(PompGuids.CommandSet, PompCommandIds.ExplorerMenu));
+            menu.BeforeQueryStatus += (sender, args) =>
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                menu.Visible = HasSelection();
+            };
+            commands.AddCommand(menu);
+
+            Register(commands, services, PompCommandIds.AskExplorer, "Ask POMP about Explorer selection",
+                () => actions.RequestFilesAsync(origin, ask: true), ("POMP에게 질문", "Ask POMP"), isVisible: HasSelection);
+            Register(commands, services, PompCommandIds.CopyExplorerPaths, "Copy Explorer paths",
+                () => actions.UseExplorerReferenceAsync(copy: true), CodeReferenceMenu.CopyPathsLabel, isVisible: HasSelection);
+            Register(commands, services, PompCommandIds.InsertExplorerPaths, "Insert Explorer paths",
+                () => actions.UseExplorerReferenceAsync(copy: false), CodeReferenceMenu.InsertPathsLabel, isVisible: HasSelection);
+
+            void Preset(int id, string korean, string english, string koPrompt, string enPrompt) =>
+                Register(commands, services, id, english, () => actions.RequestFilesAsync(origin, PompLanguage.Pick(koPrompt, enPrompt)), (korean, english));
+
+            Preset(PompCommandIds.ExplainExplorerSelection, "이 코드 설명", "Explain This Code",
+                "선택한 대상의 역할과 주요 동작을 설명해 줘. 코드는 변경하지 마.",
+                "Explain the purpose and main behavior of the selection. Do not change the code.");
+            Preset(PompCommandIds.ReviewExplorerSelection, "이 코드 리뷰", "Review This Code",
+                "선택한 대상의 버그·보안·성능 문제를 근거와 함께 리뷰해 줘. 코드는 변경하지 마.",
+                "Review the selection for bugs, security and performance issues. Cite evidence and do not change the code.");
+            Preset(PompCommandIds.FixExplorerSelection, "이 코드 고치기", "Fix This Code",
+                "선택한 대상에서 문제의 원인을 찾아 고치고 검증해 줘.",
+                "Find the cause of the problem in the selection, fix it and verify the change.");
+            Preset(PompCommandIds.WriteExplorerTests, "테스트 작성", "Write Tests",
+                "기존 테스트 방식에 맞춰 선택한 대상의 정상·경계·오류 사례를 검증하는 테스트를 작성해 줘.",
+                "Write tests for normal, edge and error cases in the selection using the existing test conventions.");
+            Register(commands, services, PompCommandIds.AddExplorerFilesToContext, "Add selected files to context",
+                actions.AddExplorerFilesToContextAsync, ("컨텍스트 바구니에 추가", "Add to Context Basket"),
+                isVisible: actions.CanAddExplorerFiles);
         }
 
         /// <summary>
@@ -82,9 +131,12 @@ namespace Pomp.VisualStudio.Commands
         /// send-target picker (searchable). The roster is read each time the submenu opens; choosing an entry fills the chat input with that
         /// send target and the editor context. "(none)" when the workspace has neither.
         /// </summary>
-        private static void RegisterSendToTargets(OleMenuCommandService commandService, PompServices services, PompCommandActions actions)
+        private static void RegisterSendToTargets(OleMenuCommandService commandService, PompServices services, PompCommandActions actions, FileCommandOrigin origin)
         {
-            var menu = new OleMenuCommand((sender, args) => { }, new CommandID(PompGuids.CommandSet, PompCommandIds.SendToTargetMenu));
+            var explorer = origin == FileCommandOrigin.SolutionExplorerMenu;
+            var start = explorer ? PompCommandIds.ExplorerTargetStart : PompCommandIds.SendToTargetStart;
+            var menuId = explorer ? PompCommandIds.ExplorerTargetMenu : PompCommandIds.SendToTargetMenu;
+            var menu = new OleMenuCommand((sender, args) => { }, new CommandID(PompGuids.CommandSet, menuId));
             menu.BeforeQueryStatus += (sender, args) =>
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
@@ -94,12 +146,12 @@ namespace Pomp.VisualStudio.Commands
 
             var targets = new System.Collections.Generic.List<EditorSendTarget>();
             DynamicItemCommand? command = null;
-            int Index() => command!.MatchedCommandId == 0 ? 0 : command.MatchedCommandId - PompCommandIds.SendToTargetStart;
+            int Index() => command!.MatchedCommandId == 0 ? 0 : command.MatchedCommandId - start;
             // A large roster: the recent entries, then the "find" entry last (always, so the whole roster is one step away).
             var large = false;
             int Shown() => large ? targets.Count + 1 : Math.Max(1, targets.Count);
             bool ShowAll(int index) => large && index == targets.Count;
-            command = new DynamicItemCommand(PompCommandIds.SendToTargetStart, Shown, (sender, args) =>
+            command = new DynamicItemCommand(start, Shown, (sender, args) =>
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
                 var index = Index();
@@ -109,7 +161,14 @@ namespace Pomp.VisualStudio.Commands
                 if (target == null && !showAll) return;
                 _ = services.JoinableTaskFactory.RunAsync(async () =>
                 {
-                    try { if (showAll) await actions.PickTargetAsync(); else await actions.SendToTargetAsync(target!.Kind, target.Id); }
+                    try
+                    {
+                        if (explorer)
+                            await actions.RequestFilesAsync(origin, pickTarget: showAll, target: target == null ? null :
+                                new ComposerPrefillTarget { Kind = target.Kind, Id = target.Id });
+                        else if (showAll) await actions.PickTargetAsync();
+                        else await actions.SendToTargetAsync(target!.Kind, target.Id);
+                    }
                     catch (OperationCanceledException) { }
                     catch (Exception ex) { services.Logger.Error("The 'Send to agent or team' command failed.", ex); }
                 });
@@ -159,9 +218,7 @@ namespace Pomp.VisualStudio.Commands
         }
 
         /// <summary>
-        /// A DynamicItemStart command: answers for as many ids from <c>start</c> on as <c>count</c> says (the current entries, no count limit;
-        /// VS stops asking at the first id nobody answers) and remembers which one VS asked about. <c>start</c> is above every other id of the
-        /// command set, so the range never claims one of them.
+        /// A DynamicItemStart command answers only for its own roster and remembers which item VS requested.
         /// </summary>
         private sealed class DynamicItemCommand : OleMenuCommand
         {
@@ -186,8 +243,9 @@ namespace Pomp.VisualStudio.Commands
         /// <param name="text">The menu text in Korean and English (POMP language option); null keeps the .vsct text.</param>
         /// <param name="isChecked">For an on/off command: whether it is on (shown as a check mark).</param>
         /// <param name="isEnabled">For a command that cannot always run: whether it can now (grayed out otherwise).</param>
+        /// <param name="isVisible">For commands with DynamicVisibility: whether this selection supports the action.</param>
         private static void Register(OleMenuCommandService commandService, PompServices services, int commandId, string name, Func<Task> action,
-            (string Korean, string English)? text = null, Func<bool>? isChecked = null, Func<bool>? isEnabled = null)
+            (string Korean, string English)? text = null, Func<bool>? isChecked = null, Func<bool>? isEnabled = null, Func<bool>? isVisible = null)
         {
             var id = new CommandID(PompGuids.CommandSet, commandId);
             var command = new OleMenuCommand(
@@ -210,7 +268,7 @@ namespace Pomp.VisualStudio.Commands
                     });
                 },
                 id);
-            if (text != null || isChecked != null || isEnabled != null)
+            if (text != null || isChecked != null || isEnabled != null || isVisible != null)
             {
                 command.BeforeQueryStatus += (sender, args) =>
                 {
@@ -218,6 +276,7 @@ namespace Pomp.VisualStudio.Commands
                     if (text != null) command.Text = PompLanguage.Pick(text.Value.Korean, text.Value.English);
                     if (isChecked != null) command.Checked = isChecked();
                     if (isEnabled != null) command.Enabled = isEnabled();
+                    if (isVisible != null) command.Visible = isVisible();
                 };
             }
 

@@ -3,7 +3,7 @@ import { newId } from './format';
 import { onMessage } from './protocol';
 import { toolsTranslate } from './i18n/toolsStrings';
 import { useRefreshOnShow } from './useRefreshOnShow';
-import { MASKED_ENV, sendToolsCommand, type CatalogNeed, type CatalogStatePayload, type HooksStatePayload, type McpStatePayload, type RulesStatePayload, type SkillInfo, type SkillsStatePayload, type ToolsCommandFor, type ToolsDomain, type ToolsHostMessage, type ToolsReply, type ToolsStatePayload, type ToolsUiToHost, type WorkflowsStatePayload } from './toolsProtocol';
+import { MASKED_ENV, TOOL_GROUPS, sendToolsCommand, type CatalogNeed, type CatalogStatePayload, type HooksStatePayload, type McpStatePayload, type RulesStatePayload, type SkillInfo, type SkillsStatePayload, type ToolsCommandFor, type ToolsDomain, type ToolsHostMessage, type ToolsReply, type ToolsStatePayload, type ToolsUiToHost } from './toolsProtocol';
 
 interface McpTestServer { name: string; scope: string; configuration: string }
 export interface ToolsActionState { pending: boolean; error?: string; output?: string; requestId?: string; ok?: boolean; testServer?: McpTestServer; stale?: boolean }
@@ -21,17 +21,17 @@ const emptyCatalog = (): CatalogStatePayload => ({ entries: [] });
 const stringList = (value: unknown): string[] => Array.isArray(value) ? [...new Set(value.filter((item): item is string => typeof item === 'string'))] : [];
 const scopeList = (value: unknown): Array<'project' | 'user'> => stringList(value).filter((scope): scope is 'project' | 'user' => scope === 'project' || scope === 'user');
 const emptyRules = (): RulesStatePayload => ({ rules: [], diagnostics: [] });
-const emptyWorkflows = (): WorkflowsStatePayload => ({ workflows: [], diagnostics: [] });
 const emptyHooks = (): HooksStatePayload => ({ hooks: [], diagnostics: [], policy: 'none' });
-/** The host domains a sub-view lists besides the ones the Tools tab always keeps fresh: a Tools view id, or `hooks` (the hook definitions of Agents › Rules). Permissions offers the conversation's tools in its rule form. */
-const viewDomains = (view: string): ToolsDomain[] => view === 'conversation' ? ['tools', 'skills'] : view === 'permissions' ? ['tools'] : view === 'skills' ? ['skills'] : view === 'mcp' ? ['mcp', 'catalog', 'tools'] : view === 'rules' ? ['rules'] : view === 'workflows' ? ['workflows'] : view === 'hooks' ? ['hooks'] : [];
+/** The host domains a sub-view lists besides the ones the Tools tab always keeps fresh: a Tools view id, or `hooks` for Work › Automation. */
+// The host publishes the catalog as part of every MCP command, including refresh.
+const viewDomains = (view: string): ToolsDomain[] => view === 'conversation' ? ['tools', 'skills'] : view === 'skills' ? ['skills'] : view === 'mcp' ? ['mcp', 'tools'] : view === 'rules' ? ['rules'] : view === 'hooks' ? ['hooks'] : [];
 /** Every domain this hook handles (the default of `domains`). */
-export const allToolsDomains: readonly ToolsDomain[] = ['tools', 'skills', 'mcp', 'catalog', 'rules', 'workflows', 'hooks'];
+export const allToolsDomains: readonly ToolsDomain[] = ['tools', 'skills', 'mcp', 'catalog', 'rules', 'hooks'];
 /**
  * An instance handles the state and replies of the domains it owns, and refreshes and accepts commands for those only. The Tools tab owns the first
- * list, the project hook definitions (Agents › Rules) the second, so every host message has exactly one handler and nothing is tracked twice.
+ * list, the project hook definitions (Work › Automation) the second, so every host message has exactly one handler and nothing is tracked twice.
  */
-export const toolsTabDomains: readonly ToolsDomain[] = ['tools', 'skills', 'mcp', 'catalog', 'rules', 'workflows'];
+export const toolsTabDomains: readonly ToolsDomain[] = ['tools', 'skills', 'mcp', 'catalog', 'rules'];
 export const hookDefinitionDomains: readonly ToolsDomain[] = ['hooks'];
 
 /** In-memory snapshots and correlated replies. One action per domain; never optimistically report success. */
@@ -43,7 +43,6 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
   const [mcp, setMcp] = useState(emptyMcp);
   const [catalog, setCatalog] = useState(emptyCatalog);
   const [rules, setRules] = useState(emptyRules);
-  const [workflows, setWorkflows] = useState(emptyWorkflows);
   const [hooks, setHooks] = useState(emptyHooks);
   const [actions, setActions] = useState<Record<string, ToolsActionState>>({});
   // Draft choices belong to a conversation, not a mounted view or host snapshot.
@@ -77,7 +76,7 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
     // One text per refusal. `disabled` is a new conversation starting or another dialog open (the shell folds both into it).
     const refusal = !current.connected ? 'tools.hostUnavailable' : !current.active ? 'tools.inactive'
       : current.disabled && payload.action !== 'refresh' ? 'tools.sessionPending'
-      : current.busy && domain !== 'rules' && domain !== 'workflows' && (domain === 'tools' || payload.action !== 'refresh') ? 'tools.busy' : inFlight ? 'tools.inFlight' : undefined;
+      : current.busy && domain !== 'rules' && (domain === 'tools' || payload.action !== 'refresh') ? 'tools.busy' : inFlight ? 'tools.inFlight' : undefined;
     if (refusal) {
       const error = t(refusal);
       // The domain's request in flight owns its pending state (keyed by action): a refused request never overwrites it.
@@ -121,7 +120,7 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
   }, [draftKey]);
 
   useEffect(() => {
-    setTools(emptyTools()); setSkills(emptySkills()); setMcp(emptyMcp()); setCatalog(emptyCatalog()); setRules(emptyRules()); setWorkflows(emptyWorkflows()); setHooks(emptyHooks()); setActions({});
+    setTools(emptyTools()); setSkills(emptySkills()); setMcp(emptyMcp()); setCatalog(emptyCatalog()); setRules(emptyRules()); setHooks(emptyHooks()); setActions({});
     // The shell extends protocol.ts's typed maps and HOST_TYPES with the types in toolsProtocol.ts.
     const off = onMessage(raw => {
       const message = raw as unknown as ToolsHostMessage;
@@ -130,9 +129,8 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
         case 'tools/state': {
           const value = message.payload;
           if (!Array.isArray(value.tools) || (value.sessionId && sessionId && value.sessionId !== sessionId)) return;
-          const groups = new Set(['files', 'edit', 'exec', 'web', 'agents', 'host', 'mcp', 'other']);
           const snapshot = { ...value, pending: value.pending === true, available: value.available === true,
-            tools: value.tools.filter(tool => typeof tool.name === 'string' && groups.has(tool.group)).map(tool => ({ ...tool, active: tool.active === true, defaultActive: tool.defaultActive === true })) };
+            tools: value.tools.filter(tool => typeof tool.name === 'string' && TOOL_GROUPS.includes(tool.group)).map(tool => ({ ...tool, active: tool.active === true, defaultActive: tool.defaultActive === true })) };
           snapshots.current.tools = snapshot; setTools(snapshot);
           const names = new Set(snapshot.tools.map(tool => tool.name));
           setToolDrafts(previous => ({ ...previous, [draftKey]: Object.fromEntries(Object.entries(previous[draftKey] ?? {}).filter(([name]) => names.has(name))) }));
@@ -177,19 +175,13 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
             .map(rule => ({ ...rule, enabled: rule.enabled !== false, alwaysApply: rule.alwaysApply === true, globs: Array.isArray(rule.globs) ? rule.globs.filter(glob => typeof glob === 'string').slice(0, 32) : [], unreadable: rule.unreadable === true })),
             diagnostics: Array.isArray(message.payload.diagnostics) ? message.payload.diagnostics : [] });
           break;
-        case 'workflows/state':
-          if (Array.isArray(message.payload.workflows)) setWorkflows({ workflows: message.payload.workflows.filter(workflow => typeof workflow.name === 'string' && typeof workflow.file === 'string' && ['project', 'user'].includes(workflow.scope))
-            .map(workflow => ({ ...workflow, description: typeof workflow.description === 'string' ? workflow.description : '', task: typeof workflow.task === 'string' ? workflow.task : '', steps: Array.isArray(workflow.steps) ? workflow.steps.filter(step => typeof step === 'string').slice(0, 32) : [],
-              stepCount: typeof workflow.stepCount === 'number' ? workflow.stepCount : Array.isArray(workflow.steps) ? workflow.steps.length : 0, summary: workflow.summary === true, unreadable: workflow.unreadable === true })),
-            diagnostics: Array.isArray(message.payload.diagnostics) ? message.payload.diagnostics : [] });
-          break;
         case 'hooks/state':
           if (Array.isArray(message.payload.hooks)) setHooks({ hooks: message.payload.hooks.filter(hook => typeof hook.id === 'string' && typeof hook.name === 'string' && typeof hook.file === 'string' && typeof hook.hash === 'string')
             .map(hook => ({ ...hook, description: typeof hook.description === 'string' ? hook.description : '', event: hook.event === 'onFileSave' || hook.event === 'onBuild' ? hook.event : '', glob: typeof hook.glob === 'string' ? hook.glob : '', timeoutSeconds: typeof hook.timeoutSeconds === 'number' ? hook.timeoutSeconds : 120, enabled: hook.enabled === true, script: typeof hook.script === 'string' ? hook.script : '', unreadable: hook.unreadable === true })),
             diagnostics: Array.isArray(message.payload.diagnostics) ? message.payload.diagnostics : [],
             policy: message.payload.policy === 'valid' || message.payload.policy === 'invalid' ? message.payload.policy : 'none' });
           break;
-        case 'tools/reply': case 'skills/reply': case 'mcp/reply': case 'catalog/reply': case 'rules/reply': case 'workflows/reply': case 'hooks/reply': {
+        case 'tools/reply': case 'skills/reply': case 'mcp/reply': case 'catalog/reply': case 'rules/reply': case 'hooks/reply': {
           const reply = message.payload;
           const request = requests.current.get(reply.requestId);
           if (!request || message.type !== `${request.domain}/reply` || typeof reply.ok !== 'boolean') return;
@@ -211,13 +203,11 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
   }, [workspaceKey, sessionId, connected, command]);
 
   // Ready snapshots arrive while inactive; each show refreshes once, with tools deferred until inference is idle.
-  // The instructions (rules, workflows) and hook definition lists refresh only when selected or when the surface is shown with one of them selected
-  // (their files can change in VS meanwhile); an InPageDialog or another chip switches back to the list and retries.
   const deferredTools = useRef(false);
   const ownedDomains = (listed: ToolsDomain[]) => listed.filter(domain => owned.current.has(domain));
   useRefreshOnShow(active && connected, () => {
     // Every chip's count comes from these lists, so each one is fresh when the tab shows, not only the open view's.
-    const listed = ownedDomains([...new Set<ToolsDomain>(['tools', 'skills', 'mcp', 'rules', 'workflows', ...viewDomains(view)])]);
+    const listed = ownedDomains([...new Set<ToolsDomain>(['tools', 'skills', 'mcp', 'rules', ...viewDomains(view)])]);
     deferredTools.current = busy && listed.includes('tools');
     for (const domain of listed) {
       if (domain !== 'tools' || !busy) void command(domain, { action: 'refresh' });
@@ -244,6 +234,6 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
   const errors = (domain: ToolsDomain) => Object.entries(actions).filter(([key, state]) => key.startsWith(`${domain}.`) && state.error).map(([, state]) => state.error!);
   const draft = toolDrafts[draftKey] ?? {};
   const selectedTools = new Set(tools.tools.filter(tool => Object.hasOwn(draft, tool.name) ? draft[tool.name] : tool.active).map(tool => tool.name));
-  return { tools, skills, mcp, catalog, rules, workflows, hooks, actions, command, pending, feedback, errors, selectedTools, toggleTools };
+  return { tools, skills, mcp, catalog, rules, hooks, actions, command, pending, feedback, errors, selectedTools, toggleTools };
 }
 export type ToolsController = ReturnType<typeof useToolsState>;
