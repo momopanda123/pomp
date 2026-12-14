@@ -3,7 +3,8 @@ import { memo, useCallback, useContext, useMemo, type ContextType, type MouseEve
 import { createPortal } from 'react-dom';
 import { ChatName, ChatNames } from './ChatNames';
 import { copyText } from '../format';
-import { markMenuHandled, useContextMenu, type ContextMenuItem } from './ContextMenu';
+import { reportStatus } from '../statusBar';
+import { markMenuHandled, selectedTextIn, useContextMenu, type ContextMenuItem } from './ContextMenu';
 import { useT } from '../i18n';
 import { lexBlocks, renderBlock } from '../markdown';
 
@@ -55,8 +56,14 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
   const copiedLabel = t('code.copied');
   const { menuProps, renderMenu } = useContextMenu();
   const codeMenu = (block: Element): ContextMenuItem[] => {
+    const items: ContextMenuItem[] = [];
+    const selected = selectedTextIn(block instanceof HTMLElement ? block : null);
+    if (selected !== undefined) {
+      items.push({ id: 'copy-selection', label: t('menu.copySelection'), testId: 'context-menu-copy-selection', onSelect: () => { void copyText(selected).then(ok => { if (!ok) reportStatus(t('msg.copyFailed')); }); } });
+    }
     const code = block.querySelector('pre')?.textContent;
-    return code ? [{ id: 'copy-code', label: t('menu.copyCode'), testId: 'context-menu-copy-code', onSelect: () => { void copyText(code); } }] : [];
+    if (code) items.push({ id: 'copy-code', label: t('menu.copyCode'), testId: 'context-menu-copy-code', onSelect: () => { void copyText(code).then(ok => { if (!ok) reportStatus(t('msg.copyFailed')); }); } });
+    return items;
   };
 
   // Delegated clicks: code block "copy" buttons and links (which must never navigate the chat page itself).

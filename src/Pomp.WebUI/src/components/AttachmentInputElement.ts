@@ -1,6 +1,6 @@
 import { referenceBasename, validInlineFile, type InlineFile, type PartnerMention } from '../inlineFileReferences';
 import { localeFromHost, makeTranslate } from '../i18n';
-import { resolveFilePaste, type ReferenceDraft, type SelectionRange } from '../referenceDraft';
+import { editTextareaDraft, resolveFilePaste, type ReferenceDraft, type SelectionRange } from '../referenceDraft';
 import { plainControls } from './RevealControls';
 
 type Span = NonNullable<ReferenceDraft['references']>[number];
@@ -136,16 +136,18 @@ export class AttachmentInputElement extends BrowserElement {
   private restoreOnFocus = false;
   private composing = false;
   private renderedSpans?: ReferenceDraft['references'];
-  private insertingPaste = false;
+  private insertingFragment = false;
+  private moveOrHistory = false;
+  private cancelDrag?: () => void;
   private readonly highlighted: Range[] = [];
   private hintAt = 0;
   private hintResize?: ResizeObserver;
 
   constructor() {
     super();
-    this.addEventListener('compositionstart', () => { this.composing = true; });
+    this.addEventListener('compositionstart', () => { this.cancelDrag?.(); this.composing = true; });
     this.addEventListener('compositionend', () => { this.composing = false; });
-    this.addEventListener('blur', () => { this.composing = false; this.rememberSelection(); });
+    this.addEventListener('blur', () => { this.cancelDrag?.(); this.composing = false; this.rememberSelection(); });
     this.addEventListener('focus', () => {
       if (this.restoreOnFocus) this.setSelectionRange(this.selection.start, this.selection.end, this.selection.direction);
     });
@@ -157,12 +159,21 @@ export class AttachmentInputElement extends BrowserElement {
       if (event.button !== 0 || !(event.target instanceof Element)) return;
       const chip = event.target.closest(chipSelector), sel = this.ownerDocument.getSelection();
       const hadRange = !!sel?.rangeCount && !sel.isCollapsed && this.contains(sel.getRangeAt(0).commonAncestorContainer);
-      if (chip || hadRange) press = { x: event.clientX, y: event.clientY, chip, hadRange, dragged: false };
+      if (!chip && !hadRange) return;
+      press = { x: event.clientX, y: event.clientY, chip, hadRange, dragged: false };
+      if (chip instanceof HTMLElement && chip.hasAttribute('data-movable') && !event.target.closest('button') &&
+          event.isPrimary && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey &&
+          !this.disabled && !this.readOnly && !this.composing) {
+        // Don't start Chromium's text/HTML drag. Only this editor can move its own file.
+        event.preventDefault();
+        this.focus({ preventScroll: true });
+        this.trackFile(event, chip, press);
+      }
     });
     this.addEventListener('pointermove', event => {
       if (press && event.buttons === 1 && (Math.abs(event.clientX - press.x) > 3 || Math.abs(event.clientY - press.y) > 3)) press.dragged = true;
     });
-    this.addEventListener('pointercancel', () => { press = undefined; });
+    this.addEventListener('pointercancel', () => { press = undefined; this.cancelDrag?.(); });
     this.addEventListener('mousedown', event => {
       // An explicit remove action should retain the editor's focus (and native undo owner).
       if (event.button === 0 && event.target instanceof Element && event.target.closest(`${chipSelector} button`)) event.preventDefault();
@@ -186,6 +197,9 @@ export class AttachmentInputElement extends BrowserElement {
     });
     // A button's Enter/Space activates it, not the composer's Send shortcut.
     this.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && this.cancelDrag) {
+        event.preventDefault(); event.stopPropagation(); this.cancelDrag(); return;
+      }
       if (event.target instanceof HTMLButtonElement && (event.key === 'Enter' || event.key === ' ')) event.stopPropagation();
       if (event.target !== this || this.composing || event.isComposing || event.keyCode === 229 || this.readOnly || this.disabled || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       if (event.key !== 'Backspace' && event.key !== 'Delete') return;
@@ -202,12 +216,14 @@ export class AttachmentInputElement extends BrowserElement {
     });
     this.addEventListener('input', event => {
       // A reducer-owned insertion already has its draft. Do not dispatch a second, native edit.
-      if (this.insertingPaste) { event.stopPropagation(); return; }
-      if (!(event instanceof InputEvent) || (event.inputType !== 'historyUndo' && event.inputType !== 'historyRedo')) return;
+      if (this.insertingFragment) { event.stopPropagation(); return; }
+      const type = (event as InputEvent).inputType;
+      this.moveOrHistory = type === 'insertFromDrop' || type === 'historyUndo' || type === 'historyRedo';
+      if (type !== 'historyUndo' && type !== 'historyRedo') return;
       // Chromium may replay a reservation from the initial paste. Apply a completed result;
       // an outstanding read must retain its request ID so it can finish after Redo.
       const sel = this.ownerDocument.getSelection();
-      const redoCaret = event.inputType === 'historyRedo' && sel?.isCollapsed ? this.selectionStart : -1;
+      const redoCaret = type === 'historyRedo' && sel?.isCollapsed ? this.selectionStart : -1;
       let after: HTMLElement | undefined;
       for (const { element, start } of this.index.chips) {
         const old = this.attachments.get(element.dataset.attachmentKey!);
@@ -237,8 +253,7 @@ export class AttachmentInputElement extends BrowserElement {
     });
   }
 
-  /** A caret at a viewport point: the click that ends a selection, or the place files were dropped. On a chip it is the nearer of its two sides. */
-  placeCaretAt(event: { clientX: number; clientY: number }, chip: Element | null = null) {
+  private caretAt(event: { clientX: number; clientY: number }, chip: Element | null) {
     const doc = this.ownerDocument;
     const hit = chip ? doc.createRange() : doc.caretRangeFromPoint(event.clientX, event.clientY);
     if (!hit) return;
@@ -250,8 +265,92 @@ export class AttachmentInputElement extends BrowserElement {
       const after = (event.clientX >= box.left + box.width / 2) !== (getComputedStyle(atom).direction === 'rtl');
       if (after) hit.setStartAfter(atom); else hit.setStartBefore(atom);
     } else if (!this.contains(node)) return;
+    return hit;
+  }
+
+  placeCaretAt(event: { clientX: number; clientY: number }, chip: Element | null = null) {
+    const hit = this.caretAt(event, chip);
+    if (!hit) return;
     this.focus({ preventScroll: true });
-    doc.getSelection()?.collapse(hit.startContainer, hit.startOffset);
+    this.ownerDocument.getSelection()?.collapse(hit.startContainer, hit.startOffset);
+  }
+
+  private trackFile(down: PointerEvent, chip: HTMLElement, press: { dragged: boolean }) {
+    const id = down.pointerId;
+    const target = (event: PointerEvent) => {
+      const el = this.ownerDocument.elementFromPoint(event.clientX, event.clientY);
+      if (!el || !this.contains(el)) return;
+      const hit = this.caretAt(event, el.closest(chipSelector));
+      if (!hit) return;
+      const at = this.index.offset(hit.startContainer, hit.startOffset);
+      // A highlighted code snapshot, like a chip, must stay intact.
+      const label = this.renderedSpans?.find(s => 'reference' in s && s.start < at && at < s.end);
+      return label ? (at - label.start < label.end - at ? label.start : label.end) : at;
+    };
+    let scrollFrame = 0;
+    const preview = (event: PointerEvent) => {
+      if (event.pointerId !== id || !press.dragged) return;
+      cancelAnimationFrame(scrollFrame);
+      const at = target(event);
+      if (at === undefined) { delete this.dataset.dropCaret; return; }
+      const box = this.getBoundingClientRect();
+      const dy = event.clientY < box.top + 10 ? -5 : event.clientY > box.bottom - 10 ? 5 : 0;
+      if (dy && (dy < 0 ? this.scrollTop > 0 : this.scrollTop + this.clientHeight < this.scrollHeight)) {
+        scrollFrame = requestAnimationFrame(() => { this.scrollTop += dy; preview(event); });
+      }
+      const { left, top, height } = this.caretBox(at);
+      this.style.setProperty('--drop-left', `${left}px`);
+      this.style.setProperty('--drop-top', `${top}px`);
+      this.style.setProperty('--drop-height', `${height}px`);
+      this.dataset.dropCaret = '';
+    };
+    const finish = () => {
+      cancelAnimationFrame(scrollFrame);
+      delete this.dataset.dropCaret;
+      this.cancelDrag = undefined;
+      this.removeEventListener('pointermove', preview);
+      this.removeEventListener('pointerup', drop);
+      this.removeEventListener('lostpointercapture', finish);
+      if (chip.hasPointerCapture(id)) chip.releasePointerCapture(id);
+    };
+    const drop = (event: PointerEvent) => {
+      if (event.pointerId !== id) return;
+      finish();
+      if (!press.dragged || this.disabled || this.readOnly || this.composing) return;
+      const at = target(event);
+      if (at !== undefined) this.moveFile(chip, at);
+    };
+    chip.setPointerCapture(id);
+    this.cancelDrag = finish;
+    this.addEventListener('pointermove', preview);
+    this.addEventListener('pointerup', drop);
+    this.addEventListener('lostpointercapture', finish);
+  }
+
+  private moveFile(chip: HTMLElement, at: number) {
+    const source = this.index.chips.find(item => item.element === chip);
+    const file = this.attachments.get(chip.dataset.attachmentKey!);
+    if (!source || !file || !('file' in file)) return;
+    const from = source.start;
+    if (at === from || at === from + 1) { this.setSelectionRange(at, at); return; }
+    // Replace just the traversed interval in one native edit, so Ctrl+Z cannot leave
+    // a duplicate or a missing file. Neither the clipboard nor the host is involved.
+    const forward = from < at;
+    const middle = this.fragment(this.value, this.renderedSpans!, forward ? from + 1 : at, forward ? at : from);
+    if (forward) middle.append(this.makeChip(file)); else middle.prepend(this.makeChip(file));
+    this.setSelectionRange(Math.min(from, at), Math.max(from + 1, at));
+    if (!this.insertFragment(middle)) return;
+    const caret = forward ? at : at + 1;
+    this.setSelectionRange(caret, caret);
+    this.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromDrop' }));
+  }
+
+  private insertFragment(fragment: DocumentFragment): boolean {
+    const container = this.ownerDocument.createElement('div');
+    container.append(fragment);
+    this.insertingFragment = true;
+    try { return this.ownerDocument.execCommand('insertHTML', false, container.innerHTML); }
+    finally { this.insertingFragment = false; }
   }
 
   connectedCallback() {
@@ -261,6 +360,7 @@ export class AttachmentInputElement extends BrowserElement {
   }
 
   disconnectedCallback() {
+    this.cancelDrag?.();
     this.ownerDocument.removeEventListener('selectionchange', this.rememberSelection);
     this.mutations.disconnect(); this.hintResize?.disconnect(); this.hintResize = undefined;
     this.clearHighlights();
@@ -325,11 +425,11 @@ export class AttachmentInputElement extends BrowserElement {
     }
   };
 
-  private fragment(text: string, files: readonly Attachment[], start = 0, end = text.length): DocumentFragment {
+  private fragment(text: string, files: readonly Span[], start = 0, end = text.length): DocumentFragment {
     const fragment = this.ownerDocument.createDocumentFragment();
     let at = start;
     for (const file of files) {
-      if (file.start < start) continue;
+      if (file.start < start || !isAttachment(file)) continue;
       if (file.start >= end) break;
       if (at < file.start) fragment.append(lf(text.slice(at, file.start)));
       fragment.append(this.makeChip(file)); at = file.end;
@@ -358,12 +458,13 @@ export class AttachmentInputElement extends BrowserElement {
     // including a multi-file reply. Its individual children are still independently editable.
     const replacement = span.files ? resolveFilePaste({ text: atom }, { ...span, start: 0, end: 1, files: span.files }) : span.original;
     for (const name of node.getAttributeNames()) node.removeAttribute(name);
-    node.replaceChildren(this.fragment(replacement.text, replacement.references?.filter(isAttachment) ?? []));
+    node.replaceChildren(this.fragment(replacement.text, replacement.references ?? []));
   }
 
   private makeChip(span: Attachment, node = this.ownerDocument.createElement('span')): HTMLElement {
     const doc = this.ownerDocument;
     node.contentEditable = 'false';
+    node.toggleAttribute('data-movable', 'file' in span);
     node.dataset.testid = 'partner' in span ? 'draft-mention-chip' : 'draft-file-chip';
     node.className = `draft-chip ${node.dataset.testid}`;
     const identity = 'file' in span ? span.file : 'partner' in span ? span.partner : span.original;
@@ -392,6 +493,7 @@ export class AttachmentInputElement extends BrowserElement {
 
   static get observedAttributes(): string[] { return ['aria-readonly', 'aria-disabled']; }
   attributeChangedCallback() {
+    if (this.disabled || this.readOnly) this.cancelDrag?.();
     for (const button of this.querySelectorAll<HTMLButtonElement>('.draft-chip > button')) button.disabled = this.disabled || this.readOnly;
   }
 
@@ -407,7 +509,8 @@ export class AttachmentInputElement extends BrowserElement {
 
   /** Keep the reducer's code spans; DOM atoms, not identical marker characters, identify files.
    * In particular historyUndo can reinsert an attachment which is absent from the baseline. */
-  readDraft(baseline: ReferenceDraft): ReferenceDraft {
+  readDraft(base: ReferenceDraft, caret: number, selection?: SelectionRange): ReferenceDraft {
+    const baseline = editTextareaDraft(base, this.value, caret, selection);
     const previous = baseline.references ?? [];
     const files = previous.filter(isAttachment);
     let changed = false;
@@ -420,7 +523,22 @@ export class AttachmentInputElement extends BrowserElement {
       else { changed = true; actual.push({ ...span, start, end: start + 1 }); }
     }
     if (!changed && files.length === actual.length) return baseline;
-    const references = [...previous.filter(s => !isAttachment(s)), ...actual].sort((a, b) => a.start - b.start);
+    let code = previous.filter(s => !isAttachment(s));
+    // The ordinary text diff treats a move as a replacement. Prove that only one
+    // atom crossed the intervening text before carrying its code snapshots along.
+    if (this.moveOrHistory && this.renderedSpans?.some(s => 'reference' in s)) {
+      const old = lf(base.text), next = this.value;
+      if (old.length === next.length && old !== next) {
+        let a = 0, b = old.length;
+        while (old[a] === next[a]) a++;
+        while (old[b - 1] === next[b - 1]) b--;
+        const delta = old[a] === atom && next[b - 1] === atom && old.slice(a + 1, b) === next.slice(a, b - 1) ? -1
+          : next[a] === atom && old[b - 1] === atom && next.slice(a + 1, b) === old.slice(a, b - 1) ? 1 : 0;
+        if (delta) code = this.renderedSpans.filter(s => 'reference' in s).map(s =>
+          a <= s.start && s.end <= b ? { ...s, start: s.start + delta, end: s.end + delta } : s);
+      }
+    }
+    const references = [...code, ...actual].sort((a, b) => a.start - b.start);
     return { ...baseline, references: references.length ? references : undefined };
   }
 
@@ -452,11 +570,7 @@ export class AttachmentInputElement extends BrowserElement {
       if (after > start && text.startsWith(before.slice(0, start)) && text.endsWith(before.slice(end))) {
         // Only our generated fragment is serialized, never clipboard HTML. A native insertion
         // keeps the replaced text, the selected range and surrounding edit history undoable.
-        const container = this.ownerDocument.createElement('div');
-        container.append(this.fragment(text, desired, start, after));
-        this.insertingPaste = true;
-        try { this.ownerDocument.execCommand('insertHTML', false, container.innerHTML); }
-        finally { this.insertingPaste = false; }
+        this.insertFragment(this.fragment(text, desired, start, after));
       }
     }
     this.renderedSpans = spans;
@@ -507,8 +621,8 @@ export class AttachmentInputElement extends BrowserElement {
     if (!this.hintResize) { this.hintResize = new ResizeObserver(() => this.positionHint()); this.hintResize.observe(this); }
   }
 
-  private positionHint() {
-    const index = this.index, at = Math.min(index.value.length, Math.max(0, this.hintAt));
+  private caretBox(at: number) {
+    const index = this.index;
     const range = index.range(at, at);
     let rect = range.getClientRects()[0], x = rect?.left;
     if (!rect && (at || index.value.length)) {
@@ -524,8 +638,16 @@ export class AttachmentInputElement extends BrowserElement {
       }
     }
     const box = this.getBoundingClientRect();
-    this.style.setProperty('--hint-left', x === undefined ? '8px' : `${x - box.left - this.clientLeft + this.scrollLeft}px`);
-    const top = rect ? rect.top - box.top - this.clientTop + this.scrollTop : 4;
+    return {
+      left: x === undefined ? 8 : x - box.left - this.clientLeft + this.scrollLeft,
+      top: rect ? rect.top - box.top - this.clientTop + this.scrollTop : 4,
+      height: rect?.height || parseFloat(getComputedStyle(this).lineHeight),
+    };
+  }
+
+  private positionHint() {
+    const { left, top } = this.caretBox(Math.min(this.value.length, Math.max(0, this.hintAt)));
+    this.style.setProperty('--hint-left', `${left}px`);
     this.style.setProperty('--hint-top', `${top}px`);
     this.style.setProperty('--hint-height', `${Math.max(0, this.clientHeight + this.scrollTop - top)}px`);
   }

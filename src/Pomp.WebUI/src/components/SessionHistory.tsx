@@ -1,5 +1,7 @@
 import { AttachmentSummary } from './AttachmentSummary';
 import { useEffect, useRef, useState } from 'react';
+import { copyText } from '../format';
+import { reportStatus } from '../statusBar';
 import { UserTextPreview } from './SentCaseFeedback';
 import { useT } from '../i18n';
 import { sessionLabel, type SessionHistoryController } from '../sessionHistory';
@@ -14,17 +16,37 @@ import { Pager, SearchBox, usePaged } from './ui';
  * expand under their row. It lists only the conversations with the tab's partner (POMP conversations in the Default tab), and a chosen one
  * opens in this tab.
  */
-export function SessionHistory({ locale, sessionId, sessionTitle, partner, history, disabled, switchDisabled, onClose }: {
-  locale: string; sessionId?: string; sessionTitle: string; partner: ConversationPartner; history: SessionHistoryController;
-  disabled: boolean; switchDisabled: boolean; onClose: () => void;
+export function SessionHistory({ locale, sessionId, sessionTitle, currentName, partner, history, disabled, renameDisabled, switchDisabled, onClose }: {
+  locale: string; sessionId?: string; sessionTitle: string; currentName?: string; partner: ConversationPartner; history: SessionHistoryController;
+  disabled: boolean; renameDisabled?: boolean; switchDisabled: boolean; onClose: () => void;
 }) {
   const t = useT(); const [query, setQuery] = useState('');
   const [deleting, setDeleting] = useState<{ id: string; name: string; root: string; sessionId: string }>();
   const deleteAnchor = useRef<HTMLDivElement>(null);
+  const [renaming, setRenaming] = useState<{ id: string; root: string; sessionId: string; initial: string }>();
+  const [renameValue, setRenameValue] = useState('');
+  const renameAnchor = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState<string>(); const [previewId, setPreviewId] = useState<string>();
+  const [copiedId, setCopiedId] = useState<string>();
   const opener = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (!copiedId) return;
+    const timer = window.setTimeout(() => setCopiedId(undefined), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copiedId]);
   const cancelDelete = () => { setDeleting(undefined); window.requestAnimationFrame(() => opener.current?.focus()); };
+  const cancelRename = () => { setRenaming(undefined); window.requestAnimationFrame(() => opener.current?.focus()); };
   const closeMenu = () => { setMenu(undefined); window.requestAnimationFrame(() => opener.current?.focus()); };
+  const submitRename = () => {
+    if (!renaming || renameDisabled || history.pending) return;
+    const next = renameValue.trim();
+    if (!next) return;
+    if (next === renaming.initial.trim()) { cancelRename(); return; }
+    if (history.command('rename', next, { root: renaming.root, id: renaming.id, sessionId: renaming.sessionId })) {
+      setRenaming(undefined);
+      window.requestAnimationFrame(() => opener.current?.focus());
+    }
+  };
   // A short list needs no filter field (like the other pickers): the search appears only past ten conversations. Opening puts the
   // keyboard on the search when there is one, else on the current conversation's row.
   // A filter in use keeps its field, so a list that shrinks to ten or fewer while filtered can still be cleared.
@@ -45,15 +67,16 @@ export function SessionHistory({ locale, sessionId, sessionTitle, partner, histo
       ?? root.querySelector<HTMLElement>('.sessions-toolbar button:enabled');
     (target ?? root).focus();
   }, [searchable, history.pending]);
-  useEffect(() => { setDeleting(undefined); setMenu(undefined); setPreviewId(undefined); }, [sessionId, history.state.root]);
+  useEffect(() => { setDeleting(undefined); setRenaming(undefined); setMenu(undefined); setPreviewId(undefined); }, [sessionId, history.state.root]);
   // The confirmation sits under the list: in a long or scrolled list it would open out of sight, and the delete would seem to do nothing.
   useEffect(() => { if (deleting) deleteAnchor.current?.scrollIntoView?.({ block: 'nearest' }); }, [deleting]);
+  useEffect(() => { if (renaming) renameAnchor.current?.scrollIntoView?.({ block: 'nearest' }); }, [renaming]);
   const entries = tabEntries.filter(entry => `${entry.title ?? ''} ${entry.name ?? ''} ${entry.sessionId ?? ''}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
   const paged = usePaged(entries, query);
   const date = (value?: string) => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString(locale) : '';
   return <div ref={panel} className="sessions-panel" data-testid="sessions-panel" tabIndex={-1} onKeyDown={event => {
     if (event.nativeEvent.isComposing || event.keyCode === 229 || event.key !== 'Escape') return;
-    event.preventDefault(); event.stopPropagation(); if (deleting) cancelDelete(); else if (menu) closeMenu(); else onClose();
+    event.preventDefault(); event.stopPropagation(); if (deleting) cancelDelete(); else if (renaming) cancelRename(); else if (menu) closeMenu(); else onClose();
   }}>
     <div className="sessions-toolbar"><strong>{t('session.list')}</strong>
       <button className="icon-btn" type="button" disabled={history.pending} title={t('session.refresh')} aria-label={t('session.refresh')} onClick={event => { opener.current = event.currentTarget; history.command('refresh'); }}><Icon name="restart" /></button>
@@ -73,7 +96,7 @@ export function SessionHistory({ locale, sessionId, sessionTitle, partner, histo
             <strong className="session-title">{current && <Icon name="check" size={12} />}{revealControls(title)}</strong>
             <span className="session-meta">{date(entry.modifiedUtc || entry.visitedUtc)}{entry.messageCount !== undefined && <> · {t('session.messages', { count: entry.messageCount })}</>}</span>
           </button>
-          <button type="button" className="icon-btn" data-testid="session-row-menu" disabled={history.pending} title={t('session.actions')} aria-label={t('session.actions')} aria-expanded={menu === entry.id} aria-haspopup="menu" onClick={event => { opener.current = event.currentTarget; setMenu(menu === entry.id ? undefined : entry.id); }}><Icon name="more" /></button>
+          <button type="button" className="icon-btn" data-testid="session-row-menu" disabled={history.pending} title={t('session.actions')} aria-label={t('session.actions')} aria-expanded={menu === entry.id} aria-haspopup="menu" onClick={event => { opener.current = event.currentTarget; setRenaming(undefined); setMenu(menu === entry.id ? undefined : entry.id); }}><Icon name="more" /></button>
         </div>
         {menu === entry.id && <div className="session-row-actions" role="menu" aria-label={t('session.actions')} onKeyDown={event => {
           if (event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -82,12 +105,43 @@ export function SessionHistory({ locale, sessionId, sessionTitle, partner, histo
           event.preventDefault(); const index = items.indexOf(document.activeElement as HTMLButtonElement);
           items[event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
         }}>
+          {entry.sessionId && <span className="session-row-id" data-testid="session-row-id">
+            <code title={entry.sessionId}>{entry.sessionId}</code>
+            <button type="button" className="icon-btn tiny" data-testid="session-copy-id"
+              title={t(copiedId === entry.id ? 'code.copied' : 'session.copyId')}
+              aria-label={t(copiedId === entry.id ? 'code.copied' : 'session.copyId')}
+              onClick={async () => { if (await copyText(entry.sessionId!)) setCopiedId(entry.id); else reportStatus(t('msg.copyFailed')); }}>
+              <Icon name={copiedId === entry.id ? 'check' : 'copy'} size={12} />
+            </button>
+          </span>}
           <button className="btn subtle" type="button" role="menuitem" data-testid="session-preview" disabled={history.pending} onClick={() => {
-            closeMenu(); if (previewId === entry.id) setPreviewId(undefined); else if (history.command('preview', entry.id)) setPreviewId(entry.id);
+            closeMenu(); setRenaming(undefined); if (previewId === entry.id) setPreviewId(undefined); else if (history.command('preview', entry.id)) setPreviewId(entry.id);
           }}>{t('session.preview')}</button>
+          <button className="btn subtle" type="button" role="menuitem" data-testid="session-rename" disabled={renameDisabled || history.pending || !entry.sessionId} onClick={() => {
+            if (!entry.sessionId) return;
+            const initial = (current ? (currentName ?? entry.name) : entry.name) ?? '';
+            setMenu(undefined); setDeleting(undefined);
+            setRenaming({ id: entry.id, root: history.state.root, sessionId: entry.sessionId, initial });
+            setRenameValue(initial);
+          }}>{t('session.renameAction')}</button>
           <button className="btn subtle danger" type="button" role="menuitem" data-testid="session-delete" disabled={disabled || history.pending || emptyCurrent || !entry.sessionId}
             title={emptyCurrent ? t('session.alreadyEmpty') : undefined}
-            onClick={() => { if (!entry.sessionId) return; setMenu(undefined); setDeleting({ id: entry.id, name: title, root: history.state.root, sessionId: entry.sessionId }); }}>{t('session.delete')}</button>
+            onClick={() => { if (!entry.sessionId) return; setMenu(undefined); setRenaming(undefined); setDeleting({ id: entry.id, name: title, root: history.state.root, sessionId: entry.sessionId }); }}>{t('session.delete')}</button>
+        </div>}
+        {renaming?.id === entry.id && <div ref={renameAnchor} className="session-row-rename" data-testid="session-row-rename">
+          <input autoFocus className="session-rename" data-testid="session-row-rename-input" aria-label={t('session.name')} placeholder={t('session.rename')}
+            maxLength={120} value={renameValue} disabled={renameDisabled || history.pending}
+            onFocus={event => event.currentTarget.select()} onChange={event => setRenameValue(event.target.value)}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (event.key === 'Enter') { event.preventDefault(); submitRename(); }
+              else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancelRename(); }
+            }} />
+          <button className="btn primary small" type="button" data-testid="session-row-rename-save"
+            disabled={renameDisabled || history.pending || !renameValue.trim() || renameValue.trim() === renaming.initial.trim()}
+            onClick={submitRename}>{t('session.save')}</button>
+          <button className="btn subtle small" type="button" data-testid="session-row-rename-cancel"
+            onClick={cancelRename}>{t('session.cancel')}</button>
         </div>}
         {preview && <section className="session-preview" data-testid="session-preview-content" aria-label={t('session.preview')}>
           {preview.messages.map((message, index) => <article key={index}>

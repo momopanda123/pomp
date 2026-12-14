@@ -96,6 +96,11 @@ namespace Pomp.Hosting
                 case UiMessageTypes.ChatMessageAction:
                     QueueMessageAction(message.Payload ?? new JObject());
                     break;
+                case UiMessageTypes.ChatLoadOlder:
+                    // Reads only from the cached restored history slice: stays responsive even while a live turn runs.
+                    var olderArgs = message.Payload ?? new JObject();
+                    Task.Run(() => HandleLoadOlderHistory(olderArgs)).Forget(_logger, "load older chat history");
+                    break;
                 case UiMessageTypes.AgentPlanAction:
                     RunPlanCommandAsync(message, reply => _ui.Post(reply.Type, reply.Payload, UiDelivery.State)).Forget(_logger, "plan action");
                     break;
@@ -1004,6 +1009,7 @@ namespace Pomp.Hosting
                     _gate.ResetSession();
                     EndAllTurns("aborted", null);
                     // The page clears its transcript on "completed"; a later reload must not bring the old conversation back.
+                    ClearRestoredHistory();
                     _ui.ClearTranscript();
                     status = "completed";
                 }

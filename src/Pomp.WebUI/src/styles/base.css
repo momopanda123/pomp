@@ -126,8 +126,11 @@ body {
   line-height: 1.45;
 }
 
+/* VS theme accents (e.g. active file tab background) can match the tool-window background.
+   Use the platform's text selection pair so dragged selections stay clearly visible in every theme. */
 ::selection {
-  background: var(--pomp-selection-bg);
+  background-color: Highlight;
+  color: HighlightText;
 }
 
 button,

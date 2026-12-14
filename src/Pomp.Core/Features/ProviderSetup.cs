@@ -104,6 +104,7 @@ namespace Pomp.Features
             _helper = new OmpAuthHelper(launcher, BuildHelperLaunch, options.Bridge, logger, options.AuthHelperIdleTimeout, options.AuthHelperStartTimeout);
             _modelShare = options.ModelShare;
             if (_modelShare != null) _modelShare.Changed += OnModelShareChanged;
+            _lastModelSelectionFingerprint = CurrentModelSelectionFingerprint();
         }
 
         /// <summary>
@@ -206,6 +207,9 @@ namespace Pomp.Features
                     case "setEditorModel":
                         await SetEditorModelAsync(request).ConfigureAwait(false);
                         break;
+                    case "setModelRole":
+                        await SetModelRoleAsync(request).ConfigureAwait(false);
+                        break;
                     case "resolveEditorModel":
                         await ResolveEditorModelAsync().ConfigureAwait(false);
                         break;
@@ -260,6 +264,7 @@ namespace Pomp.Features
                     if (_thinkingLevels != null) state["thinkingLevels"] = _thinkingLevels.DeepClone();
                     if (_usage != null) state["usage"] = _usage.DeepClone();
                     state["editorModel"] = EditorModelState();
+                    state["modelRoles"] = ModelRolesState();
                 }
                 state["keys"] = _credentials.SavedKeys();
                 state["localServers"] = _credentials.LocalServers();
@@ -305,7 +310,7 @@ namespace Pomp.Features
                 lock (_lock)
                 {
                     _thinkingLevels = null;
-                    editorKnown = _editorEffective != null;
+                    editorKnown = _editorEffective != null || _roleEffective.Count > 0;
                     ForgetEditorModel();
                 }
 
@@ -684,7 +689,8 @@ namespace Pomp.Features
             foreach (var item in raw)
             {
                 var level = item.Type == JTokenType.String ? SetupSanitize.Token((string?)item) : null;
-                if (level == null || !seen.Add(level)) continue;
+                // omp 19.6 lists its own Persistent run as an effort. POMP starts Persistent with its mode control, not with a level.
+                if (level == null || level == "persistent" || !seen.Add(level)) continue;
                 levels.Add(level);
                 if (levels.Count == 16) break;
             }

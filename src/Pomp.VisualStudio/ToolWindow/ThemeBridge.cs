@@ -181,6 +181,8 @@ namespace Pomp.VisualStudio.ToolWindow
             var secondaryFg = VSColorTheme.GetThemedColor(CommonControlsColors.ButtonTextColorKey);
             var link = VSColorTheme.GetThemedColor(EnvironmentColors.PanelHyperlinkColorKey);
             var scrollbar = VSColorTheme.GetThemedColor(EnvironmentColors.ScrollBarThumbBackgroundColorKey);
+            var systemHighlight = VSColorTheme.GetThemedColor(EnvironmentColors.SystemHighlightColorKey);
+            var selectionBg = PickSelectionBackground(bg, dark, systemHighlight, focusBorder, link);
 
             // Semantic colors follow the dark/light kind rather than the (theme specific) shell palette.
             var error = dark ? Rgb(0xf4, 0x87, 0x71) : Rgb(0xe5, 0x14, 0x00);
@@ -211,7 +213,7 @@ namespace Pomp.VisualStudio.ToolWindow
                 ["--pomp-warning"] = Css(warning),
                 ["--pomp-success"] = Css(success),
                 ["--pomp-code-bg"] = Css(Blend(bg, fg, dark ? 0.07 : 0.05)),
-                ["--pomp-selection-bg"] = Css(WithAlpha(accent, 0.40)),
+                ["--pomp-selection-bg"] = Css(selectionBg),
                 ["--pomp-scrollbar"] = Css(WithAlpha(scrollbar, 0.70)),
                 ["--pomp-diff-add-bg"] = Css(diffAdd),
                 ["--pomp-diff-del-bg"] = Css(diffDel),
@@ -299,6 +301,24 @@ namespace Pomp.VisualStudio.ToolWindow
 
         /// <summary>Perceived brightness 0..1 (Rec. 709 weights on the encoded values).</summary>
         private static double Luminance(DrawingColor color) => ((0.2126 * color.R) + (0.7152 * color.G) + (0.0722 * color.B)) / 255.0;
+
+        /// <summary>Picks a selection highlight that clearly contrasts with <paramref name="bg"/> (active file-tab colors often match the background).</summary>
+        private static DrawingColor PickSelectionBackground(DrawingColor bg, bool dark, params DrawingColor[] candidates)
+        {
+            foreach (var candidate in candidates)
+            {
+                if (candidate.A == 0) continue;
+                var dr = candidate.R - bg.R;
+                var dg = candidate.G - bg.G;
+                var db = candidate.B - bg.B;
+                if (Math.Sqrt((dr * dr) + (dg * dg) + (db * db)) >= 60.0)
+                {
+                    return WithAlpha(candidate, dark ? 0.50 : 0.35);
+                }
+            }
+
+            return dark ? Rgb(0x26, 0x4f, 0x78) : Rgb(0xad, 0xd6, 0xff);
+        }
 
         private static string Css(DrawingColor color)
         {

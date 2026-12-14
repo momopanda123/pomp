@@ -11,10 +11,11 @@
     2. VSIX: MSBuild (located with vswhere) restore + build of src\Pomp.Vsix.VS2017, src\Pomp.Vsix.VS2019
        and src\Pomp.Vsix.VS2022. They must be built with Visual Studio's MSBuild, not "dotnet build".
     3. Copies the packages to artifacts\ as Pomp.VS2017-<version>.vsix / Pomp.VS2019-<version>.vsix / Pomp.VS2022-<version>.vsix
-       (<version> = the <Version> of Directory.Build.props, the same number the manifests carry).
+       (<version> = the <Version> of Directory.Build.props, the same number the manifests carry), then removes the other
+       versions of each flavor it built from artifacts\ (Pomp.VS2022-0.6.8.vsix, ...). Subfolders of artifacts\ are not touched.
 
     Every VSIX ships the locally patched omp engine pinned in engines\omp\engine.props (version, size, SHA-256).
-    If the cache is missing or mismatched, this script builds the pinned upstream source plus engines\omp\pomp-v19.5.1.patch
+    If the cache is missing or mismatched, this script builds the pinned upstream source plus engines\omp\pomp-v19.6.1.patch
     with build\build-omp.ps1. Git, Bun, Rust/Cargo and Visual Studio C++ build tools are required for a clean build.
 
     Works in Windows PowerShell 5.1 and PowerShell 7.
@@ -266,10 +267,17 @@ foreach ($item in $projects) {
 
     $projectDir = Split-Path $item.Project -Parent
     $built = Join-Path $projectDir "bin\$Configuration\net472\$($item.Vsix)"
-    $target = Join-Path $artifactsDir ([IO.Path]::GetFileNameWithoutExtension($item.Vsix) + '-' + $packageVersion + '.vsix')
+    $stem = [IO.Path]::GetFileNameWithoutExtension($item.Vsix)
+    $targetName = "$stem-$packageVersion.vsix"
+    $target = Join-Path $artifactsDir $targetName
+    # The new package replaces the earlier versions of the same flavor; other files in artifacts\ stay.
+    $versioned = '^' + [regex]::Escape($stem) + '-\d+(\.\d+){1,3}\.vsix$'
+    $older = @(Get-ChildItem -LiteralPath $artifactsDir -Filter "$stem-*.vsix" -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match $versioned -and $_.Name -ne $targetName })
 
     if ($DryRun) {
         Write-Host "[dry-run] copy $built -> $target"
+        foreach ($file in $older) { Write-Host "[dry-run] remove $($file.FullName)" }
         continue
     }
 
@@ -279,6 +287,10 @@ foreach ($item in $projects) {
 
     Copy-Item $built $target -Force
     $results += Get-Item $target
+    foreach ($file in $older) {
+        Remove-Item -LiteralPath $file.FullName -Force
+        Write-Host "Removed older package: $($file.Name)"
+    }
 }
 
 # ---- 3. Summary -----------------------------------------------------------------------------------------

@@ -68,10 +68,13 @@
 
   <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
   <Import Project="..\Pomp.VisualStudio\Pomp.Vsix.Common.targets" />
-  <!-- Roslyn's VS workspace contract references this interop assembly; use the IDE copy consistently. -->
-  <Target Name="PompAlignRoslynInterop" BeforeTargets="CoreCompile">
+  <!-- Roslyn and EnvDTE90a reference these IDE assemblies directly. Use the same type identities instead of embedding them. -->
+  <Target Name="PompAlignInterop" BeforeTargets="CoreCompile">
     <ItemGroup>
-      <ReferencePathWithRefAssemblies Update="@(ReferencePathWithRefAssemblies)" Condition="'%(ReferencePathWithRefAssemblies.Filename)' == 'Microsoft.VisualStudio.Shell.Interop.11.0'">
+      <ReferencePathWithRefAssemblies Update="@(ReferencePathWithRefAssemblies)"
+          Condition="'%(ReferencePathWithRefAssemblies.Filename)' == 'Microsoft.VisualStudio.Shell.Interop.11.0'
+                  Or '%(ReferencePathWithRefAssemblies.Filename)' == 'Microsoft.VisualStudio.Shell.Interop.10.0'
+                  Or '%(ReferencePathWithRefAssemblies.Filename)' == 'EnvDTE80'">
         <EmbedInteropTypes>false</EmbedInteropTypes>
       </ReferencePathWithRefAssemblies>
     </ItemGroup>

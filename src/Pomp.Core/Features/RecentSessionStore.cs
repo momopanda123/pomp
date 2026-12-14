@@ -16,6 +16,8 @@ namespace Pomp.Features
     public sealed class RecentSessionStore
     {
         private const int ReadBudget = 64 * 1024;
+        private const int TitleSlotBytes = 256;
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
         /// <summary>The remembered references' file; past it the conversations visited longest ago are forgotten first.</summary>
         internal const int MaxStoreBytes = 1024 * 1024;
         /// <summary>The cached metadata of all workspaces together (characters, roughly); past it the entries cached first go first.</summary>
@@ -234,6 +236,213 @@ namespace Pomp.Features
             return target;
         }
 
+        internal (string Path, string SessionId) ResolveForRename(string expectedRoot, string id, string expectedSessionId, string? currentSessionFile, string? currentSessionId, string? currentName)
+        {
+            if (!string.Equals(expectedRoot, root, Comparison) || string.IsNullOrWhiteSpace(expectedSessionId))
+                throw new InvalidOperationException(PompLanguage.Pick("선택한 대화가 바뀌었어요. 목록을 새로 고쳐 주세요.", "The selected conversation changed. Refresh the list."));
+            var listed = (List(currentSessionFile, currentSessionId, currentName)["entries"] as JArray)?.OfType<JObject>().FirstOrDefault(entry => (string?)entry["id"] == id);
+            if (listed == null) throw new InvalidOperationException(PompLanguage.Pick("이 작업 영역의 대화 목록에 없어요.", "The conversation is not listed in this workspace."));
+            if ((string?)listed["sessionId"] != expectedSessionId)
+                throw new InvalidOperationException(PompLanguage.Pick("선택한 대화와 파일의 세션 ID가 달라요.", "The selected conversation and the file have different session IDs."));
+            var path = Resolve(root, id, currentSessionFile);
+            var folder = string.IsNullOrEmpty(currentSessionFile)
+                ? Path.Combine(ProjectData.LocalFolder(root), "sessions")
+                : Path.GetDirectoryName(Path.GetFullPath(currentSessionFile!))!;
+            if (!string.Equals(Path.GetDirectoryName(path), folder, Comparison))
+                throw new InvalidOperationException(PompLanguage.Pick("대화 파일이 현재 대화 폴더 밖에 있어요.", "The conversation file is outside the active conversation folder."));
+            ProjectData.CheckDirectPath(path);
+            var header = ReadHeader(path);
+            if (header.GetString("id") != expectedSessionId ||
+                (header.GetString("cwd") is string cwd && !WorkspaceOrigin.IsCurrentOrPrevious(root, cwd)))
+                throw new InvalidOperationException(PompLanguage.Pick("대화가 현재 작업 영역과 일치하지 않아요.", "The conversation does not match the current workspace."));
+            return (path, expectedSessionId);
+        }
+
+        /// <summary>
+        /// Formats omp's fixed 256-byte line-1 title slot (<c>{"type":"title","v":1,...}\n</c>),
+        /// truncating on Unicode scalar-value boundaries if the UTF-8 JSON exceeds 256 bytes.
+        /// </summary>
+        internal static byte[] FormatTitleSlot(string title, DateTimeOffset updatedAt, out string fittedTitle)
+        {
+            var clean = SingleLine(title, 120);
+            if (clean.Length == 0) throw new ArgumentException(PompLanguage.Pick("세션 이름이 올바르지 않아요.", "The session name is invalid."));
+            var stamp = updatedAt.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
+
+            string Serialize(string value, string pad) =>
+                new JObject
+                {
+                    ["type"] = "title",
+                    ["v"] = 1,
+                    ["title"] = value,
+                    ["source"] = "user",
+                    ["updatedAt"] = stamp,
+                    ["pad"] = pad,
+                }.ToString(Formatting.None) + "\n";
+
+            var ends = new List<int>(clean.Length + 1) { 0 };
+            for (var i = 0; i < clean.Length; i++)
+            {
+                if (char.IsHighSurrogate(clean[i]) && i + 1 < clean.Length && char.IsLowSurrogate(clean[i + 1])) i++;
+                ends.Add(i + 1);
+            }
+
+            var low = 0; var high = ends.Count - 1; var best = "";
+            while (low <= high)
+            {
+                var mid = (low + high) / 2;
+                var candidate = clean.Substring(0, ends[mid]);
+                if (Utf8NoBom.GetByteCount(Serialize(candidate, "")) <= TitleSlotBytes)
+                {
+                    best = candidate;
+                    low = mid + 1;
+                }
+                else high = mid - 1;
+            }
+            best = best.TrimEnd();
+            if (best.Length == 0) throw new ArgumentException(PompLanguage.Pick("세션 이름이 올바르지 않아요.", "The session name is invalid."));
+
+            var padCount = TitleSlotBytes - Utf8NoBom.GetByteCount(Serialize(best, ""));
+            if (padCount < 0) throw new InvalidOperationException("Session title slot metadata exceeds fixed slot size.");
+            var bytes = Utf8NoBom.GetBytes(Serialize(best, new string(' ', padCount)));
+            if (bytes.Length != TitleSlotBytes) throw new InvalidOperationException("Session title slot serialization failed to produce fixed-width output.");
+            fittedTitle = best;
+            return bytes;
+        }
+
+        /// <summary>
+        /// Renames an inactive session file on disk (not owned by any live omp process) by updating or prepending omp's
+        /// fixed 256-byte title slot, refreshing the remembered reference, and evicting cached metadata.
+        /// </summary>
+        internal string RenameOffline(string path, string expectedSessionId, string name)
+        {
+            ProjectData.CheckDirectPath(path);
+            var slot = FormatTitleSlot(name, DateTimeOffset.UtcNow, out var fittedTitle);
+            var rewriteBodyOffset = -1L;
+
+            // Open exclusively so a live omp process or another writer cannot race with the title update.
+            try
+            {
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    var info = ReadOpeningLines(stream);
+                    if (info.SessionHeader.GetString("id") != expectedSessionId ||
+                        (info.SessionHeader.GetString("cwd") is string cwd && !WorkspaceOrigin.IsCurrentOrPrevious(root, cwd)))
+                        throw new InvalidOperationException(PompLanguage.Pick("대화가 현재 작업 영역과 일치하지 않아요.", "The conversation does not match the current workspace."));
+
+                    if (info.HasExactTitleSlot)
+                    {
+                        stream.Position = 0;
+                        stream.Write(slot, 0, slot.Length);
+                        stream.Flush();
+                    }
+                    else
+                    {
+                        rewriteBodyOffset = info.SessionLineOffset;
+                    }
+                }
+            }
+            catch (IOException ex) when (ex is not FileNotFoundException && ex is not DirectoryNotFoundException)
+            {
+                throw new InvalidOperationException(PompLanguage.Pick("다른 창이나 프로세스에서 사용 중인 대화예요. 닫은 뒤 다시 시도해 주세요.", "This conversation is in use by another window or process. Close it and try again."), ex);
+            }
+
+            if (rewriteBodyOffset >= 0)
+            {
+                // Legacy session file without a 256-byte title slot: atomically prepend the slot before the session header line.
+                var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                    using (var output = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        output.Write(slot, 0, slot.Length);
+                        input.Position = rewriteBodyOffset;
+                        input.CopyTo(output);
+                        output.Flush();
+                    }
+                    File.Replace(temp, path, null);
+                }
+                catch (IOException ex) when (ex is not FileNotFoundException && ex is not DirectoryNotFoundException)
+                {
+                    throw new InvalidOperationException(PompLanguage.Pick("다른 창이나 프로세스에서 사용 중인 대화예요. 닫은 뒤 다시 시도해 주세요.", "This conversation is in use by another window or process. Close it and try again."), ex);
+                }
+                finally
+                {
+                    try { if (File.Exists(temp)) File.Delete(temp); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+
+            InvalidateCache(path);
+            UpdateRememberedName(expectedSessionId, path, fittedTitle);
+            return fittedTitle;
+        }
+
+        internal static void InvalidateCache(string path)
+        {
+            lock (CacheLock) if (Cache.TryGetValue(path, out var cached)) { cacheSize -= cached.Size; Cache.Remove(path); }
+        }
+
+        private void UpdateRememberedName(string sessionId, string path, string name)
+        {
+            lock (WriteGate)
+            {
+                ProjectData.CheckDirectPath(file);
+                if (!File.Exists(file)) return;
+                ProjectData.CheckDirectPath(file + ".lock");
+                using var lease = new FileStream(file + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                if (!TryRead(out var rows)) return;
+                var changed = false;
+                var trimmed = name.Length > 160 ? name.Substring(0, 160) : name;
+                foreach (var row in rows.OfType<JObject>())
+                {
+                    if ((string?)row["sessionId"] != sessionId && !string.Equals((string?)row["path"], path, Comparison)) continue;
+                    if ((string?)row["name"] == trimmed) continue;
+                    row["name"] = trimmed;
+                    changed = true;
+                }
+                if (!changed) return;
+                var size = Encoding.UTF8.GetByteCount(new JObject { ["version"] = 1, ["root"] = root, ["entries"] = rows }.ToString(Formatting.None));
+                while (size > MaxStoreBytes && rows.Count > 1) { size -= Encoding.UTF8.GetByteCount(rows.Last!.ToString(Formatting.None)) + 1; rows.RemoveAt(rows.Count - 1); }
+                AtomicFile.WriteAllText(file, new JObject { ["version"] = 1, ["root"] = root, ["entries"] = rows }.ToString(Formatting.None));
+            }
+        }
+
+        private static (bool HasExactTitleSlot, long SessionLineOffset, JObject SessionHeader) ReadOpeningLines(Stream stream)
+        {
+            var (firstBytes, firstLf, _) = ReadRawLine(stream);
+            if (firstBytes.Length == 0) throw new InvalidDataException("Invalid session header.");
+            var hasBom = firstBytes.Length >= 3 && firstBytes[0] == 0xEF && firstBytes[1] == 0xBB && firstBytes[2] == 0xBF;
+            var firstText = Utf8NoBom.GetString(firstBytes, hasBom ? 3 : 0, firstBytes.Length - (hasBom ? 3 : 0)).TrimEnd('\r', '\n');
+            var first = JObject.Parse(firstText);
+            var firstType = first.GetString("type");
+            if (firstType == "session") return (false, hasBom ? 3L : 0L, first);
+            if (firstType != "title") throw new InvalidDataException("Invalid session header.");
+
+            var exactSlot = !hasBom && firstLf && firstBytes.Length == TitleSlotBytes;
+            var (secondBytes, _, secondStart) = ReadRawLine(stream);
+            if (secondBytes.Length == 0) throw new InvalidDataException("Invalid session header.");
+            var secondText = Utf8NoBom.GetString(secondBytes).TrimEnd('\r', '\n');
+            var second = JObject.Parse(secondText);
+            if (second.GetString("type") != "session") throw new InvalidDataException("Invalid session header.");
+            return (exactSlot, secondStart, second);
+        }
+
+        private static (byte[] Bytes, bool EndedWithLf, long StartOffset) ReadRawLine(Stream stream)
+        {
+            var start = stream.Position;
+            var bytes = new List<byte>(TitleSlotBytes);
+            int b;
+            while ((b = stream.ReadByte()) != -1)
+            {
+                if (bytes.Count >= ReadBudget) throw new InvalidDataException("Session header is too large.");
+                bytes.Add((byte)b);
+                if (b == '\n') return (bytes.ToArray(), true, start);
+            }
+            return (bytes.ToArray(), false, start);
+        }
+
         internal void Forget(string sessionId, string path)
         {
             lock (WriteGate)
@@ -355,7 +564,7 @@ namespace Pomp.Features
         /// </remarks>
         private static JObject? ParseSession(string text, bool complete, DateTime modified)
         {
-            JObject? result = null; var count = 0; string? name = null; var titleLineSeen = false;
+            JObject? result = null; var count = 0; string? slotTitle = null; string? headerName = null; string? changeName = null; var titleLineSeen = false;
             using var lines = new StringReader(text);
             string? line;
             while ((line = lines.ReadLine()) != null)
@@ -370,16 +579,16 @@ namespace Pomp.Features
                     if (type == "title" && !titleLineSeen)
                     {
                         titleLineSeen = true;
-                        name = entry.GetString("title");
+                        slotTitle = entry.GetString("title");
                         continue;
                     }
 
                     var id = entry.GetString("id");
                     if (type != "session" || string.IsNullOrWhiteSpace(id) || id!.Length > 256 || id.Any(char.IsControl)) return null;
                     result = new JObject { ["sessionId"] = id, ["modifiedUtc"] = modified.ToString("O", CultureInfo.InvariantCulture) };
-                    if (!titleLineSeen) name = entry.GetString("name");
+                    if (!titleLineSeen) headerName = entry.GetString("title") ?? entry.GetString("name");
                 }
-                else if (type == "title_change" || type == "session_info") name = entry.GetString(type == "title_change" ? "title" : "name") ?? name;
+                else if (type == "title_change" || type == "session_info") changeName = entry.GetString(type == "title_change" ? "title" : "name") ?? changeName;
                 else if (type == "message" && entry["message"] is JObject message)
                 {
                     count++;
@@ -395,6 +604,11 @@ namespace Pomp.Features
             }
             if (result == null) return null;
             if (complete) result["messageCount"] = count;
+            var name = titleLineSeen
+                ? (!string.IsNullOrEmpty(slotTitle)
+                    ? (complete && !string.IsNullOrEmpty(changeName) && changeName!.StartsWith(slotTitle!, StringComparison.Ordinal) ? changeName : slotTitle)
+                    : changeName)
+                : (changeName ?? headerName);
             SetTitle(result, name);
             return result;
         }

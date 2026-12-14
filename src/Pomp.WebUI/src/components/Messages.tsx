@@ -1,4 +1,5 @@
-import { memo, useContext, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { memo, useContext, useRef, useState, type ReactNode } from 'react';
+import { useAutoExpandThinking } from '../hooks';
 import { parseSentCaseFeedback, sentCaseFeedbackText } from '../caseFeedbackMessage';
 import { rememberCopiedMessage } from '../copiedMessage';
 import { splitUserReferences } from '../inlineFileReferences';
@@ -26,19 +27,9 @@ import { UserReferenceText, UserTextBody } from './SentCaseFeedback';
 import { isTeamRoundAddress, OpenPartnerContext, useRoleTitle, useTeamTitle } from '../teamsCache';
 import { useWorkState } from '../work/store';
 import type { RelayStatus, SendTarget } from '../protocol';
-import { markMenuHandled, useContextMenu, type ContextMenuItem } from './ContextMenu';
+import { markMenuHandled, selectedTextIn, useContextMenu, type ContextMenuItem } from './ContextMenu';
+import { reportStatus } from '../statusBar';
 import { Badge, type BadgeTone } from './ui';
-
-/** Non-empty selection text fully inside `root`, or undefined (then "Copy selection" is not offered). */
-function selectionIn(root: HTMLElement): string | undefined {
-  const selection = window.getSelection();
-  if (!selection || selection.isCollapsed) return undefined;
-  const text = selection.toString();
-  if (!text) return undefined;
-  const range = selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
-  if (!range || !root.contains(range.commonAncestorContainer)) return undefined;
-  return text;
-}
 
 /** Who the user's message went to: the destination's picture and name only (the agent of a running member; POMP for the main conversation). */
 function TargetBadge({ target }: { target: SendTarget }) {
@@ -117,7 +108,7 @@ function TeamSpeaker({ avatar, name, role, children }: { avatar: ReactNode; name
   </header>;
 }
 
-export const UserMessage = memo(function UserMessage({ item, teamChat, showRetry, hasRelayResult }: { item: UserItem; teamChat: boolean; showRetry: boolean; hasRelayResult: boolean }) {
+export const UserMessage = memo(function UserMessage({ item, teamChat, hasRelayResult }: { item: UserItem; teamChat: boolean; hasRelayResult: boolean }) {
   const t = useT();
   const { menuProps, renderMenu } = useContextMenu();
   const bubbleRef = useRef<HTMLDivElement>(null);
@@ -143,9 +134,10 @@ export const UserMessage = memo(function UserMessage({ item, teamChat, showRetry
   const messageMenu = (): ContextMenuItem[] => {
     const root = bubbleRef.current;
     if (!root) return [];
-    const items: ContextMenuItem[] = [{ id: 'copy-message', label: t('menu.copyMessage'), testId: 'context-menu-copy-message', onSelect: () => { void copyText(copyBody()); } }];
-    const selected = selectionIn(root);
-    if (selected !== undefined) items.push({ id: 'copy-selection', label: t('menu.copySelection'), testId: 'context-menu-copy-selection', onSelect: () => { void copyText(selected); } });
+    const items: ContextMenuItem[] = [];
+    const selected = selectedTextIn(root);
+    if (selected !== undefined) items.push({ id: 'copy-selection', label: t('menu.copySelection'), testId: 'context-menu-copy-selection', onSelect: () => { void copyText(selected).then(ok => { if (!ok) reportStatus(t('msg.copyFailed')); }); } });
+    items.push({ id: 'copy-message', label: t('menu.copyMessage'), testId: 'context-menu-copy-message', onSelect: () => { void copyText(copyBody()).then(ok => { if (!ok) reportStatus(t('msg.copyFailed')); }); } });
     return items;
   };
   // Attachment chips keep their own menu (copy path); the bubble menu covers the message text.
@@ -165,7 +157,7 @@ export const UserMessage = memo(function UserMessage({ item, teamChat, showRetry
     <RelayHeader target={item.target} status={item.relay.status} showOpen={!hasRelayResult} />
     {item.relay.detail && <div className="relay-status-detail">{revealControls(item.relay.detail)}</div>}
   </>;
-  const footer = <BubbleFooter item={item} copyBody={copyBody} showRetry={showRetry} />;
+  const footer = <BubbleFooter item={item} copyBody={copyBody} />;
 
   // Check for IRC message: [IRC `a` → `b`]\n\n<body>
   const ircMatch = !teamChat && /^\[IRC `([^`\r\n]+)` → `([^`\r\n]+)`\]\r?\n\r?\n([\s\S]*)$/.exec(item.text.trim());
@@ -262,58 +254,36 @@ export const TeamMessage = memo(function TeamMessage({ item }: { item: TeamMessa
   } />;
 });
 
-/** A viewer preference shared by every reasoning block, without rewriting an explicitly opened/closed block. */
-const THINKING_EXPAND_KEY = 'pomp.thinking.autoExpand';
-let thinkingAutoExpand = (() => {
-  try { return localStorage.getItem(THINKING_EXPAND_KEY) === 'true'; } catch { return false; }
-})();
-const thinkingListeners = new Set<() => void>();
-const subscribeThinking = (listener: () => void) => {
-  thinkingListeners.add(listener);
-  return () => { thinkingListeners.delete(listener); };
-};
-const setThinkingAutoExpand = (value: boolean) => {
-  thinkingAutoExpand = value;
-  try { localStorage.setItem(THINKING_EXPAND_KEY, String(value)); } catch { /* Storage is an optional viewer preference. */ }
-  thinkingListeners.forEach(listener => listener());
-};
-
-/** Reasoning may be toggled per message; the persisted preference applies to every block by default. */
+/** Reasoning may be toggled per message; new blocks start expanded only when POMP's Auto-expand thinking option is enabled. */
 function Thinking({ text, live }: { text: string; live: boolean }) {
   const t = useT();
-  const autoExpand = useSyncExternalStore(subscribeThinking, () => thinkingAutoExpand, () => thinkingAutoExpand);
-  const [manualOpen, setManualOpen] = useState<boolean | undefined>();
-  const open = manualOpen ?? autoExpand;
+  const autoExpand = useAutoExpandThinking();
+  const [open, setOpen] = useState(autoExpand);
   const preview = live && !open ? clip(text.slice(-240).trim().split('\n').pop() ?? '', 140) : '';
   return (
     <div className={live ? 'thinking live' : 'thinking'}>
-      <div className="thinking-controls">
-        <button type="button" className="thinking-head" aria-expanded={open} onClick={() => setManualOpen(!open)}>
-          <Icon name="chevron" size={12} className={open ? 'chevron open' : 'chevron'} />
-          <span className="thinking-title">{live ? t('msg.thinkingLive') : t('msg.thinking')}</span>
-          {preview && <span className="thinking-preview">{preview}</span>}
-        </button>
-        <button type="button" className="thinking-auto" data-testid="thinking-auto-expand" aria-pressed={autoExpand}
-          title={t('msg.thinkingAutoExpand')} onClick={() => { setManualOpen(undefined); setThinkingAutoExpand(!autoExpand); }}>
-          {t('msg.thinkingAutoExpand')}
-        </button>
-      </div>
+      <button type="button" className="thinking-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <Icon name="chevron" size={12} className={open ? 'chevron open' : 'chevron'} />
+        <span className="thinking-title">{live ? t('msg.thinkingLive') : t('msg.thinking')}</span>
+        {preview && <span className="thinking-preview">{preview}</span>}
+      </button>
       {open && <div className="thinking-body">{text}</div>}
     </div>
   );
 }
 
 /** All authored replies use one body, footer and context menu. Only host metadata supplies a team speaker. */
-export function ResponseBubble({ item, speaker, label, showRetry }: { item: AssistantItem | TeamMessageItem; speaker?: ReactNode; label?: string; showRetry?: boolean }) {
+export function ResponseBubble({ item, speaker, label }: { item: AssistantItem | TeamMessageItem; speaker?: ReactNode; label?: string }) {
   const t = useT();
   const { menuProps, renderMenu } = useContextMenu();
   const bubbleRef = useRef<HTMLDivElement>(null);
   const messageMenu = (): ContextMenuItem[] => {
     const root = bubbleRef.current;
     if (!root) return [];
-    const items: ContextMenuItem[] = [{ id: 'copy-message', label: t('menu.copyMessage'), testId: 'context-menu-copy-message', onSelect: () => { void copyText(item.text); } }];
-    const selected = selectionIn(root);
-    if (selected !== undefined) items.push({ id: 'copy-selection', label: t('menu.copySelection'), testId: 'context-menu-copy-selection', onSelect: () => { void copyText(selected); } });
+    const items: ContextMenuItem[] = [];
+    const selected = selectedTextIn(root);
+    if (selected !== undefined) items.push({ id: 'copy-selection', label: t('menu.copySelection'), testId: 'context-menu-copy-selection', onSelect: () => { void copyText(selected).then(ok => { if (!ok) reportStatus(t('msg.copyFailed')); }); } });
+    items.push({ id: 'copy-message', label: t('menu.copyMessage'), testId: 'context-menu-copy-message', onSelect: () => { void copyText(item.text).then(ok => { if (!ok) reportStatus(t('msg.copyFailed')); }); } });
     return items;
   };
   const bubbleHandlers = {
@@ -342,7 +312,7 @@ export function ResponseBubble({ item, speaker, label, showRetry }: { item: Assi
       )}
       {assistant?.stopReason === 'length' && <div className="msg-note">{t('msg.lengthCut')}</div>}
       {(assistant?.textTruncated || assistant?.thinkingTruncated) && <div className="msg-note" data-testid="msg-truncated">{t('msg.truncated')}</div>}
-      <BubbleFooter item={item} showRetry={showRetry} />
+      <BubbleFooter item={item} />
       {renderMenu()}
     </div>
   );

@@ -174,17 +174,17 @@ namespace Pomp.VisualStudio.ToolWindow
                 throw new ArgumentNullException(nameof(message));
             }
 
-            return Enqueue(new PendingMessage(PompJson.Serialize(message), cancellationToken, message.Type == UiMessageTypes.SessionInfo ? message : null));
+            return EnqueueAsync(new PendingMessage(PompJson.Serialize(message), cancellationToken, message.Type == UiMessageTypes.SessionInfo ? message : null));
         }
 
         public Task PostReplayAsync(IReadOnlyList<UiMessage> frames, CancellationToken cancellationToken)
         {
             var json = new string[frames.Count];
             for (var i = 0; i < json.Length; i++) json[i] = PompJson.Serialize(frames[i]);
-            return Enqueue(new PendingMessage(json, cancellationToken));
+            return EnqueueAsync(new PendingMessage(json, cancellationToken));
         }
 
-        private Task Enqueue(PendingMessage pendingMessage)
+        private Task EnqueueAsync(PendingMessage pendingMessage)
         {
             var startPump = false;
             bool isReady;
@@ -388,7 +388,7 @@ namespace Pomp.VisualStudio.ToolWindow
             if (message.Type == "ui/composerIme")
             {
                 if (message.Payload?["action"] is JValue { Value: string action } &&
-                    action is "sample" or "hangul" or "latin" or "resume") ComposerImeChanged?.Invoke(this, action);
+                    action is "sample" or "hangul" or "latin" or "resume" or "halfwidth") ComposerImeChanged?.Invoke(this, action);
                 return;
             }
 

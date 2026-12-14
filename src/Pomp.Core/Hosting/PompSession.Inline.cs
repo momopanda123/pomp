@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -46,11 +47,18 @@ namespace Pomp.Hosting
             return reply?.Model;
         }
 
+        /// <summary>Batch-resolves the helper model and omp model role specs in one round-trip; no model is called.</summary>
+        internal async Task<IReadOnlyDictionary<string, JObject?>> ResolveModelsAsync(IReadOnlyDictionary<string, string?> specs, CancellationToken cancellationToken)
+        {
+            var reply = await SendInlineAsync("resolve", new InlineRequest(), null, TimeSpan.FromSeconds(10), waitForSlot: true, cancellationToken, resolveSpecs: specs).ConfigureAwait(false);
+            return reply?.Models ?? new Dictionary<string, JObject?>(StringComparer.Ordinal);
+        }
+
         /// <summary>One <c>/pomp-inline</c> request; null when another one is running and <paramref name="waitForSlot"/> is false.</summary>
-        private Task<InlineReply?> SendInlineAsync(string mode, InlineRequest request, string? model, TimeSpan resultTimeout, bool waitForSlot, CancellationToken cancellationToken, string? expectedSession = null, int? engineTimeoutMs = null, bool idleOnly = false)
+        private Task<InlineReply?> SendInlineAsync(string mode, InlineRequest request, string? model, TimeSpan resultTimeout, bool waitForSlot, CancellationToken cancellationToken, string? expectedSession = null, int? engineTimeoutMs = null, bool idleOnly = false, IReadOnlyDictionary<string, string?>? resolveSpecs = null)
         {
             // Typing predictions and passive captions are disposable; user-requested edits and knowledge generation are not.
-            var task = RunInlineAsync(mode, request, model, resultTimeout, waitForSlot, cancellationToken, expectedSession, engineTimeoutMs, idleOnly);
+            var task = RunInlineAsync(mode, request, model, resultTimeout, waitForSlot, cancellationToken, expectedSession, engineTimeoutMs, idleOnly, resolveSpecs);
             return !task.IsCompleted && (mode == "edit" || mode == "knowledge") ? TrackEditorWorkAsync(task) : task;
         }
 
@@ -61,7 +69,7 @@ namespace Pomp.Hosting
             finally { Interlocked.Decrement(ref _explicitEditorRequests); }
         }
 
-        private async Task<InlineReply?> RunInlineAsync(string mode, InlineRequest request, string? model, TimeSpan resultTimeout, bool waitForSlot, CancellationToken cancellationToken, string? expectedSession, int? engineTimeoutMs, bool idleOnly)
+        private async Task<InlineReply?> RunInlineAsync(string mode, InlineRequest request, string? model, TimeSpan resultTimeout, bool waitForSlot, CancellationToken cancellationToken, string? expectedSession, int? engineTimeoutMs, bool idleOnly, IReadOnlyDictionary<string, string?>? resolveSpecs)
         {
             cancellationToken.ThrowIfCancellationRequested();
             CheckInlineAdmission(idleOnly);
@@ -104,6 +112,16 @@ namespace Pomp.Hosting
                     ["suffix"] = Bound(request.Suffix, 4000), ["instruction"] = Bound(request.Instruction, 2000),
                     ["language"] = Bound(request.Language, 100) };
                 if (!string.IsNullOrWhiteSpace(model)) payload["model"] = Bound(model!, 512);
+                if (resolveSpecs != null && resolveSpecs.Count > 0)
+                {
+                    var specsPayload = new JObject();
+                    foreach (var entry in resolveSpecs.Take(16))
+                    {
+                        if (!string.IsNullOrEmpty(entry.Key) && entry.Key.Length <= 64)
+                            specsPayload[entry.Key] = Bound(entry.Value ?? string.Empty, 512);
+                    }
+                    payload["specs"] = specsPayload;
+                }
                 if (engineTimeoutMs != null) payload["timeoutMs"] = engineTimeoutMs.Value;
                 var command = InlineCommand(payload);
                 // In the pinned RPC engine a registered extension command is admitted BEFORE streaming
@@ -199,7 +217,7 @@ namespace Pomp.Hosting
                 var text = (string?)payload["text"] ?? string.Empty;
                 if (error != null) ticket.Completion.TrySetException(new InlineErrorException(InlineErrorCode(error), InlineError(error)));
                 else if (text.Length > 40000 || text.IndexOf('\0') >= 0) ticket.Completion.TrySetException(new InlineErrorException("invalid-result", PompLanguage.Pick("편집기 결과가 올바르지 않아요.", "The inline result is invalid.")));
-                else ticket.Completion.TrySetResult(new InlineReply(text, InlineModelOf(payload["model"] as JObject)));
+                else ticket.Completion.TrySetResult(new InlineReply(text, InlineModelOf(payload["model"] as JObject), InlineModelsOf(payload["models"] as JObject)));
             }
             catch (Exception ex) when (ex is FormatException || ex is JsonException || ex is InvalidCastException)
             { _logger.Debug("Ignored a malformed inline result."); }
@@ -286,6 +304,18 @@ namespace Pomp.Hosting
             return result;
         }
 
+        private static IReadOnlyDictionary<string, JObject?>? InlineModelsOf(JObject? models)
+        {
+            if (models == null) return null;
+            var result = new Dictionary<string, JObject?>(StringComparer.Ordinal);
+            foreach (var prop in models.Properties().Take(16))
+            {
+                if (prop.Name.Length == 0 || prop.Name.Length > 64) continue;
+                result[prop.Name] = InlineModelOf(prop.Value as JObject);
+            }
+            return result;
+        }
+
         private static string Bound(string text, int max) => text.Length <= max ? text : text.Substring(0, max);
         private static string Tail(string text, int max) => text.Length <= max ? text : text.Substring(text.Length - max);
         private sealed class InlineTicket
@@ -298,9 +328,10 @@ namespace Pomp.Hosting
 
         private sealed class InlineReply
         {
-            public InlineReply(string text, JObject? model) { Text = text; Model = model; }
+            public InlineReply(string text, JObject? model, IReadOnlyDictionary<string, JObject?>? models = null) { Text = text; Model = model; Models = models; }
             public string Text { get; }
             public JObject? Model { get; }
+            public IReadOnlyDictionary<string, JObject?>? Models { get; }
         }
     }
 }

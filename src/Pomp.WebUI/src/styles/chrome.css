@@ -245,10 +245,7 @@
   margin-top: 5px;
 }
 
-/* From 300px up the bar is one row that fills the composer's width with no slack: permission from the left edge, fast at the right edge
-   (lined up with Send above and the usage refresh below), and the room left over shared by the four chips, which grow with the pane.
-   Permission, destination and thinking keep their text (a long partner name ends in an ellipsis); when room runs short only the model
-   name gives way. A pane under 300px wraps (shell.css). */
+/* The model controls share the remaining space between the destination and right-hand toggles. */
 .composer .composer-bar .pickers-composer { flex: 2 1 auto; min-width: 0; }
 
 /* Host-backed mentions and attachment drafts. */
@@ -307,6 +304,18 @@ pomp-attachment-input[data-completion-hint]::after {
   cursor: default;
 }
 .draft-file-chip > svg { flex: none; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+pomp-attachment-input[contenteditable="true"] .draft-file-chip[data-movable] { cursor: grab; touch-action: none; }
+pomp-attachment-input[data-drop-caret] { caret-color: transparent; }
+pomp-attachment-input[data-drop-caret] .draft-file-chip[data-movable] { cursor: grabbing; }
+pomp-attachment-input[data-drop-caret]::before {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  left: var(--drop-left);
+  top: var(--drop-top);
+  height: var(--drop-height);
+  border-left: 2px solid var(--pomp-input-fg);
+}
 .partner-mention-label { display: inline-flex; align-items: center; min-width: 0; gap: 4px; font-weight: 600; }
 .draft-mention-chip, .inline-mention-chip { border-radius: 999px; padding-inline-start: 2px; }
 .inline-mention-chip { padding: 1px 6px 1px 2px; user-select: text; cursor: text; }
@@ -356,10 +365,6 @@ pomp-attachment-input[data-completion-hint]::after {
 @keyframes dictation-recording { 50% { opacity: 0.4; } }
 @media (prefers-reduced-motion: reduce) { .dictation-btn.recording .icon { animation: none; } }
 
-/* Bottom toolbar order, left to right: permission mode, destination picker, then the model controls. */
-.composer-bar .permission-mode-anchor { order: -1; }
-.composer-bar .send-target-anchor { order: 0; }
-.composer-bar .pickers-composer { order: 1; }
 .mention-popup {
   position: absolute;
   z-index: 20;

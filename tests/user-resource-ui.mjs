@@ -122,6 +122,14 @@ try {
       await page.mouse.move(1, 1);
       assert.equal(await fillColor('live-follow'), on);
       assert.equal(await fillColor('questions-switch'), off);
+      const original = page.viewport();
+      try {
+        await page.setViewport({ width: 190, height: 650 });
+        await click('questions-switch');
+        await visible(`${id('questions-switch')}[aria-checked="true"]:enabled`);
+        await page.mouse.move(1, 1);
+        assert.equal(await fillColor('questions-switch'), on);
+      } finally { await page.setViewport(original); }
       await click('tab-tools'); await click('tools-tab-conversation');
       const group = 'tool-group-files';
       await visible(`${id(group)}:enabled`);

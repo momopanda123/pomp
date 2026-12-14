@@ -69,8 +69,13 @@ function rememberComposerIme(): void {
     if (event.target === field && !suspended && (event.key === 'HangulMode' || event.code === 'Lang1' || event.code === 'AltRight')) observe('sample');
   }, true);
   document.addEventListener('input', event => {
-    if (event.target === field && !suspended && event instanceof InputEvent && !event.isComposing &&
-        event.inputType === 'insertText' && /^[A-Za-z]$/.test(event.data ?? '')) observe('latin');
+    if (event.target !== field || suspended || !(event instanceof InputEvent)) return;
+    const data = event.data ?? '';
+    if ((event.inputType === 'insertText' || event.inputType === 'insertCompositionText') && /[\u3000\uFF01-\uFF5E]/.test(data)) {
+      send('ui/composerIme', { action: 'halfwidth' });
+      return;
+    }
+    if (!event.isComposing && event.inputType === 'insertText' && /^[A-Za-z]$/.test(data)) observe('latin');
   }, true);
 }
 

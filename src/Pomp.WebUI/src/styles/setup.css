@@ -73,21 +73,20 @@
   color: var(--pomp-warning);
 }
 
-/* Editor-only selection shares the panel's compact control tokens; its labels remain readable at 190px: a card too narrow for the
-   label and the chosen model's badge side by side puts the badge on a line of its own instead of squeezing the label to a letter column. */
-.editor-model-choices { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.editor-model-choice { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; width: 100%; min-width: 0; min-height: var(--pomp-control-height); padding: 5px 7px; border: 1px solid var(--pomp-border); border-radius: var(--pomp-radius); background: transparent; color: var(--pomp-fg); text-align: left; cursor: pointer; }
-.editor-model-choice:hover:not(:disabled) { background: var(--pomp-hover-bg); }
-.editor-model-choice[aria-checked="true"] { border-color: var(--pomp-focus-border); background: var(--pomp-active-bg); }
-.editor-model-choice:disabled { opacity: .55; cursor: default; }
-.editor-model-label { flex: 1 1 6em; min-width: 0; overflow-wrap: anywhere; }
-.editor-model-choice > .ui-badge { color: inherit; }
-.editor-model-radio { flex: none; width: 12px; height: 12px; border: 1px solid var(--pomp-muted-fg); border-radius: 50%; }
-/* Selected: the ring takes the colour of the row's outline and the dot the text colour. Not the accent: the host maps it from the selected document
-   tab's background, which in some themes is about as pale or as dark as the row and the circle would vanish into it. The gap between ring and dot
-   is transparent, so it is the row's own tint (a --pomp-bg ring showed as a darker circle on the selected row). */
-.editor-model-choice[aria-checked="true"] .editor-model-radio { border-color: var(--pomp-focus-border); background: radial-gradient(circle, var(--pomp-fg) 0 3px, transparent 3.5px); }
-.editor-model > .picker-pop { margin-top: 0; }
+/* Unified model selection list (omp model roles + helper model); labels remain readable down to 190px. */
+.model-role-list { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.model-role-item { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.model-role-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; width: 100%; min-width: 0; min-height: var(--pomp-control-height); padding: 5px 7px; border: 1px solid var(--pomp-border); border-radius: var(--pomp-radius); background: transparent; color: var(--pomp-fg); text-align: left; cursor: pointer; }
+.model-role-row:hover:not(:disabled) { background: var(--pomp-hover-bg); }
+.model-role-row.pinned { border-color: var(--pomp-focus-border); background: var(--pomp-active-bg); }
+.model-role-row:disabled { opacity: .55; cursor: default; }
+.model-role-name { display: flex; align-items: baseline; gap: 5px; flex: 1 1 6em; min-width: 0; overflow-wrap: anywhere; }
+.model-role-key { font-size: 0.84em; color: var(--pomp-muted-fg); font-family: var(--pomp-mono-font, monospace); }
+.model-role-value { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; max-width: 100%; margin-left: auto; }
+.model-role-mode { font-size: 0.85em; color: var(--pomp-muted-fg); white-space: nowrap; }
+.model-role-value > .ui-badge { color: inherit; }
+.model-role-error { font-size: 0.87em; color: var(--pomp-error); padding-left: 2px; overflow-wrap: anywhere; }
+.model-role-item > .picker-pop, .editor-model > .picker-pop { margin-top: 0; }
 
 /* Buttons may wrap their label here (the base .btn never does): long provider names must fit a 190 px pane. */
 .setup-panel .btn {

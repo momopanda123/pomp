@@ -3,12 +3,14 @@ using System.Collections.Generic;
 using System.ComponentModel.Design;
 using System.Linq;
 using System.Threading;
+using System.Windows.Threading;
 using Microsoft.VisualStudio.Shell;
 using Pomp.Diagnostics;
 using Pomp.Features;
 using Pomp.Hosting;
 using Pomp.Ui;
 using Pomp.VisualStudio.Composition;
+using Pomp.VisualStudio.Interop;
 using Task = System.Threading.Tasks.Task;
 
 namespace Pomp.VisualStudio.Commands
@@ -85,8 +87,7 @@ namespace Pomp.VisualStudio.Commands
                 if (!available.HasValue)
                 {
                     available = actions.CanRequestSelection(origin);
-                    _ = System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeAsync(() => { available = null; },
-                        System.Windows.Threading.DispatcherPriority.Background);
+                    UiDispatch.Defer(DispatcherPriority.Background, "Expiring the Explorer selection cache", () => available = null);
                 }
                 return available.Value;
             }

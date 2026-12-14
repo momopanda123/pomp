@@ -1,7 +1,7 @@
 // node tests/composer-file-chips.mjs — Edge renders the actual composer; VS host replies are fixtures.
 // A file chosen with @, a file dropped on the input, and a copied message pasted back all show as chips in the input.
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -31,7 +31,7 @@ try {
   const emit = (type, payload) => page.evaluate((type, payload) => window.pompMockHost.emit({ type, payload }), type, payload);
   const frames = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
   const value = () => page.$eval(input, el => el.value);
-  const chips = () => page.$$eval(chip, els => els.map(el => [el.title, el.querySelector('.editor-context-name').textContent]));
+  const chips = () => page.$$eval(chip, els => els.map(el => [el.title || el.getAttribute('aria-description'), el.querySelector('.editor-context-name').textContent]));
   const chipCount = n => page.waitForFunction((css, n) => document.querySelectorAll(css).length === n, {}, chip, n);
   const basket = () => page.evaluate(() => Number(document.querySelector('[data-testid="context-chip"] .context-count-value')?.textContent ?? 0));
   const file = relative => ({ path: relative, fullPath: `C:\\repo\\Pomp\\${relative.replaceAll('/', '\\')}` });
@@ -40,6 +40,21 @@ try {
     try { await page.keyboard.press(keys.at(-1)); }
     finally { for (const modifier of keys.slice(0, -1).reverse()) await page.keyboard.up(modifier); }
   };
+
+  const face = (index, fraction = 0.35) => page.$$eval(chip, (els, index, fraction) => {
+    const box = els[index].getBoundingClientRect();
+    return { x: box.left + box.width * fraction, y: box.top + box.height / 2 };
+  }, index, fraction);
+  const dragFile = async (index, point, midway) => {
+    const from = await face(index);
+    await page.mouse.move(from.x, from.y); await page.mouse.down();
+    try {
+      await page.mouse.move(point.x, point.y, { steps: 8 });
+      if (midway) await midway();
+    } finally { await page.mouse.up(); }
+    await frames();
+  };
+  const positions = () => page.$eval(input, el => [el.value, el.selectionStart, el.selectionEnd, el === document.activeElement]);
 
   // 1. A file chosen from the @ list is a chip, not "@path" text; the engine still gets the @ token.
   const program = file('src/Pomp.Sample/Program.cs');
@@ -72,6 +87,12 @@ try {
   await chipCount(2); await frames();
   assert.deepEqual(await chips(), [[program.fullPath, 'Program.cs'], [worker.fullPath, 'Worker.cs:12']]);
   assert.equal(await value(), 'look \uFFFC and \uFFFC ');
+  await dragFile(1, await face(0, 0.1));
+  assert.deepEqual(await positions(), ['look \uFFFC\uFFFC and  ', 6, 6, true], 'dragging a symbol to the left of a file moves just the symbol');
+  assert.deepEqual(await chips(), [[worker.fullPath, 'Worker.cs:12'], [program.fullPath, 'Program.cs']]);
+  await chord('Control', 'z'); await frames();
+  assert.equal(await value(), 'look \uFFFC and \uFFFC ', 'one undo restores both chips and all spaces');
+  await page.keyboard.press('ArrowRight');
   await page.keyboard.press('Enter');
   const [mentioned] = await (await page.waitForFunction(() => { const all = window.pompMockHost.sent.filter(m => m.type === 'chat/send'); return all.length ? all.map(m => m.payload) : null; })).jsonValue();
   assert.equal(mentioned.text.trimEnd(), 'look @src/Pomp.Sample/Program.cs and @src/Pomp.Sample/Worker.cs#L12', 'the message is sent with the @ tokens the engine reads');
@@ -102,7 +123,10 @@ try {
   assert.ok(first.requestId && first.sessionId, 'a drop on the input asks for its files by request, not for the basket');
   await chipCount(1); // the reserved place, until the host answers
   await emit('ui/pasteFilesResult', { requestId: first.requestId, sessionId: first.sessionId, files: [a] });
-  await page.waitForFunction((css, title) => document.querySelector(css)?.title === title, {}, chip, a.fullPath);
+  await page.waitForFunction((css, title) => {
+    const el = document.querySelector(css);
+    return (el?.title || el?.getAttribute('aria-description')) === title;
+  }, {}, chip, a.fullPath);
   assert.equal(await value(), 'one\uFFFC two', 'the chip is where the file was dropped');
   assert.equal(await basket(), 1);
   // Now the input is the rich editor: a second drop at its end, two files at once.
@@ -112,9 +136,19 @@ try {
   assert.deepEqual(second.paths, [b.fullPath, c.fullPath]);
   await emit('ui/pasteFilesResult', { requestId: second.requestId, sessionId: second.sessionId, files: [b, c] });
   await chipCount(3);
-  await page.waitForFunction((css, title) => [...document.querySelectorAll(css)].at(-1)?.title === title, {}, chip, c.fullPath);
+  await page.waitForFunction((css, title) => {
+    const el = [...document.querySelectorAll(css)].at(-1);
+    return (el?.title || el?.getAttribute('aria-description')) === title;
+  }, {}, chip, c.fullPath);
   assert.equal(await value(), 'one\uFFFC two\uFFFC\uFFFC');
   assert.deepEqual((await chips()).map(([title]) => title), [a.fullPath, b.fullPath, c.fullPath]);
+  await dragFile(1, await face(2, 0.9));
+  assert.deepEqual((await chips()).map(([title]) => title), [a.fullPath, c.fullPath, b.fullPath], 'adjacent chips from the same host result swap without a text change');
+  assert.equal(await basket(), 3);
+  assert.equal((await sent('ui/dropFiles')).length, 2, 'internal moves never request another attachment');
+  await chord('Control', 'z'); await frames();
+  assert.deepEqual((await chips()).map(([title]) => title), [a.fullPath, b.fullPath, c.fullPath]);
+  await page.keyboard.press('ArrowRight');
   // No file comes back (a folder, a missing file): the reserved place goes away and the text is as it was.
   assert.equal(await drop(between, [uri(file('docs'))]), 'composer-input');
   const empty = (await sent('ui/dropFiles')).at(-1);
@@ -195,8 +229,52 @@ try {
   await page.waitForSelector(`${tag} .agents-avatar`);
   assert.deepEqual(await labels(tag), names, 'copying restores both roles but never the message recipient');
   assert.notEqual(await target(), recipient);
+  // 5. Real pointer capture, two identical display names, Korean text and a code snapshot.
+  await page.reload();
+  await page.waitForSelector(`textarea${input}:enabled`);
+  await page.focus(input);
+  const korean = '시작부분\n한글본문';
+  await cdp.send('Input.insertText', { text: korean });
+  const code = { path: 'src/주문.cs', startLine: 5, endLine: 7, text: 'int before = 1;' };
+  await emit('composer/prefill', { codeReference: code }); await frames();
+  const prefix = await value();
+  assert.equal(prefix, `${korean}⟦주문.cs:L5-L7⟧`);
+  const paths = ['C:\\repo\\첫째\\파일.cpp', 'C:\\repo\\둘째\\파일.cpp'];
+  await emit('composer/prefill', { inlinePaths: paths }); await chipCount(2); await frames();
+  const middle = await page.$eval(input, el => {
+    const range = document.createRange();
+    range.setStart(el.firstChild, 2); range.collapse(true);
+    const r = range.getBoundingClientRect();
+    return { x: r.left, y: r.top + r.height / 2 };
+  });
+  await dragFile(1, outside);
+  await dragFile(1, middle, () => page.keyboard.press('Escape'));
+  assert.equal(await value(), `${prefix}\uFFFC\uFFFC`, 'dropping outside or pressing Escape leaves the draft intact');
+  await dragFile(1, middle, async () => {
+    const shots = path.join(root, 'artifacts/screenshots');
+    await mkdir(shots, { recursive: true });
+    await page.screenshot({ path: path.join(shots, 'composer-file-drag.png') });
+  });
+  const moved = `시작\uFFFC${prefix.slice(2)}\uFFFC`;
+  assert.deepEqual(await positions(), [moved, 3, 3, true], 'a drop between syllables leaves the caret immediately after the moved chip');
+  assert.deepEqual((await chips()).map(([title]) => title), [...paths].reverse());
+  await chord('Control', 'z'); await frames();
+  assert.equal(await value(), `${prefix}\uFFFC\uFFFC`);
+  assert.deepEqual((await chips()).map(([title]) => title), paths);
+  await chord('Control', 'y'); await frames();
+  assert.equal(await value(), moved);
+  await dragFile(0, await face(1, 0.9));
+  assert.deepEqual(await positions(), [`${prefix}\uFFFC\uFFFC`, prefix.length + 2, prefix.length + 2, true], 'moving right accounts for the removed atom');
+  await cdp.send('Input.insertText', { text: '확인' });
+  await page.click('[data-testid="send"]');
+  await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
+  const [result] = await sent('chat/send');
+  assert.deepEqual([...result.text.matchAll(/<pomp_file_reference>([^<]*)<\/pomp_file_reference>/gu)].map(m => JSON.parse(m[1]).fullPath), paths);
+  assert.deepEqual(JSON.parse(result.text.match(/<pomp_code_reference>([^<]*)<\/pomp_code_reference>/u)[1]), code);
+  assert.ok(result.text.startsWith(korean) && result.text.endsWith('확인'));
+  assert.equal(result.attachments, undefined);
   assert.deepEqual(errors, []);
-  console.log('PASS: file and role chips, basket, explicit team delivery, copied messages and plain text.');
+  console.log('PASS: file drag, cancellation, undo/redo, Korean text, references, role chips, basket, explicit team delivery, copied messages and plain text.');
 } finally {
   try { await browser?.close(); } finally { await server.close(); await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }); }
 }

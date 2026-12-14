@@ -1,6 +1,6 @@
-import { memo, useCallback, useDeferredValue, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useT } from '../i18n';
-import type { AssistantItem, TranscriptItem, TurnErrorItem, UserItem } from '../state';
+import type { TranscriptItem, TurnErrorItem } from '../state';
 import { Icon } from './Icon';
 import {
   AbortedNote,
@@ -21,31 +21,27 @@ import { FIND_ITEM } from '../transcriptFind';
 import { useTranscriptFind } from '../useTranscriptFind';
 import { formatChord } from '../shortcuts';
 import type { PageShortcuts } from '../protocol';
+import { copyText } from '../format';
+import { reportStatus } from '../statusBar';
+import { isMenuHandled, markMenuHandled, selectedTextIn, useContextMenu, type ContextMenuItem } from './ContextMenu';
 import { ChatNames, useChatNames } from './ChatNames';
-
-// Prompt identity covers older live frames; even a truncated leading turn with neither
-// identity gets one fallback action, not a new request for every assistant entry.
-function retryRequest(item: UserItem | AssistantItem) {
-  return item.actionTarget?.retryEntryId ?? item.promptId ?? item.actionTarget?.promptId;
-}
 
 interface ItemViewProps {
   root?: string; sessionId?: string; controlsEnabled?: boolean;
   item: TranscriptItem;
   teamId?: string;
-  showRetry: boolean;
   hasRelayResult: boolean;
   canRetry: boolean;
   onRetry: (item: TurnErrorItem) => void;
   onContinue?: (promptId: string) => void;
 }
 
-const ItemView = memo(function ItemView({ item, teamId, showRetry, hasRelayResult, canRetry, onRetry, onContinue, root, sessionId, controlsEnabled }: ItemViewProps) {
+const ItemView = memo(function ItemView({ item, teamId, hasRelayResult, canRetry, onRetry, onContinue, root, sessionId, controlsEnabled }: ItemViewProps) {
   switch (item.kind) {
     case 'user':
-      return <UserMessage item={item} teamChat={!!teamId} showRetry={showRetry} hasRelayResult={hasRelayResult} />;
+      return <UserMessage item={item} teamChat={!!teamId} hasRelayResult={hasRelayResult} />;
     case 'assistant':
-      return <ResponseBubble item={item} showRetry={showRetry} />;
+      return <ResponseBubble item={item} />;
     case 'teamMessage':
       return <TeamMessage item={item} />;
     case 'tool': {
@@ -86,6 +82,8 @@ function WorkingIndicator() {
 
 /** Distance from the bottom (px) still counted as "at the bottom". */
 const BOTTOM_SLACK = 24;
+/** Distance from the top (px) at which scrolling up loads the next older page. */
+const TOP_LOAD_THRESHOLD = 240;
 
 interface TranscriptProps {
   root?: string; sessionId?: string; controlsEnabled?: boolean;
@@ -99,6 +97,10 @@ interface TranscriptProps {
   replaying: boolean;
   replayRevision: number;
   replayTruncated: boolean;
+  hasOlderHistory?: boolean;
+  loadingOlderHistory?: boolean;
+  olderPrependSeq?: number;
+  onLoadOlder?: () => void;
   showTurnBenchmarks?: boolean;
   /** The composer could take a message right now (connected, idle, no new session pending). */
   canRetry: boolean;
@@ -114,7 +116,7 @@ interface TranscriptProps {
 }
 
 /** Scrollable message list. Follows the newest content until the user scrolls up; scrolling back down resumes it. */
-export const Transcript = memo(function Transcript({ items: history, busy, pendingAsyncWork, replaying, replayRevision, replayTruncated, showTurnBenchmarks = true, canRetry, onRetry, onContinue, request, root, sessionId, teamId, controlsEnabled, preview, findEnabled = true, shortcuts }: TranscriptProps) {
+export const Transcript = memo(function Transcript({ items: history, busy, pendingAsyncWork, replaying, replayRevision, replayTruncated, hasOlderHistory = false, loadingOlderHistory = false, olderPrependSeq = 0, onLoadOlder, showTurnBenchmarks = true, canRetry, onRetry, onContinue, request, root, sessionId, teamId, controlsEnabled, preview, findEnabled = true, shortcuts }: TranscriptProps) {
   const t = useT();
   // The session assistant operates the team; it is not a speaker. Project before preview, Find and
   // rendering so a hidden parent turn cannot leave a blank bubble, search target or benchmark.
@@ -151,30 +153,60 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
   const firstScreen = useMemo(() => preview && items.length > 24 ? items.slice(-24) : items, [preview, items]);
   const deferred = useDeferredValue(preview ? items : null, preview ? firstScreen : null);
   const paintedItems = preview ? deferred ?? firstScreen : items;
-  // A request can have many saved replies. Prefer the question, otherwise its last visible
-  // reply (e.g. a trimmed replay). Fork still uses each bubble's own entry.
-  const { retryOwners, relayResults } = useMemo(() => {
-    const retryOwners = new Map<string | undefined, TranscriptItem>();
-    const relayResults = new Set<string>();
-    for (const item of paintedItems) {
-      if (item.kind === 'relayResult') relayResults.add(item.relayId);
-      if (item.kind !== 'user' && item.kind !== 'assistant') continue;
-      const target = item.actionTarget;
-      if (!target?.entryId || !target.canRetry) continue;
-      const request = retryRequest(item);
-      if (item.kind === 'user' || retryOwners.get(request)?.kind !== 'user') retryOwners.set(request, item);
-    }
-    return { retryOwners, relayResults };
+  const relayResults = useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of paintedItems) if (item.kind === 'relayResult') ids.add(item.relayId);
+    return ids;
   }, [paintedItems]);
   const wrapRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const { menuProps: transcriptMenuProps, renderMenu: renderTranscriptMenu } = useContextMenu();
+  const transcriptSelectionMenu = (): ContextMenuItem[] => {
+    const selected = selectedTextIn(contentRef.current);
+    if (selected === undefined) return [];
+    return [{ id: 'copy-selection', label: t('menu.copySelection'), testId: 'context-menu-copy-selection', onSelect: () => { void copyText(selected).then(ok => { if (!ok) reportStatus(t('msg.copyFailed')); }); } }];
+  };
   const finder = useTranscriptFind({ wrap: wrapRef, scroller: scrollRef, content: contentRef, items, t, enabled: findEnabled, sessionId, reserved: shortcuts ? Object.values(shortcuts).map(chord => formatChord(chord)) : [] });
   const follow = useRef(true);
   const lastTop = useRef(0);
   const [away, setAway] = useState(false);
   const replayRef = useRef(replaying);
   replayRef.current = replaying;
+  const olderStateRef = useRef({ hasOlderHistory, loadingOlderHistory, preview: !!preview, onLoadOlder });
+  olderStateRef.current = { hasOlderHistory, loadingOlderHistory, preview: !!preview, onLoadOlder };
+  const scrollAnchor = useRef<{ key?: string; offsetTop: number; scrollHeight: number; scrollTop: number } | null>(null);
+  const lastPrependSeq = useRef(olderPrependSeq);
+
+  const captureAnchor = useCallback((el: HTMLDivElement) => {
+    const scrollerTop = el.getBoundingClientRect().top;
+    const wrappers = contentRef.current?.querySelectorAll<HTMLElement>('[data-find-key]');
+    let key: string | undefined;
+    let offsetTop = 0;
+    if (wrappers) {
+      for (const wrapper of wrappers) {
+        const child = wrapper.firstElementChild as HTMLElement | null;
+        if (!child) continue;
+        const rect = child.getBoundingClientRect();
+        if (rect.height === 0 && rect.width === 0) continue;
+        if (rect.bottom > scrollerTop) {
+          key = wrapper.dataset.findKey;
+          offsetTop = rect.top - scrollerTop;
+          break;
+        }
+      }
+    }
+    scrollAnchor.current = { key, offsetTop, scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
+  }, []);
+
+  const maybeLoadOlder = useCallback((el: HTMLDivElement) => {
+    const { hasOlderHistory: hasOlder, loadingOlderHistory: loadingOlder, preview: isPreview, onLoadOlder: load } = olderStateRef.current;
+    if (!hasOlder || loadingOlder || isPreview || !load || replayRef.current) return;
+    if (el.scrollTop <= TOP_LOAD_THRESHOLD && (!follow.current || el.scrollHeight <= el.clientHeight + 4)) {
+      captureAnchor(el);
+      load();
+    }
+  }, [captureAnchor]);
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
@@ -189,7 +221,44 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
     else if (el.scrollTop < lastTop.current - 1) follow.current = false; // the user scrolled up
     lastTop.current = el.scrollTop;
     setAway(!atBottom);
-  }, []);
+    if (!follow.current) captureAnchor(el);
+    maybeLoadOlder(el);
+  }, [captureAnchor, maybeLoadOlder]);
+
+  useLayoutEffect(() => {
+    if (olderPrependSeq === lastPrependSeq.current) return;
+    lastPrependSeq.current = olderPrependSeq;
+    const el = scrollRef.current;
+    const anchor = scrollAnchor.current;
+    if (!el || !anchor) return;
+    follow.current = false;
+    let restored = false;
+    if (anchor.key && contentRef.current) {
+      const wrappers = contentRef.current.querySelectorAll<HTMLElement>('[data-find-key]');
+      for (const wrapper of wrappers) {
+        if (wrapper.dataset.findKey !== anchor.key) continue;
+        const child = wrapper.firstElementChild as HTMLElement | null;
+        if (child) {
+          const diff = child.getBoundingClientRect().top - (el.getBoundingClientRect().top + anchor.offsetTop);
+          if (Math.abs(diff) > 0.5) el.scrollTop += diff;
+          restored = true;
+        }
+        break;
+      }
+    }
+    if (!restored) {
+      const delta = el.scrollHeight - anchor.scrollHeight;
+      if (delta > 0) el.scrollTop = anchor.scrollTop + delta;
+    }
+    lastTop.current = el.scrollTop;
+    setAway(el.scrollHeight - el.scrollTop - el.clientHeight >= BOTTOM_SLACK);
+  }, [olderPrependSeq]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !hasOlderHistory || loadingOlderHistory || replaying || preview) return;
+    maybeLoadOlder(el);
+  }, [hasOlderHistory, loadingOlderHistory, replaying, preview, paintedItems.length, maybeLoadOlder]);
 
   const jumpToLatest = useCallback(() => {
     follow.current = true;
@@ -232,14 +301,19 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
   return (
     <div className={replaying ? 'transcript-wrap replaying' : 'transcript-wrap'} ref={wrapRef}>
       <div className={showTurnBenchmarks ? 'transcript' : 'transcript hide-benchmarks'} ref={scrollRef} onScroll={onScroll} aria-busy={replaying}>
-        <div className="transcript-content" ref={contentRef} inert={preview || undefined}>
+        <div className="transcript-content" ref={contentRef} inert={preview || undefined}
+          onContextMenu={(event) => {
+            if (isMenuHandled(event.nativeEvent)) return;
+            transcriptMenuProps(transcriptSelectionMenu).onContextMenu?.(event);
+            if (event.defaultPrevented) markMenuHandled(event.nativeEvent);
+          }}>
           <FindBar finder={finder} />
+          {loadingOlderHistory && <div className="transcript-loading-older" role="status" data-testid="older-history-loading"><span className="spinner" aria-hidden="true" /></div>}
           {replayTruncated && <div className="notice warning" role="status" data-testid="replay-truncated"><Icon name="warning" size={13} /><span>{t('msg.replayTruncated')}</span></div>}
           <ChatNames.Provider value={names}>
           {paintedItems.map((item) => (
             <div key={item.key} className={FIND_ITEM} data-find-key={item.key}>
               <ItemView item={item} teamId={teamId} canRetry={canRetry} onRetry={onRetry} onContinue={item.kind === 'aborted' && item === lastTurnItem ? onContinue : undefined}
-                showRetry={(item.kind === 'user' || item.kind === 'assistant') && retryOwners.get(retryRequest(item)) === item}
                 hasRelayResult={item.kind === 'user' && !!item.relay && relayResults.has(item.relay.id)}
                 root={root} sessionId={sessionId} controlsEnabled={controlsEnabled} />
             </div>
@@ -247,6 +321,7 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
           </ChatNames.Provider>
           {request}
           {busy && !streaming && !replaying && !request && <WorkingIndicator />}
+          {renderTranscriptMenu()}
         </div>
       </div>
       {away && !replaying && (

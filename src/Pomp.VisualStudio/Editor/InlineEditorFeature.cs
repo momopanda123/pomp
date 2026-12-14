@@ -23,6 +23,7 @@ using Pomp.Features;
 using Pomp.Hosting;
 using Pomp.VisualStudio.Composition;
 using Pomp.VisualStudio.Adapters;
+using Pomp.VisualStudio.Interop;
 
 namespace Pomp.VisualStudio.Editor
 {
@@ -158,8 +159,14 @@ namespace Pomp.VisualStudio.Editor
                 Interlocked.Increment(ref contextVersion);
                 // Active-session notifications can arrive from the engine off the UI thread. Even before this
                 // callback gets its turn, an old response (or Tab on an old ghost) must fail the version check.
-                if (input.Dispatcher.CheckAccess()) { if (!closed) Dismiss(); }
-                else input.Dispatcher.BeginInvoke(new Action(() => { if (!closed && scheduledVersion != Interlocked.Read(ref contextVersion)) Dismiss(); }));
+                if (input.Dispatcher.CheckAccess()) { if (!closed) Dismiss(); return; }
+                var services = PompServices.Current;
+                var factory = services?.JoinableTaskFactory ?? ThreadHelper.JoinableTaskFactory;
+                factory.RunAsync(async () =>
+                {
+                    await factory.SwitchToMainThreadAsync();
+                    if (!closed && scheduledVersion != Interlocked.Read(ref contextVersion)) Dismiss();
+                }).Task.Forget((IPompLogger?)services?.Logger ?? NullPompLogger.Instance, "Dismissing a stale inline suggestion");
             }
             private bool Eligible() => !closed && !composing && !prompting && boundServices != null &&
                 PompServices.Current == boundServices && boundServices.Settings.InlineCompletionsEnabled && view.HasAggregateFocus &&

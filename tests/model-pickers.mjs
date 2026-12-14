@@ -28,11 +28,11 @@ try {
     const emit = (type, payload) => bridge.dispatchEvent(new MessageEvent('message', { data: { type, payload } }));
     const provider = target.provider, root = 'C:\\picker-fixture';
     const cached = [{ provider, id: 'gpt-6.2-astra' }, { provider, id: 'gpt-6.3-other' }];
-    let model = cached[0], thinkingLevel = 'medium', models, thinkingLevels, editorModel, pending;
+    let model = cached[0], thinkingLevel = 'medium', models, thinkingLevels, editorModel, modelRoles = {}, pending;
     const info = () => emit('session/info', { sessionId: 'picker', workingDirectory: root, model, thinkingLevel, isStreaming: false, hasPendingAsyncWork: false });
     const accounts = [{ id: provider, name: 'Fixture', authenticated: true, available: true }];
     let providers = accounts, providersError, login = { state: 'idle' };
-    const setup = (requestId, error) => emit('setup/state', { requestId, error, login, keys: [], apiKeyProviders: [], providers, providersError, currentModel: model, models, editorModel, thinkingLevels });
+    const setup = (requestId, error) => emit('setup/state', { requestId, error, login, keys: [], apiKeyProviders: [], providers, providersError, currentModel: model, models, editorModel, modelRoles, thinkingLevels });
     bridge.postMessage = ({ type, payload }) => {
       if (type === 'ui/ready') setTimeout(() => {
         emit('host/hello', { version: 'test', locale: 'en-US' });
@@ -46,7 +46,11 @@ try {
       if (action === 'listModels' || action === 'refreshModels') { pending = payload; return; }
       setTimeout(() => {
         if (action === 'setModel') { model = { provider, id: modelId }; info(); }
-        if (action === 'setEditorModel') editorModel = { choice: payload.choice, model: { provider, id: modelId } };
+        if (action === 'setEditorModel') editorModel = { choice: payload.choice, model: payload.choice === 'model' ? { provider, id: modelId } : undefined };
+        if (action === 'setModelRole') {
+          const effective = payload.choice === 'model' ? ((models ?? []).find(m => m.provider === provider && m.id === modelId) ?? { provider, id: modelId }) : { ...model };
+          modelRoles = { ...modelRoles, [payload.role]: { choice: payload.choice, ...(payload.choice === 'model' ? { model: { provider, id: modelId } } : {}), effective } };
+        }
         if (action === 'listThinking') thinkingLevels = model.id === target.id ? levels : ['off'];
         if (action === 'setThinking') { thinkingLevel = payload.level; info(); }
         if (action === 'loginConsole' || action === 'login') login = { state: 'failed', provider: provider ?? '', message: 'Sign-in failed' };
@@ -131,7 +135,7 @@ try {
   await click(id('editor-model-model'));
   await page.waitForSelector(id(`${editor}-refresh`) + busy);
   assert.equal(await count(accountRefresh), 1, 'opening the picker moves the pending action instead of creating another');
-  assert.deepEqual(await search(editor, 'astra-6.3'), [title]);
+  assert.deepEqual(await search(editor, 'astra-6.3'), ['Auto', title]);
   assert.deepEqual(await requests(), ['listModels', 'listModels', 'refreshModels', 'refreshModels', 'refreshModels']);
   await reply('Discovery unavailable');
   await page.waitForSelector(id('editor-model-list-error'));
@@ -140,15 +144,31 @@ try {
   await page.waitForSelector(`${id('editor-model-model')}:focus`);
   assert.match(await page.$eval(`${id('setup-editor-model')} [role="alert"]`, el => el.textContent), /Discovery unavailable/);
   await click(id('editor-model-model'));
-  assert.deepEqual(await search(editor, 'astra-6.3'), [title]);
+  assert.deepEqual(await search(editor, 'astra-6.3'), ['Auto', title]);
   await click(id(`${editor}-refresh`));
   await page.waitForSelector(id(`${editor}-refresh`) + busy);
   await reply(undefined, true);
   await page.waitForSelector(id(`${editor}-refresh`) + ':enabled');
   await click(`${id(editor)} ${tip(title)}`);
-  await page.waitForSelector(`${id('editor-model-model')}[aria-checked="true"]`);
+  await page.waitForSelector(`${id('editor-model-model')}.pinned`);
   assert.deepEqual(await requests(), ['listModels', 'listModels', 'refreshModels', 'refreshModels', 'refreshModels', 'refreshModels']);
   assert.deepEqual(await page.evaluate(() => window.fixture.commands.filter(c => ['setModel', 'setEditorModel'].includes(c.action)).map(c => [c.action, c.provider, c.modelId])), [['setModel', target.provider, target.id], ['setEditorModel', target.provider, target.id]]);
+
+  // Role model selection (e.g. slow / reasoning model) shares the same catalog and resets back to auto.
+  await click(id('model-role-slow'));
+  await page.waitForSelector(id('model-role-popover'));
+  assert.deepEqual(await search('model-role-popover', 'astra-6.3'), ['Auto', title]);
+  await click(`${id('model-role-popover')} ${tip(title)}`);
+  await page.waitForSelector(`${id('model-role-slow')}.pinned`);
+  assert.equal(await page.$eval(id('model-role-slow-effective'), el => el.textContent), target.name);
+  await click(id('model-role-slow'));
+  await click(id('model-role-auto'));
+  await page.waitForSelector(`${id('model-role-slow')}:not(.pinned)`);
+  assert.deepEqual(
+    await page.evaluate(() => window.fixture.commands.filter(c => c.action === 'setModelRole').map(c => [c.role, c.choice, c.provider ?? null, c.modelId ?? null])),
+    [['slow', 'model', target.provider, target.id], ['slow', 'auto', null, null]],
+  );
+
   await page.evaluate(() => window.fixture.clearModels());
   await click(id('editor-model-model'));
   await page.waitForSelector(id(`${editor}-refresh`) + busy);
@@ -174,8 +194,6 @@ try {
       await page.waitForSelector(id('editor-model-refresh') + ':disabled');
       await click(`${id('setup-editor-model')} .view-section-toggle[aria-expanded="false"]`);
       await page.waitForSelector(id('editor-model-model') + ':disabled', { visible: true });
-      await click(id('editor-model-chat') + ':enabled');
-      await page.waitForSelector(`${id('editor-model-chat')}[aria-checked="true"]`);
       await page.evaluate(() => window.fixture.emptyProviders());
       await page.waitForSelector(id('providers-error'), { hidden: true });
       assert.equal(await count(terminal), 1, 'an empty list still offers exactly one console action');

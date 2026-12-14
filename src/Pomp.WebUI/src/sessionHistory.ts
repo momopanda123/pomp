@@ -6,7 +6,7 @@ import { normalizeSessionHistory, onMessage, send, type SessionHistoryState, typ
 import { omitClippedFile, referenceBasename, splitUserReferences } from './inlineFileReferences';
 
 type HistoryAction = UiToHost['session/history']['action'];
-interface Pending { action: HistoryAction; sessionId?: string; timer?: number }
+interface Pending { action: HistoryAction; sessionId?: string; timer?: number; fromList?: boolean }
 /** Requests that only read: the host runs session requests one after another, so a rename or compaction may follow them. */
 const READS: Partial<Record<HistoryAction, true>> = { refresh: true, preview: true, messages: true };
 /** The current conversation's own changes (also the /rename and /compact commands): their failures are told in the chat, the host's too. */
@@ -53,8 +53,8 @@ export function useSessionHistory(workspaceKey: string, sessionId: string | unde
       setPending(requests.current.size > 0); setPendingId(undefined);
       if ((payload.root && !sameRoot(payload.root, currentScope.current)) ||
         (request.sessionId !== currentSession.current && action !== 'switch' && action !== 'delete')) return;
-      // A rename or /compact failure is a chat notice of the host (like the start and end of a compaction), not a session-list error.
-      setError(CHAT_ACTIONS[action] ? '' : payload.error ?? '');
+      // A header /rename or /compact failure is a chat notice of the host; a conversation-list rename shows its error in the list.
+      setError(CHAT_ACTIONS[action] && !request.fromList ? '' : payload.error ?? '');
       if (!payload.error) setState(previous => ({ ...previous, ...payload,
         root: payload.root || previous.root,
         entries: ['preview', 'messages', 'compact'].includes(action) ? previous.entries : payload.entries,
@@ -85,11 +85,16 @@ export function useSessionHistory(workspaceKey: string, sessionId: string | unde
     return pending.length > 0 && !(CHAT_ACTIONS[action] && pending.every(request => READS[request.action]));
   }, []);
 
-  const command = useCallback((action: HistoryAction, value?: string, selection?: { root: string; sessionId: string }): boolean => {
+  const command = useCallback((action: HistoryAction, value?: string, selection?: { root: string; id?: string; sessionId: string }): boolean => {
     if (!connected || currentScope.current !== workspaceKey || currentSession.current !== sessionId || busyFor(action)) return false;
-    const fail = (message: string): void => { if (CHAT_ACTIONS[action]) onChatNotice(message); else setError(message); };
+    const fromList = action === 'rename' && selection !== undefined;
+    const fail = (message: string): void => { if (CHAT_ACTIONS[action] && !fromList) onChatNotice(message); else setError(message); };
     if (action === 'rename' && (!value?.trim() || value.trim().length > 120 || /[\p{Cc}\p{Cf}]/u.test(value))) {
       fail(t('session.invalidName')); return false;
+    }
+    if (fromList && (!selection?.id || !selection.sessionId || !sameRoot(selection.root, currentScope.current) || selection.root !== snapshot.current.root ||
+      !snapshot.current.entries.some(entry => entry.id === selection.id && entry.sessionId === selection.sessionId))) {
+      fail(t('session.selectionChanged')); return false;
     }
     if ((action === 'switch' || action === 'preview') && (!sameRoot(snapshot.current.root, currentScope.current) ||
       !snapshot.current.entries.some(entry => entry.id === value))) {
@@ -101,7 +106,8 @@ export function useSessionHistory(workspaceKey: string, sessionId: string | unde
     }
     const requestId = newId();
     const root = snapshot.current.root ?? currentScope.current;
-    const payload = { action, requestId, ...(action === 'rename' ? { name: value!.trim(), sessionId }
+    const payload = { action, requestId, ...(action === 'rename'
+      ? (fromList ? { name: value!.trim(), root: selection!.root, id: selection!.id, sessionId: selection!.sessionId } : { name: value!.trim(), sessionId })
       : action === 'compact' ? { instructions: value ?? '' }
       : action === 'delete' ? { id: value, root: selection!.root, sessionId: selection!.sessionId }
       : action === 'preview' ? { id: value }
@@ -112,8 +118,8 @@ export function useSessionHistory(workspaceKey: string, sessionId: string | unde
       if (!requests.current.delete(requestId)) return;
       setPending(requests.current.size > 0); setPendingId(undefined); fail(t('session.noReply'));
     }, action === 'delete' ? 60000 : action === 'compact' ? 360000 : action === 'messages' || action === 'rename' ? 30000 : 15000);
-    requests.current.set(requestId, { action, sessionId, timer });
-    setPending(true); setPendingId(action === 'delete' ? value : undefined); setError('');
+    requests.current.set(requestId, { action, sessionId, timer, fromList });
+    setPending(true); setPendingId(action === 'delete' ? value : fromList ? selection!.id : undefined); setError('');
     const accepted = action === 'switch' ? onSwitch(requestId, root, value ?? '') : send('session/history', payload);
     if (!accepted) {
       window.clearTimeout(timer); requests.current.delete(requestId); setPending(requests.current.size > 0); setPendingId(undefined); fail(t('error.hostUnavailable')); return false;

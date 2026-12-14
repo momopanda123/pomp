@@ -118,6 +118,8 @@ namespace Pomp.Ui
         public const string WorkspaceFiles = "workspace/files";
         public const string ChatReplayBegin = "chat/replayBegin";
         public const string ChatReplayEnd = "chat/replayEnd";
+        public const string ChatOlderHistory = "chat/olderHistory";
+        public const string ChatOlderLoaded = "chat/olderLoaded";
         public const string SetupState = "setup/state";
         public const string CommandsState = "commands/state";
         public const string SessionHistoryState = "session/historyState";
@@ -197,6 +199,7 @@ namespace Pomp.Ui
         public const string ChatQuestions = "chat/questions";
         public const string ChatStop = "chat/stop";
         public const string ChatMessageAction = "chat/messageAction";
+        public const string ChatLoadOlder = "chat/loadOlder";
 
         /// <summary>
         /// UI → host (<see cref="ChatSendPayload"/>): the message goes to the running agent now (omp <c>steer</c>); with nothing running it
@@ -320,6 +323,9 @@ namespace Pomp.Ui
 
         /// <summary>Show elapsed time and output token throughput after each chat turn.</summary>
         public bool ShowTurnBenchmarks { get; set; } = true;
+
+        /// <summary>Automatically expand newly created thinking blocks in chat.</summary>
+        public bool AutoExpandThinking { get; set; }
 
         public bool ShowRemainingQuota { get; set; }
 
@@ -644,6 +650,8 @@ namespace Pomp.Ui
         public string Mode { get; set; } = "normal";
         public bool PersistentAvailable { get; set; }
         public bool PersistentManaged { get; set; }
+        /// <summary>Persistent-only selector: auto or a fixed level. Effort reports the outgoing request separately.</summary>
+        public string? PersistentThinking { get; set; }
         public bool UltraAvailable { get; set; }
         public bool UltraManaged { get; set; }
         public string? UltraWorker { get; set; }
@@ -1514,6 +1522,7 @@ namespace Pomp.Ui
         // Keep the JSON type: a fractional minute must not be rounded into an accepted duration.
         [JsonProperty(NullValueHandling = NullValueHandling.Include)]
         public JToken? MaxMinutes { get; set; }
+        public string? PersistentThinking { get; set; }
         public string? UltraWorker { get; set; }
         public string? UltraThinking { get; set; }
         public string? RestoreMode { get; set; }

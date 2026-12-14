@@ -261,6 +261,24 @@ namespace Pomp.Hosting
                 });
                 return;
             }
+            if (message.Type == UiMessageTypes.SessionHistory && (string?)message.Payload?["action"] == "rename" && !string.IsNullOrEmpty((string?)message.Payload?["id"]))
+            {
+                _tabCommands.Enqueue(async () =>
+                {
+                    // Serialize list-row renames with tab lifecycle so a target cannot open or close mid-rename.
+                    await owner.RunHistoryCommandAsync(message.Payload ?? new JObject(), renameElsewhere: async (id, path, newName, token) =>
+                    {
+                        PompSession? sibling;
+                        lock (_gate)
+                            sibling = _channels.Keys.FirstOrDefault(session => !ReferenceEquals(session, owner) &&
+                                (session.JournalOwner.Id == id || string.Equals(session.ConversationFile, path, StringComparison.OrdinalIgnoreCase)));
+                        if (sibling == null) return false;
+                        await sibling.RenameLiveConversationAsync(id, newName, token).ConfigureAwait(false);
+                        return true;
+                    }).ConfigureAwait(false);
+                });
+                return;
+            }
             if ((message.Type == UiMessageTypes.ChatSend || message.Type == UiMessageTypes.ChatSteer || message.Type == UiMessageTypes.ChatStop)
                 && message.Payload?["sessionId"] is JToken expected && (expected.Type != JTokenType.String || (string?)expected != owner.ConversationId))
             {

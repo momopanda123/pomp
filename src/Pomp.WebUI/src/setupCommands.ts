@@ -37,6 +37,7 @@ export type Slot =
   | 'accountModels'
   | 'setModel'
   | 'setEditorModel'
+  | 'setModelRole'
   | 'resolveEditorModel'
   | 'thinking'
   | 'setThinking'

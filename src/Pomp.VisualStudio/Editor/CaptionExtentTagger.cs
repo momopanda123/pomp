@@ -7,6 +7,7 @@ using Microsoft.VisualStudio.Text.Editor;
 using Microsoft.VisualStudio.Text.Formatting;
 using Microsoft.VisualStudio.Text.Tagging;
 using Microsoft.VisualStudio.Utilities;
+using Pomp.VisualStudio.Interop;
 
 namespace Pomp.VisualStudio.Editor
 {
@@ -70,14 +71,16 @@ namespace Pomp.VisualStudio.Editor
             // and coalesce all the row changes (including a simultaneous live-badge redraw).
             bool queued = first != int.MaxValue;
             first = Math.Min(first, start); last = Math.Max(last, end);
-            if (!queued) view.VisualElement.Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
-            {
-                if (view.IsClosed) return;
-                var current = view.TextSnapshot;
-                int a = Math.Min(first, current.Length), b = Math.Min(last, current.Length);
-                first = int.MaxValue; last = 0;
-                TagsChanged?.Invoke(this, new SnapshotSpanEventArgs(new SnapshotSpan(current, Span.FromBounds(a, b))));
-            }));
+            if (!queued) UiDispatch.Defer(DispatcherPriority.Normal, "Updating code caption extents", PublishChanges);
+        }
+
+        private void PublishChanges()
+        {
+            if (view.IsClosed) return;
+            var current = view.TextSnapshot;
+            int a = Math.Min(first, current.Length), b = Math.Min(last, current.Length);
+            first = int.MaxValue; last = 0;
+            TagsChanged?.Invoke(this, new SnapshotSpanEventArgs(new SnapshotSpan(current, Span.FromBounds(a, b))));
         }
 
         public IEnumerable<ITagSpan<SpaceNegotiatingAdornmentTag>> GetTags(NormalizedSnapshotSpanCollection spans)

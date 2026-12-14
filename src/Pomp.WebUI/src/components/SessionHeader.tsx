@@ -20,7 +20,7 @@ function SessionRename({ name, disabled, onSave, onDone }: { name: string; disab
     onDone(restoreFocus);
   };
   return <input autoFocus className="session-rename" data-testid="session-rename-input" aria-label={t('session.name')} value={value} maxLength={120} disabled={disabled}
-    placeholder={t('session.untitled')} onFocus={event => event.currentTarget.select()} onChange={event => setValue(event.target.value)}
+    placeholder={t('session.rename')} onFocus={event => event.currentTarget.select()} onChange={event => setValue(event.target.value)}
     onBlur={() => finish(true, false)} onKeyDown={event => {
       if (event.nativeEvent.isComposing || event.keyCode === 229) return;
       if (event.key === 'Enter') { event.preventDefault(); finish(true, true); }

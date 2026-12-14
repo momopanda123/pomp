@@ -212,7 +212,7 @@ namespace Pomp.Hosting
             }
             state.Title = Title(state.Partner); state.Main = tabs.Main; state.MainRunning = running && active == tabs.Main;
             state.Tabs = tabs.Conversations.Where(e => e.Open).Select(e => new ConversationTabPayload { SessionId = e.SessionId, Partner = CopyPartner(e.Partner),
-                Title = e.Slot == null ? Title(e.Partner) : e.Partner.Kind == "main" ? e.SessionId : Title(e.Partner) + " · " + e.SessionId,
+                Title = Title(e.Partner),
                 IsRunning = running && active == e.SessionId }).ToList();
             if (includePlan && ConversationPlan is ConversationPlanPayload plan) state.Plans.Add(plan);
             return state;

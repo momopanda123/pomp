@@ -1,3 +1,8 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 namespace Pomp.Features
@@ -30,6 +35,55 @@ namespace Pomp.Features
     public interface IInlineModelSettingsWriter
     {
         Task SetInlineModelAsync(string value, CancellationToken cancellationToken);
+    }
+
+    /// <summary>omp model roles configured in POMP (<c>smol</c>, <c>slow</c>, <c>task</c>, <c>plan</c>, <c>commit</c>, <c>vision</c>).</summary>
+    public interface IModelRoleSettings
+    {
+        /// <summary>Configured role -> model string (<c>provider/id</c>); empty or absent means engine default.</summary>
+        IReadOnlyDictionary<string, string> ModelRoles { get; }
+    }
+
+    /// <summary>Saves one omp model role chosen in the chat window (written into the live omp overlay).</summary>
+    public interface IModelRoleSettingsWriter
+    {
+        Task SetModelRoleAsync(string role, string value, CancellationToken cancellationToken);
+    }
+
+    /// <summary>Canonical list and normalization of the omp <c>modelRoles</c> keys managed by POMP.</summary>
+    public static class ModelRoleSettings
+    {
+        public static readonly string[] SupportedRoles = { "smol", "slow", "task", "plan", "commit", "vision" };
+
+        public static readonly IReadOnlyDictionary<string, string> Empty =
+            new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(StringComparer.Ordinal));
+
+        public static bool IsSupported(string? role)
+        {
+            if (string.IsNullOrEmpty(role)) return false;
+            foreach (var candidate in SupportedRoles)
+                if (string.Equals(candidate, role, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        public static string NormalizeValue(string? value)
+        {
+            var trimmed = (value ?? string.Empty).Trim();
+            if (trimmed.Length == 0 || trimmed.Any(char.IsControl)) return string.Empty;
+            return trimmed.Length <= 512 ? trimmed : trimmed.Substring(0, 512);
+        }
+
+        public static string Fingerprint(IReadOnlyDictionary<string, string>? roles)
+        {
+            var text = new StringBuilder();
+            foreach (var role in SupportedRoles)
+            {
+                text.Append(role).Append('=');
+                if (roles != null && roles.TryGetValue(role, out var raw)) text.Append(NormalizeValue(raw));
+                text.Append('\n');
+            }
+            return text.ToString();
+        }
     }
     public static class InlineEditText
     {

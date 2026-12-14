@@ -48,12 +48,12 @@ namespace Pomp.VisualStudio.Options
     internal sealed class PompOptionsDescriptionProvider : TypeDescriptionProvider
     {
         public PompOptionsDescriptionProvider(TypeDescriptionProvider parent) : base(parent) { }
-        public override ICustomTypeDescriptor GetTypeDescriptor(Type objectType, object instance) => new Descriptor(base.GetTypeDescriptor(objectType, instance));
+        public override ICustomTypeDescriptor GetTypeDescriptor(Type objectType, object? instance) => new Descriptor(base.GetTypeDescriptor(objectType, instance));
         private sealed class Descriptor : CustomTypeDescriptor
         {
-            public Descriptor(ICustomTypeDescriptor parent) : base(parent) { }
+            public Descriptor(ICustomTypeDescriptor? parent) : base(parent) { }
             public override PropertyDescriptorCollection GetProperties() => Wrap(base.GetProperties());
-            public override PropertyDescriptorCollection GetProperties(Attribute[] attributes) => Wrap(base.GetProperties(attributes));
+            public override PropertyDescriptorCollection GetProperties(Attribute[]? attributes) => Wrap(base.GetProperties(attributes));
             private static PropertyDescriptorCollection Wrap(PropertyDescriptorCollection properties) => new PropertyDescriptorCollection(properties.Cast<PropertyDescriptor>().Select(p => (PropertyDescriptor)new Property(p)).ToArray(), true);
         }
         private sealed class Property : PropertyDescriptor
@@ -67,9 +67,9 @@ namespace Pomp.VisualStudio.Options
             public override Type PropertyType => inner.PropertyType;
             public override bool IsReadOnly => inner.IsReadOnly;
             public override bool CanResetValue(object component) => inner.CanResetValue(component);
-            public override object GetValue(object component) => inner.GetValue(component);
+            public override object? GetValue(object? component) => inner.GetValue(component);
             public override void ResetValue(object component) => inner.ResetValue(component);
-            public override void SetValue(object component, object value) => inner.SetValue(component, value);
+            public override void SetValue(object? component, object? value) => inner.SetValue(component, value);
             public override bool ShouldSerializeValue(object component) => inner.ShouldSerializeValue(component);
         }
     }
@@ -82,7 +82,7 @@ namespace Pomp.VisualStudio.Options
     /// </summary>
     [Guid(PompGuids.OptionsPageGuidString)]
     [ComVisible(true)]
-    public class PompOptionsPage : DialogPage, IPompSettings, IModelContextSettings, IPompModeSettings, IInlineModelSettings, IInlineModelSettingsWriter, IApprovalModeWriter, IUiShortcutSettings, IEditorShortcutSettings, ILocalEmbeddingSettings, IIsolatedExecutionSettings, IInteractiveTerminalSettings, IComputerUseSettings, IDictationSettings, IKnowledgeSettings, IEditorContextSettings
+    public class PompOptionsPage : DialogPage, IPompSettings, IModelContextSettings, IPompModeSettings, IInlineModelSettings, IInlineModelSettingsWriter, IModelRoleSettings, IModelRoleSettingsWriter, IApprovalModeWriter, IUiShortcutSettings, IEditorShortcutSettings, ILocalEmbeddingSettings, IIsolatedExecutionSettings, IInteractiveTerminalSettings, IComputerUseSettings, IDictationSettings, IKnowledgeSettings, IEditorContextSettings
     {
         static PompOptionsPage() => TypeDescriptor.AddProvider(new PompOptionsDescriptionProvider(TypeDescriptor.GetProvider(typeof(PompOptionsPage))), typeof(PompOptionsPage));
 
@@ -121,6 +121,38 @@ namespace Pomp.VisualStudio.Options
         [PompDisplayName("모델", "Model")]
         [Description("")]
         public string Model { get; set; } = string.Empty;
+
+        [PompCategory("에이전트", "Agent")]
+        [PompDisplayName("빠른 모델 (smol)", "Fast model (smol)")]
+        [PompDescription("빠른 탐색·간단한 하위 작업과 보조 모델 기본값에 사용하는 모델입니다. 비워 두면 엔진 기본값을 사용합니다.", "Model used for fast scouting, lightweight subtasks, and the default helper model. Leave blank for engine default.")]
+        public string ModelRoleSmol { get; set; } = string.Empty;
+
+        [PompCategory("에이전트", "Agent")]
+        [PompDisplayName("추론 모델 (slow)", "Reasoning model (slow)")]
+        [PompDescription("심층 분석·코드 리뷰·복잡한 추론 하위 작업에 사용하는 모델입니다. 비워 두면 엔진 기본값을 사용합니다.", "Model used for deep analysis, code review, and complex reasoning subtasks. Leave blank for engine default.")]
+        public string ModelRoleSlow { get; set; } = string.Empty;
+
+        [PompCategory("에이전트", "Agent")]
+        [PompDisplayName("하위 작업 모델 (task)", "Subtask model (task)")]
+        [PompDescription("일반 task 하위 에이전트에 사용하는 모델입니다. 비워 두면 엔진 기본값을 사용합니다.", "Model used for general task subagents. Leave blank for engine default.")]
+        public string ModelRoleTask { get; set; } = string.Empty;
+
+        [PompCategory("에이전트", "Agent")]
+        [PompDisplayName("설계 모델 (plan)", "Planning model (plan)")]
+        [PompDescription("계획 수립과 설계 작업에 사용하는 모델입니다. 비워 두면 엔진 기본값을 사용합니다.", "Model used for planning and architecture design. Leave blank for engine default.")]
+        public string ModelRolePlan { get; set; } = string.Empty;
+
+        [PompCategory("에이전트", "Agent")]
+        [PompDisplayName("커밋 모델 (commit)", "Commit model (commit)")]
+        [PompDescription("커밋 메시지 생성과 변경 요약에 사용하는 모델입니다. 비워 두면 엔진 기본값을 사용합니다.", "Model used for commit messages and change summaries. Leave blank for engine default.")]
+        public string ModelRoleCommit { get; set; } = string.Empty;
+
+        [PompCategory("에이전트", "Agent")]
+        [PompDisplayName("비전 모델 (vision)", "Vision model (vision)")]
+        [PompDescription("이미지·스크린샷 분석에 사용하는 모델입니다. 비워 두면 엔진 기본값을 사용합니다.", "Model used for image and screenshot analysis. Leave blank for engine default.")]
+        public string ModelRoleVision { get; set; } = string.Empty;
+
+        IReadOnlyDictionary<string, string> IModelRoleSettings.ModelRoles => Applied.ModelRoles;
 
         [PompCategory("에이전트", "Agent")]
         [PompDisplayName("확장 컨텍스트 사용", "Use extended context")]
@@ -309,6 +341,37 @@ namespace Pomp.VisualStudio.Options
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
             var model = value ?? string.Empty;
             ApplyOneSetting(nameof(InlineAssistantModel), () => InlineAssistantModel = model, current => current.WithEditor(inlineModel: model));
+            Changed?.Invoke(this, EventArgs.Empty);
+        }
+
+        /// <summary>One omp model role chosen in the chat window: applied, saved, and broadcast to every running engine.</summary>
+        async System.Threading.Tasks.Task IModelRoleSettingsWriter.SetModelRoleAsync(string role, string value, CancellationToken cancellationToken)
+        {
+            if (!ModelRoleSettings.IsSupported(role)) throw new ArgumentOutOfRangeException(nameof(role));
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
+            var model = ModelRoleSettings.NormalizeValue(value);
+            switch (role)
+            {
+                case "smol":
+                    ApplyOneSetting(nameof(ModelRoleSmol), () => ModelRoleSmol = model, current => current.WithModelRole(role, model));
+                    break;
+                case "slow":
+                    ApplyOneSetting(nameof(ModelRoleSlow), () => ModelRoleSlow = model, current => current.WithModelRole(role, model));
+                    break;
+                case "task":
+                    ApplyOneSetting(nameof(ModelRoleTask), () => ModelRoleTask = model, current => current.WithModelRole(role, model));
+                    break;
+                case "plan":
+                    ApplyOneSetting(nameof(ModelRolePlan), () => ModelRolePlan = model, current => current.WithModelRole(role, model));
+                    break;
+                case "commit":
+                    ApplyOneSetting(nameof(ModelRoleCommit), () => ModelRoleCommit = model, current => current.WithModelRole(role, model));
+                    break;
+                case "vision":
+                    ApplyOneSetting(nameof(ModelRoleVision), () => ModelRoleVision = model, current => current.WithModelRole(role, model));
+                    break;
+            }
+            Changed?.Invoke(this, EventArgs.Empty);
         }
 
         /// <summary>
@@ -514,6 +577,12 @@ namespace Pomp.VisualStudio.Options
         [PompDescription("답변 말풍선에 생성 시간, 초당 출력 토큰 수와 출력 토큰 수를 표시합니다.",
             "Show generation time, output tokens per second, and output token count in the reply footer.")]
         public bool ShowTurnBenchmarks { get; set; } = true;
+
+        [PompCategory("채팅", "Chat")]
+        [PompDisplayName("생각 과정 자동 펼치기", "Auto-expand thinking")]
+        [PompDescription("새 생각 과정 블록을 자동으로 펼칩니다.",
+            "Automatically expand new thinking blocks.")]
+        public bool AutoExpandThinking { get; set; } = false;
 
         // Voice input (docs/settings.md "음성 입력"): the composer's microphone button dictates into the draft with a model that runs on this PC.
 
@@ -747,6 +816,8 @@ namespace Pomp.VisualStudio.Options
         bool IPompSettings.WordCompletion => Applied.WordCompletion;
 
         bool IPompSettings.ShowTurnBenchmarks => Applied.ShowTurnBenchmarks;
+
+        bool IPompSettings.AutoExpandThinking => Applied.AutoExpandThinking;
 
         bool IPompSettings.ShowRemainingQuota => Applied.ShowRemainingQuota;
 
@@ -1035,7 +1106,7 @@ namespace Pomp.VisualStudio.Options
                 return base.ConvertTo(context, culture, value, destinationType);
             }
 
-            public override object ConvertFrom(ITypeDescriptorContext? context, CultureInfo? culture, object value)
+            public override object? ConvertFrom(ITypeDescriptorContext? context, CultureInfo? culture, object value)
             {
                 if (value is string text)
                 {
@@ -1199,7 +1270,7 @@ namespace Pomp.VisualStudio.Options
                 return base.ConvertTo(context, culture, value, destinationType);
             }
 
-            public override object ConvertFrom(ITypeDescriptorContext? context, CultureInfo? culture, object value)
+            public override object? ConvertFrom(ITypeDescriptorContext? context, CultureInfo? culture, object value)
             {
                 if (value is string text)
                 {
@@ -1258,6 +1329,7 @@ namespace Pomp.VisualStudio.Options
                 ComposerPredictions = page.ComposerPredictions;
                 WordCompletion = page.WordCompletion;
                 ShowTurnBenchmarks = page.ShowTurnBenchmarks;
+                AutoExpandThinking = page.AutoExpandThinking;
                 ShowRemainingQuota = page.UsageGraphBasis == QuotaGraphBasis.Remaining;
                 DictationModel = Enum.IsDefined(typeof(DictationModel), page.DictationModel) ? page.DictationModel : DictationModel.Balanced;
                 DictationLanguage = Dictation.NormalizeLanguage(page.DictationLanguage);
@@ -1280,6 +1352,7 @@ namespace Pomp.VisualStudio.Options
                 EnableInlineCompletions = page.EnableInlineCompletions;
                 InlineCompletionTimeoutSeconds = Math.Max(InlineCompletionLimits.MinSeconds, Math.Min(InlineCompletionLimits.MaxSeconds, page.InlineCompletionTimeoutSeconds));
                 InlineAssistantModel = NullIfBlank(page.InlineAssistantModel);
+                ModelRoles = BuildModelRoles(page.ModelRoleSmol, page.ModelRoleSlow, page.ModelRoleTask, page.ModelRolePlan, page.ModelRoleCommit, page.ModelRoleVision);
                 ComputerUseMode = page.ComputerUseMode;
                 BrowserControl = page.BrowserControl;
                 ComputerConfirmReads = page.ComputerConfirmReads;
@@ -1331,6 +1404,7 @@ namespace Pomp.VisualStudio.Options
                 ComposerPredictions = source.ComposerPredictions;
                 WordCompletion = source.WordCompletion;
                 ShowTurnBenchmarks = source.ShowTurnBenchmarks;
+                AutoExpandThinking = source.AutoExpandThinking;
                 ShowRemainingQuota = source.ShowRemainingQuota;
                 DictationModel = source.DictationModel;
                 DictationLanguage = source.DictationLanguage;
@@ -1353,6 +1427,7 @@ namespace Pomp.VisualStudio.Options
                 EnableInlineCompletions = source.EnableInlineCompletions;
                 InlineCompletionTimeoutSeconds = source.InlineCompletionTimeoutSeconds;
                 InlineAssistantModel = source.InlineAssistantModel;
+                ModelRoles = source.ModelRoles;
                 ComputerUseMode = source.ComputerUseMode;
                 BrowserControl = source.BrowserControl;
                 ComputerConfirmReads = source.ComputerConfirmReads;
@@ -1419,6 +1494,7 @@ namespace Pomp.VisualStudio.Options
             public bool WordCompletion { get; }
 
             public bool ShowTurnBenchmarks { get; }
+            public bool AutoExpandThinking { get; }
             public bool ShowRemainingQuota { get; }
 
             public DictationModel DictationModel { get; }
@@ -1447,6 +1523,8 @@ namespace Pomp.VisualStudio.Options
             public int InlineCompletionTimeoutSeconds { get; }
 
             public string? InlineAssistantModel { get; private set; }
+
+            public IReadOnlyDictionary<string, string> ModelRoles { get; private set; }
 
             public ComputerUsePolicy ComputerUseMode { get; }
             public bool BrowserControl { get; }
@@ -1486,6 +1564,35 @@ namespace Pomp.VisualStudio.Options
                 if (codeCaptions != null) copy.EnableCodeCaptions = codeCaptions.Value;
                 if (inlineModel != null) copy.InlineAssistantModel = NullIfBlank(inlineModel);
                 return copy;
+            }
+
+            public AppliedSettings WithModelRole(string role, string value)
+            {
+                var copy = (AppliedSettings)MemberwiseClone();
+                var next = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var entry in ModelRoles) next[entry.Key] = entry.Value;
+                var normalized = ModelRoleSettings.NormalizeValue(value);
+                if (normalized.Length > 0) next[role] = normalized;
+                else next.Remove(role);
+                copy.ModelRoles = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(next);
+                return copy;
+            }
+
+            private static IReadOnlyDictionary<string, string> BuildModelRoles(string? smol, string? slow, string? task, string? plan, string? commit, string? vision)
+            {
+                var roles = new Dictionary<string, string>(StringComparer.Ordinal);
+                void Put(string role, string? raw)
+                {
+                    var normalized = ModelRoleSettings.NormalizeValue(raw);
+                    if (normalized.Length > 0) roles[role] = normalized;
+                }
+                Put("smol", smol);
+                Put("slow", slow);
+                Put("task", task);
+                Put("plan", plan);
+                Put("commit", commit);
+                Put("vision", vision);
+                return new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(roles);
             }
         }
     }

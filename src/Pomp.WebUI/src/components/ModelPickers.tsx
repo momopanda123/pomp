@@ -1,8 +1,8 @@
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
-import { ModeContext, ultraHint } from '../modeContext';
+import { ModeContext, persistentLabel, ultraHint, type PersistentPicker } from '../modeContext';
 import { useRemainingQuota, useUsageNow } from '../hooks';
 import { focusControlOrInput } from '../composerControls';
-import { useT } from '../i18n';
+import { useT, type Translate } from '../i18n';
 import type { SessionInfoPayload } from '../protocol';
 import { filterModels, groupModels, modelKey, parseModelKey, hostProviderName, localizedProviderName, thinkingLabel, type SetupReply, type SetupState } from '../setup';
 import { useSetupCommands } from '../setupCommands';
@@ -325,6 +325,42 @@ function Chip({ icon, text, title, ariaLabel, disabled, expanded, controls, busy
 
 // ---- The pickers --------------------------------------------------------------------------------------------------------
 
+function persistentItems(t: Translate, picker: PersistentPicker, disabled = false): PickerItem[] {
+  return picker.levels.map(level => ({
+    id: level, testId: `persistent-thinking-${level}`, current: level === picker.value,
+    label: persistentLabel(t, level), disabled: disabled || picker.disabled,
+  }));
+}
+
+function choosePersistent(picker: PersistentPicker, item: PickerItem) {
+  const level = picker.levels.find(level => level === item.id);
+  if (level && !item.current && !picker.disabled) picker.choose(level);
+}
+
+export function PersistentThinkingPicker({ picker }: { picker: PersistentPicker }) {
+  const t = useT();
+  const id = useId();
+  const button = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const label = persistentLabel(t, picker.value);
+  const title = `${t('mode.persistent')} · ${t('picker.thinkingShort')}: ${label}`;
+  const close = () => {
+    setOpen(false);
+    button.current?.focus({ preventScroll: true });
+  };
+  return <div className="mode-persistent-thinking" onBlur={event => {
+    if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+  }}>
+    <button type="button" className="btn small" ref={button} data-testid="persistent-thinking" aria-label={title} title={title}
+      aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? id : undefined} disabled={picker.disabled}
+      onClick={() => setOpen(!open)}>
+      <span>{label}</span><Icon name="chevronDown" size={11} />
+    </button>
+    {open && <PickerPopover placement="up" anchorRef={button} id={id} testId="persistent-thinking-picker"
+      label={title} items={persistentItems(t, picker)} onEscape={close} onChoose={item => { close(); choosePersistent(picker, item); }} />}
+  </div>;
+}
+
 export interface ModelPickersProps {
   session: SessionInfoPayload | null;
   setup: SetupState | null;
@@ -381,7 +417,8 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
   const ultra = selected === 'ultra';
   const ultraManaged = modes?.info?.ultraManaged;
   const ultraWorker = modes?.info?.ultraWorker;
-  const locked = ultra ? !ultraManaged : selected === 'persistent' && !modes?.info?.persistentManaged;
+  const persistent = modes?.persistent;
+  const locked = ultra && !ultraManaged;
   const modeDisabled = !connected || !!pendingModel || !!pendingLevel || !modes || modes.disabled;
   const ultraAvailable = modes?.info?.ultraAvailable === true;
 
@@ -416,6 +453,11 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
   useEffect(() => {
     if (!connected) setOpen(null);
   }, [connected]);
+
+  // Do not let a still-open Persistent choice turn into an ordinary chat effort after a scope change.
+  useLayoutEffect(() => {
+    setOpen(previous => previous === 'thinking' ? null : previous);
+  }, [session?.sessionId, currentKey, selected]);
 
   // A click outside, or the focus leaving, closes the popover (Escape is handled on the root).
   useEffect(() => {
@@ -495,6 +537,8 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
   const chooseLevel = (item: PickerItem): void => {
     if (item.id === 'mode:normal' || item.id === 'mode:ultra') {
       if (!modeDisabled) modes.change(item.id === 'mode:normal' ? 'normal' : 'ultra');
+    } else if (persistent) {
+      if (!modeDisabled) choosePersistent(persistent, item);
     } else if (!locked && item.id !== currentLevel) {
       const posted = post('setThinking', (requestId) => ({ requestId, action: 'setThinking', level: item.id }));
       if (posted) setPendingLevel(item.id);
@@ -579,10 +623,11 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
   // ---- the thinking list ----
   const levels = setup?.thinkingLevels;
   const levelItems = useMemo<PickerItem[]>(() => {
+    if (open !== 'thinking') return [];
     // Special modes are not thinking levels, even if an engine lists them alongside fixed efforts.
-    const fixed = levels?.filter(level => level !== 'ultra' && level !== 'persistent') ?? [];
+    const fixed = !persistent && levels ? levels.filter(level => level !== 'ultra' && level !== 'persistent') : [];
     const all = fixed.length > 1 ? [...STANDARD_LEVELS.filter(level => level !== 'auto' || fixed.includes(level)), ...fixed.filter(level => !STANDARD_LEVELS.includes(level))] : fixed;
-    const items = all.map<PickerItem>((level) => {
+    const items = persistent ? persistentItems(t, persistent, modeDisabled) : all.map<PickerItem>((level) => {
       const shown = thinkingLabel(t, level);
       const offered = fixed.includes(level);
       return {
@@ -594,14 +639,14 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
         hint: !offered ? t('picker.levelUnsupported') : shown.toLowerCase() === level.toLowerCase() ? undefined : level,
       };
     });
-    if (locked || ultra) items.unshift({ id: 'mode:normal', testId: 'mode-normal', label: t('mode.restore'), hint: currentLevel, disabled: modeDisabled });
+    if (persistent || ultra) items.unshift({ id: 'mode:normal', testId: 'mode-normal', label: t('mode.restore'), hint: currentLevel, disabled: modeDisabled });
     if (ultraAvailable) {
       const hint = ultraHint(t, ultraManaged, ultraWorker);
       items.push({ id: 'mode:ultra', testId: 'mode-ultra', label: t('mode.ultra'), title: hint,
         hint, current: ultra, disabled: modeDisabled });
     }
     return items;
-  }, [levels, currentLevel, t, selected, locked, modeDisabled, ultraAvailable, ultra, ultraManaged, ultraWorker]);
+  }, [open, levels, currentLevel, t, selected, persistent, locked, modeDisabled, ultraAvailable, ultra, ultraManaged, ultraWorker]);
   let levelStatus: ReactNode = null;
   if (!levels) {
     levelStatus = levelsAnswer.error ? (
@@ -620,7 +665,7 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
         <span>{t('picker.thinkingLoading')}</span>
       </div>
     );
-  } else if (levels.length <= 1 && !ultraAvailable && !locked && !ultra) {
+  } else if (levels.length <= 1 && !ultraAvailable && !persistent && !ultra) {
     levelStatus = (
       <div className="picker-status" role="status" data-testid="picker-fixed">
         <span>{t('picker.thinkingFixed')}</span>
@@ -633,11 +678,13 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
   const shownLevel = pendingLevel ?? currentLevel;
   const modelText = shownModel ?? t('status.noModel');
   const effortText = shownLevel ? thinkingLabel(t, shownLevel) : t('picker.thinkingShort');
-  const levelText = locked ? t(`mode.${selected}`) : ultra ? (shownLevel ? `${t('mode.ultra')} · ${effortText}` : t('mode.ultra')) : effortText;
+  const levelText = persistent ? persistentLabel(t, persistent.value)
+    : locked ? t(`mode.${selected}`) : ultra ? (shownLevel ? `${t('mode.ultra')} · ${effortText}` : t('mode.ultra')) : effortText;
   // Attributes cannot carry markup: host text in them gets its control characters shown as markers (plainControls).
   // The model chip names the model only; the context usage has its own meter (and tooltip) above the input.
   const modelTitle = plainControls(known ? `${t('status.model')}: ${known.provider}/${known.id}` : t('status.noModel'));
-  const levelTitle = plainControls(locked ? t('mode.locked', { mode: levelText }) : `${t('status.thinking')}: ${shownLevel ?? '-'}`);
+  const levelTitle = plainControls(persistent ? `${t('mode.persistent')} · ${levelText}`
+    : locked ? t('mode.locked', { mode: levelText }) : `${t('status.thinking')}: ${shownLevel ?? '-'}`);
   const modelListId = `${baseId}-models`;
   const levelListId = `${baseId}-levels`;
   const inline = placement === 'inline';
@@ -699,7 +746,7 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
       text={levelText}
       title={levelTitle}
       ariaLabel={plainControls(t('picker.thinkingAria', { name: levelText }))}
-      disabled={!connected}
+      disabled={!connected || (!!persistent && modeDisabled)}
       expanded={open === 'thinking'}
       controls={levelListId}
       busy={pendingLevel !== null && !levelAnswer.error}
@@ -756,7 +803,7 @@ function ModelPickersView({ session, setup, replies, connected, locale, variant,
         <>
           <div className="picker-row">
             <div className="picker picker-model">{modelChipView}</div>
-            <div className="picker picker-thinking">{levelChipView}</div>
+            {!(persistent && modes?.pending) && <div className="picker picker-thinking" data-persistent={persistent ? true : undefined}>{levelChipView}</div>}
             {modes?.info && <button type="button" className="icon-btn persistent-toggle" data-testid="persistent-toggle"
               aria-pressed={selected === 'persistent'} aria-label={t('mode.persistent')}
               aria-disabled={modeDisabled || (!modes.info.persistentAvailable && selected !== 'persistent')}

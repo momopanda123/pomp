@@ -6,6 +6,7 @@ import {
   send,
   type AgentsReplyPayload,
   type KnowledgeItem,
+  type ModelInfo,
   type Role,
   type SendTarget,
   type RoleScope,
@@ -93,6 +94,7 @@ interface AgentsPanelProps {
   setupReplies: SetupReply[];
   /** The setup commands of the Accounts, Remote and Agents pages (one for all, created in `App`). */
   cmd: SetupCommands;
+  sessionModel?: ModelInfo;
   connected: boolean;
   inert: boolean;
   onSelectTarget: (target: SendTarget) => void;
@@ -105,7 +107,7 @@ interface AgentsPanelProps {
   busy: boolean;
 }
 
-export function AgentsPanel({ replies, setup, setupReplies, cmd, connected, inert, onSelectTarget, sessionId, view: requestedView, onViewChange, workspaceKey, busy }: AgentsPanelProps) {
+export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, connected, inert, onSelectTarget, sessionId, view: requestedView, onViewChange, workspaceKey, busy }: AgentsPanelProps) {
   const t = useT();
   const advisors = useAdvisorsController({ root: workspaceKey, sessionId, connected });
   const observed = useObservedAgents(sessionId, connected);
@@ -286,7 +288,7 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, connected, iner
       </section>
 
       <section id="agents-roles" role="tabpanel" aria-labelledby="agents-tab-roles" className="agents-section" data-testid="agents-roles-section" hidden={view !== 'roles'}>
-        <RolesCard models={setup?.models} catalogReady={catalogReady} connected={connected} inert={inert} busy={busy}
+        <RolesCard models={setup?.models} modelRoles={setup?.modelRoles} catalogReady={catalogReady} connected={connected} inert={inert} busy={busy}
           taskCounts={observed.counts} onShowTasks={name => { setTaskRole(name); chooseView('running'); }}
           dialogOpen={editingRole !== null || avatarRole !== null || editingMain || openPending} openPending={openPending}
           onEditMain={() => setEditingMain(true)}
@@ -333,7 +335,8 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, connected, iner
           editingRole={editingRole}
           returnFocus={dialogOpenerRef.current}
           setup={setup}
-          setupReplies={setupReplies}
+          cmd={cmd}
+          sessionModel={sessionModel}
           disabled={!connected || inert}
           roles={agents?.roles ?? []}
           replies={replies}
@@ -444,7 +447,8 @@ function RoleEditorDialog({
   editingRole,
   returnFocus,
   setup,
-  setupReplies,
+  cmd,
+  sessionModel,
   disabled,
   roles,
   replies,
@@ -454,7 +458,8 @@ function RoleEditorDialog({
   editingRole: { isNew: boolean; role: Partial<Role> & { scope: RoleScope } };
   returnFocus: HTMLElement | null;
   setup: SetupState | null;
-  setupReplies: SetupReply[];
+  cmd: SetupCommands;
+  sessionModel?: ModelInfo;
   disabled: boolean;
   roles: Role[];
   replies: AgentsReplyPayload[];
@@ -469,20 +474,11 @@ function RoleEditorDialog({
   const [nameEdited, setNameEdited] = useState(!editingRole.isNew || (editingRole.role as Partial<Role> & { nameLocked?: boolean }).nameLocked === true);
   // An edited built-in role: its name stays, and the host writes its file from the engine's definition.
   const builtinEdit = editingRole.isNew && (editingRole.role as Partial<Role> & { builtin?: boolean }).builtin === true;
-  const initialModel = editingRole.role.model;
-  // An engine model role (@task, @slow, ...) other than the fast one stays selectable as it is.
-  const modelAlias = initialModel?.startsWith('@') && initialModel !== '@smol' ? initialModel : undefined;
-  const aliasLabels: Record<string, MessageKey> = { '@default': 'agents.modelChat', '@slow': 'agents.modelThinking', '@plan': 'agents.modelArchitect', '@task': 'agents.modelSubtask', '@commit': 'agents.modelCommit' };
   const ownTools = editingRole.role.tools === 'custom' && !(editingRole.role as Partial<Role> & { copiedCustomTools?: boolean }).copiedCustomTools;
   const [job, setJob] = useState(editingRole.role.job || '');
   const [description, setDescription] = useState(editingRole.role.description || '');
   const [instructions, setInstructions] = useState(editingRole.role.instructions || '');
-  const [modelType, setModelType] = useState<'same' | 'smol' | 'alias' | 'specific'>(
-    !initialModel ? 'same' : initialModel === '@smol' ? 'smol' : modelAlias ? 'alias' : 'specific',
-  );
-  const [specificModel, setSpecificModel] = useState(
-    initialModel && initialModel !== '@smol' && !modelAlias ? initialModel : (setup?.models?.[0]?.id ? `${setup.models[0].provider}/${setup.models[0].id}` : ''),
-  );
+  const [model, setModel] = useState(editingRole.role.model?.trim() || '');
   const [thinkingLevel, setThinkingLevel] = useState(editingRole.role.thinkingLevel || 'auto');
   const [tools, setTools] = useState<RoleTools>((editingRole.role as Partial<Role> & { copiedCustomTools?: boolean }).copiedCustomTools ? 'readOnly' : editingRole.role.tools || 'all');
   const [error, setError] = useState<string | null>(null);
@@ -549,14 +545,14 @@ function RoleEditorDialog({
   // What a save would write (trimmed), against the host's limits: text over a limit is never cut off, the save waits until it fits.
   const lengths: Record<RoleTextField, number> = { title: title.trim().length, job: job.trim().length, description: description.trim().length, instructions: instructions.trim().length };
   const tooLong = (Object.keys(ROLE_LIMITS) as RoleTextField[]).find(field => lengths[field] > ROLE_LIMITS[field]);
-  const invalid = !!nameError || !title.trim() || descriptionError || !!tooLong || (modelType === 'specific' && !specificModel) || (tools === 'custom' && !ownTools) || disabled;
+  const invalid = !!nameError || !title.trim() || descriptionError || !!tooLong || (tools === 'custom' && !ownTools) || disabled;
   // Save was pressed: from then on empty required fields say so (not while the role is being written).
   const [attempted, setAttempted] = useState(false);
   const empty = !title.trim() || nameError === 'slugRequired' || !description.trim();
   const shownNameError = nameError && (nameError !== 'slugRequired' || attempted) ? nameError : null;
   const shownDescriptionError = descriptionError && attempted;
   // Save stays pressable while only empty or too long fields stand in the way, so pressing it can name them.
-  const blocked = (!!nameError && nameError !== 'slugRequired') || (modelType === 'specific' && !specificModel) || (tools === 'custom' && !ownTools) || disabled;
+  const blocked = (!!nameError && nameError !== 'slugRequired') || (tools === 'custom' && !ownTools) || disabled;
 
   const save = () => {
     if (empty) setAttempted(true);
@@ -566,7 +562,7 @@ function RoleEditorDialog({
     setError(null);
     setConflict(false);
 
-    const modelValue = modelType === 'same' ? undefined : modelType === 'smol' ? '@smol' : modelType === 'alias' ? modelAlias : specificModel;
+    const modelValue = model.trim() || undefined;
     const rolePayload: Role & { builtin?: boolean } = {
       name: name.trim(),
       title: title.trim(),
@@ -714,16 +710,17 @@ function RoleEditorDialog({
           </div>
 
           <div className="form-field">
-            <label htmlFor="role-model-type">{t('agents.modelLabel')}</label>
-            <select id="role-model-type" data-testid="role-model-type" value={modelType} onChange={e => setModelType(e.target.value as 'same' | 'smol' | 'alias' | 'specific')}>
-              <option value="same">{t('agents.modelSameAsChat')}</option>
-              <option value="smol">{t('agents.modelFastSmol')}</option>
-              {modelAlias && <option value="alias">{aliasLabels[modelAlias] ? t(aliasLabels[modelAlias]) : modelAlias.slice(1)}</option>}
-              <option value="specific">{t('agents.modelSpecific')}</option>
-            </select>
-            {modelType === 'specific' && (
-              <RoleModelPicker setup={setup} replies={setupReplies} value={specificModel} onChange={setSpecificModel} disabled={disabled || saving} />
-            )}
+            <label id="role-model-label">{t('agents.modelLabel')}</label>
+            <RoleModelPicker
+              setup={setup}
+              cmd={cmd}
+              sessionModel={sessionModel}
+              value={model}
+              initialModel={editingRole.role.model}
+              labelledBy="role-model-label"
+              onChange={setModel}
+              disabled={disabled || saving}
+            />
           </div>
 
           <div className="form-row role-options-row">

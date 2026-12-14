@@ -278,10 +278,12 @@ namespace Pomp.Hosting
             }
 
             var extendedContext = ExtendedContextSetting;
-            OmpOverlayWriter.Write(overlayPath, hostTools, deniedTools, computer, directories, worktreeBase, disabled, DictationOptionsForOverlay(), textQuestionsOnly: !_questionPolicyInstalled, extendedContext: extendedContext);
+            var modelRoles = ModelRolesForOverlay();
+            OmpOverlayWriter.Write(overlayPath, hostTools, deniedTools, computer, directories, worktreeBase, disabled, DictationOptionsForOverlay(), textQuestionsOnly: !_questionPolicyInstalled, extendedContext: extendedContext, modelRoles: modelRoles);
             if (_writtenExtendedContext.HasValue && _writtenExtendedContext.Value != extendedContext && _bridge.State == BridgeState.Running)
                 RefreshContextPolicyAsync(_disposeCts.Token).Forget(_logger, "refresh model context window");
             _writtenExtendedContext = extendedContext;
+            _writtenModelRoles = ModelRoleSettings.Fingerprint(modelRoles);
         }
         /// <summary>Switches one skill off or on (any source, including engine rows): stored, then the live overlay is rewritten.</summary>
         private void SetSkillEnabled(string name, bool enabled)
@@ -333,7 +335,9 @@ namespace Pomp.Hosting
         }
         private readonly object _overlayRewriteLock = new object();
         private bool? _writtenExtendedContext; // guarded by _overlayRewriteLock for both startup and live writes
+        private string? _writtenModelRoles; // guarded by _overlayRewriteLock for both startup and live writes
         private bool ExtendedContextSetting => (_settings as IModelContextSettings)?.ExtendedContext ?? false;
+        private IReadOnlyDictionary<string, string> ModelRolesForOverlay() => (_settings as IModelRoleSettings)?.ModelRoles ?? ModelRoleSettings.Empty;
 
         private void ApplyExtendedContextSetting()
         {
@@ -342,6 +346,17 @@ namespace Pomp.Hosting
                 if (!_writtenExtendedContext.HasValue || _writtenExtendedContext.Value == ExtendedContextSetting || _bridge.State != BridgeState.Running) return;
                 try { RewriteLiveOverlay(); }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { _logger.Warn("Could not update the model context setting: " + ex.Message); }
+            }
+        }
+
+        private void ApplyModelRoleSettings()
+        {
+            lock (_overlayRewriteLock)
+            {
+                var current = ModelRoleSettings.Fingerprint(ModelRolesForOverlay());
+                if (_writtenModelRoles == null || _writtenModelRoles == current || _bridge.State != BridgeState.Running) return;
+                try { RewriteLiveOverlay(); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { _logger.Warn("Could not update the model role settings: " + ex.Message); }
             }
         }
 
