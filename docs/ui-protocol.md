@@ -291,7 +291,7 @@ Host text the page shows says what happened, the current state or a reason.
 
 | type | payload | notes |
 |---|---|---|
-| `host/hello` | `{ version, vsVersion?, locale?, includeEditorContextByDefault, composerPredictions, wordCompletion, showTurnBenchmarks, showRemainingQuota?, approvalMode, questionsEnabled, shortcuts }` | First message after `ui/ready`. See "host/hello" below. |
+| `host/hello` | `{ version, vsVersion?, locale?, includeEditorContextByDefault, composerPredictions, wordCompletion, showTurnBenchmarks, autoExpandThinking?, showRemainingQuota?, approvalMode, questionsEnabled, shortcuts }` | First message after `ui/ready`. See "host/hello" below. |
 | `host/editorFollow` | `{ live, bookmarks, requestId?, error? }` | Editor follow capability and applied settings. See "Host-internal messages". |
 | `bridge/state` | `{ state, message?, attempt?, nextRetryMs?, reason? }` | Engine connection state. See "bridge/state" below. |
 | `workspace/trustState` | `{ requestId?, root, required, trusted, fingerprint, files: [{ path, kind, detail? }], truncated?, error? }` | Workspace engine configuration needing trust. See "Workspace trust". |
@@ -307,7 +307,9 @@ Host text the page shows says what happened, the current state or a reason.
 | `chat/assistantEnd` | `{ messageId, stopReason?, errorMessage?, outputTokens?, generationDurationMs? }` | Finalize one bubble. Throughput is its reported output tokens divided by model-call seconds, excluding later tools, approval waits and other calls. |
 | `chat/toolStart` | `{ toolCallId, toolName, args?, isHostTool }` | Collapsible tool card inside the current turn. |
 | `chat/messageTarget` | `{ sessionId, role, bubbleId, promptId?, entryId?, retryEntryId?, canRetry? }` | Binds a live/replayed bubble to its active turn or persisted entry on the current branch. Bubbles with the same `retryEntryId` share one retry action; each keeps its own fork point. Identical text does not identify a target. |
-| `chat/messageActionResult` | `{ requestId, ok, error? }` | Reply to `chat/messageAction {requestId, sessionId, role, bubbleId, action, promptId?, entryId?}`. `cancel` targets the active run; `retry` branches before the associated user entry and resubmits its original payload; `fork` includes the selected entry. `{requestId, sessionId, action: "continue", promptId}` appends a follow-up only for the latest stopped turn on the current branch, without resending the original prompt or draining a paused queue. |
+| `chat/messageActionResult` | `{ requestId, ok, error?, rewindText? }` | Reply to `chat/messageAction {requestId, sessionId, role, bubbleId, action, promptId?, entryId?}`. `cancel` targets the active run; `rewind` branches before the associated user entry without resubmitting it and returns that entry's user text as `rewindText` for the composer; `retry` branches before the associated user entry and resubmits its original payload; `fork` includes the selected entry. `{requestId, sessionId, action: "continue", promptId}` appends a follow-up only for the latest stopped turn on the current branch, without resending the original prompt or draining a paused queue. |
+| `chat/olderHistory` | `{ sessionId, cursor, remaining }` | A long restored conversation showed only its newest items; `cursor` older items remain. Sent after the initial slice. Scrolling near the top asks for them with `chat/loadOlder`. |
+| `chat/olderLoaded` | `{ requestId, sessionId, ok, stale?, before?, nextCursor?, remaining?, frames? }` | Reply to `chat/loadOlder`. `frames` are the restored transcript messages of the page, inserted above the current items with the scroll position kept; `nextCursor` is the next `before` (0 = nothing left). `stale` means the restored history no longer belongs to the shown session. |
 | `chat/toolUpdate` | `{ toolCallId, text }` | Progress text; replace, not append. |
 | `chat/toolEnd` | `{ toolCallId, toolName, isError, resultText?, durationMs? }` | `resultText` is already truncated by the host. |
 | `chat/turnEnd` | `{ promptId, status: "completed"\|"aborted"\|"error", error?: { code, message, retryable }, benchmark?: { durationMs, outputTokens?, generationDurationMs? } }` | Re-enable input; show an error banner on `error`. Attach any benchmark to the last assistant bubble of this prompt, not to a new transcript row. |
@@ -350,7 +352,7 @@ shows that the answer was cut.
   - the language option changes the effective locale. The option is Tools > Options > Pomp > General > Chat > Language: Automatic / 한국어 / English;
   - the approval mode changes;
   - the shortcuts change;
-  - a Chat option it carries changes (`includeEditorContextByDefault`, `composerPredictions`, `wordCompletion`, `showTurnBenchmarks`, `showRemainingQuota`).
+  - a Chat option it carries changes (`includeEditorContextByDefault`, `composerPredictions`, `wordCompletion`, `showTurnBenchmarks`, `autoExpandThinking`, `showRemainingQuota`).
 - Nothing else resets it. The page compares nothing; it applies what it gets.
 - `locale` is `ko-KR`/`en-US` for an explicit choice, else VS's UI culture.
 - `approvalMode` is the applied POMP approval policy: `alwaysAsk` \| `write` \| `yolo`.
@@ -360,6 +362,7 @@ shows that the answer was cut.
   While it is true, the page shows the rest of the word being typed and Tab inserts it. See "Word completion".
 - `showTurnBenchmarks` is Tools > Options > Pomp > General > Chat > Show turn benchmarks (default on).
   False hides performance metrics on all reply bubbles without discarding measurements; timestamps and actions remain visible.
+- `autoExpandThinking` is Tools > Options > Pomp > General > Chat > Auto-expand thinking (default off). True opens new thinking blocks expanded; blocks already shown keep their state.
 - `showRemainingQuota` changes only the presentation of account quota graphs. True displays the remaining percentage; false or absent displays the used percentage. Applying it does not fetch usage again or change the underlying limits.
 
 `shortcuts` come from Tools > Options > Pomp > General > Shortcuts.
@@ -426,7 +429,7 @@ Payload:
 | `isStreaming` | a turn is streaming |
 | `workingDirectory` | working directory |
 | `fastMode` | `{ available, enabled, active }` |
-| `mode?` | `{ mode, persistentAvailable, persistentManaged?, ultraAvailable, ultraManaged?, ultraWorker?, ultraThinking?, phase?, startedAt?, deadline?, tokens?, sentMode?, sentTier?, responseTier?, effort?, delegated?, warning?, confirm, defaultPersistent, maxMinutes, durationMinutes?, tokenLimit }` |
+| `mode?` | `{ mode, persistentAvailable, persistentManaged?, persistentThinking?, ultraAvailable, ultraManaged?, ultraWorker?, ultraThinking?, phase?, startedAt?, deadline?, tokens?, sentMode?, sentTier?, responseTier?, effort?, delegated?, warning?, confirm, defaultPersistent, maxMinutes, durationMinutes?, tokenLimit }` |
 
 It feeds the composer: the context meter, the model / effort chips and the fast toggle.
 
@@ -468,7 +471,7 @@ When the host measures:
 
 - `session/mode` is an idle-only selection, not a prompt. Wait for both the correlated success and matching `session/info` before submitting a temporary task. `restoreMode` on the selection and corresponding `chat/send` identifies the prior mode to restore after that task.
 - `mode` is the selection (`normal`, `persistent`, `ultra`); `sentMode` and `sentTier` describe the last outgoing request. A missing tier after dispatch means it was omitted, not `default`. `responseTier` is the raw recognized server echo when present, never a claimed performance improvement.
-- `persistentManaged` means Persistent uses POMP clock tools and limits with the model's ordinary reasoning level. It does not imply a native provider mode. Without a wire observer, `sentMode` and tier evidence are absent.
+- `persistentThinking` selects `auto` or a fixed level supported by the current model, only for Persistent. `auto` uses native adaptive Persistent where available, otherwise omp's per-turn selection. A fixed level uses the model's ordinary reasoning controls with POMP clock tools and limits (`persistentManaged`). Omitting the selector retains the native or ordinary model default. The selection is independent of the last request's `effort`; without a wire observer, `sentMode` and tier evidence are absent.
 - Ultra uses the model to divide work and POMP to launch `task` workers. `ultraManaged` means ordinary provider reasoning instead of a dedicated Ultra effort. `ultraWorker` selects `agent:role-name` or `model:provider/model-id` for this conversation and model; omit it for automatic selection. `ultraThinking` selects an independent worker level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); omission keeps normal worker defaults. Temporary Persistent tasks retain both settings for restoration. `effort` still describes the parent request.
 - `startedAt` and `deadline` are UTC epoch milliseconds. `expired` and `limited` do not schedule another turn. `delegated` records an actual task launch, not the availability of a tool.
 
@@ -697,6 +700,7 @@ A host-level error not tied to a turn. It is sent when:
 | `ui/editorFollow` | `{ requestId, action: "set", live?, bookmarks? }` | Persist the specified editor-follow toggles. |
 | `chat/send` | see [`chat/send`](#chatsend) | Send a message or queue it while busy. |
 | `chat/steer` | same as `chat/send` | Send to the running agent now; an ordinary send when nothing runs. See "Steering". |
+| `chat/loadOlder` | `{ requestId, sessionId, before }` | Load the restored items older than index `before`: about 80 items, starting at a turn, trimmed to stay under 512 KB. |
 | `btw/ask` | `{ requestId, question, recordId? }` | Ask a side question about this conversation. See "Side questions (/btw)". |
 | `btw/cancel` | `{ recordId? }` | Cancel the running side question. |
 | `workspace/countDraftTokens` | `{ requestId, root, sessionId, modelId, provider, text, attachments?: [{ path }], requestFiles?: [{ path, kind? }] }` | Count the draft, reference/target metadata and knowledge with the local tokenizer. |
@@ -708,7 +712,7 @@ A host-level error not tied to a turn. It is sent when:
 | `permission/respond` | `{ requestId, decision: "allow"\|"allowForSession"\|"alwaysAllow"\|"deny", note? }` | Answer one approval request. |
 | `dialog/respond` | `{ requestId, value?, confirmed?, cancelled?, data? }` | Answer one dialog. |
 | `session/fast` | `{ requestId, enabled }` | Toggle omp fast mode. |
-| `session/mode` | `{ requestId, sessionId, mode, restoreMode?, ultraWorker?, ultraThinking?, maxMinutes? }` | Select normal, persistent or ultra for this conversation. Only ultra accepts a worker or worker level. Persistent accepts whole minutes up to the configured `maxMinutes` and reports the chosen limit as `durationMinutes`. |
+| `session/mode` | `{ requestId, sessionId, mode, restoreMode?, persistentThinking?, ultraWorker?, ultraThinking?, maxMinutes? }` | Select normal, persistent or ultra for this conversation. Only ultra accepts a worker or worker level. Only persistent accepts `persistentThinking` and whole minutes up to `maxMinutes`. The session echoes the selection and chosen limit (`durationMinutes`). |
 | `ui/composerIme` | `{ action: "sample" \| "hangul" \| "latin" \| "resume" }` | Local WebView host only. Preserve Korean IME mode across external focus loss on the same composer. Never includes preedit or draft text. |
 | `session/new` | `{ requestId }` | Start a fresh omp session. |
 | `bridge/restart` | `{}` | Restart the omp process after `failed`. |
@@ -2141,7 +2145,7 @@ Word completion has no messages of its own: the page completes words locally whi
 | `switch` | `root`, `id` | `switch_session` to that entry, then the transcript is replayed. |
 | `messages` | `sessionId`, `cursor?` | A page (40) of the current session's user/assistant texts. |
 | `preview` | `id` | Read-only preview of any listed entry, without switching. |
-| `rename` | `name` | `set_session_name` on the current session. |
+| `rename` | `name`, `root?`, `id?`, `sessionId?` | Renames the current session (`set_session_name`) or a selected listed conversation (via its live tab or by updating its title slot on disk). |
 | `delete` | `root`, `id`, `sessionId` | Recycles the selected listed file only if its session identity still matches. |
 | `compact` | `instructions?` | omp `compact` of the current session. |
 
@@ -2163,8 +2167,9 @@ Word completion has no messages of its own: the page completes words locally whi
 **`rename`**
 
 - `name` is 1..120 characters, with no control characters.
-- A failure is told in the chat, not in the status bar: the host posts a `warning` `chat/notice` "The conversation could not be
+- Without `id`, it renames the current session; a failure is told in the chat, not in the status bar: the host posts a `warning` `chat/notice` "The conversation could not be
   renamed: reason"; the page's own checks (invalid name, no reply, no connection) are a local warning notice.
+- With `root`, `id` and `sessionId` (from the conversation list row menu), the host verifies the workspace, listed identity and file header like `delete`, then renames through the active engine, through the live sibling tab owning that conversation, or by updating/prepending omp's fixed 256-byte title slot on disk. Failures show in the open conversation list.
 
 **`delete`**
 
@@ -2335,6 +2340,11 @@ While it runs, omp sends `extension_ui_request`s:
                  model?: { provider, id },
                  effective?: { provider, id, name? },
                  resolving?: true, error? },
+  modelRoles?: { [role in "smol"|"slow"|"task"|"plan"|"commit"|"vision"]:
+                 { choice: "auto"|"model",
+                   model?: { provider, id },
+                   effective?: { provider, id, name? },
+                   resolving?: true, error? } },
   localServers: [{ id, name, address, api, hasKey, savedUtc, shared? }],
   modelShare?: ModelShare,
   restartRecommended? }
@@ -2371,13 +2381,13 @@ UsageReport = { provider, account?, plan?, fetchedAt?,
 
 - Model lists show a provider `id` of a local server by its `name`.
 
-**`editorModel`**
+**`editorModel` and `modelRoles`**
 
-- The helper model ("보조 모델"), separate from the chat model.
-- It serves completions, ask edits, captions, knowledge conversion and composer predictions.
+- `editorModel`: the helper model ("보조 모델"), separate from the chat model. It serves completions, ask edits, captions, knowledge conversion and composer predictions.
+- `modelRoles`: omp chat model roles (`smol`, `slow`, `task`, `plan`, `commit`, `vision`) configured in Accounts > Model selection ("모델 선택"). Non-auto roles are written to each running engine's `pomp-overlay-*.yml` (`modelRoles`) and reloaded live without restarting omp.
 - `model` applies to choice `"model"`.
-  Its `provider` is `""` for a value typed in Tools > Options without a provider.
-- `effective` is what the engine resolved the choice to (`resolveEditorModel`).
+  For `editorModel`, its `provider` is `""` for a value typed in Tools > Options without a provider.
+- `effective` is what the engine resolved the choice/role to (`resolveEditorModel` batch resolution).
 - `effective` is dropped when the engine restarts or the chat model changes.
   The host re-resolves it if it was known.
 
@@ -2426,8 +2436,9 @@ UsageReport = { provider, account?, plan?, fetchedAt?,
 | `setModel` | `provider`, `modelId` | `set_model` for the current session. |
 | `listThinking` | | `get_available_thinking_levels` → `thinkingLevels`. |
 | `setThinking` | `level` | `set_thinking_level`; one of `thinkingLevels`. |
-| `setEditorModel` | `choice`, `provider?`, `modelId?` | Saves the helper model, then resolves it. |
-| `resolveEditorModel` | | Asks the engine which model the current choice means. |
+| `setEditorModel` | `choice`, `provider?`, `modelId?` | Saves the helper model, then resolves all model selections. |
+| `setModelRole` | `role`, `choice`, `provider?`, `modelId?` | Saves one omp model role (`smol`\|`slow`\|`task`\|`plan`\|`commit`\|`vision`), updates live overlays, then resolves all model selections. |
+| `resolveEditorModel` | | Asks the engine which models the helper model and all omp model roles resolve to. |
 | `listUsage` | | Runs `omp usage --json` → `usage`. |
 
 **`login`**
@@ -2538,12 +2549,18 @@ UsageReport = { provider, account?, plan?, fetchedAt?,
 
 - `choice`: `auto` | `chat` | `model`.
 - Saves the options value "보조 모델" / "Helper model": empty, `@chat` or `provider/id`.
-- `auto` = omp's fast model `@smol`: the configured fast role, else omp's built-in priority list.
+- `auto` = omp's fast model `@smol`: the configured `smol` role, else omp's built-in priority list.
+
+**`setModelRole`**
+
+- `role`: `smol` | `slow` | `task` | `plan` | `commit` | `vision`.
+- `choice`: `auto` | `model`.
+- Saves the corresponding VS option (`ModelRoleSmol`, `ModelRoleSlow`, `ModelRoleTask`, `ModelRolePlan`, `ModelRoleCommit`, `ModelRoleVision`) and immediately rewrites `pomp-overlay-*.yml` across all running conversation tabs.
 
 **`resolveEditorModel`**
 
-- Uses the POMP extension's `/pomp-inline` in mode `resolve`; no model is called.
-- Result: `editorModel.effective` or `editorModel.error`.
+- Uses the POMP extension's `/pomp-inline` in mode `resolve` (with batch `specs` for `editor` + all 6 roles); no model is called.
+- Result: `editorModel.effective` / `editorModel.error` and `modelRoles[role].effective` / `modelRoles[role].error`.
 
 **`listUsage`**
 

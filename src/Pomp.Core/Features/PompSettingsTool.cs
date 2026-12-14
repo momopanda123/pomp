@@ -96,6 +96,8 @@ namespace Pomp.Features
                     ["where"] = OptionsPage,
                     ["approvalMode"] = settings.ApprovalMode.ToCliValue() + " (also the first chip of the chat composer bar)",
                     ["model"] = settings.Model ?? "default (the model chip in the composer bar)",
+                    ["helperModel"] = ((settings as IInlineModelSettings)?.InlineModel is string helper && helper.Length > 0) ? helper : "auto (@smol)",
+                    ["modelRoles"] = ModelRolesSnapshot((settings as IModelRoleSettings)?.ModelRoles),
                     ["extendedContext"] = (settings as IModelContextSettings)?.ExtendedContext ?? false,
                     ["thinkingLevel"] = settings.ThinkingLevel ?? "default (the level chip in the composer bar)",
                     ["includeEditorContextByDefault"] = settings.IncludeEditorContextByDefault,
@@ -103,6 +105,7 @@ namespace Pomp.Features
                     ["composerPredictions"] = settings.ComposerPredictions,
                     ["wordCompletion"] = settings.WordCompletion,
                     ["showTurnBenchmarks"] = settings.ShowTurnBenchmarks,
+                    ["autoExpandThinking"] = settings.AutoExpandThinking,
                     ["showRemainingQuota"] = settings.ShowRemainingQuota,
                     ["voiceInput"] = VoiceInput((settings as IDictationSettings)?.Dictation ?? DictationOptions.Default),
                     ["loadPompExtensions"] = settings.LoadOmpExtensions,
@@ -113,7 +116,7 @@ namespace Pomp.Features
                 },
                 ["inTheChatWindow"] = new JObject
                 {
-                    ["accounts"] = "Accounts tab: sign in, API keys, editor model",
+                    ["accounts"] = "Accounts tab: sign in, API keys, model selection (helper model and agent/engine role models: smol, slow, task, plan, commit, vision)",
                     ["questions"] = "Chat composer: Q&A on/off decides whether the user picks an edit plan before file changes; tool approvals follow the permission mode, never this switch",
                     ["permissions"] = "Chat composer: permission mode. Manage always-allowed entries in " + OptionsPage + " > Permissions. The project policy is .pomp/permissions.json.",
                     ["computerUse"] = "Chat composer: the screen & input control button after Live (one conversation on the PC at a time)",
@@ -123,6 +126,17 @@ namespace Pomp.Features
                 },
                 ["note"] = "These are the live values; the user may have changed them, so quote them rather than defaults. A chord is Ctrl/Alt/Shift plus one key; 'none' means no key is assigned.",
             };
+        }
+
+        private static JObject ModelRolesSnapshot(System.Collections.Generic.IReadOnlyDictionary<string, string>? roles)
+        {
+            var result = new JObject();
+            foreach (var role in ModelRoleSettings.SupportedRoles)
+            {
+                var value = roles != null && roles.TryGetValue(role, out var raw) ? ModelRoleSettings.NormalizeValue(raw) : string.Empty;
+                result[role] = value.Length > 0 ? value : "auto";
+            }
+            return result;
         }
 
         private static string Key(string? chord) => string.IsNullOrEmpty(chord) ? "none" : chord!;

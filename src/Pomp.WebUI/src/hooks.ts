@@ -10,6 +10,10 @@ import { nextUsageReset } from './usage';
 export const RemainingQuotaContext = createContext(false);
 export const useRemainingQuota = (): boolean => useContext(RemainingQuotaContext);
 
+/** The applied host option: newly mounted thinking blocks start expanded without force-toggling existing ones. */
+export const AutoExpandThinkingContext = createContext(false);
+export const useAutoExpandThinking = (): boolean => useContext(AutoExpandThinkingContext);
+
 /** Streaming deltas are coalesced into one reducer pass (and one React render) per ~30 fps frame. */
 const FLUSH_MS = 33;
 

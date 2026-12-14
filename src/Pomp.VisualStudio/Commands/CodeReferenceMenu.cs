@@ -9,6 +9,7 @@ using Microsoft.VisualStudio.Imaging;
 using Microsoft.VisualStudio.Imaging.Interop;
 using Microsoft.VisualStudio.PlatformUI;
 using Microsoft.VisualStudio.Shell;
+using Pomp.VisualStudio.Interop;
 
 namespace Pomp.VisualStudio.Commands
 {
@@ -34,7 +35,7 @@ namespace Pomp.VisualStudio.Commands
         {
             var menu = (ContextMenu)sender;
             // The shell binds automation names when it generates the item containers, after Opened.
-            menu.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+            UiDispatch.Defer(DispatcherPriority.Loaded, "Laying out the code reference menu", () =>
             {
                 if (!menu.IsOpen) return;
                 var containers = menu.ItemContainerGenerator;
@@ -51,7 +52,7 @@ namespace Pomp.VisualStudio.Commands
                     Place(insert, insertIcon ??= Icon(KnownMonikers.InsertSpan), height, new Thickness(Gutter + ButtonWidth, -height, 0, 0));
                     break;
                 }
-            }));
+            });
         }
 
         private static bool Named(MenuItem item, (string Korean, string English) label)

@@ -1230,11 +1230,6 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
             cancelLabel={t('dialog.cancel')} confirmLabel={t('perm.allow')} cancelTestId="permission-mode-confirm-cancel" confirmTestId="permission-mode-confirm-allow"
             confirmDisabled={permissionDisabled} onCancel={closePermission} onConfirm={() => { closePermission(); setApprovalMode('yolo'); }} />}
         </div>
-        <button type="button" className="chip questions-chip" role="switch" aria-label={t('composer.questions')} aria-checked={questionsEnabled === true}
-          data-testid="questions-switch" disabled={!canSetQuestions || questions.pending} onClick={() => questions.run({ enabled: !questionsEnabled })}>
-          {questions.pending ? <span className="spinner" aria-hidden="true" /> : <Icon name={questionsEnabled === false ? 'questionOff' : 'question'} size={12} />}
-          <span className="chip-text">{t('composer.questions')} {questionsEnabled === undefined ? '—' : questionsEnabled ? 'ON' : 'OFF'}</span>
-        </button>
         {hasTargets && (
           <div className="send-target-anchor" ref={targetRef} onKeyDown={event => {
             if (event.key === 'Escape' && targetOpen && !event.nativeEvent.isComposing && event.keyCode !== 229) {
@@ -1286,6 +1281,11 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
           onChosen={focusInput}
           pickerRequest={pickerRequest}
         />
+        <button type="button" className="icon-btn questions-toggle" role="switch" aria-label={t('composer.questions')} aria-checked={questionsEnabled === true}
+          title={t('composer.questions')} data-testid="questions-switch" disabled={!canSetQuestions || questions.pending}
+          onClick={() => questions.run({ enabled: !questionsEnabled })}>
+          {questions.pending ? <span className="spinner" aria-hidden="true" /> : <Icon name={questionsEnabled === false ? 'questionOff' : 'question'} size={14} />}
+        </button>
       </div>
       <QuotaMeter session={session} setup={setup} replies={setupReplies} connected={connected} busy={busy} locale={locale} onManage={onManageAccounts} />
       {renderControlsMenu()}

@@ -1,6 +1,6 @@
 # 입력창 아래의 공급자 사용 한도
 
-POMP에 포함된 **omp 19.5.1** 기준입니다. 모델을 호출하며 센 토큰 수와, 공급자가 알려 준 계정의 잔여 한도는 다른 값입니다. 키로 대화할 수 있어도 그 키로 잔액을 조회할 수 있다는 뜻은 아닙니다. 공급자가 답하지 않은 값은 0%가 아닙니다.
+POMP에 포함된 **omp 19.6.1** 기준입니다. 모델을 호출하며 센 토큰 수와, 공급자가 알려 준 계정의 잔여 한도는 다른 값입니다. 키로 대화할 수 있어도 그 키로 잔액을 조회할 수 있다는 뜻은 아닙니다. 공급자가 답하지 않은 값은 0%가 아닙니다.
 
 새로 고칠 때 길이가 0 이하인 사용 구간은 표시하지 않습니다. 실제 사용량이 0%인 구간, 기간이 정해지지 않은 모델별 한도와 잔액은 그대로 표시합니다.
 
@@ -53,4 +53,4 @@ POMP에 포함된 **omp 19.5.1** 기준입니다. 모델을 호출하며 센 토
 
 ## 기준
 
-104개 엔진 로그인 ID(일반 키 67개·서버 5개 포함)와 POMP 키 전용 ID 2개를 합한 **106개 고유 ID**입니다. 로그인 화면의 이름·그룹으로 쿼터 지원 여부를 추정하지 않았습니다. 같은 회사라도 지역·플랜·인증 방식이 다른 항목은 위 목록에서 별개입니다. 확인 근거: [POMP 키 목록](../src/Pomp.Core/Features/ProviderCredentialStore.cs), [핀 버전의 로그인·저장 별칭](../src/Pomp.Core/Features/OmpProviderCatalog.g.cs), [엔진 버전과 패치](../engines/omp/engine.props), [기본 사용량 처리기 목록](https://github.com/can1357/oh-my-pi/blob/1260b67459232c47a4bfacc979d95c929f6e3525/packages/ai/src/usage/registry.ts), [엔진의 사용량 수집 및 제한 대기 처리](https://github.com/can1357/oh-my-pi/blob/1260b67459232c47a4bfacc979d95c929f6e3525/packages/ai/src/auth/usage.ts). 실제 계정의 구독이나 현재 공급자 서버 상태를 검증한 목록은 아닙니다.
+104개 엔진 로그인 ID(일반 키 67개·서버 5개 포함)와 POMP 키 전용 ID 2개를 합한 **106개 고유 ID**입니다. 로그인 화면의 이름·그룹으로 쿼터 지원 여부를 추정하지 않았습니다. 같은 회사라도 지역·플랜·인증 방식이 다른 항목은 위 목록에서 별개입니다. 확인 근거: [POMP 키 목록](../src/Pomp.Core/Features/ProviderCredentialStore.cs), [핀 버전의 로그인·저장 별칭](../src/Pomp.Core/Features/OmpProviderCatalog.g.cs), [엔진 버전과 패치](../engines/omp/engine.props), [기본 사용량 처리기 목록](https://github.com/can1357/oh-my-pi/blob/5ab17fa19e9128932c8cf8a923704e82870fd913/packages/ai/src/usage/registry.ts), [엔진의 사용량 수집 및 제한 대기 처리](https://github.com/can1357/oh-my-pi/blob/5ab17fa19e9128932c8cf8a923704e82870fd913/packages/ai/src/auth/usage.ts). 실제 계정의 구독이나 현재 공급자 서버 상태를 검증한 목록은 아닙니다.

@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Text;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Pomp.Internal;
 
@@ -26,6 +29,23 @@ namespace Pomp.Hosting
                 all.Add(id, row);
             }
             Leaf = data.GetString("leafId");
+            BuildPath(all, since);
+        }
+
+        internal ChatMessageBranch(IEnumerable<JObject> entries, string? leafId, string? since = null)
+        {
+            var all = new Dictionary<string, JObject>(StringComparer.Ordinal);
+            foreach (var row in entries)
+            {
+                if (row == null || !(row.GetString("id") is string id) || id.Length == 0 || all.ContainsKey(id)) throw InvalidTree();
+                all.Add(id, row);
+            }
+            Leaf = leafId;
+            BuildPath(all, since);
+        }
+
+        private void BuildPath(Dictionary<string, JObject> all, string? since)
+        {
             for (var id = Leaf; id != since;)
             {
                 if (id == null || !all.TryGetValue(id, out var row) || Entries.ContainsKey(id) || row.Property("parentId") == null) throw InvalidTree();
@@ -47,6 +67,147 @@ namespace Pomp.Hosting
                 if (!_byStamp.TryGetValue(key, out var rows)) _byStamp.Add(key, rows = new List<JObject>());
                 rows.Add(row);
             }
+        }
+
+        internal sealed class DiskEntries
+        {
+            public readonly List<JObject> Entries = new List<JObject>();
+            public readonly Dictionary<string, int> Index = new Dictionary<string, int>(StringComparer.Ordinal);
+            public readonly List<string> RecentIds = new List<string>();
+            public string? LastActiveLeaf;
+        }
+
+        /// <summary>
+        /// Streams a session JSONL file from disk, compacting bulky non-display fields (tool outputs, thinking signatures,
+        /// compaction/usage records) while preserving every user prompt, active-branch link, and the verbatim tail.
+        /// Used when a large conversation would exceed omp's RPC transport ceiling.
+        /// </summary>
+        internal static DiskEntries ReadDiskEntries(string sessionFile, int keepVerbatimTail = 64, int maxToolResultChars = 4000, int maxToolArgChars = 1500)
+        {
+            var result = new DiskEntries();
+            var verbatim = new Queue<JObject>(keepVerbatimTail + 1);
+            var recent = new Queue<string>(16);
+            using var stream = new FileStream(sessionFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            string? line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                JObject row;
+                try { row = JObject.Parse(line); }
+                catch (JsonException) { continue; }
+                var type = row.GetString("type");
+                if (type == "session" || type == "title") continue;
+                var id = row.GetString("id");
+                if (string.IsNullOrEmpty(id) || row.Property("parentId") == null) continue;
+                result.LastActiveLeaf = row.GetString("activeLeafId") ?? id;
+                if (result.Index.TryGetValue(id!, out var existing))
+                    result.Entries[existing] = row;
+                else
+                {
+                    result.Index.Add(id!, result.Entries.Count);
+                    result.Entries.Add(row);
+                }
+                if (recent.Count == 16) recent.Dequeue();
+                recent.Enqueue(id!);
+                verbatim.Enqueue(row);
+                if (verbatim.Count > keepVerbatimTail)
+                    CompactDiskEntry(verbatim.Dequeue(), maxToolResultChars, maxToolArgChars);
+            }
+            result.RecentIds.AddRange(recent);
+            return result;
+        }
+
+        private static void CompactDiskEntry(JObject row, int maxToolResultChars, int maxToolArgChars)
+        {
+            var type = row.GetString("type");
+            if (type == "message" && row["message"] is JObject msg)
+            {
+                var role = msg.GetString("role");
+                if (role == "user") return; // Keep user prompts verbatim (retry, images, request files, attachments).
+                if (role == "toolResult")
+                {
+                    var toolName = msg.GetString("toolName");
+                    var keepDetails = toolName == "yield" || toolName == "task" || toolName == "wait";
+                    if (!keepDetails)
+                    {
+                        var text = JsonExtensions.ExtractText(msg);
+                        var compact = new JObject
+                        {
+                            ["role"] = "toolResult",
+                            ["toolCallId"] = msg["toolCallId"],
+                            ["toolName"] = msg["toolName"],
+                            ["isError"] = msg["isError"],
+                            ["timestamp"] = msg["timestamp"],
+                            ["content"] = text.Length == 0
+                                ? new JArray()
+                                : new JArray(new JObject { ["type"] = "text", ["text"] = TextUtil.Truncate(text, maxToolResultChars) }),
+                        };
+                        row["message"] = compact;
+                    }
+                    return;
+                }
+                if (role == "assistant")
+                {
+                    var compact = new JObject { ["role"] = "assistant" };
+                    CopyProperty(msg, compact, "timestamp");
+                    CopyProperty(msg, compact, "stopReason");
+                    CopyProperty(msg, compact, "errorMessage");
+                    CopyProperty(msg, compact, "duration");
+                    CopyProperty(msg, compact, "model");
+                    CopyProperty(msg, compact, "provider");
+                    CopyProperty(msg, compact, "responseId");
+                    CopyProperty(msg, compact, "attribution");
+                    if (msg.GetObject("usage") is JObject usage && usage["output"] != null)
+                        compact["usage"] = new JObject { ["output"] = usage["output"]!.DeepClone() };
+                    if (msg["content"] is JValue str && str.Type == JTokenType.String)
+                        compact["content"] = str.DeepClone();
+                    else if (msg["content"] is JArray blocks)
+                    {
+                        var kept = new JArray();
+                        foreach (var block in blocks.OfType<JObject>())
+                        {
+                            var blockType = block.GetString("type");
+                            if (blockType == "text")
+                            {
+                                var text = block.GetString("text");
+                                if (!string.IsNullOrEmpty(text)) kept.Add(new JObject { ["type"] = "text", ["text"] = text });
+                            }
+                            else if (block.IsNarration())
+                            {
+                                var text = block.GetString("thinking") ?? block.GetString("text");
+                                if (!string.IsNullOrEmpty(text)) kept.Add(new JObject { ["type"] = "thinking", ["narration"] = true, ["thinking"] = text });
+                            }
+                            else if (blockType == "toolCall")
+                            {
+                                var call = new JObject { ["type"] = "toolCall" };
+                                CopyProperty(block, call, "id");
+                                CopyProperty(block, call, "name");
+                                if (block["arguments"] is JObject args) call["arguments"] = JsonExtensions.Compact(args, maxToolArgChars);
+                                kept.Add(call);
+                            }
+                        }
+                        compact["content"] = kept;
+                    }
+                    row["message"] = compact;
+                    return;
+                }
+                if (role == "custom" && msg.GetString("customType") is "advisor" or "pomp-relay" or "async-result") return;
+                msg.Remove("content");
+                msg.Remove("details");
+                return;
+            }
+            if (type == "custom" && row.GetString("customType") == "tool_execution_start") return;
+            if (type == "custom_message" && row.GetString("customType") is "async-result" or "advisor" or "pomp-relay") return;
+            // Metadata / compaction / usage entries only participate in parentId walking.
+            var keep = new HashSet<string>(StringComparer.Ordinal) { "id", "parentId", "type", "activeLeafId" };
+            foreach (var prop in row.Properties().ToList())
+                if (!keep.Contains(prop.Name)) prop.Remove();
+        }
+
+        private static void CopyProperty(JObject source, JObject target, string name)
+        {
+            if (source[name] is JToken value && value.Type != JTokenType.Null) target[name] = value.DeepClone();
         }
 
         private static InvalidOperationException InvalidTree() => new InvalidOperationException("Cannot establish the active conversation branch.");

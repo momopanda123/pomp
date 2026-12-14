@@ -62,10 +62,13 @@ export async function copyText(text: string): Promise<boolean> {
     await navigator.clipboard.writeText(text);
     return true;
   } catch {
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const area = document.createElement('textarea');
     area.value = text;
+    area.setAttribute('readonly', '');
     area.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
     document.body.append(area);
+    area.focus({ preventScroll: true });
     area.select();
     try {
       return document.execCommand('copy');
@@ -73,6 +76,7 @@ export async function copyText(text: string): Promise<boolean> {
       return false;
     } finally {
       area.remove();
+      active?.focus({ preventScroll: true });
     }
   }
 }

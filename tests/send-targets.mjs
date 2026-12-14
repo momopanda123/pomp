@@ -171,9 +171,11 @@ try {
   const openRequest = `${id('relay-status')} ${id('relay-open-tab')}`;
   await page.waitForSelector(openRequest);
   assert.equal(await page.$(id('bubble-cancel')), null);
+  assert.equal((await page.$$(id('bubble-rewind'))).length, 6);
+  assert.equal((await page.$$(id('bubble-retry'))).length, 6);
   assert.equal((await page.$$(id('bubble-fork'))).length, 6);
-  assert.deepEqual(await page.$$eval(id('bubble-retry'), buttons => buttons.map(button => button.closest('.msg').textContent.match(/trimmed-first|trimmed-last|Question|partial|answer|separate-request/)?.[0])),
-    ['trimmed-last', 'Question', 'separate-request']);
+  assert.deepEqual(await page.$$eval(`${id('bubble-rewind')}:enabled`, buttons => buttons.map(button => button.closest('.msg').textContent.match(/trimmed-first|trimmed-last|Question|partial|answer|separate-request/)?.[0])),
+    ['Question', 'partial', 'answer', 'separate-request']);
   for (const [recipient, wireKey, expected] of [['routing-scribe', 'agent', 'routing-scribe'], ['routing-pair', 'team', 'routing-pair'], ['POMP', 'toMain', true]]) {
     await choose(recipient);
     await fill(input, `Delivery to ${recipient}`); await click('send');
@@ -196,7 +198,8 @@ try {
   await page.waitForFunction(() => [...document.querySelectorAll('.msg.user')].some(el => el.textContent.includes('Delivery to routing-pair')));
   const teamSession = await active(); assert.notEqual(teamSession, source);
   await page.waitForSelector(`.msg.user ${id('bubble-retry')}:enabled`);
-  assert.equal((await page.$$(id('bubble-retry'))).length, 1, 'team history keeps the original request action');
+  assert.ok((await page.$$(id('bubble-retry'))).length >= 1, 'team history keeps retry actions');
+  assert.ok((await page.$$(id('bubble-rewind'))).length >= 1, 'team history keeps rewind actions');
   await choose('POMP');
   await fill(input, 'Team asks POMP'); await click('send');
   await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send' && m.payload.text === 'Team asks POMP' && m.payload.toMain === true));

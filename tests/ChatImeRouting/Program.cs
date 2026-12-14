@@ -86,6 +86,16 @@ internal static class Program
         memory.Remember((IntPtr)0x04110411, true);
         Check(!memory.CanResume((IntPtr)0x04110411), "Non-Korean input was changed.");
 
+        memory.Remember(ko, true);
+        memory.Observe("halfwidth", IntPtr.Zero);
+        Check(memory.CanResume(ko), "Half-width recovery without focus must not forget the composer's Korean layout.");
+        Check(ChatWebViewKeys.SuppressFullShapeToggle(0xbb, alt, ko), "Korean Alt+= must be suppressed to avoid accidental full-width mode.");
+        Check(ChatWebViewKeys.SuppressFullShapeToggle(0xbb, alt | shift, ko), "Korean Alt+Shift+= must be suppressed.");
+        Check(!ChatWebViewKeys.SuppressFullShapeToggle(0xbb, ctrl | alt, ko), "Ctrl+Alt+= must not be treated as full-width toggle.");
+        Check(!ChatWebViewKeys.SuppressFullShapeToggle(0xbb, alt, (IntPtr)0x04090409), "English layout Alt+= must not be suppressed.");
+        Check(!ChatWebViewKeys.SuppressFullShapeToggle(0xbb, alt, (IntPtr)0x04110411), "Japanese layout Alt+= must not be suppressed.");
+        Check(!ChatWebViewKeys.SuppressFullShapeToggle('A', alt, ko), "Unrelated Alt shortcut must not be suppressed.");
+
         const int extendedAlt = 0x01380001, extendedControl = 0x011d0001, leftAlt = 0x00380001;
         Check(!ChatWebViewKeys.IsImeScanCode(extendedAlt, IntPtr.Zero), "Unknown layout claimed Right Alt");
         var layouts = new IntPtr[GetKeyboardLayoutList(0, null)];

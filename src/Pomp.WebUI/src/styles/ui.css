@@ -10,11 +10,11 @@ button:is([aria-pressed='true'], [aria-checked='true']) {
   --pomp-toggle-hover-bg: light-dark(#0258a8, #006bb3);
   --pomp-toggle-fg: #fff;
 }
-button:is([aria-pressed]:not(.dictation-btn), .questions-chip, .ui-seg > button), .ui-switch-track {
+button:is([aria-pressed]:not(.dictation-btn), .icon-btn[role='switch'], .ui-seg > button), .ui-switch-track {
   background: var(--pomp-toggle-bg);
   color: var(--pomp-toggle-fg);
 }
-button:is([aria-pressed]:not(.dictation-btn), .questions-chip, .ui-seg > button):enabled:hover:not([aria-disabled='true']),
+button:is([aria-pressed]:not(.dictation-btn), .icon-btn[role='switch'], .ui-seg > button):enabled:hover:not([aria-disabled='true']),
 .ui-switch:enabled:hover .ui-switch-track {
   background: var(--pomp-toggle-hover-bg);
   color: var(--pomp-toggle-fg);
@@ -24,7 +24,7 @@ button:is([aria-pressed]:not(.dictation-btn), .questions-chip, .ui-seg > button)
   button:is([aria-pressed='true'], [aria-checked='true']) {
     --pomp-toggle-bg: Highlight; --pomp-toggle-hover-bg: Highlight; --pomp-toggle-fg: HighlightText;
   }
-  button:is([aria-pressed]:not(.dictation-btn), .questions-chip, .ui-seg > button), .ui-switch-track {
+  button:is([aria-pressed]:not(.dictation-btn), .icon-btn[role='switch'], .ui-seg > button), .ui-switch-track {
     forced-color-adjust: none;
     box-shadow: inset 0 0 0 1px currentColor;
   }

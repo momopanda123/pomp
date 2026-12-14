@@ -96,7 +96,7 @@ namespace Pomp.Features
                     if ((string?)cmd["path"] is string path) return string.Equals(LocalSkillPath(path), file, PathComparison);
                     // Older RPC catalogs carry no path. Reject files whose metadata contradicts the command.
                     var reported = (string?)cmd["description"];
-                    return string.IsNullOrEmpty(reported) || string.Equals(reported.Trim(), description.Trim(), StringComparison.Ordinal);
+                    return reported is null or "" || string.Equals(reported.Trim(), description.Trim(), StringComparison.Ordinal);
                 }
                 var loaded = new HashSet<string>(StringComparer.Ordinal); var named = new HashSet<string>(StringComparer.Ordinal);
                 var unlisted = new List<SkillInfoPayload>();

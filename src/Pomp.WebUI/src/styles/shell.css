@@ -54,19 +54,15 @@
 .setup-page .setup-panel { height: 100%; max-width: none; border: 0; border-radius: 0; background: var(--pomp-bg); box-shadow: none; }
 .composer { position: relative; min-width: 0; }
 /* The chips are 2px apart, like the tool buttons above the input. */
-.composer-bar { gap: 2px; flex-wrap: nowrap; }
+.composer-bar { --bar-toggle-width: 22px; --bar-gap: 2px; gap: var(--bar-gap); flex-wrap: nowrap; }
 .context-count { height: var(--pomp-bar-height); padding: 1px 4px; border: 1px solid var(--pomp-border); border-radius: var(--pomp-radius); background: transparent; color: var(--pomp-muted-fg); font-size: .82em; white-space: nowrap; cursor: pointer; }
 .composer-bar > .btn { flex: none; width: var(--pomp-bar-height); height: var(--pomp-bar-height); min-height: var(--pomp-bar-height); padding: 2px; font-size: 0; gap: 0; }
 .composer-bar > .btn .icon { width: 13px; height: 13px; }
 .composer-bar .pickers-composer { min-width: 0; margin: 0; position: static; }
-.composer-bar .picker-row { flex-wrap: nowrap; gap: 2px; }
+.composer-bar .picker-row { flex-wrap: nowrap; gap: var(--bar-gap); }
 .composer-bar .picker-model { flex: 1 1 auto; min-width: 36px; }
-.composer-bar .picker-thinking { flex: 1 0 auto; }
+.composer-bar .picker-thinking { flex: 1 0 auto; max-width: calc(100% - 86px); }
 .composer-bar .chip { width: 100%; min-height: var(--pomp-bar-height); padding: 1px 4px; gap: 2px; font-size: .85em; justify-content: center; }
-.composer-bar .questions-chip { flex: 0 0 auto; width: auto; white-space: nowrap; }
-.chip.questions-chip { border-color: transparent; }
-.chip.questions-chip > .icon { color: inherit; }
-.chip.questions-chip:disabled { opacity: .45; }
 .composer-bar .chip-caret { display: none; }
 .composer-bar .picker-pop.up { left: 8px; right: 8px; bottom: calc(100% - 4px); }
 .basket-anchor { display: flex; }
@@ -161,7 +157,7 @@
 .meter-muted.error { color: var(--pomp-error); }
 .meter .icon-btn.meter-refresh { flex: none; width: 18px; height: 18px; }
 .meter-refresh .spinner { width: 9px; height: 9px; }
-.composer-bar :is(.persistent-toggle, .fast-toggle) { flex: none; width: 22px; height: var(--pomp-bar-height); }
+.composer-bar :is(.persistent-toggle, .fast-toggle, .questions-toggle) { flex: none; width: var(--bar-toggle-width); height: var(--pomp-bar-height); }
 .mode-timeline, .mode-pending { position: relative; display: flex; flex: none; align-items: center; gap: 4px 10px; min-width: 0; margin: 2px 8px; font-size: .9em; font-variant-numeric: tabular-nums; }
 .mode-timeline { container-type: inline-size; column-gap: clamp(4px, 10vw - 16px, 10px); white-space: nowrap; min-height: var(--pomp-bar-height); color: var(--pomp-muted-fg); }
 .mode-timeline strong { flex: none; color: var(--pomp-fg); }
@@ -176,7 +172,11 @@
 .mode-timeline:has(.mode-worker) { flex-wrap: wrap; }
 .mode-timeline .mode-worker { flex: 1 1 16em; }
 .mode-worker > button > svg { flex: none; }
-.mode-worker .picker-pop { font-size: var(--pomp-font-size); white-space: normal; }
+.mode-worker .picker-pop, .mode-persistent-thinking .picker-pop { font-size: var(--pomp-font-size); white-space: normal; }
+.mode-persistent-thinking { min-width: 0; }
+.mode-persistent-thinking > .btn.small { max-width: 100%; white-space: nowrap; gap: 2px; padding-inline: 4px; }
+.mode-persistent-thinking > .btn > span { overflow: hidden; text-overflow: ellipsis; }
+.mode-pending:has(.mode-persistent-thinking) { column-gap: clamp(4px, 5vw - 6px, 10px); }
 @container (min-width: 19em) {
   .mode-timeline:has(.mode-worker) > span:not(.mode-warning) { flex-shrink: 0; }
 }
@@ -203,7 +203,7 @@
 .mode-pending > span { min-width: 0; overflow-wrap: anywhere; max-height: 4.5em; overflow: auto; }
 .mode-actions { display: flex; gap: 4px; margin-left: auto; }
 .fast-toggle.failed { box-shadow: inset 0 0 0 2px var(--pomp-error); }
-.fast-toggle .spinner { width: 10px; height: 10px; }
+:is(.fast-toggle, .questions-toggle) .spinner { width: 10px; height: 10px; }
 .picker-option.disabled { color: var(--pomp-muted-fg); cursor: default; }
 .picker-option.disabled.active { background: var(--pomp-hover-bg); }
 /* A very short pane keeps its height for the conversation: the meters go (the model chip's tooltip still has the context use).
@@ -222,7 +222,11 @@
   .tab-badge { min-width: 10px; padding: 0 2px; font-size: 9px; }
   .composer-bar { flex-wrap: wrap; }
   .context-row { flex-wrap: wrap; }
+  /* Wrap the pickers and the Q&A switch together. */
+  .composer .composer-bar .pickers-composer { flex-basis: calc(100% - var(--bar-toggle-width) - var(--bar-gap)); }
   .composer-bar .picker-model { min-width: 40px; }
+  .composer-bar .picker-thinking { max-width: calc(100% - 90px); }
+  .composer-bar .picker-thinking[data-persistent] .icon { display: none; }
   /* The row's group name says "context": the meter drops its own name so that the token total stays readable. */
   .context-row { gap: 4px; }
   .context-row .meter-name { display: none; }

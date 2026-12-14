@@ -191,8 +191,9 @@ namespace Pomp.Hosting
         internal string ConversationRoot { get { lock (_stateLock) return _workingDirectory; } }
         internal ConversationTabsStatePayload GetConversationTabs(string root, Dictionary<(string, string?), string?> titles, ConversationTabStore.Snapshot? tabs) =>
             TabsView(includePlan: false, workspace: root, titles: titles, tabs: tabs);
-        internal Task RunHistoryCommandAsync(JObject args, Func<string, string, bool>? ownedElsewhere = null) =>
-            _commands.Enqueue(() => HandleRecentSessionsAsync(args, ownedElsewhere));
+        internal Task RunHistoryCommandAsync(JObject args, Func<string, string, bool>? ownedElsewhere = null,
+            Func<string, string, string, CancellationToken, Task<bool>>? renameElsewhere = null) =>
+            _commands.Enqueue(() => HandleRecentSessionsAsync(args, ownedElsewhere, renameElsewhere: renameElsewhere));
         internal void InitializeConversation(string root, string? id, string? file, ConversationPartnerPayload? partner, string? slot = null)
         {
             lock (_stateLock)
@@ -339,6 +340,7 @@ namespace Pomp.Hosting
                 () => EngineCredentialsStale, RefreshModelSourcesAsync, _logger, _disposeCts.Token)
             {
                 ResolveEditorModel = ResolveEditorModelAsync,
+                ResolveModels = ResolveModelsAsync,
             };
             _interactiveTerminal = new InteractiveTerminal((command, token) => _bridge.SendCommandAsync(command, TimeSpan.FromSeconds(10), token), environment, _ui, _gate,
                 () => (settings as IInteractiveTerminalSettings)?.EnableInteractiveTerminal == true,
@@ -916,6 +918,7 @@ namespace Pomp.Hosting
             if (e.State == BridgeState.Running)
             {
                 ApplyExtendedContextSetting(); // also catch Apply between writing the launch overlay and reaching Running
+                ApplyModelRoleSettings();
                 OnRunning();
             }
             ObserveAdvisorContext();
@@ -1016,6 +1019,7 @@ namespace Pomp.Hosting
             _interactiveTerminal.Disconnect();
             _projectHooks?.SetSession(_workingDirectory, "");
             CancelEpoch();
+            ClearRestoredHistory();
             ClearMode();
             ClearCommands();
             _dispatcher.CancelAll();

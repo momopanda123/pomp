@@ -36,7 +36,14 @@ namespace Pomp.VisualStudio.ToolWindow
 
             EventHandler<CoreWebView2AcceleratorKeyPressedEventArgs> route = (sender, e) =>
             {
-                switch (OwnerOf(e.VirtualKey, CurrentModifiers()))
+                var modifiers = CurrentModifiers();
+                if (e.VirtualKey == 0xbb && (modifiers & ModifierKeys.Alt) != 0 &&
+                    SuppressFullShapeToggle(e.VirtualKey, modifiers, NativeMethods.FocusedKeyboardLayout(view.Handle)))
+                {
+                    e.Handled = true;
+                    return;
+                }
+                switch (OwnerOf(e.VirtualKey, modifiers))
                 {
                     case KeyOwner.WebView:
                     case KeyOwner.KeyboardLayout when IsImeScanCode(e.KeyEventLParam, NativeMethods.FocusedKeyboardLayout(view.Handle)):
@@ -108,6 +115,12 @@ namespace Pomp.VisualStudio.ToolWindow
             };
             return editing ? KeyOwner.WebView : KeyOwner.Wpf;
         }
+
+        // Alt+= (VK_OEM_PLUS) toggles Microsoft Korean IME full-width (전각) mode, turning spaces and ASCII into U+3000 / U+FF01..U+FF5E.
+        internal static bool SuppressFullShapeToggle(uint key, ModifierKeys modifiers, IntPtr layout) =>
+            key == 0xbb &&
+            (modifiers & (ModifierKeys.Alt | ModifierKeys.Control | ModifierKeys.Windows)) == ModifierKeys.Alt &&
+            NativeMethods.IsKorean(layout);
 
         internal static bool IsImeScanCode(int keyData, IntPtr layout)
         {

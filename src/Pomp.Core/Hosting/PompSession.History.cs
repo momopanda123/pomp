@@ -82,7 +82,8 @@ namespace Pomp.Hosting
             }));
         }
 
-        private async Task HandleRecentSessionsAsync(JObject args, Func<string, string, bool>? ownedElsewhere = null, string? expectedId = null)
+        private async Task HandleRecentSessionsAsync(JObject args, Func<string, string, bool>? ownedElsewhere = null, string? expectedId = null,
+            Func<string, string, string, CancellationToken, Task<bool>>? renameElsewhere = null)
         {
             var requestId = args.GetString("requestId"); var action = args.GetString("action") ?? "refresh"; var switched = false; var engineSettled = false; string? pageSession = null;
             string knownRoot; lock (_stateLock) knownRoot = _workingDirectory;
@@ -140,7 +141,7 @@ namespace Pomp.Hosting
                     token.Token.ThrowIfCancellationRequested();
                     if (!ApplyState(recoveredState, currentLocked: () => ReferenceEquals(connection, _epochConnection), confirmSession: true))
                         throw new OperationCanceledException(token.Token);
-                    _gate.ResetSession(); _ui.ClearTranscript();
+                    _gate.ResetSession(); ClearRestoredHistory(); _ui.ClearTranscript();
                     _ui.Post(UiMessageTypes.SessionNewResult, new SessionNewResultPayload { Status = "completed" });
                     try { await RestoreTranscriptAsync(connection, token.Token).ConfigureAwait(false); }
                     catch (Exception ex) when (!(ex is OperationCanceledException)) { _logger.Warn("Could not restore the reconciled session's transcript: " + ex.Message); }
@@ -206,30 +207,55 @@ namespace Pomp.Hosting
                         throw new OperationCanceledException(token.Token);
                     pageSession = currentState.GetString("sessionId");
                     lock (_stateLock) _recordedSession = "";
-                    switched = true; _gate.ResetSession(); EndAllTurns("aborted", null); _ui.ClearTranscript();
+                    switched = true; _gate.ResetSession(); EndAllTurns("aborted", null); ClearRestoredHistory(); _ui.ClearTranscript();
                     _ui.Post(UiMessageTypes.SessionNewResult, new SessionNewResultPayload { RequestId = requestId, Status = "completed" });
                     try { await RestoreTranscriptAsync(connection, token.Token).ConfigureAwait(false); }
                     catch (Exception ex) when (!(ex is OperationCanceledException)) { _logger.Warn("Could not restore the switched session's transcript: " + ex.Message); }
                 }
                 if (action == "delete")
                     await DeleteRecentSessionAsync(store, args, root, connection!, token.Token, ownedElsewhere).ConfigureAwait(false);
-                if (action == "rename" || action == "compact")
+                if (action == "rename")
                 {
-                    if (action == "rename" && args.GetString("sessionId") is string expectedSession && expectedSession != pageSession)
-                        throw new InvalidOperationException(PompLanguage.Pick("세션이 바뀌었어요.", "Session changed."));
-                    var command = action == "rename" ? new JObject { ["type"] = "set_session_name", ["name"] = name } : OmpCommands.Compact(instructions);
+                    if (args.GetString("id") is string selectedHandle && !string.IsNullOrEmpty(selectedHandle))
+                    {
+                        var selectedRoot = args.GetString("root") ?? "";
+                        var selectedSessionId = args.GetString("sessionId") ?? "";
+                        string? currentFile, currentId, currentName;
+                        lock (_stateLock) { currentFile = _sessionFile; currentId = _info.SessionId; currentName = _info.SessionName; }
+                        await _sessionReferences.Enqueue(() => Task.CompletedTask).ConfigureAwait(false);
+                        var target = await Task.Run(() => store.ResolveForRename(selectedRoot, selectedHandle, selectedSessionId, currentFile, currentId, currentName), token.Token).ConfigureAwait(false);
+                        token.Token.ThrowIfCancellationRequested();
+                        if (target.SessionId == pageSession || SameSessionPath(target.Path, currentFile))
+                            await RenameActiveConnectionAsync(connection!, name!, token.Token).ConfigureAwait(false);
+                        else if (renameElsewhere != null && await renameElsewhere(target.SessionId, target.Path, name!, token.Token).ConfigureAwait(false))
+                        {
+                            // Renamed via the live sibling tab's engine.
+                        }
+                        else
+                            await Task.Run(() => store.RenameOffline(target.Path, target.SessionId, name!), token.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        if (args.GetString("sessionId") is string expectedSession && expectedSession != pageSession)
+                            throw new InvalidOperationException(PompLanguage.Pick("세션이 바뀌었어요.", "Session changed."));
+                        await RenameActiveConnectionAsync(connection!, name!, token.Token).ConfigureAwait(false);
+                    }
+                }
+                if (action == "compact")
+                {
+                    var command = OmpCommands.Compact(instructions);
                     // omp sends no event for a compaction it was asked for (only automatic ones have auto_compaction_*): the chat hears it from here.
-                    if (action == "compact") PostNotice("info", PompLanguage.Pick("컨텍스트 압축 중", "Compacting context"));
-                    var response = await connection!.SendCommandAsync(command, action == "compact" ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(15), token.Token).ConfigureAwait(false);
+                    PostNotice("info", PompLanguage.Pick("컨텍스트 압축 중", "Compacting context"));
+                    var response = await connection!.SendCommandAsync(command, TimeSpan.FromMinutes(5), token.Token).ConfigureAwait(false);
                     if (!response.Success) throw new InvalidOperationException(response.Error ?? PompLanguage.Pick("현재 세션을 업데이트하지 못했어요.", "Could not update the current session."));
                     (long Streaming, long Mode) revision; lock (_stateLock) revision = SnapshotRevisionLocked;
                     var current = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), token.Token).ConfigureAwait(false);
                     if (!current.Success || current.Data is not JObject currentState) throw new InvalidOperationException(PompLanguage.Pick("현재 세션 상태를 새로고침하지 못했어요.", "Could not refresh the current session state."));
                     token.Token.ThrowIfCancellationRequested();
                     // The breakdown measured before the compaction is stale: ApplyState measures the conversation again.
-                    if (action == "compact") ForgetContextBreakdown();
+                    ForgetContextBreakdown();
                     ApplyState(currentState, revision, currentLocked: () => ReferenceEquals(connection, _epochConnection));
-                    if (action == "compact") PostNotice("info", CompactedNotice((response.Data as JObject)?.GetLong("tokensBefore"), currentState.GetObject("contextUsage")?.GetLong("tokens")));
+                    PostNotice("info", CompactedNotice((response.Data as JObject)?.GetLong("tokensBefore"), currentState.GetObject("contextUsage")?.GetLong("tokens")));
                 }
                 if (action == "switch" || action == "messages")
                 {
@@ -265,14 +291,49 @@ namespace Pomp.Hosting
                     if (!(ex is SessionDeletionException)) _logger.Warn("Conversation deletion failed: " + ex.GetType().Name + ": " + ex.Message + (ex.InnerException != null ? " (" + ex.InnerException.Message + ")" : ""));
                 }
                 else answer["error"] = (_sessionSwitchUncertain ? PompLanguage.Pick("세션 전환 결과가 확실하지 않아요. ", "Session switch outcome is uncertain. ") : "") + (switched ? PompLanguage.Pick("세션은 바뀌었지만 기록을 불러오지 못했어요: ", "Session changed, but history could not be loaded: ") : "") + ex.Message;
-                // The page shows no session-list error for a rename or /compact: the chat says what happened (for /compact like its start and end).
+                // The page shows no session-list error for header /rename or /compact: the chat says what happened (for /compact like its start and end).
                 if (action == "compact") PostNotice("warning", PompLanguage.Pick("컨텍스트를 압축하지 못했어요: ", "The context could not be compacted: ") + ex.Message);
-                if (action == "rename") PostNotice("warning", PompLanguage.Pick("대화 이름을 바꾸지 못했어요: ", "The conversation could not be renamed: ") + ex.Message);
+                if (action == "rename" && string.IsNullOrEmpty(args.GetString("id"))) PostNotice("warning", PompLanguage.Pick("대화 이름을 바꾸지 못했어요: ", "The conversation could not be renamed: ") + ex.Message);
                 if (action == "switch" && !switched) _ui.Post(UiMessageTypes.SessionNewResult, new SessionNewResultPayload { RequestId = requestId, Status = "failed", Message = ex.Message });
             }
             // File enumeration/parsing (and reference writes) must not hold the chat/Stop command queue hostage.
             PublishRecentSessionsAsync(store, answer, action == "preview" ? args.GetString("id") ?? "" : null).Forget(_logger, "session history listing");
         }
+
+        private async Task RenameActiveConnectionAsync(OmpConnection connection, string name, CancellationToken token)
+        {
+            var response = await connection.SendCommandAsync(new JObject { ["type"] = "set_session_name", ["name"] = name }, TimeSpan.FromSeconds(15), token).ConfigureAwait(false);
+            if (!response.Success) throw new InvalidOperationException(response.Error ?? PompLanguage.Pick("현재 세션을 업데이트하지 못했어요.", "Could not update the current session."));
+            (long Streaming, long Mode) revision; lock (_stateLock) revision = SnapshotRevisionLocked;
+            var current = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
+            if (!current.Success || current.Data is not JObject currentState) throw new InvalidOperationException(PompLanguage.Pick("현재 세션 상태를 새로고침하지 못했어요.", "Could not refresh the current session state."));
+            token.ThrowIfCancellationRequested();
+            ApplyState(currentState, revision, currentLocked: () => ReferenceEquals(connection, _epochConnection));
+            if (currentState.GetString("sessionFile") is string file && !string.IsNullOrEmpty(file))
+                RecentSessionStore.InvalidateCache(file);
+        }
+
+        internal Task RenameLiveConversationAsync(string expectedSessionId, string name, CancellationToken callerToken) =>
+            _commands.Enqueue(async () =>
+            {
+                OmpConnection? connection; CancellationToken epoch;
+                lock (_stateLock) { connection = _epochConnection; epoch = _epoch.Token; }
+                if (_recoveryStatus == "restoring") throw new InvalidOperationException(PompLanguage.Pick("대화를 복원하고 있어요.", "Conversation recovery is in progress."));
+                if (_recoveryStatus == "failed") throw new InvalidOperationException(PompLanguage.Pick("대화가 복원되지 않았어요.", "The conversation is not recovered."));
+                if (_sessionSwitchUncertain) throw new InvalidOperationException(PompLanguage.Pick("활성 세션이 아직 확실하지 않아요.", "The active session is still uncertain."));
+                if (connection == null || _bridge.State != BridgeState.Running) throw new InvalidOperationException(PompLanguage.Pick("해당 탭의 대화가 연결되어 있지 않아요.", "The conversation in that tab is not connected."));
+                using var token = CancellationTokenSource.CreateLinkedTokenSource(epoch, _disposeCts.Token, callerToken);
+                (long Streaming, long Mode) revision; lock (_stateLock) revision = SnapshotRevisionLocked;
+                var latest = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), token.Token).ConfigureAwait(false);
+                if (!latest.Success || latest.Data is not JObject latestState) throw new InvalidOperationException(PompLanguage.Pick("세션 상태를 확인할 수 없어요.", "Cannot establish the session state."));
+                token.Token.ThrowIfCancellationRequested();
+                if (!ApplyState(latestState, revision, currentLocked: () => ReferenceEquals(connection, _epochConnection)) && !ReferenceEquals(connection, _epochConnection))
+                    throw new OperationCanceledException(token.Token);
+                if (latestState.GetString("sessionId") != expectedSessionId)
+                    throw new InvalidOperationException(PompLanguage.Pick("선택한 대화가 바뀌었어요. 목록을 새로 고쳐 주세요.", "The selected conversation changed. Refresh the list."));
+                await RenameActiveConnectionAsync(connection, name, token.Token).ConfigureAwait(false);
+                await _sessionReferences.Enqueue(() => Task.CompletedTask).ConfigureAwait(false);
+            });
 
         /// <summary>The chat notice after a /compact: the context before and after when the engine reported both.</summary>
         private static string CompactedNotice(long? before, long? after) =>

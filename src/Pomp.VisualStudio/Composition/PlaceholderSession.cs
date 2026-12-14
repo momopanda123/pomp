@@ -174,6 +174,7 @@ namespace Pomp.VisualStudio.Composition
                 ComposerPredictions = settings.ComposerPredictions,
                 WordCompletion = settings.WordCompletion,
                 ShowTurnBenchmarks = settings.ShowTurnBenchmarks,
+                AutoExpandThinking = settings.AutoExpandThinking,
                 ShowRemainingQuota = settings.ShowRemainingQuota,
             }));
         }

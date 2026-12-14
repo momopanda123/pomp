@@ -14,15 +14,30 @@ const COMPLETE_TIMEOUT_RANGE = { min: 2000, max: 60000 } as const;
 const REASONING_HEADROOM = 1024;
 
 /**
- * The editor model (docs/architecture.md "편집기 모델"): `@chat` or nothing is the chat model, `@smol` omp's fast model (the
- * user's configured fast role, else omp's own priority list), anything else a model string omp resolves (`provider/id`).
+ * Model resolution for the helper model and omp model roles: `@chat` or nothing is the chat model,
+ * role aliases (`@smol`, `@slow`, `@task`, `@plan`, `@commit`, `@vision`) resolve through omp's live
+ * `modelRoles` (and fall back to the chat model when auto-resolved, or for `@vision` only if the chat
+ * model accepts images), and explicit `provider/id` selectors never fall back.
  */
+const CHAT_FALLBACK_ROLES = new Set(["@smol", "@slow", "@task", "@plan", "@commit"]);
+
+function modelSummary(model: any): { provider: string; id: string; name?: string } | null {
+  if (!model || typeof model.provider !== "string" || typeof model.id !== "string") return null;
+  return { provider: String(model.provider), id: String(model.id), ...(typeof model.name === "string" ? { name: model.name } : {}) };
+}
+
+function supportsImageInput(model: any): boolean {
+  return Array.isArray(model?.input) && model.input.includes("image");
+}
+
 function editorModel(ctx: any, spec: string | undefined): any {
   if (spec === undefined || spec === "" || spec === "@chat") return ctx.model;
   let model: any;
   try { model = ctx.models?.resolve(spec); } catch { model = undefined; }
-  // Automatic: without any fast model the chat model still serves the editor.
-  return model ?? (spec === "@smol" ? ctx.model : undefined);
+  if (model) return model;
+  if (CHAT_FALLBACK_ROLES.has(spec)) return ctx.model;
+  if (spec === "@vision") return supportsImageInput(ctx.model) ? ctx.model : undefined;
+  return undefined;
 }
 
 /** Direct model inference only: no agent tools, project hooks or file writes are executed by this command. */
@@ -36,7 +51,7 @@ export default function inlineAssistant(pi: ExtensionAPI): void {
   pi.registerCommand("pomp-inline", {
     description: "POMP editor assistance transport (invoked by the VS host)",
     handler: async (args, ctx) => {
-      let request: { id: string; mode: string; prefix: string; selection: string; suffix: string; instruction: string; language: string; model?: string; sessionId?: string; timeoutMs?: number };
+      let request: { id: string; mode: string; prefix: string; selection: string; suffix: string; instruction: string; language: string; model?: string; specs?: Record<string, string>; sessionId?: string; timeoutMs?: number };
       try {
         if (args.length > 100000) return;
         request = JSON.parse(Buffer.from(args.trim(), "base64").toString("utf8"));
@@ -52,7 +67,7 @@ export default function inlineAssistant(pi: ExtensionAPI): void {
           if (typeof request[key] !== "string" || request[key].length > 24000) return;
       } catch { return; }
       const dataText = (value: string): string => JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
-      const respond = (result: { text?: string; error?: string; model?: { provider: string; id: string; name?: string } }): void => ctx.ui.notify(
+      const respond = (result: { text?: string; error?: string; model?: { provider: string; id: string; name?: string }; models?: Record<string, { provider: string; id: string; name?: string } | null> }): void => ctx.ui.notify(
         "pomp-inline-result:" + Buffer.from(JSON.stringify({ id: request.id, ...result })).toString("base64"), "info");
       const currentSession = () => typeof request.sessionId === "string" && request.sessionId.length > 0 &&
         request.sessionId.length <= 128 && ctx.sessionManager.getSessionId() === request.sessionId;
@@ -60,11 +75,34 @@ export default function inlineAssistant(pi: ExtensionAPI): void {
         respond({ error: "conversation-changed" }); return;
       }
       if (request.model !== undefined && (typeof request.model !== "string" || request.model.length > 512)) { respond({ error: "invalid-model" }); return; }
+      // "resolve" only says which model(s) the current choices mean now (shown in POMP); it calls no model.
+      if (request.mode === "resolve") {
+        if (request.specs !== undefined) {
+          if (typeof request.specs !== "object" || request.specs === null || Array.isArray(request.specs)) {
+            respond({ error: "invalid-model" }); return;
+          }
+          const entries = Object.entries(request.specs);
+          if (entries.length > 16) { respond({ error: "invalid-model" }); return; }
+          const models: Record<string, { provider: string; id: string; name?: string } | null> = {};
+          for (const [key, value] of entries) {
+            if (key.length === 0 || key.length > 64 || typeof value !== "string" || value.length > 512) {
+              respond({ error: "invalid-model" }); return;
+            }
+            models[key] = modelSummary(editorModel(ctx, value.trim()));
+          }
+          const primary = request.model !== undefined ? modelSummary(editorModel(ctx, request.model.trim())) : (models.editor ?? null);
+          respond({ text: "", ...(primary ? { model: primary } : {}), models });
+          return;
+        }
+        const resolved = editorModel(ctx, request.model?.trim());
+        const summary = modelSummary(resolved);
+        if (!summary) { respond({ error: "model-unavailable" }); return; }
+        respond({ text: "", model: summary });
+        return;
+      }
       const model = editorModel(ctx, request.model?.trim());
-      if (!model) { respond({ error: "model-unavailable" }); return; }
-      const used = { provider: String(model.provider), id: String(model.id), ...(typeof model.name === "string" ? { name: model.name } : {}) };
-      // "resolve" only says which model the choice means now (shown in POMP); it calls no model.
-      if (request.mode === "resolve") { respond({ text: "", model: used }); return; }
+      const used = modelSummary(model);
+      if (!model || !used) { respond({ error: "model-unavailable" }); return; }
       pending?.controller.abort("superseded");
       const abort = new AbortController();
       pending = { controller: abort, completionId: request.mode === "complete" ? request.id : undefined, sessionId: request.sessionId };

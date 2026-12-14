@@ -56,6 +56,8 @@ export interface HostHelloPayload {
   wordCompletion?: boolean;
   /** Show completed-turn performance in chat; on unless disabled in the host's Chat options. */
   showTurnBenchmarks?: boolean;
+  /** Automatically expand newly mounted thinking blocks in chat (Tools > Options > Pomp > Chat). */
+  autoExpandThinking?: boolean;
   /** Account quota bars show remaining capacity when true. Older hosts show usage. */
   showRemainingQuota?: boolean;
   /** Applied approval mode; absent on an older host (= alwaysAsk). Changed with `permission/mode`. */
@@ -230,6 +232,21 @@ export interface SetupEditorModel {
   error?: string;
 }
 
+/** omp model roles configurable in POMP (written into the live omp overlay). */
+export const MODEL_ROLES = ['smol', 'slow', 'task', 'plan', 'commit', 'vision'] as const;
+export type ModelRoleKey = (typeof MODEL_ROLES)[number];
+export type ModelRoleChoice = 'auto' | 'model';
+
+export interface SetupModelRole {
+  choice: ModelRoleChoice;
+  model?: { provider: string; id: string };
+  effective?: SetupModel;
+  resolving?: boolean;
+  error?: string;
+}
+
+export type SetupModelRoles = Partial<Record<ModelRoleKey, SetupModelRole>>;
+
 export type UsageStatus = 'ok' | 'warning' | 'exhausted' | 'unknown';
 
 /** One rate limit of an account (a 5 hour window, a weekly cap, ...). */
@@ -299,6 +316,7 @@ export interface SetupStatePayload {
   modelsError?: string;
   currentModel?: { provider: string; id: string };
   editorModel?: SetupEditorModel;
+  modelRoles?: SetupModelRoles;
   /** Levels the current model offers (get_available_thinking_levels) and the session's level. */
   thinkingLevels?: string[];
   currentThinking?: string;
@@ -340,6 +358,8 @@ export type SetupCommand = { requestId: string } & (
   | { action: 'setModel'; provider: string; modelId: string }
   | { action: 'setEditorModel'; choice: 'auto' | 'chat' }
   | { action: 'setEditorModel'; choice: 'model'; provider: string; modelId: string }
+  | { action: 'setModelRole'; role: ModelRoleKey; choice: 'auto' }
+  | { action: 'setModelRole'; role: ModelRoleKey; choice: 'model'; provider: string; modelId: string }
   | { action: 'setThinking'; level: string }
 );
 
@@ -562,10 +582,14 @@ export interface SessionInfoPayload {
   mode?: SessionMode;
 }
 
+export type PersistentThinking = 'auto' | 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
 export interface SessionMode {
   mode: 'normal' | 'persistent' | 'ultra';
   persistentAvailable: boolean;
   persistentManaged?: boolean;
+  /** Absent for legacy selections: adaptive on native, chat effort on managed. */
+  persistentThinking?: PersistentThinking;
   ultraAvailable: boolean;
   /** POMP workers with the ordinary thinking level instead of a native effort override. */
   ultraManaged?: boolean;
@@ -687,7 +711,7 @@ export interface MessageTarget {
   retryEntryId?: string;
   canRetry?: boolean;
 }
-export type MessageAction = 'cancel' | 'retry' | 'fork';
+export type MessageAction = 'cancel' | 'rewind' | 'retry' | 'fork';
 
 /** A message the user steered into the running agent (`chat/steered`): shown as a user bubble inside the running turn. */
 export interface SteeredPayload {
@@ -980,7 +1004,7 @@ export type SessionHistoryCommand = { requestId: string } & (
   | { action: 'messages'; sessionId: string; cursor?: string }
   | { action: 'preview'; id: string }
   | { action: 'delete'; root: string; id: string; sessionId: string }
-  | { action: 'rename'; name: string }
+  | { action: 'rename'; name: string; root?: string; id?: string; sessionId?: string }
   | { action: 'compact'; instructions?: string }
 );
 
@@ -1472,7 +1496,7 @@ export interface HostToUi extends ConversationHostToUi, ToolsHostToUi {
   'chat/turnStarted': TurnStartedPayload;
   'chat/teamMessage': { id: string; teamId: string; from: string; to: string; text: string; fromRole?: string; toRole?: string; messageKind?: 'result'; timestamp?: number };
   'chat/messageTarget': MessageTarget;
-  'chat/messageActionResult': { requestId: string; ok: boolean; error?: string };
+  'chat/messageActionResult': { requestId: string; ok: boolean; error?: string; rewindText?: string };
   'chat/assistantStart': AssistantStartPayload;
   'chat/assistantDelta': AssistantDeltaPayload;
   'chat/assistantNarration': AssistantNarrationPayload;
@@ -1485,6 +1509,8 @@ export interface HostToUi extends ConversationHostToUi, ToolsHostToUi {
   'chat/advisorNotes': { notes: AdvisorNote[] };
   'chat/replayBegin': { truncated: boolean };
   'chat/replayEnd': Record<string, never>;
+  'chat/olderHistory': { sessionId?: string; cursor: number; remaining?: number };
+  'chat/olderLoaded': { requestId: string; sessionId?: string; ok: boolean; stale?: boolean; before?: number; nextCursor?: number; remaining?: number; frames?: unknown[] };
   'chat/steered': SteeredPayload;
   'chat/subagentAccepted': SubagentAcceptedPayload;
   'chat/relaySent': RelaySentPayload;
@@ -1602,7 +1628,7 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
   /** Host-chrome: a Visual Studio key the page does not use (F5, Ctrl+Shift+B); the VS host runs the command bound to it (never reaches the session). */
   'ui/vsKey': { chord: string };
   /** Native IME mode only, never the user's text. Scoped to the message field and its current WebView. */
-  'ui/composerIme': { action: 'sample' | 'hangul' | 'latin' | 'resume' };
+  'ui/composerIme': { action: 'sample' | 'hangul' | 'latin' | 'resume' | 'halfwidth' };
   /** Host-chrome: a short notice (a control action that failed, a draft warning) shown in the VS status bar, not inside the page. */
   'ui/status': { text: string; level: 'error' | 'warning' | 'info' };
   /** Resolve the files/image for one inline paste, addressed to its original draft and caret slot. */
@@ -1623,6 +1649,7 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
   'dialog/respond': { requestId: string; value?: string; confirmed?: boolean; cancelled?: boolean; data?: DialogFormData };
   'chat/messageAction': { requestId: string; action: MessageAction; sessionId: string; role: MessageTarget['role']; bubbleId: string; promptId?: string; entryId?: string }
     | { requestId: string; action: 'continue'; sessionId: string; promptId: string };
+  'chat/loadOlder': { requestId: string; sessionId: string; before: number };
   /** `requestId` comes back in `session/newResult`. */
   'session/new': { requestId: string };
   'session/recover': Record<string, never>;
@@ -1630,7 +1657,7 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
   'workspace/trust': { requestId: string; action: 'refresh' | 'trust' | 'open'; root?: string; fingerprint?: string; path?: string };
   /** Turn omp's fast mode on or off; `requestId` comes back in `session/fastResult`. */
   'session/fast': { requestId: string; enabled: boolean };
-  'session/mode': { requestId: string; mode: SessionMode['mode']; sessionId?: string; restoreMode?: 'normal' | 'ultra'; ultraWorker?: string; ultraThinking?: string; maxMinutes?: number };
+  'session/mode': { requestId: string; mode: SessionMode['mode']; sessionId?: string; restoreMode?: 'normal' | 'ultra'; ultraWorker?: string; ultraThinking?: string; maxMinutes?: number; persistentThinking?: PersistentThinking };
   'bridge/restart': Empty;
   'log/open': Empty;
   'settings/open': Empty;
@@ -1726,6 +1753,8 @@ const HOST_TYPES: Record<HostMessageType, true> = {
   'dictation/reply': true,
   'chat/replayBegin': true,
   'chat/replayEnd': true,
+  'chat/olderHistory': true,
+  'chat/olderLoaded': true,
   'chat/steered': true,
   'chat/subagentAccepted': true,
   'chat/relaySent': true,
@@ -1756,7 +1785,7 @@ export function hasHost(): boolean {
 }
 
 /** Turns a raw WebView2 message into a {@link HostMessage}, or null when it is malformed or of an unknown type. */
-function normalize(data: unknown): HostMessage | null {
+export function normalizeHostMessage(data: unknown): HostMessage | null {
   let value = data;
   if (typeof value === 'string') {
     try {
@@ -1782,7 +1811,7 @@ export function onMessage(handler: (message: HostMessage) => void): () => void {
   const webview = window.chrome?.webview;
   if (!webview) return () => {};
   const listener = (event: { data: unknown }): void => {
-    const message = normalize(event.data);
+    const message = normalizeHostMessage(event.data);
     if (message) handler(message);
   };
   webview.addEventListener('message', listener);

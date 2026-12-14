@@ -34,6 +34,7 @@ namespace Pomp.Hosting
             {
                 Mode = mode, PersistentAvailable = persistent, UltraAvailable = ultra,
                 PersistentManaged = persistent && data.GetBool("persistentManaged") == true,
+                PersistentThinking = mode == "persistent" ? data.GetString("persistentThinking") : null,
                 UltraManaged = ultra && data.GetBool("ultraManaged") == true,
                 UltraWorker = data.GetString("ultraWorker"),
                 UltraThinking = data.GetString("ultraThinking"),
@@ -127,6 +128,7 @@ namespace Pomp.Hosting
             {
                 var connection = _epochConnection;
                 if (string.IsNullOrWhiteSpace(request.RequestId) || request.Mode is not ("normal" or "persistent" or "ultra") ||
+                    (request.PersistentThinking is string level && (request.Mode != "persistent" || (level != "auto" && !ProviderSetup.IsExplicitThinkingLevel(level)))) ||
                     (request.UltraWorker != null && (request.Mode != "ultra" || request.UltraWorker.Length is 0 or > 512)) ||
                     (request.UltraThinking != null && (request.Mode != "ultra" || !ProviderSetup.IsExplicitThinkingLevel(request.UltraThinking))))
                     result.Error = PompLanguage.Pick("잘못된 추론 모드 요청이에요.", "Invalid reasoning mode request.");
@@ -153,13 +155,13 @@ namespace Pomp.Hosting
             _ui.Post(UiMessageTypes.SessionModeResult, result, UiDelivery.State);
         }
 
-        private async Task SetModeAsync(string mode, string? restoreMode, OmpConnection connection, long revision, CancellationToken epoch,
-            string? ultraWorker, string? ultraThinking, JToken? maxMinutes = null)
+        private async Task SetModeAsync(SessionModePayload request, OmpConnection connection, long revision, CancellationToken epoch)
         {
             // Read policy at dispatch, not when the user opened the editor or the command was queued.
+            var mode = request.Mode;
             var policy = ModePolicy;
             var minutes = policy.MaxMinutes;
-            if (maxMinutes != null)
+            if (request.MaxMinutes is JToken maxMinutes)
             {
                 if (mode != "persistent" || PositiveInteger(maxMinutes) is not long requested || requested > minutes)
                     throw new InvalidOperationException(PompLanguage.Pick($"시간 제한: 1~{minutes}분", $"Time limit: 1–{minutes} min"));
@@ -179,9 +181,10 @@ namespace Pomp.Hosting
                 ["type"] = "set_pomp_mode", ["mode"] = mode, ["maxMinutes"] = minutes,
                 ["tokenLimit"] = policy.TokenLimit, ["inherit"] = policy.Inherit,
             };
-            if (restoreMode != null) command["restoreMode"] = restoreMode;
-            if (ultraWorker != null) command["ultraWorker"] = ultraWorker;
-            if (ultraThinking != null) command["ultraThinking"] = ultraThinking;
+            if (request.RestoreMode != null) command["restoreMode"] = request.RestoreMode;
+            if (request.PersistentThinking != null) command["persistentThinking"] = request.PersistentThinking;
+            if (request.UltraWorker != null) command["ultraWorker"] = request.UltraWorker;
+            if (request.UltraThinking != null) command["ultraThinking"] = request.UltraThinking;
             var response = await connection.SendCommandAsync(command, TimeSpan.FromSeconds(10), epoch).ConfigureAwait(false);
             if (!response.Success)
                 throw new InvalidOperationException(string.IsNullOrWhiteSpace(response.Error)
@@ -193,13 +196,13 @@ namespace Pomp.Hosting
                     _info.SessionId != original.SessionId || _info.Model?.Provider != original.Model?.Provider || _info.Model?.Id != original.Model?.Id)
                     throw new InvalidOperationException(ModeChangedMessage);
                 var confirmed = ReadModeLocked(response.Data as JObject, minutes);
-                if (confirmed?.Mode != mode ||
-                    (mode == "ultra" && (confirmed.UltraWorker != ultraWorker || confirmed.UltraThinking != ultraThinking)) ||
-                    (revision != _modeRevision && (_info.Mode?.Mode != mode || _info.Mode.UltraWorker != confirmed.UltraWorker ||
-                        _info.Mode.UltraThinking != confirmed.UltraThinking)))
+                if (confirmed?.Mode != mode || confirmed.PersistentThinking != request.PersistentThinking ||
+                    (mode == "ultra" && (confirmed.UltraWorker != request.UltraWorker || confirmed.UltraThinking != request.UltraThinking)) ||
+                    (revision != _modeRevision && (_info.Mode?.Mode != mode || _info.Mode.PersistentThinking != confirmed.PersistentThinking ||
+                        _info.Mode.UltraWorker != confirmed.UltraWorker || _info.Mode.UltraThinking != confirmed.UltraThinking)))
                     throw new InvalidOperationException(PompLanguage.Pick("요청한 모드를 확인하지 못했어요.", "The engine did not confirm the requested mode."));
                 updated = revision == _modeRevision ? SetModeLocked(confirmed) : _info;
-                _oneShotRestore = restoreMode;
+                _oneShotRestore = request.RestoreMode;
             }
             PostSessionInfo(updated);
         }
@@ -210,8 +213,7 @@ namespace Pomp.Hosting
             {
                 if (_goalRunner?.IsExecuting == true) throw new InvalidOperationException(ModeBusyMessage);
                 lock (_stateLock) if (ModeBusyLocked()) throw new InvalidOperationException(ModeBusyMessage);
-                await SetModeAsync(request.Mode, request.RestoreMode, connection, revision, epoch,
-                    request.UltraWorker, request.UltraThinking, request.MaxMinutes).ConfigureAwait(false);
+                await SetModeAsync(request, connection, revision, epoch).ConfigureAwait(false);
                 result.Ok = true;
             }
             catch (OperationCanceledException) when (epoch.IsCancellationRequested) { result.Error = ModeChangedMessage; }
@@ -260,18 +262,16 @@ namespace Pomp.Hosting
             OmpConnection? connection;
             CancellationToken epoch;
             long revision;
-            string? previous, worker, thinking;
+            SessionModePayload restore;
             lock (_stateLock)
             {
-                previous = _oneShotRestore;
-                worker = _info.Mode?.UltraWorker;
-                thinking = _info.Mode?.UltraThinking;
                 connection = _epochConnection;
                 epoch = _epoch.Token;
                 revision = _modeRevision;
-                if (previous == null || connection == null || epoch.IsCancellationRequested || _info.Mode?.Mode != "persistent") return;
+                if (_oneShotRestore == null || connection == null || epoch.IsCancellationRequested || _info.Mode?.Mode != "persistent") return;
+                restore = new SessionModePayload { Mode = _oneShotRestore, UltraWorker = _info.Mode.UltraWorker, UltraThinking = _info.Mode.UltraThinking };
             }
-            try { await SetModeAsync(previous, null, connection, revision, epoch, worker, thinking).ConfigureAwait(false); }
+            try { await SetModeAsync(restore, connection, revision, epoch).ConfigureAwait(false); }
             catch (OperationCanceledException) when (epoch.IsCancellationRequested) { }
             catch (Exception ex) { PostNotice("error", PompLanguage.Pick("이전 모드를 복원하지 못했어요: ", "Could not restore the previous mode: ") + ex.Message); }
             RequestInfoRefresh();

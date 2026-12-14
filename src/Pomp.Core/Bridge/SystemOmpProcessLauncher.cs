@@ -141,12 +141,8 @@ namespace Pomp.Bridge
         {
             if (WindowsCommandLine.IsBatchFile(options.ExecutablePath))
             {
-                fileName = Environment.GetEnvironmentVariable("ComSpec");
-                if (string.IsNullOrWhiteSpace(fileName))
-                {
-                    fileName = "cmd.exe";
-                }
-
+                var comSpec = Environment.GetEnvironmentVariable("ComSpec");
+                fileName = string.IsNullOrWhiteSpace(comSpec) ? "cmd.exe" : comSpec;
                 arguments = WindowsCommandLine.BuildCmdArguments(options.ExecutablePath, options.Arguments);
                 return;
             }
@@ -328,7 +324,7 @@ namespace Pomp.Bridge
                 }
             }
 
-            private void OnProcessExited(object sender, EventArgs e)
+            private void OnProcessExited(object? sender, EventArgs e)
             {
                 try
                 {

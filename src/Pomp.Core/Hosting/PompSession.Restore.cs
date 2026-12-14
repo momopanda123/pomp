@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -9,6 +10,7 @@ using Pomp.Bridge;
 using Pomp.Diagnostics;
 using Pomp.Features;
 using Pomp.Internal;
+using Pomp.Json;
 using Pomp.Protocol;
 using Pomp.Ui;
 
@@ -16,13 +18,39 @@ namespace Pomp.Hosting
 {
     public sealed partial class PompSession
     {
-        /// <summary>Most messages put back into the chat after a session switch (the newest ones).</summary>
+        /// <summary>Initial items shown immediately when restoring a long conversation; older items load on demand when scrolling up.</summary>
         internal const int RestoredMessageLimit = 120;
 
+        /// <summary>Conversations up to this many items restore completely in one shot without lazy paging.</summary>
+        internal const int ImmediateRestoreThreshold = 160;
+
+        /// <summary>Older items loaded per scroll-up batch.</summary>
+        internal const int OlderHistoryPageSize = 80;
+
+        private const int TurnAlignmentLookback = 40;
+        private const long OlderPageByteBudget = 512 * 1024;
+        private const int TeamExchangeRestoreLimit = 2000;
         private const int RestoredTextLimit = 20000;
+
+        private OmpConnection? _restoredHistoryConnection;
+        private string? _restoredHistorySession;
+        private List<RestoredDisplayItem>? _restoredHistory;
+
+        private void ClearRestoredHistoryLocked()
+        {
+            _restoredHistoryConnection = null;
+            _restoredHistorySession = null;
+            _restoredHistory = null;
+        }
+
+        private void ClearRestoredHistory()
+        {
+            lock (_stateLock) ClearRestoredHistoryLocked();
+        }
 
         /// <summary>
         /// Rebuild chat from the active branch without executing tools or resubmitting prompts.
+        /// Long conversations show the most recent turns immediately and keep all earlier turns available on scroll-up.
         /// </summary>
         private async Task RestoreTranscriptAsync(OmpConnection connection, CancellationToken token, ChatMessageBranch? branch = null)
         {
@@ -51,6 +79,7 @@ namespace Pomp.Hosting
             }
             catch (Exception ex) when (ex is InvalidOperationException || ex is TimeoutException)
             {
+                _logger.Warn("Could not read the conversation branch for transcript restore; falling back to get_messages: " + ex.Message);
                 // An older/limited engine can still show its transcript. Do not invent action targets for it.
                 var response = await connection.SendCommandAsync(new JObject { ["type"] = "get_messages" }, TimeSpan.FromSeconds(20), token).ConfigureAwait(false);
                 if (!response.Success || !(response.Data?["messages"] is JArray all))
@@ -60,13 +89,11 @@ namespace Pomp.Hosting
             CheckCurrent();
 
             var turn = new RestoredTurn();
-            var shown = new Queue<(RestoredTurn Turn, string Role, string Text, ChatEditorContext? EditorContext, ChatAdvisorNotesPayload? Notes, object? Card, List<ChatAttachment>? RequestFiles, JObject? Message)>(RestoredMessageLimit);
-            var skipped = 0;
+            var rawItems = new List<(RestoredTurn Turn, string Role, string Text, ChatEditorContext? EditorContext, ChatAdvisorNotesPayload? Notes, object? Card, List<ChatAttachment>? RequestFiles, JObject? Message)>();
             void Show(string role, string text = "", ChatEditorContext? editorContext = null, ChatAdvisorNotesPayload? notes = null,
                 object? card = null, List<ChatAttachment>? requestFiles = null, JObject? message = null)
             {
-                if (shown.Count == RestoredMessageLimit) { shown.Dequeue(); skipped++; }
-                shown.Enqueue((turn, role, text, editorContext, notes, card, requestFiles, message));
+                rawItems.Add((turn, role, text, editorContext, notes, card, requestFiles, message));
             }
             var pendingTools = new Dictionary<string, RestoredTool>(StringComparer.Ordinal);
             void AddTool(string? callId, string? name, JObject? args, JObject? result = null)
@@ -89,7 +116,7 @@ namespace Pomp.Hosting
             Queue<ChatTeamMessagePayload>? exchanges = null;
             if (sessionId != null && teamId != null)
             {
-                try { exchanges = TeamMessageJournal.Read(root, sessionId, teamId, RestoredMessageLimit); }
+                try { exchanges = TeamMessageJournal.Read(root, sessionId, teamId, TeamExchangeRestoreLimit); }
                 catch (Exception ex) when (ex is System.IO.IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException)
                 { _logger.Warn("Could not restore the team exchange: " + ex.Message); }
             }
@@ -187,109 +214,69 @@ namespace Pomp.Hosting
             }
             ShowExchangesBefore(null);
 
-            if (shown.Count == 0)
+            var allItems = MaterializeRestoredItems(rawItems, branch, root, sessionId, relayResults);
+            if (allItems.Count == 0)
             {
                 CheckCurrent();
+                ClearRestoredHistory();
                 PostUnsavedRelay(sessionId, relaySent, relayResults.Keys);
                 return;
             }
 
             CheckCurrent();
-            PostNotice("info", skipped > 0
-                ? SetupText.Get("이전 대화의 최근 항목 " + RestoredMessageLimit + "개를 다시 표시했어요.", "Showing the last " + RestoredMessageLimit + " items of this conversation.")
-                : SetupText.Get("이전 대화 내용을 다시 표시했어요.", "Showing this conversation again."));
 
-            string? openPrompt = null;
-            RestoredTurn? openTurn = null;
-            var index = 0;
-            foreach (var (itemTurn, role, text, editorContext, notes, card, requestFiles, message) in shown)
+            var initialTarget = allItems.Count <= ImmediateRestoreThreshold
+                ? 0
+                : AlignToTurnStart(allItems, allItems.Count - RestoredMessageLimit, TurnAlignmentLookback);
+            var startIndex = FitInitialSliceBudget(allItems, initialTarget);
+
+            lock (_stateLock)
+            {
+                if (!ReferenceEquals(connection, _epochConnection) || root != _workingDirectory || sessionId != _info.SessionId)
+                    throw new OperationCanceledException(token);
+                if (sessionId != null)
+                {
+                    // Bind every restored bubble's entryId now so Fork/Retry works immediately on both initial and scroll-loaded older items.
+                    foreach (var item in allItems)
+                        if (item.EntryId != null && (item.Role == "user" || item.Role == "assistant"))
+                            RegisterStoredBubbleTargetLocked(connection, sessionId, item.Role, item.Id, item.EntryId);
+                }
+                if (startIndex > 0 && sessionId != null)
+                {
+                    _restoredHistoryConnection = connection;
+                    _restoredHistorySession = sessionId;
+                    _restoredHistory = allItems;
+                }
+                else
+                {
+                    ClearRestoredHistoryLocked();
+                }
+            }
+
+            EmitRestoredSlice(allItems, startIndex, allItems.Count, sessionId, (type, payload, teamCheck) =>
             {
                 CheckCurrent();
-                index++;
-                if (notes != null)
+                if (teamCheck != null)
                 {
-                    _ui.Post(UiMessageTypes.ChatAdvisorNotes, notes);
-                    continue;
-                }
-
-                if (card is ChatTeamMessagePayload exchange)
-                {
-                    _ui.Post(UiMessageTypes.ChatTeamMessage, exchange, UiDelivery.Transcript, () =>
+                    _ui.Post(type, payload, UiDelivery.Transcript, () =>
                     {
                         lock (_stateLock) return !token.IsCancellationRequested && ReferenceEquals(connection, _epochConnection)
                             && root == _workingDirectory && sessionId == _info.SessionId && _partnerSession == sessionId
-                            && _partner.Kind == "team" && _partner.Id == exchange.TeamId;
+                            && _partner.Kind == "team" && _partner.Id == teamCheck;
                     });
-                    continue;
                 }
-
-                if (card is ChatRelaySentPayload sent)
+                else
                 {
-                    // Ended: the kept outcome. Still on its way in this window: where it stands now. Else its outcome was never recorded.
-                    if (relayResults.TryGetValue(sent.RelayId, out var ended)) { sent.Status = ended.Status; sent.SessionId = ended.SessionId; }
-                    else ApplyLiveRelayState(root, sessionId, sent);
-                    _ui.Post(UiMessageTypes.ChatRelaySent, sent);
-                    continue;
+                    _ui.Post(type, payload);
                 }
+            });
 
-                if (card is ChatRelayResultPayload outcome)
-                {
-                    _ui.Post(UiMessageTypes.ChatRelayResult, outcome);
-                    continue;
-                }
-
-                var row = branch == null ? null : message?.Parent?.Parent as JObject;
-                var entry = row.GetString("id");
-                var id = "restored-" + (entry ?? index.ToString(CultureInfo.InvariantCulture));
-                if (role == "user")
-                {
-                    if (openPrompt != null)
-                    {
-                        _ui.Post(UiMessageTypes.ChatTurnEnd, new ChatTurnEndPayload { PromptId = openPrompt, Status = openTurn?.Status ?? "completed" });
-                    }
-
-                    openPrompt = id;
-                    openTurn = itemTurn;
-                    _ui.Post(UiMessageTypes.ChatTurnStarted, new ChatTurnStartedPayload { PromptId = id, Text = text, EditorContext = editorContext, RequestFiles = requestFiles,
-                        Attachments = PromptDisplay.ReferenceAttachments(ChatMessageBranch.RequestText(message)), Timestamp = MessageTimestamp(message) });
-                    if (row != null) PostStoredMessageTarget(connection, sessionId, role, id, row, branch!);
-                    continue;
-                }
-
-                if (openPrompt == null)
-                {
-                    // An answer before any question (a trimmed history): give it a turn of its own.
-                    openPrompt = id + "-turn";
-                    openTurn = itemTurn;
-                    _ui.Post(UiMessageTypes.ChatTurnStarted, new ChatTurnStartedPayload { PromptId = openPrompt, Timestamp = null });
-                }
-
-                if (card is RestoredTool tool)
-                {
-                    // Unpaired starts are intentionally left open: the turn end marks them interrupted, not successful.
-                    _ui.Post(UiMessageTypes.ChatToolStart, new ChatToolStartPayload { ToolCallId = tool.Id, ToolName = tool.Name,
-                        Args = tool.Args == null ? null : JsonExtensions.Compact(tool.Args, ToolArgumentStringChars), IsHostTool = _registry.TryGet(tool.Name, out _) });
-                    if (tool.Result != null)
-                    {
-                        var output = JsonExtensions.ExtractText(tool.Result);
-                        _ui.Post(UiMessageTypes.ChatToolEnd, new ChatToolEndPayload { ToolCallId = tool.Id, ToolName = tool.Name,
-                            IsError = tool.Result.GetBool("isError") == true, ResultText = output.Length == 0 ? null : TextUtil.Truncate(output, ToolResultDisplayChars) });
-                    }
-                    continue;
-                }
-
-                var reason = message.GetString("stopReason");
-                if (text.Length == 0 && reason != "error") continue; // Tool-only steps and empty abort markers need no blank answer bubble.
-                _ui.Post(UiMessageTypes.ChatAssistantStart, new ChatAssistantStartPayload { MessageId = id, Timestamp = MessageTimestamp(message) });
-                _ui.Post(UiMessageTypes.ChatAssistantDelta, new ChatAssistantDeltaPayload { MessageId = id, Kind = "text", Delta = text });
-                _ui.Post(UiMessageTypes.ChatAssistantEnd, AssistantEndPayload(id, message));
-                if (row != null) PostStoredMessageTarget(connection, sessionId, role, id, row, branch!);
-            }
-
-            if (openPrompt != null)
+            if (startIndex > 0 && sessionId != null)
             {
                 CheckCurrent();
-                _ui.Post(UiMessageTypes.ChatTurnEnd, new ChatTurnEndPayload { PromptId = openPrompt, Status = openTurn?.Status ?? "aborted" });
+                // Announce older history after the initial slice has been posted so a live page has already
+                // populated its viewport and scrolled to the bottom before scroll-up loading becomes eligible.
+                _ui.Post(UiMessageTypes.ChatOlderHistory, new { sessionId, cursor = startIndex, remaining = startIndex });
             }
 
             CheckCurrent();
@@ -297,9 +284,361 @@ namespace Pomp.Hosting
             PublishRestoredRelayStates();
         }
 
+        private List<RestoredDisplayItem> MaterializeRestoredItems(
+            List<(RestoredTurn Turn, string Role, string Text, ChatEditorContext? EditorContext, ChatAdvisorNotesPayload? Notes, object? Card, List<ChatAttachment>? RequestFiles, JObject? Message)> rawItems,
+            ChatMessageBranch? branch,
+            string root,
+            string? sessionId,
+            Dictionary<string, ChatRelayResultPayload> relayResults)
+        {
+            var items = new List<RestoredDisplayItem>(rawItems.Count);
+            var index = 0;
+            foreach (var (itemTurn, role, text, editorContext, notes, card, requestFiles, message) in rawItems)
+            {
+                index++;
+                if (notes != null)
+                {
+                    items.Add(new RestoredDisplayItem { Turn = itemTurn, Role = "advisor", Notes = notes });
+                    continue;
+                }
+                if (card is ChatTeamMessagePayload exchange)
+                {
+                    items.Add(new RestoredDisplayItem { Turn = itemTurn, Role = "team", TeamMessage = exchange });
+                    continue;
+                }
+                if (card is ChatRelaySentPayload sent)
+                {
+                    if (relayResults.TryGetValue(sent.RelayId, out var ended)) { sent.Status = ended.Status; sent.SessionId = ended.SessionId; }
+                    else ApplyLiveRelayState(root, sessionId, sent);
+                    items.Add(new RestoredDisplayItem { Turn = itemTurn, Role = "relaySent", RelaySent = sent });
+                    continue;
+                }
+                if (card is ChatRelayResultPayload outcome)
+                {
+                    items.Add(new RestoredDisplayItem { Turn = itemTurn, Role = "relayResult", RelayResult = outcome });
+                    continue;
+                }
+                if (card is RestoredTool tool)
+                {
+                    var toolStart = new ChatToolStartPayload
+                    {
+                        ToolCallId = tool.Id,
+                        ToolName = tool.Name,
+                        Args = tool.Args == null ? null : JsonExtensions.Compact(tool.Args, ToolArgumentStringChars),
+                        IsHostTool = _registry.TryGet(tool.Name, out _),
+                    };
+                    ChatToolEndPayload? toolEnd = null;
+                    if (tool.Result != null)
+                    {
+                        var output = JsonExtensions.ExtractText(tool.Result);
+                        toolEnd = new ChatToolEndPayload
+                        {
+                            ToolCallId = tool.Id,
+                            ToolName = tool.Name,
+                            IsError = tool.Result.GetBool("isError") == true,
+                            ResultText = output.Length == 0 ? null : TextUtil.Truncate(output, ToolResultDisplayChars),
+                        };
+                    }
+                    items.Add(new RestoredDisplayItem
+                    {
+                        Turn = itemTurn,
+                        Role = "tool",
+                        Id = "restored-tool-" + index.ToString(CultureInfo.InvariantCulture),
+                        ToolStart = toolStart,
+                        ToolEnd = toolEnd,
+                    });
+                    continue;
+                }
+
+                var row = branch == null ? null : message?.Parent?.Parent as JObject;
+                var entry = row.GetString("id");
+                var id = "restored-" + (entry ?? index.ToString(CultureInfo.InvariantCulture));
+                var request = entry != null && branch != null ? branch.RequestFor(entry) : null;
+                var retryEntryId = request?.GetString("id");
+                var canRetry = ChatMessageBranch.CanRetry(request);
+
+                if (role == "user")
+                {
+                    items.Add(new RestoredDisplayItem
+                    {
+                        Turn = itemTurn,
+                        Role = "user",
+                        Id = id,
+                        Text = text,
+                        Timestamp = MessageTimestamp(message),
+                        EditorContext = editorContext,
+                        RequestFiles = requestFiles,
+                        Attachments = PromptDisplay.ReferenceAttachments(ChatMessageBranch.RequestText(message)),
+                        EntryId = entry,
+                        RetryEntryId = retryEntryId,
+                        CanRetry = canRetry,
+                    });
+                    continue;
+                }
+
+                var reason = message.GetString("stopReason");
+                if (text.Length == 0 && reason != "error") continue; // Tool-only steps and empty abort markers need no blank answer bubble.
+                items.Add(new RestoredDisplayItem
+                {
+                    Turn = itemTurn,
+                    Role = "assistant",
+                    Id = id,
+                    Text = text,
+                    Timestamp = MessageTimestamp(message),
+                    AssistantEnd = AssistantEndPayload(id, message),
+                    EntryId = entry,
+                    RetryEntryId = retryEntryId,
+                    CanRetry = canRetry,
+                });
+            }
+
+            // Track which item is the final turn-scoped item of each turn so paging mid-turn never emits a bogus aborted banner.
+            for (var i = 0; i < items.Count; i++)
+            {
+                var role = items[i].Role;
+                if (role == "user" || role == "assistant" || role == "tool")
+                    items[i].Turn.LastItemIndex = i;
+            }
+            for (var i = 0; i < items.Count; i++)
+            {
+                if (items[i].Turn.LastItemIndex == i)
+                    items[i].EndsTurn = true;
+            }
+            return items;
+        }
+
+        private static int AlignToTurnStart(List<RestoredDisplayItem> items, int index, int maxLookback)
+        {
+            if (index <= 0) return 0;
+            var floor = Math.Max(0, index - maxLookback);
+            for (var i = index; i >= floor; i--)
+                if (items[i].Role == "user") return i;
+            return index;
+        }
+
+        private const long InitialRestoreByteBudget = 1536 * 1024;
+
+        private static int FitInitialSliceBudget(List<RestoredDisplayItem> items, int startIndex)
+        {
+            long bytes = 0;
+            var floor = items.Count;
+            for (var i = items.Count - 1; i >= startIndex; i--)
+            {
+                var itemBytes = EstimateDisplayItemBytes(items[i]);
+                if (floor < items.Count && bytes + itemBytes > InitialRestoreByteBudget) break;
+                bytes += itemBytes;
+                floor = i;
+            }
+            return Math.Max(startIndex, floor);
+        }
+
+        private static long EstimateDisplayItemBytes(RestoredDisplayItem item)
+        {
+            long bytes = 512 + item.Text.Length * 2L;
+            if (item.ToolStart?.Args != null) bytes += item.ToolStart.Args.ToString(Newtonsoft.Json.Formatting.None).Length;
+            if (item.ToolEnd?.ResultText != null) bytes += item.ToolEnd.ResultText.Length * 2L;
+            if (item.TeamMessage?.Text != null) bytes += item.TeamMessage.Text.Length * 2L;
+            if (item.RelaySent?.Text != null) bytes += item.RelaySent.Text.Length * 2L;
+            if (item.RelayResult?.Text != null) bytes += item.RelayResult.Text.Length * 2L;
+            if (item.Notes != null)
+                foreach (var note in item.Notes.Notes) bytes += 128 + note.Note.Length * 2L;
+            return bytes;
+        }
+
+        private static void EmitRestoredSlice(
+            List<RestoredDisplayItem> items,
+            int from,
+            int to,
+            string? sessionId,
+            Action<string, object, string?> emit)
+        {
+            string? openPrompt = null;
+            RestoredTurn? openTurn = null;
+            var openTurnEnded = false;
+            for (var i = from; i < to; i++)
+            {
+                var item = items[i];
+                if (item.Role == "advisor" && item.Notes != null)
+                {
+                    emit(UiMessageTypes.ChatAdvisorNotes, item.Notes, null);
+                    continue;
+                }
+                if (item.Role == "team" && item.TeamMessage != null)
+                {
+                    emit(UiMessageTypes.ChatTeamMessage, item.TeamMessage, item.TeamMessage.TeamId);
+                    continue;
+                }
+                if (item.Role == "relaySent" && item.RelaySent != null)
+                {
+                    emit(UiMessageTypes.ChatRelaySent, item.RelaySent, null);
+                    continue;
+                }
+                if (item.Role == "relayResult" && item.RelayResult != null)
+                {
+                    emit(UiMessageTypes.ChatRelayResult, item.RelayResult, null);
+                    continue;
+                }
+                if (item.Role == "user")
+                {
+                    if (openPrompt != null)
+                    {
+                        emit(UiMessageTypes.ChatTurnEnd, new ChatTurnEndPayload { PromptId = openPrompt, Status = openTurn?.Status ?? "completed" }, null);
+                    }
+                    openPrompt = item.Id;
+                    openTurn = item.Turn;
+                    openTurnEnded = item.EndsTurn;
+                    emit(UiMessageTypes.ChatTurnStarted, new ChatTurnStartedPayload
+                    {
+                        PromptId = item.Id,
+                        Text = item.Text,
+                        EditorContext = item.EditorContext,
+                        RequestFiles = item.RequestFiles,
+                        Attachments = item.Attachments,
+                        Timestamp = item.Timestamp,
+                    }, null);
+                    if (item.EntryId != null && sessionId != null)
+                        emit(UiMessageTypes.ChatMessageTarget, BuildStoredMessageTargetPayload(sessionId, "user", item.Id, item.EntryId, item.RetryEntryId, item.CanRetry), null);
+                    continue;
+                }
+
+                if (openPrompt == null)
+                {
+                    // An answer or tool before its user message (the start of a paged slice): give it a synthetic turn opener.
+                    openPrompt = item.Id + "-turn";
+                    openTurn = item.Turn;
+                    emit(UiMessageTypes.ChatTurnStarted, new ChatTurnStartedPayload { PromptId = openPrompt, Timestamp = null }, null);
+                }
+                openTurnEnded = item.EndsTurn;
+
+                if (item.Role == "tool" && item.ToolStart != null)
+                {
+                    emit(UiMessageTypes.ChatToolStart, item.ToolStart, null);
+                    if (item.ToolEnd != null) emit(UiMessageTypes.ChatToolEnd, item.ToolEnd, null);
+                    continue;
+                }
+
+                if (item.Role == "assistant" && item.AssistantEnd != null)
+                {
+                    emit(UiMessageTypes.ChatAssistantStart, new ChatAssistantStartPayload { MessageId = item.Id, Timestamp = item.Timestamp }, null);
+                    emit(UiMessageTypes.ChatAssistantDelta, new ChatAssistantDeltaPayload { MessageId = item.Id, Kind = "text", Delta = item.Text }, null);
+                    emit(UiMessageTypes.ChatAssistantEnd, item.AssistantEnd, null);
+                    if (item.EntryId != null && sessionId != null)
+                        emit(UiMessageTypes.ChatMessageTarget, BuildStoredMessageTargetPayload(sessionId, "assistant", item.Id, item.EntryId, item.RetryEntryId, item.CanRetry), null);
+                }
+            }
+
+            if (openPrompt != null)
+            {
+                var status = !openTurnEnded
+                    ? "completed"
+                    : to == items.Count
+                        ? openTurn?.Status ?? "aborted"
+                        : openTurn?.Status ?? "completed";
+                emit(UiMessageTypes.ChatTurnEnd, new ChatTurnEndPayload { PromptId = openPrompt, Status = status }, null);
+            }
+        }
+
+        /// <summary>Serves the next older page of restored history when the user scrolls near the top of the transcript.</summary>
+        private void HandleLoadOlderHistory(JObject args)
+        {
+            var requestId = args.GetString("requestId") ?? string.Empty;
+            var sessionId = args.GetString("sessionId");
+            var beforeToken = args["before"];
+            var before = beforeToken?.Type == JTokenType.Integer ? (int)Math.Min(int.MaxValue, Math.Max(0, (long)beforeToken)) : -1;
+
+            List<RestoredDisplayItem>? history;
+            string? partnerTeam = null;
+            lock (_stateLock)
+            {
+                if (string.IsNullOrEmpty(sessionId) || sessionId != _info.SessionId || _epochConnection == null
+                    || !ReferenceEquals(_restoredHistoryConnection, _epochConnection) || _restoredHistorySession != sessionId || _restoredHistory == null)
+                {
+                    history = null;
+                }
+                else
+                {
+                    history = _restoredHistory;
+                    if (_partner.Kind == "team" && _partnerSession == sessionId) partnerTeam = _partner.Id;
+                }
+            }
+
+            if (history == null || before < 0)
+            {
+                _ui.Post(UiMessageTypes.ChatOlderLoaded, new { requestId, sessionId, ok = false, stale = true }, UiDelivery.State);
+                return;
+            }
+
+            var end = Math.Min(before, history.Count);
+            if (end <= 0)
+            {
+                _ui.Post(UiMessageTypes.ChatOlderLoaded, new { requestId, sessionId, ok = true, before = 0, nextCursor = 0, remaining = 0, frames = new JArray() }, UiDelivery.State);
+                return;
+            }
+
+            var start = AlignToTurnStart(history, Math.Max(0, end - OlderHistoryPageSize), TurnAlignmentLookback);
+            JArray frames;
+            while (true)
+            {
+                frames = new JArray();
+                long bytes = 0;
+                EmitRestoredSlice(history, start, end, sessionId, (type, payload, teamCheck) =>
+                {
+                    if (teamCheck != null && teamCheck != partnerTeam) return;
+                    var frame = new JObject
+                    {
+                        ["type"] = type,
+                        ["payload"] = payload as JObject ?? PompJson.ToJObject(payload),
+                    };
+                    bytes += Encoding.UTF8.GetByteCount(frame.ToString(Newtonsoft.Json.Formatting.None)) + 1;
+                    frames.Add(frame);
+                });
+                if (bytes <= OlderPageByteBudget || end - start <= 1) break;
+                // Trim from the front while keeping at least one item so a single message never overflows the UI hub budget.
+                start = Math.Min(end - 1, start + Math.Max(1, (end - start) / 2));
+            }
+
+            _ui.Post(UiMessageTypes.ChatOlderLoaded, new
+            {
+                requestId,
+                sessionId,
+                ok = true,
+                before = end,
+                nextCursor = start,
+                remaining = start,
+                frames,
+            }, UiDelivery.State);
+        }
+
         // Track the native outcome before trimming or merging tool records. An unanswered tail is interrupted;
         // an intervening user steer without a terminal assistant record isn't evidence of a stop.
-        private sealed class RestoredTurn { public string? Status; }
+        private sealed class RestoredTurn
+        {
+            public string? Status;
+            public int LastItemIndex = -1;
+        }
+
+        private sealed class RestoredDisplayItem
+        {
+            public RestoredTurn Turn = null!;
+            public bool EndsTurn;
+            public string Role = string.Empty;
+            public string Id = string.Empty;
+            public string Text = string.Empty;
+            public long? Timestamp;
+            public ChatEditorContext? EditorContext;
+            public List<ChatAttachment>? RequestFiles;
+            public List<ChatAttachment>? Attachments;
+            public ChatAssistantEndPayload? AssistantEnd;
+            public ChatToolStartPayload? ToolStart;
+            public ChatToolEndPayload? ToolEnd;
+            public ChatAdvisorNotesPayload? Notes;
+            public ChatTeamMessagePayload? TeamMessage;
+            public ChatRelaySentPayload? RelaySent;
+            public ChatRelayResultPayload? RelayResult;
+            public string? EntryId;
+            public string? RetryEntryId;
+            public bool CanRetry;
+        }
 
         private sealed class RestoredTool
         {

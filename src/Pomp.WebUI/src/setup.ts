@@ -6,14 +6,18 @@
 import type { MessageKey, Translate } from './i18n';
 import {
   LOCAL_SERVER_APIS,
+  MODEL_ROLES,
   SETUP_REQUIRED,
   type LocalServerApi,
   type BridgeStatePayload,
+  type ModelRoleKey,
   type ModelShareStateName,
   type SetupEditorModel,
   type SetupLogin,
   type SetupLoginStateName,
   type SetupModel,
+  type SetupModelRole,
+  type SetupModelRoles,
   type SetupProvider,
   type SetupModelShare,
   type SetupStatePayload,
@@ -190,18 +194,19 @@ function normalizeUsage(value: unknown): SetupUsage | undefined {
   return usage;
 }
 
+function normalizeModelIdentity(value: unknown): { provider: string; id: string } | undefined {
+  if (!isRecord(value) || Array.isArray(value)) return undefined;
+  const valid = (field: unknown, max: number): field is string => typeof field === 'string' && field.trim().length > 0 && field.length <= max && !/[\u0000-\u001f\u007f]/u.test(field);
+  return valid(value.provider, 128) && valid(value.id, 512) ? { provider: value.provider, id: value.id } : undefined;
+}
+
 /** Model identities are never truncated: a shortened id could select a different model. Display text is bounded. */
 function normalizeEditorModel(value: unknown): SetupEditorModel {
   const raw = isRecord(value) && !Array.isArray(value) ? value : {};
   const editor: SetupEditorModel = { choice: raw.choice === 'chat' || raw.choice === 'model' ? raw.choice : 'auto' };
-  const identity = (value: unknown): { provider: string; id: string } | undefined => {
-    if (!isRecord(value) || Array.isArray(value)) return undefined;
-    const valid = (field: unknown, max: number): field is string => typeof field === 'string' && field.trim().length > 0 && field.length <= max && !/[\u0000-\u001f\u007f]/u.test(field);
-    return valid(value.provider, 128) && valid(value.id, 512) ? { provider: value.provider, id: value.id } : undefined;
-  };
-  const model = identity(raw.model);
+  const model = normalizeModelIdentity(raw.model);
   if (editor.choice === 'model' && model) editor.model = model;
-  const effective = identity(raw.effective);
+  const effective = normalizeModelIdentity(raw.effective);
   if (effective) {
     const name = isRecord(raw.effective) ? text(raw.effective.name)?.slice(0, 512) : undefined;
     editor.effective = name ? { ...effective, name } : effective;
@@ -210,6 +215,32 @@ function normalizeEditorModel(value: unknown): SetupEditorModel {
   const error = text(raw.error)?.slice(0, 4000);
   if (error) editor.error = error;
   return editor;
+}
+
+function normalizeModelRole(value: unknown): SetupModelRole {
+  const raw = isRecord(value) && !Array.isArray(value) ? value : {};
+  const role: SetupModelRole = { choice: raw.choice === 'model' ? 'model' : 'auto' };
+  const model = normalizeModelIdentity(raw.model);
+  if (role.choice === 'model' && model) role.model = model;
+  else if (role.choice === 'model') role.choice = 'auto';
+  const effective = normalizeModelIdentity(raw.effective);
+  if (effective) {
+    const name = isRecord(raw.effective) ? text(raw.effective.name)?.slice(0, 512) : undefined;
+    role.effective = name ? { ...effective, name } : effective;
+  }
+  if (raw.resolving === true) role.resolving = true;
+  const error = text(raw.error)?.slice(0, 4000);
+  if (error) role.error = error;
+  return role;
+}
+
+function normalizeModelRoles(value: unknown): SetupModelRoles {
+  const raw = isRecord(value) && !Array.isArray(value) ? value : {};
+  const out: Partial<Record<ModelRoleKey, SetupModelRole>> = {};
+  for (const role of MODEL_ROLES) {
+    out[role] = normalizeModelRole(raw[role]);
+  }
+  return out;
 }
 
 const SHARE_STATES: readonly ModelShareStateName[] = ['off', 'starting', 'on', 'failed'];
@@ -284,6 +315,7 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
   const next: SetupState = {
     login: normalizeLogin(source.login),
     editorModel: normalizeEditorModel(source.editorModel),
+    modelRoles: normalizeModelRoles(source.modelRoles),
     apiKeyProviders: rows(source.apiKeyProviders, (row) =>
       typeof row.id === 'string' && row.id ? { id: row.id, label: text(row.label) || row.id, envVar: text(row.envVar) ?? '' } : null,
     ),

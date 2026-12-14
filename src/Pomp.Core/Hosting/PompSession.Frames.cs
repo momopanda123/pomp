@@ -1220,6 +1220,7 @@ namespace Pomp.Hosting
             ComposerPredictions = _settings.ComposerPredictions,
             WordCompletion = _settings.WordCompletion,
             ShowTurnBenchmarks = _settings.ShowTurnBenchmarks,
+            AutoExpandThinking = _settings.AutoExpandThinking,
             ShowRemainingQuota = _settings.ShowRemainingQuota,
             ApprovalMode = _settings.ApprovalMode,
             Shortcuts = (_settings as IUiShortcutSettings)?.Shortcuts ?? new UiShortcutsPayload(),
@@ -1246,6 +1247,8 @@ namespace Pomp.Hosting
             _interactiveTerminal.ProbeAsync(_disposeCts.Token).Forget(_logger, "terminal capability");
             DictationSettingsChanged();
             ApplyExtendedContextSetting();
+            ApplyModelRoleSettings();
+            if (ReferenceEquals(sender, _settings)) _providerSetup.NotifySettingsChanged();
             if (ReferenceEquals(sender, _settings) && _bridge.State == BridgeState.Running) RequestInfoRefresh();
             PostHelloIfChanged();
         }

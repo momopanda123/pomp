@@ -10,7 +10,12 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 
 const model = 'gpt-6.3-astra';
-function answerOpenAI(res, seq, model, scenario) {
+// GPT-6 can keep the original effort on the envelope and change it in the input.
+const sentEffort = body => body.input?.findLast(item=>item.type==='configuration_update')?.reasoning?.effort ?? body.reasoning?.effort;
+const claudeEffort = body => body.messages.findLast(msg=>msg.output_config?.effort)?.output_config.effort ?? body.output_config?.effort;
+// GPT-6.2+ on Responses carries the system prompt as a leading developer input item (omp 19.6), older envelopes as `instructions`.
+const systemText = body => body.instructions ?? JSON.stringify((body.input ?? []).filter(item => item.role === 'developer' || item.role === 'system'));
+function answerOpenAI(res, seq, model, scenario, text = 'loopback reply') {
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   let index = 0;
   const emit = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify({type, sequence_number:index++, ...data})}\n\n`);
@@ -27,7 +32,7 @@ function answerOpenAI(res, seq, model, scenario) {
     item({type:'reasoning_deadline',id:'deadline_'+seq,reason:'activated',deadline:new Date(Date.now() + (scenario === 'expire' ? 100 : 30000)).toISOString()});
     if (scenario === 'expire') return;
   }
-  const text = 'loopback reply', part = {type:'output_text', text, annotations:[]};
+  const part = {type:'output_text', text, annotations:[]};
   const msg = {id,type:'message',role:'assistant',status:'in_progress',content:[]};
   const ref = {output_index:output.length, item_id:id, content_index:0};
   emit('response.output_item.added',{output_index:output.length,item:msg});
@@ -78,7 +83,7 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
   for (const [key,folder] of Object.entries({ HOME:'home',USERPROFILE:'home',LOCALAPPDATA:'local',APPDATA:'app',XDG_DATA_HOME:'data',XDG_CONFIG_HOME:'config',XDG_CACHE_HOME:'cache',XDG_STATE_HOME:'state',OMP_AGENT_DIR:'agent',PI_CODING_AGENT_DIR:'agent',PI_NATIVE_CACHE_DIR:'native',POMP_STATE_DIR:'pomp' })) {
     env[key] = join(root,folder); await mkdir(env[key],{recursive:true});
   }
-  const frames = [], calls = [], events = new EventEmitter();
+  const frames = [], calls = [], judgments = [], events = new EventEmitter();
   let scenario, start, next = 0, reason = '', ended = false;
   const server = createServer(async (req,res) => {
     const path = req.url.split('?')[0];
@@ -87,6 +92,14 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
     if (req.method !== 'POST' || !answer) return res.writeHead(404).end();
     let raw = ''; for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);
+    // The real auto-thinking judge sends a tool-free request for the current turn only.
+    if (answer === answerOpenAI && !body.tools?.length) {
+      const verdict = raw.match(/case variable-(low|high)/)?.[1];
+      if (verdict) {
+        judgments.push(verdict);
+        return answerOpenAI(res,`judge_${judgments.length}`,body.model,'judge',verdict);
+      }
+    }
     if (!body.tools?.length || body.max_tokens === 0) return answer(res,'side',body.model,'metadata');
     // Only the first request of a turn can ask for a tool. Its continuation must finish the turn.
     const step = calls.length === start ? scenario : 'reply';
@@ -96,7 +109,7 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
   const origin = `http://127.0.0.1:${server.address().port}`, url = `${origin}/v1`;
   await writeFile(join(env.OMP_AGENT_DIR,'models.yml'), `providers:\n  openai:\n    baseUrl: ${url}\n  anthropic:\n    baseUrl: ${origin}\n  google:\n    baseUrl: ${origin}/v1beta\n`);
   const config = join(root,'settings.yml');
-  await writeFile(config, 'tools:\n  commands: false\nmcp:\n  shared: false\nbrowser:\n  enabled: false\nproviders:\n  openaiResponsesWebsockets: false\n');
+  await writeFile(config, 'modelRoles:\n  judge: openai/gpt-5.6-terra\ntools:\n  commands: false\nmcp:\n  shared: false\nbrowser:\n  enabled: false\nproviders:\n  openaiResponsesWebsockets: false\n');
   Object.assign(env,{POMP_HOST:'1',OMP_SKIP_SETUP:'1',PI_AUTO_QA:'0',PI_AUTO_QA_PUSH:'0',PI_NO_TITLE:'1',POMP_VERIFY_GATE:'0',OPENAI_API_KEY:'local-only',
     ANTHROPIC_API_KEY:'local-only',GEMINI_API_KEY:'local-only',OMP_DAEMON_IDLE_GRACE_MS:'500',HTTPS_PROXY:'http://127.0.0.1:1',HTTP_PROXY:'http://127.0.0.1:1',NO_PROXY:'127.0.0.1,localhost'});
   const child = spawn(exe, ['--mode','rpc-ui','--no-session','--offline','--no-extensions','--no-context-files','--no-rules','--no-skills',
@@ -169,6 +182,9 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
   assert.equal(initial.model.id,model); assert.equal(initial.model.baseUrl,url);
   assert.deepEqual(initial.pompMode,{mode:'normal',phase:'ready',persistentAvailable:true,ultraAvailable:true});
   for (const options of [{maxMinutes:0},{maxMinutes:1441},{tokenLimit:-1},{restoreMode:'ultra'}]) await select('persistent',options,false);
+  for (const mode of ['normal','ultra']) await select(mode,{persistentThinking:'high'},false);
+  for (const persistentThinking of ['inherit','extreme','',null,42]) await select('persistent',{persistentThinking},false);
+  assert.deepEqual(await state(),initial.pompMode);
   await rpc('set_thinking_level',{level:'medium'}); await rpc('set_fast_mode',{enabled:true});
   const fast = await turn('fast'); assert.equal(calls.at(-1).service_tier,'priority');
   assert.equal(fast.sentTier,'priority'); assert.equal(fast.responseTier,'default'); assert.equal(fast.tokens,12);
@@ -197,13 +213,16 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
     assert.equal((await state()).ultraWorker,worker);
   }
   assert.equal(calls.length,beforeSelection);
-  await select('persistent',{maxMinutes:1,restoreMode:'ultra'});
+  const adaptive = await select('persistent',{maxMinutes:1,restoreMode:'ultra',persistentThinking:'auto'});
+  assert.equal(adaptive.persistentThinking,'auto'); assert.equal(adaptive.persistentManaged,undefined);
+  await rpc('set_thinking_level',{level:'high'},false);
   await rpc('goal',{op:'create',objective:'do not run'},false);
   const timed = await turn('timed'); const body = calls.at(-1);
   assert.equal(timed.mode,'ultra'); assert.equal(timed.sentMode,'persistent'); assert.equal(timed.effort,undefined);
   assert.equal(timed.ultraWorker,worker);
   assert.equal(timed.ultraThinking,'low');
-  assert.doesNotMatch(body.instructions,/Ultra: automatically delegate/);
+  assert.equal(timed.persistentThinking,undefined);
+  assert.doesNotMatch(systemText(body),/Ultra: automatically delegate/);
   assert.deepEqual(body.reasoning,{experimental:{persistent:{deadline:'24h'}}});
   assert.ok(body.tools.some(t=>t.type==='clock')); assert.equal(body.store,false); assert.ok(body.include.includes('reasoning.encrypted_content'));
   assert.ok(timed.deadline > timed.startedAt && timed.deadline - timed.startedAt < 45000);
@@ -217,6 +236,23 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
   const normal = await select('normal');
   assert.equal(normal.ultraWorker,undefined); assert.equal(normal.ultraThinking,undefined);
   assert.equal((await rpc('get_state')).thinkingLevel,'medium');
+  const clockNames = ['current_time','sleep'];
+  await rpc('set_fast_mode',{enabled:true});
+  const fixed = await select('persistent',{persistentThinking:'high',restoreMode:'normal',maxMinutes:1});
+  assert.equal(fixed.persistentThinking,'high'); assert.equal(fixed.persistentManaged,true);
+  await rpc('set_thinking_level',{level:'low'},false);
+  const restored = await turn('astra-fixed'), astra = calls.at(-1);
+  assert.equal(restored.mode,'normal'); assert.equal(restored.persistentThinking,undefined);
+  assert.equal(restored.persistentManaged,undefined); assert.equal(restored.sentMode,'normal');
+  assert.equal(restored.effort,'high'); assert.equal(sentEffort(astra),'high');
+  assert.equal(astra.service_tier,'priority'); assert.equal(astra.reasoning.experimental,undefined);
+  assert.ok(!astra.tools.some(t=>t.type==='clock'));
+  for (const name of clockNames) assert.ok(astra.tools.some(t=>t.name===name));
+  assert.match(systemText(astra),/Persistent \(POMP\)/);
+  await rpc('set_fast_mode',{enabled:false});
+  await turn('astra-restored');
+  assert.equal(sentEffort(calls.at(-1)),'medium');
+  assert.ok(!calls.at(-1).tools.some(t=>clockNames.includes(t.name) || t.type==='clock'));
   await select('persistent',{maxMinutes:1440,tokenLimit:8});
   assert.equal((await turn('cap','limited')).tokens,12);
   const cutoff = calls.length;
@@ -232,7 +268,7 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
   assert.equal(terraUltra.model,'gpt-5.6-terra');
   assert.equal(terraUltra.reasoning.effort,'medium');
   assert.equal(terraUltra.reasoning.experimental,undefined);
-  assert.match(terraUltra.instructions,/Ultra: automatically delegate/);
+  assert.match(systemText(terraUltra),/Ultra: automatically delegate/);
   await select('persistent',{maxMinutes:1});
   const terra = await turn('terra'), responses = calls.at(-1);
   assert.equal(terra.tokens,12);
@@ -241,15 +277,35 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
   assert.equal(responses.reasoning.effort,'medium');
   assert.equal(responses.reasoning.experimental,undefined);
   assert.ok(!responses.tools.some(t=>t.type==='clock'));
-  const clockNames = ['current_time','sleep'];
   for (const name of clockNames) assert.ok(responses.tools.some(t=>t.name===name && t.type==='function' && t.parameters.type==='object'));
-  assert.match(responses.instructions,/Persistent \(POMP\)/);
+  assert.match(systemText(responses),/Persistent \(POMP\)/);
+
+  const variable = await select('persistent',{persistentThinking:'auto',maxMinutes:1});
+  assert.equal(variable.persistentThinking,'auto'); assert.equal(variable.persistentManaged,true);
+  await rpc('cycle_thinking_level',{},false);
+  if (unsupported) await select('persistent',{persistentThinking:unsupported},false);
+  for (const level of ['low','high']) {
+    const run = await turn(`variable-${level}`);
+    assert.equal(run.persistentThinking,'auto'); assert.equal(run.effort,level);
+    assert.equal(sentEffort(calls.at(-1)),level);
+    const snapshot = await rpc('get_state');
+    assert.equal(snapshot.configuredThinkingLevel,'medium'); assert.equal(snapshot.thinkingLevel,'medium');
+  }
+  assert.deepEqual(judgments,['low','high']);
+  const afterAuto = await managedUltra('terra-restored',variable,'normal');
+  assert.equal(sentEffort(afterAuto),'medium'); assert.equal((await state()).persistentThinking,undefined);
+  await select('persistent',{persistentThinking:'low'});
+  await rpc('set_thinking_level',{level:'high'},false);
+  const pinned = await turn('terra-fixed');
+  assert.equal(pinned.persistentThinking,'low'); assert.equal(sentEffort(calls.at(-1)),'low');
+  assert.equal((await rpc('get_state')).configuredThinkingLevel,'medium');
 
   const claude = 'claude-sonnet-4-6';
   await rpc('set_model',{provider:'anthropic',modelId:claude});
   const switched = await rpc('get_state');
   assert.equal(switched.model.baseUrl,origin);
   assert.equal(switched.pompMode.mode,'normal'); assert.equal(switched.pompMode.phase,'ready');
+  assert.equal(switched.pompMode.persistentThinking,undefined);
   assert.equal(switched.pompMode.persistentAvailable,true);
   await rpc('set_thinking_level',{level:'medium'});
   const claudeUltra = await managedUltra('claude',switched.pompMode);
@@ -258,13 +314,14 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
   assert.equal(claudeUltra.reasoning,undefined);
   assert.match(JSON.stringify(claudeUltra.system),/Ultra: automatically delegate/);
   await select('normal');
-  await select('persistent',{maxMinutes:1,restoreMode:'normal'});
+  await select('persistent',{maxMinutes:1,restoreMode:'normal',persistentThinking:'high'});
   const clock = await turn('clock'), messages = calls.at(-2), continuation = calls.at(-1);
+  assert.equal(clock.persistentThinking,undefined);
   assert.equal(clock.mode,'normal'); assert.equal(clock.tokens,24);
   assert.equal(clock.persistentManaged,true); assert.equal(clock.sentMode,undefined);
   assert.ok(Math.abs(clock.deadline-clock.startedAt-60000)<1000,trace());
   assert.equal(messages.model,claude);
-  assert.equal(messages.output_config.effort,'medium');
+  assert.equal(claudeEffort(messages),'high'); assert.equal(claudeEffort(continuation),'high');
   assert.equal(messages.reasoning,undefined);
   assert.ok(!messages.tools.some(t=>t.type==='clock'));
   for (const name of clockNames) assert.ok(messages.tools.some(t=>t.name===name && t.input_schema.type==='object'));
@@ -279,6 +336,7 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
   assert.equal((await turn('claude-cap','limited')).tokens,12);
   await select('normal');
   assert.equal((await turn('claude-off',null)).mode,'normal');
+  assert.equal(claudeEffort(calls.at(-1)),'medium');
   assert.ok(!calls.at(-1).tools.some(t=>clockNames.includes(t.name) || t.type==='clock'));
 
   await rpc('set_model',{provider:'google',modelId:gemini});
@@ -305,4 +363,19 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
   const googleTools = googleUltra.tools.flatMap(t=>t.functionDeclarations ?? []).map(fn=>fn.name);
   assert.ok(['task','wait'].every(name=>googleTools.includes(name)));
   assert.ok(!clockNames.some(name=>googleTools.includes(name)));
+  const disabled = await select('persistent',{persistentThinking:'off'});
+  assert.equal(disabled.persistentThinking,'off');
+  await turn('gemini-fixed-off');
+  assert.equal(calls.at(-1).generationConfig.thinkingConfig.thinkingBudget,0);
+  assert.equal((await rpc('get_state')).configuredThinkingLevel,'medium');
+  assert.equal((await rpc('new_session')).cancelled,false);
+  const fresh = await rpc('get_state');
+  assert.notEqual(fresh.sessionId,initial.sessionId);
+  assert.equal(fresh.pompMode.mode,'normal'); assert.equal(fresh.pompMode.persistentThinking,undefined);
+
+  await rpc('set_model',{provider:'openai',modelId:'gpt-4.1'});
+  const legacy = await select('persistent');
+  assert.equal(legacy.persistentManaged,true); assert.equal(legacy.persistentThinking,undefined);
+  for (const persistentThinking of ['auto','off','medium']) await select('persistent',{persistentThinking},false);
+  assert.deepEqual(await state(),legacy);
 });

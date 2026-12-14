@@ -94,6 +94,7 @@ namespace Pomp.VisualStudio.Interop
 
         private const uint WmImeControl = 0x0283, GetConversion = 1, SetConversion = 2, GetOpen = 5, SetOpen = 6;
         private const int NativeConversion = 1; // IME_CMODE_NATIVE: Hangul on a Korean layout.
+        private const int FullShapeConversion = 8; // IME_CMODE_FULLSHAPE: full-width characters (전각).
         internal static bool IsKorean(IntPtr layout) => (layout.ToInt64() & 0xffff) == 0x0412;
 
         // ImmGetContext cannot address Chromium's cross-thread input context. Use its default
@@ -118,12 +119,20 @@ namespace Pomp.VisualStudio.Interop
             ImeControl(container, layout, GetOpen, 0, out var open) && open == 1 &&
             ImeControl(container, layout, GetConversion, 0, out var mode) && (mode & NativeConversion) != 0;
 
+        /// <summary>Clears IME_CMODE_FULLSHAPE on a Korean layout without altering Hangul/Latin mode.</summary>
+        internal static void ClearFullShape(IntPtr container, IntPtr layout)
+        {
+            if (ImeControl(container, layout, GetConversion, 0, out var mode) && (mode & FullShapeConversion) != 0)
+                ImeControl(container, layout, SetConversion, mode & ~FullShapeConversion, out _);
+        }
+
         internal static void RestoreHangul(IntPtr container, IntPtr layout)
         {
             if (!ImeControl(container, layout, GetOpen, 0, out var open)) return;
             if (open == 0 && !ImeControl(container, layout, SetOpen, 1, out _)) return;
-            if (ImeControl(container, layout, GetConversion, 0, out var mode) && (mode & NativeConversion) == 0)
-                ImeControl(container, layout, SetConversion, mode | NativeConversion, out _);
+            if (ImeControl(container, layout, GetConversion, 0, out var mode) &&
+                ((mode & NativeConversion) == 0 || (mode & FullShapeConversion) != 0))
+                ImeControl(container, layout, SetConversion, (mode | NativeConversion) & ~FullShapeConversion, out _);
         }
 
         internal static IntPtr FocusWithin(IntPtr container)

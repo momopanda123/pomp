@@ -1,7 +1,7 @@
 import { useMemo, useState, type CSSProperties } from 'react';
 import { useT, type MessageKey } from '../i18n';
 import { roleDescription, roleJob, roleTitle } from '../bundledDescriptions';
-import { send, type Role, type RoleAvatar, type SetupModel, type Team } from '../protocol';
+import { send, type ModelRoleKey, type Role, type RoleAvatar, type SetupModel, type SetupModelRoles, type Team } from '../protocol';
 import { useAvatarImage } from '../avatarImages';
 import { MAIN_ROLE } from '../agentRoster';
 import { useRoster } from '../teamsCache';
@@ -57,7 +57,7 @@ const isFileRole = (role: Role) => role.scope === 'project' || role.scope === 'u
 /** The page form rewrites only plain role files (a custom tool list is kept as it is); anything else is edited in VS. */
 export const formEditable = (role: Role) => role.editable && !role.error && !role.note && isFileRole(role);
 
-const engineRoleNames: Record<string, MessageKey> = { '@default': 'agents.modelChat', '@smol': 'agents.modelFastSmol', '@slow': 'agents.modelThinking', '@plan': 'agents.modelArchitect', '@task': 'agents.modelSubtask', '@commit': 'agents.modelCommit' };
+const engineRoleNames: Record<string, MessageKey> = { '@default': 'agents.modelChat', '@smol': 'agents.modelFastSmol', '@slow': 'agents.modelThinking', '@plan': 'agents.modelArchitect', '@task': 'agents.modelSubtask', '@commit': 'agents.modelCommit', '@vision': 'agents.modelVision' };
 
 /** Use the first entry for the badge, but check all explicit fallbacks before warning. */
 function describeModel(model: string | undefined, catalog: ReadonlyMap<string, SetupModel>, ready: boolean, t: ReturnType<typeof useT>) {
@@ -80,9 +80,9 @@ function describeModel(model: string | undefined, catalog: ReadonlyMap<string, S
   return { label: entries.length > 1 ? `${label} +${entries.length - 1}` : label, unavailable };
 }
 
-export function RolesCard({ models, catalogReady, connected, inert, busy, dialogOpen, openPending, taskCounts, onShowTasks, onNew, onMessage, onCopy, onEdit, onEditBuiltin, onEditAvatar, onEditMain, onDelete, onOpen }: {
+export function RolesCard({ models, modelRoles, catalogReady, connected, inert, busy, dialogOpen, openPending, taskCounts, onShowTasks, onNew, onMessage, onCopy, onEdit, onEditBuiltin, onEditAvatar, onEditMain, onDelete, onOpen }: {
   taskCounts: ReadonlyMap<string, number>; onShowTasks: (name: string) => void;
-  models?: SetupModel[]; catalogReady: boolean; connected: boolean; inert: boolean; busy: boolean; dialogOpen: boolean; openPending: boolean;
+  models?: SetupModel[]; modelRoles?: SetupModelRoles; catalogReady: boolean; connected: boolean; inert: boolean; busy: boolean; dialogOpen: boolean; openPending: boolean;
   onNew: () => void; onMessage: (role: Role) => void; onCopy: (role: Role) => void; onEdit: (role: Role) => void; onEditBuiltin: (role: Role) => void;
   onEditAvatar: (role: Role) => void; onEditMain: () => void; onDelete: (role: Role) => void; onOpen: (role: Role) => void;
 }) {
@@ -151,6 +151,9 @@ export function RolesCard({ models, catalogReady, connected, inert, busy, dialog
         const title = roleTitle(role, t); const job = roleJob(role, t); const description = roleDescription(role, t);
         const usable = findRole(role.name) === role;
         const model = describeModel(role.model, catalog, catalogReady, t);
+        const roleAlias = role.model?.trim().startsWith('@') ? role.model.trim().slice(1).toLowerCase() as ModelRoleKey : undefined;
+        const resolvedRoleModel = roleAlias && modelRoles?.[roleAlias] ? (modelRoles[roleAlias]?.effective ?? (modelRoles[roleAlias]?.choice === 'model' ? modelRoles[roleAlias]?.model : undefined)) : undefined;
+        const resolvedRoleLabel = resolvedRoleModel ? (('name' in resolvedRoleModel && resolvedRoleModel.name) || catalog.get(`${resolvedRoleModel.provider}/${resolvedRoleModel.id}`.toLowerCase())?.name || resolvedRoleModel.id) : undefined;
         const tasks = usable ? taskCounts.get(role.name) : undefined;
         const taskLabel = tasks ? plainControls(t('running.roleCount', { role: title, count: tasks })) : undefined;
         const shadowed = !role.error && !usable;
@@ -171,7 +174,7 @@ export function RolesCard({ models, catalogReady, connected, inert, busy, dialog
             </span>
             {sub && <span className={`ui-sub${role.error ? ' ui-err' : ''}`} title={plainControls(role.error ? role.error : job && description && job !== description ? description : sub)}>{revealControls(sub)}</span>}
             <span className="agents-badges">
-              {!role.error && <Badge tone={role.model ? 'info' : 'neutral'} icon="cpu" title={[role.model, role.thinkingLevel].filter(Boolean).join(' · ') || undefined} testId={`role-model-${role.name}`}>{revealControls(model.label)}</Badge>}
+              {!role.error && <Badge tone={role.model ? 'info' : 'neutral'} icon="cpu" title={[role.model, resolvedRoleLabel, role.thinkingLevel].filter(Boolean).join(' · ') || undefined} testId={`role-model-${role.name}`}>{revealControls(model.label)}</Badge>}
               {isFileRole(role) && <Badge tone={scopeTone}>{role.scope === 'user' ? t('ui.scope.user') : t('ui.scope.project')}</Badge>}
               {!role.error && <Badge>{t(`agents.tools.${role.tools}`)}</Badge>}
               {role.error && <Badge tone="error" icon="error">{t('agents.fileError')}</Badge>}

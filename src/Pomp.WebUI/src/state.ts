@@ -2,7 +2,7 @@ import { validCodeReference } from './codeReferences';
 import { finishChatUsage, receiveChatUsage, requestChatUsage, type ChatUsage } from './chatUsage';
 import { editReferenceDraft, editTextareaDraft, pathReferences, restoreReferenceDraft, type PendingReference, type ReferenceDraft, type SelectionRange } from './referenceDraft';
 import { addAttachments, applyReferenceEdit, dismissMention, emptyComposer, fileFromAttachment, fileIdentity, receiveFiles, requestFileFromPayload, requestFileIdentity, restoreRequestFiles, selectMention, updateMention, withoutMentions, type ComposerState } from './composerState';
-import { isRequestKind, type DraftRequestFile } from './protocol';
+import { isRequestKind, normalizeHostMessage, type DraftRequestFile } from './protocol';
 import { validInlineFile, type PartnerMention } from './inlineFileReferences';
 import { localeFromHost, makeTranslate, type Locale } from './i18n';
 import { sameRoot } from './knowledge';
@@ -230,6 +230,14 @@ export type PendingDialog = DialogRequestPayload & { receivedAt: number; draft?:
 type TabTranscript = { items: TranscriptItem[]; truncated: boolean; title?: string };
 type RelayApproval = { relayId: string; sessionId: string; approvalId: string; target: SendTarget };
 
+export interface OlderHistoryState {
+  sessionId: string;
+  cursor: number;
+  remaining: number;
+  loading: boolean;
+  requestId?: string;
+}
+
 export interface AppState {
   locale: Locale;
   hello: HostHelloPayload | null;
@@ -261,6 +269,10 @@ export interface AppState {
   replayTruncated: boolean;
   /** Increments at every replayEnd, even when begin/end were coalesced into one render. */
   replayRevision: number;
+  /** Earlier restored items still available on the host when scrolling up. */
+  olderHistory: OlderHistoryState | null;
+  /** Increments only when `chat/olderLoaded` prepends older items so Transcript preserves scroll position. */
+  olderPrependSeq: number;
   /** Counter for generated item keys (keeps the reducer pure). */
   seq: number;
   phase: TurnPhase;
@@ -349,6 +361,8 @@ export const initialState: AppState = {
   replaying: false,
   replayTruncated: false,
   replayRevision: 0,
+  olderHistory: null,
+  olderPrependSeq: 0,
   seq: 0,
   phase: 'idle',
   activePromptId: undefined,
@@ -389,6 +403,9 @@ export interface Stamped {
 export type Action =
   | { type: 'host'; batch: Stamped[] }
   | { type: 'messageActionRequested'; requestId: string }
+  | { type: 'messageActionAborted'; requestId: string }
+  | { type: 'olderHistoryRequested'; requestId: string; sessionId: string }
+  | { type: 'olderHistoryFailed'; requestId: string }
   | { type: 'userSend'; id: string; at?: number; text: string; attachments?: WorkspaceFile[]; requestFiles?: DraftRequestFile[]; clearDraft?: boolean; target?: SendTarget; preserveDraftTarget?: boolean; queued?: boolean }
   | { type: 'queueSendUnconfirmed'; id: string }
   | { type: 'recoverQueueSend'; id: string }
@@ -694,6 +711,8 @@ function clearedForNewSession(state: AppState, fresh: boolean): AppState {
     sendError: undefined,
     replaying: false,
     replayTruncated: false,
+    olderHistory: null,
+    olderPrependSeq: 0,
     phase: 'idle',
     activePromptId: undefined,
     selectedTarget: undefined,
@@ -836,9 +855,14 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
       return { ...state, items: replaceAt(state.items, index, { ...item, actionTarget: target }) };
     }
     case 'chat/messageActionResult': {
-      const { requestId, ok, error } = msg.payload;
+      const { requestId, ok, error, rewindText } = msg.payload;
       if (!requestId || requestId !== state.pendingMessageAction) return state;
-      const next = { ...state, pendingMessageAction: undefined };
+      const composer = ok && rewindText && !state.composer.text
+        ? (state.composer.composing
+          ? { ...state.composer, pendingRecovery: [...(state.composer.pendingRecovery ?? []), rewindText] }
+          : applyReferenceEdit(state.composer, restoreReferenceDraft(rewindText, state.composer)))
+        : state.composer;
+      const next = { ...state, pendingMessageAction: undefined, composer };
       return ok ? next : withItem(next, key => ({ kind: 'notice', key, level: 'error', message: error || makeTranslate(state.locale)('bubble.failed') }));
     }
     case 'chat/queueState': return { ...state, queue: msg.payload };
@@ -940,6 +964,7 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
         tabActivation: undefined,
         warmTabs: undefined, warmReplaySessionId: undefined,
         pendingMessageAction: undefined,
+        olderHistory: state.olderHistory ? { ...state.olderHistory, loading: false, requestId: undefined } : null,
         newConversationRequest: undefined,
         dictation: state.dictation ? { ...state.dictation, state: 'idle' } : null,
         dictationReply: null,
@@ -984,6 +1009,7 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
       let next: AppState = { ...state, session,
         relayApprovals: before === session.sessionId ? state.relayApprovals : [],
         firstQuestionTitle: before === session.sessionId ? state.firstQuestionTitle : undefined,
+        olderHistory: before === session.sessionId ? state.olderHistory : null,
         selectedTarget: restarted ? undefined : state.selectedTarget, sendError: restarted ? undefined : state.sendError, btw: restarted ? null : state.btw,
         dictation: restarted ? null : state.dictation, dictationReply: restarted ? null : state.dictationReply };
       if ((before !== session.sessionId || workspaceChanged) && session.sessionId) next = draftForTabs(draftFor(next, session.sessionId));
@@ -995,7 +1021,59 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
     }
 
     case 'chat/replayBegin':
-      return { ...state, items: [], relayApprovals: [], phase: 'idle', activePromptId: undefined, replaying: true, replayTruncated: msg.payload.truncated === true };
+      return { ...state, items: [], relayApprovals: [], phase: 'idle', activePromptId: undefined, replaying: true, replayTruncated: msg.payload.truncated === true, olderHistory: null, olderPrependSeq: 0 };
+
+    case 'chat/olderHistory': {
+      const { sessionId, cursor, remaining } = msg.payload;
+      if (!sessionId || sessionId !== state.session?.sessionId || typeof cursor !== 'number' || !Number.isInteger(cursor) || cursor <= 0) {
+        return state.olderHistory ? { ...state, olderHistory: null } : state;
+      }
+      return {
+        ...state,
+        firstQuestionTitle: undefined,
+        olderHistory: { sessionId, cursor, remaining: typeof remaining === 'number' && remaining >= 0 ? remaining : cursor, loading: false },
+      };
+    }
+
+    case 'chat/olderLoaded': {
+      const { requestId, sessionId, ok, stale, nextCursor, remaining, frames } = msg.payload;
+      const current = state.olderHistory;
+      if (!current || !requestId || current.requestId !== requestId) return state;
+      if (!sessionId || sessionId !== state.session?.sessionId || sessionId !== current.sessionId) return { ...state, olderHistory: null };
+      if (!ok) return { ...state, olderHistory: stale ? null : { ...current, loading: false, requestId: undefined } };
+      const scratch: AppState = {
+        ...initialState,
+        locale: state.locale,
+        session: state.session,
+        seq: state.seq,
+        replaying: true,
+      };
+      const stamped: Stamped[] = [];
+      if (Array.isArray(frames)) {
+        for (const raw of frames) {
+          const normalized = normalizeHostMessage(raw);
+          if (normalized && normalized.type.startsWith('chat/')
+            && normalized.type !== 'chat/replayBegin' && normalized.type !== 'chat/replayEnd'
+            && normalized.type !== 'chat/olderHistory' && normalized.type !== 'chat/olderLoaded') {
+            stamped.push({ msg: normalized, at });
+          }
+        }
+      }
+      const reduced = applyHostBatch(scratch, stamped);
+      const existingKeys = new Set(state.items.map(item => item.key));
+      const prepended = reduced.items.filter(item => !existingKeys.has(item.key));
+      const cursor = typeof nextCursor === 'number' && Number.isInteger(nextCursor) && nextCursor > 0 ? nextCursor : 0;
+      const nextOlder: OlderHistoryState | null = cursor > 0
+        ? { sessionId, cursor, remaining: typeof remaining === 'number' && remaining >= 0 ? remaining : cursor, loading: false }
+        : null;
+      return {
+        ...state,
+        items: prepended.length > 0 ? [...prepended, ...state.items] : state.items,
+        seq: reduced.seq,
+        olderPrependSeq: prepended.length > 0 ? state.olderPrependSeq + 1 : state.olderPrependSeq,
+        olderHistory: nextOlder,
+      };
+    }
 
     case 'chat/replayEnd': {
       // The host may not have accepted a just-posted send when it took the replay snapshot. Put only still-unmatched
@@ -1058,7 +1136,7 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
       const pendingSends = next.pendingSends.filter((entry) => entry.clientMessageId !== clientMessageId);
       // A busy-rejected second prompt never takes over the turn represented by the first prompt.
       if (next.activePromptId !== undefined && next.activePromptId !== promptId) return { ...next, pendingSends };
-      if (!next.firstQuestionTitle && !next.replayTruncated && next.session?.sessionId) {
+      if (!next.firstQuestionTitle && !next.replayTruncated && !next.olderHistory && next.session?.sessionId) {
         const prompt = item?.kind === 'user' ? item.text : text;
         next.firstQuestionTitle = prompt?.trim().replace(/[\s\x00-\x1f\x7f]+/g, ' ').slice(0, 120) || undefined;
       }
@@ -1625,6 +1703,21 @@ export function reducer(state: AppState, action: Action): AppState {
 
     case 'messageActionRequested':
       return { ...state, pendingMessageAction: action.requestId };
+
+    case 'messageActionAborted':
+      return state.pendingMessageAction === action.requestId ? { ...state, pendingMessageAction: undefined } : state;
+
+    case 'olderHistoryRequested': {
+      const current = state.olderHistory;
+      if (!current || current.sessionId !== action.sessionId || current.loading || current.cursor <= 0) return state;
+      return { ...state, olderHistory: { ...current, loading: true, requestId: action.requestId } };
+    }
+
+    case 'olderHistoryFailed': {
+      const current = state.olderHistory;
+      if (!current || current.requestId !== action.requestId) return state;
+      return { ...state, olderHistory: { ...current, loading: false, requestId: undefined } };
+    }
 
     case 'newSessionRequested':
       // One request at a time (the button is disabled meanwhile, and the handler checks before posting).

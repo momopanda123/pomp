@@ -59,6 +59,9 @@ namespace Pomp.Hosting
         /// <summary>Show elapsed time and output token throughput after each chat turn.</summary>
         bool ShowTurnBenchmarks { get; }
 
+        /// <summary>Automatically expand newly created thinking blocks in chat.</summary>
+        bool AutoExpandThinking { get; }
+
         /// <summary>Display remaining quota rather than consumed quota in usage meters.</summary>
         bool ShowRemainingQuota { get; }
 

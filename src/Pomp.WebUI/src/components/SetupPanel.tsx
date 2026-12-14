@@ -36,7 +36,7 @@ interface SetupPanelProps {
 }
 
 /** What this page posts through the shared commands: an answer the user has seen here is forgotten when the page goes off screen. */
-const ACCOUNT_SLOTS: readonly Slot[] = ['refresh', 'providers', 'usage', 'login', 'cancel', 'answer', 'saveKey', 'removeKey', 'saveLocalServer', 'removeLocalServer', 'accountModels', 'setEditorModel', 'resolveEditorModel', 'logout'];
+const ACCOUNT_SLOTS: readonly Slot[] = ['refresh', 'providers', 'usage', 'login', 'cancel', 'answer', 'saveKey', 'removeKey', 'saveLocalServer', 'removeLocalServer', 'accountModels', 'setEditorModel', 'setModelRole', 'resolveEditorModel', 'logout'];
 
 /**
  * Accounts: connected accounts with their usage, adding an account (sign-in in the browser, no terminal), connecting

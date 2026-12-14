@@ -1,10 +1,24 @@
 import { createContext } from 'react';
 import type { Translate } from './i18n';
-import type { SessionMode } from './protocol';
+import type { PersistentThinking, SessionMode } from './protocol';
+import { thinkingLabel } from './setup';
 
 type Mode = SessionMode['mode'];
+export interface PersistentPicker {
+  value?: PersistentThinking;
+  levels: PersistentThinking[];
+  disabled: boolean;
+  choose: (level: PersistentThinking) => void;
+}
+
+export function persistentLabel(t: Translate, value?: PersistentThinking) {
+  if (!value) return t('mode.inherited');
+  return value === 'auto' ? t('mode.variable') : t('mode.fixed', { level: thinkingLabel(t, value) });
+}
+
 export interface ModeControls {
   info?: SessionMode;
+  persistent?: PersistentPicker;
   pending: boolean;
   disabled: boolean;
   change: (mode: Mode) => void;

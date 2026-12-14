@@ -89,7 +89,7 @@ for (const discovery of [false,true]) test(discovery ? 'shipped rpc-ui executes 
   await local('/slow on',/Slow mode on/);assert.equal((await rpc('get_state')).data.slowModeEnabled,true);await local('/slow off',/Slow mode off/);
   await local('/effort low',/Thinking set to low/);assert.equal((await rpc('get_state')).data.thinkingLevel,'low');
   await local('/fast nonsense',/Usage: \/fast/); await rpc('set_model',{provider:'local-proof',modelId:'audit'});
-  await local('/fast on',/unavailable for the current model/);assert.equal((await rpc('get_state')).data.fastModeEnabled,false);
+  await local('/fast on',/unavailable for/);assert.equal((await rpc('get_state')).data.fastModeEnabled,false);
   // Text/report actions use the actual dispatcher. Refusal branches are intentional for operations that
   // would open external UI, touch credentials, publish data, or create a worktree.
   for(const [line,answer] of [

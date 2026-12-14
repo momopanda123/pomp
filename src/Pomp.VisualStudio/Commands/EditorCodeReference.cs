@@ -41,16 +41,20 @@ namespace Pomp.VisualStudio.Commands
 
         internal static void Copy(CodeReference reference)
         {
+            ThreadHelper.ThrowIfNotOnUIThread();
             var metadata = Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(reference, ClipboardJson)));
             CopyReference(reference.Text, "data-pomp-code-ref=\"" + metadata + "\"");
         }
 
         // Paste reads the paths only from the visible text. Do not place real files on the clipboard.
-        internal static void CopyPaths(string[] paths) => CopyReference(string.Join("\r\n", paths), "data-pomp-paths=\"1\"");
+        internal static void CopyPaths(string[] paths)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            CopyReference(string.Join("\r\n", paths), "data-pomp-paths=\"1\"");
+        }
 
         private static void CopyReference(string text, string attribute)
         {
-            ThreadHelper.ThrowIfNotOnUIThread();
             var data = new DataObject();
             data.SetData(DataFormats.UnicodeText, text);
             using var html = new MemoryStream(ClipboardHtml(text, attribute), writable: false);

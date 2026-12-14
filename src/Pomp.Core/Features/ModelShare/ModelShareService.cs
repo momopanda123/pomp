@@ -742,7 +742,14 @@ namespace Pomp.Features.ModelShare
         }
 
         // A user key set Schannel can use for the server handshake; not persisted, so disposing the certificate removes the key container.
-        private static X509Certificate2 LoadPfx(byte[] pfx) => new X509Certificate2(pfx, PfxPassword, X509KeyStorageFlags.UserKeySet);
+        private static X509Certificate2 LoadPfx(byte[] pfx)
+        {
+#if NET9_0_OR_GREATER
+            return X509CertificateLoader.LoadPkcs12(pfx, PfxPassword, X509KeyStorageFlags.UserKeySet);
+#else
+            return new X509Certificate2(pfx, PfxPassword, X509KeyStorageFlags.UserKeySet);
+#endif
+        }
 
         private static IReadOnlyList<string> DnsNames()
         {

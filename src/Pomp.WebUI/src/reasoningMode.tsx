@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type RefObject } from 'react';
-import { ultraHint, type ModeControls } from './modeContext';
+import { persistentLabel, ultraHint, type ModeControls, type PersistentPicker } from './modeContext';
+import { PersistentThinkingPicker } from './components/ModelPickers';
 import { UltraWorkerPicker } from './components/UltraWorkerPicker';
 import { Icon } from './components/Icon';
 import { formatCount, newId } from './format';
 import { useT, type Translate } from './i18n';
-import { send, type SessionMode, type SetupModel } from './protocol';
+import { send, type PersistentThinking, type SessionMode, type SetupModel } from './protocol';
 import { thinkingLabel } from './setup';
 import { useSetupCommands } from './setupCommands';
 import type { Action, AppState } from './state';
@@ -20,6 +21,7 @@ interface Change extends WorkerSettings {
   acknowledged?: boolean;
   immediate?: boolean;
   minutes?: string;
+  persistentThinking?: PersistentThinking;
   restoreMode?: 'normal' | 'ultra';
   restoreWorker?: WorkerSettings;
   command?: { draft: AppState['composer']; done: () => boolean };
@@ -38,28 +40,37 @@ function needsRearm(info: SessionMode) {
   return info.mode === 'persistent' && (info.phase === 'expired' || info.phase === 'limited');
 }
 
-function matches(info: SessionMode, target: WorkerSettings & { mode: Mode }) {
-  return info.mode === target.mode && (target.mode !== 'ultra' ||
-    (info.ultraWorker === target.ultraWorker && info.ultraThinking === target.ultraThinking));
+function matches(info: SessionMode, target: WorkerSettings & Pick<SessionMode, 'mode' | 'persistentThinking'>) {
+  if (info.mode !== target.mode) return false;
+  if (target.mode === 'persistent') return info.persistentThinking === target.persistentThinking;
+  return target.mode !== 'ultra' || (info.ultraWorker === target.ultraWorker && info.ultraThinking === target.ultraThinking);
 }
 
-const workerLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const fixedLevels: Exclude<PersistentThinking, 'auto'>[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+function persistentChoices(levels: string[] | undefined, managed: boolean): PersistentThinking[] {
+  const fixed = levels ? fixedLevels.filter(level => levels.includes(level)) : [];
+  // Auto is a Persistent strategy, not one of the engine's advertised effort levels.
+  if (managed && !fixed.some(level => level !== 'off')) return [];
+  return ['auto', ...fixed];
+}
 
 // Auto and role routes resolve at delegation time. Only a direct route has a known range here.
-function offeredLevels(worker: string | undefined, models?: SetupModel[]) {
-  if (!worker?.startsWith('model:')) return workerLevels;
+function offeredLevels(worker: string | undefined, models?: SetupModel[]): string[] | undefined {
+  if (!worker?.startsWith('model:')) return fixedLevels;
   if (!models) return undefined;
   const slash = worker.indexOf('/', 6);
   const provider = worker.slice(6, slash), id = worker.slice(slash + 1);
   const levels = models.find(model => model.provider === provider && model.id === id)?.thinkingLevels;
-  return levels ? workerLevels.filter(level => levels.includes(level)) : [];
+  return levels ? fixedLevels.filter(level => levels.includes(level)) : [];
 }
 
-function wireSummary(t: Translate, info: SessionMode) {
+function wireSummary(t: Translate, info: SessionMode, persistentThinking?: PersistentThinking) {
   const unknown = t('mode.unknown');
   const ultra = info.mode === 'ultra';
   const managed = ultra ? info.ultraManaged : info.mode === 'persistent' && info.persistentManaged;
   const selected = [t('mode.requested', { mode: t(`mode.${info.mode}`) }), managed && t('mode.managed'),
+    info.mode === 'persistent' && persistentLabel(t, persistentThinking),
     ultra && ultraHint(t, info.ultraManaged, info.ultraWorker),
     ultra && t('mode.workerThinking', { level: thinkingLabel(t, info.ultraThinking ?? 'auto') })].filter(Boolean).join(' · ');
   const delegated = info.delegated !== undefined && t(info.delegated ? 'mode.delegated' : 'mode.notDelegated');
@@ -127,6 +138,14 @@ export function useReasoningMode(state: AppState, dispatch: Dispatch<Action>, t:
   const selected = change ?? info;
   const worker = selected?.mode === 'ultra' ? selected.ultraWorker : undefined;
   const levels = useMemo(() => offeredLevels(worker, state.setup?.models), [worker, state.setup?.models]);
+  const setupModel = state.setup?.currentModel;
+  const sameModel = !setupModel || !session?.model ||
+    (session.model.provider === setupModel.provider && session.model.id === setupModel.id);
+  const chatLevels = sameModel ? state.setup?.thinkingLevels : undefined;
+  const chatThinking = session?.thinkingLevel || (sameModel && state.setup?.currentThinking);
+  const managed = !!info?.persistentManaged;
+  const choices = useMemo(() => persistentChoices(chatLevels, managed), [chatLevels, managed]);
+  const inherited = managed ? choices.find(level => level === chatThinking) : 'auto';
   const { post: postSetup, feedback } = useSetupCommands(state.setupReplies, t);
   const models = feedback('models');
   const requestModels = useCallback(() => postSetup('models', requestId => ({ requestId, action: 'listModels' })), [postSetup]);
@@ -143,6 +162,7 @@ export function useReasoningMode(state: AppState, dispatch: Dispatch<Action>, t:
     const requestId = newId();
     if (!send('session/mode', { requestId, mode: next.mode, sessionId: session?.sessionId,
       ...(next.mode === 'persistent' ? { maxMinutes: Number(next.minutes) } : {}),
+      ...(next.mode === 'persistent' && next.persistentThinking ? { persistentThinking: next.persistentThinking } : {}),
       ...(next.restoreMode ? { restoreMode: next.restoreMode } : {}),
       ...(next.ultraWorker ? { ultraWorker: next.ultraWorker } : {}),
       ...(next.ultraThinking ? { ultraThinking: next.ultraThinking } : {}) })) {
@@ -165,18 +185,22 @@ export function useReasoningMode(state: AppState, dispatch: Dispatch<Action>, t:
     }
     if (next.mode === 'persistent') {
       next.minutes = String(info.durationMinutes ?? info.maxMinutes);
-      // Reopening the idle limit is an explicit edit even if confirmations are off.
-      if (info.mode === 'persistent' || !validMinutes(next.minutes, info.maxMinutes)) { setChange(next); return; }
+      const editLimit = info.mode === 'persistent' && !next.persistentThinking;
+      next.persistentThinking ??= info.mode === 'persistent' ? info.persistentThinking : inherited;
+      // Opening the idle limit is an explicit edit even if confirmations are off.
+      if (editLimit || info.confirm !== false || !validMinutes(next.minutes, info.maxMinutes)) {
+        if (!chatLevels) postSetup('thinking', requestId => ({ requestId, action: 'listThinking' }));
+        setChange(next); return;
+      }
     }
-    if (next.mode !== 'normal' && info.confirm !== false) setChange(next);
-    else post(next);
+    post(next);
   };
   const report = (ultraStatus = false) => {
     if (!info) return;
     const explainUltra = ultraStatus && info.ultraAvailable && info.mode !== 'ultra';
     const stats = Object.values(progress(t, info, Date.now())).filter(Boolean).join(' · ');
     const duration = info.durationMinutes && t('mode.selectedDuration', { count: info.durationMinutes });
-    notice([wireSummary(t, info), duration, stats, needsRearm(info) && t('mode.rearm'), info.warning, modeDetails(t, info),
+    notice([wireSummary(t, info, info.persistentThinking ?? inherited), duration, stats, needsRearm(info) && t('mode.rearm'), info.warning, modeDetails(t, info),
       explainUltra && `${t('mode.ultra')} · ${ultraHint(t, info.ultraManaged, info.ultraWorker)}`, explainUltra && t('mode.ultraInfo'),
       ultraStatus && t('mode.syntax')].filter(Boolean).join('\n'), 'info');
   };
@@ -185,7 +209,7 @@ export function useReasoningMode(state: AppState, dispatch: Dispatch<Action>, t:
     if (!info || (mode === 'persistent' && !info.persistentAvailable) || (mode === 'ultra' && !info.ultraAvailable)) {
       unsupported(mode); return;
     }
-    const next = { scope, mode, ...options };
+    const next = { scope, mode, ...options, persistentThinking: mode === 'persistent' ? info.persistentThinking : undefined };
     if (matches(info, next)) { done?.(); return; }
     start({ ...next, restoreWorker: options.restoreMode === 'ultra'
       ? { ultraWorker: info.ultraWorker, ultraThinking: info.ultraThinking } : undefined,
@@ -231,9 +255,11 @@ export function useReasoningMode(state: AppState, dispatch: Dispatch<Action>, t:
       finish(); notice(t('mode.changed')); return;
     }
     const draft = change.command?.draft;
-    const interrupted = !idle || otherRequest() || !!draft && (state.composer.text !== draft.text ||
-      state.composer.attachments !== draft.attachments || state.composer.requestFiles !== draft.requestFiles ||
-      state.composer.references !== draft.references || state.composer.composing || (!!change.restoreMode && !!state.selectedTarget));
+    const interrupted = !idle || otherRequest() ||
+      (change.mode === 'persistent' && !!change.requestId && (active(info) || needsRearm(info))) ||
+      !!draft && (state.composer.text !== draft.text ||
+        state.composer.attachments !== draft.attachments || state.composer.requestFiles !== draft.requestFiles ||
+        state.composer.references !== draft.references || state.composer.composing || (!!change.restoreMode && !!state.selectedTarget));
     if (!change.requestId) {
       if (interrupted || active(info)) { finish(); notice(t('mode.changed')); }
       else if (change.mode === 'ultra' && !info.ultraAvailable) { finish(); unsupported('ultra'); }
@@ -246,6 +272,13 @@ export function useReasoningMode(state: AppState, dispatch: Dispatch<Action>, t:
       }
       else if (change.mode === 'persistent' && !info.persistentAvailable) { finish(); unsupported('persistent'); }
       else if (change.mode === 'persistent' && needsRearm(info)) { finish(); notice(t('mode.rearm')); }
+      else if (change.mode === 'persistent' && chatLevels) {
+        if (change.persistentThinking && !choices.includes(change.persistentThinking)) {
+          finish(); notice(t('picker.levelUnsupported'));
+        } else if (info.mode !== 'persistent' && !change.persistentThinking && inherited) {
+          setChange({ ...change, persistentThinking: inherited });
+        }
+      }
       return;
     }
     if (!change.acknowledged) {
@@ -275,7 +308,16 @@ export function useReasoningMode(state: AppState, dispatch: Dispatch<Action>, t:
     return () => window.clearTimeout(timer);
   }, [change?.requestId]);
 
-  const controls: ModeControls = { info, pending: !!change, disabled, command, change: mode => {
+  const persistent: PersistentPicker | undefined = selected?.mode === 'persistent' && info ? {
+    value: selected.persistentThinking ?? inherited,
+    levels: choices,
+    disabled: !info.persistentAvailable || needsRearm(info) || (change ? !!change.requestId : disabled),
+    choose: persistentThinking => {
+      if (change) setChange({ ...change, persistentThinking });
+      else start({ scope, mode: 'persistent', persistentThinking });
+    },
+  } : undefined;
+  const controls: ModeControls = { info, persistent, pending: !!change, disabled, command, change: mode => {
     if (mode === 'ultra' && info?.mode === 'ultra') workerButton.current?.click();
     else choose(mode);
   } };
@@ -291,7 +333,7 @@ export function useReasoningMode(state: AppState, dispatch: Dispatch<Action>, t:
   const invalid = change?.mode === 'ultra' ? !!change.ultraThinking && loadingLevels
     : change?.mode === 'persistent' && !!info && !validMinutes(change.minutes ?? '', info.maxMinutes);
   const unchanged = info && (change?.mode === 'ultra' ? matches(info, change)
-    : change?.mode === 'persistent' && info.durationMinutes === Number(change.minutes));
+    : change?.mode === 'persistent' && matches(info, change) && info.durationMinutes === Number(change.minutes));
   const cancel = () => {
     if (change?.automatic) post({ scope, mode: 'normal' });
     else finish();
@@ -301,6 +343,7 @@ export function useReasoningMode(state: AppState, dispatch: Dispatch<Action>, t:
       <strong>{t(`mode.${change.mode}`)}{change.restoreMode && ` · ${t('mode.once')}`}</strong>
       {picker}
       {change.mode === 'persistent' && <>
+        {persistent && choices.length > 0 && <PersistentThinkingPicker picker={persistent} />}
         <label className="mode-duration">{t('mode.duration')}
           <input className="field" data-testid="persistent-minutes" inputMode="numeric" value={change.minutes}
             title={t('mode.range', { max: info.maxMinutes })} aria-invalid={invalid}

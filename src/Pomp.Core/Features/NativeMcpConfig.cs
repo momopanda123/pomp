@@ -82,7 +82,7 @@ namespace Pomp.Features
         internal static string? NormalizeProfile(string? profile)
         {
             var value = profile?.Trim();
-            if (string.IsNullOrEmpty(value) || value == "default") return null;
+            if (value is null or "" or "default") return null;
             if (!Regex.IsMatch(value, @"\A[a-z0-9][a-z0-9._-]{0,63}\z") || value.EndsWith(".", StringComparison.Ordinal) ||
                 Regex.IsMatch(value, @"\A(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|\z)"))
                 throw new ArgumentException(PompLanguage.Pick("프로필 이름이 올바르지 않아요.", "Invalid profile name."));

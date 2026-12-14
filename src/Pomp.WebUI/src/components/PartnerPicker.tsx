@@ -22,8 +22,10 @@ export type TabSwitch = Omit<UiToHost['conversation/tab'], 'requestId'>;
 export type OpenPartnerTab = (partner: ConversationPartner, defer: boolean) => SendResult;
 
 /** Chat tabs have independent engines. An in-flight open takes time to initialize, but never waits for the current run to finish. */
-export function PartnerPicker({ tabs, replies, sessionId, disabled, activating, replaySessionId, lockedTitle, busy, openRef, shortcuts, input, onSwitch, onRefreshRoster }: {
-  tabs: TabsState | null; replies: CommandReply[]; sessionId?: string; disabled: boolean; busy: boolean;
+export function PartnerPicker({ tabs, replies, sessionId, sessionTitles, disabled, activating, replaySessionId, lockedTitle, busy, openRef, shortcuts, input, onSwitch, onRefreshRoster }: {
+  tabs: TabsState | null; replies: CommandReply[]; sessionId?: string;
+  sessionTitles?: ReadonlyMap<string, { name?: string; title?: string }>;
+  disabled: boolean; busy: boolean;
   /** Latest locally requested existing tab; null = Default, undefined = no activation in flight. */
   activating?: string | null;
   /** The switch is confirmed but its history is still arriving: navigation stays usable, mutations do not. */
@@ -70,11 +72,23 @@ export function PartnerPicker({ tabs, replies, sessionId, disabled, activating, 
     const id = partnerKey(tab.partner);
     if (firstForPartner.has(id)) sharedPartner.add(id); else firstForPartner.set(id, tab);
   }
+  const tabDisplayTitle = (tab: ConversationTab, partnerName?: string): string | undefined => {
+    const raw = tab.title?.trim();
+    const own = raw && raw !== tab.sessionId && (!partnerName || raw !== `${partnerName} · ${tab.sessionId}`) ? raw : undefined;
+    const entry = sessionTitles?.get(tab.sessionId);
+    if (tab.partner.kind === 'main') return entry?.name || own || entry?.title;
+    const cleanOwn = own && own !== partnerName && own !== tab.partner.id ? own : undefined;
+    return entry?.name || cleanOwn || entry?.title;
+  };
   const name = (tab: ConversationTab) => {
-    if (tab.partner.kind === 'main') return sessionLabel(t, tab.sessionId, tab.title);
+    if (tab.partner.kind === 'main') {
+      const title = tabDisplayTitle(tab);
+      return title ? sessionLabel(t, tab.sessionId, title) : t('session.untitled');
+    }
     const label = partnerLabel(tab.partner) || '';
     if (!sharedPartner.has(partnerKey(tab.partner))) return label;
-    return `${label} · ${tab.title && tab.title !== label && tab.title !== tab.partner.id ? sessionLabel(t, tab.sessionId, tab.title) : tab.sessionId.slice(-8)}`;
+    const detail = tabDisplayTitle(tab, label);
+    return `${label} · ${detail ? sessionLabel(t, tab.sessionId, detail) : tab.sessionId.slice(-8)}`;
   };
   const activeKey = current?.sessionId ?? MAIN;
   const keys = [MAIN, ...extras.map(tab => tab.sessionId)];

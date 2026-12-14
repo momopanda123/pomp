@@ -41,7 +41,7 @@
  * zai-coding-plan are sign-in methods that store as openai-codex / zai: they sign that provider in and are never listed as authenticated.
  */
 import type { ComposerInputElement } from '../components/AttachmentInputElement';
-import { canDeleteBackgroundJob, DEFAULT_SHORTCUTS, LOCAL_SERVER_APIS } from '../protocol';
+import { canDeleteBackgroundJob, DEFAULT_SHORTCUTS, LOCAL_SERVER_APIS, MODEL_ROLES } from '../protocol';
 import { resolveRoles } from '../agentRoster';
 import type {
   AgentsCommand,
@@ -61,6 +61,7 @@ import type {
   HostMessage,
   HostMessageType,
   HostToUi,
+  ModelRoleKey,
   PermissionRequestPayload,
   Role,
   RoleAvatar,
@@ -71,6 +72,7 @@ import type {
   SessionInfoPayload,
   SetupCommand,
   SetupModel,
+  SetupModelRole,
   SetupProvider,
   SetupSavedKey,
   SetupLocalServer,
@@ -630,7 +632,18 @@ export function installMockHost(): void {
     for (const [bubbleId, { target }] of messageTargets) if (target.sessionId === id) messageTargets.delete(bubbleId);
   };
   const targetMessage = (message: SessionHistoryMessage, index: number, bubbleId: string, promptId: string, entry = currentEntry) => {
-    const target = { sessionId: entry.sessionId!, role: message.role, bubbleId, promptId, entryId: `${entry.id}:${index}`, canRetry: true };
+    const messages = transcripts.get(entry.id) ?? [];
+    let userIndex = index;
+    while (userIndex >= 0 && messages[userIndex]?.role !== 'user') userIndex--;
+    const target = {
+      sessionId: entry.sessionId!,
+      role: message.role,
+      bubbleId,
+      promptId,
+      entryId: `${entry.id}:${index}`,
+      ...(userIndex >= 0 ? { retryEntryId: `${entry.id}:${userIndex}` } : {}),
+      canRetry: true,
+    };
     messageTargets.set(bubbleId, { target, message });
     return target;
   };
@@ -1228,6 +1241,14 @@ export function installMockHost(): void {
   let models: SetupModel[] | undefined;
   let modelsError: string | undefined;
   let editorModel: NonNullable<SetupStatePayload['editorModel']> = { choice: 'auto' };
+  let modelRoles: Record<ModelRoleKey, SetupModelRole> = {
+    smol: { choice: 'auto' },
+    slow: { choice: 'auto' },
+    task: { choice: 'auto' },
+    plan: { choice: 'auto' },
+    commit: { choice: 'auto' },
+    vision: { choice: 'auto' },
+  };
   let editorModelRevision = 0;
   let thinkingLevels: string[] | undefined;
   let usage: SetupUsagePayload | undefined;
@@ -1295,6 +1316,7 @@ export function installMockHost(): void {
       ...(models ? { models } : {}),
       ...(modelsError ? { modelsError } : {}),
       editorModel,
+      modelRoles,
       ...(bridgeRunning ? { currentModel: { provider: model.provider, id: model.id }, currentThinking: thinkingLevel } : {}),
       ...(bridgeRunning && thinkingLevels ? { thinkingLevels } : {}),
       ...(usage ? { usage } : {}),
@@ -1306,17 +1328,36 @@ export function installMockHost(): void {
   const resolveEditorModel = (requestId: string): void => {
     const revision = ++editorModelRevision;
     editorModel = { ...editorModel, resolving: true, error: undefined };
+    for (const role of MODEL_ROLES) modelRoles[role] = { ...modelRoles[role], resolving: true, error: undefined };
     postSetup();
     later(450, () => {
       if (revision !== editorModelRevision) { postSetup(requestId); return; }
       if (!bridgeRunning) {
         editorModel = { ...editorModel, resolving: false, effective: undefined };
+        for (const role of MODEL_ROLES) modelRoles[role] = { ...modelRoles[role], resolving: false, effective: undefined };
         postSetup(requestId, 'Not connected.');
         return;
       }
-      const chosen = editorModel.choice === 'auto' ? { provider: 'openai-codex', id: 'gpt-5.6-luna', name: 'GPT-5.6-Luna' }
+      const catalog = availableModels();
+      const findModel = (ref?: { provider: string; id: string }) =>
+        ref ? catalog.find((item) => item.provider === ref.provider && item.id === ref.id) : undefined;
+      const defaultSmol = { provider: 'openai-codex', id: 'gpt-5.6-luna', name: 'GPT-5.6-Luna' };
+      const defaultSlow = { provider: 'anthropic', id: 'claude-opus-4-6', name: 'Claude Opus 4.6' };
+      for (const role of MODEL_ROLES) {
+        const entry = modelRoles[role];
+        const chosen = entry.choice === 'model'
+          ? findModel(entry.model)
+          : role === 'smol' ? defaultSmol : role === 'slow' ? defaultSlow : { ...model };
+        modelRoles[role] = {
+          ...entry,
+          resolving: false,
+          effective: chosen,
+          error: chosen ? undefined : 'The selected role model is not available (mock failure).',
+        };
+      }
+      const chosen = editorModel.choice === 'auto' ? (modelRoles.smol.effective ?? defaultSmol)
         : editorModel.choice === 'chat' ? { ...model }
-        : availableModels().find((item) => item.provider === editorModel.model?.provider && item.id === editorModel.model?.id);
+        : findModel(editorModel.model);
       editorModel = { ...editorModel, resolving: false, effective: chosen, error: chosen ? undefined : 'The selected editor model is not available (mock failure).' };
       postSetup(requestId);
     });
@@ -2085,6 +2126,22 @@ export function installMockHost(): void {
         later(250, () => postSetup(requestId));
         break;
       }
+      case 'setModelRole': {
+        const chosen = command.choice === 'model' ? availableModels().find((item) => item.provider === command.provider && item.id === command.modelId) : undefined;
+        if (command.choice === 'model' && (!bridgeRunning || !chosen)) {
+          postSetup(requestId, bridgeRunning ? 'The selected role model is not available (mock failure).' : 'Not connected.');
+          break;
+        }
+        ++editorModelRevision;
+        modelRoles = {
+          ...modelRoles,
+          [command.role]: command.choice === 'model'
+            ? { choice: 'model', model: { provider: command.provider, id: command.modelId } }
+            : { choice: 'auto' },
+        };
+        resolveEditorModel(requestId);
+        break;
+      }
       case 'resolveEditorModel':
         resolveEditorModel(requestId);
         break;
@@ -2291,9 +2348,11 @@ export function installMockHost(): void {
       if (streaming || index < 0 || command.entryId !== selected.target.entryId || opts.newSession !== 'completed') return fail();
       let userIndex = index;
       while (userIndex >= 0 && messages[userIndex]?.role !== 'user') userIndex--;
+      const rewind = command.action === 'rewind';
       const retry = command.action === 'retry';
-      if (retry && userIndex < 0) return fail();
-      const prefix = messages.slice(0, retry ? userIndex : index + 1);
+      const branch = rewind || retry;
+      if (branch && userIndex < 0) return fail();
+      const prefix = messages.slice(0, branch ? userIndex : index + 1);
       newConversation(undefined, currentEntry.partner);
       transcripts.set(currentEntry.id, prefix);
       currentEntry.messageCount = prefix.length;
@@ -2305,6 +2364,8 @@ export function installMockHost(): void {
         startTurn({ ...(originalInputs.get(user) ?? { text: user.text, requestFiles: user.requestFiles, includeEditorContext: false }),
           clientMessageId: nextId('retry') }, opts.scenario, true);
       }
+      post('chat/messageActionResult', { requestId: command.requestId, ok: true, ...(rewind ? { rewindText: messages[userIndex]!.text } : {}) });
+      return;
     }
     post('chat/messageActionResult', { requestId: command.requestId, ok: true });
   };
@@ -2318,7 +2379,7 @@ export function installMockHost(): void {
       if (command.action === 'switch') post('session/newResult', { requestId, status: 'failed', message });
       postHistory(requestId, message);
       if (command.action === 'compact') post('chat/notice', { level: 'warning', message: (ko ? '컨텍스트를 압축하지 못했어요: ' : 'The context could not be compacted: ') + message });
-      if (command.action === 'rename') post('chat/notice', { level: 'warning', message: (ko ? '대화 이름을 바꾸지 못했어요: ' : 'The conversation could not be renamed: ') + message });
+      if (command.action === 'rename' && !command.id) post('chat/notice', { level: 'warning', message: (ko ? '대화 이름을 바꾸지 못했어요: ' : 'The conversation could not be renamed: ') + message });
     };
     if (mutating && (!bridgeRunning || sessionChanging || (command.action !== 'switch' && (streaming || !!current?.waiting.size)))) {
       refuse(!bridgeRunning ? 'Not connected.' : 'Finish the current response, approval or session operation before changing sessions.');
@@ -2385,6 +2446,23 @@ export function installMockHost(): void {
           const name = command.name.trim();
           if (!name || command.name.length > 120 || /[\x00-\x1f\x7f]/.test(command.name)) {
             refuse('The session name must be 1 to 120 characters without control characters.');
+            break;
+          }
+          if (command.id) {
+            const entry = sessions.find(item => item.id === command.id);
+            if (command.root !== MOCK_ROOT || !entry || entry.sessionId !== command.sessionId) {
+              postHistory(requestId, ko ? '선택한 대화가 바뀌었어요.' : 'The selected conversation changed.');
+              break;
+            }
+            entry.name = name;
+            entry.title = name;
+            entry.modifiedUtc = new Date().toISOString();
+            if (entry.id === currentEntry.id) {
+              sessionName = name;
+              touchSession();
+              postSession(false);
+            }
+            postHistory(requestId);
             break;
           }
           sessionName = name;
@@ -2481,7 +2559,7 @@ export function installMockHost(): void {
   let questionsEnabled = true;
   let editorFollow: HostToUi['host/editorFollow'] = { live: false, bookmarks: false };
   const postHello = (): void => {
-    post('host/hello', { version: '0.3.0-mock', vsVersion: '17.12 (mock)', locale: opts.locale, includeEditorContextByDefault: true, composerPredictions: new URLSearchParams(window.location.search).get('composerPredictions') === '1', wordCompletion: new URLSearchParams(window.location.search).get('wordCompletion') !== '0', approvalMode, questionsEnabled, shortcuts: { ...DEFAULT_SHORTCUTS } });
+    post('host/hello', { version: '0.3.0-mock', vsVersion: '17.12 (mock)', locale: opts.locale, includeEditorContextByDefault: true, composerPredictions: new URLSearchParams(window.location.search).get('composerPredictions') === '1', wordCompletion: new URLSearchParams(window.location.search).get('wordCompletion') !== '0', autoExpandThinking: new URLSearchParams(window.location.search).get('autoExpandThinking') === '1', approvalMode, questionsEnabled, shortcuts: { ...DEFAULT_SHORTCUTS } });
   };
 
   const sent: unknown[] = [];

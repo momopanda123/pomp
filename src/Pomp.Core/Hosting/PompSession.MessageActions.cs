@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -25,7 +26,18 @@ namespace Pomp.Hosting
         {
             if (ReferenceEquals(connection, _bubbleConnection) && session == _bubbleSession) return;
             _bubbleConnection = connection; _bubbleSession = session; _bubbleCursor = null; _bubbleEntries.Clear();
+            ClearRestoredHistoryLocked();
         }
+
+        private void RegisterStoredBubbleTargetLocked(OmpConnection connection, string session, string role, string bubble, string entry)
+        {
+            if (session != _info.SessionId || !ReferenceEquals(connection, _epochConnection)) return;
+            SetBubbleScopeLocked(connection, session);
+            _bubbleEntries[(role, bubble)] = entry;
+        }
+
+        private static object BuildStoredMessageTargetPayload(string session, string role, string bubble, string entry, string? retryEntryId, bool canRetry) =>
+            new { sessionId = session, role, bubbleId = bubble, entryId = entry, retryEntryId, canRetry };
 
         private void PostRunningMessageTarget(string? session, string role, string bubble, string prompt)
         {
@@ -54,7 +66,7 @@ namespace Pomp.Hosting
             {
                 if (_turns.Count != 1) return;
                 var turn = _turns.Values.First();
-                var id = frame.Json.GetString("messageId");
+                var id = frame.Json.GetString("messageId") ?? _currentAssistantId;
                 if (message.GetString("role") == "assistant" && id != null && _assistantMessages.TryGetValue(id, out var active) && ReferenceEquals(active.BenchmarkOwner, turn)) turn.BubbleEnds[id] = message;
                 else if (ChatMessageBranch.RequestText(message) is string text)
                 {
@@ -80,13 +92,79 @@ namespace Pomp.Hosting
             }
         }
 
-        private static async Task<ChatMessageBranch> ReadMessageBranchAsync(OmpConnection connection, CancellationToken token, string? since = null)
+        /// <summary>Above this session file size, read history from disk and sync only the tail via RPC so get_entries never hits the 64 MiB transport ceiling.</summary>
+        private const long LargeSessionFileBytes = 8 * 1024 * 1024;
+
+        private async Task<ChatMessageBranch> ReadMessageBranchAsync(OmpConnection connection, CancellationToken token, string? since = null)
+        {
+            if (since != null) return await ReadMessageBranchViaRpcAsync(connection, token, since).ConfigureAwait(false);
+            string? sessionFile;
+            lock (_stateLock)
+                sessionFile = ReferenceEquals(connection, _epochConnection) ? _sessionFile : null;
+            var hasFile = !string.IsNullOrEmpty(sessionFile) && File.Exists(sessionFile);
+            if (hasFile)
+            {
+                try
+                {
+                    if (new FileInfo(sessionFile!).Length >= LargeSessionFileBytes)
+                        return await ReadMessageBranchFromDiskAsync(connection, sessionFile!, token).ConfigureAwait(false);
+                }
+                catch (IOException) { hasFile = false; }
+                catch (UnauthorizedAccessException) { hasFile = false; }
+            }
+            try
+            {
+                return await ReadMessageBranchViaRpcAsync(connection, token, null).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (hasFile && (ex is InvalidOperationException || ex is TimeoutException))
+            {
+                _logger.Debug("get_entries RPC failed (" + ex.Message + "); reading conversation branch from disk.");
+                return await ReadMessageBranchFromDiskAsync(connection, sessionFile!, token).ConfigureAwait(false);
+            }
+        }
+
+        private static async Task<ChatMessageBranch> ReadMessageBranchViaRpcAsync(OmpConnection connection, CancellationToken token, string? since)
         {
             var command = new JObject { ["type"] = "get_entries" };
             if (since != null) command["since"] = since;
             var response = await connection.SendCommandAsync(command, TimeSpan.FromSeconds(20), token).ConfigureAwait(false);
             if (!response.Success || !(response.Data is JObject data)) throw new InvalidOperationException(response.Error ?? "Could not read the conversation branch.");
             return new ChatMessageBranch(data, since);
+        }
+
+        private static async Task<ChatMessageBranch> ReadMessageBranchFromDiskAsync(OmpConnection connection, string sessionFile, CancellationToken token)
+        {
+            var disk = await Task.Run(() => ChatMessageBranch.ReadDiskEntries(sessionFile, maxToolResultChars: ToolResultDisplayChars, maxToolArgChars: ToolArgumentStringChars), token).ConfigureAwait(false);
+            if (disk.Entries.Count == 0) return await ReadMessageBranchViaRpcAsync(connection, token, null).ConfigureAwait(false);
+            string? leafId = null;
+            var synced = false;
+            // Ask omp for only entries after the newest disk entry IDs to get the authoritative leafId and any unflushed tail.
+            for (var i = disk.RecentIds.Count - 1; i >= 0; i--)
+            {
+                var candidate = disk.RecentIds[i];
+                var response = await connection.SendCommandAsync(new JObject { ["type"] = "get_entries", ["since"] = candidate }, TimeSpan.FromSeconds(15), token).ConfigureAwait(false);
+                if (!response.Success || !(response.Data is JObject tailData) || tailData.Property("leafId") == null) continue;
+                leafId = tailData.GetString("leafId");
+                if (tailData["entries"] is JArray tailEntries)
+                {
+                    foreach (var row in tailEntries.OfType<JObject>())
+                    {
+                        var id = row.GetString("id");
+                        if (string.IsNullOrEmpty(id)) continue;
+                        if (disk.Index.TryGetValue(id!, out var existing))
+                            disk.Entries[existing] = row;
+                        else
+                        {
+                            disk.Index.Add(id!, disk.Entries.Count);
+                            disk.Entries.Add(row);
+                        }
+                    }
+                }
+                synced = true;
+                break;
+            }
+            if (!synced) leafId = disk.LastActiveLeaf;
+            return new ChatMessageBranch(disk.Entries, leafId);
         }
 
         private async Task ResolveLiveTargetsAsync(TurnState turn, OmpConnection connection, string session, CancellationToken epoch)
@@ -127,7 +205,9 @@ namespace Pomp.Hosting
             var requestId = args.GetString("requestId");
             var action = args.GetString("action"); var session = args.GetString("sessionId");
             var role = args.GetString("role"); var bubble = args.GetString("bubbleId"); var prompt = args.GetString("promptId");
-            void Reply(string? error) => _ui.Post(UiMessageTypes.ChatMessageActionResult, new { requestId, ok = error == null, error }, UiDelivery.State);
+            void Reply(string? error, string? rewindText = null) => _ui.Post(UiMessageTypes.ChatMessageActionResult,
+                rewindText != null ? (object)new { requestId, ok = error == null, error, rewindText } : new { requestId, ok = error == null, error },
+                UiDelivery.State);
             try
             {
                 OmpConnection connection; CancellationToken epoch; string root;
@@ -190,15 +270,15 @@ namespace Pomp.Hosting
                     return;
                 }
                 var entry = args.GetString("entryId");
-                if ((action != "retry" && action != "fork") || entry == null) throw StaleBubble();
+                if ((action != "rewind" && action != "retry" && action != "fork") || entry == null) throw StaleBubble();
                 _commands.Enqueue(async () =>
                 {
                     try
                     {
                         lock (_stateLock)
                             if (!CurrentLocked() || !ReferenceEquals(_bubbleConnection, connection) || _bubbleSession != session || !_bubbleEntries.TryGetValue((role!, bubble!), out var bound) || bound != entry) throw StaleBubble();
-                        await ChangeAtMessageAsync(connection, session!, role!, entry, action == "retry", root, epoch, CurrentLocked).ConfigureAwait(false);
-                        Reply(null);
+                        var rewindText = await ChangeAtMessageAsync(connection, session!, role!, entry, action!, root, epoch, CurrentLocked).ConfigureAwait(false);
+                        Reply(null, rewindText);
                     }
                     catch (Exception ex) { Reply(ex.Message); }
                 });
@@ -214,7 +294,7 @@ namespace Pomp.Hosting
             public ChatEditorContext? EditorContext;
         }
 
-        private async Task ChangeAtMessageAsync(OmpConnection connection, string source, string role, string entry, bool retry, string root, CancellationToken epoch, Func<bool> currentLocked)
+        private async Task<string?> ChangeAtMessageAsync(OmpConnection connection, string source, string role, string entry, string action, string root, CancellationToken epoch, Func<bool> currentLocked)
         {
             void CheckIdle()
             {
@@ -224,18 +304,31 @@ namespace Pomp.Hosting
             CheckIdle();
             var branch = await ReadMessageBranchAsync(connection, epoch).ConfigureAwait(false);
             if (!branch.Entries.TryGetValue(entry, out var clicked) || clicked.GetString("type") != "message" || clicked["message"].GetString("role") != role) throw StaleBubble();
+            var isRewind = action == "rewind";
+            var isRetry = action == "retry";
+            var isBranch = isRewind || isRetry;
             var target = clicked;
             StoredPrompt? replay = null;
-            if (retry)
+            string? rewindText = null;
+            if (isBranch)
             {
-                target = branch.RequestFor(entry) ?? throw StaleBubble();
-                if (!ChatMessageBranch.CanRetry(target)) throw new InvalidOperationException(PompLanguage.Pick("이 요청을 원래 형식 그대로 다시 보낼 수 없어요.", "This request cannot be safely resubmitted in its original form."));
-                var message = target.GetObject("message")!;
-                var raw = ChatMessageBranch.RequestText(message)!;
-                replay = new StoredPrompt { Text = raw, Images = ChatMessageBranch.Images(message), RequestFiles = PromptDisplay.RequestFiles(raw, retry: true), EditorContext = PromptDisplay.EditorContext(raw, root) };
-                var probe = OmpCommands.Prompt(raw); probe["id"] = "prompt-9223372036854775807";
-                if (replay.Images != null) probe["images"] = replay.Images;
-                if (Pomp.Transport.NdjsonWriter.Encode(probe).Length > MaxPromptFrameBytes) throw new InvalidOperationException(PompLanguage.Pick("원본 요청이 너무 커서 재시도할 수 없어요.", "The original request exceeds the prompt size limit."));
+                target = branch.RequestFor(entry) ?? (role == "user" ? clicked : null) ?? throw StaleBubble();
+                if (isRetry)
+                {
+                    if (!ChatMessageBranch.CanRetry(target)) throw new InvalidOperationException(PompLanguage.Pick("이 요청을 원래 형식 그대로 다시 보낼 수 없어요.", "This request cannot be safely resubmitted in its original form."));
+                    var message = target.GetObject("message")!;
+                    var raw = ChatMessageBranch.RequestText(message)!;
+                    replay = new StoredPrompt { Text = raw, Images = ChatMessageBranch.Images(message), RequestFiles = PromptDisplay.RequestFiles(raw, retry: true), EditorContext = PromptDisplay.EditorContext(raw, root) };
+                    var probe = OmpCommands.Prompt(raw); probe["id"] = "prompt-9223372036854775807";
+                    if (replay.Images != null) probe["images"] = replay.Images;
+                    if (Pomp.Transport.NdjsonWriter.Encode(probe).Length > MaxPromptFrameBytes) throw new InvalidOperationException(PompLanguage.Pick("원본 요청이 너무 커서 재시도할 수 없어요.", "The original request exceeds the prompt size limit."));
+                }
+                else
+                {
+                    var raw = ChatMessageBranch.RequestText(target.GetObject("message"));
+                    var plain = PromptDisplay.UserText(raw);
+                    if (!string.IsNullOrEmpty(plain)) rewindText = plain;
+                }
             }
             var before = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), epoch).ConfigureAwait(false);
             var file = before.Data.GetString("sessionFile");
@@ -251,7 +344,7 @@ namespace Pomp.Hosting
             try
             {
                 _goalRunner?.Stop(PompLanguage.Pick("대화 분기로 목표 실행을 중지했어요.", "Goal execution stopped for conversation branching."));
-                var result = await connection.SendCommandAsync(new JObject { ["type"] = retry ? "branch" : "fork", ["entryId"] = target.GetString("id") }, TimeSpan.FromSeconds(30), epoch).ConfigureAwait(false);
+                var result = await connection.SendCommandAsync(new JObject { ["type"] = isBranch ? "branch" : "fork", ["entryId"] = target.GetString("id") }, TimeSpan.FromSeconds(60), epoch).ConfigureAwait(false);
                 epoch.ThrowIfCancellationRequested();
                 if (!result.Success || result.Data.GetBool("cancelled") == true)
                 {
@@ -269,10 +362,10 @@ namespace Pomp.Hosting
                 lock (_stateLock) _newConversationPartner = partner.Kind == "main" ? null : partner;
                 if (!ApplyState(fresh, acceptRecovery: true, currentLocked: () => !epoch.IsCancellationRequested && ReferenceEquals(connection, _epochConnection) && root == _workingDirectory, confirmSession: true)) throw StaleBubble();
                 confirmed = true;
-                _gate.ResetSession(); _ui.ClearTranscript(); _ui.Post(UiMessageTypes.SessionNewResult, new SessionNewResultPayload { Status = "completed" });
+                _gate.ResetSession(); ClearRestoredHistory(); _ui.ClearTranscript(); _ui.Post(UiMessageTypes.SessionNewResult, new SessionNewResultPayload { Status = "completed" });
                 var loaded = await ReadMessageBranchAsync(connection, epoch).ConfigureAwait(false);
                 await RestoreTranscriptAsync(connection, epoch, loaded).ConfigureAwait(false);
-                if (!loaded.HasCut(branch, target, includeTarget: !retry)) throw new InvalidOperationException(PompLanguage.Pick("선택한 메시지의 분기 지점을 확인하지 못했어요.", "The selected branch point could not be confirmed."));
+                if (!loaded.HasCut(branch, target, includeTarget: !isBranch)) throw new InvalidOperationException(PompLanguage.Pick("선택한 메시지의 분기 지점을 확인하지 못했어요.", "The selected branch point could not be confirmed."));
                 if (partner.Kind != "main") await ApplyConversationPartnerAsync(next!, assigned: true, requireSuccess: true).ConfigureAwait(false);
                 if (replay != null)
                 {
@@ -282,6 +375,7 @@ namespace Pomp.Hosting
                     if (team) replay.Text = PromptDisplay.TeamRequestBody(replay.Text, partner.Id!) ?? replay.Text;
                     if (!await HandleChatSendAsync(send, generation, epoch, next, bypassQueue: true, replay: replay).ConfigureAwait(false)) throw new InvalidOperationException(PompLanguage.Pick("원래 요청을 보내지 못했어요.", "The original request was not sent."));
                 }
+                return rewindText;
             }
             catch (Exception ex)
             {

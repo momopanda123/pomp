@@ -13,7 +13,7 @@ namespace Pomp.VisualStudio.ToolWindow
         internal void Observe(string action, IntPtr browser)
         {
             if (action == "latin") { hangul = false; return; }
-            if (action != "sample" && action != "hangul" && action != "resume") return;
+            if (action != "sample" && action != "hangul" && action != "resume" && action != "halfwidth") return;
             var current = NativeMethods.FocusedKeyboardLayout(browser);
             // The application can lose foreground between a composition event and delivery
             // of the page message. Retain the layout sampled on entry, not the other app's.
@@ -21,7 +21,17 @@ namespace Pomp.VisualStudio.ToolWindow
             if (action == "resume")
             {
                 if (CanResume(current)) NativeMethods.RestoreHangul(browser, current);
-                else Remember(current, NativeMethods.HangulEnabled(browser, current));
+                else
+                {
+                    NativeMethods.ClearFullShape(browser, current);
+                    Remember(current, NativeMethods.HangulEnabled(browser, current));
+                }
+                return;
+            }
+            NativeMethods.ClearFullShape(browser, current);
+            if (action == "halfwidth")
+            {
+                if (current != IntPtr.Zero) Remember(current, NativeMethods.HangulEnabled(browser, current));
                 return;
             }
             Remember(current, action == "hangul" || NativeMethods.HangulEnabled(browser, current));

@@ -72,7 +72,7 @@ docs/                                    이 문서, ui-protocol.md
 - 솔루션 변경에 따른 재시작은 Core가 담당한다.
 - 옵션 변경에 따른 재시작은 VS 호스트가 담당한다.
 - 옵션 적용은 **실행에 영향을 주는 값**이 바뀐 경우에만 omp를 재시작한다. 750 ms 디바운스가 걸린다.
-- 실행에 영향을 주는 값: omp 경로, 승인 모드, 모델, thinking, 추가 인수, 확장 로드 두 가지. 질의응답 스위치는 실행 중 반영된다.
+- 실행에 영향을 주는 값: omp 경로, 승인 모드, 모델, thinking, 추가 인수, 확장 로드 두 가지. **제안** 스위치는 실행 중 반영된다.
 
 ### 런타임 배치
 
@@ -438,7 +438,7 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
 #### 버전 정의
 
 - `engines/omp/engine.props`가 버전, 패치 빌드 출처, 자산 이름, 크기, SHA-256과 고지 파일 SHA-256을 고정한다.
-- 현재 상위 omp **19.5.1**(커밋 `1260b67459232c47a4bfacc979d95c929f6e3525`)에 `engines/omp/pomp-v19.5.1.patch`를
+- 현재 상위 omp **19.6.1**(커밋 `5ab17fa19e9128932c8cf8a923704e82870fd913`)에 `engines/omp/pomp-v19.6.1.patch`를
   적용하고 공급자 카탈로그를 다시 생성한 빌드다. 실행 파일의 크기와 SHA-256은 [`engine.props`](../engines/omp/engine.props)에서 확인한다.
 - 라이선스는 MIT(`engines/omp/LICENSE.upstream`).
 
@@ -503,14 +503,15 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
 3. Core/UI 테스트와 실제 VS 확인을 한다. 위 RPC 계약, 로그인·사용량·빠른 모드·생각 수준을 본다.
 4. 두 매니페스트의 POMP 버전을 올려 함께 배포한다.
 
-### 보조 모델
+### 모델 선택 (엔진 역할 모델과 보조 모델)
 
-자동완성(Tab), 질문의 수정 제안, 코드 캡션, 지식 요약, 입력 예측 문장은 채팅 모델과 따로 정한 **보조 모델**을 쓴다.
-코드 주석에서는 이것을 "편집기 모델"(editor model)이라고 부른다.
+채팅의 에이전트·`task` 하위 작업이 쓰는 omp 역할 모델(`smol`, `slow`, `task`, `plan`, `commit`, `vision`)과, 자동완성(Tab)·질문의 수정 제안·코드 캡션·지식 요약·입력 예측 문장에 쓰는 **보조 모델**은 계정 탭의 **모델 선택**에서 함께 정한다.
+코드 주석에서는 보조 모델을 "편집기 모델"(editor model)이라고 부른다.
 
 #### 선택
 
-- 고르는 곳: 채팅 창 계정 탭의 "보조 모델", 또는 도구 > 옵션 > Pomp > 일반 > 편집기의 "보조 모델"(`Helper model`).
+- 고르는 곳: 채팅 창 계정 탭의 **모델 선택** 목록(`@smol`, `@slow`, `@task`, `@plan`, `@commit`, `@vision`, `보조 모델`), 또는 도구 > 옵션 > Pomp > 일반 (에이전트의 역할 모델 6종, 편집기의 "보조 모델"`Helper model`).
+- 역할 모델은 값이 있으면 각 대화 엔진의 `--config` 오버레이(`pomp-overlay-*.yml`)의 `modelRoles`에 써서 재시작 없이 즉시 반영하고, 비워 두면(자동) 오버레이에서 빼서 omp 기본 설정과 내장 우선순위 목록을 따른다.
 
 | 화면 선택 | 내부 값 | 의미 |
 |---|---|---|
@@ -627,14 +628,14 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
 
 **승인**
 
-omp는 `computer` prelude 호출 승인을 `rpc-ui`로 묻는다. 번들 엔진은 일반 승인 모드에서 발생한 prelude·포그라운드 제어 요청만 구별해 전달한다. 호스트는 같은 엔진·세션의 화면 입력 제어가 켜져 있고 `모두 자동`일 때만 해당 요청에 자동으로 답한다. 명시적 `prompt`·`deny`, 공급자 안전 확인은 그대로 유지하며, 채팅 질의응답 스위치는 관여하지 않는다.
+omp는 `computer` prelude 호출 승인을 `rpc-ui`로 묻는다. 번들 엔진은 일반 승인 모드에서 발생한 prelude·포그라운드 제어 요청만 구별해 전달한다. 호스트는 같은 엔진·세션의 화면 입력 제어가 켜져 있고 `모두 자동`일 때만 해당 요청에 자동으로 답한다. 명시적 `prompt`·`deny`, 공급자 안전 확인은 그대로 유지하며, 채팅의 **제안** 스위치는 관여하지 않는다.
 
 - 엔진이 직접 `computer`·`browser` 도구에 요구하는 공급자 안전 확인은 어느 모드에서나 묻는다.
 - `computer.control.acquire`(포그라운드 제어)도 같은 대화의 `모두 자동` 동의를 따른다. `computer.control`에 직접 지정한 `prompt`나 `deny`는 우선한다.
 - `.pomp/permissions.json`은 `computer` prelude 호출을 보지 못한다. prelude 호출은 `tool_call`을 거치지 않고, 정책은 그 호출을 담은 `eval`로 판단한다. 그래서 `computer` 허용 규칙은 컴퓨터 사용을 허용하지 않는다. 기본 거부인 정책 파일에 그 규칙만 있으면 `bash` 같은 다른 도구가 모두 막힌다.
 - 화면 입력 제어 버튼과 옵션은 정책 파일을 쓰거나 고치지 않는다.
 
-컴퓨터 사용 옵션을 바꾸면 엔진이 다시 시작된다. 승인 모드와 질의응답은 엔진 재시작 없이 반영된다.
+컴퓨터 사용 옵션을 바꾸면 엔진이 다시 시작된다. 승인 모드와 **제안** 설정은 엔진 재시작 없이 반영된다.
 
 #### 채팅 UI 구성
 
@@ -774,7 +775,7 @@ omp --mode rpc --no-session --no-extensions --no-skills --no-rules --model opena
 
 - 현재 Windows 사용자용 DPAPI로 암호화한다.
 - 위치는 `<DataDirectory>\credentials\provider-keys.json`이다. 기본은 `%LOCALAPPDATA%\Pomp\credentials\provider-keys.json`. 원자적으로 저장한다.
-- 키를 저장할 수 있는 공급자는 POMP가 직접 넣은 9개와, 번들된 omp가 API 키만으로 연결하는 항목이다(`OmpProviderCatalog.g.cs`, omp 19.5.1 기준 67개).
+- 키를 저장할 수 있는 공급자는 POMP가 직접 넣은 9개와, 번들된 omp가 API 키만으로 연결하는 항목이다(`OmpProviderCatalog.g.cs`, omp 19.6.1 기준 67개).
 - 그 목록에 있는 공급자별 환경 변수만 다음 omp 시작(엔진·도우미)에 전달한다. omp가 같은 변수를 읽는 항목이 둘이면 목록에서 앞선 것의 키를 쓴다.
 - 목록에 없는 공급자의 키가 파일에 있으면(다른 omp 버전의 빌드가 저장한 키) 지우지 않고 쓰지도 않는다.
 - 키 원문은 UI·로그에 내보내지 않는다.
@@ -1390,7 +1391,7 @@ WebView2 안의 키:
 | 도구 범위 `all` | `tools` 키 없음 |
 | 도구 범위 `readOnly` | `read, find, grep, glob, lsp, yield`와 VS 도구 중 읽기 전용 |
 | 도구 범위 `custom` | 그 밖의 목록. 화면은 "직접 지정 도구"로 보이고 VS에서 고친다 |
-| 모델 선택 | 채팅 모델과 같게는 키 생략, 빠른 모델은 `@smol`, 특정 모델은 계정 모델 목록에서 검색 |
+| 모델 선택 | 채팅 모델과 같게는 키 생략, 엔진 역할(`@smol`, `@slow`, `@task`, `@plan`, `@commit`, `@vision`), 특정 모델은 계정 모델 목록에서 검색 |
 
 새 역할 템플릿은 설계자, 구현자, 리뷰어, 테스터, 문서 작성자, 탐색자다.
 
@@ -1627,7 +1628,7 @@ WebView2 안의 키:
 
 **입력창과 문구**
 
-- 입력창에는 권한 모드, 질의응답 스위치, 보낼 대상 칩이 차례대로 있다. 화면 입력 제어는 입력창 위 줄의 Live 버튼 오른쪽 버튼이다.
+- 입력창 아래에는 권한 모드, 보낼 대상, 모델, 추론 단계가 있고 오른쪽에 Persistent, Fast, 제안 아이콘이 있다. 화면 입력 제어는 입력창 위 줄의 Live 버튼 오른쪽 버튼이다.
 - 문구는 한국어·영어(i18n)다. 색은 POMP 테마 변수만 쓴다.
 - 설정 분류와 항목도 POMP 언어를 따른다. 옵션 페이지 이름은 일반/General이다.
 

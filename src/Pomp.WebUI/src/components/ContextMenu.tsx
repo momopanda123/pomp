@@ -10,6 +10,19 @@ export interface ContextMenuItem {
   onSelect: () => void;
 }
 
+/** Non-empty text currently selected in the page, optionally requiring the selection to intersect `container`. */
+export function selectedTextIn(container?: HTMLElement | null): string | undefined {
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed) return undefined;
+  const text = selection.toString();
+  if (!text) return undefined;
+  if (!container) return text;
+  for (let i = 0; i < selection.rangeCount; i++) {
+    if (selection.getRangeAt(i).intersectsNode(container)) return text;
+  }
+  return undefined;
+}
+
 /**
  * Renderless context-menu host. Call `menuProps(items)` on a target element: right-click
  * (or the ContextMenu key / Shift+F10 while it is focused) opens a role=menu popup at the
@@ -115,10 +128,11 @@ export function useContextMenu() {
             aria-checked={item.checked}
             data-testid={item.testId ?? `context-menu-item-${item.id}`}
             className={item.checked === undefined ? 'context-menu-item' : 'context-menu-item checkable'}
+            onMouseDown={(event) => event.preventDefault()}
             onClick={() => {
               const run = item.onSelect;
-              close(false);
               run();
+              close(false);
             }}
             onKeyDown={(event) => {
               const menu = (event.currentTarget as HTMLElement).closest('[data-testid="context-menu"]');
@@ -170,7 +184,7 @@ export function markMenuHandled(event: Event): void {
   (event as Event & { [HANDLED]?: boolean })[HANDLED] = true;
 }
 
-function isMenuHandled(event: Event): boolean {
+export function isMenuHandled(event: Event): boolean {
   return (event as Event & { [HANDLED]?: boolean })[HANDLED] === true;
 }
 
@@ -201,8 +215,9 @@ export function installContextMenuGuard(): void {
     (event: MouseEvent) => {
       if (isMenuHandled(event)) return;
       if (inEditable(event.target)) return;
+      if (selectedTextIn()) return;
       event.preventDefault();
     },
-    true,
+    false,
   );
 }

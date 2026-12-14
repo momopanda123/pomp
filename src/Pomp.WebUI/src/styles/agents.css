@@ -432,10 +432,15 @@
 .agents-dialog .btn, .confirm-popover .btn, .agents-panel .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .agents-dialog .dialog-error { flex-wrap: wrap; }
 .role-model-picker { min-width: 0; }
-.role-model-picker > button { width: 100%; min-width: 0; min-height: var(--pomp-control-height); padding: 0 8px; justify-content: space-between; text-align: left;
+.role-model-picker > button { width: 100%; min-width: 0; min-height: var(--pomp-control-height); padding: 4px 8px; gap: 4px 7px; flex-wrap: wrap; justify-content: space-between; text-align: left;
   border-color: var(--pomp-input-border); background: var(--pomp-input-bg); color: var(--pomp-input-fg); }
-.role-model-picker > button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.role-model-summary { display: inline-flex; align-items: baseline; gap: 5px; flex: 1 1 6em; min-width: 0; overflow-wrap: anywhere; }
+.role-model-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.role-model-value { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; max-width: 100%; margin-left: auto; }
+.role-model-value > .ui-badge { color: inherit; }
 .role-model-picker .picker-pop.inline { margin-top: 4px; max-height: 260px; }
+.role-model-picker .picker-option { flex-wrap: wrap; row-gap: 1px; }
+.role-model-picker .picker-hint { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .selected-member-row { flex-wrap: wrap; }
 .member-slug { min-width: 0; overflow-wrap: anywhere; }
 /* Keep the list above its chip; shift it left only when it would run past the composer's right edge. */

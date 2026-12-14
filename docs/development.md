@@ -44,8 +44,8 @@ POMP를 빌드하고 디버깅하고 수정하는 사람을 위한 문서다. �
 | 인터넷 연결 | 첫 빌드에서 고정된 소스와 잠긴 종속성을 가져올 때 필요하다 |
 | Git, Bun 1.4.4+, Rust/Cargo (MSVC x64), Visual Studio C++ 빌드 도구 | 패치한 omp 엔진을 로컬에서 처음 빌드할 때 필요하다 |
 
-첫 빌드는 `build/build-omp.ps1`로 고정된 omp 19.5.1 소스에 `engines/omp/pomp-v19.5.1.patch`를 적용한다.
-빌드된 실행 파일은 `artifacts\engines\omp\19.5.1\`에 캐시하며 `engines/omp/engine.props`의 크기·SHA-256과
+첫 빌드는 `build/build-omp.ps1`로 고정된 omp 19.6.1 소스에 `engines/omp/pomp-v19.6.1.patch`를 적용한다.
+빌드된 실행 파일은 `artifacts\engines\omp\19.6.1\`에 캐시하며 `engines/omp/engine.props`의 크기·SHA-256과
 맞아야 패키지에 넣는다. 공식 릴리스 바이너리는 이 패치가 없으므로 대체할 수 없다. 오프라인에서는 같은
 패치 빌드의 로컬 사본을 `-OmpExe`로 지정한다.
 
@@ -85,7 +85,7 @@ POMP를 빌드하고 디버깅하고 수정하는 사람을 위한 문서다. �
 
 ### omp 엔진과 로그인
 
-POMP 릴리스마다 시험한 omp 버전 하나가 VSIX에 들어 있다. 위치는 `<확장 폴더>\omp\omp.exe`이고, 현재는 19.5.1에 POMP 패치를 적용한 빌드다.
+POMP 릴리스마다 시험한 omp 버전 하나가 VSIX에 들어 있다. 위치는 `<확장 폴더>\omp\omp.exe`이고, 현재는 19.6.1에 POMP 패치를 적용한 빌드다.
 
 - 시작할 때 크기와 SHA-256으로 그 파일이 맞는지 확인한다.
 - omp 업데이트는 POMP 업데이트로만 들어온다.
@@ -108,6 +108,8 @@ powershell -NoProfile -File build\build.ps1
 # 오프라인 빌드: 고정 엔진의 로컬 사본을 사용 (SHA-256이 engine.props와 같아야 함)
 powershell -NoProfile -File build\build.ps1 -OmpExe D:\offline\omp-windows-x64.exe
 ```
+
+새 VSIX를 `artifacts\`에 복사한 뒤, 빌드한 플레이버의 다른 버전 파일(`Pomp.VS2022-0.6.8.vsix` 등)은 삭제한다. `artifacts\`의 하위 폴더는 건드리지 않는다.
 
 빌드 스크립트는 PowerShell 실행 정책을 변경하지 않는다. 조직 정책이 실행을 막으면 그 정책에 맞는 승인이나 서명 절차를 따른다.
 

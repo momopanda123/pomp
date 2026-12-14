@@ -10,6 +10,8 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import tools from '../src/Pomp.OmpExtension/extensions/tools.ts';
 import delegation from '../src/Pomp.OmpExtension/extensions/delegation.ts';
+// GPT-6.2+ on Responses carries the system prompt as a leading developer input item (omp 19.6), older envelopes as `instructions`.
+const systemText = body => body.instructions ?? JSON.stringify((body.input ?? []).filter(item => item.role === 'developer' || item.role === 'system'));
 
 const codex = { provider: 'openai-codex', id: 'gpt-6.3-astra', api: 'openai-codex-responses' };
 function session(kind = 'main') {
@@ -199,7 +201,7 @@ test('managed and native Ultra route parallel workers, report actual starts and 
    const body = JSON.parse(raw);
    const {model,messages = [],tools = []} = body;
    const names = tools.map(t => responses ? t.name : t.function?.name);
-   const sys = responses ? body.instructions : JSON.stringify(messages.filter(m => m.role === 'system' || m.role === 'developer'));
+   const sys = responses ? systemText(body) : JSON.stringify(messages.filter(m => m.role === 'system' || m.role === 'developer'));
    const user = JSON.stringify((responses ? body.input : messages).filter(m => m.role === 'user'));
    const job = roles.find(name => user.includes(prefix+name));
    const send = (name,args) => {

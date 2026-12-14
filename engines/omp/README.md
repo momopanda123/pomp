@@ -1,7 +1,7 @@
 # POMP의 omp 엔진
 
-VSIX에는 [oh-my-pi](https://github.com/can1357/oh-my-pi) **v19.5.1** 소스(커밋 `1260b67459232c47a4bfacc979d95c929f6e3525`)에
-[`pomp-v19.5.1.patch`](pomp-v19.5.1.patch)를 적용해 빌드한 Windows x64 `omp.exe`가 들어간다. 기존 POMP 패치는 새 Win32 창을 여는
+VSIX에는 [oh-my-pi](https://github.com/can1357/oh-my-pi) **v19.6.1** 소스(커밋 `5ab17fa19e9128932c8cf8a923704e82870fd913`)에
+[`pomp-v19.6.1.patch`](pomp-v19.6.1.patch)를 적용해 빌드한 Windows x64 `omp.exe`가 들어간다. 기존 POMP 패치는 새 Win32 창을 여는
 `takeover` 클릭과, 다른 앱이 앞에 있을 때의 첫 `takeover`·`raise` 창 활성화를 고친다(Windows는 마지막 입력을 보낸 프로세스에만
 포그라운드를 넘기므로, 활성화 직전 이동 거리 0인 마우스 입력 하나로 그 권한을 얻는다). 또 모델 공유용 auth gateway의 `/v1/models`
 행마다 그 모델의 노력 단계(`reasoning_efforts`)를 넣는다. 공유 PC가 실행 중에 찾은 모델은 연결한 PC의 카탈로그에 없어서, 이 목록이
@@ -13,7 +13,7 @@ VSIX에는 [oh-my-pi](https://github.com/can1357/oh-my-pi) **v19.5.1** 소스(�
 
 깨끗한 작업 트리에서 `build/build-omp.ps1`을 실행하려면 Git, Bun 1.4.4+, Rust/Cargo(MSVC x64), Visual Studio C++
 빌드 도구가 필요하다. 스크립트가 고정 커밋을 가져와 패치를 적용하고 네이티브 애드온과 실행 파일을 만든 뒤
-`artifacts/engines/omp/19.5.1/`에 보관한다. `build/build.ps1`도 캐시가 없거나 해시가 다르면 이 스크립트를 실행한다.
+`artifacts/engines/omp/19.6.1/`에 보관한다. `build/build.ps1`도 캐시가 없거나 해시가 다르면 이 스크립트를 실행한다.
 버전을 올릴 때는 소스 커밋·패치·빌드 스크립트·`engine.props`의 크기/해시/출처를 함께 갱신하고 실제 동작을 검증한다.
 
 18.21.0에서는 격리된 홈의 `--version`·`--smoke-test`와 내장 고지 일치를 확인했다. POMP 확장 명령 23개를 로드한
@@ -29,6 +29,21 @@ MCP 권한 우회 거부·오래된 편집 기준 보호·명령 취소 후 재�
 
 POMP는 엔진이 광고하는 경우에만 쓰는 선택 기능(`pompControlVersion`, `pomp_terminal` 등)을 지원하지만,
 이 패치는 해당 기능을 추가하지 않으므로 번들 엔진에서는 꺼져 있다.
+
+## 19.6.1로 올릴 때
+
+- [상위 19.6.1](https://github.com/can1357/oh-my-pi/releases/tag/v19.6.1)·[19.6.0](https://github.com/can1357/oh-my-pi/releases/tag/v19.6.0) 릴리스와 [변경 기록](https://github.com/can1357/oh-my-pi/blob/v19.6.1/packages/coding-agent/CHANGELOG.md)에서 POMP 사용자에게 닿는 변경:
+  - `/modelpreset switch`는 `modelRoles`를 고쳐 쓰지 않고 새 세션의 기본 프리셋(`modelPreset`)만 정한다(호환성 변경). POMP가 `--config` 오버레이로 넘기는 역할 모델이 프리셋보다 우선한다.
+  - 상위에도 `/effort persistent`(`--thinking persistent`)가 생겨, 지원하는 Codex 모델의 추론 단계 목록에 `persistent`가 나올 수 있다. POMP의 Persistent 모드와는 별개라서 POMP 채팅의 추론 단계 목록에는 표시하지 않는다. Ultra 작업자 추론 단계는 계속 일반 단계만 받는다.
+  - GPT-6.2 이후 OpenAI Responses 모델은 시스템 프롬프트를 최상위 `instructions` 대신 맨 앞 `developer` 입력으로 보낸다. `/fast`를 거부할 때의 문구는 `Fast is unavailable for <모델 ID>.`로 바뀌었고, `/ultrafast`는 Ultrafast가 없는 모델(GPT-6.3 Astra 등)에서 Fast로 대신한다.
+  - `read` 도구의 `rev` 인자(대신 `git://show/<rev>:<path>`)와 `out://` 응답 채널(`out.enabled`)이 없어졌다. Google AI Ultra 사용량은 계정의 월 한도 하나와 모델별 비중으로 표시된다.
+- 패치 이식: 기존 패치는 15개 파일에서 바로 적용되지 않았다. 상위 v19.5.1을 기준으로 3-way 병합한 뒤 충돌을 손으로 풀었다.
+  - Codex 요청 변환은 상위의 `persistent`→`disabled` 매핑과 요약만 보내는 요청을 유지하고, POMP 모드가 실행 중일 때만 POMP가 정한 노력값을 보낸다. Codex 모델 목록은 상위의 `supportsPersistentThinking`·`persistentTurnBudget`에 POMP의 `pompModes`를 더해 읽는다.
+  - 상위의 영상 읽기 도구 인자, `developer` 시스템 프롬프트 경로, 대화 요청 준비(`requestContext`)에 POMP의 Persistent 시계 도구·이어쓰기 접두사·캐시 예열 제한을 맞췄다.
+  - Google AI Ultra 공유 월 한도는 상위가 같은 동작을 넣어 POMP 구현과 broker 테스트 변경을 뺐다. 인증 거부(401/403) 오류 전달, 취소 전달, `shared` 범위 표시만 남겼다.
+  - RPC 와이어 생성 파일과 Python·Rust·Go SDK 와이어는 상위 `gen:rpc`로 다시 만들었다(직접 합친 내용과 같음).
+- 19.5.1과 비교해 RPC 로그인 공급자 104개는 순서와 내용이 같다. 생성된 카탈로그의 API 키 항목 67개, 자체 호스팅 서버 5개, 다른 공급자에 인증을 저장하는 항목 5개도 변하지 않았다(버전 표기만 바뀜).
+- 검증: 임시 `HOME`·`USERPROFILE`·`LOCALAPPDATA`·`APPDATA`·`XDG_*` 프로필에서 `--version`(19.6.1)·`--smoke-test`를 통과했고 `--license` 출력이 번들 고지와 바이트 단위로 일치했다. 패치가 고친 상위 패키지 테스트(ai·catalog·coding-agent 관련 파일)를 실행했고, Python 커널이 필요한 컴퓨터 제어 테스트 7개만 이 PC에 Python이 없어 실행하지 못했다. 로컬 모의 공급자로 실엔진 테스트 12개 파일(43개)을 실행했다. 동시 실행에서 시간 초과된 3개는 하나씩 실행해 통과했다. 시스템 프롬프트 위치와 `/fast` 거부 문구를 예전 값으로 기대하던 3개 파일은 새 위치·문구도 읽도록 고친 뒤 통과했다. 실계정·OAuth는 사용하지 않았다.
 
 ## 19.5.1로 올릴 때
 

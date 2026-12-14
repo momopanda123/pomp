@@ -1,6 +1,6 @@
 import { createElement, useCallback, useLayoutEffect, useRef, useState, type ClipboardEvent, type HTMLAttributes, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { editTextareaDraft, hasInlineChips, type ReferenceDraft, type SelectionRange } from '../referenceDraft';
+import { hasInlineChips, type ReferenceDraft, type SelectionRange } from '../referenceDraft';
 import { PartnerMentionLabel } from './ChatNames';
 import { AttachmentInputElement, type ComposerInputElement } from './AttachmentInputElement';
 import { ComposerGhost } from './ComposerGhost';
@@ -8,7 +8,7 @@ import { ComposerGhost } from './ComposerGhost';
 /** Native undo can restore a removed DOM chip. Its identity comes from the editor, never by matching its filename. */
 export function fieldInput(el: ComposerInputElement, base: ReferenceDraft, previous?: SelectionRange) {
   const text = el.value, caret = el.selectionStart, selectionEnd = el.selectionEnd;
-  const richDraft = el instanceof AttachmentInputElement ? el.readDraft(editTextareaDraft(base, text, caret, previous)) : undefined;
+  const richDraft = el instanceof AttachmentInputElement ? el.readDraft(base, caret, previous) : undefined;
   return { text, caret, selectionEnd, previous, richDraft };
 }
 

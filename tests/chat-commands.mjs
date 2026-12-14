@@ -75,6 +75,75 @@ try {
     const original = await page.$eval('.partner-tab.active', el => el.dataset.sessionId);
     await command('/new'); await page.waitForFunction(before => { const current = document.querySelector('.partner-tab.active')?.dataset.sessionId; return current && current !== before; }, {}, original);
     assert.equal((await frames('chat/send')).length, 0); assert.equal((await frames('session/new')).length, 1);
+    await click(`${id('session-name')}:enabled`); await visible(id('session-rename-input'));
+    assert.equal(await page.$eval(id('session-rename-input'), el => el.placeholder), 'Rename conversation');
+    await page.keyboard.sendCharacter('Inline fixture'); await page.keyboard.press('Enter');
+    await shown(id('session-name'), 'Inline fixture');
+  });
+
+  await test('Korean inline session rename uses rename placeholder instead of new conversation', async () => {
+    const original = await page.$eval('.partner-tab.active', el => el.dataset.sessionId);
+    await command('/new'); await page.waitForFunction(before => { const current = document.querySelector('.partner-tab.active')?.dataset.sessionId; return current && current !== before; }, {}, original);
+    await click(`${id('session-name')}:enabled`); await visible(id('session-rename-input'));
+    assert.equal(await page.$eval(id('session-rename-input'), el => el.placeholder), '대화명 변경');
+    await page.keyboard.press('Escape');
+    await click(id('session-quick')); await visible(`${id('session-list')} li.current`);
+    await click(`.session-list li.current ${id('session-row-menu')}:enabled`);
+    const labels = await page.$$eval('.session-row-actions [role="menuitem"]', nodes => nodes.map(n => n.innerText.trim()));
+    assert.deepEqual(labels, ['미리보기', '대화명 변경', '삭제']);
+    const idCheck = await page.evaluate(() => {
+      const actions = document.querySelector('.session-row-actions');
+      const idEl = actions?.querySelector('[data-testid="session-row-id"]');
+      const previewEl = actions?.querySelector('[data-testid="session-preview"]');
+      const copyBtn = idEl?.querySelector('[data-testid="session-copy-id"]');
+      return {
+        text: idEl?.querySelector('code')?.textContent?.trim(),
+        copyTitle: copyBtn?.getAttribute('title'),
+        beforePreview: !!(idEl && previewEl && (idEl.compareDocumentPosition(previewEl) & Node.DOCUMENT_POSITION_FOLLOWING)),
+      };
+    });
+    const currentId = await page.$eval('.partner-tab.active', el => el.dataset.sessionId);
+    assert.equal(idCheck.text, currentId, 'session row actions must display the session ID');
+    assert.equal(idCheck.copyTitle, '세션 ID 복사');
+    assert.equal(idCheck.beforePreview, true, 'session ID + copy button must appear left of 미리보기');
+    await page.evaluate(() => {
+      window.__copiedSessionId = '';
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async value => { window.__copiedSessionId = value; } },
+      });
+    });
+    await click(id('session-copy-id'));
+    await page.waitForFunction(expected => window.__copiedSessionId === expected, {}, currentId);
+    await click(id('session-rename')); await visible(id('session-row-rename-input'));
+    assert.equal(await page.$eval(id('session-row-rename-input'), el => el.placeholder), '대화명 변경');
+    await page.keyboard.press('Escape');
+    assert.equal(await page.$(id('session-row-rename')), null);
+    assert.ok(await page.$(id('sessions-panel')), 'Escape cancels row rename without closing the list');
+  }, 'locale=ko');
+
+  await test('conversation list menu renames both noncurrent and current conversations', async () => {
+    const original = await page.$eval('.partner-tab.active', el => el.dataset.sessionId);
+    await command('/new'); await page.waitForFunction(before => { const current = document.querySelector('.partner-tab.active')?.dataset.sessionId; return current && current !== before; }, {}, original);
+    await click(id('session-quick')); await visible(`${id('session-list')} li:not(.current)`);
+    const otherMenu = `.session-list li:not(.current) ${id('session-row-menu')}:enabled`;
+    await click(otherMenu);
+    const labels = await page.$$eval('.session-row-actions [role="menuitem"]', nodes => nodes.map(n => n.innerText.trim()));
+    assert.deepEqual(labels, ['Preview', 'Rename', 'Delete']);
+    await click(id('session-rename')); await visible(id('session-row-rename-input'));
+    assert.equal(await page.$eval(id('session-row-rename-input'), el => el.placeholder), 'Rename conversation');
+    await page.keyboard.sendCharacter('Renamed history row');
+    await page.keyboard.press('Enter');
+    await shown('.session-list li:not(.current) .session-title', 'Renamed history row');
+    const renameFrame = (await frames('session/history')).filter(f => f.action === 'rename').at(-1);
+    assert.ok(renameFrame.id && renameFrame.root && renameFrame.sessionId, 'list rename sends target identity');
+    assert.notEqual(await page.$eval(id('session-name'), el => el.innerText), 'Renamed history row');
+    await click(`.session-list li.current ${id('session-row-menu')}:enabled`);
+    await click(id('session-rename')); await visible(id('session-row-rename-input'));
+    await page.keyboard.sendCharacter('Renamed current via list');
+    await click(`${id('session-row-rename-save')}:enabled`);
+    await shown('.session-list li.current .session-title', 'Renamed current via list');
+    await shown(id('session-name'), 'Renamed current via list');
   });
 
   await test('palette preserves multiline drafts and never executes a held completion key', async () => {
