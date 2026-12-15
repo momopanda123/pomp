@@ -7,8 +7,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using Pomp.AgentClients;
 using Pomp.Bridge;
 using Pomp.Diagnostics;
+using Pomp.Features;
 using Pomp.Internal;
 using Pomp.Json;
 using Pomp.Protocol;
@@ -22,6 +24,139 @@ namespace Pomp.Hosting
     // The VS and MCP shares of the tool definitions are the host's estimates; the basket estimate answers workspace/countBasketTokens.
     public sealed partial class PompSession
     {
+        // ACP has a window snapshot, not /context. Attribute only the inputs this host actually
+        // supplies. The latest role envelope is broken out; earlier copies belong to chat history.
+        private sealed class AcpBrief
+        {
+            internal long Total, SystemContext, Skills;
+        }
+
+        private sealed class AcpMeter
+        {
+            private readonly long _instructions, _host, _mcp;
+            private readonly bool _resumed;
+            private long _includedBrief, _prefix;
+            private AcpBrief _brief;
+            private ContextUsagePayload? _source, _display;
+            internal int BriefRevision;
+
+            internal AcpMeter(AcpClient client, AcpMcpServer mcp, AcpBrief brief, bool replayed, bool resumed)
+            {
+                (_host, _mcp) = mcp.DefinitionTokens();
+                _instructions = EstimateTokens(client.AppendedInstructions);
+                _brief = brief;
+                _resumed = resumed;
+                if (replayed || resumed) _includedBrief = brief.Total;
+            }
+
+            internal void SetPrefix(string? prefix)
+            {
+                _prefix = EstimateTokens(prefix);
+                _display = null;
+            }
+
+            internal void SetBrief(AcpBrief brief, bool submitted = false)
+            {
+                if (submitted)
+                {
+                    BriefRevision++;
+                    _includedBrief = brief.Total;
+                    _prefix = 0;
+                }
+                else if (_brief.Total == brief.Total && _brief.Skills == brief.Skills && _brief.SystemContext == brief.SystemContext) return;
+                _brief = brief;
+                _display = null;
+            }
+
+            // Called under _stateLock. The raw count is either the transcript alone or a complete
+            // window (including all tools) once a snapshot or saved display has anchored it.
+            internal ContextUsagePayload Usage((ContextUsagePayload? Usage, ModelInfoPayload Model, bool Anchored) state)
+            {
+                var (raw, model, anchored) = state;
+                var window = model.ContextWindow ?? 0;
+                if (_display != null && ReferenceEquals(raw, _source) && _display.ContextWindow == window) return _display;
+                var total = raw?.Tokens ?? 0;
+                var estimated = raw == null || raw.Estimated == true;
+                if (!anchored && !_resumed)
+                {
+                    total += _instructions + _host + _mcp + _prefix;
+                    // Before the first send this envelope is a preview. BeginPrompt then counts
+                    // the entire composed text once, just as session/load replays it.
+                    total += Math.Max(0, _brief.Total - _includedBrief);
+                }
+                var display = AcpUsage.Snapshot(total, window, estimated);
+                var overhead = _instructions + _brief.Total + _host + _mcp;
+                // A provider may load schemas lazily or compact a turn. Scale the local shares
+                // together if they cannot fit, conserving the reported total even after rounding.
+                long assigned = 0, estimatedSum = 0;
+                long Take(long amount)
+                {
+                    estimatedSum += amount;
+                    var previous = assigned;
+                    assigned = overhead > total ? (long)Math.Round(estimatedSum * (double)total / overhead) : estimatedSum;
+                    return assigned - previous;
+                }
+                var breakdown = new ContextBreakdownPayload
+                {
+                    ContextWindow = window, Free = Math.Max(0, window - total),
+                    MeasuredAt = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
+                    SystemPrompt = Take(_instructions + _brief.Total - _brief.SystemContext - _brief.Skills),
+                    SystemContext = Take(_brief.SystemContext), Skills = Take(_brief.Skills),
+                    HostTools = Take(_host), McpTools = Take(_mcp),
+                    MessagesEstimated = true,
+                };
+                breakdown.SystemTools = breakdown.HostTools + breakdown.McpTools;
+                breakdown.Messages = total - assigned;
+                display.Breakdown = breakdown;
+                _source = raw;
+                return _display = display;
+            }
+        }
+
+        private AcpBrief PreviewAcpBrief(AcpClient client, string session, PompModePayload mode)
+        {
+            var team = _partner.Kind == "team" ? _partner.Id : null;
+            var role = team == null ? (IsAcp ? CurrentAcpRole() : SelectedAcpPartner()) : null;
+            var brief = new AcpBrief();
+            // A direct ACP session can host workers before there is a chat recipient.
+            // Its tools are available, but no agent or team instructions have been composed.
+            if (role != null || team != null)
+                brief.Total = EstimateTokens(AcpMainPrompt(client, role, team, session, mode, QuestionsEnabled, brief));
+            return brief;
+        }
+
+        private void RefreshAcpBrief()
+        {
+            AcpClient client;
+            AcpMeter meter;
+            int revision;
+            string session;
+            PompModePayload mode;
+            lock (_stateLock)
+            {
+                if (_acpClient == null || _acpProjection?.Meter == null || _acpMode == null || _sessionSwitchUncertain ||
+                    _info.SessionId == null || (!IsAcp && !AcpSelected)) return;
+                client = _acpClient;
+                meter = _acpProjection.Meter;
+                revision = ++meter.BriefRevision;
+                session = _info.SessionId;
+                mode = _acpMode;
+            }
+            AcpBrief brief;
+            try { brief = PreviewAcpBrief(client, session, mode); }
+            catch (Exception ex) when (ex is InvalidOperationException || ex is ProviderSetupException || ex is System.IO.IOException || ex is UnauthorizedAccessException)
+            {
+                _logger.Debug("ACP context preview unavailable: " + ex.Message);
+                return;
+            }
+            lock (_stateLock)
+            {
+                if (_acpClient != client || _info.SessionId != session || _acpMode != mode || meter.BriefRevision != revision) return;
+                meter.SetBrief(brief);
+            }
+            PublishAcpUsage(client);
+        }
+
         private const string ContextCommand = "/context";
         private const string ContextCommandName = "context";
         private static readonly Regex AnsiCodes = new Regex("\u001b\\[[0-9;]*[A-Za-z]", RegexOptions.Compiled);
@@ -165,7 +300,7 @@ namespace Pomp.Hosting
         /// <summary>True while the engine's command catalog lists the builtin <c>context</c> command (see <see cref="NoteContextCommand"/>).</summary>
         private bool EngineOffersContextCommand()
         {
-            lock (_stateLock) return _contextBuiltin;
+            lock (_stateLock) return _contextBuiltin && !IsAcp && !AcpSelected;
         }
 
         /// <summary>True once <see cref="MaxContextFailures"/> measurements of <paramref name="sessionId"/> failed: no further attempt for that conversation.</summary>
@@ -248,7 +383,7 @@ namespace Pomp.Hosting
             SessionInfoPayload info;
             lock (_stateLock)
             {
-                if (!ReferenceEquals(connection, _epochConnection) || !string.Equals(_info.SessionId, sessionId, StringComparison.Ordinal)) return;
+                if (IsAcp || AcpSelected || !ReferenceEquals(connection, _epochConnection) || !string.Equals(_info.SessionId, sessionId, StringComparison.Ordinal)) return;
                 // The capacity (or compaction state) was changed while this /context was in flight.
                 // Do not put the invalidated measurement back over the new window.
                 if (!ContextMeasured(sessionId)) { ScheduleContextRefresh(); return; }
@@ -293,11 +428,14 @@ namespace Pomp.Hosting
             try
             {
                 string root;
+                CancellationToken epoch;
                 lock (_stateLock)
                 {
                     root = _workingDirectory;
+                    epoch = _epoch.Token;
                     var session = args.GetString("sessionId");
-                    if (!string.IsNullOrEmpty(session) && !string.Equals(session, _info.SessionId, StringComparison.Ordinal)) throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed."));
+                    if (_sessionSwitchUncertain || WorkspaceSwitchBlock() != null || (!string.IsNullOrEmpty(session) && !string.Equals(session, _info.SessionId, StringComparison.Ordinal)))
+                        throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed."));
                 }
                 if (!string.Equals(args.GetString("root") ?? string.Empty, root, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "Workspace changed."));
                 var paths = (args["attachments"] as JArray ?? new JArray()).OfType<JObject>().Select(item => item.GetString("path") ?? string.Empty)
@@ -306,9 +444,9 @@ namespace Pomp.Hosting
                     reply.Attachments = EstimateTokens(PromptDisplay.AttachmentsHeader(CanReadBuffer()) + "\n" + string.Join("\n", paths.Select(path => "- " + path)) + "\n\n");
                 var scope = args["requestFiles"] == null ? "" : PromptDisplay.RequestPrefixArgument(args["requestFiles"], CanReadBuffer());
                 if (scope.Length > 0) reply.Attachments += EstimateTokens(scope + "\n\n");
-                else if (args.GetBool("includeEditorContext") == true && _bridge.State == BridgeState.Running)
+                else if (args.GetBool("includeEditorContext") == true && ChatBridgeState == BridgeState.Running)
                 {
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(epoch, _disposeCts.Token);
                     // The builder may wait the editor-context timeout twice (the parallel queries, then the buffer read).
                     var wait = CurrentEditorContextLimits().Timeout;
                     timeout.CancelAfter(wait + wait + TimeSpan.FromSeconds(1));

@@ -7,6 +7,7 @@ using System.Text;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Pomp.Internal;
+using Pomp.Json;
 
 namespace Pomp.Hosting
 {
@@ -94,7 +95,8 @@ namespace Pomp.Hosting
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
                 JObject row;
-                try { row = JObject.Parse(line); }
+                // A prompt can be an ISO date; its text must survive exactly as it does over RPC.
+                try { row = PompJson.ParseObject(line); }
                 catch (JsonException) { continue; }
                 var type = row.GetString("type");
                 if (type == "session" || type == "title") continue;
@@ -252,14 +254,42 @@ namespace Pomp.Hosting
             }
         }
 
-        // A branch hook can intervene. Confirm the conversation the engine actually loaded before resubmitting anything.
-        public bool HasCut(ChatMessageBranch source, JObject target, bool includeTarget)
+        internal static JObject? AcpRecord(JObject row)
         {
-            static bool IsBubble(JObject row) => row.GetString("type") == "message" && (row["message"].GetString("role") == "user" || row["message"].GetString("role") == "assistant");
+            var message = row.GetString("type") == "message" ? row.GetObject("message") : row;
+            if (row.GetString("type") != "custom_message" && message.GetString("role") != "custom") return null;
+            var details = message.GetString("customType") == PompSession.RelayCustomType ? message.GetObject("details") : null;
+            return details.GetString("kind") == "acp" && details.GetString("relayId") != null ? details : null;
+        }
+
+        // Both journal shapes also occur as role=custom in get_messages_page. Older records have
+        // only the displayed question and final answer; newer ones retain a part per visible bubble.
+        internal static IEnumerable<(string Role, string Text, JObject? Part)> AcpMessages(JObject record)
+        {
+            if (record["parts"] is JArray parts && parts.Count > 0 && parts[0] is JObject first && first.GetString("role") == "user" &&
+                parts.All(p => p is JObject part && part.GetString("role") is "user" or "assistant" && part.GetString("text") != null))
+            {
+                foreach (var part in parts.OfType<JObject>()) yield return (part.GetString("role")!, part.GetString("text")!, part);
+                yield break;
+            }
+            yield return ("user", record.GetString("text") ?? "", null);
+            if (record.GetString("answer") is string answer) yield return ("assistant", answer, null);
+        }
+
+        // A branch hook can intervene. Confirm the conversation the engine actually loaded before resubmitting anything.
+        public bool HasCut(ChatMessageBranch source, JObject target, bool includeTarget, JObject? appended = null)
+        {
+            static bool IsBubble(JObject row) => (row.GetString("type") == "message" && row["message"].GetString("role") is "user" or "assistant") || AcpRecord(row) != null;
             using var actual = Path.Where(IsBubble).GetEnumerator();
             foreach (var row in source.Path)
             {
-                if (ReferenceEquals(row, target) && !includeTarget) return !actual.MoveNext();
+                if (ReferenceEquals(row, target) && !includeTarget)
+                {
+                    if (appended != null && (!actual.MoveNext() || AcpRecord(actual.Current) is not JObject saved ||
+                        saved.GetString("relayId") != appended.GetString("relayId") || saved.GetString("answer") != appended.GetString("answer") ||
+                        !AcpMessages(saved).Select(m => (m.Role, m.Text)).SequenceEqual(AcpMessages(appended).Select(m => (m.Role, m.Text))))) return false;
+                    return !actual.MoveNext();
+                }
                 if (IsBubble(row) && (!actual.MoveNext() || actual.Current.GetString("id") != row.GetString("id"))) return false;
                 if (ReferenceEquals(row, target)) return !actual.MoveNext();
             }

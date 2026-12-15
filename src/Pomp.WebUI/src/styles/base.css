@@ -12,7 +12,7 @@
   --pomp-input-bg: #313131;
   --pomp-input-fg: #cccccc;
   --pomp-input-border: #474747;
-  --pomp-focus-border: #007fd4;
+  --pomp-focus-border: #7f6ee0;
   /* Context meter segments (categorical, fixed order; validated for the dark surface). */
   --pomp-ctx-prompt: #3987e5;
   --pomp-ctx-tools: #d95926;
@@ -20,13 +20,13 @@
   --pomp-ctx-context: #c98500;
   --pomp-ctx-skills: #d55181;
   --pomp-ctx-messages: #9085e9;
-  --pomp-button-bg: #0e639c;
+  --pomp-button-bg: #6d5bd0;
   --pomp-button-fg: #ffffff;
-  --pomp-button-hover-bg: #1177bb;
+  --pomp-button-hover-bg: #7f6ee0;
   --pomp-button-secondary-bg: #3a3d41;
   --pomp-button-secondary-fg: #ffffff;
   --pomp-link: #3794ff;
-  --pomp-accent: #569cd6;
+  --pomp-accent: #a596f5;
   --pomp-error: #f14c4c;
   --pomp-warning: #cca700;
   --pomp-success: #89d185;
@@ -78,14 +78,14 @@
   --pomp-input-bg: #ffffff;
   --pomp-input-fg: #1f1f1f;
   --pomp-input-border: #c8c8c8;
-  --pomp-focus-border: #005fb8;
-  --pomp-button-bg: #005fb8;
+  --pomp-focus-border: #5b48c8;
+  --pomp-button-bg: #5b48c8;
   --pomp-button-fg: #ffffff;
-  --pomp-button-hover-bg: #0258a8;
+  --pomp-button-hover-bg: #4d3bb5;
   --pomp-button-secondary-bg: #e5e5e5;
   --pomp-button-secondary-fg: #1f1f1f;
   --pomp-link: #005fb8;
-  --pomp-accent: #0066b8;
+  --pomp-accent: #5b48c8;
   --pomp-error: #c72e2e;
   --pomp-warning: #9a6700;
   --pomp-success: #1a7f37;
@@ -199,6 +199,18 @@ kbd {
   background: transparent;
   border-color: var(--pomp-border);
   color: var(--pomp-fg);
+}
+
+/* An action beside a status pill in the chat (출력, 취소, 미리보기, 열기): the pill's height, corners and type size,
+   so a status and its actions read as one row. */
+.btn.chip {
+  min-height: 18px;
+  height: 18px;
+  padding: 0 8px;
+  border-radius: 9px;
+  font-size: 11px;
+  line-height: 1;
+  gap: 4px;
 }
 
 .btn.subtle:hover:not(:disabled) {
@@ -328,10 +340,10 @@ kbd {
   align-items: center;
   height: 16px;
   padding: 0 5px;
-  border: 1px solid var(--badge-color, var(--pomp-border));
+  border: 1px solid color-mix(in srgb, var(--badge-color, var(--pomp-border)) 70%, transparent);
   border-radius: var(--pomp-radius-sm);
-  background: color-mix(in srgb, var(--badge-color, var(--pomp-fg)) 13%, transparent);
-  color: var(--badge-color, var(--pomp-muted-fg));
+  background: color-mix(in srgb, var(--badge-color, var(--pomp-fg)) 15%, transparent);
+  color: color-mix(in srgb, var(--badge-color, var(--pomp-muted-fg)) 85%, var(--pomp-fg));
   font-size: 0.78em;
   font-weight: 600;
   line-height: 1;

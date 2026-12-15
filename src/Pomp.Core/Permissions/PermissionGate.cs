@@ -36,6 +36,12 @@ namespace Pomp.Permissions
         // Advanced by ResetSession: an answer to a prompt that started in an earlier omp session must not grant the new one.
         private long _generation;
 
+        /// <summary>
+        /// While this returns true (a remote run with access "ask", docs/remote-channels.md "권한"), every request is asked whatever the approval
+        /// mode, no remembered grant answers it and none is made: the prompt offers "allow once" only.
+        /// </summary>
+        internal Func<bool>? AskEveryTime { get; set; }
+
         /// <param name="settings">The persisted always-allow list.</param>
         /// <param name="prompt">Asks the user.</param>
         /// <param name="logger">Log sink.</param>
@@ -205,9 +211,11 @@ namespace Pomp.Permissions
             var forced = !request.CanRemember;
             // The request object travels on to the prompt, so the dialog offers only "allow once" for these.
             if (request.CanRemember && IsOnceOnly(request)) request.CanRemember = false;
+            var askEveryTime = AskEveryTime?.Invoke() == true;
+            if (askEveryTime) request.CanRemember = false;
 
             var key = request.PolicyKey;
-            var mode = _settings.ApprovalMode;
+            var mode = askEveryTime ? OmpApprovalMode.AlwaysAsk : _settings.ApprovalMode;
             if (AllowedByMode(mode, request, forced, computerEnabled))
             {
                 _logger.Debug("Permission '" + key + "' allowed by the approval mode " + mode + ".");

@@ -21,6 +21,10 @@ test('greeting and follow-up invoke real roles without a parent answer; a fresh 
   // Role bodies distinguish the actual model contexts; they are not included in the leader's team brief.
   for (const name of ['designer','auditor']) await writeFile(join(project,'agents',name+'.md'), `---\nname: ${name}\ndescription: ${name} role\ntools: read\nmodel: local-proof/local-test\n---\nSESSION_ROLE_${name.toUpperCase()}\n`);
   await writeFile(join(project,'teams','design.json'), JSON.stringify({version:1,id:'design',title:'Design',members:['designer','auditor'],mode:'lead'}));
+  for (const name of ['first','second'])
+    await writeFile(join(project,'agents',name+'.md'), `---\nname: ${name}\ndescription: ${name} role\nmodel: antigravity-acp/default\nblocking: ${name === 'first'}\n---\nHOST_ONLY_${name}\n`);
+  await writeFile(join(project,'teams','external.json'), JSON.stringify({version:1,id:'external',title:'External',goal:'Share this context.',members:['first','second'],mode:'parallel',membersOnly:false}));
+  env.POMP_ACP_WORKERS = '1';
   await writeFile(join(cwd,'policy.txt'), 'Keep the existing database keys.');
   const question = '안녕? 짧게 답해줘.', proposal = 'Keep existing keys and add a version field.', response = 'Agreed on the version field; check the old reader.';
   const events = new EventEmitter(), frames = [], trace = []; let engineError = '', mainCalls = 0, sent = false, responded = false, serial = 0;
@@ -87,6 +91,10 @@ test('greeting and follow-up invoke real roles without a parent answer; a fresh 
   child.stderr.on('data',b=>{engineError=(engineError+b).slice(-1800);});
   createInterface({input:child.stdout}).on('line',line=>{
     const f=JSON.parse(line);frames.push(f);
+    if (f.type === 'host_tool_call' && f.toolName === 'pomp_acp_worker') {
+      const result = {content:[{type:'text',text:`Report by ${f.arguments.workerId}.`}]};
+      child.stdin.write(JSON.stringify({type:'host_tool_result',id:f.id,result})+'\n');
+    }
     if (f.type==='extension_ui_request' && f.method==='select' && f.title.startsWith('Allow tool:'))
       child.stdin.write(JSON.stringify({ id:f.id, type:'extension_ui_response', value:deny ? 'Deny' : f.options[0] })+'\n');
     events.emit('change');
@@ -141,6 +149,31 @@ test('greeting and follow-up invoke real roles without a parent answer; a fresh 
   }
   assert.ok(!second.some(f=>f.type==='tool_execution_start' && f.toolName==='task'));
   assert.equal(mainCalls,0);
+  let continuation = '--new';
+  const seen = new Set();
+  for (const id of ['external-start','external-continue']) {
+    const start = frames.length;
+    rpc('prompt',{message:`/pomp-team external ${continuation} ${id}`},id);
+    await until(()=>frames.some(f=>f.type==='prompt_result' && f.id===id && f.status==='completed'));
+    const round=frames.slice(start);
+    const workers=round.filter(f=>f.type==='host_tool_call' && f.toolName==='pomp_acp_worker');
+    assert.deepEqual(workers.map(f=>f.arguments.agent).sort(),['first','second']);
+    for (const call of workers) {
+      const {sessionId,workerId,agent,model,task}=call.arguments;
+      assert.ok(sessionId && workerId && !seen.has(workerId));
+      seen.add(workerId);
+      assert.equal(model,'antigravity-acp/default');
+      assert.ok(task.includes('Share this context.') && task.includes(id) && !task.includes('HOST_ONLY_'));
+      const lifecycle=round.filter(f=>f.type==='subagent_lifecycle' && f.payload.id===workerId);
+      assert.deepEqual(lifecycle.map(f=>f.payload.status),['started','completed']);
+      assert.equal(lifecycle[0].payload.parentToolCallId,call.toolCallId);
+      assert.equal(lifecycle[0].payload.detached,agent==='second');
+      assert.ok(round.some(f=>f.type==='message_end' && JSON.stringify(f.message?.content ?? '').includes(`Report by ${workerId}.`)));
+    }
+    assert.ok(!round.some(f=>f.type==='tool_execution_start' && f.toolName==='write'));
+    continuation='--continue '+workers.map(f=>`${f.arguments.agent}=${f.arguments.workerId}`).join(',');
+  }
+  assert.equal(mainCalls,0);
   deny=true;
   const lastStart=frames.length;
   rpc('prompt',{message:'/pomp-team design --new 안녕'},'denied');
@@ -148,7 +181,16 @@ test('greeting and follow-up invoke real roles without a parent answer; a fresh 
   const last=frames.slice(lastStart);
   assert.equal(last.filter(f=>f.type==='extension_ui_request' && f.method==='select' && f.title.startsWith('Allow tool: task')).length,1);
   assert.deepEqual(last.filter(f=>f.type==='tool_execution_start').map(f=>f.toolName),['task']);
-  assert.ok(!last.some(f=>f.type==='subagent_lifecycle' && f.payload.status==='started'));
+  const deniedTask = last.find(f => f.type === 'tool_execution_start');
+  assert.ok(last.some(f => f.type === 'tool_execution_end' && f.toolCallId === deniedTask.toolCallId && f.isError && /denied/i.test(f.result.content[0].text)));
+  assert.ok(!last.some(f=>f.type==='host_tool_call'));
+  // Previous peers can republish their started frame. No new job, including a reused name under
+  // the denied call, is allowed to start.
+  for (const {payload} of last.filter(f=>f.type==='subagent_lifecycle' && f.payload.status==='started')) {
+    assert.notEqual(payload.parentToolCallId,deniedTask.toolCallId);
+    assert.ok(frames.slice(0,lastStart).some(f=>f.type==='subagent_lifecycle' && f.payload.status==='started' &&
+      f.payload.id===payload.id && f.payload.parentToolCallId===payload.parentToolCallId));
+  }
   assert.ok(!frames.some(f => f.type === 'auto_retry_start' || (f.type === 'auto_retry_end' && !f.success)), 'Intentional quiet finish must not trigger provider recovery');
   assert.equal(mainCalls,0);
 });

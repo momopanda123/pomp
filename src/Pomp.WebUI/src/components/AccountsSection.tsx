@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useUsageNow } from '../hooks';
 import { useT } from '../i18n';
 import type { UsageReport } from '../protocol';
-import { providerLabel, providerName, type AccountKind, type SetupState } from '../setup';
+import { ACP_PROVIDER, providerLabel, providerName, type AccountKind, type SetupState } from '../setup';
 import { LOGOUT_REPLY_TIMEOUT_MS, type SetupCommands } from '../setupCommands';
 import { Icon } from './Icon';
 import { Note } from './Note';
@@ -170,6 +170,7 @@ function AccountItem({ account, cmd, disabled, current, modelId, loading, now, l
               <AccountKindBadge kind={account.kind} testId={`account-kind-${account.id}`} />
             </span>
             {emails.length === 1 && <span className="acct-label" data-testid="account-label">{revealControls(emails[0])}</span>}
+            {account.id === ACP_PROVIDER && emails.length === 0 && <span className="acct-label">{t('setup.acp.signIn')}</span>}
           </span>
           {!open && top && <LimitSummary limit={top.limit} observedAt={top.report.fetchedAt} now={now} locale={locale} testId={`account-summary-${account.id}`} />}
           {!open && account.reports.length === 0 && loading && <span className="acct-summary usage-row unknown" role="status"><span className="acct-summary-name">{t('setup.usage.loading')}</span></span>}
@@ -250,7 +251,7 @@ export function AccountsSection({ setup, cmd, state, usageBusy, usageError, loca
         <ul className="acct-list" data-testid="account-list">
           {accounts.map((account) => (
             <AccountItem key={account.id} account={account} cmd={cmd} disabled={inert || loginState === 'running'} current={account.id === currentProvider}
-              modelId={account.id === currentProvider ? currentModelId : undefined} loading={usageBusy && !usage} now={now} locale={locale} />
+              modelId={account.id === currentProvider ? currentModelId : undefined} loading={usageBusy && !account.reports.length} now={now} locale={locale} />
           ))}
         </ul>
       )}

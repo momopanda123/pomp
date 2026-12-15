@@ -8,6 +8,7 @@ using Newtonsoft.Json.Linq;
 using Pomp.Bridge;
 using Pomp.Diagnostics;
 using Pomp.Features;
+using Pomp.Features.RemoteChannels;
 using Pomp.Internal;
 using Pomp.Protocol;
 
@@ -38,18 +39,24 @@ namespace Pomp.Hosting
         internal IAutomationHost? AutomationHost { get; set; }
 
         /// <summary>
-        /// What an automation run may do and spend in the conversation it opened (docs/screen-guide.md 자동화 · 실행 안전). The limits hold
-        /// for that conversation until the user writes in it: then it is theirs, under the chat's permission mode.
+        /// What an automation run may do and spend in the conversation it opened (docs/screen-guide.md 자동화 · 실행 안전), or a remote
+        /// message in its turn (docs/remote-channels.md "권한"). The limits hold for that conversation until the user writes in it: then it is
+        /// theirs, under the chat's permission mode. A remote message's limits also end with its turn.
         /// </summary>
         private sealed class AutomationRunLimits
         {
             public string Conversation = "";
+            /// <summary>readOnly or mode; a remote message also ask (every approval is asked, <see cref="Pomp.Permissions.PermissionGate.AskEveryTime"/>).</summary>
             public string Access = "readOnly";
             public long? Budget;
             /// <summary>The conversation's tokens when the run started (a new conversation: none).</summary>
             public long Base;
             public bool TakenOver;
             public string? StopReason;
+            /// <summary>A remote message's relay id; null for an automation run.</summary>
+            public string? Relay;
+            /// <summary>The remote message's turn ended.</summary>
+            public bool Ended;
         }
 
         private AutomationRunLimits? _automationRun;
@@ -104,6 +111,57 @@ namespace Pomp.Hosting
             lock (_stateLock) return _automationRun == null ? 0 : Math.Max(0, ConversationTokens() - _automationRun.Base);
         }
 
+        /// <summary>A remote message's turn starts: its access and budget hold from now until the turn ends or the user takes over.</summary>
+        private void BeginRelayRunLocked(InboundRelay relay)
+        {
+            if (relay.RunAccess == null) return;
+            _automationRun = new AutomationRunLimits
+            {
+                Conversation = _info.SessionId ?? "", Access = relay.RunAccess, Budget = relay.RunBudget, Base = ConversationTokens(), Relay = relay.Id,
+            };
+        }
+
+        /// <summary>The turn of a remote message ended: its tokens are fixed now, whatever the next message's turn does to the limits.</summary>
+        private void EndRelayRunLocked(string relayId)
+        {
+            if (_automationRun == null || _automationRun.Relay != relayId || _automationRun.Ended) return;
+            _automationRun.Ended = true;
+            _endedRelayRun = (relayId, Math.Max(0, ConversationTokens() - _automationRun.Base), _automationRun.StopReason);
+        }
+
+        /// <summary>The last remote message whose turn ended, with what it used and why its limits stopped it.</summary>
+        private (string Relay, long Tokens, string? StopReason)? _endedRelayRun;
+
+        /// <summary>The model tokens a remote message's turn used so far (0 before it started), or in all once it ended.</summary>
+        internal long RelayRunTokens(string relayId)
+        {
+            lock (_stateLock)
+            {
+                if (_endedRelayRun is { } ended && ended.Relay == relayId) return ended.Tokens;
+                return _automationRun?.Relay == relayId ? Math.Max(0, ConversationTokens() - _automationRun!.Base) : 0;
+            }
+        }
+
+        /// <summary>Why a remote message's turn was stopped by its own limits (its token budget), or null.</summary>
+        internal string? RelayRunStopReason(string relayId)
+        {
+            lock (_stateLock)
+            {
+                if (_endedRelayRun is { } ended && ended.Relay == relayId) return ended.StopReason;
+                return _automationRun?.Relay == relayId ? _automationRun!.StopReason : null;
+            }
+        }
+
+        private static string RunLimitedSteerRefusal => PompLanguage.Pick(
+            "메신저에서 온 메시지는 지금 보낼 수 없어요. 차례가 되면 그 메시지의 권한으로 실행돼요.",
+            "A message from a messenger cannot be sent now: it runs with its own permissions when its turn comes.");
+
+        /// <summary>A remote message with access "ask" runs: every approval is asked, whatever the chat's permission mode.</summary>
+        private bool RunAsksEveryApproval()
+        {
+            lock (_stateLock) return AutomationLimitsLocked() is { Access: RemoteAccess.Ask };
+        }
+
         /// <summary>Why the run was stopped by its own limits (its token budget, a long wait), or null.</summary>
         internal string? AutomationStopReason { get { lock (_stateLock) return _automationRun?.StopReason; } }
 
@@ -119,9 +177,9 @@ namespace Pomp.Hosting
             QueueChatStop();
         }
 
-        /// <summary>The run's limits while they hold: still its conversation, not taken over by the user.</summary>
+        /// <summary>The run's limits while they hold: still its conversation, not taken over by the user, a remote message's turn not ended.</summary>
         private AutomationRunLimits? AutomationLimitsLocked() =>
-            _automationRun is { TakenOver: false } run && run.Conversation == (_info.SessionId ?? "") ? run : null;
+            _automationRun is { TakenOver: false, Ended: false } run && run.Conversation == (_info.SessionId ?? "") ? run : null;
 
         /// <summary>The user wrote in this conversation: from now on the chat's permission mode applies, without the run's budget.</summary>
         private void TakeOverAutomationRun()
@@ -130,11 +188,13 @@ namespace Pomp.Hosting
         }
 
         private const string ReadOnlyRun = "This automation run is read-only: tools that change files or run commands are refused. Report what you found instead.";
+        private const string ReadOnlyRemote = "This message came from a messenger with read-only access: tools that change files or run commands are refused. Report what you found instead.";
 
-        /// <summary>Only runs following the chat's permission mode can change files or execute commands.</summary>
+        /// <summary>Only runs following the chat's permission mode (or asking for every approval) can change files or execute commands.</summary>
         private string? AutomationApprovalBlock()
         {
-            lock (_stateLock) return AutomationLimitsLocked() is { Access: not "mode" } ? ReadOnlyRun : null;
+            lock (_stateLock)
+                return AutomationLimitsLocked() is { Access: not ("mode" or RemoteAccess.Ask) } run ? run.Relay != null ? ReadOnlyRemote : ReadOnlyRun : null;
         }
 
         /// <summary>After each finished assistant message: a run past its token budget stops.</summary>

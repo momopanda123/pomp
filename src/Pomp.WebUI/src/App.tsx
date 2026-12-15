@@ -22,13 +22,14 @@ import { BtwPanel } from './components/BtwPanel';
 import { availableWhileRequired, TabBar, type ShellTab } from './components/TabBar';
 import { SetupPanel } from './components/SetupPanel';
 import { RemotePanel } from './components/RemotePanel';
+import { useRemoteChannels } from './remoteChannels';
 import { AgentsPanel, type AgentsView } from './components/AgentsPanel';
 import { WorkTab, type WorkView } from './components/work/WorkTab';
 import { ToolsTab } from './components/tools/ToolsTab';
 import { toolsTarget, type ToolsView } from './toolsViews';
 import { newId } from './format';
 import { useGoalCard } from './goalCard';
-import { ModeContext } from './modeContext';
+import { isAcpChat, ModeContext } from './modeContext';
 import { useReasoningMode } from './reasoningMode';
 import type { ConversationPartner, ConversationPlan } from './conversationProtocol';
 import { AutoExpandThinkingContext, RemainingQuotaContext, useEscapeToComposer, useFileDrops, useGlobalErrorLogging, useHostFocusRedirect, useHostPump } from './hooks';
@@ -39,10 +40,10 @@ import { matchesShortcut, normalizeShortcuts, vsKeyChord } from './shortcuts';
 import { sameRoot } from './knowledge';
 import { KnowledgeProvider } from './knowledgeState';
 import { sessionLabel, useSessionHistory } from './sessionHistory';
-import { isSetupRequired } from './setup';
+import { isAcpSession, isSetupRequired } from './setup';
 import { useSetupCommands } from './setupCommands';
 import { expectedEngineCommand } from './slashCommands';
-import { btwTurns, defaultTabShown, editorSession, initialState, isBusy, reducer, type AppState, type RequestOutcome, type TurnErrorItem } from './state';
+import { btwTurns, editorSession, initialState, isBusy, reducer, type AppState, type RequestOutcome, type TurnErrorItem } from './state';
 import { useWorkAttention } from './workAttention';
 import { useTabBadges } from './tabBadges';
 import { createRoster } from './agentRoster';
@@ -86,6 +87,8 @@ export function App() {
   const translate = useMemo(() => makeTranslate(state.locale), [state.locale]);
   // One setup-command controller for the Accounts, Remote and Agents pages: an answer that arrives while its page is off screen is kept.
   const setupCmd = useSetupCommands(state.setupReplies, translate);
+  // Messenger connections: subscribed before ui/ready is announced, so the state the host posts in reply to it is kept.
+  const remote = useRemoteChannels(translate('remote.m.noReply'), translate('remote.m.failed'));
   useHostPump(dispatch); useEscapeToComposer(inputRef); useGlobalErrorLogging();
   useEffect(() => { document.documentElement.lang = state.locale; }, [state.locale]);
 
@@ -97,6 +100,7 @@ export function App() {
   const conversationReady = connected && !recovering && !recoveryFailed;
   const busy = isBusy(state);
   const setupRequired = isSetupRequired(state.bridge);
+  const acp = isAcpSession(state.session);
   const workspaceKey = state.session?.workingDirectory ?? '';
   const plans = state.tabs && sameRoot(state.tabs.root, workspaceKey) ? state.tabs.plans : NO_PLANS;
   const attention = useWorkAttention(state.session, plans);
@@ -139,7 +143,8 @@ export function App() {
   const sessionId = state.session?.sessionId;
   const goal = useGoalCard(workspaceKey, sessionId ?? '');
   const scopedTabs = state.tabs && sameRoot(state.tabs.root, workspaceKey) && sessionId && state.tabs.sessionId === sessionId && state.tabs.partner.kind !== 'main' ? state.tabs : null;
-  const agents = useMemo(() => createRoster(state.agents), [state.agents]);
+  const acpChat = isAcpChat(state.session, state.setup?.currentModel);
+  const agents = useMemo(() => createRoster(state.agents, acpChat), [state.agents, acpChat]);
   const partnerName = useMemo(() => {
     if (!scopedTabs) return;
     const { kind, id } = scopedTabs.partner;
@@ -150,9 +155,9 @@ export function App() {
   // Only the display follows the click. Commands, request IDs, live events and draft ownership keep using real host state.
   const roster = state.tabs && sameRoot(state.tabs.root, workspaceKey) ? state.tabs : null;
   const preview = !!activation || !!state.warmReplaySessionId;
-  const previewId = activation ? activation.desired ?? roster?.main ?? undefined : state.warmReplaySessionId;
+  const previewId = activation ? activation.desired : state.warmReplaySessionId;
   const previewRow = preview && previewId ? roster?.tabs.find(row => row.sessionId === previewId) : undefined;
-  const knownPreview = previewId && (previewRow || roster?.main === previewId) ? previewId : undefined;
+  const knownPreview = previewId && previewRow ? previewId : undefined;
   const snapshot = knownPreview ? state.warmTabs?.get(knownPreview) : undefined;
   const shownId = preview ? knownPreview : sessionId;
   const historyItems = preview ? snapshot?.items ?? initialState.items : state.items;
@@ -176,17 +181,18 @@ export function App() {
     const requestId = newId();
     pendingSwitch.current = { id: requestId, activating: command.action === 'activate' };
     if (!send('conversation/tab', { ...command, requestId })) { pendingSwitch.current = undefined; dispatch({ type: 'localNotice', level: 'error', message: makeTranslate(latest.current.locale)('error.hostUnavailable') }); return false; }
-    dispatch({ type: 'newSessionRequested', requestId, activate: command.action === 'activate' ? command.sessionId ?? null : undefined });
+    dispatch({ type: 'newSessionRequested', requestId, activate: command.action === 'activate' ? command.sessionId : undefined });
     setListOpen(false); return true;
   }
   function switchTab(command: TabSwitch): boolean {
     if (command.action === 'activate') {
+      if (!command.sessionId) return false;
       pendingPartnerFocus.current = undefined;
       if (pendingSwitch.current?.activating) {
-        dispatch({ type: 'chooseTab', requestId: pendingSwitch.current.id, target: command.sessionId ?? null });
+        dispatch({ type: 'chooseTab', requestId: pendingSwitch.current.id, target: command.sessionId });
         return true;
       }
-      if (command.sessionId ? command.sessionId === latest.current.session?.sessionId : defaultTabShown(latest.current) === true) return true;
+      if (command.sessionId === latest.current.session?.sessionId) return true;
     }
     return canSwitchTab() && postTab(command);
   }
@@ -209,7 +215,7 @@ export function App() {
   const activeTab = tab === 'login' || (setupRequired && !availableWhileRequired(tab)) ? 'accounts' : tab;
   // Approvals and questions of this conversation, and of the tabs in the background (a message sent to another tab can end up waiting there).
   const backgroundWaiting = !state.tabs || !sameRoot(state.tabs.root, workspaceKey) ? 0
-    : state.tabs.tabs.filter(item => item.waiting && item.sessionId !== sessionId).length + (state.tabs.mainWaiting && state.tabs.main !== sessionId && state.tabs.sessionId !== state.tabs.main ? 1 : 0);
+    : state.tabs.tabs.filter(item => item.waiting && item.sessionId !== sessionId).length;
   const tabBadges = useTabBadges(activeTab, { sessionId, items: state.items, replaying: state.replaying, replayRevision: state.replayRevision, requests: state.permissions.length + state.dialogs.length + backgroundWaiting });
   const activeTabRef = useRef(activeTab); activeTabRef.current = activeTab;
   const chatShown = useCallback(() => activeTabRef.current === 'chat', []);
@@ -257,7 +263,7 @@ export function App() {
   /** A message while a reply runs is queued, also a question sent from the code editor. */
   const sending = useRef(false); const queueSubmitting = useRef<string | undefined>(undefined);
   const modeLocked = useRef(false);
-  const modes = useReasoningMode(state, dispatch, translate,
+  const modes = useReasoningMode(state, agents.role, dispatch, translate,
     conversationReady && !busy && !modal && !newSessionPending && !state.pendingMessageAction && !state.tabs?.pendingAction
       && !state.session?.hasPendingAsyncWork && !state.pendingQueued.some(item => !item.failed) && !state.queue.items.length
       && !goal.card && !attention.terminal && (!roster || roster.sessionId === sessionId),
@@ -272,7 +278,7 @@ export function App() {
       return { ok: false, reason: 'notified' };
     }
     const destination = target === undefined ? current.selectedTarget : target === 'local' ? undefined : target ?? undefined;
-    const expectedCommand = expectedEngineCommand(text, current.commands.commands);
+    const expectedCommand = isAcpSession(current.session) ? undefined : expectedEngineCommand(text, current.commands.commands);
     if (expectedCommand && destination) {
       dispatch({ type: 'localNotice', level: 'warning', message: makeTranslate(current.locale)('slash.remoteTarget') });
       return { ok: false, reason: 'notified' };
@@ -420,6 +426,13 @@ export function App() {
     }
     return map;
   }, [history.state.entries, history.state.root, workspaceKey, state.warmTabs, sessionId, sessionName, state.firstQuestionTitle]);
+  // The engine only knows a conversation's set name: the Work tab names a plan (and a workflow saved from it) like its chat tab,
+  // by that name, else the conversation's first question.
+  const titledPlans = useMemo(() => plans.map(plan => {
+    const entry = sessionTitles.get(plan.sessionId);
+    const title = entry?.name || entry?.title;
+    return title ? { ...plan, title: sessionLabel(translate, plan.sessionId, title) } : plan;
+  }), [plans, sessionTitles, translate]);
   const historyScope = useRef({ workspaceKey, sessionId });
   useEffect(() => {
     const before = historyScope.current; historyScope.current = { workspaceKey, sessionId };
@@ -435,8 +448,7 @@ export function App() {
     return canSwitchTab() && activeTabRef.current === 'chat' && !current.replaying && !current.warmReplaySessionId
       && current.session?.recoveryStatus !== 'failed' && current.session?.sessionId === source && sameRoot(current.session.workingDirectory, root)
       && tabs?.sessionId === source && !tabs.pendingAction && sameRoot(tabs.root, root) && approval.sessionId !== source
-      && (approval.target.kind === 'main' ? tabs.main === approval.sessionId
-        : tabs.tabs.some(row => row.sessionId === approval.sessionId && row.partner.kind === approval.target.kind && row.partner.id === approval.target.id))
+      && tabs.tabs.some(row => row.sessionId === approval.sessionId && row.partner.kind === approval.target.kind && row.partner.id === approval.target.id)
       && current.relayApprovals.includes(approval);
   }, [canSwitchTab]);
   const continueStopped = useCallback((promptId: string) => {
@@ -566,7 +578,7 @@ export function App() {
         if (!args) return refuseCommand(translate('slash.syntax', { reason: translate('goal.empty'), usage: translate('slash.args.goal') }));
         if (args.length > MAX_GOAL_CHARS) return refuseCommand(translate('slash.goalTooLong'));
         if (state.session?.mode?.mode === 'persistent') return refuseCommand(translate('mode.goal'));
-        if (scopedTabs) return refuseCommand(translate('composer.goalPartnerTab'));
+        if (scopedTabs?.partner.kind === 'team') return refuseCommand(translate('composer.goalPartnerTab'));
         if (state.composer.requestFiles?.length) return refuseCommand(translate('composer.filesCommand'));
         if (goal.card) return refuseCommand(translate('slash.goalPending'));
         if (!actionSession || !workspaceKey || modal) return refuseCommand(translate('slash.busy'));
@@ -591,10 +603,10 @@ export function App() {
     <TabBar active={activeTab} onChange={changeTab} bridge={state.bridge} required={setupRequired} badges={tabBadges} accountAttention={accountAttention} inert={false} engine={state.engine} />
     <main className="main">
       <section id="page-chat" className="tab-page chat-page" role="tabpanel" aria-labelledby="tab-chat" hidden={activeTab !== 'chat'} inert={activeTab !== 'chat' || undefined}>
-        <SessionHeader sessionId={shownId} name={preview ? snapshot?.title : sessionName} title={preview ? sessionLabel(translate, shownId, snapshot?.title || previewRow?.title) : sessionTitle} history={history} disabled={!actionSession} newDisabled={tabBlocked} onNew={newSession} listOpen={listOpen} onToggleList={() => { if (listOpen) closeList(); else openList(); }}>
-          <PartnerPicker key={workspaceKey} tabs={roster} replies={state.conversationReplies} sessionId={sessionId} sessionTitles={sessionTitles} disabled={!connected || (recovering && !activation) || (navigationPending && !activation)} activating={activation?.desired} replaySessionId={state.warmReplaySessionId} busy={busy || state.session?.hasPendingAsyncWork === true} lockedTitle={newSessionPending ? translate('partner.locked') : undefined} openRef={openPartnerTab} shortcuts={shortcuts} input={inputRef} onSwitch={switchTab} onRefreshRoster={() => { if (connected) send('agents/command', { requestId: newId(), action: 'refresh' }); }} />
+        <SessionHeader readOnly={acp || shownId?.startsWith('acp:')} sessionId={shownId} name={preview ? snapshot?.title : sessionName} title={preview ? sessionLabel(translate, shownId, snapshot?.title || previewRow?.title) : sessionTitle} history={history} disabled={!actionSession} newDisabled={tabBlocked} onNew={newSession} listOpen={listOpen} onToggleList={() => { if (listOpen) closeList(); else openList(); }}>
+          <PartnerPicker key={workspaceKey} tabs={roster} replies={state.conversationReplies} sessionId={sessionId} sessionTitles={sessionTitles} disabled={!connected || (recovering && !activation) || (navigationPending && !activation)} activating={activation?.desired} replaySessionId={state.warmReplaySessionId} busy={busy || state.session?.hasPendingAsyncWork === true} lockedTitle={newSessionPending ? translate('partner.locked') : undefined} openRef={openPartnerTab} shortcuts={shortcuts} input={inputRef} onSwitch={switchTab} onCreateRole={() => { setAgentsView('roles'); changeTab('agents'); }} onRefreshRoster={() => { if (connected) send('agents/command', { requestId: newId(), action: 'refresh' }); }} />
         </SessionHeader>
-        <div className="conversation-list-anchor">{listOpen && <div ref={listRef} id="conversation-list" className="conversation-list"><SessionHistory locale={state.locale} sessionId={sessionId} sessionTitle={sessionTitle} currentName={sessionName} partner={scopedTabs?.partner ?? { kind: 'main' }} history={history} disabled={sessionBlocked} renameDisabled={!actionSession} switchDisabled={tabBlocked} onClose={closeList} /></div>}</div>
+        <div className="conversation-list-anchor">{listOpen && <div ref={listRef} id="conversation-list" className="conversation-list"><SessionHistory readOnly={acp} locale={state.locale} sessionId={sessionId} sessionTitle={sessionTitle} currentName={sessionName} partner={scopedTabs?.partner ?? { kind: 'main' }} history={history} disabled={sessionBlocked} renameDisabled={!actionSession} switchDisabled={tabBlocked} onClose={closeList} /></div>}</div>
         <ConnectionBanner bridge={state.bridge} onRestart={() => send('bridge/restart', {})} onOpenLog={() => send('log/open', {})} /><EngineNotice engine={state.engine} /><UndeliveredStatusBanner />
         {!preview && (recovering || recoveryFailed) && <div className={recoveryFailed ? 'banner error' : 'banner warning'} role="status" data-testid="session-recovery">
           {recoveryFailed ? <Icon name="error" size={14} /> : <span className="spinner" aria-hidden="true" />}
@@ -629,20 +641,19 @@ export function App() {
           {attention.codeReview > 0 && <button className="activity-chip" type="button" data-testid="activity-codeReview" onClick={() => openWork('codeReview')}>{translate('work.view.codeReview')} {attention.codeReview}</button>}
           {attention.hooks > 0 && <button className="activity-chip" type="button" data-testid="activity-hooks" onClick={() => openTools('hooks')}>{translate('work.view.automation')} {attention.hooks}</button>}
         </div>}
-        {!preview && state.btw && <BtwPanel panel={state.btw} name={partnerName ?? 'POMP'} connected={conversationReady && !newSessionPending} onAsk={askBtw} onClose={closeBtw} />}
+        {!preview && !acp && state.btw && <BtwPanel panel={state.btw} name={partnerName ?? 'POMP'} connected={conversationReady && !newSessionPending} onAsk={askBtw} onClose={closeBtw} />}
         {!preview && modes.panel}
         {!preview && <LiveAgentProgress disabled={!conversationReady || newSessionPending || state.replaying} sessionId={sessionId} promptId={state.activePromptId} items={state.items} />}
         {!preview && <ChatQueue state={state.queue} replies={state.conversationReplies} sessionId={sessionId} disabled={!conversationReady || newSessionPending || modal} pendingSends={state.pendingQueued} onRecover={item => { dispatch({ type: 'recoverQueueSend', id: item.clientMessageId }); inputRef.current?.focus(); }} />}
-        <Composer locale={state.locale} workspaceKey={workspaceKey} sessionId={sessionId} model={state.session?.model} session={state.session} setup={state.setup} setupReplies={state.setupReplies} onManageAccounts={() => changeTab('accounts')} inputRef={inputRef} connected={conversationReady && !preview} busy={busy}
-          defaultTab={defaultTabShown(state)}
+        <Composer locale={state.locale} workspaceKey={workspaceKey} sessionId={sessionId} model={state.session?.model} session={state.session} setup={state.setup} setupReplies={state.setupReplies} onManageAccounts={() => changeTab('accounts')} inputRef={inputRef} connected={conversationReady && !preview && (!roster || !!scopedTabs && roster.tabs.some(row => row.sessionId === sessionId))} busy={busy}
           active={activeTab === 'chat' && !preview} switchingDraft={switchingDraft} composerTab={state.composerTab}
           queueBlocked={state.phase === 'sending' || state.pendingQueued.some(item => !item.failed)} requestPending={modal || state.replaying || activeTab !== 'chat' || preview} newSessionPending={newSessionPending} draft={state.composer} dispatch={dispatch} includeEditorContext={state.includeEditorContext} onIncludeEditorContextChange={value => dispatch({ type: 'setIncludeEditorContext', value })} onSend={sendMessage} onSteer={steerMessage} onStop={() => { if (!pendingSwitch.current && sessionId) send('chat/stop', { sessionId }); }}
           questionsEnabled={state.hello?.questionsEnabled}
-          commands={state.commands.commands} commandsHidden={state.commands.hidden} onCommand={handleCommand} skillsOff={goal.skillsOff} prefill={prefill} insertSkill={insertSkill} insertText={insertText} basketRequest={basketRequest} basketTokens={state.basketTokens} shortcuts={shortcuts}
-          composerPredictions={state.hello?.composerPredictions === true} wordCompletion={state.hello?.wordCompletion !== false} transcript={state.items} approvalMode={state.hello?.approvalMode} permissionModeReply={state.permissionModeReply} editorFollow={state.editorFollow} computer={state.computer} computerReply={state.computerReply} dictation={state.dictation} dictationReply={state.dictationReply} selectedTarget={state.selectedTarget} onSelectTarget={selectTarget} partner={scopedTabs?.partner} onOpenPartner={openPartner} />
+          commands={state.commands.commands} commandsHidden={acp ? undefined : state.commands.hidden} onCommand={handleCommand} skillsOff={goal.skillsOff} prefill={prefill} insertSkill={insertSkill} insertText={insertText} basketRequest={basketRequest} basketTokens={state.basketTokens} shortcuts={shortcuts}
+          composerPredictions={!acp && state.hello?.composerPredictions === true} wordCompletion={state.hello?.wordCompletion !== false} transcript={state.items} approvalMode={state.hello?.approvalMode} permissionModeReply={state.permissionModeReply} editorFollow={state.editorFollow} computer={state.computer} computerReply={state.computerReply} dictation={state.dictation} dictationReply={state.dictationReply} selectedTarget={state.selectedTarget} onSelectTarget={selectTarget} partner={scopedTabs?.partner} onOpenPartner={openPartner} />
       </section>
       <section id="page-work" className="tab-page work-page" role="tabpanel" aria-labelledby="tab-work" hidden={activeTab !== 'work'} inert={activeTab !== 'work' || preview || undefined}>
-        <WorkTab locale={state.locale} plans={plans} workspaceKey={workspaceKey} sessionId={sessionId} connected={conversationReady} busy={busy} newSessionPending={newSessionPending} inert={activeTab !== 'work' || preview} attention={attention} requestedView={workView} onViewChange={setWorkView} onSolve={text => {
+        <WorkTab locale={state.locale} plans={titledPlans} workspaceKey={workspaceKey} sessionId={sessionId} connected={conversationReady} busy={busy} newSessionPending={newSessionPending} inert={activeTab !== 'work' || preview} attention={attention} requestedView={workView} onViewChange={setWorkView} onSolve={text => {
           const result = sendMessage(text, [], false, undefined, true, false); if (result.ok) setTab('chat');
           return result;
         }} onOpenConversation={openConversation} />
@@ -654,10 +665,10 @@ export function App() {
         <ToolsTab active={activeTab === 'tools' && !preview} locale={state.locale} workspaceKey={workspaceKey} sessionId={sessionId} connected={connected} busy={busy} newSessionPending={newSessionPending} inert={activeTab !== 'tools' || preview} requestedView={toolsView} onViewChange={setToolsView} onUseSkill={name => { setTab('chat'); setListOpen(false); setInsertSkill(previous => ({ name, seq: (previous?.seq ?? 0) + 1 })); }} knowledgeDraft={state.knowledgeDraft} onInsertText={insertIntoChat} />
       </section>
       <section id="page-remote" className="tab-page" role="tabpanel" aria-labelledby="tab-remote" hidden={activeTab !== 'remote'} inert={activeTab !== 'remote' || undefined}>
-        {activeTab === 'remote' && <RemotePanel setup={state.setup} replies={state.setupReplies} cmd={setupCmd} required={setupRequired} connected={connected} />}
+        {activeTab === 'remote' && <RemotePanel setup={state.setup} replies={state.setupReplies} cmd={setupCmd} required={setupRequired} connected={connected} remote={remote} />}
       </section>
       <section id="page-accounts" className="tab-page" role="tabpanel" aria-labelledby="tab-accounts" hidden={activeTab !== 'accounts'} inert={activeTab !== 'accounts' || undefined}>
-        {activeTab === 'accounts' && <SetupPanel setup={state.setup} cmd={setupCmd} sessionModel={state.session?.model} required={setupRequired} showSignIn={tab === 'login'} connected={connected} locale={state.locale} inert={false} onOpenRemote={() => changeTab('remote')} />}
+        {activeTab === 'accounts' && <SetupPanel acp={acp} setup={state.setup} cmd={setupCmd} sessionModel={state.session?.model} required={setupRequired} showSignIn={tab === 'login'} connected={connected} locale={state.locale} inert={false} onOpenRemote={() => changeTab('remote')} />}
       </section>
     </main>
   </div></OpenPartnerContext></RosterContext></KnowledgeProvider></I18nContext></LocaleContext>

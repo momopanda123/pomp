@@ -1,5 +1,5 @@
 /**
- * Usage reports (`omp usage --json` through the host): pure helpers for the account panel and the model picker header.
+ * Account quotas from the host, shared by the composer meter, the subscription overview and Accounts.
  * Times are shown in the user's local time zone; `now` is a parameter so that the output is reproducible.
  */
 import type { Translate } from './i18n';
@@ -184,8 +184,8 @@ function resetAfterReport(usage: SetupUsage, now: number): number | undefined {
 export const usageStale = (usage: SetupUsage | undefined, now: number, maxAgeMs: number): boolean => usage === undefined || usageAge(usage, now) > maxAgeMs
   || resetAfterReport(usage, now) !== undefined;
 
-/** When the page last asked for usage on its own (the panel opened, a picker opened). Shared by every component of the page. */
-const lastAutomaticAsk = { at: 0 };
+/** Remember whether the last automatic request could include the newly connected CLI. */
+const lastAutomaticAsk = { at: 0, acp: false };
 
 /**
  * Decides whether the page should ask the host for usage by itself (`omp usage` asks every signed-in provider over the network, up to
@@ -193,17 +193,21 @@ const lastAutomaticAsk = { at: 0 };
  * whatever the answer was, except once right after a limit reset (the new window). The caller posts `listUsage` when this returns
  * true. The refresh button does not use this.
  */
-export function claimUsageRequest(usage: SetupUsage | undefined, loading: boolean, now: number): boolean {
-  if (loading || !usageStale(usage, now, USAGE_MAX_AGE_MS)) return false;
+export function claimUsageRequest(usage: SetupUsage | undefined, loading: boolean, now: number, needsAcp = false): boolean {
+  if (loading) return false;
+  const newAccount = needsAcp && !lastAutomaticAsk.acp;
+  if (!newAccount && !usageStale(usage, now, USAGE_MAX_AGE_MS)) return false;
   const reset = usage === undefined ? undefined : resetAfterReport(usage, now);
-  if (now - lastAutomaticAsk.at < USAGE_MAX_AGE_MS && (reset === undefined || lastAutomaticAsk.at >= reset)) return false;
+  if (!newAccount && now - lastAutomaticAsk.at < USAGE_MAX_AGE_MS && (reset === undefined || lastAutomaticAsk.at >= reset)) return false;
   lastAutomaticAsk.at = now;
+  lastAutomaticAsk.acp = needsAcp;
   return true;
 }
 
 /** Forgets the last automatic request (tests). */
 export const resetUsageClaim = (): void => {
   lastAutomaticAsk.at = 0;
+  lastAutomaticAsk.acp = false;
 };
 
 const WINDOW_UNITS: Readonly<Record<string, 'minute' | 'hour' | 'day' | 'week' | 'month'>> = {
@@ -294,10 +298,15 @@ function limitLabel(t: Translate, limit: UsageLimit): string {
   return windowLabel(t, label);
 }
 
+/** agy has one quota pool for Gemini and one shared by the third-party models. */
+export function acpPool(tier: string | undefined): string | undefined {
+  return tier === 'acp-gemini' ? 'Gemini' : tier === 'acp-3p' ? 'Claude/GPT' : undefined;
+}
+
 /** Keep a model-specific window attributable, including in the meter and its detailed popover. */
 export function limitName(t: Translate, limit: UsageLimit): string {
   const name = limitLabel(t, limit);
-  const scope = !isShared(limit) && (limit.modelId || limit.tier);
+  const scope = !isShared(limit) && (limit.modelId || acpPool(limit.tier) || limit.tier);
   if (!scope || name.includes(' · ')) return name; // limitLabel already added the model name to this window.
   const label = name.toLowerCase();
   const id = scope.toLowerCase();
@@ -321,7 +330,10 @@ export function limitAppliesTo(limit: UsageLimit, modelId: string | undefined): 
   if (!modelId) return false;
   const id = modelId.toLowerCase();
   if (limit.modelId && limit.modelId.toLowerCase() === id) return true;
-  return limit.tier !== undefined && id.split(/[^a-z0-9]+/).includes(limit.tier);
+  const tokens = id.split(/[^a-z0-9]+/);
+  if (limit.tier === 'acp-gemini') return tokens.includes('gemini');
+  if (limit.tier === 'acp-3p') return tokens.includes('claude') || tokens.includes('gpt');
+  return limit.tier !== undefined && tokens.includes(limit.tier);
 }
 
 const UNIT_MINUTES = { minute: 1, hour: 60, day: 1440, week: 10080, month: 43200 } as const;
@@ -363,38 +375,3 @@ export function providerLimits(usage: SetupUsage | undefined, provider: string |
   return { current, other };
 }
 
-export interface UsageSummary {
-  /** "5시간 32% · 14:20 초기화" */
-  text: string;
-  status: UsageStatus;
-  /** 0..1 when known. */
-  fraction?: number;
-  /** Every limit of the provider, one per line, for a tooltip. */
-  title: string;
-}
-
-/** One compact line about the tightest limit of `provider` (undefined when no report says anything about it). */
-export function usageSummary(usage: SetupUsage | undefined, provider: string | undefined, now: number, locale: string, t: Translate, modelId?: string, remaining = false): UsageSummary | undefined {
-  if (!usage || !provider) return undefined;
-  const tight = tightestLimit(usage.reports, provider, modelId, now);
-  if (!tight) return undefined;
-  const { limit, report: selected } = tight;
-  const gauge = quotaGauge(limit, selected.fetchedAt, now, remaining, locale, t);
-  const name = limitName(t, limit);
-  const parts = [`${name} ${gauge.text}`];
-  const reset = limitTimeText(limit, now, locale, t);
-  if (reset) parts.push(reset);
-  const lines: string[] = [];
-  for (const report of usage.reports) {
-    if (report.provider !== provider) continue;
-    for (const item of report.limits) {
-      const value = item === limit && report === selected ? gauge.text : quotaGauge(item, report.fetchedAt, now, remaining, locale, t).text;
-      const itemReset = limitTimeText(item, now, locale, t);
-      const itemWindow = limitWindowText(t, item);
-      lines.push([`${limitName(t, item)}${itemWindow ? ` (${itemWindow})` : ''}`, value, itemReset].filter(Boolean).join(' · '));
-    }
-  }
-  const summary: UsageSummary = { text: parts.join(' · '), status: limitStatus(limit, now, selected.fetchedAt), title: lines.join('\n') };
-  if (gauge.fraction !== undefined) summary.fraction = gauge.fraction;
-  return summary;
-}

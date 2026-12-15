@@ -12,6 +12,8 @@ import {
   type BridgeStatePayload,
   type ModelRoleKey,
   type ModelShareStateName,
+  type PersistentThinking,
+  ACP_MODES,
   type SetupEditorModel,
   type SetupLogin,
   type SetupLoginStateName,
@@ -38,6 +40,22 @@ export interface SetupUsage {
 
 /** What the page keeps of a `setup/state`: the payload without the answer-to-a-command fields (those go to {@link SetupReply}). */
 export type SetupState = Omit<SetupStatePayload, 'requestId' | 'error' | 'usage'> & { usage?: SetupUsage };
+
+export const ACP_PROVIDER = 'antigravity-acp';
+export const isAcpOrchestratorPreset = (id: string): boolean => /^(?:gemini-pro-orchestrator|orchestrator)(?:-|$)/i.test(id);
+/** Only standalone CLI conversations lack a POMP parent. A model switch does not change session ownership. */
+export const isAcpSession = (session?: { sessionId?: string } | null): boolean => session?.sessionId?.startsWith('acp:') === true;
+export const isAcpRole = (model?: string): boolean => model?.trim().toLowerCase().startsWith(ACP_PROVIDER + '/') === true;
+
+/** A shared server can prefix a reserved model with its own provider. Only a direct CLI route is selectable. */
+export const reservedModel = /(?:^|\/)\s*(?:antigravity-(?:acp|cli)|google-(?:antigravity|gemini-cli))\s*(?:\/|$)/iu;
+
+export const fixedLevels: Exclude<PersistentThinking, 'auto'>[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+/** Direct agent sessions cannot serve as model endpoints for omp. */
+export function ompModels(models?: SetupModel[]): SetupModel[] | undefined {
+  return models?.some(model => model.provider === ACP_PROVIDER) ? models.filter(model => model.provider !== ACP_PROVIDER) : models;
+}
 
 /** The answer to one of this page's `setup/command`s: `error` is why it failed (absent = it worked). */
 export interface SetupReply {
@@ -109,14 +127,13 @@ function normalizeLogin(value: unknown): SetupLogin {
   if (provider !== undefined) login.provider = provider;
   for (const key of ['message', 'url', 'instructions', 'progress'] as const) {
     const field = text(raw[key]);
-    if (field) login[key] = field;
+    if (field && !(provider === ACP_PROVIDER && key === 'url')) login[key] = field;
   }
-  const prompt = isRecord(raw.prompt) ? raw.prompt : undefined;
+  const prompt = provider !== ACP_PROVIDER && isRecord(raw.prompt) ? raw.prompt : undefined;
   if (prompt && typeof prompt.id === 'string' && prompt.id) {
     const placeholder = text(prompt.placeholder);
     login.prompt = { id: prompt.id, message: text(prompt.message) ?? '' };
     if (placeholder) login.prompt.placeholder = placeholder;
-    if (provider === 'antigravity-cli' && (prompt.kind === 'consent' || prompt.kind === 'authorizationCode')) login.prompt.kind = prompt.kind;
   }
   return login;
 }
@@ -317,7 +334,7 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
     editorModel: normalizeEditorModel(source.editorModel),
     modelRoles: normalizeModelRoles(source.modelRoles),
     apiKeyProviders: rows(source.apiKeyProviders, (row) =>
-      typeof row.id === 'string' && row.id ? { id: row.id, label: text(row.label) || row.id, envVar: text(row.envVar) ?? '' } : null,
+      typeof row.id === 'string' && row.id && !reservedModel.test(row.id) ? { id: row.id, label: text(row.label) || row.id, envVar: text(row.envVar) ?? '' } : null,
     ),
     keys: rows(source.keys, (row) =>
       typeof row.provider === 'string' && row.provider ? { provider: row.provider, envVar: text(row.envVar) ?? '', savedUtc: text(row.savedUtc) ?? '' } : null,
@@ -336,7 +353,7 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
     next.providers = rows(
       source.providers,
       (row): SetupProvider | null => {
-        if (typeof row.id !== 'string' || !row.id || row.id.length > 128 || seen.has(row.id)) return null;
+        if (typeof row.id !== 'string' || !row.id || row.id.length > 128 || seen.has(row.id) || (row.id !== ACP_PROVIDER && reservedModel.test(row.id))) return null;
         seen.add(row.id);
         return { id: row.id, name: text(row.name) || row.id, kind: row.kind === 'apiKey' ? 'apiKey' : 'signIn', authenticated: row.authenticated === true, available: row.available !== false };
       },
@@ -352,6 +369,8 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
       source.models,
       (row): SetupModel | null => {
         if (typeof row.provider !== 'string' || typeof row.id !== 'string' || !row.id) return null;
+        if (row.provider === ACP_PROVIDER && isAcpOrchestratorPreset(row.id)) return null;
+        if (row.provider !== ACP_PROVIDER && (reservedModel.test(row.provider) || reservedModel.test(row.id))) return null;
         const model: SetupModel = { provider: row.provider, id: row.id };
         const name = text(row.name);
         if (name) model.name = name;
@@ -367,6 +386,15 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
     next.currentModel = { provider: current.provider, id: current.id };
   }
 
+  if (next.currentModel?.provider === ACP_PROVIDER) {
+    const modes = source.acpMode;
+    if (isRecord(modes) && Array.isArray(modes.options)) {
+      const offered = modes.options;
+      const options = ACP_MODES.filter(mode => offered.includes(mode));
+      const current = options.find(mode => mode === modes.current);
+      if (current) next.acpMode = { current, options };
+    }
+  }
   if (Array.isArray(source.thinkingLevels)) next.thinkingLevels = normalizeThinkingLevels(source.thinkingLevels);
   const currentThinking = text(source.currentThinking);
   if (currentThinking) next.currentThinking = currentThinking;
@@ -427,7 +455,7 @@ export function parseModelKey(value: string): { provider: string; id: string } |
 // ---- Providers -----------------------------------------------------------------------------------------------------------
 
 /** Shown first and as big buttons on the first run, when the host lists them (docs: popular providers first). */
-export const POPULAR_PROVIDERS: readonly string[] = ['openai-codex', 'anthropic', 'muse-code'];
+export const POPULAR_PROVIDERS: readonly string[] = ['openai-codex', 'anthropic', 'muse-code', ACP_PROVIDER];
 
 /** The host's rule for the `provider` of `login` (docs/ui-protocol.md): anything else is refused there, so it is not offered here. */
 export const isProviderId = (id: string): boolean => /^[a-z0-9][a-z0-9.-]{0,63}$/.test(id);
@@ -492,20 +520,15 @@ export function providerName(providers: readonly SetupProvider[] | undefined, id
 /** How an account is connected: an engine sign-in (a subscription) or an API key (saved here or in the environment). */
 export type AccountKind = 'subscription' | 'apiKey';
 
-/** The account tab's names by provider id: the company or service only — never a plan ("Plus/Pro") or a list of models. */
+/** Short service names, with a method name only where needed to distinguish sign-in options. */
 const PROVIDER_LABELS: Readonly<Record<string, string>> = {
-  'openai-codex': 'OpenAI', 'openai-codex-device': 'OpenAI', openai: 'OpenAI', 'azure-openai': 'Azure OpenAI',
-  anthropic: 'Anthropic', 'muse-code': 'Muse Code', 'github-copilot': 'GitHub Copilot',
+  'openai-codex': 'OpenAI', 'openai-codex-device': 'OpenAI (Codex Device)', openai: 'OpenAI', 'azure-openai': 'Azure OpenAI',
+  anthropic: 'Anthropic', 'anthropic-long-lived': 'Anthropic (Long Lived)',
+  'muse-code': 'Muse Code', 'github-copilot': 'GitHub Copilot',
   // omp names this one "Sign in with Google (AI Ultra)", which the clean-up below would cut to "with Google"; here the plan
   // is what tells the sign-in from the Gemini API key entry.
   google: 'Google Gemini', 'google-ai-ultra': 'Google AI Ultra',
   xai: 'xAI', zai: 'Z.AI', 'zai-coding-plan': 'Z.AI', 'kimi-code': 'Kimi Code', 'qwen-portal': 'Qwen',
-};
-
-/** Sign-in methods that store as another provider (the host's StoredUnder): what tells their tile from that provider's. */
-const SIGN_IN_METHODS: Readonly<Record<string, MessageKey>> = {
-  'openai-codex-device': 'login.method.deviceCode',
-  'anthropic-long-lived': 'login.method.yearToken',
 };
 
 const PLAN = '(?:plus|pro|max|team|business|enterprise)';
@@ -526,12 +549,6 @@ export function cleanProviderName(name: string): string {
 /** The one name the account tab shows for a provider (connected accounts, add-account tiles, API keys). */
 export function providerLabel(id: string, hostName?: string): string {
   return PROVIDER_LABELS[id] ?? cleanProviderName(hostName && hostName.trim() ? hostName : id);
-}
-
-/** The sign-in method of a provider entry that stores as another provider, e.g. the device-code sign-in; undefined for the rest. */
-export function providerMethod(id: string, t: Translate): string | undefined {
-  const key = Object.hasOwn(SIGN_IN_METHODS, id) ? SIGN_IN_METHODS[id] : undefined;
-  return key && t(key);
 }
 
 /** The sign-in URL as a normalised http(s) URL, or undefined for anything else (it must never become a link or be opened). */

@@ -1,6 +1,6 @@
 import { reportStatus, useStatusReport } from '../statusBar';
-import { Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CompositionEvent, type Dispatch, type DragEvent, type FormEvent, type KeyboardEvent, type RefObject } from 'react';
-import { ModeContext } from '../modeContext';
+import { Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CompositionEvent, type Dispatch, type DragEvent, type FormEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
+import { isAcpChat, ModeContext } from '../modeContext';
 import { parseClipboardReference } from '../codeReferences';
 import { copiedMessage } from '../copiedMessage';
 import { isFileDrag, sendDroppedFiles } from '../hooks';
@@ -8,10 +8,12 @@ import { editReferenceDraft, expandReferenceDraft, hasInlineChips, insertReferen
 import { useInputSelection } from '../useInputSelection';
 import { addAttachments, MENTION_LIMIT, requestFileFromPayload, restoreRequestFiles, type ComposerState } from '../composerState';
 import { COMPOSER_CONTROLS, focusControlOrInput, setComposerControlHidden, showAllComposerControls, useHiddenComposerControls } from '../composerControls';
+import { clampComposerHeight, composerMaxHeight, COMPOSER_MIN_HEIGHT_PX, setComposerHeight, useComposerHeight } from '../composerHeight';
 import { applyDictation, startDictationAnchor, type DictationAnchor } from '../dictation';
 import { newId } from '../format';
 import type { ConversationPartner } from '../conversationProtocol';
 import { useT, type MessageKey, type Translate } from '../i18n';
+import type { AcpMode } from '../protocol';
 import { usableKnowledge } from '../knowledge';
 import { useKnowledge } from '../knowledgeState';
 import { promptRejection, type SendFailure, type SendResult } from '../limits';
@@ -24,7 +26,7 @@ import { useWordCompletion } from '../useWordCompletion';
 import { ComposerField, fieldInput } from './ComposerField';
 import { AttachmentInputElement, type ComposerInputElement } from './AttachmentInputElement';
 import { commandCatalog, managedSlashNotice, isBuiltinCommand, COMMAND_ALIASES, resolveEngineCommand, slashMatches, slashTakesReferences, type BuiltinCommand, type SlashMatch, type PaletteCommand } from '../slashCommands';
-import type { SetupReply, SetupState } from '../setup';
+import { isAcpSession, type SetupReply, type SetupState } from '../setup';
 import type { Action, TranscriptItem } from '../state';
 import { targetKey, targetPayload } from '../teamsCache';
 import { relayTarget, useRecipients } from './useRecipients';
@@ -48,6 +50,11 @@ const STOP_FEEDBACK_MS = 4000;
 // Popups inside the composer keep their own right-click and keyboard menus; the composer's control menu skips them.
 const COMPOSER_POPUPS = '.context-popover, .context-breakdown, .picker-pop, .mention-popup, .quota-popover, .confirm-popover, .context-menu';
 const MENTION_DEBOUNCE_MS = 150;
+// Local page commands stay available; all other slash text belongs to agy, not omp.
+const ACP_LOCAL: Partial<Record<BuiltinCommand, true>> = {
+  new: true, sessions: true, model: true, thinking: true, accounts: true, login: true, usage: true,
+  agents: true, agent: true, team: true, steer: true, help: true, persistent: true, ultra: true, permissions: true, computer: true,
+};
 const WITH_ARGS: Partial<Record<BuiltinCommand, true>> = { compact: true, rename: true, goal: true, persistent: true, ultra: true, steer: true, btw: true, agent: true, team: true };
 export type AppCommand = Exclude<BuiltinCommand, 'model' | 'thinking' | 'persistent' | 'ultra' | 'permissions' | 'agent' | 'team' | 'computer' | 'steer' | 'help'>;
 
@@ -115,7 +122,6 @@ interface ComposerProps {
   dictationReply?: DictationReplyPayload | null;
   selectedTarget?: SendTarget;
   onSelectTarget: (target?: SendTarget) => void;
-  defaultTab?: boolean;
   /** The current partner is reached by clearing the one-message target, not by relaying to itself. */
   partner?: ConversationPartner;
   /** `/agent name` and `/team id` without a message open that partner tab instead of a one-message target. */
@@ -196,8 +202,10 @@ function LiveEditorControls({ state, disabled, shortcuts, inputRef, t }: { state
   </span>;
 }
 
-export function Composer({ locale, workspaceKey, sessionId, model, session, setup, setupReplies, onManageAccounts, inputRef, connected, composerPredictions = false, wordCompletion = false, transcript, busy, queueBlocked = false, insertSkill, insertText, basketRequest = 0, basketTokens, active, requestPending, newSessionPending, includeEditorContext, onIncludeEditorContextChange, draft, composerTab, switchingDraft, dispatch, onSend, onStop, commands, commandsHidden, onCommand, onSteer, skillsOff, prefill, shortcuts = DEFAULT_SHORTCUTS, approvalMode, permissionModeReply, questionsEnabled, editorFollow, computer, computerReply, dictation, dictationReply, selectedTarget, onSelectTarget, defaultTab, partner, onOpenPartner }: ComposerProps) {
+export function Composer({ locale, workspaceKey, sessionId, model, session, setup, setupReplies, onManageAccounts, inputRef, connected, composerPredictions = false, wordCompletion = false, transcript, busy, queueBlocked = false, insertSkill, insertText, basketRequest = 0, basketTokens, active, requestPending, newSessionPending, includeEditorContext, onIncludeEditorContextChange, draft, composerTab, switchingDraft, dispatch, onSend, onStop, commands, commandsHidden, onCommand, onSteer, skillsOff, prefill, shortcuts = DEFAULT_SHORTCUTS, approvalMode, permissionModeReply, questionsEnabled, editorFollow, computer, computerReply, dictation, dictationReply, selectedTarget, onSelectTarget, partner, onOpenPartner }: ComposerProps) {
   const t = useT();
+  const standalone = isAcpSession(session);
+  const acp = isAcpChat(session, setup?.currentModel);
   const focusInput = useCallback(() => inputRef.current?.focus(), [inputRef]);
   const [failure, setFailure] = useState<SendFailure | null>(null);
   const shownDraft = switchingDraft?.draft ?? draft;
@@ -274,7 +282,8 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   // The permission-mode chip: omp's approval mode, chosen from a short list; "all automatic" asks first.
   const permissionMode: ApprovalMode = approvalMode ?? 'alwaysAsk';
   const [permissionOpen, setPermissionOpen] = useState(false);
-  const [permissionConfirm, setPermissionConfirm] = useState(false);
+  const [permissionConfirm, setPermissionConfirm] = useState<false | 'yolo' | 'accept-edits' | 'auto'>(false);
+  const cliMode = acp && (!model || setup?.currentModel?.id === model.id) ? setup?.acpMode : undefined;
   const [permissionPending, setPermissionPending] = useState<string | null>(null);
   const permissionPendingRef = useRef<string | null>(null);
   const [permissionError, setPermissionError] = useState<string | null>(null);
@@ -282,12 +291,12 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   const permissionButton = useRef<HTMLButtonElement>(null);
   const modes = useContext(ModeContext);
   const settingsLocked = !active || !connected || newSessionPending || !!modes?.pending;
-  const permissionDisabled = settingsLocked || permissionPending !== null;
+  const permissionDisabled = settingsLocked || permissionPending !== null || (acp && (busy || !cliMode || cliMode.options.length < 2));
   const canSetQuestions = !settingsLocked && !!workspaceKey && !!sessionId && typeof questionsEnabled === 'boolean';
   const questions = useHostCommand('chat/questions', 'chat/questionsResult', { root: workspaceKey, sessionId }, canSetQuestions, () => {});
   const [targetError, setTargetError] = useState<string | null>(null);
   const { mentions, resolve: resolveRecipient, choices, selected: selectedDestination, stepTarget, targetLost, clearTargetLost } = useRecipients({
-    workspaceKey, sessionId, partner, defaultTab, selectedTarget, onSelectTarget, newSessionPending, text: draft.text,
+    workspaceKey, sessionId, partner, selectedTarget, onSelectTarget, newSessionPending, text: draft.text,
   });
   const hasTargets = choices.length > 0 || !!selectedTarget;
   const targetLabel = selectedDestination?.name ?? t('composer.sendTarget');
@@ -326,7 +335,29 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     }, FAST_REPLY_TIMEOUT_MS);
     return () => window.clearTimeout(timer);
   }, [permissionPending, t]);
-  useEffect(() => { if (!connected) { permissionPendingRef.current = null; setPermissionPending(null); setPermissionError(null); } }, [connected]);
+  useEffect(() => {
+    permissionPendingRef.current = null; setPermissionPending(null); setPermissionError(null);
+    setPermissionOpen(false); setPermissionConfirm(false);
+  }, [connected, acp, sessionId, model?.id]);
+  useEffect(() => {
+    if (!acp || !permissionPending) return;
+    const reply = setupReplies.find(r => r.requestId === permissionPending);
+    if (!reply) return;
+    permissionPendingRef.current = null; setPermissionPending(null); setPermissionError(reply.error ?? null);
+  }, [acp, setupReplies, permissionPending]);
+  const chooseCliMode = (mode: AcpMode, confirmed = false): void => {
+    if (permissionDisabled || permissionPendingRef.current || !sessionId || !cliMode || !setup?.currentModel || !cliMode.options.includes(mode)) return;
+    if (cliMode.current === mode) { closePermission(); return; }
+    if ((mode === 'auto' || mode === 'accept-edits') && !confirmed) {
+      setPermissionOpen(false); setPermissionConfirm(mode); return;
+    }
+    closePermission();
+    const requestId = newId();
+    permissionPendingRef.current = requestId; setPermissionPending(requestId); setPermissionError(null);
+    if (!send('setup/command', { requestId, action: 'setAcpMode', sessionId, modelId: setup.currentModel.id, mode, confirmed })) {
+      permissionPendingRef.current = null; setPermissionPending(null); setPermissionError(t('error.hostUnavailable'));
+    }
+  };
   const setApprovalMode = (mode: ApprovalMode): void => {
     if (permissionDisabled || permissionPendingRef.current) return;
     const requestId = newId();
@@ -339,11 +370,13 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   const closePermissionPopups = (): void => { setPermissionOpen(false); setPermissionConfirm(false); };
   const choosePermission = (mode: ApprovalMode): void => {
     if (mode === permissionMode) { closePermission(); return; }
-    if (mode === 'yolo') { setPermissionOpen(false); setPermissionConfirm(true); return; }
+    if (mode === 'yolo') { setPermissionOpen(false); setPermissionConfirm(mode); return; }
     closePermission(); setApprovalMode(mode);
   };
   const [pickerRequest, setPickerRequest] = useState<{ kind: 'model' | 'thinking'; revision: number }>();
-  const catalog = useMemo<PaletteCommand[]>(() => commandCatalog(commands, t, skillsOff), [commands, t, skillsOff]);
+  const catalog = useMemo<PaletteCommand[]>(() => standalone
+    ? commandCatalog([], t).filter(command => isBuiltinCommand(command.name) && ACP_LOCAL[command.name])
+    : commandCatalog(commands, t, skillsOff), [standalone, commands, t, skillsOff]);
   const matches = useMemo(() => slashMatches(draft.text, caret.start, caret.end, catalog), [draft.text, caret, catalog]);
   // Typed text that matches no command is not a command list: the arrows, Tab and Enter stay the input's own.
   const slash = connected && !draft.composing && !requestPending && (helpOpen || slashDismissed !== draft.text) ? (helpOpen ? catalog.map(command => ({ ...command, value: `/${command.name} ` })) : matches?.length ? matches : null) : null;
@@ -663,18 +696,83 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   }, [busy, stopping]);
   useEffect(() => { if (!busy) setStopping(false); }, [busy]);
 
-  // Height follows content only: the fit below writes style.height directly and never touches state,
-  // so it cannot feed back into the observer. A ResizeObserver watches width/visibility only —
-  // container-only width changes and hidden→shown transitions refit even when every prop is unchanged.
+  // Height follows content, unless the user dragged the composer's top edge: then it is that height and the content scrolls inside.
+  // The fit below writes style.height directly and never touches state, so it cannot feed back into the observer. A ResizeObserver
+  // watches width/visibility only — container-only width changes and hidden→shown transitions refit even when every prop is unchanged.
+  const manualHeight = useComposerHeight();
+  const manualRef = useRef(manualHeight);
   const fitInput = useCallback(() => {
     const el = inputRef.current;
-    if (!(el instanceof HTMLTextAreaElement)) return; // The rich editor sizes to its inline contents in CSS.
+    if (!el) return;
+    const manual = manualRef.current;
+    if (manual !== null) {
+      el.style.maxHeight = 'none';
+      el.style.height = `${Math.min(manual, composerMaxHeight())}px`;
+      return;
+    }
+    el.style.maxHeight = '';
+    if (!(el instanceof HTMLTextAreaElement)) { el.style.height = ''; return; } // The rich editor sizes to its inline contents in CSS.
     el.style.height = 'auto';
     // An empty field stays one line: a narrow field would otherwise grow to fit the wrapped placeholder.
     if (!el.value) return;
     const border = el.offsetHeight - el.clientHeight;
     el.style.height = `${Math.min(el.scrollHeight + border, MAX_HEIGHT_PX)}px`;
   }, [inputRef]);
+
+  useLayoutEffect(() => {
+    manualRef.current = manualHeight;
+    fitInput();
+  }, [manualHeight, fitInput, rich, shownTab]);
+
+  // A dragged height is kept, but a smaller window shows less of it so the transcript keeps room.
+  useEffect(() => {
+    if (manualHeight === null) return;
+    window.addEventListener('resize', fitInput);
+    return () => window.removeEventListener('resize', fitInput);
+  }, [manualHeight, fitInput]);
+
+  const [resizing, setResizing] = useState(false);
+  const startResize = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    const el = inputRef.current;
+    if (event.button !== 0 || !el) return;
+    event.preventDefault();
+    const handle = event.currentTarget;
+    handle.setPointerCapture(event.pointerId);
+    const startY = event.clientY, start = el.getBoundingClientRect().height;
+    let latest = start, moved = false;
+    const move = (next: PointerEvent): void => {
+      if (!moved && Math.abs(next.clientY - startY) < 2) return;
+      moved = true;
+      latest = clampComposerHeight(start + startY - next.clientY);
+      el.style.maxHeight = 'none';
+      el.style.height = `${latest}px`;
+    };
+    const end = (last: PointerEvent): void => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', end);
+      handle.removeEventListener('pointercancel', end);
+      if (handle.hasPointerCapture(last.pointerId)) handle.releasePointerCapture(last.pointerId);
+      setResizing(false);
+      // A click without a drag (the first half of a double-click) keeps the current mode.
+      if (moved && last.type === 'pointerup') setComposerHeight(latest);
+      else fitInput();
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
+    setResizing(true);
+  };
+  const resizeByKey = (event: KeyboardEvent<HTMLDivElement>): void => {
+    const el = inputRef.current;
+    if (!el) return;
+    const current = manualHeight ?? el.getBoundingClientRect().height;
+    const step = event.shiftKey ? 64 : 16;
+    const next = event.key === 'ArrowUp' ? current + step : event.key === 'ArrowDown' ? current - step
+      : event.key === 'Home' ? COMPOSER_MIN_HEIGHT_PX : event.key === 'End' ? composerMaxHeight() : null;
+    if (next === null) return;
+    event.preventDefault(); event.stopPropagation();
+    setComposerHeight(next);
+  };
 
   useLayoutEffect(() => {
     fitInput();
@@ -771,7 +869,11 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     if (scoped && (typed === 'btw' || typed === 'goal')) {
       refuseCommand(t('composer.filesCommand')); return;
     }
-    if (command && typed && isBuiltinCommand(typed)) {
+    // A native tab can still run engine commands. Never apply a disabled chat setting to its background engine.
+    if (acp && typed && /^(?:(?:fast|ultrafast)(?::|$)|(?:computer|permissions):)/u.test(typed)) {
+      refuseCommand(t('setup.acp.unsupported', { control: `/${typed}` })); return;
+    }
+    if (command && typed && isBuiltinCommand(typed) && (!standalone || ACP_LOCAL[typed])) {
       const name = typed;
       const args = command[2]?.trim() ?? '';
       if (args && !WITH_ARGS[name]) {
@@ -827,7 +929,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       if (result.ok) dispatch({ type: 'composerEdit', text: '', caret: 0, selectionEnd: 0 });
     } else {
       // A slash command takes the basket's checked files when it hands its text to the model; any other command leaves the basket for the next message.
-      if (command) {
+      if (command && !standalone) {
         if (scoped) { refuseCommand(t('composer.filesCommand')); return; }
         const managed = managedSlashNotice(commandText);
         if (managed) { refuseCommand(t(managed)); return; }
@@ -835,7 +937,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
         if (resolved === undefined) { refuseCommand(t('slash.unavailable', { command: `/${command[1]}` })); return; }
         if (resolved === 'pomp-plan' && !command[2]?.trim()) { refuseCommand(t('plan.empty'), 'slash.args.plan'); return; }
       }
-      const keepBasket = command !== null && !slashTakesReferences(commandText, commands);
+      const keepBasket = !standalone && command !== null && !slashTakesReferences(commandText, commands);
       const result = onSend(wire, keepBasket ? [] : basketFiles, !keepBasket, undefined, false, undefined, draft.requestFiles);
       if (!result.ok && command) { setFailure(null); commandFailed(result); }
       else setFailure(result.ok ? null : result);
@@ -1018,7 +1120,6 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   const knowledge = useKnowledge();
   const selectedKnowledge = usableKnowledge(knowledge.items).filter(item => knowledge.selected.includes(item.id)).length;
   const basketCount = draft.attachments.length + selectedKnowledge;
-  const attachmentPaths = useMemo(() => draft.attachments.map(file => file.path), [draft.attachments]);
   const placeholder = !connected ? t('composer.placeholderOffline') : dictating ? t('composer.placeholderDictation') : newSessionPending ? t('composer.placeholderNewSession') : requestPending ? t('composer.placeholderPending') : scoped ? t('composer.filesHint') : busy ? t('composer.placeholderBusy') : t('composer.placeholder');
 
   // Right-click on the composer background: which controls it shows (checked = shown). Text fields keep their edit menu.
@@ -1106,6 +1207,12 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
         event.preventDefault(); event.stopPropagation(); setBasketOpen(false);
         (basketByKey.current ? inputRef.current : basketButton.current)?.focus({ preventScroll: true });
       }}>
+      {/* The top edge: drag to set the message box height (shared by every chat tab), double-click for automatic again. */}
+      <div className={resizing ? 'composer-splitter dragging' : 'composer-splitter'} role="separator" aria-orientation="horizontal" tabIndex={0}
+        data-testid="composer-splitter" aria-label={t('composer.resize')} title={t('composer.resizeHint')}
+        aria-valuemin={COMPOSER_MIN_HEIGHT_PX} aria-valuemax={composerMaxHeight()} aria-valuenow={manualHeight ?? undefined}
+        aria-valuetext={manualHeight === null ? t('composer.resizeAuto') : undefined}
+        onPointerDown={startResize} onDoubleClick={() => setComposerHeight(null)} onKeyDown={resizeByKey} />
       {/* Everything about the context of the next message in one row: how full the window is, what is attached, editor context. */}
       <div className="context-row" role="group" aria-label={t('meter.context')} data-testid="context-row">
         <span className="context-tools">
@@ -1129,11 +1236,10 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
             </div>
           </div>
           <LiveEditorControls state={editorFollow} disabled={!active || newSessionPending || draft.composing} shortcuts={shortcuts} inputRef={inputRef} t={t} />
-          {/* Keyed like the microphone: a switch request belongs to the conversation it was sent in, whose reply no longer reaches the page once another conversation is shown. */}
-          <ComputerToggle key={dictationScope} computer={computer} reply={computerReply} commandRef={computerCommand} onCommandNotice={computerNotice} connected={connected} blocked={newSessionPending} inputRef={inputRef} />
+          <ComputerToggle key={`${dictationScope}:${acp}:${computer?.acpScope ?? ''}`} acp={acp} computer={computer} reply={computerReply} commandRef={computerCommand} onCommandNotice={computerNotice} connected={connected} blocked={newSessionPending} inputRef={inputRef} />
           <button type="button" className="icon-btn" data-testid="editor-context" disabled={scoped} aria-pressed={!scoped && includeEditorContext} title={t('composer.includeContext')} aria-label={t('composer.includeContext')} onClick={() => onIncludeEditorContextChange(!includeEditorContext)}><Icon name="context" size={14} /></button>
         </span>
-        <ContextMeter session={session} basketTokens={basketTokens} workspaceKey={workspaceKey} sessionId={sessionId} includeEditorContext={!scoped && includeEditorContext} attachmentPaths={attachmentPaths} requestFiles={requestFiles} connected={connected} />
+        <ContextMeter key={dictationScope} acp={acp} session={session} basketTokens={basketTokens} workspaceKey={workspaceKey} sessionId={sessionId} includeEditorContext={!scoped && !text.startsWith('/') && includeEditorContext} attachmentPaths={sendPaths} requestFiles={requestFiles} connected={connected} />
       </div>
       {scoped && <RequestScope files={draft.requestFiles!} dispatch={dispatch} />}
       {/* The notices are shown in the VS status bar; screen readers get them here (not drawn), and the input refers to the reason. */}
@@ -1216,19 +1322,23 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
             event.preventDefault(); event.stopPropagation(); closePermission();
           }
         }}>
-          <button ref={permissionButton} type="button" className={`chip permission-mode-chip${permissionMode !== 'alwaysAsk' ? ' highlighted' : ''}`} data-testid="permission-mode-chip" data-mode={permissionMode}
-            disabled={permissionDisabled} title={t('perm.mode')} aria-label={t('perm.mode')} aria-haspopup="listbox" aria-expanded={permissionOpen}
+          <button ref={permissionButton} type="button" className={`chip permission-mode-chip${(acp ? cliMode && cliMode.current !== 'default' : permissionMode !== 'alwaysAsk') ? ' highlighted' : ''}`} data-testid="permission-mode-chip" data-mode={acp ? cliMode?.current : permissionMode}
+            disabled={permissionDisabled} title={t(acp ? 'setup.acp.permissions' : 'perm.mode')} aria-label={t('perm.mode')} aria-haspopup="listbox" aria-expanded={permissionOpen}
             onClick={() => { setTargetOpen(false); setPermissionConfirm(false); setPermissionOpen(!permissionOpen); }}>
             {permissionPending !== null ? <span className="spinner" aria-hidden="true" /> : <Icon name="shield" size={12} />}
-            <span className="chip-text">{t(`perm.mode.${permissionMode}` as MessageKey)}</span>
+            <span className="chip-text">{t(cliMode ? `perm.acp.${cliMode.current}` : acp ? 'perm.mode' : `perm.mode.${permissionMode}`)}</span>
             <Icon name="chevronDown" size={11} className="chip-caret" />
           </button>
           {permissionOpen && <PickerPopover placement="up" anchorRef={permissionRef} id={`${popupId}-permission`} testId="permission-mode-popover" label={t('perm.mode')}
-            items={APPROVAL_MODES.map(mode => ({ id: mode, label: t(`perm.mode.${mode}` as MessageKey), current: mode === permissionMode, testId: `permission-mode-${mode}` }))}
-            onChoose={item => choosePermission(item.id as ApprovalMode)} />}
-          {permissionConfirm && <ConfirmPopover anchorRef={permissionRef} testId="permission-mode-confirm" label={t('perm.mode')} question={t('perm.mode.confirmYolo')} enterConfirms
+            items={cliMode ? cliMode.options.map(mode => ({ id: mode, label: t(`perm.acp.${mode}`), current: mode === cliMode.current, testId: `permission-mode-${mode}` }))
+              : APPROVAL_MODES.map(mode => ({ id: mode, label: t(`perm.mode.${mode}` as MessageKey), current: mode === permissionMode, testId: `permission-mode-${mode}` }))}
+            onChoose={item => acp ? chooseCliMode(item.id as AcpMode) : choosePermission(item.id as ApprovalMode)} />}
+          {permissionConfirm && <ConfirmPopover anchorRef={permissionRef} testId="permission-mode-confirm" label={t('perm.mode')} question={t(permissionConfirm === 'yolo' ? 'perm.mode.confirmYolo' : `perm.acpConfirm.${permissionConfirm}`)} enterConfirms
             cancelLabel={t('dialog.cancel')} confirmLabel={t('perm.allow')} cancelTestId="permission-mode-confirm-cancel" confirmTestId="permission-mode-confirm-allow"
-            confirmDisabled={permissionDisabled} onCancel={closePermission} onConfirm={() => { closePermission(); setApprovalMode('yolo'); }} />}
+            confirmDisabled={permissionDisabled} onCancel={closePermission} onConfirm={() => {
+              if (permissionConfirm !== 'yolo') chooseCliMode(permissionConfirm, true);
+              else if (!acp) { closePermission(); setApprovalMode('yolo'); }
+            }} />}
         </div>
         {hasTargets && (
           <div className="send-target-anchor" ref={targetRef} onKeyDown={event => {
@@ -1275,7 +1385,6 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
           setup={setup}
           replies={setupReplies}
           connected={!settingsLocked}
-          locale={locale}
           variant="composer"
           onManage={onManageAccounts}
           onChosen={focusInput}

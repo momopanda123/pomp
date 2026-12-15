@@ -4,6 +4,7 @@ import type { Role } from './protocol';
 import type { SkillInfo } from './toolsProtocol';
 
 const roleLabels: Record<string, ToolsStringKey> = {
+  pomp: 'bundled.role.pomp',
   task: 'bundled.role.task',
   developer: 'bundled.role.developer',
   sonic: 'bundled.role.sonic',

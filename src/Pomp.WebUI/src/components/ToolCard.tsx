@@ -114,7 +114,7 @@ function PlainToolCard({ item, sessionId, controlsEnabled = false }: ToolCardPro
       {preview && (
         <div className="tool-preview">
           <span className="tool-preview-path" title={preview}>{preview}</span>
-          <button type="button" className="btn subtle small" data-testid="tool-preview" onClick={() => send('preview/open', { path: preview })}>
+          <button type="button" className="btn subtle chip" data-testid="tool-preview" onClick={() => send('preview/open', { path: preview })}>
             {t('tool.preview')}
           </button>
         </div>

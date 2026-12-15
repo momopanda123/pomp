@@ -398,8 +398,11 @@ namespace Pomp.VisualStudio.Editor
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             follow.Stop();
+            // A tab can switch during the debounce, before its WebView state is delivered.
+            // Refreshing the selected owner cancels the old pending follow in SetSession.
+            if (disposed || services.RefreshEditorSession() == null) { StopFollow(); return; }
             var path = pendingPath; var buffer = pendingBuffer; var point = pendingPoint;
-            if (disposed || !Enabled || path == null || buffer == null || point == null || LiveEditFeature.EditorInteractionActive) { StopFollow(); return; }
+            if (!Enabled || path == null || buffer == null || point == null || LiveEditFeature.EditorInteractionActive) { StopFollow(); return; }
             var file = Path.GetFileName(path);
             var line = point.GetPoint(buffer.CurrentSnapshot).GetContainingLine().LineNumber;
             var chat = services.Package.FindToolWindow(typeof(ToolWindow.PompChatToolWindow), 0, false) as ToolWindow.PompChatToolWindow;

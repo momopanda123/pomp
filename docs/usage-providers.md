@@ -1,6 +1,6 @@
 # 입력창 아래의 공급자 사용 한도
 
-POMP에 포함된 **omp 19.6.1** 기준입니다. 모델을 호출하며 센 토큰 수와, 공급자가 알려 준 계정의 잔여 한도는 다른 값입니다. 키로 대화할 수 있어도 그 키로 잔액을 조회할 수 있다는 뜻은 아닙니다. 공급자가 답하지 않은 값은 0%가 아닙니다.
+POMP에 포함된 **omp 19.7.0** 기준입니다. 모델을 호출하며 센 토큰 수와, 공급자가 알려 준 계정의 잔여 한도는 다른 값입니다. 키로 대화할 수 있어도 그 키로 잔액을 조회할 수 있다는 뜻은 아닙니다. 공급자가 답하지 않은 값은 0%가 아닙니다.
 
 새로 고칠 때 길이가 0 이하인 사용 구간은 표시하지 않습니다. 실제 사용량이 0%인 구간, 기간이 정해지지 않은 모델별 한도와 잔액은 그대로 표시합니다.
 
@@ -42,9 +42,11 @@ POMP에 포함된 **omp 19.6.1** 기준입니다. 모델을 호출하며 센 토
 
 | 연결 방식 | 공급자 ID |
 |---|---|
-| 엔진 로그인/별도 설정 | `openrouter`, `antigravity-cli`, `gitlab-duo`, `gitlab-duo-agent`, `alibaba-coding-plan`, `xiaomi`, `perplexity`, `cloudflare-ai-gateway`, `cloudflare-workers-ai`, `snowflake`, `kilo`, `stencil`, `mistral`, `otari` |
+| 엔진 로그인/별도 설정 | `openrouter`, `gitlab-duo`, `gitlab-duo-agent`, `alibaba-coding-plan`, `xiaomi`, `perplexity`, `cloudflare-ai-gateway`, `cloudflare-workers-ai`, `snowflake`, `kilo`, `stencil`, `mistral`, `otari` |
 | 엔진의 키 항목 | `google`, `zhipu-coding-plan`, `moonshot`, `xai`, `qwen-portal`, `aiand`, `abliteration`, `arkanecloud`, `refuseless`, `sakana`, `sambanova`, `minimax-code-cn`, `xiaomi-token-plan-sgp`, `xiaomi-token-plan-ams`, `xiaomi-token-plan-cn`, `firepass`, `fireworks`, `deepseek`, `stepfun`, `meta`, `inception`, `cerebras`, `chutes`, `baseten`, `helmcode`, `together`, `nvidia`, `novita`, `deepinfra`, `huggingface`, `modal`, `qianfan`, `siliconflow`, `siliconflow-cn`, `nanogpt`, `wafer-serverless`, `coreweave`, `vercel-ai-gateway`, `bifrost`, `zenmux`, `opencode-zen`, `yolo-auto`, `tavily`, `kagi`, `exa`, `parallel`, `typesafe`, `liquid`, `nace`, `gmi-cloud`, `singularityapi-dev`, `singularityapi-tech`, `coralbricks`, `coralbricks-subscription`, `modular`, `scaleway`, `verda` |
 | 엔진에 직접 등록한 서버 | `lm-studio`, `llama.cpp`, `vllm` |
+
+**Antigravity ACP**에 연결하면 공식 CLI(`agy usage --json`)에서 제공하는 Gemini 및 Claude/GPT 그룹별 5시간·주간 한도와 초기화 시각을 **구독별 사용량**과 **계정**에서 확인할 수 있습니다. 같은 그룹의 모델들은 한도를 공유합니다. Google AI Ultra의 월간 한도나 대화 컨텍스트 사용량과는 별개입니다. 조회에 실패하면 터미널에서 `agy usage --json`으로 로그인 상태와 명령 지원 여부를 확인하세요.
 
 * **OpenAI, Groq** (`openai`, `groq`): 엔진 로그인 목록에는 없지만 POMP에서 키를 저장할 수 있습니다. 이 경로는 한도나 저장 계정의 대기 상태를 보고하지 않습니다.
 * **Ollama, Ollama Cloud** (`ollama`, `ollama-cloud`): 엔진에 사용량 처리기는 있지만 한도 목록을 비워 둡니다. 요청별 토큰 수가 계정 잔여량을 대신하지 않으며, 일반 대기 보고로도 대체되지 않습니다.
@@ -53,4 +55,4 @@ POMP에 포함된 **omp 19.6.1** 기준입니다. 모델을 호출하며 센 토
 
 ## 기준
 
-104개 엔진 로그인 ID(일반 키 67개·서버 5개 포함)와 POMP 키 전용 ID 2개를 합한 **106개 고유 ID**입니다. 로그인 화면의 이름·그룹으로 쿼터 지원 여부를 추정하지 않았습니다. 같은 회사라도 지역·플랜·인증 방식이 다른 항목은 위 목록에서 별개입니다. 확인 근거: [POMP 키 목록](../src/Pomp.Core/Features/ProviderCredentialStore.cs), [핀 버전의 로그인·저장 별칭](../src/Pomp.Core/Features/OmpProviderCatalog.g.cs), [엔진 버전과 패치](../engines/omp/engine.props), [기본 사용량 처리기 목록](https://github.com/can1357/oh-my-pi/blob/5ab17fa19e9128932c8cf8a923704e82870fd913/packages/ai/src/usage/registry.ts), [엔진의 사용량 수집 및 제한 대기 처리](https://github.com/can1357/oh-my-pi/blob/5ab17fa19e9128932c8cf8a923704e82870fd913/packages/ai/src/auth/usage.ts). 실제 계정의 구독이나 현재 공급자 서버 상태를 검증한 목록은 아닙니다.
+104개 엔진 로그인 ID(일반 키 67개·서버 5개 포함)와 POMP 키 전용 ID 2개를 합한 **106개 고유 ID**입니다. 로그인 화면의 이름·그룹으로 쿼터 지원 여부를 추정하지 않았습니다. 같은 회사라도 지역·플랜·인증 방식이 다른 항목은 위 목록에서 별개입니다. 확인 근거: [POMP 키 목록](../src/Pomp.Core/Features/ProviderCredentialStore.cs), [핀 버전의 로그인·저장 별칭](../src/Pomp.Core/Features/OmpProviderCatalog.g.cs), [엔진 버전과 패치](../engines/omp/engine.props), [기본 사용량 처리기 목록](https://github.com/can1357/oh-my-pi/blob/3f8bb10314a384db288cd724e52bcb93b590217c/packages/ai/src/usage/registry.ts), [엔진의 사용량 수집 및 제한 대기 처리](https://github.com/can1357/oh-my-pi/blob/3f8bb10314a384db288cd724e52bcb93b590217c/packages/ai/src/auth/usage.ts). 실제 계정의 구독이나 현재 공급자 서버 상태를 검증한 목록은 아닙니다.

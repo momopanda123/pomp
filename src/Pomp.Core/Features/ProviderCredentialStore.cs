@@ -45,6 +45,7 @@ namespace Pomp.Features
         /// </summary>
         private static readonly Provider[] Providers = OwnProviders
             .Concat(OmpProviderCatalog.ApiKeys.Where(entry => OwnProviders.All(own => own.Id != entry.Id)).Select(entry => new Provider(entry.Id, entry.Name, entry.EnvironmentVariable)))
+            .Where(provider => !AcpCatalog.IsReserved(provider.Id))
             .ToArray();
         private readonly string _file;
         private readonly object _lock;

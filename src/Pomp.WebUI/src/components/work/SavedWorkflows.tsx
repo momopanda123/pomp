@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useT } from '../../i18n';
 import type { SavedWorkflow } from '../../protocol';
 import type { useAgentHookRules } from '../AgentHooksPanel';
@@ -10,15 +10,23 @@ import { Actions, Cell, DataTable, Field, Form, FormActions, IconButton, Pager, 
 type Rules = ReturnType<typeof useAgentHookRules>;
 const MAX_TASKS = 50;
 const MAX_WORKFLOWS = 50;
+const MAX_NAME = 80;
 const invalidText = /[\u0000-\u001f\u007f-\u009f]/;
+// eslint-disable-next-line no-control-regex
+const invalidRuns = /[\u0000-\u001f\u007f-\u009f]+/g;
 
-function WorkflowEditor({ original, rules, disabled, close }: {
-  original?: SavedWorkflow; rules: Rules; disabled: boolean; close: (saved: boolean) => void;
+/** A conversation workflow saved from the Work tab (작업 저장): its conversation's title and its tasks in plan order. */
+export interface WorkflowDraft { key: string; name: string; tasks: string[] }
+/** What a new workflow's editor starts with; `trimmed` when the plan had more tasks than a workflow holds. */
+interface Initial { name: string; tasks: string[]; trimmed: boolean }
+
+function WorkflowEditor({ original, initial, rules, disabled, close }: {
+  original?: SavedWorkflow; initial?: Initial; rules: Rules; disabled: boolean; close: (saved: boolean) => void;
 }) {
   const t = useT();
   const prefix = useId();
-  const [name, setName] = useState(original?.name ?? '');
-  const [tasks, setTasks] = useState(original?.tasks ?? ['']);
+  const [name, setName] = useState(original?.name ?? initial?.name ?? '');
+  const [tasks, setTasks] = useState(original?.tasks ?? initial?.tasks ?? ['']);
   const [error, setError] = useState('');
   const update = (next: string[], focus?: number) => {
     setTasks(next); setError('');
@@ -73,6 +81,7 @@ function WorkflowEditor({ original, rules, disabled, close }: {
         </button>
       </div>
     </fieldset>
+    {initial?.trimmed && <p className="ui-note" role="status" data-testid="workflow-trimmed">{t('workflow.trimmed')}</p>}
     {error && <div className="ui-field-error" role="alert">{error}</div>}
     <FormActions>
       <button type="button" className="btn" disabled={rules.pending} onClick={() => close(false)}>{t('ui.cancel')}</button>
@@ -81,11 +90,14 @@ function WorkflowEditor({ original, rules, disabled, close }: {
   </Form>;
 }
 
-export function SavedWorkflows({ rules, disabled, onOpenConversation }: {
+export function SavedWorkflows({ rules, disabled, onOpenConversation, draft, onDraftTaken }: {
   rules: Rules; disabled: boolean; onOpenConversation: (sessionId: string) => void;
+  draft?: WorkflowDraft; onDraftTaken?: () => void;
 }) {
   const t = useT();
   const [editing, setEditing] = useState<SavedWorkflow | 'new'>();
+  const [initial, setInitial] = useState<Initial>();
+  const [draftError, setDraftError] = useState('');
   const [deleting, setDeleting] = useState<SavedWorkflow>();
   const [query, setQuery] = useState('');
   const visible = rules.workflows.filter(w => !query || matches(query, w.name, ...w.tasks)).sort((a, b) => byName(a.name, b.name));
@@ -94,16 +106,35 @@ export function SavedWorkflows({ rules, disabled, onOpenConversation }: {
   const close = (saved: boolean) => {
     if (saved) { setQuery(''); page.setPage(0); }
     refocus(editing && editing !== 'new' ? `workflow-edit-${editing.id}` : 'workflow-create');
-    setEditing(undefined);
+    setEditing(undefined); setInitial(undefined);
   };
+  // A conversation workflow to save: a new workflow's editor opens with it, named after the conversation (made unique).
+  // An editor already open keeps its unsaved changes.
+  const taken = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!draft || taken.current === draft.key) return;
+    taken.current = draft.key; onDraftTaken?.();
+    if (editing) { setDraftError(t('workflow.editingOpen')); return; }
+    if (rules.workflows.length >= MAX_WORKFLOWS) { setDraftError(t('workflow.full')); return; }
+    const base = draft.name.replace(invalidRuns, ' ').trim().slice(0, MAX_NAME).trim() || t('work.plan.title');
+    const names = new Set(rules.workflows.map(w => w.name.toLowerCase()));
+    let name = base;
+    for (let n = 2; names.has(name.toLowerCase()); n++) { const suffix = ` (${n})`; name = base.slice(0, MAX_NAME - suffix.length).trimEnd() + suffix; }
+    setDraftError(''); setDeleting(undefined); setQuery('');
+    setInitial({ name, tasks: draft.tasks.slice(0, MAX_TASKS), trimmed: draft.tasks.length > MAX_TASKS });
+    setEditing('new');
+  }, [draft, editing, onDraftTaken, rules.workflows, t]);
   const cancelDelete = () => { if (deleting) refocus(`workflow-delete-${deleting.id}`); setDeleting(undefined); };
+  // An open editor keeps the card open: a saved conversation workflow lands in it even when the card was collapsed.
   return <ViewSection sectionKey="saved-workflows" headingLevel="h2" title={t('workflow.title')} status={rules.workflows.length} bodyClassName="ui-flush"
+    expanded={editing ? true : undefined}
     actions={<>
       <button type="button" className="btn small" data-testid="workflow-create" disabled={locked || !!editing || !!deleting || rules.workflows.length >= MAX_WORKFLOWS}
-        onClick={() => setEditing('new')}><Icon name="plus" size={12} />{t('workflow.new')}</button>
+        onClick={() => { setDraftError(''); setEditing('new'); }}><Icon name="plus" size={12} />{t('workflow.new')}</button>
       <SectionRefresh testId="workflow-refresh" disabled={disabled || rules.pending} onClick={() => rules.run({ action: 'refresh' })} />
     </>}>
-    {editing ? <WorkflowEditor original={editing === 'new' ? undefined : editing} rules={rules} disabled={locked} close={close} /> : <>
+    {draftError && <p className="ui-note" role="alert" data-testid="workflow-draft-error">{draftError}</p>}
+    {editing ? <WorkflowEditor original={editing === 'new' ? undefined : editing} initial={editing === 'new' ? initial : undefined} rules={rules} disabled={locked} close={close} /> : <>
       {(query || page.pages > 1) && <Toolbar><SearchBox testId="workflow-search" value={query} onChange={setQuery} disabled={!!deleting} /></Toolbar>}
       <DataTable columns="minmax(0, 1fr) auto" label={t('workflow.title')} empty={!page.total} emptyRows={1} testId="workflow-table">
         {page.slice.map(w => {

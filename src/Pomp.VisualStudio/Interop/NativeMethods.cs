@@ -317,20 +317,20 @@ namespace Pomp.VisualStudio.Interop
         }
 
         [DllImport("user32.dll")]
-        private static extern IntPtr GetForegroundWindow();
+        internal static extern IntPtr GetForegroundWindow();
 
         [DllImport("user32.dll")]
-        private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+        internal static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool IsWindowEnabled(IntPtr window);
+        internal static extern bool IsWindowEnabled(IntPtr window);
 
         [DllImport("user32.dll")]
-        private static extern short GetAsyncKeyState(int virtualKey);
+        internal static extern short GetAsyncKeyState(int virtualKey);
 
         [DllImport("kernel32.dll")]
-        private static extern uint GetCurrentProcessId();
+        internal static extern uint GetCurrentProcessId();
 
         /// <summary>
         /// True when this process owns the foreground window and <paramref name="mainWindow"/> takes input: Visual Studio is the
@@ -372,7 +372,7 @@ namespace Pomp.VisualStudio.Interop
         private static extern IntPtr WindowFromPoint(CursorPoint point);
 
         [DllImport("user32.dll")]
-        private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+        internal static extern IntPtr GetAncestor(IntPtr window, uint flags);
 
         /// <summary>
         /// True when the mouse pointer is over <paramref name="topLevel"/> itself (its root window), not over another top-level window

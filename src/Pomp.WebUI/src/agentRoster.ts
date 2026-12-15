@@ -1,9 +1,9 @@
 import type { AgentsStatePayload, Role, Team } from './protocol';
+import type { MessageKey } from './i18n';
+import { isAcpRole, reservedModel } from './setup';
 
-/** The chat agent has no role file. Its picture belongs to the user, like a built-in role's. */
-export const MAIN_ROLE = { name: 'main', title: 'POMP', scope: 'bundled' } as const;
 const roleRank = { user: 0, project: 1, extension: 2, bundled: 3 };
-const reserved = (name: string) => name === MAIN_ROLE.name || name === 'sub';
+const reserved = (name: string) => name === 'main' || name === 'sub';
 
 /** Older hosts sent every definition. Usable beats broken, then explicit winner beats inferred scope. */
 export function resolveRoles(files: readonly Role[], includeBroken = false) {
@@ -35,19 +35,43 @@ function scopedFiles(files: readonly Role[], listed: ReadonlyMap<string, Role>) 
 }
 
 /** One immutable host snapshot. Editing includes broken definitions; routing never does. */
-export function createRoster(source: AgentsStatePayload | null) {
+export function createRoster(source: AgentsStatePayload | null, acpChat = false) {
   const files = source?.roles ?? [];
   const byName = resolveRoles(files);
-  const roles = [...byName.values()];
+  function acpRoleProblem(role: Role, unavailable = false): MessageKey | undefined {
+    if (role.model) {
+      if (!reservedModel.test(role.model)) return;
+      if (!isAcpRole(role.model) || unavailable) return 'setup.acp.unavailable';
+    } else if (!acpChat) return;
+    return role.tools === 'all' ? undefined : 'setup.acp.tools';
+  }
+  // Keep misconfigured roles editable, but do not offer them as delegation targets.
+  const roles: Role[] = [];
+  let restricted = false;
+  for (const role of byName.values()) {
+    if (acpRoleProblem(role)) restricted = true;
+    else roles.push(role);
+  }
   // A broken file can precede a valid definition of the same name. Preserve both lists' insertion order.
   const listed = files.some(file => file.error) ? resolveRoles(files, true) : byName;
-  const listedRoles = listed === byName ? roles : [...listed.values()];
+  const listedRoles = listed === byName && !restricted ? roles : [...listed.values()];
 
   function memberError(members: readonly string[]) {
     if (members.length < 2) return 'membersMin';
     if (new Set(members).size !== members.length) return 'membersDuplicate';
     if (members.some(name => !byName.has(name))) return 'missingMember';
     return null;
+  }
+
+  function acpTeamProblem(members: readonly string[], membersOnly: boolean, isolation?: boolean): MessageKey | undefined {
+    for (const name of members) {
+      const role = byName.get(name);
+      if (!role) continue;
+      const problem = acpRoleProblem(role);
+      if (problem) return problem;
+      if ((membersOnly || isolation) && (role.model ? isAcpRole(role.model) : acpChat)) return 'setup.acp.team';
+    }
+    return undefined;
   }
 
   // Unlike roles, even a broken project team hides the user file. Explicit host flags take precedence.
@@ -64,16 +88,17 @@ export function createRoster(source: AgentsStatePayload | null) {
     if (shadowed) return { team, shadowed, runnable: false };
     teams.push(team);
     if (!byId.has(key)) byId.set(key, team);
-    const runnable = !team.error && !team.missing?.length && !memberError(team.members);
+    const acpProblem = acpTeamProblem(team.members, team.membersOnly, team.isolation);
+    const runnable = !team.error && !team.missing?.length && !memberError(team.members) && !acpProblem;
     if (runnable) {
       runnableTeams.push(team);
       if (!runnableById.has(team.id)) runnableById.set(team.id, team);
     }
-    return { team, shadowed, runnable };
+    return { team, shadowed, runnable, acpProblem };
   });
 
   return {
-    source, roles, teams, runnableTeams, teamRows, memberError,
+    source, roles, teams, runnableTeams, teamRows, memberError, acpRoleProblem, acpTeamProblem,
     listedRoles, files: scopedFiles(files, listed),
     role: (name?: string) => name === undefined ? undefined : byName.get(name),
     team: (id: string) => byId.get(id.toLowerCase()),

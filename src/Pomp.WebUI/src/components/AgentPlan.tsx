@@ -15,7 +15,14 @@ const planStatuses = ['pending', 'in_progress', 'completed', 'abandoned'] as con
 const limits = { content: 600 };
 // eslint-disable-next-line no-control-regex
 const control = /[\u0000-\u001f\u007f-\u009f]/;
+// eslint-disable-next-line no-control-regex
+const controls = /[\u0000-\u001f\u007f-\u009f]+/g;
 const fits = (text: string, max: number) => text.length <= max && !control.test(text);
+/** Saving as a workflow reads the plan in the host's largest pages, up to one task past what a workflow holds (so the list knows it was cut). */
+const SAVE_PAGE = 100;
+const WORKFLOW_TASKS = 50;
+/** A workflow task is one line: the engine's plan text may hold line breaks. */
+const workflowTask = (content: string) => content.replace(controls, ' ').trim().slice(0, limits.content);
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 type EditOp = DistributiveOmit<AgentPlanEdit, 'requestId' | 'root' | 'sessionId' | 'revision'>;
 type PlanRow = AgentPlanPage['rows'][number];
@@ -28,7 +35,7 @@ interface TaskDraft { mode: 'add' | 'edit'; phase: number | 'new'; task?: number
  * (idle: `startTask`, then the chat request of `onRunTask`; while the agent works: only the request, queued after the current turn)
  * and moved by dragging its handle or with Alt+Up/Down on it (`moveTask`).
  */
-export function AgentPlan({ root, session, sessionId, locale, disabled, busy, onContinue, onRunTask, onStop, layout = 'details', inert = false, selector, notices, actionPending = false, stopPending = false }: { root: string; session: SessionInfoPayload | null; sessionId?: string; locale: string; disabled: boolean; busy: boolean; onContinue: () => void; onRunTask: (task: string, marked: boolean) => SendResult; onStop: () => void; layout?: WorkLayout; inert?: boolean; selector?: ReactNode; notices?: ReactNode; actionPending?: boolean; stopPending?: boolean }) {
+export function AgentPlan({ root, session, sessionId, locale, disabled, busy, onContinue, onRunTask, onStop, onSaveWorkflow, layout = 'details', inert = false, selector, notices, actionPending = false, stopPending = false }: { root: string; session: SessionInfoPayload | null; sessionId?: string; locale: string; disabled: boolean; busy: boolean; onContinue: () => void; onRunTask: (task: string, marked: boolean) => SendResult; onStop: () => void; onSaveWorkflow?: (tasks: string[]) => void; layout?: WorkLayout; inert?: boolean; selector?: ReactNode; notices?: ReactNode; actionPending?: boolean; stopPending?: boolean }) {
   const t = useT();
   const total = session?.planTaskCount ?? 0; const open = session?.planOpenCount ?? 0; const revision = session?.planRevision ?? '';
   const [query, setQuery] = useState(''); const [search, setSearch] = useState(''); const [page, setPage] = useState(0);
@@ -40,7 +47,11 @@ export function AgentPlan({ root, session, sessionId, locale, disabled, busy, on
   // The run asked for: once its startTask is saved, the chat request goes out.
   const runRequest = useRef<{ id: string; content: string } | undefined>(undefined);
   const runTask = useRef(onRunTask);
-  useEffect(() => { runTask.current = onRunTask; });
+  const saveWorkflow = useRef(onSaveWorkflow);
+  useEffect(() => { runTask.current = onRunTask; saveWorkflow.current = onSaveWorkflow; });
+  // Save as workflow: the whole plan, read page by page from one revision (a change in between starts the reading over).
+  const collect = useRef<{ id: string; root: string; sessionId: string; tasks: string[]; revision?: string; restarts: number; timer: number } | undefined>(undefined);
+  const [collecting, setCollecting] = useState(false);
   // The task being dragged (by its handle), and the row the keyboard move puts the focus on once the moved plan is shown.
   const drag = useRef<{ nonce: string; phase: number; task: number; revision?: string } | null>(null);
   const focusMove = useRef<{ key: string; revision?: string } | undefined>(undefined);
@@ -48,6 +59,7 @@ export function AgentPlan({ root, session, sessionId, locale, disabled, busy, on
   useEffect(() => {
     setDraft(null); setArmed(undefined); setPending(false); setError(''); setPage(0); setQuery(''); setSearch(''); setData(null); editRequest.current = undefined;
     runRequest.current = undefined; pageRequest.current = undefined; drag.current = null; focusMove.current = undefined;
+    window.clearTimeout(collect.current?.timer); collect.current = undefined; setCollecting(false);
   }, [root, sessionId]);
   useEffect(() => {
     if (inert || !sessionId) return;
@@ -55,29 +67,60 @@ export function AgentPlan({ root, session, sessionId, locale, disabled, busy, on
     if (!send('workspace/agentPlanPage', { requestId: id, root, sessionId, page, size: PAGE_SIZE, ...(search ? { query: search } : {}) })) pageRequest.current = undefined;
     // The work starting or ending changes what may be edited (editable, editableWhileWorking): the page is asked again.
   }, [inert, root, sessionId, page, search, revision, busy, session?.hasPendingAsyncWork]);
-  useEffect(() => onMessage(message => {
-    if (message.type === 'workspace/agentPlanPageResult') {
-      if (message.payload.requestId !== pageRequest.current) return;
-      pageRequest.current = undefined;
-      if (!message.payload.ok) { setError(message.payload.error ?? t('work.plan.readFailed')); return; }
-      setData(message.payload); setPage(message.payload.page);
-      return;
-    }
-    if (message.type !== 'workspace/agentPlanResult' || message.payload.requestId !== editRequest.current) return;
-    editRequest.current = undefined; setPending(false);
-    const run = runRequest.current?.id === message.payload.requestId ? runRequest.current : undefined; runRequest.current = undefined;
-    if (!message.payload.ok) { focusMove.current = undefined; setError(message.payload.error ?? t('work.plan.saveFailed')); return; }
-    setDraft(null); setError('');
-    if (!run) return;
-    const result = runTask.current(run.content, true);
-    if (!result.ok) setError(t(result.reason === 'hostUnavailable' ? 'error.hostUnavailable' : 'work.plan.runNotSent'));
-  }), [t]);
+  useEffect(() => {
+    const finish = (error?: string) => {
+      window.clearTimeout(collect.current?.timer); collect.current = undefined; setCollecting(false);
+      if (error) setError(error);
+    };
+    const requestTasks = (page: number) => {
+      const gather = collect.current!; gather.id = newId();
+      if (!send('workspace/agentPlanPage', { requestId: gather.id, root: gather.root, sessionId: gather.sessionId, page, size: SAVE_PAGE })) finish(t('error.hostUnavailable'));
+    };
+    return onMessage(message => {
+      const gather = collect.current;
+      if (message.type === 'workspace/agentPlanPageResult' && gather && message.payload.requestId === gather.id) {
+        const reply = message.payload;
+        if (!reply.ok) { finish(reply.error ?? t('work.plan.readFailed')); return; }
+        if (gather.revision !== undefined && reply.revision !== gather.revision) {
+          if (++gather.restarts > 3) { finish(t('work.plan.readFailed')); return; }
+          gather.tasks = []; gather.revision = undefined; requestTasks(0); return;
+        }
+        gather.revision = reply.revision;
+        // Abandoned tasks were dropped from the work: they are not steps to repeat.
+        for (const row of reply.rows) {
+          if (row.status === 'abandoned') continue;
+          const task = workflowTask(row.content);
+          if (task) gather.tasks.push(task);
+        }
+        if ((reply.page + 1) * reply.size < reply.total && gather.tasks.length <= WORKFLOW_TASKS) { requestTasks(reply.page + 1); return; }
+        const tasks = gather.tasks; finish();
+        if (!tasks.length) { setError(t('work.plan.nothingToSave')); return; }
+        saveWorkflow.current?.(tasks);
+        return;
+      }
+      if (message.type === 'workspace/agentPlanPageResult') {
+        if (message.payload.requestId !== pageRequest.current) return;
+        pageRequest.current = undefined;
+        if (!message.payload.ok) { setError(message.payload.error ?? t('work.plan.readFailed')); return; }
+        setData(message.payload); setPage(message.payload.page);
+        return;
+      }
+      if (message.type !== 'workspace/agentPlanResult' || message.payload.requestId !== editRequest.current) return;
+      editRequest.current = undefined; setPending(false);
+      const run = runRequest.current?.id === message.payload.requestId ? runRequest.current : undefined; runRequest.current = undefined;
+      if (!message.payload.ok) { focusMove.current = undefined; setError(message.payload.error ?? t('work.plan.saveFailed')); return; }
+      setDraft(null); setError('');
+      if (!run) return;
+      const result = runTask.current(run.content, true);
+      if (!result.ok) setError(t(result.reason === 'hostUnavailable' ? 'error.hostUnavailable' : 'work.plan.runNotSent'));
+    });
+  }, [t]);
   useEffect(() => {
     if (!pending) return;
     const timer = window.setTimeout(() => { editRequest.current = undefined; setPending(false); setError(t('setup.noReply')); }, 30000);
     return () => window.clearTimeout(timer);
   }, [pending, t]);
-  useEffect(() => () => window.clearTimeout(armTimer.current), []);
+  useEffect(() => () => { window.clearTimeout(armTimer.current); window.clearTimeout(collect.current?.timer); }, []);
   // A delete armed on one plan revision is not a confirmation for another: the rows (and their indexes) may have shifted meanwhile.
   useEffect(() => { window.clearTimeout(armTimer.current); setArmed(undefined); }, [data?.revision]);
   // The task editor opens at the top of the card body: its first field takes the focus, which also brings it into view from a row further down.
@@ -175,6 +218,17 @@ export function AgentPlan({ root, session, sessionId, locale, disabled, busy, on
     else if (draft.phase === 'new') edit({ op: 'addPhase', name: t('work.plan.defaultGroup'), content, status: draft.status }, draft.revision);
     else edit({ op: 'addTask', phase: draft.phase, content, status: draft.status }, draft.revision);
   };
+  const saveAsWorkflow = () => {
+    if (!onSaveWorkflow || !sessionId || collect.current) return;
+    setError('');
+    const id = newId();
+    collect.current = { id, root, sessionId, tasks: [], restarts: 0,
+      timer: window.setTimeout(() => { collect.current = undefined; setCollecting(false); setError(t('setup.noReply')); }, 30000) };
+    setCollecting(true);
+    if (!send('workspace/agentPlanPage', { requestId: id, root, sessionId, page: 0, size: SAVE_PAGE })) {
+      window.clearTimeout(collect.current.timer); collect.current = undefined; setCollecting(false); setError(t('error.hostUnavailable'));
+    }
+  };
   const statusOptions = planStatuses.filter(status => canEdit || status !== 'in_progress').map(status => <option key={status} value={status}>{stateLabel(status, locale)}</option>);
   const running = busy || !!session?.hasPendingAsyncWork || rows.some(row => inProgress(row.status));
   const icon = (status: string) => status === 'completed' ? <Icon name="check" size={14} className="ui-ok" /> : inProgress(status) ? <Icon name="dot" size={14} className="ui-info" />
@@ -193,6 +247,8 @@ export function AgentPlan({ root, session, sessionId, locale, disabled, busy, on
       {armed === 'clear-completed'
         ? <button type="button" className="btn small danger" data-testid="plan-clear-completed-confirm" disabled={!canClear} onClick={() => arm('clear-completed', () => edit({ op: 'clearCompleted' }))}>{t('work.plan.clearConfirm')}</button>
         : <button type="button" className="btn small subtle" data-testid="plan-clear-completed" disabled={!canClear} onClick={() => arm('clear-completed', () => edit({ op: 'clearCompleted' }))}><Icon name="trash" size={12} />{t('work.plan.clearCompleted')}</button>}
+      {onSaveWorkflow && <button type="button" className="btn small subtle" data-testid="plan-save-workflow" disabled={disabled || inert || !sessionId || !total || collecting}
+        onClick={saveAsWorkflow}><Icon name="bookmark" size={12} />{t('work.plan.saveWorkflow')}</button>}
     </>}>
     {notices}
     {draft && <Form testId="plan-task-form">

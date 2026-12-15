@@ -31,9 +31,11 @@ namespace Pomp.Hosting
                 lock (_stateLock)
                 {
                     if (_recoveryStatus == "failed") throw new InvalidOperationException(_info.RecoveryMessage ?? "Conversation recovery failed.");
-                    if (_recoveryStatus == "ready" && !_sessionSwitchUncertain && _managedInitialTranscriptReady && !string.IsNullOrEmpty(_info.SessionId)) return;
+                    // ApplyState receives the engine ID before it finishes binding the tab and its session context.
+                    if (_recoveryStatus == "ready" && !_sessionSwitchUncertain && _managedInitialTranscriptReady &&
+                        !string.IsNullOrEmpty(_info.SessionId) && _partnerSession == _info.SessionId) return;
                 }
-                if (_bridge.State == BridgeState.Failed || _bridge.State == BridgeState.Stopped)
+                if (ChatBridgeState == BridgeState.Failed || ChatBridgeState == BridgeState.Stopped)
                     throw new InvalidOperationException("The conversation engine did not start.");
                 await Task.Delay(30, timeout.Token).ConfigureAwait(false);
             }
@@ -221,7 +223,7 @@ namespace Pomp.Hosting
         {
             var changed = false;
             var current = state.GetObject("model");
-            if (model != null && !string.IsNullOrEmpty(model.Provider) && !string.IsNullOrEmpty(model.Id)
+            if (model != null && !string.IsNullOrEmpty(model.Provider) && !AcpCatalog.IsReserved(model.Provider) && !string.IsNullOrEmpty(model.Id)
                 && (current?.GetString("provider") != model.Provider || current?.GetString("id") != model.Id))
             {
                 var reply = await connection.SendCommandAsync(OmpCommands.SetModel(model.Provider, model.Id), TimeSpan.FromSeconds(30), token).ConfigureAwait(false);

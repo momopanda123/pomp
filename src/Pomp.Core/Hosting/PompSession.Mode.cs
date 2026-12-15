@@ -41,7 +41,7 @@ namespace Pomp.Hosting
                 Phase = phase is "ready" or "requesting" or "running" or "resting" or "completed" or "cancelled" or "expired" or "error" or "limited" ? phase : null,
                 StartedAt = data.GetLong("startedAt"), Deadline = data.GetLong("deadline"), Tokens = data.GetLong("tokens"),
                 SentMode = data.GetString("sentMode"), SentTier = data.GetString("sentTier"), ResponseTier = data.GetString("responseTier"),
-                Effort = data.GetString("effort"), Delegated = data.GetBool("delegated"),
+                Effort = data.GetString("effort"),
                 Warning = data.GetString("warning") is string warning ? StripTerminalEscapes(warning) : null,
                 DefaultPersistent = _offerPersistent && persistent && policy.DefaultPersistent,
                 Confirm = policy.Confirm, MaxMinutes = policy.MaxMinutes, TokenLimit = policy.TokenLimit,
@@ -51,8 +51,13 @@ namespace Pomp.Hosting
 
         // The UI hub takes its lock before the session lock on ready. Check ownership under that same
         // ordering, so a slow post (including a /context measurement) cannot roll a later mode event back.
-        private void PostSessionInfo(SessionInfoPayload info) => _ui.Post(UiMessageTypes.SessionInfo, info, UiDelivery.State,
-            () => { lock (_stateLock) return ReferenceEquals(_info, info); });
+        private void PostSessionInfo(SessionInfoPayload info)
+        {
+            SessionInfoPayload display;
+            lock (_stateLock) display = DisplayInfoLocked(info);
+            _ui.Post(UiMessageTypes.SessionInfo, display, UiDelivery.State,
+                () => { lock (_stateLock) return ReferenceEquals(_info, info); });
+        }
 
         private SessionInfoPayload SetModeLocked(PompModePayload? mode)
         {
@@ -96,23 +101,6 @@ namespace Pomp.Hosting
                 updated = SetModeLocked(mode);
             }
             PostSessionInfo(updated);
-            NotifyModeEnd(previous, updated.Mode);
-        }
-
-        private void NotifyModeEnd(PompModePayload? previous, PompModePayload? next)
-        {
-            if (next == null || previous == null || previous.Mode == "normal" || previous.Phase == next.Phase ||
-                _environment is not IPompModeNotifications notifications || !ModePolicy.Notify) return;
-            var text = next.Phase switch
-            {
-                "completed" => PompLanguage.Pick("작업을 완료했어요.", "Work completed."),
-                "expired" => PompLanguage.Pick("시간이 만료됐어요.", "The time limit expired."),
-                "limited" => PompLanguage.Pick("사용 한도에 도달했어요.", "The usage limit was reached."),
-                "error" => PompLanguage.Pick("오류로 작업이 중단됐어요.", "Work stopped with an error."),
-                _ => null,
-            };
-            if (text != null) notifications.NotifyModeEndedAsync((previous.Mode == "persistent" ? "Persistent: " : "Ultra: ") + text,
-                _disposeCts.Token).Forget(_logger, "reasoning mode notification");
         }
 
         private bool ModeBusyLocked() => ChatRunBusyLocked() || _info.HasPendingAsyncWork || _chatQueue.Count != 0 ||
@@ -127,28 +115,39 @@ namespace Pomp.Hosting
             lock (_stateLock)
             {
                 var connection = _epochConnection;
+                var acp = IsAcp || AcpSelected;
+                var mode = acp ? _acpMode : _info.Mode;
+                bool ValidLevel(string value) => ProviderSetup.IsExplicitThinkingLevel(value) || (acp && value is "none" or "extra");
                 if (string.IsNullOrWhiteSpace(request.RequestId) || request.Mode is not ("normal" or "persistent" or "ultra") ||
-                    (request.PersistentThinking is string level && (request.Mode != "persistent" || (level != "auto" && !ProviderSetup.IsExplicitThinkingLevel(level)))) ||
+                    (request.PersistentThinking is string level && (request.Mode != "persistent" || (level != "auto" && !ValidLevel(level)))) ||
                     (request.UltraWorker != null && (request.Mode != "ultra" || request.UltraWorker.Length is 0 or > 512)) ||
-                    (request.UltraThinking != null && (request.Mode != "ultra" || !ProviderSetup.IsExplicitThinkingLevel(request.UltraThinking))))
+                    (request.UltraThinking != null && (request.Mode != "ultra" || !ValidLevel(request.UltraThinking))))
                     result.Error = PompLanguage.Pick("잘못된 추론 모드 요청이에요.", "Invalid reasoning mode request.");
-                else if (connection == null || connection.IsClosed || _bridge.State != BridgeState.Running)
+                else if (acp ? _acpClient == null : connection == null || connection.IsClosed || _bridge.State != BridgeState.Running)
                     result.Error = PompLanguage.Pick("POMP가 연결되지 않았어요.", "POMP is not connected.");
                 else if (request.SessionId != null && request.SessionId != _info.SessionId) result.Error = ModeChangedMessage;
                 else if (request.RestoreMode != null && (request.Mode != "persistent" || request.RestoreMode is not ("normal" or "ultra") ||
-                    request.RestoreMode != _info.Mode?.Mode)) result.Error = ModeChangedMessage;
+                    request.RestoreMode != mode?.Mode)) result.Error = ModeChangedMessage;
                 else if (_modeRequestPending || ModeBusyLocked()) result.Error = ModeBusyMessage;
-                else if (request.Mode == "persistent" && _info.Mode is { Mode: "persistent", Phase: "expired" or "limited" })
+                else if (request.Mode == "persistent" && mode is { Mode: "persistent", Phase: "expired" or "limited" })
                     result.Error = PompLanguage.Pick("Persistent를 끈 다음 다시 켜세요.", "Turn Persistent off and then back on.");
-                else if (_info.Mode == null || (request.Mode == "persistent" && !_info.Mode.PersistentAvailable) || (request.Mode == "ultra" && !_info.Mode.UltraAvailable))
+                else if (mode == null || (request.Mode == "persistent" && !mode.PersistentAvailable) || (request.Mode == "ultra" && !mode.UltraAvailable))
                     result.Error = PompLanguage.Pick("현재 엔진이나 모델에서 지원하지 않는 모드예요.", "This mode is unavailable on the current engine or model.");
+                else if (acp)
+                {
+                    var client = _acpClient!;
+                    var model = client.Model.Id;
+                    _modeRequestPending = true;
+                    _commands.Enqueue(() => ChangeAcpModeAsync(request, result, client, model));
+                    return;
+                }
                 else
                 {
                     // The same queue as chat, new_session and history switches. A turn cannot overtake its mode change.
                     var revision = _modeRevision;
                     var epoch = _epoch.Token;
                     _modeRequestPending = true;
-                    _commands.Enqueue(() => ChangeModeAsync(request, result, connection, revision, epoch));
+                    _commands.Enqueue(() => ChangeModeAsync(request, result, connection!, revision, epoch));
                     return;
                 }
             }
@@ -159,6 +158,7 @@ namespace Pomp.Hosting
         {
             // Read policy at dispatch, not when the user opened the editor or the command was queued.
             var mode = request.Mode;
+            if (request.UltraWorker != null) ValidateAcpWorkerSelection(request.UltraWorker);
             var policy = ModePolicy;
             var minutes = policy.MaxMinutes;
             if (request.MaxMinutes is JToken maxMinutes)
@@ -238,7 +238,7 @@ namespace Pomp.Hosting
             bool invalid;
             lock (_stateLock)
                 invalid = wasBusy || ModeBusyLocked() || generation != _chatStopGeneration ||
-                    _info.Mode?.Mode != "persistent" || _oneShotRestore != send.RestoreMode;
+                    (_acpMode ?? _info.Mode)?.Mode != "persistent" || _oneShotRestore != send.RestoreMode;
             var accepted = false;
             try
             {
@@ -259,6 +259,7 @@ namespace Pomp.Hosting
 
         private async Task RestoreUnusedModeAsync()
         {
+            if (RestoreAcpMode()) return;
             OmpConnection? connection;
             CancellationToken epoch;
             long revision;

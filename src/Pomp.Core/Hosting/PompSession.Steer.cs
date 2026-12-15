@@ -36,13 +36,13 @@ namespace Pomp.Hosting
         /// <summary>Goes to this conversation itself, with message text rather than an engine slash command.</summary>
         private static bool CanSteer(ChatSendPayload send)
         {
-            if (send.ToMain == true || !string.IsNullOrWhiteSpace(send.Team) || !string.IsNullOrWhiteSpace(send.Agent) || !string.IsNullOrWhiteSpace(send.AgentInstance)) return false;
+            if (!string.IsNullOrWhiteSpace(send.Team) || !string.IsNullOrWhiteSpace(send.Agent) || !string.IsNullOrWhiteSpace(send.AgentInstance)) return false;
             var text = SteerText(send.Text);
             return !text.StartsWith("/", StringComparison.Ordinal) && (text.Length > 0 || send.Attachments?.Count > 0 || send.RequestFiles?.Count > 0);
         }
 
         private bool IsSteerableLocked(long generation) =>
-            generation == _chatStopGeneration && (_turns.Count > 0 || _info.IsStreaming) && _bridge.State == BridgeState.Running && !_sessionSwitchUncertain;
+            generation == _chatStopGeneration && (_turns.Count > 0 || _info.IsStreaming) && ChatBridgeState == BridgeState.Running && !_sessionSwitchUncertain;
 
         /// <summary>chat/steer: to the running agent; otherwise use ordinary send/queue handling.</summary>
         private async Task HandleChatSteerAsync(ChatSendPayload send, long generation)
@@ -72,6 +72,8 @@ namespace Pomp.Hosting
                 {
                     item = _chatQueue.FirstOrDefault(q => q.Id == id) ?? throw new ArgumentException(PompLanguage.Pick("대기열 항목을 찾을 수 없어요.", "Queue item was not found."));
                     if (!CanSteer(item.Send)) throw new InvalidOperationException(PompLanguage.Pick("대상을 고른 메시지나 명령은 지금 보낼 수 없어요.", "A message with a chosen recipient or a command cannot be sent now."));
+                    // A remote message's access and budget hold for its own turn: steered into the running turn it would run without them.
+                    if (item.Relay?.RunAccess != null) throw new InvalidOperationException(RunLimitedSteerRefusal);
                     if (_queueSession != _info.SessionId) throw new InvalidOperationException(PompLanguage.Pick("이 대기열은 다른 대화의 항목이에요.", "This queue belongs to another conversation."));
                     item.Send.Text = SteerText(item.Send.Text);
                     generation = _chatStopGeneration;
@@ -272,6 +274,18 @@ namespace Pomp.Hosting
                     owner = _turns.Count == 1 ? _turns.Values.First() : null;
                     session = _info.SessionId;
                     if (owner != null) (owner.SubmittedSteers ??= new Dictionary<string, string>(StringComparer.Ordinal))[steerId] = message;
+                }
+
+                if (IsAcp || owner?.Acp == true)
+                {
+                    if (owner == null || !SteerAcpPrompt(owner, message, steerId)) return SteerOutcome.NotRunning;
+                    _ui.Post(UiMessageTypes.ChatSteered, new ChatSteeredPayload
+                    {
+                        SteerId = steerId, ClientMessageId = send.ClientMessageId, Text = text, EditorContext = editorContext?.EditorContext,
+                        Attachments = send.Attachments, RequestFiles = PromptDisplay.CopyRequestFiles(send.RequestFiles),
+                    });
+                    PostRunningMessageTarget(session, "user", steerId, owner.PromptId);
+                    return SteerOutcome.Sent;
                 }
 
                 var response = await connection!.SendCommandAsync(command, _options.PromptTimeout, sending.Token).ConfigureAwait(false);

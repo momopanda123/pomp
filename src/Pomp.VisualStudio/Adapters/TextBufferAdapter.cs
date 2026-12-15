@@ -19,7 +19,7 @@ namespace Pomp.VisualStudio.Adapters
     /// Buffer reads that see unsaved changes, and hash-validated edits applied as one undo transaction
     /// (design: TextBufferAdapter).
     /// </summary>
-    internal sealed partial class TextBufferAdapter : ITextBufferAdapter
+    internal sealed partial class TextBufferAdapter : ITextDiskEditAdapter
     {
         /// <summary>Edit tag so other components can recognise edits made by Pomp.</summary>
         internal static readonly object PompEditTag = new object();

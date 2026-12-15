@@ -59,7 +59,8 @@ namespace Pomp.Hosting
             var delivery = new RelayDelivery(relay);
             lock (_gate) _relays[relay.Id] = delivery;
             // With the tab commands: a tab is never opened twice, and messages to one partner arrive in the order they were sent.
-            _tabCommands.Enqueue(() => DeliverRelayAsync(delivery)).Forget(_logger, "message to another conversation tab");
+            var model = source.AcpModelId;
+            _tabCommands.Enqueue(() => DeliverRelayAsync(delivery, model)).Forget(_logger, "message to another conversation tab");
         }
 
         RelayUpdate? IPartnerRelayHost.StatusOf(string root, string sourceSession, string relayId)
@@ -128,7 +129,7 @@ namespace Pomp.Hosting
 
         private bool HasRelayBacklog() { lock (_gate) return _relayBacklog.Count > 0; }
 
-        private async Task DeliverRelayAsync(RelayDelivery delivery)
+        private async Task DeliverRelayAsync(RelayDelivery delivery, string? model)
         {
             var relay = delivery.Relay;
             try
@@ -143,9 +144,12 @@ namespace Pomp.Hosting
                 if (epoch.IsCancellationRequested || !SameRoot(relay.Root, root))
                     throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "The workspace changed."));
                 // The canonical Default conversation has its own manifest field, not a partner row (or an additional POMP tab).
-                var main = relay.Target.Kind == "main";
-                var id = main ? _tabs.Read(root).Main : _tabs.OpenSession(root, relay.Target) ?? MostRecent(root, relay.Target);
-                var (target, created) = await OpenChildAsync(root, id, main ? null : relay.Target, null, false, epoch).ConfigureAwait(false);
+                if (relay.Target.Kind == "main") relay.Target = RequireDefaultPartner(root);
+                var id = _tabs.OpenSession(root, relay.Target) ?? MostRecent(root, relay.Target);
+                var allowAcp = !relay.FromHook && relay.RunAccess == null && relay.SourceSession is not (AutomationSource or RemoteSource);
+                var acp = allowAcp && id == null && model != null && PompSession.InheritAcp(root, _options, relay.Target);
+                var (target, created) = await OpenChildAsync(root, id, relay.Target, null, epoch,
+                    acp: acp, modelId: acp ? model : null, allowAcp: allowAcp).ConfigureAwait(false);
                 try
                 {
                     epoch.ThrowIfCancellationRequested();
@@ -216,6 +220,8 @@ namespace Pomp.Hosting
             }
             // An automation run's message: no conversation sent it, its run history row follows it.
             if (relay.SourceSession == AutomationSource) { OnAutomationRelay(relay, update); return; }
+            // A messenger's message: the remote channel hub follows it.
+            if (relay.SourceSession == RemoteSource) { OnRemoteRelay(delivery, update); return; }
             if (source != null && source.ApplyRelayUpdate(relay.SourceSession, update)) return;
             if (!update.Terminal) return;
             lock (_gate)

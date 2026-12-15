@@ -5,7 +5,8 @@
  * task launches to the current run. Team membership, isolation and approval rules still apply.
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { enabledTools, isPompHost } from "../lib/vs-state.ts";
+import { enabledTools, isPompHost, readVsState } from "../lib/vs-state.ts";
+import { antigravitySelector, resolveRole } from "../lib/agent-roles.ts";
 import { matchesMode, watchMode, type PompMode } from "../lib/mode-tools.ts";
 
 export const DELEGATION_MARKER = "## Splitting work across subagents (pomp)";
@@ -51,6 +52,8 @@ export default function delegation(pi: ExtensionAPI): void {
 		let guidance = enabled ? ULTRA_GUIDANCE : DELEGATION_GUIDANCE;
 		if (worker?.startsWith("agent:")) {
 			guidance += `\n- The user requires agent "${worker.slice(6)}" for every delegated task. Set that agent explicitly instead of the role suggestions above. Omit per-call model overrides. Keep work outside its permissions with the parent.`;
+		} else if (worker?.startsWith("model:antigravity-acp/")) {
+			guidance += `\n- The user selected Antigravity ACP (${worker.slice(6)}). Use the unrestricted \`task\` role instead of the role suggestions above, or another advertised unrestricted role. Do not use restricted roles such as scout or reviewer, isolation, extra tools, or a per-call model. Each task is a complete, independent CLI job. Use \`wait\` for its report; workers cannot receive follow-up messages.`;
 		} else if (worker?.startsWith("model:")) {
 			guidance += `\n- POMP routes every task to the user-selected model ${worker.slice(6)}. Choose suitable roles but omit the per-call model. Do not substitute other models.`;
 		}
@@ -61,7 +64,18 @@ export default function delegation(pi: ExtensionAPI): void {
 	// A tool call can be denied, and even a returned background job may fail preflight.
 	// Correlate the parent session's native task dispatch with the executor's actual start.
 	pi.on("before_subagent_spawn", (event, ctx) => {
-		if (teamRound || !ultra || ctx.agent.kind !== "main" || !matchesMode(ultra, ctx) || event.invocationKind !== "task") return;
+		if (!ultra || ctx.agent.kind !== "main" || !matchesMode(ultra, ctx) || event.invocationKind !== "task") return;
+		const model = ultra.ultraWorker?.startsWith("model:") ? ultra.ultraWorker.slice(6) : undefined;
+		if (model && antigravitySelector(model)) {
+			if (process.env.POMP_ACP_WORKERS !== "1" || !model.startsWith("antigravity-acp/"))
+				return { block: true, reason: "Select a supported Antigravity ACP worker in a local POMP session." };
+			if (!teamRound) {
+				const role = resolveRole(event.agent, readVsState()?.solutionRoot ?? process.env.POMP_SOLUTION_ROOT ?? ctx.cwd);
+				if (!role || role.tools !== undefined)
+					return { block: true, reason: "Antigravity requires an unrestricted role. Choose task or another unrestricted role." };
+			}
+		}
+		if (teamRound) return;
 		if (ultra.ultraWorker?.startsWith("agent:")) {
 			const required = ultra.ultraWorker.slice(6);
 			if (event.agent !== required) return { block: true, reason: `Ultra requires agent "${required}" for every task.` };

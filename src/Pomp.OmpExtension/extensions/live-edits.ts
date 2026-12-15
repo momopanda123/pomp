@@ -18,6 +18,7 @@ import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { validatePolicyRelativePath } from "../lib/policy-path.ts";
 import { mutationTargets } from "../lib/tool-targets.ts";
 import { isPompHost } from "../lib/vs-state.ts";
 
@@ -31,8 +32,25 @@ const MAX_PENDING = 64;
 
 interface DiskEditFile { path: string; before: Buffer | null }
 
+// The private worker runs without the chat package's guards. Never let a proposed target
+// cause a read outside its project, including via a junction. Check both images separately.
+function directWorkerFile(file: string): boolean {
+	const root = process.env.POMP_SOLUTION_ROOT;
+	if (!root || !path.isAbsolute(root)) return false;
+	const relative = path.relative(root, file);
+	if (path.isAbsolute(relative)) return false;
+	validatePolicyRelativePath(relative);
+	let current = root;
+	for (const part of relative.split(path.sep)) {
+		current = path.join(current, part);
+		if (fs.lstatSync(current).isSymbolicLink()) return false;
+	}
+	return true;
+}
+
 function readImage(file: string): Buffer | null | undefined {
 	try {
+		if (process.env.POMP_NATIVE_WORKER === "1" && !directWorkerFile(file)) return undefined;
 		const stat = fs.statSync(file);
 		return stat.isFile() && stat.size <= MAX_FILE_BYTES ? fs.readFileSync(file) : undefined;
 	} catch (error) {

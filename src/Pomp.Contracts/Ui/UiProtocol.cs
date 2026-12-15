@@ -121,6 +121,8 @@ namespace Pomp.Ui
         public const string ChatOlderHistory = "chat/olderHistory";
         public const string ChatOlderLoaded = "chat/olderLoaded";
         public const string SetupState = "setup/state";
+        /// <summary>Host → UI: messenger connections of the Remote tab and the reply to one remote/command (docs/remote-channels.md "UI 프로토콜").</summary>
+        public const string RemoteState = "remote/state";
         public const string CommandsState = "commands/state";
         public const string SessionHistoryState = "session/historyState";
         public const string SessionFastResult = "session/fastResult";
@@ -281,6 +283,8 @@ namespace Pomp.Ui
         public const string HooksCommand = "hooks/command";
         public const string KnowledgeCommand = "knowledge/command";
         public const string AgentHooksCommand = "agentHooks/command";
+        /// <summary>UI → host: a Remote tab messenger action (docs/remote-channels.md "UI 프로토콜"); answered with <see cref="RemoteState"/>.</summary>
+        public const string RemoteCommand = "remote/command";
     }
 
     /// <summary>Transport between the host and the chat UI.</summary>
@@ -506,6 +510,10 @@ namespace Pomp.Ui
     {
         public long Tokens { get; set; }
 
+        /// <summary>True for a local transcript estimate, not a provider measurement.</summary>
+        public bool? Estimated { get; set; }
+
+        /// <summary>Zero if the provider did not report a limit; in that case Percent is unavailable.</summary>
         public long ContextWindow { get; set; }
 
         public double Percent { get; set; }
@@ -664,7 +672,6 @@ namespace Pomp.Ui
         public string? SentTier { get; set; }
         public string? ResponseTier { get; set; }
         public string? Effort { get; set; }
-        public bool? Delegated { get; set; }
         public string? Warning { get; set; }
 
         /// <summary>A one-time offer on a new conversation; never permission to send a task.</summary>
@@ -907,6 +914,9 @@ namespace Pomp.Ui
         public long? OutputTokens { get; set; }
         public double? GenerationDurationMs { get; set; }
 
+        /// <summary>Output tokens (and the rate derived from them) are a local estimate.</summary>
+        public bool? Estimated { get; set; }
+
         public string? StopReason { get; set; }
 
         public string? ErrorMessage { get; set; }
@@ -1121,9 +1131,6 @@ namespace Pomp.Ui
         /// actions (work plan, code review, editor menu) and by retries of such messages. Excludes the targets above.
         /// </summary>
         public bool? Main { get; set; }
-
-        /// <summary>Explicitly address POMP in the workspace's Default tab. Unlike <see cref="Main"/>, this relays from other tabs.</summary>
-        public bool? ToMain { get; set; }
     }
 
     /// <summary>workspace/findFiles: workspace files whose path contains <see cref="Query"/> (the @-mention list).</summary>
@@ -1850,7 +1857,7 @@ namespace Pomp.Ui
         public string? Id { get; set; }
     }
 
-    /// <summary>conversation/tab: <c>open</c> (partner), <c>activate</c> (sessionId; none = the Default tab) or <c>close</c> (sessionId).</summary>
+    /// <summary>conversation/tab: <c>open</c> (partner), <c>activate</c> (sessionId) or <c>close</c> (sessionId).</summary>
     public sealed class ConversationTabCommandPayload
     {
         public string RequestId { get; set; } = string.Empty;
@@ -1868,6 +1875,15 @@ namespace Pomp.Ui
         public bool IsRunning { get; set; }
         /// <summary>An approval or question waits for the user in this tab.</summary>
         public bool Waiting { get; set; }
+        /// <summary>A messenger conversation is connected to this tab (docs/remote-channels.md); null for an ordinary tab.</summary>
+        public RemoteTabPayload? Remote { get; set; }
+    }
+
+    /// <summary>The messenger a tab is connected to: its type (telegram, discord, …) and the label its badge shows.</summary>
+    public sealed class RemoteTabPayload
+    {
+        public string Type { get; set; } = string.Empty;
+        public string Label { get; set; } = string.Empty;
     }
 
     /// <summary>A live conversation's plan summary. Task pages and mutations stay on its owning engine.</summary>
@@ -1898,11 +1914,6 @@ namespace Pomp.Ui
         public string? PendingRequestId { get; set; }
         public ConversationPartnerPayload? PendingPartner { get; set; }
         public string? PendingSessionId { get; set; }
-        /// <summary>The Default (POMP) tab's conversation; null when it has none yet (activating it starts a new one).</summary>
-        public string? Main { get; set; }
-        public bool MainRunning { get; set; }
-        /// <summary>An approval or question waits for the user in the Default tab.</summary>
-        public bool MainWaiting { get; set; }
         public List<ConversationTabPayload> Tabs { get; set; } = new List<ConversationTabPayload>();
     }
 

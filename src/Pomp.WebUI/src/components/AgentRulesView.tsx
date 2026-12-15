@@ -212,9 +212,8 @@ export function AgentRulesView({ rules, locale, workspaceKey, sessionId, connect
           {editing.kind === 'script' ? <HookFields draft={editing.hook} locale={locale} onChange={patch => setEditing({ ...editing, hook: { ...editing.hook, ...patch } })} />
             : <RuleFields draft={editing.rule} action={editing.kind} locale={locale} workflows={rules.workflows}
                 onChange={patch => { setValidation(''); setEditing({ ...editing, rule: { ...editing.rule, ...patch } }); }} />}
-          {isScript || editing.originalRule
-            ? <Switch label={t('hooks.enabled')} testId={isScript ? 'pshooks-enabled' : 'hooks-enabled'} checked={editing.enabled} onChange={enabled => setEditing({ ...editing, enabled })} />
-            : <p className="automation-hint" data-testid="hooks-new-off">{t('automation.newRuleOff')}</p>}
+          {(isScript || editing.originalRule) &&
+            <Switch label={t('hooks.enabled')} testId={isScript ? 'pshooks-enabled' : 'hooks-enabled'} checked={editing.enabled} onChange={enabled => setEditing({ ...editing, enabled })} />}
         </fieldset>
         {validation && <span className="ui-field-error" role="alert" data-testid={isScript ? 'pshooks-validation' : 'hooks-validation'}>{validation}</span>}
         {(isScript ? controller.errors('hooks') : rules.error ? [rules.error] : []).map((error, index) => <span key={index} className="ui-field-error" role="alert">{revealControls(error)}</span>)}

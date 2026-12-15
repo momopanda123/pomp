@@ -20,7 +20,11 @@ namespace Pomp.Hosting
         private bool _questionPolicyFailed;
         /// <summary>An automation run's tab (set before its engine starts): Q&amp;A stays off there, whatever the shared preference says.</summary>
         private volatile bool _unattended;
-        private bool QuestionsEnabled => !_unattended && _questionPolicyInstalled && _bridge.State == BridgeState.Running && ChatQuestionPreference.Enabled(_environment.DataDirectory);
+        // ACP owns its card in the host, independently of the optional native guard. Reading a
+        // missing preference is OFF; only native guard installation initializes a default.
+        private bool QuestionPolicyAvailable => ((IsAcp || AcpSelected) ? _acpClient != null : _questionPolicyInstalled)
+            && ChatBridgeState == BridgeState.Running;
+        private bool QuestionsEnabled => !_unattended && QuestionPolicyAvailable && ChatQuestionPreference.Enabled(_environment.DataDirectory);
 
         /// <summary>Marks this conversation as an automation run's, before its engine starts: its engine gets no Q&amp;A edit-plan card or question dialogs.</summary>
         internal void PrepareUnattended() => _unattended = true;
@@ -71,9 +75,11 @@ namespace Pomp.Hosting
                         throw new InvalidOperationException(PompLanguage.Pick("질문 설정 요청이 올바르지 않아요.", "Invalid question preference request."));
                     if (args.GetString("root") != _workingDirectory || string.IsNullOrEmpty(_info.SessionId) || args.GetString("sessionId") != _info.SessionId || _sessionSwitchUncertain || WorkspaceSwitchBlock() != null)
                         throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었거나 복원 중이에요.", "The conversation changed or is recovering."));
-                    if (!_questionPolicyInstalled || _bridge.State != BridgeState.Running)
+                    if (!QuestionPolicyAvailable)
                         throw new InvalidOperationException(PompLanguage.Pick("대화형 질문 구성 요소를 사용할 수 없어요.", "The interactive question policy is unavailable."));
-                    // The guard reads this same atomic value at every prompt and new ask call; no RPC or outstanding dialog is touched.
+                    // Native calls consult the file at admission. ACP snapshots it for the entire turn;
+                    // a change from another conversation takes effect here on the next turn.
+                    if ((IsAcp || AcpSelected) && ChatRunBusyLocked()) throw new InvalidOperationException(ModeBusyMessage);
                     ChatQuestionPreference.Set(_environment.DataDirectory, (bool)args["enabled"]!);
                 }
                 result["ok"] = true;
@@ -86,7 +92,9 @@ namespace Pomp.Hosting
 
         private void OnChatQuestionPreferenceChanged(string directory)
         {
-            if (string.Equals(directory, _environment.DataDirectory, StringComparison.OrdinalIgnoreCase)) PostHelloIfChanged();
+            if (!string.Equals(directory, _environment.DataDirectory, StringComparison.OrdinalIgnoreCase)) return;
+            RefreshAcpBrief();
+            PostHelloIfChanged();
         }
     }
 }

@@ -20,13 +20,15 @@ namespace Pomp.VisualStudio
     /// binding path, and owns <see cref="PompServices"/>. Loads in the background (async package).
     /// </summary>
     [PackageRegistration(UseManagedResourcesOnly = true, AllowsBackgroundLoading = true)]
-    [InstalledProductRegistration("Pomp", "AI coding partner for Visual Studio.", "0.7.1")]
+    [InstalledProductRegistration("Pomp", "AI coding partner for Visual Studio.", "0.7.2")]
     [ProvideMenuResource("Menus.ctmenu", 1)]
     [ProvideBindingPath]
     // The chat opens as a tab of the Solution Explorer group (right edge, full height), like other assistant panes.
     [ProvideToolWindow(typeof(PompChatToolWindow), Style = VsDockStyle.Tabbed, Window = ToolWindowGuids80.SolutionExplorer)]
     [ProvideToolWindow(typeof(PompPreviewToolWindow), Style = VsDockStyle.Tabbed, Window = "DocumentWell", MultiInstances = true, Transient = true)]
     [ProvideOptionPage(typeof(PompOptionsPage), "Pomp", "General", 0, 110, true)]
+    // Asking for it loads this package in the background (PompRemoteLoaderPackage, for messenger connections).
+    [ProvideService(typeof(SPompServices), IsAsyncQueryable = true)]
     [Guid(PompGuids.PackageGuidString)]
     public sealed class PompPackage : AsyncPackage
     {
@@ -51,6 +53,8 @@ namespace Pomp.VisualStudio
                 var created = await PompServices.CreateAsync(this, cancellationToken);
                 services = created;
                 servicesReady.TrySetResult(created);
+                // Promoted: the loader package (another package) resolves it through the global service provider.
+                AddService(typeof(SPompServices), (container, token, type) => Task.FromResult<object>(created), promote: true);
 
                 exceptionLogger = new GlobalExceptionLogger(created.Logger);
                 exceptionLogger.Install();

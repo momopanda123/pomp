@@ -13,8 +13,8 @@ namespace Pomp.Features
     {
         private readonly ICodeWorkspaceSource source;
         private readonly IPompHostEnvironment environment;
-        private readonly Func<CancellationToken, Task<ContextBudget?>>? readBudget;
-        public ContextOutlineTool(ICodeWorkspaceSource source, IPompHostEnvironment environment, Func<CancellationToken, Task<ContextBudget?>>? readBudget = null) { this.source = source; this.environment = environment; this.readBudget = readBudget; }
+        private readonly Func<object?, CancellationToken, Task<ContextBudget?>>? readBudget;
+        public ContextOutlineTool(ICodeWorkspaceSource source, IPompHostEnvironment environment, Func<object?, CancellationToken, Task<ContextBudget?>>? readBudget = null) { this.source = source; this.environment = environment; this.readBudget = readBudget; }
         public HostToolDefinition Definition { get; } = new HostToolDefinition {
             Name = "build_codebase_context", Label = "Build bounded codebase context", LoadMode = "essential",
             Description = "Build a bounded folder/file/symbol outline with selected exact source excerpts from the live source index. Prioritize explicit full paths and a query. Reports omissions and partial excerpts; structural compression is not a model summary or whole-codebase coverage guarantee. Also includes hash-current, explicitly agent-authored hierarchical cached explanations when available; absent/stale entries are not invented. remember_code_summary can populate them after source inspection. When a current context estimate is available, automatically reduces the body allowance with reply/envelope reserve or refuses a nearly full context. Character budget is not exact tokens. No model call or source mutation.",
@@ -30,7 +30,7 @@ namespace Pomp.Features
                 var budget = (int?)invocation.Arguments["characterBudget"] ?? 24000;
                 if (budget < 4096 || budget > 128000) throw new ArgumentOutOfRangeException("characterBudget");
                 var requested = budget;
-                var estimate = readBudget == null ? null : await readBudget(token).ConfigureAwait(false);
+                var estimate = readBudget == null ? null : await readBudget(invocation.Origin, token).ConfigureAwait(false);
                 if (estimate != null) budget = estimate.LimitCharacters(budget);
                 var budgetInfo = estimate?.Describe(requested, budget) ?? new JObject { ["mode"] = "unavailable", ["limitations"] = "Context estimate unavailable; only the requested serialized-character limit is enforced. No full-request token fit is promised." };
                 JObject? summaries = null; string? cacheWarning = null;

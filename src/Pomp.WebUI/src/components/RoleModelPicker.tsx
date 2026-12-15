@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useT, type MessageKey } from '../i18n';
 import { MODEL_ROLES, type ModelInfo, type ModelRoleKey, type SetupModel } from '../protocol';
-import { filterModels, groupModels, localizedProviderName, modelKey, providerName, type SetupState } from '../setup';
+import { ACP_PROVIDER, filterModels, groupModels, localizedProviderName, providerName, type SetupState } from '../setup';
 import type { SetupCommands } from '../setupCommands';
 import { Icon } from './Icon';
 import { PickerPopover } from './ModelPickers';
@@ -17,302 +17,259 @@ const ROLE_LABELS: Readonly<Record<ModelRoleKey, MessageKey>> = {
   vision: 'setup.modelRoles.vision.label',
 };
 
-const CUSTOM_ALIAS_LABELS: Readonly<Record<string, MessageKey>> = {
-  '@default': 'agents.modelChat',
-};
-
-const ROLE_PREFIX = 'role:';
-
-function isModelRoleKey(name: string): name is ModelRoleKey {
-  return (MODEL_ROLES as readonly string[]).includes(name);
+interface Preset {
+  id: string;
+  label: string;
+  title: string;
+  testId: string;
+  alias?: string;
+  badge?: string;
 }
 
-function parseRoleAlias(value: string): ModelRoleKey | undefined {
-  if (!value.startsWith('@')) return undefined;
-  const key = value.slice(1).toLowerCase();
-  return isModelRoleKey(key) ? key : undefined;
+function modelDisplayName(model: SetupModel, catalog?: SetupModel[]): string {
+  return model.name || catalog?.find(item => item.provider === model.provider && item.id === model.id)?.name || model.id;
 }
 
-function modelDisplayName(model: { provider: string; id: string; name?: string }, catalog?: SetupModel[]): string {
-  return model.name || catalog?.find((item) => modelKey(item) === modelKey(model))?.name || model.id;
-}
+type Picker = 'preset' | 'direct';
 
-/**
- * Unified agent model selector matching Accounts > Model selection:
- * lists the configured model roles (same-as-chat + @smol/@slow/@task/@plan/@commit/@vision with their live resolved models)
- * together with the searchable, provider-grouped model catalog in one picker.
- */
-export function RoleModelPicker({ setup, cmd, sessionModel, value, initialModel, labelledBy, onChange, disabled }: {
+export function RoleModelPicker({ setup, cmd, sessionModel, standalone, value, initialModel, labelledBy, onChange, disabled }: {
   setup: SetupState | null;
   cmd: SetupCommands;
   sessionModel?: ModelInfo;
-  value: string;
+  standalone: boolean;
+  /** Empty string follows chat; undefined is Direct selection awaiting a model. */
+  value: string | undefined;
   initialModel?: string;
-  labelledBy?: string;
-  onChange: (value: string) => void;
+  labelledBy: string;
+  onChange: (value: string | undefined) => void;
   disabled: boolean;
 }) {
   const t = useT();
   const id = useId();
   const root = useRef<HTMLDivElement>(null);
-  const button = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
+  const presetButton = useRef<HTMLButtonElement>(null);
+  const directButton = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState<Picker | null>(null);
   const [query, setQuery] = useState('');
   const { post, feedback } = cmd;
   const modelsAnswer = feedback('models');
+  const providersAnswer = feedback('providers');
   const models = setup?.models;
-  const roleStates = setup?.modelRoles ?? {};
+  const providers = setup?.providers;
+  const keys = setup?.keys;
+  const roleStates = setup?.modelRoles;
   const chatModel = sessionModel ?? setup?.currentModel;
   const providerLabel = useCallback(
-    (provider: string) => localizedProviderName(providerName(setup?.providers ?? [], provider), t),
-    [setup?.providers, t],
+    (provider: string) => localizedProviderName(providerName(providers, provider), t),
+    [providers, t],
   );
 
-  const requestModels = (action: 'listModels' | 'refreshModels'): void => {
-    if (!disabled && !modelsAnswer.pending) post('models', (requestId) => ({ requestId, action }), action);
-  };
-
-  const requestedModels = useRef(false);
+  const presetId = value === '' ? '' : value?.startsWith('@') ? value.toLowerCase() : 'direct';
+  const direct = presetId === 'direct';
+  // The host includes the CLI row even before the native sign-in helper has run.
+  const providersMissing = !providers || (!standalone && providers.length === 1 && providers[0]?.id === ACP_PROVIDER && !providersAnswer.done);
+  const providersError = setup?.providersError ?? providersAnswer.error;
+  const modelsError = setup?.modelsError ?? modelsAnswer.error;
+  const requestedProviders = useRef(false);
   useEffect(() => {
-    if (disabled || requestedModels.current) return;
-    requestedModels.current = true;
-    if (!models && !setup?.modelsError && !modelsAnswer.pending && !modelsAnswer.error) requestModels('listModels');
-  }, [disabled, models, setup?.modelsError, modelsAnswer.pending, modelsAnswer.error]);
+    if (!direct || disabled || !providersMissing || providersAnswer.pending || providersError || requestedProviders.current) return;
+    requestedProviders.current = true;
+    post('providers', requestId => ({ requestId, action: 'listProviders' }));
+  }, [direct, disabled, providersMissing, providersAnswer.pending, providersError, post]);
+
+  const requestCatalog = (refresh: boolean) => {
+    if (disabled) return;
+    if (!providersAnswer.pending && (refresh || providersMissing || providersError)) {
+      post('providers', requestId => ({ requestId, action: 'listProviders' }));
+    }
+    if (!modelsAnswer.pending && (refresh || !models || modelsError)) {
+      const action = refresh ? 'refreshModels' : 'listModels';
+      post('models', requestId => ({ requestId, action }), action);
+    }
+  };
 
   // Populate live effective models for Accounts > Model selection roles even if Accounts has not been opened yet.
   const resolvedRoles = useRef(false);
   useEffect(() => {
-    if (disabled || resolvedRoles.current) return;
-    const hasResolved = MODEL_ROLES.some((role) => roleStates[role]?.effective || roleStates[role]?.resolving);
-    if (!hasResolved) {
-      resolvedRoles.current = true;
-      post('resolveEditorModel', (requestId) => ({ requestId, action: 'resolveEditorModel' }));
-    } else {
-      resolvedRoles.current = true;
+    if (standalone || disabled || resolvedRoles.current) return;
+    resolvedRoles.current = true;
+    if (!MODEL_ROLES.some(role => roleStates?.[role]?.effective || roleStates?.[role]?.resolving)) {
+      post('resolveEditorModel', requestId => ({ requestId, action: 'resolveEditorModel' }));
     }
-  }, [disabled, roleStates, post]);
+  }, [standalone, disabled, roleStates, post]);
 
   useEffect(() => {
-    if (disabled) setOpen(false);
+    if (disabled) setOpen(null);
   }, [disabled]);
 
   useEffect(() => {
     if (!open) return;
     const outside = (event: PointerEvent) => {
-      if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false);
+      if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(null);
     };
     document.addEventListener('pointerdown', outside, true);
     return () => document.removeEventListener('pointerdown', outside, true);
   }, [open]);
 
-  const normalizedValue = value.trim();
-  const selectedRole = parseRoleAlias(normalizedValue);
-  const customAliasCandidate = [initialModel?.trim(), normalizedValue].find(
-    (candidate): candidate is string => !!candidate && candidate.startsWith('@') && !parseRoleAlias(candidate),
-  );
-  const chatName = chatModel ? modelDisplayName(chatModel, models) : undefined;
-
-  const roleSummary = useCallback((role: ModelRoleKey) => {
-    const state = roleStates[role];
-    const pinned = state?.choice === 'model';
-    const shown = state?.effective ?? (pinned ? state.model : undefined);
-    const shownName = shown ? modelDisplayName(shown, models) : undefined;
-    const shownProvider = shown ? providerLabel(shown.provider) : undefined;
-    return { pinned, shown, shownName, shownProvider };
-  }, [roleStates, models, providerLabel]);
-
-  const items = useMemo(() => {
-    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const matchesQuery = (...fields: (string | undefined)[]): boolean => {
-      if (!tokens.length) return true;
-      const haystack = fields.filter(Boolean).join(' ').toLowerCase();
-      return tokens.every((token) => haystack.includes(token));
-    };
-
-    const roleGroup = t('setup.editorModel.title');
-    const roleItems: {
-      id: string;
-      label: string;
-      title: string;
-      hint?: string;
-      current: boolean;
-      groupKey: string;
-      group: string;
-      testId: string;
-    }[] = [];
-
-    const sameLabel = t('agents.modelSameAsChat');
-    if (matchesQuery(sameLabel, chatName, chatModel?.provider, chatModel?.id)) {
-      roleItems.push({
-        id: ROLE_PREFIX,
-        label: sameLabel,
-        title: chatName ? `${sameLabel} · ${chatName}` : sameLabel,
-        hint: chatName,
-        current: normalizedValue === '',
-        groupKey: '__roles__',
-        group: roleGroup,
-        testId: 'role-model-same',
-      });
-    }
-
+  const presets = useMemo(() => {
+    const same = t('agents.modelSameAsChat');
+    const chatName = chatModel && modelDisplayName(chatModel, models);
+    const choices: Preset[] = [{
+      id: '', label: same, title: chatName ? `${same} · ${chatName}` : same, badge: chatName, testId: 'role-model-same',
+    }];
     for (const role of MODEL_ROLES) {
-      const label = t(ROLE_LABELS[role]);
+      const state = roleStates?.[role];
+      const shown = state?.effective ?? (state?.choice === 'model' ? state.model : undefined);
+      const badge = shown && modelDisplayName(shown, models);
       const alias = `@${role}`;
-      const { shown, shownName, shownProvider } = roleSummary(role);
-      if (!matchesQuery(label, alias, shownName, shown?.id, shown?.provider, shownProvider)) continue;
-      roleItems.push({
-        id: `${ROLE_PREFIX}${alias}`,
-        label,
-        title: shownName ? `${label} (${alias}) · ${shownProvider ? `${shownProvider} · ` : ''}${shownName}` : `${label} (${alias})`,
-        hint: shownName ? `${alias} · ${shownName}` : alias,
-        current: selectedRole === role,
-        groupKey: '__roles__',
-        group: roleGroup,
-        testId: `role-model-${role}`,
-      });
+      const label = t(ROLE_LABELS[role]);
+      const title = `${label} (${alias})` + (shown ? ` · ${providerLabel(shown.provider)} · ${badge}` : '');
+      choices.push({ id: alias, label, title, badge, alias, testId: `role-model-${role}` });
     }
-
-    if (customAliasCandidate) {
-      const key = customAliasCandidate.toLowerCase();
-      const aliasLabel = CUSTOM_ALIAS_LABELS[key] ? t(CUSTOM_ALIAS_LABELS[key]) : customAliasCandidate.slice(1);
-      if (matchesQuery(aliasLabel, customAliasCandidate)) {
-        roleItems.push({
-          id: `${ROLE_PREFIX}${customAliasCandidate}`,
-          label: aliasLabel,
-          title: customAliasCandidate,
-          hint: customAliasCandidate,
-          current: normalizedValue.toLowerCase() === key,
-          groupKey: '__roles__',
-          group: roleGroup,
-          testId: 'role-model-custom-alias',
-        });
-      }
+    // Keep a file's own engine alias selectable without treating it as a provider model.
+    const custom = initialModel?.trim();
+    if (custom?.startsWith('@') && !choices.some(item => item.id === custom.toLowerCase())) {
+      const label = custom.toLowerCase() === '@default' ? t('agents.modelChat') : custom.slice(1);
+      choices.push({ id: custom, label, title: custom, alias: custom, testId: 'role-model-custom-alias' });
     }
+    const label = t('agents.modelDirect');
+    choices.push({ id: 'direct', label, title: label, testId: 'role-model-direct' });
+    return choices.map(choice => ({
+      ...choice,
+      current: choice.id.toLowerCase() === presetId,
+      hint: choice.alias && choice.badge ? `${choice.alias} · ${choice.badge}` : choice.alias ?? choice.badge,
+      groupKey: 'roles',
+      group: t('setup.editorModel.title'),
+    }));
+  }, [chatModel, models, roleStates, providerLabel, initialModel, presetId, t]);
+  const preset = presets.find(item => item.current)!;
 
-    const modelItems = groupModels(filterModels(models ?? [], query, providerLabel), providerLabel).flatMap((group) =>
-      group.models.map((model) => ({
-        id: modelKey(model),
-        label: model.name || model.id,
-        title: `${model.provider}/${model.id}`,
-        current: !selectedRole && `${model.provider}/${model.id}`.toLowerCase() === normalizedValue.toLowerCase(),
-        groupKey: group.provider,
-        group: group.label,
-      })),
-    );
+  const catalog = useMemo(() => {
+    if (open !== 'direct' || !models) return [];
+    // Sign-in methods are already resolved to account IDs by the host. A saved API key can also
+    // connect a provider with no sign-in entry. Neither an offered key type nor a model implies login.
+    const connected = new Set<string>();
+    for (const key of keys ?? []) connected.add(key.provider);
+    for (const account of providers ?? []) {
+      if (!account.available) connected.delete(account.id);
+      else if (account.authenticated) connected.add(account.id);
+    }
+    return models.filter(model => connected.has(model.provider));
+  }, [open, models, keys, providers]);
 
-    return [...roleItems, ...modelItems];
-  }, [query, t, chatName, chatModel, normalizedValue, roleSummary, selectedRole, customAliasCandidate, models, providerLabel]);
+  const modelItems = useMemo(() => {
+    if (!catalog.length) return [];
+    const matches = query.trim() ? filterModels(catalog, query, providerLabel) : catalog;
+    return groupModels(matches, providerLabel).flatMap(group => group.models.map(model => {
+      const path = `${model.provider}/${model.id}`;
+      return { id: path, label: model.name || model.id, title: path, current: value === path, groupKey: group.provider, group: group.label };
+    }));
+  }, [catalog, query, providerLabel, value]);
 
-  const error = setup?.modelsError ?? modelsAnswer.error;
-  const selectedModel = !selectedRole && normalizedValue
-    ? models?.find((item) => `${item.provider}/${item.id}`.toLowerCase() === normalizedValue.toLowerCase())
-    : undefined;
-  const refreshModels = { busy: modelsAnswer.pending, onClick: () => requestModels('refreshModels') };
+  // The dialog scrolls separately from the list. Expose the entire picker, including the
+  // last preset, rather than only the initially focused row above the fixed Save bar.
+  useLayoutEffect(() => {
+    if (open) root.current?.scrollIntoView({ block: 'nearest' });
+  }, [open, modelItems.length > 0]);
 
-  let triggerLabel: string;
-  let triggerKey: string | undefined;
-  let triggerBadge: string | undefined;
-  let triggerTitle: string;
+  const selectedModel = useMemo(() => direct && value
+    ? models?.find(model => `${model.provider}/${model.id}` === value)
+    : undefined, [direct, value, models]);
+  const busy = providersAnswer.pending || modelsAnswer.pending;
+  const error = providersError ?? modelsError;
 
-  if (!normalizedValue) {
-    triggerLabel = t('agents.modelSameAsChat');
-    triggerBadge = chatName;
-    triggerTitle = chatName ? `${triggerLabel} · ${chatName}` : triggerLabel;
-  } else if (selectedRole) {
-    const { shownName, shownProvider } = roleSummary(selectedRole);
-    triggerLabel = t(ROLE_LABELS[selectedRole]);
-    triggerKey = `@${selectedRole}`;
-    triggerBadge = shownName;
-    triggerTitle = shownName ? `${triggerLabel} (${triggerKey}) · ${shownProvider ? `${shownProvider} · ` : ''}${shownName}` : `${triggerLabel} (${triggerKey})`;
-  } else if (normalizedValue.startsWith('@')) {
-    const key = normalizedValue.toLowerCase();
-    triggerLabel = CUSTOM_ALIAS_LABELS[key] ? t(CUSTOM_ALIAS_LABELS[key]) : normalizedValue.slice(1);
-    triggerKey = normalizedValue;
-    triggerTitle = normalizedValue;
-  } else {
-    triggerLabel = selectedModel?.name || normalizedValue;
-    triggerBadge = selectedModel ? providerLabel(selectedModel.provider) : undefined;
-    triggerTitle = normalizedValue;
-  }
+  const close = () => {
+    setOpen(null);
+    (open === 'direct' ? directButton : presetButton).current?.focus();
+  };
+
+  const trigger = (picker: Picker, label: string, title: string, badge?: string, alias?: string) => (
+    <button
+      ref={picker === 'direct' ? directButton : presetButton}
+      type="button"
+      className="btn subtle"
+      data-testid={picker === 'direct' ? 'role-model-direct-picker' : 'role-model-picker'}
+      disabled={disabled}
+      aria-labelledby={picker === 'preset' ? labelledBy : undefined}
+      aria-label={picker === 'direct' && value ? t('picker.modelAria', { name: plainControls(label) }) : undefined}
+      aria-haspopup="listbox"
+      aria-expanded={open === picker}
+      aria-controls={open === picker ? id : undefined}
+      title={plainControls(title)}
+      onClick={() => {
+        if (open === picker) { setOpen(null); return; }
+        if (picker === 'direct') {
+          setQuery('');
+          requestCatalog(false);
+        }
+        setOpen(picker);
+      }}
+    >
+      <span className="role-model-summary">
+        <span className="role-model-label">{revealControls(label)}</span>
+        {alias && <span className="model-role-key">{revealControls(alias)}</span>}
+      </span>
+      <span className="role-model-value">
+        {badge && <Badge tone="info">{revealControls(badge)}</Badge>}
+        <Icon name="chevronDown" size={11} />
+      </span>
+    </button>
+  );
 
   return (
     <div
       ref={root}
       className="role-model-picker"
-      onKeyDown={(event) => {
+      onKeyDown={event => {
         if (!event.defaultPrevented && event.key === 'Escape' && open && !event.nativeEvent.isComposing && event.keyCode !== 229) {
           event.preventDefault();
           event.stopPropagation();
-          setOpen(false);
-          button.current?.focus();
+          close();
         }
       }}
     >
-      <button
-        ref={button}
-        type="button"
-        className="btn subtle"
-        data-testid="role-model-picker"
-        disabled={disabled}
-        aria-labelledby={labelledBy}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-controls={open ? id : undefined}
-        title={plainControls(triggerTitle)}
-        onClick={() => {
-          if (open) {
-            setOpen(false);
-            return;
-          }
-          setQuery('');
-          setOpen(true);
-          if (!models || setup?.modelsError || (setup?.localServers.length ?? 0) > 0) requestModels('listModels');
-        }}
-      >
-        <span className="role-model-summary">
-          <span className="role-model-label">{revealControls(triggerLabel)}</span>
-          {triggerKey && <span className="model-role-key">{revealControls(triggerKey)}</span>}
-        </span>
-        <span className="role-model-value">
-          {triggerBadge && <Badge tone="info">{revealControls(triggerBadge)}</Badge>}
-          <Icon name="chevronDown" size={11} />
-        </span>
-      </button>
-      {open && (
+      {trigger('preset', preset.label, preset.title, preset.badge, preset.alias)}
+      {open === 'preset' && !disabled && (
         <PickerPopover
           placement="inline"
           anchorRef={root}
           id={id}
           testId="role-model-popover"
           label={t('agents.modelLabel')}
-          items={items}
-          search={{ value: query, onChange: setQuery, placeholder: t('picker.searchPlaceholder'), label: t('picker.search') }}
-          refreshModels={refreshModels}
-          status={
-            modelsAnswer.pending || (!models && !error) ? (
-              <div className="picker-status" role="status">{t('picker.loading')}</div>
-            ) : error ? (
-              <div className="picker-status error" role="alert">
-                {revealControls(error)}
-                <button type="button" className="btn subtle" onClick={() => requestModels('listModels')}>{t('picker.retry')}</button>
-              </div>
-            ) : !items.length ? (
-              <div className="picker-status" role="status">{t(models?.length ? 'picker.noMatch' : 'picker.empty')}</div>
-            ) : null
-          }
-          onEscape={() => {
-            setOpen(false);
-            button.current?.focus();
+          items={presets}
+          onEscape={close}
+          onChoose={item => {
+            if (!item.current) onChange(item.id === 'direct' ? undefined : item.id);
+            close();
           }}
-          onChoose={(item) => {
-            if (item.id.startsWith(ROLE_PREFIX)) {
-              onChange(item.id.slice(ROLE_PREFIX.length));
-            } else {
-              const selected = models?.find((model) => modelKey(model) === item.id);
-              if (selected) onChange(`${selected.provider}/${selected.id}`);
-            }
-            setOpen(false);
-            button.current?.focus();
+        />
+      )}
+      {direct && trigger('direct', selectedModel ? modelDisplayName(selectedModel) : value || t('agents.modelSpecific'),
+        value || t('agents.modelSpecific'), selectedModel && providerLabel(selectedModel.provider))}
+      {open === 'direct' && !disabled && (
+        <PickerPopover
+          placement="inline"
+          anchorRef={root}
+          id={id}
+          testId="role-model-direct-popover"
+          label={t('agents.modelSpecific')}
+          items={modelItems}
+          search={{ value: query, onChange: setQuery, placeholder: t('picker.searchPlaceholder'), label: t('picker.search') }}
+          refreshModels={{ busy, onClick: () => requestCatalog(true) }}
+          status={busy ? (
+            <div className="picker-status" role="status">{t(providersAnswer.pending ? 'setup.add.loading' : 'picker.loading')}</div>
+          ) : error ? (
+            <div className="picker-status error" role="alert">
+              {revealControls(error)}
+              <button type="button" className="btn subtle" onClick={() => requestCatalog(false)}>{t('picker.retry')}</button>
+            </div>
+          ) : !modelItems.length ? (
+            <div className="picker-status" role="status">{t(catalog.length ? 'find.none' : 'agents.modelEmpty')}</div>
+          ) : null}
+          onEscape={close}
+          onChoose={item => {
+            onChange(item.id);
+            close();
           }}
         />
       )}

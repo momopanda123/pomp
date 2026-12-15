@@ -10,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using Pomp.Adapters;
+using Pomp.AgentClients;
 using Pomp.Bridge;
 using Pomp.Diagnostics;
 using Pomp.Features.ModelShare;
@@ -58,12 +59,26 @@ namespace Pomp.Features
         private readonly Func<ProcessStartInfo, IProviderLoginProcess> _startLogin;
         private readonly Action<string> _openUrl;
         private readonly Func<OmpLaunchOptions, CancellationToken, Task<string>> _runUsage;
+        private readonly Func<OmpLaunchOptions, CancellationToken, Task<string>> _runAcpUsage;
         private readonly OmpAuthHelper _helper;
         private readonly TimeSpan _providersTimeout;
         private readonly TimeSpan _loginTimeout;
         private readonly IPompLogger _logger;
         private readonly CancellationToken _token;
         private readonly ModelShareService? _modelShare;
+        private readonly AcpCatalog _acpCatalog;
+
+        internal Func<AcpClient?>? Acp { get; set; }
+        internal Func<string?>? FindAcpExecutable { get; set; }
+        internal Func<CancellationToken, Task>? ConnectAcp { get; set; }
+        internal Action? DisconnectAcp { get; set; }
+        internal Func<string, CancellationToken, Task>? SelectAcpModel { get; set; }
+        internal Action? NativeModelSelected { get; set; }
+        internal Func<bool>? HasNativeEngine { get; set; }
+        internal Action? AcpConfigurationChanged { get; set; }
+
+        private bool NativeRunning => HasNativeEngine?.Invoke() ?? (_bridgeState() == BridgeState.Running && Acp?.Invoke() == null);
+
         private IProviderLoginProcess? _login;
         private LoginRun? _run;
         private JObject _loginState = new JObject { ["state"] = "idle" };
@@ -75,6 +90,9 @@ namespace Pomp.Features
         private JArray? _thinkingLevels;
         private bool _thinkingRefreshQueued;
         private JObject? _usage;
+        private JObject? _acpReport;
+        private bool _acpChecked;
+        private int _acpEpoch;
         private int _usageRevision;
         private bool _usageLoading;
         private bool _helperStale;
@@ -98,13 +116,19 @@ namespace Pomp.Features
             _providersTimeout = options.AuthHelperProvidersTimeout;
             _loginTimeout = options.AuthHelperLoginTimeout;
             _runUsage = options.RunUsage ?? ((launch, cancellationToken) => OmpUsageRunner.RunAsync(launcher, launch, options.UsageTimeout, OmpUsageRunner.MaxOutputBytes, logger, cancellationToken));
+            _runAcpUsage = options.AcpLauncher == null ? _runUsage : (launch, cancellationToken) =>
+                OmpUsageRunner.RunAsync(options.AcpLauncher, launch, options.UsageTimeout, OmpUsageRunner.MaxOutputBytes, logger, cancellationToken);
             // A sign-out is one local database write: the page waits for it, so it ends well before a usage run may (a shorter usage limit applies to it too).
             _logoutTimeout = options.UsageTimeout < MaxLogoutTime ? options.UsageTimeout : MaxLogoutTime;
             _runLogout = (launch, cancellationToken) => OmpLogoutRunner.RunAsync(launcher, launch, _logoutTimeout, logger, cancellationToken);
+            _runAcpLogout = options.AcpLauncher == null ? _runLogout : (launch, cancellationToken) =>
+                OmpLogoutRunner.RunAsync(options.AcpLauncher, launch, _logoutTimeout, logger, cancellationToken);
             _helper = new OmpAuthHelper(launcher, BuildHelperLaunch, options.Bridge, logger, options.AuthHelperIdleTimeout, options.AuthHelperStartTimeout);
             _modelShare = options.ModelShare;
-            if (_modelShare != null) _modelShare.Changed += OnModelShareChanged;
+            _acpCatalog = options.AcpCatalog;
             _lastModelSelectionFingerprint = CurrentModelSelectionFingerprint();
+            if (_modelShare != null) _modelShare.Changed += OnModelShareChanged;
+            _acpCatalog.Changed += OnAcpCatalogChanged;
         }
 
         /// <summary>
@@ -117,6 +141,7 @@ namespace Pomp.Features
             var action = Text(request, "action");
             string? error = null;
             var restart = false;
+            LoginRun? login = null;
             IProviderLoginProcess? observe = null;
             var entered = false;
             try
@@ -128,6 +153,7 @@ namespace Pomp.Features
                 }
 
                 _token.ThrowIfCancellationRequested();
+                var acp = Acp?.Invoke();
                 switch (action)
                 {
                     case "refresh": break;
@@ -135,13 +161,10 @@ namespace Pomp.Features
                         await ListProvidersAsync().ConfigureAwait(false);
                         break;
                     case "login":
-                        StartLogin(request);
+                        login = StartLogin(request);
                         break;
                     case "answerPrompt":
                         await AnswerPromptAsync(request).ConfigureAwait(false);
-                        break;
-                    case "answerPromptFromClipboard":
-                        await AnswerPromptAsync(request, fromClipboard: true).ConfigureAwait(false);
                         break;
                     case "cancelLogin":
                         CancelLogin();
@@ -185,18 +208,27 @@ namespace Pomp.Features
                         break;
                     case "logout":
                         restart = await LogoutAsync(request).ConfigureAwait(false);
-                        await ReloadProvidersAfterLogoutAsync().ConfigureAwait(false);
+                        if (Text(request, "provider") != AcpCatalog.Provider)
+                            await ReloadProvidersAfterLogoutAsync().ConfigureAwait(false);
                         break;
                     case "listModels":
                     case "refreshModels":
+                        // Selecting a CLI for chat does not replace a running native engine's catalog.
+                        if (!NativeRunning && (acp != null || _acpCatalog.Connected)) break;
                         await ListModelsAsync(action == "refreshModels").ConfigureAwait(false);
                         if (action == "refreshModels") _credentialEpoch.NotifyModelListsChanged(this);
+                        break;
+                    case "setModel" when Text(request, "provider") == AcpCatalog.Provider:
+                    case "setThinking" when acp != null:
+                    case "setAcpMode" when acp != null:
+                        await ApplyAcpConfigurationAsync(acp, action, request).ConfigureAwait(false);
                         break;
                     case "setModel":
                         await SetModelAsync(request).ConfigureAwait(false);
                         break;
                     case "listThinking":
-                        await ListThinkingAsync().ConfigureAwait(false);
+                        // ACP supplies this in the session configuration; Publish reads it directly.
+                        if (acp == null) await ListThinkingAsync().ConfigureAwait(false);
                         break;
                     case "setThinking":
                         await SetThinkingAsync(request).ConfigureAwait(false);
@@ -229,6 +261,7 @@ namespace Pomp.Features
                 Publish(requestId, error);
                 if (entered) _commands.Release();
             }
+            if (login != null) Task.Run(() => RunLoginAsync(login)).Forget(_logger, "provider sign-in");
             if (observe != null) ObserveConsoleLoginAsync(observe).Forget(_logger, "provider login completion");
             if (restart) await RestartSafelyAsync().ConfigureAwait(false);
         }
@@ -237,8 +270,70 @@ namespace Pomp.Features
         /// Sharing commands only touch <see cref="ModelShareService"/>, which serializes its own work: starting the shared servers may take
         /// seconds and must not hold up the other setup commands. Connecting to another PC saves a server and is queued like the rest.
         /// </summary>
-        private static bool RunsUnqueued(string? action) => action == "refresh" || action == "answerPrompt" || action == "answerPromptFromClipboard" || action == "cancelLogin" || action == "listUsage"
+        private static bool RunsUnqueued(string? action) => action == "refresh" || action == "answerPrompt" || action == "cancelLogin" || action == "listUsage"
             || action == "shareEnable" || action == "shareConfigure" || action == "shareNewCode" || action == "shareRevoke";
+
+        private void OnAcpCatalogChanged()
+        {
+            if (!_acpCatalog.Connected)
+            {
+                lock (_lock)
+                {
+                    ++_acpEpoch;
+                    _acpReport = null;
+                    _acpChecked = false;
+                }
+            }
+            Publish();
+        }
+
+        private async Task ApplyAcpConfigurationAsync(AcpClient? acp, string action, JObject request)
+        {
+            if (_bridgeState() != BridgeState.Running) throw new ProviderSetupException(SetupText.Get("연결되어 있지 않습니다.", "Not connected."));
+            try
+            {
+                if (acp == null)
+                {
+                    var id = Text(request, "modelId");
+                    if (SelectAcpModel is not { } select || id == null || !_acpCatalog.Contains(id))
+                        throw new ProviderSetupException(SetupText.Get("이 세션에서 사용할 수 없는 모델입니다.", "This model is not available in this session."));
+                    await select(id, _token).ConfigureAwait(false);
+                    return;
+                }
+
+                if (action == "setModel")
+                {
+                    var id = Text(request, "modelId");
+                    if (id == null || !acp.Models.Any(model => (string?)model["id"] == id))
+                        throw new ProviderSetupException(SetupText.Get("이 세션에서 사용할 수 없는 모델입니다.", "This model is not available in this session."));
+                    if (id != acp.Model.Id) await acp.SetModelAsync(id, _token).ConfigureAwait(false);
+                }
+                else if (action == "setAcpMode")
+                {
+                    var mode = Text(request, "mode");
+                    if (mode == null || request.GetString("modelId") != acp.Model.Id ||
+                        (mode is "auto" or "accept-edits" && request.GetBool("confirmed") != true))
+                        throw new ProviderSetupException(SetupText.Get("현재 대화에서 권한 모드를 다시 선택하세요.", "Choose the permission mode again in the current chat."));
+                    await acp.SetModeAsync(mode, _token).ConfigureAwait(false);
+                }
+                else
+                {
+                    var level = Text(request, "level");
+                    if (level == null || !acp.ThinkingLevels.Any(item => (string?)item == level))
+                        throw new ProviderSetupException(SetupText.Get("지원하지 않는 추론 수준입니다.", "Unsupported thinking level."));
+                    await acp.SetThinkingAsync(level, _token).ConfigureAwait(false);
+                }
+            }
+            catch (AcpRpcException ex) { throw new ProviderSetupException(ex.Message); }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or TimeoutException)
+            {
+                throw new ProviderSetupException(SetupText.Get("Antigravity ACP 설정을 적용하지 못했습니다.", "Could not apply the Antigravity ACP setting."));
+            }
+
+            if (!ReferenceEquals(acp, Acp?.Invoke())) throw new OperationCanceledException();
+            _acpCatalog.Update(acp.Models);
+            AcpConfigurationChanged?.Invoke();
+        }
 
         public void Publish(string? requestId = null, string? error = null)
         {
@@ -246,6 +341,8 @@ namespace Pomp.Features
             lock (_publishLock)
             {
                 JObject state;
+                var acp = Acp?.Invoke();
+                var native = NativeRunning;
                 lock (_lock)
                 {
                     if (_disposed) return;
@@ -254,15 +351,37 @@ namespace Pomp.Features
                         ["login"] = _loginState.DeepClone(),
                         ["apiKeyProviders"] = ProviderCredentialStore.ApiKeyProviders(),
                         // The running engine started before the latest credential change (in this tab or another): it needs a restart.
-                        ["restartRecommended"] = _bridgeState() == BridgeState.Running && _engineCredentialsStale(),
+                        ["restartRecommended"] = native && _engineCredentialsStale(),
                         ["usageLoading"] = _usageLoading,
                     };
-                    if (_providers != null) state["providers"] = _providers.DeepClone();
+                    var providers = (JArray?)_providers?.DeepClone() ?? new JArray();
+                    // A missing native list tells the picker to request one. Do not replace that signal with only the ACP rows.
+                    var models = native ? (JArray?)_models?.DeepClone() : new JArray();
+                    if (models == null && _modelsError != null) models = new JArray();
+                    _acpCatalog.AppendTo(providers, models, acp?.Models);
+                    state["providers"] = providers;
                     if (_providersError != null) state["providersError"] = _providersError;
-                    if (_models != null) state["models"] = _models.DeepClone();
-                    if (_modelsError != null) state["modelsError"] = _modelsError;
-                    if (_thinkingLevels != null) state["thinkingLevels"] = _thinkingLevels.DeepClone();
-                    if (_usage != null) state["usage"] = _usage.DeepClone();
+                    if ((native && _models != null) || models?.Count > 0) state["models"] = models;
+                    if (_modelsError != null && (native || models?.Count == 0)) state["modelsError"] = _modelsError;
+                    var levels = acp?.ThinkingLevels ?? (native ? _thinkingLevels : null);
+                    if (levels != null) state["thinkingLevels"] = levels.DeepClone();
+                    if (_usage != null)
+                    {
+                        // Keep the two sources separate in the cache. An omp retry must not revive a
+                        // previous CLI account or recursively append its old windows.
+                        var usage = (JObject)_usage.DeepClone();
+                        if (_acpChecked && _acpCatalog.Connected)
+                        {
+                            if (_acpReport != null) ((JArray)usage["reports"]!).Add(_acpReport.DeepClone());
+                            else
+                            {
+                                var missing = usage["unreportedProviders"] as JArray;
+                                if (missing == null) usage["unreportedProviders"] = missing = new JArray();
+                                missing.Add(AcpCatalog.Provider);
+                            }
+                        }
+                        state["usage"] = usage;
+                    }
                     state["editorModel"] = EditorModelState();
                     state["modelRoles"] = ModelRolesState();
                 }
@@ -270,9 +389,19 @@ namespace Pomp.Features
                 state["localServers"] = _credentials.LocalServers();
                 var modelShare = ModelShareState();
                 if (modelShare != null) state["modelShare"] = modelShare;
-                var model = _currentModel();
-                if (model != null) state["currentModel"] = model;
-                var thinking = SetupSanitize.Token(_currentThinking());
+                if (acp != null)
+                {
+                    var model = acp.Model;
+                    state["currentModel"] = new JObject { ["provider"] = model.Provider, ["id"] = model.Id };
+                    if (acp.Mode is string mode && acp.Modes.Values<string>().Contains(mode))
+                        state["acpMode"] = new JObject { ["current"] = mode, ["options"] = acp.Modes.DeepClone() };
+                }
+                else
+                {
+                    var model = _currentModel();
+                    if (model != null && !IsReservedModel(model)) state["currentModel"] = model;
+                }
+                var thinking = acp != null ? acp.Thinking : SetupSanitize.Token(_currentThinking());
                 if (thinking != null) state["currentThinking"] = thinking;
                 if (requestId != null) state["requestId"] = requestId;
                 if (error != null) state["error"] = error;
@@ -288,6 +417,7 @@ namespace Pomp.Features
                 {
                     // A list belongs to the credentials and the model of one running process.
                     _models = null;
+                    _modelsError = null;
                     _reconcileModels = false;
                     _thinkingLevels = null;
                 }
@@ -351,7 +481,7 @@ namespace Pomp.Features
             }
 
             _credentialEpoch.Advance();
-            return _bridgeState() != BridgeState.Running;
+            return Acp?.Invoke() == null && _bridgeState() != BridgeState.Running;
         }
 
         /// <summary>
@@ -505,6 +635,9 @@ namespace Pomp.Features
         /// </summary>
         private static IReadOnlyDictionary<string, string> StoredUnder => OmpProviderCatalog.StoredUnder;
 
+        private static bool IsNativeProvider(string id) =>
+            !AcpCatalog.IsReserved(id) && (!StoredUnder.TryGetValue(id, out var storedAs) || !AcpCatalog.IsReserved(storedAs));
+
         private static JArray? ParseProviders(JToken? data)
         {
             var raw = (data as JObject)?["providers"] as JArray ?? data as JArray;
@@ -514,7 +647,7 @@ namespace Pomp.Features
             foreach (var item in raw.OfType<JObject>())
             {
                 var id = Text(item, "id");
-                if (id == null || !SetupSanitize.IsProviderId(id) || !seen.Add(id)) continue;
+                if (id == null || !SetupSanitize.IsProviderId(id) || !IsNativeProvider(id) || !seen.Add(id)) continue;
                 providers.Add(new JObject
                 {
                     ["id"] = id,
@@ -559,18 +692,7 @@ namespace Pomp.Features
             if (!resolution.Found) throw new ProviderSetupException(OmpNotFoundText());
             if (resolution.ConfiguredPathProblem != null)
                 _logger.Warn(resolution.ConfiguredPathProblem + " Using " + resolution.Path + " (" + resolution.Source + ") instead.");
-            string workspace;
-            try
-            {
-                workspace = Path.Combine(Path.GetFullPath(_environment.DataDirectory), "workspace");
-                Directory.CreateDirectory(workspace);
-            }
-            catch (Exception)
-            {
-                throw new ProviderSetupException(SetupText.Get("POMP 데이터 폴더를 준비하지 못했습니다.", "The POMP data folder could not be prepared."));
-            }
-
-            var launch = new OmpLaunchOptions { ExecutablePath = resolution.Path!, WorkingDirectory = workspace };
+            var launch = new OmpLaunchOptions { ExecutablePath = resolution.Path!, WorkingDirectory = AuxiliaryWorkspace() };
             BundledEngine.UseOwnNatives(launch, _environment.DataDirectory);
             foreach (var pair in _credentials.GetLaunchEnvironment())
             {
@@ -580,6 +702,18 @@ namespace Pomp.Features
             // The pinned certificates of shared model servers, should this omp reach one.
             _credentials.ApplyLocalServersCertificates(launch.Environment);
             return launch;
+        }
+
+        private string AuxiliaryWorkspace()
+        {
+            try
+            {
+                return Directory.CreateDirectory(Path.Combine(Path.GetFullPath(_environment.DataDirectory), "workspace")).FullName;
+            }
+            catch (Exception)
+            {
+                throw new ProviderSetupException(SetupText.Get("POMP 데이터 폴더를 준비하지 못했습니다.", "The POMP data folder could not be prepared."));
+            }
         }
 
         private static string OmpNotFoundText() => SetupText.Get(
@@ -605,7 +739,7 @@ namespace Pomp.Features
 
         private async Task<JArray> FetchModelsAsync(ModelListRefresh refresh)
         {
-            if (_bridgeState() != BridgeState.Running) throw new ProviderSetupException(SetupText.Get("연결되어 있지 않습니다.", "Not connected."));
+            if (!NativeRunning) throw new ProviderSetupException(SetupText.Get("연결되어 있지 않습니다.", "Not connected."));
             await _refreshModelSources(refresh, _token).ConfigureAwait(false);
             var response = await _send(OmpCommands.GetAvailableModels(), _token).ConfigureAwait(false);
             if (!response.Success) throw new ProviderSetupException(SetupText.Get("모델 목록을 가져오지 못했습니다.", "The model list could not be loaded."));
@@ -616,7 +750,7 @@ namespace Pomp.Features
             {
                 var provider = Text(item, "provider");
                 var id = Text(item, "id");
-                if (!ValidModelPart(provider) || !ValidModelPart(id)) continue;
+                if (!ValidNativeModelPart(provider) || !ValidNativeModelPart(id)) continue;
                 var model = new JObject { ["provider"] = provider, ["id"] = id, ["thinkingLevels"] = ModelThinkingLevels(item) };
                 var name = Text(item, "name");
                 if (!string.IsNullOrEmpty(name) && name!.Length <= 200 && !name.Any(char.IsControl)) model["name"] = name;
@@ -626,7 +760,7 @@ namespace Pomp.Features
             // Provider order is not a priority order: an entire account may follow a large gateway's models.
             var omitted = StateBudget.Fit(rows, 2);
             var models = new JArray(rows);
-            if (_bridgeState() != BridgeState.Running) throw new ProviderSetupException(SetupText.Get("모델 목록을 불러오는 중 연결이 끊겼습니다.", "The connection was lost while loading models."));
+            if (!NativeRunning) throw new ProviderSetupException(SetupText.Get("모델 목록을 불러오는 중 연결이 끊겼습니다.", "The connection was lost while loading models."));
             lock (_lock)
             {
                 _models = models;
@@ -659,10 +793,11 @@ namespace Pomp.Features
         {
             var provider = Text(request, "provider");
             var id = Text(request, "modelId");
-            if (!ValidModelPart(provider) || !ValidModelPart(id)) throw new ProviderSetupException(SetupText.Get("모델 공급자나 ID 형식이 올바르지 않습니다.", "Model provider or ID is invalid."));
-            if (_bridgeState() != BridgeState.Running) throw new ProviderSetupException(SetupText.Get("연결되어 있지 않습니다.", "Not connected."));
+            if (!ValidNativeModelPart(provider) || !ValidNativeModelPart(id)) throw new ProviderSetupException(SetupText.Get("모델 공급자나 ID 형식이 올바르지 않습니다.", "Model provider or ID is invalid."));
+            if (!NativeRunning) throw new ProviderSetupException(SetupText.Get("연결되어 있지 않습니다.", "Not connected."));
             var response = await _send(OmpCommands.SetModel(provider!, id!), _token).ConfigureAwait(false);
             if (!response.Success) throw new ProviderSetupException(SetupText.Get("그 모델을 선택하지 못했습니다.", "That model could not be selected."));
+            NativeModelSelected?.Invoke();
             // The levels a model offers depend on the model: read them again (best effort; session/info follows on its own).
             lock (_lock) _thinkingLevels = null;
             try
@@ -679,7 +814,7 @@ namespace Pomp.Features
 
         private async Task<JArray> FetchThinkingLevelsAsync()
         {
-            if (_bridgeState() != BridgeState.Running) throw new ProviderSetupException(SetupText.Get("연결되어 있지 않습니다.", "Not connected."));
+            if (!NativeRunning) throw new ProviderSetupException(SetupText.Get("연결되어 있지 않습니다.", "Not connected."));
             var response = await _send(new JObject { ["type"] = GetThinkingLevelsCommand }, _token).ConfigureAwait(false);
             if (!response.Success) throw new ProviderSetupException(SetupText.Get("추론 수준 목록을 가져오지 못했습니다.", "The thinking levels could not be loaded."));
             var raw = response.Data is JArray array ? array : (response.Data as JObject)?["levels"] as JArray;
@@ -695,7 +830,7 @@ namespace Pomp.Features
                 if (levels.Count == 16) break;
             }
 
-            if (_bridgeState() != BridgeState.Running) throw new ProviderSetupException(SetupText.Get("추론 수준 목록을 불러오는 중 연결이 끊겼습니다.", "The connection was lost while loading thinking levels."));
+            if (!NativeRunning) throw new ProviderSetupException(SetupText.Get("추론 수준 목록을 불러오는 중 연결이 끊겼습니다.", "The connection was lost while loading thinking levels."));
             return levels;
         }
 
@@ -717,7 +852,7 @@ namespace Pomp.Features
             }
 
             if (!allowed) throw new ProviderSetupException(SetupText.Get("지원하지 않는 추론 수준입니다.", "Unsupported thinking level."));
-            if (_bridgeState() != BridgeState.Running) throw new ProviderSetupException(SetupText.Get("연결되어 있지 않습니다.", "Not connected."));
+            if (!NativeRunning) throw new ProviderSetupException(SetupText.Get("연결되어 있지 않습니다.", "Not connected."));
             var response = await _send(OmpCommands.SetThinkingLevel(level!), _token).ConfigureAwait(false);
             if (!response.Success) throw new ProviderSetupException(SetupText.Get("그 추론 수준을 적용하지 못했습니다.", "That thinking level could not be applied."));
             _refreshInfo();
@@ -726,6 +861,7 @@ namespace Pomp.Features
         /// <summary>Reads the thinking levels of the running engine in the background (the engine started or its model changed).</summary>
         private void ScheduleThinkingRefresh()
         {
+            if (Acp?.Invoke() != null) return;
             lock (_lock)
             {
                 if (_disposed || _thinkingRefreshQueued) return;
@@ -740,6 +876,7 @@ namespace Pomp.Features
                     try
                     {
                         lock (_lock) _thinkingRefreshQueued = false;
+                        if (Acp?.Invoke() != null) return;
                         var levels = await FetchThinkingLevelsAsync().ConfigureAwait(false);
                         lock (_lock) _thinkingLevels = levels;
                     }
@@ -753,40 +890,76 @@ namespace Pomp.Features
 
         // ---- usage ------------------------------------------------------------------------------------------------------
 
-        /// <summary>Starts <c>omp usage --json</c> in the background (one at a time); the answer carries <c>usageLoading</c>, the result follows.</summary>
+        /// <summary>One request and completion number for both CLIs. Their timeouts run in parallel.</summary>
         private void StartUsage()
         {
+            var native = NativeRunning;
+            int? acpEpoch;
             lock (_lock)
             {
                 if (_disposed) throw new OperationCanceledException();
                 if (_usageLoading) return;
                 _usageLoading = true;
+                acpEpoch = _acpCatalog.Connected ? _acpEpoch : (int?)null;
             }
 
-            OmpLaunchOptions launch;
+            // Validate the native executable before acknowledging listUsage. A connected CLI can
+            // still report its own limits when native launch fails or no native session is running.
+            OmpLaunchOptions? launch = null;
+            string? error = null;
             try
             {
-                launch = NewAuxiliaryLaunch();
-                launch.Arguments.Add("usage");
-                launch.Arguments.Add("--json");
+                if (native || !acpEpoch.HasValue)
+                {
+                    launch = NewAuxiliaryLaunch();
+                    launch.Arguments.Add("usage");
+                    launch.Arguments.Add("--json");
+                }
             }
+            catch (ProviderSetupException ex) when (acpEpoch.HasValue) { error = ex.Message; }
             catch
             {
                 lock (_lock) _usageLoading = false;
                 throw;
             }
 
-            Task.Run(() => RunUsageAsync(launch)).Forget(_logger, "omp usage");
+            Task.Run(() => RunUsageAsync(launch, acpEpoch, error)).Forget(_logger, "account usage");
         }
 
-        private async Task RunUsageAsync(OmpLaunchOptions launch)
+        private async Task<JObject?> ReadAcpUsageAsync()
         {
-            JObject? usage = null;
-            string? error = null;
             try
             {
-                var text = await _runUsage(launch, _token).ConfigureAwait(false);
-                usage = OmpUsageReader.Parse(text, DateTimeOffset.UtcNow);
+                // agy owns its credentials. Never pass the omp key store, workspace config or a model prompt.
+                var executable = FindAcpExecutable?.Invoke();
+                if (string.IsNullOrWhiteSpace(executable)) return null;
+                var launch = new OmpLaunchOptions
+                {
+                    ExecutablePath = executable!, WorkingDirectory = AuxiliaryWorkspace(), Arguments = { "usage", "--json" },
+                };
+                var text = await _runAcpUsage(launch, _token).ConfigureAwait(false);
+                return OmpUsageReader.ParseAcpReport(text, DateTimeOffset.UtcNow);
+            }
+            catch (OperationCanceledException) when (_token.IsCancellationRequested) { return null; }
+            catch (Exception ex)
+            {
+                _logger.Warn("Antigravity usage failed: " + ex.GetType().Name);
+                return null;
+            }
+        }
+
+        private async Task RunUsageAsync(OmpLaunchOptions? launch, int? acpEpoch, string? error)
+        {
+            var acp = acpEpoch.HasValue ? ReadAcpUsageAsync() : null;
+            JObject? usage = null;
+            try
+            {
+                if (launch != null)
+                {
+                    var text = await _runUsage(launch, _token).ConfigureAwait(false);
+                    usage = OmpUsageReader.Parse(text, DateTimeOffset.UtcNow);
+                }
+                else if (error == null) usage = new JObject { ["reports"] = new JArray(), ["fetchedAt"] = DateTimeOffset.UtcNow.ToString("O") };
             }
             catch (OperationCanceledException)
             {
@@ -800,10 +973,16 @@ namespace Pomp.Features
                 error = SetupText.Get("사용량을 불러오지 못했습니다.", "Usage could not be loaded.");
             }
 
+            var acpReport = acp == null ? null : await acp.ConfigureAwait(false);
             lock (_lock)
             {
                 if (_disposed) return;
                 _usageLoading = false;
+                if (acpEpoch == _acpEpoch)
+                {
+                    _acpChecked = true;
+                    _acpReport = acpReport;
+                }
                 _usage = usage ?? OmpUsageReader.WithError(_usage, error ?? string.Empty, DateTimeOffset.UtcNow);
                 // generatedAt is the provider's clock, not a completion token. Failures deliberately retain it.
                 _usage["revision"] = ++_usageRevision;
@@ -814,7 +993,11 @@ namespace Pomp.Features
 
         // ---- shared helpers ---------------------------------------------------------------------------------------------
 
-        private static bool ValidModelPart(string? text) => !string.IsNullOrWhiteSpace(text) && text!.Length <= 200 && !text.Any(char.IsControl);
+        private static bool IsReservedModel(JObject? model) =>
+            model != null && (AcpCatalog.IsReserved(Text(model, "provider")) || AcpCatalog.IsReserved(Text(model, "id")));
+
+        private static bool ValidNativeModelPart(string? text) =>
+            !string.IsNullOrWhiteSpace(text) && text!.Length <= 200 && !text.Any(char.IsControl) && !AcpCatalog.IsReserved(text);
         private static string? Text(JObject value, string field) => value[field]?.Type == JTokenType.String ? (string?)value[field] : null;
 
         private static void DefaultOpenUrl(string url)
@@ -844,6 +1027,7 @@ namespace Pomp.Features
             try { console?.Dispose(); }
             catch (Exception) { /* Shutdown is best effort. */ }
             if (_modelShare != null) _modelShare.Changed -= OnModelShareChanged;
+            _acpCatalog.Changed -= OnAcpCatalogChanged;
             _helper.Dispose();
         }
     }

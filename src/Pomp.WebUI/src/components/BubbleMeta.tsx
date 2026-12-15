@@ -25,13 +25,20 @@ export const BubbleMeta = memo(function BubbleMeta({ item }: { item: UserItem | 
   const duration = typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? ms : undefined;
   const count = typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0 ? tokens : undefined;
   const rate = count !== undefined && duration !== undefined ? count * 1000 / duration : NaN;
+  const estimated = hasCall && item.estimated === true;
+  const prefix = estimated ? '≈' : '';
+  // A prompt spanning several tool calls may have a measured total but no per-message counts.
+  const total = estimated && turn?.outputTokens != null
+    ? `${t('benchmark.turnElapsed', { time: formatDuration(turn.durationMs) })} · ${t('benchmark.output', { count: formatCount(turn.outputTokens) })}`
+    : undefined;
+  const hint = estimated ? t('benchmark.estimated') + (total ? `\n${total}` : '') : undefined;
   return <span className="bubble-meta" data-find-skip>
     {time}
     {item.kind === 'assistant' && item.done && <span className="bubble-performance"
       title={turn ? t('benchmark.turnElapsed', { time: formatDuration(turn.durationMs) }) : undefined}>
       {duration !== undefined && <span>{t('msg.generationTime', { time: formatDuration(duration) })}</span>}
-      <span title={Number.isFinite(rate) ? undefined : t('benchmark.unavailable')}>{t('benchmark.speed', { speed: Number.isFinite(rate) ? rate.toFixed(1) : '—' })}</span>
-      {count !== undefined && <span>{t('benchmark.output', { count: formatCount(count) })}</span>}
+      <span title={Number.isFinite(rate) ? hint : t('benchmark.unavailable')}>{t('benchmark.speed', { speed: Number.isFinite(rate) ? prefix + rate.toFixed(1) : '—' })}</span>
+      {count !== undefined && <span title={hint}>{t('benchmark.output', { count: prefix + formatCount(count) })}</span>}
     </span>}
   </span>;
 });

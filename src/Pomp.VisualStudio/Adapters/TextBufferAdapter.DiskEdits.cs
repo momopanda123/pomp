@@ -19,7 +19,7 @@ using Task = System.Threading.Tasks.Task;
 
 namespace Pomp.VisualStudio.Adapters
 {
-    // Live for omp's own file tools: they write the file on disk, and the editor shows the difference to the text right before the call
+    // Live for disk tools: they write the file on disk, and the editor shows the difference to the text right before the call
     // like a host edit. Before the write the open document is held (Visual Studio ignores its file changes, so it neither reloads it nor
     // asks about the outside change). After it, when the held buffer still holds the text before, the difference is applied to it as a
     // POMP edit (earlier marks move with the text, Undo and Revert work). Mark the mirrored document clean; never save this async
@@ -37,13 +37,16 @@ namespace Pomp.VisualStudio.Adapters
         private static readonly TimeSpan MaxHold = TimeSpan.FromMinutes(2);
         private readonly Dictionary<string, DiskEditHold> holds = new Dictionary<string, DiskEditHold>(StringComparer.OrdinalIgnoreCase);
 
+        public bool TracksDiskEdits => Composition.PompServices.Current?.Settings is { } settings &&
+            (settings.AppliedLiveFollowEnabled || settings.AppliedLiveBookmarksEnabled);
+
         public async Task HoldDiskEditAsync(Guid editId, IReadOnlyList<string> paths, CancellationToken cancellationToken)
         {
-            var root = await context.GetWorkspaceRootAsync(cancellationToken);
+            if (!TracksDiskEdits) return;
+            var root = Pomp.Hosting.EditorSessionScope.Current?.WorkspaceRoot ?? await context.GetWorkspaceRootAsync(cancellationToken);
             await context.Jtf.SwitchToMainThreadAsync(cancellationToken);
-            var settings = Composition.PompServices.Current?.Settings;
             // Without Live and bookmarks the editor reacts to the tool's write as to any outside change.
-            if (settings == null || (!settings.AppliedLiveFollowEnabled && !settings.AppliedLiveBookmarksEnabled)) return;
+            if (!TracksDiskEdits || !context.IsCurrentWorkspaceRoot(root)) return;
             foreach (var path in paths)
             {
                 var fullPath = VsAdapterContext.NormalizePath(path);
@@ -70,7 +73,14 @@ namespace Pomp.VisualStudio.Adapters
             Release(fullPath, editId);
         }
 
-        public async Task ShowDiskEditAsync(Guid editId, string path, byte[]? before, byte[]? afterHash, CancellationToken cancellationToken)
+        public Task ShowDiskEditAsync(Guid editId, string path, byte[]? before, byte[]? afterHash, CancellationToken cancellationToken) =>
+            CompleteDiskEditAsync(editId, path, before, afterHash, null, null, cancellationToken);
+
+        public Task ShowTextDiskEditAsync(Guid editId, string path, string? before, string? after, CancellationToken cancellationToken) =>
+            CompleteDiskEditAsync(editId, path, null, null, before, after, cancellationToken);
+
+        private async Task CompleteDiskEditAsync(Guid editId, string path, byte[]? before, byte[]? afterHash,
+            string? oldText, string? newText, CancellationToken cancellationToken)
         {
             var fullPath = VsAdapterContext.NormalizePath(path);
             if (fullPath == null) return;
@@ -78,7 +88,8 @@ namespace Pomp.VisualStudio.Adapters
             {
                 // Inside the try: a switch cancelled by the caller's time limit (a busy UI thread) must still end the hold below.
                 await context.Jtf.SwitchToMainThreadAsync(cancellationToken);
-                if (afterHash != null) await ShowAsync(editId, fullPath, before, afterHash, cancellationToken);
+                if (afterHash != null || newText != null)
+                    await ShowAsync(editId, fullPath, before, afterHash, oldText, newText, cancellationToken);
             }
             finally
             {
@@ -87,26 +98,35 @@ namespace Pomp.VisualStudio.Adapters
             }
         }
 
-        private async Task ShowAsync(Guid editId, string fullPath, byte[]? before, byte[] afterHash, CancellationToken cancellationToken)
+        private async Task ShowAsync(Guid editId, string fullPath, byte[]? before, byte[]? afterHash,
+            string? oldText, string? newText, CancellationToken cancellationToken)
         {
             var services = Composition.PompServices.Current;
-            if (services == null || (!services.Settings.AppliedLiveFollowEnabled && !services.Settings.AppliedLiveBookmarksEnabled)) return;
-            var root = await context.GetWorkspaceRootAsync(cancellationToken);
+            if (services == null || !TracksDiskEdits) return;
+            var root = Pomp.Hosting.EditorSessionScope.Current?.WorkspaceRoot;
+            if (root == null) root = await context.GetWorkspaceRootAsync(cancellationToken);
+            else if (!context.IsCurrentWorkspaceRoot(root)) return;
 
             // File I/O and the diff stay off the UI thread.
             await TaskScheduler.Default;
-            if (!new PathGuard(root).TryResolve(fullPath, out var file, out _) || !Editor.LiveScope.Tracks(root, file) || !File.Exists(file)) return;
+            if (!Editor.LiveScope.Tracks(root, fullPath) || !new PathGuard(root).TryResolve(fullPath, out var file, out _) || !File.Exists(file)) return;
             var bytes = ReadDiskBytes(file, out var count);
-            using (var sha = SHA256.Create())
-                if (!sha.ComputeHash(bytes, 0, count).SequenceEqual(afterHash)) return; // A newer write is not this call's work.
+            if (afterHash != null)
+            {
+                using var sha = SHA256.Create();
+                if (!sha.ComputeHash(bytes, 0, count).SequenceEqual(afterHash)) return;
+            }
             var after = DecodeText(bytes, count);
-            var old = before == null ? string.Empty : DecodeText(before, before.Length);
+            // ACP reports the entire file as text. A partial diff or an intervening write must not be
+            // recorded. Compare in the editor's encoding rather than guessing the file's byte order mark.
+            if (newText != null && after != WithoutBom(newText)) return;
+            var old = oldText != null ? WithoutBom(oldText) : before == null ? string.Empty : DecodeText(before, before.Length);
             if (old == after) return;
             var diff = LineDiff.Create(old, after, cancellationToken);
 
             await context.Jtf.SwitchToMainThreadAsync(cancellationToken);
             // Settings may have changed while disk I/O and diffing ran. Do not open or modify a buffer after
-            // both features were switched off; ShowDiskEditAsync still releases any existing hold.
+            // both features were switched off; CompleteDiskEditAsync still releases any existing hold.
             if ((!services.Settings.AppliedLiveFollowEnabled && !services.Settings.AppliedLiveBookmarksEnabled)
                 || !context.IsCurrentWorkspaceRoot(root)) return;
             try
@@ -118,9 +138,13 @@ namespace Pomp.VisualStudio.Adapters
                     buffer = DocumentTable.TryGetTextBuffer(context, file);
                     if (buffer == null) return;
                 }
-                var snapshot = buffer.CurrentSnapshot;
+                // A dirty buffer can coincidentally contain the same text as the CLI's result.
+                // Neither replace it nor claim those unsaved changes for the agent.
+                var open = TryCaptureOpenBuffer(file);
+                if (open == null || open.IsDirty) return;
+                var snapshot = open.Snapshot;
                 var text = snapshot.GetText();
-                if (text == old && TryCaptureOpenBuffer(file)?.IsDirty != true)
+                if (text == old)
                 {
                     ApplyDiskEdit(file, buffer, snapshot, diff);
                     return;
@@ -128,7 +152,7 @@ namespace Pomp.VisualStudio.Adapters
                 // Two overlapping holds can leave the buffer at an earlier baseline. Only reload
                 // our own clean, held document, then verify its text before recording the latest diff.
                 if (text != after && holds.TryGetValue(file, out var hold) && hold.Owners.Contains(editId)
-                    && hold.Control is IVsPersistDocData persist && TryCaptureOpenBuffer(file)?.IsDirty == false)
+                    && hold.Control is IVsPersistDocData persist)
                 {
                     ErrorHandler.ThrowOnFailure(persist.ReloadDocData(0));
                     snapshot = buffer.CurrentSnapshot;
@@ -147,6 +171,8 @@ namespace Pomp.VisualStudio.Adapters
                 context.LogUnexpected("Showing the disk edit of '" + file + "'", ex);
             }
         }
+
+        private static string WithoutBom(string text) => text.Length > 0 && text[0] == '\uFEFF' ? text.Substring(1) : text;
 
         /// <summary>
         /// Ends a hold: the file change service forgets the tool's write and the document reacts to file changes again. A clean buffer

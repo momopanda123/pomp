@@ -57,6 +57,7 @@ export class TranscriptFinder {
   private readonly wrap: RefObject<HTMLElement | null>;
   private readonly scroller: RefObject<HTMLElement | null>;
   private readonly content: RefObject<HTMLElement | null>;
+  onNavigate?: () => void;
 
   constructor(wrap: RefObject<HTMLElement | null>, scroller: RefObject<HTMLElement | null>, content: RefObject<HTMLElement | null>) {
     this.wrap = wrap; this.scroller = scroller; this.content = content;
@@ -266,6 +267,7 @@ export class TranscriptFinder {
     const top = this.visibleTop();
     const bottom = scroller.getBoundingClientRect().bottom;
     if (rect.top >= top + SCROLL_MARGIN && rect.bottom <= bottom - SCROLL_MARGIN) return;
+    this.onNavigate?.();
     scroller.scrollTop += rect.height > bottom - top - 2 * SCROLL_MARGIN ? rect.top - top - SCROLL_MARGIN : rect.top + rect.height / 2 - (top + bottom) / 2;
   }
 }
@@ -286,14 +288,17 @@ interface UseTranscriptFindOptions {
   sessionId?: string;
   /** The chords of the page's other shortcuts: Ctrl+F stays with the one that has it. */
   reserved: readonly string[];
+  /** Called right before Find scrolls the transcript to a match (pauses bottom-follow). */
+  onNavigate?: () => void;
 }
 
 /** Ctrl+F opens the find bar of the conversation (F3 / Shift+F3 step while it is open); the bar closes when the conversation or the tab changes. */
-export function useTranscriptFind({ wrap, scroller, content, items, t, enabled, sessionId, reserved }: UseTranscriptFindOptions): TranscriptFinder {
+export function useTranscriptFind({ wrap, scroller, content, items, t, enabled, sessionId, reserved, onNavigate }: UseTranscriptFindOptions): TranscriptFinder {
   const instance = useRef<TranscriptFinder | null>(null);
   instance.current ??= new TranscriptFinder(wrap, scroller, content);
   const engine = instance.current;
   engine.environment = { items, t, reserved };
+  engine.onNavigate = onNavigate;
   const enabledRef = useRef(enabled);
   enabledRef.current = enabled;
 

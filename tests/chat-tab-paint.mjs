@@ -31,8 +31,9 @@ try {
     const emit = (type, payload) => transport.dispatchEvent(new MessageEvent('message', { data: { type, payload } }));
     const scope = sessionId => {
       const root = 'C:\\pomp-tab-proof';
-      emit('conversation/tabsState', { root, main: 'Alpha', partner: { kind: 'main' }, sessionId, plans: [],
-        tabs: [{ sessionId: 'Beta', title: 'Beta discussion', partner: { kind: 'main' } }] });
+      const partner = { kind: 'agent', id: 'pomp' };
+      emit('conversation/tabsState', { root, partner, sessionId, plans: [],
+        tabs: [{ sessionId: 'Alpha', partner }, { sessionId: 'Beta', title: 'Beta discussion', partner }] });
       emit('session/info', { sessionId, sessionName: `${sessionId} discussion`, workingDirectory: root, isStreaming: false });
     };
     const turn = (session, i) => {

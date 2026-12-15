@@ -1,4 +1,4 @@
-import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type WheelEvent as ReactWheelEvent } from 'react';
 import { useT } from '../i18n';
 import type { TranscriptItem, TurnErrorItem } from '../state';
 import { Icon } from './Icon';
@@ -84,6 +84,21 @@ function WorkingIndicator() {
 const BOTTOM_SLACK = 24;
 /** Distance from the top (px) at which scrolling up loads the next older page. */
 const TOP_LOAD_THRESHOLD = 240;
+/** Grace window (ms) attributing subsequent upward scroll events (e.g. smooth wheel/scrollbar click) to a user gesture. */
+const USER_SCROLL_GRACE_MS = 350;
+
+/** True if a nested vertically-scrollable element between `target` and `stopAt` can consume an upward wheel scroll. */
+function hasScrollableUpAncestor(target: EventTarget | null, stopAt: HTMLElement): boolean {
+  let node = target instanceof Element ? target : null;
+  while (node && node !== stopAt) {
+    if (node instanceof HTMLElement && node.scrollTop > 0 && node.scrollHeight > node.clientHeight + 1) {
+      const oy = getComputedStyle(node).overflowY;
+      if (oy === 'auto' || oy === 'scroll') return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
 
 interface TranscriptProps {
   root?: string; sessionId?: string; controlsEnabled?: boolean;
@@ -167,16 +182,35 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
     if (selected === undefined) return [];
     return [{ id: 'copy-selection', label: t('menu.copySelection'), testId: 'context-menu-copy-selection', onSelect: () => { void copyText(selected).then(ok => { if (!ok) reportStatus(t('msg.copyFailed')); }); } }];
   };
-  const finder = useTranscriptFind({ wrap: wrapRef, scroller: scrollRef, content: contentRef, items, t, enabled: findEnabled, sessionId, reserved: shortcuts ? Object.values(shortcuts).map(chord => formatChord(chord)) : [] });
   const follow = useRef(true);
   const lastTop = useRef(0);
+  const lastScrollHeight = useRef(0);
+  const lastClientHeight = useRef(0);
+  const pointerDownInScroller = useRef(false);
+  const lastUserScrollUpAt = useRef(-Infinity);
   const [away, setAway] = useState(false);
   const replayRef = useRef(replaying);
   replayRef.current = replaying;
   const olderStateRef = useRef({ hasOlderHistory, loadingOlderHistory, preview: !!preview, onLoadOlder });
   olderStateRef.current = { hasOlderHistory, loadingOlderHistory, preview: !!preview, onLoadOlder };
-  const scrollAnchor = useRef<{ key?: string; offsetTop: number; scrollHeight: number; scrollTop: number } | null>(null);
+  const scrollAnchor = useRef<{ key?: string; offsetTop: number; scrollHeight: number; scrollTop: number; wasFollowing: boolean } | null>(null);
   const lastPrependSeq = useRef(olderPrependSeq);
+
+  const onFindNavigate = useCallback(() => {
+    lastUserScrollUpAt.current = performance.now();
+    follow.current = false;
+  }, []);
+  const finder = useTranscriptFind({ wrap: wrapRef, scroller: scrollRef, content: contentRef, items, t, enabled: findEnabled, sessionId, reserved: shortcuts ? Object.values(shortcuts).map(chord => formatChord(chord)) : [], onNavigate: onFindNavigate });
+
+  useEffect(() => {
+    const clearPointer = () => { pointerDownInScroller.current = false; };
+    window.addEventListener('pointerup', clearPointer, true);
+    window.addEventListener('pointercancel', clearPointer, true);
+    return () => {
+      window.removeEventListener('pointerup', clearPointer, true);
+      window.removeEventListener('pointercancel', clearPointer, true);
+    };
+  }, []);
 
   const captureAnchor = useCallback((el: HTMLDivElement) => {
     const scrollerTop = el.getBoundingClientRect().top;
@@ -196,12 +230,12 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
         }
       }
     }
-    scrollAnchor.current = { key, offsetTop, scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
+    scrollAnchor.current = { key, offsetTop, scrollHeight: el.scrollHeight, scrollTop: el.scrollTop, wasFollowing: follow.current };
   }, []);
 
   const maybeLoadOlder = useCallback((el: HTMLDivElement) => {
     const { hasOlderHistory: hasOlder, loadingOlderHistory: loadingOlder, preview: isPreview, onLoadOlder: load } = olderStateRef.current;
-    if (!hasOlder || loadingOlder || isPreview || !load || replayRef.current) return;
+    if (!hasOlder || loadingOlder || isPreview || !load || replayRef.current || el.clientHeight === 0) return;
     if (el.scrollTop <= TOP_LOAD_THRESHOLD && (!follow.current || el.scrollHeight <= el.clientHeight + 4)) {
       captureAnchor(el);
       load();
@@ -210,20 +244,74 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (!el || el.clientHeight === 0) return;
+    el.scrollTop = el.scrollHeight;
+    lastTop.current = el.scrollTop;
+    lastScrollHeight.current = el.scrollHeight;
+    lastClientHeight.current = el.clientHeight;
+    setAway(false);
+  }, []);
+
+  const onWheel = useCallback((event: ReactWheelEvent<HTMLDivElement>) => {
+    const el = scrollRef.current;
+    if (event.deltaY < 0 && (!el || !hasScrollableUpAncestor(event.target, el))) {
+      lastUserScrollUpAt.current = performance.now();
+    } else if (event.deltaY > 0) {
+      lastUserScrollUpAt.current = -Infinity;
+    }
+  }, []);
+
+  const onPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    pointerDownInScroller.current = true;
+    const rect = el.getBoundingClientRect();
+    const onScrollbar = event.clientX >= rect.left + el.clientWidth || event.clientX < rect.left + el.clientLeft;
+    if (onScrollbar || event.button === 1) {
+      lastUserScrollUpAt.current = performance.now();
+    }
+  }, []);
+
+  const onTouchMove = useCallback(() => {
+    lastUserScrollUpAt.current = performance.now();
+  }, []);
+
+  const onScrollerKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'PageUp' || event.key === 'ArrowUp' || event.key === 'Home' || (event.key === ' ' && event.shiftKey)) {
+      lastUserScrollUpAt.current = performance.now();
+    }
   }, []);
 
   const onScroll = useCallback(() => {
     const el = scrollRef.current;
-    if (!el || replayRef.current) return;
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < BOTTOM_SLACK;
-    if (atBottom) follow.current = true;
-    else if (el.scrollTop < lastTop.current - 1) follow.current = false; // the user scrolled up
-    lastTop.current = el.scrollTop;
-    setAway(!atBottom);
+    if (!el || replayRef.current || el.clientHeight === 0) return;
+    const scrollHeight = el.scrollHeight;
+    const clientHeight = el.clientHeight;
+    const scrollTop = el.scrollTop;
+    const distance = scrollHeight - scrollTop - clientHeight;
+    const atBottom = distance < BOTTOM_SLACK;
+    const movedUp = scrollTop < lastTop.current - 1;
+    const layoutChanged = scrollHeight !== lastScrollHeight.current || clientHeight !== lastClientHeight.current;
+    const userInitiated = pointerDownInScroller.current || (performance.now() - lastUserScrollUpAt.current) < USER_SCROLL_GRACE_MS;
+
+    if (movedUp && (userInitiated || !layoutChanged)) {
+      if (distance > 2) follow.current = false;
+    } else if (atBottom) {
+      follow.current = true;
+    } else if (follow.current && layoutChanged && !userInitiated) {
+      // Layout shrank/grew (e.g. tool progress collapsed, composer resized) and browser clamped scrollTop
+      // before ResizeObserver ran: stay pinned to the bottom instead of falsely pausing auto-scroll.
+      scrollToBottom();
+      return;
+    }
+
+    lastTop.current = scrollTop;
+    lastScrollHeight.current = scrollHeight;
+    lastClientHeight.current = clientHeight;
+    setAway(!follow.current || !atBottom);
     if (!follow.current) captureAnchor(el);
     maybeLoadOlder(el);
-  }, [captureAnchor, maybeLoadOlder]);
+  }, [captureAnchor, maybeLoadOlder, scrollToBottom]);
 
   useLayoutEffect(() => {
     if (olderPrependSeq === lastPrependSeq.current) return;
@@ -231,6 +319,10 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
     const el = scrollRef.current;
     const anchor = scrollAnchor.current;
     if (!el || !anchor) return;
+    if (anchor.wasFollowing && follow.current) {
+      scrollToBottom();
+      return;
+    }
     follow.current = false;
     let restored = false;
     if (anchor.key && contentRef.current) {
@@ -251,8 +343,10 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
       if (delta > 0) el.scrollTop = anchor.scrollTop + delta;
     }
     lastTop.current = el.scrollTop;
+    lastScrollHeight.current = el.scrollHeight;
+    lastClientHeight.current = el.clientHeight;
     setAway(el.scrollHeight - el.scrollTop - el.clientHeight >= BOTTOM_SLACK);
-  }, [olderPrependSeq]);
+  }, [olderPrependSeq, scrollToBottom]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -261,38 +355,81 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
   }, [hasOlderHistory, loadingOlderHistory, replaying, preview, paintedItems.length, maybeLoadOlder]);
 
   const jumpToLatest = useCallback(() => {
+    lastUserScrollUpAt.current = -Infinity;
     follow.current = true;
     scrollToBottom();
   }, [scrollToBottom]);
 
-  // Content growth (streaming text, expanding a card) and viewport changes (composer resize) keep the tail in view.
+  // Content growth (streaming text, expanding a card) and viewport changes (composer resize, tab reveal) keep the tail in view.
   useLayoutEffect(() => {
     const scroller = scrollRef.current;
     const content = contentRef.current;
     if (!scroller || !content) return;
     const observer = new ResizeObserver(() => {
-      if (follow.current && !replayRef.current) scrollToBottom();
+      if (replayRef.current) return;
+      if (scroller.clientHeight === 0) {
+        lastClientHeight.current = 0;
+        return;
+      }
+      const wasHidden = lastClientHeight.current === 0;
+      if (follow.current) {
+        scrollToBottom();
+      } else if (wasHidden) {
+        const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        scroller.scrollTop = Math.min(lastTop.current, maxTop);
+        lastTop.current = scroller.scrollTop;
+        lastScrollHeight.current = scroller.scrollHeight;
+        lastClientHeight.current = scroller.clientHeight;
+        setAway(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight >= BOTTOM_SLACK);
+      } else {
+        lastScrollHeight.current = scroller.scrollHeight;
+        lastClientHeight.current = scroller.clientHeight;
+        setAway(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight >= BOTTOM_SLACK);
+      }
     });
     observer.observe(content);
     observer.observe(scroller);
     return () => observer.disconnect();
   }, [scrollToBottom]);
 
-  // Sending a message always jumps to the bottom.
-  const last = items[items.length - 1];
-  const lastKey = last?.kind === 'user' ? last.key : undefined;
+  // Follow streaming updates and tab reveals synchronously before the browser's scroll step runs.
   useLayoutEffect(() => {
-    if (lastKey === undefined || replaying) return;
+    const el = scrollRef.current;
+    if (!el || replaying || el.clientHeight === 0) return;
+    if (follow.current) {
+      scrollToBottom();
+    } else if (lastClientHeight.current === 0) {
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      el.scrollTop = Math.min(lastTop.current, maxTop);
+      lastTop.current = el.scrollTop;
+      lastScrollHeight.current = el.scrollHeight;
+      lastClientHeight.current = el.clientHeight;
+      setAway(el.scrollHeight - el.scrollTop - el.clientHeight >= BOTTOM_SLACK);
+    }
+  }, [paintedItems, busy, request, loadingOlderHistory, replaying, findEnabled, scrollToBottom]);
+
+  // Sending a new user message always jumps to the bottom, even when another item arrives in the same batch.
+  const latestUserKey = useMemo(() => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i]!.kind === 'user') return items[i]!.key;
+    }
+    return undefined;
+  }, [items]);
+  const prevUserKey = useRef<string | undefined>(latestUserKey);
+  useLayoutEffect(() => {
+    const prev = prevUserKey.current;
+    prevUserKey.current = latestUserKey;
+    if (latestUserKey === undefined || latestUserKey === prev || replaying) return;
+    lastUserScrollUpAt.current = -Infinity;
     follow.current = true;
     scrollToBottom();
-  }, [lastKey, replaying, scrollToBottom]);
+  }, [latestUserKey, replaying, scrollToBottom]);
 
   useLayoutEffect(() => {
     if (replaying || replayRevision === 0) return;
+    lastUserScrollUpAt.current = -Infinity;
     follow.current = true;
-    setAway(false);
     scrollToBottom();
-    lastTop.current = scrollRef.current?.scrollTop ?? 0;
   }, [replaying, replayRevision, scrollToBottom]);
 
   const streaming = items.some((it) => (it.kind === 'assistant' && !it.done) || (it.kind === 'tool' && it.state === 'running'));
@@ -300,7 +437,7 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
 
   return (
     <div className={replaying ? 'transcript-wrap replaying' : 'transcript-wrap'} ref={wrapRef}>
-      <div className={showTurnBenchmarks ? 'transcript' : 'transcript hide-benchmarks'} ref={scrollRef} onScroll={onScroll} aria-busy={replaying}>
+      <div className={showTurnBenchmarks ? 'transcript' : 'transcript hide-benchmarks'} ref={scrollRef} onScroll={onScroll} onWheel={onWheel} onPointerDown={onPointerDown} onTouchMove={onTouchMove} onKeyDown={onScrollerKeyDown} aria-busy={replaying}>
         <div className="transcript-content" ref={contentRef} inert={preview || undefined}
           onContextMenu={(event) => {
             if (isMenuHandled(event.nativeEvent)) return;

@@ -246,7 +246,7 @@ namespace Pomp.Features
         internal sealed class BuiltinSkill
         {
             internal string Id = "", Description = "", File = "", Category = "";
-            internal bool DefaultEnabled;
+            internal bool DefaultEnabled, ManualOnly;
             internal readonly List<string> Requires = new List<string>();
         }
 
@@ -271,10 +271,10 @@ namespace Pomp.Features
                     if (!File.Exists(file)) continue;
                     var probe = ToolResourceFiles.Examine(file, SkillCatalog.MaxBytes);
                     if (probe.Unreadable) continue;
-                    if (!SkillCatalog.TrySkillIdentity(probe.Text, out var declared, out var description)) continue;
+                    if (!SkillCatalog.TrySkillIdentity(probe.Text, out var declared, out var description, out var manualOnly)) continue;
                     // The skill only counts as this entry when its declared name is the id (as an installed copy would).
                     if (declared != entry.Id || description.Length == 0) continue;
-                    var row = new BuiltinSkill { Id = entry.Id, File = file, Category = entry.Category, DefaultEnabled = entry.DefaultEnabled, Description = description };
+                    var row = new BuiltinSkill { Id = entry.Id, File = file, Category = entry.Category, DefaultEnabled = entry.DefaultEnabled, Description = description, ManualOnly = manualOnly };
                     row.Requires.AddRange(entry.Requires);
                     rows.Add(row);
                 }

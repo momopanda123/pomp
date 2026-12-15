@@ -7,8 +7,8 @@ Visual Studio 2017(15.9) · 2019(16.10+) · 2022 · 2026을 지원하고, 화면
 
 | 구성 요소 | 버전 | 맡는 일 |
 |---|---|---|
-| POMP | 0.7.1 | Visual Studio 확장: 채팅 화면, VS 도구, 승인 카드, 에이전트·팀 관리 |
-| omp | 19.6.1 | [oh-my-pi](https://github.com/can1357/oh-my-pi)(MIT) 대화·에이전트 엔진. Codex 계정에서 제공하는 경우 GPT-6.3 Astra도 선택 가능 |
+| POMP | 0.7.2 | Visual Studio 확장: 채팅 화면, VS 도구, 승인 카드, 에이전트·팀 관리 |
+| omp | 19.7.0 | [oh-my-pi](https://github.com/can1357/oh-my-pi)(MIT) 대화·에이전트 엔진. Codex 계정에서 제공하는 경우 GPT-6.3 Astra도 선택 가능 |
 
 ![POMP 소개](docs/media/pomp-intro.gif)
 
@@ -105,6 +105,7 @@ Visual Studio 2017(15.9) · 2019(16.10+) · 2022 · 2026을 지원하고, 화면
 | 작업 탭 · 도구 탭 | 대화별·저장된 워크플로, 격리 실행 결과, 코드 점검과 자동화. 대화 설정·스킬·MCP·지식·규칙 관리. |
 | 계정 · 모델 | 구독 로그인, API 키, 직접 띄운 모델 서버. 채팅·에이전트마다 모델을 고르고 사용량을 본다. |
 | 원격 탭 | 인터넷 없는 PC가 같은 네트워크에서 로그인한 PC의 모델을 연결 코드로 빌려 쓴다. 편집·빌드는 그 PC의 VS에서 그대로 한다. |
+| 메신저 원격 제어 | Telegram·Discord·Slack·Mattermost·Matrix·사내 메신저에서 대화를 이어 가고, 승인에 답하고, 방마다 에이전트·팀을 정한다. |
 | draw.io 다이어그램 | 코드에서 다이어그램을 그리고, 다이어그램에서 고친 내용을 코드에 반영한다. |
 | `.pomp` 폴더 | 프로젝트용 에이전트·규칙·스킬·정책은 저장소와 함께, 대화 기록은 `.pomp\local\`(커밋 제외)에 둔다. |
 
@@ -174,6 +175,7 @@ VS 2017·2019는 32비트, 2022·2026은 64비트 프로그램이어서 패키�
 | [화면 가이드](docs/screen-guide.md) | 실제 화면으로 보는 탭·버튼 설명 |
 | [설정 안내](docs/settings.md) | 도구 > 옵션 > Pomp의 각 설정이 하는 일·기본값·재시작 여부 |
 | [에이전트·팀](docs/agent-teams.md) | 에이전트·팀 만들기와 쓰기, 구성원 중지, 자동화 |
+| [메신저 원격 제어](docs/remote-channels.md) | Telegram·Discord·Slack·Mattermost·Matrix·사내 메신저에서 POMP 대화 이어 가기 |
 | [개발 문서](docs/development.md) | 빌드, 디버깅, 구성, 구현 범위 |
 | [아키텍처](docs/architecture.md) · [UI 프로토콜](docs/ui-protocol.md) | 구현 기준과 내부 메시지 규약 |
 
@@ -183,6 +185,7 @@ VS 2017·2019는 32비트, 2022·2026은 64비트 프로그램이어서 패키�
   "이 세션 동안 허용"·"항상 허용"을 고르면 그 도구는 다시 묻지 않는다.
 - 하위 에이전트 실행(`task`)을 허용하면 그 에이전트는 작업이 끝날 때까지 도구별로 다시 묻지 않는다 — 승인 카드가 이를 알려 준다.
 - POMP는 OS 샌드박스가 아니다. 신뢰할 수 없는 저장소의 도구 규칙·MCP 설정 같은 실행 설정은 시작 전 신뢰 카드에서 검토한다.
+- 메신저 원격 제어는 페어링한 사용자만 쓸 수 있고, 기본으로 모든 도구 승인을 묻는다. 메신저에서는 "항상 허용"을 줄 수 없다.
 - 네트워크 도구(웹 검색·URL 읽기·GitHub·브라우저)는 기본으로 허용되고 모두 기록된다. 옵션 **네트워크 도구 차단**으로 끈다.
 - 사용 통계는 이 PC의 `%LOCALAPPDATA%\Pomp\usage-metrics.json`에만 남고 어디로도 보내지 않는다.
 
@@ -195,7 +198,7 @@ VS 2017·2019는 32비트, 2022·2026은 64비트 프로그램이어서 패키�
 전체 조건은 [`LICENSE.txt`](LICENSE.txt). Marketplace Publisher ID는 **momopanda123**이다.
 
 POMP의 대화·에이전트 엔진 **omp**는 [oh-my-pi](https://github.com/can1357/oh-my-pi)의 **MIT 라이선스** 소스에
-POMP의 [로컬 패치](engines/omp/pomp-v19.6.1.patch)를 적용해 빌드한다.
+POMP의 [로컬 패치](engines/omp/pomp-v19.7.0.patch)를 적용해 빌드한다.
 상위 코드의 MIT 권리는 POMP의 PolyForm 라이선스로 바뀌지 않으며, POMP가 작성한 패치는 이 저장소의 라이선스를 따른다. VSIX의
 `omp/THIRD-PARTY-NOTICES.txt`에 포함된 오픈 소스 구성 요소의 고지가 들어 있다. 그 밖의 포함된 구성 요소도
 각자의 라이선스를 유지한다(포함된 구성 요소의 `LICENSE.txt`·`THIRD-PARTY-NOTICES.txt` 참조).

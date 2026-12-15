@@ -43,7 +43,7 @@ namespace Pomp.Hosting
                     {
                         _workspaceTrust.Trust(root, args.GetString("fingerprint"), extensions);
                         // Start omp if trust is what kept it from starting (a running omp already belongs to a trusted set).
-                        start = _bridge.State == BridgeState.Failed || _bridge.State == BridgeState.Stopped;
+                        start = ChatBridgeState == BridgeState.Failed || ChatBridgeState == BridgeState.Stopped;
                     }
                     else if (action == "open")
                     {

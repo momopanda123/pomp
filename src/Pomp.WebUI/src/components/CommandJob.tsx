@@ -20,8 +20,8 @@ export function CommandJob({ job, disabled }: { job: TerminalState['jobs'][numbe
   return <div className="command-job" data-testid={`command-job-${job.id}`}>
     <div className="command-job-head">
       <Badge>{stateLabel(job.state, locale, 'terminal')}</Badge>
-      <button type="button" className="btn subtle small" aria-expanded={open} data-testid={`command-output-${job.id}`} onClick={() => setOpen(value => !value)}>{t('command.output')}</button>
-      {['queued', 'running'].includes(job.state) && <button type="button" className="btn subtle small" data-testid={`command-cancel-${job.id}`} disabled={disabled || pending} onClick={() => {
+      <button type="button" className="btn subtle chip" aria-expanded={open} data-testid={`command-output-${job.id}`} onClick={() => setOpen(value => !value)}>{t('command.output')}</button>
+      {['queued', 'running'].includes(job.state) && <button type="button" className="btn subtle chip" data-testid={`command-cancel-${job.id}`} disabled={disabled || pending} onClick={() => {
         if (disabled || cancelling.current) return;
         cancelling.current = true; setPending(true); setError('');
         if (!send('workspace/terminal', { action: 'cancel', id: job.id })) { cancelling.current = false; setPending(false); setError(t('error.hostUnavailable')); }

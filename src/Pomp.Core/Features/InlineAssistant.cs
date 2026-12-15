@@ -69,7 +69,7 @@ namespace Pomp.Features
         public static string NormalizeValue(string? value)
         {
             var trimmed = (value ?? string.Empty).Trim();
-            if (trimmed.Length == 0 || trimmed.Any(char.IsControl)) return string.Empty;
+            if (trimmed.Length == 0 || trimmed.Any(char.IsControl) || AcpCatalog.IsReserved(trimmed)) return string.Empty;
             return trimmed.Length <= 512 ? trimmed : trimmed.Substring(0, 512);
         }
 

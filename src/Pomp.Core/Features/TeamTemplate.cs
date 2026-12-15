@@ -153,7 +153,6 @@ namespace Pomp.Features
             {
                 foreach (var role in parsed.Roles)
                 {
-                    if (AgentRoster.IsBundledRoleName(role.RawName)) continue;
                     // Recheck the live roster before each write, not the preview's snapshot.
                     if (_roster.HasUsableRole(role.RawName)) continue;
                     _roster.SaveRole(scope, role.Json, null);
@@ -340,19 +339,6 @@ namespace Pomp.Features
                 parsed.AddRole(roleObj, fields);
             }
 
-            HashSet<string>? localNames = null;
-            List<string>? missingRefs = null;
-            foreach (var member in parsed.Team.Members)
-            {
-                if (parsed.Carries(member) || AgentRoster.IsBundledRoleName(member)) continue;
-                localNames ??= _roster.KnownRoleNames();
-                if (!localNames.Contains(member)) (missingRefs ??= new List<string>()).Add(member);
-            }
-            if (missingRefs != null)
-            {
-                throw new InvalidOperationException(PompLanguage.Pick($"템플릿에 없는 구성원이 있어요: {string.Join(", ", missingRefs)}", $"Template is missing members: {string.Join(", ", missingRefs)}"));
-            }
-
             return parsed;
         }
 
@@ -377,16 +363,33 @@ namespace Pomp.Features
             {
                 roleEntries.Add(CompareRole(role.Fields, problems));
             }
-            // Referenced but not carried: bundled by name, otherwise whatever resolves locally counts as existing.
+            // References must resolve in the current roster, including built-ins that may have been removed since preview.
+            Dictionary<string, string>? localScopes = null;
+            List<string>? missingRefs = null;
             foreach (var member in team.Members)
             {
                 if (parsed.Carries(member)) continue;
+                if (localScopes == null)
+                {
+                    localScopes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var role in _roster.ListRoles())
+                        if (string.IsNullOrEmpty(role.Error)) localScopes[role.Name] = role.Scope;
+                }
+                if (!localScopes.TryGetValue(member, out var memberScope))
+                {
+                    (missingRefs ??= new List<string>()).Add(member);
+                    continue;
+                }
                 roleEntries.Add(new JObject
                 {
                     ["name"] = member,
                     ["title"] = member,
-                    ["status"] = AgentRoster.IsBundledRoleName(member) ? "bundled" : "existing"
+                    ["status"] = memberScope == "bundled" ? "bundled" : "existing"
                 });
+            }
+            if (missingRefs != null)
+            {
+                throw new InvalidOperationException(PompLanguage.Pick($"템플릿에 없는 구성원이 있어요: {string.Join(", ", missingRefs)}", $"Template is missing members: {string.Join(", ", missingRefs)}"));
             }
 
             return new JObject

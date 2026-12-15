@@ -16,7 +16,7 @@ import {
   type TeamMode,
   type TeamScope,
 } from '../protocol';
-import type { SetupReply, SetupState } from '../setup';
+import { fixedLevels, isAcpRole, isAcpSession, reservedModel, type SetupReply, type SetupState } from '../setup';
 import { REPLY_TIMEOUT_MS, type SetupCommands } from '../setupCommands';
 import { useRoster } from '../teamsCache';
 import { AgentDialog } from './AgentDialog';
@@ -24,11 +24,13 @@ import { AdvisorsPanel } from './AdvisorsPanel';
 import { Avatar, RolesCard, TeamsCard } from './AgentsTables';
 import { RunningCard, useObservedAgents } from './AgentsRunning';
 import { AvatarEditor } from './AvatarEditor';
-import { MainRoleEditor } from './MainRoleEditor';
+import { SharedInstructionsEditor } from './MainRoleEditor';
 import { Actions, Badge, Cell, DataTable, IconButton, PAGE_SIZE, Pager, Row, SearchBox, Switch, Toolbar, byName, matches, usePaged, type BadgeTone } from './ui';
 import { advisorCount, useAdvisorsController } from '../advisors';
 
 export const agentsViews = ['roles', 'teams', 'advisors', 'running'] as const;
+const emptyTaskCounts = new Map<string, number>();
+const acpViews: readonly typeof agentsViews[number][] = ['roles', 'teams'];
 export type AgentsView = typeof agentsViews[number] | 'history' | 'runs' | 'hooks';
 /** Ids older builds used: `history` opens Roles, `runs` opens Tasks; `hooks` (Automation moved to the Work tab) opens Roles. */
 export function normalizeAgentsView(view: AgentsView): typeof agentsViews[number] { return view === 'history' || view === 'hooks' ? 'roles' : view === 'runs' ? 'running' : view; }
@@ -109,14 +111,17 @@ interface AgentsPanelProps {
 
 export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, connected, inert, onSelectTarget, sessionId, view: requestedView, onViewChange, workspaceKey, busy }: AgentsPanelProps) {
   const t = useT();
-  const advisors = useAdvisorsController({ root: workspaceKey, sessionId, connected });
-  const observed = useObservedAgents(sessionId, connected);
+  const acp = isAcpSession({ sessionId });
+  const views = acp ? acpViews : agentsViews;
+  const advisors = useAdvisorsController({ root: workspaceKey, sessionId, connected: connected && !acp });
+  const observed = useObservedAgents(sessionId, connected && !acp);
   const [taskRole, setTaskRole] = useState<string>();
   useEffect(() => setTaskRole(undefined), [sessionId, workspaceKey]);
   // The Tasks chip counts only live assignments, but history alone also keeps the view available.
   const { source: agents, listedRoles: listed } = useRoster();
-  const counts = { roles: agents ? listed.length + 1 : 0, teams: agents?.teams.length ?? 0, advisors: advisorCount(advisors.state), running: observed.active.length + observed.recent.length };
-  const [view, chooseView] = useViewChoice({ views: agentsViews, requested: normalizeAgentsView(requestedView), active: !inert, scope: (workspaceKey ?? '') + ':' + (sessionId ?? ''), count: item => counts[item], onChange: onViewChange });
+  const counts = { roles: listed.length, teams: agents?.teams.length ?? 0, advisors: advisorCount(advisors.state), running: observed.active.length + observed.recent.length };
+  const [chosen, chooseView] = useViewChoice({ views, requested: normalizeAgentsView(requestedView), active: !inert, scope: (workspaceKey ?? '') + ':' + (sessionId ?? ''), count: item => counts[item], onChange: onViewChange });
+  const view = views.includes(chosen) ? chosen : 'roles';
   const { post: postSetup, feedback: setupFeedback } = cmd;
   const modelsRequested = useRef(false);
   const modelsAnswer = setupFeedback('models');
@@ -125,7 +130,7 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
     modelsRequested.current = true;
     postSetup('models', requestId => ({ requestId, action: 'listModels' }));
   }, [connected, inert, view, setup?.models, setup?.modelsError, postSetup]);
-  const catalogReady = !!setup?.models && !setup.modelsError && !modelsAnswer.pending && !modelsAnswer.error;
+  const catalogReady = !acp && !!setup?.models && !setup.modelsError && !modelsAnswer.pending && !modelsAnswer.error;
 
   // App refreshes the roster on tab activation. Only sub-view changes/reconnects need an additional request here.
   const previousRoster = useRef({ view, connected });
@@ -152,7 +157,7 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
 
   const [deletePending, setDeletePending] = useState(false);
   const [avatarRole, setAvatarRole] = useState<Role | null>(null);
-  const [editingMain, setEditingMain] = useState(false);
+  const [editingInstructions, setEditingInstructions] = useState(false);
   const [openPending, setOpenPending] = useState(false);
   const dialogOpenerRef = useRef<HTMLElement | null>(null);
 
@@ -174,7 +179,7 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
       } else if (pending.action === 'builtin') {
         setOpenPending(false);
         if (!rep.ok || !rep.role) setActionError(rep.error || t('agents.saveFailed'));
-        else if (editingTeam === null && exportingTeam === null && !importingTeam && deleteTarget === null && avatarRole === null && !editingMain) {
+        else if (editingTeam === null && exportingTeam === null && !importingTeam && deleteTarget === null && avatarRole === null && !editingInstructions) {
           // Editing a built-in role writes a role file of its name, which the engine then uses in its place.
           // The answer can take a while: a role editor that is open by now keeps its own role, and no second dialog opens over another one.
           const role = pending.role;
@@ -208,7 +213,8 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
     pendingCommandRef.current = null; setDeletePending(false); setOpenPending(false);
   }, [connected]);
 
-  useEffect(() => { pendingCommandRef.current = null; setOpenPending(false); setDeletePending(false); setActionError(null); }, [sessionId]);
+  // Deleting the active agent can switch conversations before the delete reply arrives.
+  useEffect(() => { pendingCommandRef.current = null; setOpenPending(false); setDeletePending(false); setDeleteTarget(null); setActionError(null); }, [workspaceKey]);
 
   // A built-in role opens in the form with the engine's definition of it.
   const editBuiltin = (role: Role) => {
@@ -244,7 +250,7 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
       ? send('agents/command', {
         requestId,
         action: 'deleteRole',
-        scope: deleteTarget.scope === 'user' ? 'user' : 'project',
+        scope: deleteTarget.scope === 'bundled' ? 'bundled' : deleteTarget.scope === 'user' ? 'user' : 'project',
         name: deleteTarget.name,
         expectedHash: deleteTarget.hash,
       }) : send('agents/command', {
@@ -261,7 +267,7 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
     <div className="agents-panel" data-testid="agents-panel" inert={inert || undefined} onClickCapture={event => {
       if (event.target instanceof Element && !event.target.closest('.agents-dialog')) dialogOpenerRef.current = event.target.closest<HTMLElement>('button');
     }}>
-      <ViewChips prefix="agents" label={t('tab.agents')} views={agentsViews.map(id => ({ id, label: t(`agents.view.${id}`), badge: id === 'running' ? observed.active.length : counts[id] }))} active={view}
+      <ViewChips prefix="agents" label={t('tab.agents')} views={views.map(id => ({ id, label: t(`agents.view.${id}`), badge: id === 'running' ? observed.active.length : counts[id] }))} active={view}
         onChange={id => { setTaskRole(undefined); chooseView(id); }} inert={inert} />
       <div className="agents-scroll">
       {actionError && (
@@ -289,9 +295,9 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
 
       <section id="agents-roles" role="tabpanel" aria-labelledby="agents-tab-roles" className="agents-section" data-testid="agents-roles-section" hidden={view !== 'roles'}>
         <RolesCard models={setup?.models} modelRoles={setup?.modelRoles} catalogReady={catalogReady} connected={connected} inert={inert} busy={busy}
-          taskCounts={observed.counts} onShowTasks={name => { setTaskRole(name); chooseView('running'); }}
-          dialogOpen={editingRole !== null || avatarRole !== null || editingMain || openPending} openPending={openPending}
-          onEditMain={() => setEditingMain(true)}
+          taskCounts={acp ? emptyTaskCounts : observed.counts} onShowTasks={name => { setTaskRole(name); chooseView('running'); }}
+          dialogOpen={editingRole !== null || avatarRole !== null || editingInstructions || openPending} openPending={openPending}
+          onEditInstructions={() => setEditingInstructions(true)}
           onNew={() => setEditingRole({ isNew: true, role: { scope: 'project', tools: 'all', instructions: '' } })}
           onMessage={role => onSelectTarget({ kind: 'agent', id: role.name })}
           onCopy={role => setEditingRole({
@@ -318,14 +324,14 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
           onDelete={role => setDeleteTarget({ kind: 'role', scope: role.scope, name: role.name, title: roleTitle(role, t), hash: role.hash })} />
       </section>
 
-      <section id="agents-advisors" role="tabpanel" aria-labelledby="agents-tab-advisors" hidden={view !== 'advisors'}><AdvisorsPanel controller={advisors} setup={setup} setupReplies={setupReplies} connected={connected} selected={view === 'advisors'} inert={inert} root={workspaceKey} sessionId={sessionId} /></section>
+      {!acp && <section id="agents-advisors" role="tabpanel" aria-labelledby="agents-tab-advisors" hidden={view !== 'advisors'}><AdvisorsPanel controller={advisors} setup={setup} setupReplies={setupReplies} connected={connected} selected={view === 'advisors'} inert={inert} root={workspaceKey} sessionId={sessionId} /></section>}
 
-      <section id="agents-running" role="tabpanel" aria-labelledby="agents-tab-running" className="agents-section" data-testid="agents-running-section" hidden={view !== 'running'}>
+      {!acp && <section id="agents-running" role="tabpanel" aria-labelledby="agents-tab-running" className="agents-section" data-testid="agents-running-section" hidden={view !== 'running'}>
         {view === 'running' && !inert && <RunningCard key={JSON.stringify([workspaceKey, sessionId, observed.state?.root, observed.state?.sessionId, observed.state?.state])}
           observed={observed} sessionId={sessionId} role={taskRole} onClearRole={() => setTaskRole(undefined)} />}
-      </section>
+      </section>}
 
-      {editingMain && <MainRoleEditor returnFocus={dialogOpenerRef.current} disabled={!connected || inert} replies={replies} onClose={() => setEditingMain(false)} />}
+      {editingInstructions && <SharedInstructionsEditor returnFocus={dialogOpenerRef.current} disabled={!connected || inert} replies={replies} onClose={() => setEditingInstructions(false)} />}
 
       {avatarRole && <AvatarEditor role={avatarRole} title={roleTitle(avatarRole, t)} returnFocus={dialogOpenerRef.current} disabled={!connected || inert} replies={replies} onClose={() => setAvatarRole(null)} />}
 
@@ -333,6 +339,7 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
       {editingRole && (
         <RoleEditorDialog
           editingRole={editingRole}
+          standalone={acp}
           returnFocus={dialogOpenerRef.current}
           setup={setup}
           cmd={cmd}
@@ -384,7 +391,7 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
             </h4>
             <p>
               {deleteTarget.kind === 'role'
-                ? t('agents.confirmDeleteRoleBody', { name: deleteTarget.title })
+                ? t(deleteTarget.scope === 'bundled' ? 'agents.confirmDeleteBundledBody' : 'agents.confirmDeleteRoleBody', { name: deleteTarget.title })
                 : t('agents.confirmDeleteTeamBody', { title: deleteTarget.title })}
             </p>
             {actionError && <div className="dialog-error" role="alert">{revealControls(actionError)}<button type="button" className="btn subtle small" onClick={() => { send('agents/command', { requestId: newId(), action: 'refresh' }); setDeleteTarget(null); }}>{t('agents.reload')}</button></div>}
@@ -443,12 +450,18 @@ function KnowledgeField({ choice, disabled, testId }: { choice: ReturnType<typeo
 // ROLE EDITOR COMPONENT
 // -------------------------------------------------------------------------------------------------
 
+const roleThinkingLabels = {
+  off: 'agents.thinkingOff', minimal: 'agents.thinkingMinimal', low: 'agents.thinkingLow', medium: 'agents.thinkingMedium',
+  high: 'agents.thinkingHigh', xhigh: 'agents.thinkingXhigh', max: 'agents.thinkingMax',
+} as const;
+
 function RoleEditorDialog({
   editingRole,
   returnFocus,
   setup,
   cmd,
   sessionModel,
+  standalone,
   disabled,
   roles,
   replies,
@@ -460,6 +473,7 @@ function RoleEditorDialog({
   setup: SetupState | null;
   cmd: SetupCommands;
   sessionModel?: ModelInfo;
+  standalone: boolean;
   disabled: boolean;
   roles: Role[];
   replies: AgentsReplyPayload[];
@@ -478,7 +492,7 @@ function RoleEditorDialog({
   const [job, setJob] = useState(editingRole.role.job || '');
   const [description, setDescription] = useState(editingRole.role.description || '');
   const [instructions, setInstructions] = useState(editingRole.role.instructions || '');
-  const [model, setModel] = useState(editingRole.role.model?.trim() || '');
+  const [model, setModel] = useState<string | undefined>(editingRole.role.model?.trim() ?? '');
   const [thinkingLevel, setThinkingLevel] = useState(editingRole.role.thinkingLevel || 'auto');
   const [tools, setTools] = useState<RoleTools>((editingRole.role as Partial<Role> & { copiedCustomTools?: boolean }).copiedCustomTools ? 'readOnly' : editingRole.role.tools || 'all');
   const [error, setError] = useState<string | null>(null);
@@ -537,7 +551,7 @@ function RoleEditorDialog({
 
   // Existing files keep their identity, including when editing a hidden project file. New names are global across both scopes.
   const nameError = useMemo(() => {
-    const invalid = validateSlug(name, [], builtinEdit || !editingRole.isNew);
+    const invalid = validateSlug(name, [], builtinEdit || !editingRole.isNew || !roles.some(role => role.name === name && role.scope === 'bundled'));
     if (invalid || !editingRole.isNew) return invalid;
     return roles.some(role => role.name === name && (!builtinEdit || role.scope !== 'bundled' || role.otherScopes?.length)) ? 'slugDuplicate' : null;
   }, [name, roles, editingRole.isNew, builtinEdit]);
@@ -545,14 +559,21 @@ function RoleEditorDialog({
   // What a save would write (trimmed), against the host's limits: text over a limit is never cut off, the save waits until it fits.
   const lengths: Record<RoleTextField, number> = { title: title.trim().length, job: job.trim().length, description: description.trim().length, instructions: instructions.trim().length };
   const tooLong = (Object.keys(ROLE_LIMITS) as RoleTextField[]).find(field => lengths[field] > ROLE_LIMITS[field]);
-  const invalid = !!nameError || !title.trim() || descriptionError || !!tooLong || (tools === 'custom' && !ownTools) || disabled;
+  const acpModel = isAcpRole(model);
+  const toolsMismatch = acpModel && tools !== 'all';
+  const selectedAcp = acpModel ? setup?.models?.find(item => `${item.provider}/${item.id}` === model) : undefined;
+  const levels = acpModel ? fixedLevels.filter(level => selectedAcp?.thinkingLevels?.includes(level)) : fixedLevels;
+  const effortMismatch = acpModel && thinkingLevel !== 'auto' && !levels.some(level => level === thinkingLevel);
+  const unavailable = reservedModel.test(model ?? '') && !selectedAcp;
+  const modelBlocked = model === undefined || toolsMismatch || unavailable || effortMismatch;
+  const invalid = modelBlocked || !!nameError || !title.trim() || descriptionError || !!tooLong || (tools === 'custom' && !ownTools) || disabled;
   // Save was pressed: from then on empty required fields say so (not while the role is being written).
   const [attempted, setAttempted] = useState(false);
   const empty = !title.trim() || nameError === 'slugRequired' || !description.trim();
   const shownNameError = nameError && (nameError !== 'slugRequired' || attempted) ? nameError : null;
   const shownDescriptionError = descriptionError && attempted;
   // Save stays pressable while only empty or too long fields stand in the way, so pressing it can name them.
-  const blocked = (!!nameError && nameError !== 'slugRequired') || (tools === 'custom' && !ownTools) || disabled;
+  const blocked = modelBlocked || (!!nameError && nameError !== 'slugRequired') || (tools === 'custom' && !ownTools) || disabled;
 
   const save = () => {
     if (empty) setAttempted(true);
@@ -562,14 +583,13 @@ function RoleEditorDialog({
     setError(null);
     setConflict(false);
 
-    const modelValue = model.trim() || undefined;
     const rolePayload: Role & { builtin?: boolean } = {
       name: name.trim(),
       title: title.trim(),
       job: job.trim(),
       description: description.trim(),
       instructions: instructions.trim(),
-      model: modelValue,
+      model: model || undefined,
       thinkingLevel: thinkingLevel === 'auto' ? undefined : thinkingLevel,
       tools,
       scope: editingRole.isNew ? (scope === 'user' ? 'user' : 'project') : editingRole.role.scope,
@@ -717,10 +737,16 @@ function RoleEditorDialog({
               sessionModel={sessionModel}
               value={model}
               initialModel={editingRole.role.model}
+              standalone={standalone}
               labelledBy="role-model-label"
-              onChange={setModel}
+              onChange={next => {
+                setModel(next);
+                if (isAcpRole(next) && !setup?.models?.find(item => `${item.provider}/${item.id}` === next)?.thinkingLevels?.includes(thinkingLevel)) setThinkingLevel('auto');
+              }}
               disabled={disabled || saving}
             />
+            {acpModel && <span className={toolsMismatch ? 'field-error' : 'hint'} role="status" data-testid="role-acp-tools">{t('setup.acp.tools')}</span>}
+            {unavailable && <span className="field-error" role="alert">{t('setup.acp.unavailable')}</span>}
           </div>
 
           <div className="form-row role-options-row">
@@ -732,13 +758,8 @@ function RoleEditorDialog({
                 onChange={(e) => setThinkingLevel(e.target.value)}
               >
                 <option value="auto">{t('agents.thinkingAuto')}</option>
-                <option value="off">{t('agents.thinkingOff')}</option>
-                <option value="minimal">{t('agents.thinkingMinimal')}</option>
-                <option value="low">{t('agents.thinkingLow')}</option>
-                <option value="medium">{t('agents.thinkingMedium')}</option>
-                <option value="high">{t('agents.thinkingHigh')}</option>
-                <option value="xhigh">{t('agents.thinkingXhigh')}</option>
-                <option value="max">{t('agents.thinkingMax')}</option>
+                {effortMismatch && <option value={thinkingLevel} disabled>{thinkingLevel} · {t('picker.levelUnsupported')}</option>}
+                {levels.map(level => <option key={level} value={level}>{t(roleThinkingLabels[level])}</option>)}
               </select>
             </div>
 
@@ -881,6 +902,8 @@ function TeamEditorDialog({
     .map(team => team.id) ?? [], [roster, scope, editingTeam]);
   const idError = useMemo(() => validateSlug(id, existingIds), [id, existingIds]);
   const memberProblem = useMemo(() => roster.memberError(members), [members, roster]);
+  const acpProblem = roster.acpTeamProblem(members, membersOnly, isolation);
+  const acpConflict = !!acpProblem;
   const membersError = memberProblem ? t(`agents.${memberProblem}`) : null;
 
   const addMember = (roleName: string) => {
@@ -916,7 +939,7 @@ function TeamEditorDialog({
   const save = () => {
     if (tooFew || !title.trim() || idError === 'slugRequired') setAttempted(true);
     if (tooLong) showField(TEAM_FIELD_IDS[tooLong]);
-    if (idError || membersError || !title.trim() || tooLong || saving || disabled) return;
+    if (acpConflict || idError || membersError || !title.trim() || tooLong || saving || disabled) return;
     setSaving(true);
     setError(null);
     setConflict(false);
@@ -1084,6 +1107,7 @@ function TeamEditorDialog({
           <div className="form-field switch-field">
             <Switch label={t('agents.membersOnlyDesc')} checked={membersOnly} onChange={setMembersOnly} testId="team-members-only-input" />
             <Switch label={t('agents.isolationDesc')} checked={isolation} onChange={setIsolation} testId="team-isolation-input" />
+            {acpProblem && <span className="field-error" role="status" data-testid="team-acp-restrictions">{t(acpProblem)}</span>}
           </div>
 
           <KnowledgeField choice={knowledgeChoice} disabled={saving} testId="team-knowledge" />
@@ -1095,7 +1119,7 @@ function TeamEditorDialog({
             type="button"
             className="btn primary"
             data-testid="team-save-btn"
-            disabled={(!!idError && idError !== 'slugRequired') || (!!membersError && !tooFew) || saving || disabled}
+            disabled={acpConflict || (!!idError && idError !== 'slugRequired') || (!!membersError && !tooFew) || saving || disabled}
             onClick={save}
           >
             {saving ? <span className="spinner" role="status" aria-label={t('tools.pending')} /> : t('agents.save')}

@@ -13,7 +13,7 @@ using Pomp.Ui;
 namespace Pomp.Features
 {
     /// <summary>
-    /// Workspace chat ownership in <c>.pomp/local/chat-tabs.json</c>. <c>main</c> is exclusively the native OMP main.
+    /// Workspace chat ownership in <c>.pomp/local/chat-tabs.json</c>. Older manifests kept the initial chat outside the tab list.
     /// Agent/team conversations retain their partners and tab order. The OMP extension reads these entries too (lib/conversation-partner.ts).
     /// </summary>
     internal sealed class ConversationTabStore
@@ -38,7 +38,8 @@ namespace Pomp.Features
         {
             public string? StoredMain { get; set; }
             public string? Main => IsLegacyId(StoredMain) ? null : StoredMain;
-            // Null selects the Default tab even if its conversation changes in the background.
+            public bool MainOpen { get; set; } = true;
+            // Only a visible tab selection moves this pointer, never a background engine starting a turn.
             public string? Selected { get; set; }
             // Keep older, non-native rows on disk without exposing them as sessions or counting them as open tabs.
             public List<JToken>? OtherRows { get; set; }
@@ -46,6 +47,47 @@ namespace Pomp.Features
         }
 
         public Snapshot Read(string root) { lock (Gate) return Load(FileFor(root)); }
+
+        /// <summary>Adopt pre-roster conversations without renaming journals or stealing an already selected agent's tab.</summary>
+        internal Snapshot PrepareWorkspace(string root, ConversationPartnerPayload? initial, Func<ConversationPartnerPayload, bool> available)
+        {
+            lock (Gate)
+            {
+                var file = FileFor(root); var data = Load(file);
+                var changed = false;
+                foreach (var row in data.Conversations)
+                {
+                    if (row.Partner.Kind == "main" && initial != null) { row.Partner = Copy(initial); changed = true; }
+                    if (row.Open && !available(row.Partner))
+                    {
+                        row.Open = false;
+                        if (data.Selected == row.SessionId) data.Selected = null;
+                        changed = true;
+                    }
+                }
+                if (initial != null && data.Main is string id)
+                {
+                    var previous = data.Conversations.FirstOrDefault(e => e.SessionId == id);
+                    if (previous == null)
+                    {
+                        var existing = data.Conversations.FirstOrDefault(e => e.Open && e.Slot == null && Same(e.Partner, initial));
+                        previous = new Entry { SessionId = id, Partner = Copy(initial), Open = data.MainOpen && (existing == null || data.Selected == null) };
+                        if (previous.Open && existing != null) existing.Open = false;
+                        data.Conversations.Insert(0, previous);
+                    }
+                    if (previous.Open && data.Selected == null) data.Selected = previous.SessionId;
+                    data.StoredMain = null;
+                    changed = true;
+                }
+                if (data.Main == null && data.MainOpen && data.Conversations.Any(e => e.Open))
+                {
+                    data.MainOpen = false;
+                    changed = true;
+                }
+                if (changed) Write(file, data);
+                return data;
+            }
+        }
 
         /// <summary>The partner of a conversation of the workspace <paramref name="root"/>; the main conversation when it is not an agent or team conversation.</summary>
         public ConversationPartnerPayload Get(string root, string? sessionId)
@@ -63,19 +105,25 @@ namespace Pomp.Features
             Read(root).Conversations.FirstOrDefault(e => e.Open && e.Slot == null && Same(e.Partner, partner))?.SessionId;
 
         /// <summary>Only an actual page selection changes this marker, never a background engine starting or finishing a turn.</summary>
-        public Snapshot Select(string root, string? sessionId, bool requireOpenRow = false)
+        public Snapshot Select(string root, string? sessionId, bool requireOpenRow = false, string? closeSessionId = null)
         {
             lock (Gate)
             {
                 var file = FileFor(root); var data = Load(file);
-                var selected = data.Conversations.FirstOrDefault(e => e.Open && e.SessionId == sessionId)?.SessionId;
+                var selected = data.Conversations.FirstOrDefault(e => e.Open && e.SessionId == sessionId && e.SessionId != closeSessionId)?.SessionId;
                 if (requireOpenRow && selected == null)
                     throw new InvalidOperationException(PompLanguage.Pick("탭을 찾을 수 없어요.", "The tab was not found."));
+                var changed = false;
+                if (closeSessionId != null)
+                {
+                    var closed = data.Conversations.FirstOrDefault(e => e.SessionId == closeSessionId);
+                    if (closed != null && closed.Open) { closed.Open = false; changed = true; }
+                }
                 if (data.Selected != selected)
                 {
-                    data.Selected = selected;
-                    Write(file, data);
+                    data.Selected = selected; changed = true;
                 }
+                if (changed) Write(file, data);
                 return data;
             }
         }
@@ -85,7 +133,8 @@ namespace Pomp.Features
         /// conversation. A listed conversation becomes its partner's tab's current conversation (the tab keeps its place; the conversation it had
         /// stays listed with its partner); any other conversation becomes the Default tab's. Returns the conversation's partner.
         /// </summary>
-        public ConversationPartnerPayload Observe(string root, string sessionId, ConversationPartnerPayload? assign, string? slot = null)
+        public ConversationPartnerPayload Observe(string root, string sessionId, ConversationPartnerPayload? assign, string? slot = null,
+            ConversationPartnerPayload? unlisted = null)
         {
             Check(sessionId);
             lock (Gate)
@@ -94,6 +143,7 @@ namespace Pomp.Features
                 // A running partner often reports the conversation already open in exactly this slot.
                 // Its owner, order and selected marker have not changed: do not rewrite the manifest.
                 var entry = data.Conversations.FirstOrDefault(e => e.SessionId == sessionId);
+                if (entry == null && assign == null) assign = unlisted;
                 if (entry?.Open == true && data.Main != sessionId && (slot == null || slot == entry.Slot)
                     && (assign == null || assign.Kind == "main" || Same(assign, entry.Partner))) return Copy(entry.Partner);
                 if ((assign != null && assign.Kind != "main" && (entry == null || !Same(entry.Partner, assign)))
@@ -104,8 +154,9 @@ namespace Pomp.Features
                 }
                 if (entry == null)
                 {
-                    if (data.Main == sessionId) return new ConversationPartnerPayload();
+                    if (data.Main == sessionId && data.MainOpen) return new ConversationPartnerPayload();
                     data.StoredMain = sessionId;
+                    data.MainOpen = true;
                 }
                 else
                 {
@@ -125,6 +176,7 @@ namespace Pomp.Features
                         else data.Conversations.Add(entry);
                     }
                     if (data.Main == sessionId) data.StoredMain = null;
+                    if (data.Main == null) data.MainOpen = false;
                 }
                 Write(file, data);
                 return entry == null ? new ConversationPartnerPayload() : Copy(entry.Partner);
@@ -140,11 +192,13 @@ namespace Pomp.Features
                 var entry = data.Conversations.FirstOrDefault(e => e.SessionId == sessionId);
                 if (entry == null || !entry.Open) return;
                 if (data.Selected == sessionId) data.Selected = null;
-                entry.Open = false; Write(file, data);
+                entry.Open = false;
+                if (!data.MainOpen && !data.Conversations.Any(e => e.Open)) data.MainOpen = true;
+                Write(file, data);
             }
         }
 
-        /// <summary>A deleted conversation: its entry goes, and the Default tab forgets it.</summary>
+        /// <summary>Remove the ownership record of a deleted conversation.</summary>
         public void Remove(string root, string sessionId)
         {
             lock (Gate)
@@ -153,6 +207,7 @@ namespace Pomp.Features
                 var removed = data.Conversations.RemoveAll(e => e.SessionId == sessionId) > 0;
                 if (data.Main == sessionId) { data.StoredMain = null; removed = true; }
                 if (data.Selected == sessionId) { data.Selected = null; removed = true; }
+                if (!data.MainOpen && !data.Conversations.Any(e => e.Open)) { data.MainOpen = true; removed = true; }
                 if (removed) Write(file, data);
             }
         }
@@ -176,7 +231,9 @@ namespace Pomp.Features
                 rows.Add(row);
             }
             if (data.OtherRows != null) rows.Add(data.OtherRows);
-            return new JObject { ["version"] = 1, ["main"] = data.StoredMain, ["selected"] = data.Selected, ["conversations"] = rows };
+            var obj = new JObject { ["version"] = 1, ["main"] = data.StoredMain, ["selected"] = data.Selected, ["conversations"] = rows };
+            if (!data.MainOpen) obj["mainOpen"] = false;
+            return obj;
         }
         private static void Write(string file, Snapshot data)
         {
@@ -228,8 +285,10 @@ namespace Pomp.Features
                     Check(id); if (!seen.Add(id)) throw new InvalidDataException("Duplicate chat tab entry.");
                     data.Conversations.Add(new Entry { SessionId = id, Partner = new ConversationPartnerPayload { Kind = kind!, Id = target }, Slot = slot, Open = (bool)row["open"]! });
                 }
+                if (root["mainOpen"]?.Type == JTokenType.Boolean) data.MainOpen = (bool)root["mainOpen"]!;
                 if (root["selected"]?.Type == JTokenType.String && data.Conversations.Any(e => e.Open && e.SessionId == (string?)root["selected"]))
                     data.Selected = (string?)root["selected"];
+                if (!data.MainOpen && !data.Conversations.Any(e => e.Open)) data.MainOpen = true;
                 return data;
             }
             catch (Exception ex) { logger.Warn("Chat tab store was reset: " + ex.Message); return new Snapshot(); }

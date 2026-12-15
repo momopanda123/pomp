@@ -43,7 +43,9 @@ try {
     let login = { state: 'idle' };
     const setup = requestId => emit('setup/state', { ...(requestId ? { requestId } : {}), login, keys: [], apiKeyProviders: [], providers: [ultra, codex].map(id => ({ id, name: id, kind: 'signIn', authenticated: true, available: true })), currentModel: model, usageLoading: loading, usage });
     const info = () => emit('session/info', { sessionId: session, sessionName: session, workingDirectory: root, model, isStreaming: false, hasPendingAsyncWork: false });
-    const tabs = () => emit('conversation/tabsState', { root, sessionId: session, partner: { kind: 'main' }, main: 'Source', plans: [], tabs: session === 'Source' ? [] : [{ sessionId: session, partner: { kind: 'main' }, title: session }] });
+    const partner = { kind: 'agent', id: 'pomp' };
+    const tabs = () => emit('conversation/tabsState', { root, sessionId: session, partner, plans: [],
+      tabs: [{ sessionId: 'Source', partner }, ...(session === 'Source' ? [] : [{ sessionId: session, partner, title: session }])] });
     bridge.postMessage = frame => {
       sent.push(frame);
       if (frame.type === 'ui/ready') setTimeout(() => { window.fixture.locale('en-US', location.search === '?remaining' ? true : undefined); emit('bridge/state', { state: 'running' }); tabs(); info(); setup(); }, 0);
@@ -127,8 +129,10 @@ try {
   await page.goto(new URL('?remaining', page.url()).href);
   await show(id('quota-open'), '76% left');
   await page.click(id('model-chip'));
-  await show(id('picker-usage'), '76% left');
-  assert.equal(await page.$eval(`${id('picker-usage')} .usage-fill`, e => e.style.width), '76%');
+  await page.waitForSelector(id('model-popover-search'), { visible: true });
+  assert.equal(await page.$(`${id('model-popover')} .usage-bar`), null);
+  assert.doesNotMatch(await text(id('model-popover')), /76%/);
+  await show(id('quota-open'), '76% left');
   await page.keyboard.press('Escape');
   await command('/accounts'); await page.waitForSelector('#page-accounts:not([hidden])');
   await show('#page-accounts .acct-list', '76% left');

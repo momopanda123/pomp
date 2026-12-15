@@ -23,7 +23,7 @@ namespace Pomp.Features
         public static string? EngineSpec(string? setting)
         {
             var value = (setting ?? string.Empty).Trim();
-            if (value.Length == 0) return Fast;
+            if (value.Length == 0 || AcpCatalog.IsReserved(value)) return Fast;
             if (string.Equals(value, Chat, StringComparison.OrdinalIgnoreCase)) return null;
             return value.Length <= 512 ? value : value.Substring(0, 512);
         }
@@ -32,7 +32,7 @@ namespace Pomp.Features
         public static JObject Describe(string? setting)
         {
             var value = (setting ?? string.Empty).Trim();
-            if (value.Length == 0) return new JObject { ["choice"] = "auto" };
+            if (value.Length == 0 || AcpCatalog.IsReserved(value)) return new JObject { ["choice"] = "auto" };
             if (string.Equals(value, Chat, StringComparison.OrdinalIgnoreCase)) return new JObject { ["choice"] = "chat" };
             return DescribeExplicit(value);
         }
@@ -160,7 +160,7 @@ namespace Pomp.Features
                 case "model":
                     var provider = Text(request, "provider");
                     var id = Text(request, "modelId");
-                    if (!ValidModelPart(provider) || !ValidModelPart(id)) throw new ProviderSetupException(SetupText.Get("모델 공급자나 ID 형식이 올바르지 않습니다.", "Model provider or ID is invalid."));
+                    if (!ValidNativeModelPart(provider) || !ValidNativeModelPart(id)) throw new ProviderSetupException(SetupText.Get("모델 공급자나 ID 형식이 올바르지 않습니다.", "Model provider or ID is invalid."));
                     value = provider + "/" + id;
                     break;
                 default: throw new ProviderSetupException(SetupText.Get("보조 모델 선택이 올바르지 않습니다.", "Invalid helper model choice."));
@@ -202,7 +202,7 @@ namespace Pomp.Features
                 case "model":
                     var provider = Text(request, "provider");
                     var id = Text(request, "modelId");
-                    if (!ValidModelPart(provider) || !ValidModelPart(id))
+                    if (!ValidNativeModelPart(provider) || !ValidNativeModelPart(id))
                         throw new ProviderSetupException(SetupText.Get("모델 공급자나 ID 형식이 올바르지 않습니다.", "Model provider or ID is invalid."));
                     value = provider + "/" + id;
                     break;
@@ -228,6 +228,7 @@ namespace Pomp.Features
                 lock (_lock) _settingModelSelection--;
             }
 
+            if (!NativeRunning && Acp?.Invoke() != null) return;
             if (_bridgeState() == BridgeState.Running)
             {
                 // Writing the setting updates pomp-overlay-*.yml immediately; give omp's 200 ms watcher debounce time to reload modelRoles.
@@ -277,6 +278,7 @@ namespace Pomp.Features
         /// <summary>Asks the engine which models the current helper and role choices mean (no model is called). Failures are shown, not thrown.</summary>
         private async Task ResolveEditorModelAsync()
         {
+            if (!NativeRunning && Acp?.Invoke() != null) return;
             var resolveModels = ResolveModels;
             var resolveEditor = ResolveEditorModel;
             if (resolveModels == null && resolveEditor == null) return;
@@ -324,10 +326,12 @@ namespace Pomp.Features
                 {
                     var batch = await resolveModels(roleSpecs, _token).ConfigureAwait(false);
                     batch.TryGetValue("editor", out model);
+                    if (IsReservedModel(model)) model = null;
                     if (model == null) error = SetupText.Get("이 모델을 찾지 못했어요.", "This model was not found.");
                     foreach (var role in ModelRoleSettings.SupportedRoles)
                     {
                         batch.TryGetValue(role, out var roleModel);
+                        if (IsReservedModel(roleModel)) roleModel = null;
                         resolvedRoles[role] = roleModel;
                         if (roleModel == null)
                         {
@@ -340,6 +344,7 @@ namespace Pomp.Features
                 else
                 {
                     model = await resolveEditor!(editorSpec, _token).ConfigureAwait(false);
+                    if (IsReservedModel(model)) model = null;
                     if (model == null) error = SetupText.Get("이 모델을 찾지 못했어요.", "This model was not found.");
                 }
             }

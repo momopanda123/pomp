@@ -82,7 +82,7 @@ namespace Pomp.VisualStudio.Options
     /// </summary>
     [Guid(PompGuids.OptionsPageGuidString)]
     [ComVisible(true)]
-    public class PompOptionsPage : DialogPage, IPompSettings, IModelContextSettings, IPompModeSettings, IInlineModelSettings, IInlineModelSettingsWriter, IModelRoleSettings, IModelRoleSettingsWriter, IApprovalModeWriter, IUiShortcutSettings, IEditorShortcutSettings, ILocalEmbeddingSettings, IIsolatedExecutionSettings, IInteractiveTerminalSettings, IComputerUseSettings, IDictationSettings, IKnowledgeSettings, IEditorContextSettings
+    public class PompOptionsPage : DialogPage, IPompSettings, IDefaultAgentSettings, IModelContextSettings, IPompModeSettings, IInlineModelSettings, IInlineModelSettingsWriter, IModelRoleSettings, IModelRoleSettingsWriter, IApprovalModeWriter, IUiShortcutSettings, IEditorShortcutSettings, ILocalEmbeddingSettings, IIsolatedExecutionSettings, IInteractiveTerminalSettings, IComputerUseSettings, IDictationSettings, IKnowledgeSettings, IEditorContextSettings
     {
         static PompOptionsPage() => TypeDescriptor.AddProvider(new PompOptionsDescriptionProvider(TypeDescriptor.GetProvider(typeof(PompOptionsPage))), typeof(PompOptionsPage));
 
@@ -110,6 +110,14 @@ namespace Pomp.VisualStudio.Options
         [PompDisplayName("에이전트 실행 파일 경로", "Agent executable path")]
         [Description("")]
         public string OmpExecutablePath { get; set; } = string.Empty;
+
+        [PompCategory("에이전트", "Agent")]
+        [PompDisplayName("기본 에이전트", "Default agent")]
+        [PompDescription("처음 열 에이전트 또는 팀입니다. 삭제된 경우 사용 가능한 에이전트로 시작합니다.", "Agent or team to open initially. If it was deleted, an available agent is used.")]
+        [TypeConverter(typeof(DefaultAgentConverter))]
+        public string DefaultAgent { get; set; } = "pomp";
+
+        string? IDefaultAgentSettings.DefaultAgent => Applied.DefaultAgent;
 
         [PompCategory("에이전트", "Agent")]
         [PompDisplayName("승인 모드", "Approval mode")]
@@ -183,11 +191,6 @@ namespace Pomp.VisualStudio.Options
         [PompDisplayName("활성화 전 확인", "Confirm before activation")]
         [PompDescription("Persistent 또는 Ultra를 켜기 전에 확인합니다.", "Ask before enabling Persistent or Ultra.")]
         public bool ConfirmReasoningMode { get; set; } = true;
-
-        [PompCategory("추론 모드", "Reasoning modes")]
-        [PompDisplayName("작업 종료 시 Windows 알림", "Windows notification when work ends")]
-        [PompDescription("Persistent 또는 Ultra 작업이 끝나거나 한도에 도달하면 알립니다.", "Notify when Persistent or Ultra finishes or reaches a limit.")]
-        public bool NotifyReasoningMode { get; set; } = true;
 
         [PompCategory("추론 모드", "Reasoning modes")]
         [PompDisplayName("하위 에이전트에 Persistent 상속", "Allow subagents to inherit Persistent")]
@@ -1282,11 +1285,44 @@ namespace Pomp.VisualStudio.Options
             }
         }
 
+        /// <summary>Only installed roles and teams are selectable.</summary>
+        public sealed class DefaultAgentConverter : StringConverter
+        {
+            public override bool GetStandardValuesSupported(ITypeDescriptorContext? context) => true;
+
+            public override bool GetStandardValuesExclusive(ITypeDescriptorContext? context) => false;
+
+            public override StandardValuesCollection GetStandardValues(ITypeDescriptorContext? context)
+            {
+                var values = new List<string>();
+                try
+                {
+                    var root = Pomp.VisualStudio.Composition.PompServices.Current?.ActiveSession?.EditorSessionContext.WorkspaceRoot;
+                    var roster = new AgentRoster(root);
+                    foreach (var role in roster.ListRoles().Where(r => !r.Shadowed && string.IsNullOrEmpty(r.Error)).OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase))
+                    {
+                        if (!values.Contains(role.Name, StringComparer.OrdinalIgnoreCase)) values.Add(role.Name);
+                    }
+                    foreach (var team in roster.ListTeams().Where(t => !t.Shadowed && string.IsNullOrEmpty(t.Error)).OrderBy(t => t.Id, StringComparer.OrdinalIgnoreCase))
+                    {
+                        var key = "team:" + team.Id;
+                        if (!values.Contains(key, StringComparer.OrdinalIgnoreCase)) values.Add(key);
+                    }
+                }
+                catch
+                {
+                    // Do not offer a deleted role when the roster is not available yet.
+                }
+                return new StandardValuesCollection(values);
+            }
+        }
+
         private sealed class AppliedSettings
         {
             private AppliedSettings(PompOptionsPage page)
             {
                 OmpExecutablePath = NullIfBlank(page.OmpExecutablePath);
+                DefaultAgent = NormalizeDefaultAgent(page.DefaultAgent);
                 ApprovalMode = page.ApprovalMode;
                 ShortcutSend = page.ShortcutSend;
                 ShortcutSendTargetPicker = page.ShortcutSendTargetPicker;
@@ -1315,7 +1351,7 @@ namespace Pomp.VisualStudio.Options
                 Model = NullIfBlank(page.Model);
                 ExtendedContext = page.ExtendedContext;
                 ModePolicy = new PompModePolicy(page.DefaultPersistent, page.PersistentMaxMinutes, page.ModeTokenLimit,
-                    page.ConfirmReasoningMode, page.NotifyReasoningMode, page.InheritReasoningMode);
+                    page.ConfirmReasoningMode, page.InheritReasoningMode);
                 ThinkingLevel = NullIfBlank(page.ThinkingLevel);
                 ExtraArguments = NullIfBlank(page.ExtraArguments);
                 LoadOmpExtensions = page.LoadOmpExtensions;
@@ -1364,6 +1400,7 @@ namespace Pomp.VisualStudio.Options
             private AppliedSettings(AppliedSettings source, IReadOnlyCollection<string> keys)
             {
                 OmpExecutablePath = source.OmpExecutablePath;
+                DefaultAgent = source.DefaultAgent;
                 ApprovalMode = source.ApprovalMode;
                 ShortcutSend = source.ShortcutSend;
                 ShortcutSendTargetPicker = source.ShortcutSendTargetPicker;
@@ -1437,6 +1474,8 @@ namespace Pomp.VisualStudio.Options
             }
 
             public string? OmpExecutablePath { get; }
+
+            public string? DefaultAgent { get; }
 
             public OmpApprovalMode ApprovalMode { get; private set; }
 
@@ -1576,6 +1615,12 @@ namespace Pomp.VisualStudio.Options
                 else next.Remove(role);
                 copy.ModelRoles = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(next);
                 return copy;
+            }
+
+            private static string? NormalizeDefaultAgent(string? raw)
+            {
+                var trimmed = raw?.Trim();
+                return string.IsNullOrEmpty(trimmed) ? null : trimmed;
             }
 
             private static IReadOnlyDictionary<string, string> BuildModelRoles(string? smol, string? slow, string? task, string? plan, string? commit, string? vision)

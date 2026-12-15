@@ -6,8 +6,8 @@
   --pomp-toggle-fg: #e4e4e7;
 }
 button:is([aria-pressed='true'], [aria-checked='true']) {
-  --pomp-toggle-bg: light-dark(#005fb8, #007acc);
-  --pomp-toggle-hover-bg: light-dark(#0258a8, #006bb3);
+  --pomp-toggle-bg: light-dark(#5b48c8, #6d5bd0);
+  --pomp-toggle-hover-bg: light-dark(#4d3bb5, #7f6ee0);
   --pomp-toggle-fg: #fff;
 }
 button:is([aria-pressed]:not(.dictation-btn), .icon-btn[role='switch'], .ui-seg > button), .ui-switch-track {

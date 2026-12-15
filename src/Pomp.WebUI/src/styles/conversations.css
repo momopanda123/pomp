@@ -8,7 +8,7 @@
 .partner-picker { position: relative; display: flex; align-items: center; flex-wrap: wrap; min-width: 0; flex: 1 1 100%; margin: 2px -6px -2px; padding: 0 3px; }
 .partner-tabs { display: flex; align-items: stretch; flex: 1 1 100%; min-width: 0; max-width: 100%; min-height: 26px; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: thin; }
 .partner-tab { display: flex; align-items: stretch; flex: 0 0 auto; min-width: calc(4em + 46px); max-width: 12em; min-height: 26px; border-bottom: 2px solid transparent; color: var(--pomp-muted-fg); }
-.partner-tab:first-child { min-width: calc(4em + 28px); }
+.partner-tab.unclosable { min-width: calc(4em + 28px); }
 .partner-tab:hover, .partner-tab.active { background: var(--pomp-hover-bg); color: var(--pomp-fg); }
 .partner-tab.active { border-bottom-color: var(--pomp-accent); }
 .partner-tab.pending { border-bottom: 2px dashed var(--pomp-accent); color: var(--pomp-fg); }
@@ -17,7 +17,9 @@
 .partner-close-confirm.confirm-popover { top: 100%; bottom: auto; left: auto; right: 3px; width: min(270px, calc(100% - 6px)); z-index: 31; }
 .partner-tab-main, .partner-tab-close, .partner-tab-add { border: 0; border-radius: 0; background: transparent; color: inherit; cursor: pointer; }
 .partner-tab-main { display: inline-flex; flex: 1; align-items: center; gap: 4px; min-width: 0; padding: 0 6px; font-size: .85rem; }
-.partner-tab-main > svg, .partner-tab-add > svg { flex: none; }
+.partner-tab-main > svg, .partner-tab-main > .agents-avatar, .partner-tab-main > .destination-avatar-stack, .partner-tab-add > svg { flex: none; }
+.partner-tab .destination-avatar-stack > .agents-avatar { box-shadow: 0 0 0 1px var(--pomp-bg); }
+.partner-tab:hover .destination-avatar-stack > .agents-avatar, .partner-tab.active .destination-avatar-stack > .agents-avatar { box-shadow: 0 0 0 1px var(--pomp-hover-bg); }
 .partner-tab-text { min-width: 4em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .partner-tab-close { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 18px; padding: 0; color: var(--pomp-muted-fg); }
 .partner-tab-close:hover:not(:disabled), .partner-tab-add:hover:not(:disabled) { color: var(--pomp-fg); background: var(--pomp-hover-bg); }
@@ -136,3 +138,6 @@
 /* The dot on a chat tab that is not on screen: work in it, or an approval or question that waits for the user. */
 .partner-tab-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--pomp-accent); }
 .partner-tab-dot.waiting { background: var(--pomp-warning); }
+/* A chat tab mapped to a messenger conversation: the messenger's short glyph (tooltip: the connection and sender). */
+.partner-tab-remote { flex: none; display: inline-flex; align-items: center; justify-content: center; min-width: 14px; height: 12px; padding: 0 2px; box-sizing: border-box;
+  border-radius: 3px; background: color-mix(in srgb, var(--pomp-accent) 22%, transparent); color: var(--pomp-fg); font-size: 8px; font-weight: 700; line-height: 1; letter-spacing: 0; }

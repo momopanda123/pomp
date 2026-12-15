@@ -502,8 +502,18 @@ namespace Pomp.Features.ModelShare
                 using (var reader = new JsonTextReader(new StringReader(text)) { DateParseHandling = DateParseHandling.None })
                 {
                     if (!((JToken.Load(reader) as JObject)?["data"] is JArray data)) return null;
-                    // omp omits kind for chat; embeddings, images, etc. require a different route.
-                    return data.OfType<JObject>().Count(row => row["kind"]?.Type != JTokenType.String || (string?)row["kind"] == "chat");
+                    // The TLS front forwards the entire gateway, not just the rows shown on the Accounts page.
+                    // An older omp profile can still contain previously exported Google credentials.
+                    var chat = 0;
+                    foreach (var row in data.OfType<JObject>())
+                    {
+                        if (AcpCatalog.IsReserved(row.GetString("id")) || AcpCatalog.IsReserved(row.GetString("owned_by")) || AcpCatalog.IsReserved(row.GetString("provider")))
+                            throw new ProviderSetupException(SetupText.Get(
+                                "공유할 수 없는 Google CLI 계정이 omp에 남아 있어요. omp에서 해당 계정을 로그아웃한 뒤 다시 시도해 주세요.",
+                                "The omp profile still lists a Google CLI account that cannot be shared. Sign out of that account in omp first."));
+                        if (row["kind"]?.Type != JTokenType.String || (string?)row["kind"] == "chat") chat++;
+                    }
+                    return chat;
                 }
             }
             catch (JsonException) { return null; }

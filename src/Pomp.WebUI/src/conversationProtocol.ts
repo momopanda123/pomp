@@ -1,17 +1,19 @@
 import type { RequestFile } from './protocol';
 
 export interface ConversationPartner { kind: 'main' | 'agent' | 'team'; id?: string }
+/** The messenger a conversation is mapped to (docs/remote-channels.md "탭 배지"): its type (telegram, discord, …) and the badge's label. */
+export interface RemoteTabMark { type: string; label: string }
 /** An open conversation other than the Default tab, identified by sessionId even when several tabs share a partner. */
-export interface ConversationTab { sessionId: string; partner: ConversationPartner; title?: string; isRunning?: boolean; waiting?: boolean }
+export interface ConversationTab { sessionId: string; partner: ConversationPartner; title?: string; isRunning?: boolean; waiting?: boolean; remote?: RemoteTabMark | null }
 /** Live plan metadata; task pages remain on the engine that owns this conversation. */
 export interface ConversationPlan {
   sessionId: string; title: string; partner: ConversationPartner; ready: boolean;
   isStreaming: boolean; hasPendingAsyncWork: boolean;
   planTaskCount: number; planOpenCount: number; planRevision?: string;
 }
-/** The current conversation's partner and the workspace's chat tabs; `main` is the Default (POMP) tab's conversation. */
-export interface TabsState { root: string; plans: ConversationPlan[]; sessionId?: string | null; partner: ConversationPartner; title?: string; message?: string; main?: string | null; tabs: ConversationTab[];
-  pendingAction?: 'open' | 'activate' | 'close' | 'new'; pendingRequestId?: string; pendingPartner?: ConversationPartner; pendingSessionId?: string; mainRunning?: boolean; mainWaiting?: boolean }
+/** All open conversations, including the initial agent, use the same tab records. */
+export interface TabsState { root: string; plans: ConversationPlan[]; sessionId?: string | null; partner: ConversationPartner; title?: string; message?: string; tabs: ConversationTab[];
+  pendingAction?: 'open' | 'activate' | 'close' | 'new'; pendingRequestId?: string; pendingPartner?: ConversationPartner; pendingSessionId?: string }
 export interface CommandReply { requestId: string; ok: boolean; error?: string }
 export interface QueueItem {
   id: string; text: string; attachments?: { path: string }[]; includeEditorContext: boolean;
@@ -39,8 +41,8 @@ export interface ConversationHostToUi {
   'agents/historyReply': CommandReply;
 }
 export interface ConversationUiToHost {
-  /** open: the partner's tab (a new conversation when it has none); activate: a tab's conversation (no sessionId = Default); close: a tab. */
-  'conversation/tab': { requestId: string; action: 'open' | 'activate' | 'close'; partner?: ConversationPartner; sessionId?: string };
+  /** Open a partner, or activate/close the tab identified by its session id. */
+  'conversation/tab': { requestId: string; action: 'open' | 'activate' | 'close'; partner?: ConversationPartner; sessionId?: string; switching?: boolean };
   /** steer: the item leaves the queue and goes to the running agent now (with nothing running it is sent normally). */
   'chat/queue': { requestId: string; action: 'edit' | 'remove' | 'move' | 'clear' | 'pause' | 'resume' | 'steer'; id?: string; text?: string; index?: number };
   'agents/history': { requestId: string; action: 'refresh' | 'delete' | 'clear' | 'pin' | 'unpin' | 'label' | 'rerun'; id?: string; label?: string; filter?: HistoryFilter };

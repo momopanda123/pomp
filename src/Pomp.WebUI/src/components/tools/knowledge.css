@@ -20,11 +20,11 @@
   background: color-mix(in srgb, var(--knowledge-color, transparent) 12%, transparent); font-weight: 600; }
 .knowledge-tag > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .knowledge-tag .knowledge-dot { border: 0; }
-/* Name and badges on one line: the badges give way (they are cut) before the name does. */
-.knowledge-view .knowledge-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.knowledge-view .knowledge-line > .knowledge-toggle { flex: 0 1 auto; }
-.knowledge-badges { display: flex; flex: 0 100 auto; flex-wrap: nowrap; gap: 3px; min-width: 0; overflow: hidden; }
-.knowledge-badges > .ui-badge { flex: none; }
+/* Name first; badges wrap onto the next row instead of slicing characters in narrow panes. */
+.knowledge-view .knowledge-line { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; padding: 2px 0; min-width: 0; white-space: normal; }
+.knowledge-view .knowledge-line > .knowledge-toggle { flex: 0 1 auto; max-width: 100%; }
+.knowledge-badges { display: flex; flex: 0 1 auto; flex-wrap: wrap; gap: 3px; min-width: 0; max-width: 100%; }
+.knowledge-badges > .ui-badge { flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .knowledge-count { color: var(--pomp-muted-fg); font-variant-numeric: tabular-nums; }
 .knowledge-view [data-section-key='tools-knowledge'] > header > .view-section-status { max-width: 100%; white-space: nowrap; }
 .knowledge-stat { margin-inline-start: 5px; padding-inline-start: 5px; border-inline-start: 1px solid var(--pomp-border); }

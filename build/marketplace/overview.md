@@ -38,6 +38,10 @@ to install.
   current view yields to the first view with items. Lists are tables with switches, badges and row icons, search and pages of
   20; an empty list shows its column header and empty rows without guidance text. Creation actions stay in the card header and
   file-backed lists keep refresh.
+* **Remote > Messenger** connects Telegram, Discord, Slack, Mattermost, Matrix, or an in-house messenger through an external
+  adapter (stdio process, WebSocket relay or signed webhook). Paired users continue a conversation, answer approvals with
+  buttons or text, and use `/agent`, `/team`, `/new`, `/sessions`, `/stop`, `/status` and `/model`; each room or thread can
+  route to its own agent or team.
 
 ## You stay in control
 
@@ -51,6 +55,8 @@ to install.
   off by default and is not offered as a sandbox.
 * The network tools (web search, URL reads, GitHub, browser) are allowed by default and every call is logged; the option
   *Block network tools* turns them off.
+* Messenger connections answer only users paired with a one-time code. By default every tool approval is asked, whatever the
+  chat's approval mode; "Always allow" cannot be granted from a messenger. Tokens are stored with Windows DPAPI.
 * Usage statistics (approvals per tool, edit accuracy, chat load time, restarts) stay in a local file
   (`%LOCALAPPDATA%\Pomp\usage-metrics.json`) and are never sent anywhere.
 

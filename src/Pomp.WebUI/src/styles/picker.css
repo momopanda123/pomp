@@ -285,36 +285,6 @@
   font-size: 0.88em;
 }
 
-/* Usage of the current model's provider: its tightest limit on one line, and a thin bar. */
-.picker-usage {
-  display: flex;
-  flex: none;
-  flex-direction: column;
-  gap: 3px;
-  padding: 5px 8px 6px;
-  border-bottom: 1px solid var(--pomp-border);
-  font-size: 0.92em;
-}
-
-.picker-usage-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.picker-usage.warning .picker-usage-text,
-.picker-usage.exhausted .picker-usage-text {
-  color: var(--usage-color);
-}
-
-.picker-usage.muted {
-  flex-direction: row;
-  align-items: center;
-  gap: 6px;
-  color: var(--pomp-muted-fg);
-}
-
 .picker-status {
   display: flex;
   flex: none;

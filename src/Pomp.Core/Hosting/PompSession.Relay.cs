@@ -10,6 +10,7 @@ using Newtonsoft.Json.Linq;
 using Pomp.Bridge;
 using Pomp.Diagnostics;
 using Pomp.Features;
+using Pomp.Features.RemoteChannels;
 using Pomp.Internal;
 using Pomp.Protocol;
 using Pomp.Ui;
@@ -46,8 +47,12 @@ namespace Pomp.Hosting
         public bool FromHook { get; set; }
         public string SourceSession { get; set; } = "";
         public string Root { get; set; } = "";
-        /// <summary>The run-history entry the sending conversation made for it.</summary>
+        /// <summary>The run-history entry the sending conversation made for it (a remote message: the hub's delivery id).</summary>
         public string? RunId { get; set; }
+        /// <summary>A remote message (docs/remote-channels.md): its access (ask, readOnly or mode), applied when its turn starts; null for any other message.</summary>
+        public string? RunAccess { get; set; }
+        /// <summary>A remote message's token budget for its turn (null = none).</summary>
+        public long? RunBudget { get; set; }
     }
 
     /// <summary>A change of a relayed message; the last one ("done", "failed", "stopped") carries the outcome.</summary>
@@ -58,6 +63,8 @@ namespace Pomp.Hosting
         public string Status { get; set; } = "";
         public string? Detail { get; set; }
         public string? ApprovalId { get; set; }
+        /// <summary>"waiting" for a dialog: its id in the receiving conversation (host-local, never sent to the page).</summary>
+        public string? DialogId { get; set; }
         public string? Text { get; set; }
         public bool Truncated { get; set; }
         public string? Error { get; set; }
@@ -109,15 +116,21 @@ namespace Pomp.Hosting
         /// <summary>A message another conversation sent here, from its admission to the end of its turn.</summary>
         private sealed class InboundRelay
         {
-            public InboundRelay(PartnerRelay relay) { Id = relay.Id; SourceSession = relay.SourceSession; RunId = relay.RunId; }
+            public InboundRelay(PartnerRelay relay)
+            {
+                Id = relay.Id; SourceSession = relay.SourceSession; RunId = relay.RunId; RunAccess = relay.RunAccess; RunBudget = relay.RunBudget;
+            }
             public string Id { get; }
             public string SourceSession { get; }
             public string? RunId { get; }
+            public string? RunAccess { get; }
+            public long? RunBudget { get; }
             public RelayState State { get; set; } = RelayState.Admitting;
             /// <summary>The host said "delivered" when it handed the message over.</summary>
             public string LastStatus { get; set; } = "delivered";
             public string? LastDetail { get; set; }
             public string? LastApprovalId { get; set; }
+            public string? LastDialogId { get; set; }
             /// <summary>Why this conversation did not take the message.</summary>
             public string? Refusal { get; set; }
             public bool Done { get; set; }
@@ -155,10 +168,6 @@ namespace Pomp.Hosting
         /// </summary>
         private ConversationPartnerPayload? RelayTarget(ChatSendPayload send)
         {
-            if (send.ToMain == true)
-            {
-                lock (_stateLock) return _partner.Kind == "main" && ConversationSlot == null ? null : new ConversationPartnerPayload();
-            }
             if (send.Main == true || !string.IsNullOrWhiteSpace(send.AgentInstance)) return null;
             var team = Target(send.Team); var agent = Target(send.Agent);
             if ((team == null) == (agent == null)) return null;
@@ -176,7 +185,6 @@ namespace Pomp.Hosting
         /// <summary>The agent or team as the roster has it; throws with the reason when a message cannot go to it.</summary>
         private ConversationPartnerPayload CheckRelayTarget(ConversationPartnerPayload target)
         {
-            // POMP is the Default tab's own agent, not a roster role or a team that needs to spawn members.
             if (target.Kind == "main") return target;
             if (target.Kind == "agent")
             {
@@ -224,7 +232,7 @@ namespace Pomp.Hosting
 
         private string RelayTargetTitle(ConversationPartnerPayload target)
         {
-            if (target.Kind == "main") return "POMP";
+            if (target.Kind == "main") return PompLanguage.Pick("에이전트", "Agent");
             var roster = GetAgentRoster();
             var title = target.Kind == "team"
                 ? roster.ListTeams().FirstOrDefault(t => t.Id == target.Id && !t.Shadowed)?.Title
@@ -306,7 +314,7 @@ namespace Pomp.Hosting
                 Id = relayId, Target = CopyPartner(target), FromHook = fromHook, SourceSession = session, Root = root, RunId = runId,
                 Send = new ChatSendPayload
                 {
-                    ClientMessageId = (fromHook ? HookMessagePrefix : "") + relayId, Text = text, IncludeEditorContext = send.IncludeEditorContext,
+                    ClientMessageId = (fromHook ? HookMessagePrefix : "") + relayId, Text = send.Text ?? "", IncludeEditorContext = send.IncludeEditorContext,
                     Attachments = attachments.Count == 0 ? null : attachments.Select(path => new ChatAttachment { Path = path }).ToList(),
                     RequestFiles = PromptDisplay.CopyRequestFiles(send.RequestFiles),
                 },
@@ -597,21 +605,39 @@ namespace Pomp.Hosting
 
         internal CancellationToken RelayApprovalPage => _ui.PageEpoch;
 
+        private bool RelayConnectedLocked() => IsAcp ? ChatBridgeState == BridgeState.Running : _epochConnection != null && !_epochConnection.IsClosed;
+
         internal bool CanRequestRelayApproval(string source, string root)
         {
             lock (_stateLock) return _info.SessionId == source && !_sessionSwitchUncertain && _recoveryStatus == "ready" &&
-                !_epoch.IsCancellationRequested && _epochConnection != null && !_epochConnection.IsClosed && _workingDirectory == root && WorkspaceSwitchBlock() == null;
+                !_epoch.IsCancellationRequested && RelayConnectedLocked() && _workingDirectory == root && WorkspaceSwitchBlock() == null;
         }
 
         internal string? HandleRelayApproval(PartnerRelay relay, RelayUpdate update, JObject args, CancellationToken workspace, CancellationToken page, out JObject? permission) =>
-            _ui.HandleRelayApproval(update.ApprovalId!, turn =>
-            {
-                lock (_stateLock) return !update.Superseded && !workspace.IsCancellationRequested && !page.IsCancellationRequested && !_epoch.IsCancellationRequested &&
-                    _epochConnection != null && !_epochConnection.IsClosed && WorkspaceSwitchBlock() == null && _lastChatStop == null &&
-                    _info.SessionId == update.SessionId && !_sessionSwitchUncertain && _recoveryStatus == "ready" && _workingDirectory == relay.Root &&
-                    _inboundRelays.TryGetValue(relay.Id, out var inbound) && !inbound.Done && inbound.State == RelayState.Running &&
-                    _turns.TryGetValue(turn, out var owner) && ReferenceEquals(owner.Connection, _epochConnection) && owner.Relays.Contains(inbound);
-            }, args, out permission);
+            _ui.HandleRelayApproval(update.ApprovalId!, turn => RelayOwnsTurn(relay, update, workspace, page, turn), args, out permission);
+
+        /// <summary>
+        /// The dialog a relayed message's turn waits for (<see cref="RelayUpdate.DialogId"/>): with no <paramref name="answer"/> its request
+        /// (<c>dialog/request</c> payload) in <paramref name="dialog"/>, else answers it as the page would. Null when done,
+        /// <see cref="UiHub.RelayDialogInVs"/> when only a person in VS may answer it (an approval-shaped dialog, or any dialog of a read-only
+        /// remote message: none can grant or confirm an action there), else "stale".
+        /// </summary>
+        internal string? HandleRelayDialog(PartnerRelay relay, RelayUpdate update, CancellationToken workspace, DialogAnswer? answer, out JObject? dialog)
+        {
+            dialog = null;
+            if (relay.RunAccess is not (RemoteAccess.Ask or RemoteAccess.Mode)) return UiHub.RelayDialogInVs;
+            return _ui.HandleRelayDialog(update.DialogId!, turn => RelayOwnsTurn(relay, update, workspace, CancellationToken.None, turn), answer, out dialog);
+        }
+
+        /// <summary>Whether <paramref name="turn"/> is the running turn of the relayed message <paramref name="update"/> is the latest state of.</summary>
+        private bool RelayOwnsTurn(PartnerRelay relay, RelayUpdate update, CancellationToken workspace, CancellationToken page, string turn)
+        {
+            lock (_stateLock) return !update.Superseded && !workspace.IsCancellationRequested && !page.IsCancellationRequested && !_epoch.IsCancellationRequested &&
+                RelayConnectedLocked() && WorkspaceSwitchBlock() == null && _lastChatStop == null &&
+                _info.SessionId == update.SessionId && !_sessionSwitchUncertain && _recoveryStatus == "ready" && _workingDirectory == relay.Root &&
+                _inboundRelays.TryGetValue(relay.Id, out var inbound) && !inbound.Done && inbound.State == RelayState.Running &&
+                _turns.TryGetValue(turn, out var owner) && ReferenceEquals(owner.Connection, _epochConnection) && owner.Relays.Contains(inbound);
+        }
 
         internal void PostRelayApprovalReply(string? selectedId, JObject reply, CancellationToken page)
         {
@@ -661,6 +687,7 @@ namespace Pomp.Hosting
             {
                 if (relay.Done) return;
                 relay.Done = true; _inboundRelays.Remove(relay.Id); session = _info.SessionId;
+                EndRelayRunLocked(relay.Id);
             }
             var truncated = text != null && text.Length > RelayTextLimit;
             RelayChanged?.Invoke(this, new RelayChangedEventArgs(new RelayUpdate
@@ -692,12 +719,13 @@ namespace Pomp.Hosting
                 foreach (var relay in _inboundRelays.Values)
                 {
                     if (relay.Done || relay.State == RelayState.Admitting) continue;
-                    string status; string? detail = null, approvalId = null;
+                    string status; string? detail = null, approvalId = null, dialogId = null;
                     if (relay.State == RelayState.Running)
                     {
                         if (pending.Turn == null || !_turns.TryGetValue(pending.Turn, out var owner) || !owner.Relays.Contains(relay)) continue;
                         approvalId = pending.ApprovalId;
                         status = approvalId != null ? "approval" : pending.Dialog ? "waiting" : "working";
+                        if (approvalId == null) dialogId = pending.DialogId;
                         if (approvalId != null) detail = pending.Tool;
                     }
                     else if (!_chatQueue.Any(item => ReferenceEquals(item.Relay, relay))) { (gone ??= new List<InboundRelay>()).Add(relay); continue; }
@@ -707,10 +735,10 @@ namespace Pomp.Hosting
                         status = held ? "waiting" : "delivered";
                         if (held) detail = PompLanguage.Pick("받는 탭의 대기열이 멈춰 있어요.", "That tab's queue is paused.");
                     }
-                    if (relay.LastStatus == status && relay.LastDetail == detail && relay.LastApprovalId == approvalId) continue;
-                    relay.LastStatus = status; relay.LastDetail = detail; relay.LastApprovalId = approvalId;
+                    if (relay.LastStatus == status && relay.LastDetail == detail && relay.LastApprovalId == approvalId && relay.LastDialogId == dialogId) continue;
+                    relay.LastStatus = status; relay.LastDetail = detail; relay.LastApprovalId = approvalId; relay.LastDialogId = dialogId;
                     (changes ??= new List<RelayUpdate>()).Add(new RelayUpdate { RelayId = relay.Id, Revision = revision, Status = status,
-                        Detail = detail, SessionId = _info.SessionId, ApprovalId = approvalId });
+                        Detail = detail, SessionId = _info.SessionId, ApprovalId = approvalId, DialogId = dialogId });
                 }
             }
             if (gone != null)

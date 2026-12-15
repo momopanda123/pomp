@@ -32,12 +32,12 @@ namespace Pomp.Features
             internal readonly List<(string File, string Folder, int Depth)> Files = new List<(string File, string Folder, int Depth)>();
             internal bool Truncated;
         }
-        private Scan ScanScope(string scope, Action<string> diagnostic)
+        private Scan ScanScope(string scope, Action<string> diagnostic, bool directOnly = false)
         {
             var scan = new Scan(); var visited = 0;
             void Walk(string folder, int depth)
             {
-                if (depth > 3 || scan.Truncated) return;
+                if (depth > (directOnly ? 1 : 3) || scan.Truncated) return;
                 string[] entries;
                 try
                 {
@@ -83,7 +83,7 @@ namespace Pomp.Features
                 }
             return text.ToString();
         }
-        internal SkillsStatePayload View(JArray commands, IEnumerable<SkillInfoPayload>? installed = null, IReadOnlyList<PompCatalog.BuiltinSkill>? builtins = null, ISet<string>? switchedOff = null, ISet<string>? configDisabled = null)
+        internal SkillsStatePayload View(JArray commands, IEnumerable<SkillInfoPayload>? installed = null, IReadOnlyList<PompCatalog.BuiltinSkill>? builtins = null, ISet<string>? switchedOff = null, ISet<string>? configDisabled = null, bool forAcp = false)
         {
             lock (ToolResourceFiles.Gate)
             {
@@ -100,7 +100,7 @@ namespace Pomp.Features
                 }
                 var loaded = new HashSet<string>(StringComparer.Ordinal); var named = new HashSet<string>(StringComparer.Ordinal);
                 var unlisted = new List<SkillInfoPayload>();
-                var scans = new[] { "project", "user" }.Select(which => (Scope: which, Scan: ScanScope(which, Diagnostic))).ToArray();
+                var scans = new[] { "project", "user" }.Select(which => (Scope: which, Scan: ScanScope(which, Diagnostic, directOnly: forAcp))).ToArray();
                 foreach (var (scope, scan) in scans)
                 {
                     if (scan.Truncated) Diagnostic(PompLanguage.Pick(ToolResourceFiles.ScopeName(scope) + " 스킬 폴더 항목이 너무 많아요.", "The " + ToolResourceFiles.ScopeName(scope) + " skills folder has too many entries."));
@@ -126,8 +126,11 @@ namespace Pomp.Features
                             var name = parsed.Name; var description = parsed.Description;
                             // Rows are addressed by scope and name: a second file declaring a name that is already taken could never be opened or deleted from the page.
                             if (!named.Add(scope + "\n" + name)) { unlisted.Add(Unlisted(scope, folderName, found.File, probe.Hash, PompLanguage.Pick("같은 이름의 스킬이 이미 있어요: " + name + ".", "Another skill already has this name: " + name + "."))); continue; }
+                            // ACP can read a local skill but cannot invoke an omp command or installed adapter.
+                            // Resolve shadowing in discovery order, including manual-only skills.
                             var invocable = found.Depth == 1 && !folderName.StartsWith(".", StringComparison.Ordinal) && parsed.NativeEnabled
-                                && description.Length > 0 && Matches(name, found.File, description) && loaded.Add(name);
+                                && description.Length > 0 && (forAcp || Matches(name, found.File, description)) && loaded.Add(name);
+                            if (forAcp && (!invocable || Off(name) || parsed.ManualOnly)) continue;
                             var row = new SkillInfoPayload { Name = name, Description = description, Source = scope, File = found.File, Hash = probe.Hash, Invocable = invocable,
                                 // A row that cannot be used says so on the page (no explanatory note).
                                 Note = null,
@@ -137,6 +140,14 @@ namespace Pomp.Features
                         catch (Exception ex) { Diagnostic(folderName + ": " + ex.Message); }
                     }
 
+                if (forAcp)
+                {
+                    if (builtins != null)
+                        foreach (var skill in builtins)
+                            if (!loaded.Contains(skill.Id) && !Off(skill.Id) && !skill.ManualOnly)
+                                result.Skills.Add(new SkillInfoPayload { Name = skill.Id, Description = skill.Description, File = skill.File, Source = "pomp" });
+                    return result;
+                }
                 // Broken or duplicate files must never reserve a real skill's declared name.
                 foreach (var row in unlisted)
                 {
@@ -207,6 +218,7 @@ namespace Pomp.Features
             /// <summary>False when the in-page form cannot round-trip the frontmatter or the full body.</summary>
             internal bool FormOk = true;
             internal bool NativeEnabled = true;
+            internal bool ManualOnly;
         }
         private static (string, string) Metadata(string text, string fallback)
         {
@@ -214,10 +226,20 @@ namespace Pomp.Features
             return (parsed.Name, parsed.Description);
         }
         /// <summary>The frontmatter name and description of a SKILL.md text; false when it does not parse as a skill (built-in rows keep their catalog id only on a match).</summary>
-        internal static bool TrySkillIdentity(string text, out string name, out string description)
+        internal static bool TrySkillIdentity(string text, out string name, out string description) =>
+            TrySkillIdentity(text, out name, out description, out _);
+
+        internal static bool TrySkillIdentity(string text, out string name, out string description, out bool manualOnly)
         {
-            try { (name, description) = Metadata(text, ""); return true; }
-            catch (ArgumentException) { name = ""; description = ""; return false; }
+            try
+            {
+                var parsed = Parse(text, "");
+                name = parsed.Name;
+                description = parsed.Description;
+                manualOnly = !parsed.NativeEnabled || parsed.ManualOnly;
+                return true;
+            }
+            catch (ArgumentException) { name = ""; description = ""; manualOnly = true; return false; }
         }
         private static ParsedSkill Parse(string text, string fallback)
         {
@@ -246,6 +268,8 @@ namespace Pomp.Features
                 if (metadata.TryGetValue("description", out var rawDescription)) result.Description = ResourceYaml.StringValue(rawDescription)?.Trim() ?? "";
                 if (metadata.TryGetValue("enabled", out var enabled) && enabled is Scalar setting)
                     result.NativeEnabled = !(ResourceYaml.StringValue(setting) == null && setting.Value is "false" or "False" or "FALSE");
+                if (metadata.TryGetValue("disable-model-invocation", out var manual) && manual is Scalar flag)
+                    result.ManualOnly = flag.Value is "true" or "True" or "TRUE";
             }
             catch (YamlException) { throw new ArgumentException(PompLanguage.Pick("스킬 메타데이터를 읽지 못했어요.", "The skill metadata could not be read.")); }
             if (result.Description.Length > 500 || result.Description.Any(char.IsControl)) result.FormOk = false;

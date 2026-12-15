@@ -79,7 +79,8 @@ button.view-section-toggle { display: flex; align-items: center; gap: 6px; width
 .view-section-empty { border-bottom: 0; }
 
 .command-job-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.command-job { margin: 6px 0; min-width: 0; }
+/* Under its tool card's name, like the card's preview row. */
+.command-job { min-width: 0; padding: 0 8px 6px 26px; }
 .command-job pre { max-width: 100%; overflow-wrap: anywhere; white-space: pre-wrap; word-break: break-word; }
 /* Work › 코드 점검: a row opens to the whole description, its location and the source an agent quoted. */
 .problem-toggle { max-width: 100%; }

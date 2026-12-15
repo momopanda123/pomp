@@ -146,6 +146,29 @@ test('Ultra rejects a different task role and counts only the selected worker’
  assert.equal((await spawn('scout'))?.block,true);
 });
 
+test('Ultra ACP requires a verified engine and an unrestricted role; team routing keeps its own roles', async t => {
+ const root = await mkdtemp(join(tmpdir(), 'pomp-acp-roles-'));
+ const saved = Object.fromEntries(['POMP_ACP_WORKERS','POMP_STATE_DIR','POMP_SOLUTION_ROOT','HOME','USERPROFILE'].map(k => [k, process.env[k]]));
+ t.after(async () => {
+  for (const [name,value] of Object.entries(saved)) {
+   if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  }
+  await rm(root, {recursive:true,force:true});
+ });
+ Object.assign(process.env,{POMP_SOLUTION_ROOT:root, POMP_STATE_DIR:root, HOME:root, USERPROFILE:root});
+ delete process.env.POMP_ACP_WORKERS;
+ const s = session(); s.active.push('task','wait');
+ s.mode({mode:'ultra',ultraWorker:'model:antigravity-acp/default'});
+ const spawn = agent => s.fire('before_subagent_spawn',{invocationKind:'task',agent,parentToolCallId:agent});
+ assert.equal((await spawn('task'))?.block,true);
+ process.env.POMP_ACP_WORKERS = '1';
+ assert.match((await s.start()).systemPrompt.join(' '),/unrestricted `task` role/);
+ assert.equal((await spawn('scout'))?.block,true);
+ assert.notEqual((await spawn('task'))?.block,true);
+ s.bus.emit('pomp:team-round',{});
+ assert.notEqual((await spawn('scout'))?.block,true);
+});
+
 // The offline fixture keeps workers on the parent provider. Astra and its
 // configured Developer use Responses; the managed pair use Chat Completions.
 function answerAstra(res, id, model, name, args) {

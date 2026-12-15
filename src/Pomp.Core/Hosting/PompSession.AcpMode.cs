@@ -1,0 +1,174 @@
+using System;
+using System.Globalization;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Newtonsoft.Json.Linq;
+using Pomp.AgentClients;
+using Pomp.Diagnostics;
+using Pomp.Internal;
+using Pomp.Tools;
+using Pomp.Ui;
+
+namespace Pomp.Hosting
+{
+    public sealed partial class PompSession
+    {
+        // The native engine can still publish get_state while this tab is talking to agy. Never
+        // replace its own mode, nor let its replies clobber a selection or timer owned by ACP.
+        private PompModePayload? _acpMode, _acpRestore;
+        private string? _acpModeModel;
+
+        private PompModePayload AcpMode(SessionModePayload? change = null, PompModePayload? from = null,
+            string phase = "ready", long? start = null, long? tokens = null, string? effort = null)
+        {
+            var policy = ModePolicy;
+            var mode = change?.Mode ?? from?.Mode ?? "normal";
+            var minutes = from?.DurationMinutes ?? (int?)change?.MaxMinutes ?? policy.MaxMinutes;
+            return new PompModePayload
+            {
+                Mode = mode, PersistentAvailable = true, UltraAvailable = true, PersistentManaged = true, UltraManaged = true,
+                Confirm = policy.Confirm, MaxMinutes = policy.MaxMinutes, TokenLimit = from?.TokenLimit ?? policy.TokenLimit,
+                DurationMinutes = mode == "persistent" ? minutes : null,
+                PersistentThinking = change?.PersistentThinking ?? from?.PersistentThinking,
+                UltraWorker = change?.UltraWorker ?? from?.UltraWorker, UltraThinking = change?.UltraThinking ?? from?.UltraThinking,
+                Phase = phase, StartedAt = start, Tokens = tokens, Effort = effort, SentMode = start == null ? null : mode,
+                Deadline = mode == "persistent" ? start + minutes * 60000L : null,
+            };
+        }
+
+        private void ResetAcpModeLocked(AcpClient? client)
+        {
+            if (_acpRestore != null) _oneShotRestore = null;
+            _acpRestore = null;
+            _acpModeModel = client?.Model.Id;
+            _acpMode = client == null ? null : AcpMode();
+        }
+
+        private Task ChangeAcpModeAsync(SessionModePayload request, SessionModeResultPayload result, AcpClient client, string model)
+        {
+            try
+            {
+                RequireAcpWorkspace(ConversationRoot);
+                if (request.Mode == "ultra" && _partner.Kind != "team") ResolveAcpWorker(request.UltraWorker, request.UltraThinking, client);
+                if (request.Mode != "persistent" && request.MaxMinutes != null) throw new ArgumentException(ModeChangedMessage);
+                if (request.Mode == "persistent")
+                {
+                    if (request.MaxMinutes is JToken limit && (PositiveInteger(limit) is not long n || n > ModePolicy.MaxMinutes))
+                        throw new InvalidOperationException(PompLanguage.Pick($"시간 제한: 1~{ModePolicy.MaxMinutes}분", $"Time limit: 1–{ModePolicy.MaxMinutes} min"));
+                    if (request.PersistentThinking is { } level && level != "auto" &&
+                        (client.Thinking == null || !client.ThinkingLevels.Values<string>().Contains(level)))
+                        throw new InvalidOperationException(PompLanguage.Pick("지원하지 않는 추론 수준입니다.", "Unsupported thinking level."));
+                }
+                if (_goalRunner?.IsExecuting == true) throw new InvalidOperationException(ModeBusyMessage);
+                SessionInfoPayload info;
+                lock (_stateLock)
+                {
+                    if (client != _acpClient || model != client.Model.Id || _acpMode == null ||
+                        (request.SessionId != null && request.SessionId != _info.SessionId) ||
+                        (request.RestoreMode != null && request.RestoreMode != _acpMode.Mode)) throw new InvalidOperationException(ModeChangedMessage);
+                    if (ModeBusyLocked()) throw new InvalidOperationException(ModeBusyMessage);
+                    _acpRestore = request.RestoreMode == null ? null : _acpMode;
+                    _oneShotRestore = request.RestoreMode;
+                    _acpMode = AcpMode(request);
+                    info = _info = CloneInfo(_info);
+                }
+                RefreshAcpBrief();
+                PostSessionInfo(info);
+                result.Ok = true;
+            }
+            catch (Exception ex) { result.Error = ex.Message; }
+            finally { lock (_stateLock) _modeRequestPending = false; }
+            _ui.Post(UiMessageTypes.SessionModeResult, result, UiDelivery.State);
+            return Task.CompletedTask;
+        }
+
+        private bool RestoreAcpMode()
+        {
+            SessionInfoPayload info;
+            lock (_stateLock)
+            {
+                if (_acpRestore == null || _acpRun != null) return false;
+                _acpMode = _acpRestore;
+                _acpRestore = null; _oneShotRestore = null;
+                info = _info = CloneInfo(_info);
+            }
+            RefreshAcpBrief();
+            PostSessionInfo(info);
+            return true;
+        }
+
+        private void AcpPhase(AcpRun run, string phase)
+        {
+            if (run.Mode.Mode == "normal") return;
+            SessionInfoPayload info;
+            lock (_stateLock)
+            {
+                if (run != _acpRun) return;
+                _acpMode = AcpMode(from: run.Mode, phase: phase, start: run.StartedAt, tokens: run.Tokens, effort: run.Effort);
+                info = _info = CloneInfo(_info);
+            }
+            PostSessionInfo(info);
+        }
+
+        private void LimitAcpRun(AcpRun run, string reason)
+        {
+            lock (_stateLock)
+            {
+                if (run != _acpRun || run.Stop.IsCancellationRequested || run.Limit != null) return;
+                run.Limit = reason;
+            }
+            Cancel(run.Stop);
+        }
+
+        private void ObserveAcpTokens(AcpClient client, long? reported, long estimated = 0)
+        {
+            AcpRun? run;
+            bool limited;
+            lock (_stateLock)
+            {
+                run = _acpRun;
+                if (_acpClient != client || run == null || run.Mode.Mode == "normal") return;
+                if (reported != null) run.Tokens = reported;
+                else if (estimated > 0) run.Estimate += estimated;
+                else return;
+                limited = run.Mode.Mode == "persistent" && run.Mode.TokenLimit > 0 &&
+                    Math.Max(run.Tokens ?? 0, run.Estimate) >= run.Mode.TokenLimit;
+                if (limited && run.Tokens == null) run.Tokens = run.Estimate;
+            }
+            if (limited) LimitAcpRun(run, "limited");
+            else if (reported != null) AcpPhase(run, "running");
+        }
+
+        private async Task<HostToolResult> AcpClockAsync(AcpRun run, HostToolInvocation call, CancellationToken token)
+        {
+            if (run.Mode.Mode != "persistent") return HostToolResult.Error("Clock tools require an active Persistent request.");
+            var end = DateTimeOffset.FromUnixTimeMilliseconds(run.StartedAt + run.Mode.DurationMinutes!.Value * 60000L);
+            if (call.ToolName == "current_time")
+                return HostToolResult.Text(string.Format(CultureInfo.InvariantCulture, "UTC {0:u}; deadline {1:u}.", DateTimeOffset.UtcNow, end));
+            if (PositiveInteger(call.Arguments["duration_ms"]) is not long milliseconds || milliseconds > 43200000)
+                return HostToolResult.Error("duration_ms must be an integer from 1 to 43200000.");
+            using var sleep = CancellationTokenSource.CreateLinkedTokenSource(token, run.Stop.Token);
+            lock (_stateLock)
+            {
+                if (run != _acpRun || run.Sleep != null) return HostToolResult.Error("No active request, or another sleep is pending.");
+                run.Sleep = sleep;
+            }
+            AcpPhase(run, "resting");
+            try
+            {
+                await Task.Delay((int)milliseconds, sleep.Token).ConfigureAwait(false);
+                return HostToolResult.Text("Wait completed.");
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested && !run.Stop.IsCancellationRequested)
+            {
+                return HostToolResult.Text("Sleep interrupted by new input.");
+            }
+            finally
+            {
+                lock (_stateLock) run.Sleep = null;
+                if (!run.Stop.IsCancellationRequested) AcpPhase(run, "running");
+            }
+        }
+    }
+}

@@ -1,8 +1,7 @@
 // Verifies:
 // 1. All 4 bubble footer actions (copy / rewind / retry / fork) appear on both user and assistant bubbles in exact order,
 //    and clicking rewind on an assistant reply rewinds to before that turn and puts the prompt back in the composer.
-// 2. Agent role editor uses one unified model picker matching Accounts > Model selection (showing live configured role models
-//    plus provider-grouped models in one searchable popover, without the old two-step native <select>).
+// 2. Agent role editor separates live Accounts presets from a searchable model list for connected providers.
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -133,14 +132,14 @@ try {
   assert.equal(rewindCmd.action, 'rewind');
   assert.equal(rewindCmd.role, 'assistant');
 
-  // ---- Part 2: Unified RoleModelPicker matching Accounts > 모델 선택 ----
+  // ---- Part 2: Live presets and direct model selection ----
   // Configure 빠른 모델 (@smol) in Accounts tab first so we can verify live sync in Agent Edit!
   await click('tab-accounts');
   await page.waitForSelector(id('model-role-smol'), { visible: true });
   await click('model-role-smol');
   await page.waitForSelector(id('model-role-popover'), { visible: true });
-  const pickedOption = await page.waitForSelector(`${id('model-role-popover')} [role="option"][title*="/"]`, { visible: true });
-  const pickedTitle = await pickedOption.evaluate(el => el.getAttribute('title'));
+  const pickedOption = await page.waitForSelector(`${id('model-role-popover')} [role="option"]:is([title*="/"],[aria-description*="/"])`, { visible: true });
+  const pickedTitle = await pickedOption.evaluate(el => el.title || el.ariaDescription);
   const pickedName = await pickedOption.evaluate(el => el.querySelector('.picker-label')?.textContent?.trim());
   await pickedOption.click();
   await page.waitForSelector(`${id('model-role-smol')}.pinned`);
@@ -152,36 +151,42 @@ try {
   await click('role-edit-scout');
   await page.waitForSelector(id('role-editor'), { visible: true });
 
-  // Old two-step native <select> must be gone; unified picker button must show 빠른 모델 @smol + configured model!
-  assert.equal(await page.$(id('role-model-type')), null, 'old native <select> must be removed');
+  assert.equal(await page.$(id('role-model-direct-picker')), null);
   const triggerText = await page.$eval(id('role-model-picker'), el => el.textContent);
   assert.ok(triggerText.includes('빠른 모델'), `trigger must show role name: ${triggerText}`);
   assert.ok(triggerText.includes('@smol'), `trigger must show @smol: ${triggerText}`);
   assert.ok(triggerText.includes(pickedName), `trigger must show Accounts-configured model (${pickedName}): ${triggerText}`);
 
-  // Open the unified popover: Group 1 is "모델 선택" with same-as-chat + all 6 Accounts roles; followed by provider model groups!
   await click('role-model-picker');
   await page.waitForSelector(id('role-model-popover'), { visible: true });
-  const groups = await page.$$eval(`${id('role-model-popover')} .picker-group`, els => els.map(e => e.textContent.trim()));
-  assert.equal(groups[0], '모델 선택');
-  assert.ok(groups.length >= 2, 'provider groups must appear directly below 모델 선택');
-  for (const roleTestId of ['role-model-same', 'role-model-smol', 'role-model-slow', 'role-model-task', 'role-model-plan', 'role-model-commit', 'role-model-vision']) {
-    assert.ok(await page.$(`${id('role-model-popover')} ${id(roleTestId)}`), `missing ${roleTestId}`);
-  }
+  const presets = await page.$$eval(`${id('role-model-popover')} [role="option"]`, rows => rows.map(row => row.dataset.testid));
+  assert.deepEqual(presets, ['same', 'smol', 'slow', 'task', 'plan', 'commit', 'vision', 'direct'].map(key => `role-model-${key}`));
+  assert.equal(await page.$eval(id('role-model-direct'), el => el.textContent.trim()), '직접 선택');
+  assert.ok(await page.$eval(id('role-model-direct'), el => {
+    const rect = el.getBoundingClientRect();
+    return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)?.closest('[role="option"]') === el;
+  }), 'Direct selection should be visible without scrolling past the Save bar');
   const smolRowText = await page.$eval(`${id('role-model-popover')} ${id('role-model-smol')}`, el => el.textContent);
   assert.ok(smolRowText.includes(pickedName), `smol option must show configured model: ${smolRowText}`);
 
-  // Pick a specific provider model directly in one click!
-  const directModel = await page.waitForSelector(`${id('role-model-popover')} [role="option"][title="${pickedTitle}"]`, { visible: true });
-  await directModel.click();
-  await page.waitForSelector(id('role-model-popover'), { hidden: true });
-  assert.ok((await page.$eval(id('role-model-picker'), el => el.textContent)).includes(pickedName));
+  await click('role-model-direct');
+  assert.equal(await page.$eval(id('role-save-btn'), el => el.disabled), true, 'blank direct selection must not save as same-as-chat');
+  await click('role-model-direct-picker');
+  const directList = id('role-model-direct-popover');
+  const pickedSelector = `${directList} [role="option"]:is([title="${pickedTitle}"],[aria-description="${pickedTitle}"])`;
+  await page.waitForSelector(pickedSelector, { visible: true });
+  assert.deepEqual(await page.$$eval(`${directList} .picker-group`, rows => rows.map(row => row.textContent.trim())), ['Anthropic', 'OpenAI']);
+  await page.type(id('role-model-direct-popover-search'), pickedName);
+  await page.click(pickedSelector);
+  assert.ok((await page.$eval(id('role-model-direct-picker'), el => el.textContent)).includes(pickedName));
+  assert.equal(await page.$eval(id('role-save-btn'), el => el.disabled), false);
 
   // Switch to @task (하위 작업 모델) and save the role override!
   await click('role-model-picker');
   await click('role-model-task');
   await page.waitForSelector(id('role-model-popover'), { hidden: true });
   assert.ok((await page.$eval(id('role-model-picker'), el => el.textContent)).includes('하위 작업 모델'));
+  assert.equal(await page.$(id('role-model-direct-picker')), null);
   await click('role-save-btn');
   await page.waitForSelector(id('role-editor'), { hidden: true });
 
@@ -189,7 +194,42 @@ try {
   assert.equal(savedCmd.role.name, 'scout');
   assert.equal(savedCmd.role.model, '@task');
 
-  // ---- Part 3: Slotted main chat tabs must show real conversation titles/names, never raw session UUIDs ----
+  // A stale catalog after logout must not expose that account, even if another method uses the same display name.
+  await click('role-edit-implementer');
+  await click('role-model-picker');
+  await click('role-model-direct');
+  await page.evaluate(() => window.pompMockHost.emit({ type: 'setup/state', payload: {
+    login: { state: 'idle' },
+    providers: [
+      { id: 'openai-codex', name: 'OpenAI', authenticated: true, available: true },
+      { id: 'openai', name: 'OpenAI', authenticated: false, available: true },
+      { id: 'openai-codex-device', name: 'OpenAI', authenticated: false, available: true },
+      { id: 'google', name: 'Google', kind: 'apiKey', authenticated: true, available: true },
+      { id: 'antigravity-acp', name: 'Antigravity ACP', authenticated: false, available: true },
+    ],
+    keys: [{ provider: 'openrouter', envVar: 'OPENROUTER_API_KEY', savedUtc: '2026-01-01T00:00:00Z' }],
+    apiKeyProviders: [{ id: 'openai' }, { id: 'openrouter' }],
+    models: [
+      { provider: 'openai-codex', id: 'luna' }, { provider: 'openai', id: 'luna' }, { provider: 'openai-codex-device', id: 'luna' },
+      { provider: 'openrouter', id: 'vendor/Model-A' }, { provider: 'google', id: 'gemini' }, { provider: 'antigravity-acp', id: 'gemini-pro' },
+    ],
+  } }));
+  await click('role-model-direct-picker');
+  const options = await page.$$eval(`${directList} [role="option"]`, rows => rows.map(row => row.title || row.ariaDescription).sort());
+  assert.deepEqual(options, ['google/gemini', 'openai-codex/luna', 'openrouter/vendor/Model-A']);
+  await page.type(id('role-model-direct-popover-search'), 'vendor');
+  await page.keyboard.press('Enter');
+  await click('role-save-btn');
+  await page.waitForSelector(id('role-editor'), { hidden: true });
+  const savedDirect = await page.evaluate(() => window.pompMockHost.sent.filter(m => m.type === 'agents/command' && m.payload.action === 'saveRole').at(-1).payload);
+  assert.equal(savedDirect.role.model, 'openrouter/vendor/Model-A');
+  await click('role-edit-implementer');
+  assert.equal(await page.$eval(id('role-model-picker'), el => el.textContent.trim()), '직접 선택');
+  assert.ok((await page.$eval(id('role-model-direct-picker'), el => el.textContent)).includes('vendor/Model-A'));
+  await page.keyboard.press('Escape');
+  await page.waitForSelector(id('role-editor'), { hidden: true });
+
+  // ---- Part 3: Chat tabs are named by agent (POMP / role / team), never raw first-prompt sentences or session UUIDs ----
   await click('tab-chat');
   await page.evaluate(() => {
     const emit = (type, payload) => window.pompMockHost.emit({ type, payload });
@@ -211,23 +251,25 @@ try {
     emit('conversation/tabsState', {
       root,
       sessionId: titledId,
-      main: 'main-root-session',
-      partner: { kind: 'main' },
+      partner: { kind: 'agent', id: 'pomp' },
       plans: [],
       tabs: [
-        { sessionId: namedId, partner: { kind: 'main' }, title: '백엔드 리팩터링', isRunning: false },
-        { sessionId: titledId, partner: { kind: 'main' }, title: titledId, isRunning: false },
-        { sessionId: emptyId, partner: { kind: 'main' }, title: emptyId, isRunning: false },
+        { sessionId: 'primary-role-session', partner: { kind: 'agent', id: 'pomp' }, title: 'POMP', isRunning: false },
+        { sessionId: namedId, partner: { kind: 'agent', id: 'pomp' }, title: '백엔드 리팩터링', isRunning: false },
+        { sessionId: titledId, partner: { kind: 'agent', id: 'pomp' }, title: titledId, isRunning: false },
+        { sessionId: emptyId, partner: { kind: 'agent', id: 'pomp' }, title: emptyId, isRunning: false },
       ],
     });
   });
   await page.waitForSelector('[data-testid="partner-tab-01a25ce4-b2fc-7650-aaaa-111111111111"]');
   const tabLabels = await page.$$eval('.partner-tab .partner-tab-text', els => els.map(el => el.textContent.trim()));
-  assert.ok(tabLabels.includes('백엔드 리팩터링'), `named tab missing: ${JSON.stringify(tabLabels)}`);
-  assert.ok(tabLabels.some(label => label.includes('조사하지 말고 바로 진행해')), `active titled tab must show title instead of UUID: ${JSON.stringify(tabLabels)}`);
-  assert.ok(tabLabels.includes('새 대화'), `empty unnamed tab must show 새 대화 instead of UUID: ${JSON.stringify(tabLabels)}`);
+  assert.equal(tabLabels[0], 'POMP');
+  assert.ok(tabLabels.includes('POMP · 백엔드 리팩터링'), `named chat missing: ${JSON.stringify(tabLabels)}`);
+  assert.ok(tabLabels.includes('POMP (2)') && tabLabels.includes('POMP (3)'), `unnamed chats show ordinals, never prompts: ${JSON.stringify(tabLabels)}`);
   for (const label of tabLabels) {
     assert.ok(!/^01a2[0-9a-f-]+/i.test(label), `tab must never display raw session UUID: ${label}`);
+    assert.ok(!label.includes('조사하지 말고'), `tab must never display raw user prompt sentence: ${label}`);
+    assert.notEqual(label, '새 대화');
   }
 
   // ---- Part 4: Right-click selection copy across user question + assistant answer, gaps, and code blocks ----
@@ -375,7 +417,7 @@ try {
   assert.equal(suppressed.menuOpen, false, 'no POMP menu should open on empty background without selection');
 
   assert.deepEqual(errors, []);
-  console.log('PASS role-model-and-bubble-actions (4 bubble buttons + rewind + unified Accounts-matched agent model picker + right-click selection copy)');
+  console.log('PASS role-model-and-bubble-actions (4 bubble buttons + rewind + agent presets and connected models + right-click selection copy)');
 } finally {
   await browser?.close().catch(() => {});
   await server.close().catch(() => {});

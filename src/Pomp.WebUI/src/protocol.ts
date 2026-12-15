@@ -7,6 +7,7 @@
 import type { CodeReference } from './codeReferences';
 import type { ConversationHostToUi, ConversationPartner, ConversationUiToHost } from './conversationProtocol';
 import type { ToolsHostToUi, ToolsUiToHost } from './toolsProtocol';
+import type { RemoteHostToUi, RemoteUiToHost } from './remoteChannels';
 
 // ---- Shared enumerations -------------------------------------------------------------------
 
@@ -39,9 +40,8 @@ export type DialogMethod = 'select' | 'confirm' | 'input' | 'editor' | 'form';
 /** A submitted form (`dialog/respond.data`): values by control name. */
 export type DialogFormData = Record<string, string | number | boolean | string[]>;
 
-/** Undefined continues the current tab; `main` (id '') explicitly addresses the workspace's Default (POMP) tab. */
+/** Undefined continues the current tab; main marks a local-only retry in a team conversation. */
 export type SendTarget = { kind: 'team' | 'agent' | 'instance' | 'main'; id: string };
-export const MAIN_TARGET: SendTarget = { kind: 'main', id: '' };
 
 // ---- Host -> UI payloads -------------------------------------------------------------------
 
@@ -124,7 +124,6 @@ export interface SetupLoginPrompt {
   id: string;
   message: string;
   placeholder?: string;
-  kind?: 'consent' | 'authorizationCode';
 }
 
 export interface SetupLogin {
@@ -299,6 +298,9 @@ export interface SetupUsagePayload {
   error?: string;
 }
 
+export const ACP_MODES = ['default', 'plan', 'accept-edits', 'auto'] as const;
+export type AcpMode = typeof ACP_MODES[number];
+
 /** `setup/state` (host -> page): everything the account panel and the composer pickers show. Carries no secret. */
 export interface SetupStatePayload {
   /** Echo of the `setup/command` this state answers; absent for states the host posts on its own. */
@@ -320,6 +322,7 @@ export interface SetupStatePayload {
   /** Levels the current model offers (get_available_thinking_levels) and the session's level. */
   thinkingLevels?: string[];
   currentThinking?: string;
+  acpMode?: { current: AcpMode; options: AcpMode[] };
   usage?: SetupUsagePayload;
   usageLoading?: boolean;
   /** Credentials changed while omp was running: it must restart to use them. */
@@ -337,7 +340,6 @@ export type SetupCommand = { requestId: string } & (
   | { action: 'login'; provider: string }
   | { action: 'loginConsole'; provider?: string }
   | { action: 'answerPrompt'; promptId: string; value?: string }
-  | { action: 'answerPromptFromClipboard'; promptId: string }
   | { action: 'saveKey'; provider: string; key: string }
   | { action: 'removeKey'; provider: string }
   /** Adds a local model server, or replaces the one with `id`; an empty `key` keeps its saved key, a missing `api` its format. */
@@ -361,6 +363,7 @@ export type SetupCommand = { requestId: string } & (
   | { action: 'setModelRole'; role: ModelRoleKey; choice: 'auto' }
   | { action: 'setModelRole'; role: ModelRoleKey; choice: 'model'; provider: string; modelId: string }
   | { action: 'setThinking'; level: string }
+  | { action: 'setAcpMode'; sessionId: string; modelId: string; mode: AcpMode; confirmed: boolean }
 );
 
 export interface ThemePayload {
@@ -380,6 +383,7 @@ export interface ModelInfo {
 
 export interface ContextUsage {
   tokens: number;
+  estimated?: boolean;
   contextWindow: number;
   percent: number;
   /** By source (the engine's /context breakdown, refreshed after each turn); absent until the host measured it. */
@@ -612,7 +616,6 @@ export interface SessionMode {
   sentTier?: string;
   responseTier?: string;
   effort?: string;
-  delegated?: boolean;
   warning?: string;
 }
 
@@ -807,6 +810,7 @@ export interface AssistantNarrationPayload {
 export interface AssistantEndPayload {
   messageId: string;
   outputTokens?: number;
+  estimated?: boolean;
   generationDurationMs?: number;
   stopReason?: string;
   errorMessage?: string;
@@ -1281,10 +1285,11 @@ export interface AgentsCommand {
    *  builtinRole: the form fields of the built-in role `name` as the engine defines it (reply `role`).
    *  setAvatar: the picture of role `name` in `scope` (`avatar`; null = back to its letter in a circle).
    *  avatarImages: the images of `roles` (reply `images`, keyed "scope:name").
-   *  mainRole: POMP's own role instructions, the project's and the user's (reply `main`).
+   *  mainRole: base chat instructions, the project's and the user's (reply `main`).
    *  saveMain: writes `instructions` to the APPEND_SYSTEM.md of `scope` (blank removes it), refused when its hash is not `expectedHash`. */
   action: 'refresh' | 'saveRole' | 'deleteRole' | 'saveTeam' | 'deleteTeam' | 'transcript' | 'exportTeam' | 'openTeamExport' | 'previewTeamImport' | 'importTeam' | 'openRole' | 'builtinRole' | 'setAvatar' | 'avatarImages' | 'mainRole' | 'saveMain';
-  scope?: 'project' | 'user';
+  /** `bundled` is only valid for deleting a built-in role. */
+  scope?: 'project' | 'user' | 'bundled';
   /** saveRole with `builtin: true`: an edited built-in role; its new file starts from the engine's definition of it. */
   role?: Partial<Role> & { builtin?: boolean };
   team?: Partial<Team>;
@@ -1389,6 +1394,7 @@ export interface AdvisorsStatePayload {
 // ---- Computer use (docs/architecture.md §8.5, §8.7) -----------------------------------------------
 
 export interface ComputerStatePayload {
+  acpScope?: string | null;
   policy: 'off' | 'perConversation';
   browser: boolean;
   confirmReads: boolean;
@@ -1403,6 +1409,7 @@ export interface ComputerStatePayload {
 export interface ComputerSetCommand {
   requestId: string;
   desktop: boolean;
+  acpScope?: string;
 }
 
 export interface ComputerReplyPayload {
@@ -1460,7 +1467,7 @@ export interface CaseFeedbackState {
   requestId?: string; root: string; sessionId: string; entries: CaseFeedbackSummary[];
   proposal?: CaseFeedbackProposal | null; error?: string; notice?: string;
 }
-export interface HostToUi extends ConversationHostToUi, ToolsHostToUi {
+export interface HostToUi extends ConversationHostToUi, ToolsHostToUi, RemoteHostToUi {
   'feedback/state': CaseFeedbackState;
   'feedback/imageResult': { requestId: string; proposalId: string; caseId: string; dataUrl?: string; error?: string };
   'workspace/goalState': GoalState;
@@ -1556,7 +1563,7 @@ export type HostMessage = {
 type Empty = Record<string, never>;
 
 /** UI -> Host message types with their payloads. */
-export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
+export interface UiToHost extends ConversationUiToHost, ToolsUiToHost, RemoteUiToHost {
   'composer/predict': { requestId: string; sessionId: string; text: string };
   'feedback/image': { requestId: string; root: string; sessionId: string; proposalId: string; caseId: string };
   'feedback/command': { action: 'refresh' | 'open' | 'draft' | 'submit' | 'delete'; requestId: string; root: string; sessionId?: string; proposalId?: string; revision?: number; draftRevision?: number; selections?: CaseFeedbackSelection[] };
@@ -1596,8 +1603,6 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost {
     agentInstance?: string;
     /** The conversation answers itself, without a team conversation's team routing; never combined with the targets above. */
     main?: true;
-    /** Explicit one-message recipient: deliver to the default tab, even from an agent or team. */
-    toMain?: true;
   };
   'chat/stop': { sessionId?: string };
   'chat/relayApproval': RelayApprovalRoute & { root: string; requestId: string } & RelayApprovalAction;
@@ -1692,6 +1697,7 @@ const HOST_TYPES: Record<HostMessageType, true> = {
   'hooks/state': true, 'hooks/reply': true,
   'conversation/tabsState': true,
   'conversation/tabReply': true,
+  'remote/state': true,
   'chat/queued': true,
   'chat/queueState': true,
   'chat/queueReply': true,

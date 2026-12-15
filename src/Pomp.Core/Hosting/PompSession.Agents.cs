@@ -49,7 +49,7 @@ namespace Pomp.Hosting
             {
                 root = _workingDirectory;
             }
-            return new AgentRoster(root, _options.UserHome, _options.UserTeamsDirectory);
+            return new AgentRoster(root, _options.UserHome, _options.UserTeamsDirectory) { AcpWorkers = AcpWorkersEnabled };
         }
 
         /// <summary>
@@ -109,6 +109,7 @@ namespace Pomp.Hosting
 
         private void PublishChangedRoster()
         {
+            RefreshAcpBrief();
             // The host has one page. A save can finish after that page has switched to another conversation.
             if (AgentRosterChanged is { } notify) notify();
             else PublishAgentsState();
@@ -129,7 +130,7 @@ namespace Pomp.Hosting
             return state;
         }
 
-        // What POMP's own role instructions (APPEND_SYSTEM.md) were when the engine last started: the engine reads them only then.
+        // The base conversation's instructions (APPEND_SYSTEM.md) are read only when the engine starts.
         private string? _mainInstructionsStarted;
 
         private void MainInstructionsBridgeStateChanged(BridgeState state)
@@ -166,7 +167,7 @@ namespace Pomp.Hosting
                     {
                         // What the role form shows for a built-in role: its fields as the engine defines it, instructions included.
                         var name = ((string?)payload["name"])?.Trim() ?? string.Empty;
-                        if (!AgentRoster.IsBundledRoleName(name)) throw new InvalidOperationException(PompLanguage.Pick("역할을 찾을 수 없어요.", "The role was not found."));
+                        roster.RequireActiveBuiltin(name);
                         var form = AgentRoster.BuiltinRoleForm(await BuiltinRoleDefinitionAsync(name).ConfigureAwait(false));
                         _ui.Post(UiMessageTypes.AgentsReply, new JObject { ["requestId"] = requestId, ["ok"] = true, ["role"] = form }, UiDelivery.State);
                         break;
@@ -188,7 +189,7 @@ namespace Pomp.Hosting
                     }
 
                     case "mainRole":
-                        // POMP's own role: the instructions the engine appends to the chat agent, the project's and the user's.
+                        // Instructions the engine appends to the base conversation, independent of the pomp agent.
                         _ui.Post(UiMessageTypes.AgentsReply, new JObject { ["requestId"] = requestId, ["ok"] = true, ["main"] = roster.MainInstructions().Read() }, UiDelivery.State);
                         break;
 
@@ -454,24 +455,26 @@ namespace Pomp.Hosting
             return string.Empty;
         }
 
-        /// <summary>
-        /// The prompt text of a turn of this conversation: its own team's dispatch for a team conversation, else the message as it is. A
-        /// message for another agent or team never gets here (it goes to that partner's tab, <see cref="RelayOut"/>), and a message to an
-        /// existing subagent uses <c>steer_subagent</c> instead.
-        /// </summary>
-        private string ApplyTarget(ChatSendPayload send, ref string body, bool replay)
+        private static void ValidateChatTarget(ChatSendPayload send)
         {
             var targets = new[] { send.Team, send.Agent, send.AgentInstance }.Count(target => !string.IsNullOrWhiteSpace(target));
             if (targets > 1 || (targets > 0 && send.Main == true)) throw new InvalidOperationException(PompLanguage.Pick("보낼 대상이 너무 많아요.", "Too many targets."));
             if (!string.IsNullOrWhiteSpace(send.AgentInstance)) throw new InvalidOperationException(PompLanguage.Pick("기존 에이전트에게 직접 보내는 메시지는 메인 턴을 시작하지 않아요.", "A direct message to an existing agent must not start a main turn."));
             if (!string.IsNullOrWhiteSpace(send.Agent)) throw new InvalidOperationException(PompLanguage.Pick("다른 에이전트에게 보내는 메시지는 그 에이전트의 탭에서 실행해요.", "A message to another agent runs in that agent's tab."));
+        }
+
+        /// <summary>A native team conversation dispatches to its own members; any other native message goes as typed.</summary>
+        private string ApplyTarget(ChatSendPayload send, ref string body, bool replay)
+        {
             // A registered slash action belongs to this conversation's engine, even on a team tab. Do not turn it into a task for the members.
             if (string.IsNullOrWhiteSpace(send.Team) || send.ExpectedCommand != null)
             {
                 _backgroundAgents.SetCurrentTurnTeam(null);
                 return body;
             }
-            var team = ResolveTeam(send.Team!);
+            var roles = GetAgentRoster().ListRoles();
+            var team = ResolveTeam(send.Team!, roles);
+            ValidateAcpTeam(team, roles);
             RefuseInReviewOnlyWorkspace();
             _backgroundAgents.SetCurrentTurnTeam(team.Id);
             if (!replay) body += TeamKnowledge(team.Id);
@@ -507,10 +510,10 @@ namespace Pomp.Hosting
         }
 
         /// <summary>The team a message can go to, as the roster has it; throws with the reason when it cannot run.</summary>
-        private AgentTeam ResolveTeam(string teamId)
+        private AgentTeam ResolveTeam(string teamId, IReadOnlyList<AgentRole>? roles = null)
         {
             teamId = teamId.Trim();
-            var teamObj = GetAgentRoster().ListTeams().FirstOrDefault(t => string.Equals(t.Id, teamId, StringComparison.OrdinalIgnoreCase) && !t.Shadowed);
+            var teamObj = GetAgentRoster().ListTeams(roles).FirstOrDefault(t => string.Equals(t.Id, teamId, StringComparison.OrdinalIgnoreCase) && !t.Shadowed);
             if (teamObj == null)
             {
                 throw new InvalidOperationException(PompLanguage.Pick($"팀 '{teamId}'을(를) 찾을 수 없어요.", $"Team '{teamId}' was not found."));
@@ -566,6 +569,7 @@ namespace Pomp.Hosting
                     try
                     {
                         var launch = new OmpLaunchOptions { ExecutablePath = engine, WorkingDirectory = folder };
+                        launch.Environment["POMP_HOST"] = "1";
                         BundledEngine.UseOwnNatives(launch, _environment.DataDirectory);
                         foreach (var argument in new[] { "agents", "unpack", "--dir", folder, "--force" }) launch.Arguments.Add(argument);
                         try { await OmpUsageRunner.RunAsync(_processLauncher, launch, TimeSpan.FromSeconds(30), 64 * 1024, _logger, _disposeCts.Token).ConfigureAwait(false); }

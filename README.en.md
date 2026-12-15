@@ -7,8 +7,8 @@ runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+)
 
 | Component | Version | What it does |
 |---|---|---|
-| POMP | 0.7.1 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
-| omp | 19.6.1 | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT), including GPT-6.3 Astra for Codex accounts that offer it |
+| POMP | 0.7.2 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
+| omp | 19.7.0 | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT), including GPT-6.3 Astra for Codex accounts that offer it |
 
 ![POMP intro](docs/media/pomp-intro.gif)
 
@@ -103,6 +103,7 @@ runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+)
 | Work and Tools tabs | Conversation plans, saved workflows, code checks and automation; conversation tools, skills, MCP, knowledge and rules. |
 | Accounts · models | Subscription sign-in, API keys or your own model server; pick a model per chat and agent and see usage. |
 | Remote tab | A PC without internet borrows the models of a signed-in PC on the same network, with a connection code; editing and builds stay in its own Visual Studio. |
+| Messenger remote control | Continue conversations from Telegram, Discord, Slack, Mattermost, Matrix or an in-house messenger, answer approvals there, and route each room to an agent or team. |
 | draw.io diagrams | Draw diagrams from the code, and apply edits made in the diagram back to the code. |
 | `.pomp` folder | Project agents, rules, skills and policies travel with the repository; conversations stay in `.pomp\local\` (not committed). |
 
@@ -190,6 +191,7 @@ The detailed docs are in Korean.
 | [Quick start](docs/quick-start.md) | From install to the first question, change and delegation |
 | [Screen guide](docs/screen-guide.md) | Every tab and button, with real screenshots |
 | [Agents and teams](docs/agent-teams.md) | Roles, teams, partners, member stop and automation |
+| [Messenger remote control](docs/remote-channels.md) | Continue POMP conversations from Telegram, Discord, Slack, Mattermost, Matrix or an in-house messenger |
 | [Development](docs/development.md) | Build, debugging, layout, implemented scope |
 | [Architecture](docs/architecture.md) · [UI protocol](docs/ui-protocol.md) | Implementation reference and internal message formats |
 | [Marketplace overview](build/marketplace/overview.md) | English feature and safety summary |
@@ -201,6 +203,8 @@ The detailed docs are in Korean.
 - Allowing a subagent (`task`) lets it run to the end without asking per tool; the approval card says so.
 - POMP is not an OS sandbox. Review an untrusted repository's tool rules, MCP settings and other executable configuration
   in the workspace trust card before starting.
+- Messenger remote control answers only paired users and, by default, asks for every tool approval. "Always allow" cannot
+  be granted from a messenger.
 - The network tools (web search, URL reads, GitHub, browser) are allowed by default and logged; the option
   *Block network tools* turns them off.
 - Usage statistics stay in `%LOCALAPPDATA%\Pomp\usage-metrics.json` on this PC and are never sent anywhere.
@@ -212,7 +216,7 @@ The detailed docs are in Korean.
 commercial use. See [`LICENSE.txt`](LICENSE.txt). Marketplace publisher ID: **`momopanda123`**.
 
 POMP's conversation and agent engine **omp** is built from the **MIT-licensed** source of
-[oh-my-pi](https://github.com/can1357/oh-my-pi) with POMP's [local patch](engines/omp/pomp-v19.6.1.patch).
+[oh-my-pi](https://github.com/can1357/oh-my-pi) with POMP's [local patch](engines/omp/pomp-v19.7.0.patch).
 POMP's PolyForm license does not change the upstream code's MIT rights; the patch POMP wrote follows this repository's license. The VSIX's
 `omp/THIRD-PARTY-NOTICES.txt` carries the licenses of omp itself and its bundled open-source components (MIT and others).
 Other bundled open-source components keep their own licenses as well (see the bundled components' `LICENSE.txt` and

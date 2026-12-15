@@ -1,18 +1,28 @@
 import type { HostMessageType, HostToUi, UiToHost } from '../protocol';
-import type { AgentHistoryEntry, ConversationPartner, ConversationPlan, HistoryFilter, QueueState } from '../conversationProtocol';
+import type { AgentHistoryEntry, ConversationPartner, ConversationPlan, HistoryFilter, QueueState, RemoteTabMark } from '../conversationProtocol';
 
 /** Browser-only chat tabs, queue and bounded history fixtures. Never invokes a provider. */
 export function createMockConversations(post: <K extends HostMessageType>(type: K, payload: HostToUi[K]) => void, options: {
   root: string; plan: (id: string, partner: ConversationPartner) => ConversationPlan;
+  /** A tab's own title (the conversation's history title); the plan only carries the engine's session name, like the host. */
+  tabTitle: (id: string, partner: ConversationPartner) => string | undefined;
   sessionId: () => string; busy: () => boolean; start: (input: UiToHost['chat/send']) => void;
   /** The queue's "send now": to the running agent (`chat/steered`), or a turn when nothing runs. */
   steer: (input: UiToHost['chat/send']) => void;
+  /** Open one extra POMP tab mapped to a messenger conversation (its tab badge). */
+  messengerTab?: boolean;
 }) {
   let counter = 0;
   // Agent and team conversations (the host's chat-tabs.json): their partners, the open tabs in order, and the Default tab's conversation.
-  const partners = new Map<string, ConversationPartner>();
-  let open: string[] = [];
-  let main: string | null = options.sessionId();
+  const initial: ConversationPartner = { kind: 'agent', id: 'pomp' };
+  const partners = new Map<string, ConversationPartner>([[options.sessionId(), initial]]);
+  let open = [options.sessionId()];
+  /** Conversations mapped to a messenger (the host's `tabs[].remote`) and the names the hub gave them. */
+  const remote = new Map<string, { mark: RemoteTabMark; title: string }>();
+  if (options.messengerTab) {
+    partners.set('mock-messenger-1', initial); open.push('mock-messenger-1');
+    remote.set('mock-messenger-1', { mark: { type: 'telegram', label: '내 Telegram · 홍길동' }, title: '내 Telegram · 홍길동' });
+  }
   /** Tabs where a relayed message works or waits for an answer (their own engines are not simulated). */
   const marks = new Map<string, 'running' | 'waiting'>();
   const same = (a?: ConversationPartner, b?: ConversationPartner) => !!a && !!b && a.kind === b.kind && a.id === b.id;
@@ -29,18 +39,15 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
   const publishHistory = () => post('agents/historyState', { entries: structuredClone(history), truncated: false });
   const publishTabs = () => {
     const partner = partners.get(options.sessionId()) ?? { kind: 'main' as const };
-    const ids = [...(main ? [main] : []), ...open];
-    const plans = ids.map(id => options.plan(id, partners.get(id) ?? { kind: 'main' }));
-    post('conversation/tabsState', { root: options.root, plans, sessionId: options.sessionId(), partner, title: titleOf(partner), main,
-      mainRunning: plans.some(plan => plan.sessionId === main && (plan.isStreaming || plan.hasPendingAsyncWork)),
-      mainWaiting: main !== null && marks.get(main) === 'waiting',
-      tabs: open.map(id => ({ sessionId: id, partner: partners.get(id)!, title: plans.find(plan => plan.sessionId === id)?.title || titleOf(partners.get(id)!), isRunning: marks.has(id) || plans.some(plan => plan.sessionId === id && (plan.isStreaming || plan.hasPendingAsyncWork)), waiting: marks.get(id) === 'waiting' })) });
+    const plans = open.map(id => options.plan(id, partners.get(id)!));
+    post('conversation/tabsState', { root: options.root, plans, sessionId: options.sessionId(), partner, title: titleOf(partner),
+      tabs: open.map(id => ({ sessionId: id, partner: partners.get(id)!, title: remote.get(id)?.title || options.tabTitle(id, partners.get(id)!) || titleOf(partners.get(id)!), isRunning: marks.has(id) || plans.some(plan => plan.sessionId === id && (plan.isStreaming || plan.hasPendingAsyncWork)), waiting: marks.get(id) === 'waiting', remote: remote.get(id)?.mark ?? null })) });
   };
   const snapshot = () => { publishTabs(); publishQueue(); publishHistory(); };
   const matches = (entry: AgentHistoryEntry, filter?: HistoryFilter) => (!filter?.kind || entry.target.kind === filter.kind) && (!filter?.id || entry.target.id === filter.id) && (!filter?.status || entry.status === filter.status) && (!entry.pinned || filter?.includePinned === true);
   // A team conversation sends every message to its team; an agent conversation is the agent itself (the message goes as typed).
   const route = (input: UiToHost['chat/send']): UiToHost['chat/send'] => {
-    if (input.main || input.toMain || input.agent || input.team || input.agentInstance) return input;
+    if (input.main || input.agent || input.team || input.agentInstance) return input;
     const partner = partners.get(options.sessionId());
     return partner?.kind === 'team' ? { ...input, team: partner.id } : input;
   };
@@ -67,12 +74,11 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
   const changedSession = (assign?: ConversationPartner, sibling = false) => {
     const id = options.sessionId();
     if (assign) partners.set(id, assign);
-    const partner = partners.get(id) ?? { kind: 'main' as const };
+    const partner = partners.get(id) ?? partners.get(queueOwner) ?? initial;
     partners.set(id, partner);
-    if (id !== main && !open.includes(id)) {
+    if (!open.includes(id)) {
       const previousTab = open.indexOf(queueOwner);
       if (!sibling && previousTab >= 0 && same(partners.get(queueOwner), partner)) open[previousTab] = id;
-      else if (!sibling && partner.kind === 'main' && (!main || queueOwner === main)) main = id;
       else open.push(id);
     }
     if (queueOwner !== id) {
@@ -83,28 +89,31 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
     snapshot();
   };
   const tabs = {
-    sessions: () => [...(main ? [main] : []), ...open],
+    sessions: () => [...open],
     publish: publishTabs,
     current: () => partners.get(options.sessionId()),
     seed: (id: string, partner: ConversationPartner) => { if (partner.kind !== 'main') partners.set(id, partner); },
     /** The tab of a partner, opened in the background when it has none (the current tab stays). */
     ensure: (partner: ConversationPartner): string => {
-      if (partner.kind === 'main') {
-        if (!main) { main = `mock-default-${++counter}`; publishTabs(); }
-        return main;
-      }
       let id = open.find(other => same(partners.get(other), partner));
       if (!id) { id = `mock-relay-${++counter}`; partners.set(id, partner); open = [...open, id]; publishTabs(); }
       return id;
     },
     mark: (id: string, state?: 'running' | 'waiting') => { if (state) marks.set(id, state); else marks.delete(id); publishTabs(); },
     openSession: (partner: ConversationPartner) => open.find(id => same(partners.get(id), partner)),
-    main: () => main,
+    openIds: () => [...open],
     close: (id: string) => { open = open.filter(other => other !== id); publishTabs(); },
-    forget: (id: string) => { open = open.filter(other => other !== id); partners.delete(id); if (main === id) main = null; },
+    forget: (id: string) => { open = open.filter(other => other !== id); partners.delete(id); },
+    removeRole: (name: string) => {
+      for (const id of open) {
+        const partner = partners.get(id);
+        if (partner?.kind === 'agent' && partner.id === name && !marks.has(id)) tabs.forget(id);
+      }
+      publishTabs();
+    },
   };
   const start = (input: UiToHost['chat/send'], promptId: string) => {
-    const target = input.toMain ? { kind: 'main' as const, id: '', title: 'POMP' } : input.team ? { kind: 'team' as const, id: input.team, title: '기능 개발팀' } : input.agent ? { kind: 'agent' as const, id: input.agent, title: input.agent } : input.agentInstance ? { kind: 'dm' as const, id: input.agentInstance, title: input.agentInstance } : undefined;
+    const target = input.team ? { kind: 'team' as const, id: input.team, title: '기능 개발팀' } : input.agent ? { kind: 'agent' as const, id: input.agent, title: input.agent } : input.agentInstance ? { kind: 'dm' as const, id: input.agentInstance, title: input.agentInstance } : undefined;
     if (!target) return;
     history.unshift({ id: `history-${++counter}`, sessionId: options.sessionId(), promptId, target, text: input.text, requestFiles: input.requestFiles, startedAt: new Date().toISOString(), status: 'running', pinned: false, members: [] }); history = history.slice(0, 200); publishHistory();
   };
@@ -145,7 +154,6 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
       else if (entry && p.action === 'delete') history = history.filter(item => item !== entry);
       else if (entry && (p.action === 'pin' || p.action === 'unpin')) entry.pinned = p.action === 'pin';
       else if (entry && p.action === 'label') { if ((p.label?.length ?? 0) > 80) error = 'Label limit: 80 characters.'; else entry.label = p.label || undefined; }
-      else if (entry?.target.kind === 'main' && p.action === 'rerun') options.start({ clientMessageId: `rerun-${++counter}`, text: entry.text, requestFiles: entry.requestFiles, includeEditorContext: !entry.requestFiles?.length, toMain: true });
       else if (entry && p.action === 'rerun') { const target = entry.target.kind === 'team' ? { team: entry.target.id } : entry.target.kind === 'agent' ? { agent: entry.target.id } : { agentInstance: entry.target.id }; if (!enqueue({ clientMessageId: `rerun-${++counter}`, text: entry.text, requestFiles: entry.requestFiles, includeEditorContext: !entry.requestFiles?.length, ...target })) error = 'Could not queue this run.'; else window.setTimeout(drain, 0); }
       post('agents/historyReply', { requestId: p.requestId, ok: !error, error }); publishHistory(); return true;
     }
