@@ -17,69 +17,77 @@ Visual Studio 2017(15.9) · 2019(16.10+) · 2022 · 2026을 지원하고, 화면
 
 영상은 POMP 언어를 영어로 둔 화면이다. 한국어로 두면 POMP 메뉴와 화면이 한국어로 나온다.
 
-**편집기에서 코드 설명** — 코드를 선택하고 우클릭 › POMP › 이 코드 설명. 설명은 채팅에 나온다.
+**편집기 코드 블록 연동** — 코드를 선택하고 우클릭 아이콘으로 `파일:줄` 코드 참조를 입력창에 바로 넣거나 `Alt+M`으로 그 자리에서 질문·수정 미리 보기·입력창 이동까지 처리한다.
 
-![편집기에서 코드 설명](docs/media/howto-explain.gif)
+![편집기 코드 블록 연동](docs/media/howto-code-ref.gif)
 
-**POMP에게 질문** — 선택한 줄에 대해 그 자리에서 묻고, 채팅으로 보낸다.
+**솔루션 탐색기 연동** — 프로젝트·폴더·파일을 여러 개 선택하고 우클릭해 경로 참조를 넣거나 POMP에게 질문하고, 원하는 에이전트·팀에게 바로 보낸다.
 
-![POMP에게 질문](docs/media/howto-ask.gif)
+![솔루션 탐색기 연동](docs/media/howto-explorer.gif)
 
-**코드 수정 승인** — 고칠 내용을 Diff로 보고 허용하면 편집기 버퍼에 들어간다.
+**코드 수정 제안 승인** — 고칠 내용을 승인 카드의 Diff로 검토하고 허용하면 편집기 버퍼에 바로 반영된다. 저장은 사용자가 결정한다.
 
-![코드 수정 승인](docs/media/howto-fix.gif)
+![코드 수정 제안 승인](docs/media/howto-fix.gif)
 
-**Live 표시와 POMP 책갈피** — Live와 책갈피를 켜면 편집기가 고친 곳으로 따라가고 바뀐 줄에 `+` 표시가 붙는다. `+`를 누르면 이전·이후 비교, 책갈피 창에는 대화별 폴더가 생긴다.
+**Live 추적 · 변경 표시 · POMP 책갈피** — Live(`Alt+L`)와 책갈피(`Alt+K`)를 켜면 편집기가 수정 위치를 자동 추적하고 바뀐 줄에 `+`/`−` 표시를 붙인다. 표시를 누르면 이전·이후 비교와 되돌리기, 책갈피 창에는 대화별 `[POMP]` 폴더가 생긴다.
 
-![Live 표시와 POMP 책갈피](docs/media/howto-live.gif)
-
-**선택한 줄을 지식으로** — 선택한 줄을 지식에 담아 이름을 붙인다. 대화와 에이전트에 함께 보낼 수 있다.
-
-![선택한 줄을 지식으로](docs/media/howto-knowledge.gif)
-
-**컨텍스트 바구니** — 파일을 바구니에 담고, 담긴 파일 범위로 질문한다.
-
-![컨텍스트 바구니](docs/media/howto-basket.gif)
+![Live 추적 · 변경 표시 · POMP 책갈피](docs/media/howto-live.gif)
 
 <table>
   <tr>
-    <td align="center" valign="top" width="50%"><b>슬래시 명령 · @ 멘션 · 권한 모드 · 보낼 대상</b><br>입력창에서 명령과 파일을 고르고, 권한 모드와 보낼 대상을 정한다.</td>
-    <td align="center" valign="top" width="50%"><b>작업 중 지시 · BTW</b><br>작업이 도는 동안 대기열의 메시지를 지금 보내기로 바로 전하고, /btw로 작업과 별도로 잠깐 묻는다.</td>
+    <td align="center" valign="top" width="50%"><b>인라인 자동완성 · AI 설명 캡션</b><br>편집 중 인라인 고스트 제안을 <code>Tab</code>으로 수락하고, 선언 줄의 AI 설명 캡션으로 메서드 동작을 바로 확인한다.</td>
+    <td align="center" valign="top" width="50%"><b>지식 추가 · AI 요약</b><br>선택한 코드 줄을 지식에 담아 AI로 요약·정리하고, 대화나 에이전트 요청에 함께 전달한다.</td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-slash.gif" width="100%" alt="슬래시 명령 · @ 멘션 · 권한 모드 · 보낼 대상"></td>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-steer.gif" width="100%" alt="작업 중 지시 · BTW"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-editor-ai.gif" width="100%" alt="인라인 자동완성 · AI 설명 캡션"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-knowledge.gif" width="100%" alt="지식 추가 · AI 요약"></td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><b>에이전트에게 위임</b><br>역할 에이전트를 대화 상대 탭으로 열고 일을 맡긴다.</td>
-    <td align="center" valign="top" width="50%"><b>조언자</b><br>조언자를 켜면 주 에이전트의 작업을 지켜보고 의견을 낸다.</td>
+    <td align="center" valign="top" width="50%"><b>컨텍스트 바구니 · 구성 막대</b><br><code>@</code> 멘션으로 파일과 지식을 바구니에 담고, 컨텍스트 구성 막대에서 항목별 토큰 비중을 한눈에 확인한다.</td>
+    <td align="center" valign="top" width="50%"><b>작업 중 지시 · <code>/btw</code></b><br>작업이 도는 동안 대기열의 메시지를 지금 보내기로 바로 전달하고, <code>/btw</code>로 진행 중인 작업을 건드리지 않고 곁다리 질문을 한다.</td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-partner.gif" width="100%" alt="에이전트에게 위임"></td>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-advisor.gif" width="100%" alt="조언자"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-basket.gif" width="100%" alt="컨텍스트 바구니 · 구성 막대"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-steer.gif" width="100%" alt="작업 중 지시 · /btw"></td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><b>역할 그림과 POMP 지시</b><br>역할마다 그림을 정하고, POMP 자신의 지시를 편집한다.</td>
-    <td align="center" valign="top" width="50%"><b>팀 만들기</b><br>여러 역할을 묶어 팀을 만든다.</td>
+    <td align="center" valign="top" width="50%"><b>추론 모드 (<code>Ultra</code> · <code>Persistent</code>)</b><br><code>Ultra</code>에서 서브모델과 추론 수준을 고르거나 <code>Persistent</code>(∞)로 실행 시간 한도를 정해 긴 작업을 이어간다.</td>
+    <td align="center" valign="top" width="50%"><b>화면 제어 (Computer Use)</b><br>대화별로 화면·입력 제어를 켜고 승인 카드 확인 후 데스크톱 화면을 읽어 클릭·입력 작업을 수행한다.</td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-roles.gif" width="100%" alt="역할 그림과 POMP 지시"></td>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-team.gif" width="100%" alt="팀 만들기"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-modes.gif" width="100%" alt="추론 모드 (Ultra · Persistent)"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-computer.gif" width="100%" alt="화면 제어 (Computer Use)"></td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><b>자동화 규칙</b><br>빌드 실패 같은 이벤트나 정한 시각에 알림·채팅 전달·새 대화·워크플로·스크립트를 건다.</td>
-    <td align="center" valign="top" width="50%"><b>도구 탭</b><br>대화 설정·스킬·MCP·지식·규칙을 한곳에서 관리한다.</td>
+    <td align="center" valign="top" width="50%"><b>에이전트·팀 탭 · 되돌리기/재실행/분기</b><br>역할 에이전트나 팀을 전용 아이콘 탭으로 열어 대화하고, 각 답변에서 복사·되돌리기·다시 실행·분기를 바로 실행한다.</td>
+    <td align="center" valign="top" width="50%"><b>조언자 (Advisor)</b><br>조언자를 켜두면 주 에이전트의 변경을 지켜보고 리뷰 메모와 이력을 남긴다.</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-partner.gif" width="100%" alt="에이전트·팀 탭 · 되돌리기/재실행/분기"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-advisor.gif" width="100%" alt="조언자 (Advisor)"></td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="50%"><b>역할 · 팀 구성 및 실행</b><br>역할마다 아이콘과 모델을 지정하고 여러 역할을 팀으로 묶어 멀티 에이전트 협업을 실행한다.</td>
+    <td align="center" valign="top" width="50%"><b>작업 탭 (워크플로 · 코드 점검)</b><br>대화별 워크플로와 저장된 워크플로를 관리하고, 코드 점검에서 컴파일 오류와 에이전트 지적 항목을 한 번에 수정 요청한다.</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-team.gif" width="100%" alt="역할 · 팀 구성 및 실행"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-work.gif" width="100%" alt="작업 탭 (워크플로 · 코드 점검)"></td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="50%"><b>자동화 규칙</b><br>빌드 실패·파일 저장·일정 같은 신호에 알림, 채팅 전달, 워크플로, 스크립트 실행을 연결한다.</td>
+    <td align="center" valign="top" width="50%"><b>도구 탭 (대화 · 스킬 · MCP · 규칙)</b><br>대화별 도구 스위치, 스킬, MCP 서버, 지식, 규칙을 한 화면에서 관리한다.</td>
   </tr>
   <tr>
     <td align="center" valign="top" width="50%"><img src="docs/media/howto-automation.gif" width="100%" alt="자동화 규칙"></td>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-tools.gif" width="100%" alt="도구 탭"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-tools.gif" width="100%" alt="도구 탭 (대화 · 스킬 · MCP · 규칙)"></td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><b>계정 · 모델 · 추론 수준</b><br>계정을 연결하고, 입력창 아래에서 모델과 추론 수준을 고른다.</td>
-    <td align="center" valign="top" width="50%"><b>원격 모델 공유 · 연결</b><br>공유 PC의 주소와 연결 코드로 다른 PC에서 모델을 연결하고 고른다. 연결 정보는 시연용이다.</td>
+    <td align="center" valign="top" width="50%"><b>계정 · 모델 선택 · 사용량</b><br>구독 계정(Antigravity ACP 포함)을 연결하고 역할별·보조 모델을 직접 고르며, 입력창 아래에서 실시간 사용량을 확인한다.</td>
+    <td align="center" valign="top" width="50%"><b>원격 모델 공유 · 연결</b><br>공유 PC의 주소와 일회용 연결 코드로 다른 PC에서 모델을 연결해 사용한다. 연결 정보는 시연용이다.</td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-accounts.gif" width="100%" alt="계정 · 모델 · 추론 수준"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-accounts.gif" width="100%" alt="계정 · 모델 선택 · 사용량"></td>
     <td align="center" valign="top" width="50%"><img src="docs/media/howto-remote.gif" width="100%" alt="원격 모델 공유 · 연결"></td>
   </tr>
 </table>
