@@ -243,18 +243,14 @@ namespace Pomp.VisualStudio.Editor
                                 else
                                 {
                                     symbol.Measure(new Size(double.PositiveInfinity, line.TextHeight));
-                                    Canvas.SetLeft(symbol, CaptionExtentTagger.SourceRight(line) + 4); Canvas.SetTop(symbol, line.TextTop + (line.TextHeight - symbol.Height) / 2);
+                                    Canvas.SetLeft(symbol, line.TextRight + 4); Canvas.SetTop(symbol, line.TextTop + (line.TextHeight - symbol.Height) / 2);
                                     controls.AddAdornment(AdornmentPositioningBehavior.TextRelative, line.ExtentIncludingLineBreak, entry, symbol, null);
                                 }
                                 elements++;
                             }
                             if (!badgeDrawn)
                             {
-                                var sourceRight = CaptionExtentTagger.SourceRight(line);
-                                // A caption slot must scroll with its badge; otherwise the pinned badge
-                                // would push the sentence (and scrollbar maximum) ahead of the thumb.
-                                var badgeLeft = sourceRight + 12;
-                                if (sourceRight == line.TextRight) badgeLeft = Math.Max(View.ViewportLeft + 4, badgeLeft);
+                                var badgeLeft = Math.Max(View.ViewportLeft + 4, line.TextRight + 12);
                                 AddControls(current, entry, valid, line.Start, line.TextTop, badgeLeft, line.TextHeight, left ? column : null);
                                 badgeDrawn = true;
                                 elements++;

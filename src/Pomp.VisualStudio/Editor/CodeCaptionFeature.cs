@@ -59,7 +59,6 @@ namespace Pomp.VisualStudio.Editor
 
         private sealed class Controller
         {
-            private readonly CaptionExtentTagger extents;
             private readonly HashSet<int> clippedRows = new HashSet<int>();
             private readonly RedrawLog redraws = new RedrawLog("POMP code captions");
             /// <summary>Files up to this many lines get every caption at once (see <c>OnTimer</c>); EditorCaptionSource's target cap fits them.</summary>
@@ -88,7 +87,6 @@ namespace Pomp.VisualStudio.Editor
             public Controller(IWpfTextView view, ITextDocumentFactoryService documents)
             {
                 this.view = view; this.documents = documents; layer = view.GetAdornmentLayer(LayerName);
-                extents = CaptionExtentTagger.Get(view);
                 debounce = new DispatcherTimer(DispatcherPriority.Background, view.VisualElement.Dispatcher) { Interval = TimeSpan.FromMilliseconds(350) };
                 // High priority: the targets are moved to the new text before the view lays the edited lines out and the captions are
                 // drawn again (OnLayout).
@@ -141,7 +139,6 @@ namespace Pomp.VisualStudio.Editor
                         kept[span.Start] = text;
                 }
                 targets = moved; targetSnapshot = current; summaries.Clear();
-                extents.Clear();
                 foreach (var pair in kept) summaries[pair.Key] = pair.Value;
             }
             private void OnLayout(object sender, TextViewLayoutChangedEventArgs args) { if (closed) return; Render(); Schedule(); }
@@ -177,7 +174,6 @@ namespace Pomp.VisualStudio.Editor
                             merged[group.Key] = group.First();
                         foreach (var start in summaries.Keys.Where(start => !merged.Values.Any(target => target.Start == start)).ToList()) summaries.Remove(start);
                         targets = merged; targetSnapshot = snapshot; currentFile = path;
-                        extents.Clear();
                         Render();
                     }
                     catch (OperationCanceledException) { }
@@ -185,7 +181,7 @@ namespace Pomp.VisualStudio.Editor
                     finally { Interlocked.CompareExchange(ref capture, null, pending); pending.Dispose(); }
                 });
             }
-            private void Clear() { targets.Clear(); summaries.Clear(); clippedRows.Clear(); extents.Clear(); targetSnapshot = null; layer.RemoveAllAdornments(); }
+            private void Clear() { targets.Clear(); summaries.Clear(); clippedRows.Clear(); targetSnapshot = null; layer.RemoveAllAdornments(); }
             internal void Render()
             {
                 if (closed || view.InLayout) return;
@@ -193,15 +189,12 @@ namespace Pomp.VisualStudio.Editor
                 clippedRows.Clear();
                 MapToCurrent(view.TextSnapshot);
                 if (!Enabled || targetSnapshot != view.TextSnapshot || view.TextViewLines == null) return;
-                bool wraps = extents.Wraps;
-                if (wraps) extents.Clear();
                 var started = System.Diagnostics.Stopwatch.GetTimestamp();
                 var drawn = 0;
                 foreach (var line in view.TextViewLines)
                 {
                     if (!line.IsLastTextViewLineForSnapshotLine || !targets.TryGetValue(line.Start.GetContainingLine().LineNumber + 1, out var target)) continue;
-                    double sourceRight = CaptionExtentTagger.SourceRight(line);
-                    double controlsRight = LiveEditFeature.GetLineControlsRight(view, line, sourceRight);
+                    double controlsRight = LiveEditFeature.GetLineControlsRight(view, line, line.TextRight);
                     var foreground = view.FormattedLineSource.DefaultTextProperties.ForegroundBrush;
                     if (buttonStyle == null || buttonForeground != foreground) { buttonForeground = foreground; buttonStyle = CaptionButtonStyle(foreground); }
                     FrameworkElement caption;
@@ -223,9 +216,8 @@ namespace Pomp.VisualStudio.Editor
                     button.Content = Korean ? "AI 설명" : "AI summary";
                     button.ToolTip = status.Length > 0 ? status : target.Name;
                     button.IsEnabled = inference == null && PompServices.Current != null;
-                    var width = CaptionPlacement.Place(caption, sourceRight, controlsRight, view.ViewportRight, wraps, line.TextTop, line.TextHeight, out bool clipped);
+                    CaptionPlacement.Place(caption, controlsRight, view.ViewportRight, line.TextTop, line.TextHeight, out bool clipped);
                     if (clipped) clippedRows.Add(target.Line);
-                    if (width > 0) extents.Reserve(line.End, width);
                     if (caption.MaxWidth > 0)
                     {
                         layer.AddAdornment(AdornmentPositioningBehavior.TextRelative, new SnapshotSpan(line.End, 0), target, caption, null);
@@ -233,14 +225,6 @@ namespace Pomp.VisualStudio.Editor
                     }
                 }
                 redraws.Note(view, started, targets.Count, drawn);
-            }
-            private bool PanEditor(CaptionStrip strip, int delta)
-            {
-                double left = Canvas.GetLeft(strip), right = left + strip.ActualWidth;
-                if (extents.Wraps || (left >= view.ViewportLeft && right <= view.ViewportRight)) return false;
-                double offset = view.ViewportLeft - Math.Min(48, view.ViewportWidth * .8) * delta / 120.0;
-                view.ViewportLeft = Math.Max(0, offset);
-                return true;
             }
 
             internal UIElement? WrappedQuickInfo(SnapshotPoint point)
@@ -261,7 +245,7 @@ namespace Pomp.VisualStudio.Editor
             }
             private Button CreateRequestButton(CaptionQuickInfoContent? reader = null)
             {
-                var button = new Button { FontSize = 10, Opacity = .95, VerticalAlignment = VerticalAlignment.Center };
+                var button = new Button { FontSize = 10, Opacity = .95, VerticalAlignment = VerticalAlignment.Center, Focusable = false, IsTabStop = false };
                 button.Click += (_, __) => Describe((EditorCaptionTarget)button.Tag, reader);
                 return button;
             }
@@ -300,8 +284,8 @@ namespace Pomp.VisualStudio.Editor
                         var landed = targetSnapshot == current ? targets.Values.FirstOrDefault(candidate => candidate.Start == start) : null;
                         if (!string.IsNullOrWhiteSpace(text) && services.IsSelectedEditorSession(assistant, sessionId) && landed != null && snapshot.GetLineFromLineNumber(target.Line - 1).GetText() == current.GetLineFromLineNumber(landed.Line - 1).GetText())
                         {
-                            if (summaries.Count >= 50) { summaries.Clear(); extents.Clear(); }
-                            var strip = new CaptionStrip(CreateRequestButton(), text!, PanEditor);
+                            if (summaries.Count >= 50) summaries.Clear();
+                            var strip = new CaptionStrip(CreateRequestButton(), text!);
                             summaries[start] = strip;
                             if (reader != null) reader.Content = strip.Reader();
                         }
@@ -344,6 +328,7 @@ namespace Pomp.VisualStudio.Editor
                 style.Setters.Add(new Setter(FrameworkElement.CursorProperty, Cursors.Hand));
                 // A click must not take the keyboard from the editor, so there is no focus to show either.
                 style.Setters.Add(new Setter(UIElement.FocusableProperty, false));
+                style.Setters.Add(new Setter(Control.IsTabStopProperty, false));
                 // The status ("requesting summary", an error) is the tooltip of the disabled button while a summary is on its way.
                 style.Setters.Add(new Setter(ToolTipService.ShowOnDisabledProperty, true));
                 style.Setters.Add(new Setter(FrameworkElement.FocusVisualStyleProperty, null));

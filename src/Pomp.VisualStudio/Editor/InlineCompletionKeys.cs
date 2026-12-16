@@ -50,9 +50,9 @@ namespace Pomp.VisualStudio.Editor
                 if (InlineEditorFeature.HandleEditorCommand(view, command)) return VSConstants.S_OK;
                 if (command == VSConstants.VSStd2KCmdID.CANCEL && LiveEditFeature.CloseComparison(view)) return VSConstants.S_OK;
                 // Some language services move the caret again (e.g. automatic brace completion) after
-                // the buffer's Changed event. Start the debounce at the final insertion point in that case.
-                var before = command == VSConstants.VSStd2KCmdID.TYPECHAR || command == VSConstants.VSStd2KCmdID.RETURN ||
-                    command == VSConstants.VSStd2KCmdID.BACKSPACE || command == VSConstants.VSStd2KCmdID.DELETE ? view.TextSnapshot : null;
+                // the buffer's Changed event. Start the debounce at the final insertion point for typing only.
+                var before = command == VSConstants.VSStd2KCmdID.TYPECHAR || command == VSConstants.VSStd2KCmdID.RETURN
+                    ? view.TextSnapshot : null;
                 var result = Next?.Exec(ref pguidCmdGroup, nCmdID, nCmdexecopt, pvaIn, pvaOut) ?? (int)Constants.OLECMDERR_E_NOTSUPPORTED;
                 if (before != null && !view.IsClosed && before != view.TextSnapshot && ErrorHandler.Succeeded(result)) InlineEditorFeature.AfterTyping(view);
                 return result;

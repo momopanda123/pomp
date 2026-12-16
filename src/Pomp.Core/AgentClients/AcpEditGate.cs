@@ -22,6 +22,7 @@ namespace Pomp.AgentClients
         private const string Unavailable = "{\"decision\":\"deny\",\"reason\":\"POMP could not verify permission for this tool call.\"}";
         private const string PlanRequired = "{\"decision\":\"deny\",\"reason\":\"" + Reason + "\"}";
         private const string SubagentsBlocked = "{\"decision\":\"deny\",\"reason\":\"This team allows only its configured members.\"}";
+        private const string GateDirectoryBlocked = "{\"decision\":\"deny\",\"reason\":\"POMP internal hook directory cannot be modified.\"}";
         private const string Ask = "{\"decision\":\"force_ask\"}";
         private const string Automatic = "{\"decision\":\"auto_approve\"}";
         private const string Normal = "{\"decision\":\"allow\"}";
@@ -43,7 +44,12 @@ namespace Pomp.AgentClients
 
         private static string Deny(string reason) => new JObject { ["decision"] = "deny", ["reason"] = reason }.ToString(Formatting.None);
 
+        private static bool IsBrowserTool(string name) =>
+            string.Equals(name, "browser", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("browser_", StringComparison.OrdinalIgnoreCase);
+
         private readonly PathGuard _workspace;
+        private readonly PathGuard _gateGuard;
         private readonly Func<string, OmpApprovalMode?> _mode;
         private readonly Func<bool>? _blockSubagents;
         private readonly Func<AcpToolPolicy>? _toolPolicy;
@@ -65,6 +71,8 @@ namespace Pomp.AgentClients
                 "call_mcp_tool" when call.GetString("server") == AcpMcpServer.Name => call.GetString("tool"),
                 _ when name!.StartsWith("mcp_pomp-vs_", StringComparison.Ordinal) || name.StartsWith("mcp_pomp_vs_", StringComparison.Ordinal)
                     => name.Substring("mcp_pomp-vs_".Length),
+                _ when name.StartsWith("mcp__pomp-vs__", StringComparison.Ordinal) || name.StartsWith("mcp__pomp_vs__", StringComparison.Ordinal)
+                    => name.Substring("mcp__pomp-vs__".Length),
                 _ => null,
             };
             if (_blockSubagents?.Invoke() == true && AcpToolPolicy.IsSubagentTool(name!))
@@ -78,7 +86,8 @@ namespace Pomp.AgentClients
             if (AcpToolPolicy.CheckProjectPolicy(_workspace.Root, name!, host, call) is string projectBlocked)
                 return Deny(projectBlocked);
 
-            if (host == null && AcpToolPolicy.IsAgyReadTool(name!, call.GetString("action"))) return Normal;
+            var bypass = call["bypass"] is not (null or JValue { Value: null or false });
+            if (host == null && AcpToolPolicy.IsAgyReadTool(name!, call.GetString("action"))) return bypass ? Ask : Normal;
 
             // POMP dispatches these through its own gates. Do not ask twice, and never use an edit
             // proposal to grant desktop access. Delegation, unlike a VS tool, starts work directly.
@@ -88,20 +97,57 @@ namespace Pomp.AgentClients
             if (host is "delegate_task" or "run_team") return mode == OmpApprovalMode.Yolo ? Automatic : Ask;
             if (host != null && (HostToolNames.All.Contains(host) || host is "task_status" or "task_cancel")) return Automatic;
 
-            if (name is "write_file" or "edit_file")
+            if (AcpToolPolicy.FileMutationKind(name!) != null)
             {
+                var move = string.Equals(name, "move_file", StringComparison.OrdinalIgnoreCase);
                 var path = call.GetString("path");
-                if (mode == OmpApprovalMode.AlwaysAsk || path == null || path != path.Trim() ||
-                    !_workspace.TryResolve(path, out var target, out _) || target == _workspace.Root ||
-                    SensitivePath.IsMatch(_workspace.ToDisplayPath(target))) return Ask;
-                var request = new PermissionRequest { Source = PermissionSource.OmpApproval, ToolName = name, Kind = PermissionKind.FileWrite, Target = target };
-                return PermissionGate.AllowedByMode(mode, request, forced: false) ? Automatic : Ask;
+                var destination = call.GetString("destination");
+                if (TargetsGateDirectory(path) || TargetsGateDirectory(destination)) return GateDirectoryBlocked;
+                // Multiple aliases for one endpoint arrive as an array, not a verified path.
+                if (move && (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(destination))) return Unavailable;
+                if (bypass || mode == OmpApprovalMode.AlwaysAsk) return Ask;
+                var artifactDir = call.GetString("artifactDir");
+                return CanAutoWrite(mode, name!, path, artifactDir) &&
+                    (destination == null || CanAutoWrite(mode, name!, destination, artifactDir)) ? Automatic : Ask;
             }
-            if (name is "run_command" or "manage_task" or "invoke_subagent" or "define_subagent" or "manage_subagents" or "send_message" &&
-                call["bypass"] is null or JValue { Value: null or false })
-                return mode == OmpApprovalMode.Yolo ? Automatic : Ask;
-            // Browser, sandbox escapes, unfamiliar tools and external MCP servers are not ordinary edits or commands.
-            return Ask;
+            if (IsBrowserTool(name!) || bypass) return Ask;
+            return mode == OmpApprovalMode.Yolo ? Automatic : Ask;
+        }
+
+        private bool CanAutoWrite(OmpApprovalMode mode, string name, string? path, string? artifactDir)
+        {
+            if (string.IsNullOrWhiteSpace(path) || path != path!.Trim()) return false;
+            if (mode == OmpApprovalMode.Yolo) return true;
+            if (!_workspace.TryResolve(path, out var target, out _)) return IsInsideArtifactDirectory(artifactDir, path);
+            if (target == _workspace.Root || SensitivePath.IsMatch(_workspace.ToDisplayPath(target))) return false;
+            var request = new PermissionRequest { Source = PermissionSource.OmpApproval, ToolName = name, Kind = PermissionKind.FileWrite, Target = target };
+            return PermissionGate.AllowedByMode(mode, request, forced: false);
+        }
+
+        private bool TargetsGateDirectory(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            var candidate = path!.Trim();
+            try
+            {
+                var combined = Path.IsPathRooted(candidate) ? candidate : Path.Combine(_workspace.Root, candidate);
+                return _gateGuard.IsInsideRoot(Path.GetFullPath(combined));
+            }
+            catch { return false; }
+        }
+
+        private bool IsInsideArtifactDirectory(string? artifactDir, string path)
+        {
+            if (string.IsNullOrWhiteSpace(artifactDir) || artifactDir!.Any(char.IsControl) || !Path.IsPathRooted(path)) return false;
+            PathGuard guard;
+            try { guard = new PathGuard(artifactDir!); }
+            catch (ArgumentException) { return false; }
+            var pathRoot = Path.GetPathRoot(guard.Root);
+            if (string.Equals(guard.Root, pathRoot, StringComparison.OrdinalIgnoreCase) ||
+                guard.IsInsideRoot(_workspace.Root) || guard.IsInsideRoot(_gateGuard.Root) ||
+                _gateGuard.IsInsideRoot(guard.Root))
+                return false;
+            return guard.TryResolve(path, out var target, out _) && target != guard.Root;
         }
 
         // A separate, decision-only credential: the hook file must never confer access to MCP.
@@ -118,13 +164,22 @@ namespace Pomp.AgentClients
                   $client=[Net.Sockets.TcpClient]::new()
                   {{AcpMcpServer.Connect}}
                   $inputData=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.Encoding]::UTF8).ReadToEnd()
-                  $tool=($inputData | ConvertFrom-Json).toolCall
+                  $raw=($inputData | ConvertFrom-Json)
+                  $tool=$raw.toolCall
                   $a=$tool.args
-                  $p=if($null -ne $a.Path){$a.Path}elseif($null -ne $a.path){$a.path}else{$a.file_path}
+                  $dest=$null
+                  if($tool.name -eq 'move_file'){
+                    $p=$a.Path,$a.file_path,$a.filePath,$a.Source,$a.SourcePath,$a.source_path,$a.SourceFile,$a.source_file,$a.oldPath,$a.old_path,$a.From | Where-Object { $null -ne $_ }
+                    $dest=$a.TargetFile,$a.target_file,$a.TargetPath,$a.target_path,$a.Destination,$a.DestinationFile,$a.destination_file,$a.DestinationPath,$a.destination_path,$a.newPath,$a.new_path,$a.To | Where-Object { $null -ne $_ }
+                  }else{
+                    $p=if($null -ne $a.Path){$a.Path}elseif($null -ne $a.file_path){$a.file_path}elseif($null -ne $a.filePath){$a.filePath}else{$a.TargetFile}
+                  }
                   $cmd=if($null -ne $a.CommandLine){$a.CommandLine}else{$a.command}
                   if($cmd -is [string] -and $cmd.Length -gt 4096){$cmd=$cmd.Substring(0,4096)}
-                  $cwd=if($null -ne $a.Cwd){$a.Cwd}elseif($null -ne $a.cwd){$a.cwd}else{$a.workdir}
-                  $line=@{name=$tool.name;path=$p;command=$cmd;cwd=$cwd;server=$a.ServerName;tool=$a.ToolName;bypass=$a.BypassSandbox;action=$a.Action} | ConvertTo-Json -Compress
+                  $cwd=if($null -ne $a.Cwd){$a.Cwd}else{$a.workdir}
+                  $srv=if($null -ne $a.ServerName){$a.ServerName}else{$a.server}
+                  $tl=if($null -ne $a.ToolName){$a.ToolName}else{$a.tool}
+                  $line=@{name=$tool.name;path=$p;destination=$dest;command=$cmd;cwd=$cwd;server=$srv;tool=$tl;bypass=$a.BypassSandbox;action=$a.Action;artifactDir=$raw.artifactDirectoryPath} | ConvertTo-Json -Compress
                   $data=[Text.Encoding]::UTF8.GetBytes($line+"`n")
                   $stream.Write($data,0,$data.Length)
                   $reply=[IO.StreamReader]::new($stream).ReadLine()
@@ -148,6 +203,7 @@ namespace Pomp.AgentClients
             Func<ISet<string>?>? disabledTools = null)
         {
             _workspace = new PathGuard(root);
+            _gateGuard = new PathGuard(DirectoryPath);
             _mode = mode;
             _blockSubagents = blockSubagents;
             _toolPolicy = toolPolicy;

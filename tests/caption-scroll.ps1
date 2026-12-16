@@ -1,31 +1,24 @@
-# Windows PowerShell: powershell -STA -File tests/caption-scroll.ps1 [-Interactive] [-Packages <NuGet cache>]
-# Offscreen WPF layout. The document scrolls by the production VS formatter tag width, not a
-# guessed amount of trailing whitespace. This does not launch or automate an installed IDE.
-param([switch]$Interactive, [string]$Packages)
+# Windows PowerShell: powershell -STA -File tests/caption-scroll.ps1 [-Interactive]
+# Offscreen WPF: only the clipped caption scrolls. The editor row gets no additional width.
+param([switch]$Interactive)
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml
 $refs = @('PresentationFramework','PresentationCore','WindowsBase','System.Xaml')
-if (!$Packages) {
-    $Packages = @(("$PSScriptRoot/../.agents/nuget"), $env:NUGET_PACKAGES, ("$env:USERPROFILE/.nuget/packages")) |
-        Where-Object { $_ -and (Test-Path "$_/microsoft.visualstudio.text.ui/15.8.525") } | Select-Object -First 1
-}
-if (!$Packages) { throw 'Restore the VS2017 project first or pass -Packages <restored NuGet cache>.' }
-foreach ($name in 'Microsoft.VisualStudio.CoreUtility','Microsoft.VisualStudio.Text.Data','Microsoft.VisualStudio.Text.Logic','Microsoft.VisualStudio.Text.UI') {
-    $path = (Resolve-Path "$Packages/$($name.ToLowerInvariant())/15.8.525/lib/net46/$name.dll").Path
-    $null = [Reflection.Assembly]::LoadFrom($path)
-    $refs += $path
-}
+Add-Type -AssemblyName $refs
 $source = Get-Content -Raw -Encoding UTF8 (Join-Path $PSScriptRoot '../src/Pomp.VisualStudio/Editor/CaptionStrip.cs')
 Add-Type -ReferencedAssemblies $refs -TypeDefinition ($source + @'
 public static class CaptionSmoke {
     public static ScrollViewer Create(string text) {
-        return new Pomp.VisualStudio.Editor.CaptionStrip(new Button { Content = "AI summary", Focusable = false }, text,
-            delegate { throw new InvalidOperationException("Test must drive the document, not caption wheel panning."); });
+        return new Pomp.VisualStudio.Editor.CaptionStrip(new Button { Content = "AI summary", Focusable = false, IsTabStop = false }, text);
     }
-    public static SpaceNegotiatingAdornmentTag Place(FrameworkElement strip, double sourceRight, double controlsRight,
-        double viewportRight, bool wrap, double height, out bool clipped) {
-        var width = Pomp.VisualStudio.Editor.CaptionPlacement.Place(strip, sourceRight, controlsRight, viewportRight, wrap, 0, height, out clipped);
-        return width > 0 ? Pomp.VisualStudio.Editor.CaptionPlacement.CreateSlot(width) : null;
+    public static bool Place(FrameworkElement strip, double controlsRight, double viewportRight, double height) {
+        bool clipped;
+        Pomp.VisualStudio.Editor.CaptionPlacement.Place(strip, controlsRight, viewportRight, 0, height, out clipped);
+        return clipped;
+    }
+    public static bool Wheel(ScrollViewer strip, int delta) {
+        var args = new MouseWheelEventArgs(Mouse.PrimaryDevice, Environment.TickCount, delta) { RoutedEvent = UIElement.MouseWheelEvent };
+        strip.RaiseEvent(args);
+        return args.Handled;
     }
     public static ScrollViewer Reader(ScrollViewer strip) { return ((Pomp.VisualStudio.Editor.CaptionStrip)strip).Reader(); }
 }
@@ -36,8 +29,8 @@ public static class CaptionSmoke {
     <StackPanel Name="Rows">
       <TextBlock Height="22" Text="// another line" />
       <Canvas Name="Row" Height="22">
-        <TextBlock Name="Code" FontFamily="Consolas" Text="void LongestDeclaration(int first_argument, int second_argument, int final_argument);" />
-        <Button Name="Live" Height="18" Content="+" />
+        <TextBox Name="Code" FontFamily="Consolas" Text="void F()" BorderThickness="0" />
+        <Button Name="Live" Height="18" Width="18" Content="+" />
       </Canvas>
     </StackPanel>
   </ScrollViewer>
@@ -46,6 +39,7 @@ public static class CaptionSmoke {
 $root = [Windows.Markup.XamlReader]::Load([Xml.XmlNodeReader]::new($layout))
 $doc = $root.FindName('Document'); $rows = $root.FindName('Rows'); $row = $root.FindName('Row')
 $code = $root.FindName('Code'); $live = $root.FindName('Live')
+$code.Select(5,1)
 $before = $code.Text; $n = $rows.Children.Count; $h = $row.Height
 $text = ('A long explanation of the declaration. ' * 16) + 'END-501.'
 $strip = [CaptionSmoke]::Create($text); $null = $row.Children.Add($strip)
@@ -56,54 +50,44 @@ function Layout {
     $root.Dispatcher.Invoke([Action]{}, [Windows.Threading.DispatcherPriority]::ApplicationIdle)
     $root.UpdateLayout()
 }
-function Position([bool]$wrap) {
+function Position([double]$zoom) {
+    $rows.LayoutTransform = [Windows.Media.ScaleTransform]::new($zoom,$zoom)
     Layout
-    $sourceRight = $code.ActualWidth
-    [Windows.Controls.Canvas]::SetLeft($live, $sourceRight + 12)
+    [Windows.Controls.Canvas]::SetLeft($live, $code.ActualWidth + 12)
     $controlsRight = [Windows.Controls.Canvas]::GetLeft($live) + $live.ActualWidth
-    $clipped = $false
-    $slot = [CaptionSmoke]::Place($strip,$sourceRight,$controlsRight,$doc.HorizontalOffset + $doc.ViewportWidth,$wrap,$h,[ref]$clipped)
-    if ($wrap) {
-        if ($null -ne $slot -or !$clipped) { throw 'A wrapped declaration must not reserve formatter width.' }
-    } else {
-        if (!$slot -or $slot.TextHeight -ne 0 -or $slot.TopSpace -ne 0 -or $slot.BottomSpace -ne 0 -or $slot.Baseline -ne 0 -or
-            $slot.Affinity -ne 'Predecessor') { throw 'Expected a width-only slot attached to the preceding declaration at EOL/EOF.' }
-        # Equivalent to one formatted line in the document: source glyphs + formatter reservation.
-        $row.Width = $sourceRight + $slot.Width
-        if ([Windows.Controls.Canvas]::GetLeft($strip) -le $controlsRight) { throw 'Live mark overlaps caption.' }
-    }
+    $right = ($doc.HorizontalOffset + $doc.ViewportWidth) / $zoom
+    if (![CaptionSmoke]::Place($strip,$controlsRight,$right,$h)) { throw 'Expected a clipped long caption.' }
     Layout
+    $left = [Windows.Controls.Canvas]::GetLeft($strip)
+    if ($left -le $controlsRight -or $strip.MaxWidth -ne [Math]::Max(0.0,$right - $left)) { throw 'Caption overlaps the Live mark or exceeds the viewport.' }
 }
 foreach ($zoom in 1,1.5) {
-    $rows.LayoutTransform = [Windows.Media.ScaleTransform]::new($zoom,$zoom)
     foreach ($width in 450,220) {
-        $root.Width = $width; $doc.ScrollToLeftEnd(); Layout
-        Position $false
-        if ([Windows.Controls.Canvas]::GetLeft($strip) * $zoom -lt $doc.ViewportWidth) { throw 'Fixture did not start with the caption outside the viewport.' }
-        $doc.ScrollToRightEnd(); Layout
-        $origin = $doc.HorizontalOffset
-        # Relayout at the maximum, as VS does when the editor thumb moves. The slot must not chase the thumb.
-        Position $false
+        $root.Width = $width; Position $zoom
+        $strip.ScrollToLeftEnd(); Layout
+        if ($strip.Focusable -or $strip.IsTabStop -or $strip.ScrollableWidth -le 0) { throw 'The clipped caption must pan without taking focus.' }
+        if (![CaptionSmoke]::Wheel($strip,-120)) { throw 'Caption did not consume the wheel.' }
+        Layout
+        if ($strip.HorizontalOffset -le 0) { throw 'Wheel did not scroll the caption.' }
+        $strip.ScrollToRightEnd(); Layout
         $last = $sentence.ContentEnd.GetCharacterRect([Windows.Documents.LogicalDirection]::Backward)
-        $tail = $sentence.TranslatePoint([Windows.Point]::new($last.Right,0), $doc).X
-        if ($origin -le 0 -or [Math]::Abs($doc.ScrollableWidth - $origin) -gt 1 -or $tail -le 0 -or $tail -gt $doc.ViewportWidth + 1 -or $strip.HorizontalOffset -ne 0) {
-            throw "Parent scrollbar failed to reveal final character: tail=$tail, viewport=$($doc.ViewportWidth), offset=$origin, maximum=$($doc.ScrollableWidth)."
-        }
-        if ($rows.Children.Count -ne $n -or $row.ActualHeight -ne $h -or $code.Text -cne $before) { throw 'Source, row count or height changed.' }
+        $tail = $sentence.TranslatePoint([Windows.Point]::new($last.Right,0), $strip).X
+        if ($tail -le 0 -or $tail -gt $strip.ViewportWidth + 1) { throw 'Local pan did not reveal the last character.' }
+        if ($doc.HorizontalOffset -ne 0 -or $doc.ScrollableWidth -gt 0 -or $rows.Children.Count -ne $n -or $row.ActualHeight -ne $h -or
+            $code.Text -cne $before -or $code.SelectionStart -ne 5 -or $code.SelectedText -cne 'F') { throw 'Caption changed document geometry, source or selection.' }
     }
 }
-$doc.ScrollToLeftEnd(); Layout; Position $true
-if ($strip.MaxWidth -ne 0) { throw 'Expected zero trailing space for the wrapped caption.' }
+$root.Width = 70; Position 1
+if ($strip.MaxWidth -ne 0) { throw 'Offscreen caption must not reserve space.' }
 $reader = [CaptionSmoke]::Reader($strip)
 $reader.Width = 160; $reader.Height = 60
 $reader.Measure([Windows.Size]::new(160,60)); $reader.Arrange([Windows.Rect]::new(0,0,160,60)); $reader.UpdateLayout()
 $reader.ScrollToBottom(); $reader.UpdateLayout(); $root.Dispatcher.Invoke([Action]{}, [Windows.Threading.DispatcherPriority]::ApplicationIdle)
 if ($reader.Content.Text -cne $text -or $reader.Content.TextWrapping -ne 'Wrap' -or $reader.ScrollableHeight -le 0 -or
     $reader.VerticalOffset -ne $reader.ScrollableHeight) { throw 'Wrapped reader cannot reach the complete sentence.' }
-'PASS: editor-coordinate tag width, document-scroll tail, live adjacency, resize, zoom, stable rows and wrapped reader.'
+'PASS: overlay wheel pan and tail, stable document extent and selection, Live adjacency, resize, zoom and full reader.'
 if ($Interactive) {
-    $rows.LayoutTransform = [Windows.Media.ScaleTransform]::Identity; $root.Width = 450
-    Position $false
-    $window = [Windows.Window]::new(); $window.Title = 'Drag the document scrollbar to END-501.'; $window.Content = $root
+    $root.Width = 450; Position 1; $strip.ScrollToLeftEnd()
+    $window = [Windows.Window]::new(); $window.Title = 'Wheel over the caption or click to read END-501.'; $window.Content = $root
     $window.SizeToContent = 'WidthAndHeight'; $null = $window.ShowDialog()
 }

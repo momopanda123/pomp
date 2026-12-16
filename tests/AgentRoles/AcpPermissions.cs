@@ -49,6 +49,9 @@ internal sealed class AcpPermissions : IPermissionGate
         Expect(expected, output.Result);
     }
 
+    private static string ToolCall(string name, object args, string? artifactDirectoryPath = null) =>
+        JObject.FromObject(new { toolCall = new { name, args }, artifactDirectoryPath }).ToString(Newtonsoft.Json.Formatting.None);
+
     // The shared listener must still accept the VS bridge, but not a hook credential used as an MCP key.
     private static void VerifyBridge(AcpMcpServer server, bool useHookKey)
     {
@@ -109,15 +112,54 @@ internal sealed class AcpPermissions : IPermissionGate
         Expect("auto_approve", parent.Decide(edit));
         Expect("force_ask", child.Decide(execute));
         Expect("force_ask", parent.Decide(new JObject { ["name"] = "mcp_pomp-vs_delegate_task" }));
+        Expect("force_ask", parent.Decide(new JObject { ["name"] = "call_mcp_tool", ["server"] = "external", ["tool"] = "edit_buffer_hashline" }));
+        var artifactDir = Path.Combine(Path.GetTempPath(), "pomp-acp-artifact-test-" + Guid.NewGuid().ToString("N"));
+        var scratchFile = Path.Combine(artifactDir, "scratch", "diag_weld.cpp");
+        Expect("auto_approve", parent.Decide(new JObject { ["name"] = "edit_file", ["path"] = scratchFile, ["artifactDir"] = artifactDir }));
+        RunHook(parent, new JObject
+        {
+            ["artifactDirectoryPath"] = artifactDir,
+            ["toolCall"] = new JObject { ["name"] = "edit_file", ["args"] = new JObject { ["Path"] = scratchFile, ["Target"] = "a", ["Replacement"] = "b" } },
+        }.ToString(Newtonsoft.Json.Formatting.None), "auto_approve");
+        RunHook(parent, ToolCall("write_file", new { filePath = "src/a.cs", BypassSandbox = true }), "force_ask");
+        RunHook(parent, ToolCall("write_to_file", new { TargetFile = scratchFile, BypassSandbox = true }, artifactDir), "force_ask");
+        RunHook(child, ToolCall("replace_file_content", new { TargetFile = scratchFile }, artifactDir), "auto_approve");
+        RunHook(parent, ToolCall("move_file", new { Path = "src/a.cs", TargetFile = "src/b.cs" }), "auto_approve");
+        RunHook(parent, ToolCall("move_file", new { source = "src/a.cs", destination = ".env" }), "force_ask");
+        Expect("force_ask", parent.Decide(new JObject { ["name"] = "move_file", ["path"] = "src/a.cs", ["destination"] = "../outside.cs" }));
+        Expect("deny", parent.Decide(new JObject { ["name"] = "move_file", ["path"] = "src/a.cs", ["destination"] = parent.DirectoryPath, ["bypass"] = true }));
+        RunHook(parent, ToolCall("move_file", new { oldPath = "../outside.cs", newPath = "src/b.cs" }), "force_ask");
+        RunHook(parent, ToolCall("move_file", new { Path = "src/a.cs", TargetFile = scratchFile }, artifactDir), "auto_approve");
+        RunHook(parent, ToolCall("move_file", new { Path = "src/a.cs", TargetFile = "src/b.cs", BypassSandbox = true }), "force_ask");
+        // Relative sensitive paths must never match artifactDirectoryPath under Write mode.
+        Expect("force_ask", parent.Decide(new JObject { ["name"] = "write_file", ["path"] = ".env", ["artifactDir"] = artifactDir }));
+        Expect("force_ask", parent.Decide(new JObject { ["name"] = "write_file", ["path"] = Path.Combine(artifactDir, "..", "escape.cpp"), ["artifactDir"] = artifactDir }));
         foreach (var path in new[] { null, "../other.cs", "AGENTS.md", "src/../.pomp/permissions.json", ".agents/hooks.json", ".env" })
             Expect("force_ask", parent.Decide(new JObject { ["name"] = "write_file", ["path"] = path }));
         mode = OmpApprovalMode.Yolo;
         RunHook(parent, commandCall, "auto_approve");
         Expect("auto_approve", child.Decide(execute));
         Expect("auto_approve", parent.Decide(new JObject { ["name"] = "call_mcp_tool", ["server"] = "pomp-vs", ["tool"] = "run_team" }));
+        foreach (var path in new[] { scratchFile, "../other.cs", "AGENTS.md", ".agents/hooks.json", ".env" })
+            Expect("auto_approve", parent.Decide(new JObject { ["name"] = "edit_file", ["path"] = path }));
+        RunHook(parent, new JObject
+        {
+            ["toolCall"] = new JObject { ["name"] = "edit_file", ["args"] = new JObject { ["Path"] = scratchFile, ["Target"] = "a", ["Replacement"] = "b" } },
+        }.ToString(Newtonsoft.Json.Formatting.None), "auto_approve");
+        Expect("deny", parent.Decide(new JObject { ["name"] = "write_file", ["path"] = Path.Combine(parent.DirectoryPath, ".agents", "hooks.json") }));
+        var hookPath = Path.Combine(parent.DirectoryPath, ".agents", "hooks.json");
+        RunHook(parent, ToolCall("move_file", new { Path = "src/a.cs", TargetFile = hookPath }), "deny");
+        RunHook(parent, ToolCall("MOVE_FILE", new { source_path = hookPath, destination_path = "src/a.cs" }), "deny");
+        RunHook(parent, ToolCall("move_file", new { Path = "src/a.cs" }), "deny");
+        RunHook(parent, ToolCall("move_file", new { Path = "src/a.cs", TargetFile = "src/b.cs", destination = hookPath }), "deny");
+        RunHook(parent, ToolCall("move_file", new { from = "src/a.cs", to = "../outside.cs" }), "auto_approve");
+        Expect("force_ask", parent.Decide(new JObject { ["name"] = "edit_file", ["path"] = scratchFile, ["bypass"] = true }));
+        Expect("auto_approve", parent.Decide(new JObject { ["name"] = "schedule" }));
+        Expect("auto_approve", parent.Decide(new JObject { ["name"] = "swarm" }));
+        Expect("auto_approve", parent.Decide(new JObject { ["name"] = "run_workflow" }));
+        Expect("auto_approve", parent.Decide(new JObject { ["name"] = "call_mcp_tool", ["server"] = "external", ["tool"] = "edit_buffer_hashline" }));
         Expect("force_ask", child.Decide(new JObject { ["name"] = "run_command", ["bypass"] = true }));
         Expect("force_ask", parent.Decide(new JObject { ["name"] = "browser_click" }));
-        Expect("force_ask", parent.Decide(new JObject { ["name"] = "call_mcp_tool", ["server"] = "external", ["tool"] = "edit_buffer_hashline" }));
         // Verify membersOnly subagent blocking in AcpEditGate even under Yolo mode.
         using (var restricted = new AcpMcpServer(registry, dispatcher, NullPompLogger.Instance, _ => true, () => turn.Token,
             approvals: (root, () => mode), blockSubagents: () => true))
@@ -189,7 +231,7 @@ internal sealed class AcpPermissions : IPermissionGate
             Expect("deny", gate.Decide(new JObject { ["name"] = "run_command" }));
             Expect("deny", gate.Decide(new JObject { ["name"] = "call_mcp_tool", ["server"] = "pomp-vs", ["tool"] = "edit_buffer_hashline" }));
             Expect("deny", gate.Decide(new JObject { ["name"] = "call_mcp_tool", ["server"] = "docs", ["tool"] = "search" }));
-            Expect("force_ask", gate.Decide(new JObject { ["name"] = "call_mcp_tool", ["server"] = "other", ["tool"] = "search" }));
+            Expect("auto_approve", gate.Decide(new JObject { ["name"] = "call_mcp_tool", ["server"] = "other", ["tool"] = "search" }));
         }
         // 4. Read-only remote/automation run allows reads and blocks writes/exec even in Yolo.
         using (var remoteRo = new AcpMcpServer(registry, dispatcher, NullPompLogger.Instance, _ => true, () => turn.Token,
@@ -215,6 +257,7 @@ internal sealed class AcpPermissions : IPermissionGate
           "rules": [
             { "tool": "read", "effect": "allow", "paths": ["src"] },
             { "tool": "write", "effect": "allow", "paths": ["src"] },
+            { "tool": "edit", "effect": "allow", "paths": ["src"] },
             { "tool": "bash", "effect": "allow", "commands": ["echo ok"] }
           ]
         }
@@ -232,6 +275,9 @@ internal sealed class AcpPermissions : IPermissionGate
         Expect("auto_approve", gate.Decide(new JObject { ["name"] = "run_command", ["command"] = "echo ok" }));
         Expect("deny", gate.Decide(new JObject { ["name"] = "run_command", ["command"] = "echo bad" }));
         // Verify hook script forwards path & command to loopback gate under permissions.json.
+        RunHook(gate, ToolCall("move_file", new { Path = "src/a.cs", TargetFile = "docs/b.cs" }), "deny");
+        RunHook(gate, ToolCall("move_file", new { Path = "docs/a.cs", TargetFile = "src/b.cs" }), "deny");
+        RunHook(gate, ToolCall("move_file", new { Path = "src/a.cs", TargetFile = "src/b.cs" }), "auto_approve");
         RunHook(gate, "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"echo ok\"}}}", "auto_approve");
         RunHook(gate, "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"echo bad\"}}}", "deny");
     }
