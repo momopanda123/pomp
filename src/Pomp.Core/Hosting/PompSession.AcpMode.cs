@@ -124,20 +124,33 @@ namespace Pomp.Hosting
         private void ObserveAcpTokens(AcpClient client, long? reported, long estimated = 0)
         {
             AcpRun? run;
-            bool limited;
+            bool limited = false;
+            bool modeActive = false;
+            long delta = 0;
             lock (_stateLock)
             {
                 run = _acpRun;
-                if (_acpClient != client || run == null || run.Mode.Mode == "normal") return;
+                if (_acpClient != client || run == null) return;
+                var prevTotal = Math.Max(run.Tokens ?? 0, run.Estimate);
                 if (reported != null) run.Tokens = reported;
                 else if (estimated > 0) run.Estimate += estimated;
                 else return;
-                limited = run.Mode.Mode == "persistent" && run.Mode.TokenLimit > 0 &&
-                    Math.Max(run.Tokens ?? 0, run.Estimate) >= run.Mode.TokenLimit;
-                if (limited && run.Tokens == null) run.Tokens = run.Estimate;
+                var nextTotal = Math.Max(run.Tokens ?? 0, run.Estimate);
+                delta = Math.Max(0, nextTotal - prevTotal);
+                modeActive = run.Mode.Mode != "normal";
+                if (modeActive)
+                {
+                    limited = run.Mode.Mode == "persistent" && run.Mode.TokenLimit > 0 && nextTotal >= run.Mode.TokenLimit;
+                    if (limited && run.Tokens == null) run.Tokens = run.Estimate;
+                }
+            }
+            if (delta > 0)
+            {
+                Interlocked.Add(ref _usageTokens, delta);
+                CheckAutomationBudget();
             }
             if (limited) LimitAcpRun(run, "limited");
-            else if (reported != null) AcpPhase(run, "running");
+            else if (modeActive && reported != null) AcpPhase(run, "running");
         }
 
         private async Task<HostToolResult> AcpClockAsync(AcpRun run, HostToolInvocation call, CancellationToken token)

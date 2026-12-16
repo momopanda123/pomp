@@ -164,7 +164,7 @@ namespace Pomp.Hosting
                 var partner = delivery.Target.Kind == RemoteTargetKind.Main ? RequireDefaultPartner(root) : new ConversationPartnerPayload { Kind = delivery.Target.Kind, Id = delivery.Target.Id };
                 ActiveSession.CheckConversationPartner(partner);
                 var (id, slot) = RemoteConversation(root, delivery.SessionId, partner);
-                var (target, created) = await OpenChildAsync(root, id, partner, null, linked.Token, slot, allowAcp: false).ConfigureAwait(false);
+                var (target, created) = await OpenChildAsync(root, id, partner, null, linked.Token, slot, allowAcp: true).ConfigureAwait(false);
                 if (created) opened = target;
                 var sessionId = target.ConversationId ?? throw new InvalidOperationException(PompLanguage.Pick("대화를 시작하지 못했어요.", "The conversation did not start."));
                 linked.Token.ThrowIfCancellationRequested();

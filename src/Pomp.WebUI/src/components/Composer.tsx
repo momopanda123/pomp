@@ -13,7 +13,6 @@ import { applyDictation, startDictationAnchor, type DictationAnchor } from '../d
 import { newId } from '../format';
 import type { ConversationPartner } from '../conversationProtocol';
 import { useT, type MessageKey, type Translate } from '../i18n';
-import type { AcpMode } from '../protocol';
 import { usableKnowledge } from '../knowledge';
 import { useKnowledge } from '../knowledgeState';
 import { promptRejection, type SendFailure, type SendResult } from '../limits';
@@ -279,11 +278,10 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   useEffect(() => { if (!targetOpen) setTargetQuery(''); }, [targetOpen]);
   const targetRef = useRef<HTMLDivElement>(null);
   const targetButton = useRef<HTMLButtonElement>(null);
-  // The permission-mode chip: omp's approval mode, chosen from a short list; "all automatic" asks first.
+  // The applied POMP setting is shared across models and conversations.
   const permissionMode: ApprovalMode = approvalMode ?? 'alwaysAsk';
   const [permissionOpen, setPermissionOpen] = useState(false);
-  const [permissionConfirm, setPermissionConfirm] = useState<false | 'yolo' | 'accept-edits' | 'auto'>(false);
-  const cliMode = acp && (!model || setup?.currentModel?.id === model.id) ? setup?.acpMode : undefined;
+  const [permissionConfirm, setPermissionConfirm] = useState(false);
   const [permissionPending, setPermissionPending] = useState<string | null>(null);
   const permissionPendingRef = useRef<string | null>(null);
   const [permissionError, setPermissionError] = useState<string | null>(null);
@@ -291,7 +289,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   const permissionButton = useRef<HTMLButtonElement>(null);
   const modes = useContext(ModeContext);
   const settingsLocked = !active || !connected || newSessionPending || !!modes?.pending;
-  const permissionDisabled = settingsLocked || permissionPending !== null || (acp && (busy || !cliMode || cliMode.options.length < 2));
+  const permissionDisabled = settingsLocked || permissionPending !== null;
   const canSetQuestions = !settingsLocked && !!workspaceKey && !!sessionId && typeof questionsEnabled === 'boolean';
   const questions = useHostCommand('chat/questions', 'chat/questionsResult', { root: workspaceKey, sessionId }, canSetQuestions, () => {});
   const [targetError, setTargetError] = useState<string | null>(null);
@@ -339,25 +337,6 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     permissionPendingRef.current = null; setPermissionPending(null); setPermissionError(null);
     setPermissionOpen(false); setPermissionConfirm(false);
   }, [connected, acp, sessionId, model?.id]);
-  useEffect(() => {
-    if (!acp || !permissionPending) return;
-    const reply = setupReplies.find(r => r.requestId === permissionPending);
-    if (!reply) return;
-    permissionPendingRef.current = null; setPermissionPending(null); setPermissionError(reply.error ?? null);
-  }, [acp, setupReplies, permissionPending]);
-  const chooseCliMode = (mode: AcpMode, confirmed = false): void => {
-    if (permissionDisabled || permissionPendingRef.current || !sessionId || !cliMode || !setup?.currentModel || !cliMode.options.includes(mode)) return;
-    if (cliMode.current === mode) { closePermission(); return; }
-    if ((mode === 'auto' || mode === 'accept-edits') && !confirmed) {
-      setPermissionOpen(false); setPermissionConfirm(mode); return;
-    }
-    closePermission();
-    const requestId = newId();
-    permissionPendingRef.current = requestId; setPermissionPending(requestId); setPermissionError(null);
-    if (!send('setup/command', { requestId, action: 'setAcpMode', sessionId, modelId: setup.currentModel.id, mode, confirmed })) {
-      permissionPendingRef.current = null; setPermissionPending(null); setPermissionError(t('error.hostUnavailable'));
-    }
-  };
   const setApprovalMode = (mode: ApprovalMode): void => {
     if (permissionDisabled || permissionPendingRef.current) return;
     const requestId = newId();
@@ -370,7 +349,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   const closePermissionPopups = (): void => { setPermissionOpen(false); setPermissionConfirm(false); };
   const choosePermission = (mode: ApprovalMode): void => {
     if (mode === permissionMode) { closePermission(); return; }
-    if (mode === 'yolo') { setPermissionOpen(false); setPermissionConfirm(mode); return; }
+    if (mode === 'yolo') { setPermissionOpen(false); setPermissionConfirm(true); return; }
     closePermission(); setApprovalMode(mode);
   };
   const [pickerRequest, setPickerRequest] = useState<{ kind: 'model' | 'thinking'; revision: number }>();
@@ -1322,23 +1301,19 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
             event.preventDefault(); event.stopPropagation(); closePermission();
           }
         }}>
-          <button ref={permissionButton} type="button" className={`chip permission-mode-chip${(acp ? cliMode && cliMode.current !== 'default' : permissionMode !== 'alwaysAsk') ? ' highlighted' : ''}`} data-testid="permission-mode-chip" data-mode={acp ? cliMode?.current : permissionMode}
-            disabled={permissionDisabled} title={t(acp ? 'setup.acp.permissions' : 'perm.mode')} aria-label={t('perm.mode')} aria-haspopup="listbox" aria-expanded={permissionOpen}
+          <button ref={permissionButton} type="button" className={`chip permission-mode-chip${permissionMode !== 'alwaysAsk' ? ' highlighted' : ''}`} data-testid="permission-mode-chip" data-mode={permissionMode}
+            disabled={permissionDisabled} title={t('perm.mode')} aria-label={t('perm.mode')} aria-haspopup="listbox" aria-expanded={permissionOpen}
             onClick={() => { setTargetOpen(false); setPermissionConfirm(false); setPermissionOpen(!permissionOpen); }}>
             {permissionPending !== null ? <span className="spinner" aria-hidden="true" /> : <Icon name="shield" size={12} />}
-            <span className="chip-text">{t(cliMode ? `perm.acp.${cliMode.current}` : acp ? 'perm.mode' : `perm.mode.${permissionMode}`)}</span>
+            <span className="chip-text">{t(`perm.mode.${permissionMode}`)}</span>
             <Icon name="chevronDown" size={11} className="chip-caret" />
           </button>
           {permissionOpen && <PickerPopover placement="up" anchorRef={permissionRef} id={`${popupId}-permission`} testId="permission-mode-popover" label={t('perm.mode')}
-            items={cliMode ? cliMode.options.map(mode => ({ id: mode, label: t(`perm.acp.${mode}`), current: mode === cliMode.current, testId: `permission-mode-${mode}` }))
-              : APPROVAL_MODES.map(mode => ({ id: mode, label: t(`perm.mode.${mode}` as MessageKey), current: mode === permissionMode, testId: `permission-mode-${mode}` }))}
-            onChoose={item => acp ? chooseCliMode(item.id as AcpMode) : choosePermission(item.id as ApprovalMode)} />}
-          {permissionConfirm && <ConfirmPopover anchorRef={permissionRef} testId="permission-mode-confirm" label={t('perm.mode')} question={t(permissionConfirm === 'yolo' ? 'perm.mode.confirmYolo' : `perm.acpConfirm.${permissionConfirm}`)} enterConfirms
+            items={APPROVAL_MODES.map(mode => ({ id: mode, label: t(`perm.mode.${mode}`), current: mode === permissionMode, testId: `permission-mode-${mode}` }))}
+            onChoose={item => choosePermission(item.id as ApprovalMode)} />}
+          {permissionConfirm && <ConfirmPopover anchorRef={permissionRef} testId="permission-mode-confirm" label={t('perm.mode')} question={t('perm.mode.confirmYolo')} enterConfirms
             cancelLabel={t('dialog.cancel')} confirmLabel={t('perm.allow')} cancelTestId="permission-mode-confirm-cancel" confirmTestId="permission-mode-confirm-allow"
-            confirmDisabled={permissionDisabled} onCancel={closePermission} onConfirm={() => {
-              if (permissionConfirm !== 'yolo') chooseCliMode(permissionConfirm, true);
-              else if (!acp) { closePermission(); setApprovalMode('yolo'); }
-            }} />}
+            confirmDisabled={permissionDisabled} onCancel={closePermission} onConfirm={() => { closePermission(); setApprovalMode('yolo'); }} />}
         </div>
         {hasTargets && (
           <div className="send-target-anchor" ref={targetRef} onKeyDown={event => {

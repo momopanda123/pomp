@@ -96,7 +96,7 @@ export function SessionHistory({ readOnly, locale, sessionId, sessionTitle, curr
             <strong className="session-title">{current && <Icon name="check" size={12} />}{revealControls(title)}</strong>
             <span className="session-meta">{date(entry.modifiedUtc || entry.visitedUtc)}{entry.messageCount !== undefined && <> · {t('session.messages', { count: entry.messageCount })}</>}</span>
           </button>
-          {!readOnly && !entry.sessionId?.startsWith('acp:') && <button type="button" className="icon-btn" data-testid="session-row-menu" disabled={history.pending} title={t('session.actions')} aria-label={t('session.actions')} aria-expanded={menu === entry.id} aria-haspopup="menu" onClick={event => { opener.current = event.currentTarget; setRenaming(undefined); setMenu(menu === entry.id ? undefined : entry.id); }}><Icon name="more" /></button>}
+          {!readOnly && <button type="button" className="icon-btn" data-testid="session-row-menu" disabled={history.pending} title={t('session.actions')} aria-label={t('session.actions')} aria-expanded={menu === entry.id} aria-haspopup="menu" onClick={event => { opener.current = event.currentTarget; setRenaming(undefined); setMenu(menu === entry.id ? undefined : entry.id); }}><Icon name="more" /></button>}
         </div>
         {menu === entry.id && <div className="session-row-actions" role="menu" aria-label={t('session.actions')} onKeyDown={event => {
           if (event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -114,9 +114,9 @@ export function SessionHistory({ readOnly, locale, sessionId, sessionTitle, curr
               <Icon name={copiedId === entry.id ? 'check' : 'copy'} size={12} />
             </button>
           </span>}
-          <button className="btn subtle" type="button" role="menuitem" data-testid="session-preview" disabled={history.pending} onClick={() => {
+          {!entry.sessionId?.startsWith('acp:') && <button className="btn subtle" type="button" role="menuitem" data-testid="session-preview" disabled={history.pending} onClick={() => {
             closeMenu(); setRenaming(undefined); if (previewId === entry.id) setPreviewId(undefined); else if (history.command('preview', entry.id)) setPreviewId(entry.id);
-          }}>{t('session.preview')}</button>
+          }}>{t('session.preview')}</button>}
           <button className="btn subtle" type="button" role="menuitem" data-testid="session-rename" disabled={renameDisabled || history.pending || !entry.sessionId} onClick={() => {
             if (!entry.sessionId) return;
             const initial = (current ? (currentName ?? entry.name) : entry.name) ?? '';

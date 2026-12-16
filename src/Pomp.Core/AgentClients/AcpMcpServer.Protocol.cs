@@ -18,10 +18,18 @@ namespace Pomp.AgentClients
     internal sealed partial class AcpMcpServer
     {
         private bool Offered(HostToolDefinition tool) => tool.Hidden != true && tool.Name != HostToolNames.RemoveProjectFile &&
-            (HostToolNames.All.Contains(tool.Name) || tool.Name == "search_codebase" || (_control != null && tool.Name == "build_codebase_context")) && _allowed(tool.Name);
+            (HostToolNames.All.Contains(tool.Name) || tool.Name == "search_codebase" || (_control != null && tool.Name == "build_codebase_context")) &&
+            _allowed(tool.Name) &&
+            (_toolPolicy?.Invoke() ?? AcpToolPolicy.All).AllowsHostTool(tool.Name, _readOnlyRun?.Invoke() == true, _disabledTools?.Invoke());
 
-        private bool ControlOffered(HostToolDefinition tool) => _control != null &&
-            (tool.Name != AcpControlTools.Computer || _desktopClient != null);
+        private bool ControlOffered(HostToolDefinition tool)
+        {
+            if (_control == null) return false;
+            var readOnly = _readOnlyRun?.Invoke() == true || (_toolPolicy?.Invoke()?.IsReadOnly == true);
+            if (tool.Name == AcpControlTools.Computer && (_desktopClient == null || readOnly)) return false;
+            if (readOnly && tool.Name is "delegate_task" or "task_status" or "task_cancel" or "run_team") return false;
+            return true;
+        }
 
         // Only the definitions exposed by this MCP endpoint belong in ACP's estimate.
         // The orchestration tools are MCP-only; the registry subset is the VS host share.
@@ -122,7 +130,7 @@ namespace Pomp.AgentClients
                     {
                         ["protocolVersion"] = version is "2024-11-05" or "2025-03-26" or "2025-06-18" ? version : "2025-11-25",
                         ["capabilities"] = new JObject { ["tools"] = new JObject() },
-                        ["serverInfo"] = new JObject { ["name"] = "pomp-vs", ["version"] = "1.0" },
+                        ["serverInfo"] = new JObject { ["name"] = Name, ["version"] = "1.0" },
                     });
                 }
                 if (!_initialized) return Error(id, -32002, "Server not initialized");

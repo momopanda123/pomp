@@ -298,9 +298,6 @@ export interface SetupUsagePayload {
   error?: string;
 }
 
-export const ACP_MODES = ['default', 'plan', 'accept-edits', 'auto'] as const;
-export type AcpMode = typeof ACP_MODES[number];
-
 /** `setup/state` (host -> page): everything the account panel and the composer pickers show. Carries no secret. */
 export interface SetupStatePayload {
   /** Echo of the `setup/command` this state answers; absent for states the host posts on its own. */
@@ -322,7 +319,6 @@ export interface SetupStatePayload {
   /** Levels the current model offers (get_available_thinking_levels) and the session's level. */
   thinkingLevels?: string[];
   currentThinking?: string;
-  acpMode?: { current: AcpMode; options: AcpMode[] };
   usage?: SetupUsagePayload;
   usageLoading?: boolean;
   /** Credentials changed while omp was running: it must restart to use them. */
@@ -363,7 +359,6 @@ export type SetupCommand = { requestId: string } & (
   | { action: 'setModelRole'; role: ModelRoleKey; choice: 'auto' }
   | { action: 'setModelRole'; role: ModelRoleKey; choice: 'model'; provider: string; modelId: string }
   | { action: 'setThinking'; level: string }
-  | { action: 'setAcpMode'; sessionId: string; modelId: string; mode: AcpMode; confirmed: boolean }
 );
 
 export interface ThemePayload {
@@ -1242,6 +1237,8 @@ export interface Team {
   title: string;
   goal: string;
   members: string[];
+  /** Subset of members that only reply in team chat when explicitly @-mentioned. */
+  mentionOnlyMembers?: string[];
   mode: TeamMode;
   instructions: string;
   membersOnly: boolean;

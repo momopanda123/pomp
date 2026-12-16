@@ -13,7 +13,6 @@ import {
   type ModelRoleKey,
   type ModelShareStateName,
   type PersistentThinking,
-  ACP_MODES,
   type SetupEditorModel,
   type SetupLogin,
   type SetupLoginStateName,
@@ -386,15 +385,6 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
     next.currentModel = { provider: current.provider, id: current.id };
   }
 
-  if (next.currentModel?.provider === ACP_PROVIDER) {
-    const modes = source.acpMode;
-    if (isRecord(modes) && Array.isArray(modes.options)) {
-      const offered = modes.options;
-      const options = ACP_MODES.filter(mode => offered.includes(mode));
-      const current = options.find(mode => mode === modes.current);
-      if (current) next.acpMode = { current, options };
-    }
-  }
   if (Array.isArray(source.thinkingLevels)) next.thinkingLevels = normalizeThinkingLevels(source.thinkingLevels);
   const currentThinking = text(source.currentThinking);
   if (currentThinking) next.currentThinking = currentThinking;

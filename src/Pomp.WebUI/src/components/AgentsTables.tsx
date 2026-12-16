@@ -101,7 +101,7 @@ export function RolesCard({ models, modelRoles, catalogReady, connected, inert, 
     matches(query, roleTitle(role, t), role.name, roleJob(role, t), roleDescription(role, t), role.model)) : ordered, [ordered, query, t]);
   const paged = usePaged(visible, `${scope}:${query}`);
   const blocked = !connected || inert;
-  return <ViewSection sectionKey="agents-roles" headingLevel="h2" title={t('agents.roles')} status={<span data-testid="roles-count">{listed.length}</span>} bodyClassName="ui-flush"
+  return <ViewSection sectionKey="agents-roles" className="ui-page-section" headingLevel="h2" title={t('agents.roles')} status={<span data-testid="roles-count">{listed.length}</span>} bodyClassName="ui-flush"
     actions={<>
       <button type="button" className="btn subtle small" data-testid="shared-instructions-edit" disabled={blocked || dialogOpen} onClick={onEditInstructions}>
         {t('agents.baseInstructions')}
@@ -163,7 +163,7 @@ export function RolesCard({ models, modelRoles, catalogReady, connected, inert, 
           </Cell>
           <Actions>
             {usable && <IconButton icon="message" label={acpProblem || t('agents.message')} testId={`role-message-${role.name}`} disabled={blocked || !!acpProblem} onClick={() => onMessage(role)} />}
-            {isBuiltin(role) && !role.error && <IconButton icon="copy" label={t('agents.copyRole')} testId={`role-copy-${role.name}`} disabled={blocked || dialogOpen} onClick={() => onCopy(role)} />}
+            {!role.error && <IconButton icon="copy" label={t('agents.copyRole')} testId={`role-copy-${role.name}`} disabled={blocked || dialogOpen} onClick={() => onCopy(role)} />}
             {editable && <IconButton icon="edit" label={t('agents.edit')} testId={`role-edit-${role.name}`} disabled={blocked || dialogOpen} onClick={() => onEdit(role)} />}
             {role.scope === 'bundled' && usable && <IconButton icon="edit" label={t('agents.edit')} testId={`role-edit-${role.name}`} disabled={blocked || dialogOpen || openPending} onClick={() => onEditBuiltin(role)} />}
             {isFileRole(role) && !editable && <IconButton icon="external" label={t('agents.openInVs')} testId={`role-open-${role.scope}-${role.name}`} disabled={blocked || openPending} onClick={() => onOpen(role)} />}
@@ -195,7 +195,7 @@ export function TeamsCard({ connected, inert, editorOpen, exportOpen, importOpen
   }, [ordered, query, agents, role, t]);
   const paged = usePaged(visible, query);
   const blocked = !connected || inert;
-  return <ViewSection sectionKey="agents-teams" headingLevel="h2" title={t('agents.teams')} status={<span data-testid="teams-count">{all.length}</span>} bodyClassName="ui-flush"
+  return <ViewSection sectionKey="agents-teams" className="ui-page-section" headingLevel="h2" title={t('agents.teams')} status={<span data-testid="teams-count">{all.length}</span>} bodyClassName="ui-flush"
     actions={<>
       <button type="button" className="btn small subtle" data-testid="import-team-btn" disabled={blocked || importOpen} onClick={onImport}><Icon name="download" size={12} />{t('agents.importTeam')}</button>
       <button type="button" className="btn small" data-testid="new-team-btn" disabled={blocked || editorOpen} onClick={onNew}><Icon name="plus" size={12} />{t('agents.newTeam')}</button>
@@ -204,7 +204,8 @@ export function TeamsCard({ connected, inert, editorOpen, exportOpen, importOpen
     <DataTable columns="minmax(0, 1fr) auto auto" label={t('agents.teams')} testId="teams-table" empty={!visible.length} emptyRows={3}
       head={[t('ui.col.name'), t('agents.membersLabel'), '']}>
       {paged.slice.map(({ team, shadowed, runnable, acpProblem }) => {
-        const flow = team.members.map(titleOf).join(team.mode === 'pipeline' ? ' → ' : ' · ');
+        const mentionOnly = new Set(team.mentionOnlyMembers ?? []);
+        const flow = team.members.map(name => mentionOnly.has(name) ? `@${titleOf(name)}` : titleOf(name)).join(team.mode === 'pipeline' ? ' → ' : ' · ');
         return <Row key={`${team.scope}:${team.id}`} testId={`team-card-${team.id}`} className={`agents-team-row${team.error ? ' has-error' : ''}${shadowed ? ' is-shadowed' : ''}`}>
           <Cell className="agents-name-cell">
             <span className="agents-name-line"><strong>{revealControls(team.title)}</strong><span className="ui-mono ui-muted agents-id">{revealControls(team.id)}</span></span>

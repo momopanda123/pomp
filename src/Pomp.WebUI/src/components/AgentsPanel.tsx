@@ -300,23 +300,27 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
           onEditInstructions={() => setEditingInstructions(true)}
           onNew={() => setEditingRole({ isNew: true, role: { scope: 'project', tools: 'all', instructions: '' } })}
           onMessage={role => onSelectTarget({ kind: 'agent', id: role.name })}
-          onCopy={role => setEditingRole({
-            isNew: true,
-            role: {
-              scope: 'project',
-              // The built-in instructions live in the engine and are not copied.
-              name: `${role.name}-copy`,
-              nameLocked: true,
-              title: t('agents.copyTitle', { title: roleTitle(role, t) }),
-              job: roleJob(role, t),
-              description: roleDescription(role, t),
-              model: role.model,
-              thinkingLevel: role.thinkingLevel,
-              tools: role.tools === 'custom' ? 'readOnly' : role.tools,
-              copiedCustomTools: role.tools === 'custom',
-              copiedBuiltin: true,
-            } as Partial<Role> & { scope: RoleScope },
-          })}
+          onCopy={role => {
+            const builtin = role.scope === 'bundled' || role.scope === 'extension';
+            setEditingRole({
+              isNew: true,
+              role: {
+                scope: role.scope === 'user' ? 'user' : 'project',
+                // Built-in instructions live in the engine; project/user roles copy their own instructions.
+                name: `${role.name}-copy`,
+                nameLocked: true,
+                title: t('agents.copyTitle', { title: roleTitle(role, t) }),
+                job: roleJob(role, t),
+                description: roleDescription(role, t),
+                instructions: builtin ? '' : role.instructions ?? '',
+                model: role.model,
+                thinkingLevel: role.thinkingLevel,
+                tools: role.tools === 'custom' ? 'readOnly' : role.tools,
+                copiedCustomTools: role.tools === 'custom',
+                copiedBuiltin: builtin,
+              } as Partial<Role> & { scope: RoleScope },
+            });
+          }}
           onEdit={role => setEditingRole({ isNew: false, role: { ...role } })}
           onEditBuiltin={editBuiltin}
           onEditAvatar={setAvatarRole}
@@ -560,12 +564,11 @@ function RoleEditorDialog({
   const lengths: Record<RoleTextField, number> = { title: title.trim().length, job: job.trim().length, description: description.trim().length, instructions: instructions.trim().length };
   const tooLong = (Object.keys(ROLE_LIMITS) as RoleTextField[]).find(field => lengths[field] > ROLE_LIMITS[field]);
   const acpModel = isAcpRole(model);
-  const toolsMismatch = acpModel && tools !== 'all';
   const selectedAcp = acpModel ? setup?.models?.find(item => `${item.provider}/${item.id}` === model) : undefined;
   const levels = acpModel ? fixedLevels.filter(level => selectedAcp?.thinkingLevels?.includes(level)) : fixedLevels;
   const effortMismatch = acpModel && thinkingLevel !== 'auto' && !levels.some(level => level === thinkingLevel);
   const unavailable = reservedModel.test(model ?? '') && !selectedAcp;
-  const modelBlocked = model === undefined || toolsMismatch || unavailable || effortMismatch;
+  const modelBlocked = model === undefined || unavailable || effortMismatch;
   const invalid = modelBlocked || !!nameError || !title.trim() || descriptionError || !!tooLong || (tools === 'custom' && !ownTools) || disabled;
   // Save was pressed: from then on empty required fields say so (not while the role is being written).
   const [attempted, setAttempted] = useState(false);
@@ -745,7 +748,6 @@ function RoleEditorDialog({
               }}
               disabled={disabled || saving}
             />
-            {acpModel && <span className={toolsMismatch ? 'field-error' : 'hint'} role="status" data-testid="role-acp-tools">{t('setup.acp.tools')}</span>}
             {unavailable && <span className="field-error" role="alert">{t('setup.acp.unavailable')}</span>}
           </div>
 
@@ -849,6 +851,7 @@ function TeamEditorDialog({
   const [goal, setGoal] = useState(editingTeam.team.goal || '');
   const [mode, setMode] = useState<TeamMode>(editingTeam.team.mode || 'lead');
   const [members, setMembers] = useState<string[]>(editingTeam.team.members || []);
+  const [mentionOnlyMembers, setMentionOnlyMembers] = useState<string[]>(editingTeam.team.mentionOnlyMembers || []);
   const [instructions, setInstructions] = useState(editingTeam.team.instructions || '');
   const [membersOnly, setMembersOnly] = useState(editingTeam.team.membersOnly ?? true);
   const [isolation, setIsolation] = useState(editingTeam.team.isolation ?? false);
@@ -902,7 +905,7 @@ function TeamEditorDialog({
     .map(team => team.id) ?? [], [roster, scope, editingTeam]);
   const idError = useMemo(() => validateSlug(id, existingIds), [id, existingIds]);
   const memberProblem = useMemo(() => roster.memberError(members), [members, roster]);
-  const acpProblem = roster.acpTeamProblem(members, membersOnly, isolation);
+  const acpProblem = roster.acpTeamProblem(members);
   const acpConflict = !!acpProblem;
   const membersError = memberProblem ? t(`agents.${memberProblem}`) : null;
 
@@ -914,7 +917,13 @@ function TeamEditorDialog({
   };
 
   const removeMember = (index: number) => {
+    const removed = members[index];
     setMembers(members.filter((_, i) => i !== index));
+    if (removed) setMentionOnlyMembers(prev => prev.filter(name => name !== removed));
+  };
+
+  const toggleMentionOnly = (roleName: string) => {
+    setMentionOnlyMembers(prev => prev.includes(roleName) ? prev.filter(name => name !== roleName) : [...prev, roleName]);
   };
 
   const moveMember = (index: number, direction: -1 | 1) => {
@@ -932,7 +941,7 @@ function TeamEditorDialog({
   const tooFew = members.length < 2;
   const shownMembersError = membersError && (!tooFew || attempted) ? membersError : null;
   const shownIdError = idError && (idError !== 'slugRequired' || attempted) ? idError : null;
-  const membersPaged = usePaged(members, editingTeam.team.id ?? '');
+  const membersPaged = usePaged(members, editingTeam.team.id ?? '', PAGE_SIZE);
   // What a save would write (trimmed), against the host's limits: text over a limit is never cut off, the save waits until it fits.
   const lengths: Record<TeamTextField, number> = { title: title.trim().length, goal: goal.trim().length, instructions: instructions.trim().length };
   const tooLong = (Object.keys(TEAM_LIMITS) as TeamTextField[]).find(field => lengths[field] > TEAM_LIMITS[field]);
@@ -944,11 +953,13 @@ function TeamEditorDialog({
     setError(null);
     setConflict(false);
 
+    const mentionOnlySet = new Set(mentionOnlyMembers);
     const teamPayload: Team = {
       id: id.trim(),
       title: title.trim(),
       goal: goal.trim(),
       members,
+      mentionOnlyMembers: members.filter(member => mentionOnlySet.has(member)),
       mode,
       instructions: instructions.trim(),
       membersOnly,
@@ -1063,11 +1074,22 @@ function TeamEditorDialog({
               {membersPaged.slice.map((memName, at) => {
                 const idx = membersPaged.from - 1 + at;
                 const memberTitle = roleTitle(roster.role(memName), t, memName);
+                const mentionOnly = mentionOnlyMembers.includes(memName);
                 return (
                   <div key={memName} className="selected-member-row" data-testid={`team-selected-member-${idx}`} data-member-id={memName}>
                     <span className="member-index">{idx + 1}.</span>
                     <span className="member-title">{revealControls(memberTitle)}</span>
                     <span className="member-slug">({memName})</span>
+                    <button
+                      type="button"
+                      className="member-reply-toggle"
+                      aria-pressed={mentionOnly}
+                      data-testid={`team-member-mention-only-${memName}`}
+                      title={mentionOnly ? t('agents.memberReplyMentionTip') : t('agents.memberReplyAllTip')}
+                      onClick={() => toggleMentionOnly(memName)}
+                    >
+                      {mentionOnly ? t('agents.memberReplyMention') : t('agents.memberReplyAll')}
+                    </button>
                     <div className="member-controls">
                       <IconButton icon="arrowUp" label={t('agents.moveUp')} testId={`team-member-up-${memName}`} disabled={idx === 0} onClick={() => moveMember(idx, -1)} />
                       <IconButton icon="arrowDown" label={t('agents.moveDown')} testId={`team-member-down-${memName}`} disabled={idx === members.length - 1} onClick={() => moveMember(idx, 1)} />

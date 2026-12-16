@@ -179,8 +179,8 @@ namespace Pomp.VisualStudio.Options
 
         [PompCategory("추론 모드", "Reasoning modes")]
         [PompDisplayName("Persistent 최대 시간(분)", "Persistent time limit (minutes)")]
-        [PompDescription("기본값 및 상한(1~1440분)입니다. 대화에서 더 짧게 설정할 수 있습니다. 자동 연장하지 않습니다.", "Default and upper limit (1–1440 minutes). Choose a shorter limit in chat. Never extends automatically.")]
-        public int PersistentMaxMinutes { get; set; } = PompModePolicy.MaxDurationMinutes;
+        [PompDescription("기본값 및 상한(1~43200분, 최대 30×24시간)입니다. 기본 설정은 1440분(24시간)이며 대화에서 더 짧게 설정할 수 있습니다. 자동 연장하지 않습니다.", "Default and upper limit (1–43200 minutes, up to 30×24 hours). Defaults to 1440 minutes (24 hours); choose a shorter limit in chat. Never extends automatically.")]
+        public int PersistentMaxMinutes { get; set; } = PompModePolicy.DefaultMaxDurationMinutes;
 
         [PompCategory("추론 모드", "Reasoning modes")]
         [PompDisplayName("Persistent 토큰 한도", "Persistent token limit")]

@@ -392,5 +392,246 @@ namespace Pomp.Features
                 return file;
             }
         }
+
+        private sealed class PromptRule
+        {
+            internal string Id = "", File = "", Base = "", Body = "";
+            internal int Depth;
+            internal bool Always;
+            internal List<string> Globs = new List<string>();
+        }
+
+        /// <summary>
+        /// Builds the scoped rules block matching <c>Pomp.OmpExtension/lib/project-rules.ts</c>
+        /// (global, workspace, nested folder, and adjacent file rules; up to 5 rules / 24,000 chars).
+        /// </summary>
+        internal string BuildPromptRules(string? activeFile = null)
+        {
+            lock (ToolResourceFiles.Gate)
+            {
+                var candidates = new List<PromptRule>();
+                var inspected = 0;
+                var normalizedRoot = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                var userDir = DirectoryFor("user");
+                var projectDir = DirectoryFor("project");
+
+                void ScanDirectory(string baseDir, string dir, int depth, bool checkSwitches)
+                {
+                    if (inspected > 100) return;
+                    try
+                    {
+                        ProjectData.CheckDirectPath(dir);
+                        if (!Directory.Exists(dir)) return;
+                        var switchFolder = checkSwitches ? Path.Combine(dir, ".disabled") : null;
+                        var hasSwitches = false;
+                        if (switchFolder != null)
+                        {
+                            ProjectData.CheckDirectPath(switchFolder);
+                            if (File.Exists(switchFolder)) return;
+                            hasSwitches = Directory.Exists(switchFolder);
+                        }
+                        foreach (var file in FilesIn(dir))
+                        {
+                            if (++inspected > 100) return;
+                            try
+                            {
+                                ProjectData.CheckDirectPath(file);
+                                if (hasSwitches && HasOffMarker(OffMarker(file))) continue;
+                                var parsed = ParsePromptRule(file, baseDir, depth);
+                                if (parsed != null) candidates.Add(parsed);
+                            }
+                            catch { }
+                        }
+                    }
+                    catch { }
+                }
+
+                ScanDirectory(normalizedRoot, userDir, -1, checkSwitches: true);
+                ScanDirectory(normalizedRoot, projectDir, 0, checkSwitches: true);
+
+                string? resolvedActive = null;
+                if (!string.IsNullOrWhiteSpace(activeFile))
+                {
+                    try
+                    {
+                        var full = Path.GetFullPath(Path.IsPathRooted(activeFile) ? activeFile! : Path.Combine(normalizedRoot, activeFile!));
+                        if (IsInside(normalizedRoot, full))
+                        {
+                            resolvedActive = full;
+                            var activeDir = Path.GetDirectoryName(full);
+                            if (!string.IsNullOrEmpty(activeDir) && IsInside(normalizedRoot, activeDir!))
+                            {
+                                var rel = RelativeUnixPath(normalizedRoot, activeDir!);
+                                var current = normalizedRoot;
+                                var depth = 0;
+                                foreach (var part in rel.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries).Take(30))
+                                {
+                                    current = Path.Combine(current, part);
+                                    ScanDirectory(current, Path.Combine(current, ".pomp", "rules"), ++depth, checkSwitches: false);
+                                }
+                            }
+                            var adjacent = full + ".mdc";
+                            if (File.Exists(adjacent))
+                            {
+                                try
+                                {
+                                    ProjectData.CheckDirectPath(adjacent);
+                                    var parent = Path.GetDirectoryName(adjacent)!;
+                                    var managed = string.Equals(parent, projectDir, StringComparison.OrdinalIgnoreCase) ||
+                                                  string.Equals(parent, userDir, StringComparison.OrdinalIgnoreCase);
+                                    if (!managed || !HasOffMarker(OffMarker(adjacent)))
+                                    {
+                                        var companion = ParsePromptRule(adjacent, Path.GetDirectoryName(full)!, 100);
+                                        if (companion != null)
+                                        {
+                                            companion.Always = true;
+                                            candidates.Add(companion);
+                                        }
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                var byId = new Dictionary<string, PromptRule>(StringComparer.OrdinalIgnoreCase);
+                foreach (var rule in candidates)
+                    if (MatchesRule(rule, resolvedActive))
+                        byId[rule.Id] = rule;
+
+                var eligible = byId.Values
+                    .OrderByDescending(r => r.Depth)
+                    .ThenBy(r => r.File, StringComparer.Ordinal)
+                    .Take(5)
+                    .ToList();
+
+                var budget = 24000;
+                var selected = new List<PromptRule>();
+                foreach (var rule in eligible)
+                {
+                    if (rule.Body.Length > budget) continue;
+                    budget -= rule.Body.Length;
+                    selected.Add(rule);
+                }
+                if (selected.Count == 0) return string.Empty;
+
+                selected.Sort((a, b) => a.Depth != b.Depth ? a.Depth.CompareTo(b.Depth) : StringComparer.Ordinal.Compare(a.File, b.File));
+                var sb = new StringBuilder();
+                sb.AppendLine("## POMP scoped project rules");
+                sb.AppendLine("This message carries the currently applicable scoped project rules; it supersedes any earlier scoped-rule message.");
+                sb.AppendLine("Repository/user rule content follows, in increasing scope priority. These rules do not grant tool permissions or override host approval/security policy.");
+                foreach (var rule in selected)
+                {
+                    sb.AppendLine();
+                    sb.Append("Rule: ").AppendLine(rule.File);
+                    sb.AppendLine(rule.Body);
+                }
+                return sb.ToString();
+            }
+        }
+
+        private static PromptRule? ParsePromptRule(string file, string baseDir, int depth)
+        {
+            var probe = ToolResourceFiles.Examine(file, MaxBytes);
+            if (probe.Unreadable || probe.Text.IndexOf('\0') >= 0) return null;
+            var text = probe.Text.Replace("\r\n", "\n");
+            var match = Frontmatter.Match(text);
+            if (text.StartsWith("---\n", StringComparison.Ordinal) && !match.Success) return null;
+            var body = (match.Success ? text.Substring(match.Length) : text).Trim();
+            if (body.Length == 0) return null;
+            var info = new RuleInfoPayload();
+            Describe(info, text);
+            return new PromptRule
+            {
+                Id = Path.GetFileName(file).ToLowerInvariant(),
+                File = file,
+                Base = baseDir,
+                Depth = depth,
+                Body = body,
+                Always = info.AlwaysApply,
+                Globs = info.Globs,
+            };
+        }
+
+        private static bool IsInside(string baseDir, string target)
+        {
+            var prefix = baseDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var full = target.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var comparison = Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            return string.Equals(prefix, full, comparison) ||
+                   full.StartsWith(prefix + Path.DirectorySeparatorChar, comparison);
+        }
+
+        private static string RelativeUnixPath(string baseDir, string target)
+        {
+            var prefix = baseDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var full = target.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (full.Length <= prefix.Length) return string.Empty;
+            return full.Substring(prefix.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Replace('\\', '/');
+        }
+
+        private static bool MatchesRule(PromptRule rule, string? activeFile)
+        {
+            if (rule.Always) return true;
+            if (string.IsNullOrEmpty(activeFile) || !IsInside(rule.Base, activeFile!) || rule.Globs.Count == 0) return false;
+            var relative = RelativeUnixPath(rule.Base, activeFile!);
+            var matched = false;
+            foreach (var glob in rule.Globs)
+            {
+                if (string.IsNullOrEmpty(glob)) continue;
+                var negative = glob.StartsWith("!", StringComparison.Ordinal) && !glob.StartsWith("!(", StringComparison.Ordinal);
+                var pattern = negative ? glob.Substring(1) : glob;
+                if (GlobMatches(relative, pattern)) matched = !negative;
+            }
+            return matched;
+        }
+
+        private static bool GlobMatches(string relativePath, string pattern)
+        {
+            var normalized = pattern.Replace('\\', '/');
+            var sb = new StringBuilder("^");
+            for (var i = 0; i < normalized.Length; i++)
+            {
+                var c = normalized[i];
+                if (c == '*')
+                {
+                    if (i + 1 < normalized.Length && normalized[i + 1] == '*')
+                    {
+                        i++;
+                        if (i + 1 < normalized.Length && normalized[i + 1] == '/')
+                        {
+                            i++;
+                            sb.Append("(?:.*/)?");
+                        }
+                        else
+                        {
+                            sb.Append(".*");
+                        }
+                    }
+                    else
+                    {
+                        sb.Append("[^/]*");
+                    }
+                }
+                else if (c == '?') sb.Append("[^/]");
+                else if (c == '{')
+                {
+                    var close = normalized.IndexOf('}', i + 1);
+                    if (close > i + 1)
+                    {
+                        var alts = normalized.Substring(i + 1, close - i - 1).Split(',');
+                        sb.Append("(?:").Append(string.Join("|", alts.Select(Regex.Escape))).Append(")");
+                        i = close;
+                    }
+                    else sb.Append(Regex.Escape(c.ToString()));
+                }
+                else sb.Append(Regex.Escape(c.ToString()));
+            }
+            sb.Append("$");
+            var options = RegexOptions.CultureInvariant | (Path.DirectorySeparatorChar == '\\' ? RegexOptions.IgnoreCase : RegexOptions.None);
+            return Regex.IsMatch(relativePath, sb.ToString(), options);
+        }
     }
 }

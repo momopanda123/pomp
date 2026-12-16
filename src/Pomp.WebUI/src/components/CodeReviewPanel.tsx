@@ -106,7 +106,7 @@ export function ProblemsPanel({ locale, inert, connected = true, onSolve }: {
   const tooMany = chosen.length > MAX_PROBLEMS; const tooLong = text.length > MAX_PROBLEM_CHARS;
   const solveDisabled = blocked || !chosen.length || tooMany || tooLong;
   const toggle = (id: string, on: boolean) => setSelected(before => { const next = new Set(before); if (on) next.add(id); else next.delete(id); return next; });
-  return <ViewSection sectionKey="work-problems" headingLevel="h2" title={t('problems.title')} status={<span data-testid="problems-count">{state.items.length}</span>} bodyClassName="ui-flush" inert={inert || undefined}
+  return <ViewSection sectionKey="work-problems" className="ui-page-section" headingLevel="h2" title={t('problems.title')} status={<span data-testid="problems-count">{state.items.length}</span>} bodyClassName="ui-flush" inert={inert || undefined}
     actions={<SectionRefresh onClick={() => command('refresh')} disabled={!connected || inert || !!pending} testId="problems-refresh" />}>
     <Toolbar>
       <Segmented<Filter> label={t('problems.filter')} testId="problems-filter" value={filter} onChange={setFilter} options={[

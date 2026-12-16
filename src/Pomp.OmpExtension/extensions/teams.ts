@@ -13,6 +13,7 @@ interface TeamData {
   title: string;
   goal: string;
   members: string[];
+  mentionOnlyMembers?: string[];
   mode?: 'lead' | 'parallel' | 'pipeline';
   instructions?: string;
   membersOnly?: boolean;
@@ -20,26 +21,109 @@ interface TeamData {
   isolation?: boolean;
 }
 
-/** Whether a `task` call asks for isolated work (top level or any item), and whether every item does. */
-export function isolationOf(input: unknown): { any: boolean; all: boolean } {
-  const value = (input && typeof input === 'object' ? input : {}) as { isolated?: unknown; tasks?: unknown };
+/** Whether a `task` call asks for isolated work, respecting host-isolated (ACP) agents that run in host worktrees. */
+export function isolationOf(input: unknown, hostIsolated?: ReadonlySet<string>): { any: boolean; all: boolean; hostHasFlag: boolean } {
+  const value = (input && typeof input === 'object' ? input : {}) as { agent?: unknown; isolated?: unknown; tasks?: unknown };
   const top = value.isolated === true;
-  const tasks = Array.isArray(value.tasks) ? value.tasks : [];
-  const flags = tasks.map((task) => top || (!!task && typeof task === 'object' && (task as { isolated?: unknown }).isolated === true));
-  return { any: top || flags.some(Boolean), all: Array.isArray(value.tasks) ? flags.length > 0 && flags.every(Boolean) : top };
+  if (Array.isArray(value.tasks)) {
+    let any = top;
+    let allNative = value.tasks.length > 0;
+    let hostHasFlag = false;
+    for (const task of value.tasks) {
+      const item = (task && typeof task === 'object' ? task : {}) as { agent?: unknown; isolated?: unknown };
+      const flagged = top || item.isolated === true;
+      if (flagged) any = true;
+      const agent = typeof item.agent === 'string' ? item.agent.trim() : '';
+      if (hostIsolated?.has(agent)) {
+        if (flagged) hostHasFlag = true;
+      } else if (!flagged) {
+        allNative = false;
+      }
+    }
+    return { any, all: allNative, hostHasFlag };
+  }
+  const agent = typeof value.agent === 'string' ? value.agent.trim() : '';
+  const isHost = hostIsolated?.has(agent) === true;
+  return { any: top, all: isHost ? true : top, hostHasFlag: isHost && top };
 }
 
 const ID_REGEX = /^[a-z0-9-]{2,40}$/;
 const INSTANCE_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const MAX_TEAM_BYTES = 32 * 1024;
+const STRUCTURED_AGENT_MENTION = /@\[agent:([a-z0-9-]{2,40})\]/gi;
+const STRIPPED_TAG_BLOCKS = /<(pomp_file_reference|pomp_code_reference|vs_context|pomp_knowledge|pomp_request_files)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const KOREAN_PARTICLE_STARTS = new Set(['은', '는', '이', '가', '을', '를', '에', '한', '께', '야', '아', '님', '와', '과', '도', '만', '로', '으']);
 
-function acpRoleProblem(role: RoleInfo, isolated: boolean): string | undefined {
+function isAsciiMentionChar(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 45;
+}
+
+function containsPlainMention(text: string, handle: string): boolean {
+  if (!text || !handle) return false;
+  const lowerText = text.toLowerCase();
+  const lowerHandle = handle.toLowerCase();
+  const lastCode = lowerHandle.charCodeAt(lowerHandle.length - 1);
+  let idx = 0;
+  while ((idx = lowerText.indexOf('@', idx)) >= 0) {
+    const start = idx + 1;
+    if (lowerText.startsWith(lowerHandle, start)) {
+      const prevCode = idx > 0 ? lowerText.charCodeAt(idx - 1) : 0;
+      const leftOk = idx === 0 || (!isAsciiMentionChar(prevCode) && prevCode !== 46);
+      const end = start + lowerHandle.length;
+      let rightOk = true;
+      if (end < lowerText.length) {
+        const nextCode = lowerText.charCodeAt(end);
+        const nextChar = text[end]!;
+        if (isAsciiMentionChar(nextCode)) rightOk = false;
+        else if (lastCode > 0x7f && /[\p{L}\p{N}]/u.test(nextChar) && !KOREAN_PARTICLE_STARTS.has(nextChar)) rightOk = false;
+      }
+      if (leftOk && rightOk) return true;
+    }
+    idx = start;
+  }
+  return false;
+}
+
+export function resolveActiveTeamMembers(
+  members: readonly string[],
+  mentionOnlyMembers: readonly string[] | undefined,
+  membersInfo: readonly Pick<RoleInfo, 'name' | 'title'>[],
+  userMessage: string,
+): string[] {
+  if (!mentionOnlyMembers?.length) return [...members];
+  const mentionOnly = new Set(mentionOnlyMembers.map((m) => m.toLowerCase()));
+  const cleaned = userMessage ? userMessage.replace(STRIPPED_TAG_BLOCKS, ' ') : '';
+  const mentioned = new Set<string>();
+  for (const match of cleaned.matchAll(STRUCTURED_AGENT_MENTION)) {
+    if (match[1]) mentioned.add(match[1].toLowerCase());
+  }
+  const titles = new Map<string, string>();
+  for (const info of membersInfo) {
+    if (info.title?.trim()) titles.set(info.name.toLowerCase(), info.title.trim());
+  }
+  for (const member of members) {
+    const key = member.toLowerCase();
+    if (!mentionOnly.has(key) || mentioned.has(key)) continue;
+    if (containsPlainMention(cleaned, member)) {
+      mentioned.add(key);
+      continue;
+    }
+    const title = titles.get(key);
+    if (title && title.toLowerCase() !== key && containsPlainMention(cleaned, title)) {
+      mentioned.add(key);
+    }
+  }
+  return members.filter((member) => {
+    const key = member.toLowerCase();
+    return !mentionOnly.has(key) || mentioned.has(key);
+  });
+}
+
+function acpRoleProblem(role: RoleInfo): string | undefined {
   if (process.env.POMP_ACP_WORKERS !== '1')
     return pick('로컬 POMP 엔진에서만 Antigravity 작업을 맡길 수 있어요.', 'Antigravity workers require a supported local POMP engine.');
   if (role.model.length > 200 || !/^antigravity-acp\/[^\s\x00-\x1f\x7f,:@*?[\]{}]+$/.test(role.model))
     return pick(`'${role.name}'에 Antigravity ACP 모델 하나를 선택해 주세요.`, `Select a single Antigravity ACP model for '${role.name}'.`);
-  if (isolated || role.tools !== undefined)
-    return pick(`'${role.name}'에 도구 제한이나 격리 작업을 적용하려면 다른 모델을 선택해 주세요.`, `Choose another model for '${role.name}' to keep tool restrictions or isolated work.`);
 }
 
 const PEER_EXCHANGE = 'Use the user’s language. Reply as yourself to this user request, not as the group or its leader. For a greeting, answer briefly; do not invent work. For a substantive discussion, send your own finding or question to a relevant current teammate using team_message and their actual instance ID from IRC Peers. Respond to new findings, not acknowledgements. On agreement, repetition or a delivery limit, finish with your own result; do not restart anyone or work around a limit.';
@@ -86,11 +170,12 @@ export default function teams(pi: ExtensionAPI): void {
       const sessionId = ctx.sessionManager?.getSessionId();
       if (tasks && typeof sessionId === 'string' && sessionId && typeof event.toolCallId === 'string' && event.toolCallId.length <= 200)
         ctx.ui.notify('pomp-task-details:' + Buffer.from(JSON.stringify({ sessionId, toolCallId: event.toolCallId, tasks })).toString('base64'), 'info');
-      const isolation = isolationOf(input);
+      const hostIsolated = activeAcp?.size ? new Set(activeAcp.keys()) : undefined;
+      const isolation = isolationOf(input, hostIsolated);
       if (!activeIsolation && isolation.any)
         return { block: true, reason: 'pomp: isolated task runs are only for teams with isolated work trees. Run the task without `isolated`.' };
-      if (activeIsolation && !isolation.all)
-        return { block: true, reason: `pomp: team '${activeIsolation}' uses isolated work trees. Call the task tool again with \`isolated: true\` on every task.` };
+      if (activeIsolation && (!isolation.all || isolation.hostHasFlag))
+        return { block: true, reason: `pomp: team '${activeIsolation}' uses isolated work trees. Set \`isolated: true\` on native member tasks and omit it on host-isolated ACP tasks.` };
     } catch {
       // omp treats a throwing handler as a block for every tool: this guard only ever blocks on purpose.
       return undefined;
@@ -114,7 +199,7 @@ export default function teams(pi: ExtensionAPI): void {
       if (!role || event.invocationKind !== 'task' || ctx?.agent?.kind !== 'main' ||
           (expected && expected !== role.model) || event.patterns?.length !== 1 || event.patterns[0] !== role.model)
         return { block: true, reason: pick('Antigravity 에이전트의 모델을 확인할 수 없어요.', 'The Antigravity role and task model do not match.') };
-      const reason = acpRoleProblem(role, !!activeIsolation);
+      const reason = acpRoleProblem(role);
       if (reason) return { block: true, reason };
     }
     if (!activeMembersOnly) return;
@@ -236,6 +321,16 @@ export default function teams(pi: ExtensionAPI): void {
         ctx.ui.notify(`Team isolation value is invalid`, 'warning');
         return;
       }
+      const mentionOnlyMembers: string[] = [];
+      if (team.mentionOnlyMembers !== undefined) {
+        if (!Array.isArray(team.mentionOnlyMembers) || !team.mentionOnlyMembers.every((m) => typeof m === 'string')) {
+          ctx.ui.notify(`Team mentionOnlyMembers value is invalid`, 'warning');
+          return;
+        }
+        for (const m of team.mentionOnlyMembers) {
+          if (uniqueMembers.has(m) && !mentionOnlyMembers.includes(m)) mentionOnlyMembers.push(m);
+        }
+      }
       const isolated = team.isolation === true;
 
       const membersInfo: RoleInfo[] = [];
@@ -251,11 +346,7 @@ export default function teams(pi: ExtensionAPI): void {
           return;
         }
         if (antigravitySelector(info.model)) {
-          if (team.membersOnly !== false) {
-            ctx.ui.notify(pick('Antigravity ACP는 팀원 전용 제한을 보장할 수 없어요.', 'Antigravity ACP cannot enforce members-only delegation.'), 'warning');
-            return;
-          }
-          const reason = acpRoleProblem(info, isolated);
+          const reason = acpRoleProblem(info);
           if (reason) {
             ctx.ui.notify(reason, 'warning');
             return;
@@ -265,12 +356,26 @@ export default function teams(pi: ExtensionAPI): void {
         membersInfo.push(info);
       }
 
+      const activeMembers = resolveActiveTeamMembers(team.members, mentionOnlyMembers, membersInfo, userMessage);
+      if (activeMembers.length === 0) {
+        const tags = team.members.map((m) => `@${m}`).join(', ');
+        ctx.ui.notify(
+          pick(`응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. (${tags})`, `No team members matched. Tag a member with @ to ask them. (${tags})`),
+          'warning',
+        );
+        return;
+      }
+      const activeSet = new Set(activeMembers);
+      const activeMembersInfo = membersInfo.filter((m) => activeSet.has(m.name));
+      const activeAcpMap = new Map<string, string>();
+      for (const [k, v] of acp) if (activeSet.has(k)) activeAcpMap.set(k, v);
+
       const continuingMembers = new Map<string, string>();
       for (const entry of (continuation?.[1] ?? '').split(',')) {
         const parts = entry.split('=');
-        if (parts.length !== 2 || !ID_REGEX.test(parts[0]!) || !INSTANCE_REGEX.test(parts[1]!) || !uniqueMembers.has(parts[0]!)) continue;
+        if (parts.length !== 2 || !ID_REGEX.test(parts[0]!) || !INSTANCE_REGEX.test(parts[1]!) || !activeSet.has(parts[0]!)) continue;
         // External workers finish with a report, not a revivable omp conversation.
-        if (acp.has(parts[0]!)) continue;
+        if (activeAcpMap.has(parts[0]!)) continue;
         continuingMembers.set(parts[0]!, parts[1]!);
         if (continuingMembers.size >= 6) break;
       }
@@ -290,7 +395,7 @@ export default function teams(pi: ExtensionAPI): void {
         `Execution Mode: ${mode} - ${guidance}`,
         team.instructions ? `Team Instructions: ${team.instructions}` : '',
         `## Team Members`,
-        ...membersInfo.map((m) => `- ${m.name} (${m.title}): ${m.job} [Model: ${m.model}]`),
+        ...activeMembersInfo.map((m) => `- ${m.name} (${m.title}): ${m.job} [Model: ${m.model}]`),
         ...(continuing ? [
           `## Continuing members`,
           ...Array.from(continuingMembers, ([role, id]) => `- ${role} -> agent://${id}`),
@@ -305,27 +410,28 @@ export default function teams(pi: ExtensionAPI): void {
       const context = [`Team: ${team.title}`, team.goal, team.instructions, guidance,
         isolated ? 'Your changes stay in your isolated work tree for review.' : 'Before editing shared files, coordinate directly with other members.',
         'Do not build or test unless your assignment requires it.'].filter(Boolean).join('\n');
-      const exchange = acp.size
-        ? `Use the user’s language. Reply as yourself, not as the group. For a greeting, answer briefly. Antigravity roles (${[...acp.keys()].join(', ')}) return one independent report; do not send them messages or wait for peer replies. Coordinate only with reachable IRC peers if team_message is available; otherwise report any overlap to the lead.`
+      const exchange = activeAcpMap.size
+        ? `Use the user’s language. Reply as yourself, not as the group. For a greeting, answer briefly. Antigravity roles (${[...activeAcpMap.keys()].join(', ')}) return one independent report; do not send them messages or wait for peer replies. Coordinate only with reachable IRC peers if team_message is available; otherwise report any overlap to the lead.`
         : PEER_EXCHANGE;
-      const assignment = `[POMP team members: ${team.members.join(',')}]\n${exchange}\n\nUser request:\n${userMessage || team.goal || team.title}`;
+      const assignment = `[POMP team members: ${activeMembers.join(',')}]\n${exchange}\n\nUser request:\n${userMessage || team.goal || team.title}`;
       // Read the native schema: batch/flat and task/steps are user settings. Do not
       // change active tools, override a role model, or call tool implementations directly.
       const params = pi.getAllTools().find(t => t.name === 'task')?.parameters;
       const schema = params?.toJsonSchema?.({ fallback: (ctx: { base: unknown }) => ctx.base }) ?? params;
       const props = schema?.properties;
       const item = props?.tasks?.items?.properties ?? props;
-      const round = createTeamRound({ members: team.members, continuing: continuing ? continuingMembers : new Map(),
-        mode, isolated, assignment, context, batch: !!props?.tasks, steps: !!item?.steps,
+      const round = createTeamRound({ members: activeMembers, continuing: continuing ? continuingMembers : new Map(),
+        mode, isolated, hostIsolated: isolated && activeAcpMap.size ? new Set(activeAcpMap.keys()) : undefined,
+        assignment, context, batch: !!props?.tasks, steps: !!item?.steps,
         warn: roles => ctx.ui.notify(pick(`응답을 받지 못한 팀원: ${roles.join(', ')}`, `No member response received: ${roles.join(', ')}`), 'warning') });
-      activeMembersOnly = team.membersOnly === false ? null : { teamId: team.id, label: `team '${team.id}' (membersOnly)`, allowed: uniqueMembers };
+      activeMembersOnly = team.membersOnly === false ? null : { teamId: team.id, label: `team '${team.id}' (membersOnly)`, allowed: activeSet };
       activeIsolation = isolated ? team.id : null;
       activeRound = round;
-      activeAcp = acp;
+      activeAcp = activeAcpMap;
       // Functions never cross an RPC/JSON boundary. A validated command, not transcript
       // text or a member wake, owns the route. An incompatible engine must not answer solo.
       let ready = false;
-      pi.events.emit('pomp:team-round', { sessionId: ctx.sessionManager.getSessionId(), members: uniqueMembers.size,
+      pi.events.emit('pomp:team-round', { sessionId: ctx.sessionManager.getSessionId(), members: Math.max(2, activeMembers.length),
         route: (...args: Parameters<typeof round.next>) => activeRound === round ? round.next(...args) : undefined,
         ready: () => { ready = true; } });
       if (!ready) {

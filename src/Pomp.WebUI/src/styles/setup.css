@@ -78,7 +78,7 @@
 .model-role-item { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .model-role-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; width: 100%; min-width: 0; min-height: var(--pomp-control-height); padding: 5px 7px; border: 1px solid var(--pomp-border); border-radius: var(--pomp-radius); background: transparent; color: var(--pomp-fg); text-align: left; cursor: pointer; }
 .model-role-row:hover:not(:disabled) { background: var(--pomp-hover-bg); }
-.model-role-row.pinned { border-color: var(--pomp-focus-border); background: var(--pomp-active-bg); }
+.model-role-row[aria-expanded='true'] { border-color: var(--pomp-focus-border); background: var(--pomp-active-bg); }
 .model-role-row:disabled { opacity: .55; cursor: default; }
 .model-role-name { display: flex; align-items: baseline; gap: 5px; flex: 1 1 6em; min-width: 0; overflow-wrap: anywhere; }
 .model-role-key { font-size: 0.84em; color: var(--pomp-muted-fg); font-family: var(--pomp-mono-font, monospace); }

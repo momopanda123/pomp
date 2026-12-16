@@ -39,6 +39,24 @@ export function AgentPlan({ root, session, sessionId, locale, disabled, busy, on
   const t = useT();
   const total = session?.planTaskCount ?? 0; const open = session?.planOpenCount ?? 0; const revision = session?.planRevision ?? '';
   const [query, setQuery] = useState(''); const [search, setSearch] = useState(''); const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(PAGE_SIZE);
+  const pageSizeRef = useRef(pageSize);
+  pageSizeRef.current = pageSize;
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const setAutoPageSize = useMemo(() => (next: number) => {
+    const clamped = Math.max(4, Math.min(100, Math.floor(next)));
+    const prev = pageSizeRef.current;
+    if (clamped === prev) return;
+    const anchor = pageRef.current * prev;
+    pageSizeRef.current = clamped;
+    setPageSize(clamped);
+    const nextPage = Math.floor(anchor / clamped);
+    if (nextPage !== pageRef.current) {
+      pageRef.current = nextPage;
+      setPage(nextPage);
+    }
+  }, []);
   const [data, setData] = useState<AgentPlanPage | null>(null);
   const [draft, setDraft] = useState<TaskDraft | null>(null);
   const [armed, setArmed] = useState<string>(); const armTimer = useRef<number | undefined>(undefined);
@@ -64,9 +82,9 @@ export function AgentPlan({ root, session, sessionId, locale, disabled, busy, on
   useEffect(() => {
     if (inert || !sessionId) return;
     const id = newId(); pageRequest.current = id;
-    if (!send('workspace/agentPlanPage', { requestId: id, root, sessionId, page, size: PAGE_SIZE, ...(search ? { query: search } : {}) })) pageRequest.current = undefined;
+    if (!send('workspace/agentPlanPage', { requestId: id, root, sessionId, page, size: pageSize, ...(search ? { query: search } : {}) })) pageRequest.current = undefined;
     // The work starting or ending changes what may be edited (editable, editableWhileWorking): the page is asked again.
-  }, [inert, root, sessionId, page, search, revision, busy, session?.hasPendingAsyncWork]);
+  }, [inert, root, sessionId, page, pageSize, search, revision, busy, session?.hasPendingAsyncWork]);
   useEffect(() => {
     const finish = (error?: string) => {
       window.clearTimeout(collect.current?.timer); collect.current = undefined; setCollecting(false);
@@ -135,8 +153,8 @@ export function AgentPlan({ root, session, sessionId, locale, disabled, busy, on
   const phases = useMemo(() => data?.phases ?? [], [data]);
   if (layout === 'details' && !total && !session?.hasPendingAsyncWork) return null;
 
-  const rows = data?.rows ?? []; const matching = data?.total ?? 0; const pages = Math.max(1, Math.ceil(matching / PAGE_SIZE));
-  const pagedTasks = { page, pages, total: matching, from: matching ? page * PAGE_SIZE + 1 : 0, to: Math.min(matching, page * PAGE_SIZE + PAGE_SIZE), setPage };
+  const rows = data?.rows ?? []; const matching = data?.total ?? 0; const activeSize = data?.size ?? pageSize; const pages = Math.max(1, Math.ceil(matching / activeSize));
+  const pagedTasks = { page, pages, total: matching, from: matching ? page * activeSize + 1 : 0, to: Math.min(matching, page * activeSize + activeSize), setPage, _auto: { setSize: setAutoPageSize, resetKey: `${root}:${sessionId}:${search}` } };
   const working = busy || !!session?.hasPendingAsyncWork;
   const usable = !disabled && !inert && !pending && !!sessionId;
   const canEdit = usable && !working && data?.editable === true;
@@ -237,7 +255,7 @@ export function AgentPlan({ root, session, sessionId, locale, disabled, busy, on
   const deleteButton = (key: string, label: string, enabled: boolean, run: () => void) => armed === key
     ? <button type="button" className="btn small danger" data-testid={`plan-delete-confirm-${key}`} disabled={!enabled} onClick={() => arm(key, run)}>{t('work.confirmDelete')}</button>
     : <IconButton icon="trash" tone="danger" label={label} disabled={!enabled} onClick={() => arm(key, run)} testId={`plan-delete-${key}`} />;
-  return <ViewSection sectionKey="work-plan" className="agent-plan work-plan" headingLevel="h2" active={running} inert={inert || undefined} bodyClassName="ui-flush"
+  return <ViewSection sectionKey="work-plan" className="agent-plan work-plan ui-page-section" headingLevel="h2" active={running} inert={inert || undefined} bodyClassName="ui-flush"
     title={t('work.plan.title')} status={total ? `${total - open}/${total}` : 0}
     actions={<>
       {selector}

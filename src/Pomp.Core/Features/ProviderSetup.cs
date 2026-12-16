@@ -220,7 +220,6 @@ namespace Pomp.Features
                         break;
                     case "setModel" when Text(request, "provider") == AcpCatalog.Provider:
                     case "setThinking" when acp != null:
-                    case "setAcpMode" when acp != null:
                         await ApplyAcpConfigurationAsync(acp, action, request).ConfigureAwait(false);
                         break;
                     case "setModel":
@@ -308,14 +307,6 @@ namespace Pomp.Features
                         throw new ProviderSetupException(SetupText.Get("이 세션에서 사용할 수 없는 모델입니다.", "This model is not available in this session."));
                     if (id != acp.Model.Id) await acp.SetModelAsync(id, _token).ConfigureAwait(false);
                 }
-                else if (action == "setAcpMode")
-                {
-                    var mode = Text(request, "mode");
-                    if (mode == null || request.GetString("modelId") != acp.Model.Id ||
-                        (mode is "auto" or "accept-edits" && request.GetBool("confirmed") != true))
-                        throw new ProviderSetupException(SetupText.Get("현재 대화에서 권한 모드를 다시 선택하세요.", "Choose the permission mode again in the current chat."));
-                    await acp.SetModeAsync(mode, _token).ConfigureAwait(false);
-                }
                 else
                 {
                     var level = Text(request, "level");
@@ -393,8 +384,6 @@ namespace Pomp.Features
                 {
                     var model = acp.Model;
                     state["currentModel"] = new JObject { ["provider"] = model.Provider, ["id"] = model.Id };
-                    if (acp.Mode is string mode && acp.Modes.Values<string>().Contains(mode))
-                        state["acpMode"] = new JObject { ["current"] = mode, ["options"] = acp.Modes.DeepClone() };
                 }
                 else
                 {

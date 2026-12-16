@@ -469,8 +469,12 @@ namespace Pomp.Hosting
                 string? Option(string kind) => options.OfType<JObject>().FirstOrDefault(o => o.GetString("kind") == kind)?.GetString("optionId");
                 var allow = Option("allow_once"); var reject = Option("reject_once");
                 if (string.IsNullOrEmpty(allow) || reject == allow) return Cancelled();
+                var kind = call.GetString("kind");
+                var permissionKind = kind == "execute" ? PermissionKind.ProcessExec : kind is "edit" or "delete" or "move" ? PermissionKind.FileWrite : PermissionKind.Other;
                 bool Valid() => !turn.IsCancellationRequested && !token.IsCancellationRequested && current() &&
-                    _owner.WorkspaceSwitchBlock() == null && !ProjectExecutionPolicy.Exists(_owner.ConversationRoot);
+                    _owner.WorkspaceSwitchBlock() == null && !_owner._unattended &&
+                    _owner.AutomationApprovalBlock() == null &&
+                    ProjectExecutionPolicy.CheckHostPermission(_owner.ConversationRoot, permissionKind) == null;
                 if (!Valid()) return Cancelled();
                 using var pending = CancellationTokenSource.CreateLinkedTokenSource(turn, token);
                 var title = call.GetString("title") ?? call.GetString("name");
@@ -484,11 +488,10 @@ namespace Pomp.Hosting
                     }
                 }
                 if (worker != null) title = worker + " — " + (title ?? "Antigravity ACP");
-                var kind = call.GetString("kind");
                 var request = new PermissionRequest
                 {
                     Source = PermissionSource.OmpApproval, ToolName = "Antigravity ACP", Title = title ?? "Antigravity ACP",
-                    Kind = kind == "execute" ? PermissionKind.ProcessExec : kind is "edit" or "delete" or "move" ? PermissionKind.FileWrite : PermissionKind.Other,
+                    Kind = permissionKind,
                     Target = (call["locations"] as JArray)?.OfType<JObject>().FirstOrDefault()?.GetString("path"),
                     Message = message, Diff = ToolOutput(call), RequiresUserDecision = true, CanRemember = false,
                 };

@@ -57,7 +57,9 @@ try {
     await click(`skills-edit-project-${name}`); assert.equal(await value('skills-edit-body'), 'Project content'); await page.keyboard.press('Escape');
     await click('skills-edit-project-deep-local'); const raw = await value('skills-edit-content'); assert.match(raw, /extra: nested-only/);
     await fill('skills-edit-content', `${raw}\nAdditional guidance`); await click('skills-edit-save'); await gone('skills-editor'); assert.equal((await last('skills', 'update')).content, `${raw}\nAdditional guidance`);
+    await fill('skills-search', 'visual-studio');
     await click('skill-open-visual-studio'); await visible(`${id('skills-create')}:enabled`); assert.equal((await last('skills', 'open')).scope, 'installed'); assert.equal(await page.$(id('skill-toggle-visual-studio')), null);
+    await fill('skills-search', '');
     assert.equal(await page.$$eval(id(`skill-toggle-${name}`), buttons => buttons.length), 1);
     await click(`skill-open-${name}`, 'user'); await visible(`${id('skills-create')}:enabled`); assert.equal((await last('skills', 'open')).scope, 'user');
     await click(`skill-toggle-${name}`); await visible(`${id(`skill-toggle-${name}`)}:focus`);
@@ -82,13 +84,14 @@ try {
   });
   await test('shared skill controls follow the eligible rows across pages, filters and search', 'skills', async () => {
     const name = 'shared-recipe';
-    const skills = Array.from({ length: 18 }, (_, i) => ({ name: `extra-${i}`, source: 'user', description: '', invocable: true }));
+    const skills = Array.from({ length: 22 }, (_, i) => ({ name: `extra-${String(i).padStart(2, '0')}`, source: 'installed', description: '', invocable: true }));
     for (const source of ['project', 'user', 'installed', 'omp', 'pomp']) skills.push({
       name, source, description: `copy from ${source}`, unreadable: source === 'omp', enabled: false, overridden: true, invocable: false,
     });
     await emit('skills/state', { skills, diagnostics: [] });
     await visible(scoped(`skill-toggle-${name}`, 'project'));
-    await click('skills-pager-next'); await visible(scoped(`skill-toggle-${name}`, 'pomp'));
+    while (await page.$eval(id('skills-pager-next'), el => !el.disabled)) await click('skills-pager-next');
+    await visible(scoped(`skill-toggle-${name}`, 'pomp'));
     for (const control of ['toggle', 'reset']) {
       assert.deepEqual(await page.$$eval(id(`skill-${control}-${name}`), buttons => buttons.map(b => b.closest('[data-scope]').dataset.scope)), ['pomp']);
     }
@@ -114,7 +117,7 @@ try {
       await visible(`${id('questions-switch')}[aria-checked="true"]:enabled`);
       const off = await fillColor('live-follow'), on = await fillColor('questions-switch');
       assert.notEqual(off, on);
-      assert.notEqual(off, 'rgba(0, 0, 0, 0)');
+      assert.equal(off, 'rgba(0, 0, 0, 0)');
       await click('live-follow');
       await visible(`${id('live-follow')}[aria-pressed="true"]:enabled`);
       await click('questions-switch');
@@ -134,10 +137,12 @@ try {
       const group = 'tool-group-files';
       await visible(`${id(group)}:enabled`);
       const checked = await page.$eval(id(group), el => el.getAttribute('aria-checked') === 'true');
-      assert.equal(await fillColor(group), checked ? on : off);
+      const trackColor = await fillColor(group);
+      if (checked) assert.equal(trackColor, on); else { assert.notEqual(trackColor, on); assert.notEqual(trackColor, 'rgba(0, 0, 0, 0)'); }
       await click(group); await page.mouse.move(1, 1);
       await visible(`${id(group)}[aria-checked="${!checked}"]`);
-      assert.equal(await fillColor(group), checked ? off : on);
+      const toggledTrack = await fillColor(group);
+      if (checked) { assert.notEqual(toggledTrack, on); assert.notEqual(toggledTrack, 'rgba(0, 0, 0, 0)'); } else assert.equal(toggledTrack, on);
     }, 'ko', `theme=${kind}`);
   }
   await test('conversation groups offer one switch when expanded to a single tool or match', 'conversation', async () => {

@@ -23,6 +23,8 @@ namespace Pomp.Features
         public string? Model { get; set; }
         public string? ThinkingLevel { get; set; }
         public string Tools { get; set; } = "all"; // 'all' | 'readOnly' | 'custom'
+        [Newtonsoft.Json.JsonIgnore]
+        internal IReadOnlyList<string>? CustomToolNames { get; set; }
         public string Scope { get; set; } = "project"; // 'project' | 'user' | 'bundled' | 'extension'
         public string? File { get; set; }
         public string? Hash { get; set; }
@@ -50,6 +52,8 @@ namespace Pomp.Features
         public string Title { get; set; } = string.Empty;
         public string Goal { get; set; } = string.Empty;
         public List<string> Members { get; set; } = new List<string>();
+        /// <summary>Subset of <see cref="Members"/> that only reply in team chat when explicitly @-mentioned.</summary>
+        public List<string> MentionOnlyMembers { get; set; } = new List<string>();
         public string Mode { get; set; } = "lead"; // 'lead' | 'parallel' | 'pipeline'
         public string Instructions { get; set; } = string.Empty;
         public bool MembersOnly { get; set; } = true;
@@ -617,8 +621,9 @@ namespace Pomp.Features
                 ["instructions"] = fields.Instructions,
                 ["membersOnly"] = fields.MembersOnly
             };
-            // Written only when on: files of teams without isolation stay byte-identical to before.
+            // Written only when on: files of teams without isolation or mention-only rules stay byte-identical to before.
             if (fields.Isolation) doc["isolation"] = true;
+            if (fields.MentionOnlyMembers.Count > 0) doc["mentionOnlyMembers"] = new JArray(fields.MentionOnlyMembers);
 
             var json = doc.ToString(Formatting.Indented);
             var byteCount = Encoding.UTF8.GetByteCount(json);
@@ -833,6 +838,7 @@ namespace Pomp.Features
             public string Title { get; set; } = string.Empty;
             public string Goal { get; set; } = string.Empty;
             public List<string> Members { get; set; } = new List<string>();
+            public List<string> MentionOnlyMembers { get; set; } = new List<string>();
             public string Mode { get; set; } = "lead";
             public string Instructions { get; set; } = string.Empty;
             public bool MembersOnly { get; set; } = true;
@@ -964,6 +970,7 @@ namespace Pomp.Features
                 throw new InvalidOperationException(PompLanguage.Pick("격리 설정 형식이 올바르지 않아요.", "Isolation setting is invalid."));
             }
             var isolation = teamObj["isolation"]?.Type == JTokenType.Boolean && (bool)teamObj["isolation"]!;
+            var mentionOnlyMembers = ParseMentionOnlyMembers(teamObj["mentionOnlyMembers"], members, strict: true);
 
             return new ValidatedTeam
             {
@@ -971,12 +978,152 @@ namespace Pomp.Features
                 Title = title,
                 Goal = goal,
                 Members = members,
+                MentionOnlyMembers = mentionOnlyMembers,
                 Mode = mode,
                 Instructions = instructions,
                 MembersOnly = membersOnly,
                 Isolation = isolation
             };
         }
+
+        private static readonly Regex StructuredAgentMentionRegex = new Regex(@"@\[agent:([a-z0-9-]{2,40})\]", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex StrippedTagBlocksRegex = new Regex(
+            @"<(pomp_file_reference|pomp_code_reference|vs_context|pomp_knowledge|pomp_request_files)\b[^>]*>[\s\S]*?</\1>",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static List<string> ParseMentionOnlyMembers(JToken? token, IReadOnlyList<string> members, bool strict)
+        {
+            if (token == null || token.Type == JTokenType.Null) return new List<string>();
+            if (token is not JArray arr)
+            {
+                throw strict
+                    ? (Exception)new InvalidOperationException(PompLanguage.Pick("@태그 응답 설정 형식이 올바르지 않아요.", "The mention-only members setting is invalid."))
+                    : new InvalidDataException(PompLanguage.Pick("@태그 응답 설정 형식이 올바르지 않아요.", "The mention-only members setting is invalid."));
+            }
+
+            var canonical = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var member in members)
+            {
+                if (!canonical.ContainsKey(member)) canonical[member] = member;
+            }
+
+            var selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in arr)
+            {
+                if (item.Type != JTokenType.String)
+                {
+                    if (strict) throw new InvalidOperationException(PompLanguage.Pick("@태그 응답 설정에 잘못된 구성원 항목이 있어요.", "Invalid member entry in mention-only members."));
+                    continue;
+                }
+                var name = ((string?)item)?.Trim();
+                if (string.IsNullOrEmpty(name))
+                {
+                    if (strict) throw new InvalidOperationException(PompLanguage.Pick("@태그 응답 설정에 비어 있는 구성원 이름이 있어요.", "Empty member name in mention-only members."));
+                    continue;
+                }
+                if (!canonical.TryGetValue(name!, out var resolved))
+                {
+                    if (strict) throw new InvalidOperationException(PompLanguage.Pick($"@태그 응답 설정의 '{name}'은(는) 팀 구성원이 아니에요.", $"Mention-only member '{name}' is not in the team."));
+                    continue;
+                }
+                selected.Add(resolved);
+            }
+
+            var ordered = new List<string>(selected.Count);
+            foreach (var member in members)
+            {
+                if (selected.Contains(member)) ordered.Add(member);
+            }
+            return ordered;
+        }
+
+        /// <summary>Returns the team members that should reply to <paramref name="userMessage"/> according to each member's mention-only setting.</summary>
+        public static List<string> ResolveActiveTeamMembers(AgentTeam team, string? userMessage, IReadOnlyList<AgentRole>? roles = null)
+        {
+            if (team == null) throw new ArgumentNullException(nameof(team));
+            if (team.MentionOnlyMembers == null || team.MentionOnlyMembers.Count == 0)
+            {
+                return new List<string>(team.Members);
+            }
+
+            var mentionOnly = new HashSet<string>(team.MentionOnlyMembers, StringComparer.OrdinalIgnoreCase);
+            var text = string.IsNullOrEmpty(userMessage) ? string.Empty : StrippedTagBlocksRegex.Replace(userMessage!, " ");
+            var mentioned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (Match m in StructuredAgentMentionRegex.Matches(text))
+            {
+                mentioned.Add(m.Groups[1].Value);
+            }
+
+            var titles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (roles != null)
+            {
+                foreach (var role in roles)
+                {
+                    if (!role.Shadowed && string.IsNullOrEmpty(role.Error) && !string.IsNullOrWhiteSpace(role.Title) && !titles.ContainsKey(role.Name))
+                    {
+                        titles[role.Name] = role.Title.Trim();
+                    }
+                }
+            }
+
+            foreach (var member in team.Members)
+            {
+                if (!mentionOnly.Contains(member) || mentioned.Contains(member)) continue;
+                if (ContainsPlainMention(text, member))
+                {
+                    mentioned.Add(member);
+                    continue;
+                }
+                if (titles.TryGetValue(member, out var title) && !string.Equals(title, member, StringComparison.OrdinalIgnoreCase) && ContainsPlainMention(text, title))
+                {
+                    mentioned.Add(member);
+                }
+            }
+
+            var active = new List<string>(team.Members.Count);
+            foreach (var member in team.Members)
+            {
+                if (!mentionOnly.Contains(member) || mentioned.Contains(member))
+                {
+                    active.Add(member);
+                }
+            }
+            return active;
+        }
+
+        private static bool ContainsPlainMention(string text, string handle)
+        {
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(handle)) return false;
+            int idx = 0;
+            while ((idx = text.IndexOf('@', idx)) >= 0)
+            {
+                int start = idx + 1;
+                if (start + handle.Length <= text.Length &&
+                    string.Compare(text, start, handle, 0, handle.Length, StringComparison.OrdinalIgnoreCase) == 0)
+                {
+                    bool leftOk = idx == 0 || !IsLeftMentionChar(text[idx - 1]);
+                    int end = start + handle.Length;
+                    bool rightOk = end == text.Length || !IsRightMentionChar(text[end], handle[handle.Length - 1]);
+                    if (leftOk && rightOk) return true;
+                }
+                idx = start;
+            }
+            return false;
+        }
+
+        private static bool IsLeftMentionChar(char c) =>
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+
+        private static bool IsRightMentionChar(char next, char lastOfHandle)
+        {
+            if ((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || (next >= '0' && next <= '9') || next == '_' || next == '-') return true;
+            // If handle ends with non-ASCII (e.g. Korean title), allow spaces/punctuation, not another word letter right next to it unless ASCII slug.
+            return lastOfHandle > 0x7F && char.IsLetterOrDigit(next) && !IsKoreanParticleStart(next);
+        }
+
+        private static bool IsKoreanParticleStart(char c) =>
+            c is '은' or '는' or '이' or '가' or '을' or '를' or '에' or '한' or '께' or '야' or '아' or '님' or '와' or '과' or '도' or '만' or '로' or '으';
 
         /// <summary>Target role file for template import: path rules only, the file must already exist for preview comparison.</summary>
         internal string ExistingRoleFile(string scope, string name)
@@ -1231,13 +1378,19 @@ namespace Pomp.Features
                     : parsedKeys.TryGetValue("thinking", out var tl3) ? tl3 : null;
 
             string toolsMapped = "all";
+            IReadOnlyList<string>? customToolNames = null;
             if (parsedKeys.TryGetValue("tools", out var toolsRaw))
             {
                 var toolsList = ParseToolsList(toolsRaw);
                 if (toolsList.Count == 0)
                 {
-                    // `tools: []` (no tools but yield) or a block list this reader does not follow: never shown as "all".
+                    toolsList = FrontmatterList(frontmatterText, "tools");
+                }
+                if (toolsList.Count == 0)
+                {
+                    // `tools: []` (no tools but yield): never shown as "all".
                     toolsMapped = "custom";
+                    customToolNames = Array.Empty<string>();
                 }
                 else if (toolsList.Count == ReadOnlyToolSet.Count && toolsList.All(t => ReadOnlyToolSet.Contains(t)))
                 {
@@ -1246,6 +1399,7 @@ namespace Pomp.Features
                 else
                 {
                     toolsMapped = "custom";
+                    customToolNames = toolsList;
                 }
             }
 
@@ -1274,6 +1428,7 @@ namespace Pomp.Features
                 Model = model,
                 ThinkingLevel = thinkingLevel,
                 Tools = toolsMapped,
+                CustomToolNames = customToolNames,
                 Scope = scope,
                 File = FormatDisplayPath(filePath, workspaceRoot),
                 Hash = hash,
@@ -1403,12 +1558,15 @@ namespace Pomp.Features
                 }
             }
 
+            var mentionOnlyMembers = ParseMentionOnlyMembers(json["mentionOnlyMembers"], members, strict: false);
+
             return new AgentTeam
             {
                 Id = id,
                 Title = title,
                 Goal = goal,
                 Members = members,
+                MentionOnlyMembers = mentionOnlyMembers,
                 Mode = mode,
                 Instructions = instructions,
                 MembersOnly = membersOnly,

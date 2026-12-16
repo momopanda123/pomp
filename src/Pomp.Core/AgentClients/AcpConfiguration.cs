@@ -19,7 +19,7 @@ namespace Pomp.AgentClients
         public ModelInfoPayload Model { get; private set; } = new ModelInfoPayload { Provider = Provider };
         public JArray ThinkingLevels { get; } = new JArray();
         public string? Thinking { get; }
-        internal JArray Modes { get; } = new JArray();
+        private readonly bool _offersDefault;
         internal string? Mode { get; }
 
         public AcpConfiguration(JArray? options, JObject? session = null)
@@ -35,8 +35,7 @@ namespace Pomp.AgentClients
                         case "model": model = option; break;
                         case "thought_level": thought = option; break;
                         case "mode":
-                            foreach (var entry in Choices(option))
-                                if (entry.GetString("value") is string mode && mode is "default" or "plan" or "accept-edits" or "auto") Modes.Add(mode);
+                            _offersDefault = Choices(option).Any(entry => entry.GetString("value") == "default");
                             Mode = option.GetString("currentValue");
                             break;
                     }
@@ -109,7 +108,7 @@ namespace Pomp.AgentClients
         {
             _models = previous._models;
             Models = previous.Models;
-            Modes = previous.Modes;
+            _offersDefault = previous._offersDefault;
             Mode = previous.Mode;
             Model = new ModelInfoPayload
             {
@@ -127,7 +126,7 @@ namespace Pomp.AgentClients
         public string WireValue(string configId, string value)
         {
             if (configId == "model" && _models.Contains(value)) return value;
-            if (configId == "mode" && Modes.Values<string>().Contains(value)) return value;
+            if (configId == "mode" && _offersDefault && value == "default") return value;
             if (configId == "thought_level" && _levels.TryGetValue(value, out var raw)) return raw;
             throw AcpRpcException.FromAgent(-32602);
         }

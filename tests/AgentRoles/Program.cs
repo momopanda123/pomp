@@ -135,6 +135,87 @@ internal static class Program
         Console.WriteLine("PASS: saved workflows, isolation, revisions, rule safety, scheduling, and ordered plan initialization.");
     }
 
+    private static void PersistentPolicyAndTeamMentions(string root)
+    {
+        // 1. Persistent mode policy: default 24h (1440 min), max 30*24h (43200 min).
+        Check(PompModePolicy.DefaultMaxDurationMinutes == 24 * 60, "Default persistent limit must be 24h.");
+        Check(PompModePolicy.MaxDurationMinutes == 30 * 24 * 60, "Max persistent limit must be 30*24h.");
+        Check(PompModePolicy.Default.MaxMinutes == 1440, "Default policy maxMinutes must be 1440.");
+        Check(new PompModePolicy(maxMinutes: 7200).MaxMinutes == 7200, "Multi-day limit (5 days) must be preserved.");
+        Check(new PompModePolicy(maxMinutes: 43200).MaxMinutes == 43200, "30-day limit must be allowed.");
+        Check(new PompModePolicy(maxMinutes: 999999).MaxMinutes == 43200, "Values above 30*24h must clamp to 43200.");
+        Check(new PompModePolicy(maxMinutes: 0).MaxMinutes == 1, "Values below 1 must clamp to 1.");
+
+        // 2. Team per-agent @mention-only persistence, template export/import, and runtime resolution.
+        var ws = Path.Combine(root, "team-mention-ws");
+        var usr = Path.Combine(root, "team-mention-user");
+        var teamsDir = Path.Combine(root, "team-mention-teams");
+        Directory.CreateDirectory(ws);
+        Directory.CreateDirectory(usr);
+        var roster = new AgentRoster(ws, usr, teamsDir);
+        roster.SaveRole("project", Role("alpha", "알파"), null);
+        roster.SaveRole("project", Role("beta", "BetaReviewer"), null);
+
+        var teamJson = new JObject
+        {
+            ["id"] = "review-squad",
+            ["title"] = "Review Squad",
+            ["goal"] = "Check PRs",
+            ["members"] = new JArray("alpha", "beta"),
+            ["mentionOnlyMembers"] = new JArray("beta"),
+            ["mode"] = "lead",
+            ["instructions"] = "",
+            ["membersOnly"] = true,
+        };
+        var saved = roster.SaveTeam("project", teamJson, null);
+        Check(saved.MentionOnlyMembers.SequenceEqual(new[] { "beta" }), "Saved team lost mentionOnlyMembers.");
+        var loaded = roster.ListTeams().Single(t => t.Id == "review-squad");
+        Check(loaded.MentionOnlyMembers.SequenceEqual(new[] { "beta" }), "Reloaded team lost mentionOnlyMembers.");
+
+        // Reject invalid mentionOnlyMembers entries (non-member or non-array).
+        var badMember = (JObject)teamJson.DeepClone();
+        badMember["id"] = "bad-squad";
+        badMember["mentionOnlyMembers"] = new JArray("ghost");
+        Refuses(() => roster.SaveTeam("project", badMember, null), "Accepted non-member in mentionOnlyMembers.");
+
+        // Template export & preview comparison preserves mentionOnlyMembers.
+        var templates = new TeamTemplate(roster);
+        var exported = templates.Export("project", "review-squad");
+        Check(exported.Contains("mentionOnlyMembers") && exported.Contains("beta"), "Exported template dropped mentionOnlyMembers.");
+        var samePreview = templates.Preview(exported, "project");
+        Check((string?)samePreview["team"]?["status"] == "same", "Identical team with mentionOnlyMembers did not match as same.");
+
+        // Mention resolution edge cases.
+        var roles = roster.ListRoles();
+        Check(AgentRoster.ResolveActiveTeamMembers(loaded, "전체 확인해줘", roles).SequenceEqual(new[] { "alpha" }), "Unmentioned message should invoke only always-reply member.");
+        Check(AgentRoster.ResolveActiveTeamMembers(loaded, "@[agent:beta] 보안 확인해줘", roles).SequenceEqual(new[] { "alpha", "beta" }), "Structured @[agent:beta] mention did not include beta.");
+        Check(AgentRoster.ResolveActiveTeamMembers(loaded, "@beta에게 물어볼게", roles).SequenceEqual(new[] { "alpha", "beta" }), "Plain @beta with Korean particle did not include beta.");
+        Check(AgentRoster.ResolveActiveTeamMembers(loaded, "@BetaReviewer check this", roles).SequenceEqual(new[] { "alpha", "beta" }), "Role title mention @BetaReviewer did not include beta.");
+        Check(AgentRoster.ResolveActiveTeamMembers(loaded, "email me at user@beta.com", roles).SequenceEqual(new[] { "alpha" }), "Email address falsely triggered mention-only member.");
+        Check(AgentRoster.ResolveActiveTeamMembers(loaded, "<pomp_file_reference>{\"path\":\"@beta\",\"fullPath\":\"C:\\\\@beta\"}</pomp_file_reference> hello", roles).SequenceEqual(new[] { "alpha" }), "File reference falsely triggered mention-only member.");
+
+        // All members mention-only: empty when nobody tagged, single member when tagged.
+        var allMention = new AgentTeam { Id = "quiet", Members = new System.Collections.Generic.List<string> { "alpha", "beta" }, MentionOnlyMembers = new System.Collections.Generic.List<string> { "alpha", "beta" } };
+        Check(AgentRoster.ResolveActiveTeamMembers(allMention, "그냥 질문", roles).Count == 0, "All-mention-only team with no tag should return empty.");
+        Check(AgentRoster.ResolveActiveTeamMembers(allMention, "@알파님 확인", roles).SequenceEqual(new[] { "alpha" }), "Korean title @알파님 did not match alpha.");
+
+        // 3. ConversationTabStore.Reorder persists open tab order.
+        var tabWs = Path.Combine(root, "tab-reorder-ws");
+        var tabData = Path.Combine(root, "tab-reorder-data");
+        Directory.CreateDirectory(tabWs);
+        Directory.CreateDirectory(tabData);
+        var tabStore = new ConversationTabStore(tabData, Pomp.Diagnostics.NullPompLogger.Instance);
+        tabStore.Observe(tabWs, "s1", new Pomp.Ui.ConversationPartnerPayload { Kind = "agent", Id = "pomp" });
+        tabStore.Observe(tabWs, "s2", new Pomp.Ui.ConversationPartnerPayload { Kind = "agent", Id = "architect" });
+        tabStore.Observe(tabWs, "s3", new Pomp.Ui.ConversationPartnerPayload { Kind = "team", Id = "feature-dev" });
+        Check(tabStore.Reorder(tabWs, "s1", "s3", after: true), "Reorder s1 after s3 should succeed.");
+        Check(tabStore.Read(tabWs).Conversations.Where(c => c.Open).Select(c => c.SessionId).SequenceEqual(new[] { "s2", "s3", "s1" }), "Order after moving s1 after s3 mismatched.");
+        Check(tabStore.Reorder(tabWs, "s1", "s2", after: false), "Reorder s1 before s2 should succeed.");
+        Check(tabStore.Read(tabWs).Conversations.Where(c => c.Open).Select(c => c.SessionId).SequenceEqual(new[] { "s1", "s2", "s3" }), "Order after moving s1 before s2 mismatched.");
+        Check(!tabStore.Reorder(tabWs, "s1", "s2", after: false), "No-op reorder should return false.");
+        Console.WriteLine("PASS: persistent 30*24h policy bounds, team @mention-only routing, and conversation tab reorder persistence.");
+    }
+
     private static void Main()
     {
         var root = Path.Combine(Path.GetTempPath(), "pomp-roster-" + Guid.NewGuid().ToString("N"));
@@ -188,6 +269,14 @@ internal static class Program
             Check(!File.Exists(Path.Combine(roster.ProjectRolesDirectory!, "helper.md")) && roster.ListRoles().Single(r => r.Name == "helper").Hash == original.Hash, "A rejected write changed a file.");
             Console.WriteLine("PASS: unique roster; scoped and built-in overrides, restoration, malformed files, duplicate and stale edits.");
             SavedWorkflows(root);
+            PersistentPolicyAndTeamMentions(root);
+            AcpPermissions.Verify(root);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("FAILED: " + ex.GetType().FullName + ": " + ex.Message);
+            Console.WriteLine(ex.StackTrace);
+            Environment.ExitCode = 1;
         }
         finally { Directory.Delete(root, recursive: true); }
     }

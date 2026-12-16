@@ -38,7 +38,7 @@ POMP 창은 다른 도구 창처럼 원하는 곳에 끌어 붙인다. 편집기
 
 OpenAI, Anthropic, Muse Code 타일이 먼저 보인다. 나머지는 검색으로 찾는다.
 
-**Antigravity ACP**는 [공식 Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli)를 먼저 설치한다. `agy --version`이 실행되면 Visual Studio를 다시 열고 **계정 → Antigravity ACP**에서 연결한다. 처음이면 CLI가 연 브라우저에서 Google 로그인을 마친다. 인증 코드나 토큰을 POMP에 붙여 넣지 않는다. 현재 대화와 모델은 그대로다. **에이전트 → 역할 → 모델**에서 ACP 모델을 골라 저장하면 POMP가 그 역할에 위임할 때 사용한다. [팀과 Ultra에서 쓰는 방법](screen-guide.md)도 참고한다.
+**Antigravity ACP**는 [공식 Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli)를 먼저 설치한다. `agy --version`으로 1.5.30 이상인지 확인한 뒤 Visual Studio를 다시 열고 **계정 → Antigravity ACP**에서 연결한다. 처음이면 CLI가 연 브라우저에서 Google 로그인을 마친다. 인증 코드나 토큰을 POMP에 붙여 넣지 않는다. 현재 대화와 모델은 그대로다. **에이전트 → 역할 → 모델**에서 ACP 모델을 골라 저장하면 POMP가 그 역할에 위임할 때 사용한다. [팀과 Ultra에서 쓰는 방법](screen-guide.md)도 참고한다.
 
 ### API 키로 연결
 

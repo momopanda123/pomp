@@ -31,7 +31,7 @@ namespace Pomp.Features
         };
         private static readonly HashSet<string> TeamKeys = new HashSet<string>(StringComparer.Ordinal)
         {
-            "id", "title", "goal", "members", "mode", "instructions", "membersOnly", "isolation"
+            "id", "title", "goal", "members", "mentionOnlyMembers", "mode", "instructions", "membersOnly", "isolation"
         };
 
         private readonly AgentRoster _roster;
@@ -88,21 +88,24 @@ namespace Pomp.Features
                 roleObjs.Add(ExportRole(role));
             }
 
+            var teamJson = new JObject
+            {
+                ["id"] = team.Id,
+                ["title"] = team.Title,
+                ["goal"] = team.Goal,
+                ["members"] = new JArray(team.Members),
+                ["mode"] = team.Mode,
+                ["instructions"] = team.Instructions,
+                ["membersOnly"] = team.MembersOnly,
+                ["isolation"] = team.Isolation
+            };
+            if (team.MentionOnlyMembers.Count > 0) teamJson["mentionOnlyMembers"] = new JArray(team.MentionOnlyMembers);
+
             var doc = new JObject
             {
                 ["format"] = TemplateFormat,
                 ["version"] = TemplateVersion,
-                ["team"] = new JObject
-                {
-                    ["id"] = team.Id,
-                    ["title"] = team.Title,
-                    ["goal"] = team.Goal,
-                    ["members"] = new JArray(team.Members),
-                    ["mode"] = team.Mode,
-                    ["instructions"] = team.Instructions,
-                    ["membersOnly"] = team.MembersOnly,
-                    ["isolation"] = team.Isolation
-                },
+                ["team"] = teamJson,
                 ["roles"] = roleObjs
             };
 
@@ -442,7 +445,9 @@ namespace Pomp.Features
                 string.Equals(current.Instructions, fields.Instructions, StringComparison.Ordinal) &&
                 current.MembersOnly == fields.MembersOnly &&
                 current.Isolation == fields.Isolation &&
-                current.Members.SequenceEqual(fields.Members, StringComparer.OrdinalIgnoreCase))
+                current.Members.SequenceEqual(fields.Members, StringComparer.OrdinalIgnoreCase) &&
+                current.MentionOnlyMembers.OrderBy(m => m, StringComparer.OrdinalIgnoreCase)
+                    .SequenceEqual(fields.MentionOnlyMembers.OrderBy(m => m, StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase))
             {
                 return "same";
             }

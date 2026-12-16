@@ -51,8 +51,6 @@ namespace Pomp.Hosting
             if (inherit) model = AcpRolePrefix + client.Model.Id;
             if (AgentRoster.IsAntigravitySelector(model))
             {
-                if (role != null && role.Tools != "all") throw new InvalidOperationException(PompLanguage.Pick(
-                    $"Antigravity CLI에는 '{role.Name}'의 도구 제한을 적용할 수 없어요.", $"Antigravity CLI cannot enforce the tool restrictions on '{role.Name}'."));
                 if (!AgentRoster.IsAcpWorkerModel(model)) throw new InvalidOperationException(RoleChanged);
                 var id = model!.Substring(AcpRolePrefix.Length);
                 if (id != client.Model.Id && id != "default" && !client.Models.OfType<JObject>().Any(m => m.GetString("id") == id))
@@ -124,7 +122,7 @@ namespace Pomp.Hosting
             }
         }
 
-        private async Task ExecuteAcpTaskAsync(AcpRun run, AcpTask job, AcpAssignment worker, string body)
+        private async Task ExecuteAcpTaskAsync(AcpRun run, AcpTask job, AcpAssignment worker, string body, bool isolated = false, bool blockSubagents = false)
         {
             const string tool = "task";
             var watch = Stopwatch.StartNew();
@@ -149,10 +147,23 @@ namespace Pomp.Hosting
                     if (!stop.IsCancellationRequested) _ui.Post(UiMessageTypes.ChatToolUpdate, new ChatToolUpdatePayload { ToolCallId = job.Id, Text = LimitPlanText(text, 1500) });
                 }
                 body = "POMP worker: perform only this assignment. Do not delegate. Return evidence, changes, checks and limitations.\n" +
+                    (isolated ? "Work in your isolated work tree; your changes return as a review patch.\n" : "") +
                     (run.Plan == null ? "" : "User-approved scope (do not exceed):\n" + run.Plan + "\n") + body;
-                output = AgentRoster.IsAcpWorkerModel(worker.Model)
-                    ? await RunAcpWorkerAsync(root, worker.Role, worker.Model.Substring(AcpRolePrefix.Length), worker.Thinking, body, Progress, stop).ConfigureAwait(false)
-                    : await RunNativeAcpWorkerAsync(root, worker.Role, worker.Model, worker.Thinking, body, Progress, stop).ConfigureAwait(false);
+                if (isolated)
+                {
+                    using var worktree = await AcpWorktree.CreateAsync(root, stop).ConfigureAwait(false);
+                    output = AgentRoster.IsAcpWorkerModel(worker.Model)
+                        ? await RunAcpWorkerAsync(root, worker.Role, worker.Model.Substring(AcpRolePrefix.Length), worker.Thinking, body, Progress, stop, blockSubagents: blockSubagents, workRoot: worktree.WorkingDirectory).ConfigureAwait(false)
+                        : await RunNativeAcpWorkerAsync(root, worker.Role, worker.Model, worker.Thinking, body, Progress, stop, workRoot: worktree.WorkingDirectory).ConfigureAwait(false);
+                    var patchPath = await worktree.CapturePatchAsync(job.Id, stop).ConfigureAwait(false);
+                    if (patchPath != null) _isolationResults?.ObservePatch(patchPath, worker.Name, job.Id, root, session);
+                }
+                else
+                {
+                    output = AgentRoster.IsAcpWorkerModel(worker.Model)
+                        ? await RunAcpWorkerAsync(root, worker.Role, worker.Model.Substring(AcpRolePrefix.Length), worker.Thinking, body, Progress, stop, blockSubagents: blockSubagents).ConfigureAwait(false)
+                        : await RunNativeAcpWorkerAsync(root, worker.Role, worker.Model, worker.Thinking, body, Progress, stop).ConfigureAwait(false);
+                }
                 stop.ThrowIfCancellationRequested();
                 entry["status"] = "completed";
                 result = HostToolResult.Text(LimitPlanText(output, 32000));
@@ -201,7 +212,7 @@ namespace Pomp.Hosting
                         run.Jobs.Add(job.Id, job);
                     }
                     using (token.Register(() => Cancel(job.Stop)))
-                        await ExecuteAcpTaskAsync(run, job, worker, assignment).ConfigureAwait(false);
+                        await ExecuteAcpTaskAsync(run, job, worker, assignment, isolated: team.Isolation, blockSubagents: team.MembersOnly).ConfigureAwait(false);
                     var result = await job.Completion.Task.ConfigureAwait(false);
                     reports[index] = worker.Name + (result.IsError ? " (failed): " : ": ") + LimitPlanText(result.Content[0].Text ?? "", 8000);
                     token.ThrowIfCancellationRequested();
@@ -216,8 +227,10 @@ namespace Pomp.Hosting
             }
             else
             {
-                var lead = team.Mode == "lead";
-                var work = body + "\nWork only within your own role. Avoid edits overlapping other members: " + string.Join(", ", team.Members);
+                var lead = team.Mode == "lead" && members.Length > 1;
+                var work = body + "\nWork only within your own role. " + (team.Isolation
+                    ? "Your changes stay in your isolated work tree for review."
+                    : "Avoid edits overlapping other members: " + string.Join(", ", members.Select(m => m.Name)));
                 var first = lead ? 1 : 0;
                 await Task.WhenAll(Enumerable.Range(first, members.Length - first).Select(i => Member(i, work))).ConfigureAwait(false);
                 if (lead) await Member(0, body + "\nLead: reconcile members' reports:\n" + string.Join("\n", reports.Skip(1))).ConfigureAwait(false);

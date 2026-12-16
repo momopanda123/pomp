@@ -706,7 +706,7 @@ namespace Pomp.Hosting
         {
             var requestId = (string?)args["requestId"] ?? "";
             var action = (string?)args["action"];
-            var expectSwitch = action != "close" || (bool?)args["switching"] == true;
+            var expectSwitch = action is "open" or "activate" || (action == "close" && (bool?)args["switching"] == true);
             try
             {
                 string root;
@@ -761,6 +761,16 @@ namespace Pomp.Hosting
                         Reply(UiMessageTypes.ConversationTabReply, requestId, null);
                         if (detached) target!.Dispose();
                     }
+                }
+                else if (action == "reorder")
+                {
+                    var id = (string?)args["sessionId"];
+                    var targetId = (string?)args["targetSessionId"];
+                    var after = (bool?)args["after"] == true;
+                    if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(targetId))
+                        throw new ArgumentException(PompLanguage.Pick("탭 정보가 올바르지 않아요.", "The tab target is invalid."));
+                    if (_tabs.Reorder(root, id!, targetId!, after)) PublishTabs(reuseTitles: true);
+                    Reply(UiMessageTypes.ConversationTabReply, requestId, null);
                 }
                 else throw new ArgumentException(PompLanguage.Pick("알 수 없는 탭 명령이에요.", "Unknown tab command."));
             }
@@ -877,7 +887,7 @@ namespace Pomp.Hosting
             epoch.ThrowIfCancellationRequested();
             if (destination != null)
             {
-                if ((!allowAcp || unattended) && destination.IsAcp) throw new InvalidOperationException(PompSession.AcpLocalOnly);
+                if (!allowAcp && destination.IsAcp) throw new InvalidOperationException(PompSession.AcpLocalOnly);
                 if (id != null && destination.ConversationId != id)
                 {
                     await destination.EnsureStartedAsync(epoch).ConfigureAwait(false);
@@ -895,7 +905,7 @@ namespace Pomp.Hosting
             try
             {
                 destination.InitializeConversation(root, id, file, partner, slot, acp, modelId);
-                if ((!allowAcp || unattended) && destination.IsAcp) throw new InvalidOperationException(PompSession.AcpLocalOnly);
+                if (!allowAcp && destination.IsAcp) throw new InvalidOperationException(PompSession.AcpLocalOnly);
                 if (unattended) destination.PrepareUnattended();
                 HandOrigin(destination, root);
                 await destination.EnsureStartedAsync(epoch).ConfigureAwait(false);

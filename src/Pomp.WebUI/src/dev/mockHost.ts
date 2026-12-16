@@ -694,7 +694,6 @@ export function installMockHost(): void {
   const initialModel = availableModels().find((item) => item.id === 'claude-sonnet-5-5') ?? availableModels()[0] ?? MODEL_LIST[4]!;
   let model: NonNullable<SessionInfoPayload['model']> = { provider: initialModel.provider, id: initialModel.id, name: initialModel.name };
   let thinkingLevel = 'high';
-  let acpMode: NonNullable<SetupStatePayload['acpMode']>['current'] = 'default';
   const isAcp = () => sessionId.startsWith('acp:');
   const selections = new Map<string, { model: typeof model; thinkingLevel: string }>();
   const modes = new Map<string, SessionMode>();
@@ -709,7 +708,6 @@ export function installMockHost(): void {
   };
   let nativeSelection = { model, thinkingLevel };
   const selectSession = (id: string, chosen?: SetupModel) => {
-    acpMode = 'default';
     selections.set(sessionId, { model, thinkingLevel });
     if (model.provider !== ACP_PROVIDER) nativeSelection = { model, thinkingLevel };
     sessionId = id;
@@ -1389,9 +1387,6 @@ export function installMockHost(): void {
       modelRoles,
       ...(bridgeRunning ? { currentModel: { provider: model.provider, id: model.id }, currentThinking: thinkingLevel } : {}),
       ...(model.provider === ACP_PROVIDER ? { thinkingLevels: modelLevels(model) } : bridgeRunning && thinkingLevels ? { thinkingLevels } : {}),
-      ...(model.provider === ACP_PROVIDER ? {
-        acpMode: { current: acpMode, options: ['default', 'accept-edits', 'auto', 'plan'] },
-      } : {}),
       ...(usage ? { usage } : {}),
       ...(usageLoading ? { usageLoading } : {}),
       ...(restartRecommended ? { restartRecommended } : {}),
@@ -2246,14 +2241,6 @@ export function installMockHost(): void {
       case 'resolveEditorModel':
         resolveEditorModel(requestId);
         break;
-      case 'setAcpMode': {
-        if (model.provider !== ACP_PROVIDER || model.id !== command.modelId || (['auto', 'accept-edits'].includes(command.mode) && !command.confirmed)) {
-          postSetup(requestId, 'Invalid ACP mode choice.'); break;
-        }
-        acpMode = command.mode;
-        postSetup(requestId);
-        break;
-      }
       case 'setModel': {
         const chosen = chatModels().find((item) => item.provider === command.provider && item.id === command.modelId);
         if (!bridgeRunning || !chosen) {
@@ -2261,7 +2248,6 @@ export function installMockHost(): void {
           break;
         }
         if (model.provider !== ACP_PROVIDER) nativeSelection = { model, thinkingLevel };
-        if (chosen.provider !== ACP_PROVIDER) acpMode = 'default';
         model = { provider: chosen.provider, id: chosen.id, name: chosen.name };
         modes.delete(sessionId);
         ensureModelAndLevel();
@@ -2901,6 +2887,15 @@ export function installMockHost(): void {
           break;
         case 'conversation/tab': {
           const command = payload as unknown as UiToHost['conversation/tab'];
+          if (command.action === 'reorder') {
+            if (command.sessionId && command.targetSessionId) {
+              conversations.tabs.reorder(command.sessionId, command.targetSessionId, command.after === true);
+              post('conversation/tabReply', { requestId: command.requestId, ok: true });
+            } else {
+              post('conversation/tabReply', { requestId: command.requestId, ok: false, error: 'Invalid tab target.' });
+            }
+            break;
+          }
           if (command.action === 'close') {
           const targetId = command.sessionId;
           const isActive = targetId === sessionId;

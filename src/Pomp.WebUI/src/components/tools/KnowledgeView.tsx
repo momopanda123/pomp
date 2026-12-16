@@ -11,7 +11,7 @@ import { Icon } from '../Icon';
 import { KnowledgeDot } from '../KnowledgeChecklist';
 import { plainControls, revealControls } from '../RevealControls';
 import { SectionRefresh, ViewSection } from '../ViewSection';
-import { Actions, Badge, Cell, DataTable, Field, FormActions, IconButton, PAGE_SIZE, Pager, Row, SearchBox, Switch, Toolbar, matches, usePaged } from '../ui';
+import { Actions, Badge, Cell, DataTable, Field, FormActions, IconButton, Pager, Row, SearchBox, Switch, Toolbar, matches, usePaged } from '../ui';
 import { ChoiceField, ConfirmDelete, InPageDialog, ScopeChoice } from './InPageDialog';
 import './knowledge.css';
 
@@ -205,7 +205,7 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
     const index = listed.findIndex(item => item.id === id);
     const down = event.key === 'ArrowDown';
     const to = index + (down ? 1 : -1);
-    if (index >= 0 && listed[to]) void move(id, { id: listed[to].id, after: down, page: Math.floor(to / PAGE_SIZE) }, true);
+    if (index >= 0 && listed[to]) void move(id, { id: listed[to].id, after: down, page: Math.floor(to / paged.size) }, true);
   }
   async function optimize(item: KnowledgeItem) {
     const mark = (on: boolean) => setStarting(previous => { const next = new Set(previous); if (on) next.add(item.id); else next.delete(item.id); return next; });

@@ -476,6 +476,14 @@ namespace Pomp.Hosting
             var team = ResolveTeam(send.Team!, roles);
             ValidateAcpTeam(team, roles);
             RefuseInReviewOnlyWorkspace();
+            var activeMembers = AgentRoster.ResolveActiveTeamMembers(team, !string.IsNullOrWhiteSpace(send.Text) ? send.Text : body, roles);
+            if (activeMembers.Count == 0)
+            {
+                var tags = string.Join(", ", team.Members.Select(m => "@" + m));
+                throw new InvalidOperationException(PompLanguage.Pick(
+                    $"응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. ({tags})",
+                    $"No team members matched. Tag a member with @ to ask them. ({tags})"));
+            }
             _backgroundAgents.SetCurrentTurnTeam(team.Id);
             if (!replay) body += TeamKnowledge(team.Id);
             return "/pomp-team " + team.Id + TeamContinuation(team) + " " + body;

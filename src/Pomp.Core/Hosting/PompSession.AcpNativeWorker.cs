@@ -28,7 +28,7 @@ namespace Pomp.Hosting
 
         // An ACP task never enters the tab's command queue or touches its engine, model or journal.
         internal async Task<string> RunNativeAcpWorkerAsync(string root, AgentRole? role, string model, string? thinking,
-            string body, Action<string>? progress, CancellationToken token)
+            string body, Action<string>? progress, CancellationToken token, string? workRoot = null)
         {
             token.ThrowIfCancellationRequested();
             CancellationToken epoch;
@@ -97,7 +97,7 @@ namespace Pomp.Hosting
                     ? new WorkerDiskEdits(owner) : null;
             try
             {
-                var launch = NativeWorkerLaunch(resolution.Path!, directory, root, model, level, guarded, blocked, modelRoles, edits != null);
+                var launch = NativeWorkerLaunch(resolution.Path!, directory, workRoot ?? root, model, level, guarded, blocked, modelRoles, edits != null);
                 RequireCurrent();
                 var done = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
                 var admission = guarded ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;

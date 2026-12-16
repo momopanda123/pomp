@@ -270,9 +270,6 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
       if (interrupted || active(info)) { finish(); notice(t('mode.changed')); }
       else if (change.mode === 'ultra' && !info.ultraAvailable) { finish(); unsupported('ultra'); }
       else if (change.mode === 'ultra') {
-        if (agent && (inheritAcp || isAcpRole(workerModel)) && agent.tools !== 'all') {
-          finish(); notice(t('setup.acp.tools')); return;
-        }
         if (isAcpRole(workerModel)) {
           if (loadingLevels) return;
           if (!state.setup?.models?.some(item => `${item.provider}/${item.id}` === workerModel)) {

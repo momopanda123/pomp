@@ -835,6 +835,7 @@ Payload:
 - Refused when the host cannot write settings.
 - Answered by `permission/modeResult`.
 - The host's own gate applies the mode at once.
+- Antigravity ACP chats and workers use this same setting. Sessions normalize the CLI mode to `default` so POMP's per-call hook governs permissions consistently. A remaining CLI permission request always needs a one-time user decision, including under `yolo`.
 - `write` answers ordinary disk writes and edits, and VS file, project, breakpoint and bookmark changes, without asking. An operation without an identifiable safe target does not qualify as a disk edit.
 - Under `write`, process runs, tests, debugger, Git and package changes still ask.
 - `yolo` also allows execution. Explicit tool prompts, restricted folders and provider safety prompts still require a person. A project denial is never an approval.
@@ -2438,7 +2439,6 @@ UsageReport = { provider, account?, plan?, fetchedAt?,
 | `listThinking` | | `get_available_thinking_levels` → `thinkingLevels`. |
 | `setThinking` | `level` | `set_thinking_level`; one of `thinkingLevels`. |
 | `setOrchestrator` | `sessionId`, `modelId`, `preset`, `custom`, `planner?`, `executor?` | ACP only. Both roles contain `{modelId,level}` from `orchestrator.choices`. The executor is the chat model. `custom:false` restores the CLI preset. |
-| `setAcpMode` | `sessionId`, `modelId`, `mode`, `confirmed` | Select one of `acpMode.options` for this chat. `accept-edits` and `auto` require confirmation. Does not set native approvals. |
 | `setEditorModel` | `choice`, `provider?`, `modelId?` | Saves the helper model, then resolves all model selections. |
 | `setModelRole` | `role`, `choice`, `provider?`, `modelId?` | Saves one omp model role (`smol`\|`slow`\|`task`\|`plan`\|`commit`\|`vision`), updates live overlays, then resolves all model selections. |
 | `resolveEditorModel` | | Asks the engine which models the helper model and all omp model roles resolve to. |

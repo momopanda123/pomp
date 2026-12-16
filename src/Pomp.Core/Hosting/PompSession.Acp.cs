@@ -76,9 +76,6 @@ namespace Pomp.Hosting
         private void RequireAcpWorkspace(string root)
         {
             if (WorkspaceSwitchBlock() is string problem) throw new InvalidOperationException(problem);
-            // An external agent owns its native tools. A policy enforced by an omp plugin cannot be promised here.
-            if (ProjectExecutionPolicy.Exists(root))
-                throw new InvalidOperationException(PompLanguage.Pick("Antigravity CLI에는 이 작업 영역의 .pomp/permissions.json을 적용할 수 없어요.", "Antigravity CLI cannot enforce this workspace's .pomp/permissions.json."));
             var trust = _workspaceTrust.Evaluate(root, _settings.LoadDiscoveredOmpExtensions);
             if (trust.Required && !trust.Trusted)
             {
@@ -93,12 +90,13 @@ namespace Pomp.Hosting
             lock (_stateLock) _bridgeState = payload;
             _ui.Post(UiMessageTypes.BridgeState, payload, UiDelivery.State);
             _providerSetup.BridgeStateChanged(state);
+            if (IsAcp) ResourceBridgeStateChanged(state);
             PublishComputerState();
             PostHelloIfChanged();
             NotifyConversationChanged();
         }
 
-        private async Task StartAcpAsync(bool restart, CancellationToken token, bool login = false)
+        private async Task StartAcpAsync(bool restart, CancellationToken token, bool login = false, bool fresh = false)
         {
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token, _disposeCts.Token);
             await _acpStart.WaitAsync(lifetime.Token).ConfigureAwait(false);
@@ -107,7 +105,12 @@ namespace Pomp.Hosting
                 if (!restart && ChatBridgeState != BridgeState.Stopped) return;
                 if (restart) CloseAcp();
                 var root = _recoveryRoot;
-                var savedId = _managedInitialSession ?? ConversationId;
+                string? savedId;
+                lock (_stateLock)
+                {
+                    if (fresh) _managedInitialSession = null;
+                    savedId = fresh ? null : (_managedInitialSession ?? _info.SessionId);
+                }
                 CancellationTokenSource old;
                 lock (_stateLock)
                 {
@@ -147,7 +150,8 @@ namespace Pomp.Hosting
                     _ui.Post(UiMessageTypes.SessionNewResult, new SessionNewResultPayload { Status = "completed" }, UiDelivery.State);
                 }
                 await RestoreAcpPrefixAsync(root, savedId, lifetime.Token).ConfigureAwait(false);
-                await client.OpenAsync(root, savedId?.Substring(AcpPrefix.Length), login, mcp.Descriptor, lifetime.Token, editGate: mcp.EditGate).ConfigureAwait(false);
+                _runningMcpFiles = McpFiles();
+                await client.OpenAsync(root, savedId?.Substring(AcpPrefix.Length), login, mcp, lifetime.Token, extraMcpServers: AcpExternalMcpServers).ConfigureAwait(false);
                 var id = AcpPrefix + client.SessionId;
                 if (string.IsNullOrWhiteSpace(client.SessionId) || id.Length > 256 || id.Any(char.IsControl) || (savedId != null && savedId != id))
                     throw new InvalidOperationException(PompLanguage.Pick("Antigravity 대화 ID가 올바르지 않아요.", "Invalid Antigravity session ID."));
@@ -156,6 +160,7 @@ namespace Pomp.Hosting
                 ShowPendingAcpPrefix(client);
                 projection.EndReplay();
                 var meter = new AcpMeter(client, mcp, PreviewAcpBrief(client, id, AcpMode()), projection.ReplayedBrief, resumed: false);
+                var savedTitle = _tabs.GetAcpTitle(root, id);
                 lock (_stateLock)
                 {
                     lifetime.Token.ThrowIfCancellationRequested();
@@ -163,6 +168,7 @@ namespace Pomp.Hosting
                     _managedInitialTranscriptReady = true;
                     _chatEngineSettled = true;
                     _info.SessionId = id;
+                    if (!string.IsNullOrWhiteSpace(savedTitle)) _info.SessionName = savedTitle;
                     _info.RecoveryStatus = _recoveryStatus = "ready";
                     meter.SetPrefix(AcpBranchPrompt(client, ""));
                     projection.Meter = meter;
@@ -172,6 +178,7 @@ namespace Pomp.Hosting
                 EnsureComputerOwner();
                 ConversationObserved(id);
                 KnowledgeSessionObserved(id);
+                _isolationResults?.SetContext(root, id);
                 PublishAcpInfo();
                 AcpState(BridgeState.Running);
                 PublishAgentsState();
@@ -344,6 +351,7 @@ namespace Pomp.Hosting
             internal AcpAssignment[]? Team;
             internal AgentTeam? TeamInfo;
             internal AcpAssignment? Worker;
+            internal AcpToolPolicy RolePolicy = AcpToolPolicy.All;
             internal string? Limit, Plan;
             internal bool Deciding, Declined, Prompting, TeamStarted;
             internal long? Tokens;
@@ -393,13 +401,13 @@ namespace Pomp.Hosting
             return content;
         }
 
-        private Task StartAcpPromptAsync(TurnState turn, string body, CancellationToken epoch, CancellationToken token)
+        private Task StartAcpPromptAsync(TurnState turn, string body, CancellationToken epoch, CancellationToken token, string? activeFile = null)
         {
             var client = _acpClient ?? throw new InvalidOperationException(PompLanguage.Pick(
                 "Antigravity 연결이 끊어졌어요. 사용할 모델을 다시 선택해 주세요.", "Antigravity disconnected. Select a model again."));
             RequireAcpWorkspace(ConversationRoot);
             var role = turn.Team == null ? (IsAcp ? CurrentAcpRole() : SelectedAcpPartner()) ?? throw new InvalidOperationException(RoleChanged) : null;
-            var proposals = QuestionsEnabled;
+            var proposals = !_unattended && QuestionsEnabled;
             AcpRun run;
             lock (_stateLock)
             {
@@ -408,12 +416,15 @@ namespace Pomp.Hosting
                 if (_acpMode.DefaultPersistent) _acpMode = AcpMode();
                 if (_acpMode is { Mode: "persistent", Phase: "expired" or "limited" })
                     throw new InvalidOperationException(PompLanguage.Pick("Persistent를 껐다가 다시 켜세요.", "Turn Persistent off and then back on."));
-                run = new AcpRun(turn, _acpProjection!, _acpMcp!.EditGate!, _acpMode, client.Thinking, proposals, epoch, _disposeCts.Token);
+                run = new AcpRun(turn, _acpProjection!, _acpMcp!.EditGate!, _acpMode, client.Thinking, proposals, epoch, _disposeCts.Token)
+                {
+                    RolePolicy = AcpToolPolicy.FromRole(role),
+                };
             }
             JArray content;
             try
             {
-                var header = AcpMainPrompt(client, role, turn.Team, _info.SessionId!, run.Mode, proposals, run.Brief, run);
+                var header = AcpMainPrompt(client, role, turn.Team, _info.SessionId!, run.Mode, proposals, run.Brief, run, activeFile);
                 run.Brief.Total = EstimateTokens(header);
                 content = AcpContent(header + AcpBranchPrompt(client, body));
                 lock (_stateLock)
@@ -423,7 +434,7 @@ namespace Pomp.Hosting
                     if (!proposals) run.Gate.Permit();
                     _acpRun = run;
                     if (run.Mode.Mode == "persistent")
-                        run.Deadline = new Timer(_ => LimitAcpRun(run, "expired"), null, run.Mode.DurationMinutes!.Value * 60000, Timeout.Infinite);
+                        ArmAcpDeadlineLocked(run, run.StartedAt + run.Mode.DurationMinutes!.Value * 60000L);
                 }
             }
             catch { run.Stop.Dispose(); throw; }
@@ -431,6 +442,34 @@ namespace Pomp.Hosting
             AcpPhase(run, "running");
             CompleteAcpPromptAsync(client, run, content).Forget(_logger, "Antigravity ACP turn");
             return Task.CompletedTask;
+        }
+
+        private const long AcpDeadlineMaxStepMs = 86_400_000L; // 24h step avoids 32-bit int overflow for multi-day Persistent runs (up to 30 days).
+
+        private void ArmAcpDeadlineLocked(AcpRun run, long deadlineMs)
+        {
+            run.Deadline?.Dispose();
+            var remaining = deadlineMs - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (remaining <= 0)
+            {
+                run.Deadline = new Timer(_ => LimitAcpRun(run, "expired"), null, 0, Timeout.Infinite);
+                return;
+            }
+            var step = Math.Min(remaining, AcpDeadlineMaxStepMs);
+            run.Deadline = new Timer(_ => OnAcpDeadlineTick(run, deadlineMs), null, step, Timeout.Infinite);
+        }
+
+        private void OnAcpDeadlineTick(AcpRun run, long deadlineMs)
+        {
+            bool expired;
+            lock (_stateLock)
+            {
+                if (run != _acpRun || run.Stop.IsCancellationRequested || run.Limit != null) return;
+                var remaining = deadlineMs - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                expired = remaining <= 0;
+                if (!expired) ArmAcpDeadlineLocked(run, deadlineMs);
+            }
+            if (expired) LimitAcpRun(run, "expired");
         }
 
         private bool SteerAcpPrompt(TurnState turn, string message, string steerId)
@@ -543,10 +582,55 @@ namespace Pomp.Hosting
             try
             {
                 var client = _acpClient ?? throw new InvalidOperationException(AcpLocalOnly);
-                if (args.GetString("action") is not (null or "refresh"))
-                    error = PompLanguage.Pick("이 작업은 Antigravity CLI에서 관리해요.", "This action is managed by Antigravity CLI.");
+                var action = args.GetString("action") ?? "refresh";
+                var targetId = args.GetString("id");
+                if (action == "rename")
+                {
+                    var name = args.GetString("name");
+                    if (name == null || name.Any(char.IsControl) || (name = name.Trim()).Length < 1 || name.Length > 120)
+                        throw new ArgumentException(PompLanguage.Pick("세션 이름이 올바르지 않아요.", "The session name is invalid."));
+                    string resolved;
+                    if (targetId != null)
+                    {
+                        resolved = ResolveAcpHistory(args);
+                    }
+                    else
+                    {
+                        var currentId = ConversationId ?? throw new InvalidOperationException(PompLanguage.Pick("대화가 준비되지 않았어요.", "The conversation is not ready."));
+                        if (args.GetString("sessionId") is string reqId && reqId != currentId)
+                            throw new InvalidOperationException(PompLanguage.Pick("다른 대화로 바뀌었어요.", "Switched to another conversation."));
+                        resolved = currentId;
+                    }
+                    _tabs.SetAcpTitle(root, resolved, name);
+                    if (string.Equals(resolved, ConversationId, StringComparison.Ordinal))
+                    {
+                        SessionInfoPayload updated;
+                        lock (_stateLock)
+                        {
+                            updated = _info = CloneInfo(_info);
+                            updated.SessionName = name;
+                        }
+                        PostSessionInfo(updated);
+                        NotifyConversationChanged();
+                    }
+                }
+                else if (action == "delete")
+                {
+                    var resolved = ResolveAcpHistory(args);
+                    _tabs.HideAcpSession(root, resolved);
+                    if (string.Equals(resolved, ConversationId, StringComparison.Ordinal))
+                    {
+                        await StartAcpAsync(true, _disposeCts.Token, fresh: true).ConfigureAwait(false);
+                        client = _acpClient ?? throw new InvalidOperationException(AcpLocalOnly);
+                    }
+                }
+                else if (action is not ("refresh" or "switch"))
+                {
+                    error = PompLanguage.Pick("지원하지 않는 세션 기록 명령이에요.", "Unsupported session history action.");
+                }
                 var rows = await client.WorkspaceSessionsAsync(CurrentEpochToken()).ConfigureAwait(false);
                 var partners = _tabs.All(root);
+                var meta = _tabs.ReadAcpMeta(root);
                 var entries = new List<JObject>();
                 var active = ConversationId;
                 answer["current"] = new JObject { ["sessionId"] = active, ["name"] = ConversationName };
@@ -554,9 +638,11 @@ namespace Pomp.Hosting
                 {
                     var id = AcpPrefix + item.GetString("sessionId");
                     if (id.Length <= AcpPrefix.Length || id.Length > 256 || id.Any(char.IsControl)) continue;
+                    if (meta.Hidden.Contains(id) && id != active) continue;
+                    var displayName = meta.Titles.TryGetValue(id, out var custom) ? custom : item.GetString("title");
                     entries.Add(new JObject
                     {
-                        ["id"] = id, ["sessionId"] = id, ["name"] = item.GetString("title"), ["modifiedUtc"] = item["updatedAt"], ["current"] = id == active,
+                        ["id"] = id, ["sessionId"] = id, ["name"] = displayName, ["modifiedUtc"] = item["updatedAt"], ["current"] = id == active,
                         ["partner"] = partners.TryGetValue(id, out var p) && p.Kind != "main" ? PompJson.ToJObject(p) : null,
                     });
                 }

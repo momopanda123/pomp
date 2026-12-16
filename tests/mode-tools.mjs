@@ -146,7 +146,7 @@ test('Ultra rejects a different task role and counts only the selected worker’
  assert.equal((await spawn('scout'))?.block,true);
 });
 
-test('Ultra ACP requires a verified engine and an unrestricted role; team routing keeps its own roles', async t => {
+test('Ultra ACP requires a verified engine and allows read-only/custom roles like native workers', async t => {
  const root = await mkdtemp(join(tmpdir(), 'pomp-acp-roles-'));
  const saved = Object.fromEntries(['POMP_ACP_WORKERS','POMP_STATE_DIR','POMP_SOLUTION_ROOT','HOME','USERPROFILE'].map(k => [k, process.env[k]]));
  t.after(async () => {
@@ -162,9 +162,10 @@ test('Ultra ACP requires a verified engine and an unrestricted role; team routin
  const spawn = agent => s.fire('before_subagent_spawn',{invocationKind:'task',agent,parentToolCallId:agent});
  assert.equal((await spawn('task'))?.block,true);
  process.env.POMP_ACP_WORKERS = '1';
- assert.match((await s.start()).systemPrompt.join(' '),/unrestricted `task` role/);
- assert.equal((await spawn('scout'))?.block,true);
+ assert.match((await s.start()).systemPrompt.join(' '),/Antigravity ACP model antigravity-acp\/default/);
+ assert.notEqual((await spawn('scout'))?.block,true);
  assert.notEqual((await spawn('task'))?.block,true);
+ assert.equal((await spawn('nonexistent-role'))?.block,true);
  s.bus.emit('pomp:team-round',{});
  assert.notEqual((await spawn('scout'))?.block,true);
 });

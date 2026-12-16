@@ -1,5 +1,5 @@
 import { roleTitle } from '../bundledDescriptions';
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
 import type { SendResult } from '../limits';
 import type { PageShortcuts, UiToHost } from '../protocol';
 import type { CommandReply, ConversationPartner, ConversationTab, TabsState } from '../conversationProtocol';
@@ -50,6 +50,10 @@ export function PartnerPicker({ tabs, replies, sessionId, sessionTitles, disable
 }) {
   const t = useT(); const [open, setOpen] = useState(false);
   const [confirming, setConfirming] = useState<{ tab: Tab; name: string }>();
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ id: string; after: boolean } | null>(null);
+  const suppressClick = useRef(false);
+  const cancelDrag = useRef<(() => void) | null>(null);
   const [query, setQuery] = useState(''); useEffect(() => { if (!open) setQuery(''); }, [open]);
   const pending = useRef<ConversationPartner | undefined>(undefined);
   const root = useRef<HTMLDivElement>(null); const add = useRef<HTMLButtonElement>(null);
@@ -234,6 +238,124 @@ export function PartnerPicker({ tabs, replies, sessionId, sessionTitles, disable
     return () => window.removeEventListener('keydown', onKeyDown);
   });
 
+  const canReorder = !locked && keys.length > 1;
+  useEffect(() => { if (!canReorder) cancelDrag.current?.(); }, [canReorder]);
+  useEffect(() => () => { cancelDrag.current?.(); }, []);
+  const commitReorder = (sourceId: string, targetId: string, after: boolean) => {
+    if (!canReorder || sourceId === targetId) return;
+    const from = keys.indexOf(sourceId);
+    const to = keys.indexOf(targetId);
+    if (from < 0 || to < 0) return;
+    const nextIndex = (from < to ? to - 1 : to) + (after ? 1 : 0);
+    if (nextIndex === from) return;
+    post('conversation/tab', { action: 'reorder', sessionId: sourceId, targetSessionId: targetId, after });
+  };
+  const startTabDrag = (sourceId: string, event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!canReorder || event.button !== 0) return;
+    if (event.target instanceof Element && event.target.closest('.partner-tab-close')) return;
+    cancelDrag.current?.();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    let active = false;
+    let currentDrop: { id: string; after: boolean } | null = null;
+    const prevSelect = document.body.style.userSelect;
+    const prevCursor = document.body.style.cursor;
+
+    const findDrop = (clientX: number): { id: string; after: boolean } | null => {
+      const strip = row.current;
+      if (!strip) return null;
+      const tabEls = Array.from(strip.querySelectorAll<HTMLElement>('.partner-tab[data-session-id]'));
+      if (tabEls.length < 2) return null;
+      const first = tabEls[0]!;
+      const last = tabEls[tabEls.length - 1]!;
+      const firstRect = first.getBoundingClientRect();
+      const lastRect = last.getBoundingClientRect();
+      let chosen: { id: string; after: boolean } | null = null;
+      if (clientX <= firstRect.left + firstRect.width / 2) {
+        chosen = { id: first.dataset.sessionId!, after: false };
+      } else if (clientX >= lastRect.left + lastRect.width / 2) {
+        chosen = { id: last.dataset.sessionId!, after: true };
+      } else {
+        for (const el of tabEls) {
+          const rect = el.getBoundingClientRect();
+          if (clientX <= rect.right) {
+            chosen = { id: el.dataset.sessionId!, after: clientX >= rect.left + rect.width / 2 };
+            break;
+          }
+        }
+      }
+      if (!chosen || chosen.id === sourceId) return null;
+      return chosen;
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onCancel, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      if (active) {
+        document.body.style.userSelect = prevSelect;
+        document.body.style.cursor = prevCursor;
+      }
+      cancelDrag.current = null;
+      setDraggingId(null);
+      setDropTarget(null);
+    };
+
+    const onMove = (moveEvent: PointerEvent) => {
+      if (!active) {
+        if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < 5) return;
+        active = true;
+        suppressClick.current = true;
+        document.body.style.userSelect = 'none';
+        document.body.style.cursor = 'grabbing';
+        setDraggingId(sourceId);
+        setOpen(false);
+        setConfirming(undefined);
+      }
+      const strip = row.current;
+      if (strip) {
+        const rect = strip.getBoundingClientRect();
+        if (moveEvent.clientX < rect.left + 24) strip.scrollLeft -= 12;
+        else if (moveEvent.clientX > rect.right - 36) strip.scrollLeft += 12;
+      }
+      const next = findDrop(moveEvent.clientX);
+      if (next?.id !== currentDrop?.id || next?.after !== currentDrop?.after) {
+        currentDrop = next;
+        setDropTarget(next);
+      }
+    };
+
+    const onUp = (upEvent: PointerEvent) => {
+      const wasActive = active;
+      const target = wasActive ? (findDrop(upEvent.clientX) ?? currentDrop) : null;
+      cleanup();
+      if (wasActive) {
+        window.setTimeout(() => { suppressClick.current = false; }, 0);
+        if (target) commitReorder(sourceId, target.id, target.after);
+      }
+    };
+
+    const onCancel = () => {
+      const wasActive = active;
+      cleanup();
+      if (wasActive) window.setTimeout(() => { suppressClick.current = false; }, 0);
+    };
+
+    const onKeyDown = (keyEvent: globalThis.KeyboardEvent) => {
+      if (keyEvent.key === 'Escape') {
+        keyEvent.preventDefault();
+        onCancel();
+      }
+    };
+
+    cancelDrag.current = onCancel;
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
+    window.addEventListener('keydown', onKeyDown, true);
+  };
+
   // Notices of the tab strip (a failed close, the team's restarted members) go to the VS status bar, not as text inside the tab row.
   useStatusReport(error);
   useStatusReport(scoped?.message, 'info');
@@ -253,9 +375,12 @@ export function PartnerPicker({ tabs, replies, sessionId, sessionTitles, disable
         // A disabled button shows no tooltip in every browser: the tab itself says why it cannot be chosen now.
         const title = activationLocked && !active && lockedTitle ? lockedTitle : plainControls(`${t('partner.label')}: ${label}${remoteText ? ` · ${remoteText}` : ''}${markText ? ` · ${markText}` : ''}`);
         const closable = keys.length > 1;
-        return <div key={key} className={`partner-tab${active ? ' active' : ''}${pendingTab === key ? ' pending' : ''}${closable ? '' : ' unclosable'}`} data-testid={`partner-tab-${testKey}`} data-session-id={key} title={title}>
+        const dropClass = dropTarget?.id === key ? (dropTarget.after ? ' drop-after' : ' drop-before') : '';
+        return <div key={key} className={`partner-tab${active ? ' active' : ''}${pendingTab === key ? ' pending' : ''}${closable ? '' : ' unclosable'}${draggingId === key ? ' dragging' : ''}${dropClass}`}
+          data-testid={`partner-tab-${testKey}`} data-session-id={key} title={title}
+          onPointerDown={event => startTabDrag(key, event)}>
           <button ref={button => { if (button) tabButtons.current.set(key, button); else tabButtons.current.delete(key); }} type="button" role="tab" className="partner-tab-main" aria-selected={active} aria-busy={pendingTab === key || undefined} tabIndex={active ? 0 : -1} disabled={activationLocked && !active}
-            title={title} onClick={() => { if (!activationLocked) activate(key); }} onFocus={() => scrollTab(key)}>
+            title={title} onClick={() => { if (suppressClick.current) { suppressClick.current = false; return; } if (!activationLocked) activate(key); }} onFocus={() => scrollTab(key)}>
             {pendingTab === key ? <span className="spinner" aria-hidden="true" /> : <DestinationAvatar kind={tab.partner.kind} id={tab.partner.id} size={14} decorativeInitial />}<span className="partner-tab-text">{revealControls(label)}</span>
             {tab.remote && <span className={`partner-tab-remote type-${tab.remote.type.replace(/[^a-z0-9-]/gi, '')}`} data-testid={`partner-tab-remote-${testKey}`} data-type={tab.remote.type}
               role="img" aria-label={plainControls(remoteText)} title={plainControls(tab.remote.label)}>{messengerGlyph(tab.remote.type)}</span>}
