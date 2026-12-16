@@ -54,8 +54,6 @@ namespace Pomp.Hosting
         {
             var role = GetAgentRoster().ListRoles().FirstOrDefault(r => !r.Shadowed && r.Name == name && string.IsNullOrEmpty(r.Error));
             if (role == null) throw new ProviderSetupException(RoleChanged);
-            if (role.Tools != "all") throw new ProviderSetupException(PompLanguage.Pick(
-                "이 역할의 도구 제한은 Antigravity CLI에 적용할 수 없어요.", "Antigravity CLI cannot enforce this role's tool restrictions."));
             return role;
         }
 
@@ -82,7 +80,7 @@ namespace Pomp.Hosting
             // Discovery alone must not select a model, start a turn, expose tools or retain a CLI process.
             using var client = new AcpClient(_options.AcpLauncher ?? _processLauncher, _logger, _options.AntigravityCliLocator);
             using var mcp = new AcpMcpServer(_registry, _dispatcher, _logger, _ => false, () => new CancellationToken(true));
-            await client.OpenAsync(root, null, true, mcp.Descriptor, token).ConfigureAwait(false);
+            await client.OpenAsync(root, null, true, mcp, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             if (ConversationRoot != root || WorkspaceSwitchBlock() != null) throw new ProviderSetupException(ModeChangedMessage);
             _options.AcpCatalog.Update(client.Models);
@@ -117,7 +115,7 @@ namespace Pomp.Hosting
                 try
                 {
                     // Replay goes to the CLI only: POMP already has this conversation's bubbles.
-                    await client.OpenAsync(root, resume.Id, false, mcp.Descriptor, lifetime.Token, resumeIfAvailable: true, editGate: mcp.EditGate).ConfigureAwait(false);
+                    await client.OpenAsync(root, resume.Id, false, mcp, lifetime.Token, resumeIfAvailable: true, extraMcpServers: AcpExternalMcpServers).ConfigureAwait(false);
                     await ConfigureAcpModelAsync(client, null, modelId, lifetime.Token).ConfigureAwait(false);
                     var resumed = resume.Id != null && client.SessionId == resume.Id;
                     if (resumed) client.ResumeContext(resume.Model, resume.Usage);
@@ -155,6 +153,7 @@ namespace Pomp.Hosting
                     mcp.Dispose(); client.Dispose();
                     throw;
                 }
+                _isolationResults?.SetContext(root, session);
                 PublishAcpInfo();
                 MonitorAcpAsync(client).Forget(_logger, "Antigravity chat connection");
             }
@@ -219,7 +218,7 @@ namespace Pomp.Hosting
                 var workspace = System.IO.Directory.CreateDirectory(System.IO.Path.Combine(System.IO.Path.GetFullPath(_environment.DataDirectory), "workspace")).FullName;
                 using var client = new AcpClient(_options.AcpLauncher ?? _processLauncher, _logger, _options.AntigravityCliLocator);
                 using var mcp = new AcpMcpServer(_registry, _dispatcher, _logger, _ => false, () => new CancellationToken(true));
-                await client.OpenAsync(workspace, null, allowLogin: false, mcp.Descriptor, token).ConfigureAwait(false);
+                await client.OpenAsync(workspace, null, allowLogin: false, mcp, token).ConfigureAwait(false);
                 _options.AcpCatalog.UpdateIfGeneration(client.Models, generation);
             }
             catch (AcpRpcException ex) when (ex.Code == -32000)

@@ -198,10 +198,10 @@ export function AdvisorsPanel({ controller, setup, connected, selected, inert, r
   const runningShown = conversationRows.filter(({ advisor, title }) => matches(runningQuery, title, advisor.name, advisor.model))
     .sort((a, b) => byName(a.title, b.title));
   const notesShown = (notes ?? []).map((note, index) => ({ note, index })).filter(({ note }) => note.advisor === historyFor && matches(noteQuery, note.note, note.severity)).reverse();
-  const notesPaged = usePaged(notesShown, `${historyFor}:${noteQuery}`, ADVISOR_PAGE);
+  const notesPaged = usePaged(notesShown, `${historyFor}:${noteQuery}`);
   const toggleNote = (index: number) => setOpenNotes(previous => { const next = new Set(previous); if (next.has(index)) next.delete(index); else next.add(index); return next; });
   const transcriptOpen = (name: string) => state?.enabled === true && running.get(name)?.status === 'active';
-  const runningPaged = usePaged(runningShown, runningQuery, ADVISOR_PAGE);
+  const runningPaged = usePaged(runningShown, runningQuery);
   // Presets are virtual rows. Only a deliberate edit writes a copy to the selected file.
   const roster = (document?.advisors ?? []).map((advisor, index) => ({ advisor, index, title: advisor.name }));
   for (const row of state?.roster ?? []) {
@@ -211,7 +211,7 @@ export function AdvisorsPanel({ controller, setup, connected, selected, inert, r
   }
   const rosterShown = roster.filter(({ advisor, title }) => matches(query, title, advisor.name, advisor.model, advisor.instructions))
     .sort((a, b) => byName(a.title, b.title));
-  const rosterPaged = usePaged(rosterShown, `${scope}:${query}`, ADVISOR_PAGE);
+  const rosterPaged = usePaged(rosterShown, `${scope}:${query}`);
   const status = state?.status === 'active' ? t('advisors.status.active', { count: state.advisors.filter(item => item.status === 'active' || item.status === 'running').length })
     : runningStatus(state?.status ?? 'unknown');
   const files = state?.files.map((file, index) => ({ ...file, index })).filter(file => file.scope === scope) ?? [];

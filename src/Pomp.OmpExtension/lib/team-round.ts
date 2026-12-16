@@ -19,7 +19,7 @@ interface Message {
 const textOf = (m: Message): string => typeof m.content === 'string' ? m.content : m.content?.filter(c => c.type === 'text').map(c => c.text).join('\n') ?? '';
 export interface TeamPlan {
   members: string[]; continuing: Map<string, string>; mode: 'lead' | 'parallel' | 'pipeline';
-  isolated: boolean; context: string; assignment: string; batch: boolean; steps: boolean;
+  isolated: boolean; hostIsolated?: ReadonlySet<string>; context: string; assignment: string; batch: boolean; steps: boolean;
   warn: (roles: string[]) => void;
 }
 export interface TeamRound { next(messages: readonly Message[], live: Live): Call[] }
@@ -155,8 +155,9 @@ export function createTeamRound(plan: TeamPlan): TeamRound {
       }
       const tasks = fresh.map(m => {
         const assignment = `${plan.batch ? '' : plan.context + '\n\n'}${instructions}`;
+        const itemIsolated = plan.isolated && !plan.hostIsolated?.has(m.role);
         return { agent: m.role, name: targets.get(m), ...(plan.steps ? { steps: [assignment] } : { task: assignment }),
-          solutionSpace: 'Respond to the user from your assigned role.', ...(plan.isolated ? { isolated: true } : {}) };
+          solutionSpace: 'Respond to the user from your assigned role.', ...(itemIsolated ? { isolated: true } : {}) };
       });
       if (tasks.length && plan.batch) calls.unshift(call('task', { context: plan.context, tasks }, fresh));
       else tasks.forEach((task, i) => calls.push(call('task', task, [fresh[i]!])));

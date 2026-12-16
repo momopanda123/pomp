@@ -41,8 +41,8 @@ export interface ConversationHostToUi {
   'agents/historyReply': CommandReply;
 }
 export interface ConversationUiToHost {
-  /** Open a partner, or activate/close the tab identified by its session id. */
-  'conversation/tab': { requestId: string; action: 'open' | 'activate' | 'close'; partner?: ConversationPartner; sessionId?: string; switching?: boolean };
+  /** Open a partner, or activate/close/reorder the tab identified by its session id. */
+  'conversation/tab': { requestId: string; action: 'open' | 'activate' | 'close' | 'reorder'; partner?: ConversationPartner; sessionId?: string; targetSessionId?: string; after?: boolean; switching?: boolean };
   /** steer: the item leaves the queue and goes to the running agent now (with nothing running it is sent normally). */
   'chat/queue': { requestId: string; action: 'edit' | 'remove' | 'move' | 'clear' | 'pause' | 'resume' | 'steer'; id?: string; text?: string; index?: number };
   'agents/history': { requestId: string; action: 'refresh' | 'delete' | 'clear' | 'pin' | 'unpin' | 'label' | 'rerun'; id?: string; label?: string; filter?: HistoryFilter };

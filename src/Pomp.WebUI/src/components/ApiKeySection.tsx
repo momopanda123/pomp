@@ -21,7 +21,7 @@ interface ApiKeySectionProps {
 
 /** The provider choice that saves a model server the user runs instead of an API key. */
 const LOCAL = '__local';
-const SAVED_PAGE = 10;
+const SAVED_SEARCH_MIN = 10;
 
 type SavedRow = { kind: 'key'; name: string; saved: SetupSavedKey } | { kind: 'local'; server: SetupLocalServer };
 
@@ -157,7 +157,7 @@ export function ApiKeySection({ setup, cmd, locale, inert, defaultOpen }: ApiKey
   // A server's format is searchable where its row shows it: every format but the first.
   const shownRows = useMemo(() => savedRows.filter((row) => row.kind === 'key' ? matches(query, row.name, row.saved.envVar)
     : matches(query, row.server.name, row.server.address, row.server.api === LOCAL_SERVER_APIS[0] ? undefined : LOCAL_SERVER_API_LABELS[row.server.api])), [savedRows, query]);
-  const paged = usePaged(shownRows, query, SAVED_PAGE);
+  const paged = usePaged(shownRows, query);
   const saved = cmd.feedback('saveKey').done || cmd.feedback('saveLocalServer').done;
 
   return (
@@ -259,7 +259,7 @@ export function ApiKeySection({ setup, cmd, locale, inert, defaultOpen }: ApiKey
         </form>
       )}
 
-      {savedCount > SAVED_PAGE && <Toolbar><SearchBox value={query} onChange={setQuery} testId="saved-keys-search" /></Toolbar>}
+      {savedCount > SAVED_SEARCH_MIN && <Toolbar><SearchBox value={query} onChange={setQuery} testId="saved-keys-search" /></Toolbar>}
       <DataTable columns="minmax(0, 1fr) auto auto" label={t('setup.key.title')} testId="saved-keys" empty={!shownRows.length} emptyRows={1}
         head={[t('setup.key.provider'), t('ui.col.status'), '']}>
         {paged.slice.map((row) => {

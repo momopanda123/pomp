@@ -11,6 +11,7 @@ using Pomp.Features;
 using Pomp.Features.RemoteChannels;
 using Pomp.Internal;
 using Pomp.Protocol;
+using Pomp.Ui;
 
 namespace Pomp.Hosting
 {
@@ -235,6 +236,27 @@ namespace Pomp.Hosting
         /// <summary>Names this conversation (an automation run's tab shows the rule). A failure only leaves the default title.</summary>
         internal async Task NameConversationAsync(string name, CancellationToken token)
         {
+            if (IsAcp)
+            {
+                var trimmed = name?.Trim() ?? "";
+                if (trimmed.Length == 0 || trimmed.Length > 120 || trimmed.Any(char.IsControl)) return;
+                SessionInfoPayload info;
+                string root;
+                string? id;
+                lock (_stateLock)
+                {
+                    root = _workingDirectory;
+                    id = _info.SessionId;
+                    if (string.IsNullOrEmpty(id)) return;
+                    info = _info = CloneInfo(_info);
+                    info.SessionName = trimmed;
+                }
+                try { _tabs.SetAcpTitle(root, id!, trimmed); }
+                catch (Exception ex) { _logger.Warn("Could not save ACP conversation title: " + ex.Message); }
+                PostSessionInfo(info);
+                NotifyConversationChanged();
+                return;
+            }
             OmpConnection? connection;
             lock (_stateLock) connection = _epochConnection;
             if (connection == null || connection.IsClosed) return;

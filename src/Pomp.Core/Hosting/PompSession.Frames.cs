@@ -1254,6 +1254,28 @@ namespace Pomp.Hosting
             {
                 if (ComputerOptions.Policy == ComputerUsePolicy.Off && RevokeAcpDesktop()) RefreshAcpBrief();
                 PublishComputerState();
+                SessionInfoPayload? updatedAcp = null;
+                lock (_stateLock)
+                {
+                    if (_acpMode != null && _acpRun == null)
+                    {
+                        var policy = ModePolicy;
+                        var wasDefault = _acpMode.DefaultPersistent;
+                        var nextDuration = _acpMode.DurationMinutes is int d ? Math.Min(d, policy.MaxMinutes) : (int?)null;
+                        _acpMode = new PompModePayload
+                        {
+                            Mode = _acpMode.Mode, PersistentAvailable = _acpMode.PersistentAvailable, UltraAvailable = _acpMode.UltraAvailable,
+                            PersistentManaged = _acpMode.PersistentManaged, UltraManaged = _acpMode.UltraManaged,
+                            Confirm = policy.Confirm, MaxMinutes = policy.MaxMinutes, TokenLimit = policy.TokenLimit,
+                            DurationMinutes = _acpMode.Mode == "persistent" ? nextDuration ?? policy.MaxMinutes : null,
+                            PersistentThinking = _acpMode.PersistentThinking, UltraWorker = _acpMode.UltraWorker, UltraThinking = _acpMode.UltraThinking,
+                            Phase = _acpMode.Phase, StartedAt = _acpMode.StartedAt, Deadline = _acpMode.Deadline, Tokens = _acpMode.Tokens,
+                            Effort = _acpMode.Effort, SentMode = _acpMode.SentMode, DefaultPersistent = wasDefault && policy.DefaultPersistent,
+                        };
+                        updatedAcp = _info = CloneInfo(_info);
+                    }
+                }
+                if (updatedAcp != null) PostSessionInfo(updatedAcp);
             }
             ApplyExtendedContextSetting();
             ApplyModelRoleSettings();

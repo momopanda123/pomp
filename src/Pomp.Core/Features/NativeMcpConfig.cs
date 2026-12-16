@@ -156,6 +156,73 @@ namespace Pomp.Features
         {
             lock (ToolResourceFiles.Gate) return Enabled(Read(user).Json, name, server);
         }
+
+        /// <summary>
+        /// Builds ACP v1 <c>mcpServers</c> descriptors for all enabled POMP-configured MCP servers
+        /// (project overrides user by name; skips <c>pomp-vs</c>, invalid entries, and unsupported transports).
+        /// </summary>
+        internal IReadOnlyList<JObject> AcpDescriptors(bool allowHttp, bool allowSse)
+        {
+            lock (ToolResourceFiles.Gate)
+            {
+                var descriptors = new List<JObject>();
+                FileState? userFile = null;
+                FileState? projectFile = null;
+                try { userFile = Read(user); } catch { }
+                try { projectFile = Read(project); } catch { }
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var projectServers = projectFile?.Json["mcpServers"] as JObject;
+                foreach (var pair in new[] { (Scope: "project", File: projectFile), (Scope: "user", File: userFile) })
+                {
+                    if (pair.File?.Json["mcpServers"] is not JObject servers) continue;
+                    foreach (var prop in servers.Properties().OrderBy(p => p.Name, StringComparer.Ordinal))
+                    {
+                        var name = prop.Name;
+                        if (string.Equals(name, "pomp-vs", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!seen.Add(name)) continue;
+                        if (prop.Value is not JObject server) continue;
+                        try
+                        {
+                            ValidateName(name);
+                            Validate(server);
+                        }
+                        catch { continue; }
+                        var overrides = pair.Scope == "user" && projectServers?[name] != null ? null : userFile?.Json;
+                        if (!Enabled(overrides, name, server)) continue;
+                        var type = Transport(server);
+                        if (type == "stdio")
+                        {
+                            var env = new JArray();
+                            if (server["env"] is JObject envObj)
+                                foreach (var e in envObj.Properties())
+                                    env.Add(new JObject { ["name"] = e.Name, ["value"] = (string?)e.Value ?? "" });
+                            descriptors.Add(new JObject
+                            {
+                                ["name"] = name,
+                                ["command"] = (string)server["command"]!,
+                                ["args"] = server["args"] is JArray args ? args.DeepClone() : new JArray(),
+                                ["env"] = env,
+                            });
+                        }
+                        else if ((type == "http" && allowHttp) || (type == "sse" && allowSse))
+                        {
+                            var headers = new JArray();
+                            if (server["headers"] is JObject headerObj)
+                                foreach (var h in headerObj.Properties())
+                                    headers.Add(new JObject { ["name"] = h.Name, ["value"] = (string?)h.Value ?? "" });
+                            descriptors.Add(new JObject
+                            {
+                                ["type"] = type,
+                                ["name"] = name,
+                                ["url"] = (string)server["url"]!,
+                                ["headers"] = headers,
+                            });
+                        }
+                    }
+                }
+                return descriptors;
+            }
+        }
         internal void CheckTestTarget(McpCommandPayload command)
         {
             var name = command.Name ?? ""; ValidateName(name);

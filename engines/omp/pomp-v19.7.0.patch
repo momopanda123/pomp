@@ -3765,7 +3765,7 @@ index 0952c6c..a3a729d 100644
 +								round.sessionId !== session.sessionId ||
 +								typeof round.members !== "number" ||
 +								!Number.isSafeInteger(round.members) ||
-+								round.members < 2 ||
++								round.members < 1 ||
 +								typeof round.route !== "function" ||
 +								typeof round.ready !== "function"
 +							)
@@ -3903,7 +3903,7 @@ new file mode 100644
 index 0000000..7410da2
 --- /dev/null
 +++ b/packages/coding-agent/src/session/pomp-modes.ts
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,527 @@
 +import type { ResolvedThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 +import type { Effort, Model } from "@oh-my-pi/pi-ai";
 +import type { PompRun } from "@oh-my-pi/pi-ai/pomp-mode";
@@ -4184,7 +4184,7 @@ index 0000000..7410da2
 +		this.#sync();
 +		if (this.#run) throw new Error("Wait for the current operation to settle.");
 +		if (mode !== "normal" && mode !== "persistent" && mode !== "ultra") throw new Error("Unknown reasoning mode.");
-+		if (!Number.isSafeInteger(maxMinutes) || maxMinutes < 1 || maxMinutes > 1440
++		if (!Number.isSafeInteger(maxMinutes) || maxMinutes < 1 || maxMinutes > 43200
 +			|| !Number.isSafeInteger(tokenLimit) || tokenLimit < 0 || typeof inherit !== "boolean") {
 +			throw new Error("Invalid POMP mode limits.");
 +		}
@@ -4239,10 +4239,21 @@ index 0000000..7410da2
 +	#deadline(value: number): void {
 +		if (this.#stopped || !Number.isFinite(value) || (this.#progress.deadline ?? Infinity) <= value) return;
 +		this.#progress.deadline = value;
-+		clearTimeout(this.#timer);
-+		this.#timer = setTimeout(() => this.#stop("expired"), Math.max(0, value - Date.now()));
++		this.#armTimer();
 +		this.#announce();
 +		this.#publish();
++	}
++
++	#armTimer(): void {
++		clearTimeout(this.#timer);
++		this.#timer = undefined;
++		if (this.#stopped || !this.#run || this.#progress.deadline === undefined) return;
++		const remaining = this.#progress.deadline - Date.now();
++		if (remaining <= 0) {
++			this.#stop("expired");
++			return;
++		}
++		this.#timer = setTimeout(() => this.#armTimer(), Math.min(remaining, 2_147_483_647));
 +	}
 +
 +	#stop(reason: "expired" | "limited"): void {

@@ -95,10 +95,11 @@ namespace Pomp.Hosting
 
     public sealed class PompModePolicy
     {
-        public const int MaxDurationMinutes = 24 * 60;
+        public const int DefaultMaxDurationMinutes = 24 * 60;
+        public const int MaxDurationMinutes = 30 * 24 * 60;
         public static readonly PompModePolicy Default = new PompModePolicy();
 
-        public PompModePolicy(bool defaultPersistent = false, int maxMinutes = MaxDurationMinutes, int tokenLimit = 0,
+        public PompModePolicy(bool defaultPersistent = false, int maxMinutes = DefaultMaxDurationMinutes, int tokenLimit = 0,
             bool confirm = true, bool inherit = false)
         {
             DefaultPersistent = defaultPersistent;

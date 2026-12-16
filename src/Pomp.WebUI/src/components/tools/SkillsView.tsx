@@ -5,7 +5,7 @@ import type { SkillInfo } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';
 import { Icon } from '../Icon';
 import { SectionRefresh, ViewSection } from '../ViewSection';
-import { Badge, DataTable, IconButton, PAGE_SIZE, Pager, SearchBox, Segmented, Switch, Toolbar, usePaged, type BadgeTone } from '../ui';
+import { Badge, DataTable, IconButton, Pager, SearchBox, Segmented, Switch, Toolbar, usePaged, type BadgeTone } from '../ui';
 import { categoryLabel, skillOn, skillRows, writableSkill, type SkillFilter } from './extensionRows';
 import { useSkillManager, type SkillManager } from './SkillManage';
 
@@ -53,11 +53,11 @@ export function SkillsView({ controller, locale, disabled, busy, onUseSkill }: {
     if (!created || disabled || manager.editing) return;
     const index = rows.findIndex(row => row.source === created.scope && row.name === created.name);
     if (index < 0) return;
-    const page = Math.floor(index / PAGE_SIZE);
+    const page = Math.floor(index / paged.size);
     if (paged.page !== page) { paged.setPage(page); return; }
     const row = root.current?.querySelector<HTMLElement>(`[data-scope="${created.scope}"][data-testid="skill-row-${CSS.escape(created.name)}"]`);
     if (row) { row.focus(); setCreated(undefined); }
-  }, [created, disabled, manager.editing, rows, paged.page, paged.setPage]);
+  }, [created, disabled, manager.editing, rows, paged.page, paged.size, paged.setPage]);
   const refreshing = controller.pending('skills');
   return <div className="tools-scroll-body tools-list-panel" ref={root} data-testid="skills-view">
     <ViewSection sectionKey="tools-skills" className="ui-page-section" title={t('tools.skills')} status={all.length} bodyClassName="ui-flush"

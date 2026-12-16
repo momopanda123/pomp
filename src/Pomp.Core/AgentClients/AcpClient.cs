@@ -62,16 +62,16 @@ namespace Pomp.AgentClients
         public ModelInfoPayload Model => _configuration.Model;
         public string? Thinking => _configuration.Thinking;
         public JArray ThinkingLevels => _configuration.ThinkingLevels;
-        internal JArray Modes => _configuration.Modes;
         internal string? Mode => _configuration.Mode;
 
         private AcpConnection Connection => _connection ?? throw new InvalidOperationException(PompLanguage.Pick(
             "Antigravity CLI에 연결되지 않았어요.", "Antigravity CLI is not connected."));
 
-        public async Task OpenAsync(string root, string? sessionId, bool allowLogin, JObject mcpServer, CancellationToken token,
-            bool resumeIfAvailable = false, AcpEditGate? editGate = null)
+        public async Task OpenAsync(string root, string? sessionId, bool allowLogin, AcpMcpServer mcp, CancellationToken token,
+            bool resumeIfAvailable = false, Func<bool, bool, IReadOnlyList<JObject>>? extraMcpServers = null)
         {
             token.ThrowIfCancellationRequested();
+            var mcpServer = mcp.Descriptor;
             var workspace = new PathGuard(root);
             var executable = _locator == null ? AcpExecutable.Find(workspace) : _locator();
             if (string.IsNullOrWhiteSpace(executable)) throw new FileNotFoundException(PompLanguage.Pick(
@@ -85,7 +85,7 @@ namespace Pomp.AgentClients
                     "이미 Antigravity CLI에 연결되어 있어요.", "This client is already connected to Antigravity CLI."));
                 _root = workspace.Root;
                 var launch = new OmpLaunchOptions { ExecutablePath = executable!, WorkingDirectory = _root, Arguments = { "acp" } };
-                if (editGate != null)
+                if (mcp.EditGate is { } editGate)
                 {
                     launch.Arguments.Add("--add-dir");
                     launch.Arguments.Add(editGate.DirectoryPath);
@@ -110,15 +110,18 @@ namespace Pomp.AgentClients
                     throw new InvalidOperationException(PompLanguage.Pick("Antigravity CLI가 ACP 버전 1을 지원하지 않아요.", "Antigravity CLI does not support ACP version 1."));
 
                 var capabilities = init.GetObject("agentCapabilities");
-                if (editGate != null)
+                // Older ACP servers can ignore saved ask/deny rules even when a hook asks them to apply normal policy.
+                if (mcp.EditGate != null && (!Version.TryParse(init.GetObject("agentInfo").GetString("version"), out var version) || version < new Version(1, 5, 30)))
+                    throw new InvalidOperationException(PompLanguage.Pick(
+                        "POMP 권한 모드를 사용하려면 Antigravity CLI를 1.5.30 이상으로 업데이트하세요.",
+                        "Update Antigravity CLI to 1.5.30 or later to use POMP permission modes."));
+                if (mcp.HasControls)
                 {
                     var features = capabilities.GetObject("_meta").GetObject("antigravity");
-                    var meta = new JObject();
+                    var meta = new JObject { ["eagerMcpServers"] = new JArray(AcpMcpServer.Name) };
                     if (features.GetObject("systemPrompt").GetBool("append") == true)
                         meta["systemPrompt"] = new JObject { ["append"] = AcpControlTools.Instructions };
-                    if (mcpServer.GetString("name") is string name && Version.TryParse(init.GetObject("agentInfo").GetString("version"), out var version) && version >= new Version(1, 5, 26))
-                        meta["eagerMcpServers"] = new JArray(name);
-                    if (meta.HasValues) _sessionMeta = new JObject { ["antigravity"] = meta };
+                    _sessionMeta = new JObject { ["antigravity"] = meta };
                 }
                 _canList = capabilities.GetObject("sessionCapabilities").GetObject("list") != null;
                 _supportsResume = _canList && capabilities.GetBool("loadSession") == true;
@@ -127,9 +130,20 @@ namespace Pomp.AgentClients
                     if (!resumeIfAvailable) throw AcpRpcException.FromAgent(-32601);
                     sessionId = null;
                 }
+                var mcpCaps = capabilities.GetObject("mcpCapabilities");
+                var mcpServers = new JArray(mcpServer);
+                if (extraMcpServers != null)
+                {
+                    foreach (var extra in extraMcpServers(mcpCaps.GetBool("http") == true, mcpCaps.GetBool("sse") == true))
+                    {
+                        var extraName = extra.GetString("name");
+                        if (!string.IsNullOrEmpty(extraName) && !string.Equals(extraName, AcpMcpServer.Name, StringComparison.OrdinalIgnoreCase))
+                            mcpServers.Add(extra);
+                    }
+                }
                 try
                 {
-                    await BindSessionAsync(sessionId, mcpServer, token).ConfigureAwait(false);
+                    await BindSessionAsync(sessionId, mcpServers, token).ConfigureAwait(false);
                 }
                 catch (AcpRpcException error) when (resumeIfAvailable && sessionId != null && error.Code == -32002)
                 {
@@ -143,7 +157,7 @@ namespace Pomp.AgentClients
                         _usage = null;
                         Interlocked.Exchange(ref _contextRevision, 0);
                     }
-                    await BindSessionAsync(null, mcpServer, token).ConfigureAwait(false);
+                    await BindSessionAsync(null, mcpServers, token).ConfigureAwait(false);
                 }
                 catch (AcpRpcException error) when (error.Code == -32000 && allowLogin &&
                     init.GetArray("authMethods")?.Children<JObject>().Any(a => a.GetString("id") == BrowserLogin &&
@@ -151,15 +165,15 @@ namespace Pomp.AgentClients
                 {
                     // agy opens the browser and persists its own credentials. No keys, codes or client-side login flow.
                     await CallAsync("authenticate", new JObject { ["methodId"] = BrowserLogin }, token, timeoutSeconds: 300).ConfigureAwait(false);
-                    await BindSessionAsync(sessionId, mcpServer, token).ConfigureAwait(false);
+                    await BindSessionAsync(sessionId, mcpServers, token).ConfigureAwait(false);
                 }
             }
             catch { Dispose(); throw; }
         }
 
-        private async Task BindSessionAsync(string? sessionId, JObject mcpServer, CancellationToken token)
+        private async Task BindSessionAsync(string? sessionId, JArray mcpServers, CancellationToken token)
         {
-            var args = new JObject { ["cwd"] = _root, ["mcpServers"] = new JArray(mcpServer) };
+            var args = new JObject { ["cwd"] = _root, ["mcpServers"] = mcpServers };
             if (_sessionMeta != null) args["_meta"] = _sessionMeta;
             if (sessionId != null)
             {
@@ -343,7 +357,6 @@ namespace Pomp.AgentClients
 
         public Task SetModelAsync(string id, CancellationToken token) => SetOptionAsync("model", id, token);
         public Task SetThinkingAsync(string level, CancellationToken token) => SetOptionAsync("thought_level", level, token);
-        internal Task SetModeAsync(string mode, CancellationToken token) => SetOptionAsync("mode", mode, token);
 
         private async Task SetOptionAsync(string id, string value, CancellationToken token)
         {
@@ -368,6 +381,9 @@ namespace Pomp.AgentClients
 
         public async Task<JObject> PromptAsync(JArray content, CancellationToken token, Action<JObject>? completed = null)
         {
+            // A new or restored session can inherit CLI auto/accept-edits/plan. Always normalize to default
+            // so the per-call POMP permission hook governs every tool call uniformly.
+            if (Mode != "default") await SetOptionAsync("mode", "default", token).ConfigureAwait(false);
             Turn turn;
             Task<JToken> prompt;
             lock (_gate)

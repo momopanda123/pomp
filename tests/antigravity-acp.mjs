@@ -45,8 +45,9 @@ try {
     if (!el || !el.getClientRects().length) throw Error(`Missing ${name}`);
     return [name, el.getBoundingClientRect().top];
   }).map(([name, y], _, all) => [name, Math.round((y - all[2][1]) / 12)]), controls);
-  const checkAcp = async () => {
-    await visible(`${id('permission-mode-chip')}:enabled[data-mode="default"]`);
+  const permission = mode => visible(`${id('permission-mode-chip')}:enabled[data-mode="${mode}"]`);
+  const checkAcp = async (mode = 'alwaysAsk') => {
+    await permission(mode);
     await visible(`${id('computer-toggle')}:enabled[aria-pressed="false"]`);
     await visible(`${id('persistent-toggle')}[aria-disabled="false"][aria-pressed="false"]`);
     await visible(`${id('questions-switch')}:enabled[aria-checked="true"]`);
@@ -82,16 +83,20 @@ try {
       await click(control, ':enabled[aria-pressed="true"]');
       await visible(`${id(control)}:enabled[aria-pressed="false"]`);
     }
-    const nativePermissions = (await frames('permission/mode')).length;
-    await click('permission-mode-chip'); await click('permission-mode-auto');
-    await click('permission-mode-confirm-cancel');
-    assert.equal((await frames('setup/command')).at(-1).action === 'setAcpMode', false);
-    await click('permission-mode-chip'); await click('permission-mode-accept-edits');
-    await click('permission-mode-confirm-allow');
-    await click('permission-mode-chip', ':enabled[data-mode="accept-edits"]'); await click('permission-mode-default');
-    await visible(`${id('permission-mode-chip')}:enabled[data-mode="default"]`);
-    assert.equal((await frames('permission/mode')).length, nativePermissions);
-    assert.deepEqual((await frames('setup/command')).filter(c => c.action === 'setAcpMode').slice(-2).map(c => [c.mode, c.confirmed]), [['accept-edits', true], ['default', false]]);
+    const before = (await frames('permission/mode')).length;
+    await click('permission-mode-chip');
+    await visible(id('permission-mode-popover'));
+    assert.deepEqual(await page.$$eval(`${id('permission-mode-popover')} [role="option"]`, rows => rows.map(el => el.dataset.testid)),
+      ['permission-mode-alwaysAsk', 'permission-mode-write', 'permission-mode-yolo']);
+    if (process.env.POMP_PERMISSION_SCREENSHOT) await page.screenshot({ path: process.env.POMP_PERMISSION_SCREENSHOT });
+    await click('permission-mode-yolo'); await click('permission-mode-confirm-cancel');
+    await permission('alwaysAsk');
+    assert.equal((await frames('permission/mode')).length, before);
+    await click('permission-mode-chip'); await click('permission-mode-yolo'); await click('permission-mode-confirm-allow');
+    await permission('yolo');
+    await click('permission-mode-chip'); await click('permission-mode-alwaysAsk'); await permission('alwaysAsk');
+    await click('permission-mode-chip'); await click('permission-mode-write'); await permission('write');
+    assert.deepEqual((await frames('permission/mode')).slice(before).map(c => c.mode), ['yolo', 'alwaysAsk', 'write']);
     await click('model-chip');
     await visible(id('model-popover') + option(pro));
     assert.equal(await page.$(`${id('model-popover')} [role="option"][title*="orchestrator"]`), null);
@@ -105,6 +110,8 @@ try {
     await page.keyboard.press('Escape');
   };
   const exerciseModes = async sessionId => {
+    await command('/permissions'); await click('permission-mode-write'); await permission('write');
+    await command('/permissions'); await click('permission-mode-alwaysAsk'); await permission('alwaysAsk');
     await command('/computer'); await click('computer-confirm-enable');
     await visible(`${id('computer-toggle')}:enabled[aria-pressed="true"]`);
     await command('/computer'); await visible(`${id('computer-toggle')}:enabled[aria-pressed="false"]`);
@@ -241,6 +248,7 @@ try {
   await model('Claude Sonnet');
   await sameConversation('native draft');
   const nativeLayout = await layout();
+  await click('permission-mode-chip'); await click('permission-mode-write'); await permission('write');
   await click('partner-chip');
   await visible(`${id('partner-popover')} [role="option"]`);
   assert.doesNotMatch(await page.$eval(id('partner-popover'), el => el.textContent), /Antigravity ACP/);
@@ -260,7 +268,7 @@ try {
   assert.doesNotMatch(acpUsage, /Gemini Flash|Claude Opus 5\.5/);
   assert.equal(await page.$(`${id('quota-popover')} .usage-slot-models`), null);
   await page.keyboard.press('Escape');
-  await checkAcp();
+  await checkAcp('write');
   assert.deepEqual(await layout(), nativeLayout, 'switching to ACP preserves the composer rows');
   await click('thinking-chip');
   assert.equal(await page.$(id('acp-worker-hint')), null);
@@ -290,9 +298,9 @@ try {
   await click('role-model-direct-picker');
   await click('role-model-direct-popover', option(pro));
   assert.match(await page.$eval(id('role-model-direct-picker'), el => el.textContent), /Gemini Pro/);
-  await visible(id('role-acp-tools'));
-  assert.equal(await page.$eval('#role-tools-select', el => el.value), 'readOnly', 'never widen role permissions implicitly');
-  assert.equal(await page.$eval(id('role-save-btn'), el => el.disabled), true);
+  assert.equal(await page.$(id('role-acp-tools')), null);
+  assert.equal(await page.$eval('#role-tools-select', el => el.value), 'readOnly', 'keep readOnly role permissions on ACP');
+  assert.equal(await page.$eval(id('role-save-btn'), el => el.disabled), false, 'readOnly ACP role can be saved');
   assert.deepEqual(await page.$$eval('#role-thinking-select option', options => options.map(o => o.value)), ['auto', 'low', 'high']);
   await page.select('#role-tools-select', 'all');
   await page.select('#role-thinking-select', 'high');
@@ -302,19 +310,14 @@ try {
   assert.equal((await frames('agents/command')).filter(p => p.action === 'saveRole').at(-1).role.model, pro);
   await click('agents-tab-teams');
   const projectTeam = `${id('team-card-feature-dev')}:not(.is-shadowed)`;
-  await visible(`${projectTeam} ${id('team-message-feature-dev')}:disabled`);
+  // Read-only members inheriting ACP (architect) are runnable just like native roles.
+  await visible(`${projectTeam} ${id('team-message-feature-dev')}:enabled`);
   await (await visible(`${projectTeam} ${id('team-edit-feature-dev')}`)).click();
-  await visible(id('team-acp-restrictions'));
-  await visible(`${id('team-save-btn')}:disabled`);
-  await click('team-members-only-input');
-  await shown(id('team-acp-restrictions'), 'All tools');
-  await visible(`${id('team-save-btn')}:disabled`);
-  // The effective (user-scope) architect inherits the ACP model but has read-only tools.
-  await click('team-member-remove-architect');
-  await click('team-member-add-tester');
+  assert.equal(await page.$(id('team-acp-restrictions')), null);
   await visible(`${id('team-save-btn')}:enabled`);
   await click('team-isolation-input');
-  await visible(`${id('team-save-btn')}:disabled`);
+  await visible(`${id('team-save-btn')}:enabled`);
+  assert.equal(await page.$(id('team-acp-restrictions')), null);
   await click('team-isolation-input');
   await click('team-save-btn', ':enabled');
   await visible(`${projectTeam} ${id('team-message-feature-dev')}:enabled`);
@@ -326,6 +329,8 @@ try {
   assert.deepEqual(await layout(), nativeLayout);
   await model('Claude Sonnet');
   await sameConversation('draft from agy');
+  await permission('write');
+  await click('permission-mode-chip'); await click('permission-mode-alwaysAsk'); await permission('alwaysAsk');
 
   // Selecting another ACP model before any prompt must not require an existing CLI history entry.
   await click('model-chip'); await click('model-popover', option(pro));
@@ -333,6 +338,8 @@ try {
   await exerciseAcpControls(); await sameConversation('draft from agy');
   await click('model-chip'); await click('model-popover', option(native));
   await model('Claude Sonnet'); await sameConversation('draft from agy');
+  await permission('write');
+  await click('permission-mode-chip'); await click('permission-mode-alwaysAsk'); await permission('alwaysAsk');
 
   const applyWorker = async (selector, level) => {
     await click('ultra-thinking', ':enabled');
@@ -402,7 +409,11 @@ try {
   assert.equal(await page.$$eval('.partner-tab', rows => rows.length), 1);
   await click('session-quick');
   await visible(id('session-list'));
-  assert.equal(await page.$(id('session-row-menu')), null);
+  await click('session-row-menu');
+  await visible(id('session-copy-id'));
+  await visible(id('session-rename'));
+  await visible(id('session-delete'));
+  assert.equal(await page.$(id('session-preview')), null);
   await click('session-quick');
   await page.setViewport({ width: 474, height: 674 });
   await checkAcp();

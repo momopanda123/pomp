@@ -15,12 +15,9 @@ namespace Pomp.Hosting
         // A delegation owns a fresh CLI session, its MCP capability and its approvals. It never borrows
         // the conversation's ACP connection, turn or model, even when several jobs run side by side.
         internal async Task<string> RunAcpWorkerAsync(string root, AgentRole? role, string modelId, string? thinking,
-            string body, Action<string>? progress, CancellationToken token)
+            string body, Action<string>? progress, CancellationToken token, bool blockSubagents = false, string? workRoot = null)
         {
             token.ThrowIfCancellationRequested();
-            if (role != null && role.Tools != "all")
-                throw new InvalidOperationException(PompLanguage.Pick($"Antigravity CLI에는 '{role.Name}'의 도구 제한을 적용할 수 없어요.",
-                    $"Antigravity CLI cannot enforce the tool restrictions on '{role.Name}'."));
 
             string? session;
             CancellationToken epoch;
@@ -48,17 +45,26 @@ namespace Pomp.Hosting
             }
 
             RequireCurrent();
+            var workerRules = AcpRules();
+            var workerControls = workerRules.Length == 0 ? AcpNoDesktop : AcpNoDesktop + "\n" + workerRules;
             var content = AcpContent(role == null
-                ? "<!-- pomp-agent:worker -->\n" + AcpNoDesktop + "\n<!-- /pomp-agent -->\n\n" + body
-                : AcpRolePrompt(role, body, AcpNoDesktop));
+                ? "<!-- pomp-agent:worker -->\n" + workerControls + "\n<!-- /pomp-agent -->\n\n" + body
+                : AcpRolePrompt(role, body, workerControls));
             var prompting = false;
+            var runRoot = workRoot ?? root;
+            var rolePolicy = AcpToolPolicy.FromRole(role);
             // tools/list is available during setup. Only session/prompt can actually invoke the VS tools.
-            using var mcp = new AcpMcpServer(_registry, _dispatcher, _logger,
-                _ => Current() && !ProjectExecutionPolicy.Exists(root),
-                () => Volatile.Read(ref prompting) && Current() ? stop : new CancellationToken(true),
-                onToolCall: (name, toolCallId) => { if (name == "report_review_findings") _codeReview?.NoteReporter(toolCallId, role?.Name ?? CurrentReviewReporter()); });
             using var client = new AcpClient(_options.AcpLauncher ?? _processLauncher, _logger, _options.AntigravityCliLocator);
-            await client.OpenAsync(root, null, false, mcp.Descriptor, stop).ConfigureAwait(false);
+            using var mcp = new AcpMcpServer(_registry, _dispatcher, _logger,
+                _ => Current(),
+                () => Volatile.Read(ref prompting) && Current() ? stop : new CancellationToken(true),
+                onToolCall: (name, toolCallId) => { if (name == "report_review_findings") _codeReview?.NoteReporter(toolCallId, role?.Name ?? CurrentReviewReporter()); },
+                approvals: (runRoot, () => AcpApprovalMode(client)),
+                blockSubagents: blockSubagents ? () => true : null,
+                toolPolicy: () => rolePolicy,
+                readOnlyRun: () => AutomationApprovalBlock() != null,
+                disabledTools: AcpDisabledToolsSnapshot);
+            await client.OpenAsync(runRoot, null, false, mcp, stop, extraMcpServers: rolePolicy.IsReadOnly ? null : AcpExternalMcpServers).ConfigureAwait(false);
             if (AcpCatalog.IsOrchestratorPreset(modelId)) modelId = "default";
             if (modelId == "default" && AcpCatalog.IsOrchestratorPreset(client.Model.Id))
                 modelId = client.Models.OfType<JObject>().Select(m => m.GetString("id")).FirstOrDefault(id => !string.IsNullOrEmpty(id) && id != "default") ?? "default";

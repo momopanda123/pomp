@@ -12,6 +12,9 @@
 .partner-tab:hover, .partner-tab.active { background: var(--pomp-hover-bg); color: var(--pomp-fg); }
 .partner-tab.active { border-bottom-color: var(--pomp-accent); }
 .partner-tab.pending { border-bottom: 2px dashed var(--pomp-accent); color: var(--pomp-fg); }
+.partner-tab.dragging { opacity: .45; }
+.partner-tab.drop-before { box-shadow: inset 2px 0 0 0 var(--pomp-accent); }
+.partner-tab.drop-after { box-shadow: inset -2px 0 0 0 var(--pomp-accent); }
 .partner-tab-main > .spinner { box-sizing: border-box; width: 12px; height: 12px; }
 .partner-pending { display: block; padding: 3px 6px; color: var(--pomp-muted-fg); font-size: .8rem; }
 .partner-close-confirm.confirm-popover { top: 100%; bottom: auto; left: auto; right: 3px; width: min(270px, calc(100% - 6px)); z-index: 31; }

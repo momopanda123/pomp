@@ -10,6 +10,7 @@ using Pomp.AgentClients;
 using Pomp.Features;
 using Pomp.Diagnostics;
 using Pomp.Internal;
+using Pomp.Protocol;
 using Pomp.Tools;
 using Pomp.Ui;
 
@@ -18,9 +19,35 @@ namespace Pomp.Hosting
     public sealed partial class PompSession
     {
         private AcpMcpServer AcpChatTools(AcpClient client, string root) => new AcpMcpServer(_registry, _dispatcher, _logger,
-            _ => WorkspaceSwitchBlock() == null && !ProjectExecutionPolicy.Exists(root), () => AcpTurnToken(client),
+            _ => WorkspaceSwitchBlock() == null, () => AcpTurnToken(client),
             (call, token) => AcpControlAsync(client, call, token), _environment is IDesktopControl ? client : null,
-            (name, toolCallId) => { if (name == "report_review_findings") _codeReview?.NoteReporter(toolCallId, CurrentReviewReporter()); });
+            (name, toolCallId) => { if (name == "report_review_findings") _codeReview?.NoteReporter(toolCallId, CurrentReviewReporter()); },
+            approvals: (root, () => AcpApprovalMode(client)),
+            blockSubagents: () => AcpBlockSubagents(client),
+            toolPolicy: () => AcpCurrentRolePolicy(client),
+            readOnlyRun: () => AutomationApprovalBlock() != null,
+            disabledTools: AcpDisabledToolsSnapshot);
+
+        private AcpToolPolicy AcpCurrentRolePolicy(AcpClient client)
+        {
+            lock (_stateLock)
+            {
+                if (ReferenceEquals(_acpClient, client) && _acpRun != null)
+                    return _acpRun.RolePolicy;
+            }
+            try { return AcpToolPolicy.FromRole(IsAcp ? CurrentAcpRole() : _partner.Kind == "agent" ? SelectedAcpPartner() : null); }
+            catch { return AcpToolPolicy.All; }
+        }
+
+        private bool AcpBlockSubagents(AcpClient client)
+        {
+            lock (_stateLock) return ReferenceEquals(_acpClient, client) && _acpRun?.TeamInfo?.MembersOnly == true;
+        }
+
+        private OmpApprovalMode? AcpApprovalMode(AcpClient client)
+        {
+            return RunAsksEveryApproval() ? OmpApprovalMode.AlwaysAsk : _settings.ApprovalMode;
+        }
 
         private bool AcpPermissionAllowed(AcpClient client, JObject? call)
         {
@@ -41,7 +68,7 @@ namespace Pomp.Hosting
             AcpRun run;
             lock (_stateLock)
             {
-                if (AcpTurnToken(client).IsCancellationRequested || _unattended) return HostToolResult.Error(AcpLocalOnly);
+                if (AcpTurnToken(client).IsCancellationRequested) return HostToolResult.Error(AcpLocalOnly);
                 run = _acpRun!;
             }
             RequireAcpWorkspace(ConversationRoot);
@@ -110,8 +137,20 @@ namespace Pomp.Hosting
             return text.ToString();
         }
 
+        private string AcpRules(string? activeFile = null)
+        {
+            try { return RuleFiles().BuildPromptRules(activeFile).Replace("<!-- /pomp-agent -->", ""); }
+            catch { return string.Empty; }
+        }
+
+        private IReadOnlyList<JObject> AcpExternalMcpServers(bool allowHttp, bool allowSse)
+        {
+            try { return McpFiles().AcpDescriptors(allowHttp, allowSse); }
+            catch { return Array.Empty<JObject>(); }
+        }
+
         private string AcpMainPrompt(AcpClient client, AgentRole? role, string? teamId, string session, PompModePayload mode,
-            bool proposals, AcpBrief brief, AcpRun? run = null)
+            bool proposals, AcpBrief brief, AcpRun? run = null, string? activeFile = null)
         {
             var controls = new StringBuilder("POMP controls for this request only (pomp-vs MCP): ");
             controls.AppendLine(AcpDesktopPrompt(client));
@@ -125,6 +164,12 @@ namespace Pomp.Hosting
                     brief.SystemContext = EstimateTokens(knowledge);
                     controls.AppendLine(knowledge);
                 }
+            }
+            var rules = AcpRules(activeFile);
+            if (rules.Length != 0)
+            {
+                brief.SystemContext += EstimateTokens(rules);
+                controls.AppendLine(rules);
             }
             var skills = AcpSkills();
             brief.Skills = EstimateTokens(skills);
@@ -146,37 +191,42 @@ namespace Pomp.Hosting
             }
             var roles = GetAgentRoster().ListRoles();
             var team = AcpTeam(teamId!, roles);
+            IReadOnlyList<string> activeMembers = team.Members;
             if (run != null)
             {
+                activeMembers = AgentRoster.ResolveActiveTeamMembers(team, run.Turn.SubmittedText, roles);
+                if (activeMembers.Count == 0)
+                {
+                    var tags = string.Join(", ", team.Members.Select(m => "@" + m));
+                    throw new InvalidOperationException(PompLanguage.Pick(
+                        $"응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. ({tags})",
+                        $"No team members matched. Tag a member with @ to ask them. ({tags})"));
+                }
+                if (team.Isolation && FindGitRoot(ConversationRoot) == null)
+                    throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 Git 저장소가 아니에요.", "The workspace is not a Git repository."));
                 run.TeamInfo = team;
-                run.Team = team.Members.Select(name => ResolveAcpWorker("agent:" + name, null, client, roles)).ToArray();
+                run.Team = activeMembers.Select(name => ResolveAcpWorker("agent:" + name, null, client, roles)).ToArray();
             }
             var notes = TeamKnowledge(team.Id);
             brief.SystemContext += EstimateTokens(notes);
             controls.Append("POMP team: ").AppendLine(team.Title).AppendLine(team.Goal).AppendLine(team.Instructions)
-                .AppendLine(notes).Append("Members: ").AppendLine(string.Join(", ", team.Members));
+                .AppendLine(notes).Append("Members: ").AppendLine(string.Join(", ", activeMembers));
+            if (team.Isolation) controls.AppendLine("Members work in isolated work trees; their changes return as review patches.");
             controls.Append(proposals ? "Call run_team({}) once after plan selection. " : "POMP is supplying the team's reports with this request. ")
                 .Append("Synthesize the results, distinguish failed members, and do not invent reports or run other subagents.");
             return "<!-- pomp-agent:team -->\n" + controls + "\n<!-- /pomp-agent -->\n\n";
         }
 
-        private AgentTeam AcpTeam(string id, IReadOnlyList<AgentRole>? roles = null)
-        {
-            var team = ResolveTeam(id, roles);
-            if (team.MembersOnly || team.Isolation)
-                throw new InvalidOperationException(PompLanguage.Pick("Antigravity ACP는 팀원 전용 위임이나 작업 트리 격리를 보장하지 못합니다. 이 팀에는 일반 엔진을 사용하세요.",
-                    "Antigravity cannot enforce members-only delegation or worktree isolation. Use the native engine for this team."));
-            return team;
-        }
+        private AgentTeam AcpTeam(string id, IReadOnlyList<AgentRole>? roles = null) => ResolveTeam(id, roles);
 
         // Only a new, unbound destination can inherit its sender's model. An explicit native role
         // and an existing conversation always keep their own provider.
         internal static bool InheritAcp(string root, PompSessionOptions options, ConversationPartnerPayload partner)
         {
             var roster = new AgentRoster(root, options.UserHome, options.UserTeamsDirectory);
-            if (partner.Kind == "team") return roster.ListTeams().Any(t => t.Id == partner.Id && !t.Shadowed && !t.MembersOnly && !t.Isolation);
+            if (partner.Kind == "team") return roster.ListTeams().Any(t => t.Id == partner.Id && !t.Shadowed);
             var role = roster.ListRoles().FirstOrDefault(r => !r.Shadowed && r.Name == partner.Id);
-            return role is { Model: null or "" or "inherit", Tools: "all" };
+            return role is { Model: null or "" or "inherit" };
         }
     }
 }

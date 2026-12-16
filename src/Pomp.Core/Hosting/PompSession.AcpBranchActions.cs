@@ -125,7 +125,7 @@ namespace Pomp.Hosting
                 client.Update += projection.Update;
                 client.Permission = projection.RequestPermissionAsync;
                 mcp = AcpChatTools(client, root);
-                await client.OpenAsync(root, null, false, mcp.Descriptor, lifetime.Token, editGate: mcp.EditGate).ConfigureAwait(false);
+                await client.OpenAsync(root, null, false, mcp, lifetime.Token).ConfigureAwait(false);
                 var id = AcpPrefix + client.SessionId;
                 if (id.Length > 256 || id.Any(char.IsControl) || id == source || client.SessionId == old?.SessionId) throw StaleBubble();
                 await ConfigureAcpModelAsync(client, null, model, lifetime.Token).ConfigureAwait(false);

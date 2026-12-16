@@ -126,7 +126,7 @@ export function SavedWorkflows({ rules, disabled, onOpenConversation, draft, onD
   }, [draft, editing, onDraftTaken, rules.workflows, t]);
   const cancelDelete = () => { if (deleting) refocus(`workflow-delete-${deleting.id}`); setDeleting(undefined); };
   // An open editor keeps the card open: a saved conversation workflow lands in it even when the card was collapsed.
-  return <ViewSection sectionKey="saved-workflows" headingLevel="h2" title={t('workflow.title')} status={rules.workflows.length} bodyClassName="ui-flush"
+  return <ViewSection sectionKey="saved-workflows" className="ui-page-section" headingLevel="h2" title={t('workflow.title')} status={rules.workflows.length} bodyClassName="ui-flush"
     expanded={editing ? true : undefined}
     actions={<>
       <button type="button" className="btn small" data-testid="workflow-create" disabled={locked || !!editing || !!deleting || rules.workflows.length >= MAX_WORKFLOWS}

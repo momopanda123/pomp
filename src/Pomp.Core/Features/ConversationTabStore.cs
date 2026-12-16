@@ -189,12 +189,33 @@ namespace Pomp.Features
             lock (Gate)
             {
                 var file = FileFor(root); var data = Load(file);
-                var entry = data.Conversations.FirstOrDefault(e => e.SessionId == sessionId);
+                var entry = data.Conversations.FirstOrDefault(e => e.Open && e.SessionId == sessionId);
                 if (entry == null || !entry.Open) return;
                 if (data.Selected == sessionId) data.Selected = null;
                 entry.Open = false;
                 if (!data.MainOpen && !data.Conversations.Any(e => e.Open)) data.MainOpen = true;
                 Write(file, data);
+            }
+        }
+
+        /// <summary>Moves an open tab before or after another open tab, preserving order across restarts.</summary>
+        public bool Reorder(string root, string sessionId, string targetSessionId, bool after)
+        {
+            if (string.IsNullOrEmpty(sessionId) || string.IsNullOrEmpty(targetSessionId) || sessionId == targetSessionId) return false;
+            lock (Gate)
+            {
+                var file = FileFor(root); var data = Load(file);
+                var source = data.Conversations.FirstOrDefault(e => e.Open && e.SessionId == sessionId);
+                var target = data.Conversations.FirstOrDefault(e => e.Open && e.SessionId == targetSessionId);
+                if (source == null || target == null || ReferenceEquals(source, target)) return false;
+                var oldIndex = data.Conversations.IndexOf(source);
+                data.Conversations.RemoveAt(oldIndex);
+                var targetIndex = data.Conversations.IndexOf(target);
+                var insertAt = after ? targetIndex + 1 : targetIndex;
+                data.Conversations.Insert(insertAt, source);
+                if (insertAt == oldIndex) return false;
+                Write(file, data);
+                return true;
             }
         }
 
@@ -292,6 +313,86 @@ namespace Pomp.Features
                 return data;
             }
             catch (Exception ex) { logger.Warn("Chat tab store was reset: " + ex.Message); return new Snapshot(); }
+        }
+
+        internal sealed class AcpMeta
+        {
+            public Dictionary<string, string> Titles { get; } = new Dictionary<string, string>(StringComparer.Ordinal);
+            public HashSet<string> Hidden { get; } = new HashSet<string>(StringComparer.Ordinal);
+        }
+
+        private string AcpMetaFile(string root) => ProjectData.File(string.IsNullOrWhiteSpace(root) ? Path.Combine(dataDirectory, "workspace") : root, "acp-sessions.json");
+
+        internal AcpMeta ReadAcpMeta(string root) { lock (Gate) return LoadAcpMeta(AcpMetaFile(root)); }
+
+        internal string? GetAcpTitle(string root, string? sessionId)
+        {
+            if (string.IsNullOrWhiteSpace(sessionId)) return null;
+            lock (Gate) return LoadAcpMeta(AcpMetaFile(root)).Titles.TryGetValue(sessionId!, out var title) ? title : null;
+        }
+
+        internal void SetAcpTitle(string root, string sessionId, string title)
+        {
+            if (string.IsNullOrWhiteSpace(sessionId) || sessionId.Length > 256 || sessionId.Any(char.IsControl))
+                throw new ArgumentException("Invalid ACP session id.");
+            lock (Gate)
+            {
+                var file = AcpMetaFile(root);
+                var meta = LoadAcpMeta(file);
+                meta.Titles[sessionId] = title;
+                meta.Hidden.Remove(sessionId);
+                WriteAcpMeta(file, meta);
+            }
+        }
+
+        internal void HideAcpSession(string root, string sessionId)
+        {
+            if (string.IsNullOrWhiteSpace(sessionId) || sessionId.Length > 256 || sessionId.Any(char.IsControl))
+                throw new ArgumentException("Invalid ACP session id.");
+            lock (Gate)
+            {
+                var file = AcpMetaFile(root);
+                var meta = LoadAcpMeta(file);
+                meta.Hidden.Add(sessionId);
+                meta.Titles.Remove(sessionId);
+                WriteAcpMeta(file, meta);
+            }
+        }
+
+        private AcpMeta LoadAcpMeta(string file)
+        {
+            var meta = new AcpMeta();
+            try
+            {
+                ProjectData.CheckDirectPath(file);
+                if (!File.Exists(file)) return meta;
+                var text = File.ReadAllText(file, Encoding.UTF8);
+                var obj = JObject.Parse(text);
+                if (obj["titles"] is JObject titles)
+                    foreach (var p in titles.Properties())
+                        if (p.Value.Type == JTokenType.String && !string.IsNullOrWhiteSpace((string?)p.Value))
+                            meta.Titles[p.Name] = (string)p.Value!;
+                if (obj["hidden"] is JArray hidden)
+                    foreach (var item in hidden)
+                        if (item.Type == JTokenType.String && !string.IsNullOrWhiteSpace((string?)item))
+                            meta.Hidden.Add((string)item!);
+            }
+            catch (Exception ex) { logger.Warn("ACP session metadata was reset: " + ex.Message); }
+            return meta;
+        }
+
+        private static void WriteAcpMeta(string file, AcpMeta meta)
+        {
+            var titles = new JObject();
+            foreach (var pair in meta.Titles) titles[pair.Key] = pair.Value;
+            var obj = new JObject
+            {
+                ["version"] = 1,
+                ["titles"] = titles,
+                ["hidden"] = new JArray(meta.Hidden.OrderBy(x => x, StringComparer.Ordinal)),
+            };
+            ProjectData.CheckDirectPath(file);
+            AtomicFile.WriteAllText(file, obj.ToString(Formatting.None));
         }
     }
 }

@@ -24,6 +24,7 @@ test('greeting and follow-up invoke real roles without a parent answer; a fresh 
   for (const name of ['first','second'])
     await writeFile(join(project,'agents',name+'.md'), `---\nname: ${name}\ndescription: ${name} role\nmodel: antigravity-acp/default\nblocking: ${name === 'first'}\n---\nHOST_ONLY_${name}\n`);
   await writeFile(join(project,'teams','external.json'), JSON.stringify({version:1,id:'external',title:'External',goal:'Share this context.',members:['first','second'],mode:'parallel',membersOnly:false}));
+  await writeFile(join(project,'teams','mention-team.json'), JSON.stringify({version:1,id:'mention-team',title:'Mention Team',goal:'Share this context.',members:['first','second'],mentionOnlyMembers:['second'],mode:'parallel',membersOnly:false}));
   env.POMP_ACP_WORKERS = '1';
   await writeFile(join(cwd,'policy.txt'), 'Keep the existing database keys.');
   const question = '안녕? 짧게 답해줘.', proposal = 'Keep existing keys and add a version field.', response = 'Agreed on the version field; check the old reader.';
@@ -172,6 +173,18 @@ test('greeting and follow-up invoke real roles without a parent answer; a fresh 
     }
     assert.ok(!round.some(f=>f.type==='tool_execution_start' && f.toolName==='write'));
     continuation='--continue '+workers.map(f=>`${f.arguments.agent}=${f.arguments.workerId}`).join(',');
+  }
+  // Per-member mentionOnlyMembers: unmentioned message invokes only always-reply member; @-mention adds the tagged member.
+  for (const [id, msg, expected] of [
+    ['mention-general', '/pomp-team mention-team --new check this', ['first']],
+    ['mention-chip', '/pomp-team mention-team --new @[agent:second] check this', ['first', 'second']],
+    ['mention-plain', '/pomp-team mention-team --new @second에게 확인', ['first', 'second']],
+  ]) {
+    const start = frames.length;
+    rpc('prompt', { message: msg }, id);
+    await until(() => frames.some(f => f.type === 'prompt_result' && f.id === id && f.status === 'completed'));
+    const workers = frames.slice(start).filter(f => f.type === 'host_tool_call' && f.toolName === 'pomp_acp_worker');
+    assert.deepEqual(workers.map(f => f.arguments.agent).sort(), expected, `Unexpected members for ${id}`);
   }
   assert.equal(mainCalls,0);
   deny=true;

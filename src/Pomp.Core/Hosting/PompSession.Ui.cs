@@ -35,24 +35,13 @@ namespace Pomp.Hosting
                 case UiMessageTypes.SetupCommand:
                     var setup = message.Payload ?? new JObject();
                     // Serialize a change of chat recipient with admission, not with login or catalog discovery.
-                    if (setup.GetString("action") is "setModel" or "setThinking" or "setAcpMode" &&
+                    if (setup.GetString("action") is "setModel" or "setThinking" &&
                         (IsAcp || AcpSelected || setup.GetString("provider") == AcpCatalog.Provider))
                     {
                         _commands.Enqueue(() =>
                         {
                             bool busy;
-                            bool stale;
-                            lock (_stateLock)
-                            {
-                                busy = ModeBusyLocked();
-                                stale = setup.GetString("action") == "setAcpMode" &&
-                                    (setup.GetString("sessionId") != _info.SessionId || _acpClient == null || _sessionSwitchUncertain);
-                            }
-                            if (stale)
-                            {
-                                _providerSetup.Publish(setup.GetString("requestId"), ModeChangedMessage);
-                                return Task.CompletedTask;
-                            }
+                            lock (_stateLock) busy = ModeBusyLocked();
                             if (!busy) return _providerSetup.HandleAsync(setup);
                             _providerSetup.Publish(setup.GetString("requestId"), ModeBusyMessage);
                             return Task.CompletedTask;
@@ -670,16 +659,13 @@ namespace Pomp.Hosting
                 if (useAcp)
                 {
                     turn.Acp = true;
-                    if (relay?.RunAccess != null || relay?.SourceSession is PompConversationHost.AutomationSource or PompConversationHost.RemoteSource ||
-                        IsHookTurn(turn) || engineText != null)
-                        throw new InvalidOperationException(AcpLocalOnly);
                     // A fast follow-up can reach the command queue before the previous turn's idle flush.
                     if (connection != null) await FlushRelayRecordsAsync(connection, sending.Token).ConfigureAwait(false);
                     sending.Token.ThrowIfCancellationRequested();
                     BeginRun(turn, send, relay);
                     turn.SubmittedText = body;
                     BeginAcpExchange(turn, body, started.Timestamp);
-                    await StartAcpPromptAsync(turn, body, epoch, sending.Token).ConfigureAwait(false);
+                    await StartAcpPromptAsync(turn, body, epoch, sending.Token, started.EditorContext?.Path).ConfigureAwait(false);
                     lock (_stateLock) if (!epoch.IsCancellationRequested) _acpContext.Text = null;
                     return true;
                 }

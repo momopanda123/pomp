@@ -53,7 +53,7 @@ export default function delegation(pi: ExtensionAPI): void {
 		if (worker?.startsWith("agent:")) {
 			guidance += `\n- The user requires agent "${worker.slice(6)}" for every delegated task. Set that agent explicitly instead of the role suggestions above. Omit per-call model overrides. Keep work outside its permissions with the parent.`;
 		} else if (worker?.startsWith("model:antigravity-acp/")) {
-			guidance += `\n- The user selected Antigravity ACP (${worker.slice(6)}). Use the unrestricted \`task\` role instead of the role suggestions above, or another advertised unrestricted role. Do not use restricted roles such as scout or reviewer, isolation, extra tools, or a per-call model. Each task is a complete, independent CLI job. Use \`wait\` for its report; workers cannot receive follow-up messages.`;
+			guidance += `\n- POMP routes every task to the user-selected Antigravity ACP model ${worker.slice(6)}. Choose suitable roles and omit per-call model overrides. Each task is a complete, independent CLI job. Use \`wait\` for its report; workers cannot receive follow-up messages.`;
 		} else if (worker?.startsWith("model:")) {
 			guidance += `\n- POMP routes every task to the user-selected model ${worker.slice(6)}. Choose suitable roles but omit the per-call model. Do not substitute other models.`;
 		}
@@ -71,8 +71,8 @@ export default function delegation(pi: ExtensionAPI): void {
 				return { block: true, reason: "Select a supported Antigravity ACP worker in a local POMP session." };
 			if (!teamRound) {
 				const role = resolveRole(event.agent, readVsState()?.solutionRoot ?? process.env.POMP_SOLUTION_ROOT ?? ctx.cwd);
-				if (!role || role.tools !== undefined)
-					return { block: true, reason: "Antigravity requires an unrestricted role. Choose task or another unrestricted role." };
+				if (!role)
+					return { block: true, reason: `Unknown role "${event.agent}".` };
 			}
 		}
 		if (teamRound) return;

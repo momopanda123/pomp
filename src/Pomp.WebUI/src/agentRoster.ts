@@ -35,15 +35,15 @@ function scopedFiles(files: readonly Role[], listed: ReadonlyMap<string, Role>) 
 }
 
 /** One immutable host snapshot. Editing includes broken definitions; routing never does. */
-export function createRoster(source: AgentsStatePayload | null, acpChat = false) {
+export function createRoster(source: AgentsStatePayload | null, _acpChat = false) {
   const files = source?.roles ?? [];
   const byName = resolveRoles(files);
   function acpRoleProblem(role: Role, unavailable = false): MessageKey | undefined {
     if (role.model) {
       if (!reservedModel.test(role.model)) return;
       if (!isAcpRole(role.model) || unavailable) return 'setup.acp.unavailable';
-    } else if (!acpChat) return;
-    return role.tools === 'all' ? undefined : 'setup.acp.tools';
+    }
+    return undefined;
   }
   // Keep misconfigured roles editable, but do not offer them as delegation targets.
   const roles: Role[] = [];
@@ -63,13 +63,12 @@ export function createRoster(source: AgentsStatePayload | null, acpChat = false)
     return null;
   }
 
-  function acpTeamProblem(members: readonly string[], membersOnly: boolean, isolation?: boolean): MessageKey | undefined {
+  function acpTeamProblem(members: readonly string[]): MessageKey | undefined {
     for (const name of members) {
       const role = byName.get(name);
       if (!role) continue;
       const problem = acpRoleProblem(role);
       if (problem) return problem;
-      if ((membersOnly || isolation) && (role.model ? isAcpRole(role.model) : acpChat)) return 'setup.acp.team';
     }
     return undefined;
   }
@@ -88,7 +87,7 @@ export function createRoster(source: AgentsStatePayload | null, acpChat = false)
     if (shadowed) return { team, shadowed, runnable: false };
     teams.push(team);
     if (!byId.has(key)) byId.set(key, team);
-    const acpProblem = acpTeamProblem(team.members, team.membersOnly, team.isolation);
+    const acpProblem = acpTeamProblem(team.members);
     const runnable = !team.error && !team.missing?.length && !memberError(team.members) && !acpProblem;
     if (runnable) {
       runnableTeams.push(team);

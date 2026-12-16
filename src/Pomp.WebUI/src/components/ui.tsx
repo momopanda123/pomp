@@ -68,26 +68,258 @@ export function Actions({ children }: { children: ReactNode }) {
 }
 
 export const PAGE_SIZE = 20;
-/** Client-side paging; the page resets when `resetKey` changes and stays in range when the list shrinks. */
-export function usePaged<T>(items: readonly T[], resetKey: unknown = '', size = PAGE_SIZE) {
+const AUTO_MIN_ROWS = 4;
+const AUTO_MAX_ROWS = 200;
+
+export interface PagedState<T> {
+  page: number;
+  pages: number;
+  size: number;
+  slice: readonly T[];
+  setPage: (page: number) => void;
+  total: number;
+  from: number;
+  to: number;
+  /** Internal: active when `<Pager>` dynamically fits page size to the scroll viewport. */
+  _auto?: { setSize: (next: number) => void; resetKey: unknown };
+}
+
+/**
+ * Client-side paging. Without an explicit fixed `size`, `<Pager>` dynamically adapts the page size
+ * to fill the scroll container's visible height whenever the window resizes or list density changes.
+ */
+export function usePaged<T>(items: readonly T[], resetKey: unknown = '', fixedSize?: number): PagedState<T> {
+  const auto = fixedSize === undefined;
+  const [autoSize, setAutoSize] = useState(PAGE_SIZE);
+  const size = auto ? autoSize : fixedSize;
   const [page, setPage] = useState(0);
-  const pages = Math.max(1, Math.ceil(items.length / size));
+  const sizeRef = useRef(size);
+  sizeRef.current = size;
+  const pageRef = useRef(page);
+  pageRef.current = page;
+
   useEffect(() => { setPage(0); }, [resetKey]);
+
+  const setFitSize = useMemo(() => {
+    if (!auto) return undefined;
+    return (next: number) => {
+      const clamped = Math.max(AUTO_MIN_ROWS, Math.min(AUTO_MAX_ROWS, Math.floor(next)));
+      const prev = sizeRef.current;
+      if (clamped === prev) return;
+      const anchor = pageRef.current * prev;
+      sizeRef.current = clamped;
+      setAutoSize(clamped);
+      const nextPage = Math.floor(anchor / clamped);
+      if (nextPage !== pageRef.current) {
+        pageRef.current = nextPage;
+        setPage(nextPage);
+      }
+    };
+  }, [auto]);
+
+  const pages = Math.max(1, Math.ceil(items.length / size));
   const current = Math.min(page, pages - 1);
   const slice = useMemo(() => items.slice(current * size, current * size + size), [items, current, size]);
-  return { page: current, pages, slice, setPage, total: items.length, from: items.length ? current * size + 1 : 0, to: Math.min(items.length, current * size + size) };
+  return {
+    page: current,
+    pages,
+    size,
+    slice,
+    setPage,
+    total: items.length,
+    from: items.length ? current * size + 1 : 0,
+    to: Math.min(items.length, current * size + size),
+    _auto: setFitSize ? { setSize: setFitSize, resetKey } : undefined,
+  };
 }
-export function Pager({ paged, testId }: { paged: { page: number; pages: number; total: number; from: number; to: number; setPage: (page: number) => void }; testId?: string }) {
+
+function findScrollHost(el: HTMLElement): HTMLElement | null {
+  let node = el.parentElement;
+  while (node && node !== document.documentElement) {
+    const oy = getComputedStyle(node).overflowY;
+    if (oy === 'auto' || oy === 'scroll') return node;
+    node = node.parentElement;
+  }
+  return document.documentElement;
+}
+
+function findAssociatedList(pager: HTMLElement): { list: HTMLElement; rows: HTMLElement[] } | null {
+  const extract = (root: HTMLElement): { list: HTMLElement; rows: HTMLElement[] } | null => {
+    const tables = root.matches('[role="table"]') ? [root] : Array.from(root.querySelectorAll<HTMLElement>('[role="table"]'));
+    const table = tables[tables.length - 1];
+    if (table) {
+      const rows = Array.from(table.querySelectorAll<HTMLElement>('.ui-tr:not(.ui-th)'));
+      return { list: table, rows };
+    }
+    const lists = root.matches('[role="list"], ol.session-list') ? [root] : Array.from(root.querySelectorAll<HTMLElement>('[role="list"], ol.session-list'));
+    const list = lists[lists.length - 1];
+    if (list) {
+      const rows = list.getAttribute('role') === 'list'
+        ? Array.from(list.children).filter((child): child is HTMLElement => child instanceof HTMLElement && child.getAttribute('role') === 'listitem')
+        : Array.from(list.children).filter((child): child is HTMLElement => child instanceof HTMLElement && child.tagName === 'LI');
+      return { list, rows };
+    }
+    return null;
+  };
+  for (let sib = pager.previousElementSibling; sib; sib = sib.previousElementSibling) {
+    if (!(sib instanceof HTMLElement)) continue;
+    if (sib.classList.contains('ui-pager') || sib.classList.contains('ui-pager-probe')) break;
+    const found = extract(sib);
+    if (found) return found;
+  }
+  return null;
+}
+
+function medianHeight(rows: readonly HTMLElement[]): number {
+  const heights = rows.map(row => row.getBoundingClientRect().height).filter(h => h > 0).sort((a, b) => a - b);
+  if (!heights.length) return 0;
+  const mid = Math.floor(heights.length / 2);
+  return heights.length % 2 ? heights[mid]! : (heights[mid - 1]! + heights[mid]!) / 2;
+}
+
+export function Pager({ paged, testId }: {
+  paged: { page: number; pages: number; total: number; from: number; to: number; setPage: (page: number) => void; _auto?: { setSize: (next: number) => void; resetKey: unknown } };
+  testId?: string;
+}) {
   const t = useT();
   const bar = useRef<HTMLDivElement>(null);
   const navigating = useRef<'button' | 'forward' | 'backward' | null>(null);
   const gesture = useRef({ last: -Infinity, distance: 0, scrolling: false, turned: false });
-  const { page, pages, setPage } = paged;
+  const { page, pages, total, from, to, setPage, _auto } = paged;
+  const totalRef = useRef(total);
+  totalRef.current = total;
+  const sizeRef = useRef(0);
+  const pageStateRef = useRef({ page, pages, from, to });
+  pageStateRef.current = { page, pages, from, to };
+  const setAutoSize = _auto?.setSize;
+  const resetKey = _auto?.resetKey;
+
+  const applyRowDistribution = useRef<() => void>(() => {});
+  applyRowDistribution.current = () => {
+    const pager = bar.current;
+    if (!pager || !setAutoSize) return;
+    const scroller = findScrollHost(pager);
+    if (!scroller) return;
+    const found = findAssociatedList(pager);
+    if (!found || !found.rows.length) return;
+    const { list, rows } = found;
+    if (list.style.getPropertyValue('--ui-row-extra')) list.style.removeProperty('--ui-row-extra');
+    const pagerVisible = pager.classList.contains('ui-pager') && pager.offsetHeight > 0;
+    const targetSize = sizeRef.current;
+    const { pages: totalPages } = pageStateRef.current;
+    if (!pagerVisible || totalPages <= 1 || targetSize <= 0 || rows.length < targetSize || !list.classList.contains('ui-table')) return;
+    const firstRect = rows[0]!.getBoundingClientRect();
+    if (firstRect.height <= 0 || firstRect.width <= 0) return;
+    const cols = Math.max(1, rows.filter(row => Math.abs(row.getBoundingClientRect().top - firstRect.top) < 4).length);
+    const rowPitch = Math.max(24, medianHeight(rows));
+    const lastRow = rows[rows.length - 1]!;
+    const gap = Math.floor(pager.getBoundingClientRect().top - lastRow.getBoundingClientRect().bottom);
+    const visualRows = Math.max(1, Math.ceil(rows.length / cols));
+    if (gap > 0 && gap < rowPitch * 1.5 && scroller.scrollHeight <= scroller.clientHeight + 1) {
+      const perRow = Math.min(gap / visualRows, rowPitch * 0.6);
+      if (perRow >= 0.25) {
+        list.style.setProperty('--ui-row-extra', `${perRow.toFixed(2)}px`);
+        if (scroller.scrollHeight > scroller.clientHeight + 1) {
+          const overflow = scroller.scrollHeight - scroller.clientHeight;
+          const adjusted = perRow - Math.ceil(overflow) / visualRows;
+          if (adjusted >= 0.25) list.style.setProperty('--ui-row-extra', `${adjusted.toFixed(2)}px`);
+          else list.style.removeProperty('--ui-row-extra');
+        }
+      }
+    }
+  };
+
+  // Compute page capacity only on mount, viewport resize, or collection/filter changes — never on page turn,
+  // so mixed-height rows across pages cannot oscillate page size.
+  useLayoutEffect(() => {
+    const pager = bar.current;
+    if (!pager || !setAutoSize) return;
+    const scroller = findScrollHost(pager);
+    if (!scroller) return;
+
+    const measure = () => {
+      const count = totalRef.current;
+      if (count <= 0) return;
+      const viewportHeight = scroller.clientHeight;
+      if (viewportHeight < 120) return;
+      const found = findAssociatedList(pager);
+      if (!found || !found.rows.length) return;
+      const { list, rows } = found;
+      if (list.style.getPropertyValue('--ui-row-extra')) list.style.removeProperty('--ui-row-extra');
+      const firstRect = rows[0]!.getBoundingClientRect();
+      if (firstRect.height <= 0 || firstRect.width <= 0) return;
+
+      const cols = Math.max(1, rows.filter(row => Math.abs(row.getBoundingClientRect().top - firstRect.top) < 4).length);
+      const rowGap = cols > 1 || list.getAttribute('role') !== 'table' ? (parseFloat(getComputedStyle(list).rowGap) || 0) : 0;
+      const rowPitch = Math.max(24, medianHeight(rows) + rowGap);
+
+      const scrollerRect = scroller.getBoundingClientRect();
+      const scrollerStyle = getComputedStyle(scroller);
+      const scrollerContentTop = scrollerRect.top + scroller.clientTop;
+      const scrollerPadBottom = parseFloat(scrollerStyle.paddingBottom) || 0;
+      const offsetInScroller = firstRect.top - scrollerContentTop + scroller.scrollTop;
+      const section = pager.closest<HTMLElement>('.view-section, .sessions-panel');
+      let above = Math.max(0, offsetInScroller);
+      let bottomChrome = scrollerPadBottom;
+      if (section) {
+        const sectionRect = section.getBoundingClientRect();
+        const sectionStyle = getComputedStyle(section);
+        const sectionOffset = sectionRect.top - scrollerContentTop + scroller.scrollTop;
+        const chromeInSection = Math.max(0, firstRect.top - sectionRect.top);
+        const sectionBorderBottom = parseFloat(sectionStyle.borderBottomWidth) || 0;
+        const body = pager.closest<HTMLElement>('.view-section-body');
+        const bodyPadBottom = body ? (parseFloat(getComputedStyle(body).paddingBottom) || 0) : 0;
+        bottomChrome = scrollerPadBottom + sectionBorderBottom + bodyPadBottom;
+        // A primary top section fills the remaining height from its real top; a lower stacked section fills one viewport cleanly.
+        above = sectionOffset <= 48 ? Math.max(0, offsetInScroller) : chromeInSection + scrollerPadBottom;
+      }
+
+      let below = 0;
+      for (let sib = pager.nextElementSibling; sib; sib = sib.nextElementSibling) {
+        if (sib instanceof HTMLElement && sib.offsetParent !== null) below += sib.getBoundingClientRect().height;
+      }
+      const pagerVisible = pager.classList.contains('ui-pager') && pager.offsetHeight > 0;
+      const pagerHeight = pagerVisible
+        ? pager.offsetHeight
+        : (pager.closest('.tools-tab') ? 45 : 31);
+
+      const availNoPager = viewportHeight - above - below - bottomChrome;
+      const availWithPager = availNoPager - pagerHeight;
+      const fitNoPager = Math.max(AUTO_MIN_ROWS, Math.floor(availNoPager / rowPitch) * cols);
+      const fitWithPager = Math.max(AUTO_MIN_ROWS, Math.floor(availWithPager / rowPitch) * cols);
+      const nextSize = count <= fitNoPager ? fitNoPager : fitWithPager;
+      sizeRef.current = nextSize;
+      setAutoSize(nextSize);
+      applyRowDistribution.current();
+    };
+
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    let frame = 0;
+    const schedule = () => {
+      if (frame) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => { frame = 0; measure(); });
+    };
+    const observer = new ResizeObserver(schedule);
+    observer.observe(scroller);
+    return () => {
+      if (frame) cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
+  }, [setAutoSize, resetKey, total]);
+
+  // Re-apply bottom gap distribution after size or page commits without recalculating page size.
+  useLayoutEffect(() => {
+    applyRowDistribution.current();
+  }, [setAutoSize, page, pages, from, to, total]);
+
   useEffect(() => {
     // Only a card's own pager, never a nested preview or dialog. Sibling cards share the panel.
-    const section = bar.current?.parentElement?.parentElement;
-    const panel = section?.parentElement;
-    if (!section?.classList.contains('ui-page-section') || !panel) return;
+    const pager = bar.current;
+    if (!pager || pages <= 1) return;
+    const section = pager.closest<HTMLElement>('.ui-page-section');
+    const panel = section ? findScrollHost(section) : null;
+    if (!section || !panel) return;
     const state = gesture.current;
     const scroll = (event: Event) => {
       state.last = event.timeStamp;
@@ -129,9 +361,9 @@ export function Pager({ paged, testId }: { paged: { page: number; pages: number;
     navigating.current = null;
     const pager = bar.current;
     if (!action || !pager) return;
-    const section = pager.parentElement?.parentElement;
-    const panel = section?.parentElement;
-    if (section?.classList.contains('ui-page-section') && panel) {
+    const section = pager.closest<HTMLElement>('.ui-page-section');
+    const panel = section ? findScrollHost(section) : null;
+    if (section && panel) {
       const card = section.getBoundingClientRect();
       const top = panel.getBoundingClientRect().top + panel.clientTop;
       panel.scrollTop += (action === 'backward' ? card.bottom - panel.clientHeight : card.top) - top;
@@ -139,7 +371,7 @@ export function Pager({ paged, testId }: { paged: { page: number; pages: number;
     // At either end the just-activated arrow becomes disabled. Wheel navigation never takes focus.
     if (action === 'button' && (page === 0 || page === pages - 1)) pager.querySelector<HTMLButtonElement>('button:enabled')?.focus({ preventScroll: true });
   }, [page, pages]);
-  if (pages <= 1) return null;
+  if (pages <= 1) return setAutoSize ? <div ref={bar} className="ui-pager-probe" aria-hidden="true" /> : null;
   function move(page: number) {
     navigating.current = 'button';
     setPage(page);

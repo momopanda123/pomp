@@ -151,6 +151,19 @@ namespace Pomp.Features
             Task.Run(() => IntakeAsync(patch, agent, job, root, sessionId, token)).Forget(logger, "isolation result");
         }
 
+        /// <summary>Registers a patch produced by a host-isolated worker (such as an ACP team member) for the active workspace and session.</summary>
+        internal void ObservePatch(string patchPath, string agent, string job, string root, string sessionId)
+        {
+            if (string.IsNullOrEmpty(patchPath)) return;
+            CancellationToken token;
+            lock (gate)
+            {
+                if (root.Length == 0 || !string.Equals(workspace, root, StringComparison.OrdinalIgnoreCase) || session != sessionId) return;
+                token = intake.Token;
+            }
+            Task.Run(() => IntakeAsync(patchPath, Bounded(agent, 80), Bounded(job, 256), root, sessionId, token)).Forget(logger, "isolation result");
+        }
+
         internal async Task IntakeAsync(string patchPath, string agent, string job, CancellationToken token)
         {
             var root = await environment.GetWorkspaceRootAsync(token).ConfigureAwait(false);

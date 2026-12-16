@@ -24,8 +24,28 @@
 }
 
 .agents-scroll { display: flex; flex: 1; flex-direction: column; gap: 8px; min-height: 0; min-width: 0; padding: 8px; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
-/* Every view keeps its own height while the page scrolls. */
+/* Every view keeps its own height while the page scrolls; a single active paginated card stretches cleanly to the viewport bottom. */
 .agents-scroll > * { flex-shrink: 0; }
+.agents-scroll > .agents-section:not([hidden]):has(> .ui-page-section > .view-section-body:not([hidden]) > .ui-pager) {
+  flex: 1 0 auto;
+  min-height: 100%;
+}
+.agents-scroll > .agents-section > .ui-page-section:has(> .view-section-body:not([hidden]) > .ui-pager) {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+}
+.agents-scroll > .agents-section > .ui-page-section > .view-section-body:has(> .ui-pager) {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+}
+.agents-scroll > .agents-section > .ui-page-section > .view-section-body > .ui-pager {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  margin-top: auto;
+}
 /* A role links to its assignments. Tasks in both the monitor and chat keep the full row width for their title. */
 .agents-task-count { flex: none; cursor: pointer; border: 0; }
 .agents-task-count:hover, .agents-task-count:focus-visible { outline: 1px solid var(--pomp-focus-border); outline-offset: -1px; }
@@ -250,6 +270,21 @@
   color: var(--pomp-muted-fg);
   font-size: 11px;
   font-family: var(--pomp-font-mono);
+}
+.member-reply-toggle {
+  flex: none;
+  height: 20px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 10px;
+  font-size: 11px;
+  line-height: 20px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.member-reply-toggle:focus-visible {
+  outline: 1px solid var(--pomp-focus-border);
+  outline-offset: 1px;
 }
 .member-controls {
   display: flex;

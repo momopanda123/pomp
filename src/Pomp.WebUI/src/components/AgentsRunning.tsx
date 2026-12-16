@@ -114,7 +114,7 @@ export function RunningCard({ observed, sessionId, role, onClearRole }: {
     </>;
   }
 
-  return <ViewSection sectionKey="agents-running" headingLevel="h2" title={t('agents.view.running')} active={active.total > 0} revealOnMount={!!role} bodyClassName="ui-flush">
+  return <ViewSection sectionKey="agents-running" className="ui-page-section" headingLevel="h2" title={t('agents.view.running')} active={active.total > 0} revealOnMount={!!role} bodyClassName="ui-flush">
     {state?.message && <p className="ui-note ui-muted" role="status" data-testid="running-message">{revealControls(state.message)}</p>}
     {state?.controlMessage && <p className="ui-note ui-muted" role="status" data-testid="running-control-message">{revealControls(state.controlMessage)}</p>}
     <Toolbar>

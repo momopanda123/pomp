@@ -181,7 +181,7 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
   const initial = await rpc('get_state');
   assert.equal(initial.model.id,model); assert.equal(initial.model.baseUrl,url);
   assert.deepEqual(initial.pompMode,{mode:'normal',phase:'ready',persistentAvailable:true,ultraAvailable:true});
-  for (const options of [{maxMinutes:0},{maxMinutes:1441},{tokenLimit:-1},{restoreMode:'ultra'}]) await select('persistent',options,false);
+  for (const options of [{maxMinutes:0},{maxMinutes:43201},{tokenLimit:-1},{restoreMode:'ultra'}]) await select('persistent',options,false);
   for (const mode of ['normal','ultra']) await select(mode,{persistentThinking:'high'},false);
   for (const persistentThinking of ['inherit','extreme','',null,42]) await select('persistent',{persistentThinking},false);
   assert.deepEqual(await state(),initial.pompMode);
@@ -368,6 +368,15 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
   await turn('gemini-fixed-off');
   assert.equal(calls.at(-1).generationConfig.thinkingConfig.thinkingBudget,0);
   assert.equal((await rpc('get_state')).configuredThinkingLevel,'medium');
+  // 30*24h (43200 min) is the maximum Persistent budget and must not overflow setTimeout's 32-bit limit.
+  await select('persistent',{maxMinutes:43201},false);
+  const thirtyDays = await select('persistent',{maxMinutes:43200});
+  assert.equal(thirtyDays.mode,'persistent');
+  const longRun = await turn('thirty-day-persistent');
+  assert.equal(longRun.mode,'persistent');
+  assert.notEqual(longRun.phase,'expired');
+  assert.ok(Math.abs(longRun.deadline - longRun.startedAt - 43200 * 60000) < 5000, trace());
+
   assert.equal((await rpc('new_session')).cancelled,false);
   const fresh = await rpc('get_state');
   assert.notEqual(fresh.sessionId,initial.sessionId);

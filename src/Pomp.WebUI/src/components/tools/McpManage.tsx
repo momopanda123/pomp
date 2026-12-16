@@ -77,7 +77,7 @@ export function useMcpManager({ controller, locale, disabled, busy, onCreated, o
   const stopped = useRef(false);
   useEffect(() => () => { stopped.current = true; }, []);
   const entries = useMemo(() => importing ? parseMcpImport(importing.text, importing.scope, controller.mcp.servers) : null, [importing, controller.mcp.servers]);
-  const previewPage = usePaged(entries ?? [], importing?.text ?? '');
+  const previewPage = usePaged(entries ?? [], importing?.text ?? '', 10);
   const ready = entries?.filter(entry => entry.server && !entry.error) ?? [];
   async function runImport() {
     if (!importing || locked || importRunning || !ready.length) return;

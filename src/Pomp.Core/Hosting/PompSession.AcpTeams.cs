@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Pomp.AgentClients;
 using Pomp.Bridge;
 using Pomp.Features;
 using Pomp.Internal;
@@ -19,7 +20,7 @@ namespace Pomp.Hosting
         // tool: the user chooses the worker in the roster or the Ultra picker, not in a task's arguments.
         private bool AcpWorkersEnabled
         {
-            get { lock (_stateLock) return _engineInfo?.Verified == true && !_unattended; }
+            get { lock (_stateLock) return _engineInfo?.Verified == true; }
         }
 
         internal static AgentRole? AcpRole(AgentRoster roster, string name) =>
@@ -30,8 +31,6 @@ namespace Pomp.Hosting
             if (role == null || !AgentRoster.IsAntigravitySelector(role.Model)) return null;
             if (!AgentRoster.IsAcpWorkerModel(role.Model))
                 throw new InvalidOperationException(PompLanguage.Pick($"'{role.Name}'의 모델을 Antigravity ACP 모델 하나로 다시 선택해 주세요.", $"Select a single Antigravity ACP model for '{role.Name}'."));
-            if (role.Tools != "all")
-                throw new InvalidOperationException(PompLanguage.Pick($"Antigravity CLI의 기본 도구는 POMP가 제한할 수 없어요. '{role.Name}'의 도구 제한을 유지하려면 다른 모델을 선택해 주세요.", $"POMP cannot restrict Antigravity CLI's built-in tools. Choose another model to keep the tool restrictions on '{role.Name}'."));
             return role;
         }
 
@@ -83,8 +82,7 @@ namespace Pomp.Hosting
         private TurnState LocalAcpOwnerLocked()
         {
             var turn = _turns.Count == 1 ? _turns.Values.First() : null;
-            if (turn == null || turn.StopRequested || turn.Acp || IsHookTurn(turn) || _unattended || AutomationLimitsLocked() != null ||
-                turn.Relays.Any(r => r.RunAccess != null || r.SourceSession is PompConversationHost.AutomationSource or PompConversationHost.RemoteSource))
+            if (turn == null || turn.StopRequested || turn.Acp)
                 throw new InvalidOperationException(AcpLocalOnly);
             return turn;
         }
@@ -95,8 +93,8 @@ namespace Pomp.Hosting
             foreach (var role in roles)
                 if (!role.Shadowed && team.Members.Contains(role.Name) && AcpRole(role) != null) external = true;
             if (!external) return;
-            if (team.Isolation || team.MembersOnly)
-                throw new InvalidOperationException(PompLanguage.Pick("Antigravity ACP는 작업 트리 격리나 팀원 전용 제한을 보장할 수 없어요. 제한을 유지하려면 모든 팀원에 다른 모델을 선택해 주세요.", "Antigravity ACP cannot enforce worktree isolation or members-only delegation. To keep those restrictions, choose non-ACP models for all members."));
+            if (team.Isolation && FindGitRoot(ConversationRoot) == null)
+                throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 Git 저장소가 아니에요.", "The workspace is not a Git repository."));
             lock (_stateLock) LocalAcpOwnerLocked();
             RequireAcpWorkers();
         }
@@ -113,9 +111,9 @@ namespace Pomp.Hosting
 
             var roles = GetAgentRoster().ListRoles();
             var role = roles.FirstOrDefault(r => !r.Shadowed && r.Name == agent && string.IsNullOrEmpty(r.Error));
-            if (role == null || role.Tools != "all") return HostToolResult.Error(RoleChanged);
+            if (role == null) return HostToolResult.Error(RoleChanged);
             var assigned = AcpRole(role);
-            string root; string? thinking; string? teamId;
+            string root; string? thinking; string? teamId; string sessionId;
             lock (_stateLock)
             {
                 if (invocation.Origin is not OmpConnection origin || !ReferenceEquals(origin, _epochConnection) || origin.IsClosed ||
@@ -123,6 +121,7 @@ namespace Pomp.Hosting
                     args.GetString("sessionId") != _info.SessionId) return HostToolResult.Error(ModeChangedMessage);
                 var owner = LocalAcpOwnerLocked();
                 teamId = owner.Team;
+                sessionId = _info.SessionId!;
                 var ultra = teamId == null && _info.Mode?.Mode == "ultra" ? _info.Mode : null;
                 if (assigned?.Model != selector && ultra?.UltraWorker != "model:" + selector)
                     return HostToolResult.Error(RoleChanged);
@@ -133,15 +132,29 @@ namespace Pomp.Hosting
                 root = _workingDirectory;
             }
 
+            var blockSubagents = false;
+            var isolated = false;
             if (teamId != null)
             {
                 var team = ResolveTeam(teamId, roles);
-                if (team.Isolation || team.MembersOnly || !team.Members.Contains(agent!))
+                if (!team.Members.Contains(agent!))
                     return HostToolResult.Error(AcpLocalOnly);
+                blockSubagents = team.MembersOnly;
+                isolated = team.Isolation;
             }
-            var result = await RunAcpWorkerAsync(root, role, selector!.Substring(AcpRolePrefix.Length), thinking, task!,
-                progress => invocation.Progress?.Report(progress), token).ConfigureAwait(false);
-            return HostToolResult.Text(result);
+            if (isolated)
+            {
+                using var worktree = await AcpWorktree.CreateAsync(root, token).ConfigureAwait(false);
+                var result = await RunAcpWorkerAsync(root, role, selector!.Substring(AcpRolePrefix.Length), thinking, task!,
+                    progress => invocation.Progress?.Report(progress), token, blockSubagents: blockSubagents, workRoot: worktree.WorkingDirectory).ConfigureAwait(false);
+                var workerId = args.GetString("workerId") ?? agent!;
+                var patchPath = await worktree.CapturePatchAsync(workerId, token).ConfigureAwait(false);
+                if (patchPath != null) _isolationResults?.ObservePatch(patchPath, agent!, workerId, root, sessionId);
+                return HostToolResult.Text(result);
+            }
+            var plainResult = await RunAcpWorkerAsync(root, role, selector!.Substring(AcpRolePrefix.Length), thinking, task!,
+                progress => invocation.Progress?.Report(progress), token, blockSubagents: blockSubagents).ConfigureAwait(false);
+            return HostToolResult.Text(plainResult);
         }
     }
 }

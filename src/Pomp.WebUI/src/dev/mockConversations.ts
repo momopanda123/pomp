@@ -103,6 +103,16 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
     openSession: (partner: ConversationPartner) => open.find(id => same(partners.get(id), partner)),
     openIds: () => [...open],
     close: (id: string) => { open = open.filter(other => other !== id); publishTabs(); },
+    reorder: (id: string, targetId: string, after: boolean) => {
+      const from = open.indexOf(id);
+      if (from < 0 || id === targetId || !open.includes(targetId)) return;
+      const next = open.filter(other => other !== id);
+      const to = next.indexOf(targetId);
+      if (to < 0) return;
+      next.splice(after ? to + 1 : to, 0, id);
+      open = next;
+      publishTabs();
+    },
     forget: (id: string) => { open = open.filter(other => other !== id); partners.delete(id); },
     removeRole: (name: string) => {
       for (const id of open) {

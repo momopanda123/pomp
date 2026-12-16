@@ -1,5 +1,6 @@
-/* VS can supply a gray selected-tab color for --pomp-button-bg. Give every toggle a distinct
-   off/on pair, including the track inside a labelled switch. Recording has its own stop cue. */
+/* VS can supply a gray selected-tab color for --pomp-button-bg. Filled toggles (switch tracks,
+   segmented controls, pills) keep an off fill; icon toggles stay transparent when off like plain
+   icon buttons and turn accent when on. Recording has its own stop cue. */
 :root {
   --pomp-toggle-bg: #3f3f46;
   --pomp-toggle-hover-bg: #505058;
@@ -10,11 +11,11 @@ button:is([aria-pressed='true'], [aria-checked='true']) {
   --pomp-toggle-hover-bg: light-dark(#4d3bb5, #7f6ee0);
   --pomp-toggle-fg: #fff;
 }
-button:is([aria-pressed]:not(.dictation-btn), .icon-btn[role='switch'], .ui-seg > button), .ui-switch-track {
+button:is([aria-pressed]:not(.dictation-btn):not(.icon-btn), .icon-btn[aria-pressed='true'], .icon-btn[role='switch'][aria-checked='true'], .ui-seg > button), .ui-switch-track {
   background: var(--pomp-toggle-bg);
   color: var(--pomp-toggle-fg);
 }
-button:is([aria-pressed]:not(.dictation-btn), .icon-btn[role='switch'], .ui-seg > button):enabled:hover:not([aria-disabled='true']),
+button:is([aria-pressed]:not(.dictation-btn):not(.icon-btn), .icon-btn[aria-pressed='true'], .icon-btn[role='switch'][aria-checked='true'], .ui-seg > button):enabled:hover:not([aria-disabled='true']),
 .ui-switch:enabled:hover .ui-switch-track {
   background: var(--pomp-toggle-hover-bg);
   color: var(--pomp-toggle-fg);
@@ -24,7 +25,7 @@ button:is([aria-pressed]:not(.dictation-btn), .icon-btn[role='switch'], .ui-seg 
   button:is([aria-pressed='true'], [aria-checked='true']) {
     --pomp-toggle-bg: Highlight; --pomp-toggle-hover-bg: Highlight; --pomp-toggle-fg: HighlightText;
   }
-  button:is([aria-pressed]:not(.dictation-btn), .icon-btn[role='switch'], .ui-seg > button), .ui-switch-track {
+  button:is([aria-pressed]:not(.dictation-btn):not(.icon-btn), .icon-btn[aria-pressed='true'], .icon-btn[role='switch'][aria-checked='true'], .ui-seg > button), .ui-switch-track {
     forced-color-adjust: none;
     box-shadow: inset 0 0 0 1px currentColor;
   }
@@ -64,6 +65,15 @@ button:is([aria-pressed]:not(.dictation-btn), .icon-btn[role='switch'], .ui-seg 
 .ui-table [role='rowgroup'] > * { grid-column: 1 / -1; min-width: 0; }
 .ui-tr { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: center; min-height: 32px; padding: 3px 0;
   border-bottom: 1px solid color-mix(in srgb, var(--pomp-border) 65%, transparent); min-width: 0; }
+.ui-table[style*='--ui-row-extra'] .ui-tr:not(.ui-th) {
+  min-height: calc(32px + var(--ui-row-extra, 0px));
+  padding-top: calc(3px + var(--ui-row-extra, 0px) / 2);
+  padding-bottom: calc(3px + var(--ui-row-extra, 0px) / 2);
+}
+.ui-table-narrow[style*='--ui-row-extra'] .ui-tr:not(.ui-th) {
+  padding-top: calc(4px + var(--ui-row-extra, 0px) / 2);
+  padding-bottom: calc(4px + var(--ui-row-extra, 0px) / 2);
+}
 .ui-tr:last-child { border-bottom: 0; }
 .ui-tr > :first-child { grid-column-start: 2; }
 .ui-th { min-height: 24px; padding-top: 0; padding-bottom: 0; border-bottom: 1px solid var(--pomp-border);
@@ -90,7 +100,8 @@ button:is([aria-pressed]:not(.dictation-btn), .icon-btn[role='switch'], .ui-seg 
 .ui-table-narrow .ui-th:not(:has(input, button, select)) { display: none; }
 
 .ui-pager { display: flex; align-items: center; justify-content: flex-end; gap: 2px; min-height: 30px; padding: 0 6px 0 10px;
-  border-top: 1px solid var(--pomp-border); color: var(--pomp-muted-fg); font-size: 12px; }
+  border-top: 1px solid var(--pomp-border); background: var(--pomp-panel-bg); color: var(--pomp-muted-fg); font-size: 12px; }
+.ui-pager-probe { height: 0; overflow: hidden; pointer-events: none; }
 .ui-pager-range { flex: 1; min-width: 0; }
 .ui-pager-controls { display: contents; }
 .ui-pager-page { min-width: 44px; text-align: center; color: var(--pomp-fg); }

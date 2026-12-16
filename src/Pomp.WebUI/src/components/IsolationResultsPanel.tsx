@@ -58,7 +58,7 @@ export function IsolationResultsPanel({ locale, inert, connected = true }: { loc
   const tone = (status: IsolationResult['status']): BadgeTone => status === 'pending' ? 'info' : status === 'blocked' || status === 'failed' ? 'error' : status === 'applying' ? 'warn' : 'neutral';
   const busy = !!pending || applying;
   const toggle = (id: string) => setOpen(before => { const next = new Set(before); if (next.has(id)) next.delete(id); else next.add(id); return next; });
-  return <ViewSection sectionKey="work-isolation" headingLevel="h2" title={t('work.isolation.title')} bodyClassName="ui-flush" inert={inert || undefined}
+  return <ViewSection sectionKey="work-isolation" className="ui-page-section" headingLevel="h2" title={t('work.isolation.title')} bodyClassName="ui-flush" inert={inert || undefined}
     status={items.reduce((count, item) => isolationNeedsAttention(item) ? count + 1 : count, 0)}>
     <DataTable columns={COLUMNS} label={t('work.isolation.title')} head={[t('work.isolation.member'), t('ui.col.status'), t('work.lines'), '']}>
       {paged.slice.map(item => {
@@ -98,7 +98,7 @@ export function IsolationResultsPanel({ locale, inert, connected = true }: { loc
 
 /** The files of one result, 20 a page. */
 function IsolationFiles({ files, kind }: { files: IsolationResult['files']; kind: Record<IsolationResult['files'][number]['kind'], [string, BadgeTone]> }) {
-  const paged = usePaged(files);
+  const paged = usePaged(files, '', 10);
   return <div className="isolation-files">{paged.slice.map(file => <div key={file.path} className="isolation-file">
     <Icon name="file" size={13} className="ui-muted" /><span className="ui-mono isolation-path" title={file.path}>{revealControls(file.path)}</span>
     <Badge tone={kind[file.kind][1]}>{kind[file.kind][0]}</Badge>

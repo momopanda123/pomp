@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using Pomp.AgentClients;
 using Pomp.Bridge;
 using Pomp.Diagnostics;
 using Pomp.Features;
@@ -20,6 +21,7 @@ namespace Pomp.Hosting
     {
         private const string ToolsResultPrefix = "pomp-tools-result:";
         private readonly InstalledSkills? _installedSkills;
+        private readonly HashSet<string> _acpDisabledTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private ToolsStatePayload _toolsView = new ToolsStatePayload();
         private SkillsStatePayload _skillsView = new SkillsStatePayload();
         private RulesStatePayload _rulesView = new RulesStatePayload();
@@ -425,6 +427,11 @@ namespace Pomp.Hosting
         }
         private async Task SendToolsAsync(string action, IReadOnlyList<string>? active = null)
         {
+            if (IsAcp)
+            {
+                HandleAcpTools(action, active);
+                return;
+            }
             ToolsTicket ticket;
             lock (_stateLock)
             {
@@ -466,6 +473,113 @@ namespace Pomp.Hosting
                 PublishTools();
             }
         }
+        private ISet<string>? AcpDisabledToolsSnapshot()
+        {
+            lock (_stateLock)
+            {
+                if (IsAcp)
+                    return _acpDisabledTools.Count == 0 ? null : new HashSet<string>(_acpDisabledTools, StringComparer.OrdinalIgnoreCase);
+                if (_toolsView.Available && _toolsView.SessionId != null && _toolsView.SessionId == _info.SessionId)
+                {
+                    var disabled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var tool in _toolsView.Tools)
+                        if (!tool.Active) disabled.Add(tool.Name);
+                    foreach (var group in _toolsView.Tools.Where(t => t.Group == "mcp" && !string.IsNullOrEmpty(t.Server))
+                        .GroupBy(t => t.Server!, StringComparer.OrdinalIgnoreCase))
+                        if (group.All(t => !t.Active)) disabled.Add("mcp:" + group.Key);
+                    return disabled.Count == 0 ? null : disabled;
+                }
+                return null;
+            }
+        }
+
+        private static readonly (string Name, string Group, string Description, string ProbeAgy)[] AcpBuiltinTools =
+        {
+            ("read", "files", "Read files and search the workspace", "read_file"),
+            ("write", "edit", "Create or overwrite files", "write_file"),
+            ("edit", "edit", "Modify existing files", "edit_file"),
+            ("bash", "exec", "Run shell commands", "run_command"),
+            ("web_search", "web", "Search the web", "search_web"),
+            ("subagent", "agents", "Delegate work to subagents", "invoke_subagent"),
+            ("ask", "agents", "Ask clarifying questions", "ask_question"),
+            ("todo", "planning", "Track task progress", "update_steps"),
+        };
+
+        private void HandleAcpTools(string action, IReadOnlyList<string>? active)
+        {
+            AcpClient? client;
+            string? sessionId;
+            lock (_stateLock)
+            {
+                if (ChatBridgeState != BridgeState.Running || _acpClient == null)
+                    throw new InvalidOperationException(PompLanguage.Pick("연결되어 있지 않아요.", "Not connected."));
+                client = _acpClient;
+                sessionId = _info.SessionId;
+            }
+            var policy = AcpCurrentRolePolicy(client);
+            var readOnlyRun = AutomationApprovalBlock() != null;
+            var emptyArgs = new JObject();
+            var candidates = new List<ToolSelectionPayload>();
+            foreach (var item in AcpBuiltinTools)
+            {
+                if (policy.CheckRoleAndToggles(item.ProbeAgy, null, emptyArgs, readOnlyRun, null) != null) continue;
+                candidates.Add(new ToolSelectionPayload { Name = item.Name, Group = item.Group, Description = item.Description, DefaultActive = true });
+            }
+            foreach (var def in _registry.GetDefinitions())
+            {
+                if (def.Hidden == true || def.Name == Pomp.Tools.HostToolNames.RemoveProjectFile) continue;
+                if (!Pomp.Tools.HostToolNames.All.Contains(def.Name) && def.Name is not ("search_codebase" or "build_codebase_context")) continue;
+                if (!policy.AllowsHostTool(def.Name, readOnlyRun, null)) continue;
+                candidates.Add(new ToolSelectionPayload
+                {
+                    Name = def.Name,
+                    Group = def.Name == "request_goal_run" ? "planning" : "host",
+                    Description = Bound(new string((def.Description ?? "").Where(c => !char.IsControl(c)).ToArray()), 200),
+                    DefaultActive = true,
+                });
+            }
+            List<McpServerPayload> mcpServers;
+            lock (_stateLock) mcpServers = _mcpView.Servers.ToList();
+            foreach (var server in mcpServers.Where(s => s.Enabled && string.IsNullOrEmpty(s.Error) &&
+                !string.Equals(s.Name, Pomp.AgentClients.AcpMcpServer.Name, StringComparison.OrdinalIgnoreCase))
+                .GroupBy(s => s.Name, StringComparer.OrdinalIgnoreCase).Select(g => g.First()))
+            {
+                var probe = new JObject { ["server"] = server.Name, ["tool"] = "tool" };
+                if (policy.CheckRoleAndToggles("call_mcp_tool", null, probe, readOnlyRun, null) != null) continue;
+                candidates.Add(new ToolSelectionPayload
+                {
+                    Name = "mcp:" + server.Name,
+                    Group = "mcp",
+                    Server = server.Name,
+                    Description = Bound(server.Command ?? server.Url ?? server.Name, 200),
+                    DefaultActive = true,
+                });
+            }
+            var known = new HashSet<string>(candidates.Select(c => c.Name), StringComparer.OrdinalIgnoreCase);
+            lock (_stateLock)
+            {
+                if (action == "reset")
+                {
+                    _acpDisabledTools.Clear();
+                }
+                else if (action == "set")
+                {
+                    if (active == null || active.Any(n => n == null || !known.Contains(n)))
+                        throw new ArgumentException(PompLanguage.Pick("도구 선택이 올바르지 않아요.", "The tool selection is invalid."));
+                    var selected = new HashSet<string>(active, StringComparer.OrdinalIgnoreCase);
+                    _acpDisabledTools.Clear();
+                    foreach (var name in known)
+                        if (!selected.Contains(name)) _acpDisabledTools.Add(name);
+                }
+                foreach (var row in candidates) row.Active = !_acpDisabledTools.Contains(row.Name);
+                var ordered = candidates.OrderBy(t => t.Group, StringComparer.Ordinal).ThenBy(t => t.Server, StringComparer.Ordinal).ThenBy(t => t.Name, StringComparer.Ordinal).ToList();
+                _toolsSession = sessionId;
+                _toolsView = new ToolsStatePayload { SessionId = sessionId, Tools = ordered, Available = true, Pending = false };
+            }
+            PublishTools();
+            if (action != "refresh") RefreshAcpBrief();
+        }
+
         private bool HandleToolsNotification(string? message, OmpConnection? origin)
         {
             if (message == null || !message.StartsWith(ToolsResultPrefix, StringComparison.Ordinal)) return false;
@@ -740,6 +854,7 @@ namespace Pomp.Hosting
                 else if (command.Action is "enable" or "disable") RuleFiles().SetEnabled(command.Scope ?? "", command.Name ?? "", command.ExpectedHash, command.Action == "enable");
                 else if (command.Action == "delete") RuleFiles().Delete(command.Scope ?? "", command.Name ?? "", command.ExpectedHash);
                 else if (command.Action == "open") open = RuleFiles().FileOf(command.Scope ?? "", command.Name ?? "");
+                if (command.Action is not ("refresh" or "read" or "open") && (IsAcp || AcpSelected)) RefreshAcpBrief();
                 else if (command.Action != "refresh") throw new ArgumentException(PompLanguage.Pick("알 수 없는 규칙 동작이에요.", "Unknown rules action."));
                 if (command.Action != "read") RefreshRules();
                 if (open != null)
@@ -819,7 +934,7 @@ namespace Pomp.Hosting
                 if (command.Action == "restart")
                 {
                     await RestartAsync(_disposeCts.Token).ConfigureAwait(false);
-                    if (_bridge.State != BridgeState.Running) throw new InvalidOperationException(PompLanguage.Pick("다시 시작하지 못했어요.", "The restart failed."));
+                    if (ChatBridgeState != BridgeState.Running) throw new InvalidOperationException(PompLanguage.Pick("다시 시작하지 못했어요.", "The restart failed."));
                 }
                 else if (command.Action == "test") output = await TestMcpAsync(command).ConfigureAwait(false);
                 else if (command.Action != "refresh")
@@ -983,6 +1098,12 @@ namespace Pomp.Hosting
         private async Task RefreshResourcesAsync()
         {
             SeedMcp(); RefreshMcp(); RefreshRules(); RefreshHooks(); RefreshCatalog(); await RefreshSkillsAsync().ConfigureAwait(false);
+            if (IsAcp)
+            {
+                if (ChatBridgeState == BridgeState.Running && !ResourcesBusy())
+                    try { HandleAcpTools("refresh", null); } catch (Exception ex) { _logger.Debug("Could not refresh ACP tool selection: " + ResourceError(ex)); }
+                return;
+            }
             bool available; lock (_stateLock) available = _availableCommands.OfType<JObject>().Any(c => c.GetString("name") == "pomp-tools");
             if (available && !ResourcesBusy()) try { await SendToolsAsync("refresh").ConfigureAwait(false); } catch (Exception ex) { _logger.Debug("Could not refresh tool selection: " + ResourceError(ex)); }
         }
@@ -997,6 +1118,7 @@ namespace Pomp.Hosting
                 else
                 {
                     _toolsTicket?.Completion.TrySetCanceled(); _toolsTicket = null; _toolsSession = null;
+                    if (IsAcp) _acpDisabledTools.Clear();
                     _toolsView = new ToolsStatePayload { Message = PompLanguage.Pick("연결되어 있지 않아요.", "Not connected.") };
                     _engineSkills = new JArray(); _toolsCommandSeen = false;
                     _skillImport = null; _skillPickGeneration++; _skillFingerprint = ""; _skillReloadPending = false;

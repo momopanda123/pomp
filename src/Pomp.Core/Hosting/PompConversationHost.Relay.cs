@@ -146,10 +146,10 @@ namespace Pomp.Hosting
                 // The canonical Default conversation has its own manifest field, not a partner row (or an additional POMP tab).
                 if (relay.Target.Kind == "main") relay.Target = RequireDefaultPartner(root);
                 var id = _tabs.OpenSession(root, relay.Target) ?? MostRecent(root, relay.Target);
-                var allowAcp = !relay.FromHook && relay.RunAccess == null && relay.SourceSession is not (AutomationSource or RemoteSource);
-                var acp = allowAcp && id == null && model != null && PompSession.InheritAcp(root, _options, relay.Target);
+                var inheritAcp = !relay.FromHook && relay.RunAccess == null && relay.SourceSession is not (AutomationSource or RemoteSource);
+                var acp = inheritAcp && id == null && model != null && PompSession.InheritAcp(root, _options, relay.Target);
                 var (target, created) = await OpenChildAsync(root, id, relay.Target, null, epoch,
-                    acp: acp, modelId: acp ? model : null, allowAcp: allowAcp).ConfigureAwait(false);
+                    acp: acp, modelId: acp ? model : null, allowAcp: true).ConfigureAwait(false);
                 try
                 {
                     epoch.ThrowIfCancellationRequested();
