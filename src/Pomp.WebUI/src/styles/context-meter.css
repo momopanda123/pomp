@@ -18,7 +18,8 @@
 .context-breakdown:focus { outline: none; }
 .context-breakdown-head { font-weight: 600; font-variant-numeric: tabular-nums; }
 .ctx-composition { display: flex; gap: 2px; flex: none; width: 100%; height: 8px; overflow: hidden; border-radius: 2px; }
-.ctx-composition > .ctx-seg { min-width: 1px; }
+.meter-bar > .ctx-composition { height: 100%; }
+.ctx-composition > .ctx-seg { flex-basis: 0; min-width: 1px; }
 .ctx-rows { display: flex; flex-direction: column; gap: 3px; margin: 0; padding: 0; list-style: none; }
 .ctx-row { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto auto; align-items: baseline; gap: 2px 8px; min-width: 0; }
 .ctx-swatch { align-self: center; width: 10px; height: 10px; border-radius: 2px; }

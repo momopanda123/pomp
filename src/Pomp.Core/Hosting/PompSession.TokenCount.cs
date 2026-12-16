@@ -35,28 +35,40 @@ namespace Pomp.Hosting
             {
                 var draft = args["text"]?.Type == JTokenType.String ? (string?)args["text"] : null;
                 var session = (string?)args["sessionId"]; var model = (string?)args["modelId"]; var provider = (string?)args["provider"];
-                if (draft == null || draft.Length > 128000 || string.IsNullOrEmpty(session) || session!.Length > 128 || string.IsNullOrEmpty(model) || model!.Length > 512 || string.IsNullOrEmpty(provider) || provider!.Length > 512) throw new ArgumentException(PompLanguage.Pick("모델, 세션 또는 초안 텍스트가 올바르지 않아요.", "The model, session or draft text is invalid."));
+                if (draft == null || draft.Length > 128000 || string.IsNullOrEmpty(session) || session!.Length > 256 || string.IsNullOrEmpty(model) || model!.Length > 512 || string.IsNullOrEmpty(provider) || provider!.Length > 512) throw new ArgumentException(PompLanguage.Pick("모델, 세션 또는 초안 텍스트가 올바르지 않아요.", "The model, session or draft text is invalid."));
                 var paths = (args["attachments"] as JArray ?? new JArray()).OfType<JObject>().Select(item => item.GetString("path") ?? string.Empty)
                     .Where(path => path.Length > 0 && path.Length <= 4096 && !path.Any(char.IsControl)).ToList();
                 var scope = args["requestFiles"] == null ? "" : PromptDisplay.RequestPrefixArgument(args["requestFiles"], CanReadBuffer());
-                if (_bridge.State != BridgeState.Running) throw new InvalidOperationException(PompLanguage.Pick("POMP가 연결되지 않았어요.", "POMP is not connected."));
+                if (ChatBridgeState != BridgeState.Running) throw new InvalidOperationException(PompLanguage.Pick("POMP가 연결되지 않았어요.", "POMP is not connected."));
                 var connection = _epochConnection;
-                lock (_stateLock) if (_sessionSwitchUncertain || session != _info.SessionId || model != _info.Model?.Id || provider != _info.Model?.Provider) throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었거나 확인되지 않았어요.", "Conversation changed or is unconfirmed."));
+                var client = _acpClient;
+                bool CurrentLocked()
+                {
+                    var current = IsAcp || AcpSelected ? _acpClient?.Model : _info.Model;
+                    return !_sessionSwitchUncertain && WorkspaceSwitchBlock() == null && session == _info.SessionId &&
+                        model == current?.Id && provider == current?.Provider && ReferenceEquals(connection, _epochConnection) && ReferenceEquals(client, _acpClient);
+                }
+                lock (_stateLock) if (!CurrentLocked()) throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었거나 확인되지 않았어요.", "Conversation changed or is unconfirmed."));
                 var root = await _environment.GetWorkspaceRootAsync(request.Token).ConfigureAwait(false);
                 if (!string.Equals(root, (string?)args["root"], StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "Workspace changed."));
                 var text = BasketText(draft, paths, root, session!, scope);
                 // Read before the state lock: the hub's lock is never taken inside it (the page's ready handler nests them the other way).
                 var asking = _ui.PendingRequestCount > 0;
                 bool localEstimate;
-                lock (_stateLock) localEstimate = !_settings.LoadOmpExtensions || _info.IsStreaming || asking || text.Length > 128000;
+                // ACP has no draft tokenizer. Never send an ACP draft to a dormant native model.
+                lock (_stateLock)
+                {
+                    if (!CurrentLocked()) throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었거나 확인되지 않았어요.", "Conversation changed or is unconfirmed."));
+                    localEstimate = client != null || !_settings.LoadOmpExtensions || _info.IsStreaming || asking || text.Length > 128000;
+                }
                 var data = localEstimate ? EstimatedDraft(text, session!, model!, provider!) :
                     await CountWithExtensionAsync(connection, text, session!, model!, provider!, request.Token).ConfigureAwait(false);
                 var method = (string?)data["method"];
                 if ((string?)data["sessionId"] != session || (string?)data["modelId"] != model || (string?)data["provider"] != provider || (string?)data["scope"] != "draft-only" || (int?)data["characters"] != text.Length || data["tokens"]?.Type != JTokenType.Integer || data["estimated"]?.Type != JTokenType.Boolean ||
                     (method != "catalog-native" && method != "fallback-native" && method != "byte-upperbound" && method != "byte-estimate" && method != "empty")) throw new InvalidOperationException(PompLanguage.Pick("토크나이저 응답이 요청한 초안/모델과 일치하지 않아요.", "Tokenizer reply does not match the requested draft/model."));
                 var tokens = (long)data["tokens"]!; if (tokens < 0 || tokens > 512000) throw new InvalidOperationException(PompLanguage.Pick("토크나이저 결과가 올바르지 않아요.", "The tokenizer result is invalid."));
-                lock (_stateLock) if (session != _info.SessionId || model != _info.Model?.Id || provider != _info.Model?.Provider || !ReferenceEquals(connection, _epochConnection)) throw new InvalidOperationException(PompLanguage.Pick("토큰화 중에 대화가 바뀌었어요.", "Conversation changed during tokenization."));
                 if (!string.Equals(root, await _environment.GetWorkspaceRootAsync(request.Token).ConfigureAwait(false), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException(PompLanguage.Pick("토큰화 중에 작업 영역이 바뀌었어요.", "Workspace changed during tokenization."));
+                lock (_stateLock) if (!CurrentLocked()) throw new InvalidOperationException(PompLanguage.Pick("토큰화 중에 대화가 바뀌었어요.", "Conversation changed during tokenization."));
                 answer["root"] = root; answer["modelId"] = model; answer["provider"] = provider; answer["tokens"] = tokens; answer["method"] = method; answer["estimated"] = data["estimated"]; answer["encoding"] = data["encoding"]?.Type == JTokenType.String ? data["encoding"] : null;
             }
             catch (OperationCanceledException) { answer["error"] = PompLanguage.Pick("토큰 수 계산이 취소되었거나 시간이 초과됐어요.", "Token count cancelled or timed out."); }

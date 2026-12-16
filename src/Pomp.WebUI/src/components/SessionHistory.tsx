@@ -16,8 +16,8 @@ import { Pager, SearchBox, usePaged } from './ui';
  * expand under their row. It lists only the conversations with the tab's partner (POMP conversations in the Default tab), and a chosen one
  * opens in this tab.
  */
-export function SessionHistory({ locale, sessionId, sessionTitle, currentName, partner, history, disabled, renameDisabled, switchDisabled, onClose }: {
-  locale: string; sessionId?: string; sessionTitle: string; currentName?: string; partner: ConversationPartner; history: SessionHistoryController;
+export function SessionHistory({ readOnly, locale, sessionId, sessionTitle, currentName, partner, history, disabled, renameDisabled, switchDisabled, onClose }: {
+  readOnly?: boolean; locale: string; sessionId?: string; sessionTitle: string; currentName?: string; partner: ConversationPartner; history: SessionHistoryController;
   disabled: boolean; renameDisabled?: boolean; switchDisabled: boolean; onClose: () => void;
 }) {
   const t = useT(); const [query, setQuery] = useState('');
@@ -87,7 +87,7 @@ export function SessionHistory({ locale, sessionId, sessionTitle, currentName, p
     {history.error && <div className="composer-error" role="alert" data-testid="session-error"><Icon name="error" size={12} /><span>{revealControls(history.error)}</span></div>}
     <ol className="session-list" data-testid="session-list">{paged.slice.map(entry => {
       const current = sessionId !== undefined ? entry.sessionId === sessionId : entry.current === true;
-      const title = current ? sessionTitle : sessionLabel(t, entry.sessionId ?? entry.id, entry.title);
+      const title = current ? sessionTitle : sessionLabel(t, entry.sessionId ?? entry.id, entry.name || entry.title);
       const emptyCurrent = current && entry.messageCount === 0 && !entry.name?.trim();
       const preview = previewId === entry.id && history.state.preview?.id === entry.id ? history.state.preview : undefined;
       return <li key={entry.id} className={current ? 'current' : ''} data-testid={`session-row-${entry.id}`} aria-busy={history.pendingId === entry.id || undefined}>
@@ -96,7 +96,7 @@ export function SessionHistory({ locale, sessionId, sessionTitle, currentName, p
             <strong className="session-title">{current && <Icon name="check" size={12} />}{revealControls(title)}</strong>
             <span className="session-meta">{date(entry.modifiedUtc || entry.visitedUtc)}{entry.messageCount !== undefined && <> · {t('session.messages', { count: entry.messageCount })}</>}</span>
           </button>
-          <button type="button" className="icon-btn" data-testid="session-row-menu" disabled={history.pending} title={t('session.actions')} aria-label={t('session.actions')} aria-expanded={menu === entry.id} aria-haspopup="menu" onClick={event => { opener.current = event.currentTarget; setRenaming(undefined); setMenu(menu === entry.id ? undefined : entry.id); }}><Icon name="more" /></button>
+          {!readOnly && !entry.sessionId?.startsWith('acp:') && <button type="button" className="icon-btn" data-testid="session-row-menu" disabled={history.pending} title={t('session.actions')} aria-label={t('session.actions')} aria-expanded={menu === entry.id} aria-haspopup="menu" onClick={event => { opener.current = event.currentTarget; setRenaming(undefined); setMenu(menu === entry.id ? undefined : entry.id); }}><Icon name="more" /></button>}
         </div>
         {menu === entry.id && <div className="session-row-actions" role="menu" aria-label={t('session.actions')} onKeyDown={event => {
           if (event.nativeEvent.isComposing || event.keyCode === 229) return;

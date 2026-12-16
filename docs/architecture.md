@@ -123,6 +123,10 @@ docs/                                    이 문서, ui-protocol.md
 
 - 패키지는 백그라운드 로드를 허용하지만 자동 로드(`ProvideAutoLoad`)는 없다. 도구 창·명령·옵션을 처음 쓸 때 로드된다.
 - 도구 창은 WebView2 초기화와 채팅 페이지 탐색이 성공한 **뒤에** omp를 시작한다.
+- 예외는 메신저 원격 제어다. 작은 로더 패키지(`PompRemoteLoaderPackage`)가 솔루션이 열릴 때 백그라운드로 자동 로드된다. UI 스레드 밖에서 `<데이터>\remote-channels\connectors.json`에 켜진 연결이 있는지만 본다.
+  - 켜진 연결이 없으면 아무것도 하지 않는다.
+  - 있으면 `SPompServices` 서비스를 비동기로 요청해 `PompPackage`를 백그라운드로 로드한다(`PompPackage`가 이 서비스를 `promote`로 전역 등록한다). 그러면 채팅 창을 열지 않아도 호스트와 omp가 시작돼 메신저가 연결된다.
+  - 다른 이유로 패키지가 로드될 때도 같은 확인을 한다. 나중에 채팅 창을 열면 페이지가 이미 있는 호스트에 붙고, `ui/ready`가 상태를 다시 보낸다.
 - WebView2 런타임이 없거나 `111.0.1661.41`보다 오래되면 안내 패널을 띄우고 omp를 시작하지 않는다. 패널에는 다운로드 링크·재시도·로그 보기가 있다.
 - 도구 창을 닫아도 omp 세션은 유지된다(창 숨김).
 - `ui/ready`마다 호스트가 대화 로그를 재생한다. 최대 3 MiB/3000개이고, 오래된 턴부터 제거한다.
@@ -329,7 +333,7 @@ omp --mode rpc-ui --cwd <솔루션 루트> --approval-mode always-ask
 - 일반 수정은 VS에 열려 있어도 저장된 파일이면 디스크 도구를 쓴다. `read_buffer`로 편집기 상태를 확인했더라도 디스크 편집 기준(TAG)은 `read`에서 받아야 한다. 미저장 변경이 확인된 파일은 아래 규칙으로 보호하며 자동 저장하지 않는다.
 - omp 측 pre-edit Hook은 이를 보고 **VS에서 수정 중(dirty)인 파일**에 대한 omp 내장 `edit`/`write`/`ast_edit`/`lsp` 변경을 차단한다.
 - 안내 문구는 그 대화에서 부를 수 있는 호스트 툴(`POMP_HOST_TOOLS` ∩ 세션의 켜진 도구)에 따라 다르다:
-  - `read_buffer`와 `edit_buffer_hashline`을 부를 수 있으면(기본 탭의 기본값): `read_buffer` → `edit_buffer_hashline`을 안내한다.
+  - `read_buffer`와 `edit_buffer_hashline`을 부를 수 있으면: `read_buffer` → `edit_buffer_hashline`을 안내한다.
   - 아니면: "VS에서 저장(Ctrl+S)을 요청한 뒤 일반 도구로 다시 시도, 저장 안 된 변경을 덮어쓰지 말 것"을 안내한다.
 - 제공되지 않았거나 그 대화에서 부를 수 없는 툴 이름은 어떤 안내문에도 나오지 않는다(§8.8 에이전트 대화는 역할의 도구만 켠다).
 - 설계의 "사전 편집 시 해시 비교" 대신 dirty 상태로 판단한다. 저장 안 된 버퍼 내용은 디스크 해시로 드러나지 않기 때문이다.
@@ -438,7 +442,7 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
 #### 버전 정의
 
 - `engines/omp/engine.props`가 버전, 패치 빌드 출처, 자산 이름, 크기, SHA-256과 고지 파일 SHA-256을 고정한다.
-- 현재 상위 omp **19.6.1**(커밋 `5ab17fa19e9128932c8cf8a923704e82870fd913`)에 `engines/omp/pomp-v19.6.1.patch`를
+- 현재 상위 omp **19.7.0**(커밋 `3f8bb10314a384db288cd724e52bcb93b590217c`)에 `engines/omp/pomp-v19.7.0.patch`를
   적용하고 공급자 카탈로그를 다시 생성한 빌드다. 실행 파일의 크기와 SHA-256은 [`engine.props`](../engines/omp/engine.props)에서 확인한다.
 - 라이선스는 MIT(`engines/omp/LICENSE.upstream`).
 
@@ -595,7 +599,8 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
 
 - 덮어쓰기 설정은 매 시작 `computer.enabled: false`이다.
 - `browser.enabled`는 옵션이다. 기본 끔이고, 네트워크 도구 차단 시 항상 끔이다.
-- 입력창의 화면 입력 제어 버튼(Live 오른쪽, `computer/set`)이 RPC `prompt "/computer on|off"`로 켜고 끈다. 모델 호출은 없고 결과는 `command_output`이다.
+- 일반 모델은 입력창의 화면 입력 제어 버튼(Live 오른쪽, `computer/set`)이 RPC `prompt "/computer on|off"`로 켜고 끈다. 모델 호출은 없고 결과는 `command_output`이다.
+- Antigravity ACP에서는 같은 버튼으로 현재 대화에만 화면 캡처와 마우스·키보드 입력을 허용한다. 하위 에이전트와 대화 출처를 확인할 수 없는 요청은 거부한다. 일반 모델로 전환하거나 대화를 분기·재연결하면 권한은 유지되지 않는다.
 - 사용자가 입력한 `/computer`는 POMP가 가로챈다.
   - `/computer:` 형태, 앞뒤 특이 공백, 정규화된 철자도 호스트에서 차단한다.
   - 검사는 `ComputerUse.IsComputerCommand`: FormKC, 대소문자 무시, 명령 경계 검사.
@@ -620,7 +625,7 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
   - `pid`의 프로세스가 없거나 시작 시각이 다르면 오래된 기록이라 비어 있는 것으로 본다. 같은 프로세스의 기록은 그 POMP 세션이 살아 있는 동안만 유효하다.
   - 호스트는 파일 변경을 감시하고 3초마다 다시 읽는다. 바뀌면 `computer/state`를 다시 보낸다.
 - 켜기: 호스트가 먼저 기록을 가진다. 다른 대화가 가지고 있으면 켜지 않고 "다른 대화에서 사용 중이에요: 이름"으로 답한다.
-- 기록은 켠 탭의 것이다(기본 탭, 또는 그 에이전트·팀의 탭). 호스트는 그 탭을 `main` / `agent:<이름>` / `team:<id>`로 기억한다.
+- 기록은 켠 탭의 것이다. 호스트는 그 상대를 `agent:<이름>` / `team:<id>`로 기억한다.
 - 가진 탭에서 다른 탭으로 가면 엔진 쪽은 끄되 기록은 남긴다. 다른 탭의 버튼은 눌리지 않는다. 가진 탭으로 돌아오면 다시 켠다.
   - 메시지가 없는 대화는 저장되지 않아서, 돌아올 때 그 탭이 새 대화로 시작한다. 이때 기록을 그 새 대화로 옮겨(한 번의 쓰기, 다른 POMP에는 계속 사용 중) 다시 켠다.
 - 놓기: 가진 탭에서 끌 때, 가진 탭 안에서 다른 대화로 바뀔 때(새 대화, 대화 목록, 대화 삭제), 가진 에이전트·팀 탭을 닫았을 때, 엔진이 멈추거나 다시 시작할 때, POMP가 닫힐 때다. 탭을 오가는 것만으로는 놓지 않는다.
@@ -775,7 +780,7 @@ omp --mode rpc --no-session --no-extensions --no-skills --no-rules --model opena
 
 - 현재 Windows 사용자용 DPAPI로 암호화한다.
 - 위치는 `<DataDirectory>\credentials\provider-keys.json`이다. 기본은 `%LOCALAPPDATA%\Pomp\credentials\provider-keys.json`. 원자적으로 저장한다.
-- 키를 저장할 수 있는 공급자는 POMP가 직접 넣은 9개와, 번들된 omp가 API 키만으로 연결하는 항목이다(`OmpProviderCatalog.g.cs`, omp 19.6.1 기준 67개).
+- 키를 저장할 수 있는 공급자는 POMP가 직접 넣은 9개와, 번들된 omp가 API 키만으로 연결하는 항목이다(`OmpProviderCatalog.g.cs`, omp 19.7.0 기준 67개).
 - 그 목록에 있는 공급자별 환경 변수만 다음 omp 시작(엔진·도우미)에 전달한다. omp가 같은 변수를 읽는 항목이 둘이면 목록에서 앞선 것의 키를 쓴다.
 - 목록에 없는 공급자의 키가 파일에 있으면(다른 omp 버전의 빌드가 저장한 키) 지우지 않고 쓰지도 않는다.
 - 키 원문은 UI·로그에 내보내지 않는다.
@@ -1526,7 +1531,7 @@ WebView2 안의 키:
 
 **대상 목록 순서**
 
-- 한 메시지의 대상은 기본 대화 탭과 에이전트·팀 탭 어디서나 바꿀 수 있다.
+- 어느 탭에서나 한 메시지의 대상을 바꿀 수 있다.
 - 맨 위 **선택 없음**은 한 메시지 대상을 해제한다. 다음 메시지는 현재 대화로 이어 보낸다.
 - 그 아래에 팀과 에이전트를 각각 이름순으로 표시한다. 실행 중인 구성원은 에이전트 목록에서 작업 번호와 실행 상태로 구분한다.
 - 지금 대화의 상대는 목록에서 뺀다. 같은 역할로 실행 중인 구성원도 제외한다.
@@ -1636,7 +1641,7 @@ WebView2 안의 키:
 
 - 세션 탭은 없다. 대화창 상단 세션 메뉴와 겹치기 때문이다.
 - 상단 ▾가 대화 목록 패널을 연다. `/sessions`도 이 패널을 연다.
-- 패널은 지금 탭의 대화 목록이다. 기본 탭은 POMP 대화만, 에이전트·팀 탭은 그 상대의 대화만 보인다. 검색과 그 목록 전체가 있다. 행은 제목, 시각, 메시지 수를 보인다.
+- 패널은 지금 탭의 대화 목록이다. 해당 에이전트나 팀과 나눈 대화만 보인다. 검색과 그 목록 전체가 있다. 행은 제목, 시각, 메시지 수를 보인다.
 - 행을 누르면 그 대화를 지금 탭에서 연다. 탭은 그대로이고, 전에 보던 대화는 그 탭의 목록에 남는다. 현재 대화는 체크 표시이고 버튼이 아니다. 응답·승인 중에는 열 수 없다.
 - 행의 ⋯ 메뉴: 미리보기는 그 행 바로 아래에 펼치고 접는다. 이름 바꾸기는 현재 대화만 된다.
 - 삭제는 확인 뒤 대화 파일을 휴지통으로 옮긴다. 현재 대화를 지우면 먼저 지금 탭에서 새 대화를 시작한다.
@@ -1657,23 +1662,22 @@ Team { id, title, goal, members: string[], mode: 'lead' | 'parallel' | 'pipeline
 - `TeamImportPreview.roles[].status`의 `existing`은 템플릿에 없지만 이 PC에서 찾은 역할이다.
 - 가져오기는 `problems`가 비어 있고 충돌이 없을 때만 된다.
 - `chat/send`의 대상을 호스트가 찾지 못하면 보내지 않고 오류로 끝낸다.
-- `computer/state`: `{ policy: 'off' | 'perConversation', browser, confirmReads, desktop, pending, available, message?, ownerElsewhere? }`. `ownerElsewhere`는 PC의 다른 대화가 가지고 있을 때 그 이름이다.
-- `computer/set { requestId, desktop }`은 `computer/reply { requestId, ok, error? }`로 답한다.
+- `computer/state`: `{ policy: 'off' | 'perConversation', browser, confirmReads, desktop, pending, available, acpScope?, message?, ownerElsewhere? }`. `ownerElsewhere`는 PC의 다른 대화가 가지고 있을 때 그 이름이다.
+- `computer/set { requestId, desktop, acpScope? }`은 `computer/reply { requestId, ok, error? }`로 답한다. ACP 대화는 현재 연결의 `acpScope`를 함께 보낸다.
 
 ### 8.8 대화 탭, 대기열, 기록
 
 **대화 탭**
 
-- 채팅 상단에는 닫을 수 없는 기본 대화 탭과 추가로 열린 POMP·에이전트·팀 대화 탭이 있다.
-- 탭마다 별도 대화(omp 세션 파일)다. 기본 탭은 POMP 대화이고, 에이전트·팀 탭은 그 에이전트·팀이 상대인 대화다.
+- 채팅 상단에는 열린 에이전트·팀 탭만 있다. 각 탭은 별도 대화다. POMP도 일반 에이전트이며 마지막 탭 외에는 닫을 수 있다.
 - `PompConversationHost`가 열린 채팅마다 별도 `PompSession`과 omp 엔진을 관리한다. 탭을 바꾸면 채팅 UI만 해당 엔진에 연결하고 그 대화의 기록을 표시한다. 다른 채팅 엔진의 작업은 계속된다.
 - 여러 채팅이 동시에 응답·백그라운드 작업을 진행할 수 있다. 워크플로 카드의 명령은 현재 채팅 UI가 아니라 명시한 작업 영역과 세션의 엔진으로 보낸다.
 - 역할·팀의 "메시지", `+` 목록, 메시지 없는 `/agent 이름`, `/team id`는 그 상대의 탭을 연다. 이미 열린 탭이 있으면 그 탭으로 간다. 없으면 그 상대의 가장 최근 대화로 탭을 열고, 대화가 하나도 없으면 새 대화(빈 기록)를 시작한다.
-- ×는 탭만 닫는다. 대화는 그 상대의 대화 목록에 남는다. 지금 탭을 닫으면 기본 탭으로 돌아간다.
+- ×는 탭만 닫는다. 대화는 그 상대의 대화 목록에 남는다. 지금 탭을 닫으면 옆 탭으로 이동한다.
 - 탭은 상대가 아니라 세션 ID로 식별한다. 같은 상대와 대화하는 탭이 여러 개여도 각 탭의 초안, 첨부, 응답과 중단 요청은 분리한다.
 - 대화 머리의 `+` 또는 `/new`는 같은 상대의 새 대화를 시작한다. 현재 엔진에 끝나지 않은 작업이 있으면 기존 탭을 유지하며 새 엔진에서 시작한다.
 - 메시지를 보내지 않은 대화는 엔진이 파일로 남기지 않는다.
-- 저장: `<작업 영역>\.pomp\local\chat-tabs.json`(ui-protocol "Conversation tabs"). 기본 탭의 대화, 에이전트·팀 대화와 그 상대, 열린 탭 순서를 둔다. VS를 다시 시작하거나 페이지를 다시 읽어도 남는다.
+- 저장: `<작업 영역>\.pomp\local\chat-tabs.json`(ui-protocol "Conversation tabs"). 대화 상대와 열린 탭 순서, 선택한 탭을 둔다. VS를 다시 시작하거나 페이지를 다시 읽어도 남는다.
 
 **채팅별 워크플로**
 
@@ -1686,8 +1690,8 @@ Team { id, title, goal, members: string[], mode: 'lead' | 'parallel' | 'pipeline
 
 - 대상 칩과 메시지가 붙은 `/agent`, `/team`은 어느 탭에서나 쓰고 그 메시지에만 적용한다. 그 상대의 탭 대화에서 실행되며(릴레이, §8.3), 보낸 대화는 방해받지 않는다.
 - 칩은 평소 `보낼 대상`이고, 다른 대상을 골랐을 때만 그 상대를 보인다. 지금 탭의 상대 자신은 칩에 나오지 않는다.
-- 다른 탭에서 에이전트 목록의 `POMP`를 직접 고르면 `toMain: true`로 작업 영역의 기본 대화에 전달한다. 팀 멤버나 리더로 추가하지 않는다.
-- `/goal`은 기본 대화 탭에서만 쓴다. 편집기 동작은 명령을 실행한 세션에 귀속된다. 기본 탭 활성화나 `main: true`로 우회하지 않으므로 일반·에이전트·팀 탭 모두 선택한 대화의 라우팅을 유지한다.
+- POMP도 다른 에이전트처럼 역할 이름으로 선택한다. 현재 상대와 같은 에이전트에게 보내면 현재 탭에서 답한다.
+- `/goal`은 에이전트 탭에서 쓴다. 편집기 동작은 명령을 실행한 세션에 귀속된다.
 - 워크플로의 **이어가기** 요청은 작업 화면에서 선택한 계획의 채팅으로 보낸다. 채팅 화면에서 고른 대화나 한 메시지 대상은 바꾸지 않는다.
 - 작업 › 코드 점검의 **에이전트에게 해결 요청**은 지금 보낼 대상에 메시지 하나로 보낸다. 편집기 컨텍스트는 끄고, 최대 50개·12,000자다.
 
@@ -1698,7 +1702,7 @@ Team { id, title, goal, members: string[], mode: 'lead' | 'parallel' | 'pipeline
   - 지시문: `before_agent_start`에서 시스템 프롬프트에 `<pomp_conversation_partner>` 블록(이름·설명·역할 본문)과 그 역할의 메모를 더한다. 매 턴 다시 정한다.
   - 모델·생각 수준: 새 대화를 시작한 뒤 호스트가 `/pomp-partner new`를 보내고, 확장이 역할의 모델(`@smol` 같은 별칭 포함)과 생각 수준을 고른다. 엔진이 대화마다 저장하므로 그 대화로 돌아오면 그대로다.
   - 도구: `tools.ts`가 대화를 바꿀 때와 도구 초기화 때 역할의 도구 목록만 켠다(읽기 전용 역할은 읽기 도구만). 목록이 없으면 기본 도구다. 역할 목록에 없는 호스트 툴은 켜지지 않으므로(내장 `reviewer`·`scout`·`security-reviewer`는 호스트 툴이 없다) VS 안내(`pomp-context`), 기능 안내(`features-guidance`), pre-edit 차단 사유, `/review` 문구, 첨부 참조 머리말(호스트 `CanReadBuffer`)은 그 대화에서 부를 수 있는 도구만 이름을 댄다.
-- 기본 탭으로 돌아가면 POMP 대화는 블록이 없고 기본 도구로 돌아간다. 저장한 모델이 없어 에이전트·팀 대화의 모델을 물려받은 POMP 대화만 `/pomp-partner`가 마지막 POMP 모델로 되돌린다. 에이전트·팀 대화의 모델은 건드리지 않는다(새 에이전트 대화에서 역할 모델을 고르는 것만 예외). VS를 다시 시작한 직후 에이전트 대화에서 새 POMP 대화를 만들면 되돌릴 모델을 모른다.
+- 새 에이전트 대화에서는 역할의 모델과 도구를 적용하고, 저장한 대화를 다시 열면 그 대화의 선택을 유지한다.
 - 역할을 찾을 수 없으면 그 대화로는 보내지 않는다.
 
 **팀 대화: 같은 구성원으로 이어 가기**
@@ -1880,7 +1884,73 @@ Team { id, title, goal, members: string[], mode: 'lead' | 'parallel' | 'pipeline
 - 새 파일만 만들고 덮어쓰지 않는다. 하나라도 실패하면 이번에 만든 파일을 지운다.
 - 검증과 한도는 §8.1, §8.2와 같다.
 
-### 8.14 검증
+### 8.14 메신저 원격 제어: 허브와 호스트
+
+설계 전체(어댑터, 페어링, 라우팅, 명령, UI 메시지)는 [remote-channels.md](remote-channels.md)에 있다. 여기는 `RemoteChannelHub`와 `PompConversationHost` 사이의 연결만 다룬다.
+
+| 항목 | 규칙 |
+|---|---|
+| 소유 | 창(`PompConversationHost`)마다 허브 하나. 호스트가 만들고, 시작할 때 `Start()`, 닫을 때 `Dispose()` |
+| 계약 | 호스트가 `IRemoteChannelHost`를 구현한다(`PompConversationHost.Remote.cs`) |
+| 페이지 | `remote/command`는 보이는 탭과 상관없이 허브로 간다. `ui/ready` 때 허브가 `remote/state`를 보낸다 |
+| 작업 영역 | `WorkspaceRoot`는 솔루션 폴더. 솔루션이 없을 때 쓰는 POMP 자체 폴더는 null로 보인다. 바뀌면 `WorkspaceChanged` |
+| 창 없이 시작 | 켜진 연결이 있으면(`remote-channels/connectors.json`) 채팅 창을 열지 않아도 호스트와 엔진이 시작된다. 아래 "자동 시작" |
+
+**전달**
+
+- 메신저 메시지는 자동화 실행처럼 `PartnerRelay`로 대화에 들어간다. 출처(`SourceSession`)는 `"remote"`, `RunId`는 허브의 전달 id다. 탭 명령 큐에서 한 번에 하나씩 연다.
+- 이어 갈 대화가 있고 상대가 같으면 그 대화를 쓴다. 아니면 새 대화를 추가 탭(slot)으로 열고 전달의 `Title`로 이름 붙인다. 보이는 탭은 바뀌지 않는다.
+- 보내는 메시지의 `clientMessageId`는 `remote-` 접두사다. 편집기 문맥은 넣지 않는다. 첨부는 `ChatSendPayload.Attachments`로 간다.
+- `/`로 시작하는 텍스트는 받지 않는다. 메신저 명령은 허브가 처리하고, 대화의 명령으로 들어가지 않는다.
+
+**권한과 예산**
+
+- 전달의 권한과 토큰 예산은 그 메시지의 턴이 시작될 때 걸리고, 턴이 끝나면 풀린다. 앞선 VS 턴에는 걸리지 않는다.
+- `ask`: 실행 동안 `PermissionGate.AskEveryTime`이 켜진다. 권한 모드, 항상 허용 목록, 세션 허용이 답하지 않고 모든 승인을 묻는다. "이번만 허용"만 고를 수 있고 규칙은 남지 않는다. yolo의 컴퓨터 사용 자동 확인도 묻는다.
+- `readOnly`: 읽기 전용 자동화와 같은 차단(`AutomationApprovalBlock`)이다.
+- `mode`: 대화의 권한 모드를 따른다.
+- 예산을 넘으면 자동화처럼 실행을 멈춘다. 그 탭에 사용자가 직접 입력하면 그 실행의 제한이 풀린다.
+- 대기열에 있는 메신저 메시지는 "지금 보내기"(조향)로 실행 중인 턴에 넣을 수 없다. 그러면 자기 권한·예산 없이 남의 턴에서 실행되기 때문이다. 대기열 항목은 `canSteer: false`이고 명령은 이유와 함께 거부되며 메시지는 대기열에 남는다.
+- 턴이 끝나면 그 메시지의 제한과 쓴 토큰을 턴을 지우는 잠금 안에서 확정한다. 그다음 대기열 메시지가 시작돼도 앞 메시지의 토큰은 바뀌지 않는다.
+- 메신저는 허용·거부만 답할 수 있다. yolo, 컴퓨터 사용, Persistent·Ultra를 켜는 경로는 없다.
+
+**진행과 질문**
+
+- 릴레이 상태가 바뀔 때마다 `DeliveryChanged`가 `RemoteDeliveryUpdate`로 나간다. 같은 내용은 연달아 보내지 않는다. 순서를 지키는 큐에서, 잠금 밖에서 올린다.
+
+| 릴레이 | 원격 |
+|---|---|
+| `sending`, `delivered` | `delivered` |
+| `working` | `working` |
+| `approval` | `prompt`(승인). 승인 카드를 `inspect`해서 제목과 내용(1,500자까지)을 만든다 |
+| `waiting` + 평범한 select·confirm·input 대화 상자 | `prompt`(선택·확인·입력) |
+| `waiting` + 그 밖의 대화 상자 | `waiting`, "VS에서 답이 필요해요" |
+| `waiting`(대기열 멈춤) | `waiting` |
+| `done`, `failed`, `stopped` | 같은 이름. 예산으로 멈추면 그 이유가 `Detail` |
+
+- `AnswerPrompt`는 페이지의 답과 같은 길로 간다. 승인은 `chat/relayApproval`의 `respond`, 대화 상자는 `UiHub.HandleRelayDialog`다. 대화 상자를 메신저가 답하면 페이지에 `dialog/dismiss { reason: "answered" }`가 간다.
+- 답할 대상이 이미 답해졌거나 바뀌었으면 `"stale"`이다.
+- 메신저가 답할 수 있는 대화 상자는 세션이 열 때 정한다(`PompSession.RemoteAnswerable`). 승인 모양(제목이 `Allow tool:`, `Approve…`·`Always …`·`Deny` 선택지, 매퍼가 모르는 승인 select)과 컴퓨터 사용 확인은 VS에서만 답한다. `readOnly` 메시지에서는 어떤 대화 상자도 메신저로 답하지 않는다. `UiHub.HandleRelayDialog`가 읽기와 답을 모두 막으므로 `AnswerPrompt`로 직접 답해도 거부된다.
+
+**그 밖**
+
+- `MarkRemoteSessions`로 받은 대화는 `conversation/tabsState`의 `tabs[].remote`에 배지가 붙는다.
+- `ModelsAsync`는 1분 안에 받은 목록을 바로 돌려준다. 없거나 오래됐으면 엔진의 답을 기다린다(최대 15초, 토큰 범위 안). 한 번에 한 번만 묻는다.
+- 빈 목록은 보관하지 않는다. 계정·키·모델 서버가 바뀌거나(`CredentialEpoch`) 작업 영역이 바뀌면 보관한 목록과 진행 중인 질문을 버린다. 다른 작업 영역용으로 받은 목록은 보관하지도 답하지도 않는다.
+- `SetModelAsync`는 모델 선택기처럼 그 대화의 엔진에 모델을 바꾸라고 보낸다.
+- `ResumeAsync`는 대기열의 다시 시작과 같다(`/stop`이나 실패 뒤 멈춘 대기열). `Status.Paused`는 멈춘 대기열에 메시지가 있을 때만 참이다. 빈 대기열은 멈춘 것으로 보지 않고, 다음 메시지는 바로 실행된다.
+- 새 대화만 전달의 `Title`로 이름을 붙인다. 닫힌 대화를 다시 열 때(VS 재시작 뒤, `/sessions N`)는 이름을 바꾸지 않는다.
+
+**자동 시작**
+
+- `PompPackage`에는 자동 로드가 없다. 대신 작은 `PompRemoteLoaderPackage`가 솔루션이 열릴 때(`SolutionExists`) 백그라운드로 로드된다.
+- 로더는 UI 스레드 밖에서 `connectors.json`에 켜진 연결이 있는지만 읽는다. 없으면 아무것도 하지 않는다.
+- 있으면 `SPompServices` 서비스를 비동기로 요청해 `PompPackage`를 로드한다. `PompServices`가 만들어질 때 같은 검사를 하고 `StartSession`으로 호스트와 엔진을 시작한다. 다른 이유로 패키지가 먼저 로드돼도 같다.
+- 나중에 채팅 창을 열면 페이지가 이미 있는 호스트에 붙고 `ui/ready`가 상태를 다시 보낸다.
+- `SPompServices`는 전역 서비스로 등록된다(`promote: true`). 로더는 VS가 로드를 취소했으면 POMP를 로드하지 않는다.
+- 창을 닫을 때 허브 정리(어댑터 중지, 리스 반납)는 UI 스레드가 아닌 곳에서 나머지 정리와 함께 돌고, 최대 2.5초만 기다린다. 그래도 남은 리스는 30초 뒤 다른 창이 가져간다.
+
+### 8.15 검증
 
 - 공급자를 실제로 호출하지 않는다.
 - 사용자의 에이전트 설정 폴더(`%USERPROFILE%\.omp`)를 건드리지 않는 격리된 홈에서 확인한다.

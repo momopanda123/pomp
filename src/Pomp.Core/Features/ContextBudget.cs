@@ -1,23 +1,30 @@
 using System;
 using Newtonsoft.Json.Linq;
+using Pomp.Ui;
 namespace Pomp.Features
 {
     /// <summary>Conservative tool-body allowance from an engine-reported context estimate, not billing accuracy.</summary>
     internal sealed class ContextBudget
     {
-        private ContextBudget(long tokens, long window, bool autoCompaction) { Tokens = tokens; Window = window; AutoCompaction = autoCompaction; }
+        private ContextBudget(long tokens, long window, bool? autoCompaction) { Tokens = tokens; Window = window; AutoCompaction = autoCompaction; }
         public long Tokens { get; }
         public long Window { get; }
-        public bool AutoCompaction { get; }
+        public bool? AutoCompaction { get; }
         public long Reserve => Math.Min(64000, Math.Max(4096, Window / 5));
         public long Remaining => Math.Max(0, Window - Tokens - Reserve);
         public static ContextBudget? FromState(JObject state, string expectedSession)
         {
             if (string.IsNullOrEmpty(expectedSession) || (string?)state["sessionId"] != expectedSession || !(state["contextUsage"] is JObject usage) || usage["tokens"]?.Type != JTokenType.Integer || usage["contextWindow"]?.Type != JTokenType.Integer) return null;
-            var tokens = (long)usage["tokens"]!; var window = (long)usage["contextWindow"]!;
-            if (tokens < 0 || tokens > 1000000000 || window < 4096 || window > 1000000000) return null;
-            return new ContextBudget(tokens, window, state["autoCompactionEnabled"]?.Type == JTokenType.Boolean && (bool)state["autoCompactionEnabled"]!);
+            return Create((long)usage["tokens"]!, (long)usage["contextWindow"]!,
+                state["autoCompactionEnabled"]?.Type == JTokenType.Boolean ? (bool?)state["autoCompactionEnabled"] : null);
         }
+        // The agy context snapshot has no auto-compaction setting.
+        internal static ContextBudget? FromAcp(ContextUsagePayload? usage) =>
+            usage == null ? null : Create(usage.Tokens, usage.ContextWindow, null);
+
+        private static ContextBudget? Create(long tokens, long window, bool? autoCompaction) =>
+            tokens < 0 || tokens > 1000000000 || window < 4096 || window > 1000000000
+                ? null : new ContextBudget(tokens, window, autoCompaction);
         public int LimitCharacters(int requested)
         {
             if (requested < 4096 || requested > 128000) throw new ArgumentOutOfRangeException(nameof(requested));

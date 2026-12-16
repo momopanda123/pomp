@@ -3,7 +3,6 @@ import { useT, type MessageKey } from '../i18n';
 import { roleDescription, roleJob, roleTitle } from '../bundledDescriptions';
 import { send, type ModelRoleKey, type Role, type RoleAvatar, type SetupModel, type SetupModelRoles, type Team } from '../protocol';
 import { useAvatarImage } from '../avatarImages';
-import { MAIN_ROLE } from '../agentRoster';
 import { useRoster } from '../teamsCache';
 import { Icon } from './Icon';
 import { plainControls, revealControls } from './RevealControls';
@@ -34,14 +33,10 @@ export function Avatar({ name, label, size = 24, missing = false, look, scope, i
   </span>;
 }
 
-/**
- * Where a message goes, pictured as the Agents tab pictures it: POMP's or the role's own picture, a team as its first members'
- * pictures overlapped (a team has no picture of its own). Reads the roles, teams and POMP's role from the page's contexts.
- */
-export function DestinationAvatar({ kind, id, size = 16, decorativeInitial }: { kind: 'main' | 'agent' | 'team'; id?: string; size?: number; decorativeInitial?: boolean }) {
+/** A role's own picture, or a team's first members' pictures overlapped. */
+export function DestinationAvatar({ kind, id, size = 16, decorativeInitial }: { kind: 'agent' | 'team'; id: string; size?: number; decorativeInitial?: boolean }) {
   const t = useT();
   const roster = useRoster();
-  if (kind === 'main' || !id) return <Avatar name={MAIN_ROLE.name} label={MAIN_ROLE.title} size={size} look={roster.source?.main?.avatar} scope={MAIN_ROLE.scope} decorativeInitial={decorativeInitial} />;
   const roleAvatar = (name: string) => {
     const role = roster.role(name);
     return <Avatar key={name} name={name} label={roleTitle(role, t, name)} size={size} look={role?.avatar} scope={role?.scope} decorativeInitial={decorativeInitial} />;
@@ -80,18 +75,18 @@ function describeModel(model: string | undefined, catalog: ReadonlyMap<string, S
   return { label: entries.length > 1 ? `${label} +${entries.length - 1}` : label, unavailable };
 }
 
-export function RolesCard({ models, modelRoles, catalogReady, connected, inert, busy, dialogOpen, openPending, taskCounts, onShowTasks, onNew, onMessage, onCopy, onEdit, onEditBuiltin, onEditAvatar, onEditMain, onDelete, onOpen }: {
+export function RolesCard({ models, modelRoles, catalogReady, connected, inert, busy, dialogOpen, openPending, taskCounts, onShowTasks, onNew, onMessage, onCopy, onEdit, onEditBuiltin, onEditAvatar, onEditInstructions, onDelete, onOpen }: {
   taskCounts: ReadonlyMap<string, number>; onShowTasks: (name: string) => void;
   models?: SetupModel[]; modelRoles?: SetupModelRoles; catalogReady: boolean; connected: boolean; inert: boolean; busy: boolean; dialogOpen: boolean; openPending: boolean;
   onNew: () => void; onMessage: (role: Role) => void; onCopy: (role: Role) => void; onEdit: (role: Role) => void; onEditBuiltin: (role: Role) => void;
-  onEditAvatar: (role: Role) => void; onEditMain: () => void; onDelete: (role: Role) => void; onOpen: (role: Role) => void;
+  onEditAvatar: (role: Role) => void; onEditInstructions: () => void; onDelete: (role: Role) => void; onOpen: (role: Role) => void;
 }) {
   const t = useT();
   const [query, setQuery] = useState(''); const [scope, setScope] = useState<RoleScopeFilter>('all');
   // Project roles first, then the user's, then the engine's own; by name inside.
   const rank = (role: Role) => isBuiltin(role) ? 2 : role.scope === 'user' ? 1 : 0;
-  const { source, listedRoles: listed, files: { project, user }, role: findRole } = useRoster();
-  const main = source?.main, hidden = source?.rolesHidden ?? 0;
+  const { source, listedRoles: listed, files: { project, user }, role: findRole, acpRoleProblem } = useRoster();
+  const instructions = source?.main, hidden = source?.rolesHidden ?? 0;
   const catalog = useMemo(() => {
     const index = new Map<string, SetupModel>();
     for (const model of models ?? []) {
@@ -102,55 +97,38 @@ export function RolesCard({ models, modelRoles, catalogReady, connected, inert, 
   }, [models]);
   const ordered = useMemo(() => [...(scope === 'all' ? listed : scope === 'user' ? user.values() : project.values())]
     .sort((a, b) => rank(a) - rank(b) || byName(roleTitle(a, t), roleTitle(b, t)) || byName(a.name, b.name)), [scope, listed, user, project, t]);
-  // POMP's own role, the chat agent, heads the list; it is not a file, so only the whole list shows it, and it cannot be deleted.
-  const mainShown = scope === 'all' && matches(query, MAIN_ROLE.title, MAIN_ROLE.name);
-  const visible = useMemo(() => {
-    const filtered = query.trim() ? ordered.filter(role =>
-      matches(query, roleTitle(role, t), role.name, roleJob(role, t), roleDescription(role, t), role.model)) : ordered;
-    return mainShown ? [MAIN_ROLE, ...filtered] : filtered;
-  }, [mainShown, ordered, query, t]);
+  const visible = useMemo(() => query.trim() ? ordered.filter(role =>
+    matches(query, roleTitle(role, t), role.name, roleJob(role, t), roleDescription(role, t), role.model)) : ordered, [ordered, query, t]);
   const paged = usePaged(visible, `${scope}:${query}`);
   const blocked = !connected || inert;
-  // The picture editor takes POMP as a role of the user's, like a built-in role.
-  const mainAsRole: Role = { name: MAIN_ROLE.name, title: MAIN_ROLE.title, job: '', description: '', instructions: '', tools: 'all', scope: MAIN_ROLE.scope, editable: false, avatar: main?.avatar };
-  return <ViewSection sectionKey="agents-roles" headingLevel="h2" title={t('agents.roles')} status={<span data-testid="roles-count">{listed.length + 1}</span>} bodyClassName="ui-flush"
-    actions={<button type="button" className="btn small" data-testid="new-role-btn" disabled={blocked || dialogOpen} onClick={onNew}><Icon name="plus" size={12} />{t('agents.newRole')}</button>}>
+  return <ViewSection sectionKey="agents-roles" headingLevel="h2" title={t('agents.roles')} status={<span data-testid="roles-count">{listed.length}</span>} bodyClassName="ui-flush"
+    actions={<>
+      <button type="button" className="btn subtle small" data-testid="shared-instructions-edit" disabled={blocked || dialogOpen} onClick={onEditInstructions}>
+        {t('agents.baseInstructions')}
+        {instructions?.scope && <Badge testId="shared-instructions-scope">{instructions.scope === 'user' ? t('ui.scope.user') : t('ui.scope.project')}</Badge>}
+      </button>
+      <button type="button" className="btn small" data-testid="new-role-btn" disabled={blocked || dialogOpen} onClick={onNew}><Icon name="plus" size={12} />{t('agents.newRole')}</button>
+    </>}>
     <Toolbar>
       <SearchBox value={query} onChange={setQuery} testId="roles-search" />
       <Segmented<RoleScopeFilter> label={t('agents.scopeLabel')} testId="roles-scope" value={scope} onChange={setScope} options={[
-        { id: 'all', label: t('skills.filterAll'), badge: listed.length + 1, testId: 'roles-scope-all' },
+        { id: 'all', label: t('skills.filterAll'), badge: listed.length, testId: 'roles-scope-all' },
         { id: 'project', label: t('ui.scope.project'), badge: project.size, testId: 'roles-scope-project' },
         { id: 'user', label: t('ui.scope.user'), badge: user.size, testId: 'roles-scope-user' },
       ]} />
     </Toolbar>
-    {main?.restartRequired && <div className="ui-card-foot tools-banner-row" role="status" data-testid="main-role-restart-banner">
+    {instructions?.restartRequired && <div className="ui-card-foot tools-banner-row" role="status" data-testid="main-role-restart-banner">
       <Icon name="warning" size={13} className="ui-warn" /><span className="ui-grow">{t('agents.restartRequired')}</span>
       <button type="button" className="btn small" data-testid="main-role-restart" disabled={blocked || busy} onClick={() => send('bridge/restart', {})}><Icon name="restart" size={12} />{t('setup.restart')}</button>
     </div>}
     <DataTable columns="auto minmax(0, 1fr) auto" label={t('agents.roles')} testId="roles-table" empty={!visible.length} emptyRows={3}
       head={['', t('ui.col.name'), '']}>
-      {paged.slice.map(entry => {
-        if (entry === MAIN_ROLE) return <Row key="main" testId="role-card-main" className="agents-role-row">
-          <Cell><button type="button" className="agents-avatar-button" data-testid="role-avatar-main" aria-label={t('avatar.editFor', { name: MAIN_ROLE.title })}
-            title={t('avatar.editFor', { name: MAIN_ROLE.title })} disabled={blocked || dialogOpen} onClick={() => onEditAvatar(mainAsRole)}>
-            <Avatar name={MAIN_ROLE.name} label={MAIN_ROLE.title} look={main?.avatar} scope={MAIN_ROLE.scope} />
-          </button></Cell>
-          <Cell className="agents-name-cell">
-            <span className="agents-name-line"><strong>{MAIN_ROLE.title}</strong></span>
-            <span className="agents-badges">
-              <Badge tone="neutral" icon="cpu" testId="role-model-main">{t('agents.modelChat')}</Badge>
-              {main?.scope && <Badge tone={main.scope === 'project' ? 'accent' : 'neutral'} testId="role-scope-main">{main.scope === 'user' ? t('ui.scope.user') : t('ui.scope.project')}</Badge>}
-              <Badge>{t('agents.tools.all')}</Badge>
-            </span>
-          </Cell>
-          <Actions>
-            <IconButton icon="edit" label={t('agents.edit')} testId="role-edit-main" disabled={blocked || dialogOpen} onClick={onEditMain} />
-          </Actions>
-        </Row>;
-        const role = entry as Role;
+      {paged.slice.map(role => {
         const title = roleTitle(role, t); const job = roleJob(role, t); const description = roleDescription(role, t);
         const usable = findRole(role.name) === role;
         const model = describeModel(role.model, catalog, catalogReady, t);
+        const problem = acpRoleProblem(role, model.unavailable);
+        const acpProblem = problem && t(problem);
         const roleAlias = role.model?.trim().startsWith('@') ? role.model.trim().slice(1).toLowerCase() as ModelRoleKey : undefined;
         const resolvedRoleModel = roleAlias && modelRoles?.[roleAlias] ? (modelRoles[roleAlias]?.effective ?? (modelRoles[roleAlias]?.choice === 'model' ? modelRoles[roleAlias]?.model : undefined)) : undefined;
         const resolvedRoleLabel = resolvedRoleModel ? (('name' in resolvedRoleModel && resolvedRoleModel.name) || catalog.get(`${resolvedRoleModel.provider}/${resolvedRoleModel.id}`.toLowerCase())?.name || resolvedRoleModel.id) : undefined;
@@ -180,16 +158,16 @@ export function RolesCard({ models, modelRoles, catalogReady, connected, inert, 
               {role.error && <Badge tone="error" icon="error">{t('agents.fileError')}</Badge>}
               {!role.error && role.note && <Badge title={plainControls(role.note)} testId={`role-note-${role.name}`}>{t('agents.editInVs')}</Badge>}
               {shadowed && <Badge title={t('agents.shadowed')} testId={`role-shadowed-${role.scope}-${role.name}`}>{t('agents.hidden')}</Badge>}
-              {model.unavailable && <Badge tone="warn" icon="warning" title={t('agents.modelUnavailableWarning')} testId={`role-model-warning-${role.name}`}>{t('status.noModel')}</Badge>}
+              {model.unavailable && <Badge tone="warn" icon="warning" title={acpProblem || t('agents.modelUnavailableWarning')} testId={`role-model-warning-${role.name}`}>{t('status.noModel')}</Badge>}
             </span>
           </Cell>
           <Actions>
-            {usable && <IconButton icon="message" label={t('agents.message')} testId={`role-message-${role.name}`} disabled={blocked} onClick={() => onMessage(role)} />}
+            {usable && <IconButton icon="message" label={acpProblem || t('agents.message')} testId={`role-message-${role.name}`} disabled={blocked || !!acpProblem} onClick={() => onMessage(role)} />}
             {isBuiltin(role) && !role.error && <IconButton icon="copy" label={t('agents.copyRole')} testId={`role-copy-${role.name}`} disabled={blocked || dialogOpen} onClick={() => onCopy(role)} />}
             {editable && <IconButton icon="edit" label={t('agents.edit')} testId={`role-edit-${role.name}`} disabled={blocked || dialogOpen} onClick={() => onEdit(role)} />}
             {role.scope === 'bundled' && usable && <IconButton icon="edit" label={t('agents.edit')} testId={`role-edit-${role.name}`} disabled={blocked || dialogOpen || openPending} onClick={() => onEditBuiltin(role)} />}
             {isFileRole(role) && !editable && <IconButton icon="external" label={t('agents.openInVs')} testId={`role-open-${role.scope}-${role.name}`} disabled={blocked || openPending} onClick={() => onOpen(role)} />}
-            {isFileRole(role) && <IconButton icon="trash" tone="danger" label={t('agents.delete')} testId={`role-delete-${role.name}`} disabled={blocked || !role.hash} onClick={() => onDelete(role)} />}
+            {(isFileRole(role) || role.scope === 'bundled') && <IconButton icon="trash" tone="danger" label={t('agents.delete')} testId={`role-delete-${role.name}`} disabled={blocked || dialogOpen || (isFileRole(role) && !role.hash)} onClick={() => onDelete(role)} />}
           </Actions>
         </Row>;
       })}
@@ -225,7 +203,7 @@ export function TeamsCard({ connected, inert, editorOpen, exportOpen, importOpen
     <Toolbar><SearchBox value={query} onChange={setQuery} testId="teams-search" /></Toolbar>
     <DataTable columns="minmax(0, 1fr) auto auto" label={t('agents.teams')} testId="teams-table" empty={!visible.length} emptyRows={3}
       head={[t('ui.col.name'), t('agents.membersLabel'), '']}>
-      {paged.slice.map(({ team, shadowed, runnable }) => {
+      {paged.slice.map(({ team, shadowed, runnable, acpProblem }) => {
         const flow = team.members.map(titleOf).join(team.mode === 'pipeline' ? ' → ' : ' · ');
         return <Row key={`${team.scope}:${team.id}`} testId={`team-card-${team.id}`} className={`agents-team-row${team.error ? ' has-error' : ''}${shadowed ? ' is-shadowed' : ''}`}>
           <Cell className="agents-name-cell">
@@ -245,7 +223,7 @@ export function TeamsCard({ connected, inert, editorOpen, exportOpen, importOpen
             {team.members.map(name => { const member = roleOf(name); return <Avatar key={name} name={name} label={roleTitle(member, t, name)} size={20} missing={team.missing?.includes(name)} look={member?.avatar} scope={member?.scope} />; })}
           </span></Cell>
           <Actions>
-            <IconButton icon="message" label={t('agents.message')} testId={`team-message-${team.id}`} disabled={blocked || !runnable} onClick={() => { if (runnable) onMessage(team); }} />
+            <IconButton icon="message" label={acpProblem ? t(acpProblem) : t('agents.message')} testId={`team-message-${team.id}`} disabled={blocked || !runnable} onClick={() => { if (runnable) onMessage(team); }} />
             <IconButton icon="edit" label={t('agents.edit')} testId={`team-edit-${team.id}`} disabled={blocked || editorOpen} onClick={() => onEdit(team)} />
             <IconButton icon="upload" label={t('agents.exportTeam')} testId={`team-export-${team.id}`} disabled={blocked || exportOpen} onClick={() => onExport(team)} />
             <IconButton icon="trash" tone="danger" label={t('agents.delete')} testId={`team-delete-${team.id}`} disabled={blocked} onClick={() => onDelete(team)} />

@@ -363,9 +363,6 @@ namespace Pomp.Hosting
                 try { Selections()?.Set(session, choice); }
                 catch (Exception ex) { _logger.Warn("Knowledge selection was not saved: " + ex.Message); }
             }
-
-            WriteKnowledgeContext();
-            _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(null), UiDelivery.State);
         }
 
         /// <summary>Called with every confirmed conversation (and after recovery settles): the basket shows that conversation's selection.</summary>
@@ -400,7 +397,8 @@ namespace Pomp.Hosting
 
             lock (_knowledgeLock) { _knowledgeChoice = choice; _knowledgeSelectedKnown = true; }
             // The extension reads the conversation's knowledge from a file: it follows every switch, new or resumed.
-            WriteKnowledgeContext();
+            // ACP already composed its opening brief with this session's saved selection.
+            WriteKnowledgeContext(refreshAcp: false);
             _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(null), UiDelivery.State);
         }
 

@@ -37,7 +37,7 @@ namespace Pomp.Hosting
         private bool QueueWaitingForSettlementLocked() =>
             !_chatEngineSettled && _turns.Count == 0 && !_queuePaused && _chatQueue.Count > 0
             && _queueSession == _info.SessionId && _pendingSessionChange == null && !_sessionSwitchUncertain
-            && _bridge.State == BridgeState.Running && !_epoch.IsCancellationRequested;
+            && ChatBridgeState == BridgeState.Running && !_epoch.IsCancellationRequested;
         private Func<Task>? _pendingSessionChange;
         private string? _pendingSessionRequestId;
         private string? _pendingSessionAction;
@@ -167,7 +167,7 @@ namespace Pomp.Hosting
         }
         private static ConversationPartnerPayload CopyPartner(ConversationPartnerPayload value) => new ConversationPartnerPayload { Kind = value.Kind, Id = value.Id };
         private static string? Target(string? value) => string.IsNullOrWhiteSpace(value) ? null : value!.Trim();
-        private static ChatSendPayload CopySend(ChatSendPayload value) => new ChatSendPayload { ClientMessageId = value.ClientMessageId, Text = value.Text ?? "", ExpectedCommand = value.ExpectedCommand, IncludeEditorContext = !(value.RequestFiles?.Count > 0) && value.IncludeEditorContext, Team = Target(value.Team), Agent = Target(value.Agent), AgentInstance = Target(value.AgentInstance), Main = value.Main == true ? true : null, ToMain = value.ToMain == true ? true : null, Attachments = value.Attachments?.Where(a => a != null).Select(a => new ChatAttachment { Path = a.Path }).ToList(), RequestFiles = PromptDisplay.CopyRequestFiles(value.RequestFiles) };
+        private static ChatSendPayload CopySend(ChatSendPayload value) => new ChatSendPayload { ClientMessageId = value.ClientMessageId, Text = value.Text ?? "", ExpectedCommand = value.ExpectedCommand, IncludeEditorContext = !(value.RequestFiles?.Count > 0) && value.IncludeEditorContext, Team = Target(value.Team), Agent = Target(value.Agent), AgentInstance = Target(value.AgentInstance), Main = value.Main == true ? true : null, Attachments = value.Attachments?.Where(a => a != null).Select(a => new ChatAttachment { Path = a.Path }).ToList(), RequestFiles = PromptDisplay.CopyRequestFiles(value.RequestFiles) };
         private ConversationPartnerPayload ValidatePartner(ConversationPartnerPayload value)
         {
             if (value.Kind == "main") return new ConversationPartnerPayload();
@@ -210,9 +210,9 @@ namespace Pomp.Hosting
                 if (titles != null) titles[key] = title;
                 return title;
             }
-            state.Title = Title(state.Partner); state.Main = tabs.Main; state.MainRunning = running && active == tabs.Main;
-            state.Tabs = tabs.Conversations.Where(e => e.Open).Select(e => new ConversationTabPayload { SessionId = e.SessionId, Partner = CopyPartner(e.Partner),
-                Title = Title(e.Partner),
+            state.Title = Title(state.Partner);
+            state.Tabs = tabs.Conversations.Where(e => e.Open && e.Partner.Kind != "main").Select(e => new ConversationTabPayload { SessionId = e.SessionId, Partner = CopyPartner(e.Partner),
+                Title = Title(e.Partner) ?? (IsAcpId(e.SessionId) ? "Antigravity ACP" : null),
                 IsRunning = running && active == e.SessionId }).ToList();
             if (includePlan && ConversationPlan is ConversationPlanPayload plan) state.Plans.Add(plan);
             return state;
@@ -227,7 +227,7 @@ namespace Pomp.Hosting
         }
         /// <summary>
         /// session/new (the header's +, /new) and the new conversation after deleting the current one: a new conversation in the current tab,
-        /// for its agent or team (a POMP conversation in the Default tab, or when that agent or team no longer exists).
+        /// retaining the selected agent or team.
         /// </summary>
         private async Task HandleNewInTabAsync(string? requestId)
         {
@@ -239,16 +239,13 @@ namespace Pomp.Hosting
                 catch (Exception ex) { _ui.Post(UiMessageTypes.SessionNewResult, new SessionNewResultPayload { RequestId = requestId, Status = "failed", Message = ex.Message }); }
                 return;
             }
-            ConversationPartnerPayload? assign;
-            try { assign = partner.Kind == "main" ? null : ValidatePartner(partner); }
-            catch (InvalidOperationException) { assign = null; }
+            var assign = partner.Kind == "main" ? null : ValidatePartner(partner);
             lock (_stateLock) _newConversationPartner = assign;
             try { await HandleNewSessionAsync(requestId).ConfigureAwait(false); }
             finally { lock (_stateLock) _newConversationPartner = null; }
         }
         /// <summary>
-        /// After every change of conversation: the engine extension applies the partner's model and thinking level (an agent conversation) or
-        /// gives a POMP conversation back the model it had (extensions/partner.ts). A conversation that just got its partner also gets the role's tools.
+        /// Apply the selected role to a new conversation, retaining session model choices on restore.
         /// </summary>
         private async Task ApplyConversationPartnerAsync(string session, bool assigned, bool requireSuccess = false)
         {
@@ -288,7 +285,7 @@ namespace Pomp.Hosting
         private void ConversationObserved(string? sessionId)
         {
             // A freshly spawned engine reports its throwaway initial conversation before recovery switches to
-            // the tab's saved one. It must never replace the Default tab in the shared tab store.
+            // the tab's saved one. It must never replace that tab in the shared store.
             lock (_stateLock)
                 if (_managedInitialSession != null && sessionId != _managedInitialSession) return;
             lock (_stateLock) if (_managedInitialSession == sessionId) _managedInitialSession = null;
@@ -305,8 +302,14 @@ namespace Pomp.Hosting
                 PublishRunHistory();
             }
             if (!changed) return;
+            if (!IsAcp && _acpBoundSession != null && _acpBoundSession != sessionId) ReleaseAcpSelection();
             ConversationPartnerPayload value;
-            try { value = string.IsNullOrEmpty(sessionId) ? new ConversationPartnerPayload() : _tabs.Observe(root, sessionId!, assign, ConversationSlot); }
+            try
+            {
+                ConversationPartnerPayload? fallback;
+                lock (_stateLock) fallback = _managedWorkspace && _partner.Kind != "main" ? _partner : null;
+                value = string.IsNullOrEmpty(sessionId) ? new ConversationPartnerPayload() : _tabs.Observe(root, sessionId!, assign, ConversationSlot, fallback);
+            }
             catch (Exception ex) when (ex is ArgumentException || ex is IOException || ex is UnauthorizedAccessException) { _logger.Warn("Chat tabs could not be saved: " + ex.Message); value = assign ?? new ConversationPartnerPayload(); }
             lock (_stateLock) { _partnerSession = sessionId; _partner = value; _teamInstances.Clear(); _unavailableTeams.Clear(); _peerDispatch = null; _partnerMessage = null; }
             PauseChatQueue(PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed."), onlyIfItems: !hadSession);
@@ -316,7 +319,7 @@ namespace Pomp.Hosting
             PullRelayBacklog();
             // A branched agent/team is applied before its retry, not later on the chat command queue.
             lock (_stateLock)
-                if (!string.IsNullOrEmpty(sessionId) && !(_bubbleTransition && assign != null))
+                if (!IsAcp && !string.IsNullOrEmpty(sessionId) && !(_bubbleTransition && assign != null))
                     _commands.Enqueue(() => ApplyConversationPartnerAsync(sessionId!, assign != null));
         }
         private ConversationPartnerPayload? DefaultPartner(ChatSendPayload send)
@@ -327,7 +330,13 @@ namespace Pomp.Hosting
         }
         private void ResolvePartnerTarget(ChatSendPayload send, ConversationPartnerPayload? partner)
         {
-            if (partner == null || partner.Kind == "main") return;
+            if (partner == null) return;
+            if (partner.Kind == "main")
+            {
+                lock (_stateLock)
+                    if (_managedWorkspace && _partner.Kind == "main") throw new InvalidOperationException(PompLanguage.Pick("에이전트를 선택해 주세요.", "Select an agent first."));
+                return;
+            }
             partner = ValidatePartner(partner);
             send.Team = null; send.Agent = null; send.AgentInstance = null;
             // A team conversation sends every message to its team. An agent conversation is that agent itself (the engine gives the
@@ -365,7 +374,7 @@ namespace Pomp.Hosting
         }
         private ChatQueueStatePayload QueueView()
         {
-            lock (_stateLock) return new ChatQueueStatePayload { SessionId = _chatQueue.Count == 0 ? null : _queueSession, Paused = _queuePaused, Reason = _queueReason, Items = _chatQueue.Select(q => new ChatQueueItemPayload { Id = q.Id, Text = q.Send.Text, IncludeEditorContext = q.Send.IncludeEditorContext, Attachments = CopySend(q.Send).Attachments, RequestFiles = PromptDisplay.CopyRequestFiles(q.Send.RequestFiles), Team = q.Send.Team ?? (q.Partner?.Kind == "team" ? q.Partner.Id : null), Agent = q.Send.Agent ?? (q.Partner?.Kind == "agent" ? q.Partner.Id : null), AgentInstance = q.Send.AgentInstance, CreatedAt = q.CreatedAt, CanSteer = CanSteer(q.Send) }).ToList() };
+            lock (_stateLock) return new ChatQueueStatePayload { SessionId = _chatQueue.Count == 0 ? null : _queueSession, Paused = _queuePaused, Reason = _queueReason, Items = _chatQueue.Select(q => new ChatQueueItemPayload { Id = q.Id, Text = q.Send.Text, IncludeEditorContext = q.Send.IncludeEditorContext, Attachments = CopySend(q.Send).Attachments, RequestFiles = PromptDisplay.CopyRequestFiles(q.Send.RequestFiles), Team = q.Send.Team ?? (q.Partner?.Kind == "team" ? q.Partner.Id : null), Agent = q.Send.Agent ?? (q.Partner?.Kind == "agent" ? q.Partner.Id : null), AgentInstance = q.Send.AgentInstance, CreatedAt = q.CreatedAt, CanSteer = CanSteer(q.Send) && q.Relay?.RunAccess == null }).ToList() };
         }
         private int QueueBytes() => System.Text.Encoding.UTF8.GetByteCount(Pomp.Json.PompJson.Serialize(QueueView()));
         private void PublishChatQueue()
@@ -399,7 +408,7 @@ namespace Pomp.Hosting
         private QueuedChat EnqueueChatLocked(ChatSendPayload send, ConversationPartnerPayload? partner, long generation, bool allowResume = true, InboundRelay? relay = null)
         {
             ValidateQueuedSend(send);
-            if (_sessionSwitchUncertain || _recoveryStatus != "ready" || _bridge.State != BridgeState.Running)
+            if (_sessionSwitchUncertain || _recoveryStatus != "ready" || ChatBridgeState != BridgeState.Running)
                 throw new InvalidOperationException(PompLanguage.Pick("활성 대화가 확인되지 않았어요.", "The active conversation is not confirmed."));
             // No count limit: the queue is bounded by its size (QueueBytes below).
             var empty = _chatQueue.Count == 0;
@@ -433,10 +442,7 @@ namespace Pomp.Hosting
                     {
                         case "clear": _chatQueue.Clear(); _queueSession = null; break;
                         case "pause": _queuePaused = true; _queueReason = PompLanguage.Pick("사용자가 대기열을 일시정지했어요.", "Queue paused by the user."); break;
-                        case "resume":
-                            if (_sessionSwitchUncertain || _recoveryStatus != "ready" || _bridge.State != BridgeState.Running) throw new InvalidOperationException(PompLanguage.Pick("대화가 복원되지 않았어요.", "The conversation is not recovered."));
-                            if (_chatQueue.Count > 0 && _queueSession != _info.SessionId) throw new InvalidOperationException(PompLanguage.Pick("이 대기열은 다른 대화의 항목이에요.", "This queue belongs to another conversation."));
-                            _queuePaused = false; _queueReason = null; break;
+                        case "resume": ResumeQueueLocked(); break;
                         case "edit":
                             if (item == null || command.Text == null) throw new ArgumentException(PompLanguage.Pick("대기열 항목이나 글이 올바르지 않아요.", "The queue item or text is invalid."));
                             var candidate = CopySend(item.Send); candidate.Text = command.Text; ValidateQueuedSend(candidate);
@@ -458,6 +464,36 @@ namespace Pomp.Hosting
             catch (Exception ex) { Reply(UiMessageTypes.ChatQueueReply, requestId, ex.Message); }
             return Task.CompletedTask;
         }
+        /// <summary>The queue's resume action (also a messenger's, <see cref="ResumeQueue"/>); throws with the reason it cannot resume now.</summary>
+        private void ResumeQueueLocked()
+        {
+            if (_sessionSwitchUncertain || _recoveryStatus != "ready" || ChatBridgeState != BridgeState.Running) throw new InvalidOperationException(PompLanguage.Pick("대화가 복원되지 않았어요.", "The conversation is not recovered."));
+            if (_chatQueue.Count > 0 && _queueSession != _info.SessionId) throw new InvalidOperationException(PompLanguage.Pick("이 대기열은 다른 대화의 항목이에요.", "This queue belongs to another conversation."));
+            _queuePaused = false; _queueReason = null;
+        }
+
+        /// <summary>
+        /// Messages wait in a paused queue (after a stop, a failure or the pause action) until it is resumed. An empty queue is never paused
+        /// in effect: the next message is admitted (and resumes it, <see cref="EnqueueChatLocked"/>).
+        /// </summary>
+        internal bool QueuePaused { get { lock (_stateLock) return QueueHeldLocked(); } }
+
+        private bool QueueHeldLocked() => _queuePaused && _chatQueue.Count > 0;
+
+        /// <summary>Resumes a paused queue like the queue's resume action; false when nothing waits in a paused queue or it cannot resume now.</summary>
+        internal bool ResumeQueue()
+        {
+            lock (_stateLock)
+            {
+                if (!QueueHeldLocked()) return false;
+                try { ResumeQueueLocked(); }
+                catch (InvalidOperationException ex) { _logger.Info("The queue was not resumed: " + ex.Message); return false; }
+            }
+            PublishChatQueue();
+            ScheduleQueueDispatch();
+            return true;
+        }
+
         private void ScheduleQueueDispatch()
         {
             // The engine may be idle now: what this conversation sent to other tabs is written to it.
@@ -465,7 +501,7 @@ namespace Pomp.Hosting
             lock (_stateLock)
             {
                 if (!_refreshRunning && QueueWaitingForSettlementLocked()) RequestInfoRefresh();
-                if (_queueDispatchScheduled || _pendingSessionChange != null || _queuePaused || _chatQueue.Count == 0 || _queueSession != _info.SessionId || ChatRunBusyLocked() || _bridge.State != BridgeState.Running || _sessionSwitchUncertain) return;
+                if (_queueDispatchScheduled || _pendingSessionChange != null || _queuePaused || _chatQueue.Count == 0 || _queueSession != _info.SessionId || ChatRunBusyLocked() || ChatBridgeState != BridgeState.Running || _sessionSwitchUncertain) return;
                 _queueDispatchScheduled = true;
                 _commands.Enqueue(async () =>
                 {
@@ -473,7 +509,7 @@ namespace Pomp.Hosting
                     lock (_stateLock)
                     {
                         _queueDispatchScheduled = false; generation = _chatStopGeneration;
-                        if (_pendingSessionChange == null && !_queuePaused && _chatQueue.Count > 0 && _queueSession == _info.SessionId && !ChatRunBusyLocked() && _bridge.State == BridgeState.Running && !_sessionSwitchUncertain) next = _chatQueue[0];
+                        if (_pendingSessionChange == null && !_queuePaused && _chatQueue.Count > 0 && _queueSession == _info.SessionId && !ChatRunBusyLocked() && ChatBridgeState == BridgeState.Running && !_sessionSwitchUncertain) next = _chatQueue[0];
                     }
                     if (next == null) return;
                     // A message an event rule queued keeps its marker: its turn must never forward again (PompSession.AgentHooks.cs).
@@ -497,7 +533,13 @@ namespace Pomp.Hosting
                 var entry = history.Command(command);
                 if (command.Action == "rerun")
                 {
-                    var send = new ChatSendPayload { ClientMessageId = "history-" + Guid.NewGuid().ToString("N"), Text = entry.Text, RequestFiles = PromptDisplay.CopyRequestFiles(entry.RequestFiles), IncludeEditorContext = false, ToMain = entry.Target.Kind == "main" ? true : null, Team = entry.Target.Kind == "team" ? entry.Target.Id : null, Agent = entry.Target.Kind == "agent" ? entry.Target.Id : null, AgentInstance = entry.Target.Kind == "dm" ? entry.Target.Id : null };
+                    var target = entry.Target.Kind == "main" ? (RelayHost as PompConversationHost)?.InitialPartner(ConversationRoot)
+                        ?? throw new InvalidOperationException(PompLanguage.Pick("대화 상대를 찾을 수 없어요.", "Conversation partner was not found."))
+                        : new ConversationPartnerPayload { Kind = entry.Target.Kind, Id = entry.Target.Id };
+                    var send = new ChatSendPayload { ClientMessageId = "history-" + Guid.NewGuid().ToString("N"), Text = entry.Text,
+                        RequestFiles = PromptDisplay.CopyRequestFiles(entry.RequestFiles), IncludeEditorContext = false,
+                        Team = target.Kind == "team" ? target.Id : null, Agent = target.Kind == "agent" ? target.Id : null,
+                        AgentInstance = target.Kind == "dm" ? target.Id : null };
                     long generation; QueuedChat? queued;
                     // A run for another agent or team goes to that partner's tab again; it never waits in this conversation's queue.
                     var relayed = RelayTarget(CopySend(send)) != null;

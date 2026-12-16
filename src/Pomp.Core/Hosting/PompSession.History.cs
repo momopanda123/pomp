@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
@@ -42,7 +43,7 @@ namespace Pomp.Hosting
             saved = saved.Substring(0, cut).TrimEnd('.');
             var model = await EngineModelAsync(connection, token).ConfigureAwait(false);
             if (model == null) { lock (_stateLock) model = _info.Model; }
-            if (model == null || string.IsNullOrEmpty(model.Provider) || string.IsNullOrEmpty(model.Id)) return response;
+            if (model == null || string.IsNullOrEmpty(model.Provider) || AcpCatalog.IsReserved(model.Provider) || string.IsNullOrEmpty(model.Id)) return response;
             var retry = await connection.SendCommandAsync(new JObject { ["type"] = "switch_session", ["sessionPath"] = path, ["provider"] = model.Provider, ["modelId"] = model.Id },
                 TimeSpan.FromSeconds(30), token).ConfigureAwait(false);
             if (retry.Success && retry.Data.GetBool("cancelled") != true)
@@ -85,6 +86,7 @@ namespace Pomp.Hosting
         private async Task HandleRecentSessionsAsync(JObject args, Func<string, string, bool>? ownedElsewhere = null, string? expectedId = null,
             Func<string, string, string, CancellationToken, Task<bool>>? renameElsewhere = null)
         {
+            if (IsAcp) { await PublishAcpHistoryAsync(args).ConfigureAwait(false); return; }
             var requestId = args.GetString("requestId"); var action = args.GetString("action") ?? "refresh"; var switched = false; var engineSettled = false; string? pageSession = null;
             string knownRoot; lock (_stateLock) knownRoot = _workingDirectory;
             var answer = new JObject { ["requestId"] = requestId, ["root"] = knownRoot, ["entries"] = new JArray() };
@@ -266,10 +268,8 @@ namespace Pomp.Hosting
                     var page = await connection!.SendCommandAsync(pageCommand, TimeSpan.FromSeconds(20), token.Token).ConfigureAwait(false);
                     if (!page.Success) throw new InvalidOperationException(page.Error ?? PompLanguage.Pick("세션 메시지를 읽지 못했어요.", "Could not read session messages."));
                     var texts = new JArray(); var remaining = 100000; var messageBytes = 0;
-                    foreach (var message in (page.Data?["messages"] as JArray ?? new JArray()).OfType<JObject>())
+                    void Add(string role, string? text)
                     {
-                        var role = message.GetString("role"); if (role != "user" && role != "assistant") continue;
-                        var content = message["content"]; var text = content?.Type == JTokenType.String ? (string?)content : string.Join("\n", (content as JArray ?? new JArray()).OfType<JObject>().Select(p => p.AnswerText()).Where(t => t != null));
                         var requestFiles = role == "user" ? PromptDisplay.RequestFiles(text) : null;
                         if (role == "user") text = PromptDisplay.UserPreview(text);
                         var length = Math.Min(remaining, Math.Min(text?.Length ?? 0, 12000));
@@ -277,6 +277,19 @@ namespace Pomp.Hosting
                         messageBytes += System.Text.Encoding.UTF8.GetByteCount(item.ToString(Newtonsoft.Json.Formatting.None)) + 1;
                         if (messageBytes > 1800 * 1024) throw new InvalidOperationException(PompLanguage.Pick("파일 범위를 포함한 기록 페이지가 너무 커요.", "This history page is too large to display with its complete file scopes."));
                         texts.Add(item); remaining -= length;
+                    }
+                    HashSet<string>? exchanges = null;
+                    foreach (var message in (page.Data?["messages"] as JArray ?? new JArray()).OfType<JObject>())
+                    {
+                        if (ChatMessageBranch.AcpRecord(message) is JObject record)
+                        {
+                            if (!(exchanges ??= new HashSet<string>(StringComparer.Ordinal)).Add(record.GetString("relayId")!)) continue;
+                            foreach (var item in ChatMessageBranch.AcpMessages(record)) Add(item.Role, item.Text);
+                            continue;
+                        }
+                        var role = message.GetString("role"); if (role != "user" && role != "assistant") continue;
+                        var content = message["content"];
+                        Add(role, content?.Type == JTokenType.String ? (string?)content : string.Join("\n", (content as JArray ?? new JArray()).OfType<JObject>().Select(p => p.AnswerText()).Where(t => t != null)));
                     }
                     answer["messages"] = texts; answer["nextCursor"] = page.Data?["nextCursor"]; answer["totalMessages"] = page.Data?["totalMessages"];
                     answer["sessionId"] = pageSession;
@@ -370,9 +383,11 @@ namespace Pomp.Hosting
                     var listedRoot = (string?)listing["root"] ?? "";
                     var partners = _tabs.All(listedRoot);
                     var entries = (listing["entries"] as JArray ?? new JArray()).OfType<JObject>().ToList();
-                    foreach (var entry in entries)
-                    {
-                        var partner = (string?)entry["sessionId"] is string sessionId && partners.TryGetValue(sessionId, out var chosen) ? chosen : null;
+                ConversationPartnerPayload? initial = null;
+                foreach (var entry in entries)
+                {
+                    var partner = (string?)entry["sessionId"] is string sessionId && partners.TryGetValue(sessionId, out var chosen)
+                        ? chosen : initial ??= (RelayHost as PompConversationHost)?.InitialPartner(listedRoot);
                         entry["partner"] = partner == null || partner.Kind == "main" ? JValue.CreateNull() : Pomp.Json.PompJson.ToJObject(partner);
                     }
                     if (previewId != null && answer["error"] == null)

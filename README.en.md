@@ -7,78 +7,86 @@ runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+)
 
 | Component | Version | What it does |
 |---|---|---|
-| POMP | 0.7.1 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
-| omp | 19.6.1 | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT), including GPT-6.3 Astra for Codex accounts that offer it |
+| POMP | 0.7.2 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
+| omp | 19.7.0 | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT), including GPT-6.3 Astra for Codex accounts that offer it |
 
 ![POMP intro](docs/media/pomp-intro.gif)
 
 <!-- howto-videos -->
 ## Feature videos
 
-**Explain code from the editor** — Select code, right-click › POMP › Explain. The answer appears in the chat.
+**Editor code block integration** — Select code and insert a `file:lines` reference chip from the right-click icon row, or press `Alt+M` to ask in place, preview edits, or move the draft to chat.
 
-![Explain code from the editor](docs/media/howto-explain.gif)
+![Editor code block integration](docs/media/howto-code-ref.gif)
 
-**Ask POMP in place** — Ask about the selected lines where they are and send it to the chat.
+**Solution Explorer integration** — Multi-select projects, folders, or files in Solution Explorer to insert path references, ask POMP, or send scoped work straight to an agent or team.
 
-![Ask POMP in place](docs/media/howto-ask.gif)
+![Solution Explorer integration](docs/media/howto-explorer.gif)
 
-**Approve a fix, then the Work tab** — Read the diff on the request card; allowed, it goes into the editor buffer and the Work tab keeps the record.
+**Approve a code fix** — Inspect the proposed diff on the approval card; once allowed, the change lands straight in the editor buffer while saving stays with you.
 
-![Approve a fix, then the Work tab](docs/media/howto-fix.gif)
+![Approve a code fix](docs/media/howto-fix.gif)
 
-**Live marks and POMP bookmarks** — With Live and bookmarks on, the editor follows the edit and marks the changed line with `+`; click it for the before/after comparison. The Bookmarks window gets a folder per conversation.
+**Live follow, change marks and POMP bookmarks** — Turn on Live (`Alt+L`) and bookmarks (`Alt+K`) to follow edits automatically, inspect or revert changes from `+`/`−` marks, and browse per-conversation `[POMP]` folders in the Bookmarks window.
 
-![Live marks and POMP bookmarks](docs/media/howto-live.gif)
-
-**Selected lines as knowledge** — Keep selected lines as named knowledge to send along with chats and agents.
-
-![Selected lines as knowledge](docs/media/howto-knowledge.gif)
-
-**Context basket** — Put files into the basket and ask about just those.
-
-![Context basket](docs/media/howto-basket.gif)
+![Live follow, change marks and POMP bookmarks](docs/media/howto-live.gif)
 
 <table>
   <tr>
-    <td align="center" valign="top" width="50%"><b>Slash commands, @ mentions, permission mode, send target</b><br>Pick commands and files in the input; choose the permission mode and who receives the message.</td>
-    <td align="center" valign="top" width="50%"><b>Steer and BTW while it works</b><br>Send a queued message into the running turn with Send now, and ask a side question with /btw without touching the work.</td>
+    <td align="center" valign="top" width="50%"><b>Inline autocomplete & AI explain captions</b><br>Accept inline ghost completions with <code>Tab</code>, and click the inline AI summary caption on declarations to explain code in place.</td>
+    <td align="center" valign="top" width="50%"><b>Add to knowledge & AI summary</b><br>Save selected lines as named knowledge, summarize them with AI, and include them with chats and agents.</td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-slash.gif" width="100%" alt="Slash commands, @ mentions, permission mode, send target"></td>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-steer.gif" width="100%" alt="Steer and BTW while it works"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-editor-ai.gif" width="100%" alt="Inline autocomplete & AI explain captions"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-knowledge.gif" width="100%" alt="Add to knowledge & AI summary"></td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><b>Delegating to an agent</b><br>Open a role agent as a partner tab and hand it work.</td>
-    <td align="center" valign="top" width="50%"><b>Advisors</b><br>An advisor watches the main agent and comments on its work.</td>
+    <td align="center" valign="top" width="50%"><b>Context basket & breakdown bar</b><br>Add files and knowledge to the basket with <code>@</code> mentions and inspect per-category token usage from the segmented context bar.</td>
+    <td align="center" valign="top" width="50%"><b>Steer (Send now) & <code>/btw</code></b><br>Steer a running turn immediately with Send now on a queued message, and ask side questions with <code>/btw</code> without interrupting the work.</td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-partner.gif" width="100%" alt="Delegating to an agent"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-basket.gif" width="100%" alt="Context basket & breakdown bar"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-steer.gif" width="100%" alt="Steer (Send now) & /btw"></td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="50%"><b>Reasoning modes (<code>Ultra</code> · <code>Persistent</code>)</b><br>Pick a submodel and thinking level in <code>Ultra</code> mode, or switch on <code>Persistent</code> (∞) with a custom time limit for longer tasks.</td>
+    <td align="center" valign="top" width="50%"><b>Screen control (Computer Use)</b><br>Enable per-conversation screen & input control with confirmation, approve GUI actions, and let POMP inspect and drive desktop windows.</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-modes.gif" width="100%" alt="Reasoning modes (Ultra · Persistent)"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-computer.gif" width="100%" alt="Screen control (Computer Use)"></td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="50%"><b>Agent/team tabs & rewind/retry/fork</b><br>Open role agents or teams in their own icon tabs and use copy, rewind, retry, and fork directly on any reply.</td>
+    <td align="center" valign="top" width="50%"><b>Advisors</b><br>Turn on an advisor to monitor the main agent, post inline review notes, and keep a review transcript.</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-partner.gif" width="100%" alt="Agent/team tabs & rewind/retry/fork"></td>
     <td align="center" valign="top" width="50%"><img src="docs/media/howto-advisor.gif" width="100%" alt="Advisors"></td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><b>Role pictures and POMP's instructions</b><br>Give each role a picture and edit POMP's own instructions.</td>
-    <td align="center" valign="top" width="50%"><b>Creating a team</b><br>Group roles into a team.</td>
+    <td align="center" valign="top" width="50%"><b>Roles, team setup & run</b><br>Customize role avatars and models, group roles into a team, and run collaborative team sessions.</td>
+    <td align="center" valign="top" width="50%"><b>Work tab (workflows & code check)</b><br>Track conversation and saved workflows, inspect compiler and agent findings in Code check, and send selected items to fix.</td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-roles.gif" width="100%" alt="Role pictures and POMP's instructions"></td>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-team.gif" width="100%" alt="Creating a team"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-team.gif" width="100%" alt="Roles, team setup & run"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-work.gif" width="100%" alt="Work tab (workflows & code check)"></td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><b>Automation rules</b><br>Run saved workflows, start conversations, notify, forward messages or run scripts on events such as a failed build.</td>
-    <td align="center" valign="top" width="50%"><b>Tools tab</b><br>Conversation tools, skills, MCP, knowledge and rules in one place.</td>
+    <td align="center" valign="top" width="50%"><b>Automation rules</b><br>Trigger notifications, chat forwards, workflows, or scripts on events such as failed builds or schedules.</td>
+    <td align="center" valign="top" width="50%"><b>Tools tab (conversation, skills, MCP, rules)</b><br>Manage per-conversation tools, skills, MCP servers, knowledge, and rules in one place.</td>
   </tr>
   <tr>
     <td align="center" valign="top" width="50%"><img src="docs/media/howto-automation.gif" width="100%" alt="Automation rules"></td>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-tools.gif" width="100%" alt="Tools tab"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-tools.gif" width="100%" alt="Tools tab (conversation, skills, MCP, rules)"></td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><b>Accounts, models and thinking level</b><br>Connect accounts, then pick the model and the thinking level under the input.</td>
-    <td align="center" valign="top" width="50%"><b>Remote model sharing and connection</b><br>Connect from another PC using the sharing PC's address and code, then pick a model. Demo connection details.</td>
+    <td align="center" valign="top" width="50%"><b>Accounts, model selection & usage</b><br>Connect subscriptions (including Antigravity ACP), assign role and helper models, and check live usage from the composer.</td>
+    <td align="center" valign="top" width="50%"><b>Remote model sharing & connection</b><br>Connect from another PC using the sharing PC's address and one-time code, then pick a shared model. Demo connection details.</td>
   </tr>
   <tr>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-accounts.gif" width="100%" alt="Accounts, models and thinking level"></td>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-remote.gif" width="100%" alt="Remote model sharing and connection"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-accounts.gif" width="100%" alt="Accounts, model selection & usage"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-remote.gif" width="100%" alt="Remote model sharing & connection"></td>
   </tr>
 </table>
 <!-- /howto-videos -->
@@ -103,6 +111,7 @@ runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+)
 | Work and Tools tabs | Conversation plans, saved workflows, code checks and automation; conversation tools, skills, MCP, knowledge and rules. |
 | Accounts · models | Subscription sign-in, API keys or your own model server; pick a model per chat and agent and see usage. |
 | Remote tab | A PC without internet borrows the models of a signed-in PC on the same network, with a connection code; editing and builds stay in its own Visual Studio. |
+| Messenger remote control | Continue conversations from Telegram, Discord, Slack, Mattermost, Matrix or an in-house messenger, answer approvals there, and route each room to an agent or team. |
 | draw.io diagrams | Draw diagrams from the code, and apply edits made in the diagram back to the code. |
 | `.pomp` folder | Project agents, rules, skills and policies travel with the repository; conversations stay in `.pomp\local\` (not committed). |
 
@@ -190,6 +199,7 @@ The detailed docs are in Korean.
 | [Quick start](docs/quick-start.md) | From install to the first question, change and delegation |
 | [Screen guide](docs/screen-guide.md) | Every tab and button, with real screenshots |
 | [Agents and teams](docs/agent-teams.md) | Roles, teams, partners, member stop and automation |
+| [Messenger remote control](docs/remote-channels.md) | Continue POMP conversations from Telegram, Discord, Slack, Mattermost, Matrix or an in-house messenger |
 | [Development](docs/development.md) | Build, debugging, layout, implemented scope |
 | [Architecture](docs/architecture.md) · [UI protocol](docs/ui-protocol.md) | Implementation reference and internal message formats |
 | [Marketplace overview](build/marketplace/overview.md) | English feature and safety summary |
@@ -201,6 +211,8 @@ The detailed docs are in Korean.
 - Allowing a subagent (`task`) lets it run to the end without asking per tool; the approval card says so.
 - POMP is not an OS sandbox. Review an untrusted repository's tool rules, MCP settings and other executable configuration
   in the workspace trust card before starting.
+- Messenger remote control answers only paired users and, by default, asks for every tool approval. "Always allow" cannot
+  be granted from a messenger.
 - The network tools (web search, URL reads, GitHub, browser) are allowed by default and logged; the option
   *Block network tools* turns them off.
 - Usage statistics stay in `%LOCALAPPDATA%\Pomp\usage-metrics.json` on this PC and are never sent anywhere.
@@ -212,7 +224,7 @@ The detailed docs are in Korean.
 commercial use. See [`LICENSE.txt`](LICENSE.txt). Marketplace publisher ID: **`momopanda123`**.
 
 POMP's conversation and agent engine **omp** is built from the **MIT-licensed** source of
-[oh-my-pi](https://github.com/can1357/oh-my-pi) with POMP's [local patch](engines/omp/pomp-v19.6.1.patch).
+[oh-my-pi](https://github.com/can1357/oh-my-pi) with POMP's [local patch](engines/omp/pomp-v19.7.0.patch).
 POMP's PolyForm license does not change the upstream code's MIT rights; the patch POMP wrote follows this repository's license. The VSIX's
 `omp/THIRD-PARTY-NOTICES.txt` carries the licenses of omp itself and its bundled open-source components (MIT and others).
 Other bundled open-source components keep their own licenses as well (see the bundled components' `LICENSE.txt` and

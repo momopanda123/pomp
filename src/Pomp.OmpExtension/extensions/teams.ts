@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 import fs from 'node:fs';
 import path from 'node:path';
-import { directPath, resolveRole, type RoleInfo } from '../lib/agent-roles.ts';
+import { antigravitySelector, directPath, resolveRole, type RoleInfo } from '../lib/agent-roles.ts';
 import { createTeamRound, type TeamRound } from '../lib/team-round.ts';
 import { isPompHost, pick, readVsState } from '../lib/vs-state.ts';
 
@@ -33,6 +33,15 @@ const ID_REGEX = /^[a-z0-9-]{2,40}$/;
 const INSTANCE_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const MAX_TEAM_BYTES = 32 * 1024;
 
+function acpRoleProblem(role: RoleInfo, isolated: boolean): string | undefined {
+  if (process.env.POMP_ACP_WORKERS !== '1')
+    return pick('로컬 POMP 엔진에서만 Antigravity 작업을 맡길 수 있어요.', 'Antigravity workers require a supported local POMP engine.');
+  if (role.model.length > 200 || !/^antigravity-acp\/[^\s\x00-\x1f\x7f,:@*?[\]{}]+$/.test(role.model))
+    return pick(`'${role.name}'에 Antigravity ACP 모델 하나를 선택해 주세요.`, `Select a single Antigravity ACP model for '${role.name}'.`);
+  if (isolated || role.tools !== undefined)
+    return pick(`'${role.name}'에 도구 제한이나 격리 작업을 적용하려면 다른 모델을 선택해 주세요.`, `Choose another model for '${role.name}' to keep tool restrictions or isolated work.`);
+}
+
 const PEER_EXCHANGE = 'Use the user’s language. Reply as yourself to this user request, not as the group or its leader. For a greeting, answer briefly; do not invent work. For a substantive discussion, send your own finding or question to a relevant current teammate using team_message and their actual instance ID from IRC Peers. Respond to new findings, not acknowledgements. On agreement, repetition or a delivery limit, finish with your own result; do not restart anyone or work around a limit.';
 
 export function approvalTasks(input: unknown): { agent: string; task: string }[] | undefined {
@@ -62,6 +71,7 @@ export default function teams(pi: ExtensionAPI): void {
   // The isolation team whose turn is running (docs/architecture.md §8.11): only its member tasks run isolated, and all of them do.
   let activeIsolation: string | null = null;
   let activeRound: TeamRound | undefined;
+  let activeAcp: Map<string, string> | undefined;
   pi.on('before_agent_start', (event, ctx) => {
     if (ctx.agent?.kind === 'sub' && /^\[POMP team members: [a-z0-9,-]+\]$/m.test(event.prompt))
       return { systemPrompt: [...event.systemPrompt, `## This turn's POMP team discussion\n${PEER_EXCHANGE}`] };
@@ -94,7 +104,19 @@ export default function teams(pi: ExtensionAPI): void {
       ctx.ui.notify('pomp-task-details:' + Buffer.from(JSON.stringify({ sessionId, toolCallId: event.toolCallId, ended: true })).toString('base64'), 'info');
   });
 
-  pi.on('before_subagent_spawn', (event) => {
+  pi.on('before_subagent_spawn', (event, ctx) => {
+    // task and eval can override the role model. Check both the role on disk and the expanded selectors
+    // before omp resolves them, even outside a team or when the name also belongs to a built-in role.
+    const role = resolveRole(event.agent, readVsState()?.solutionRoot ?? process.env.POMP_SOLUTION_ROOT ?? ctx?.cwd);
+    const expected = activeAcp?.get(event.agent);
+    if (expected || (role && antigravitySelector(role.model)) || event.patterns?.some(antigravitySelector)) {
+      // Never let a hidden, changed or undiscovered role fall back to a native agent of the same name.
+      if (!role || event.invocationKind !== 'task' || ctx?.agent?.kind !== 'main' ||
+          (expected && expected !== role.model) || event.patterns?.length !== 1 || event.patterns[0] !== role.model)
+        return { block: true, reason: pick('Antigravity 에이전트의 모델을 확인할 수 없어요.', 'The Antigravity role and task model do not match.') };
+      const reason = acpRoleProblem(role, !!activeIsolation);
+      if (reason) return { block: true, reason };
+    }
     if (!activeMembersOnly) return;
     if (!activeMembersOnly.allowed.has(event.agent)) {
       const allowed = Array.from(activeMembersOnly.allowed);
@@ -109,6 +131,7 @@ export default function teams(pi: ExtensionAPI): void {
     activeMembersOnly = null;
     activeIsolation = null;
     activeRound = undefined;
+    activeAcp = undefined;
   };
   // The restrictions last for the user's whole turn: a run that settles only to continue (a member's result is awaited, a todo
   // reminder, a retry, a compaction) keeps them.
@@ -216,6 +239,7 @@ export default function teams(pi: ExtensionAPI): void {
       const isolated = team.isolation === true;
 
       const membersInfo: RoleInfo[] = [];
+      const acp = new Map<string, string>();
       for (const member of team.members) {
         if (typeof member !== 'string' || !ID_REGEX.test(member)) {
           ctx.ui.notify(`Invalid member name: ${member}`, 'warning');
@@ -226,6 +250,18 @@ export default function teams(pi: ExtensionAPI): void {
           ctx.ui.notify(`Team member role not found: ${member}`, 'warning');
           return;
         }
+        if (antigravitySelector(info.model)) {
+          if (team.membersOnly !== false) {
+            ctx.ui.notify(pick('Antigravity ACP는 팀원 전용 제한을 보장할 수 없어요.', 'Antigravity ACP cannot enforce members-only delegation.'), 'warning');
+            return;
+          }
+          const reason = acpRoleProblem(info, isolated);
+          if (reason) {
+            ctx.ui.notify(reason, 'warning');
+            return;
+          }
+          acp.set(member, info.model);
+        }
         membersInfo.push(info);
       }
 
@@ -233,6 +269,8 @@ export default function teams(pi: ExtensionAPI): void {
       for (const entry of (continuation?.[1] ?? '').split(',')) {
         const parts = entry.split('=');
         if (parts.length !== 2 || !ID_REGEX.test(parts[0]!) || !INSTANCE_REGEX.test(parts[1]!) || !uniqueMembers.has(parts[0]!)) continue;
+        // External workers finish with a report, not a revivable omp conversation.
+        if (acp.has(parts[0]!)) continue;
         continuingMembers.set(parts[0]!, parts[1]!);
         if (continuingMembers.size >= 6) break;
       }
@@ -267,7 +305,10 @@ export default function teams(pi: ExtensionAPI): void {
       const context = [`Team: ${team.title}`, team.goal, team.instructions, guidance,
         isolated ? 'Your changes stay in your isolated work tree for review.' : 'Before editing shared files, coordinate directly with other members.',
         'Do not build or test unless your assignment requires it.'].filter(Boolean).join('\n');
-      const assignment = `[POMP team members: ${team.members.join(',')}]\n${PEER_EXCHANGE}\n\nUser request:\n${userMessage || team.goal || team.title}`;
+      const exchange = acp.size
+        ? `Use the user’s language. Reply as yourself, not as the group. For a greeting, answer briefly. Antigravity roles (${[...acp.keys()].join(', ')}) return one independent report; do not send them messages or wait for peer replies. Coordinate only with reachable IRC peers if team_message is available; otherwise report any overlap to the lead.`
+        : PEER_EXCHANGE;
+      const assignment = `[POMP team members: ${team.members.join(',')}]\n${exchange}\n\nUser request:\n${userMessage || team.goal || team.title}`;
       // Read the native schema: batch/flat and task/steps are user settings. Do not
       // change active tools, override a role model, or call tool implementations directly.
       const params = pi.getAllTools().find(t => t.name === 'task')?.parameters;
@@ -280,6 +321,7 @@ export default function teams(pi: ExtensionAPI): void {
       activeMembersOnly = team.membersOnly === false ? null : { teamId: team.id, label: `team '${team.id}' (membersOnly)`, allowed: uniqueMembers };
       activeIsolation = isolated ? team.id : null;
       activeRound = round;
+      activeAcp = acp;
       // Functions never cross an RPC/JSON boundary. A validated command, not transcript
       // text or a member wake, owns the route. An incompatible engine must not answer solo.
       let ready = false;

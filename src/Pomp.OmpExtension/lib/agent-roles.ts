@@ -8,6 +8,10 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const ROLE_REGEX = /^[a-z0-9-]{2,40}$/;
+/** Neither the external CLI nor the retired provider may be resolved (or silently substituted) by omp. */
+export function antigravitySelector(spec: string): boolean {
+  return /(?:^|[,/])\s*(?:antigravity-(?:acp|cli)|google-(?:antigravity|gemini-cli))\s*(?:[/:,]|$)/i.test(spec);
+}
 const MAX_ROLE_BYTES = 64 * 1024;
 
 export interface RoleInfo {
@@ -26,6 +30,7 @@ export interface RoleInfo {
 
 // Built-in roles in the engine shipped with POMP.
 const BUNDLED_ROLES: Record<string, Omit<RoleInfo, 'name' | 'instructions'>> = {
+  pomp: { title: 'POMP', job: 'General-purpose coding assistant', description: 'Help with software development, questions, and delegated work in this workspace.', model: 'default' },
   task: { title: 'Task', job: 'General-purpose delegated tasks', description: 'General-purpose subagent with full capabilities for delegated multi-step tasks', model: '@task' },
   developer: { title: 'Developer', job: 'Feature implementation, bug fixes and refactoring', description: 'Implement features, fix bugs, and refactor production code. Own the assigned files, preserve unrelated edits, and verify the changed behavior.', model: 'default', thinkingLevel: 'high' },
   sonic: { title: 'Sonic', job: 'Mechanical updates and data collection', description: 'Low-reasoning agent for strictly mechanical updates or data collection only', model: '@smol', thinkingLevel: 'medium' },
@@ -112,12 +117,14 @@ function listValue(lines: string[], key: string, value: string | undefined): str
 /** A role by name as the engine would run it, or null when there is none or its file cannot be used. */
 export function resolveRole(name: string, solutionRoot: string | undefined): RoleInfo | null {
   if (!ROLE_REGEX.test(name)) return null;
-  const userFile = path.join(os.homedir(), '.omp', 'agent', 'agents', `${name}.md`);
+  const userDir = path.join(os.homedir(), '.omp', 'agent', 'agents');
+  const userFile = path.join(userDir, `${name}.md`);
   const projectFile = solutionRoot ? path.join(solutionRoot, '.pomp', 'agents', `${name}.md`) : undefined;
   const candidate = fs.existsSync(userFile) ? userFile : projectFile && fs.existsSync(projectFile) ? projectFile : null;
   if (!candidate) {
-    const bundled = BUNDLED_ROLES[name];
-    return bundled ? { name, instructions: '', ...bundled, tools: bundled.tools?.slice() } : null;
+    if (!Object.hasOwn(BUNDLED_ROLES, name) || fs.existsSync(path.join(userDir, '.disabled', `${name}.off`))) return null;
+    const bundled = BUNDLED_ROLES[name]!;
+    return { name, instructions: '', ...bundled, tools: bundled.tools?.slice() };
   }
   if (!directPath(candidate)) return null;
   try {

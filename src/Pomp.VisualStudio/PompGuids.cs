@@ -15,6 +15,12 @@ namespace Pomp.VisualStudio
 
         public const string OptionsPageGuidString = "2bc18b3b-ff11-4062-83ca-4625528c3e9d";
 
+        /// <summary><see cref="PompRemoteLoaderPackage"/>: loads with a solution, and loads POMP only for messenger connections.</summary>
+        public const string RemoteLoaderPackageGuidString = "d02fa7d9-1246-438d-aeb0-b3077cd2d1d7";
+
+        /// <summary>The service <see cref="SPompServices"/> that <see cref="PompPackage"/> proffers.</summary>
+        public const string ServicesServiceGuidString = "454b683c-50d4-418e-83ab-37c140bf2435";
+
         public static readonly Guid CommandSet = new Guid(CommandSetGuidString);
     }
 

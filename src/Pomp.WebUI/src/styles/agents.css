@@ -431,14 +431,14 @@
 .agents-dialog .dialog-foot, .agents-dialog .dialog-actions, .confirm-popover-actions { flex-wrap: wrap; }
 .agents-dialog .btn, .confirm-popover .btn, .agents-panel .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .agents-dialog .dialog-error { flex-wrap: wrap; }
-.role-model-picker { min-width: 0; }
+.role-model-picker { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .role-model-picker > button { width: 100%; min-width: 0; min-height: var(--pomp-control-height); padding: 4px 8px; gap: 4px 7px; flex-wrap: wrap; justify-content: space-between; text-align: left;
   border-color: var(--pomp-input-border); background: var(--pomp-input-bg); color: var(--pomp-input-fg); }
 .role-model-summary { display: inline-flex; align-items: baseline; gap: 5px; flex: 1 1 6em; min-width: 0; overflow-wrap: anywhere; }
 .role-model-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .role-model-value { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; max-width: 100%; margin-left: auto; }
 .role-model-value > .ui-badge { color: inherit; }
-.role-model-picker .picker-pop.inline { margin-top: 4px; max-height: 260px; }
+.role-model-picker .picker-pop.inline { margin-top: 0; max-height: 260px; }
 .role-model-picker .picker-option { flex-wrap: wrap; row-gap: 1px; }
 .role-model-picker .picker-hint { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .selected-member-row { flex-wrap: wrap; }
@@ -480,6 +480,5 @@
 /* The role and team editors label their fields in small muted text; the knowledge to tick is ordinary text. */
 .agents-dialog .knowledge-checklist label { font-size: inherit; color: var(--pomp-fg); }
 
-/* POMP's own role editor: whose instructions these are, and the scope with its "hidden" status. */
-.agents-dialog .main-role-identity { display: flex; align-items: center; gap: 8px; }
+/* Scope of shared instructions. */
 .agents-dialog .main-role-scope { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

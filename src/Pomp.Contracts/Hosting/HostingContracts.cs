@@ -81,6 +81,12 @@ namespace Pomp.Hosting
         bool ExtendedContext { get; }
     }
 
+    /// <summary>Configures which agent (or team, prefixed with <c>team:</c>) starts the workspace's initial chat tab; null/blank selects the starter role if installed, or another available agent.</summary>
+    public interface IDefaultAgentSettings
+    {
+        string? DefaultAgent { get; }
+    }
+
     /// <summary>Applied options for explicit, per-conversation reasoning mode changes.</summary>
     public interface IPompModeSettings
     {
@@ -93,13 +99,12 @@ namespace Pomp.Hosting
         public static readonly PompModePolicy Default = new PompModePolicy();
 
         public PompModePolicy(bool defaultPersistent = false, int maxMinutes = MaxDurationMinutes, int tokenLimit = 0,
-            bool confirm = true, bool notify = true, bool inherit = false)
+            bool confirm = true, bool inherit = false)
         {
             DefaultPersistent = defaultPersistent;
             MaxMinutes = Math.Max(1, Math.Min(MaxDurationMinutes, maxMinutes));
             TokenLimit = Math.Max(0, tokenLimit);
             Confirm = confirm;
-            Notify = notify;
             Inherit = inherit;
         }
 
@@ -107,13 +112,7 @@ namespace Pomp.Hosting
         public int MaxMinutes { get; }
         public int TokenLimit { get; }
         public bool Confirm { get; }
-        public bool Notify { get; }
         public bool Inherit { get; }
-    }
-
-    public interface IPompModeNotifications
-    {
-        Task NotifyModeEndedAsync(string message, CancellationToken cancellationToken);
     }
 
     /// <summary>Settings that carry the chat page's keyboard shortcuts (Tools > Options > Pomp > Shortcuts); a host without them gets the defaults.</summary>
@@ -226,12 +225,6 @@ namespace Pomp.Hosting
 
         /// <summary>Opens the options page.</summary>
         void ShowSettings();
-    }
-
-    /// <summary>Reads text for an explicit paste into a pending provider login. The clipboard is never exposed to the WebView.</summary>
-    public interface IProviderLoginClipboard
-    {
-        Task<string> ReadLoginTextAsync(CancellationToken cancellationToken);
     }
 
     /// <summary>Optional host capability: recycle local files and folders, never fall back to permanent deletion.</summary>

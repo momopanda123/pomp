@@ -2,13 +2,12 @@ import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } fr
 import { copyText } from '../format';
 import { useT } from '../i18n';
 import type { SetupLogin, SetupLoginPrompt, SetupProvider } from '../protocol';
-import { loginNeedsTerminal, MAX_PROMPT_ANSWER_CHARS, isProviderId, providerLabel, providerName, safeHttpUrl } from '../setup';
+import { ACP_PROVIDER, loginNeedsTerminal, MAX_PROMPT_ANSWER_CHARS, isProviderId, providerLabel, providerName, safeHttpUrl } from '../setup';
 import type { SetupCommands } from '../setupCommands';
 import { ClampedText } from './ClampedText';
 import { Icon } from './Icon';
 import { Note } from './Note';
 import { plainControls, revealControls } from './RevealControls';
-import { ViewSection } from './ViewSection';
 
 /** `SetupCommands.sent.login.tag` of a sign-in that runs in a console window (the provider id otherwise). */
 export const CONSOLE_TAG = 'console';
@@ -35,57 +34,36 @@ function PromptForm({ prompt, cmd, inert, children }: { prompt: SetupLoginPrompt
   const [value, setValue] = useState('');
   const answer = cmd.feedback('answer');
   const trimmed = value.trim();
-  const consent = prompt.kind === 'consent';
-  const codePrompt = prompt.kind === 'authorizationCode';
-  const useClipboard = codePrompt && value === '';
-  const canSend = !consent && (useClipboard || trimmed.length > 0) && !answer.pending && !inert;
+  const canSend = trimmed.length > 0 && !answer.pending && !inert;
 
   const submit = (event: FormEvent): void => {
     event.preventDefault();
     if (!canSend) return;
-    if (useClipboard) {
-      cmd.post('answer', (requestId) => ({ requestId, action: 'answerPromptFromClipboard', promptId: prompt.id }), prompt.id);
-      return;
-    }
     // The input is cleared only once the host has the answer; if posting failed the user keeps what they typed.
     if (cmd.post('answer', (requestId) => ({ requestId, action: 'answerPrompt', promptId: prompt.id, value: trimmed }), prompt.id)) setValue('');
   };
 
   return (
     <form className="login-prompt" autoComplete="off" noValidate onSubmit={submit} data-testid="login-prompt">
-      {consent ? (
-        <p className="login-instructions">{revealControls(prompt.message)}</p>
-      ) : (
-        <>
-          <label className="login-prompt-label" htmlFor={inputId}>
-            {revealControls(prompt.message || t('setup.login.codeLabel'))}
-          </label>
-          <input
-            id={inputId}
-            type="password"
-            className="field mono"
-            data-testid="prompt-input"
-            autoComplete="off"
-            placeholder={codePrompt ? t('setup.login.clipboardHint') : undefined}
-            autoCapitalize="off"
-            spellCheck={false}
-            maxLength={MAX_PROMPT_ANSWER_CHARS}
-            value={value}
-            onChange={(event) => setValue(event.target.value)}
-          />
-        </>
-      )}
+      <label className="login-prompt-label" htmlFor={inputId}>
+        {revealControls(prompt.message || t('setup.login.codeLabel'))}
+      </label>
+      <input
+        id={inputId}
+        type="password"
+        className="field mono"
+        data-testid="prompt-input"
+        autoComplete="off"
+        autoCapitalize="off"
+        spellCheck={false}
+        maxLength={MAX_PROMPT_ANSWER_CHARS}
+        value={value}
+        onChange={(event) => setValue(event.target.value)}
+      />
       <div className="ui-form-actions">
-        {consent ? (
-          <button type="button" className="btn primary" disabled={answer.pending || inert}
-            onClick={() => cmd.post('answer', (requestId) => ({ requestId, action: 'answerPrompt', promptId: prompt.id, value: 'yes' }), prompt.id)}>
-            {t('setup.login.acceptRisk')}
-          </button>
-        ) : (
-          <button type="submit" className="btn primary" data-testid="prompt-submit" disabled={!canSend}>
-            {t('setup.login.confirm')}
-          </button>
-        )}
+        <button type="submit" className="btn primary" data-testid="prompt-submit" disabled={!canSend}>
+          {t('setup.login.confirm')}
+        </button>
         {children}
       </div>
       {answer.error && <Note tone="error" text={answer.error} />}
@@ -158,14 +136,17 @@ export function LoginCard({ login, providers, cmd, inert, onSignIn, onConsole, c
   const start = feedback('login');
   const cancel = feedback('cancel');
   const viaConsole = sent.login?.tag === CONSOLE_TAG;
+  const acp = login.provider === ACP_PROVIDER || sent.login?.tag === ACP_PROVIDER;
   const running = login.state === 'running';
   // The host has not reported the sign-in yet. (A command answered only when the sign-in ends must not look "starting" for ever.)
   const starting = start.pending && !running;
+  const showStarting = starting && !acp;
+  const showRunning = running && !starting && !acp;
   // A running sign-in proves the host got the command, even when its answer is still to come.
   const startError = start.timedOut && running ? undefined : start.error;
 
   const resultKey = `${login.state}|${login.provider ?? ''}|${login.message ?? ''}`;
-  const [dismissed, setDismissed] = useState<string | null>(() => (!sent.login && (login.state === 'succeeded' || login.state === 'failed') ? resultKey : null));
+  const [dismissed, setDismissed] = useState<string | null>(() => (!sent.login && login.state === 'failed' ? resultKey : null));
   const lastRequest = useRef(sent.login?.requestId);
   useEffect(() => {
     if (running) setDismissed(null);
@@ -179,8 +160,7 @@ export function LoginCard({ login, providers, cmd, inert, onSignIn, onConsole, c
   }, [sent.login?.requestId]);
 
   const name = login.provider ? providerLabel(login.provider, providerName(providers, login.provider)) : undefined;
-  const result = login.state === 'succeeded' || login.state === 'failed' ? login.state : undefined;
-  const showResult = result !== undefined && !starting && dismissed !== resultKey;
+  const showFailed = login.state === 'failed' && !starting && dismissed !== resultKey;
   // The host reports some failures twice (in the login state and as the answer): show the text once.
   const startNote = startError !== undefined && !(login.state === 'failed' && startError === login.message) ? startError : undefined;
   const retryProvider = login.provider && isProviderId(login.provider) ? login.provider : undefined;
@@ -188,7 +168,7 @@ export function LoginCard({ login, providers, cmd, inert, onSignIn, onConsole, c
   // The card is at the top of the panel, the button that started the sign-in may be far below: bring the card into view when
   // it appears and when a prompt comes up (nothing moves if it is visible already).
   const cardRef = useRef<HTMLDivElement>(null);
-  const visible = starting || running || showResult || startNote !== undefined || Boolean(cancel.error);
+  const visible = showStarting || showRunning || showFailed || startNote !== undefined || Boolean(cancel.error);
   const promptId = login.prompt?.id;
   useEffect(() => {
     if (visible) cardRef.current?.scrollIntoView({ block: 'nearest' });
@@ -204,8 +184,8 @@ export function LoginCard({ login, providers, cmd, inert, onSignIn, onConsole, c
   );
 
   return (
-    <div className="login-stack" data-testid="login-card" ref={cardRef}><ViewSection sectionKey="setup-login" className="login-section" title={t('section.login')} active={running || starting}>
-      {starting && (
+    <div className="login-stack" data-testid="login-card" ref={cardRef}>
+      {showStarting && (
         <div className="login-card" role="status" data-testid="login-starting">
           <div className="login-title">
             <span className="spinner" aria-hidden="true" />
@@ -214,7 +194,7 @@ export function LoginCard({ login, providers, cmd, inert, onSignIn, onConsole, c
         </div>
       )}
 
-      {running && !starting && (
+      {showRunning && (
         <div className="login-card running" role="status" data-testid="login-running">
           <div className="login-title">
             <span className="spinner" aria-hidden="true" />
@@ -235,19 +215,7 @@ export function LoginCard({ login, providers, cmd, inert, onSignIn, onConsole, c
         </div>
       )}
 
-      {showResult && result === 'succeeded' && (
-        <div className="login-card ok" role="status" data-testid="login-succeeded">
-          <div className="login-title">
-            <Icon name="check" size={13} />
-            <span className="login-title-text">{revealControls(name ? t('setup.login.succeeded', { name }) : t('setup.login.succeededGeneric'))}</span>
-            <button type="button" className="icon-btn tiny" data-testid="login-dismiss" onClick={() => setDismissed(resultKey)} title={t('setup.dismiss')} aria-label={t('setup.dismiss')}>
-              <Icon name="x" size={11} />
-            </button>
-          </div>
-        </div>
-      )}
-
-      {showResult && result === 'failed' && (
+      {showFailed && (
         <div className="login-card failed" role="alert" data-testid="login-failed">
           <div className="login-title">
             <Icon name="error" size={13} />
@@ -263,7 +231,7 @@ export function LoginCard({ login, providers, cmd, inert, onSignIn, onConsole, c
                 {t('setup.retry')}
               </button>
             )}
-            <button
+            {!acp && <button
               type="button"
               className={loginNeedsTerminal(login.message) ? 'btn primary' : 'btn subtle'}
               data-testid="login-console"
@@ -272,13 +240,20 @@ export function LoginCard({ login, providers, cmd, inert, onSignIn, onConsole, c
             >
               <Icon name="terminal" size={12} />
               {t('setup.add.console')}
-            </button>
+            </button>}
           </div>}
         </div>
       )}
 
-      {startNote !== undefined && <Note tone="error" text={startNote} />}
+      {startNote !== undefined && <>
+        <Note tone="error" text={startNote} />
+        {sent.login?.tag === ACP_PROVIDER && !running && !showFailed && (
+          <button type="button" className="btn" data-testid="login-retry" disabled={inert} onClick={() => onSignIn(ACP_PROVIDER)}>
+            {t('setup.retry')}
+          </button>
+        )}
+      </>}
       {cancel.error && <Note tone="error" text={cancel.error} />}
-    </ViewSection></div>
+    </div>
   );
 }

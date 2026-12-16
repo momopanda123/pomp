@@ -736,6 +736,8 @@ namespace Pomp.Hosting
                     GenerationDurationMs = completeUsage ? (long)turn.GenerationDurationMs : (long?)null,
                 };
                 _turns.Remove(promptId);
+                // ACP has no later omp session_settled. This also covers rejection before the prompt was written.
+                if (IsAcp || turn.Acp) _chatEngineSettled = true;
                 _lastCompletedResourceTurn = status == "completed" ? promptId : null;
                 team = turn.Team; fromHook = IsHookTurn(turn);
                 RememberHookTurnLocked(turn);
@@ -743,6 +745,8 @@ namespace Pomp.Hosting
                 if (status != "completed") { _queuePaused = true; _queueReason = status == "aborted" ? PompLanguage.Pick("응답이 중지됐어요.", "Turn aborted.") : PompLanguage.Pick("응답에 오류가 발생했어요.", "Turn failed."); }
                 history = turn.History; runId = turn.RunId;
                 if (turn.Relays.Count > 0) { relays = turn.Relays.ToList(); answer = team == null ? turn.FinalText : turn.TeamReplies?.ToString(); }
+                // With the turn's removal: a queued message that starts once the lock is released cannot take this one's tokens.
+                foreach (var relay in turn.Relays) EndRelayRunLocked(relay.Id);
                 _backgroundAgents.SetCurrentTurnTeam(null);
                 _backgroundAgents.SetCurrentTurnPrompt(null);
                 _metrics.Count("turn." + status);
@@ -765,12 +769,14 @@ namespace Pomp.Hosting
                 _commands.Enqueue(() => ResolveLiveTargetsAsync(finished, connection, source, epoch));
             PublishTabs();
             // A reply may have written a skill (the model was asked to make one): the list and the engine catch up.
-            _commands.Enqueue(CatchUpSkillsAfterReplyAsync);
+            if (!IsAcp) _commands.Enqueue(CatchUpSkillsAfterReplyAsync);
             if (history != null && runId != null)
             {
                 try { history.End(runId, status); PublishRunHistory(); }
                 catch (Exception ex) { _logger.Warn("Run history could not be saved: " + ex.Message); }
             }
+            // The relayed messages of this turn end (their limits, tokens and outcome) before the next queued message can start its own turn.
+            EndRelayedTurn(relays, status, error, answer);
             if (status != "completed")
             {
                 // The pause and its reason were set with the turn's removal above: an explicit resume right after the end must not be undone here.
@@ -779,7 +785,6 @@ namespace Pomp.Hosting
                 ScheduleRelayFlush();
             }
             else ScheduleQueueDispatch();
-            EndRelayedTurn(relays, status, error, answer);
             // A run another conversation asked for ends for that conversation's event rules (ApplyRelayUpdate), not for this tab's.
             if (team != null && relays == null) RaiseHookEvent(status == "completed" ? "team.completed" : "team.failed", "team", team, "Team run " + status + ".", promptId, fromHook);
         }
@@ -1038,7 +1043,7 @@ namespace Pomp.Hosting
                     PlanTaskCount = plan?.TaskCount ?? 0, PlanOpenCount = plan?.OpenCount ?? 0, PlanRevision = plan?.Revision,
                     ContextUsage = usage,
                     ThreeTurnCompaction = state.GetObject("pompCompaction") is JObject policy && policy.GetLong("keepRecentTurns") == 3 && policy.GetString("automaticMethod") == "soft",
-                    IsStreaming = currentActivity ? state.GetBool("isStreaming") ?? _info.IsStreaming : _info.IsStreaming,
+                    IsStreaming = _acpRun != null || (currentActivity ? state.GetBool("isStreaming") ?? _info.IsStreaming : _info.IsStreaming),
                     WorkingDirectory = string.IsNullOrEmpty(_workingDirectory) ? null : _workingDirectory,
                     FastMode = fastMode,
                     Mode = currentMode ? ReadModeLocked(state.GetObject("pompMode"), previousMode?.DurationMinutes) : previousMode,
@@ -1078,7 +1083,6 @@ namespace Pomp.Hosting
             }
 
             PostSessionInfo(updated);
-            NotifyModeEnd(previousMode, updated.Mode);
             // The engine setup shows the model and the thinking level (and re-reads the levels a model offers).
             // Provider publication reads the host state under its own publication lock. Do not invert
             // that order when recovery applies a snapshot while holding the host state lock.
@@ -1086,8 +1090,8 @@ namespace Pomp.Hosting
                 Task.Run(() => _providerSetup.SessionInfoChanged(modelChanged)).Forget(_logger, "provider session refresh");
             ComputerSessionObserved(updated.SessionId);
             ResourceSessionObserved(updated.SessionId);
-            ConversationObserved(updated.SessionId);
             KnowledgeSessionObserved(updated.SessionId);
+            ConversationObserved(updated.SessionId);
             if (planChanged) NotifyConversationChanged();
             if (!updated.IsStreaming) ScheduleQueueDispatch();
             return true;
@@ -1246,6 +1250,11 @@ namespace Pomp.Hosting
             _interactiveTerminal.Publish();
             _interactiveTerminal.ProbeAsync(_disposeCts.Token).Forget(_logger, "terminal capability");
             DictationSettingsChanged();
+            if (ReferenceEquals(sender, _settings) && (IsAcp || AcpSelected))
+            {
+                if (ComputerOptions.Policy == ComputerUsePolicy.Off && RevokeAcpDesktop()) RefreshAcpBrief();
+                PublishComputerState();
+            }
             ApplyExtendedContextSetting();
             ApplyModelRoleSettings();
             if (ReferenceEquals(sender, _settings)) _providerSetup.NotifySettingsChanged();
@@ -1283,7 +1292,7 @@ namespace Pomp.Hosting
             lock (_stateLock)
             {
                 bridge = _bridgeState;
-                info = _info;
+                info = DisplayInfoLocked(_info);
             }
 
             yield return new UiMessage(UiMessageTypes.HostHello, BuildHelloToSend());
@@ -1442,7 +1451,10 @@ namespace Pomp.Hosting
                 reply = (result, token) => origin.SendFrameAsync(result, token);
             }
 
-            _dispatcher.HandleCallAsync(call, origin, reply).Forget(_logger, "host tool '" + call.ToolName + "'");
+            var handling = call.ToolName == "pomp_acp_worker" && origin != null && AcpWorkersEnabled
+                ? _dispatcher.HandleInternalCallAsync(call, origin, reply!, DispatchAcpWorkerAsync)
+                : _dispatcher.HandleCallAsync(call, origin, reply);
+            handling.Forget(_logger, "host tool '" + call.ToolName + "'");
         }
 
         /// <summary>pomp registers no host URI schemes, so every request is answered with an error (omp never asks in practice).</summary>
@@ -1640,6 +1652,20 @@ namespace Pomp.Hosting
             }
         }
 
+        /// <summary>
+        /// Whether a messenger may answer this dialog (docs/remote-channels.md "질문에 답하기"): a plain select, confirm or input question,
+        /// never one shaped like an approval. An approval select the mapper did not recognise, a computer-use confirmation or any choice
+        /// that reads as a grant stays for a person in VS.
+        /// </summary>
+        internal static bool RemoteAnswerable(ExtensionUiRequestFrame request)
+        {
+            if (request.Method is not (OmpUiMethods.Select or OmpUiMethods.Confirm or OmpUiMethods.Input) || request.PompComputerApproval != null) return false;
+            static bool Approval(string? text) => text != null && text.TrimStart().StartsWith(OmpApprovalPrompt.TitlePrefix.TrimEnd(), StringComparison.OrdinalIgnoreCase);
+            if (Approval(request.Title) || Approval(request.Message)) return false;
+            return request.Options?.Any(option => option == null || option == OmpApprovalPrompt.Deny
+                || option.StartsWith("Approve", StringComparison.OrdinalIgnoreCase) || option.StartsWith("Always ", StringComparison.OrdinalIgnoreCase)) != true;
+        }
+
         /// <summary>A select/confirm/input/editor/form dialog of omp: show it in the UI and forward the answer.</summary>
         private async Task HandleDialogAsync(ExtensionUiRequestFrame request, JObject json, Pomp.Bridge.OmpConnection? origin)
         {
@@ -1684,12 +1710,12 @@ namespace Pomp.Hosting
                 try
                 {
                     if (request.Method == OmpUiMethods.Confirm && request.PompComputerApproval == "foreground"
-                        && _settings.ApprovalMode == OmpApprovalMode.Yolo && HasComputerConsent(origin))
+                        && _settings.ApprovalMode == OmpApprovalMode.Yolo && HasComputerConsent(origin) && !RunAsksEveryApproval())
                     {
                         cts.Token.ThrowIfCancellationRequested();
                         answer = new DialogAnswer { Confirmed = ApprovalBlock(PermissionKind.Other) == null && HasComputerConsent(origin) };
                     }
-                    else answer = await _ui.RequestDialogAsync(payload, cts.Token).ConfigureAwait(false);
+                    else answer = await _ui.RequestDialogAsync(payload, cts.Token, RemoteAnswerable(request)).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -1807,6 +1833,7 @@ namespace Pomp.Hosting
             public string? SubmittedText { get; set; }
             public Dictionary<string, string>? SubmittedSteers { get; set; }
             public bool ScopedAbort { get; set; }
+            public bool Acp { get; set; }
             /// <summary>POMP sent omp an abort while this turn was open (Stop, a message's cancel, a plan's stop).</summary>
             public bool StopRequested { get; set; }
             public readonly Dictionary<string, JObject> BubbleEnds = new Dictionary<string, JObject>(StringComparer.Ordinal);

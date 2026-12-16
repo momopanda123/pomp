@@ -1,9 +1,11 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { roleTitle } from '../../bundledDescriptions';
 import type { ConversationPlan } from '../../conversationProtocol';
 import { newId } from '../../format';
 import { useT } from '../../i18n';
 import type { SendResult } from '../../limits';
 import { onMessage, send } from '../../protocol';
+import { useRoster } from '../../teamsCache';
 import { AgentPlan } from '../AgentPlan';
 
 interface ConversationPlansProps {
@@ -13,6 +15,8 @@ interface ConversationPlansProps {
   locale: string;
   inert?: boolean;
   disabled?: boolean;
+  /** Save as workflow: the selected plan's tasks, named after its conversation. */
+  onSaveWorkflow?: (draft: { name: string; tasks: string[] }) => void;
 }
 
 type PlanAction = 'continue' | 'run' | 'stop';
@@ -25,25 +29,29 @@ export function ConversationPlans(props: ConversationPlansProps) {
   return <WorkspacePlans key={props.root} {...props} />;
 }
 
-function WorkspacePlans({ root, plans, activeSessionId, locale, inert = false, disabled = false }: ConversationPlansProps) {
+function WorkspacePlans({ root, plans, activeSessionId, locale, inert = false, disabled = false, onSaveWorkflow }: ConversationPlansProps) {
   const t = useT();
+  const { role, runnableTeam } = useRoster();
   const fallback = plans.find(plan => plan.sessionId === activeSessionId) ?? plans[0];
   const [selectedId, setSelectedId] = useState<string>();
   const explicit = plans.find(plan => plan.sessionId === selectedId);
   const selected = explicit ?? fallback;
   // Follow the active chat until the user chooses a plan; forget a closed choice instead of reviving it later.
   if (selectedId !== undefined && !explicit) setSelectedId(undefined);
+  const partnerName = (partner: ConversationPlan['partner']) => {
+    if (partner.kind === 'team') return (partner.id && runnableTeam(partner.id)?.title) || partner.id || t('work.plan.partner.team');
+    const id = partner.kind === 'agent' && partner.id ? partner.id : 'pomp';
+    return roleTitle(role(id), t, id === 'pomp' ? 'POMP' : id);
+  };
   const label = (plan: ConversationPlan) => {
-    const partner = plan.partner.kind === 'main' ? t('work.plan.partner.main')
-      : `${t(plan.partner.kind === 'team' ? 'work.plan.partner.team' : 'work.plan.partner.agent')}${plan.partner.id ? `: ${plan.partner.id}` : ''}`;
-    const status = t(!plan.ready ? 'work.plan.offline' : working(plan) ? 'work.plan.running' : 'work.plan.idle');
-    return `${plan.title ? `${plan.title} — ` : ''}${partner} · ${plan.planTaskCount - plan.planOpenCount}/${plan.planTaskCount} · ${status}`;
+    const who = partnerName(plan.partner);
+    return plan.title ? `(${who}) ${plan.title}` : `(${who})`;
   };
   return <div className="ui-gap" data-testid="conversation-plans" inert={inert || undefined}>
     {/* No open conversation: the plan card keeps its header and blank rows, with nothing to act on. */}
     {!selected ? <AgentPlan root={root} session={null} locale={locale} layout="page" busy={false} disabled inert={inert}
       onContinue={() => {}} onRunTask={() => ({ ok: false, reason: 'busy' })} onStop={() => {}} /> :
-      <SelectedPlan key={scopeKey(root, selected.sessionId)} root={root} plan={selected} locale={locale} inert={inert} disabled={disabled}
+      <SelectedPlan key={scopeKey(root, selected.sessionId)} root={root} plan={selected} locale={locale} inert={inert} disabled={disabled} onSaveWorkflow={onSaveWorkflow}
         selector={<div className="ui-field plan-conversation-field">
           <select aria-label={t('work.plan.conversation')} data-testid="plan-conversation" value={selected.sessionId} disabled={inert}
             title={label(selected)} onChange={event => setSelectedId(event.target.value)}>
@@ -53,8 +61,9 @@ function WorkspacePlans({ root, plans, activeSessionId, locale, inert = false, d
 }
 
 /** Unmounting a selection retires its requests before old AgentPlan edit replies can invoke a run callback. */
-function SelectedPlan({ root, plan, locale, inert, disabled, selector }: {
+function SelectedPlan({ root, plan, locale, inert, disabled, selector, onSaveWorkflow }: {
   root: string; plan: ConversationPlan; locale: string; inert: boolean; disabled: boolean; selector: ReactNode;
+  onSaveWorkflow?: (draft: { name: string; tasks: string[] }) => void;
 }) {
   const t = useT();
   const [pending, setPending] = useState<PlanAction | null>(null);
@@ -123,5 +132,6 @@ function SelectedPlan({ root, plan, locale, inert, disabled, selector }: {
       {pending && <div className="ui-note" role="status" data-testid="plan-action-pending">{t('work.plan.actionPending')}</div>}
       {error && <div className="ui-note" role="alert" data-testid="plan-action-error">{error}</div>}
     </>}
-    onContinue={() => { act('continue'); }} onRunTask={(task, marked) => act('run', task, marked)} onStop={() => { act('stop'); }} />;
+    onContinue={() => { act('continue'); }} onRunTask={(task, marked) => act('run', task, marked)} onStop={() => { act('stop'); }}
+    onSaveWorkflow={onSaveWorkflow && (tasks => onSaveWorkflow({ name: plan.title, tasks }))} />;
 }

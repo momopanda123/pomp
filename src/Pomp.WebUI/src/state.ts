@@ -90,6 +90,7 @@ export interface AssistantItem {
   text: string;
   timestamp?: number;
   outputTokens?: number;
+  estimated?: boolean;
   generationDurationMs?: number;
   thinking: string;
   done: boolean;
@@ -288,8 +289,8 @@ export interface AppState {
   pendingNewSession: string | undefined;
   /** A new/open/history/close request can acknowledge before either destination snapshot arrives. */
   switchingFrom?: string;
-  /** Only existing-tab activations can be retargeted. null names Default, not another general chat. */
-  tabActivation?: { requestId: string; from?: string; posted: string | null; desired: string | null; stage: 'pending' | 'completed' | 'failed' | 'next' };
+  /** Only existing-tab activations can be retargeted. */
+  tabActivation?: { requestId: string; from?: string; posted: string; desired: string; stage: 'pending' | 'completed' | 'failed' | 'next' };
   /** Immutable presentation snapshots of open tabs; never restored into the host's live items or action targets. */
   warmTabs?: ReadonlyMap<string, TabTranscript>;
   /** `session/newResult` promised this exact session's replay; its last line is not authoritative until replayEnd. */
@@ -428,8 +429,8 @@ export type Action =
   | { type: 'attachmentRemove'; fullPath: string }
   | { type: 'dialogDraft'; requestId: string; text: string }
   /** session/new (`fresh`), a tab switch or a saved conversation was posted: wait for the host's `session/newResult` before touching the transcript. */
-  | { type: 'newSessionRequested'; requestId: string; fresh?: boolean; activate?: string | null }
-  | { type: 'chooseTab'; requestId: string; target: string | null }
+  | { type: 'newSessionRequested'; requestId: string; fresh?: boolean; activate?: string }
+  | { type: 'chooseTab'; requestId: string; target: string }
   | { type: 'abandonTab'; requestId: string }
   | { type: 'editTabDraft'; sessionId: string; text: string; caret: number; previous?: SelectionRange; richDraft?: ReferenceDraft }
   | { type: 'consumeEditorPrefill'; payload: ComposerPrefill; sent: boolean; target?: SendTarget }
@@ -610,7 +611,7 @@ function draftForTabs(state: AppState): AppState {
   if (!tabs.sessionId) return state;
   const key = tabs.sessionId;
   const next = draftFor(state, key);
-  const open = new Set([tabs.main, key, ...(tabs.tabs ?? []).map(tab => tab.sessionId)]);
+  const open = new Set([key, ...(tabs.tabs ?? []).map(tab => tab.sessionId)]);
   let drafts = next.drafts;
   let prunedTabs: Map<string, TabTranscript> | undefined;
   for (const key of Object.keys(drafts)) if (!open.has(key)) {
@@ -622,13 +623,6 @@ function draftForTabs(state: AppState): AppState {
   return drafts === next.drafts && !prunedTabs ? next : { ...next, drafts, warmTabs: prunedTabs ?? next.warmTabs };
 }
 
-/** Undefined while the tabs and session snapshots describe different conversations. A general sibling is not Default. */
-export function defaultTabShown(state: AppState): boolean | undefined {
-  const { tabs, session } = state;
-  if (!tabs) return true;
-  if (session && (tabs.sessionId !== session.sessionId || (session.workingDirectory && !sameRoot(tabs.root, session.workingDirectory)))) return undefined;
-  return tabs.partner.kind === 'main' && (tabs.main ? tabs.main === tabs.sessionId : !tabs.tabs.some(tab => tab.sessionId === tabs.sessionId));
-}
 
 /** A result can precede the tabs and session snapshots (in either order). Do not enable actions on the departed
  * conversation or post the next activation based on its old roster. A restored tab may have a new session id. */
@@ -639,14 +633,11 @@ function settleTabActivation(state: AppState): AppState {
   const id = state.session?.sessionId;
   if (move.stage === 'completed') {
     if (!id || id === move.from || !tabs || tabs.sessionId !== id || !sameRoot(tabs.root, state.session?.workingDirectory)) return state;
-    if (state.warmReplaySessionId ? id !== state.warmReplaySessionId : move.posted === null
-      ? defaultTabShown(state) !== true : id !== move.posted && tabs.tabs.some(row => row.sessionId === move.posted)) return state;
+    if (state.warmReplaySessionId ? id !== state.warmReplaySessionId : id !== move.posted && tabs.tabs.some(row => row.sessionId === move.posted)) return state;
   }
   if (state.session?.recoveryStatus === 'restoring') return state;
   const target = move.desired;
-  if (target !== move.posted && tabs && (target === null
-    ? defaultTabShown(state) === false
-    : target !== id && tabs.tabs.some(tab => tab.sessionId === target))) {
+  if (target !== move.posted && tabs && target !== id && tabs.tabs.some(tab => tab.sessionId === target)) {
     return move.stage === 'next' ? state : { ...state, tabActivation: { ...move, stage: 'next' } };
   }
   return { ...state, tabActivation: undefined };
@@ -654,7 +645,7 @@ function settleTabActivation(state: AppState): AppState {
 
 /** A tab in transit has its own editable preview; never apply an insertion to the intermediate session behind it. */
 function shownDraftId(state: AppState): string {
-  return (state.tabActivation ? state.tabActivation.desired ?? state.tabs?.main : state.warmReplaySessionId) ?? state.composerTab;
+  return (state.tabActivation ? state.tabActivation.desired : state.warmReplaySessionId) ?? state.composerTab;
 }
 
 function updateTabDraft(state: AppState, id: string, edit: (draft: ComposerState) => ComposerState, allowHidden = false): AppState {
@@ -777,7 +768,7 @@ function narrateAssistant(state: AppState, { messageId, text }: HostToUi['chat/a
 }
 
 function endAssistant(state: AppState, payload: HostToUi['chat/assistantEnd']): AppState {
-  const { messageId, stopReason, errorMessage, outputTokens, generationDurationMs } = payload;
+  const { messageId, stopReason, errorMessage, outputTokens, generationDurationMs, estimated } = payload;
   if (!messageId) return state;
   const index = findOpenAssistant(state.items, messageId);
   if (index < 0) {
@@ -789,20 +780,21 @@ function endAssistant(state: AppState, payload: HostToUi['chat/assistantEnd']): 
       const patched: AssistantItem = {
         ...prev,
         outputTokens: outputTokens ?? prev.outputTokens,
+        estimated: outputTokens === undefined ? prev.estimated : estimated,
         generationDurationMs: generationDurationMs ?? prev.generationDurationMs,
         stopReason: stopReason ?? prev.stopReason,
         errorMessage: prev.errorMessage ?? errorMessage,
       };
       return { ...state, items: replaceAt(state.items, last, patched) };
     }
-    return errorMessage ? withItem(state, key => ({ ...newAssistant(key, messageId, state.activePromptId), done: true, stopReason, errorMessage, outputTokens, generationDurationMs })) : state;
+    return errorMessage ? withItem(state, key => ({ ...newAssistant(key, messageId, state.activePromptId), done: true, stopReason, errorMessage, outputTokens, generationDurationMs, estimated })) : state;
   }
   const item = state.items[index] as AssistantItem;
   // A message that only carried tool calls has nothing to show: drop the empty shell.
   if (!item.text && !item.thinking && !errorMessage) {
     return { ...state, items: state.items.filter((_, i) => i !== index) };
   }
-  return { ...state, items: replaceAt(state.items, index, { ...item, done: true, stopReason, errorMessage, outputTokens, generationDurationMs }) };
+  return { ...state, items: replaceAt(state.items, index, { ...item, done: true, stopReason, errorMessage, outputTokens, generationDurationMs, estimated }) };
 }
 
 /** A draft belongs exclusively to one contiguous run. Release it before any other event can snapshot the transcript. */
@@ -867,7 +859,14 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
     }
     case 'chat/queueState': return { ...state, queue: msg.payload };
     case 'agents/historyState': return { ...state, agentHistory: msg.payload };
-    case 'conversation/tabReply':
+    case 'conversation/tabReply': {
+      const conversationReplies = [...state.conversationReplies.filter(reply => reply.requestId !== msg.payload.requestId), msg.payload].slice(-40);
+      if (!state.tabActivation && msg.payload.requestId && msg.payload.requestId === state.pendingNewSession) {
+        const cleared = { ...state, conversationReplies, pendingNewSession: undefined, switchingFrom: undefined, editorPrefills: [], newConversationRequest: undefined };
+        return msg.payload.ok ? cleared : withItem(cleared, key => ({ kind: 'notice', key, level: 'error', message: msg.payload.error || makeTranslate(state.locale)('conversation.failed') }));
+      }
+      return { ...state, conversationReplies };
+    }
     case 'chat/queueReply':
     case 'agents/historyReply': return { ...state, conversationReplies: [...state.conversationReplies.filter(reply => reply.requestId !== msg.payload.requestId), msg.payload].slice(-40) };
     case 'chat/queued': {
@@ -881,6 +880,8 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
     case 'tools/state': case 'tools/reply': case 'skills/state': case 'skills/reply': case 'mcp/state': case 'mcp/reply': case 'catalog/state': case 'catalog/reply': case 'rules/state': case 'rules/reply':
     case 'hooks/state': case 'hooks/reply':
       return state; // ToolsTab owns these correlated snapshots.
+    case 'remote/state':
+      return state; // useRemoteChannels (App) owns the messenger state and its command answers.
     case 'commands/state':
       return { ...state, commands: msg.payload };
     case 'workspace/agentPlanResult':
@@ -914,7 +915,7 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
       if (!payload) return state;
       const confirmed = editorSession(state);
       if (source && confirmed && source !== confirmed) return state;
-      const intended = state.tabActivation ? state.tabActivation.desired ?? state.tabs?.main : state.warmReplaySessionId;
+      const intended = state.tabActivation ? state.tabActivation.desired : state.warmReplaySessionId;
       const sessionId = source ?? intended ?? confirmed;
       return { ...state, editorPrefills: [...state.editorPrefills, { ...payload, sessionId }] };
     }

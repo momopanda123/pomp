@@ -4,7 +4,7 @@ import { useT, type Translate } from '../i18n';
 import { onMessage, type AdvisorDocument, type AdvisorEntry, type AdvisorNote, type AdvisorScope, type AdvisorsReplyPayload, type AdvisorsStatePayload } from '../protocol';
 import { formatCount } from '../format';
 import { SeverityBadge } from './AdvisorNotes';
-import { filterModels, groupModels, localizedProviderName, modelKey, providerName, thinkingLabel, type SetupReply, type SetupState } from '../setup';
+import { ompModels, filterModels, groupModels, localizedProviderName, modelKey, providerName, thinkingLabel, type SetupReply, type SetupState } from '../setup';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
 import { PickerPopover } from './ModelPickers';
@@ -386,7 +386,7 @@ function AdvisorModelPicker({ setup, value, onChange, disabled, labelledBy }: { 
   }, [open]);
   const items = useMemo(() => {
     const label = (provider: string) => { const name = providerName(setup?.providers, provider); return localizedProviderName(name === provider ? t('setup.key.provider') : name, t); };
-    return [{ id: '', label: t('advisors.default'), current: !value, testId: 'advisor-model-default' }, ...groupModels(filterModels(setup?.models ?? [], query, label), label).flatMap(group => group.models.map(model => ({ id: modelKey(model), label: model.name || model.id, title: `${model.provider}/${model.id}`, current: `${model.provider}/${model.id}`.toLowerCase() === value.toLowerCase(), group: group.label, groupKey: group.provider })))];
+    return [{ id: '', label: t('advisors.default'), current: !value, testId: 'advisor-model-default' }, ...groupModels(filterModels(ompModels(setup?.models) ?? [], query, label), label).flatMap(group => group.models.map(model => ({ id: modelKey(model), label: model.name || model.id, title: `${model.provider}/${model.id}`, current: `${model.provider}/${model.id}`.toLowerCase() === value.toLowerCase(), group: group.label, groupKey: group.provider })))];
   }, [setup, query, value, t]);
   return <div ref={root} className="advisor-model-picker" onKeyDown={event => { if (event.key === 'Escape' && open && !event.defaultPrevented && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); event.stopPropagation(); setOpen(false); button.current?.focus(); } }}>
     <button ref={button} type="button" className="btn subtle" data-testid="advisor-model-picker" disabled={disabled} aria-labelledby={labelledBy} aria-haspopup="listbox" aria-expanded={open} title={plainControls(value)} onClick={() => { setQuery(''); setOpen(previous => !previous); }}><span>{revealControls(modelLabel(value, setup, t))}</span><Icon name="chevronDown" size={11} /></button>

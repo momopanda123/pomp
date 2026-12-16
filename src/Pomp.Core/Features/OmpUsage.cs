@@ -15,7 +15,7 @@ using Pomp.Internal;
 namespace Pomp.Features
 {
     /// <summary>
-    /// Runs <c>omp usage --json</c> hidden (no window, redirected output, never an interactive prompt): the process is started through
+    /// Runs a usage CLI hidden (no window, redirected output, never an interactive prompt): the process is started through
     /// the session's launcher, so a test can substitute it. The output is bounded in time and size; a process that exceeds either is
     /// ended. Failures are reported with fixed, credential-free texts; provider stderr is drained but never logged.
     /// </summary>
@@ -31,7 +31,7 @@ namespace Pomp.Features
             try { process = launcher.Start(launch); }
             catch (Exception ex) when (!(ex is OperationCanceledException))
             {
-                logger.Warn("omp usage could not be started: " + ex.GetType().Name);
+                logger.Warn("Usage CLI could not be started: " + ex.GetType().Name);
                 throw new ProviderSetupException(SetupText.Get("사용량을 확인하지 못했습니다.", "Usage could not be checked."));
             }
 
@@ -74,7 +74,7 @@ namespace Pomp.Features
                     var code = process.ExitCode;
                     if (code.HasValue && code.Value != 0)
                     {
-                        logger.Debug("omp usage exited with code " + code.Value.ToString(CultureInfo.InvariantCulture));
+                        logger.Debug("Usage CLI exited with code " + code.Value.ToString(CultureInfo.InvariantCulture));
                         throw new ProviderSetupException(SetupText.Get(
                             "사용량 조회가 코드 " + code.Value.ToString(CultureInfo.InvariantCulture) + "(으)로 끝났습니다.",
                             "The usage lookup exited with code " + code.Value.ToString(CultureInfo.InvariantCulture) + "."));
@@ -89,7 +89,7 @@ namespace Pomp.Features
         private static void Kill(IOmpProcess process, IPompLogger logger)
         {
             try { process.Kill(); }
-            catch (Exception ex) { logger.Debug("Killing omp usage failed: " + ex.GetType().Name); }
+            catch (Exception ex) { logger.Debug("Killing usage CLI failed: " + ex.GetType().Name); }
         }
 
         /// <summary>Reads to the end of the stream keeping at most <paramref name="max"/> bytes; <paramref name="onOverflow"/> (when given) stops the read instead of discarding. Shared with <see cref="OmpLogoutRunner"/>.</summary>
@@ -153,7 +153,7 @@ namespace Pomp.Features
             void WithoutQuota(JObject account)
             {
                 var id = account.GetString("provider");
-                if (id == null || !SetupSanitize.IsProviderId(id) || size + id.Length + 3 > MaxResultChars) return;
+                if (id == null || !SetupSanitize.IsProviderId(id) || AcpCatalog.IsReserved(id) || size + id.Length + 3 > MaxResultChars) return;
                 if (seen.Count < 128 && seen.Add(id))
                 {
                     unreported.Add(id);
@@ -191,6 +191,46 @@ namespace Pomp.Features
             return usage;
         }
 
+        // agy emits a command envelope. The outer "usage" counts tokens for that command, not subscription quota.
+        // One pool is shared across all models in a group; never multiply it by the number of model variants.
+        internal static JObject? ParseAcpReport(string text, DateTimeOffset now)
+        {
+            var root = ReadRoot(text);
+            var command = root.GetObject("command");
+            if (root.GetString("status") != "SUCCESS" || command.GetString("name") != "usage" ||
+                command.GetObject("data").GetArray("groups") is not JArray groups) return null;
+
+            var limits = new JArray();
+            foreach (var group in groups.OfType<JObject>())
+            {
+                if (group["buckets"] is not JArray buckets) continue;
+                var name = SetupSanitize.Line(group.GetString("name"), 80);
+                foreach (var bucket in buckets.OfType<JObject>())
+                {
+                    var window = SetupSanitize.Line(bucket.GetString("window"), 32);
+                    var remaining = Finite(bucket, "remaining_fraction");
+                    if (window == null || remaining == null || remaining < 0 || remaining > 1) continue;
+                    var id = bucket.GetString("id");
+                    var tier = id?.StartsWith("gemini-", StringComparison.Ordinal) == true ? "acp-gemini"
+                        : id?.StartsWith("3p-", StringComparison.Ordinal) == true ? "acp-3p" : null;
+                    var limit = new JObject
+                    {
+                        ["label"] = tier != null ? window : name ?? window, ["window"] = window,
+                        ["usedFraction"] = 1 - remaining.Value, ["status"] = "unknown",
+                    };
+                    if (tier != null) limit["tier"] = tier;
+                    if (Time(bucket["reset_time"]) is string reset) limit["resetsAt"] = reset;
+                    limits.Add(limit);
+                    if (limits.Count == MaxLimits) break;
+                }
+                if (limits.Count == MaxLimits) break;
+            }
+            return limits.Count == 0 ? null : new JObject
+            {
+                ["provider"] = AcpCatalog.Provider, ["fetchedAt"] = Iso(now), ["limits"] = limits,
+            };
+        }
+
         /// <summary>The previous usage (or an empty one) carrying the reason the latest run failed.</summary>
         public static JObject WithError(JObject? previous, string error, DateTimeOffset now)
         {
@@ -220,7 +260,7 @@ namespace Pomp.Features
         private static JObject? ParseReport(JObject report, JArray nativeLimits)
         {
             var provider = SetupSanitize.Line(report.GetString("provider"), MaxText);
-            if (provider == null) return null;
+            if (provider == null || AcpCatalog.IsReserved(provider)) return null;
             var limits = new JArray();
             foreach (var item in nativeLimits.OfType<JObject>())
             {

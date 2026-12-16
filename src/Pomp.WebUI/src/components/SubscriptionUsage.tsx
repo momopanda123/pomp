@@ -1,8 +1,9 @@
+import { Fragment } from 'react';
 import { useRemainingQuota } from '../hooks';
 import { useT } from '../i18n';
 import type { UsageLimit, UsageReport } from '../protocol';
-import { providerLabel, providerName, type SetupState } from '../setup';
-import { limitName, limitStatus, limitWindowText, planLabel, quotaGauge, usageSlots } from '../usage';
+import { ACP_PROVIDER, providerLabel, providerName, type SetupState } from '../setup';
+import { acpPool, limitName, limitStatus, limitWindowText, planLabel, quotaGauge, usageSlots } from '../usage';
 import { revealControls } from './RevealControls';
 import { UsageRow } from './UsageRow';
 
@@ -11,6 +12,25 @@ export function SubscriptionUsage({ report, modelId, now, locale }: { report: Us
   const t = useT();
   const slots = usageSlots(report.limits, modelId);
   const view = { now, locale, observedAt: report.fetchedAt };
+  if (report.provider === ACP_PROVIDER && slots.models.length) {
+    const pools = new Map<string, typeof slots.models>();
+    for (const item of slots.models) {
+      const pool = acpPool(item.limit.tier) ?? t('usage.slot.models');
+      const group = pools.get(pool);
+      if (group) group.push(item);
+      else pools.set(pool, [item]);
+    }
+    return <div className="subscription-usage" data-testid="subscription-usage">
+      {[...pools].map(([pool, group]) => {
+        const first = group[0]!;
+        return <Fragment key={pool}>
+          <div className="usage-slot-head">{pool}{first.current && <span className="usage-badge">{t('usage.slot.current')}</span>}</div>
+          {group.map(({ limit }, i) => <UsageRow key={i} limit={limit} {...view} grouped />)}
+        </Fragment>;
+      })}
+      {[slots.session, slots.weekly, ...slots.others].map((limit, i) => limit && <UsageRow key={i} limit={limit} {...view} />)}
+    </div>;
+  }
   return (
     <div className="subscription-usage" data-testid="subscription-usage">
       {slots.session && <UsageRow limit={slots.session} {...view} />}
@@ -48,7 +68,8 @@ export function LimitSummary({ limit, now, locale, observedAt, testId }: { limit
 export function UsageOverview({ setup, provider, modelId, now, locale }: { setup: SetupState | null; provider: string | undefined; modelId: string | undefined; now: number; locale: string }) {
   const t = useT();
   const reports = setup?.usage?.reports ?? [];
-  if (reports.length === 0) return null;
+  const missingAcp = setup?.usage?.unreportedProviders?.includes(ACP_PROVIDER);
+  if (reports.length === 0 && !missingAcp) return null;
   return (
     <ul className="usage-overview">
       {reports.map((report, index) => {
@@ -63,6 +84,10 @@ export function UsageOverview({ setup, provider, modelId, now, locale }: { setup
           </li>
         );
       })}
+      {missingAcp && <li className="usage-overview-item" data-testid="usage-overview-item">
+        <span className="acct-name">{providerLabel(ACP_PROVIDER, providerName(setup?.providers, ACP_PROVIDER))}</span>
+        <span className="hint">{t('meter.quotaAcpFailed')}</span>
+      </li>}
     </ul>
   );
 }

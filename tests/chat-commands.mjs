@@ -263,10 +263,16 @@ try {
       const message = (await frames('chat/send')).at(-1); assert.equal(message[name], target); assert.equal(message.text, `Relay to ${target}`); assert.equal(message.sessionId, original);
       await shown(id('relay-result'), ''); assert.equal(await page.$eval('.partner-tab.active', el => el.dataset.sessionId), original);
       await command(`/${name} ${target}`, true); await visible(`${id(`partner-tab-${name}:${target}`)}.active`);
-      await warning('/goal Not in this tab', 'goal');
+      if (name === 'team') await warning('/goal Not in this tab', 'goal');
+      else {
+        await command('/goal Review this change', true);
+        await visible(id('goal-text'));
+        assert.equal(await page.$eval(id('goal-text'), el => el.value), 'Review this change');
+        await click(id('goal-cancel'));
+      }
       await command(`/${name} ${target} Local reply`, true); const own = (await frames('chat/send')).at(-1);
       assert.equal(own[name], undefined); assert.equal(own.text, 'Local reply'); assert.notEqual(own.sessionId, original);
-      await click(`${id('partner-tab-main')} [role="tab"]`); await visible(`${id('partner-tab-main')}.active`);
+      await click(`${id('partner-tab-agent:pomp')} [role="tab"]`); await visible(`${id('partner-tab-agent:pomp')}.active`);
     }
     await command('/steer Begin running', true); assert.equal((await frames('chat/send')).at(-1).text, 'Begin running');
     await visible(id('stop')); await command('/stear Change direction', true);

@@ -17,6 +17,7 @@ namespace Pomp.Features
         private static readonly TimeSpan MaxLogoutTime = TimeSpan.FromSeconds(20);
 
         private readonly Func<OmpLaunchOptions, CancellationToken, Task> _runLogout;
+        private readonly Func<OmpLaunchOptions, CancellationToken, Task> _runAcpLogout;
         private readonly TimeSpan _logoutTimeout;
 
         /// <summary>
@@ -28,6 +29,49 @@ namespace Pomp.Features
         /// <returns>Whether the engine, which is not running, should be started now.</returns>
         private async Task<bool> LogoutAsync(JObject request)
         {
+            var rawProvider = Text(request, "provider");
+            if (rawProvider == AcpCatalog.Provider)
+            {
+                lock (_lock)
+                {
+                    if (_disposed) throw new OperationCanceledException();
+                    if (_login != null || _run != null)
+                        throw new ProviderSetupException(SetupText.Get("로그인이 진행 중이어서 로그아웃할 수 없습니다.", "A provider login is running, so signing out is not possible."));
+                }
+
+                var executable = FindAcpExecutable?.Invoke();
+                if (!string.IsNullOrWhiteSpace(executable))
+                {
+                    var acpLaunch = new OmpLaunchOptions
+                    {
+                        ExecutablePath = executable!, WorkingDirectory = AuxiliaryWorkspace(), Arguments = { "logout" },
+                    };
+                    try { await _runAcpLogout(acpLaunch, _token).ConfigureAwait(false); }
+                    catch (ProviderSetupException)
+                    {
+                        _logger.Warn("Signing out of " + AcpCatalog.Provider + " failed.");
+                        throw;
+                    }
+                }
+
+                _logger.Info("Signed out of " + AcpCatalog.Provider + ".");
+                DisconnectAcp?.Invoke();
+                _acpCatalog.Forget();
+                lock (_lock)
+                {
+                    _acpReport = null;
+                    _acpChecked = false;
+                    ++_acpEpoch;
+                    if (_usage?["reports"] is JArray reports)
+                    {
+                        foreach (var report in reports.OfType<JObject>().Where(item => item.GetString("provider") == AcpCatalog.Provider).ToList()) report.Remove();
+                        (_usage["unreportedProviders"] as JArray)?.Remove(AcpCatalog.Provider);
+                        (_usage["reauthProviders"] as JArray)?.Remove(AcpCatalog.Provider);
+                    }
+                }
+                return false;
+            }
+
             var provider = ReadLoginProvider(request, required: true);
             lock (_lock)
             {

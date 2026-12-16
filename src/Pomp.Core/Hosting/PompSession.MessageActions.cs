@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
+using Pomp.AgentClients;
 using Pomp.Bridge;
 using Pomp.Diagnostics;
 using Pomp.Internal;
@@ -26,6 +27,7 @@ namespace Pomp.Hosting
         {
             if (ReferenceEquals(connection, _bubbleConnection) && session == _bubbleSession) return;
             _bubbleConnection = connection; _bubbleSession = session; _bubbleCursor = null; _bubbleEntries.Clear();
+            ClearAcpActionsLocked();
             ClearRestoredHistoryLocked();
         }
 
@@ -210,15 +212,16 @@ namespace Pomp.Hosting
                 UiDelivery.State);
             try
             {
-                OmpConnection connection; CancellationToken epoch; string root;
+                OmpConnection? connection; AcpClient? client; CancellationToken epoch; string root; string? model;
                 lock (_stateLock)
                 {
-                    if (session == null || session != _info.SessionId || _epochConnection == null || _epochConnection.IsClosed ||
+                    if (session == null || session != _info.SessionId || (IsAcp ? _acpClient == null : _epochConnection?.IsClosed != false) ||
                         _sessionSwitchUncertain || _recoveryStatus != "ready" || WorkspaceSwitchBlock() != null) throw StaleBubble();
-                    connection = _epochConnection; epoch = _epoch.Token; root = _workingDirectory;
+                    connection = _epochConnection; client = _acpClient; epoch = _epoch.Token; root = _workingDirectory;
+                    model = client?.Model.Id;
                 }
                 bool CurrentLocked() => !epoch.IsCancellationRequested && ReferenceEquals(connection, _epochConnection) && session == _info.SessionId && root == _workingDirectory
-                    && !_sessionSwitchUncertain && WorkspaceSwitchBlock() == null && _bridge.State == BridgeState.Running;
+                    && ReferenceEquals(client, _acpClient) && model == client?.Model.Id && !_sessionSwitchUncertain && WorkspaceSwitchBlock() == null && ChatBridgeState == BridgeState.Running;
                 if (action == "continue")
                 {
                     long generation;
@@ -228,7 +231,7 @@ namespace Pomp.Hosting
                         try
                         {
                             lock (_stateLock)
-                                if (!CurrentLocked() || _pendingSessionChange != null || generation != _chatStopGeneration) throw StaleBubble();
+                                if (!CurrentLocked() || _pendingSessionChange != null || generation != _chatStopGeneration || IsAcp || AcpSelected) throw StaleBubble();
                             if (string.IsNullOrEmpty(prompt) || !_ui.TryGetStoppedReply(prompt, out var excerpt)) throw StaleBubble();
                             // Append to the current branch, never fork/retry or unpause other queued work.
                             var text = PompLanguage.Pick("중단한 작업을 이어서 진행해 주세요. 이미 끝낸 단계는 반복하지 말고 마지막 도구 결과와 현재 변경 사항을 확인한 뒤 미완료 단계부터 진행해 주세요.",
@@ -246,7 +249,8 @@ namespace Pomp.Hosting
                 if (action == "cancel")
                 {
                     bool CurrentTurnLocked() => CurrentLocked() && prompt != null && _turns.TryGetValue(prompt, out var turn) &&
-                        (role == "user" ? bubble == prompt || (turn.SubmittedSteers?.ContainsKey(bubble!) == true && _steersSent.Contains(bubble!)) : turn.BenchmarkMessageIds.Contains(bubble!));
+                        (turn.Acp ? _acpRecording?.Messages.Any(m => m.Role == role && m.BubbleId == bubble) == true :
+                        role == "user" ? bubble == prompt || (turn.SubmittedSteers?.ContainsKey(bubble!) == true && _steersSent.Contains(bubble!)) : turn.BenchmarkMessageIds.Contains(bubble!));
                     bool ClaimAbortLocked()
                     {
                         if (!CurrentTurnLocked() || _turns[prompt!].ScopedAbort) return false;
@@ -271,13 +275,26 @@ namespace Pomp.Hosting
                 }
                 var entry = args.GetString("entryId");
                 if ((action != "rewind" && action != "retry" && action != "fork") || entry == null) throw StaleBubble();
+                CheckMessageActionIdle(CurrentLocked);
                 _commands.Enqueue(async () =>
                 {
                     try
                     {
+                        AcpBubble? acp;
+                        bool useAcp;
                         lock (_stateLock)
-                            if (!CurrentLocked() || !ReferenceEquals(_bubbleConnection, connection) || _bubbleSession != session || !_bubbleEntries.TryGetValue((role!, bubble!), out var bound) || bound != entry) throw StaleBubble();
-                        var rewindText = await ChangeAtMessageAsync(connection, session!, role!, entry, action!, root, epoch, CurrentLocked).ConfigureAwait(false);
+                        {
+                            if (!CurrentLocked() || (!IsAcp && (!ReferenceEquals(_bubbleConnection, connection) || _bubbleSession != session))) throw StaleBubble();
+                            if (_acpTargets.TryGetValue((role!, bubble!), out acp))
+                            {
+                                if (acp.EntryId != entry) throw StaleBubble();
+                            }
+                            else if (IsAcp || !_bubbleEntries.TryGetValue((role!, bubble!), out var bound) || bound != entry) throw StaleBubble();
+                            useAcp = acp != null || AcpSelected;
+                        }
+                        var rewindText = useAcp
+                            ? await ChangeAcpBranchAsync(connection, session!, role!, entry, action!, root, epoch, CurrentLocked, acp).ConfigureAwait(false)
+                            : await ChangeAtMessageAsync(connection!, session!, role!, entry, action!, root, epoch, CurrentLocked).ConfigureAwait(false);
                         Reply(null, rewindText);
                     }
                     catch (Exception ex) { Reply(ex.Message); }
@@ -292,27 +309,45 @@ namespace Pomp.Hosting
             public JArray? Images;
             public List<ChatAttachment>? RequestFiles;
             public ChatEditorContext? EditorContext;
+            public AcpClient? Acp;
         }
 
-        private async Task<string?> ChangeAtMessageAsync(OmpConnection connection, string source, string role, string entry, string action, string root, CancellationToken epoch, Func<bool> currentLocked)
+        private void CheckMessageActionIdle(Func<bool> currentLocked)
         {
-            void CheckIdle()
-            {
-                lock (_stateLock) if (!currentLocked() || _pendingSessionChange != null || _chatQueue.Count != 0) throw StaleBubble();
-                if (SessionChangeBusy()) throw new InvalidOperationException(PompLanguage.Pick("현재 대화의 작업이 끝난 뒤에 다시 시도해 주세요.", "Wait until the conversation and background work are idle."));
-            }
-            CheckIdle();
+            lock (_stateLock) if (!currentLocked() || _pendingSessionChange != null || _chatQueue.Count != 0 || _bubbleTransition || _modeRequestPending) throw StaleBubble();
+            if (SessionChangeBusy()) throw new InvalidOperationException(PompLanguage.Pick("현재 대화의 작업이 끝난 뒤에 다시 시도해 주세요.", "Wait until the conversation and background work are idle."));
+        }
+
+        private async Task<string?> ChangeAtMessageAsync(OmpConnection connection, string source, string role, string entry, string action, string root, CancellationToken epoch, Func<bool> currentLocked, AcpBubble? acp = null)
+        {
+            CheckMessageActionIdle(currentLocked);
+            var keepAcp = acp != null || AcpSelected;
+            await FlushRelayRecordsAsync(connection, epoch).ConfigureAwait(false);
+            lock (_stateLock)
+                if (_relayRecords.Any(record => record.Session == source && record.Details.GetString("kind") == "acp"))
+                    throw new InvalidOperationException(PompLanguage.Pick("Antigravity 메시지를 대화 기록에 저장한 뒤 다시 시도하세요.", "Wait for the Antigravity messages to be saved before branching."));
             var branch = await ReadMessageBranchAsync(connection, epoch).ConfigureAwait(false);
-            if (!branch.Entries.TryGetValue(entry, out var clicked) || clicked.GetString("type") != "message" || clicked["message"].GetString("role") != role) throw StaleBubble();
-            var isRewind = action == "rewind";
             var isRetry = action == "retry";
-            var isBranch = isRewind || isRetry;
-            var target = clicked;
+            var isBranch = action != "fork";
+            JObject target, command;
+            JObject? partialRecord = null;
             StoredPrompt? replay = null;
             string? rewindText = null;
-            if (isBranch)
+            if (acp != null)
             {
-                target = branch.RequestFor(entry) ?? (role == "user" ? clicked : null) ?? throw StaleBubble();
+                // An omp relay entry is an entire exchange. Cut at the preceding transcript row when
+                // keeping less than that exchange, then append just the retained part to the NEW file.
+                (target, command, isBranch, partialRecord) = AcpJournalCut(branch, acp, action);
+                if (partialRecord != null) await RequireEngineCommandsAsync(connection, epoch, RelayCommand).ConfigureAwait(false);
+            }
+            else
+            {
+                if (!branch.Entries.TryGetValue(entry, out var clicked) || clicked.GetString("type") != "message" || clicked["message"].GetString("role") != role) throw StaleBubble();
+                target = isBranch ? branch.RequestFor(entry) ?? (role == "user" ? clicked : null) ?? throw StaleBubble() : clicked;
+                command = new JObject { ["type"] = isBranch ? "branch" : "fork", ["entryId"] = target.GetString("id") };
+            }
+            if (acp == null && isBranch)
+            {
                 if (isRetry)
                 {
                     if (!ChatMessageBranch.CanRetry(target)) throw new InvalidOperationException(PompLanguage.Pick("이 요청을 원래 형식 그대로 다시 보낼 수 없어요.", "This request cannot be safely resubmitted in its original form."));
@@ -333,7 +368,7 @@ namespace Pomp.Hosting
             var before = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), epoch).ConfigureAwait(false);
             var file = before.Data.GetString("sessionFile");
             if (!before.Success || before.Data.GetString("sessionId") != source || before.Data.GetBool("isSettled") != true || string.IsNullOrEmpty(file)) throw StaleBubble();
-            CheckIdle();
+            CheckMessageActionIdle(currentLocked);
             ConversationPartnerPayload partner;
             lock (_stateLock)
             {
@@ -344,7 +379,7 @@ namespace Pomp.Hosting
             try
             {
                 _goalRunner?.Stop(PompLanguage.Pick("대화 분기로 목표 실행을 중지했어요.", "Goal execution stopped for conversation branching."));
-                var result = await connection.SendCommandAsync(new JObject { ["type"] = isBranch ? "branch" : "fork", ["entryId"] = target.GetString("id") }, TimeSpan.FromSeconds(60), epoch).ConfigureAwait(false);
+                var result = await connection.SendCommandAsync(command, TimeSpan.FromSeconds(60), epoch).ConfigureAwait(false);
                 epoch.ThrowIfCancellationRequested();
                 if (!result.Success || result.Data.GetBool("cancelled") == true)
                 {
@@ -364,8 +399,15 @@ namespace Pomp.Hosting
                 confirmed = true;
                 _gate.ResetSession(); ClearRestoredHistory(); _ui.ClearTranscript(); _ui.Post(UiMessageTypes.SessionNewResult, new SessionNewResultPayload { Status = "completed" });
                 var loaded = await ReadMessageBranchAsync(connection, epoch).ConfigureAwait(false);
-                await RestoreTranscriptAsync(connection, epoch, loaded).ConfigureAwait(false);
                 if (!loaded.HasCut(branch, target, includeTarget: !isBranch)) throw new InvalidOperationException(PompLanguage.Pick("선택한 메시지의 분기 지점을 확인하지 못했어요.", "The selected branch point could not be confirmed."));
+                if (partialRecord != null)
+                {
+                    var record = new RelayRecord { Session = next!, Details = partialRecord };
+                    if (await SendRelayRecordAsync(connection, next!, record, epoch).ConfigureAwait(false) != "ok") throw StaleBubble();
+                    loaded = await ReadMessageBranchAsync(connection, epoch).ConfigureAwait(false);
+                    if (!loaded.HasCut(branch, target, includeTarget: false, appended: partialRecord)) throw StaleBubble();
+                }
+                await RestoreTranscriptAsync(connection, epoch, loaded, keepAcp).ConfigureAwait(false);
                 if (partner.Kind != "main") await ApplyConversationPartnerAsync(next!, assigned: true, requireSuccess: true).ConfigureAwait(false);
                 if (replay != null)
                 {

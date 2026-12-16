@@ -8,7 +8,7 @@ using YamlDotNet.Core;
 
 namespace Pomp.Features
 {
-    /// <summary>The two native array settings the overlay must preserve. Read them as YAML data, including flow mappings, indentless sequences and aliases.</summary>
+    /// <summary>The native array settings the overlay must preserve. Read them as YAML data, including flow mappings, indentless sequences and aliases.</summary>
     internal static class OmpConfigLayers
     {
         internal const int MaxBytes = 1024 * 1024;
@@ -24,6 +24,7 @@ namespace Pomp.Features
         internal sealed class LayerValues
         {
             internal readonly List<string> DisabledExtensions = new List<string>();
+            internal readonly List<string> DisabledProviders = new List<string>();
             internal readonly List<string> CustomDirectories = new List<string>();
         }
 
@@ -36,6 +37,7 @@ namespace Pomp.Features
                 var doc = ResourceYaml.Mapping(ToolResourceFiles.Text(ToolResourceFiles.Read(path, MaxBytes)));
                 var values = new LayerValues();
                 if (doc.TryGetValue("disabledExtensions", out var disabled)) ReadStrings(disabled, values.DisabledExtensions);
+                if (doc.TryGetValue("disabledProviders", out var providers)) ReadStrings(providers, values.DisabledProviders);
                 if (doc.TryGetValue("skills", out var skills) && skills is Dictionary<string, object?> settings && settings.TryGetValue("customDirectories", out var dirs)) ReadStrings(dirs, values.CustomDirectories);
                 return values;
             }

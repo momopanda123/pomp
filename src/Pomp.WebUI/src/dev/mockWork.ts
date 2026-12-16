@@ -50,7 +50,7 @@ export function createMockWork(post: Post, root: string, session: () => string, 
     { id: 'p4', source: 'agent', severity: 'warning', code: 'review', message: ko ? '회원 할인이 대량 할인 전에 적용됩니다. 대량 할인 기준(수량 10개 이상)은 할인 전 금액으로 판단해야 하는데, 지금은 회원 할인을 먼저 빼고 남은 금액으로 판단해서 경계 근처 주문이 대량 할인을 받지 못합니다.' : 'The member discount is applied before the bulk discount. The bulk threshold (10 or more) must be judged on the amount before discounts; now the member discount is taken first, so orders near the threshold miss the bulk discount.', path: `${root}\\Services\\OrderService.cs`, line: 40,
       evidence: 'var total = order.Subtotal;\nif (order.Customer.IsMember) total -= total * MemberRate;\nif (total >= BulkThreshold) total -= total * BulkRate;', reporter: 'reviewer-strict' },
     { id: 'p5', source: 'agent', severity: 'warning', code: 'agent-review', message: ko ? '주문이 비어 있을 때 할인 계산이 0으로 나눕니다.' : 'The discount divides by zero for an empty order.', path: `${root}\\Services\\OrderService.cs`, line: 52,
-      evidence: 'var average = total / order.Lines.Count;', reporter: 'main' },
+      evidence: 'var average = total / order.Lines.Count;', reporter: 'pomp' },
   ] : [];
 
   const postIsolation = (requestId?: string) => post('workspace/isolationState', { requestId: requestId ?? null, items: isolation });

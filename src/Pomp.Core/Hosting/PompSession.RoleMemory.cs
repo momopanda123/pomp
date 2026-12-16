@@ -50,7 +50,7 @@ namespace Pomp.Hosting
             WriteKnowledgeContext();
         }
 
-        private void WriteKnowledgeContext()
+        private void WriteKnowledgeContext(bool refreshAcp = true)
         {
             lock (_knowledgeStateFileLock)
             {
@@ -58,6 +58,7 @@ namespace Pomp.Hosting
                 WriteRoleMemory();
                 WriteSessionKnowledge();
             }
+            if (refreshAcp) RefreshAcpBrief();
         }
 
         /// <summary>

@@ -19,6 +19,7 @@ namespace Pomp.Features
     {
         private readonly ICodeReviewSource source;
         private readonly IPompHostEnvironment environment;
+        private readonly Func<string>? defaultReporter;
         private readonly SemaphoreSlim operation = new SemaphoreSlim(1, 1);
         private readonly object gate = new object();
         private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
@@ -30,7 +31,7 @@ namespace Pomp.Features
         private readonly Queue<string> reporterOrder = new Queue<string>();
         private static readonly System.Text.RegularExpressions.Regex ReporterName = new System.Text.RegularExpressions.Regex("^[a-z0-9][a-z0-9._-]{0,63}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
         public event EventHandler? Changed;
-        public CodeReviewController(ICodeReviewSource source, IPompHostEnvironment environment, UiHub ui) { this.source = source; this.environment = environment; }
+        public CodeReviewController(ICodeReviewSource source, IPompHostEnvironment environment, UiHub ui, Func<string>? defaultReporter = null) { this.source = source; this.environment = environment; this.defaultReporter = defaultReporter; }
         public IHostTool ReviewTool() => new Tool(this, false);
         public IHostTool ReportTool() => new Tool(this, true);
         public JObject View()
@@ -118,6 +119,8 @@ namespace Pomp.Features
         private async Task<HostToolResult> ReportAsync(JObject args, string toolCallId, CancellationToken token)
         {
             var reporter = TakeReporter(toolCallId);
+            if (reporter.Length == 0 && defaultReporter?.Invoke() is string fallback && ReporterName.IsMatch(fallback))
+                reporter = fallback;
             if (!await operation.WaitAsync(0, token).ConfigureAwait(false)) return HostToolResult.Error("Wait for the current review operation.");
             try
             {

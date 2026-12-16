@@ -6,7 +6,8 @@ import { ConversationPlans } from './ConversationPlans';
 import type { ConversationPlan } from '../../conversationProtocol';
 import { AgentRulesView } from '../AgentRulesView';
 import { useAgentHookRules } from '../AgentHooksPanel';
-import { SavedWorkflows } from './SavedWorkflows';
+import { SavedWorkflows, type WorkflowDraft } from './SavedWorkflows';
+import { newId } from '../../format';
 import { ProblemsPanel } from '../CodeReviewPanel';
 import type { SendResult } from '../../limits';
 import { InteractiveTerminalPanel } from '../InteractiveTerminalPanel';
@@ -31,6 +32,8 @@ export function WorkTab({ locale, plans, workspaceKey, sessionId, connected, bus
   const { interactive } = useWorkSnapshot();
   const rules = useAgentHookRules({ workspaceKey, sessionId, connected: connected && !newSessionPending, inert });
   const [automationCount, setAutomationCount] = useState<number | undefined>(undefined);
+  // A conversation workflow handed to the workflow list's editor (작업 저장); the list takes it once.
+  const [workflowDraft, setWorkflowDraft] = useState<WorkflowDraft>();
   const terminal = interactive.enabled && interactive.supported;
   const counts: Record<WorkView, number | undefined> = {
     progress: plans.reduce((sum, plan) => sum + plan.planTaskCount, 0) + rules.workflows.length + attention.isolation + (terminal && interactive.terminalId ? 1 : 0),
@@ -48,8 +51,10 @@ export function WorkTab({ locale, plans, workspaceKey, sessionId, connected, bus
         className={`tools-view work-combined-view${view === item ? ' active' : ''}`} hidden={view !== item} inert={inactive(item) || undefined}>
         {item === 'progress' && <div className="work-combined-body">
           <IsolationResultsPanel key={`isolation:${sessionId ?? ''}`} locale={locale} connected={connected && !newSessionPending} inert={inactive(item) || newSessionPending} />
-          <ConversationPlans root={workspaceKey} plans={plans} activeSessionId={sessionId} locale={locale} inert={inactive(item)} />
-          <SavedWorkflows rules={rules} disabled={inactive(item) || !connected || newSessionPending || !sessionId} onOpenConversation={onOpenConversation} />
+          <ConversationPlans root={workspaceKey} plans={plans} activeSessionId={sessionId} locale={locale} inert={inactive(item)}
+            onSaveWorkflow={draft => setWorkflowDraft({ ...draft, key: newId() })} />
+          <SavedWorkflows rules={rules} disabled={inactive(item) || !connected || newSessionPending || !sessionId} onOpenConversation={onOpenConversation}
+            draft={workflowDraft} onDraftTaken={() => setWorkflowDraft(undefined)} />
           {terminal && <InteractiveTerminalPanel key={`terminal:${sessionId ?? ''}`} layout="page" locale={locale} connected={connected && !newSessionPending} inert={inactive(item) || !connected || newSessionPending} />}
         </div>}
         {item === 'codeReview' && <ProblemsPanel layout="page" locale={locale} connected={connected} inert={!connected || inactive(item) || newSessionPending} onSolve={onSolve} />}

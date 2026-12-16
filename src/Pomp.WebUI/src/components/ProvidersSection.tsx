@@ -1,7 +1,7 @@
 import { useId, useMemo, useState } from 'react';
 import { useT } from '../i18n';
 import type { SetupProvider } from '../protocol';
-import { isProviderId, POPULAR_PROVIDERS, providerLabel, providerMethod } from '../setup';
+import { isProviderId, POPULAR_PROVIDERS, providerLabel } from '../setup';
 import { Icon } from './Icon';
 import { plainControls, revealControls } from './RevealControls';
 import { ViewSection } from './ViewSection';
@@ -26,8 +26,7 @@ const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: tr
 const canSignIn = (provider: SetupProvider, busy: boolean, inert: boolean): boolean => !busy && !inert && provider.available && isProviderId(provider.id);
 
 /**
- * "Connect with a subscription": a grid of provider tiles (the popular ones first), searchable and paged. Every tile is a sign-in; it
- * shows the provider's name and whether it is connected already, and a click starts its sign-in.
+ * Subscription tiles (popular first), searchable and paged. The host routes each login to its provider's sign-in flow.
  * Entries omp signs in to with a pasted API key are not tiles here: "Connect with an API key" offers them.
  */
 export function ProvidersSection({ signIns, loading, required, revealOnMount, busy, inert, onSignIn, onConsole }: ProvidersSectionProps) {
@@ -42,8 +41,7 @@ export function ProvidersSection({ signIns, loading, required, revealOnMount, bu
     return signIns
       .map((provider) => ({ provider, label: providerLabel(provider.id, provider.name) }))
       .filter(({ provider, label }) => { const text = `${label} ${provider.name} ${provider.id}`.toLowerCase(); return words.every((word) => text.includes(word)); })
-      .sort((a, b) => rank(a.provider) - rank(b.provider) || collator.compare(a.label, b.label) || collator.compare(a.provider.id, b.provider.id))
-      .map(({ provider }) => provider);
+      .sort((a, b) => rank(a.provider) - rank(b.provider) || collator.compare(a.label, b.label) || collator.compare(a.provider.id, b.provider.id));
   }, [signIns, query]);
   const paged = usePaged(ordered, query);
   const total = signIns.length;
@@ -75,9 +73,7 @@ export function ProvidersSection({ signIns, loading, required, revealOnMount, bu
             <SearchBox value={query} onChange={setQuery} label={t('setup.add.search')} testId="provider-search" />
           </Toolbar>
           <div className="prov-grid" data-testid="provider-list" role="list" aria-label={t('setup.add.title')}>
-            {paged.slice.map((provider) => {
-              const label = providerLabel(provider.id, provider.name);
-              const method = providerMethod(provider.id, t);
+            {paged.slice.map(({ provider, label }) => {
               const popular = POPULAR_PROVIDERS.includes(provider.id);
               return (
                 <div role="listitem" key={provider.id} className="prov-cell">
@@ -92,7 +88,6 @@ export function ProvidersSection({ signIns, loading, required, revealOnMount, bu
                   >
                     <span className="prov-tile-text">
                       <span className="prov-tile-name">{revealControls(label)}</span>
-                      {method && <span className="prov-tile-method">{revealControls(method)}</span>}
                     </span>
                     {!provider.available && <Badge>{t('setup.add.unavailable')}</Badge>}
                     {provider.authenticated && (

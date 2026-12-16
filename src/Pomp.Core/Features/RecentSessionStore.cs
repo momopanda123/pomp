@@ -469,6 +469,17 @@ namespace Pomp.Features
             var text = Encoding.UTF8.GetString(bytes, 0, read).TrimStart('﻿');
             if (truncated) { var end = text.LastIndexOf('\n'); text = end < 0 ? "" : text.Substring(0, end + 1); }
             var messages = new JArray();
+            HashSet<string>? exchanges = null;
+            bool Add(string role, string? value)
+            {
+                if (role == "user") value = PromptDisplay.UserPreview(value);
+                if (string.IsNullOrEmpty(value)) return true;
+                if (messages.Count >= 20) { truncated = true; return false; }
+                var shown = new JObject { ["role"] = role, ["text"] = value!.Substring(0, Math.Min(2000, value.Length)) };
+                if (value.Length > 2000) { shown["truncated"] = true; truncated = true; }
+                messages.Add(shown);
+                return true;
+            }
             using var lines = new StringReader(text);
             string? line;
             while ((line = lines.ReadLine()) != null)
@@ -478,18 +489,20 @@ namespace Pomp.Features
                 {
                     using var json = new JsonTextReader(new StringReader(line)) { MaxDepth = 32, DateParseHandling = DateParseHandling.None };
                     var entry = JObject.Load(json);
-                    if (json.Read() || entry.GetString("type") != "message" || entry["message"] is not JObject message) continue;
+                    if (json.Read()) continue;
+                    if (ChatMessageBranch.AcpRecord(entry) is JObject record)
+                    {
+                        if (!(exchanges ??= new HashSet<string>(StringComparer.Ordinal)).Add(record.GetString("relayId")!)) continue;
+                        if (!ChatMessageBranch.AcpMessages(record).All(item => Add(item.Role, item.Text))) break;
+                        continue;
+                    }
+                    if (entry.GetString("type") != "message" || entry["message"] is not JObject message) continue;
                     var role = message.GetString("role");
                     if (role != "user" && role != "assistant") continue;
                     var content = message["content"];
                     var value = content?.Type == JTokenType.String ? (string?)content : string.Join("\n", (content as JArray ?? new JArray()).OfType<JObject>()
                         .Select(block => block.AnswerText()).Where(text => text != null));
-                    if (role == "user") value = PromptDisplay.UserPreview(value);
-                    if (string.IsNullOrEmpty(value)) continue;
-                    if (messages.Count >= 20) { truncated = true; break; }
-                    var shown = new JObject { ["role"] = role, ["text"] = value!.Substring(0, Math.Min(2000, value.Length)) };
-                    if (value.Length > 2000) { shown["truncated"] = true; truncated = true; }
-                    messages.Add(shown);
+                    if (!Add(role!, value)) break;
                 }
                 catch (JsonException) { } // A damaged line must not hide the readable messages around it.
             }
@@ -565,6 +578,7 @@ namespace Pomp.Features
         private static JObject? ParseSession(string text, bool complete, DateTime modified)
         {
             JObject? result = null; var count = 0; string? slotTitle = null; string? headerName = null; string? changeName = null; var titleLineSeen = false;
+            HashSet<string>? exchanges = null;
             using var lines = new StringReader(text);
             string? line;
             while ((line = lines.ReadLine()) != null)
@@ -589,6 +603,18 @@ namespace Pomp.Features
                     if (!titleLineSeen) headerName = entry.GetString("title") ?? entry.GetString("name");
                 }
                 else if (type == "title_change" || type == "session_info") changeName = entry.GetString(type == "title_change" ? "title" : "name") ?? changeName;
+                else if (ChatMessageBranch.AcpRecord(entry) is JObject record)
+                {
+                    // A journal of only custom ACP records is not an empty, silently deletable session.
+                    if (!(exchanges ??= new HashSet<string>(StringComparer.Ordinal)).Add(record.GetString("relayId")!)) continue;
+                    foreach (var item in ChatMessageBranch.AcpMessages(record))
+                    {
+                        count++;
+                        if (result["firstMessage"] != null || item.Role != "user") continue;
+                        var title = SingleLine(PromptDisplay.UserPreview(item.Text), 120);
+                        if (title.Length > 0) result["firstMessage"] = title;
+                    }
+                }
                 else if (type == "message" && entry["message"] is JObject message)
                 {
                     count++;

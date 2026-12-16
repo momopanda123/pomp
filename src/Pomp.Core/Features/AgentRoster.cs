@@ -77,7 +77,7 @@ namespace Pomp.Features
         public int? RolesHidden { get; set; }
         public int? TeamsHidden { get; set; }
 
-        /// <summary>POMP's own role: the chat agent itself (Agents › 역할 › POMP; never deleted).</summary>
+        /// <summary>The base conversation, separate from the bundled <c>pomp</c> role.</summary>
         public MainRoleState Main { get; set; } = new MainRoleState();
     }
 
@@ -87,7 +87,7 @@ namespace Pomp.Features
         /// <summary>The role name pictures and reports use for the chat agent (a role file can never take it).</summary>
         public const string Name = "main";
 
-        /// <summary>The picture the user gave POMP (<see cref="AgentAvatars.Summary"/>), or null.</summary>
+        /// <summary>The picture of the base conversation (<see cref="AgentAvatars.Summary"/>), or null.</summary>
         public JObject? Avatar { get; set; }
 
         /// <summary>"project" or "user": the <see cref="MainRoleInstructions"/> file the engine takes; null when there is none.</summary>
@@ -117,12 +117,27 @@ namespace Pomp.Features
             "read", "find", "grep", "glob", "lsp", "yield"
         };
 
+        // These are never omp model selectors, even in a role with a fallback list. The old provider is
+        // recognized only to refuse stale roles, never to turn them into ACP roles automatically.
+        internal static bool IsAntigravitySelector(string? value)
+        {
+            if (AcpCatalog.IsReserved(value)) return true;
+            if (value == null || (!value.Contains(",") && !value.StartsWith("[", StringComparison.Ordinal))) return false;
+            return ParseToolsList(value.Trim('[', ']')).Any(AcpCatalog.IsReserved);
+        }
+
+        internal static bool IsAcpWorkerModel(string? model) =>
+            model != null && model.StartsWith("antigravity-acp/", StringComparison.Ordinal) &&
+            model.Length > "antigravity-acp/".Length && model.Length <= 506 &&
+            !model.Any(c => char.IsControl(c) || char.IsWhiteSpace(c) || c is ',' or ':' or '@' or '*' or '?' or '[' or ']' or '{' or '}');
+
         private const int MaxFileSizeRoleBytes = 64 * 1024;
         private const int MaxFileSizeTeamBytes = 32 * 1024;
 
         private readonly string? _workspaceRoot;
         private readonly string _userHome;
         private readonly string _userTeamsDirectory;
+        internal bool AcpWorkers { get; set; }
 
         public AgentRoster(string? workspaceRoot, string? userHome = null, string? userTeamsDirectory = null)
         {
@@ -143,12 +158,24 @@ namespace Pomp.Features
         /// <summary>Where an earlier POMP kept project roles: the engine's own project folder.</summary>
         private string? LegacyProjectRolesDirectory => _workspaceRoot != null ? Path.Combine(_workspaceRoot, ".omp", "agents") : null;
         public string UserRolesDirectory => Path.Combine(_userHome, ".omp", "agent", "agents");
-        /// <summary>The instructions of POMP's own role, in this workspace and for the user.</summary>
+        private string DisabledRolesDirectory => Path.Combine(UserRolesDirectory, ".disabled");
+        private static string DisabledRoleMarker(string directory, string name) => Path.Combine(directory, name + ".off");
+        /// <summary>The base conversation's instructions, in this workspace and for the user.</summary>
         public MainRoleInstructions MainInstructions() => new MainRoleInstructions(_workspaceRoot, _userHome);
         public string? ProjectTeamsDirectory => _workspaceRoot != null ? Path.Combine(_workspaceRoot, ".pomp", "teams") : null;
 
         public static IReadOnlyList<AgentRole> BundledRoles { get; } = new List<AgentRole>
         {
+            new AgentRole
+            {
+                Name = "pomp",
+                Title = "POMP",
+                Job = "General-purpose coding assistant",
+                Description = "Help with software development, questions, and delegated work in this workspace.",
+                Tools = "all",
+                Scope = "bundled",
+                Editable = false
+            },
             new AgentRole
             {
                 Name = "task",
@@ -220,7 +247,7 @@ namespace Pomp.Features
 
         /// <summary>The pictures of this project's roles (deleting <c>.pomp</c> resets them).</summary>
         private string? ProjectAvatarsFile => _workspaceRoot != null ? Path.Combine(ProjectData.LocalFolder(_workspaceRoot), "avatars.json") : null;
-        /// <summary>The pictures of the user's roles and of POMP's own: next to the user's teams.</summary>
+        /// <summary>The pictures of user and bundled roles and the base conversation, next to the user's teams.</summary>
         private string UserAvatarsFile => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(_userTeamsDirectory))!, "avatars.json");
 
         private string AvatarsFileFor(string scope) => scope == "project"
@@ -292,9 +319,12 @@ namespace Pomp.Features
                 if (!string.IsNullOrEmpty(role.Error)) (errors ??= new List<AgentRole>()).Add(role);
                 else Add(role);
             }
-            // Copy only the active built-ins: avatars and inactive files belong to this workspace, not the static catalog.
+            // A profile's markers remove only built-ins, never files of the same name.
+            var disabled = DisabledRolesDirectory;
+            var hasMarkers = Directory.Exists(disabled);
             foreach (var role in BundledRoles)
-                if (!byName.ContainsKey(role.Name)) Add(role.Copy());
+                if (!byName.ContainsKey(role.Name) && !(hasMarkers && File.Exists(DisabledRoleMarker(disabled, role.Name))))
+                    Add(role.Copy());
             if (errors != null)
                 foreach (var role in errors) Add(role);
             return results;
@@ -456,13 +486,7 @@ namespace Pomp.Features
                     throw new InvalidOperationException(current.Note ?? current.Error ?? PompLanguage.Pick("이 역할 파일은 POMP에서 고칠 수 없어요.", "POMP cannot edit this role file."));
                 baseText = File.ReadAllText(targetFile, Encoding.UTF8);
             }
-            else if (IsBundledRoleName(name))
-            {
-                // Only the built-in editor supplies the definition from the engine. A normal create may not replace it.
-                if (string.IsNullOrWhiteSpace(builtinDefinition))
-                    throw new InvalidOperationException(PompLanguage.Pick("같은 이름의 내장 역할이 있어요. 해당 역할을 편집하세요.", "A built-in role already uses that name. Edit that role instead."));
-                baseText = builtinDefinition;
-            }
+            else if (IsBundledRoleName(name)) baseText = builtinDefinition;
 
             string content = BuildRoleMarkdown(baseText, name, fields.Title, fields.Job, fields.Description, fields.Model, fields.ThinkingLevel, fields.Tools, fields.CustomToolsArray, fields.Instructions);
             var byteCount = Encoding.UTF8.GetByteCount(content);
@@ -480,6 +504,15 @@ namespace Pomp.Features
                 {
                     if (File.Exists(targetFile) || RoleFiles().Any(r => string.Equals(r.Name, name, StringComparison.OrdinalIgnoreCase)))
                         throw new InvalidOperationException(PompLanguage.Pick($"'{name}' 이름의 역할이 이미 있어요.", $"A role named '{name}' already exists."));
+                    if (IsBundledRoleName(name))
+                    {
+                        // A removed name is free for an explicit file, but a stale built-in edit must not restore it.
+                        var disabled = File.Exists(DisabledRoleMarker(DisabledRolesDirectory, name));
+                        if (disabled && !string.IsNullOrWhiteSpace(builtinDefinition))
+                            throw new InvalidOperationException(PompLanguage.Pick("역할을 찾을 수 없어요.", "The role was not found."));
+                        if (!disabled && string.IsNullOrWhiteSpace(builtinDefinition))
+                            throw new InvalidOperationException(PompLanguage.Pick("같은 이름의 내장 역할이 있어요. 해당 역할을 편집하세요.", "A built-in role already uses that name. Edit that role instead."));
+                    }
                     ToolResourceFiles.WriteNew(targetFile, bytes);
                 }
             }
@@ -488,8 +521,30 @@ namespace Pomp.Features
             return ParseRoleFile(targetFile, scope, _workspaceRoot);
         }
 
+        internal void RequireActiveBuiltin(string name)
+        {
+            ValidateRoleName(name);
+            if (!ListRoles().Any(r => r.Name == name && r.Scope == "bundled" && !r.Shadowed))
+                throw new InvalidOperationException(PompLanguage.Pick("역할을 찾을 수 없어요.", "The role was not found."));
+        }
+
         public void DeleteRole(string scope, string name, string? expectedHash)
         {
+            if (string.Equals(scope, "bundled", StringComparison.OrdinalIgnoreCase))
+            {
+                lock (ToolResourceFiles.Gate)
+                {
+                    RequireActiveBuiltin(name);
+                    if (!string.IsNullOrEmpty(expectedHash))
+                        throw new InvalidOperationException(PompLanguage.Pick("내장 역할에는 expectedHash를 지정할 수 없어요.", "A built-in role has no expectedHash."));
+                    var directory = DisabledRolesDirectory;
+                    var marker = DisabledRoleMarker(directory, name);
+                    VerifyPathInsideScope(directory, marker);
+                    ToolResourceFiles.WriteNew(marker, Array.Empty<byte>());
+                }
+                return;
+            }
+
             ValidateRoleName(name);
             var dir = GetRoleDirectory(scope, forWrite: true);
             var targetFile = Path.Combine(dir, name + ".md");
@@ -658,10 +713,17 @@ namespace Pomp.Features
                 {
                     var info = new FileInfo(file);
                     if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length > MaxFileSizeRoleBytes) continue;
+                    var text = File.ReadAllText(file);
+                    if (text.IndexOf("antigravity", StringComparison.OrdinalIgnoreCase) >= 0 || text.IndexOf("google-gemini-cli", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        // An unpatched engine must not resolve an external task as a native model or fallback.
+                        var selectors = FrontmatterList(FrontmatterOf(text), "model");
+                        if (selectors.Any(IsAntigravitySelector) &&
+                            (!AcpWorkers || selectors.Count != 1 || selectors[0].Length > 200 || !IsAcpWorkerModel(selectors[0]))) continue;
+                    }
                     var copy = Path.Combine(agents, info.Name);
                     wanted.Add(info.Name);
                     if (File.Exists(copy) && (File.GetAttributes(copy) & FileAttributes.ReparsePoint) != 0) RemoveEntry(copy);
-                    var text = File.ReadAllText(file);
                     if (!File.Exists(copy) || File.ReadAllText(copy) != text) AtomicFile.WriteAllText(copy, text);
                 }
             }
@@ -894,6 +956,8 @@ namespace Pomp.Features
                 mode = "lead";
             }
 
+            if (teamObj["membersOnly"]?.Type is not (null or JTokenType.Null or JTokenType.Boolean))
+                throw new InvalidOperationException(PompLanguage.Pick("팀원 전용 설정 형식이 올바르지 않아요.", "The members-only setting is invalid."));
             var membersOnly = teamObj["membersOnly"] == null || teamObj["membersOnly"]!.Type == JTokenType.Null || (bool)teamObj["membersOnly"]!;
             if (teamObj["isolation"] != null && teamObj["isolation"]!.Type != JTokenType.Null && teamObj["isolation"]!.Type != JTokenType.Boolean)
             {
@@ -1155,6 +1219,11 @@ namespace Pomp.Features
             var job = parsedKeys.TryGetValue("pomp-job", out var pj) ? pj : string.Empty;
             var description = parsedKeys.TryGetValue("description", out var d) ? d : string.Empty;
             var model = parsedKeys.TryGetValue("model", out var m) ? m : null;
+            if (model == string.Empty)
+            {
+                var selectors = FrontmatterList(frontmatterText, "model");
+                if (selectors.Any(IsAntigravitySelector)) model = string.Join(", ", selectors);
+            }
             var thinkingLevel = parsedKeys.TryGetValue("thinking-level", out var tl)
                 ? tl
                 : parsedKeys.TryGetValue("thinkingLevel", out var tl2)
@@ -1309,6 +1378,9 @@ namespace Pomp.Features
             var instructions = (string?)json["instructions"] ?? string.Empty;
             var mode = ((string?)json["mode"])?.ToLowerInvariant() ?? "lead";
             if (mode != "lead" && mode != "parallel" && mode != "pipeline") mode = "lead";
+            // Never coerce a string such as "false" into permission to dispatch outside the restricted team.
+            if (json["membersOnly"]?.Type is not (null or JTokenType.Null or JTokenType.Boolean) || json["isolation"]?.Type is not (null or JTokenType.Boolean))
+                throw new InvalidDataException(PompLanguage.Pick("팀원 전용 또는 격리 설정 형식이 올바르지 않아요.", "Invalid members-only or isolation setting."));
             var membersOnly = json["membersOnly"] == null || json["membersOnly"]!.Type == JTokenType.Null || (bool)json["membersOnly"]!;
             var isolation = json["isolation"]?.Type == JTokenType.Boolean && (bool)json["isolation"]!;
 

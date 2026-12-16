@@ -175,13 +175,19 @@ namespace Pomp.VisualStudio.ToolWindow
             var inputFg = VSColorTheme.GetThemedColor(CommonControlsColors.TextBoxTextColorKey);
             var inputBorder = VSColorTheme.GetThemedColor(CommonControlsColors.TextBoxBorderColorKey);
             var focusBorder = VSColorTheme.GetThemedColor(CommonControlsColors.TextBoxBorderFocusedColorKey);
-            var accent = VSColorTheme.GetThemedColor(EnvironmentColors.FileTabSelectedBackgroundColorKey);
-            var accentText = VSColorTheme.GetThemedColor(EnvironmentColors.FileTabSelectedTextColorKey);
             var secondaryBg = VSColorTheme.GetThemedColor(CommonControlsColors.ButtonColorKey);
             var secondaryFg = VSColorTheme.GetThemedColor(CommonControlsColors.ButtonTextColorKey);
             var link = VSColorTheme.GetThemedColor(EnvironmentColors.PanelHyperlinkColorKey);
             var scrollbar = VSColorTheme.GetThemedColor(EnvironmentColors.ScrollBarThumbBackgroundColorKey);
             var systemHighlight = VSColorTheme.GetThemedColor(EnvironmentColors.SystemHighlightColorKey);
+            // FileTabSelectedBackgroundColorKey is dark gray in VS Dark themes, which washes out badges, active tabs
+            // and primary buttons. Derive readable accent and primary-button colors from the theme's chromatic cues
+            // (link / focus border / highlight) with VS blue fallbacks when a theme supplies neutral grays.
+            var buttonBg = PickPrimaryButtonColor(bg, dark, focusBorder, systemHighlight);
+            // One hue for buttons, tab lines, badges and toggles: the accent is the primary button color, lightened (dark) or
+            // darkened (light) until it reads on the background.
+            var accent = ReadableAccent(buttonBg, bg, dark);
+            var buttonFg = Rgb(255, 255, 255);
             var selectionBg = PickSelectionBackground(bg, dark, systemHighlight, focusBorder, link);
 
             // Semantic colors follow the dark/light kind rather than the (theme specific) shell palette.
@@ -202,9 +208,9 @@ namespace Pomp.VisualStudio.ToolWindow
                 ["--pomp-input-fg"] = Css(inputFg),
                 ["--pomp-input-border"] = Css(inputBorder),
                 ["--pomp-focus-border"] = Css(focusBorder),
-                ["--pomp-button-bg"] = Css(accent),
-                ["--pomp-button-fg"] = Css(accentText),
-                ["--pomp-button-hover-bg"] = Css(Blend(accent, dark ? Rgb(255, 255, 255) : Rgb(0, 0, 0), 0.15)),
+                ["--pomp-button-bg"] = Css(buttonBg),
+                ["--pomp-button-fg"] = Css(buttonFg),
+                ["--pomp-button-hover-bg"] = Css(Blend(buttonBg, dark ? Rgb(255, 255, 255) : Rgb(0, 0, 0), 0.12)),
                 ["--pomp-button-secondary-bg"] = Css(secondaryBg),
                 ["--pomp-button-secondary-fg"] = Css(secondaryFg),
                 ["--pomp-link"] = Css(link),
@@ -301,6 +307,73 @@ namespace Pomp.VisualStudio.ToolWindow
 
         /// <summary>Perceived brightness 0..1 (Rec. 709 weights on the encoded values).</summary>
         private static double Luminance(DrawingColor color) => ((0.2126 * color.R) + (0.7152 * color.G) + (0.0722 * color.B)) / 255.0;
+
+        private static double LinearChannel(byte channel)
+        {
+            var s = channel / 255.0;
+            return s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+        }
+
+        /// <summary>WCAG 2.x relative luminance (0..1).</summary>
+        private static double RelativeLuminance(DrawingColor color) =>
+            (0.2126 * LinearChannel(color.R)) + (0.7152 * LinearChannel(color.G)) + (0.0722 * LinearChannel(color.B));
+
+        /// <summary>WCAG 2.x contrast ratio (1..21).</summary>
+        private static double ContrastRatio(DrawingColor a, DrawingColor b)
+        {
+            var la = RelativeLuminance(a);
+            var lb = RelativeLuminance(b);
+            return (Math.Max(la, lb) + 0.05) / (Math.Min(la, lb) + 0.05);
+        }
+
+        private static int Chroma(DrawingColor color) =>
+            Math.Max(color.R, Math.Max(color.G, color.B)) - Math.Min(color.R, Math.Min(color.G, color.B));
+
+        /// <summary>Picks a chromatic accent color with readable contrast against <paramref name="bg"/> (badges, active tab lines, info tints).</summary>
+        internal static DrawingColor PickAccentColor(DrawingColor bg, bool dark, params DrawingColor[] candidates)
+        {
+            foreach (var candidate in candidates)
+            {
+                if (candidate.A == 0) continue;
+                var opaque = Rgb(candidate.R, candidate.G, candidate.B);
+                if (Chroma(opaque) >= 40 && ContrastRatio(opaque, bg) >= 4.2)
+                {
+                    return opaque;
+                }
+            }
+
+            return dark ? Rgb(0xa5, 0x96, 0xf5) : Rgb(0x5b, 0x48, 0xc8);
+        }
+
+        /// <summary>The seed's hue with contrast against <paramref name="bg"/> for lines and badge text.</summary>
+        internal static DrawingColor ReadableAccent(DrawingColor seed, DrawingColor bg, bool dark)
+        {
+            var target = dark ? Rgb(255, 255, 255) : Rgb(0, 0, 0);
+            var color = Rgb(seed.R, seed.G, seed.B);
+            for (var step = 0; step < 10 && ContrastRatio(color, bg) < 4.2; step++)
+            {
+                color = Blend(color, target, 0.12);
+            }
+
+            return color;
+        }
+
+        /// <summary>Picks a chromatic primary button fill that stands out from <paramref name="bg"/> and stays legible under white text.</summary>
+        internal static DrawingColor PickPrimaryButtonColor(DrawingColor bg, bool dark, params DrawingColor[] candidates)
+        {
+            var white = Rgb(255, 255, 255);
+            foreach (var candidate in candidates)
+            {
+                if (candidate.A == 0) continue;
+                var opaque = Rgb(candidate.R, candidate.G, candidate.B);
+                if (Chroma(opaque) >= 40 && ContrastRatio(opaque, bg) >= 2.2 && ContrastRatio(opaque, white) >= 4.2)
+                {
+                    return opaque;
+                }
+            }
+
+            return dark ? Rgb(0x6d, 0x5b, 0xd0) : Rgb(0x5b, 0x48, 0xc8);
+        }
 
         /// <summary>Picks a selection highlight that clearly contrasts with <paramref name="bg"/> (active file-tab colors often match the background).</summary>
         private static DrawingColor PickSelectionBackground(DrawingColor bg, bool dark, params DrawingColor[] candidates)

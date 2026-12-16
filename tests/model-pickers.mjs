@@ -37,7 +37,7 @@ try {
       if (type === 'ui/ready') setTimeout(() => {
         emit('host/hello', { version: 'test', locale: 'en-US' });
         emit('bridge/state', { state: 'running' });
-        emit('conversation/tabsState', { root, sessionId: 'picker', partner: { kind: 'main' }, main: 'picker', plans: [], tabs: [] });
+        emit('conversation/tabsState', { root, sessionId: 'picker', partner: { kind: 'agent', id: 'pomp' }, plans: [], tabs: [{ sessionId: 'picker', partner: { kind: 'agent', id: 'pomp' } }] });
         info(); setup();
       }, 0);
       if (type !== 'setup/command') return;

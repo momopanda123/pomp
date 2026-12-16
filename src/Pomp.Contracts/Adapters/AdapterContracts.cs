@@ -50,6 +50,16 @@ namespace Pomp.Adapters
         Task ShowDiskEditAsync(Guid editId, string path, byte[]? before, byte[]? afterHash, CancellationToken cancellationToken);
     }
 
+    /// <summary>Optional Live support for agents that report full text images, not the file encoding or a byte hash.</summary>
+    public interface ITextDiskEditAdapter : ITextBufferAdapter
+    {
+        /// <summary>Whether Live or automatic bookmarks are enabled. May be read on the agent's notification thread.</summary>
+        bool TracksDiskEdits { get; }
+
+        /// <summary>Verify the reported text against disk before recording it. Null before means creation; null after only releases the hold.</summary>
+        Task ShowTextDiskEditAsync(Guid editId, string path, string? before, string? after, CancellationToken cancellationToken);
+    }
+
     /// <summary>Solution/project graph and project-system mutations (design: SolutionAdapter).</summary>
     public interface ISolutionAdapter
     {

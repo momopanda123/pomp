@@ -316,10 +316,10 @@ Host text the page shows says what happened, the current state or a reason.
 | `chat/notice` | `{ level: "info"\|"warning"\|"error", message }` | Inline system note in the transcript. |
 | `chat/advisorNotes` | `{ notes: [{ advisor, severity?, note }] }` | Advisor notes to the chat agent, one card. See "Advisors". |
 | `permission/request` | `{ requestId, source: "hostTool"\|"ompApproval", kind, toolName, title, message?, tasks?: [{ agent, task }], target?, diff?, timeoutMs?, canRemember }` | Approval card inside the transcript. See "Request cards". |
-| `permission/dismiss` | `{ requestId, reason? }` | The card closes without an answer. |
+| `permission/dismiss` | `{ requestId, reason? }` | The card closes without an answer from this page (`reason: "answered"`: answered elsewhere, e.g. from a messenger). |
 | `permission/modeResult` | `{ requestId, ok, mode, error? }` | Exactly one answer per `permission/mode`. |
 | `dialog/request` | `{ requestId, method: "select"\|"confirm"\|"input"\|"editor"\|"form", title?, message?, options?, placeholder?, defaultValue?, html?, timeoutMs? }` | Question from omp: an extension dialog, or the `ask` tool's whole form (`method: "form"`, the HTML `<form>` in `html`). See "Request cards". |
-| `dialog/dismiss` | `{ requestId, reason? }` | |
+| `dialog/dismiss` | `{ requestId, reason? }` | The question closes; `reason: "answered"` when it was answered from a messenger. |
 | `session/fastResult` | `{ requestId?, ok, error?, enabled, active }` | Exactly one answer per `session/fast`. |
 | `session/modeResult` | `{ requestId, ok, error? }` | Correlated acknowledgement for `session/mode`. |
 | `knowledge/draft` | `{ root, path, startLine, endLine, text }` | The editor's POMP ▸ Add to Knowledge. See "Knowledge". |
@@ -332,7 +332,7 @@ Host text the page shows says what happened, the current state or a reason.
 | `chat/replayEnd` | `{}` | End of the replayed transcript; live messages follow. |
 | `agents/state` | `{ root?, roles: Role[], teams: Team[], diagnostics: string[], main, rolesHidden?, teamsHidden? }` | Agent roles and teams state. |
 | `agents/reply` | `{ requestId, ok, error?, name?, transcript?, template?, preview? }` | Answer to `agents/command`. |
-| `computer/state` | `{ policy: "off"\|"perConversation", browser, confirmReads, desktop, pending, available, message?, ownerElsewhere? }` | Computer use of this conversation. `ownerElsewhere`: the name of the conversation that holds it on this PC when that is not this one (see `computer/set`). |
+| `computer/state` | `{ policy: "off"\|"perConversation", browser, confirmReads, desktop, pending, available, acpScope?, message?, ownerElsewhere? }` | Computer use of this conversation. `ownerElsewhere`: the name of the conversation that holds it on this PC when that is not this one (see `computer/set`). |
 | `computer/reply` | `{ requestId, ok, error? }` | Exactly one answer per `computer/set`. |
 | `error` | `{ code, message, retryable }` | A host-level error not tied to a turn. |
 | `btw/record` | `{ record: BtwRecord }` | A side question's full record at each lifecycle change. See "Side questions (/btw)". |
@@ -425,23 +425,23 @@ Payload:
 | `model` | `{ provider, id, name? }` |
 | `thinkingLevel` | thinking level |
 | `sessionId`, `sessionName` | the session |
-| `contextUsage` | `{ tokens, contextWindow, percent, breakdown? }` |
+| `contextUsage` | `{ tokens, contextWindow, percent, estimated?, breakdown? }` |
 | `isStreaming` | a turn is streaming |
 | `workingDirectory` | working directory |
 | `fastMode` | `{ available, enabled, active }` |
-| `mode?` | `{ mode, persistentAvailable, persistentManaged?, persistentThinking?, ultraAvailable, ultraManaged?, ultraWorker?, ultraThinking?, phase?, startedAt?, deadline?, tokens?, sentMode?, sentTier?, responseTier?, effort?, delegated?, warning?, confirm, defaultPersistent, maxMinutes, durationMinutes?, tokenLimit }` |
+| `mode?` | `{ mode, persistentAvailable, persistentManaged?, persistentThinking?, ultraAvailable, ultraManaged?, ultraWorker?, ultraThinking?, phase?, startedAt?, deadline?, tokens?, sentMode?, sentTier?, responseTier?, effort?, warning?, confirm, defaultPersistent, maxMinutes, durationMinutes?, tokenLimit }` |
 
 It feeds the composer: the context meter, the model / effort chips and the fast toggle.
 
 **Context usage**
 
-- `contextUsage` is refreshed after every finished assistant message, not during streaming.
-- The bar's filled width is `percent`.
+- Native conversations refresh `contextUsage` after every finished assistant message. ACP can also report a live snapshot while streaming. `estimated` marks an estimated total, not a billed token count.
+- The bar's filled width is `percent` when `contextWindow` is positive. A zero window means unknown, not unlimited. The source mix can still be displayed.
 
 `contextUsage.breakdown` = `{ systemPrompt, systemTools, hostTools, mcpTools, systemContext, skills, messages, messagesEstimated?, autoCompactBuffer, free, contextWindow, measuredAt }`.
 Values are tokens.
 
-- The figures are the engine's own `/context` figures.
+- Native figures come from `/context`. ACP shows an estimated split from the start, with the current occupancy taking precedence over the estimated total when available. Selected knowledge is part of `systemContext`, not counted again in the separate next-message basket. Skills and MCP tool definitions have their own shares.
 - `systemContext` combines the engine's `System context` and, since omp 18.18.9, `Instruction files` rows.
   Both remain in the existing context-files segment and are excluded from the message estimate.
 - `messagesEstimated`: the engine printed no Messages row for this model.
@@ -452,7 +452,7 @@ Values are tokens.
   It lists them in its popover.
 - `breakdown` is absent until a measurement exists.
 
-When the host measures:
+When the host measures a native conversation:
 
 - The host runs `/context` through the command queue after every terminal `agent_end`.
 - It also runs it once for a conversation it has not measured yet: first state, new or switched session.
@@ -473,7 +473,7 @@ When the host measures:
 - `mode` is the selection (`normal`, `persistent`, `ultra`); `sentMode` and `sentTier` describe the last outgoing request. A missing tier after dispatch means it was omitted, not `default`. `responseTier` is the raw recognized server echo when present, never a claimed performance improvement.
 - `persistentThinking` selects `auto` or a fixed level supported by the current model, only for Persistent. `auto` uses native adaptive Persistent where available, otherwise omp's per-turn selection. A fixed level uses the model's ordinary reasoning controls with POMP clock tools and limits (`persistentManaged`). Omitting the selector retains the native or ordinary model default. The selection is independent of the last request's `effort`; without a wire observer, `sentMode` and tier evidence are absent.
 - Ultra uses the model to divide work and POMP to launch `task` workers. `ultraManaged` means ordinary provider reasoning instead of a dedicated Ultra effort. `ultraWorker` selects `agent:role-name` or `model:provider/model-id` for this conversation and model; omit it for automatic selection. `ultraThinking` selects an independent worker level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); omission keeps normal worker defaults. Temporary Persistent tasks retain both settings for restoration. `effort` still describes the parent request.
-- `startedAt` and `deadline` are UTC epoch milliseconds. `expired` and `limited` do not schedule another turn. `delegated` records an actual task launch, not the availability of a tool.
+- `startedAt` and `deadline` are UTC epoch milliseconds. `expired` and `limited` do not schedule another turn.
 
 **Session change**
 
@@ -663,7 +663,8 @@ It comes from the code editor or Solution Explorer's POMP menu: ask, explain, re
 - Computer use of this conversation; see docs/architecture.md §8.5.
 - It is state, also in the `ui/ready` snapshot.
 - `desktop`: on now.
-- `available`: the toggle can switch it on. The policy is not off and the extension's guard is loaded.
+- `available`: the toggle can switch it on. The policy is not off and the native guard or ACP desktop adapter is ready.
+- `acpScope`: opaque identifier of this ACP connection, absent or null for a native model. Discard open confirmations when it changes.
 - `message`: why it is unavailable, or why it was switched off, for example by another conversation or an engine restart.
 
 ### error
@@ -722,7 +723,7 @@ A host-level error not tied to a turn. It is sent when:
 | `setup/command` | `{ requestId, action, provider?, key?, modelId?, level?, promptId?, value? }` | Engine setup; see "Engine setup". |
 | `session/history` | `{ requestId, action }` plus action fields | Session list, switch, preview, rename, compact; see "Sessions". |
 | `agents/command` | see [`agents/command`](#agentscommand) | Agent role and team management; see "Agents and teams". |
-| `computer/set` | `{ requestId, desktop }` | Switch computer use of this conversation on or off. |
+| `computer/set` | `{ requestId, desktop, acpScope? }` | Switch computer use of this conversation on or off. Echo the active ACP scope for ACP requests. |
 | `workspace/agentPlan` | `{ requestId, root, sessionId, base: [{ name, tasks: [{ content, status }] }], phases }` | Replace the selected conversation's agent work plan. |
 | `workspace/agentPlanPage` | `{ requestId, root, sessionId, page, size, query? }` | Read one page of that conversation's whole plan. |
 | `workspace/agentPlanEdit` | see [`workspace/agentPlanEdit`](#workspaceagentplanedit) | One change to the whole plan. |
@@ -746,7 +747,7 @@ Payload:
 
 ```
 { clientMessageId, text, includeEditorContext, attachments?: [{ path }], requestFiles?: [{ path, kind? }],
-  team?: string, agent?: string, agentInstance?: string, toMain?: true, main?: true }
+  team?: string, agent?: string, agentInstance?: string, main?: true }
 ```
 
 **Turn start and queueing**
@@ -773,7 +774,7 @@ Payload:
 - `agent` is a role name. A message with a team or agent target other than the sending tab's own partner is not run by the sending conversation: the host delivers it to that partner's own tab (opened in the background if needed) as an ordinary message, and the sender gets `chat/relaySent`, `chat/relayStatus` and `chat/relayResult` (below). A first token that is a known slash command is refused with `queue_rejected`.
 - `agentInstance` is a running subagent id from this conversation's `workspace/backgroundState` jobs.
 - `agentInstance` sends the message through omp `steer_subagent`, not a main-model relay; the child may reject it, particularly with native Codex in-flight restrictions.
-- Selecting **POMP** explicitly from another tab sends `toMain: true` to the workspace's Default chat as a relay with `target: { kind: "main" }`. Selecting **None** clears the recipient and continues the current chat without `toMain`, `main`, `team`, `agent` or `agentInstance`. At most one of `toMain`/`team`/`agent`/`agentInstance` may be set.
+- Selecting an agent uses its role ID, including `agent: "pomp"`. Selecting **None** clears the recipient and continues the current chat. At most one of `team`/`agent`/`agentInstance` may be set.
 - An unknown child target ends the failed turn with `subagent_rejected`; other invalid targets end with `send_failed` (docs/architecture.md §8.3).
 - `main: true` makes the conversation answer itself, without a team conversation's team routing.
 - Uses of `main: true`: page actions such as work plan continue and code-review discuss; retries of such answers.
@@ -890,7 +891,7 @@ Payload:
 
 #### `computer/set`
 
-- The host runs omp's `/computer on|off`, with no model request.
+- The native host runs omp's `/computer on|off`, with no model request. ACP grants control only to the current top-level conversation on the matching connection, without enabling the underlying native engine. Delegated, unscoped and stale calls are refused. Disabling the switch cancels pending actions; switching between ACP and native models, branching or reconnecting never transfers a grant.
 - It runs in order with the chat commands.
 - Both directions are carried out at once, also during a reply. Switched on during a reply, the running turn has the `computer` prelude from its next Eval cell, and omp tells the model so with the next user message.
 - Answered by `computer/reply`. The reply goes to the conversation the request was sent in: once the page shows another conversation it
@@ -905,7 +906,7 @@ Payload:
   - Switching on takes the record first. When another live conversation holds it (another tab of this POMP or another POMP), the reply is
     `{ ok: false, error: "In use by another conversation: <name>" }` and nothing changes.
   - A record whose process has ended (or whose process id now names another process) is stale and counts as free.
-  - The record belongs to the tab that switched it on (the Default tab, or that agent's or team's tab). Leaving that tab switches the engine
+  - The record belongs to the tab that switched it on (an agent or team tab). Leaving that tab switches the engine
     off but keeps the record; coming back switches it on again without a request. When the tab comes back with a new conversation
     (an empty conversation is never saved, so the tab starts a new one), the record moves to it in one write and it is switched on there.
   - The record is released when the holder switches it off, when another conversation replaces the holder's inside its own tab (a new
@@ -1034,13 +1035,13 @@ Each open chat tab owns a separate omp process and conversation: the Default cha
 |---|---|---|
 | `conversation/tab` | UI → host | `{ requestId, action: "open"\|"activate"\|"close", partner?: { kind: "agent"\|"team", id }, sessionId? }` |
 | `conversation/tabReply` | host → UI | `{ requestId, ok, error? }`: only for `close` of a tab that is not the current conversation. |
-| `conversation/tabsState` | host → UI | `{ root, sessionId?, partner: { kind, id? }, title?, message?, main?, mainRunning?, pendingAction?, pendingRequestId?, pendingPartner?, pendingSessionId?, tabs: [{ sessionId, partner, title?, isRunning? }], plans: [{ sessionId, title, partner, ready, isStreaming, hasPendingAsyncWork, planTaskCount, planOpenCount, planRevision? }] }` |
+| `conversation/tabsState` | host → UI | `{ root, sessionId?, partner: { kind, id? }, title?, message?, pendingAction?, pendingRequestId?, pendingPartner?, pendingSessionId?, tabs: [{ sessionId, partner, title?, isRunning?, waiting?, remote? }], plans: [{ sessionId, title, partner, ready, isStreaming, hasPendingAsyncWork, planTaskCount, planOpenCount, planRevision? }] }` |
 
 **Actions**
 
+- `acp:` session IDs are opaque. In those tabs `session/history` lists and switches CLI conversations in this workspace, not omp files. Approval requests are answered once. Existing chat, queue, steering, stop and transcript messages apply.
 - `open` with `partner` selects an open conversation with that partner, or opens its latest history or a new conversation. `activate` by session ID selects one specific conversation even when multiple tabs share its partner.
-- `activate` with `sessionId`: switches to that open tab's conversation. Without `sessionId`: the Default tab's conversation (`main`), or a new POMP conversation when it has none.
-- `close` with `sessionId`: closes the tab; the conversation stays in the conversation list. Closing the current tab then activates the Default tab.
+- `close` with `sessionId` keeps the conversation in history. Closing the current tab activates a neighbor. The last open tab cannot be closed.
 - `session/new` retains the current partner. If the owner is working or awaiting an answer, the new conversation runs on a separate engine and tab instead of replacing or queuing behind the owner.
 - A history `switch` reattaches to an existing live owner instead of opening a second writer for its journal. Opening archived history must not replace a busy engine.
 - A tab whose conversation the engine never wrote (no message was sent) starts a new conversation for its partner instead of switching.
@@ -1051,21 +1052,20 @@ Each open chat tab owns a separate omp process and conversation: the Default cha
 
 **State**
 
-- `sessionId`/`partner`/`title`: the current conversation and its partner (`main` for a POMP conversation).
-- `main`: the Default tab's conversation id, or `null`.
-- `tabs`: additional open conversations in order, including POMP conversations other than the canonical `main`. Tab identity is `sessionId`, not the partner.
+- `sessionId`/`partner`/`title`: the current conversation and its agent or team.
+- `tabs`: all open conversations in order, identified by `sessionId`. Multiple tabs can use one agent.
 - `message`: a team conversation's note that its previous members are gone.
-- `mainRunning` and `tabs[].isRunning` report each open tab's own active work. Pending operation fields refer to a change of session on an engine, not a lock on other conversations.
+- `tabs[].isRunning` reports each open tab's own active work. Pending operation fields refer to a change of session on an engine, not a lock on other conversations.
 - Drafts and attachments stay with their conversation tab. Early tab metadata cannot move a draft before the matching session snapshot; changing workspaces clears the previous workspace's drafts and pending work.
 - A workspace replacement binds to the UI page attached when startup commits, including a page opened or reloaded during engine startup.
 
 **Routing**
 
-- With no explicit `toMain`, `team`, `agent`, `agentInstance` or `main`, `chat/send` uses the current conversation's partner.
+- With no explicit `team`, `agent`, `agentInstance` or `main`, `chat/send` uses the current conversation's partner.
 - `chat/send`, `chat/steer` and `chat/stop` from the WebUI include the displayed `sessionId`. A late command for a different selected conversation cannot send text to or stop that conversation.
 - An agent conversation sends the message as typed: the engine extension (`extensions/partner.ts`) gives that conversation the role's instructions, model, thinking level and tools. No subagent. A relayed message from another tab is handled the same way.
 - A team conversation sends every message with `/pomp-team`, as before, inside its own conversation.
-- A one-message target (the composer's send-target chip) is relayed to that partner's tab; it never runs in the sending conversation.
+- A one-message target that differs from the conversation's partner is relayed to that partner's tab. Selecting the current agent stays in the current conversation.
 - `chat/teamMessage { id, teamId, from, to, text, fromRole?, toRole? }` is a member-to-member utterance in the owning team transcript. The endpoints are native agent instance IDs; optional role IDs identify their roster roles. Only an observed peer delivery is rendered, not text in which the leader quotes or impersonates a role. Replay deduplicates by message ID, not by matching text.
 
 **Relayed sends**
@@ -1075,14 +1075,15 @@ Each open chat tab owns a separate omp process and conversation: the Default cha
 - The sender uses `chat/relayApproval { root, sourceSessionId, sessionId, relayId, approvalId, requestId, action }` without activating the destination. `action: "inspect"` retrieves the live permission card; `action: "respond"` adds the original `decision` and optional denial `note`. `chat/relayApprovalReply { sourceSessionId, sessionId, relayId, approvalId, requestId, ok, permission?, error? }` correlates each command. An expired, answered or mismatched registration cannot authorize another action. Sender and recipient answer the same permission.
 - `chat/relayResult { relayId, target, status: "done"|"failed"|"stopped", text?, truncated?, error?, sessionId? }` is sent once when the recipient's turn ends: the final answer only, at most 8,000 characters.
 - Sent messages and final results are restored from engine custom messages `pomp-relay`. Active delivery status is replayed for live relays. Neither inspected request bodies nor permission replies are saved in the sender's conversation. A result whose sending conversation is not shown waits in memory for this Visual Studio session.
-- `conversation/tabsState` carries `tabs[].waiting` and `mainWaiting` for tabs with a pending approval or question.
+- `conversation/tabsState` carries `tabs[].waiting` for tabs with a pending approval or question.
+- `tabs[].remote: { type, label }` marks a tab whose conversation a messenger room is mapped to ([remote-channels.md §6](remote-channels.md#6-라우팅과-대화-매핑)): `type` is the messenger type id (`telegram`, `discord`, `slack`, `mattermost`, `matrix`, `stdio`, `websocket`, `webhook`), `label` the connection's name for the badge. Absent for any other tab.
 - Event rules `team.completed` and `agent.completed` fire in the sending conversation when the relay ends.
 - User sends and steering are bound to the session and engine connection present at receipt. A command delayed across a conversation change is rejected, never redirected to the replacement conversation.
 
 **Persistence**
 
-- `<workspace>\.pomp\local\chat-tabs.json`, written atomically: `{ version: 1, main, conversations: [{ sessionId, partner: { kind, id }, open }] }`. `open` marks the current conversation of an open tab; every agent or team conversation stays listed with its partner.
-- A conversation that is not listed is a POMP conversation. The engine extension reads the partners from this file.
+- `<workspace>\.pomp\local\chat-tabs.json`, written atomically: `{ version: 1, selected, conversations: [{ sessionId, partner: { kind, id }, open, slot? }] }`. `open` marks the current conversation of an open tab; every agent or team conversation stays listed with its partner.
+- Legacy unassigned history is associated with the configured initial partner. The engine extension reads partners from this file.
 - There is no entry count limit. Past 1 MiB, closed conversations listed first are removed first. Damaged files reset with a log warning.
 - Session-list `entries[].partner` is `{ kind, id }` for an agent or team conversation, or `null` for a POMP conversation. The page lists only the entries whose partner is the current tab's.
 - Reconnection restores picker-selected model/thinking settings even when the engine already reopened the correct session. Interrupted or failed initial transcript loading remains retryable rather than being marked complete.
@@ -2313,7 +2314,8 @@ While it runs, omp sends `extension_ui_request`s:
 | `input` | `title`, `placeholder` | Shown as `login.prompt`; answered with `answerPrompt`. |
 
 - An `input` example: "paste the authorization code".
-- For `antigravity-cli` the risk warning is a `consent` prompt. Only an explicit Yes answers it affirmatively. The provider then supplies the Google sign-in URL and an `authorizationCode` prompt. A raw code or callback URL with a `code` query parameter can be pasted; the callback URL is not opened.
+- `login` for `antigravity-acp` connects the official CLI and discovers its models without opening a tab. No credential, code or callback URL crosses the UI protocol. `setup/state.login` reports progress and the provider's `authenticated` flag records a successful connection in this window. `setModel` and `setThinking` use the ordinary picker commands and preserve the current conversation. With no configured native model the CLI can start the uninitialized conversation.
+- A role model `antigravity-acp/<id>` and Ultra worker `model:antigravity-acp/<id>` or `agent:<role>` select an external task worker, not an inference endpoint. Task progress, approvals, cancellation and results use the owning conversation. Selecting a worker does not select a different chat model.
 - A provider that needs a secret typed in a terminal answers with an error.
 - The page then offers `loginConsole`, the old console sign-in.
 
@@ -2329,7 +2331,7 @@ While it runs, omp sends `extension_ui_request`s:
   login: { state: "idle"|"running"|"succeeded"|"failed", provider?, message?,
            url?, instructions?,                       // open_url of the running sign-in (already opened in the browser)
            progress?,                                 // latest notify text
-           prompt?: { id, message, placeholder?, kind?: "consent"|"authorizationCode" } },
+           prompt?: { id, message, placeholder? } },
   apiKeyProviders: [{ id, label, envVar }],  // the only providers a key can be saved for: POMP's own, then omp's API-key entries
   keys: [{ provider, envVar, savedUtc }],    // saved keys; the key itself never leaves the host
   models?: [{ provider, id, name?, thinkingLevels?: string[] }], modelsError?, currentModel?: { provider, id },
@@ -2418,7 +2420,6 @@ UsageReport = { provider, account?, plan?, fetchedAt?,
 | `listProviders` | | Starts the auth helper if needed; fills `providers` or `providersError`. |
 | `login` | `provider` | RPC sign-in through the auth helper; one at a time. |
 | `answerPrompt` | `promptId`, `value?` | Answers `login.prompt`; ≤ 4096 characters. |
-| `answerPromptFromClipboard` | `promptId` | Explicit paste for the active Antigravity CLI code prompt only. Reads the Windows clipboard in the host, never returns it to the page. |
 | `cancelLogin` | | Cancels the running sign-in. |
 | `loginConsole` | `provider?` | Fallback: `omp login [provider]` in its own console window. |
 | `saveKey` | `provider`, `key` | Saves an encrypted API key. |
@@ -2436,10 +2437,12 @@ UsageReport = { provider, account?, plan?, fetchedAt?,
 | `setModel` | `provider`, `modelId` | `set_model` for the current session. |
 | `listThinking` | | `get_available_thinking_levels` → `thinkingLevels`. |
 | `setThinking` | `level` | `set_thinking_level`; one of `thinkingLevels`. |
+| `setOrchestrator` | `sessionId`, `modelId`, `preset`, `custom`, `planner?`, `executor?` | ACP only. Both roles contain `{modelId,level}` from `orchestrator.choices`. The executor is the chat model. `custom:false` restores the CLI preset. |
+| `setAcpMode` | `sessionId`, `modelId`, `mode`, `confirmed` | Select one of `acpMode.options` for this chat. `accept-edits` and `auto` require confirmation. Does not set native approvals. |
 | `setEditorModel` | `choice`, `provider?`, `modelId?` | Saves the helper model, then resolves all model selections. |
 | `setModelRole` | `role`, `choice`, `provider?`, `modelId?` | Saves one omp model role (`smol`\|`slow`\|`task`\|`plan`\|`commit`\|`vision`), updates live overlays, then resolves all model selections. |
 | `resolveEditorModel` | | Asks the engine which models the helper model and all omp model roles resolve to. |
-| `listUsage` | | Runs `omp usage --json` → `usage`. |
+| `listUsage` | | Returns `usage` for connected providers, including Antigravity ACP. |
 
 **`login`**
 
@@ -2564,7 +2567,7 @@ UsageReport = { provider, account?, plan?, fetchedAt?,
 
 **`listUsage`**
 
-- Runs hidden, ≤ 45 s; asks each signed-in provider for its limits.
+- Runs hidden, ≤ 45 s; asks each signed-in provider for its limits. Native subscriptions use `omp usage --json`. A connected Antigravity CLI contributes `antigravity-acp` via `agy usage --json`. Its `acp-gemini` and `acp-3p` tiers identify shared Gemini and Claude/GPT limits; a missing CLI report does not remove native subscriptions.
 - `usageLoading` is set while it runs. Its command acknowledgement can still contain the previous report. `usage.revision` advances when a lookup finishes (including on error), even when the provider returns the same `fetchedAt`.
 - The page asks for it when the account panel opens, at most once a minute, and on its refresh button.
 
@@ -2772,7 +2775,7 @@ Item fields: `{ id, source: "agent"|"compiler", severity: "error"|"warning", cod
 
 - The list merges only agent findings and VS compiler errors/warnings; neither has a count limit.
 - `evidence`: the code the finding quotes, up to 4,000 characters.
-- `reporter`: the reporting agent, `main` for the conversation's POMP, or a role name.
+- `reporter`: the reporting agent, `main` for the base chat, or a role name.
 - The POMP extension tells the host the reporter with a hidden notice `pomp-review-reporter:` on each `report_review_findings` call.
 - When the merged list exceeds one page message (1.75 MiB), only its first part is sent and `truncated` is true.
 - `dismiss` removes agent items only.
@@ -2864,7 +2867,7 @@ The UI sends `agents/command` to manage roles and teams. Each is answered by `ag
 | `refresh` | | Republishes `agents/state`. |
 | `builtinRole` | `name`, a bundled role | Answers the bundled role as the engine defines it. |
 | `saveRole` | `scope`, `role`, `expectedHash?` | Creates or atomically updates a role. |
-| `deleteRole` | `scope`, `name`, `expectedHash` | Deletes a role file. |
+| `deleteRole` | `scope`, `name`, `expectedHash?` | Deletes a role file, or removes an active bundled role for this user. |
 | `saveTeam` | `scope`, `team`, `expectedHash?` | Creates or atomically updates team JSON. |
 | `deleteTeam` | `scope`, `name` or `id`, `expectedHash` | Deletes a team file. |
 | `transcript` | `subagentId`, `sessionId?` | Queries a subagent transcript. |
@@ -2872,7 +2875,7 @@ The UI sends `agents/command` to manage roles and teams. Each is answered by `ag
 | `openTeamExport` | `scope`, `name` | Writes the export text to a file and opens it. |
 | `previewTeamImport` | `text`, `scope` | Answers an import `preview`. |
 | `importTeam` | `text`, `scope`, `previewHash` | Imports the roles and the team as new files. |
-| `mainRole` | | Answers `main`, POMP's own role instructions. |
+| `mainRole` | | Answers `main`, the base chat instructions. |
 | `saveMain` | `scope`, `instructions`, `expectedHash?` | Writes that scope's `APPEND_SYSTEM.md`. |
 
 **`builtinRole`**
@@ -2894,7 +2897,7 @@ The UI sends `agents/command` to manage roles and teams. Each is answered by `ag
 
 **`deleteRole`, `saveTeam`, `deleteTeam`**
 
-- `deleteRole` and `deleteTeam` require `expectedHash`.
+- `deleteRole` and `deleteTeam` require `expectedHash` for files. `deleteRole` with `scope: "bundled"` removes an active bundled agent across the user's projects. It cannot target an overriding file, the base chat or an extension.
 - `saveTeam` requires `expectedHash` when modifying an existing file.
 
 **`transcript`**
@@ -2926,13 +2929,10 @@ The UI sends `agents/command` to manage roles and teams. Each is answered by `ag
 - `saveMain` writes that scope's `APPEND_SYSTEM.md`. Blank text removes it.
 - `saveMain` is refused when the file's hash is not `expectedHash`.
 
-**POMP's own role**
+**Shared instructions**
 
-This is Agents › 역할 › POMP, the chat agent.
-
-- `agents/state` carries `main: { avatar?, scope?, restartRequired }`.
-- Its picture is stored like a built-in role's: `setAvatar` with scope `user`, name `main`. Images are keyed `bundled:main`.
-- Its instructions are the engine's `APPEND_SYSTEM.md`, appended to the chat agent's system prompt.
+- `agents/state` carries `main: { scope?, restartRequired }` for shared instructions only. Avatars and role-specific instructions belong to normal agent records, including `pomp`.
+- The engine appends `APPEND_SYSTEM.md` to the chat agent's system prompt.
 - Project file: `<root>/.omp/APPEND_SYSTEM.md`. The engine also reads `.claude`, `.codex`, `.gemini`.
 - User file: `~/.omp/agent/APPEND_SYSTEM.md`. The project file is read before the user file.
 - `scope` names the one the engine takes.
@@ -3309,6 +3309,17 @@ Payload: `{ notes: [{ advisor, severity?, note }] }`.
 - Before a rule's next run opens a tab, the previous run's tab closes when it is idle and not shown; its conversation stays in the list.
 - An event rule with `prompt` is admitted like `forward` (`autoForward`, the forward limit, chain depth 1; IDE events also need an idle conversation and the cooldown).
 - Runs still going when the window closes are recorded as `stopped`.
+
+### Messenger remote control
+
+| type | direction | meaning |
+|---|---|---|
+| `remote/command` | UI → host | A Remote tab action: `{ requestId, action, ... }`. |
+| `remote/state` | host → UI | The window's messenger connections, the types and targets to configure them with, and recent activity. |
+
+- The shapes of both messages are in [remote-channels.md §10](remote-channels.md#10-ui-프로토콜). They belong to the window, not to a conversation: the host passes `remote/command` to its remote channel hub whichever tab is shown.
+- `remote/state` is sent on `ui/ready`, whenever the hub's state changes, and once with the same `requestId` in answer to each `remote/command`.
+- A messenger message reaches its conversation like an automation run's message (a relayed send, see above): an additional POMP tab or the partner's own conversation opens in the background, the visible tab stays, and the conversation's queue, approvals, permissions and limits apply. Its `clientMessageId` starts with `remote-`. A message the user types in that tab takes the conversation over and lifts the messenger message's access limits.
 
 ### Isolated team runs
 

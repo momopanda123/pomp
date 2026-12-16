@@ -28,8 +28,8 @@ function SessionRename({ name, disabled, onSave, onDone }: { name: string; disab
     }} />;
 }
 
-export function SessionHeader({ sessionId, name, title, history, disabled, newDisabled, onNew, listOpen, onToggleList, children }: {
-  sessionId?: string; name?: string; title: string; history: SessionHistoryController; disabled: boolean; newDisabled: boolean; onNew: () => void;
+export function SessionHeader({ readOnly, sessionId, name, title, history, disabled, newDisabled, onNew, listOpen, onToggleList, children }: {
+  readOnly?: boolean; sessionId?: string; name?: string; title: string; history: SessionHistoryController; disabled: boolean; newDisabled: boolean; onNew: () => void;
   listOpen: boolean; onToggleList: () => void; children?: ReactNode;
 }) {
   const t = useT(); const [editing, setEditing] = useState(false); const nameButton = useRef<HTMLButtonElement>(null);
@@ -45,7 +45,7 @@ export function SessionHeader({ sessionId, name, title, history, disabled, newDi
   // shows its own error).
   useStatusReport(listOpen ? null : history.error);
   return <div className="session-header" data-testid="session-header">
-    {editing ? <SessionRename name={name || ''} disabled={renameDisabled} onSave={value => history.command('rename', value)} onDone={restoreFocus => { returnToName.current = restoreFocus; setEditing(false); }} />
+    {readOnly ? <span className="session-name" data-testid="session-name">{revealControls(title)}</span> : editing ? <SessionRename name={name || ''} disabled={renameDisabled} onSave={value => history.command('rename', value)} onDone={restoreFocus => { returnToName.current = restoreFocus; setEditing(false); }} />
       : <button ref={nameButton} className="session-name" type="button" disabled={renameDisabled} title={t('session.rename')} data-testid="session-name" onClick={() => setEditing(true)}>{revealControls(title)}</button>}
     <button className="icon-btn" type="button" data-testid="session-quick" aria-label={t('session.quick')} title={t('session.quick')} aria-controls="conversation-list" aria-expanded={listOpen} onClick={onToggleList}><Icon name="chevronDown" size={12} /></button>
     <button className="icon-btn" type="button" data-testid="new-session" disabled={newDisabled} title={t('status.newSession')} aria-label={t('status.newSession')} onClick={onNew}><Icon name="plus" /></button>

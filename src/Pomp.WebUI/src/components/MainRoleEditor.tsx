@@ -3,10 +3,7 @@ import { newId } from '../format';
 import { useT } from '../i18n';
 import { send, type AgentsReplyPayload, type MainInstructionsFile } from '../protocol';
 import { REPLY_TIMEOUT_MS } from '../setupCommands';
-import { MAIN_ROLE } from '../agentRoster';
-import { useRoster } from '../teamsCache';
 import { AgentDialog } from './AgentDialog';
-import { Avatar } from './AgentsTables';
 import { Icon } from './Icon';
 import { revealControls } from './RevealControls';
 import { Badge, Segmented } from './ui';
@@ -17,13 +14,13 @@ type Loaded = { scope?: Scope | null; project?: MainInstructionsFile; user: Main
 const MAX_INSTRUCTIONS = 24000;
 
 /**
- * POMP's own role: the instructions the engine appends to the chat agent (APPEND_SYSTEM.md), the project's or the user's. The engine takes
- * the project's when there is one and reads them when it starts; blank instructions remove the file.
+ * Shared instructions (APPEND_SYSTEM.md). The engine reads the project file in preference to the user's
+ * when it starts; blank instructions remove the file.
  */
-export function MainRoleEditor({ returnFocus, disabled, replies, onClose }: {
+export function SharedInstructionsEditor({ returnFocus, disabled, replies, onClose }: {
   returnFocus: HTMLElement | null; disabled: boolean; replies: AgentsReplyPayload[]; onClose: () => void;
 }) {
-  const t = useT(); const main = useRoster().source?.main;
+  const t = useT();
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [scope, setScope] = useState<Scope>('project');
   const [texts, setTexts] = useState<Record<Scope, string>>({ project: '', user: '' });
@@ -70,14 +67,13 @@ export function MainRoleEditor({ returnFocus, disabled, replies, onClose }: {
   };
   return <AgentDialog testId="main-role-editor" labelledBy="main-role-editor-title" returnFocus={returnFocus} onClose={() => { if (!saving) onClose(); }}>
     <div className="dialog-head">
-      <h4 id="main-role-editor-title">{t('agents.editRole')}</h4>
+      <h4 id="main-role-editor-title">{t('agents.baseInstructions')}</h4>
     </div>
     {error && <div className="dialog-error" role="alert">
       <Icon name="error" size={12} /><span>{revealControls(error)}</span>
       {conflict && <button type="button" className="btn subtle small" disabled={!!pending} onClick={load}>{t('agents.reload')}</button>}
     </div>}
     <div className="dialog-form">
-      <div className="main-role-identity"><Avatar name={MAIN_ROLE.name} label={MAIN_ROLE.title} look={main?.avatar} scope={MAIN_ROLE.scope} /><strong>{MAIN_ROLE.title}</strong></div>
       <div className="form-field">
         <label id="main-role-scope-label">{t('agents.scopeLabel')}</label>
         <div className="main-role-scope">

@@ -28,12 +28,16 @@ namespace Pomp.Tools
         public string? LoadMode { get; set; }
     }
 
-    /// <summary>One content block of a host tool result (only text for now).</summary>
+    /// <summary>One text or image block in a tool result.</summary>
     public sealed class HostToolContent
     {
         public string Type { get; set; } = "text";
 
         public string? Text { get; set; }
+
+        public string? MimeType { get; set; }
+
+        public string? Data { get; set; }
 
         public static HostToolContent FromText(string text) => new HostToolContent { Type = "text", Text = text };
     }

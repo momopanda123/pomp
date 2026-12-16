@@ -44,7 +44,7 @@ try {
       if (type === 'ui/ready') setTimeout(() => {
         emit('host/hello', { version: 'test', locale: new URLSearchParams(location.search).get('locale') || 'en-US', questionsEnabled: true }); emit('bridge/state', { state: 'running' });
         emit('commands/state', { commands: [{ name: 'fast', source: 'builtin' }] });
-        emit('conversation/tabsState', { root, sessionId, partner: { kind: 'main' }, main: sessionId, plans: [], tabs: [] });
+        emit('conversation/tabsState', { root, sessionId, partner: { kind: 'agent', id: 'pomp' }, plans: [], tabs: [{ sessionId, partner: { kind: 'agent', id: 'pomp' } }] });
         info({ persistentAvailable: false, ultraAvailable: false }); setup();
       }, 0);
       if (type === 'setup/command' && payload.action === 'listThinking') setTimeout(() => setup(payload.requestId), 0);
@@ -117,14 +117,18 @@ try {
   assert.equal(await page.$eval(input, el => el.value), '/persistent ');
   await command('/persistent status'); await shown('.notice.info', 'Sent tier: priority · Response tier: auto'); await shown('.notice.info', 'do not guarantee speed');
   await info({ maxMinutes: 75, tokenLimit: 50000 }, undefined, ['medium', 'high', 'max', 'persistent', 'ultra', 'auto', 'unknown']);
+  // Like Fast and Q&A, the toggle shows the choice from the click on; pressed again before 적용 it cancels the choice.
+  await click(toggle); await shown(pending, 'Token limit: 50,000'); await wait(`${toggle}[aria-pressed="true"][aria-disabled="false"]`);
+  await click(toggle); await page.waitForSelector(pending, { hidden: true }); await wait(`${toggle}[aria-pressed="false"]`);
+  assert.deepEqual(await frames('session/mode'), []);
   await click(toggle); await shown(pending, 'Token limit: 50,000'); await noCost();
-  await shown(strategy, 'Variable'); assert.equal(await page.$(id('thinking-chip')), null);
+  await shown(strategy, 'Auto'); assert.equal(await page.$(id('thinking-chip')), null);
   await click(strategy); await wait(strategies);
   assert.deepEqual(await page.$$eval(`${strategies} [role="option"]`, options => options.map(o => o.innerText.trim())),
-    ['Variable', 'Fixed · Medium', 'Fixed · High', 'Fixed · Max']);
+    ['Auto', 'Medium', 'High', 'Max']);
   await page.keyboard.press('Escape'); await page.waitForSelector(strategies, { hidden: true });
   await click(strategy); await wait(`${strategies} [role="listbox"]:focus`);
-  await page.keyboard.press('End'); await page.keyboard.press('Enter'); await shown(strategy, 'Fixed · Max');
+  await page.keyboard.press('End'); await page.keyboard.press('Enter'); await shown(strategy, 'Max');
   assert.equal(await page.$eval(minutes, el => el.value), '75');
   for (const bad of ['', '0', '-3', '1.5', '1e1', '76', '1441']) {
     await enterMinutes(bad);
@@ -146,24 +150,33 @@ try {
   assert.deepEqual(await frames('session/mode'), []);
   await click(id('mode-confirm')); await complete('ultra');
   await shown(id('thinking-chip'), 'Ultra'); await click(id('thinking-chip'));
-  assert.equal(await page.$$(`${id('thinking-popover')} ${id('picker-option')}:not([aria-disabled])`).then(rows => rows.length), 0,
-    'editing a native Ultra submodel must not unlock the effort levels');
+  // No separate way back: each offered level leaves Ultra for normal reasoning at that level.
+  const level = name => `${id('thinking-popover')} ${id('picker-option')}:not([aria-disabled]):is([title="${name}"],[aria-description="${name}"])`;
+  const setThinking = () => page.evaluate(() => window.fixture.sent.filter(m => m.type === 'setup/command' && m.payload.action === 'setThinking').map(m => m.payload.level));
+  assert.equal(await page.$(id('mode-normal')), null);
+  assert.equal(await page.$$(`${id('thinking-popover')} ${id('picker-option')}:not([aria-disabled])`).then(rows => rows.length), 3);
   await click(id('mode-ultra')); await wait(id('ultra-worker-picker-search'));
   await page.keyboard.press('Escape'); await page.waitForSelector(id('ultra-worker-picker'), { hidden: true });
   assert.equal((await frames('session/mode')).length, 1);
-  await click(id('thinking-chip'));
-  await click(id('mode-normal')); await complete('normal');
+  // The level normal reasoning comes back with: only the mode changes.
+  await click(id('thinking-chip')); await click(level('medium')); await complete('normal');
   assert.equal(await page.$eval(id('thinking-chip'), el => (el.title || el.ariaDescription).includes('medium')), true);
-  assert.equal((await frames('setup/command')).some(m => m.action === 'setThinking'), false);
+  assert.deepEqual(await setThinking(), []);
+  // Another level: normal reasoning first, then that level.
+  await command('/ultra on'); await click(id('mode-confirm')); await complete('ultra');
+  await click(id('thinking-chip')); await click(level('max'));
+  assert.deepEqual(await setThinking(), []); await complete('normal');
+  await page.waitForFunction(() => window.fixture.sent.filter(m => m.type === 'setup/command' && m.payload.action === 'setThinking').at(-1)?.payload.level === 'max');
+  await info({}, { thinkingLevel: 'max' }); await shown(id('thinking-chip'), 'Max'); await info({}); await shown(id('thinking-chip'), 'Medium');
   await command('/ultra on'); await click(id('mode-confirm')); const fail = await sentMode('ultra'); await answer(fail.requestId, 'Rejected by engine');
   await shown('.notice.error', 'Rejected by engine'); assert.equal(await page.$eval(input, el => el.value), '/ultra on');
   await command('/persistent on'); await wait(minutes);
   assert.equal(await page.$eval(minutes, el => el.value), '1440', 'a cancelled duration is not reused');
-  await shown(strategy, 'Variable');
+  await shown(strategy, 'Auto');
   await click(id('mode-confirm')); await complete('persistent');
   assert.equal((await frames('session/mode')).at(-1).persistentThinking, 'auto');
-  await shown(id('thinking-chip'), 'Variable');
-  await command('/persistent status'); await shown('.notice.info', 'Selected: Persistent · Variable');
+  await shown(id('thinking-chip'), 'Auto');
+  await command('/persistent status'); await shown('.notice.info', 'Selected: Persistent · Auto');
   await command('/goal separate task'); await shown('.notice.warning', 'Turn off Persistent'); assert.deepEqual(await frames('workspace/goal'), []);
   const live = { mode: 'persistent', phase: 'resting', tokens: 12345, startedAt: Date.now() - 40000, sentMode: 'persistent' };
   const timeline = id('mode-timeline');
@@ -235,10 +248,10 @@ try {
   await answer(effort.requestId); await info(completed); await shown(pending, 'Changing mode');
   await answer(changed.requestId); await wait(`${id('send')}:disabled`);
   const idleHigh = { ...completed, persistentManaged: true, persistentThinking: 'high' };
-  await info(idleHigh); await shown(id('thinking-chip'), 'Fixed · High');
-  await command('/persistent status'); await shown('.notice.info', 'POMP-managed · Fixed · High');
+  await info(idleHigh); await shown(id('thinking-chip'), 'High');
+  await command('/persistent status'); await shown('.notice.info', 'POMP-managed · High');
   await command('/persistent on'); assert.equal((await frames('session/mode')).length, 3);
-  await click(edit); await shown(strategy, 'Fixed · High'); await wait(`${id('mode-confirm')}:disabled`);
+  await click(edit); await shown(strategy, 'High'); await wait(`${id('mode-confirm')}:disabled`);
   await pickPersistent('auto'); await wait(`${id('mode-confirm')}:enabled`);
   await pickPersistent('high'); await wait(`${id('mode-confirm')}:disabled`);
   await enterMinutes('13'); await click(id('mode-confirm'));
@@ -246,7 +259,7 @@ try {
   await info({ ...idleHigh, durationMinutes: 13 }); await answer(keepFixed.requestId); await shown(edit, 'Time limit: 13 min');
   await click(id('thinking-chip')); await click(choice('auto')); const variable = await sentMode('persistent');
   assert.equal(variable.persistentThinking, 'auto'); assert.equal(variable.maxMinutes, 13);
-  await info({ ...idleMode, durationMinutes: 13 }); await answer(variable.requestId); await shown(id('thinking-chip'), 'Variable');
+  await info({ ...idleMode, durationMinutes: 13 }); await answer(variable.requestId); await shown(id('thinking-chip'), 'Auto');
   await click(toggle); await complete('normal'); await shown(id('thinking-chip'), 'Medium'); await noChatChanges();
   await page.goto(url); await wait(toggle);
   const fast = id('fast-toggle');
@@ -266,7 +279,7 @@ try {
   const managed = { persistentManaged: true, ultraAvailable: false };
   const claude = { model: { provider: 'anthropic', id: 'claude-sonnet-4-6' } };
   await info(managed, claude); await click(`${toggle}[aria-disabled="false"]`);
-  await wait(minutes); await shown(strategy, 'Fixed · Medium'); await noCost(); await click(id('mode-confirm'));
+  await wait(minutes); await shown(strategy, 'Medium'); await noCost(); await click(id('mode-confirm'));
   const local = await sentMode('persistent'); assert.equal(local.persistentThinking, 'medium');
   await info({ ...managed, mode: 'persistent', persistentThinking: local.persistentThinking }, claude); await answer(local.requestId);
   await wait(`${toggle}[aria-pressed="true"]`); await page.waitForSelector(pending, { hidden: true });
@@ -284,30 +297,30 @@ try {
   assert.equal((await frames('session/fast')).at(-1).enabled, false);
   assert.deepEqual((await frames('session/mode')).map(m => m.mode), ['persistent']);
   // A legacy managed selection follows chat until explicitly changed. A limit edit must not pin it.
-  await click(edit); await shown(strategy, 'Fixed · Medium'); await enterMinutes('9'); await click(id('mode-confirm'));
+  await click(edit); await shown(strategy, 'Medium'); await enterMinutes('9'); await click(id('mode-confirm'));
   const legacy = await sentMode('persistent'); assert.ok(!('persistentThinking' in legacy));
   await info({ ...managed, mode: 'persistent', durationMinutes: 9 }, claude); await answer(legacy.requestId);
   await shown(edit, 'Time limit: 9 min'); await click(id('thinking-chip')); await click(choice('auto'));
-  await shown(strategy, 'Variable'); await click(id('mode-confirm'));
+  await shown(strategy, 'Auto'); await click(id('mode-confirm'));
   const localAuto = await sentMode('persistent'); assert.equal(localAuto.persistentThinking, 'auto'); assert.equal(localAuto.maxMinutes, 9);
   await info({ ...managed, mode: 'persistent', persistentThinking: 'auto', durationMinutes: 9 }, claude);
-  await answer(localAuto.requestId); await shown(id('thinking-chip'), 'Variable');
-  await command('/persistent status'); await shown('.notice.info', 'POMP-managed · Variable');
+  await answer(localAuto.requestId); await shown(id('thinking-chip'), 'Auto');
+  await command('/persistent status'); await shown('.notice.info', 'POMP-managed · Auto');
   await click(edit); await pickPersistent('high'); await info({}, undefined, ['medium', 'max']);
   await page.waitForSelector(pending, { hidden: true }); await shown('.notice.warning', 'model or draft changed');
   assert.equal((await frames('session/mode')).length, 3); await noChatChanges();
   await info(managed, { ...claude, thinkingLevel: 'off' }, ['off', 'low', 'high']);
-  await shown(id('thinking-chip'), 'Off'); await click(toggle); await shown(strategy, 'Fixed · Off');
+  await shown(id('thinking-chip'), 'Off'); await click(toggle); await shown(strategy, 'Off');
   await click(strategy); await wait(strategies);
   assert.deepEqual(await page.$$eval(`${strategies} [role="option"]`, options => options.map(o => o.innerText.trim())),
-    ['Variable', 'Fixed · Off', 'Fixed · Low', 'Fixed · High']);
-  await click(choice('low')); await shown(strategy, 'Fixed · Low'); await click(id('mode-cancel'));
+    ['Auto', 'Off', 'Low', 'High']);
+  await click(choice('low')); await shown(strategy, 'Low'); await click(id('mode-cancel'));
   await info(managed, { ...claude, thinkingLevel: 'off' }, ['off']);
   await click(toggle); await wait(minutes); assert.equal(await page.$(strategy), null);
   await click(id('mode-confirm')); const noReasoning = await sentMode('persistent');
   assert.ok(!('persistentThinking' in noReasoning));
   await info({ ...managed, mode: 'persistent' }, { ...claude, thinkingLevel: 'off' }); await answer(noReasoning.requestId);
-  await wait(edit); await click(id('thinking-chip')); await wait(id('mode-normal'));
+  await wait(edit); await click(id('thinking-chip')); await wait(id('picker-fixed')); assert.equal(await page.$(id('mode-normal')), null);
   assert.equal(await page.$(`${id('thinking-popover')} [data-testid^="persistent-thinking-"]`), null);
   await noChatChanges();
   await page.goto(url); await wait(toggle);
@@ -324,7 +337,8 @@ try {
   await info(enabled, fixed); await answer(automatic.requestId); await page.waitForSelector(pending, { hidden: true });
   await shown(id('thinking-chip'), 'Ultra · Off'); await shown(timeline, 'Submodel: Auto');
   assert.doesNotMatch(await page.$eval(timeline, el => el.innerText), /Sent mode:|Sent tier:/);
-  await click(id('thinking-chip')); await ultraLast(); await wait(`${id('mode-normal')}:not([aria-disabled])`); await page.keyboard.press('Escape');
+  await click(id('thinking-chip')); await ultraLast(); await wait(`${id('thinking-popover')} ${id('picker-option')}:not([aria-disabled])`);
+  assert.equal(await page.$(id('mode-normal')), null); await page.keyboard.press('Escape');
   assert.equal((await frames('setup/command')).some(m => m.action === 'setThinking'), false);
 
   await command('/ultra model missing-provider'); await shown('.notice.warning', 'Usage: /ultra');
@@ -350,8 +364,11 @@ try {
   await command('/ultra auto'); await shown('.notice.warning', 'Wait for the current work'); assert.equal((await frames('session/mode')).length, 2);
   await info(agentLow, claude, ['medium', 'high']); await wait(`${toggle}[aria-disabled="false"]`);
   await click(id('thinking-chip')); await ultraLast(); await shown(id('mode-ultra'), 'agent:developer');
+  // In a managed Ultra too, a level leaves Ultra: normal reasoning, then that level.
   await click(`${id('thinking-popover')} ${id('picker-option')}:not([aria-disabled]):is([title="high"],[aria-description="high"])`);
-  assert.equal((await frames('setup/command')).at(-1).level, 'high');
+  const leave = await sentMode('normal');
+  await info({ ...managedUltra }, claude); await answer(leave.requestId); await page.waitForSelector(pending, { hidden: true });
+  await page.waitForFunction(() => window.fixture.sent.filter(m => m.type === 'setup/command').at(-1)?.payload.level === 'high');
   const high = { ...claude, thinkingLevel: 'high' };
   await info(agentLow, high); await shown(id('thinking-chip'), 'Ultra · High'); await shown(thinking, 'Thinking: Low');
   const route = 'openrouter/Org/Model-1';
@@ -493,12 +510,12 @@ try {
   assert.equal(await page.$eval(minutes, el => el.value), '1440');
   await fit(pending, 640, 'persistent-confirm-ko'); await enterMinutes('35');
   await fit(pending, 360, 'persistent-edit-ko');
-  await shown(strategy, '고정 · 보통'); await click(strategy); await shown(strategies, '가변'); await shown(strategies, '고정 · 높음');
+  await shown(strategy, '보통'); await click(strategy); await shown(strategies, '자동'); await shown(strategies, '높음');
   await page.screenshot({ path: path.join(shots, 'persistent-thinking-picker-ko.png') });
-  await click(choice('high')); await shown(strategy, '고정 · 높음');
+  await click(choice('high')); await shown(strategy, '높음');
   await fit(pending, 190, 'persistent-compact-ko');
   assert.ok(await page.$eval(`${strategy} span`, el => el.scrollWidth <= el.clientWidth), 'fixed level remains visible at 190px');
-  await pickPersistent('auto'); await shown(strategy, '가변');
+  await pickPersistent('auto'); await shown(strategy, '자동');
   await click(id('mode-cancel')); await info({ ...managedUltra, mode: 'persistent', durationMinutes: 35 }, claude);
   await shown(edit, '시간 제한 35분'); await fit(timeline, 190); await fit(timeline, 360, 'persistent-idle-ko');
   await info(managedUltra, claude); await wait(`${toggle}[aria-pressed="false"]`);
@@ -516,10 +533,10 @@ try {
   await shown(timeline, '실행 중'); await shown(timeline, '182,202 토큰'); await shown(timeline, '23:59:');
   await fit(timeline, 640, 'persistent-run-ko'); await fit(timeline, 360); await fit(timeline, 190);
   assert.match(await page.$eval(timeline, el => el.innerText), /경과/);
-  await info({ ...byAgent, phase: 'running', delegated: true, tokens: 182202 }, { ...claude, isStreaming: true });
-  await shown(timeline, '위임됨'); await fit(timeline, 360, 'ultra-run-ko');
-  await info({ ...byModel, phase: 'completed', delegated: false }, claude); await shown(timeline, '위임되지 않음'); await fit(timeline, 190, 'ultra-compact-ko');
-  assert.equal(await page.$eval(`${timeline} > span`, el => el.scrollWidth <= el.clientWidth), true, 'delegation status fits next to the worker selector');
+  await info({ ...byAgent, phase: 'running', tokens: 182202 }, { ...claude, isStreaming: true });
+  await shown(timeline, '실행 중'); await shown(timeline, '182,202 토큰'); await fit(timeline, 360, 'ultra-run-ko');
+  assert.doesNotMatch(await page.$eval(timeline, el => el.innerText), /위임/, 'the Ultra status shows no delegation wording');
+  await info({ ...byModel, phase: 'completed' }, claude); await shown(timeline, '완료'); await fit(timeline, 190, 'ultra-compact-ko');
   await shown(worker, '서브모델:'); await shown(thinking, '추론: 자동');
   assert.ok(await page.$eval(`${thinking} span`, el => el.scrollWidth <= el.clientWidth), 'worker thinking remains visible at 190px');
   assert.ok(await page.$eval(`${worker} span`, el => el.clientWidth >= 70), 'submodel label remains visible at 190px');

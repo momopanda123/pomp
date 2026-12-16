@@ -13,6 +13,14 @@ namespace Pomp.Hosting
     {
         private const string ReviewReporterPrefix = "pomp-review-reporter:";
 
+        private string CurrentReviewReporterLocked() =>
+            !string.IsNullOrEmpty(_partner.Id) ? _partner.Id! : "pomp";
+
+        private string CurrentReviewReporter()
+        {
+            lock (_stateLock) return CurrentReviewReporterLocked();
+        }
+
         private bool HandleReviewReporterNotification(string? message, OmpConnection? origin)
         {
             if (message == null || !message.StartsWith(ReviewReporterPrefix, StringComparison.Ordinal)) return false;
@@ -21,9 +29,15 @@ namespace Pomp.Hosting
             {
                 var note = JObject.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(message.Substring(ReviewReporterPrefix.Length))));
                 var toolCallId = note["toolCallId"]?.Type == JTokenType.String ? (string?)note["toolCallId"] : null;
-                var reporter = (string?)note["kind"] == "sub" ? note["name"]?.Type == JTokenType.String ? (string?)note["name"] : null : "main";
-                lock (_stateLock) if (!ReferenceEquals(origin, _epochConnection)) return true;
-                if (toolCallId != null && reporter != null) _codeReview?.NoteReporter(toolCallId, reporter);
+                var reporter = (string?)note["kind"] == "sub"
+                    ? (note["name"]?.Type == JTokenType.String ? (string?)note["name"] : null)
+                    : null;
+                lock (_stateLock)
+                {
+                    if (!ReferenceEquals(origin, _epochConnection)) return true;
+                    if (string.IsNullOrEmpty(reporter)) reporter = CurrentReviewReporterLocked();
+                }
+                if (toolCallId != null && !string.IsNullOrEmpty(reporter)) _codeReview?.NoteReporter(toolCallId, reporter!);
             }
             catch (Exception ex) when (ex is FormatException || ex is JsonException || ex is InvalidCastException)
             { _logger.Debug("Ignored a malformed review reporter note."); }

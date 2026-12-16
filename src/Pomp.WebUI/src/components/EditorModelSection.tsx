@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useT, type MessageKey } from '../i18n';
 import { MODEL_ROLES, type ModelInfo, type ModelRoleKey, type SetupModel, type SetupModelRole } from '../protocol';
-import { filterModels, groupModels, modelKey, parseModelKey, providerName, localizedProviderName, type SetupState } from '../setup';
+import { ompModels, filterModels, groupModels, modelKey, parseModelKey, providerName, localizedProviderName, type SetupState } from '../setup';
 import type { SetupCommands } from '../setupCommands';
 import { ClampedText } from './ClampedText';
 import { Icon } from './Icon';
@@ -49,7 +49,7 @@ export function EditorModelSection({ setup, cmd, sessionModel, connected, inert,
   const choice = editor.choice;
   const selected = editor.model;
   const selectedKey = selected ? modelKey(selected) : '';
-  const models = setup.models;
+  const models = useMemo(() => ompModels(setup.models), [setup.models]);
   const label = useCallback((provider: string) => localizedProviderName(providerName(setup.providers, provider), t), [setup.providers, t]);
   const name = (model: SetupModel): string => model.name || models?.find((item) => modelKey(item) === modelKey(model))?.name || model.id;
   const chatModel = sessionModel ?? setup.currentModel;

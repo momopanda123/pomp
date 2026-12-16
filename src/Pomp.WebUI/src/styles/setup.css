@@ -447,27 +447,20 @@ button.acct-toggle > .acct-who {
 }
 
 /* The colour of a limit follows its status: ok / warning / exhausted (unknown is muted). */
-.usage-row,
-.picker-usage {
-  --usage-color: var(--pomp-success);
-}
-
-.usage-row.warning,
-.picker-usage.warning {
+.usage-row.warning {
   --usage-color: var(--pomp-warning);
 }
 
-.usage-row.exhausted,
-.picker-usage.exhausted {
+.usage-row.exhausted {
   --usage-color: var(--pomp-error);
 }
 
-.usage-row.unknown,
-.picker-usage.unknown {
+.usage-row.unknown {
   --usage-color: var(--pomp-muted-fg);
 }
 
 .usage-row {
+  --usage-color: var(--pomp-success);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -505,10 +498,6 @@ button.acct-toggle > .acct-who {
   overflow: hidden;
   border-radius: var(--pomp-radius-sm);
   background: color-mix(in srgb, var(--pomp-fg) 16%, transparent);
-}
-
-.usage-bar.thin {
-  height: 3px;
 }
 
 .usage-fill {

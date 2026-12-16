@@ -9,11 +9,22 @@ namespace Pomp.Hosting
 {
     public sealed partial class PompSession
     {
-        private async Task<ContextBudget?> ReadContextBudgetAsync(CancellationToken token)
+        private async Task<ContextBudget?> ReadContextBudgetAsync(object? origin, CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
             string session; OmpConnection? connection;
-            lock (_stateLock) { if (_sessionSwitchUncertain || _bridge.State != BridgeState.Running) return null; session = _info.SessionId ?? ""; connection = _epochConnection; }
-            if (session.Length == 0) return null;
+            lock (_stateLock)
+            {
+                if (_sessionSwitchUncertain || string.IsNullOrEmpty(_info.SessionId)) return null;
+                // The main ACP MCP server and a native background call may share a registry.
+                // Select by caller, not by whichever model the composer is currently displaying.
+                if (origin != null && origin is not OmpConnection)
+                    return (IsAcp || AcpSelected) && _acpRun?.Prompting == true && _acpClient != null
+                        ? ContextBudget.FromAcp(_acpProjection?.Meter?.Usage(_acpClient.ContextState())) : null;
+                if (IsAcp || _bridge.State != BridgeState.Running || !ReferenceEquals(origin, _epochConnection)) return null;
+                session = _info.SessionId!;
+                connection = _epochConnection;
+            }
             try
             {
                 var response = await _bridge.SendCommandAsync(new JObject { ["type"] = "get_state" }, TimeSpan.FromSeconds(3), token).WithCancellation(token).ConfigureAwait(false);

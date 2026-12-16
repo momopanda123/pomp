@@ -35,14 +35,14 @@
  * Whatever the scenario, typing a message in the composer starts a turn of the scenario's kind.
  *
  * Sign-in (login command) follows the provider: openai-codex opens a browser link and finishes by itself, anthropic asks for an
- * authorization code (answerPrompt; "wrong-code" is refused once), github-copilot shows a device code, google-antigravity fails
- * because it needs a terminal, and antigravity-cli asks for risk consent before showing the login link and code input.
- * Other providers finish like openai-codex. openai-codex-device and
- * zai-coding-plan are sign-in methods that store as openai-codex / zai: they sign that provider in and are never listed as authenticated.
+ * authorization code (answerPrompt; "wrong-code" is refused once), github-copilot shows a device code and terminal-sso needs
+ * a terminal. The official Antigravity CLI handles its own sign-in without a prompt in the WebView.
+ * Other providers finish like openai-codex. Alternate sign-in methods connect the account named in STORED_UNDER.
  */
 import type { ComposerInputElement } from '../components/AttachmentInputElement';
 import { canDeleteBackgroundJob, DEFAULT_SHORTCUTS, LOCAL_SERVER_APIS, MODEL_ROLES } from '../protocol';
 import { resolveRoles } from '../agentRoster';
+import { ACP_PROVIDER } from '../setup';
 import type {
   AgentsCommand,
   ApprovalMode,
@@ -53,7 +53,7 @@ import type {
   BtwRecord,
   BtwStatus,
   CommandInfo,
-  ContextBreakdown,
+  ContextUsage,
   ComputerSetCommand,
   ComputerStatePayload,
   DictationSetCommand,
@@ -70,6 +70,7 @@ import type {
   SessionHistoryMessage,
   SessionHistoryState,
   SessionInfoPayload,
+  SessionMode,
   SetupCommand,
   SetupModel,
   SetupModelRole,
@@ -90,6 +91,7 @@ import type { ConversationPartner } from '../conversationProtocol';
 import { createMockKnowledge } from './mockKnowledge';
 import { createMockAdvisors } from './mockAdvisors';
 import { createMockWork } from './mockWork';
+import { createMockRemote } from './mockRemote';
 
 declare global {
   interface Window {
@@ -316,16 +318,21 @@ const SETUP_STDERR = [
   ...Array.from({ length: 18 }, (_, index) => `    at Object.<anonymous> (C:\\Users\\dev\\AppData\\Local\\omp\\cli\\main.js:${100 + index}:13)`),
 ].join('\n');
 
-/** About eighty providers, like omp's list: the popular ones first by id, then a spread of others (names of different lengths). */
+const ACP_MODELS: SetupModel[] = [
+  { provider: ACP_PROVIDER, id: 'gemini-pro', name: 'Gemini Pro', thinkingLevels: ['low', 'high'] },
+  { provider: ACP_PROVIDER, id: 'gemini-flash', name: 'Gemini Flash', thinkingLevels: ['low', 'high'] },
+  { provider: ACP_PROVIDER, id: 'claude-opus-5-5', name: 'Claude Opus 5.5', thinkingLevels: ['high'] },
+];
+
 const PROVIDER_NAMES: [string, string][] = [
   ['openai-codex', 'ChatGPT Plus/Pro (Codex Subscription)'],
   ['openai-codex-device', 'ChatGPT Plus/Pro (Codex, headless/device)'],
   ['anthropic', 'Anthropic (Claude Pro/Max)'],
+  ['anthropic-long-lived', 'Anthropic (Claude Pro/Max, 1-year token)'],
   ['muse-code', 'Muse Code (Subscription)'],
   ['github-copilot', 'GitHub Copilot'],
-  ['google-gemini-cli', 'Google Cloud Code Assist (Gemini CLI)'],
-  ['google-antigravity', 'Antigravity (Gemini 3, Claude, GPT-OSS)'],
-  ['antigravity-cli', 'Antigravity CLI (Gemini, Claude, GPT-OSS)'],
+  ['google-ai-ultra', 'Sign in with Google (AI Ultra)'],
+  ['terminal-sso', 'Terminal SSO'],
   ['openai', 'OpenAI'],
   ['google', 'Google Gemini'],
   ['xai', 'xAI Grok'],
@@ -369,7 +376,9 @@ const PROVIDERS: SetupProvider[] = [
 ];
 
 /** Sign-in methods that store their credentials under another provider (omp 18.8 storeCredentialsAs). The host lists them but never reports them as authenticated. */
-const STORED_UNDER: Readonly<Record<string, string>> = { 'openai-codex-device': 'openai-codex', 'zai-coding-plan': 'zai' };
+const STORED_UNDER: Readonly<Record<string, string>> = {
+  'openai-codex-device': 'openai-codex', 'anthropic-long-lived': 'anthropic', 'zai-coding-plan': 'zai',
+};
 
 /** POMP's own key providers first, then every API-key entry of the engine, as the host lists them. */
 const KEY_PROVIDERS = [
@@ -390,8 +399,8 @@ const MODEL_LIST: SetupModel[] = [
   { provider: 'github-copilot', id: 'gpt-5', name: 'GPT-5' },
   { provider: 'github-copilot', id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5' },
   { provider: 'github-copilot', id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' },
-  { provider: 'google-gemini-cli', id: 'gemini-3-pro', name: 'Gemini 3 Pro' },
-  { provider: 'google-gemini-cli', id: 'gemini-3-flash', name: 'Gemini 3 Flash' },
+  { provider: 'google-ai-ultra', id: 'gemini-3-pro', name: 'Gemini 3 Pro' },
+  { provider: 'google-ai-ultra', id: 'gemini-3-flash', name: 'Gemini 3 Flash' },
   { provider: 'openai', id: 'gpt-6-luna' },
   { provider: 'openai', id: 'gpt-4.1-mini', name: 'GPT-4.1 mini' },
   { provider: 'openrouter', id: 'meta/llama-4-maverick', name: 'Llama 4 Maverick' },
@@ -402,6 +411,7 @@ const MODEL_LIST: SetupModel[] = [
 /** Models that do not reason offer no thinking level but "off"; every other model offers these. */
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 const modelLevels = (model: { provider: string; id: string }): string[] =>
+  model.provider === ACP_PROVIDER ? ACP_MODELS.find(item => item.id === model.id)?.thinkingLevels ?? [] :
   model.id === 'gpt-4.1-mini' || model.id.startsWith('vendor/') ? ['off'] : model.id === 'claude-haiku-4-5' ? ['off', 'low', 'medium', 'high'] : THINKING_LEVELS;
 
 const ENGINE_COMMANDS: CommandInfo[] = [
@@ -549,7 +559,9 @@ export function installMockHost(): void {
   const wait = (ms: number): Promise<void> => {
     virtualNow += ms;
     if (virtualNow > opts.until) return new Promise<void>(() => {});
-    return new Promise((resolve) => window.setTimeout(resolve, ms / opts.speed));
+    // Accelerated streams should not pay a clamped browser timer for every sub-millisecond delta.
+    const delay = ms / opts.speed;
+    return delay < 1 ? Promise.resolve() : new Promise((resolve) => window.setTimeout(resolve, delay));
   };
 
   // ---- Host -> UI ----
@@ -577,6 +589,12 @@ export function installMockHost(): void {
   let localServers: SetupLocalServer[] = Array.from({ length: Math.max(0, Math.min(1000, Number(new URLSearchParams(window.location.search).get('localServers')) || 0)) },
     (_, index) => ({ id: `local-box-${index + 1}`, name: `Box ${index + 1}`, address: `http://10.0.0.${(index % 250) + 1}:8000/v1`, api: LOCAL_SERVER_APIS[index % 5 === 4 ? 2 : 0], hasKey: index % 2 === 0, savedUtc: new Date(Date.UTC(2026, 9, 1)).toISOString() }));
   const availableModels = (): SetupModel[] => MODEL_LIST.filter((item) => authenticated.has(item.provider) || keys.some((key) => key.provider === item.provider));
+  const chatModels = (): SetupModel[] => {
+    if (isAcp()) return ACP_MODELS;
+    const catalog = availableModels();
+    if (authenticated.has(ACP_PROVIDER)) catalog.push(...ACP_MODELS);
+    return catalog;
+  };
 
   // ---- Model sharing (?modelShare=0 hides it, like a host that does not offer it) ----
   const shareOffered = new URLSearchParams(window.location.search).get('modelShare') !== '0';
@@ -612,16 +630,22 @@ export function installMockHost(): void {
   let tokens = 12_840;
   let streaming = false;
   const mockTools = createMockToolsHandler(message => post(message.type, message.payload as never), { sessionId, busy: () => streaming });
+  const untitled = (partner: { id?: string }) => partner.id || (opts.locale.startsWith('ko') ? '새 대화' : 'New conversation');
   const conversations = createMockConversations(post, {
     root: MOCK_ROOT, sessionId: () => sessionId, busy: () => streaming,
+    // Like the host: a plan carries only the engine's session name, so an unnamed conversation's plan is "새 대화" (or its partner's id).
     plan: (id, partner) => ({
-      sessionId: id, partner, title: sessions.find(entry => entry.sessionId === id)?.title ?? (partner.id || (opts.locale.startsWith('ko') ? '새 대화' : 'New conversation')),
+      sessionId: id, partner, title: (id === sessionId ? sessionName : sessions.find(entry => entry.sessionId === id)?.name) || untitled(partner),
       ready: bridgeRunning, isStreaming: runs.has(id) || work.isPlanRunning(id), hasPendingAsyncWork: false, ...work.sessionInfo(id),
     }),
+    tabTitle: (id, partner) => sessions.find(entry => entry.sessionId === id)?.title ?? untitled(partner),
     start: input => startTurn(input, opts.scenario, true), steer: input => steerTurn(input),
+    // A tab mapped to a messenger (its badge). Off under browser automation unless asked for (?remoteTab=1): scripted checks count the tabs.
+    messengerTab: new URLSearchParams(window.location.search).get('remoteTab') === '1' || (!navigator.webdriver && new URLSearchParams(window.location.search).get('remoteTab') !== '0'),
   });
+  const remote = createMockRemote(post, { root: MOCK_ROOT, window: 'Pomp' });
   for (const entry of sessions) {
-    entry.partner = entry.id === currentEntry.id ? { kind: 'main' } : entry.messageCount! % 3 === 0 ? { kind: 'team', id: 'feature-dev' } : { kind: 'agent', id: 'architect' };
+    entry.partner = entry.id === currentEntry.id ? { kind: 'agent', id: 'pomp' } : entry.messageCount! % 3 === 0 ? { kind: 'team', id: 'feature-dev' } : { kind: 'agent', id: 'architect' };
     if (entry.sessionId) conversations.tabs.seed(entry.sessionId, entry.partner);
   }
   let sessionChanging = false;
@@ -670,22 +694,59 @@ export function installMockHost(): void {
   const initialModel = availableModels().find((item) => item.id === 'claude-sonnet-5-5') ?? availableModels()[0] ?? MODEL_LIST[4]!;
   let model: NonNullable<SessionInfoPayload['model']> = { provider: initialModel.provider, id: initialModel.id, name: initialModel.name };
   let thinkingLevel = 'high';
+  let acpMode: NonNullable<SetupStatePayload['acpMode']>['current'] = 'default';
+  const isAcp = () => sessionId.startsWith('acp:');
+  const selections = new Map<string, { model: typeof model; thinkingLevel: string }>();
+  const modes = new Map<string, SessionMode>();
+  const normalMode: SessionMode = { mode: 'normal', ultraAvailable: true, ultraManaged: true, persistentAvailable: true, persistentManaged: true, maxMinutes: 30, tokenLimit: 100000, confirm: true };
+  const restoreAfterTurn = new WeakMap<SessionMode, SessionMode>();
+  const finishMode = (id: string, status: string) => {
+    const mode = modes.get(id);
+    if (mode?.phase !== 'running') return;
+    const previous = restoreAfterTurn.get(mode);
+    if (previous) modes.set(id, previous);
+    else mode.phase = status === 'aborted' ? 'cancelled' : status === 'error' ? 'error' : 'completed';
+  };
+  let nativeSelection = { model, thinkingLevel };
+  const selectSession = (id: string, chosen?: SetupModel) => {
+    acpMode = 'default';
+    selections.set(sessionId, { model, thinkingLevel });
+    if (model.provider !== ACP_PROVIDER) nativeSelection = { model, thinkingLevel };
+    sessionId = id;
+    ({ model, thinkingLevel } = chosen ? { model: chosen, thinkingLevel: 'high' } : selections.get(id) ?? nativeSelection);
+    if (thinkingLevels) thinkingLevels = modelLevels(model);
+    postCommands();
+    postSetup();
+  };
   const sessionInfo = (isStreaming: boolean): SessionInfoPayload => ({
     model,
     thinkingLevel,
+    mode: { ...(modes.get(sessionId) ?? normalMode) },
     sessionId,
     ...(sessionName ? { sessionName } : {}),
-    contextUsage: { tokens, contextWindow: 200_000, percent: (tokens / 200_000) * 100, breakdown: mockBreakdown(tokens) },
+    contextUsage: mockUsage(),
     isStreaming: isStreaming || work.isPlanRunning(sessionId),
     hasPendingAsyncWork: false,
     workingDirectory: MOCK_ROOT,
     ...work.sessionInfo(),
   });
-  /** The engine's /context split of the mock's token count: fixed parts first, the conversation takes the rest. */
-  const mockBreakdown = (used: number): ContextBreakdown => {
+  /** Fixed parts first, the conversation takes the rest. ACP includes its prompt even in a new chat. */
+  const mockUsage = (): ContextUsage => {
+    const acp = model.provider === ACP_PROVIDER;
+    const contextWindow = acp ? 256_000 : 200_000;
+    const autoCompactBuffer = acp ? 0 : 40_800;
     const fixed = 2_471 + 3_410 + 115 + 72;
-    const messages = Math.max(0, used - fixed);
-    return { systemPrompt: 2_471, systemTools: 3_410, hostTools: 1_600, mcpTools: 420, systemContext: 115, skills: 72, messages, autoCompactBuffer: 40_800, free: Math.max(0, 200_000 - used - 40_800), contextWindow: 200_000, measuredAt: new Date().toISOString() };
+    const messages = Math.max(0, tokens - fixed);
+    const selected = acp ? knowledge.selectedTokens() : 0;
+    const used = acp ? fixed + messages + selected : tokens;
+    return {
+      tokens: used, contextWindow, percent: (used / contextWindow) * 100, estimated: acp,
+      breakdown: {
+        systemPrompt: 2_471, systemTools: 3_410, hostTools: 1_600, mcpTools: 420, systemContext: 115 + selected, skills: 72,
+        messages, messagesEstimated: acp, autoCompactBuffer, free: Math.max(0, contextWindow - used - autoCompactBuffer),
+        contextWindow, measuredAt: new Date().toISOString(),
+      },
+    };
   };
   const postSession = (isStreaming: boolean): void => {
     streaming = isStreaming;
@@ -699,7 +760,7 @@ export function installMockHost(): void {
     ...(error ? { error } : {}),
     root: MOCK_ROOT,
     current: { sessionId, ...(sessionName ? { name: sessionName } : {}) },
-    entries: opts.sessions === 'empty' ? [] : sessions.map((entry) => ({ ...entry, current: entry.id === currentEntry.id })),
+    entries: opts.sessions === 'empty' ? [] : sessions.filter(entry => !!entry.sessionId?.startsWith('acp:') === isAcp()).map((entry) => ({ ...entry, current: entry.id === currentEntry.id })),
   });
   const postHistory = (requestId?: string, error?: string): void => post('session/historyState', historyState(requestId, error));
   const touchSession = (): void => {
@@ -858,6 +919,7 @@ export function installMockHost(): void {
     const post = run.post;
     const finish = (status: string) => {
       runs.delete(run.entry.sessionId!);
+      finishMode(run.entry.sessionId!, status);
       if (run.entry === currentEntry) { postSession(false); conversations.finish(run.promptId, status); }
       else { conversations.record(run.promptId, status); conversations.tabs.publish(); }
     };
@@ -878,6 +940,12 @@ export function installMockHost(): void {
       post('chat/turnEnd', { promptId, status: 'completed' });
       finish('completed');
       return;
+    }
+    const mode = modes.get(sessionId);
+    if (mode?.mode === 'persistent') {
+      mode.phase = 'running';
+      mode.startedAt = Date.now();
+      mode.deadline = mode.startedAt + (mode.durationMinutes ?? mode.maxMinutes) * 60000;
     }
     tokens += 1_900;
     post('chat/turnStarted', { promptId, clientMessageId: input.clientMessageId, text: input.text, attachments: input.attachments, requestFiles: input.requestFiles, editorContext: input.includeEditorContext ? { path: 'src/Pomp.Sample/Program.cs', startLine: 20, endLine: 45, caretLine: 22 } : undefined, team: input.team, agent: input.agent, agentInstance: input.agentInstance, main: !input.team && !input.agent && !input.agentInstance ? true : undefined });
@@ -1071,7 +1139,7 @@ export function installMockHost(): void {
     } else {
       await streamText(run, finalId, 'text', kind === 'permission' || kind === 'diff' || kind === 'dialog' || kind === 'form' ? SHORT_ANSWER : ANSWER);
     }
-    post('chat/assistantEnd', { messageId: finalId, stopReason: 'stop' });
+    post('chat/assistantEnd', { messageId: finalId, stopReason: 'stop', outputTokens: 899, generationDurationMs: 8_000 });
     if (run.entry === currentEntry) tokens += 3_200;
     else contextTokens.set(run.entry.sessionId!, (contextTokens.get(run.entry.sessionId!) ?? 0) + 3_200);
     post('chat/turnEnd', { promptId, status: 'completed' });
@@ -1089,9 +1157,9 @@ export function installMockHost(): void {
   };
   /** True when the send was a relay (shown, refused or run); false for an ordinary message of this conversation. */
   const relaySend = (payload: UiToHost['chat/send']): boolean => {
-    const target = payload.toMain ? { kind: 'main' as const, id: '' } : payload.team ? { kind: 'team' as const, id: payload.team } : payload.agent ? { kind: 'agent' as const, id: payload.agent } : undefined;
+    const target = payload.team ? { kind: 'team' as const, id: payload.team } : payload.agent ? { kind: 'agent' as const, id: payload.agent } : undefined;
     const own = conversations.tabs.current();
-    if (!target || (target.kind === 'main' ? sessionId === conversations.tabs.main() : own?.kind === target.kind && own.id === target.id)) return false;
+    if (!target || (own?.kind === target.kind && own.id === target.id)) return false;
     const ko = opts.locale.startsWith('ko');
     const refuse = (message: string): true => { post('error', { code: 'queue_rejected', message, retryable: false, clientMessageId: payload.clientMessageId }); return true; };
     const command = payload.text.trimStart().startsWith('/') ? payload.text.trimStart().slice(1).split(/\s+/, 1)[0] : undefined;
@@ -1100,7 +1168,7 @@ export function installMockHost(): void {
     if (/^(missing|unknown)/.test(target.id)) return refuse(ko ? `사용할 수 없는 대상이에요: ${target.id}` : `Target is not available: ${target.id}`);
     const source = sessionId; const relayId = nextId('relay');
     const tab = conversations.tabs.ensure(target);
-    const receiver = target.kind === 'main' ? { kind: 'main' as const } : target;
+    const receiver = target;
     let destination = sessions.find(entry => entry.sessionId === tab);
     if (!destination) {
       destination = { id: tab, sessionId: tab, partner: receiver, title: payload.text, modifiedUtc: new Date().toISOString(), messageCount: 0 };
@@ -1214,6 +1282,7 @@ export function installMockHost(): void {
     if (steers?.length) { post('chat/steerWithdrawn', { steerIds: steers }); runSteers.delete(run); }
     abortRun(run); // unwinds the script (and dismisses open questions), then close the turn like the real host
     runs.delete(run.entry.sessionId!); conversations.tabs.mark(run.entry.sessionId!, undefined);
+    finishMode(run.entry.sessionId!, 'aborted');
     post('chat/turnEnd', { promptId: run.promptId, status: 'aborted' });
     postSession(false);
     conversations.finish(run.promptId, 'aborted');
@@ -1231,10 +1300,10 @@ export function installMockHost(): void {
   };
 
   // ---- Engine setup (accounts / login / API keys / model / usage); nobody is signed in at the start of the "setup" scenario ----
-  const hasProvider = (): boolean => authenticated.size > 0 || keys.length > 0 || localServers.some((server) => server.shared);
+  const hasProvider = (): boolean => authenticated.size > (authenticated.has(ACP_PROVIDER) ? 1 : 0) || keys.length > 0 || localServers.some((server) => server.shared);
   let bridgeRunning = false;
   const postCommands = (): void => post('commands/state', {
-    commands: bridgeRunning && opts.commands !== 'empty' ? ENGINE_COMMANDS : [],
+    commands: bridgeRunning && !isAcp() && opts.commands !== 'empty' ? ENGINE_COMMANDS : [],
   });
   let login: SetupStatePayload['login'] = { state: 'idle' };
   let providersLoaded = false;
@@ -1304,21 +1373,25 @@ export function installMockHost(): void {
     post('setup/state', {
       ...(requestId ? { requestId } : {}),
       ...(error ? { error } : {}),
-      ...(providersLoaded
-        ? opts.providers === 'error'
-          ? { providersError: 'The sign-in helper could not be started (mock failure).' }
-          : { providers: PROVIDERS.map((item) => ({ ...item, authenticated: !(item.id in STORED_UNDER) && authenticated.has(item.id) })) }
-        : {}),
+      providers: [
+        { id: ACP_PROVIDER, name: 'Antigravity ACP', kind: 'signIn', authenticated: authenticated.has(ACP_PROVIDER), available: true },
+        ...(providersLoaded && opts.providers !== 'error'
+          ? PROVIDERS.map(item => ({ ...item, authenticated: !(item.id in STORED_UNDER) && authenticated.has(item.id) })) : []),
+      ],
+      ...(providersLoaded && opts.providers === 'error' ? { providersError: 'The sign-in helper could not be started (mock failure).' } : {}),
       login,
       apiKeyProviders: KEY_PROVIDERS,
       keys,
       localServers,
-      ...(models ? { models } : {}),
-      ...(modelsError ? { modelsError } : {}),
+      ...(isAcp() ? { models: ACP_MODELS } : models ? { models } : {}),
+      ...(!isAcp() && modelsError ? { modelsError } : {}),
       editorModel,
       modelRoles,
       ...(bridgeRunning ? { currentModel: { provider: model.provider, id: model.id }, currentThinking: thinkingLevel } : {}),
-      ...(bridgeRunning && thinkingLevels ? { thinkingLevels } : {}),
+      ...(model.provider === ACP_PROVIDER ? { thinkingLevels: modelLevels(model) } : bridgeRunning && thinkingLevels ? { thinkingLevels } : {}),
+      ...(model.provider === ACP_PROVIDER ? {
+        acpMode: { current: acpMode, options: ['default', 'accept-edits', 'auto', 'plan'] },
+      } : {}),
       ...(usage ? { usage } : {}),
       ...(usageLoading ? { usageLoading } : {}),
       ...(restartRecommended ? { restartRecommended } : {}),
@@ -1339,6 +1412,7 @@ export function installMockHost(): void {
         return;
       }
       const catalog = availableModels();
+      const nativeModel = model.provider === ACP_PROVIDER ? nativeSelection.model : model;
       const findModel = (ref?: { provider: string; id: string }) =>
         ref ? catalog.find((item) => item.provider === ref.provider && item.id === ref.id) : undefined;
       const defaultSmol = { provider: 'openai-codex', id: 'gpt-5.6-luna', name: 'GPT-5.6-Luna' };
@@ -1347,7 +1421,7 @@ export function installMockHost(): void {
         const entry = modelRoles[role];
         const chosen = entry.choice === 'model'
           ? findModel(entry.model)
-          : role === 'smol' ? defaultSmol : role === 'slow' ? defaultSlow : { ...model };
+          : role === 'smol' ? defaultSmol : role === 'slow' ? defaultSlow : nativeModel;
         modelRoles[role] = {
           ...entry,
           resolving: false,
@@ -1356,7 +1430,7 @@ export function installMockHost(): void {
         };
       }
       const chosen = editorModel.choice === 'auto' ? (modelRoles.smol.effective ?? defaultSmol)
-        : editorModel.choice === 'chat' ? { ...model }
+        : editorModel.choice === 'chat' ? nativeModel
         : findModel(editorModel.model);
       editorModel = { ...editorModel, resolving: false, effective: chosen, error: chosen ? undefined : 'The selected editor model is not available (mock failure).' };
       postSetup(requestId);
@@ -1368,6 +1442,14 @@ export function installMockHost(): void {
   const buildUsage = (): SetupUsagePayload => {
     const inMinutes = (minutes: number): string => new Date(Date.now() + minutes * 60_000).toISOString();
     const reports: UsageReport[] = [];
+    if (authenticated.has(ACP_PROVIDER)) {
+      reports.push({ provider: ACP_PROVIDER, limits: [
+        { label: 'weekly', window: 'weekly', tier: 'acp-gemini', usedFraction: 0.63, resetsAt: inMinutes(2880), status: 'unknown' },
+        { label: '5h', window: '5h', tier: 'acp-gemini', usedFraction: 0.02, resetsAt: inMinutes(90), status: 'unknown' },
+        { label: 'weekly', window: 'weekly', tier: 'acp-3p', usedFraction: 0.50, resetsAt: inMinutes(3180), status: 'unknown' },
+        { label: '5h', window: '5h', tier: 'acp-3p', usedFraction: 0.004, resetsAt: inMinutes(120), status: 'unknown' },
+      ] });
+    }
     if (authenticated.has('openai-codex')) {
       reports.push({
         provider: 'openai-codex',
@@ -1411,17 +1493,19 @@ export function installMockHost(): void {
 
   /** Keeps the session on a model that is still offered, and its thinking level on one that model has. */
   const ensureModelAndLevel = (): void => {
-    const offered = availableModels();
+    const offered = chatModels();
     if (offered.length > 0 && !offered.some((item) => item.provider === model.provider && item.id === model.id)) {
       model = { provider: offered[0]!.provider, id: offered[0]!.id, name: offered[0]!.name };
     }
     const levels = modelLevels(model);
-    if (!levels.includes(thinkingLevel)) thinkingLevel = levels.includes('high') ? 'high' : levels[levels.length - 1]!;
+    if (!levels.includes(thinkingLevel)) thinkingLevel = levels.includes('high') ? 'high' : levels[levels.length - 1] ?? '';
     if (thinkingLevels) thinkingLevels = levels;
   };
 
   const mockAvatarImages = new Map<string, string>();
   const mockRoles: Role[] = [
+    { name: 'pomp', title: 'POMP', job: 'General-purpose coding assistant', description: 'Help with software development, questions, and delegated work in this workspace.',
+      instructions: 'Help with software development, questions, and delegated work in this workspace.', tools: 'all', scope: 'bundled', editable: false },
     {
       name: 'architect',
       title: '설계자',
@@ -1465,6 +1549,7 @@ export function installMockHost(): void {
     {
       name: 'scout',
       title: 'Scout',
+      model: '@smol',
       job: '코드베이스 조사',
       description: '코드베이스의 구조와 참조 관계를 빠르게 파악한다.',
       instructions: '읽기 전용 도구만 사용하고 결과를 요약 보고하세요.',
@@ -1515,7 +1600,7 @@ export function installMockHost(): void {
     message: computerQuery === 'unavailable' ? '컴퓨터 제어를 사용할 수 없는 환경입니다 (mock).' : undefined,
   };
 
-  // POMP's own role: its picture and the two APPEND_SYSTEM.md files (project, user); saving marks the engine as behind until a restart.
+  // The base chat's picture and APPEND_SYSTEM.md files are independent of every agent.
   const mockMain: { avatar: RoleAvatar | null; files: Record<'project' | 'user', { text: string; rev: number }>; restartRequired: boolean } = {
     avatar: null, files: { project: { text: '', rev: 0 }, user: { text: '', rev: 0 } }, restartRequired: false };
   const mainScope = () => mockMain.files.project.text ? 'project' : mockMain.files.user.text ? 'user' : null;
@@ -1537,7 +1622,10 @@ export function installMockHost(): void {
 
   // ---- Knowledge (in-memory only; nothing here is persisted beyond the page) ----
   const knowledge = createMockKnowledge({ post, root: MOCK_ROOT, sessionId: () => sessionId });
-  const advisors = createMockAdvisors({ post, root: MOCK_ROOT, sessionId: () => sessionId, model: () => model ? `${model.provider}/${model.id}` : undefined });
+  const advisors = createMockAdvisors({ post, root: MOCK_ROOT, sessionId: () => sessionId, model: () => {
+    const native = model.provider === ACP_PROVIDER ? nativeSelection.model : model;
+    return `${native.provider}/${native.id}`;
+  } });
   // ---- Automation rules preview (in-memory only; nothing here is persisted beyond the page) ----
   const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
   /** The next weekday 09:00 local time, as the host would plan `0 9 * * 1-5`. */
@@ -1691,6 +1779,9 @@ export function installMockHost(): void {
   // off elsewhere) until it is switched off or its tab closes. ?computer=owned: another POMP on this PC holds it.
   let computerOwner: { sessionId: string; label: string } | null = null;
   const postComputer = () => {
+    const scope = model.provider === ACP_PROVIDER ? `acp:${sessionId}` : null;
+    if (computerOwner?.sessionId === sessionId && computerState.acpScope !== scope) computerOwner = null;
+    computerState.acpScope = scope;
     computerState.desktop = computerOwner?.sessionId === sessionId;
     computerState.ownerElsewhere = computerOwner ? (computerOwner.sessionId === sessionId ? null : computerOwner.label)
       : computerQuery === 'owned' ? 'Reviewer · OtherProject' : null;
@@ -1788,7 +1879,15 @@ export function installMockHost(): void {
     postCommands();
     post('bridge/state', { state: 'starting' });
     await wait(350);
-    if (!hasProvider()) {
+    if (!hasProvider() && authenticated.has(ACP_PROVIDER)) {
+      // No native engine: the current agent keeps its tab when connecting directly to the CLI.
+      if (!isAcp()) {
+        const id = 'acp:' + nextId('mock');
+        currentEntry.sessionId = id;
+        selectSession(id, ACP_MODELS[0]);
+        conversations.changedSession(currentEntry.partner);
+      }
+    } else if (!hasProvider()) {
       // Like the real host: omp exits with "No models available" and the bridge fails at once, flagged for the setup panel.
       post('bridge/state', { state: 'failed', reason: 'setupRequired', message: SETUP_STDERR });
       postSetup();
@@ -1804,6 +1903,7 @@ export function installMockHost(): void {
     thinkingLevels = undefined;
     ensureModelAndLevel();
     postSession(false);
+    postComputer();
     postBackground(); // Session scope is established before the scoped job snapshot arrives.
     postSetup();
   };
@@ -1821,7 +1921,7 @@ export function installMockHost(): void {
       restartRecommended = true;
       return;
     }
-    if (models) models = availableModels();
+    if (models || authenticated.has(ACP_PROVIDER)) models = chatModels();
   };
 
   /** A sign-in ends: the provider is signed in (or not) and everyone is told. */
@@ -1841,6 +1941,10 @@ export function installMockHost(): void {
   const startLogin = (provider: string): void => {
     const url = `https://auth.example.com/oauth/authorize?client_id=pomp-mock&provider=${encodeURIComponent(provider)}&state=mock-state`;
     switch (provider) {
+      case ACP_PROVIDER:
+        login = { state: 'running', provider };
+        loginTimers.push(later(3_000, () => finishLogin(provider)));
+        break;
       case 'anthropic':
         login = { state: 'running', provider, url, instructions: 'Sign in in the browser, then copy the authorization code it shows and paste it below.' };
         loginTimers.push(
@@ -1854,11 +1958,7 @@ export function installMockHost(): void {
         login = { state: 'running', provider, url: 'https://github.com/login/device', instructions: 'Enter the device code ABCD-1234 on the page that opened.', progress: 'Waiting for authorization' };
         loginTimers.push(later(4_000, () => finishLogin(provider)));
         break;
-      case 'antigravity-cli':
-        login = { state: 'running', provider, prompt: { id: `prompt-${++promptCounter}`, kind: 'consent', placeholder: 'yes',
-          message: 'Google explicitly supports ACP-compatible editors, but its guidance on third-party coding agents is inconsistent. This provider uses the official agy CLI over ACP with your Antigravity login.' } };
-        break;
-      case 'google-antigravity':
+      case 'terminal-sso':
         login = { state: 'running', provider, progress: 'Starting the sign-in' };
         loginTimers.push(later(1_200, () => finishLogin(provider, 'This provider needs a terminal: the secret must be typed in a console window (stdin is not available here).')));
         break;
@@ -1870,6 +1970,9 @@ export function installMockHost(): void {
 
   const handleSetup = (command: SetupCommand): void => {
     const { requestId } = command;
+    if ('provider' in command && command.provider === ACP_PROVIDER && command.action !== 'setModel' && command.action !== 'login' && command.action !== 'logout') {
+      postSetup(requestId, 'Antigravity ACP is managed by agy.'); return;
+    }
     switch (command.action) {
       case 'refresh':
         postSetup(requestId);
@@ -1907,9 +2010,6 @@ export function installMockHost(): void {
         loginTimers.push(later(3_000, () => finishLogin(provider ?? 'openai')));
         break;
       }
-      case 'answerPromptFromClipboard':
-        postSetup(requestId, 'Native clipboard access requires Visual Studio. Paste the code in the input instead.');
-        break;
       case 'answerPrompt': {
         const prompt = login.prompt;
         if (login.state !== 'running' || !prompt || prompt.id !== command.promptId) {
@@ -1918,17 +2018,6 @@ export function installMockHost(): void {
         }
         if (command.value === undefined) {
           finishLogin(login.provider, 'The sign-in was cancelled.');
-          postSetup(requestId);
-          break;
-        }
-        if (prompt.kind === 'consent') {
-          if (command.value !== 'yes') {
-            finishLogin(login.provider, 'The sign-in was cancelled.');
-          } else {
-            login = { state: 'running', provider: login.provider, url: 'https://auth.example.com/antigravity-cli',
-              instructions: 'Sign in with Google, then copy the authorization code or callback URL.',
-              prompt: { id: `prompt-${++promptCounter}`, kind: 'authorizationCode', message: 'Paste the authorization code (or callback URL)' } };
-          }
           postSetup(requestId);
           break;
         }
@@ -2092,6 +2181,17 @@ export function installMockHost(): void {
           // Every stored sign-in of the provider goes; one that has an API key or an environment variable stays authenticated ("env").
           if (opts.logout !== 'env') authenticated.delete(provider);
           if (usage) usage = { ...usage, reports: usage.reports.filter((report) => report.provider !== provider) };
+          if (provider === ACP_PROVIDER) {
+            if (model.provider === ACP_PROVIDER) {
+              model = nativeSelection.model;
+              thinkingLevel = nativeSelection.thinkingLevel;
+              postSession(streaming);
+              postComputer();
+            }
+            if (models) models = chatModels();
+            postSetup(requestId);
+            return;
+          }
           models = undefined;
           credentialsChanged('logout');
           postSetup(requestId);
@@ -2100,6 +2200,7 @@ export function installMockHost(): void {
       }
       case 'listModels':
       case 'refreshModels':
+        if (isAcp()) { postSetup(requestId); break; }
         if (!bridgeRunning) {
           postSetup(requestId, 'Not connected.');
           break;
@@ -2111,7 +2212,7 @@ export function installMockHost(): void {
             return;
           }
           modelsError = undefined;
-          models = availableModels();
+          models = chatModels();
           postSetup(requestId);
         });
         break;
@@ -2145,17 +2246,28 @@ export function installMockHost(): void {
       case 'resolveEditorModel':
         resolveEditorModel(requestId);
         break;
+      case 'setAcpMode': {
+        if (model.provider !== ACP_PROVIDER || model.id !== command.modelId || (['auto', 'accept-edits'].includes(command.mode) && !command.confirmed)) {
+          postSetup(requestId, 'Invalid ACP mode choice.'); break;
+        }
+        acpMode = command.mode;
+        postSetup(requestId);
+        break;
+      }
       case 'setModel': {
-        const chosen = availableModels().find((item) => item.provider === command.provider && item.id === command.modelId);
+        const chosen = chatModels().find((item) => item.provider === command.provider && item.id === command.modelId);
         if (!bridgeRunning || !chosen) {
           postSetup(requestId, bridgeRunning ? `Model not found: ${command.provider}/${command.modelId}` : 'Not connected.');
           break;
         }
+        if (model.provider !== ACP_PROVIDER) nativeSelection = { model, thinkingLevel };
+        if (chosen.provider !== ACP_PROVIDER) acpMode = 'default';
         model = { provider: chosen.provider, id: chosen.id, name: chosen.name };
+        modes.delete(sessionId);
         ensureModelAndLevel();
         // The host answers first (still with the previous session values for a moment); session/info follows.
         postSetup(requestId);
-        later(250, () => postSession(false));
+        later(250, () => { postSession(false); postComputer(); });
         break;
       }
       case 'listThinking':
@@ -2293,7 +2405,7 @@ export function installMockHost(): void {
   };
 
   /** session/new, or a tab's new conversation for `partner` (conversation/tab). Answers with exactly one session/newResult. */
-  const newConversation = (requestId: string | undefined, partner?: ConversationPartner): void => {
+  const newConversation = (requestId: string | undefined, partner?: ConversationPartner, acp?: SetupModel): void => {
     if (sessionChanging) {
       post('session/newResult', { requestId, status: 'failed', message: 'A session operation is still running.' });
       return;
@@ -2305,8 +2417,9 @@ export function installMockHost(): void {
     }
     const sibling = streaming || !!current?.waiting.size || work.isPlanRunning(sessionId);
     current = null;
-    currentEntry = { id: nextId('mock-entry-new'), sessionId: nextId('mock-session-new'), title: '', modifiedUtc: new Date().toISOString(), visitedUtc: new Date().toISOString(), messageCount: 0, current: true, partner: partner ?? { kind: 'main' } };
-    sessionId = currentEntry.sessionId!;
+    const acpId = acp ? 'acp:' + nextId('mock') : undefined;
+    currentEntry = { id: acpId ?? nextId('mock-entry-new'), sessionId: acpId ?? nextId('mock-session-new'), title: '', modifiedUtc: new Date().toISOString(), visitedUtc: new Date().toISOString(), messageCount: 0, current: true, partner: partner ?? conversations.tabs.current() };
+    selectSession(currentEntry.sessionId!, acp);
     mockTools.resetConversation(sessionId); postComputer();
     conversations.changedSession(partner, sibling);
     sessionName = undefined;
@@ -2495,7 +2608,7 @@ export function installMockHost(): void {
           const sibling = streaming;
           current = runs.get(entry.sessionId) ?? null;
           currentEntry = entry;
-          sessionId = entry.sessionId;
+          selectSession(entry.sessionId);
           // Like the real host (PompSession.History): a completed switch also answers the page's pending new-session request.
           post('session/newResult', { requestId, status: 'completed' });
           mockTools.resetConversation(sessionId); postComputer();
@@ -2586,6 +2699,7 @@ export function installMockHost(): void {
     mockTools.snapshot();
     conversations.snapshot();
     postSetup(); // the real host posts the setup state after ui/ready as well
+    remote.snapshot(); // and the messenger connections
     postCommands();
     postAgents();
     knowledge.snapshot();
@@ -2761,28 +2875,73 @@ export function installMockHost(): void {
         case 'session/history':
           void handleHistory(payload as unknown as SessionHistoryCommand).catch((error: unknown) => console.error('[mock host] history', error));
           break;
+        case 'session/mode': {
+          const cmd = payload as unknown as UiToHost['session/mode'];
+          if (!bridgeRunning || cmd.sessionId !== sessionId || streaming) {
+            post('session/modeResult', { requestId: cmd.requestId, ok: false, error: 'This session cannot change reasoning mode.' });
+            break;
+          }
+          const mode: SessionMode = { ...normalMode, mode: cmd.mode };
+          if (cmd.mode === 'ultra') {
+            mode.ultraWorker = cmd.ultraWorker;
+            mode.ultraThinking = cmd.ultraThinking;
+          } else if (cmd.mode === 'persistent') {
+            mode.persistentThinking = cmd.persistentThinking;
+            mode.durationMinutes = cmd.maxMinutes;
+            mode.phase = 'ready';
+            if (cmd.restoreMode) restoreAfterTurn.set(mode, modes.get(sessionId) ?? normalMode);
+          }
+          modes.set(sessionId, mode);
+          post('session/modeResult', { requestId: cmd.requestId, ok: true });
+          postSession(false);
+          break;
+        }
         case 'session/new':
-          newConversation(((payload ?? {}) as Partial<UiToHost['session/new']>).requestId, conversations.tabs.current());
+          newConversation(((payload ?? {}) as Partial<UiToHost['session/new']>).requestId, conversations.tabs.current(), isAcp() ? model : undefined);
           break;
         case 'conversation/tab': {
           const command = payload as unknown as UiToHost['conversation/tab'];
-          if (command.action === 'close' && command.sessionId !== sessionId) {
-            const closed = runs.get(command.sessionId!);
-            if (closed) { abortRun(closed); runs.delete(command.sessionId!); }
-            conversations.tabs.close(command.sessionId ?? '');
-            if (computerOwner?.sessionId === command.sessionId) { computerOwner = null; postComputer(); }
-            post('conversation/tabReply', { requestId: command.requestId, ok: true });
+          if (command.action === 'close') {
+          const targetId = command.sessionId;
+          const isActive = targetId === sessionId;
+          const openIds = conversations.tabs.openIds();
+          if (!targetId || !openIds.includes(targetId) || openIds.length === 1) {
+              if (command.switching) post('session/newResult', { requestId: command.requestId, status: 'failed', message: 'The last tab cannot be closed.' });
+              else post('conversation/tabReply', { requestId: command.requestId, ok: false, error: 'The last tab cannot be closed.' });
+              break;
+            }
+            if (!isActive) {
+              const closed = targetId ? runs.get(targetId) : undefined;
+              if (closed && targetId) { abortRun(closed); runs.delete(targetId); }
+            conversations.tabs.close(targetId);
+              if (targetId && computerOwner?.sessionId === targetId) { computerOwner = null; postComputer(); }
+              post('conversation/tabReply', { requestId: command.requestId, ok: true });
+              break;
+            }
+            if (sessionChanging) {
+              post('session/newResult', { requestId: command.requestId, status: 'failed', message: 'A session operation is still running.' });
+              break;
+            }
+            if (current) stopTurn();
+          const idx = openIds.indexOf(targetId);
+          const nextTarget = openIds[idx > 0 ? idx - 1 : 1];
+          conversations.tabs.close(targetId);
+            if (targetId && computerOwner?.sessionId === targetId) computerOwner = null;
+            const entry = nextTarget ? sessions.find(item => item.sessionId === nextTarget) : undefined;
+            if (entry) void handleHistory({ action: 'switch', requestId: command.requestId, root: MOCK_ROOT, id: entry.id }).catch((error: unknown) => console.error('[mock host] tab', error));
+            else newConversation(command.requestId, undefined);
+            if (!command.switching) post('conversation/tabReply', { requestId: command.requestId, ok: true });
             break;
           }
           if (sessionChanging) {
             post('session/newResult', { requestId: command.requestId, status: 'failed', message: 'A session operation is still running.' });
             break;
           }
-          if (command.action === 'close') { if (current) stopTurn(); conversations.tabs.close(command.sessionId!); if (computerOwner?.sessionId === command.sessionId) computerOwner = null; }
-          const target = command.action === 'open' ? conversations.tabs.openSession(command.partner!) : command.action === 'activate' && command.sessionId ? command.sessionId : conversations.tabs.main();
+        const target = command.action === 'open' ? conversations.tabs.openSession(command.partner!) : command.sessionId;
           const entry = target ? sessions.find(item => item.sessionId === target) : undefined;
           if (entry) void handleHistory({ action: 'switch', requestId: command.requestId, root: MOCK_ROOT, id: entry.id }).catch((error: unknown) => console.error('[mock host] tab', error));
-          else newConversation(command.requestId, command.action === 'open' ? command.partner : undefined);
+          else if (command.action === 'open' && command.partner) newConversation(command.requestId, command.partner);
+        else post('session/newResult', { requestId: command.requestId, status: 'failed', message: 'No such tab.' });
           break;
         }
         case 'bridge/restart':
@@ -2791,6 +2950,9 @@ export function installMockHost(): void {
           break;
         case 'setup/command':
           handleSetup(payload as unknown as SetupCommand);
+          break;
+        case 'remote/command':
+          remote.handle(payload as unknown as UiToHost['remote/command']);
           break;
         case 'advisors/command':
           advisors.handle(payload as unknown as UiToHost['advisors/command']);
@@ -2810,7 +2972,7 @@ export function installMockHost(): void {
               } else {
                 mockRoles.push({
                   ...cmd.role,
-                  scope: cmd.scope || 'project',
+                  scope: cmd.scope === 'user' ? 'user' : 'project',
                   editable: true,
                   file: `C:\\workspace\\.omp\\agents\\${cmd.role?.name}.md`,
                   hash: `hash-${Date.now()}`,
@@ -2822,6 +2984,7 @@ export function installMockHost(): void {
           } else if (action === 'deleteRole') {
             const idx = mockRoles.findIndex((r) => r.name === cmd.name && r.scope === cmd.scope);
             if (idx >= 0) mockRoles.splice(idx, 1);
+            if (cmd.name && !resolveRoles(mockRoles, true).has(cmd.name)) conversations.tabs.removeRole(cmd.name);
             post('agents/reply', { requestId, ok: true, name: cmd.name });
             postAgents();
           } else if (action === 'saveTeam') {
@@ -2834,7 +2997,7 @@ export function installMockHost(): void {
               } else {
                 mockTeams.push({
                   ...cmd.team,
-                  scope: cmd.scope || 'project',
+                  scope: cmd.scope === 'user' ? 'user' : 'project',
                   file: `C:\\workspace\\.pomp\\teams\\${cmd.team?.id}.json`,
                   hash: `hash-${Date.now()}`,
                   missing: [],
@@ -2879,11 +3042,11 @@ export function installMockHost(): void {
             post('agents/reply', { requestId, ok: true, images: Object.fromEntries((cmd.roles ?? []).flatMap(role => { const image = mockAvatarImages.get(`${role.scope}:${role.name}`); return image ? [[`${role.scope}:${role.name}`, image]] : []; })) });
           } else if (action === 'builtinRole') {
             const role = mockRoles.find(item => item.scope === 'bundled' && item.name === cmd.name);
-            post('agents/reply', role ? { requestId, ok: true, role: { description: role.description, instructions: 'Read-only research agent. Report what you found with file references.', model: role.model ?? '@smol', thinkingLevel: role.thinkingLevel, tools: role.tools } } : { requestId, ok: false, error: '역할을 찾을 수 없어요.' });
+            post('agents/reply', role ? { requestId, ok: true, role: { description: role.description, instructions: role.instructions, model: role.model, thinkingLevel: role.thinkingLevel, tools: role.tools } } : { requestId, ok: false, error: '역할을 찾을 수 없어요.' });
           } else if (action === 'previewTeamImport') {
             post('agents/reply', { requestId, ok: true, preview: { hash: 'preview-hash', team: { id: 'imported-team', title: '가져온 팀', mode: 'pipeline', members: ['architect', 'tester'], status: 'new' }, roles: [{ name: 'architect', title: '설계자', status: 'existing' }, { name: 'tester', title: '테스터', status: 'new' }], problems: [] } });
           } else if (action === 'importTeam') {
-            mockTeams.push({ id: 'imported-team', title: '가져온 팀', goal: '', members: ['architect', 'tester'], mode: 'pipeline', instructions: '', membersOnly: true, scope: cmd.scope || 'project', file: 'C:\workspace\.pomp\teams\imported-team.json', hash: `hash-${Date.now()}`, missing: [] });
+            mockTeams.push({ id: 'imported-team', title: '가져온 팀', goal: '', members: ['architect', 'tester'], mode: 'pipeline', instructions: '', membersOnly: true, scope: cmd.scope === 'user' ? 'user' : 'project', file: 'C:\workspace\.pomp\teams\imported-team.json', hash: `hash-${Date.now()}`, missing: [] });
             post('agents/reply', { requestId, ok: true, name: 'imported-team' });
             postAgents();
           } else if (action === 'transcript') {
@@ -2903,7 +3066,9 @@ export function installMockHost(): void {
           break;
         }
         case 'knowledge/command': {
+          const before = model.provider === ACP_PROVIDER ? knowledge.selectedTokens() : undefined;
           knowledge.handle(payload as unknown as UiToHost['knowledge/command']);
+          if (before !== undefined && before !== knowledge.selectedTokens()) postSession(streaming);
           break;
         }
         case 'agentHooks/command': {

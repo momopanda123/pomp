@@ -42,6 +42,10 @@ namespace Pomp.Hosting
         /// <summary>Executable lookup; tests inject one that does not depend on the machine.</summary>
         public OmpExecutableResolver? Resolver { get; set; }
 
+        internal Func<string?>? AntigravityCliLocator { get; set; }
+        internal IOmpProcessLauncher? AcpLauncher { get; set; }
+        internal AcpCatalog AcpCatalog { get; } = new AcpCatalog();
+
         /// <summary>Usage metrics sink (tests); by default the session keeps <see cref="UsageMetrics.FileName"/> in the data folder.</summary>
         public UsageMetrics? Metrics { get; set; }
 
@@ -133,7 +137,7 @@ namespace Pomp.Hosting
         private int _engineCredentialEpoch;
         private int _credentialRestart;
         /// <summary>True while the engine runs with credentials from before the window's latest change (it lacks new keys or model servers).</summary>
-        internal bool EngineCredentialsStale => Volatile.Read(ref _engineCredentialEpoch) != _credentialEpoch.Current;
+        internal bool EngineCredentialsStale => !IsAcp && Volatile.Read(ref _engineCredentialEpoch) != _credentialEpoch.Current;
 
         /// <summary>
         /// A background tab's engine that runs with credentials older than the window's latest change restarts once nothing is in flight
@@ -194,14 +198,17 @@ namespace Pomp.Hosting
         internal Task RunHistoryCommandAsync(JObject args, Func<string, string, bool>? ownedElsewhere = null,
             Func<string, string, string, CancellationToken, Task<bool>>? renameElsewhere = null) =>
             _commands.Enqueue(() => HandleRecentSessionsAsync(args, ownedElsewhere, renameElsewhere: renameElsewhere));
-        internal void InitializeConversation(string root, string? id, string? file, ConversationPartnerPayload? partner, string? slot = null)
+        internal void InitializeConversation(string root, string? id, string? file, ConversationPartnerPayload? partner, string? slot = null,
+            bool acp = false, string? modelId = null)
         {
+            ConfigureAcp(root, id, partner, acp, modelId);
             lock (_stateLock)
             {
                 _recoveryRoot = root;
                 _recoverySession = id;
                 _recoveryFile = file;
                 _newConversationPartner = partner == null ? null : CopyPartner(partner);
+                if (partner != null) _partner = CopyPartner(partner);
                 ConversationSlot = slot;
                 _managedInitialSession = id;
                 _managedInitialTranscriptReady = id == null;
@@ -298,7 +305,7 @@ namespace Pomp.Hosting
                 return null;
             }, scopePermissionIds: managedWorkspace);
             // "Always allow" is remembered per workspace: the root the running omp was started in.
-            _gate = new PermissionGate(settings, _ui, _logger, _metrics, () => Volatile.Read(ref _workingDirectory));
+            _gate = new PermissionGate(settings, _ui, _logger, _metrics, () => Volatile.Read(ref _workingDirectory)) { AskEveryTime = RunAsksEveryApproval };
             _workspaceTrust = workspaceTrust ?? new WorkspaceTrust(environment.DataDirectory, ToolResourceFiles.Home(_options.UserHome), _logger);
             if (adapters is IInstalledSkillAdapters skillAdapters) { _installedSkills = new InstalledSkills(skillAdapters.InstalledSkills); registry.Register(_installedSkills); }
             _terminalJobs = new TerminalJobs(environment, _ui);
@@ -318,7 +325,7 @@ namespace Pomp.Hosting
             }
             if (adapters is ICodeReviewAdapters reviewAdapters)
             {
-                _codeReview = new CodeReviewController(reviewAdapters.CodeReview, environment, _ui);
+                _codeReview = new CodeReviewController(reviewAdapters.CodeReview, environment, _ui, CurrentReviewReporter);
                 registry.Register(_codeReview.ReviewTool()); registry.Register(_codeReview.ReportTool());
             }
             _problems = new ProblemsController(adapters, environment, _codeReview, _ui);
@@ -333,14 +340,23 @@ namespace Pomp.Hosting
                 registry,
                 _logger,
                 _options.Bridge, VerifyQuestionPolicyAsync);
+            _options.AcpCatalog.BindStore(environment.DataDirectory, _logger);
             _providerCredentials = new ProviderCredentialStore(environment.DataDirectory, _logger);
             _providerSetup = new ProviderSetup(_providerCredentials, settings, environment, _resolver, processLauncher, _options, _ui,
-                () => _bridge.State, (command, token) => _bridge.SendCommandAsync(command, TimeSpan.FromSeconds(15), token),
+                () => ChatBridgeState, (command, token) => _bridge.SendCommandAsync(command, TimeSpan.FromSeconds(15), token),
                 CurrentSetupModel, CurrentSetupThinking, RequestInfoRefresh, () => RestartAsync(_disposeCts.Token), _credentialEpoch,
                 () => EngineCredentialsStale, RefreshModelSourcesAsync, _logger, _disposeCts.Token)
             {
                 ResolveEditorModel = ResolveEditorModelAsync,
                 ResolveModels = ResolveModelsAsync,
+                Acp = () => _acpClient,
+                FindAcpExecutable = _options.AntigravityCliLocator ?? (() => AgentClients.AcpExecutable.Find(string.IsNullOrWhiteSpace(ConversationRoot) ? null : new PathGuard(ConversationRoot))),
+                AcpConfigurationChanged = PublishAcpInfo,
+                HasNativeEngine = () => !IsAcp && _bridge.State == BridgeState.Running,
+                ConnectAcp = ConnectAcpAsync,
+                DisconnectAcp = () => (AcpLogoutRequested ?? DisconnectAcp)(),
+                SelectAcpModel = SelectAcpModelAsync,
+                NativeModelSelected = DeselectAcp,
             };
             _interactiveTerminal = new InteractiveTerminal((command, token) => _bridge.SendCommandAsync(command, TimeSpan.FromSeconds(10), token), environment, _ui, _gate,
                 () => (settings as IInteractiveTerminalSettings)?.EnableInteractiveTerminal == true,
@@ -421,10 +437,19 @@ namespace Pomp.Hosting
                 if (_oneShotRestore != null || _modeRequestPending) _commands.Enqueue(RestoreUnusedModeAsync);
         }
 
+        internal Action? AcpLogoutRequested { get; set; }
+
         /// <inheritdoc />
         public async Task EnsureStartedAsync(CancellationToken cancellationToken)
         {
             ThrowIfDisposed();
+            if (IsAcp)
+            {
+                await StartAcpAsync(restart: false, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            if (_options.AcpCatalog.Connected)
+                VerifyRestoredAcpCatalogAsync(_disposeCts.Token).Forget(_logger, "verify Antigravity ACP sign-in");
             switch (_bridge.State)
             {
                 case BridgeState.Running:
@@ -454,6 +479,11 @@ namespace Pomp.Hosting
         {
             ThrowIfDisposed();
             PauseChatQueue(PompLanguage.Pick("다시 시작했어요.", "Restarted."));
+            if (IsAcp)
+            {
+                await StartAcpAsync(restart: true, cancellationToken).ConfigureAwait(false);
+                return;
+            }
             try
             {
                 await _bridge.RestartAsync(cancellationToken).ConfigureAwait(false);
@@ -509,7 +539,7 @@ namespace Pomp.Hosting
             UnsubscribeSharedResources();
             // An explicit stop is queued behind the prompt. Let omp record its partial message and close
             // the journal on stdin EOF before Dispose kills the process. Never wait indefinitely for a tool.
-            if (stop != null)
+            if (stop != null && !IsAcp)
             {
                 var grace = _options.Bridge.GracefulStopTimeout;
                 if (!AsyncUtil.WaitForAsync(stop, grace).GetAwaiter().GetResult())
@@ -521,6 +551,8 @@ namespace Pomp.Hosting
             }
 
             Cancel(_disposeCts);
+            if (IsAcp) CloseAcp();
+            else ReleaseAcpSelection();
             CancelComposerPrediction();
             _taskApprovalDetails.Clear();
             _providerSetup.Dispose();
@@ -587,7 +619,7 @@ namespace Pomp.Hosting
         /// <summary>The first <c>ui/ready</c> of an attached page (after <see cref="OnUiReady"/>): one-time warm-up and the first-render time.</summary>
         private void OnPageReady(object? sender, TimeSpan elapsed)
         {
-            _backgroundAgents.InitializeAsync().Forget(_logger, "background task metadata");
+            if (!IsAcp) _backgroundAgents.InitializeAsync().Forget(_logger, "background task metadata");
             _codeSearch?.WarmAsync(false, _disposeCts.Token).Forget(_logger, "warm code index");
             _metrics.Time("ui.pageReady", elapsed);
             _logger.Info("The chat page was ready " + (long)elapsed.TotalMilliseconds + " ms after the tool window attached it.");
@@ -689,7 +721,7 @@ namespace Pomp.Hosting
             }
             // The project's roles reach omp as a copy in a plugin folder (never .pomp itself, whose skills and commands omp would load too).
             string? pluginDirectory = null;
-            try { pluginDirectory = new AgentRoster(root, _options.UserHome, _options.UserTeamsDirectory).SyncEngineAgents(); }
+            try { pluginDirectory = new AgentRoster(root, _options.UserHome, _options.UserTeamsDirectory) { AcpWorkers = AcpWorkersEnabled }.SyncEngineAgents(); }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { _logger.Warn("Could not prepare the project roles for the engine: " + ex.Message); }
             extensionArguments = ConfigureQuestionPolicy(extensionArguments, dataDirectory);
             lock (_overlayRewriteLock)
@@ -743,6 +775,7 @@ namespace Pomp.Hosting
                 _providerCredentials.ApplyLocalServersCertificates(launch.Environment);
             }
             launch.Environment["POMP_HOST"] = "1";
+            launch.Environment["POMP_ACP_WORKERS"] = AcpWorkersEnabled ? "1" : "0";
             launch.Environment["POMP_HOST_VERSION"] = _environment.HostVersion ?? string.Empty;
             launch.Environment["POMP_VS_VERSION"] = _environment.VsVersion ?? string.Empty;
             launch.Environment["POMP_SOLUTION_ROOT"] = root;
@@ -943,7 +976,7 @@ namespace Pomp.Hosting
         private string? LaunchModel()
         {
             var model = _settings.Model;
-            lock (_stateLock) return model != null && model == _refusedModel ? null : model;
+            lock (_stateLock) return AcpCatalog.IsReserved(model) || (model != null && model == _refusedModel) ? null : model;
         }
 
         /// <summary>omp exits at start-up when its --model is no longer in its list: start once more with omp's own default model.</summary>
@@ -963,7 +996,7 @@ namespace Pomp.Hosting
         {
             lock (_stateLock)
             {
-                var model = _info.Model;
+                var model = DisplayInfoLocked(_info).Model;
                 return model == null ? null : new JObject { ["provider"] = model.Provider, ["id"] = model.Id };
             }
         }
@@ -972,7 +1005,7 @@ namespace Pomp.Hosting
         {
             lock (_stateLock)
             {
-                return _info.ThinkingLevel;
+                return DisplayInfoLocked(_info).ThinkingLevel;
             }
         }
 
@@ -1019,6 +1052,7 @@ namespace Pomp.Hosting
             _interactiveTerminal.Disconnect();
             _projectHooks?.SetSession(_workingDirectory, "");
             CancelEpoch();
+            ReleaseAcpSelection();
             ClearRestoredHistory();
             ClearMode();
             ClearCommands();

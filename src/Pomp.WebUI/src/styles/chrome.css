@@ -180,6 +180,13 @@
   background: var(--pomp-bg);
 }
 
+/* The composer's top edge is a splitter: drag to set the message box height, double-click to make it automatic again. It straddles the
+   border (3px above, 3px below) and stays under the composer's popups. */
+.composer-splitter { position: absolute; top: -4px; left: 0; right: 0; height: 7px; z-index: 1; cursor: ns-resize; touch-action: none; }
+.composer-splitter::after { content: ''; position: absolute; left: 0; right: 0; top: 3px; height: 1px; }
+.composer-splitter:hover::after, .composer-splitter.dragging::after, .composer-splitter:focus-visible::after { top: 2px; height: 2px; background: var(--pomp-focus-border); }
+.composer-splitter:focus-visible { outline: none; }
+
 /* Computed default input height: ~28px at the default 13px font (two button-box
    pixels above a single 1.4 line plus 6+6 vertical padding). The JS autosizer
    overwrites style.height per content, so the minimum must stay style-free. */
@@ -343,12 +350,9 @@ pomp-attachment-input[data-drop-caret]::before {
   ::highlight(pomp-draft-code) { background-color: Highlight; color: HighlightText; }
 }
 .composer-send { display: flex; flex: none; gap: 2px; }
-/* VS may use the same color for selected file tabs and buttons. Keep Send blue and Dictation neutral. */
+/* Send takes the theme's primary button color; Dictation stays neutral. */
 @media (forced-colors: none) {
   .composer-send {
-    --pomp-button-bg: light-dark(#005fb8, #007acc);
-    --pomp-button-hover-bg: light-dark(#0258a8, #1177bb);
-    --pomp-button-fg: #fff;
     --pomp-button-secondary-bg: light-dark(#e5e5e5, #3f3f46);
     --pomp-button-secondary-fg: light-dark(#1f1f1f, #fff);
   }

@@ -114,7 +114,9 @@ namespace Pomp.Hosting
             try
             {
                 // A stopped engine reads the switches when it starts; only a running one needs its overlay rewritten and its list sent again.
-                if (Volatile.Read(ref _disposed) == 1 || _bridge.State != BridgeState.Running) return;
+                if (Volatile.Read(ref _disposed) == 1) return;
+                if (IsAcp) { RefreshAcpBrief(); return; }
+                if (_bridge.State != BridgeState.Running) return;
                 RewriteLiveOverlay();
                 if (Volatile.Read(ref _disposed) == 1)
                 {
@@ -223,13 +225,13 @@ namespace Pomp.Hosting
         /// The skill names POMP itself switches off: catalog skills whose default is off (minus explicit ons)
         /// plus explicit offs. Built-ins and user skills default to on.
         /// </summary>
-        private HashSet<string> EffectiveOffSkills(SkillSwitchStore.Overrides? overrides = null)
+        private HashSet<string> EffectiveOffSkills(SkillSwitchStore.Overrides? overrides = null, IReadOnlyList<PompCatalog.BuiltinSkill>? builtins = null)
         {
             var off = new HashSet<string>(StringComparer.Ordinal);
             var current = overrides ?? SkillSwitches().Load();
             try
             {
-                foreach (var skill in CatalogFiles().BuiltinSkills())
+                foreach (var skill in builtins ?? CatalogFiles().BuiltinSkills())
                     if (!skill.DefaultEnabled && !current.On.Contains(skill.Id)) off.Add(skill.Id);
             }
             catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException || ex is System.Security.SecurityException)
@@ -254,6 +256,7 @@ namespace Pomp.Hosting
             var directories = new List<string> { Path.Combine(root, ".pomp", "skills"), Path.Combine(home, ".pomp", "skills") };
             var disabled = new List<string>();
             var seenDisabled = new HashSet<string>(StringComparer.Ordinal);
+            var disabledProviders = new HashSet<string>(StringComparer.Ordinal);
             foreach (var name in EffectiveOffSkills().OrderBy(n => n, StringComparer.Ordinal))
             {
                 var entry = "skill:" + name;
@@ -265,6 +268,7 @@ namespace Pomp.Hosting
                 var values = OmpConfigLayers.Read(layer, _logger, requireComplete: true);
                 foreach (var directory in values.CustomDirectories) if (!directories.Contains(directory)) directories.Add(directory);
                 foreach (var entry in values.DisabledExtensions) if (seenDisabled.Add(entry)) disabled.Add(entry);
+                disabledProviders.UnionWith(values.DisabledProviders);
             }
 
             try
@@ -279,7 +283,7 @@ namespace Pomp.Hosting
 
             var extendedContext = ExtendedContextSetting;
             var modelRoles = ModelRolesForOverlay();
-            OmpOverlayWriter.Write(overlayPath, hostTools, deniedTools, computer, directories, worktreeBase, disabled, DictationOptionsForOverlay(), textQuestionsOnly: !_questionPolicyInstalled, extendedContext: extendedContext, modelRoles: modelRoles);
+            OmpOverlayWriter.Write(overlayPath, hostTools, deniedTools, computer, directories, worktreeBase, disabled, DictationOptionsForOverlay(), textQuestionsOnly: !_questionPolicyInstalled, extendedContext: extendedContext, modelRoles: modelRoles, disabledProviders: disabledProviders);
             if (_writtenExtendedContext.HasValue && _writtenExtendedContext.Value != extendedContext && _bridge.State == BridgeState.Running)
                 RefreshContextPolicyAsync(_disposeCts.Token).Forget(_logger, "refresh model context window");
             _writtenExtendedContext = extendedContext;
@@ -550,8 +554,8 @@ namespace Pomp.Hosting
             if (_installedSkills != null) try { installed = await _installedSkills.ViewAsync(_disposeCts.Token).ConfigureAwait(false); } catch (Exception ex) { installed.Diagnostics.Add(ResourceError(ex)); }
             JArray commands; lock (_stateLock) commands = _engineSkills;
             var overrides = SkillSwitches().Load();
-            var off = EffectiveOffSkills(overrides);
             var builtins = CatalogFiles().BuiltinSkills();
+            var off = EffectiveOffSkills(overrides, builtins);
             var files = SkillFiles();
             string fingerprint;
             lock (_stateLock) fingerprint = _skillFingerprint;
@@ -568,6 +572,7 @@ namespace Pomp.Hosting
                 _skillsView = catalog; if (_skillFingerprint.Length == 0) _skillFingerprint = fingerprint;
             }
             PublishSkills();
+            RefreshAcpBrief();
         }
         private async Task HandleSkillsAsync(JObject payload)
         {

@@ -1,5 +1,5 @@
 import { makeTranslate, type Locale, type Translate } from './i18n';
-import { providerLabel, type SetupState, type SetupUsage } from './setup';
+import { ACP_PROVIDER, providerLabel, type SetupState, type SetupUsage } from './setup';
 import type { NoticeItem, TranscriptItem } from './state';
 import { limitName, limitTimeText, limitWindowText, planLabel, reportedFraction, usageAmountText, usagePercent, usageStatusText } from './usage';
 
@@ -39,7 +39,11 @@ export function receiveChatUsage(current: ChatUsage, setup: SetupState, replyId:
   // A failed fetch retains the last good report and its timestamp. A revision advances even if the timestamp did not.
   if (!setup.usageLoading && usage && (usage.revision !== undefined ? usage.revision !== pending.baseline?.revision
     : usage.error || !pending.baseline || usage.fetchedAt !== pending.baseline.fetchedAt)) {
-    return usage.error ? finishChatUsage(current, usage.error, true) : finishChatUsage(current, formatChatUsage(usage, setup, locale, at), false);
+    if (!usage.error) return finishChatUsage(current, formatChatUsage(usage, setup, locale, at), false);
+    // A native refresh failure retains old native rows. Only the independent CLI report is fresh.
+    const reports = usage.reports.filter(report => report.provider === ACP_PROVIDER);
+    const message = reports.length ? usage.error + '\n' + formatChatUsage({ reports }, setup, locale, at) : usage.error;
+    return finishChatUsage(current, message, true);
   }
   // Capture the baseline on the ACK: the previous fetch may have completed between the click and this one starting.
   return own ? { ...current, pending: { ...pending, acknowledged: true, baseline: setup.usageLoading ? setup.usage : pending.baseline } } : current;
@@ -61,6 +65,7 @@ function formatChatUsage(usage: SetupUsage, setup: SetupState, locale: Locale, a
         !percent && !amount && usageStatusText(limit, t, at), limitTimeText(limit, at, locale, t)].filter(Boolean).join(' · '));
     }
   }
+  if (usage.unreportedProviders?.includes(ACP_PROVIDER)) lines.push(t('meter.quotaAcpFailed'));
   for (const provider of usage.reauthProviders ?? []) {
     lines.push(`${providerLabel(provider, setup.providers?.find(row => row.id === provider)?.name)} · ${t('meter.quotaReauth')}`);
   }

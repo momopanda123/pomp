@@ -93,8 +93,64 @@ try {
   await click('workflow-refresh'); await visible(`${id('workflow-create')}:enabled`); assert.equal(await page.$(id(`workflow-row-${workflow}`)), null);
   await click('work-tab-automation'); await click('hooks-create'); await click('automation-kind-workflow');
   assert.equal(await page.$eval(id('hooks-workflow'), el => [...el.options].some(o => o.value)), false);
+
+  // 작업 저장: the live conversation workflow opens the list's editor with its tasks in plan order (abandoned ones left out).
+  const base = `http://127.0.0.1:${server.httpServer.address().port}/?scenario=chat&locale=ko-KR&autosend=0&wordCompletion=0&speed=3`;
+  const openWork = async query => {
+    await page.goto(base + query); await page.waitForSelector(`${id('composer-input')}:enabled`, { visible: true, timeout: 30000 });
+    await click('tab-work'); await click('work-tab-progress'); await visible(id('plan-task-0-0'));
+  };
+  const taskValues = () => page.$$eval('[data-testid^="workflow-task-"]', els => els.map(el => el.value));
+  await openWork('&work=1');
+  await click('plan-edit-1-0'); await page.select(`${id('plan-task-form')} select`, 'abandoned'); await click('plan-task-save');
+  await page.waitForFunction(key => document.querySelector(key)?.textContent.includes('중단'), {}, id('plan-task-1-0'));
+  const option = await page.$eval(id('plan-conversation'), el => el.selectedOptions[0].textContent);
+  assert.match(option, /^\([^)]+\) .+/);
+  assert.doesNotMatch(option, / — |에이전트:|· \d+\/\d+/);
+  const planName = option.replace(/^\([^)]+\)\s*/, '') || '대화 워크플로';
+  await click('plan-save-workflow'); await visible(id('workflow-editor'));
+  assert.equal(await value('workflow-name'), planName);
+  assert.deepEqual(await taskValues(), ['주문 할인 규칙 정리', '할인 계산 테스트 작성', 'CalculateTotal 수정', '빌드와 테스트 실행']);
+  assert.equal(await page.$(id('workflow-trimmed')), null);
+  await fill('workflow-task-3', '빌드와 테스트 실행 후 결과 요약'); await shot('workflow-from-plan'); await click('workflow-save');
+  const fromPlan = await rowId('workflow-row-', planName);
+  assert.deepEqual((await commands('saveWorkflow')).at(-1).workflow,
+    { name: planName, tasks: ['주문 할인 규칙 정리', '할인 계산 테스트 작성', 'CalculateTotal 수정', '빌드와 테스트 실행 후 결과 요약'] });
+  await click(`workflow-edit-${fromPlan}`); assert.equal(await value('workflow-task-3'), '빌드와 테스트 실행 후 결과 요약'); await page.keyboard.press('Escape');
+  // Saving the same conversation again gets a free name; an editor already open keeps its unsaved text.
+  await click('plan-save-workflow'); await visible(id('workflow-editor'));
+  assert.equal(await value('workflow-name'), `${planName} (2)`); await page.keyboard.press('Escape');
+  await click('workflow-create'); await fill('workflow-name', '작성 중');
+  await click('plan-save-workflow'); await visible(id('workflow-draft-error'));
+  assert.match(await text('workflow-draft-error'), /편집 중인 워크플로/); assert.equal(await value('workflow-name'), '작성 중');
+  await page.focus(id('workflow-name')); await page.keyboard.press('Escape'); await page.waitForSelector(id('workflow-editor'), { hidden: true });
+  assert.equal((await commands('saveWorkflow')).length, 1);
+  // An unnamed conversation (the engine's plan title is "새 대화"): the workflow is named like its tab, by its first question.
+  await click('tab-chat'); await click('new-session');
+  await page.waitForFunction(() => !document.querySelector('[data-testid="session-name"]')?.textContent.includes('Pomp 개발 세션'));
+  const question = '결제 모듈의 예외 처리 점검';
+  await fill('composer-input', question); await page.keyboard.press('Enter');
+  await page.waitForFunction(q => document.querySelector('[data-testid="session-name"]')?.textContent.includes(q), {}, question);
+  if (await page.$(`${id('stop')}:not(:disabled)`)) await click('stop');
+  await click('tab-work'); await click('work-tab-progress');
+  await click('plan-add'); await fill('plan-task-content', '예외 경로 목록 만들기'); await click('plan-task-save');
+  await page.waitForFunction(key => document.querySelector(key)?.textContent.includes('예외 경로'), {}, id('plan-task-0-0'));
+  const unnamedOption = await page.$eval(id('plan-conversation'), el => el.selectedOptions[0].textContent);
+  assert.match(unnamedOption, /^\([^)]+\) /);
+  assert.ok(unnamedOption.endsWith(`) ${question}`), unnamedOption);
+  assert.doesNotMatch(unnamedOption, / — |에이전트:|· \d+\/\d+/);
+  await click('plan-save-workflow'); await visible(id('workflow-editor'));
+  assert.equal(await value('workflow-name'), question);
+  await page.focus(id('workflow-name')); await page.keyboard.press('Escape'); await page.waitForSelector(id('workflow-editor'), { hidden: true });
+  // A plan longer than a workflow: the first 50 tasks, with a note.
+  await openWork('&work=many');
+  await click('plan-save-workflow'); await visible(id('workflow-trimmed'));
+  const many = await taskValues();
+  assert.equal(many.length, 50); assert.equal(many[0], '작업 1 테스트 보강'); assert.equal(many[49], '작업 50 테스트 보강');
+  await click('workflow-save'); await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'agentHooks/command' && m.payload.action === 'saveWorkflow'));
+  assert.equal((await commands('saveWorkflow')).at(-1).workflow.tasks.length, 50);
   assert.deepEqual(errors, []);
-  console.log('PASS: workflow task order, narrow editor, validation, isolated run, disabled rule link, rename, schedule, run now, unlink and deletion.');
+  console.log('PASS: workflow task order, narrow editor, validation, isolated run, disabled rule link, rename, schedule, run now, unlink and deletion; saving a conversation workflow (plan order, abandoned left out, edit before save, free name, open editor kept, 50-task cut).');
 } finally {
   try { await browser?.close(); } finally { await server.close(); await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }); }
 }

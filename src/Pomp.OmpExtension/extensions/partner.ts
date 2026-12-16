@@ -7,7 +7,7 @@
 import type { ThinkingLevel } from '@oh-my-pi/pi-agent-core';
 import type { Model } from '@oh-my-pi/pi-ai';
 import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
-import { resolveRole, type RoleInfo } from '../lib/agent-roles.ts';
+import { antigravitySelector, resolveRole, type RoleInfo } from '../lib/agent-roles.ts';
 import { conversationPartner, partnerRole } from '../lib/conversation-partner.ts';
 import { isPompHost, pick, readVsState } from '../lib/vs-state.ts';
 import { readRoleMemory, roleMemoryBlock } from './role-memory.ts';
@@ -55,6 +55,7 @@ export default function partner(pi: ExtensionAPI): void {
     try {
       if (ctx?.agent?.kind === 'sub') return undefined;
       const role = partnerRole(root(), ctx.sessionManager?.getSessionId?.());
+      if (role && antigravitySelector(role.model)) return;
       const previous = event.systemPrompt.filter(part => !part.startsWith(MARKER) && !part.startsWith(ROLE_MEMORY_MARKER));
       const notes = role ? readRoleMemory(role.name, root()) : [];
       const next = role ? [...previous, partnerBlock(role), ...(notes.length ? [roleMemoryBlock(role.name, notes)] : [])] : previous;
@@ -74,6 +75,7 @@ export default function partner(pi: ExtensionAPI): void {
       if (ctx.agent?.kind === 'sub' || !ctx.models) return;
       const partner = conversationPartner(root(), ctx.sessionManager?.getSessionId?.());
       const role = partner?.kind === 'agent' ? resolveRole(partner.id, root()) : null;
+      if (role && antigravitySelector(role.model)) return;
       const current = ctx.models.current();
       const fresh = args.trim() === 'new';
       const spec = role && fresh && role.model !== 'default' ? role.model : undefined;

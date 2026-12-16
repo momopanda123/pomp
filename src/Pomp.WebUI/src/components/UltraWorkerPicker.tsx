@@ -3,7 +3,7 @@ import { roleTitle } from '../bundledDescriptions';
 import { newId } from '../format';
 import { useT } from '../i18n';
 import { send } from '../protocol';
-import { filterModels, groupModels, hostProviderName, localizedProviderName, thinkingLabel, type SetupState } from '../setup';
+import { isAcpRole, filterModels, groupModels, hostProviderName, localizedProviderName, thinkingLabel, type SetupState } from '../setup';
 import type { Feedback } from '../setupCommands';
 import { useRoster } from '../teamsCache';
 import { Icon } from './Icon';
@@ -52,7 +52,8 @@ export function UltraWorkerPicker({ button, setup, models, requestModels, worker
     }));
     const auto = t('mode.ultraAuto');
     const label = (provider: string) => localizedProviderName(hostProviderName(setup?.providers, provider), t);
-    const agents = roles.filter(role => matches(query, role.name, role.title, role.model));
+    const agents = roles.filter(role => matches(query, role.name, role.title, role.model)
+      && (!isAcpRole(role.model) || setup?.models?.some(item => `${item.provider}/${item.id}` === role.model)));
     const groups = groupModels(filterModels(setup?.models ?? [], query, label), label);
     return [
       ...(matches(query, auto) ? [{ id: 'auto', label: auto, current: !worker, testId: 'ultra-worker-auto' }] : []),

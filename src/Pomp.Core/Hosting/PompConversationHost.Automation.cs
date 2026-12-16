@@ -235,11 +235,11 @@ namespace Pomp.Hosting
                     epoch = _workspaceEpoch.Token;
                 }
                 var partner = rule.TargetKind is "agent" or "team"
-                    ? new ConversationPartnerPayload { Kind = rule.TargetKind!, Id = rule.TargetId } : null;
-                if (partner != null) ActiveSession.CheckConversationPartner(partner);
+                ? new ConversationPartnerPayload { Kind = rule.TargetKind!, Id = rule.TargetId } : RequireDefaultPartner(root);
+            ActiveSession.CheckConversationPartner(partner);
                 RetireAutomationTab(root, rule.Id, runId);
                 var slotId = Guid.NewGuid().ToString("N");
-                var (target, created) = await OpenChildAsync(root, null, partner, null, false, epoch, slotId, unattended: true).ConfigureAwait(false);
+                var (target, created) = await OpenChildAsync(root, null, partner, null, epoch, slotId, unattended: true).ConfigureAwait(false);
                 if (!created) throw new InvalidOperationException(PompLanguage.Pick("새 대화를 열지 못했어요.", "Could not open a new conversation."));
                 opened = target;
                 var sessionId = target.ConversationId ?? throw new InvalidOperationException(PompLanguage.Pick("새 대화를 시작하지 못했어요.", "The new conversation did not start."));
@@ -261,7 +261,7 @@ namespace Pomp.Hosting
                 PublishAutomation();
                 var relay = new PartnerRelay
                 {
-                    Id = Guid.NewGuid().ToString("N"), Target = partner ?? new ConversationPartnerPayload(), FromHook = true,
+                    Id = Guid.NewGuid().ToString("N"), Target = partner, FromHook = true,
                     SourceSession = AutomationSource, Root = root, RunId = runId,
                     Send = new ChatSendPayload
                     {

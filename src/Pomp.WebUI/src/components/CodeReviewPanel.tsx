@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { roleTitle } from '../bundledDescriptions';
 import { useT, type Translate } from '../i18n';
-import { MAIN_ROLE } from '../agentRoster';
 import { useRoster } from '../teamsCache';
-import { Avatar } from './AgentsTables';
+import { Avatar, DestinationAvatar } from './AgentsTables';
 import { newId } from '../format';
 import type { SendResult } from '../limits';
 import { buildProblemsRequest, MAX_PROBLEMS, MAX_PROBLEM_CHARS, problemPath } from '../problems';
@@ -40,22 +39,22 @@ export function ProblemsPanel({ locale, inert, connected = true, onSolve }: {
   locale: string; inert: boolean; connected?: boolean; layout?: WorkLayout; onSolve: (text: string) => SendResult;
 }) {
   const state = useWorkState('problems'); const t = useT();
-  // An agent finding shows the agent that reported it with its picture: the chat's POMP, or the member's role as the Agents tab has it.
-  const roster = useRoster();
-  const { roles, source } = roster;
+  const { roles, role, runnableTeam } = useRoster();
   const reporterOf = (item: WorkspaceProblem) => {
-    const name = item.reporter && item.reporter !== MAIN_ROLE.name ? item.reporter : undefined;
-    const role = name ? roster.role(name) : undefined;
-    return name ? { name, title: role ? roleTitle(role, t, name) : name, look: role?.avatar, scope: role?.scope }
-      : { name: MAIN_ROLE.name, title: MAIN_ROLE.title, look: source?.main?.avatar, scope: MAIN_ROLE.scope };
+    const raw = item.reporter === 'main' ? 'pomp' : item.reporter;
+    const name = raw || 'pomp';
+    const reporter = role(name);
+    const team = reporter ? undefined : runnableTeam(name);
+    const title = reporter ? roleTitle(reporter, t, name) : team?.title || (name === 'pomp' ? 'POMP' : name);
+    return { name, title, kind: team ? 'team' as const : 'agent' as const, look: reporter?.avatar, scope: reporter?.scope };
   };
-  // A member's finding needs the roles; when the page has none yet, they are asked for once.
-  const namesMember = state.items.some(item => item.source === 'agent' && !!item.reporter && item.reporter !== 'main');
+  // Agent findings need the roster to render their role/team title and avatar; request it once when missing.
+  const hasAgentFindings = state.items.some(item => item.source === 'agent');
   const askedRoles = useRef(false);
   useEffect(() => {
-    if (!namesMember || roles.length > 0 || askedRoles.current || !connected || inert) return;
+    if (!hasAgentFindings || roles.length > 0 || askedRoles.current || !connected || inert) return;
     askedRoles.current = true; send('agents/command', { requestId: newId(), action: 'refresh' });
-  }, [namesMember, roles.length, connected, inert]);
+  }, [hasAgentFindings, roles.length, connected, inert]);
   const [filter, setFilter] = useState<Filter>('all'); const [selected, setSelected] = useState(new Set<string>());
   const [error, setError] = useState(''); const [pending, setPending] = useState<string>();
   // Rows opened to their whole description, location and (an agent's) quoted source.
@@ -127,7 +126,7 @@ export function ProblemsPanel({ locale, inert, connected = true, onSolve }: {
         <Row testId={`problem-${item.id}`} selected={selected.has(item.id)}>
           <Cell><input type="checkbox" aria-label={t('problems.select')} data-testid={`problem-select-${item.id}`} checked={selected.has(item.id)} disabled={blocked} onChange={event => toggle(item.id, event.target.checked)} /></Cell>
           {reporter
-            ? <Cell title={reporter.title}><Avatar name={reporter.name} label={reporter.title} size={16} look={reporter.look} scope={reporter.scope} /></Cell>
+            ? <Cell title={reporter.title}>{reporter.kind === 'team' ? <DestinationAvatar kind="team" id={reporter.name} size={16} /> : <Avatar name={reporter.name} label={reporter.title} size={16} look={reporter.look} scope={reporter.scope} />}</Cell>
             : <Cell title={t(`problems.${kind}`)} className={`ui-status-icon ${kind === 'error' ? 'ui-err' : 'ui-warn'}`}>
               <Icon name={kind === 'error' ? 'error' : 'warning'} size={14} /></Cell>}
           {reporter ? <Cell title={reporter.title}>{revealControls(reporter.title)}</Cell> : <Cell className="ui-mono">{revealControls(item.code)}</Cell>}

@@ -52,7 +52,7 @@ namespace Pomp.Hosting
         /// Rebuild chat from the active branch without executing tools or resubmitting prompts.
         /// Long conversations show the most recent turns immediately and keep all earlier turns available on scroll-up.
         /// </summary>
-        private async Task RestoreTranscriptAsync(OmpConnection connection, CancellationToken token, ChatMessageBranch? branch = null)
+        private async Task RestoreTranscriptAsync(OmpConnection connection, CancellationToken token, ChatMessageBranch? branch = null, bool keepAcp = false)
         {
             string root; string? sessionId, teamId;
             lock (_stateLock)
@@ -158,7 +158,14 @@ namespace Pomp.Hosting
                 {
                     // Each once, where the engine has it: a record written twice (an unconfirmed write, sent again) is one entry.
                     var details = message["details"] as JObject;
-                    if (RelaySentFromRecord(details) is ChatRelaySentPayload sent) { if (relaySent.Add(sent.RelayId)) { sent.Timestamp ??= MessageTimestamp(message); Show("relay", card: sent); } }
+                    if (details.GetString("kind") == "acp" && details.GetString("relayId") is string exchange)
+                    {
+                        if (!relaySent.Add(exchange)) continue;
+                        var acp = ReadAcpExchange(details!);
+                        turn = new RestoredTurn { Status = acp.Status };
+                        foreach (var item in acp.Messages) Show(item.Role, card: item);
+                    }
+                    else if (RelaySentFromRecord(details) is ChatRelaySentPayload sent) { if (relaySent.Add(sent.RelayId)) { sent.Timestamp ??= MessageTimestamp(message); Show("relay", card: sent); } }
                     else if (RelayResultFromRecord(details) is ChatRelayResultPayload result && !relayResults.ContainsKey(result.RelayId)) { relayResults[result.RelayId] = result; Show("relay", card: result); }
                     continue;
                 }
@@ -229,6 +236,7 @@ namespace Pomp.Hosting
                 ? 0
                 : AlignToTurnStart(allItems, allItems.Count - RestoredMessageLimit, TurnAlignmentLookback);
             var startIndex = FitInitialSliceBudget(allItems, initialTarget);
+            var acpContext = keepAcp || allItems.Any(item => item.Acp != null) ? AcpHistoryPrompt(allItems) : null;
 
             lock (_stateLock)
             {
@@ -237,9 +245,19 @@ namespace Pomp.Hosting
                 if (sessionId != null)
                 {
                     // Bind every restored bubble's entryId now so Fork/Retry works immediately on both initial and scroll-loaded older items.
+                    SetBubbleScopeLocked(connection, sessionId);
+                    if (acpContext != null && _acpClient == null) _acpContext = (sessionId, null, acpContext);
+                    _acpTranscript.Clear();
                     foreach (var item in allItems)
-                        if (item.EntryId != null && (item.Role == "user" || item.Role == "assistant"))
+                    {
+                        if (item.Acp != null)
+                        {
+                            if (item.Acp.Index == 0) _acpTranscript.Add(item.Acp.Exchange);
+                            _acpTargets[(item.Role, item.Id)] = item.Acp;
+                        }
+                        else if (item.EntryId != null && (item.Role == "user" || item.Role == "assistant"))
                             RegisterStoredBubbleTargetLocked(connection, sessionId, item.Role, item.Id, item.EntryId);
+                    }
                 }
                 if (startIndex > 0 && sessionId != null)
                 {
@@ -316,6 +334,11 @@ namespace Pomp.Hosting
                 if (card is ChatRelayResultPayload outcome)
                 {
                     items.Add(new RestoredDisplayItem { Turn = itemTurn, Role = "relayResult", RelayResult = outcome });
+                    continue;
+                }
+                if (card is AcpBubble acp)
+                {
+                    items.Add(AcpDisplayItem(acp, itemTurn, root));
                     continue;
                 }
                 if (card is RestoredTool tool)
@@ -638,6 +661,7 @@ namespace Pomp.Hosting
             public string? EntryId;
             public string? RetryEntryId;
             public bool CanRetry;
+            public AcpBubble? Acp;
         }
 
         private sealed class RestoredTool

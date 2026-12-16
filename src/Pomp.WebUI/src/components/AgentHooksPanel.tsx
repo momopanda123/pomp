@@ -297,10 +297,8 @@ export function RuleFields({ draft, action, onChange, locale, workflows }: {
     </div>}
     {action !== 'notify' && <Field label={t(action === 'workflow' ? 'workflow.extra' : action === 'prompt' ? 'automation.promptLabel' : 'agentHooks.messageLabel')}>{id =>
       <textarea id={id} data-testid="hooks-message" value={draft.message} rows={4} maxLength={MESSAGE_LIMIT} onChange={event => onChange({ message: event.target.value })} />}</Field>}
-    {hasUntil(draft.event) && <Field label={t('automation.until')}>{id => <>
-      <input id={id} data-testid="hooks-until" type="date" value={draft.until} aria-describedby={`${id}-hint`} onChange={event => onChange({ until: event.target.value })} />
-      <span id={`${id}-hint`} className="automation-hint">{t('automation.untilHint')}</span>
-    </>}</Field>}
+    {hasUntil(draft.event) && <Field label={t('automation.until')}>{id =>
+      <input id={id} data-testid="hooks-until" type="date" value={draft.until} onChange={event => onChange({ until: event.target.value })} />}</Field>}
     {(action === 'prompt' || action === 'workflow') && <RuleSafetyFields draft={draft} onChange={onChange} />}
   </>;
 }

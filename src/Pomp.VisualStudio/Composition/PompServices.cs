@@ -177,6 +177,7 @@ namespace Pomp.VisualStudio.Composition
             services.SubscribeLifecycleEvents();
             services.ModelShare.StartIfEnabled();
             Volatile.Write(ref currentServices, services);
+            services.StartRemoteChannelsIfConfigured();
 
             logger.Info($"Pomp {environment.HostVersion} loaded in Visual Studio {environment.VsVersion} ({(System.Environment.Is64BitProcess ? "x64" : "x86")}). Extension folder: {environment.ExtensionDirectory}");
             return services;
@@ -218,6 +219,29 @@ namespace Pomp.VisualStudio.Composition
                 catch (Exception ex)
                 {
                     Logger.Error("Starting the agent session failed.", ex);
+                }
+            });
+        }
+
+        /// <summary>
+        /// Messenger remote control (docs/remote-channels.md) works without the chat window: with an enabled connection the conversation
+        /// host and its engine start now (<see cref="StartSession"/>; the page attaches later and ui/ready replays the state). The check is a
+        /// file read off the UI thread; without a connection nothing else happens.
+        /// </summary>
+        private void StartRemoteChannelsIfConfigured()
+        {
+            _ = JoinableTaskFactory.RunAsync(async () =>
+            {
+                try
+                {
+                    await TaskScheduler.Default;
+                    if (!PompConversationHost.HasEnabledRemoteConnectors(Environment.DataDirectory)) return;
+                    Logger.Info("Messenger connections are enabled: starting the conversation host without the chat window.");
+                    StartSession();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn("Starting messenger remote control failed.", ex);
                 }
             });
         }

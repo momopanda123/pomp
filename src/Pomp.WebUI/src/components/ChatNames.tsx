@@ -2,13 +2,12 @@ import { createContext, memo, useContext, useMemo, type ReactNode } from 'react'
 import { roleTitle } from '../bundledDescriptions';
 import { useT } from '../i18n';
 import type { TranscriptItem } from '../state';
-import { MAIN_ROLE } from '../agentRoster';
 import { isTeamRoundAddress, useRoster, useRoleTitle, useTeamTitle } from '../teamsCache';
 import type { PartnerMention } from '../inlineFileReferences';
 import { DestinationAvatar } from './AgentsTables';
 import { revealControls } from './RevealControls';
 
-type Partner = { kind: 'agent' | 'team' | 'main'; id: string; displayName?: string };
+type Partner = { kind: 'agent' | 'team'; id: string; displayName?: string };
 type Match = { start: number; name: string; partner: Partner };
 /** `typed`: the user's own words, where a name counts only when it is written after `@`; other text may name an agent or team as it is. */
 type Matcher = (text: string, typed?: boolean) => Iterable<Match>;
@@ -44,7 +43,6 @@ export function useChatNames(items: readonly TranscriptItem[], teamId?: string):
       const partner: Partner = { kind: 'team', id: team.id };
       add(team.id, partner); add(team.title, partner);
     }
-    names.set(MAIN_ROLE.title.toLowerCase(), { kind: 'main', id: MAIN_ROLE.name });
     if (peers) for (const [nick, role] of JSON.parse(peers) as [string, string][])
       names.set(nick.toLowerCase(), { kind: 'agent', id: role, displayName: isTeamRoundAddress(nick, role) ? roleTitle(directory.role(role), t, role) : undefined });
     const alternatives = [...names.keys()].filter(n => names.get(n)).sort((a, b) => b.length - a.length).map(n => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');

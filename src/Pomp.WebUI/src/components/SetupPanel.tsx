@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef } from 'react';
 import { useT } from '../i18n';
 import { send, type ModelInfo } from '../protocol';
 import { EditorModelSection } from './EditorModelSection';
-import { isProviderId, type SetupState } from '../setup';
+import { ACP_PROVIDER, isProviderId, type SetupState } from '../setup';
 import { useRetireSeenOnLeave, type SetupCommands, type Slot } from '../setupCommands';
 import { claimUsageRequest } from '../usage';
 import { AccountsSection, type ListState } from './AccountsSection';
@@ -21,6 +21,7 @@ interface SetupPanelProps {
   /** The setup commands of the Accounts, Remote and Agents pages (one for all, created in `App`). */
   cmd: SetupCommands;
   sessionModel?: ModelInfo;
+  acp: boolean;
   /** The engine failed because omp has no model provider: this panel is the main content and cannot be closed. */
   required: boolean;
   /** /login opens the provider chooser; normal Accounts navigation keeps its disclosure preferences. */
@@ -47,7 +48,7 @@ const ACCOUNT_SLOTS: readonly Slot[] = ['refresh', 'providers', 'usage', 'login'
  * carries them; they are cleared as soon as that is posted and are never put into reducer state, storage, a log message or an
  * error text.
  */
-export function SetupPanel({ setup, cmd, sessionModel, required, showSignIn, connected, locale, inert, onOpenRemote }: SetupPanelProps) {
+export function SetupPanel({ acp, setup, cmd, sessionModel, required, showSignIn, connected, locale, inert, onOpenRemote }: SetupPanelProps) {
   const t = useT();
   const id = useId();
   const panelRef = useRef<HTMLElement>(null);
@@ -87,10 +88,10 @@ export function SetupPanel({ setup, cmd, sessionModel, required, showSignIn, con
   const providers = setup?.providers;
   const providersAnswer = feedback('providers');
   const providersError = setup?.providersError ?? (!providers ? providersAnswer.error : undefined);
-  const listState: ListState = providers ? 'ready' : providersError || providersAnswer.done ? 'error' : 'loading';
+  const listState: ListState = providers && (providers.length !== 1 || providers[0]?.id !== ACP_PROVIDER || (providersAnswer.done && !providersError)) ? 'ready' : providersError || providersAnswer.done ? 'error' : 'loading';
   const signIns = useMemo(() => providers?.filter((provider) => provider.kind !== 'apiKey') ?? [], [providers]);
-  const consoleFallback = listState !== 'loading' && signIns.length === 0;
-  const hasAccount = (providers?.some((provider) => provider.authenticated) ?? false) || (setup?.keys.length ?? 0) > 0;
+  const consoleFallback = listState !== 'loading' && !signIns.some(provider => provider.available);
+  const hasAccount = providers?.some(provider => provider.authenticated) || (setup?.keys.length ?? 0) > 0;
 
   // ---- Sign in ----
   const login = setup?.login;
@@ -111,7 +112,7 @@ export function SetupPanel({ setup, cmd, sessionModel, required, showSignIn, con
   const accountsSection = setup && showAccounts ? <AccountsSection setup={setup} cmd={cmd} state={listState}
     usageBusy={usageBusy} usageError={usageAnswer.error} locale={locale} inert={inert}
     onRefreshUsage={() => { if (!usageBusy) loadUsage(); }} /> : null;
-  const editorSection = setup ? <EditorModelSection setup={setup} cmd={cmd} sessionModel={sessionModel} connected={connected} inert={inert} defaultCollapsed={required} /> : null;
+  const editorSection = setup && !acp ? <EditorModelSection setup={setup} cmd={cmd} sessionModel={sessionModel} connected={connected} inert={inert} defaultCollapsed={required} /> : null;
   const loginCard = login && <LoginCard login={login} providers={providers} cmd={cmd} inert={inert} onSignIn={signIn} onConsole={signInConsole} consoleFallback={consoleFallback} />;
 
   return (

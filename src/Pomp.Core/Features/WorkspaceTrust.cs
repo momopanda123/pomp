@@ -33,6 +33,8 @@ namespace Pomp.Features
         {
             ("WATCHDOG.yml", "advisors"), ("WATCHDOG.yaml", "advisors"), (".omp/WATCHDOG.yml", "advisors"), (".omp/WATCHDOG.yaml", "advisors"),
             (".omp/config.yml", "settings"), (".omp/settings.json", "settings"), (".claude/settings.json", "settings"), (".cursor/settings.json", "settings"),
+            // agy acp can launch workspace commands even when omp extension discovery is off.
+            (".agents/hooks.json", "settings"), (".agents/mcp_config.json", "mcp"), (".agents/settings.json", "settings"),
             (".gemini/settings.json", "settings"), ("opencode.json", "settings"), ("opencode.jsonc", "settings"), (".opencode/opencode.json", "settings"),
             (".opencode/opencode.jsonc", "settings"), (".codex/config.toml", "settings"),
             (".omp/mcp.json", "mcp"), (".omp/.mcp.json", "mcp"), ("mcp.json", "mcp"), (".mcp.json", "mcp"), (".claude/.mcp.json", "mcp"), (".claude/mcp.json", "mcp"),

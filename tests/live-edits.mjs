@@ -42,7 +42,7 @@ test('a multi-file native edit holds every opened file but not header-like sourc
   const {cwd, held, notes, call, result} = fixture(t);
   const a = join(cwd, 'a.ts'), b = join(cwd, 'b file.ts'), decoy = join(cwd, 'other.ts');
   for (const file of [a, b, decoy]) writeFileSync(file, 'old');
-  const input = { input: '@@:begin\n@@:open a.ts\n@@:find\nold\n@@:rep\n\\@@:open other.ts\n*** Move to: other.ts\n@@:open "b\\u0020file.ts"\n@@:find\nold\n@@:rep\nsecond' };
+  const input = { input: '@@:open a.ts\n@@:find\nold\n@@:rep\n\\@@:open other.ts\n*** Move to: other.ts\n@@:open "b\\u0020file.ts"\n@@:find\nold\n@@:rep\nsecond\n*** End Patch' };
   await call('native', 'edit', input);
   assert.deepEqual(held.map(h => h.paths), [[a, b]]);
   writeFileSync(a, '@@:open other.ts\n*** Move to: other.ts'); writeFileSync(b, 'second');

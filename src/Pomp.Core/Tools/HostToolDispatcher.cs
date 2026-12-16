@@ -97,7 +97,13 @@ namespace Pomp.Tools
         /// Sends this call's <c>host_tool_update</c>/<c>host_tool_result</c> frames instead of the dispatcher's sender; bind it to the
         /// originating connection so a late result never reaches a restarted omp process.
         /// </param>
-        public async Task HandleCallAsync(HostToolCallFrame call, object? origin, Func<JObject, CancellationToken, Task>? reply)
+        public Task HandleCallAsync(HostToolCallFrame call, object? origin, Func<JObject, CancellationToken, Task>? reply) =>
+            HandleInternalCallAsync(call, origin, reply, null);
+
+        // An engine-owned operation may reuse the RPC lifetime, progress and cancellation channel without
+        // registering it as a tool available to the model (or to an MCP client).
+        internal async Task HandleInternalCallAsync(HostToolCallFrame call, object? origin, Func<JObject, CancellationToken, Task>? reply,
+            Func<HostToolInvocation, CancellationToken, Task<HostToolResult>>? operation)
         {
             if (call == null)
             {
@@ -124,7 +130,14 @@ namespace Pomp.Tools
                 HostToolResult? result;
                 try
                 {
-                    result = await RunAsync(call, origin, active, execution, cts.Token).ConfigureAwait(false);
+                    if (operation == null) result = await RunAsync(call, origin, active, execution, cts.Token).ConfigureAwait(false);
+                    else
+                    {
+                        var invocation = new HostToolInvocation(call.Id, call.ToolCallId, call.ToolName, call.Arguments ?? new JObject(), active.Progress, origin);
+                        execution.Start();
+                        result = await operation(invocation, cts.Token).ConfigureAwait(false);
+                        execution.Stop();
+                    }
                 }
                 catch (OperationCanceledException) when (cts.IsCancellationRequested)
                 {

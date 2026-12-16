@@ -112,6 +112,7 @@ for (const discovery of [false,true]) test(discovery ? 'shipped rpc-ui executes 
     ['/wt invalid..branch',/Invalid branch name/], ['/worktree invalid..branch',/Invalid branch name/],
     ['/marketplace help',/Marketplace commands:/], ['/plugins',/No plugins installed/], ['/plugin',/No plugins installed/],
     ['/reload-plugins',/Reloaded plugin skills and slash commands\. Extension hooks and tools are unchanged/],
+    ['/refresh',/^(?:Applied the held context changes\.|Nothing to apply; the model already has the current context\.)/],
     ['/force absent-fixture-tool',/Tool "absent-fixture-tool" is not currently active/], ['/force: absent-fixture-tool',/Tool "absent-fixture-tool" is not currently active/],
     ['/forget-approvals',/Remembered approvals forgotten/],
   ]) await t.test(line,()=>local(line,answer));

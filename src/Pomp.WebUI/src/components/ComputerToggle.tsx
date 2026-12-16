@@ -10,6 +10,7 @@ import { Icon } from './Icon';
 import { plainControls } from './RevealControls';
 
 export interface ComputerToggleProps {
+  acp: boolean;
   computer?: ComputerStatePayload | null;
   reply?: ComputerReplyPayload | null;
   /** A synchronous refusal leaves /computer in the draft; enabling still requires the button's confirmation. */
@@ -26,7 +27,7 @@ export interface ComputerToggleProps {
  * The composer's screen & input control button (after Live): whether the model may see and drive the screen in this conversation.
  * One conversation on the PC holds it; while another one does, the button is disabled and names it. Hidden when the option is off.
  */
-function ComputerToggleView({ computer, reply, commandRef, onCommandNotice, connected, blocked, inputRef }: ComputerToggleProps) {
+function ComputerToggleView({ acp, computer, reply, commandRef, onCommandNotice, connected, blocked, inputRef }: ComputerToggleProps) {
   const t = useT();
   const [localPending, setLocalPending] = useState<string | null>(null);
   const pendingRef = useRef<string | null>(null);
@@ -34,8 +35,9 @@ function ComputerToggleView({ computer, reply, commandRef, onCommandNotice, conn
   // The button and its confirmation: a press anywhere else cancels. The popover floats above the composer.
   const anchorRef = useRef<HTMLSpanElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
-  const available = computer?.policy === 'perConversation' && computer.available;
-  const desktop = computer?.desktop === true;
+  const current = acp === !!computer?.acpScope;
+  const available = current && computer?.policy === 'perConversation' && computer.available;
+  const desktop = current && computer?.desktop === true;
   const owner = !desktop && computer?.ownerElsewhere ? computer.ownerElsewhere : null;
   const isPending = computer?.pending === true || localPending !== null;
   const label = t('computer.label');
@@ -55,7 +57,7 @@ function ComputerToggleView({ computer, reply, commandRef, onCommandNotice, conn
     if (disabled || pendingRef.current) return false;
     const requestId = newId();
     pendingRef.current = requestId; setLocalPending(requestId);
-    if (!send('computer/set', { requestId, desktop: enabled })) {
+    if (!send('computer/set', { requestId, desktop: enabled, acpScope: computer?.acpScope ?? undefined })) {
       pendingRef.current = null; setLocalPending(null); report(t('error.hostUnavailable')); return false;
     }
     return true;

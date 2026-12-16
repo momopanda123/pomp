@@ -1,8 +1,8 @@
 diff --git a/crates/natives/src/desktop/win32/input.rs b/crates/natives/src/desktop/win32/input.rs
-index 5f6f588..1385745 100644
+index 6f28e23..37e9caf 100644
 --- a/crates/natives/src/desktop/win32/input.rs
 +++ b/crates/natives/src/desktop/win32/input.rs
-@@ -1024,6 +1024,7 @@ mod foreground {
+@@ -1071,6 +1071,7 @@ mod foreground {
  	struct ForegroundGuard {
  		previous: HWND,
  		target:   HWND,
@@ -10,7 +10,7 @@ index 5f6f588..1385745 100644
  		settle:   Duration,
  		armed:    bool,
  	}
-@@ -1033,6 +1034,13 @@ mod foreground {
+@@ -1080,6 +1081,13 @@ mod foreground {
  			control::check()?;
  			let target = background::hwnd(id)?;
  			background::ensure_integrity(id, target)?;
@@ -24,7 +24,7 @@ index 5f6f588..1385745 100644
  			// Finding an element's window can take a while after the lease's
  			// admission check: the session must still be quiet as it comes
  			// forward.
-@@ -1044,7 +1052,7 @@ mod foreground {
+@@ -1091,7 +1099,7 @@ mod foreground {
  					"cannot save the current foreground window; no input was sent",
  				));
  			}
@@ -33,7 +33,7 @@ index 5f6f588..1385745 100644
  			let activation = activity::activated(|| {
  				if previous != target {
  					let _ = window::activate(target)?;
-@@ -1105,9 +1113,13 @@ mod foreground {
+@@ -1155,9 +1163,13 @@ mod foreground {
  					return Ok(());
  				}
  				// SAFETY: GetAncestor validates the observed handle, including
@@ -48,7 +48,7 @@ index 5f6f588..1385745 100644
  					return Err(DesktopError::input_failed(
  						"foreground changed during takeover; left the newly active window untouched",
  					));
-@@ -1817,7 +1829,13 @@ mod foreground {
+@@ -1906,7 +1918,13 @@ mod foreground {
  			let target = unsafe { GetDesktopWindow() };
  			assert_ne!(previous, target);
  			let called = Cell::new(false);
@@ -64,7 +64,7 @@ index 5f6f588..1385745 100644
  				called.set(true);
  				Ok(())
 diff --git a/crates/natives/src/desktop/win32/window.rs b/crates/natives/src/desktop/win32/window.rs
-index 7101b5b..960c409 100644
+index 17e4459..0f71537 100644
 --- a/crates/natives/src/desktop/win32/window.rs
 +++ b/crates/natives/src/desktop/win32/window.rs
 @@ -31,7 +31,9 @@ use windows_sys::{
@@ -78,7 +78,7 @@ index 7101b5b..960c409 100644
  			WindowsAndMessaging::{
  				BM_CLICK, BM_GETCHECK, BS_AUTO3STATE, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON,
  				BS_OWNERDRAW, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT,
-@@ -689,11 +691,37 @@ fn executable_is_any(hwnd: HWND, names: &[&str]) -> bool {
+@@ -746,11 +748,37 @@ fn executable_is_any(hwnd: HWND, names: &[&str]) -> bool {
  
  /// Requests activation without attaching to an untrusted input queue or
  /// injecting a dummy key into whichever application currently has focus.
@@ -119,10 +119,10 @@ index 7101b5b..960c409 100644
  		Ok(GetForegroundWindow() == target)
  	}
 diff --git a/packages/ai/src/auth-gateway/caller-options.ts b/packages/ai/src/auth-gateway/caller-options.ts
-index ac6429d..4ed95dd 100644
+index 6736682..a921c2f 100644
 --- a/packages/ai/src/auth-gateway/caller-options.ts
 +++ b/packages/ai/src/auth-gateway/caller-options.ts
-@@ -82,6 +82,7 @@ const OPTION_TIERS = {
+@@ -83,6 +83,7 @@ const OPTION_TIERS = {
  	cwd: "server",
  	providerOptions: "server",
  	providerSessionState: "server",
@@ -155,10 +155,10 @@ index 5f0b30b..369bd97 100644
  		if (modelKind(model) !== "chat") row.kind = modelKind(model);
  		if (model.contextWindow != null) row.context_length = model.contextWindow;
 diff --git a/packages/ai/src/auth/usage.ts b/packages/ai/src/auth/usage.ts
-index 5524e2d..b037b78 100644
+index 76a62a0..36fb66a 100644
 --- a/packages/ai/src/auth/usage.ts
 +++ b/packages/ai/src/auth/usage.ts
-@@ -1107,17 +1107,19 @@ export class UsageService implements UsageApi {
+@@ -1199,17 +1199,19 @@ export class UsageService implements UsageApi {
  			const lent = uncovered.length > 0 ? ((await this.#fetchRequestedReports(uncovered, options)) ?? []) : [];
  			const combined = lent.length > 0 ? [...(reports ?? []), ...lent] : reports;
  			const ownLocal = [
@@ -182,7 +182,7 @@ index 5524e2d..b037b78 100644
  			);
  			const localProviders = new Set<Provider>();
  			for (const provider of ownLocal) {
-@@ -1130,7 +1132,7 @@ export class UsageService implements UsageApi {
+@@ -1222,7 +1224,7 @@ export class UsageService implements UsageApi {
  			// A local provider probe covers its lent logins too.
  			const probed = new Set(localReports.map(report => report.provider));
  			const unprobed = (report: UsageReport) => !probed.has(report.provider);
@@ -210,10 +210,10 @@ index 0000000..3716a59
 +	timing(item: unknown): void;
 +}
 diff --git a/packages/ai/src/providers/openai-codex-responses.ts b/packages/ai/src/providers/openai-codex-responses.ts
-index 1d3c214..628f087 100644
+index 4373091..906c3d3 100644
 --- a/packages/ai/src/providers/openai-codex-responses.ts
 +++ b/packages/ai/src/providers/openai-codex-responses.ts
-@@ -1302,6 +1302,15 @@ function createCodexRequestContext(
+@@ -1325,6 +1325,15 @@ function createCodexRequestContext(
  	}
  
  	const accountId = getCodexAccountId(apiKey);
@@ -229,7 +229,7 @@ index 1d3c214..628f087 100644
  	applyCodexAccessPrograms(transformedBody, model, accountId, options?.codexAccessPrograms);
  	dropUnofferedServiceTier(transformedBody, model, accountId);
  	const baseUrl = model.baseUrl || CODEX_BASE_URL;
-@@ -1411,6 +1420,7 @@ function codexReasoningControls(
+@@ -1433,6 +1442,7 @@ function codexReasoningControls(
  	model: Model<"openai-codex-responses">,
  	options: OpenAICodexResponsesOptions | undefined,
  ): Pick<CodexRequestOptions, "reasoningEffort" | "reasoningOff"> {
@@ -237,7 +237,7 @@ index 1d3c214..628f087 100644
  	if (options?.forceReasoningOff) return { reasoningOff: true };
  	if (!options?.disableReasoning) return { reasoningEffort: options?.reasoning };
  	if (model.reasoning && model.compat.reasoningDisableMode === "none-effort") return { reasoningOff: true };
-@@ -1443,12 +1453,14 @@ export async function buildTransformedCodexRequestBody(
+@@ -1479,12 +1489,14 @@ async function buildCodexRequestBody(
  	// (#3117 — codex-rs sends none of these either.)
  	applyOpenAIServiceTier(params, options?.serviceTier, model);
  	const hasDeclaredTools = (context.tools?.length ?? 0) > 0;
@@ -254,7 +254,7 @@ index 1d3c214..628f087 100644
  	}
  	// Native `additional_tools` items never land in `context.tools`, but they still
  	// reach the upstream. A caller constraint has to travel with them.
-@@ -1469,6 +1481,7 @@ export async function buildTransformedCodexRequestBody(
+@@ -1505,6 +1517,7 @@ async function buildCodexRequestBody(
  	}
  	const codexOptions: CodexRequestOptions = {
  		...codexReasoningControls(model, options),
@@ -262,7 +262,7 @@ index 1d3c214..628f087 100644
  		reasoningSummary: options?.reasoningSummary,
  		reasoningContext: options?.reasoningContext,
  		textVerbosity: options?.textVerbosity,
-@@ -1477,7 +1490,9 @@ export async function buildTransformedCodexRequestBody(
+@@ -1513,7 +1526,9 @@ async function buildCodexRequestBody(
  	};
  
  	const body = await transformRequestBody(params, model, codexOptions, { developerMessages });
@@ -273,7 +273,7 @@ index 1d3c214..628f087 100644
  	return body;
  }
  
-@@ -1794,7 +1809,12 @@ async function openCodexWebSocketTransport(
+@@ -1832,7 +1847,12 @@ async function openCodexWebSocketTransport(
  				chainedBody.previous_response_id ? chainedBody.input : undefined,
  				liveSteers.flatMap(steer => steer.items),
  			);
@@ -287,7 +287,7 @@ index 1d3c214..628f087 100644
  				const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
  				if (notification) await notification;
  				recordCodexTurnRequestDiagnostics(websocketState, chainedBody, "websocket", canAppendBeforeRequest);
-@@ -1857,6 +1877,9 @@ async function openCodexWebSocketTransport(
+@@ -1895,6 +1915,9 @@ async function openCodexWebSocketTransport(
  		if (replacementWebsocketRequest !== undefined) {
  			websocketRequest = replacementWebsocketRequest as RequestBody;
  		}
@@ -297,7 +297,7 @@ index 1d3c214..628f087 100644
  		// The hook dropped the chain: the server no longer holds the chained
  		// prefix, so the frame must carry it. An untouched delta becomes the full
  		// transcript; a rewritten one keeps the hook's edits after that prefix.
-@@ -1896,12 +1919,19 @@ async function openCodexWebSocketTransport(
+@@ -1934,12 +1957,19 @@ async function openCodexWebSocketTransport(
  			});
  		const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
  		if (notification) await notification;
@@ -319,7 +319,7 @@ index 1d3c214..628f087 100644
  			releaseReservation,
  		);
  		return {
-@@ -1985,15 +2015,20 @@ async function openCodexSseTransport(
+@@ -2023,15 +2053,20 @@ async function openCodexSseTransport(
  					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
  					: undefined,
  				retry => notifyProviderRetry(options, model, retry),
@@ -340,7 +340,7 @@ index 1d3c214..628f087 100644
  	recordCodexTurnRequestDiagnostics(state, wireBody, "sse", canAppendBeforeRequest);
  	// SSE turns never chain, so later reads need only the per-turn knobs (summary
  	// delivery, service tier); copying the whole transcript would be wasted work.
-@@ -2015,7 +2050,13 @@ function isJsonWhitespaceOnly(value: string): boolean {
+@@ -2053,7 +2088,13 @@ function isJsonWhitespaceOnly(value: string): boolean {
  	return true;
  }
  
@@ -355,7 +355,7 @@ index 1d3c214..628f087 100644
  	if (item.type === "reasoning") {
  		return { type: "thinking", thinking: "" };
  	}
-@@ -2023,7 +2064,7 @@ function createOutputBlockForItem(item: CodexEventItem): CodexOutputBlock | null
+@@ -2061,7 +2102,7 @@ function createOutputBlockForItem(item: CodexEventItem): CodexOutputBlock | null
  		const phase = parseAssistantMessagePhase(item.phase);
  		return { type: "text", text: "", textSignature: encodeTextSignatureV1(item.id, phase) };
  	}
@@ -364,7 +364,7 @@ index 1d3c214..628f087 100644
  	if (item.type === "computer_call") return computerCallStreamingBlock(item);
  	if (item.type === "video_metadata_call") return videoMetadataCallStreamingBlock(item);
  	if (item.type === "video_read_call") return videoReadCallStreamingBlock(item);
-@@ -2178,6 +2219,20 @@ class CodexStreamProcessor {
+@@ -2220,6 +2261,20 @@ class CodexStreamProcessor {
  		const eventType = typeof rawEvent.type === "string" ? rawEvent.type : "";
  		if (!eventType) return firstTokenTime;
  
@@ -385,7 +385,7 @@ index 1d3c214..628f087 100644
  		if (eventType === "response.created") {
  			this.#startSteering(rawEvent);
  			return firstTokenTime;
-@@ -2188,7 +2243,7 @@ class CodexStreamProcessor {
+@@ -2230,7 +2285,7 @@ class CodexStreamProcessor {
  			if (!firstTokenTime) firstTokenTime = performance.now();
  			const item = rawEvent.item as CodexEventItem;
  			this.runtime.currentItem = item;
@@ -394,7 +394,7 @@ index 1d3c214..628f087 100644
  			let contentIndex = -1;
  			if (this.runtime.currentBlock) {
  				output.content.push(this.runtime.currentBlock);
-@@ -2546,7 +2601,7 @@ class CodexStreamProcessor {
+@@ -2588,7 +2643,7 @@ class CodexStreamProcessor {
  			const toolCall: ToolCall = {
  				type: "toolCall",
  				id: encodeResponsesToolCallId(item.call_id, item.id),
@@ -403,7 +403,7 @@ index 1d3c214..628f087 100644
  				// An empty terminal item falls back to what `.delta`/`.done` already delivered.
  				arguments: item.arguments
  					? parseToolCallArguments(item.arguments)
-@@ -2560,6 +2615,7 @@ class CodexStreamProcessor {
+@@ -2602,6 +2657,7 @@ class CodexStreamProcessor {
  				// Persist the authoritative final args on the stored block; the throttled
  				// delta parser may have left block.arguments stale (often `{}`).
  				block.arguments = toolCall.arguments;
@@ -411,7 +411,7 @@ index 1d3c214..628f087 100644
  				if (item.namespace) block.namespace = item.namespace;
  				clearStreamingPartialJson(block);
  			}
-@@ -4205,6 +4261,7 @@ async function openCodexSseEventStream(
+@@ -4255,6 +4311,7 @@ async function openCodexSseEventStream(
  	fetchOverride?: FetchImpl,
  	onResponse?: (response: Response) => Promise<void>,
  	onRetry?: (retry: FetchRetry) => void,
@@ -419,7 +419,7 @@ index 1d3c214..628f087 100644
  ): Promise<AsyncGenerator<Record<string, unknown>>> {
  	const headers = createCodexHeaders(
  		requestHeaders,
-@@ -4253,15 +4310,17 @@ async function openCodexSseEventStream(
+@@ -4303,15 +4360,17 @@ async function openCodexSseEventStream(
  			sentModelsEtagHeader: headers.has(X_MODELS_ETAG_HEADER),
  		});
  
@@ -438,7 +438,7 @@ index 1d3c214..628f087 100644
  				// A retried non-2xx attempt leaves its guard armed for the retry-status
  				// body read; disarm it before arming the next attempt's guard.
  				clearPreResponseTimeout?.();
-@@ -4671,6 +4730,46 @@ type CodexToolPayload =
+@@ -4721,6 +4780,46 @@ type CodexToolPayload =
  			format: { type: "grammar"; syntax: "lark" | "regex"; definition: string };
  	  };
  
@@ -618,7 +618,7 @@ index 48bc89c..91d1d7f 100644
  			...body.reasoning,
  			...reasoningConfig,
 diff --git a/packages/ai/src/providers/openai-responses-session.ts b/packages/ai/src/providers/openai-responses-session.ts
-index 8e66a70..ca403e1 100644
+index a9e0608..fde8004 100644
 --- a/packages/ai/src/providers/openai-responses-session.ts
 +++ b/packages/ai/src/providers/openai-responses-session.ts
 @@ -66,6 +66,8 @@ export class StandardResponsesWebSocketSession {
@@ -626,15 +626,15 @@ index 8e66a70..ca403e1 100644
  			supportsImageDetailOriginal?: boolean;
  			onSseEvent?: (event: RawSseEvent) => void;
 +			/** Observe the final socket payload, including a full replay after a stale anchor. */
-+			onSend?: (request: ResponseCreateParamsBase) => void;
++			onWireRequest?: (request: ResponseCreateParamsBase) => void;
  			/** Reports whether a sent continuation anchor was accepted or definitely rejected as stale. */
  			onChainResult?: (accepted: boolean) => void;
- 		},
-@@ -99,6 +101,7 @@ export class StandardResponsesWebSocketSession {
+ 			/** Receives the input each frame actually sends: a chained frame sends only its delta. */
+@@ -102,6 +104,7 @@ export class StandardResponsesWebSocketSession {
  					{},
  					options.signal,
  					options.onSseEvent,
-+					options.onSend ? () => options.onSend!(wireRequest) : undefined,
++					options.onWireRequest ? () => options.onWireRequest!(wireRequest) : undefined,
  				)) {
  					const event = raw as unknown as ResponseStreamEvent;
  					const anchorError = event.type === "response.failed" ? event.response.error : raw;
@@ -699,10 +699,10 @@ index 120ce5b..48c2ac2 100644
  	 * Constrains effort on reasoning for
  	 * [reasoning models](https://platform.openai.com/docs/guides/reasoning). Currently
 diff --git a/packages/ai/src/providers/openai-responses.ts b/packages/ai/src/providers/openai-responses.ts
-index 364468f..8ad3609 100644
+index 1de3856..3a35561 100644
 --- a/packages/ai/src/providers/openai-responses.ts
 +++ b/packages/ai/src/providers/openai-responses.ts
-@@ -21,6 +21,7 @@ import type {
+@@ -22,6 +22,7 @@ import type {
  } from "../types";
  import {
  	createOpenAIResponsesHistoryPayload,
@@ -710,7 +710,7 @@ index 364468f..8ad3609 100644
  	normalizeSystemPrompts,
  	resolveCacheAffinitySessionId,
  	resolveCacheRetention,
-@@ -86,6 +87,7 @@ import type {
+@@ -95,6 +96,7 @@ import type {
  	ResponseInputContent,
  	ResponseInputText,
  	ResponseStreamEvent,
@@ -718,7 +718,7 @@ index 364468f..8ad3609 100644
  } from "./openai-responses-wire";
  import { type StandardResponsesWebSocketLease, OpenAIResponsesTransportSessions } from "./openai-responses-session";
  import {
-@@ -97,6 +99,7 @@ import {
+@@ -106,6 +108,7 @@ import {
  	applyWireModelIdTransform,
  	buildResponsesDeltaInput,
  	buildResponsesInput,
@@ -726,7 +726,7 @@ index 364468f..8ad3609 100644
  	clearOpenAIStrictToolsState,
  	createOpenAIStrictToolsState,
  	disableStrictToolsForScope,
-@@ -568,6 +571,7 @@ function isOpenAIResponsesStatefulEnabled(
+@@ -581,6 +584,7 @@ function isOpenAIResponsesStatefulEnabled(
  	options: OpenAIResponsesOptions | undefined,
  	model: Model<"openai-responses">,
  ): boolean {
@@ -734,7 +734,7 @@ index 364468f..8ad3609 100644
  	// Chaining forces `store: true`, so a storing host whose storage is off
  	// must never chain — not even when the caller asks for it.
  	if (model.compat.storeResponses === true && !storesResponsesServerSide(model, options)) return false;
-@@ -588,6 +592,7 @@ function isOpenAIResponsesWebSocketChainEnabled(
+@@ -601,6 +605,7 @@ function isOpenAIResponsesWebSocketChainEnabled(
  	options: OpenAIResponsesOptions | undefined,
  	model: Model<"openai-responses">,
  ): boolean {
@@ -742,7 +742,7 @@ index 364468f..8ad3609 100644
  	if (options?.statefulResponses !== undefined) return options.statefulResponses;
  	return $flag("PI_OPENAI_STATEFUL", model.compat.statefulResponses ?? true);
  }
-@@ -693,6 +698,116 @@ type OpenAIResponsesSamplingParams = ResponseCreateParamsStreaming & {
+@@ -706,6 +711,116 @@ type OpenAIResponsesSamplingParams = ResponseCreateParamsStreaming & {
  	cache_ttl?: "5m" | "1h";
  };
  
@@ -859,7 +859,7 @@ index 364468f..8ad3609 100644
  function maybeAddOpenRouterAnthropicCacheControl(
  	params: OpenAIResponsesSamplingParams,
  	model: Model<"openai-responses">,
-@@ -789,6 +904,9 @@ const streamOpenAIResponsesOnce = (
+@@ -802,6 +917,9 @@ const streamOpenAIResponsesOnce = (
  		const { requestAbortController, requestSignal } = abortTracker;
  		const onSseEvent = options?.onSseEvent;
  		const rawSseObserver = openAIRawSseObserver(onSseEvent, model);
@@ -869,7 +869,7 @@ index 364468f..8ad3609 100644
  
  		try {
  			// Keep transport and continuation state on the fork's session even when
-@@ -821,7 +939,8 @@ const streamOpenAIResponsesOnce = (
+@@ -834,7 +952,8 @@ const streamOpenAIResponsesOnce = (
  				? "websocket"
  				: "sse";
  			const idleTimeoutMs =
@@ -879,7 +879,7 @@ index 364468f..8ad3609 100644
  			const firstEventTimeoutMs =
  				options?.streamFirstEventTimeoutMs ??
  				getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs, model.compat.streamFirstEventTimeoutMs);
-@@ -871,7 +990,8 @@ const streamOpenAIResponsesOnce = (
+@@ -884,7 +1003,8 @@ const streamOpenAIResponsesOnce = (
  			let pendingReasoningEffortFallback: { key: string; fallback: OpenAIReasoningEffortFallback } | undefined;
  			let activeReasoningEffortFallbackKey: string | undefined;
  			let activeRequestParams: OpenAIResponsesSamplingParams | undefined;
@@ -889,7 +889,7 @@ index 364468f..8ad3609 100644
  				const fallbackKey = createOpenAIReasoningEffortFallbackKey(
  					"responses",
  					resolvedBaseUrl,
-@@ -883,13 +1003,13 @@ const streamOpenAIResponsesOnce = (
+@@ -896,13 +1016,13 @@ const streamOpenAIResponsesOnce = (
  				if (requestReasoningEffortFallback !== undefined) {
  					applyOpenAIReasoningEffortFallback(requestParams, requestReasoningEffortFallback);
  				}
@@ -904,15 +904,15 @@ index 364468f..8ad3609 100644
  				return payload;
  			};
  			// Rebuilt with each request so the table reflects the tools that
-@@ -1010,6 +1130,7 @@ const streamOpenAIResponsesOnce = (
+@@ -1034,6 +1154,7 @@ const streamOpenAIResponsesOnce = (
  							chain: isOpenAIResponsesWebSocketChainEnabled(options, model) && !lease.chainDisabled,
  							supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
  							onSseEvent: rawSseObserver,
-+							onSend: run ? payload => run.sent(payload) : undefined,
++							onWireRequest: run ? payload => run.sent(payload) : undefined,
  							onChainResult: accepted => lease.recordChainResult(accepted),
- 						});
- 					}
-@@ -1017,6 +1138,7 @@ const streamOpenAIResponsesOnce = (
+ 							onSend: input => {
+ 								sentInput = input;
+@@ -1044,6 +1165,7 @@ const streamOpenAIResponsesOnce = (
  						headers,
  						options?.omitStainlessTimeoutHeader ? undefined : requestTimeoutMs,
  					);
@@ -920,7 +920,7 @@ index 364468f..8ad3609 100644
  					const { events, response, requestId } = await postOpenAIStream<ResponseStreamEvent>({
  						url: requestUrl,
  						headers: headersWithTimeout,
-@@ -1078,7 +1200,7 @@ const streamOpenAIResponsesOnce = (
+@@ -1105,7 +1227,7 @@ const streamOpenAIResponsesOnce = (
  			let strictRetryAvailable = true;
  			let activeStrictToolsApplied = builtParams.strictToolsApplied;
  			let forceDisableStrictTools = false;
@@ -929,7 +929,7 @@ index 364468f..8ad3609 100644
  			// The server refused a replayed encrypted reasoning blob (key rotation,
  			// another credential): resending fails the same way, so rebuild the full
  			// transcript once without any earlier blob. Text, tool calls and results stay.
-@@ -1138,7 +1260,7 @@ const streamOpenAIResponsesOnce = (
+@@ -1165,7 +1287,7 @@ const streamOpenAIResponsesOnce = (
  						} catch (error) {
  							const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
  							const reasoningEffortFallback =
@@ -938,7 +938,7 @@ index 364468f..8ad3609 100644
  									? resolveOpenAIReasoningEffortFallback(error, capturedErrorResponse, activeRequestParams, {
  											explicitDisable:
  												options?.forceReasoningOff === true || options?.disableReasoning === true,
-@@ -1232,8 +1354,13 @@ const streamOpenAIResponsesOnce = (
+@@ -1288,8 +1410,13 @@ const streamOpenAIResponsesOnce = (
  					}
  				} catch (error) {
  					if (error instanceof OpenAIResponsesRequestRejection) {
@@ -952,7 +952,7 @@ index 364468f..8ad3609 100644
  					throw error;
  				}
  				return openaiStream;
-@@ -1242,7 +1369,7 @@ const streamOpenAIResponsesOnce = (
+@@ -1298,7 +1425,7 @@ const streamOpenAIResponsesOnce = (
  			if (premiumRequestsTotal !== undefined) output.usage.premiumRequests = premiumRequestsTotal;
  			stream.push({ type: "start", partial: output });
  
@@ -961,7 +961,7 @@ index 364468f..8ad3609 100644
  			let transientStreamRetryAttempt = 0;
  			while (true) {
  				let sawReplayUnsafeOutput = false;
-@@ -1274,12 +1401,23 @@ const streamOpenAIResponsesOnce = (
+@@ -1330,12 +1457,23 @@ const streamOpenAIResponsesOnce = (
  					onFirstToken: () => {
  						if (!firstTokenTime) firstTokenTime = performance.now();
  					},
@@ -987,9 +987,9 @@ index 364468f..8ad3609 100644
 -					requestServiceTier: options?.serviceTier,
 +					requestServiceTier: run ? activeRequestParams?.service_tier ?? undefined : options?.serviceTier,
  					toolNamesByWire: wireToolNames,
+ 					tools: context.tools,
  				});
- 				try {
-@@ -1374,7 +1512,7 @@ const streamOpenAIResponsesOnce = (
+@@ -1431,7 +1569,7 @@ const streamOpenAIResponsesOnce = (
  							// forces `store: true` on official OpenAI too, where a dropped run
  							// is not known to finish server-side and polling would only park
  							// a turn that used to fail fast.
@@ -998,7 +998,7 @@ index 364468f..8ad3609 100644
  							partialContent: output.content,
  							failure: streamFailure,
  						})
-@@ -1456,7 +1594,11 @@ const streamOpenAIResponsesOnce = (
+@@ -1513,7 +1651,11 @@ const streamOpenAIResponsesOnce = (
  						}
  					}
  					const replaySafe =
@@ -1011,7 +1011,7 @@ index 364468f..8ad3609 100644
  					// An in-stream refusal of replayed encrypted reasoning, before any output.
  					const encryptedReasoningRetry = replaySafe && (await prepareEncryptedReasoningRetry(streamFailure));
  					const canRetry =
-@@ -1513,6 +1655,19 @@ const streamOpenAIResponsesOnce = (
+@@ -1570,6 +1712,19 @@ const streamOpenAIResponsesOnce = (
  				}
  			}
  
@@ -1030,8 +1030,8 @@ index 364468f..8ad3609 100644
 +			}
  			const historyPayload = createOpenAIResponsesHistoryPayload(model.provider, nativeOutputItems);
  			// Persisted with the turn so later requests, even after a restart, omit the refused blobs.
- 			if (attemptContext.dropEncryptedReasoning) historyPayload.encryptedReasoningFloor = true;
-@@ -1633,7 +1788,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model,
+ 			if (attemptContext.dropEncryptedReasoning) {
+@@ -1698,7 +1853,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model,
  		options,
  		(attemptModel, attemptContextMessages, attemptOptions) =>
  			streamOpenAIResponsesOnce(attemptModel, attemptContextMessages, attemptOptions, attemptContext),
@@ -1040,7 +1040,7 @@ index 364468f..8ad3609 100644
  	);
  	// Kimi, DeepSeek and Qwen write tool calls as text on Responses hosts too
  	// (OpenRouter); heal them live like the chat-completions route does.
-@@ -1740,6 +1895,9 @@ export function buildParams(
+@@ -1833,6 +1988,9 @@ export function buildParams(
  		filterReasoningHistory: options?.filterReasoningHistory,
  		omitReasoningEffort: options?.omitReasoningEffort,
  	});
@@ -1050,7 +1050,7 @@ index 364468f..8ad3609 100644
  	const strictResponsesPairing = policy.tools.strictResponsesPairing;
  	const shouldReplayNativeHistory = providerSessionState?.nativeHistoryReplayWarmed ?? true;
  	// Filtering native reasoning must not be undone by reconstruction when the
-@@ -1748,7 +1906,7 @@ export function buildParams(
+@@ -1841,7 +1999,7 @@ export function buildParams(
  	const canReconstructReasoningReplay =
  		!policy.reasoning.filterReasoningHistory || policy.reasoning.allowsSyntheticReasoningContentForToolCalls;
  	const toolNaming = responsesToolNaming(model);
@@ -1059,18 +1059,18 @@ index 364468f..8ad3609 100644
  		model,
  		context,
  		strictResponsesPairing,
-@@ -1769,7 +1927,9 @@ export function buildParams(
- 		repairOrphanOutputs: true,
- 		toolNaming,
- 		dropEncryptedReasoning,
+@@ -1873,7 +2031,9 @@ export function buildParams(
+ 			if (tools.some(tool => tool.native?.type === "video_read")) videoReadCarriers.push({ item, tools });
+ 			return item;
+ 		},
 -	});
 +	};
 +	const continuation = previous && persistentContinuation(inputOptions, previous);
 +	const messages = continuation?.messages ?? buildResponsesInput(inputOptions);
- 
- 	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
- 	let systemInstructions: string | undefined;
-@@ -1777,9 +1937,11 @@ export function buildParams(
+ 	// `video_read` is declared only when the input holds video, which is known once it is built:
+ 	// a carried `video_read` must still reach the model then.
+ 	if (videoReadCarriers.length > 0 && hasResponsesVideoItems(messages)) {
+@@ -1888,9 +2048,11 @@ export function buildParams(
  		if (policy.messages.systemRole === "developer" || model.compat.uncachedInstructions) {
  			// Use leading developer items for reasoning models that require them
  			// and for hosts where top-level instructions would miss the cache.
@@ -1085,7 +1085,7 @@ index 364468f..8ad3609 100644
  		} else {
  			// All other endpoints (including third-party /v1/responses proxies) use
  			// the canonical top-level `instructions` field so that proxies that
-@@ -1911,7 +2073,7 @@ export function buildParams(
+@@ -2024,7 +2186,7 @@ export function buildParams(
  	if (model.reasoningMode && !options?.forceReasoningOff) {
  		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
  	}
@@ -1094,7 +1094,7 @@ index 364468f..8ad3609 100644
  
  	if (model.compat.isVercelGatewayHost) {
  		applyVercelResponsesCacheControls(params, model.compat, cacheRetention);
-@@ -1921,9 +2083,10 @@ export function buildParams(
+@@ -2034,9 +2196,10 @@ export function buildParams(
  
  	applyOpenAIExtraBody(params, options?.extraBody);
  	applyOpenAIResponsesPromptCachePolicy(params, model, options);
@@ -1107,10 +1107,10 @@ index 364468f..8ad3609 100644
  		const juice = getJuiceValue(effort);
  		messages.push({
 diff --git a/packages/ai/src/providers/openai-shared.ts b/packages/ai/src/providers/openai-shared.ts
-index cbff0f6..cdee2c8 100644
+index 27967d7..7079893 100644
 --- a/packages/ai/src/providers/openai-shared.ts
 +++ b/packages/ai/src/providers/openai-shared.ts
-@@ -2335,6 +2335,8 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
+@@ -2341,6 +2341,8 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
  		 */
  		replay: boolean;
  		filterReasoning: boolean;
@@ -1119,7 +1119,7 @@ index cbff0f6..cdee2c8 100644
  	};
  	includeThinkingSignatures?: boolean;
  	developerStringContent?: boolean;
-@@ -2557,7 +2559,8 @@ export function replaysNativeResponsesHistory(
+@@ -2565,7 +2567,8 @@ export function replaysNativeResponsesHistory(
  }
  
  export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInputOptions<TApi>): ResponseInput {
@@ -1129,7 +1129,7 @@ index cbff0f6..cdee2c8 100644
  	const systemPrompts = options.systemRole ? normalizeSystemPrompts(options.context.systemPrompt) : [];
  	for (const systemPrompt of systemPrompts) {
  		messages.push({ role: options.systemRole as "system" | "developer", content: systemPrompt });
-@@ -2711,6 +2714,13 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
+@@ -2723,6 +2726,13 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
  						: content,
  			});
  		} else if (msg.role === "assistant") {
@@ -1143,7 +1143,7 @@ index cbff0f6..cdee2c8 100644
  			const assistantMsg = msg as AssistantMessage;
  			// Providers replay stale native items even when the current request has
  			// disabled native replay (cold session state, filter policy). Consult
-@@ -2857,6 +2867,10 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
+@@ -2869,6 +2879,10 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
  	}
  	flushPendingToolResultMedia();
  
@@ -1154,7 +1154,7 @@ index cbff0f6..cdee2c8 100644
  	// Repair orphan outputs/calls first: both can inject an assistant `message`
  	// (an `[Orphan … result]` note, a `[Computer call interrupted …]` note) in
  	// place of, or beside, a tool item — wedging it between another call's
-@@ -4027,7 +4041,9 @@ function getOpenAIResponsesTerminalEvent(event: ResponseStreamEvent): OpenAIResp
+@@ -4055,7 +4069,9 @@ function getOpenAIResponsesTerminalEvent(event: ResponseStreamEvent): OpenAIResp
  
  export interface ProcessResponsesStreamOptions {
  	onFirstToken?: () => void;
@@ -1165,7 +1165,7 @@ index cbff0f6..cdee2c8 100644
  	/**
  	 * Called when a terminal `response.completed`, `response.incomplete`, or
  	 * `response.done` event is successfully processed. Only invoked on the
-@@ -4699,9 +4715,10 @@ export async function processResponsesStream<TApi extends Api>(
+@@ -4738,9 +4754,10 @@ export async function processResponsesStream<TApi extends Api>(
  				appendResponsesImageResult(output, stream, item.result);
  			}
  			// After the branches so the native history item carries any normalization above.
@@ -1177,7 +1177,7 @@ index cbff0f6..cdee2c8 100644
  			const shouldPromoteIncompleteToolUse =
  				response?.status === "incomplete" &&
  				response.incomplete_details?.reason === "max_output_tokens" &&
-@@ -4738,6 +4755,13 @@ export async function processResponsesStream<TApi extends Api>(
+@@ -4777,6 +4794,13 @@ export async function processResponsesStream<TApi extends Api>(
  			if (response?.status === "failed" || response?.status === "cancelled") {
  				throwOpenAIResponsesEventError(event, output, model.provider);
  			}
@@ -1191,7 +1191,7 @@ index cbff0f6..cdee2c8 100644
  			if (response?.status === "incomplete" && response.incomplete_details?.reason === "content_filter") {
  				// A content-filtered turn is a failure, not a token-cap truncation —
  				// mapping it to "length" would route the agent loop into "shorten your
-@@ -4772,6 +4796,7 @@ export async function processResponsesStream<TApi extends Api>(
+@@ -4811,6 +4835,7 @@ export async function processResponsesStream<TApi extends Api>(
  		} else if (event.type === "error") {
  			throwOpenAIResponsesEventError(event, output, model.provider);
  		} else if (event.type === "response.failed") {
@@ -1200,10 +1200,10 @@ index cbff0f6..cdee2c8 100644
  		}
  	}
 diff --git a/packages/ai/src/stream.ts b/packages/ai/src/stream.ts
-index 9f55f08..9fcbcd6 100644
+index fc4443c..0b82adb 100644
 --- a/packages/ai/src/stream.ts
 +++ b/packages/ai/src/stream.ts
-@@ -1818,6 +1818,7 @@ function mapOptionsForApi<TApi extends Api>(
+@@ -1820,6 +1820,7 @@ function mapOptionsForApi<TApi extends Api>(
  		case "openai-responses":
  			return castApi<"openai-responses">({
  				...base,
@@ -1211,7 +1211,7 @@ index 9f55f08..9fcbcd6 100644
  				reasoning: resolveOpenAiReasoningEffort(model, options),
  				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
  				serviceTier: options?.serviceTier,
-@@ -1847,6 +1848,7 @@ function mapOptionsForApi<TApi extends Api>(
+@@ -1849,6 +1850,7 @@ function mapOptionsForApi<TApi extends Api>(
  		case "openai-codex-responses":
  			return castApi<"openai-codex-responses">({
  				...base,
@@ -1219,7 +1219,7 @@ index 9f55f08..9fcbcd6 100644
  				reasoning: resolveMappedReasoningEffort(model, options),
  				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
  				serviceTier: options?.serviceTier,
-@@ -1915,6 +1917,7 @@ function mapOptionsForApi<TApi extends Api>(
+@@ -1917,6 +1919,7 @@ function mapOptionsForApi<TApi extends Api>(
  			return castApi<"google-generative-ai">({
  				...base,
  				maxTokens,
@@ -1228,7 +1228,7 @@ index 9f55f08..9fcbcd6 100644
  					enabled: true,
  					budgetTokens,
 diff --git a/packages/ai/src/types.ts b/packages/ai/src/types.ts
-index 59aa381..b352831 100644
+index 17ec58f..914fc47 100644
 --- a/packages/ai/src/types.ts
 +++ b/packages/ai/src/types.ts
 @@ -2,6 +2,7 @@ export * from "@oh-my-pi/pi-catalog/effort";
@@ -1239,7 +1239,7 @@ index 59aa381..b352831 100644
  import type { ToolEffect } from "./tool-effects";
  import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
  import type {
-@@ -574,6 +575,8 @@ export type OpenAIResponseInclude =
+@@ -591,6 +592,8 @@ export type OpenAIResponseInclude =
  export type DiscardedAttemptReason = "empty-completion" | "provider-error";
  
  export interface StreamOptions {
@@ -2045,10 +2045,10 @@ index 6df3086..0b856f6 100644
  		const report = await fetchLimits([
  			{
 diff --git a/packages/catalog/src/compat/rules/auth/antigravity-cli.kdl b/packages/catalog/src/compat/rules/auth/antigravity-cli.kdl
-index 735e6db..aadfbc2 100644
+index 14b5800..38f197a 100644
 --- a/packages/catalog/src/compat/rules/auth/antigravity-cli.kdl
 +++ b/packages/catalog/src/compat/rules/auth/antigravity-cli.kdl
-@@ -7,6 +7,7 @@ auth "antigravity-cli" {
+@@ -8,6 +8,7 @@ auth "antigravity-cli" {
  	logo "google-antigravity"
  	login-warning "Google explicitly supports ACP-compatible editors, but its guidance on third-party coding agents is inconsistent. This provider uses the official agy CLI over ACP with your Antigravity login."
  	login "custom" hook="antigravity-cli"
@@ -2408,10 +2408,10 @@ index 510bc69..8497209 100644
  
  // ---------------------------------------------------------------------------
 diff --git a/packages/catalog/src/types.ts b/packages/catalog/src/types.ts
-index 8532fb2..5cbd4f8 100644
+index 4b306b0..cc3b2d5 100644
 --- a/packages/catalog/src/types.ts
 +++ b/packages/catalog/src/types.ts
-@@ -1711,6 +1711,8 @@ export type ModelTokenizer = (typeof MODEL_TOKENIZERS)[number];
+@@ -1744,6 +1744,8 @@ export type ModelTokenizer = (typeof MODEL_TOKENIZERS)[number];
  
  /** One account's discovered entitlements on a model; see {@link Model.accountAccess}. */
  export interface ModelAccountAccess {
@@ -2420,7 +2420,7 @@ index 8532fb2..5cbd4f8 100644
  	/**
  	 * Codex `available_access_programs.cyber`: cyber access programs this account
  	 * may request on the model (`standard`, `daybreak_blue`, `daybreak_red`).
-@@ -1985,6 +1987,12 @@ export interface Model<TApi extends Api = Api> {
+@@ -2018,6 +2020,12 @@ export interface Model<TApi extends Api = Api> {
  	supportsPersistentThinking?: boolean;
  	/** Codex turn budget for a user-selected persistent turn, in seconds. */
  	persistentTurnBudget?: { budgetSeconds: number; refreshIntervalSeconds?: number };
@@ -2637,10 +2637,10 @@ index 644a5d4..8658af3 100644
  						fetch: this.#fetch,
  					});
 diff --git a/packages/coding-agent/src/edit/index.ts b/packages/coding-agent/src/edit/index.ts
-index b570ec6..3bbf6f6 100644
+index df93415..8c7854f 100644
 --- a/packages/coding-agent/src/edit/index.ts
 +++ b/packages/coding-agent/src/edit/index.ts
-@@ -1233,6 +1233,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
+@@ -1283,6 +1283,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
  				after,
  			});
  		};
@@ -2732,10 +2732,10 @@ index 82171c9..3e71fdb 100644
  		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
  		this.#enqueue(message);
 diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
-index 5d1f0df..7bccc09 100644
+index 6ab59b9..74b80a2 100644
 --- a/packages/coding-agent/src/main.ts
 +++ b/packages/coding-agent/src/main.ts
-@@ -2703,6 +2703,7 @@ export async function runRootCommand(
+@@ -2700,6 +2700,7 @@ export async function runRootCommand(
  			logger.endTiming();
  			await runRpcMode(session, {
  				setToolUIContext: mode === "rpc-ui" ? setToolUIContext : undefined,
@@ -2743,8 +2743,21 @@ index 5d1f0df..7bccc09 100644
  				headless: parsedArgs.noUi === true,
  				subagentEventBus,
  				mcpManager,
+diff --git a/packages/coding-agent/src/modes/rpc/host-tools.ts b/packages/coding-agent/src/modes/rpc/host-tools.ts
+index fd402b8..f4ea606 100644
+--- a/packages/coding-agent/src/modes/rpc/host-tools.ts
++++ b/packages/coding-agent/src/modes/rpc/host-tools.ts
+@@ -114,7 +114,7 @@ export class RpcHostToolBridge {
+ 	}
+ 
+ 	requestExecution(
+-		definition: RpcHostToolDefinition,
++		definition: Pick<RpcHostToolDefinition, "name">,
+ 		toolCallId: string,
+ 		args: Record<string, unknown>,
+ 		signal?: AbortSignal,
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
-index de30e0b..a0eef01 100644
+index de30e0b..731b3b7 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 @@ -81,6 +81,7 @@ import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins
@@ -2755,17 +2768,23 @@ index de30e0b..a0eef01 100644
  import { defaultLoadModeForToolName } from "../../tools/essential-tools";
  import type { EventBus } from "../../utils/event-bus";
  import { selectRpcEntries } from "./rpc-compat";
-@@ -104,6 +105,9 @@ import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
+@@ -104,6 +105,15 @@ import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
  import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
  import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
  import { RpcOutputWriter, streamDeltaOf } from "./rpc-output";
-+import { PompModes } from "../../session/pomp-modes";
++import {
++	hasAntigravitySelector,
++	isPompAcpModel,
++	POMP_ACP_WORKER,
++	PompModes,
++	unrestrictedAcpRole,
++} from "../../session/pomp-modes";
 +import { discoverAgents } from "../../task/discovery";
 +import { cfgTaskDisabledAgents } from "../../task/settings";
  import {
  	RpcExtensionUserMessageTracker,
  	RpcPromptResults,
-@@ -1226,6 +1230,7 @@ export function requestRpcSelect(
+@@ -1226,6 +1236,7 @@ export function requestRpcSelect(
  			method: "select",
  			title,
  			options: labels,
@@ -2773,7 +2792,7 @@ index de30e0b..a0eef01 100644
  			...(optionDetails ? { optionDetails } : {}),
  			initialIndex: dialogOptions?.initialIndex,
  			selectionMarker: dialogOptions?.selectionMarker,
-@@ -1238,6 +1243,35 @@ export function requestRpcSelect(
+@@ -1238,6 +1249,35 @@ export function requestRpcSelect(
  	);
  }
  
@@ -2809,7 +2828,7 @@ index de30e0b..a0eef01 100644
  /** Sends an RPC input request, passing optional secret masking and timeout metadata. */
  export function requestRpcInput(
  	pendingRequests: Map<string, PendingExtensionRequest>,
-@@ -1700,6 +1734,7 @@ export function registerRpcPersistenceSurface(
+@@ -1700,6 +1740,7 @@ export function registerRpcPersistenceSurface(
  
  /** Startup options for {@link runRpcMode}. */
  export interface RpcModeOptions {
@@ -2817,13 +2836,15 @@ index de30e0b..a0eef01 100644
  	/** `--mode rpc-ui`: route tool UI (e.g. ask) over the protocol, independently of headless extensions. */
  	setToolUIContext?: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
  	/** `--no-ui`: extensions run with `hasUI=false` and no UI frames; tool UI and host-issued login are unaffected. */
-@@ -1797,7 +1832,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -1797,7 +1838,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  		() => goalController.continuationPending,
  		() => settleWatcher,
  	);
 -	const settleWatcher = new RpcSessionSettleWatcher(session, output, goalTurnScheduled);
++	const hostToolBridge = new RpcHostToolBridge(output);
 +	const modes = process.env.POMP_HOST === "1" && options.eventBus
-+		? new PompModes(session, options.eventBus, subagentEventBus, output)
++		? new PompModes(session, options.eventBus, subagentEventBus, output,
++			process.env.POMP_ACP_WORKERS === "1" ? hostToolBridge : undefined)
 +		: undefined;
 +	const settleWatcher = new RpcSessionSettleWatcher(session, frame => {
 +		modes?.settled();
@@ -2832,7 +2853,15 @@ index de30e0b..a0eef01 100644
  	const promptResults = new RpcPromptResults(session, output, goalTurnScheduled, {
  		costCapRefusal: () => session.costCapRefusal,
  		// A follow-up an IRC wake parks off the queue is put back after the wake turn, which never read it.
-@@ -1898,21 +1939,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -1811,7 +1860,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+ 	const sessionEvents = new RpcSessionEventForwarder(output);
+ 
+ 	const pendingExtensionRequests = new RpcPendingExtensionRequests();
+-	const hostToolBridge = new RpcHostToolBridge(output);
+ 	const hostUriBridge = new RpcHostUriBridge(output);
+ 	// Live frames go straight to `output`, so `set_event_filter` (session events only) never drops them.
+ 	const liveBridge = new RpcLiveBridge(session, output, createLiveSession);
+@@ -1898,21 +1946,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  		}
  
  		confirm(title: string, message: string, dialogOptions?: ExtensionUIDialogOptions): Promise<boolean> {
@@ -2855,7 +2884,7 @@ index de30e0b..a0eef01 100644
  		}
  
  		input(
-@@ -2158,6 +2185,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2158,6 +2192,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  	// Output all agent events as JSON; prompt results follow the frame that settled them.
  	session.subscribe(event => {
  		sessionEvents.forward(event);
@@ -2863,7 +2892,7 @@ index de30e0b..a0eef01 100644
  		// Before the prompt-result and settle reports: a goal continuation decided at this
  		// agent_end is scheduled (and reported as pending) before either reads settlement.
  		goalController.observe(event);
-@@ -2196,6 +2224,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2196,6 +2231,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			// Close the realtime call (microphone, socket) before the session it delegates into.
  			dictationBridge.dispose();
  			await liveBridge.stop();
@@ -2871,7 +2900,7 @@ index de30e0b..a0eef01 100644
  			await session.dispose();
  			// Releasing the session's leases starts private unit shutdown, but
  			// process.exit() cannot await the host's registered exit callback.
-@@ -2362,14 +2391,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2362,14 +2398,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			if (!(await isCurrent()) || !ticket) return "cancelled";
  			await watchAndReportPromptResult({
  				ticket,
@@ -2895,7 +2924,7 @@ index de30e0b..a0eef01 100644
  				results: promptResults,
  				onError: onPromptError(command.id, command.type),
  				extensionUserMessageTracker,
-@@ -2451,6 +2485,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2451,6 +2492,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			}
  
  			case "abort": {
@@ -2903,7 +2932,7 @@ index de30e0b..a0eef01 100644
  				goalController.stopForHostAbort();
  				abortBuiltinCommands("RPC command aborted by host");
  				await session.abort({ reason: USER_INTERRUPT_LABEL });
-@@ -2458,6 +2493,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2458,6 +2500,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			}
  
  			case "abort_and_restore_queue": {
@@ -2911,7 +2940,7 @@ index de30e0b..a0eef01 100644
  				// Mirrors the TUI Esc restore: withdraw queued user input (including input the run
  				// dequeued but never recorded) before aborting, so neither the aborted turn nor
  				// abort()'s stranded-queue drain can run it.
-@@ -2726,6 +2762,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2726,6 +2769,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  						liveSteered: queuedMessages.liveSteered,
  					},
  					todoPhases: session.getTodoPhases(),
@@ -2919,7 +2948,7 @@ index de30e0b..a0eef01 100644
  					fastModeEnabled: session.isFastModeEnabled(),
  					tokensPerSecond: calculateTokensPerSecond(session.messages, session.isStreaming),
  					fastModeActive: session.isFastModeActive(),
-@@ -2747,6 +2784,39 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2747,6 +2791,50 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  				return success(id, "get_state", state);
  			}
  
@@ -2930,6 +2959,7 @@ index de30e0b..a0eef01 100644
 +				try {
 +					const worker = command.ultraWorker;
 +					let workerModel: Model | undefined;
++					let acpRoleModel: string | undefined;
 +					if (worker !== undefined) {
 +						if (command.mode !== "ultra" || typeof worker !== "string" || worker.length > 512) {
 +							return error(id, command.type, "Invalid Ultra worker.");
@@ -2940,8 +2970,18 @@ index de30e0b..a0eef01 100644
 +						const model = session.model;
 +						if (role) {
 +							const { agents } = await discoverAgents(session.sessionManager.getCwd(), undefined, session.effectiveExtensionRoots);
-+							if (cfgTaskDisabledAgents.get(session.settings).includes(role) || !agents.some(agent => agent.name === role))
++							const agent = agents.find(agent => agent.name === role);
++							if (!agent || cfgTaskDisabledAgents.get(session.settings).includes(role))
 +								return error(id, command.type, `Unavailable Ultra agent: ${role}`);
++							if (hasAntigravitySelector(agent.model)) {
++								if (!modes.acpAvailable || !unrestrictedAcpRole(agent) || agent.model?.length !== 1 ||
++									!isPompAcpModel(agent.model[0]!) || agent.model[0]!.length > 200)
++									return error(id, command.type, `Select one Antigravity ACP model on an unrestricted role: ${role}`);
++								acpRoleModel = agent.model[0];
++							}
++						} else if (route && hasAntigravitySelector(worker.slice(6))) {
++							if (!modes.acpAvailable || !isPompAcpModel(worker.slice(6)))
++								return error(id, command.type, "Select an available Antigravity ACP worker.");
 +						} else if (route) {
 +							const target = await findRpcModel(session, route[1]!, route[2]!);
 +							if (!target || (target.kind && target.kind !== "chat"))
@@ -2951,7 +2991,7 @@ index de30e0b..a0eef01 100644
 +						if (owner !== session.sessionId || model !== session.model || !settleWatcher.isSettled() || session.isCompacting)
 +							return error(id, command.type, "Conversation changed while selecting the Ultra worker.");
 +					}
-+					return success(id, command.type, modes.select(command, workerModel));
++					return success(id, command.type, modes.select(command, workerModel, acpRoleModel));
 +				} catch (err) {
 +					return error(id, command.type, toError(err).message);
 +				}
@@ -2959,7 +2999,7 @@ index de30e0b..a0eef01 100644
  			case "set_fast_mode": {
  				const supported = session.setFastMode(command.enabled);
  				if (command.enabled && !supported) {
-@@ -2771,6 +2841,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2771,6 +2859,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			}
  
  			case "goal": {
@@ -2969,7 +3009,16 @@ index de30e0b..a0eef01 100644
  				try {
  					return success(id, "goal", await goalController.handle(command));
  				} catch (goalError) {
-@@ -2973,7 +3046,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2816,6 +2907,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+ 
+ 			case "set_host_tools": {
+ 				const tools = normalizeHostToolDefinitions(command.tools);
++				if (tools.some(tool => tool.name === POMP_ACP_WORKER))
++					return error(id, command.type, "The ACP worker endpoint is private.");
+ 				const rpcTools = hostToolBridge.setTools(tools);
+ 				await session.refreshRpcHostTools(rpcTools);
+ 				return success(id, "set_host_tools", { toolNames: tools.map(tool => tool.name) });
+@@ -2973,7 +3066,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
  				}
  				await session.setModel(model, command.role);
@@ -2978,7 +3027,7 @@ index de30e0b..a0eef01 100644
  				return success(id, "set_model", model);
  			}
  
-@@ -3005,11 +3078,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -3005,11 +3098,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			// =================================================================
  
  			case "set_thinking_level": {
@@ -2993,7 +3042,7 @@ index de30e0b..a0eef01 100644
  				if (!level) {
  					return success(id, "cycle_thinking_level", null);
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
-index 101eeed..d05ff52 100644
+index a1d2997..b3f42c0 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
 @@ -37,6 +37,7 @@ import type { RpcMessagesPage } from "./rpc-messages";
@@ -3054,7 +3103,7 @@ index 101eeed..d05ff52 100644
  			type: "extension_ui_request";
  			id: string;
 diff --git a/packages/coding-agent/src/modes/rpc/wire/commands.ts b/packages/coding-agent/src/modes/rpc/wire/commands.ts
-index bf3d336..e112390 100644
+index 0ee5945..463a56d 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/commands.ts
 +++ b/packages/coding-agent/src/modes/rpc/wire/commands.ts
 @@ -99,6 +99,21 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
@@ -3134,7 +3183,7 @@ index 67a0eaa..d60a4b8 100644
  			"ExtensionUiRequest",
  			"AvailableCommandsUpdateEvent",
 diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
-index 9ebe632..c049abc 100644
+index 816d81c..29ad09b 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
 +++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
 @@ -507,9 +507,39 @@ export interface UsageLimitWrapUp {
@@ -3253,7 +3302,7 @@ index 9ebe632..c049abc 100644
  	set_slow_mode: { params: SetSlowModeParams; result: SetSlowModeResult };
  	goal: { params: GoalParams; result: GoalResult };
 diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
-index 9915e3e..7c6fa96 100644
+index 8193710..ed60ec2 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
 +++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
 @@ -174,6 +174,17 @@
@@ -3569,11 +3618,11 @@ index 0000000..369e388
 +
 +Cover meaningful failure cases and run the narrow checks requested for your slice. Report what changed, what was verified, and anything the integrator still needs to check.
 diff --git a/packages/coding-agent/src/sdk.ts b/packages/coding-agent/src/sdk.ts
-index 8252d48..8bf2912 100644
+index 0952c6c..a3a729d 100644
 --- a/packages/coding-agent/src/sdk.ts
 +++ b/packages/coding-agent/src/sdk.ts
 @@ -18,6 +18,7 @@ import {
- 	type ThinkingLevel,
+ 	wireModelKey,
  } from "@oh-my-pi/pi-agent-core";
  import type {
 +	AssistantMessage,
@@ -3588,7 +3637,7 @@ index 8252d48..8bf2912 100644
  import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
  import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
  import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
-@@ -318,6 +320,7 @@ import {
+@@ -317,6 +319,7 @@ import {
  import { SessionModelRestoreError } from "./session/model-restore-error";
  import { resolvePrewalkTarget } from "./session/prewalk-target";
  import { createSettingsAwareStreamFn } from "./session/settings-stream-fn";
@@ -3596,7 +3645,7 @@ index 8252d48..8bf2912 100644
  import { SettingsToolCallLoopGuard } from "./session/settings-tool-call-loop-guard";
  import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
  import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-journal";
-@@ -5591,6 +5594,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+@@ -5646,6 +5649,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
  		// mid-session settings UI toggles take effect without a session recreate.
  		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
  		let mainRequestProvider: string | undefined;
@@ -3612,6 +3661,8 @@ index 8252d48..8bf2912 100644
 +		const memberState = (id: string): TeamMember | undefined => {
 +			const ref = agentRegistry.get(id);
 +			if (ref?.kind !== "sub" || ref.parentId !== MAIN_AGENT_ID || ref.status === "aborted") return undefined;
++			// A finished external agent has a readable transcript but no session to continue.
++			if (ref.runsElsewhere && ref.status === "parked") return undefined;
 +			return {
 +				role: ref.displayName,
 +				busy: ref.status === "running" || ref.session?.hasQueuedIrcFrom(MAIN_AGENT_ID) === true,
@@ -3620,7 +3671,7 @@ index 8252d48..8bf2912 100644
  
  		agent = new Agent({
  			initialState: {
-@@ -5630,6 +5650,36 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+@@ -5685,6 +5707,36 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
  					session.reportCostCapRefusal(refusal);
  					return Promise.reject(new CostCapError(refusal));
  				}
@@ -3657,7 +3708,7 @@ index 8252d48..8bf2912 100644
  				if (notifyFirstChatDispatch) {
  					const cb = notifyFirstChatDispatch;
  					notifyFirstChatDispatch = undefined;
-@@ -5653,10 +5703,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+@@ -5708,10 +5760,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
  				const onPayload = merged.onPayload;
  				mainRequestProvider = streamModel.provider;
  				// The transcript's connection line follows the request from here to its reply's message_end.
@@ -3679,7 +3730,7 @@ index 8252d48..8bf2912 100644
  					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
  					onPayload: (payload, payloadModel, signal) => {
  						session.markPromptCacheDispatched(requestContext);
-@@ -5673,7 +5734,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+@@ -5728,7 +5791,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
  				// loop (side-channel, advisor, and maintenance requests use
  				// dedicated wrappers), so it owns the warmer. The replay omits the
  				// one-shot fallback-credit redemption.
@@ -3690,7 +3741,7 @@ index 8252d48..8bf2912 100644
  				return stream;
  			},
  			cursorExecHandlers,
-@@ -6382,7 +6445,37 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+@@ -6443,7 +6508,37 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
  				}
  			}
  		}
@@ -3729,10 +3780,10 @@ index 8252d48..8bf2912 100644
  			// commands, rebuild the prompt, and notify command pickers (TUI/RPC/ACP).
  			// `disabledProviders` gates provider sources.
 diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
-index 14dc17c..d46b865 100644
+index 3e414b0..ecb287a 100644
 --- a/packages/coding-agent/src/session/agent-session.ts
 +++ b/packages/coding-agent/src/session/agent-session.ts
-@@ -538,6 +538,7 @@ import {
+@@ -544,6 +544,7 @@ import {
  	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
  } from "./messages";
  import { ModelControls, type ModelControlsHost } from "./model-controls";
@@ -3740,7 +3791,7 @@ index 14dc17c..d46b865 100644
  import {
  	isPrewalkPlanNudge,
  	PrewalkCoordinator,
-@@ -4183,6 +4184,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -4225,6 +4226,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  		this.#toolChoiceQueue.clearPendingInvokers();
  	}
  
@@ -3752,7 +3803,7 @@ index 14dc17c..d46b865 100644
  	/**
  	 * Force the next model call to target a specific active tool, then terminate
  	 * the agent loop. Pushes a two-step sequence [forced, "none"] so the model
-@@ -5836,7 +5842,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -5881,7 +5887,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			this.#runToolCallIds = new Set(event.resumedToolCallIds);
  			this.#prunedTerminalFailure = undefined;
  			this.#advisors.onPrimaryAgentStart();
@@ -3761,7 +3812,7 @@ index 14dc17c..d46b865 100644
  			// The previous loop's end lost the race to this start: announce its pause first,
  			// so every subscriber sees it before the next loop.
  			if (this.#loopEnd) this.#pauseLoop(this.#loopEnd);
-@@ -11298,7 +11304,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -11617,7 +11623,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			commit: () => {
  				const additional = preparation.commit();
  				if (additional === undefined) return undefined;
@@ -3770,7 +3821,7 @@ index 14dc17c..d46b865 100644
  				if (referenced.size === 0) return additional;
  				const notice = this.#tools.takeSessionAgentNotice(
  					[...this.agent.peekUndeliveredQueuedMessages(), ...messages, ...additional],
-@@ -11674,9 +11680,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -11994,9 +12000,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			// back to a concrete level inside the helper.
  			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
  			// `chillax` settles the turn's effort itself, so classification is skipped.
@@ -3785,18 +3836,18 @@ index 14dc17c..d46b865 100644
  					return false;
  				}
 diff --git a/packages/coding-agent/src/session/model-controls.ts b/packages/coding-agent/src/session/model-controls.ts
-index a6d8542..52b5719 100644
+index a74f997..cac28e6 100644
 --- a/packages/coding-agent/src/session/model-controls.ts
 +++ b/packages/coding-agent/src/session/model-controls.ts
-@@ -60,6 +60,7 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
- import type { EditModeSetting } from "../edit/settings";
+@@ -59,6 +59,7 @@ import {
+ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
  import type { AgentSessionEvent } from "./agent-session-events";
  import type { AgentKindModelChange } from "./agent-session-handle";
 +import type { PompThinking } from "./pomp-modes";
  import type { ModelCycleResult, ResolvedRoleModel, RoleModelCycle, RoleModelCycleResult } from "./agent-session-types";
  import { formatRoleModelValue, resolveRoleModelFull } from "./role-models";
  import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE, TEMPORARY_MODEL_CHANGE_ROLE } from "./session-entries";
-@@ -719,7 +720,7 @@ export class ModelControls {
+@@ -714,7 +715,7 @@ export class ModelControls {
  	 * level, or uses the provisional concrete level before the first resolution.
  	 * Never throws into the turn, and never clears `#autoThinking`.
  	 */
@@ -3805,7 +3856,7 @@ index a6d8542..52b5719 100644
  		const model = this.#model;
  		if (!model?.reasoning) return;
  		// Models with reasoning but no controllable effort surface (devin-agent
-@@ -768,17 +769,18 @@ export class ModelControls {
+@@ -763,17 +764,18 @@ export class ModelControls {
  
  		// Drop the result if the turn was aborted/superseded while classifying, or if another model was
  		// selected meanwhile: the classifier chose from this model's levels.
@@ -3827,7 +3878,7 @@ index a6d8542..52b5719 100644
  	}
  
  	/**
-@@ -790,14 +792,16 @@ export class ModelControls {
+@@ -785,14 +787,16 @@ export class ModelControls {
  	 * pinned level is re-pinned lower, never raised, and off stays off.
  	 * @returns Whether the keyword applied, so auto classification must not run for the turn.
  	 */
@@ -3849,10 +3900,10 @@ index a6d8542..52b5719 100644
  		const current = toReasoningEffort(this.#thinkingLevel);
 diff --git a/packages/coding-agent/src/session/pomp-modes.ts b/packages/coding-agent/src/session/pomp-modes.ts
 new file mode 100644
-index 0000000..1dbd168
+index 0000000..7410da2
 --- /dev/null
 +++ b/packages/coding-agent/src/session/pomp-modes.ts
-@@ -0,0 +1,467 @@
+@@ -0,0 +1,516 @@
 +import type { ResolvedThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 +import type { Effort, Model } from "@oh-my-pi/pi-ai";
 +import type { PompRun } from "@oh-my-pi/pi-ai/pomp-mode";
@@ -3860,6 +3911,8 @@ index 0000000..1dbd168
 +import { STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 +import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 +import { isRecord } from "@oh-my-pi/pi-utils";
++import type { RpcHostToolBridge } from "../modes/rpc/host-tools";
++import type { AgentDefinition } from "../task/types";
 +import type { PompModeEvent, PompModeState, SetPompModeParams } from "../modes/rpc/wire/rpc-wire.generated";
 +import type { EventBus } from "../utils/event-bus";
 +import type { AgentSession, AgentSessionEvent } from "./agent-session";
@@ -3891,7 +3944,29 @@ index 0000000..1dbd168
 +	parents.get(tree)?.attachChild(session, events);
 +}
 +
-+type UltraWorker = { ultraWorker?: string; ultraThinking?: ResolvedThinkingLevel };
++type UltraWorker = { ultraWorker?: string; ultraThinking?: ResolvedThinkingLevel; acpRoleModel?: string };
++
++export const POMP_ACP_WORKER = "pomp_acp_worker";
++
++/** Reserved routes never enter the model catalog, even under a proxy prefix or in a fallback list. */
++export function hasAntigravitySelector(value: string | string[] | undefined): boolean {
++	if (Array.isArray(value)) return value.some(hasAntigravitySelector);
++	return !!value && /(?:^|[,/@])\s*(?:antigravity-(?:acp|cli)|google-(?:antigravity|gemini-cli))\s*(?:[/:,@]|$)/i.test(value);
++}
++
++export function isPompAcpModel(value: string): boolean {
++	return /^antigravity-acp\/[^\s\x00-\x1f\x7f,:@*?[\]{}]+$/.test(value) && value.length <= 506;
++}
++
++export function unrestrictedAcpRole(agent: AgentDefinition): boolean {
++	return agent.tools === undefined && agent.mcp === undefined && agent.skills === undefined &&
++		(agent.spawns === undefined || agent.spawns === "*");
++}
++
++export function pompAcpHost(tree?: EventBus): PompModes | undefined {
++	const host = tree && parents.get(tree);
++	return host?.acpAvailable ? host : undefined;
++}
 +
 +/** Only the main foreground task batch inherits an explicit user choice. */
 +export function pompUltraWorker(tree: EventBus | undefined): Readonly<UltraWorker> | undefined {
@@ -3983,6 +4058,7 @@ index 0000000..1dbd168
 +	#stopped?: "expired" | "limited";
 +	#lastStop?: string;
 +	#temporaryAdmitted = false;
++	#teamRound = false;
 +	readonly #unsub: (() => void)[];
 +
 +	constructor(
@@ -3990,6 +4066,7 @@ index 0000000..1dbd168
 +		private readonly events: EventBus,
 +		private readonly tree: EventBus | undefined,
 +		private readonly output: (frame: PompModeEvent) => void,
++		private readonly hostTools?: RpcHostToolBridge,
 +	) {
 +		this.#id = session.sessionId;
 +		this.#model = session.model;
@@ -4006,6 +4083,10 @@ index 0000000..1dbd168
 +			this.#progress.phase = data.resting === true ? "resting" : "running";
 +			this.#publish();
 +		})];
++		this.#unsub.push(events.on("pomp:team-round", data => {
++			if (isRecord(data) && data.sessionId === this.session.sessionId && typeof data.route === "function")
++				this.#teamRound = true;
++		}));
 +		// The extension correlates an actual executor start with the parent task call.
 +		this.#unsub.push(events.on("pomp:delegated", () => {
 +			if (this.#run?.mode !== "ultra" || this.#progress.delegated || this.#stopped) return;
@@ -4056,7 +4137,23 @@ index 0000000..1dbd168
 +
 +	activeWorker(): Readonly<UltraWorker> | undefined {
 +		this.#sync();
-+		return this.#run?.mode === "ultra" && !this.#stopped ? this.#selection : undefined;
++		return this.#run?.mode === "ultra" && !this.#stopped && !this.#teamRound ? this.#selection : undefined;
++	}
++
++	get acpAvailable(): boolean {
++		return !!this.hostTools && !!this.tree && !this.session.restrictToolNames && !this.session.getPlanModeState()?.enabled;
++	}
++
++	/** Private host RPC, not registered as a tool on any model's surface. */
++	async runAcpWorker(
++		args: { sessionId: string; workerId: string; agent: string; model: string; task: string; thinking?: string },
++		toolCallId: string,
++		signal: AbortSignal,
++	): Promise<string> {
++		if (!this.hostTools || !this.acpAvailable || args.sessionId !== this.session.sessionId)
++			throw new Error("Antigravity worker unavailable in this session.");
++		const result = await this.hostTools.requestExecution({ name: POMP_ACP_WORKER }, toolCallId, args, signal);
++		return result.content.filter(item => item.type === "text").map(item => item.text).join("\n");
 +	}
 +
 +	locksEffort(): boolean {
@@ -4082,6 +4179,7 @@ index 0000000..1dbd168
 +	select(
 +		{ mode, maxMinutes = 1440, tokenLimit = 0, inherit = false, restoreMode, persistentThinking, ultraWorker, ultraThinking }: SetPompModeParams,
 +		workerModel?: Model,
++		acpRoleModel?: string,
 +	): PompModeState {
 +		this.#sync();
 +		if (this.#run) throw new Error("Wait for the current operation to settle.");
@@ -4102,10 +4200,10 @@ index 0000000..1dbd168
 +		// Restore the two choices together, never merging a new route with a stale effort.
 +		if (restoreMode === "ultra" || (mode === "ultra" && this.#selection.restoreMode === "ultra"
 +			&& ultraWorker === undefined && ultraThinking === undefined)) {
-+			({ ultraWorker, ultraThinking } = this.#selection);
++			({ ultraWorker, ultraThinking, acpRoleModel } = this.#selection);
 +		}
 +		this.#selection = {
-+			mode, maxMinutes, tokenLimit, inherit, restoreMode, persistentThinking, ultraWorker, ultraThinking,
++			mode, maxMinutes, tokenLimit, inherit, restoreMode, persistentThinking, ultraWorker, ultraThinking, acpRoleModel,
 +			thinking: persistentOverride(this.#model, persistentThinking),
 +		};
 +		this.#lastStop = undefined;
@@ -4284,6 +4382,7 @@ index 0000000..1dbd168
 +	}
 +
 +	#clearRun(): void {
++		this.#teamRound = false;
 +		this.#temporaryAdmitted = false;
 +		clearTimeout(this.#timer);
 +		this.#run = undefined;
@@ -4294,6 +4393,7 @@ index 0000000..1dbd168
 +	}
 +
 +	settled(): void {
++		this.#teamRound = false;
 +		if (!this.#run && !this.#temporaryAdmitted) return;
 +		const observed = this.#run?.transport ? this.#progress.sentMode : this.#lastStop;
 +		this.#clearRun();
@@ -4305,8 +4405,8 @@ index 0000000..1dbd168
 +		}
 +		const restore = this.#selection.restoreMode;
 +		if (restore) {
-+			const { ultraWorker, ultraThinking } = this.#selection;
-+			this.#selection = { mode: restore, ultraWorker, ultraThinking };
++			const { ultraWorker, ultraThinking, acpRoleModel } = this.#selection;
++			this.#selection = { mode: restore, ultraWorker, ultraThinking, acpRoleModel };
 +			this.#stopped = undefined;
 +			this.#announce();
 +			this.#publish();
@@ -4321,7 +4421,7 @@ index 0000000..1dbd168
 +	}
 +}
 diff --git a/packages/coding-agent/src/task/agents.ts b/packages/coding-agent/src/task/agents.ts
-index af33178..9e7abbb 100644
+index af33178..ebc04ba 100644
 --- a/packages/coding-agent/src/task/agents.ts
 +++ b/packages/coding-agent/src/task/agents.ts
 @@ -7,6 +7,7 @@ import { Effort } from "@oh-my-pi/pi-ai";
@@ -4332,16 +4432,70 @@ index af33178..9e7abbb 100644
  import agentFrontmatterTemplate from "../prompts/agents/frontmatter.md" with { type: "text" };
  import reviewerMd from "../prompts/agents/reviewer.md" with { type: "text" };
  import scoutMd from "../prompts/agents/scout.md" with { type: "text" };
-@@ -42,6 +43,7 @@ function buildAgentContent(def: EmbeddedAgentDef): string {
+@@ -42,6 +43,15 @@ function buildAgentContent(def: EmbeddedAgentDef): string {
  }
  
  const EMBEDDED_AGENT_DEFS: EmbeddedAgentDef[] = [
++	{
++		fileName: "pomp.md",
++		frontmatter: {
++			name: "pomp",
++			description: "Help with software development, questions, and delegated work in this workspace.",
++		},
++		template: taskMd,
++	},
 +	{ fileName: "developer.md", template: developerMd },
  	{ fileName: "scout.md", template: scoutMd },
  	{ fileName: "reviewer.md", template: reviewerMd },
  	{ fileName: "security-reviewer.md", template: securityReviewerMd },
+diff --git a/packages/coding-agent/src/task/discovery.ts b/packages/coding-agent/src/task/discovery.ts
+index 444e1b0..cc97a3b 100644
+--- a/packages/coding-agent/src/task/discovery.ts
++++ b/packages/coding-agent/src/task/discovery.ts
+@@ -20,7 +20,7 @@
+ import * as fs from "node:fs/promises";
+ import * as os from "node:os";
+ import * as path from "node:path";
+-import { getAgentDir, getTaskAgentsCachePath, logger } from "@oh-my-pi/pi-utils";
++import { getAgentDir, getTaskAgentsCachePath, isEnoent, logger } from "@oh-my-pi/pi-utils";
+ import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
+ import { isProviderEnabled } from "../capability";
+ import type { EffectiveExtensionRoots } from "../capability/types";
+@@ -158,7 +158,7 @@ export async function discoverAgents(
+ 
+ 	// Start each lane independently; concatenate their results in precedence order
+ 	// regardless of which provider or directory finishes first.
+-	const [native, packages, marketplace] = await Promise.all([
++	const [native, packages, marketplace, disabled] = await Promise.all([
+ 		Promise.all(nativeDirs.map(load)),
+ 		sources & PluginAgentSources.OmpPackages
+ 			? listOmpExtensionRoots({ cwd: resolvedCwd, home, repoRoot: null, extensionRoots }).then(roots =>
+@@ -184,6 +184,14 @@ export async function discoverAgents(
+ 					),
+ 				)
+ 			: [],
++		// POMP's roster lives under the user home even when the engine has a separate config directory.
++		// Recheck on each discovery (including task/eval preflight), not when caching the unpackable catalog.
++		process.env.POMP_HOST === "1"
++			? fs.readdir(path.join(home, ".omp", "agent", "agents", ".disabled")).catch(error => {
++					if (isEnoent(error)) return undefined;
++					throw error;
++				})
++			: undefined,
+ 	]);
+ 	void cache.save();
+ 
+@@ -199,7 +207,7 @@ export async function discoverAgents(
+ 	}
+ 
+ 	const bundledAgents = loadBundledAgents().filter(agent => {
+-		if (seen.has(agent.name)) return false;
++		if (seen.has(agent.name) || disabled?.includes(`${agent.name}.off`)) return false;
+ 		seen.add(agent.name);
+ 		return true;
+ 	});
 diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
-index 7ae6708..2871f53 100644
+index af83db9..ac99af3 100644
 --- a/packages/coding-agent/src/task/executor.ts
 +++ b/packages/coding-agent/src/task/executor.ts
 @@ -9,8 +9,10 @@
@@ -4355,14 +4509,29 @@ index 7ae6708..2871f53 100644
  import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
  import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
  import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
-@@ -107,6 +109,7 @@ import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/
+@@ -85,7 +87,7 @@ import {
+ 	releaseLaunchAfter,
+ } from "../registry/agent-lifecycle";
+ import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+-import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
++import { ensurePersistedRoster, EXTENSION_AGENT_ENTRY, isCurrentSessionRosterRef } from "../registry/persisted-agents";
+ import {
+ 	type CreateAgentSessionOptions,
+ 	type CreateAgentSessionResult,
+@@ -107,11 +109,12 @@ import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/
  import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
  import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
  import type { CompletionJournal } from "../session/model-usage-journal";
-+import { assertUltraThinking } from "../session/pomp-modes";
++import { assertUltraThinking, pompAcpHost } from "../session/pomp-modes";
  import { canArmPrewalkHandoff } from "../session/prewalk";
  import { hasConversationalHistory, SessionManager } from "../session/session-manager";
  import { EMPTY_SKILL_VISIBILITY, type SkillVisibilitySnapshot } from "../session/session-tools";
+ import { remapMovePath } from "../session/move-control";
+-import type { SessionStorage } from "../session/session-storage";
++import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+ import { truncateTail } from "../tools/streaming-output";
+ import {
+ 	AUTO_THINKING,
 @@ -120,13 +123,14 @@ import {
  	effortCeilingFor,
  	prewalkWouldBeNoop,
@@ -4390,7 +4559,148 @@ index 7ae6708..2871f53 100644
  	thinkingLevel?: ConfiguredThinkingLevel;
  	/** Caller-requested coarse effort (`lo`/`med`/`hi`); maps onto the resolved model's supported thinking range and wins over {@link thinkingLevel}. */
  	effort?: TaskEffort;
-@@ -4985,6 +4993,38 @@ function explicitSubagentToolNames(spec: SubagentSessionSpec): ReadonlySet<strin
+@@ -3521,6 +3529,8 @@ async function driveSessionToResult(
+ 
+ interface FinalizeRunArgs {
+ 	monitor: SubagentRunMonitor;
++	/** A complete off-process report, not a local assistant stream or yield. */
++	externalReport?: string;
+ 	/**
+ 	 * Finalize as if the run never yielded when background job results superseded its last yield and it
+ 	 * submitted no fresh one ({@link SubagentRunMonitor.yieldInvalidatedByAsync}). An IRC wake turn sets it:
+@@ -3591,7 +3601,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
+ 	// output); a message-result run is exactly its final report turn, never
+ 	// the narration of earlier turns.
+ 	const structured = usesYield(args.outputSchema);
+-	let rawOutput = structured ? monitor.rawOutput() : (monitor.lastReportTurnText() ?? "");
++	let rawOutput = args.externalReport ?? (structured ? monitor.rawOutput() : (monitor.lastReportTurnText() ?? ""));
+ 	const yieldItems = args.discardSupersededYield && monitor.yieldInvalidatedByAsync() ? [] : recordedYields(progress);
+ 	// Breadcrumb the synchronous yield-payload shaping (O(rawOutput)) so a block
+ 	// here is attributed to this subagent rather than logged as "unknown".
+@@ -4082,6 +4092,122 @@ function emitSubagentStarted(
+ 	};
+ }
+ 
++type PompAcpRun = Pick<ExecutorOptions,
++	"cwd" | "id" | "agent" | "index" | "task" | "assignment" | "modelRoute" | "signal" | "onProgress" |
++	"eventBus" | "subagentEventBus" | "detached" | "parentSessionKey" | "sessionStorage" |
++	"outputSchema" | "outputSchemaMode" | "outputSchemaSource"
++> & {
++	sessionId: string;
++	model: string;
++	thinking?: ResolvedThinkingLevel;
++	parentAgentId: string;
++	parentToolCallId: string;
++	parentSessionFile: string | null;
++	artifactsDir: string;
++	maxRuntimeMs: number;
++};
++
++/**
++ * TaskTool already owns the job, semaphore, approval and result delivery. Represent its
++ * external worker like an extension-run agent, without registering a second job or
++ * constructing a local model session. Its transcript is readable but never revivable.
++ */
++export async function runPompAcpWorker(options: PompAcpRun): Promise<SingleResult> {
++	const { agent, id, task, sessionId, model, thinking, parentToolCallId, signal } = options;
++	const host = pompAcpHost(options.subagentEventBus);
++	if (!host) throw new Error("Antigravity worker unavailable in this session.");
++	signal?.throwIfAborted();
++	const startTime = Date.now();
++	const registry = AgentRegistry.global();
++	const reservation = registry.reserveLaunch(id);
++	if (!reservation) throw new AgentIdOwnedError(id);
++	const sessionFile = options.parentSessionFile ? path.join(options.artifactsDir, `${id}.jsonl`) : undefined;
++	let transcript: SessionManager | undefined;
++	try {
++		if (!(await freeAgentIdForSpawn(registry, id))) throw new AgentIdOwnedError(id);
++		if (sessionFile) {
++			transcript = await SessionManager.open(sessionFile, undefined, options.sessionStorage, {
++				initialCwd: options.cwd, parentSession: options.parentSessionFile ?? undefined,
++				forkTrigger: "task", suppressBreadcrumb: true,
++			});
++			transcript.appendCustomEntry(EXTENSION_AGENT_ENTRY, { agent: agent.name });
++			transcript.appendMessage({ role: "user", content: task, timestamp: Date.now() });
++			await transcript.ensureOnDisk();
++		}
++		signal?.throwIfAborted();
++		const ref = registry.registerIfAvailable({
++			id, displayName: agent.name, kind: "sub", parentId: options.parentAgentId,
++			parentSessionKey: options.parentSessionKey, session: null, sessionFile,
++			sessionStorage: customSessionStorage(options.sessionStorage), status: "running", runsElsewhere: true,
++			history: { agent: agent.name, resolvedModel: model, rootSessionId: sessionId },
++		}, null);
++		if (!ref) throw new AgentIdOwnedError(id);
++		const run = { ...options, sessionFile, modelOverride: model };
++		const monitor = createSubagentRunMonitor({
++			...run, softRequestBudget: 0, softRequestBudgetNotice: false, completionProbe: false,
++		});
++		let lifecycle: StartedSubagentLifecycle | undefined;
++		let detach: (() => void) | undefined;
++		const unsubscribe = registry.onChange(event => {
++			if (event.ref === ref && (event.type === "removed" || event.ref.status === "aborted"))
++				monitor.requestAbort("signal");
++		});
++		try {
++			detach = IrcBus.global().attachReceiver(id, message => {
++				if (!message.broadcast) throw new Error(`Antigravity worker "${id}" does not accept follow-up messages.`);
++			});
++			if (signal?.aborted || ref.status === "aborted") monitor.requestAbort("signal");
++			monitor.abortSignal.throwIfAborted();
++			monitor.progress.resolvedModel = model;
++			monitor.progress.resolvedModelIdentity = model;
++			monitor.progress.resolvedThinkingLevel = thinking;
++			lifecycle = emitSubagentStarted(options, agent, { id, index: options.index, detached: options.detached, sessionFile });
++			monitor.scheduleProgress(true);
++			let report = "";
++			let failure: string | undefined;
++			try {
++				report = await host.runAcpWorker({
++					sessionId, workerId: id, agent: agent.name, model, task, thinking,
++				}, parentToolCallId, monitor.abortSignal);
++				if (!report.trim()) failure = "Antigravity returned an empty report.";
++			} catch (error) {
++				failure = error instanceof Error ? error.message : String(error);
++			}
++			monitor.finish();
++			const aborted = monitor.abortSignal.aborted;
++			const abortReason = aborted ? monitor.resolveAbortReasonText() : undefined;
++			if (!aborted && !failure) registry.markResultAccepted(id, ref);
++			transcript?.appendMessage({
++				role: "custom", customType: "pomp:acp-result", display: true, attribution: "agent",
++				content: abortReason ?? failure ?? report, timestamp: Date.now(),
++			});
++			const result = await finalizeRunResult({
++				...run, monitor, startTime, externalReport: report,
++				done: {
++					exitCode: aborted || failure !== undefined ? 1 : 0, error: abortReason ?? failure,
++					aborted, abortReason, durationMs: Date.now() - startTime,
++				},
++			});
++			lifecycle.markSettled();
++			if (result.outputPath) registry.setHistory(id, { outputPath: result.outputPath }, sessionFile);
++			return result;
++		} finally {
++			monitor.finish();
++			unsubscribe();
++			const aborted = monitor.abortSignal.aborted || signal?.aborted;
++			lifecycle?.emitFallbackSettled(aborted ? "aborted" : "failed");
++			if (ref.status !== "aborted") registry.setStatus(id, aborted ? "aborted" : "parked", ref);
++			detach?.();
++		}
++	} finally {
++		try {
++			await transcript?.close();
++		} finally {
++			registry.releaseLaunch(id, reservation);
++		}
++	}
++}
++
+ /** Options for {@link observeSubagentRun}. */
+ export interface ObserveSubagentRunOptions {
+ 	/** Registry id of the observed agent. */
+@@ -4987,6 +5113,38 @@ function explicitSubagentToolNames(spec: SubagentSessionSpec): ReadonlySet<strin
  	return new Set((spec.options.customTools ?? []).map(tool => tool.name));
  }
  
@@ -4429,7 +4739,7 @@ index 7ae6708..2871f53 100644
  function buildSubagentSessionOptions(
  	spec: SubagentSessionSpec,
  	settings: Settings,
-@@ -5233,6 +5273,7 @@ export async function replayRevivedAgentStart(session: AgentSession): Promise<vo
+@@ -5236,6 +5394,7 @@ export async function replayRevivedAgentStart(session: AgentSession): Promise<vo
  
  /** Inputs of a spawn's {@link createDispatchModelGuard}; each field is plain data or process-wide state. */
  interface DispatchModelGuardInputs {
@@ -4437,7 +4747,7 @@ index 7ae6708..2871f53 100644
  	/** `models.offline`: the provider every dispatch must use; `null` when no parent provider resolved. */
  	allowedProvider: string | null | undefined;
  	perCallModelGrants: PerCallModelGrants | undefined;
-@@ -5246,8 +5287,10 @@ interface DispatchModelGuardInputs {
+@@ -5249,8 +5408,10 @@ interface DispatchModelGuardInputs {
   * would keep the run's scope — its monitor and the session it disposes on park — reachable.
   */
  function createDispatchModelGuard(inputs: DispatchModelGuardInputs): (model: Model) => void {
@@ -4449,7 +4759,7 @@ index 7ae6708..2871f53 100644
  		if (allowedProvider !== undefined && model.provider !== allowedProvider) {
  			throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
  		}
-@@ -5589,11 +5632,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -5592,11 +5753,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  	) {
  		toolNames = [...toolNames, "wait"];
  	}
@@ -4466,7 +4776,7 @@ index 7ae6708..2871f53 100644
  
  	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
  	const sessionFile = subtaskSessionFile ?? null;
-@@ -5754,9 +5801,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -5757,9 +5922,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  					modelRegistry,
  					settings,
  					id,
@@ -4480,7 +4790,7 @@ index 7ae6708..2871f53 100644
  			if (cfgOffline.get(settings) && !model) {
  				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
  			}
-@@ -5835,8 +5885,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -5838,8 +6006,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  			// exactly as an `effort` hint does.
  			// `task.maxEffortByModel` lowers the ceiling per model, so the session keeps
  			// the resolver and re-derives it for whichever model a fallback lands on.
@@ -4493,7 +4803,7 @@ index 7ae6708..2871f53 100644
  			const modelEffortCeiling = effortCeilingFor(spawnEffortCeiling, model);
  			if (model) assertModelFitsTaskEffortCeiling(model, spawnEffortCeiling);
  			// A per-call `model`'s explicit `:level` comes from the same caller as
-@@ -5844,16 +5897,26 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -5847,16 +6018,26 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  			// names no level and leaves the hint in charge.
  			const perCallLevel =
  				options.callerSelectedModel && explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING;
@@ -4529,7 +4839,7 @@ index 7ae6708..2871f53 100644
  				progress.resolvedModelIdentity = formatModelStringWithRouting(model);
  				progress.resolvedThinkingLevel = displayLevel;
  				progress.resolvedModel =
-@@ -5861,11 +5924,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -5864,11 +6045,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  						? formatModelSelectorValue(progress.resolvedModelIdentity, displayLevel)
  						: progress.resolvedModelIdentity;
  			}
@@ -4545,7 +4855,7 @@ index 7ae6708..2871f53 100644
  			resolvedAt = performance.now();
  			const effectiveCwd = worktree ?? cwd;
  			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Before the transcript opens (opening
-@@ -6047,15 +6110,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -6050,15 +6231,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  					modelPatternDefaultFallbackChain:
  						model || modelOverride === undefined ? undefined : inheritedRetryFallbackChain,
  					thinkingLevel: effectiveThinkingLevel,
@@ -4564,7 +4874,7 @@ index 7ae6708..2871f53 100644
  								disableServerSideFallback: true,
  							}
  						: {}),
-@@ -6107,7 +6171,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -6110,7 +6292,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  					mcpManager,
  					mcpServers,
  					// MCP proxies are minted per build as `mcpTools` in buildSubagentSessionOptions.
@@ -4575,7 +4885,7 @@ index 7ae6708..2871f53 100644
  					localProtocolOptions: options.localProtocolOptions,
  					telemetry: subagentTelemetry,
  				},
-@@ -6169,6 +6235,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -6173,6 +6357,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  					}),
  				);
  				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
@@ -4585,28 +4895,263 @@ index 7ae6708..2871f53 100644
  				// Stash the sibling family candidate once the child session exists,
  				// independent of its initial model, so a later model change (retry
  				// fallback, model switch) still finds it. Consumption is gated per
+diff --git a/packages/coding-agent/src/task/index.ts b/packages/coding-agent/src/task/index.ts
+index 2796fea..629ab4e 100644
+--- a/packages/coding-agent/src/task/index.ts
++++ b/packages/coding-agent/src/task/index.ts
+@@ -60,6 +60,7 @@ import {
+ 	invalidModelSelectorReason,
+ 	normalizeModelSelector,
+ 	renderSubagentUserPrompt,
++	type EffectiveSubagentPolicy,
+ 	resolveEffectiveSubagentPolicy,
+ 	runStructuredSubagent,
+ 	StructuredSubagentError,
+@@ -518,6 +519,7 @@ function planSpawns(
+  */
+ interface SyncSpawnRef {
+ 	item: TaskItem;
++	pompAcp?: EffectiveSubagentPolicy["pompAcp"];
+ 	index: number;
+ 	run?: SpawnRun;
+ 	preAllocatedId?: string;
+@@ -1027,6 +1029,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 	#launch(spawn: {
+ 		toolCallId: string;
+ 		params: TaskParams;
++		pompAcp?: EffectiveSubagentPolicy["pompAcp"];
+ 		index: number;
+ 		agentId?: string;
+ 		detached: boolean;
+@@ -1049,6 +1052,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 					spawn.detached ? run.onArtifactsRetained : undefined,
+ 					run.tools,
+ 					onWakeJob,
++					spawn.pompAcp,
+ 				),
+ 			{ agentId, detached: spawn.detached },
+ 			agentId ? () => this.#retireDiscarded(agentId) : undefined,
+@@ -1089,7 +1093,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
+ 		let blocking: boolean;
+ 		try {
+-			blocking = (await this.#resolveSpawnPreflight(spawn)).effectiveAgent.blocking === true;
++			const policy = await this.#resolveSpawnPreflight(spawn);
++			// An external CLI job must not start while the parent call is still streaming.
++			if (policy.pompAcp) return undefined;
++			blocking = policy.effectiveAgent.blocking === true;
+ 		} catch {
+ 			return undefined;
+ 		}
+@@ -1276,7 +1283,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 			const result = await this.#executeSyncFanout(
+ 				toolCallId,
+ 				params,
+-				spawnItems.map((item, index) => ({ item, index, run: adopted.get(index) })),
++				spawnItems.map((item, index) => ({ item, index, run: adopted.get(index), pompAcp: policies[index]!.pompAcp })),
+ 				defaultAgent,
+ 				signal,
+ 				onUpdate,
+@@ -1393,6 +1400,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 					toolCallId,
+ 					spawnParams: spawnParamsFor(params, spawn.item, defaultAgent),
+ 					agentId: spawn.agentId,
++					pompAcp: policies[spawn.index]!.pompAcp,
+ 					run: spawn.run,
+ 					progress: spawn.progress,
+ 					ircEnabled,
+@@ -1514,6 +1522,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 				index: spawn.index,
+ 				preAllocatedId: spawn.agentId,
+ 				run: spawn.run,
++				pompAcp: policies[spawn.index]!.pompAcp,
+ 			})),
+ 			onItemProgress: onUpdate
+ 				? (index, progress) => {
+@@ -1601,6 +1610,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 	 */
+ 	#registerSpawnJob(options: {
+ 		manager: AsyncJobManagerApi;
++		pompAcp?: EffectiveSubagentPolicy["pompAcp"];
+ 		toolCallId: string;
+ 		spawnParams: TaskParams;
+ 		agentId: string;
+@@ -1637,7 +1647,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 				aborted,
+ 				isolated,
+ 				ircEnabled,
+-				resumable: !isolated && transcriptAvailable && (Boolean(ref?.session) || isResumable(ref)),
++				resumable: !options.pompAcp && !isolated && transcriptAvailable && (Boolean(ref?.session) || isResumable(ref)),
+ 				transcriptAvailable,
+ 			})}`;
+ 		};
+@@ -1691,6 +1701,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 					toolCallId,
+ 					params: spawnParams,
+ 					index: progress.index,
++					pompAcp: options.pompAcp,
+ 					agentId,
+ 					detached: true,
+ 				}));
+@@ -1852,6 +1863,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 					params: spawnParamsFor(params, spawn.item, defaultAgent),
+ 					index: spawn.index,
+ 					agentId: spawn.preAllocatedId,
++					pompAcp: spawn.pompAcp,
+ 					detached: false,
+ 				});
+ 			run.attach({ signal, onUpdate });
+@@ -1930,6 +1942,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 						params: spawnParamsFor(params, spawn.item, defaultAgent),
+ 						index: spawn.index,
+ 						agentId: spawn.preAllocatedId,
++						pompAcp: spawn.pompAcp,
+ 						detached: false,
+ 					});
+ 				run.attach({
+@@ -1985,6 +1998,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
+ 		tools?: TextTap,
+ 		onWakeJob?: (update: WakeJobUpdate) => void,
++		pompAcp?: EffectiveSubagentPolicy["pompAcp"],
+ 	): Promise<AgentToolResult<TaskToolDetails>> {
+ 		const startTime = Date.now();
+ 		const assignment = spawnAssignment(params);
+@@ -2041,7 +2055,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 						},
+ 					});
+ 				},
+-			});
++			}, pompAcp);
+ 			return this.#buildResultPayload(
+ 				execution.result,
+ 				execution.policy.discovery.projectAgentsDir,
+diff --git a/packages/coding-agent/src/task/result-summary.ts b/packages/coding-agent/src/task/result-summary.ts
+index 613174a..931b06a 100644
+--- a/packages/coding-agent/src/task/result-summary.ts
++++ b/packages/coding-agent/src/task/result-summary.ts
+@@ -70,7 +70,8 @@ export function formatTaskResultSummary(
+ 	// A stopped agent stays messageable; tell the parent so it can resume via
+ 	// irc instead of redoing the work. Isolated runs are parked without a
+ 	// reviver (their worktree is gone), so they must not read as resumable.
+-	const resumable = result.aborted && !result.isolated && isResumable(AgentRegistry.global().get(result.id));
++	const resumable = result.aborted && !result.isolated && !result.resolvedModel?.startsWith("antigravity-acp/") &&
++		isResumable(AgentRegistry.global().get(result.id));
+ 	const render = (truncated: boolean): string =>
+ 		prompt.render(taskSummaryTemplate, {
+ 			agentName: result.agent,
 diff --git a/packages/coding-agent/src/task/structured-subagent.ts b/packages/coding-agent/src/task/structured-subagent.ts
-index 5c519c0..8f77118 100644
+index 5c519c0..3b9a024 100644
 --- a/packages/coding-agent/src/task/structured-subagent.ts
 +++ b/packages/coding-agent/src/task/structured-subagent.ts
-@@ -37,6 +37,7 @@ import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.m
+@@ -37,6 +37,13 @@ import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.m
  import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-hint.md" with { type: "text" };
  import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
  import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
-+import { pompUltraWorker } from "../session/pomp-modes";
++import {
++	hasAntigravitySelector,
++	isPompAcpModel,
++	pompAcpHost,
++	pompUltraWorker,
++	unrestrictedAcpRole,
++} from "../session/pomp-modes";
  import { journalCompletion } from "../session/model-usage-journal";
  import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
  import type { ToolSession } from "../tools";
-@@ -212,6 +213,8 @@ export interface EffectiveSubagentPolicy {
+@@ -48,6 +55,7 @@ import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
+ import { renderStepPrompts } from "./steps";
+ import {
+ 	type ExecutorOptions,
++	runPompAcpWorker,
+ 	runSubprocess,
+ 	type SubagentToolResult,
+ 	usesYield,
+@@ -212,6 +220,10 @@ export interface EffectiveSubagentPolicy {
  	modelRole?: string;
  	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
  	modelRoute?: string;
 +	pompWorkerModel?: string;
 +	pompWorkerThinking?: ExecutorOptions["pompWorkerThinking"];
++	/** Pinned across the task queue; never accepted from the tool payload. */
++	pompAcp?: { model: string; sessionId: string; thinking?: ExecutorOptions["pompWorkerThinking"] };
  	/** The agent's tagged tier, else its exact-name `task.agentServiceTierOverrides` entry; applied after model resolution. */
  	serviceTierOverride?: ServiceTierInheritSettingValue;
  	/** Exact-name entry normalized to both child compaction threshold fields. */
-@@ -779,6 +782,8 @@ function buildExecutorOptions(
+@@ -565,6 +577,39 @@ export async function resolveEffectiveSubagentPolicy(
+ 		: undefined;
+ 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(request.session.settings));
+ 	const oauthAccountPools = Object.hasOwn(agentAccountPools, agentName) ? agentAccountPools[agentName] : undefined;
++	// A role is an ACP grant only when discovery itself supplied one literal selector.
++	// Neither model tags, settings aliases, extension rewrites nor tool arguments can grant it.
++	const ultra = request.invocationKind === "task" && !request.session.taskDepth
++		? pompUltraWorker(request.session.subagentEventBus) : undefined;
++	const worker = ultra?.ultraWorker;
++	const direct = worker?.startsWith("model:") ? worker.slice(6) : undefined;
++	const roleAcp = hasAntigravitySelector(agent.model);
++	const directAcp = hasAntigravitySelector(direct);
++	let pompAcp: EffectiveSubagentPolicy["pompAcp"];
++	if (hasAntigravitySelector(request.perCallModel) || hasAntigravitySelector(request.model) ||
++		hasAntigravitySelector(agentModelOverrides[agentName]))
++		throw new StructuredSubagentError("preflight", "Choose Antigravity ACP in the role or Ultra settings, not a model override.");
++	if (worker && request.perCallModel !== undefined)
++		throw new StructuredSubagentError("preflight", "Omit the per-call model; the user selected an Ultra worker.");
++	if (roleAcp || directAcp || ultra?.acpRoleModel) {
++		const sessionId = owningSessionId(request.session);
++		if (!sessionId || request.invocationKind !== "task" || request.session.taskDepth || planMode ||
++			request.session.restrictToolNames || !pompAcpHost(request.session.subagentEventBus))
++			throw new StructuredSubagentError("preflight", "Antigravity ACP requires a local POMP task outside plan mode.");
++		if (!discovery.agents.includes(agent) || !unrestrictedAcpRole(agent) || request.isolation?.requested ||
++			request.customTools?.length || request.workPoolYieldItems)
++			throw new StructuredSubagentError("preflight", "Antigravity ACP requires an unrestricted, non-isolated role without extra tools.");
++		const roleModel = roleAcp && agent.model?.length === 1 ? agent.model[0] : undefined;
++		if (roleAcp && (!roleModel || !isPompAcpModel(roleModel) || roleModel.length > 200))
++			throw new StructuredSubagentError("preflight", `Select one Antigravity ACP model for "${agentName}".`);
++		if (worker?.startsWith("agent:") && (worker.slice(6) !== agentName || ultra?.acpRoleModel !== roleModel))
++			throw new StructuredSubagentError("preflight", "The selected Ultra agent or its model changed. Select it again.");
++		const model = direct ?? roleModel;
++		if (!model || !isPompAcpModel(model) || request.model !== undefined || request.perCallModel !== undefined ||
++			(roleAcp && Object.hasOwn(agentModelOverrides, agentName)))
++			throw new StructuredSubagentError("preflight", "An Antigravity role cannot use a model override or fallback.");
++		pompAcp = { model, sessionId, thinking: ultra?.ultraThinking };
++	}
+ 	const perCallSelector: unknown = request.perCallModel;
+ 	const parentActiveModel = request.session.getActiveModel?.();
+ 	const userTaggedEffort =
+@@ -599,9 +644,13 @@ export async function resolveEffectiveSubagentPolicy(
+ 	// from different sources: the expansion below discards the alias, and the
+ 	// child's inherited retry-fallback chain is keyed off the role. A per-call
+ 	// model is already one exact selector and stays literal, never a role alias.
+-	const { patterns: modelOverride, role: modelRole } = perCallModelGrants
+-		? { patterns: [(perCallSelector as string).trim()], role: undefined }
+-		: resolveAgentModelSelection(modelResolution);
++	const { patterns: modelOverride, role: modelRole } = roleAcp
++		? { patterns: agent.model!.slice(), role: undefined }
++		: perCallModelGrants
++			? { patterns: [(perCallSelector as string).trim()], role: undefined }
++			: resolveAgentModelSelection(modelResolution);
++	if (!roleAcp && hasAntigravitySelector(modelOverride))
++		throw new StructuredSubagentError("preflight", "Antigravity ACP cannot be resolved through a model alias or fallback.");
+ 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
+ 	const isIsolated = request.isolation?.requested === true;
+ 	if (isIsolated && !isolationEnabled) {
+@@ -617,6 +666,7 @@ export async function resolveEffectiveSubagentPolicy(
+ 		effectiveAgent,
+ 		modelOverride,
+ 		modelRole,
++		pompAcp,
+ 		serviceTierOverride,
+ 		compactionThresholdOverride,
+ 		cacheRetentionOverride,
+@@ -674,6 +724,8 @@ async function applySpawnHook(
+ 	}
+ 	if (spawnResult?.model === undefined) return policy;
+ 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
++	if (policy.pompAcp || hasAntigravitySelector(replacement))
++		throw new StructuredSubagentError("preflight", "Extensions cannot reroute an Antigravity worker.");
+ 	if (replacement.length === 0) return policy;
+ 	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
+ }
+@@ -779,6 +831,8 @@ function buildExecutorOptions(
  		modelOverride: policy.modelOverride,
  		modelRole: policy.modelRole,
  		modelRoute: policy.modelRoute,
@@ -4615,32 +5160,82 @@ index 5c519c0..8f77118 100644
  		serviceTierOverride: policy.serviceTierOverride,
  		compactionThresholdOverride: policy.compactionThresholdOverride,
  		cacheRetentionOverride: policy.cacheRetentionOverride,
-@@ -1016,6 +1021,23 @@ function describeSalvagedWork(result: SingleResult): string {
+@@ -1014,8 +1068,30 @@ function describeSalvagedWork(result: SingleResult): string {
+  * Execute a validated subagent. Preflight errors occur before any artifact
+  * lease or child dispatch; callers keep responsibility for their result text.
   */
- export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
- 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
+-export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
+-	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
++export async function runStructuredSubagent(
++	request: StructuredSubagentRequest,
++	expectedAcp?: EffectiveSubagentPolicy["pompAcp"],
++): Promise<StructuredSubagentResult> {
++	const preflight = await resolveEffectiveSubagentPolicy(request);
++	if (preflight.pompAcp?.model !== expectedAcp?.model || preflight.pompAcp?.sessionId !== expectedAcp?.sessionId ||
++		preflight.pompAcp?.thinking !== expectedAcp?.thinking)
++		throw new StructuredSubagentError("preflight", "The Antigravity worker changed after task approval. Start a new task.");
++	const policy = await applySpawnHook(request, preflight);
 +	// The extension enforces the requested role. Apply an explicit user model only
 +	// after all approval and spawn hooks, never from model-supplied tool arguments.
 +	const ultra = request.invocationKind === "task" && !request.session.taskDepth
 +		? pompUltraWorker(request.session.subagentEventBus) : undefined;
 +	if (ultra) policy.pompWorkerThinking = ultra.ultraThinking;
 +	const worker = ultra?.ultraWorker;
-+	if (worker) {
-+		if (request.perCallModel !== undefined)
-+			throw new StructuredSubagentError("preflight", "Omit the per-call model; the user selected an Ultra worker.");
-+		if (worker.startsWith("model:")) {
-+			const value = worker.slice(6);
-+			policy.pompWorkerModel = value;
-+			policy.modelOverride = [value];
-+			policy.modelRole = undefined;
-+			policy.modelRoute = `Ultra: ${value}`;
-+		}
++	if (worker?.startsWith("model:")) {
++		const value = worker.slice(6);
++		if (hasAntigravitySelector(value) && value !== policy.pompAcp?.model)
++			throw new StructuredSubagentError("preflight", "The Ultra worker changed during task approval.");
++		policy.pompWorkerModel = value;
++		policy.modelOverride = [value];
++		policy.modelRole = undefined;
++		policy.modelRoute = `Ultra: ${value}`;
 +	}
  	const lease = await leaseArtifacts(request.session, request.invocationKind);
  	let changesApplied: boolean | null = null;
  	let mergeSummary = "";
+@@ -1037,6 +1113,40 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
+ 			...request.identity,
+ 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
+ 		});
++		if (policy.pompAcp) {
++			const { session, parentToolCallId } = request;
++			if (!parentToolCallId)
++				throw new StructuredSubagentError("preflight", "Antigravity workers require a native task call.");
++			const parentAgentId = session.getAgentId?.() ?? MAIN_AGENT_ID;
++			const releaseHold = request.detached === false
++				? (session.agentRegistry ?? AgentRegistry.global()).awaits.hold(parentAgentId, [id], { interruptible: false })
++				: undefined;
++			try {
++				// `assignment` already contains every step. Only the task's shared context and
++				// its assignment cross the bridge; the host supplies the verified role.
++				const context = request.context?.trim();
++				const assignment = request.assignment.trim();
++				let task = context ? `${context}\n\n${assignment}` : assignment;
++				if (policy.structured)
++					task += `\n\nReturn only JSON matching this output schema:\n${JSON.stringify(policy.schema.schema)}`;
++				settled = await runPompAcpWorker({
++					...policy.pompAcp, id, parentAgentId, parentToolCallId, assignment, task,
++					index: request.index ?? 0, agent: policy.agent, detached: request.detached,
++					modelRoute: policy.modelRoute, cwd: session.cwd, artifactsDir: lease.artifactsDir,
++					parentSessionFile: lease.sessionFile, sessionStorage: session.sessionManager?.getStorage?.(),
++					parentSessionKey: session.getAgentSession?.()?.instanceKey,
++					eventBus: session.eventBus, subagentEventBus: session.subagentEventBus,
++					signal: request.signal, onProgress: request.onProgress, maxRuntimeMs: request.maxRuntimeMs ?? 0,
++					outputSchema: policy.schema.schema, outputSchemaMode: policy.schema.mode, outputSchemaSource: policy.schema.source,
++				});
++				attachStructuredOutputMetadata(settled, policy.schema);
++				completedSuccessfully = !settled.aborted && !settled.error && settled.exitCode === 0;
++				hasValidStructuredOutput = settled.structuredOutput?.status === "valid";
++				return { result: settled, policy, mergeSummary, changesApplied, artifactsDir: lease.artifactsDir, temporaryArtifacts: lease.temporary };
++			} finally {
++				releaseHold?.();
++			}
++		}
+ 		await refreshSkillsForAutoload(request.session, policy.agent);
+ 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
+ 		baseOptions.onCleanupDeferred = completion => {
 diff --git a/packages/coding-agent/src/tools/approval.ts b/packages/coding-agent/src/tools/approval.ts
-index 7ac5d1a..fcf6d07 100644
+index f1bf8ac..58ccc0e 100644
 --- a/packages/coding-agent/src/tools/approval.ts
 +++ b/packages/coding-agent/src/tools/approval.ts
 @@ -40,6 +40,7 @@ import {
@@ -4651,7 +5246,7 @@ index 7ac5d1a..fcf6d07 100644
  import { cfgToolsApproval, cfgToolsApprovalMode, cfgToolsRestrictedFolders } from "./settings";
  import {
  	approvalFolderListing,
-@@ -963,8 +964,9 @@ export async function presentApproval(
+@@ -966,8 +967,9 @@ export async function presentApproval(
  	ui: Pick<ExtensionUIContext, "select" | "approve">,
  	prompt: ExtensionApprovalPrompt,
  	signal?: AbortSignal,
@@ -4662,7 +5257,7 @@ index 7ac5d1a..fcf6d07 100644
  	if (ui.approve) return acceptedApprovalAnswer(prompt, await ui.approve(prompt, dialogOptions)) ?? "deny";
  	return approvalAnswerForChoice(
  		prompt,
-@@ -1005,6 +1007,8 @@ export interface ApprovalRequestOptions {
+@@ -1008,6 +1010,8 @@ export interface ApprovalRequestOptions {
  	answerable: boolean;
  	/** The call's abort signal: aborting rejects the request, closes the dialog and turns later answers away. */
  	signal?: AbortSignal;
@@ -4671,7 +5266,7 @@ index 7ac5d1a..fcf6d07 100644
  	/** Redacts a resolution reason (an error message can quote a named secret) before it is reported. */
  	sanitizeText?: (text: string) => string;
  	/** Runs right before the host's dialog opens; not when an extension answered first. */
-@@ -1169,7 +1173,7 @@ export class ApprovalBroker {
+@@ -1172,7 +1176,7 @@ export class ApprovalBroker {
  			if (!ui) return finish({ answer: "deny", by: "local" });
  			options.onDialog?.();
  			// After an extension's answer or an abort the dialog closes and returns too; that settles nothing.
@@ -4680,7 +5275,7 @@ index 7ac5d1a..fcf6d07 100644
  		})().catch(error => finish(toError(error)));
  		const outcome = await promise;
  		if (signal?.aborted) throw new AbortError(signal);
-@@ -1222,13 +1226,16 @@ export async function requestApproval(
+@@ -1225,13 +1229,16 @@ export async function requestApproval(
  		sessionSubject?: string;
  		grants?: boolean;
  		sanitizeText?: (text: string) => string;
@@ -4699,7 +5294,7 @@ index 7ac5d1a..fcf6d07 100644
  		return { answer, by: "local" };
  	}
  	return broker.broker.request(ui, () => buildApprovalPrompt(tool, args, options), {
-@@ -1236,6 +1243,7 @@ export async function requestApproval(
+@@ -1239,6 +1246,7 @@ export async function requestApproval(
  		answerable: broker.answerable,
  		...(signal ? { signal } : {}),
  		...(sanitizeText ? { sanitizeText } : {}),
@@ -4708,7 +5303,7 @@ index 7ac5d1a..fcf6d07 100644
  }
  
 diff --git a/packages/coding-agent/src/tools/computer.ts b/packages/coding-agent/src/tools/computer.ts
-index 13c0775..88910d1 100644
+index c3b5811..1782d86 100644
 --- a/packages/coding-agent/src/tools/computer.ts
 +++ b/packages/coding-agent/src/tools/computer.ts
 @@ -11,6 +11,7 @@ import computerUsePrompt from "../prompts/system/computer-use.md" with { type: "
@@ -4719,7 +5314,7 @@ index 13c0775..88910d1 100644
  import { type ComputerCallStep, isReadOnlyComputerCall, renderComputerCall } from "./computer/call";
  import {
  	type ComputerScreenshot,
-@@ -217,7 +218,7 @@ export function createComputerPrelude(
+@@ -218,7 +219,7 @@ export function createComputerPrelude(
  		void controller.close();
  	});
  
@@ -4728,7 +5323,7 @@ index 13c0775..88910d1 100644
  		name: "computer",
  		// Read when the prompt is built, so a changed computer.takeover re-announces the prelude with the new text.
  		get documentation() {
-@@ -255,6 +256,8 @@ export function createComputerPrelude(
+@@ -256,6 +257,8 @@ export function createComputerPrelude(
  		},
  		status: describeComputerCall,
  	};
@@ -4762,10 +5357,10 @@ index 0000000..423cfdc
 +	return (options as Partial<MarkedOptions> | undefined)?.[origin];
 +}
 diff --git a/packages/coding-agent/src/tools/computer/supervisor.ts b/packages/coding-agent/src/tools/computer/supervisor.ts
-index 16f128c..7be4b61 100644
+index 19b1ab9..75ae89a 100644
 --- a/packages/coding-agent/src/tools/computer/supervisor.ts
 +++ b/packages/coding-agent/src/tools/computer/supervisor.ts
-@@ -8,13 +8,14 @@ import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
+@@ -8,13 +8,15 @@ import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
  import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
  import {
  	type ApprovalContextSource,
@@ -4774,40 +5369,55 @@ index 16f128c..7be4b61 100644
  	resolveApproval,
  	resolveApprovalFromContext,
  } from "../approval";
++import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
  import { listenWorkerErrors } from "../../subprocess/worker-client";
  import type { ToolSession } from "../index";
  import { ToolAbortError, ToolError, toWorkerErrorPayload } from "../tool-errors";
 +import { computerDialogOptions } from "./approval-origin";
  import {
  	COMPUTER_WORKER_ARG,
- 	type ComputerEscapeScope,
-@@ -43,9 +44,9 @@ const RESTART_MESSAGE = "computer worker restarted; captures and ax refs were re
-  * The user's `tools.approval["computer.control"]` policy. The approval mode never decides it: the default `yolo`
-  * would hand the user's foreground to every headless run, so without an explicit entry the user is asked.
-  */
--function controlPolicy(context: ApprovalContextSource): ApprovalPolicy {
-+function controlPolicy(context: ApprovalContextSource): ResolvedApproval {
+ 	type ComputerConsent,
+@@ -51,10 +53,9 @@ const confirmationTitles: Record<ComputerConsent, string> = {
+ };
+ 
+ /** An explicit deny vetoes the operation. No policy can stand in for the local user's answer. */
+-function consentPolicy(context: ApprovalContextSource, operation: ComputerConsent): ApprovalPolicy {
++function consentPolicy(context: ApprovalContextSource, operation: ComputerConsent): ResolvedApproval {
  	const { userPolicies } = resolveApprovalFromContext(context);
--	return resolveApproval({ name: "computer.control", approval: "exec" }, undefined, "always-ask", userPolicies).policy;
-+	return resolveApproval({ name: "computer.control", approval: "exec" }, undefined, "always-ask", userPolicies);
+-	return resolveApproval({ name: `computer.${operation}`, approval: "exec" }, undefined, "always-ask", userPolicies)
+-		.policy;
++	return resolveApproval({ name: `computer.${operation}`, approval: "exec" }, undefined, "always-ask", userPolicies);
  }
  
  /** Runs desktop scripts and owns their persistent worker session. */
-@@ -452,7 +453,7 @@ export class ComputerSupervisor implements ComputerController {
+@@ -474,14 +475,17 @@ export class ComputerSupervisor implements ComputerController {
  		controller: AbortController,
  	): Promise<ControlVerdict> {
- 		const context = pending.context ?? this.#session.getToolContext?.();
--		const policy = controlPolicy(context ?? { settings: this.#session.settings });
-+		const { policy, source } = controlPolicy(context ?? { settings: this.#session.settings });
+ 		const context = pending.context;
+-		const policy = consentPolicy(
++		const { policy, source } = consentPolicy(
+ 			{ ...context, settings: context?.settings ?? this.#session.settings },
+ 			message.operation,
+ 		);
++		// Only the local VS chat can broker a foreground prompt. All new consent types stay TUI-only.
++		const pompForeground =
++			message.operation === "control" && process.env.POMP_HOST === "1" && this.#session.getAgentId?.() === MAIN_AGENT_ID;
  		let verdict: ControlVerdict;
- 		if (policy === "allow") {
- 			verdict = "approved";
-@@ -477,7 +478,7 @@ export class ComputerSupervisor implements ComputerController {
- 						context.ui!.confirm(
- 							"Allow foreground computer control?",
- 							`${message.reason}\n\nFor this task only. Use the host interrupt to stop and revoke control. This does not authorize external side effects.`,
+ 		if (!Object.hasOwn(confirmationTitles, message.operation) || policy === "deny") {
+ 			verdict = "denied";
+-		} else if (this.#session.tuiTranscript !== true || !context?.ui || context.hasUI !== true) {
++		} else if ((!pompForeground && this.#session.tuiTranscript !== true) || !context?.ui || context.hasUI !== true) {
+ 			verdict = "no-ui";
+ 		} else if (message.timeoutMs <= 0) {
+ 			// The run has no time left to wait in; a prompt would close before anyone could answer it.
+@@ -502,7 +506,9 @@ export class ComputerSupervisor implements ComputerController {
+ 							message.operation === "control"
+ 								? `${message.reason}\n\nFor this task only. Use the host interrupt to stop and revoke control. This does not authorize external side effects.`
+ 								: `${message.reason}\n\nThis approval is for this operation only. No additional transfer, input, or external side effect is authorized.`,
 -							{ signal },
-+							source === "mode" ? computerDialogOptions("foreground", signal) : { signal },
++							message.operation === "control" && source === "mode"
++								? computerDialogOptions("foreground", signal)
++								: { signal },
  						),
  					)) === true;
  			} catch (error) {
@@ -4867,10 +5477,10 @@ index f6d2dbc..4125147 100644
  		authStorage.keys.setRuntime("openai-codex", "runtime-openai-codex");
  		const fetch = routes({ [`${CODEX_MODELS}*`]: codexRoster("runtime-codex-model") });
 diff --git a/packages/coding-agent/test/tools/computer.test.ts b/packages/coding-agent/test/tools/computer.test.ts
-index 7735e9d..14718fd 100644
+index 4ac745f..226ce59 100644
 --- a/packages/coding-agent/test/tools/computer.test.ts
 +++ b/packages/coding-agent/test/tools/computer.test.ts
-@@ -5,10 +5,23 @@ import * as path from "node:path";
+@@ -6,11 +6,24 @@ import * as path from "node:path";
  import { inspect } from "node:util";
  import { createContext, runInContext } from "node:vm";
  import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -4891,15 +5501,41 @@ index 7735e9d..14718fd 100644
  import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 +import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
  import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+ import * as actJudge from "@oh-my-pi/pi-coding-agent/tools/act/decide";
 +import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
  import { computerApproval, createComputerPrelude } from "@oh-my-pi/pi-coding-agent/tools/computer";
  import { isReadOnlyComputerCall, renderComputerCall } from "@oh-my-pi/pi-coding-agent/tools/computer/call";
  import {
-@@ -2152,6 +2165,87 @@ const acquire = (reason: string) => `return await desktop.control.acquire({ reas
+@@ -2377,6 +2390,112 @@ const acquire = (reason: string) => `return await desktop.control.acquire({ reas
  const controlState = async (host: ComputerSupervisor) =>
  	(await host.run("return await desktop.control.state()", 2_000, snapshot(true))).returnValue;
  
 +describe("POMP computer RPC provenance", () => {
++	it("reserves RPC foreground consent for the VS main conversation and never extends it to audio", async () => {
++		const prior = process.env.POMP_HOST;
++		process.env.POMP_HOST = "1";
++		try {
++			for (const id of ["Main", "worker"]) {
++				const native = new FakeNativeSession();
++				native.features.systemAudio = true;
++				const session = { ...toolSession(), tuiTranscript: false, getAgentId: () => id };
++				const host = supervisor(() => liveWorker(native), { session });
++				const deny = vi.fn(async () => false);
++				const ui = confirmationContext(deny);
++				expect((await host.run(acquire("Foreground"), 2000, snapshot(), undefined, ui)).returnValue).toEqual({
++					active: false, reason: id === "Main" ? "denied" : "no-ui",
++				});
++				const audio = 'return await desktop.systemAudio.record({purpose:"Audio",durationMs:10,maxBytes:48})';
++				await expect(host.run(audio, 2000, snapshot(), undefined, ui)).rejects.toThrow("no-ui");
++				expect(deny.mock.calls).toHaveLength(id === "Main" ? 1 : 0);
++				expect(native.acquireCount).toBe(0);
++			}
++		} finally {
++			if (prior === undefined) delete process.env.POMP_HOST;
++			else process.env.POMP_HOST = prior;
++		}
++	});
++
 +	it.each([
 +		{ label: "mode", policies: {}, expected: ["action", "foreground"] },
 +		{ label: "mode through the session broker", policies: {}, brokered: true, expected: ["action", "foreground"] },
@@ -4981,10 +5617,10 @@ index 7735e9d..14718fd 100644
 +});
 +
  describe("expanded computer APIs", () => {
- 	it.each([true, false])(
- 		"requires an actual live approval answer (%s), retaining only approved mode across helpers",
+ 	it("never substitutes an allow policy, provider refusal or remote dialog for local audio consent", async () => {
+ 		const native = new FakeNativeSession();
 diff --git a/sdk/go/omp-rpc/wire.go b/sdk/go/omp-rpc/wire.go
-index 2638f78..f35fe84 100644
+index 6f224ff..3d1c9dc 100644
 --- a/sdk/go/omp-rpc/wire.go
 +++ b/sdk/go/omp-rpc/wire.go
 @@ -2589,9 +2589,162 @@ func (v *UsageLimitState) decodeFrom(raw map[string]json.RawMessage) error {
@@ -5314,7 +5950,7 @@ index 2638f78..f35fe84 100644
  type SetFastModeCommand struct {
  	Enabled bool `json:"enabled"`
 diff --git a/sdk/python/omp-rpc/src/omp_rpc/_wire.py b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
-index 0a623cc..60eac1a 100644
+index 1f76027..5acce08 100644
 --- a/sdk/python/omp-rpc/src/omp_rpc/_wire.py
 +++ b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
 @@ -135,6 +135,26 @@ _SLOW_MODE_SCOPE_VALUES: Final[frozenset[str]] = frozenset({"session", "global"}
@@ -5587,7 +6223,7 @@ index 0a623cc..60eac1a 100644
      "parse_prompt_ack",
      "parse_prompt_error",
 diff --git a/sdk/rust/omp-rpc/src/wire.rs b/sdk/rust/omp-rpc/src/wire.rs
-index 274be64..ac0dba9 100644
+index 39d039c..e9f7e8c 100644
 --- a/sdk/rust/omp-rpc/src/wire.rs
 +++ b/sdk/rust/omp-rpc/src/wire.rs
 @@ -3210,12 +3210,181 @@ impl<'de> Deserialize<'de> for UsageLimitState {
@@ -5891,7 +6527,7 @@ index 274be64..ac0dba9 100644
  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
  pub struct SetFastModeParams {
  	pub enabled: bool,
-@@ -6844,6 +7067,36 @@ impl Command for GetStateCommand {
+@@ -6846,6 +7069,36 @@ impl Command for GetStateCommand {
  	}
  }
  

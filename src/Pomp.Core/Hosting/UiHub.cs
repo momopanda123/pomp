@@ -192,18 +192,28 @@ namespace Pomp.Hosting
             }
         }
 
-        /// <summary>Only the oldest live registration of the current turn is actionable. Never journal its body or native id.</summary>
-        public (string? Turn, string? ApprovalId, bool Dialog, string? Tool) PendingForRelay()
+        /// <summary>
+        /// Only the oldest live registration of the current turn is actionable. Never journal its body or native id. <c>DialogId</c> is the
+        /// oldest open dialog of the turn (a remote conversation can answer some, <see cref="HandleRelayDialog"/>).
+        /// </summary>
+        public (string? Turn, string? ApprovalId, bool Dialog, string? Tool, string? DialogId) PendingForRelay()
         {
             lock (_lock)
             {
                 var turn = _requestTurn?.Invoke();
                 if (turn == null) return default;
                 var first = FirstPermissionLocked(turn);
-                foreach (var dialog in _dialogs.Values)
-                    if (dialog.Turn == turn && !dialog.Completion.Task.IsCompleted) return (turn, first?.ApprovalId, true, first?.RelayTool);
-                return (turn, first?.ApprovalId, false, first?.RelayTool);
+                var dialog = FirstDialogLocked(turn);
+                return (turn, first?.ApprovalId, dialog != null, first?.RelayTool, dialog?.Key);
             }
+        }
+
+        private KeyValuePair<string, PendingDialog>? FirstDialogLocked(string turn)
+        {
+            KeyValuePair<string, PendingDialog>? first = null;
+            foreach (var pair in _dialogs)
+                if (pair.Value.Turn == turn && !pair.Value.Completion.Task.IsCompleted && (first == null || pair.Value.Sequence < first.Value.Value.Sequence)) first = pair;
+            return first;
         }
 
         private PendingPermission? FirstPermissionLocked(string turn)
@@ -589,8 +599,11 @@ namespace Pomp.Hosting
             }
         }
 
-        /// <summary>Shows an omp dialog (select/confirm/input/editor/form) and waits for the answer. Cancelling the token closes it (<c>dialog/dismiss</c>) and throws.</summary>
-        public async Task<DialogAnswer> RequestDialogAsync(DialogRequestPayload payload, CancellationToken cancellationToken)
+        /// <summary>
+        /// Shows an omp dialog (select/confirm/input/editor/form) and waits for the answer. Cancelling the token closes it (<c>dialog/dismiss</c>) and throws.
+        /// Only with <paramref name="remoteAnswerable"/> can a messenger answer it (<see cref="HandleRelayDialog"/>).
+        /// </summary>
+        public async Task<DialogAnswer> RequestDialogAsync(DialogRequestPayload payload, CancellationToken cancellationToken, bool remoteAnswerable = false)
         {
             if (payload == null)
             {
@@ -598,7 +611,7 @@ namespace Pomp.Hosting
             }
 
             var message = new UiMessage(UiMessageTypes.DialogRequest, payload);
-            var pending = new PendingDialog(message) { Bytes = MessageBytes(message), Turn = _requestTurn?.Invoke() };
+            var pending = new PendingDialog(message) { Bytes = MessageBytes(message), Turn = _requestTurn?.Invoke(), RemoteAnswerable = remoteAnswerable };
             var startDrain = false;
             lock (_lock)
             {
@@ -984,6 +997,41 @@ namespace Pomp.Hosting
                 if (answer.SystemReason != null) return "invalidDecision";
                 if (!pending.IsLive || !pending.Completion.TrySetResult(answer)) return "stale";
                 drain = RemovePermissionLocked(pending, "answered");
+            }
+            if (drain) StartDrain();
+            RaisePendingRequestsChanged();
+            return null;
+        }
+
+        /// <summary>A dialog only a person in VS may answer (approval-shaped, or the run is read-only).</summary>
+        internal const string RelayDialogInVs = "vsOnly";
+
+        /// <summary>
+        /// The oldest open dialog of the current turn, for a remote conversation: with no <paramref name="answer"/> its request (as the page gets
+        /// it, without the countdown) in <paramref name="dialog"/>; else answers it like <c>dialog/respond</c> and closes it on the page.
+        /// Null when done, <see cref="RelayDialogInVs"/> when it was not opened as remote-answerable (neither read nor answered), else "stale"
+        /// (answered, withdrawn, another turn or no longer the oldest).
+        /// </summary>
+        internal string? HandleRelayDialog(string dialogId, Func<string, bool> ownsTurn, DialogAnswer? answer, out JObject? dialog)
+        {
+            dialog = null;
+            bool drain;
+            lock (_lock)
+            {
+                var turn = _requestTurn?.Invoke();
+                if (turn == null || FirstDialogLocked(turn) is not KeyValuePair<string, PendingDialog> first || first.Key != dialogId || !ownsTurn(turn)) return "stale";
+                var pending = first.Value;
+                if (!pending.RemoteAnswerable) return RelayDialogInVs;
+                if (answer == null)
+                {
+                    dialog = (JObject)pending.Message.Payload!.DeepClone();
+                    dialog.Remove("timeoutMs");
+                    return null;
+                }
+                if (!pending.Completion.TrySetResult(answer)) return "stale";
+                _dialogs.Remove(dialogId);
+                _pendingBytes -= pending.Bytes;
+                drain = EnqueueLocked(new UiMessage(UiMessageTypes.DialogDismiss, new DismissPayload { RequestId = dialogId, Reason = "answered" }), UiDelivery.State);
             }
             if (drain) StartDrain();
             RaisePendingRequestsChanged();
@@ -1380,6 +1428,9 @@ namespace Pomp.Hosting
 
             public UiMessage Message { get; }
             public string? Turn { get; set; }
+
+            /// <summary>A plain question a messenger may answer; host-local, never sent to the page.</summary>
+            public bool RemoteAnswerable { get; set; }
 
             public long Sequence { get; set; }
 

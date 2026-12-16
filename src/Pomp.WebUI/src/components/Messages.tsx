@@ -24,23 +24,23 @@ import { Markdown } from './Markdown';
 import { ChatText } from './ChatNames';
 import { plainControls, revealControls } from './RevealControls';
 import { UserReferenceText, UserTextBody } from './SentCaseFeedback';
-import { isTeamRoundAddress, OpenPartnerContext, useRoleTitle, useTeamTitle } from '../teamsCache';
+import { isTeamRoundAddress, OpenPartnerContext, useRoleTitle, useRoster, useTeamTitle } from '../teamsCache';
 import { useWorkState } from '../work/store';
 import type { RelayStatus, SendTarget } from '../protocol';
 import { markMenuHandled, selectedTextIn, useContextMenu, type ContextMenuItem } from './ContextMenu';
 import { reportStatus } from '../statusBar';
 import { Badge, type BadgeTone } from './ui';
 
-/** Who the user's message went to: the destination's picture and name only (the agent of a running member; POMP for the main conversation). */
+/** The recipient's picture and name, using the agent of a running member. */
 function TargetBadge({ target }: { target: SendTarget }) {
+  const t = useT();
   const teamTitle = useTeamTitle(target.id);
   const background = useWorkState('background');
   const agent = target.kind === 'instance' ? background?.jobs.find(job => job.id === target.id)?.agent || target.id : target.id;
   const roleTitle = useRoleTitle(agent);
-  const title = (target.kind === 'main' ? 'POMP' : target.kind === 'team' ? teamTitle : roleTitle) + (target.kind === 'instance' ? ` #${target.id.slice(-8)}` : '');
-  const kind = target.kind === 'main' ? 'main' : target.kind === 'team' ? 'team' : 'agent';
+  const title = (target.kind === 'main' ? t('state.agent') : target.kind === 'team' ? teamTitle : roleTitle) + (target.kind === 'instance' ? ` #${target.id.slice(-8)}` : '');
   return <div className="message-target-badge" data-testid="message-target-badge">
-    <DestinationAvatar kind={kind} id={kind === 'main' ? undefined : agent} size={14} />
+    {target.kind !== 'main' && <DestinationAvatar kind={target.kind === 'team' ? 'team' : 'agent'} id={agent} size={14} />}
     <span className="message-target-name" title={plainControls(title)}>{revealControls(title)}</span>
   </div>;
 }
@@ -51,10 +51,12 @@ const RELAY_TONES: Record<RelayStatus, BadgeTone> = { sending: 'info', delivered
 export function RelayHeader({ target, status, result = false, showOpen = true }: { target: SendTarget; status: RelayStatus; result?: boolean; showOpen?: boolean }) {
   const t = useT();
   const open = useContext(OpenPartnerContext);
+  const roster = useRoster();
+  const available = target.kind === 'agent' ? roster.role(target.id) : target.kind === 'team' ? roster.runnableTeam(target.id) : undefined;
   return <div className="relay-header" data-testid={result ? undefined : 'relay-status'} data-relay-status={status}>
     <TargetBadge target={target} />
     <Badge tone={RELAY_TONES[status]} testId={result ? 'relay-result-status' : 'relay-status-badge'}>{t(`relay.status.${status}` as MessageKey)}</Badge>
-    {showOpen && open && target.kind !== 'instance' && <button type="button" className="btn subtle small relay-open" data-testid="relay-open-tab" title={t('relay.openTitle')} onClick={() => open(target)}><Icon name="external" size={12} />{t('relay.open')}</button>}
+    {showOpen && open && available && <button type="button" className="btn subtle chip relay-open" data-testid="relay-open-tab" title={t('relay.openTitle')} onClick={() => open(target)}><Icon name="external" size={12} />{t('relay.open')}</button>}
   </div>;
 }
 

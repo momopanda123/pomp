@@ -1,0 +1,596 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using Pomp.AgentClients;
+using Pomp.Features;
+using Pomp.Internal;
+using Pomp.Permissions;
+using Pomp.Ui;
+
+namespace Pomp.Hosting
+{
+    public sealed partial class PompSession
+    {
+        // Per connection. A session/load emits the transcript as ordinary updates, before its response.
+        private sealed class AcpProjection
+        {
+            private readonly PompSession _owner;
+            private readonly AcpClient _client;
+            private readonly object _sync = new object();
+            private readonly Dictionary<(int Steer, string Id), Message> _messages = new Dictionary<(int, string), Message>();
+            private int _steer;
+            private readonly string _idPrefix = "acp-" + Guid.NewGuid().ToString("N") + "-";
+            private Message? _generating;
+            private long _started, _generationTicks, _contextTokens;
+            private long? _reportedOutput, _userTimestamp;
+            private long _contextRevision;
+            private long _lastContextPost;
+            internal AcpMeter? Meter;
+            internal bool ReplayedBrief;
+            private bool _incompleteUser;
+            private readonly Dictionary<string, Tool> _tools = new Dictionary<string, Tool>(StringComparer.Ordinal);
+            private string? _anonymous, _historyTurn, _userId, _replyId;
+            private StringBuilder? _user, _reply;
+            private bool _replaying, _workerFailed;
+            private int _serial;
+
+            internal AcpProjection(PompSession owner, AcpClient client, bool replaying)
+            {
+                _owner = owner; _client = client; _replaying = replaying;
+            }
+
+            private string NextId() => _idPrefix + (++_serial).ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+            private sealed class Message
+            {
+                internal readonly ChatAssistantEndPayload End = new ChatAssistantEndPayload();
+                internal long Ticks;
+                private long _units;
+
+                // Same estimate as EstimateTokens, rounded once per message, not once per streamed
+                // fragment. No retention of model output or thoughts for metering.
+                internal void Add(string text)
+                {
+                    foreach (var c in text) _units += c < 128 ? 1 : 4;
+                }
+                internal long Tokens => (_units + 3) / 4;
+            }
+
+            internal void BeginPrompt(JArray content, AcpBrief brief)
+            {
+                lock (_sync)
+                {
+                    _contextRevision = _client.ContextRevision;
+                    _reportedOutput = null;
+                    long tokens = 0;
+                    foreach (var block in content.OfType<JObject>())
+                    {
+                        // No conversion from media bytes to tokens. Count only visible text.
+                        if (block.GetString("type") == "text") tokens += EstimateTokens(block.GetString("text"));
+                        else if (block.GetString("type") == "resource") tokens += EstimateTokens(block.GetObject("resource").GetString("text"));
+                    }
+                    _client.EstimateContext(_contextRevision, tokens);
+                    lock (_owner._stateLock) Meter!.SetBrief(brief, submitted: true);
+                    _owner.PublishAcpUsage(_client);
+                    _lastContextPost = 0;
+                    _started = Stopwatch.GetTimestamp();
+                }
+            }
+
+            internal void AddSteer(TurnState turn, string message, string steerId)
+            {
+                lock (_sync)
+                {
+                    // The CLI may omit or reuse messageId after steering. A branch taken before the
+                    // steer must not include text that arrived after this user bubble.
+                    _owner.RecordAcpSteer(turn, message, steerId);
+                    _steer++;
+                    _anonymous = null;
+                    if (_started != 0)
+                    {
+                        PauseGeneration();
+                        _started = Stopwatch.GetTimestamp();
+                    }
+                    _contextTokens += EstimateTokens(message);
+                    FlushContext();
+                }
+            }
+
+            private void FlushContext()
+            {
+                if (_contextTokens == 0) return;
+                _client.EstimateContext(_contextRevision, _contextTokens);
+                _contextTokens = 0;
+                if (!_replaying) _owner.PublishAcpUsage(_client);
+            }
+
+            // Measure from submission or tool completion. A permission prompt and parallel tool
+            // executions are one pause, not model generation and not one subtraction per tool.
+            private void PauseGeneration()
+            {
+                if (_started == 0) return;
+                var ticks = Stopwatch.GetTimestamp() - _started;
+                _generationTicks += ticks;
+                if (_generating != null) _generating.Ticks += ticks;
+                _generating = null;
+                _started = 0;
+            }
+
+            private static double? Milliseconds(long ticks) => ticks > 0 ? ticks * 1000.0 / Stopwatch.Frequency : null;
+
+            internal void Update(JObject update)
+            {
+                lock (_sync)
+                {
+                    if (!ReferenceEquals(_client, _owner._acpClient)) return;
+                    var type = update.GetString("sessionUpdate");
+                    var remoteId = update.GetString("messageId");
+                    if (_replaying && (type != "user_message_chunk" || (remoteId != null && _userId != remoteId))) FlushUser();
+                    switch (type)
+                    {
+                        case "user_message_chunk":
+                            // Live sends and steering have correlated bubbles of their own.
+                            if (!_replaying) return;
+                            _userId = remoteId;
+                            _user ??= new StringBuilder();
+                            _userTimestamp ??= AcpUsage.Timestamp(update);
+                            var text = ContentText(update["content"]);
+                            var count = Math.Min(text.Length, MaxPromptFrameBytes - _user.Length);
+                            _incompleteUser |= count != text.Length || (update["content"] as JObject).GetString("type") != "text";
+                            _user.Append(text, 0, count);
+                            return;
+                        case "agent_message_chunk":
+                        case "agent_thought_chunk":
+                        case "tool_call":
+                        case "tool_call_update":
+                            TurnState? turn;
+                            lock (_owner._stateLock) turn = _owner._acpRun?.Turn;
+                            if (turn == null && !_replaying) return;
+                            if (_replaying && _historyTurn == null) StartReplayTurn("");
+                            if (type == "tool_call" || type == "tool_call_update")
+                            {
+                                _anonymous = null;
+                                PauseGeneration();
+                                ProjectTool(update);
+                                if (!_replaying && _tools.Count == 0) _started = Stopwatch.GetTimestamp();
+                            }
+                            else Chunk(remoteId, update, type == "agent_thought_chunk", turn);
+                            return;
+                        case "config_option_update":
+                        case "current_model_update":
+                            _owner.PublishAcpInfo();
+                            return;
+                        case "usage_update":
+                            _reportedOutput = AcpUsage.Output(update) ?? _reportedOutput;
+                            if (!_replaying)
+                            {
+                                _owner.ObserveAcpTokens(_client, AcpUsage.TurnTokens(update));
+                                _owner.PublishAcpUsage(_client);
+                            }
+                            return;
+                        case "session_info_update":
+                            if (update.GetString("title") is string title) ChangeInfo(info => info.SessionName = LimitPlanText(OneLine(title), 160));
+                            return;
+                        case "plan":
+                            if (update["entries"] is JArray plan) ChangeInfo(info =>
+                            {
+                                var tasks = plan.OfType<JObject>().Take(200).Select(e => new AgentPlanTaskPayload
+                                {
+                                    Content = LimitPlanText(e.GetString("content") ?? "", 2000), Status = e.GetString("status") ?? "pending",
+                                }).ToList();
+                                info.TodoPhases = new List<AgentPlanPhasePayload>();
+                                if (tasks.Count > 0) info.TodoPhases.Add(new AgentPlanPhasePayload { Name = "Antigravity", Tasks = tasks });
+                                info.PlanTaskCount = plan.Count; info.PlanTruncated = plan.Count > tasks.Count;
+                                info.PlanOpenCount = plan.OfType<JObject>().Count(e => e.GetString("status") != "completed");
+                            });
+                            return;
+                        case "notice":
+                            _owner.PostNotice(update.GetString("severity") is "error" or "warning" ? update.GetString("severity")! : "info",
+                                (update.GetString("title") + "\n" + update.GetString("description")).Trim());
+                            return;
+                    }
+                }
+            }
+
+            private void ChangeInfo(Action<SessionInfoPayload> change)
+            {
+                SessionInfoPayload info;
+                lock (_owner._stateLock)
+                {
+                    if (!_owner.IsAcp || !ReferenceEquals(_client, _owner._acpClient)) return;
+                    info = _owner._info = CloneInfo(_owner._info);
+                    change(info);
+                }
+                if (_replaying) return;
+                _owner.PostSessionInfo(info);
+                _owner.NotifyConversationChanged();
+            }
+
+            private void Chunk(string? remoteId, JObject update, bool thinking, TurnState? turn)
+            {
+                var text = ContentText(update["content"]);
+                var key = (_steer, remoteId ?? (_anonymous ??= NextId()));
+                if (!_messages.TryGetValue(key, out var message))
+                {
+                    if (text.Length == 0) return;
+                    message = new Message();
+                    _messages.Add(key, message);
+                    var start = new ChatAssistantStartPayload
+                    {
+                        MessageId = message.End.MessageId = NextId(),
+                        Timestamp = AcpUsage.Timestamp(update) ?? (_replaying ? null : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                    };
+                    _owner.RecordAcpAssistant(_client, start.MessageId, start.Timestamp, thinking ? "" : text);
+                    _owner._ui.Post(UiMessageTypes.ChatAssistantStart, start);
+                    if (turn != null) _owner.PostRunningMessageTarget(_owner.ConversationId, "assistant", start.MessageId, turn.PromptId);
+                }
+                else if (!thinking && text.Length > 0) _owner.RecordAcpAssistant(_client, message.End.MessageId, null, text);
+                message.End.OutputTokens = AcpUsage.MessageOutput(update) ?? message.End.OutputTokens;
+                message.End.GenerationDurationMs = AcpUsage.Duration(update) ?? message.End.GenerationDurationMs;
+                if (text.Length == 0) return;
+                if (!_replaying && _generating != message)
+                {
+                    if (_generating != null) PauseGeneration();
+                    if (_started == 0) _started = Stopwatch.GetTimestamp();
+                    _generating = message;
+                }
+                var previous = message.Tokens;
+                message.Add(text);
+                _contextTokens += message.Tokens - previous;
+                if (!_replaying)
+                {
+                    _owner.ObserveAcpTokens(_client, AcpUsage.TurnTokens(update), message.Tokens - previous);
+                    var now = Stopwatch.GetTimestamp();
+                    if (now - _lastContextPost >= Stopwatch.Frequency / 5)
+                    {
+                        _lastContextPost = now;
+                        FlushContext();
+                    }
+                }
+                var id = message.End.MessageId;
+                _owner._ui.Post(UiMessageTypes.ChatAssistantDelta, new ChatAssistantDeltaPayload { MessageId = id, Kind = thinking ? "thinking" : "text", Delta = text });
+                if (thinking || turn == null) return;
+                // Native conversations also persist the answer locally. ACP tabs only need a relay preview.
+                if (_owner.IsAcp)
+                {
+                    lock (_owner._stateLock) if (turn.Relays.Count == 0) return;
+                }
+                AppendReply(id, text, _owner.IsAcp ? RelayTextLimit + 1 : RestoredTextLimit);
+            }
+
+            private void AppendReply(string? id, string text, int limit = RelayTextLimit + 1)
+            {
+                if (_replyId != id) { _replyId = id; _reply?.Clear(); }
+                _reply ??= new StringBuilder();
+                _reply.Append(text, 0, Math.Min(text.Length, limit - _reply.Length));
+            }
+
+            // A delegated job has no chat projection. Retain metadata for permission questions
+            // and Live, but never forward titles, arguments, thoughts or tool results to the parent.
+            internal void WorkerUpdate(JObject update, Action<string>? progress, CancellationToken stop)
+            {
+                var type = update.GetString("sessionUpdate");
+                lock (_sync)
+                {
+                    if (_workerEnded || stop.IsCancellationRequested) return;
+                    switch (type)
+                    {
+                        case "notice":
+                            if (update.GetString("severity") == "error") _workerFailed = true;
+                            return;
+                        case "agent_message_chunk":
+                            var block = update["content"] as JObject;
+                            AppendReply(update.GetString("messageId"), block.GetString("type") == "text" ? block.GetString("text") ?? "" : "");
+                            return;
+                        case "tool_call":
+                        case "tool_call_update":
+                            // Some agents omit messageId or reuse it across tool rounds.
+                            if (type == "tool_call") _reply?.Clear();
+                            if (update.GetString("toolCallId") is string id)
+                            {
+                                TrackTool(id, update, out _, stop);
+                                if (update.GetString("status") is "completed" or "failed" or "cancelled") _tools.Remove(id);
+                            }
+                            break;
+                        default:
+                            return;
+                    }
+                }
+                if (type == "tool_call") progress?.Invoke(update.GetString("kind") switch
+                {
+                    "read" => PompLanguage.Pick("파일 읽는 중", "Reading files"),
+                    "edit" or "move" or "delete" => PompLanguage.Pick("파일 변경 중", "Changing files"),
+                    "search" => PompLanguage.Pick("검색 중", "Searching"),
+                    "execute" => PompLanguage.Pick("명령 실행 중", "Running a command"),
+                    _ => PompLanguage.Pick("도구 사용 중", "Using a tool"),
+                });
+            }
+
+            internal string WorkerReply()
+            {
+                lock (_sync)
+                {
+                    if (_workerFailed) throw new InvalidOperationException(PompLanguage.Pick("Antigravity가 작업 오류를 보고했어요.", "Antigravity reported a task error."));
+                    if (_reply != null && _reply.Length > RelayTextLimit)
+                    {
+                        var marker = PompLanguage.Pick("\n[이후 내용 생략]", "\n[Reply truncated]");
+                        var end = RelayTextLimit - marker.Length;
+                        _reply.Length = char.IsHighSurrogate(_reply[end - 1]) ? end - 1 : end;
+                        for (var i = 0; i < _reply.Length; i++)
+                            if (!char.IsWhiteSpace(_reply[i])) return _reply.Append(marker).ToString();
+                    }
+                    else if (_reply != null)
+                    {
+                        var text = _reply.ToString();
+                        if (!string.IsNullOrWhiteSpace(text)) return text;
+                    }
+                    throw new InvalidOperationException(PompLanguage.Pick("Antigravity의 최종 답변이 비어 있어요.", "Antigravity returned no final answer."));
+                }
+            }
+
+            private static string ContentText(JToken? content)
+            {
+                if (content is not JObject block) return "";
+                return block.GetString("type") switch
+                {
+                    "text" => block.GetString("text") ?? "",
+                    "resource_link" => block.GetString("uri") ?? block.GetString("name") ?? "",
+                    "resource" when block["resource"] is JObject resource => resource.GetString("text") ?? resource.GetString("uri") ?? "",
+                    "image" or "audio" or "video" => "[" + (block.GetString("mimeType") ?? block.GetString("type")) + "]",
+                    _ => "",
+                };
+            }
+
+            private sealed class Tool
+            {
+                internal string Id = "";
+                internal string Title = "";
+                internal JObject? Args;
+                internal string Text = "";
+                internal AcpDiskEdit? Edit;
+            }
+
+            private bool _workerEnded;
+
+            internal void ReleaseEdits()
+            {
+                lock (_sync)
+                {
+                    _workerEnded = true;
+                    foreach (var tool in _tools.Values) tool.Edit?.End(null);
+                    _tools.Clear();
+                }
+            }
+
+            private static string ToolOutput(JObject call)
+            {
+                var text = new StringBuilder();
+                if (call["content"] is JArray content)
+                {
+                    foreach (var block in content.OfType<JObject>())
+                    {
+                        if (block.GetString("type") == "diff")
+                            text.Append("--- ").AppendLine(block.GetString("path")).AppendLine(block.GetString("oldText"))
+                                .Append("+++ ").AppendLine(block.GetString("path")).AppendLine(block.GetString("newText"));
+                        else if (block.GetString("type") == "content") text.AppendLine(ContentText(block["content"]));
+                        if (text.Length > 100000) break;
+                    }
+                }
+                if (text.Length == 0 && call["rawOutput"] is JToken output && output.Type != JTokenType.Null)
+                    text.Append(output.Type == JTokenType.String ? (string?)output : output.ToString(Formatting.Indented));
+                if (text.Length > 100000) { text.Length = 100000; text.Append(PompLanguage.Pick("\n[이후 내용 생략]", "\n[Display truncated]")); }
+                return text.ToString();
+            }
+
+            private Tool TrackTool(string id, JObject update, out bool changed, CancellationToken? worker = null)
+            {
+                var first = !_tools.TryGetValue(id, out var tool);
+                if (first) _tools[id] = tool = new Tool { Id = NextId(), Title = update.GetString("kind") ?? "Antigravity" };
+                if (!_replaying)
+                {
+                    var status = update.GetString("status");
+                    // Never treat a replayed or orphaned result as a new edit, or count an MCP
+                    // buffer edit a second time. The CLI's actual full diff is on the final update.
+                    if (first && update.GetString("sessionUpdate") == "tool_call" && update.GetString("kind") == "edit" &&
+                        status is not ("failed" or "cancelled") && !(worker ?? _owner.AcpTurnToken(_client)).IsCancellationRequested)
+                        tool!.Edit = AcpDiskEdit.Start(_owner, update);
+                    if (tool!.Edit != null && status is "completed" or "failed" or "cancelled")
+                    {
+                        tool.Edit.End(status == "completed" && !(worker ?? _owner.AcpTurnToken(_client)).IsCancellationRequested ? update : null);
+                        tool.Edit = null;
+                    }
+                }
+                var title = update.GetString("name") ?? update.GetString("title");
+                if (title != null) tool!.Title = title is "choose_edit_plan" or "ask" ? "Antigravity: " + title : LimitPlanText(title, 500);
+                if (update["rawInput"] is JObject args) tool!.Args = Pomp.Internal.JsonExtensions.Compact(args, 1500);
+                changed = first || title != null || update["rawInput"] is JObject;
+                return tool!;
+            }
+
+            private void ProjectTool(JObject update)
+            {
+                if (update.GetString("toolCallId") is not string id) return;
+                var tool = TrackTool(id, update, out var changed);
+                if (changed)
+                    _owner._ui.Post(UiMessageTypes.ChatToolStart, new ChatToolStartPayload { ToolCallId = tool.Id, ToolName = tool.Title, Args = tool.Args });
+                // The image belongs to the model, not the transcript or its raw-output fallback.
+                var text = tool.Title is "mcp_pomp-vs_computer" or "mcp_pomp_vs_computer" && update.GetString("status") != "failed"
+                    ? "" : ToolOutput(update);
+                if (text.Length > 0) tool.Text = text;
+                if (update.GetString("status") is "completed" or "failed" or "cancelled")
+                {
+                    _tools.Remove(id);
+                    if (_contextRevision == _client.ContextRevision)
+                    {
+                        _contextTokens += EstimateTokens(tool.Text);
+                        if (tool.Args != null)
+                            foreach (var item in tool.Args.Descendants())
+                                if (item.Type == JTokenType.String) _contextTokens += EstimateTokens((string?)item);
+                    }
+                    if (!_replaying) FlushContext();
+                    EndTool(tool, update.GetString("status") != "completed", tool.Text);
+                }
+                else if (text.Length > 0)
+                    _owner._ui.Post(UiMessageTypes.ChatToolUpdate, new ChatToolUpdatePayload { ToolCallId = tool.Id, Text = text });
+            }
+
+            private void EndTool(Tool tool, bool failed, string text) => _owner._ui.Post(UiMessageTypes.ChatToolEnd,
+                new ChatToolEndPayload { ToolCallId = tool.Id, ToolName = tool.Title, IsError = failed, ResultText = text });
+
+            internal async Task<JToken> RequestPermissionAsync(JObject parameters, CancellationToken token)
+            {
+                var turn = _owner.AcpTurnToken(_client);
+                if (!_owner.AcpPermissionAllowed(_client, parameters.GetObject("toolCall")))
+                    return new JObject { ["outcome"] = new JObject { ["outcome"] = "cancelled" } };
+                // ACP can request permission before emitting a tool_call.
+                lock (_sync) PauseGeneration();
+                try
+                {
+                    return await RequestPermissionAsync(parameters, token, turn, () => ReferenceEquals(_owner._acpClient, _client), null).ConfigureAwait(false);
+                }
+                finally
+                {
+                    lock (_sync)
+                        if (!turn.IsCancellationRequested && _tools.Count == 0 && _started == 0) _started = Stopwatch.GetTimestamp();
+                }
+            }
+
+            internal async Task<JToken> RequestPermissionAsync(JObject parameters, CancellationToken token,
+                CancellationToken turn, Func<bool> current, string? worker)
+            {
+                static JObject Cancelled() => new JObject { ["outcome"] = new JObject { ["outcome"] = "cancelled" } };
+                if (parameters["options"] is not JArray options || parameters["toolCall"] is not JObject call) return Cancelled();
+                string? Option(string kind) => options.OfType<JObject>().FirstOrDefault(o => o.GetString("kind") == kind)?.GetString("optionId");
+                var allow = Option("allow_once"); var reject = Option("reject_once");
+                if (string.IsNullOrEmpty(allow) || reject == allow) return Cancelled();
+                bool Valid() => !turn.IsCancellationRequested && !token.IsCancellationRequested && current() &&
+                    _owner.WorkspaceSwitchBlock() == null && !ProjectExecutionPolicy.Exists(_owner.ConversationRoot);
+                if (!Valid()) return Cancelled();
+                using var pending = CancellationTokenSource.CreateLinkedTokenSource(turn, token);
+                var title = call.GetString("title") ?? call.GetString("name");
+                string? message = call["rawInput"]?.ToString(Formatting.Indented);
+                lock (_sync)
+                {
+                    if (call.GetString("toolCallId") is string id && _tools.TryGetValue(id, out var tool))
+                    {
+                        title ??= tool.Title;
+                        message ??= tool.Args?.ToString(Formatting.Indented);
+                    }
+                }
+                if (worker != null) title = worker + " — " + (title ?? "Antigravity ACP");
+                var kind = call.GetString("kind");
+                var request = new PermissionRequest
+                {
+                    Source = PermissionSource.OmpApproval, ToolName = "Antigravity ACP", Title = title ?? "Antigravity ACP",
+                    Kind = kind == "execute" ? PermissionKind.ProcessExec : kind is "edit" or "delete" or "move" ? PermissionKind.FileWrite : PermissionKind.Other,
+                    Target = (call["locations"] as JArray)?.OfType<JObject>().FirstOrDefault()?.GetString("path"),
+                    Message = message, Diff = ToolOutput(call), RequiresUserDecision = true, CanRemember = false,
+                };
+                // The CLI's rules have already run. Never convert an ACP question to a stored grant or auto-approve it.
+                var response = await _owner._ui.PromptAsync(request, pending.Token).ConfigureAwait(false);
+                var selected = response.IsAllowed ? allow : reject;
+                if (string.IsNullOrEmpty(selected) || response.SystemReason != null || !Valid()) return Cancelled();
+                return new JObject { ["outcome"] = new JObject { ["outcome"] = "selected", ["optionId"] = selected } };
+            }
+
+            private void StartReplayTurn(string text)
+            {
+                _historyTurn = NextId();
+                // Replay describes the whole session, never add it on top of a reported snapshot.
+                _contextRevision = 0;
+                _contextTokens = EstimateTokens(text);
+                ReplayedBrief |= text.StartsWith("<!-- pomp-agent:", StringComparison.Ordinal);
+                var display = _owner.RecordAcpUser(_client, _historyTurn, text, _userTimestamp, !_incompleteUser && text.Length != 0);
+                _owner._ui.Post(UiMessageTypes.ChatTurnStarted, new ChatTurnStartedPayload
+                {
+                    PromptId = _historyTurn, Timestamp = _userTimestamp, Text = display, Main = true,
+                });
+                _userTimestamp = null;
+                _incompleteUser = false;
+            }
+
+            private void FlushUser()
+            {
+                if (_user == null) return;
+                Finish(null, "end_turn", null);
+                StartReplayTurn(_user.ToString());
+                _user = null;
+            }
+
+            internal void EndReplay()
+            {
+                lock (_sync)
+                {
+                    if (!_replaying) return;
+                    FlushUser();
+                    Finish(null, "end_turn", null);
+                    _replaying = false;
+                }
+            }
+
+            internal void Finish(TurnState? turn, string reason, string? error, long? output = null, double? generationMs = null)
+            {
+                lock (_sync)
+                {
+                    PauseGeneration();
+                    output ??= _reportedOutput;
+                    generationMs ??= Milliseconds(_generationTicks);
+                    foreach (var message in _messages.Values)
+                    {
+                        var end = message.End;
+                        // Only a single message can inherit the prompt's aggregate. A multi-step
+                        // turn retains the exact aggregate in turnEnd, never duplicated per bubble.
+                        if (_messages.Count == 1)
+                        {
+                            end.OutputTokens ??= output;
+                            end.GenerationDurationMs ??= generationMs;
+                            output ??= end.OutputTokens;
+                        }
+                        end.GenerationDurationMs ??= Milliseconds(message.Ticks);
+                        if (!end.OutputTokens.HasValue)
+                        {
+                            end.OutputTokens = message.Tokens;
+                            end.Estimated = true;
+                        }
+                        end.StopReason = reason;
+                        end.ErrorMessage = error;
+                        _owner.EndAcpAssistant(_client, end);
+                        _owner._ui.Post(UiMessageTypes.ChatAssistantEnd, end);
+                    }
+                    if (turn != null && output.HasValue && generationMs is > 0 and < long.MaxValue)
+                    {
+                        lock (_owner._stateLock)
+                        {
+                            foreach (var message in _messages.Values) turn.BenchmarkMessageIds.Add(message.End.MessageId);
+                            turn.OutputTokens = output.Value;
+                            turn.GenerationDurationMs = generationMs.Value;
+                        }
+                    }
+                    foreach (var tool in _tools.Values)
+                    {
+                        tool.Edit?.End(null);
+                        EndTool(tool, true, error ?? PompLanguage.Pick("도구 호출이 끝나지 않았어요.", "The tool call did not finish."));
+                    }
+                    if (_historyTurn != null)
+                    {
+                        _owner.EndAcpReplayTurn(_client, _historyTurn);
+                        _owner._ui.Post(UiMessageTypes.ChatTurnEnd, new ChatTurnEndPayload { PromptId = _historyTurn, Status = "completed" });
+                    }
+                    if (turn != null) turn.FinalText = _reply?.ToString();
+                    FlushContext();
+                    _generationTicks = 0;
+                    _steer = 0;
+                    _reportedOutput = null;
+                    _messages.Clear(); _tools.Clear();
+                    _historyTurn = _anonymous = _replyId = null; _reply = null;
+                }
+            }
+        }
+    }
+}

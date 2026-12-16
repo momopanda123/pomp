@@ -23,10 +23,10 @@ try {
     await page.setViewport({ width: 505, height: 710 });
     await page.evaluateOnNewDocument(isTeam => {
       const transport = new EventTarget(), sent = [], root = 'C:\\editor-routing';
-      const partner = isTeam ? { kind: 'team', id: 'reviewers' } : { kind: 'main' };
+      const partner = isTeam ? { kind: 'team', id: 'reviewers' } : { kind: 'agent', id: 'pomp' };
       const emit = (type, payload) => transport.dispatchEvent(new MessageEvent('message', { data: { type, payload } }));
-      const tabs = id => emit('conversation/tabsState', { root, sessionId: id, partner, main: isTeam ? 'Default' : 'Old', mainRunning: !isTeam, plans: [],
-        tabs: [...(isTeam ? [{ sessionId: 'Old', partner, title: 'Old team discussion', isRunning: true }] : []), ...(id === 'New' ? [{ sessionId: 'New', partner, title: 'New chat' }] : [])] });
+      const tabs = id => emit('conversation/tabsState', { root, sessionId: id, partner, plans: [],
+        tabs: [{ sessionId: 'Old', partner, title: 'Old discussion', isRunning: true }, ...(id === 'New' ? [{ sessionId: 'New', partner, title: 'New chat' }] : [])] });
       const info = id => emit('session/info', { sessionId: id, workingDirectory: root, sessionName: id + ' chat', isStreaming: id === 'Old' });
       const ask = (sessionId, text) => emit('composer/prefill', { sessionId, text, send: true, includeEditorContext: true });
       transport.postMessage = frame => {

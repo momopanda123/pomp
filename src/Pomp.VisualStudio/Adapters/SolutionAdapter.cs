@@ -393,6 +393,12 @@ namespace Pomp.VisualStudio.Adapters
                     throw new InvalidOperationException("The new file left the project while its registration was being confirmed.");
                 }
 
+                // A VS tool creates this file directly, not via an engine disk tool or a buffer edit.
+                // Record only the confirmed project member, and never make Live part of tool success.
+                if (plan.Content.Length != 0 && Pomp.Hosting.EditorSessionScope.Current.HasValue &&
+                    Composition.PompServices.Current?.Adapters.TextBuffers is { TracksDiskEdits: true } buffers)
+                    buffers.ShowTextDiskEditAsync(Guid.NewGuid(), plan.Path, null, plan.Content, cancellationToken)
+                        .Forget(context.Log, "Showing a new project file in Live");
                 return new ProjectItemResult { Succeeded = true, Path = plan.Path };
             }
             catch (Exception ex)
