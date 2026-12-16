@@ -28,7 +28,8 @@ function Await($message, [scriptblock]$test) {
 }
 $path = Join-Path ([IO.Path]::GetTempPath()) ("pomp-inline-" + [guid]::NewGuid() + '.cpp')
 $head = "// POMP_INLINE_EDITOR_TEST`r`n// BEFORE "
-$tail = " AFTER`r`n// NEXT_SOURCE`r`n"
+$rest = "`r`n// NEXT_SOURCE();`r`n"
+$tail = ' AFTER' + $rest
 $original = $head + $tail
 function Text { $doc.Object('TextDocument').StartPoint.CreateEditPoint().GetText($doc.Object('TextDocument').EndPoint) }
 function CheckText([string]$expected, [string]$message) {
@@ -40,7 +41,7 @@ function Keys([string]$keys) {
     if ($front -ne $dtePid -or $dte.ActiveDocument.FullName -ne $path) { throw 'Focus left the test editor; refusing to send keys.' }
     [Windows.Forms.SendKeys]::SendWait($keys)
 }
-function AtAnchor { $doc.Selection.MoveToLineAndOffset(2, 11) }
+function AtEnd { $doc.Selection.MoveToLineAndOffset(2, 1); $doc.Selection.EndOfLine() }
 $doc = $null
 try {
     Mode 'resume'
@@ -51,12 +52,19 @@ try {
     $shell = New-Object -ComObject WScript.Shell
     if (!$shell.AppActivate($dtePid)) { throw 'Cannot activate the disposable VS instance.' }
     Start-Sleep -Milliseconds 250
-    AtAnchor
+    $doc.Selection.MoveToLineAndOffset(2, 11)
     $count = (State).requests
-    Keys 'x{ESC}'
+    Keys 'x'
+    Start-Sleep -Milliseconds 800
+    if ((State).requests -ne $count) { throw 'Typing before existing code still sent a request.' }
+    CheckText ($head+'x'+$tail) 'suppressed completion changed source'
+
+    AtEnd
+    $prefix = $head+'x AFTERe'
+    Keys 'e{ESC}'
     Start-Sleep -Milliseconds 800
     if ((State).requests -ne $count) { throw 'Escape during debounce still sent a request.' }
-    CheckText ($head+'x'+$tail) 'Escape changed source'
+    CheckText ($prefix+$rest) 'Escape changed source'
 
     Mode 'hold'
     $state = State; Keys 'y'
@@ -65,31 +73,54 @@ try {
     Await 'Escape did not cancel the in-flight provider call.' { (State).cancelled -gt $state.cancelled }
     $state = State; Keys 'z'
     Await 'Typing after Escape did not request again.' { (State).requests -gt $state.requests }
-    Keys '+{RIGHT}'
+    Keys '+{LEFT}'
     Await 'Selecting existing text did not cancel the provider call.' { (State).cancelled -gt $state.cancelled }
-    CheckText ($head+'xyz'+$tail) 'preview or selection modified the document'
+    $prefix += 'yz'
+    CheckText ($prefix+$rest) 'preview or selection modified the document'
 
-    Mode 'resume'; AtAnchor
-    $state = State; Keys 'q'
-    Await 'No response to mid-line typing.' { (State).finished -gt $state.finished }
+    Mode 'resume'; AtEnd
+    $state = State; Keys 'q'; $prefix += 'q'
+    Await 'No response to end-of-line typing.' { (State).finished -gt $state.finished }
     Start-Sleep -Milliseconds 600 # let the engine deliver and VS format the tag
-    $rest = 'xyz'+$tail
-    CheckText ($head+'q'+$rest) 'visible ghost modified buffer/line count'
+    CheckText ($prefix+$rest) 'visible ghost modified buffer/line count'
     if ($InspectLayout) {
-        $answer = Read-Host 'Inspect VS without clicking it: are alpha beta, // GHOST_TAIL, xyz AFTER and // NEXT_SOURCE all visible without overlap? [y/N]'
+        $answer = Read-Host 'Inspect VS before switching focus: are alpha beta, // GHOST_TAIL and // NEXT_SOURCE(); all visible without overlap? [y/N]'
         if ($answer -ne 'y') { throw 'Ghost layout not confirmed.' }
         $window.Activate(); $null = $shell.AppActivate($dtePid); Start-Sleep -Milliseconds 200
         # Inspecting via the console lost editor focus and legitimately dismissed that ghost. Generate a fresh one.
-        $state = State; Keys 'q'; Await 'Focus recovery did not request again.' { (State).finished -gt $state.finished }; Start-Sleep -Milliseconds 600
+        $state = State; Keys 'q'; $prefix += 'q'
+        Await 'Focus recovery did not request again.' { (State).finished -gt $state.finished }; Start-Sleep -Milliseconds 600
     }
-    $prefix = (Text).Substring(0, (Text).IndexOf($rest, [StringComparison]::Ordinal))
+    $count = (State).requests
     Keys '^{RIGHT}'
     CheckText ($prefix+'alpha'+$rest) 'Ctrl+Right must insert only the first word'
     Keys '{TAB}'
     CheckText ($prefix+"alpha beta`r`n// GHOST_TAIL"+$rest) 'Tab must insert only the remainder and preserve the original suffix and CRLF'
     Keys '^z'; CheckText ($prefix+'alpha'+$rest) 'undo of the remainder'
     Keys '^z'; CheckText ($prefix+$rest) 'undo of the first word'
-    'PASS: debounce, in-flight Escape/selection cancellation, mid-line partial/full acceptance, exact text and separate undo units.'
+    Keys '{BACKSPACE}'; CheckText ($prefix.Substring(0,$prefix.Length-1)+$rest) 'backspace'
+    Keys '^z'; CheckText ($prefix+$rest) 'undo of deletion'
+    Start-Sleep -Milliseconds 800
+    if ((State).requests -ne $count) { throw 'Accept, deletion, or Undo requested a new suggestion.' }
+    Keys '^y'; CheckText ($prefix.Substring(0,$prefix.Length-1)+$rest) 'redo of deletion'
+    Keys '^z'; CheckText ($prefix+$rest) 'second undo of deletion'
+
+    # Only auto-closed delimiters remain to the right. The fixture's second line must not be offered.
+    $doc.Selection.MoveToLineAndOffset(3, ('// NEXT_SOURCE('.Length + 1))
+    $state = State; Keys 'm'
+    Await 'No response before closing delimiters.' { (State).finished -gt $state.finished }
+    Start-Sleep -Milliseconds 600
+    $count = (State).requests
+    Keys 'alpha beta'
+    CheckText ($prefix+"`r`n// NEXT_SOURCE(malpha beta);`r`n") 'type-through changed surrounding text'
+    Start-Sleep -Milliseconds 800
+    if ((State).requests -ne $count) { throw 'Typing through the last ghost character requested another suggestion.' }
+    $state = State; Keys 'q'
+    Await 'Ordinary typing did not resume after type-through.' { (State).finished -gt $state.finished }
+    Start-Sleep -Milliseconds 600
+    Keys '{TAB}'
+    CheckText ($prefix+"`r`n// NEXT_SOURCE(malpha betaqalpha beta);`r`n") 'mid-line Tab must preserve delimiters and omit the second line'
+    'PASS: suffix suppression, cancellation, multiline and single-line acceptance, undo, and type-through.'
 } finally {
     if ($doc) { $doc.Close(2) } # vsSaveChangesNo
     if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }

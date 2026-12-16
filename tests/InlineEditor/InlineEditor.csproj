@@ -12,5 +12,6 @@
     <PackageReference Include="Microsoft.VisualStudio.Text.UI.Wpf" Version="15.8.525" />
     <Compile Include="../../src/Pomp.VisualStudio/Editor/InlineCompletionInput.cs" />
     <Compile Include="../../src/Pomp.VisualStudio/Editor/InlineCompletionGhost.cs" />
+    <Compile Include="../../src/Pomp.VisualStudio/Editor/CaptionStrip.cs" />
   </ItemGroup>
 </Project>

@@ -48,7 +48,7 @@ namespace Pomp.VisualStudio.Editor
 
         internal static void AfterTyping(ITextView view)
         {
-            if (view.Properties.TryGetProperty(typeof(ViewController), out ViewController controller)) controller.Schedule();
+            if (view.Properties.TryGetProperty(typeof(ViewController), out ViewController controller)) controller.AfterTyping();
         }
 
         [Import] public ITextDocumentFactoryService Documents = null!;
@@ -76,6 +76,7 @@ namespace Pomp.VisualStudio.Editor
             private string suggestion = string.Empty;
             private ITextSnapshot? suggestionSnapshot;
             private int suggestionPosition;
+            private int typingVersion = -1;
             private PompServices? boundServices;
             private EditorChatSelection? owner;
             private long contextVersion, scheduledVersion;
@@ -102,11 +103,22 @@ namespace Pomp.VisualStudio.Editor
             }
             private bool OtherCompletionActive() => completion.IsCompletionActive(view) || asyncCompletion.IsCompletionActive(view);
 
-            /// <summary>Tab accepts the whole suggestion, Ctrl+Right its next word; Escape drops it and still reaches the editor.</summary>
+            private static readonly HashSet<string> SingleLineConfigExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ".ini", ".cfg", ".conf", ".inf", ".properties", ".env", ".toml", ".editorconfig",
+            };
+
+            /// <summary>Tab accepts the whole suggestion, Ctrl+Right its next word; Escape dismisses a visible suggestion.</summary>
             internal bool HandleCommand(VSConstants.VSStd2KCmdID command)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
-                if (command == VSConstants.VSStd2KCmdID.CANCEL || command == VSConstants.VSStd2KCmdID.SHOWMEMBERLIST ||
+                if (command == VSConstants.VSStd2KCmdID.CANCEL)
+                {
+                    var hadSuggestion = suggestion.Length > 0;
+                    Dismiss();
+                    return hadSuggestion;
+                }
+                if (command == VSConstants.VSStd2KCmdID.SHOWMEMBERLIST ||
                     command == VSConstants.VSStd2KCmdID.COMPLETEWORD || command == VSConstants.VSStd2KCmdID.AUTOCOMPLETE)
                 { Dismiss(); return false; }
                 if (suggestion.Length == 0) return false;
@@ -117,7 +129,15 @@ namespace Pomp.VisualStudio.Editor
                     default: return false;
                 }
             }
-            private void OnCompositionStart(object sender, TextCompositionEventArgs e) { composing = true; Dismiss(); }
+            private void OnCompositionStart(object sender, TextCompositionEventArgs e)
+            {
+                // WPF raises PreviewTextInputStart for ordinary ASCII keystrokes too (with CompositionText empty
+                // and Text already populated). Only treat an actual IME/dead-key composition as composing.
+                if (!InlineCompletionInput.IsImeComposition(e.Text, e.ControlText, e.SystemText, e.TextComposition?.CompositionText))
+                    return;
+                composing = true;
+                Dismiss();
+            }
             private void OnCompositionEnd(object sender, TextCompositionEventArgs e)
             {
                 if (!composing) return;
@@ -131,11 +151,53 @@ namespace Pomp.VisualStudio.Editor
                     OnContextChanged(sender, e);
                     return;
                 }
-                if (!applying) { Dismiss(); Schedule(); }
+                if (applying) return;
+                // Undo/Redo can insert text, even text matching the current ghost.
+                var version = e.After.Version;
+                if (version.ReiteratedVersionNumber != version.VersionNumber) { Dismiss(); return; }
+                // Type-through: keep the remaining ghost suggestion without flicker or a new model call
+                // when the user types characters that match the start of the active suggestion.
+                if (suggestion.Length > 0 && owner is EditorChatSelection activeOwner && suggestionSnapshot == e.Before && e.Changes.Count == 1)
+                {
+                    var change = e.Changes[0];
+                    if (change.OldLength == 0 && change.NewLength > 0 && change.OldPosition == suggestionPosition &&
+                        suggestion.StartsWith(change.NewText, StringComparison.Ordinal))
+                    {
+                        var remaining = suggestion.Substring(change.NewLength);
+                        if (remaining.Length == 0) { Dismiss(); return; }
+                        Show(new SnapshotPoint(e.After, change.NewEnd), remaining, activeOwner);
+                        return;
+                    }
+                }
+                Dismiss();
+                // Only auto-trigger on small typing insertions, not deletions (Backspace/Delete), undo or large pastes.
+                var insertedChars = 0;
+                foreach (var change in e.Changes)
+                {
+                    if (change.NewLength > 0) insertedChars += change.NewLength;
+                }
+                if (insertedChars > 0 && insertedChars <= 16)
+                {
+                    typingVersion = version.VersionNumber;
+                    Schedule();
+                }
             }
             private void OnCaret(object sender, CaretPositionChangedEventArgs e)
             {
-                if (!applying && e.OldPosition.VirtualBufferPosition != e.NewPosition.VirtualBufferPosition) Dismiss();
+                if (applying) return;
+                if (suggestion.Length > 0 && e.NewPosition.VirtualSpaces == 0 && suggestionSnapshot != null)
+                {
+                    var newPos = e.NewPosition.BufferPosition;
+                    if (newPos.Snapshot == suggestionSnapshot && newPos.Position == suggestionPosition)
+                        return;
+                    // WpfTextView's caret subscribes to TextBuffer before TextViewCreated, so Caret.PositionChanged
+                    // fires on the new snapshot before OnChanged runs type-through. Defer to OnChanged, which will
+                    // either advance the suggestion or Dismiss().
+                    if (newPos.Snapshot.TextBuffer == suggestionSnapshot.TextBuffer &&
+                        newPos.Snapshot.Version.VersionNumber > suggestionSnapshot.Version.VersionNumber)
+                        return;
+                }
+                if (e.OldPosition.VirtualBufferPosition != e.NewPosition.VirtualBufferPosition) Dismiss();
             }
             private void OnSelection(object sender, EventArgs e)
             {
@@ -180,6 +242,30 @@ namespace Pomp.VisualStudio.Editor
                 return adapter != null && (ErrorHandler.Failed(adapter.GetStateFlags(out uint flags)) ||
                     (flags & (uint)(BUFFERSTATEFLAGS.BSF_USER_READONLY | BUFFERSTATEFLAGS.BSF_FILESYS_READONLY)) != 0);
             }
+            internal void AfterTyping()
+            {
+                if (suggestion.Length > 0 && (view.Caret.Position.VirtualSpaces != 0 ||
+                    suggestionSnapshot != view.TextSnapshot || suggestionPosition != view.Caret.Position.BufferPosition.Position))
+                {
+                    Dismiss();
+                }
+                // The command filter may restart a debounce cancelled by a caret move, but must
+                // not create one for a consumed suggestion (including its last character).
+                if (view.TextSnapshot.Version.VersionNumber == typingVersion) Schedule();
+            }
+
+            private bool IsSingleLineConfigFile()
+            {
+                if (documents.TryGetTextDocument(view.TextBuffer, out var doc) && !string.IsNullOrEmpty(doc.FilePath))
+                {
+                    var ext = System.IO.Path.GetExtension(doc.FilePath);
+                    if (!string.IsNullOrEmpty(ext) && SingleLineConfigExtensions.Contains(ext)) return true;
+                }
+                var typeName = view.TextBuffer.ContentType.TypeName;
+                return string.Equals(typeName, "ini", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(typeName, "properties", StringComparison.OrdinalIgnoreCase);
+            }
+
             internal void Schedule()
             {
                 Bind(PompServices.Current);
@@ -201,6 +287,9 @@ namespace Pomp.VisualStudio.Editor
                 var snapshot = view.TextSnapshot;
                 if (snapshot.Length > 2_000_000) return;
                 var position = view.Caret.Position.BufferPosition.Position;
+                var line = snapshot.GetLineFromPosition(position);
+                var lineSuffix = snapshot.GetText(position, line.End.Position - position);
+                if (InlineCompletionInput.ShouldSuppressForSuffix(lineSuffix)) return;
                 var request = new InlineRequest { Prefix = snapshot.GetText(Math.Max(0, position - 3200), Math.Min(position, 3200)),
                     Suffix = snapshot.GetText(position, Math.Min(800, snapshot.Length - position)), Language = view.TextBuffer.ContentType.TypeName };
                 var chat = new EditorChatSelection(services.ActiveSession);
@@ -216,13 +305,16 @@ namespace Pomp.VisualStudio.Editor
                             view.TextSnapshot != snapshot || view.Caret.Position.BufferPosition.Position != position || OtherCompletionActive())
                         { services.Logger.Debug("Inline suggestion dropped: the editor changed while it was prepared."); return; }
                         if (string.IsNullOrEmpty(text)) { services.Logger.Debug("Inline suggestion: the model proposed nothing."); return; }
-                        if (text.IndexOfAny(Newlines) >= 0)
-                        {
-                            var line = snapshot.GetLineFromPosition(position);
-                            var eol = line.LineBreakLength > 0 ? line.GetLineBreakText() : snapshot.LineCount > 1
-                                ? snapshot.GetLineFromLineNumber(snapshot.LineCount - 2).GetLineBreakText() : view.Options.GetOptionValue(DefaultOptions.NewLineCharacterOptionId);
-                            text = text.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", eol);
-                        }
+                        var eol = line.LineBreakLength > 0 ? line.GetLineBreakText() : snapshot.LineCount > 1
+                            ? snapshot.GetLineFromLineNumber(snapshot.LineCount - 2).GetLineBreakText() : view.Options.GetOptionValue(DefaultOptions.NewLineCharacterOptionId);
+                        var linePrefix = snapshot.GetText(line.Start.Position, position - line.Start.Position);
+                        var singleLineOnly = lineSuffix.Length != 0 || IsSingleLineConfigFile();
+                        var following = !singleLineOnly && (text.IndexOf('\n') >= 0 || text.IndexOf('\r') >= 0)
+                            ? Math.Min(5, snapshot.LineCount - line.LineNumber - 1) : 0;
+                        var nextLines = following == 0 ? Array.Empty<string>() : new string[following];
+                        for (var i = 0; i < following; i++) nextLines[i] = snapshot.GetLineFromLineNumber(line.LineNumber + 1 + i).GetText();
+                        text = InlineCompletionInput.FitSuggestion(text, linePrefix, lineSuffix, nextLines, eol, singleLineOnly);
+                        if (string.IsNullOrEmpty(text)) { services.Logger.Debug("Inline suggestion dropped after overlap normalization."); return; }
                         const int maxChars = 2000;
                         if (text.Length > maxChars)
                         {
@@ -235,9 +327,11 @@ namespace Pomp.VisualStudio.Editor
                     catch (Exception ex) { services.Logger.Debug("Inline suggestion unavailable: " + ex.Message); }
                 });
             }
-            private static readonly char[] Newlines = { '\r', '\n' };
             private void Show(SnapshotPoint point, string text, EditorChatSelection chat)
             {
+                var line = point.GetContainingLine();
+                var suffix = point.Snapshot.GetText(point.Position, line.End.Position - point.Position);
+                if (InlineCompletionInput.ShouldSuppressForSuffix(suffix)) { Clear(); return; }
                 owner = chat; suggestion = text; suggestionPosition = point.Position; suggestionSnapshot = point.Snapshot;
                 try { ghost.Show(point, text); }
                 catch { Clear(); throw; }
@@ -247,7 +341,17 @@ namespace Pomp.VisualStudio.Editor
             private void OnKeyDown(object sender, KeyEventArgs e)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
-                if (e.Key == Key.Escape || e.Key == Key.ImeProcessed) { Dismiss(); return; }
+                if (e.Key == Key.Escape || (!composing && e.Key == Key.ImeProcessed && e.ImeProcessedKey == Key.Escape))
+                {
+                    var hadSuggestion = suggestion.Length > 0;
+                    Dismiss();
+                    if (hadSuggestion) e.Handled = true;
+                    return;
+                }
+                // On Korean/CJK Windows with TSF active, Visual Studio delivers Key.ImeProcessed even for plain
+                // ASCII typing in English mode. Real IME composition dismisses in OnCompositionStart and
+                // non-matching text dismisses in OnChanged; do not dismiss here or type-through breaks.
+                if (e.Key == Key.ImeProcessed) return;
                 if (composing || suggestion.Length == 0) return;
                 var all = e.Key == Key.Tab && Keyboard.Modifiers == ModifierKeys.None;
                 var word = e.Key == Key.Right && Keyboard.Modifiers == ModifierKeys.Control;
@@ -256,7 +360,7 @@ namespace Pomp.VisualStudio.Editor
             private bool Accept(bool all)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
-                if (!Eligible() || OtherCompletionActive() || scheduledVersion != Interlocked.Read(ref contextVersion) ||
+                if (!ghost.HasCompletePreview || !Eligible() || OtherCompletionActive() || scheduledVersion != Interlocked.Read(ref contextVersion) ||
                     owner is not EditorChatSelection chat || !chat.IsSelected(boundServices!) ||
                     suggestionSnapshot != view.TextSnapshot || suggestionPosition != view.Caret.Position.BufferPosition.Position)
                 { Dismiss(); return false; }

@@ -105,7 +105,8 @@ namespace Pomp.AgentClients
                 var server = call.GetString("server");
                 return string.IsNullOrEmpty(server) || server == AcpMcpServer.Name ? null : server;
             }
-            if (name.StartsWith("mcp_pomp-vs_", StringComparison.Ordinal) || name.StartsWith("mcp_pomp_vs_", StringComparison.Ordinal))
+            if (name.StartsWith("mcp_pomp-vs_", StringComparison.Ordinal) || name.StartsWith("mcp_pomp_vs_", StringComparison.Ordinal) ||
+                name.StartsWith("mcp__pomp-vs__", StringComparison.Ordinal) || name.StartsWith("mcp__pomp_vs__", StringComparison.Ordinal))
                 return null;
             if (name.StartsWith("mcp__", StringComparison.Ordinal))
             {
@@ -123,12 +124,24 @@ namespace Pomp.AgentClients
             return null;
         }
 
+        // Role filters, project rules and the approval gate must classify the same file tools.
+        internal static string? FileMutationKind(string name)
+        {
+            if (string.Equals(name, "write_file", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "write_to_file", StringComparison.OrdinalIgnoreCase)) return "write";
+            if (string.Equals(name, "edit_file", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "replace_file_content", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "multi_replace_file_content", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "delete_file", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "move_file", StringComparison.OrdinalIgnoreCase)) return "edit";
+            return null;
+        }
+
         internal static string CanonicalToolName(string name, string? host, JObject call)
         {
             if (host != null) return host;
             if (AgyFileReadTools.Contains(name)) return "read";
-            if (string.Equals(name, "write_file", StringComparison.OrdinalIgnoreCase)) return "write";
-            if (string.Equals(name, "edit_file", StringComparison.OrdinalIgnoreCase)) return "edit";
+            if (FileMutationKind(name) is string kind) return kind;
             if (string.Equals(name, "run_command", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(name, "manage_task", StringComparison.OrdinalIgnoreCase)) return "bash";
             if (string.Equals(name, "search_web", StringComparison.OrdinalIgnoreCase)) return "web_search";
@@ -245,10 +258,8 @@ namespace Pomp.AgentClients
             }
             if (CustomAllowed.Contains(name)) return true;
             if (AgyFileReadTools.Contains(name)) return CustomAllowed.Any(t => OmpReadGroupNames.Contains(t));
-            if (string.Equals(name, "write_file", StringComparison.OrdinalIgnoreCase))
-                return CustomAllowed.Contains("write") || CustomAllowed.Any(t => OmpEditGroupNames.Contains(t));
-            if (string.Equals(name, "edit_file", StringComparison.OrdinalIgnoreCase))
-                return CustomAllowed.Any(t => OmpEditGroupNames.Contains(t));
+            if (FileMutationKind(name) is string kind)
+                return (kind == "write" && CustomAllowed.Contains("write")) || CustomAllowed.Any(t => OmpEditGroupNames.Contains(t));
             if (string.Equals(name, "run_command", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(name, "manage_task", StringComparison.OrdinalIgnoreCase))
                 return (action is "status" or "list" && CustomAllowed.Any(t => OmpReadGroupNames.Contains(t))) ||
@@ -285,6 +296,7 @@ namespace Pomp.AgentClients
 
             var policyArgs = new JObject();
             if (call.GetString("path") is string path && path.Length > 0) policyArgs["path"] = path;
+            if (call.GetString("destination") is string destination) policyArgs["destination"] = destination;
             if (call.GetString("command") is string command && command.Length > 0) policyArgs["command"] = command;
             if (call.GetString("cwd") is string cwd && cwd.Length > 0) policyArgs["cwd"] = cwd;
 
@@ -302,7 +314,7 @@ namespace Pomp.AgentClients
             var isRead = host != null ? AcpEditGate.ReadOnly(host) : IsAgyReadTool(name, action);
             if (!isRead)
             {
-                var kind = name is "write_file" or "edit_file"
+                var kind = FileMutationKind(name) != null
                     ? PermissionKind.FileWrite
                     : name is "run_command" or "manage_task"
                         ? PermissionKind.ProcessExec

@@ -4,50 +4,41 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
-using Microsoft.VisualStudio.Text;
-using Microsoft.VisualStudio.Text.Tagging;
 
 namespace Pomp.VisualStudio.Editor
 {
     internal static class CaptionPlacement
     {
-        internal static SpaceNegotiatingAdornmentTag CreateSlot(double width)
-        {
-            return new SpaceNegotiatingAdornmentTag(width, 0, 0, 0, 0, PositionAffinity.Predecessor, new object(), typeof(CaptionPlacement));
-        }
-
-        // Measure in document coordinates even when the caption starts outside the viewport.
-        // Returning zero in wrap mode is important: even a button-wide EOL slot could add a visual row.
-        internal static double Place(FrameworkElement caption, double sourceRight, double controlsRight,
-            double viewportRight, bool wraps, double textTop, double textHeight, out bool clipped)
+        // Keep code captions strictly on the overlay layer (never a SpaceNegotiatingAdornmentTag)
+        // so the button and summary never enter the text formatter or affect caret movement.
+        internal static void Place(FrameworkElement caption, double controlsRight,
+            double viewportRight, double textTop, double textHeight, out bool clipped)
         {
             double left = controlsRight + 16;
             caption.MaxWidth = double.PositiveInfinity;
             caption.MaxHeight = textHeight;
             caption.Measure(new Size(caption.MaxWidth, textHeight));
-            clipped = wraps && caption.DesiredSize.Width > viewportRight - left;
+            double available = Math.Max(0, viewportRight - left);
+            clipped = caption.DesiredSize.Width > available;
             if (clipped)
             {
-                caption.MaxWidth = Math.Max(0, viewportRight - left);
+                caption.MaxWidth = available;
                 caption.Measure(new Size(caption.MaxWidth, textHeight));
             }
             Canvas.SetLeft(caption, left);
             Canvas.SetTop(caption, textTop + (textHeight - caption.DesiredSize.Height) / 2);
-            return wraps ? 0 : Math.Ceiling(left - sourceRight + caption.DesiredSize.Width);
         }
     }
 
-    /// <summary>One editor row. Only wrapped views pan locally; ordinary views pan the editor.</summary>
+    /// <summary>One editor row. Clipped summaries pan locally on wheel and open the full reader on click.</summary>
     internal sealed class CaptionStrip : ScrollViewer
     {
         internal readonly Button Request;
         internal readonly TextBlock Sentence;
-        private readonly Func<CaptionStrip, int, bool> panEditor;
         private readonly string fullText;
 
-        internal CaptionStrip(Button request, string text, Func<CaptionStrip, int, bool> panEditor)
+        internal CaptionStrip(Button request, string text)
         {
-            this.panEditor = panEditor;
             fullText = text;
             Request = request;
             Sentence = new TextBlock { Text = text.Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' '), TextWrapping = TextWrapping.NoWrap, FontSize = 10, FontStyle = FontStyles.Italic,
@@ -91,7 +82,6 @@ namespace Pomp.VisualStudio.Editor
         {
             // Don't call ScrollViewer's vertical wheel handler: a caption that fits should leave the wheel to the editor.
             if ((Keyboard.Modifiers & ModifierKeys.Control) != 0) return;
-            if (double.IsPositiveInfinity(MaxWidth)) { e.Handled = panEditor(this, e.Delta); return; }
             if (ScrollableWidth <= 0) return;
             double step = Math.Min(48, ViewportWidth * .8);
             ScrollToHorizontalOffset(HorizontalOffset - step * e.Delta / 120.0);
@@ -107,7 +97,7 @@ namespace Pomp.VisualStudio.Editor
         protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
         {
             // A constrained sentence has a click path as well as wheel panning. Its button still refreshes it.
-            if (!double.IsPositiveInfinity(MaxWidth)) OpenReader();
+            if (ScrollableWidth > 0) OpenReader();
             e.Handled = true;
         }
     }
