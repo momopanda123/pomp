@@ -75,7 +75,6 @@ export function SkillsView({ controller, locale, disabled, busy, onUseSkill }: {
             { id: 'on', label: t('skills.filterOn'), badge: onCount, testId: 'skills-filter-on' },
             { id: 'off', label: t('skills.filterOff'), badge: all.length - onCount, testId: 'skills-filter-off' }]} />
         </Toolbar>
-        <p className="ui-note ui-muted">{t('skills.scopeHint')}</p>
         {manager.createdNote && <p className="ui-note" role="status" data-testid="skills-created">{manager.createdNote}</p>}
         {manager.together.length > 0 && <p className="ui-note" role="status" data-testid="skills-together">{t('ext.together', { names: manager.together.join(', ') })}</p>}
         {manager.readError && <p className="ui-note" role="alert" data-testid="skills-read-error">{manager.readError}</p>}
@@ -89,7 +88,7 @@ export function SkillsView({ controller, locale, disabled, busy, onUseSkill }: {
           </DataTable>
         </div>
       </div>
-      <Pager paged={paged} testId="skills-pager" />
+      <Pager paged={paged} wheelPaging={false} testId="skills-pager" />
     </ViewSection>
   </div>;
 }
@@ -112,8 +111,7 @@ function SkillRow({ skill, manager, t, controls, shared }: { skill: SkillInfo; m
     <span role="cell" className="ui-cell ui-actions">
       {!skill.unreadable && <IconButton icon="send" label={t('skills.useInChat')} disabled={locked || !skill.invocable || !on} testId={`skill-manage-use-${skill.name}`} onClick={() => manager.use(skill)} />}
       {writable && !skill.unreadable && <IconButton icon="edit" label={t('skills.edit')} disabled={locked} testId={`skills-edit-${skill.source}-${skill.name}`} onClick={() => manager.edit(skill)} />}
-      {controls && skill.overridden === true && <IconButton icon="undo" label={t('skills.resetOverride')} disabled={locked} testId={`skill-reset-${skill.name}`} onClick={() => manager.reset(skill)} />}
-      <IconButton icon="external" label={t('skills.open')} disabled={locked || !skill.file} testId={`skill-open-${skill.name}`} onClick={() => manager.open(skill)} />
+      <IconButton icon="squarePen" label={t('skills.open')} disabled={locked || !skill.file} testId={`skill-open-${skill.name}`} onClick={() => manager.open(skill)} />
       {writable && <IconButton icon="trash" tone="danger" label={t('tools.delete')} disabled={locked || !skill.hash} testId={`skill-delete-${skill.name}`} onClick={() => manager.remove(skill)} />}
     </span>
   </div>;

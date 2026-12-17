@@ -116,6 +116,14 @@
 .ui-avatar.agents-avatar.missing { box-sizing: border-box; border: 1px dashed var(--pomp-warning); background: transparent; color: var(--pomp-warning); }
 .agents-avatar-stack { display: inline-flex; align-items: center; padding-left: 4px; }
 .agents-avatar-stack > .agents-avatar { margin-left: -4px; box-shadow: 0 0 0 2px var(--pomp-bg); }
+/* Center 20px icons on 16px tracks for a slight overlap; pad their outside edges against clipping. */
+.team-member-avatars { display: inline-grid; grid-template-columns: repeat(2, 16px); grid-auto-rows: 16px; padding: 2px; place-items: center; vertical-align: middle; }
+.team-member-avatars > :first-child:nth-last-child(3) { grid-column: 1 / -1; }
+.team-member-overflow {
+  display: grid; place-items: center; width: 20px; height: 20px; border-radius: var(--pomp-radius-sm);
+  background: var(--pomp-code-bg); color: var(--pomp-fg); box-shadow: inset 0 0 0 1px var(--pomp-border);
+  font-size: 9px; font-weight: 600; font-variant-numeric: tabular-nums;
+}
 /* A destination's picture in the composer (chip, target list, @ list): small, a team's members overlapped against the surface they sit on. */
 .destination-avatar-stack > .agents-avatar { box-shadow: 0 0 0 1px var(--pomp-panel-bg); }
 .send-target-chip .destination-avatar-stack > .agents-avatar { box-shadow: 0 0 0 1px var(--pomp-bg); }
@@ -198,8 +206,7 @@
 .agents-dialog .field-error p { margin: 0; }
 /* A table inside a dialog has no card around it: it gets its own frame. */
 .agents-dialog :is(.template-preview, .team-member-picker) .ui-table { border: 1px solid var(--pomp-border); border-radius: var(--pomp-radius); overflow: hidden; }
-.agents-dialog .dialog-loading { min-height: 48px; justify-content: center; align-items: center; }
-.agents-dialog .dialog-status { margin: 0; padding: 0 10px 8px; color: var(--pomp-muted-fg); }
+.team-member-picker > .ui-search { margin-top: 6px; }
 .agents-dialog .switch-field .ui-switch { max-width: 100%; white-space: normal; text-align: left; }
 .agents-dialog .dialog-error {
   max-height: 20vh;
@@ -254,6 +261,14 @@
   border-radius: var(--pomp-radius-sm);
   min-width: 0;
 }
+.selected-member-row[data-member-drop='before'] { box-shadow: inset 0 2px var(--pomp-focus-border); }
+.selected-member-row[data-member-drop='after'] { box-shadow: inset 0 -2px var(--pomp-focus-border); }
+.team-member-order[data-member-drop-page='next'] [data-testid='team-members-pager'] button[value='next'],
+.team-member-order[data-member-drop-page='previous'] [data-testid='team-members-pager'] button[value='previous'] { outline: 1px solid var(--pomp-focus-border); }
+.member-handle { display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; }
+.member-handle > .icon { color: var(--pomp-muted-fg); flex: none; }
+.member-handle[draggable='true'] { cursor: grab; user-select: none; }
+.member-handle[draggable='true']:active { cursor: grabbing; }
 .member-index {
   color: var(--pomp-muted-fg);
   font-size: 11px;

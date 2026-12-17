@@ -19,12 +19,12 @@ namespace Pomp.AgentClients
     {
         private bool Offered(HostToolDefinition tool) => tool.Hidden != true && tool.Name != HostToolNames.RemoveProjectFile &&
             (HostToolNames.All.Contains(tool.Name) || tool.Name == "search_codebase" || (_control != null && tool.Name == "build_codebase_context")) &&
-            _allowed(tool.Name) &&
+            EditGate?.AllowsHost(tool.Name) != false && _allowed(tool.Name) &&
             (_toolPolicy?.Invoke() ?? AcpToolPolicy.All).AllowsHostTool(tool.Name, _readOnlyRun?.Invoke() == true, _disabledTools?.Invoke());
 
         private bool ControlOffered(HostToolDefinition tool)
         {
-            if (_control == null) return false;
+            if (_control == null || EditGate?.AllowsHost(tool.Name) == false) return false;
             var readOnly = _readOnlyRun?.Invoke() == true || (_toolPolicy?.Invoke()?.IsReadOnly == true);
             if (tool.Name == AcpControlTools.Computer && (_desktopClient == null || readOnly)) return false;
             if (readOnly && tool.Name is "delegate_task" or "task_status" or "task_cancel" or "run_team") return false;
@@ -138,8 +138,14 @@ namespace Pomp.AgentClients
                 if (method != "tools/call") return Error(id, -32601, "Method not found");
                 if (parameters == null || parameters["name"] is not JValue { Value: string name } || name.Length > 128 || parameters["arguments"] is not (null or JObject))
                     return Error(id, -32602, "Invalid tool arguments");
-                var control = _server._control != null && AcpControlTools.Definitions.Any(t => t.Name == name);
-                if (!control && (!_server._registry.TryGet(name, out var tool) || !_server.Offered(tool.Definition)))
+                var turn = _server._turnToken();
+                if (turn.IsCancellationRequested || _closed.IsCancellationRequested)
+                    return Error(id, -32000, PompLanguage.Pick("진행 중인 요청이 없어요.", "No active turn."));
+                // Discovery is cached by agy. Check the current turn's authority again,
+                // including for controls that bypass the VS tool dispatcher.
+                var definition = AcpControlTools.Definitions.FirstOrDefault(t => t.Name == name);
+                var control = definition != null;
+                if (control ? !_server.ControlOffered(definition!) : !_server._registry.TryGet(name, out var tool) || !_server.Offered(tool.Definition))
                     return Error(id, -32602, PompLanguage.Pick("알 수 없거나 비활성화된 도구예요.", "Unknown or disabled tool."));
 
                 if (name == AcpControlTools.Computer)
@@ -152,11 +158,12 @@ namespace Pomp.AgentClients
                         meta["antigravity.google/root_conversation_id"] is not JValue { Value: string root } || root != session)
                         return Error(id, -32602, "Desktop control requires the active top-level conversation.");
                 }
-                var turn = _server._turnToken();
-                if (turn.IsCancellationRequested || _closed.IsCancellationRequested)
-                    return Error(id, -32000, PompLanguage.Pick("진행 중인 요청이 없어요.", "No active turn."));
-                if (!control && _server.EditGate is { Permitted: false } && !AcpEditGate.ReadOnly(name))
+                if ((!control || name == "run_team") && _server.EditGate is { Permitted: false } && !AcpEditGate.ReadOnly(name))
                     return Result(id, AcpEditGate.Denied());
+                var arguments = parameters["arguments"] as JObject ?? new JObject();
+                if (control && _server.EditGate is { IsolatedCoordinator: true } gate &&
+                    gate.CheckPolicy("call_mcp_tool", name, arguments) is string blocked)
+                    return Error(id, -32602, blocked);
                 if (!_server._calls.Wait(0))
                     return Error(id, -32000, PompLanguage.Pick("실행 중인 도구가 너무 많아요.", "Too many concurrent tool calls."));
                 var call = new Pending();
@@ -165,7 +172,7 @@ namespace Pomp.AgentClients
                     _server._calls.Release();
                     return Error(id, -32600, "Duplicate request id");
                 }
-                DispatchAsync(id, call, name, parameters["arguments"] as JObject ?? new JObject(), turn, control).Forget(_server._logger, "ACP MCP tool call");
+                DispatchAsync(id, call, name, arguments, turn, control).Forget(_server._logger, "ACP MCP tool call");
                 return null;
             }
 

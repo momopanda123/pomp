@@ -13,6 +13,8 @@ namespace Pomp.Features
     {
         public string Id { get; set; } = string.Empty;
         public string Name { get; set; } = string.Empty;
+        public string Scope { get; set; } = string.Empty;
+        public int Revision { get; set; }
         /// <summary><c>#RRGGBB</c>.</summary>
         public string Color { get; set; } = string.Empty;
     }
@@ -52,7 +54,7 @@ namespace Pomp.Features
         /// Adds the lines to that knowledge as a piece anchored to them (a duplicate of a saved piece adds nothing). Throws
         /// <see cref="InvalidOperationException"/> or <see cref="ArgumentException"/> with a message for the user.
         /// </summary>
-        Task AddKnowledgeLinesAsync(string knowledgeId, KnowledgeDraft lines, CancellationToken cancellationToken);
+        Task AddKnowledgeLinesAsync(KnowledgeTagInfo target, KnowledgeDraft lines, CancellationToken cancellationToken);
 
         /// <summary>Opens the page's new-knowledge form with these lines as its first piece (Tools › Knowledge).</summary>
         void OpenKnowledgeDraft(KnowledgeDraft lines);

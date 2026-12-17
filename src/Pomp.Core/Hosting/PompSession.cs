@@ -45,6 +45,8 @@ namespace Pomp.Hosting
         internal Func<string?>? AntigravityCliLocator { get; set; }
         internal IOmpProcessLauncher? AcpLauncher { get; set; }
         internal AcpCatalog AcpCatalog { get; } = new AcpCatalog();
+        internal readonly KnowledgeBatchCoordinator KnowledgeBatches = new KnowledgeBatchCoordinator();
+        internal readonly KnowledgeUpdatePrompts KnowledgeUpdates = new KnowledgeUpdatePrompts();
 
         /// <summary>Usage metrics sink (tests); by default the session keeps <see cref="UsageMetrics.FileName"/> in the data folder.</summary>
         public UsageMetrics? Metrics { get; set; }
@@ -305,7 +307,10 @@ namespace Pomp.Hosting
                 return null;
             }, scopePermissionIds: managedWorkspace);
             // "Always allow" is remembered per workspace: the root the running omp was started in.
-            _gate = new PermissionGate(settings, _ui, _logger, _metrics, () => Volatile.Read(ref _workingDirectory)) { AskEveryTime = RunAsksEveryApproval };
+            _gate = new PermissionGate(settings, _ui, _logger, _metrics, () => Volatile.Read(ref _workingDirectory))
+            {
+                AskEveryTime = RunAsksEveryApproval, UserHome = _options.UserHome, DataDirectory = environment.DataDirectory,
+            };
             _workspaceTrust = workspaceTrust ?? new WorkspaceTrust(environment.DataDirectory, ToolResourceFiles.Home(_options.UserHome), _logger);
             if (adapters is IInstalledSkillAdapters skillAdapters) { _installedSkills = new InstalledSkills(skillAdapters.InstalledSkills); registry.Register(_installedSkills); }
             _terminalJobs = new TerminalJobs(environment, _ui);
@@ -339,7 +344,7 @@ namespace Pomp.Hosting
                 processLauncher,
                 registry,
                 _logger,
-                _options.Bridge, VerifyQuestionPolicyAsync);
+                _options.Bridge, VerifyEnginePoliciesAsync);
             _options.AcpCatalog.BindStore(environment.DataDirectory, _logger);
             _providerCredentials = new ProviderCredentialStore(environment.DataDirectory, _logger);
             _providerSetup = new ProviderSetup(_providerCredentials, settings, environment, _resolver, processLauncher, _options, _ui,
@@ -373,7 +378,7 @@ namespace Pomp.Hosting
             registry.Register(new ManageMcpTool(this));
             _dispatcher = new HostToolDispatcher(registry, _gate, (frame, token) => _bridge.SendFrameAsync(frame, token), _logger);
             _dispatcher.AdmissionCheck = (invocation, kind) => WorkspaceSwitchBlock()
-                ?? ProjectExecutionPolicy.CheckTool(_workingDirectory, invocation.ToolName, invocation.Arguments)
+                ?? ProjectExecutionPolicy.CheckTool(_workingDirectory, invocation.ToolName, invocation.Arguments, ToolRoots())
                 ?? ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, kind)
                 ?? (kind == Pomp.Permissions.PermissionKind.None ? null : AutomationApprovalBlock());
             _dispatcher.OwnerContext = () => EditorSessionContext;
@@ -524,6 +529,7 @@ namespace Pomp.Hosting
             }
 
             solutionTimer?.Dispose();
+            StopKnowledgeBatch();
             DisposeKnowledgeTimer();
             _bridge.StateChanged -= OnBridgeStateChanged;
             _bridge.FrameReceived -= OnFrameReceived;
@@ -650,6 +656,8 @@ namespace Pomp.Hosting
 
         // ---- launch ----------------------------------------------------------------------------------------------
 
+        private ToolFileRoots ToolRoots(string? worktree = null) => new ToolFileRoots(worktree, _options.UserHome, _environment.DataDirectory);
+
         /// <summary>Everything needed for one omp start; called by the bridge for every attempt (also automatic restarts).</summary>
         private async Task<OmpLaunchOptions> BuildLaunchOptionsAsync(CancellationToken cancellationToken)
         {
@@ -671,6 +679,7 @@ namespace Pomp.Hosting
             // omp applies no project trust (docs/architecture.md "작업 영역 신뢰"): engine configuration in the workspace that the user
             // has not trusted as it is now keeps omp from starting there; the chat shows what would run.
             Volatile.Write(ref _launchTrustRoot, NormalizePath(root));
+            Volatile.Write(ref _trustedKnowledgeRoot, "");
             var trust = _workspaceTrust.Evaluate(root, _settings.LoadDiscoveredOmpExtensions);
             PublishTrust(trust);
             if (trust.Required && !trust.Trusted)
@@ -682,6 +691,7 @@ namespace Pomp.Hosting
             WorkspaceOrigin.Outcome? adoptedOrigin;
             lock (_stateLock) { adoptedOrigin = _adoptedWorkspaceOrigin; _adoptedWorkspaceOrigin = null; }
             if (adoptedOrigin != null) ReportWorkspaceOrigin(adoptedOrigin);
+            InitializeKnowledge(root);
 
             // omp treats any --config overlay problem as a hard startup error: the file must exist (absolute path) before the spawn.
             var overlayPath = Path.Combine(dataDirectory, "omp", "pomp-overlay-" + _engineKey + ".yml");
@@ -701,17 +711,16 @@ namespace Pomp.Hosting
                 _logger.Warn("Could not prepare vs-state.json: " + ex.Message);
             }
 
-            var extensionArguments = _settings.LoadOmpExtensions
-                ? OmpExtensionArguments.Build(_environment.ExtensionDirectory ?? string.Empty)
-                : Array.Empty<string>();
-            // A project policy is enforced inside omp by the extension's guard: never start without it for such a workspace.
-            if (ProjectExecutionPolicy.Exists(root) && (extensionArguments.Count == 0 || !OmpExtensionArguments.ContainsModule(_environment.ExtensionDirectory, "./extensions/permissions.ts")))
-                throw new OmpBridgeException(PompLanguage.Pick("이 작업 영역의 .pomp/permissions.json을 적용할 수 없어요.", "The .pomp/permissions.json of this workspace cannot be enforced."));
+            var package = OmpExtensionArguments.FindPackageDirectory(_environment.ExtensionDirectory);
+            var loadPackage = _settings.LoadOmpExtensions && package != null;
+            // The disk guard is independent of both optional extensions and the project rule file.
+            if ((package != null || ProjectExecutionPolicy.Exists(root)) && !OmpExtensionArguments.ContainsModule(_environment.ExtensionDirectory, "./extensions/permissions.ts"))
+                throw new OmpBridgeException(PompLanguage.Pick("작업 영역 파일 보호를 적용할 수 없어요.", "Workspace file protection cannot be enforced."));
             // Subagents cannot ask for approval: without the extension's guard keeping them away, neither computer nor browser use runs.
-            var computerGuardInstalled = extensionArguments.Count > 0 && OmpExtensionArguments.ContainsModule(_environment.ExtensionDirectory, "./extensions/computer-guard.ts");
+            var computerGuardInstalled = loadPackage && OmpExtensionArguments.ContainsModule(_environment.ExtensionDirectory, "./extensions/computer-guard.ts");
             var computer = PrepareComputerUse(stateDirectory, computerGuardInstalled, blockNetwork);
             // Isolated tasks only with the extension that limits them to isolation teams (docs/architecture.md §8.11).
-            var worktreeBase = extensionArguments.Count > 0 && OmpExtensionArguments.ContainsModule(_environment.ExtensionDirectory, "./extensions/teams.ts") ? ProjectData.Folder(root, "wt") : null;
+            var worktreeBase = loadPackage && OmpExtensionArguments.ContainsModule(_environment.ExtensionDirectory, "./extensions/teams.ts") ? ProjectData.Folder(root, "wt") : null;
             // The conversations live in the workspace's .pomp folder; the ones omp kept in its own folder move there first.
             var sessionDirectory = ProjectData.Sessions(root, ToolResourceFiles.Home(_options.UserHome), out var movedSessions);
             if (movedSessions != null)
@@ -723,7 +732,8 @@ namespace Pomp.Hosting
             string? pluginDirectory = null;
             try { pluginDirectory = new AgentRoster(root, _options.UserHome, _options.UserTeamsDirectory) { AcpWorkers = AcpWorkersEnabled }.SyncEngineAgents(); }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { _logger.Warn("Could not prepare the project roles for the engine: " + ex.Message); }
-            extensionArguments = ConfigureQuestionPolicy(extensionArguments, dataDirectory);
+            ConfigureQuestionPolicy(dataDirectory);
+            var extensionArguments = OmpExtensionArguments.ChatPolicies(package, loadPackage, _questionPolicyInstalled);
             lock (_overlayRewriteLock)
                 WriteOverlay(overlayPath, root, hostTools, blockNetwork ? OmpNetworkTools.Names : null, computer, worktreeBase);
             // omp loads the .env of the folder it is started in (before --cwd moves it into the workspace): start it in POMP's own
@@ -775,11 +785,17 @@ namespace Pomp.Hosting
                 _providerCredentials.ApplyLocalServersCertificates(launch.Environment);
             }
             launch.Environment["POMP_HOST"] = "1";
-            launch.Environment["POMP_ACP_WORKERS"] = AcpWorkersEnabled ? "1" : "0";
+            launch.Environment["POMP_NATIVE_WORKER"] = "0";
+            var verifiedEngine = AcpWorkersEnabled;
+            var pipelineEnabled = verifiedEngine && worktreeBase != null;
+            launch.Environment["POMP_ACP_WORKERS"] = verifiedEngine ? "1" : "0";
+            launch.Environment["POMP_PIPELINE_WORKSPACE"] = pipelineEnabled ? "1" : "0";
             launch.Environment["POMP_HOST_VERSION"] = _environment.HostVersion ?? string.Empty;
             launch.Environment["POMP_VS_VERSION"] = _environment.VsVersion ?? string.Empty;
             launch.Environment["POMP_SOLUTION_ROOT"] = root;
             launch.Environment["POMP_STATE_DIR"] = stateDirectory;
+            launch.Environment["POMP_DATA_DIR"] = dataDirectory;
+            launch.Environment["POMP_USER_HOME"] = ToolResourceFiles.Home(_options.UserHome);
             // Explicit .pomp skill aliases must honor the same live switches as native /skill:<name>.
             launch.Environment["POMP_SKILL_OVERLAY"] = overlayPath;
             // An automation run's tab runs unattended: no edit-plan card or question dialog waits for someone who is not there (the guard reads a missing file as OFF).
@@ -821,6 +837,7 @@ namespace Pomp.Hosting
                     if (_workingDirectory.Length > 0) _managedInitialSession = null;
                 }
                 _workingDirectory = root;
+                _pipelineWorkspaceEnabled = pipelineEnabled;
                 // Pin the actual launch argv, not a subsequently changed profile setting.
                 _runningMcpFiles = new NativeMcpConfig(root, _options.UserHome, LaunchProfile(launch.Arguments as IReadOnlyList<string> ?? launch.Arguments.ToArray()), launchDirectory);
                 _mcpEditedDuringLaunch = false;
@@ -1088,6 +1105,8 @@ namespace Pomp.Hosting
             lock (_stateLock)
             {
                 old = _epoch;
+                foreach (var turn in _turns.Values)
+                    if (turn.NativePipeline is NativePipeline round) CloseNativePipelineLocked(round);
                 _epoch = new CancellationTokenSource();
                 _epochConnection = connection;
                 _availableCommands = new JArray();
@@ -1112,6 +1131,8 @@ namespace Pomp.Hosting
             lock (_stateLock)
             {
                 old = _epoch;
+                foreach (var turn in _turns.Values)
+                    if (turn.NativePipeline is NativePipeline round) CloseNativePipelineLocked(round);
             }
 
             Cancel(old);

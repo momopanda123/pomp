@@ -1,4 +1,4 @@
-import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
+import type { ExtensionAPI, ExtensionCommandContext } from '@oh-my-pi/pi-coding-agent';
 import fs from 'node:fs';
 import path from 'node:path';
 import { antigravitySelector, directPath, resolveRole, type RoleInfo } from '../lib/agent-roles.ts';
@@ -17,7 +17,7 @@ interface TeamData {
   mode?: 'lead' | 'parallel' | 'pipeline';
   instructions?: string;
   membersOnly?: boolean;
-  /** Members work in isolated copies (docs/architecture.md §8.11). */
+  /** Work outside the original checkout (docs/architecture.md §8.11). */
   isolation?: boolean;
 }
 
@@ -157,7 +157,8 @@ export default function teams(pi: ExtensionAPI): void {
   let activeRound: TeamRound | undefined;
   let activeAcp: Map<string, string> | undefined;
   pi.on('before_agent_start', (event, ctx) => {
-    if (ctx.agent?.kind === 'sub' && /^\[POMP team members: [a-z0-9,-]+\]$/m.test(event.prompt))
+    // The engine also uses the members marker to grant its peer messaging tool.
+    if (ctx.agent?.kind === 'sub' && /^\[POMP team (members|pipeline): [a-z0-9,-]+\]$/m.exec(event.prompt)?.[1] === 'members')
       return { systemPrompt: [...event.systemPrompt, `## This turn's POMP team discussion\n${PEER_EXCHANGE}`] };
   });
 
@@ -227,9 +228,9 @@ export default function teams(pi: ExtensionAPI): void {
   for (const name of ['session_start', 'session_switch'] as const)
     pi.on(name, (_event, ctx) => { if (ctx?.agent?.kind !== 'sub') clearRestrictions(); });
 
-  pi.registerCommand('pomp-team', {
-    description: 'Execute a team dispatch with coordinated instructions',
-    handler: async (args, ctx) => {
+  const teamCommand = (pipelineCommand: boolean) => ({
+    description: pipelineCommand ? 'Dispatch a POMP team in one isolated worktree' : 'Execute a team dispatch with coordinated instructions',
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
       if (ctx.agent?.kind !== 'main' || !ctx.isIdle()) {
         ctx.ui.notify('Team messages must start in an idle group conversation.', 'warning');
         return;
@@ -332,6 +333,30 @@ export default function teams(pi: ExtensionAPI): void {
         }
       }
       const isolated = team.isolation === true;
+      const mode = team.mode === 'parallel' || team.mode === 'pipeline' ? team.mode : 'lead';
+      const sharedIsolation = isolated && mode === 'pipeline';
+      if (pipelineCommand !== sharedIsolation) {
+        ctx.ui.notify(pick('팀 설정이 바뀌었거나 현재 실행 방식을 사용할 수 없어요.', 'Team settings changed or this dispatch mode is unavailable.'), 'warning');
+        return;
+      }
+      let admittedMembers: string[] | undefined;
+      let workspaceId: string | undefined;
+      if (sharedIsolation) {
+        const marker = fresh && /^--pipeline ([a-f0-9]{32}):([a-z0-9,-]+)(?:\s+([\s\S]*))?$/.exec(userMessage);
+        if (process.env.POMP_PIPELINE_WORKSPACE !== '1' || !marker) {
+          ctx.ui.notify(pick('격리된 순차 실행은 지원되는 POMP 팀 대화에서 시작해 주세요.', 'Start an isolated pipeline from a supported POMP team conversation.'), 'warning');
+          return;
+        }
+        workspaceId = marker[1]!;
+        admittedMembers = marker[2]!.split(',');
+        let cursor = 0;
+        for (const member of team.members) if (member === admittedMembers[cursor]) cursor++;
+        if (cursor !== admittedMembers.length) {
+          ctx.ui.notify(pick('팀 구성이 바뀌었어요. 다시 보내 주세요.', 'The team roster changed. Send the request again.'), 'warning');
+          return;
+        }
+        userMessage = marker[3] ?? '';
+      }
 
       const membersInfo: RoleInfo[] = [];
       const acp = new Map<string, string>();
@@ -356,7 +381,7 @@ export default function teams(pi: ExtensionAPI): void {
         membersInfo.push(info);
       }
 
-      const activeMembers = resolveActiveTeamMembers(team.members, mentionOnlyMembers, membersInfo, userMessage);
+      const activeMembers = admittedMembers ?? resolveActiveTeamMembers(team.members, mentionOnlyMembers, membersInfo, userMessage);
       if (activeMembers.length === 0) {
         const tags = team.members.map((m) => `@${m}`).join(', ');
         ctx.ui.notify(
@@ -383,10 +408,14 @@ export default function teams(pi: ExtensionAPI): void {
       // `--continue` whose entries were all dropped (malformed, non-members) is an ordinary new run. Isolated members cannot be
       // continued (omp keeps no live copy), so an isolation team always starts new ones.
       const continuing = !isolated && continuation !== null && continuingMembers.size > 0;
-      const mode = team.mode === 'parallel' || team.mode === 'pipeline' ? team.mode : 'lead';
       const guidance = mode === 'pipeline' ? 'Complete your stage using the preceding member’s actual handoff when supplied.'
         : mode === 'parallel' ? 'Give your independent answer; coordinate directly where your work overlaps.'
           : 'Discuss substantive proposals with your teammates. Report your own conclusion and any disagreement.';
+      const worktree = sharedIsolation
+        ? 'All stages work in the same isolated copy, not the original checkout. Read, modify, and test the accumulated file changes from earlier stages as needed for your role. Only the final change set is offered for approval.'
+        : isolated ? 'Your changes stay in your isolated work tree for review.'
+          : mode === 'pipeline' ? 'Work in the shared checkout with the changes left by previous stages.'
+            : 'Before editing shared files, coordinate directly with the other members to prevent conflicts.';
 
       const briefLines = [
         `<!-- pomp-team:${team.id} -->`,
@@ -401,29 +430,33 @@ export default function teams(pi: ExtensionAPI): void {
           ...Array.from(continuingMembers, ([role, id]) => `- ${role} -> agent://${id}`),
         ] : []),
         '## Group conversation',
-        isolated ? 'Members work in isolated work trees, not the shared checkout.'
-          : 'Before editing shared files, coordinate directly with the other members to prevent conflicts.',
+        worktree,
         `<!-- /pomp-team -->`,
       ].filter(Boolean);
 
       const brief = briefLines.join('\n\n');
-      const context = [`Team: ${team.title}`, team.goal, team.instructions, guidance,
-        isolated ? 'Your changes stay in your isolated work tree for review.' : 'Before editing shared files, coordinate directly with other members.',
+      const context = [`Team: ${team.title}`, team.goal, team.instructions, guidance, worktree,
         'Do not build or test unless your assignment requires it.'].filter(Boolean).join('\n');
-      const exchange = activeAcpMap.size
+      const exchange = mode === 'pipeline' ? 'Use the user’s language. Report your stage results and outstanding work directly. Do not message or wait for peers.'
+        : activeAcpMap.size
         ? `Use the user’s language. Reply as yourself, not as the group. For a greeting, answer briefly. Antigravity roles (${[...activeAcpMap.keys()].join(', ')}) return one independent report; do not send them messages or wait for peer replies. Coordinate only with reachable IRC peers if team_message is available; otherwise report any overlap to the lead.`
         : PEER_EXCHANGE;
-      const assignment = `[POMP team members: ${activeMembers.join(',')}]\n${exchange}\n\nUser request:\n${userMessage || team.goal || team.title}`;
+      const assignment = `[POMP team ${mode === 'pipeline' ? 'pipeline' : 'members'}: ${activeMembers.join(',')}]\n${exchange}\n\nUser request:\n${userMessage || team.goal || team.title}`;
       // Read the native schema: batch/flat and task/steps are user settings. Do not
       // change active tools, override a role model, or call tool implementations directly.
       const params = pi.getAllTools().find(t => t.name === 'task')?.parameters;
       const schema = params?.toJsonSchema?.({ fallback: (ctx: { base: unknown }) => ctx.base }) ?? params;
       const props = schema?.properties;
       const item = props?.tasks?.items?.properties ?? props;
+      let pipelineFailure: string | undefined;
       const round = createTeamRound({ members: activeMembers, continuing: continuing ? continuingMembers : new Map(),
-        mode, isolated, hostIsolated: isolated && activeAcpMap.size ? new Set(activeAcpMap.keys()) : undefined,
+        mode, isolated, workspaceId, hostIsolated: isolated && activeAcpMap.size ? new Set(activeAcpMap.keys()) : undefined,
         assignment, context, batch: !!props?.tasks, steps: !!item?.steps,
-        warn: roles => ctx.ui.notify(pick(`응답을 받지 못한 팀원: ${roles.join(', ')}`, `No member response received: ${roles.join(', ')}`), 'warning') });
+        warn: roles => {
+          const message = pick(`응답을 받지 못한 팀원: ${roles.join(', ')}`, `No member response received: ${roles.join(', ')}`);
+          if (mode === 'pipeline') pipelineFailure ??= message;
+          else ctx.ui.notify(message, 'warning');
+        } });
       activeMembersOnly = team.membersOnly === false ? null : { teamId: team.id, label: `team '${team.id}' (membersOnly)`, allowed: activeSet };
       activeIsolation = isolated ? team.id : null;
       activeRound = round;
@@ -432,8 +465,15 @@ export default function teams(pi: ExtensionAPI): void {
       // text or a member wake, owns the route. An incompatible engine must not answer solo.
       let ready = false;
       pi.events.emit('pomp:team-round', { sessionId: ctx.sessionManager.getSessionId(), members: Math.max(2, activeMembers.length),
-        route: (...args: Parameters<typeof round.next>) => activeRound === round ? round.next(...args) : undefined,
-        ready: () => { ready = true; } });
+        sharedIsolation, workspaceId,
+        route: (...args: Parameters<typeof round.next>) => {
+          if (activeRound !== round) return;
+          const calls = round.next(...args);
+          // [] means a successful terminal stop to the SDK. Never use it for a failed stage.
+          if (pipelineFailure) throw new Error(pipelineFailure);
+          return calls;
+        },
+        ready: (workspaceSupported?: boolean) => { ready = !sharedIsolation || workspaceSupported === true; } });
       if (!ready) {
         clearRestrictions();
         ctx.ui.notify(pick('팀 대화를 시작할 수 없습니다. 팀 라우팅을 지원하는 POMP 엔진이 필요합니다.', 'Team dispatch unavailable: this engine does not support team routing.'), 'warning');
@@ -445,4 +485,6 @@ export default function teams(pi: ExtensionAPI): void {
       });
     },
   });
+  pi.registerCommand('pomp-team', teamCommand(false));
+  pi.registerCommand('pomp-team-pipeline', teamCommand(true));
 }

@@ -1,8 +1,9 @@
 import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { isPompHost, offeredHostTools } from '../lib/vs-state.ts';
+import { isPompHost, matchDirtyScopes, offeredHostTools, pick, scopeVariants, toAbsolute } from '../lib/vs-state.ts';
 import { readBounded } from '../lib/project-rules.ts';
 import { validatePolicyRelativePath } from '../lib/policy-path.ts';
 import { EDIT_PLAN_TOOL, mutationTargets } from '../lib/tool-targets.ts';
@@ -38,6 +39,128 @@ function targetPaths(tool: string, input: unknown): string[] {
  if(tool==='lsp'&&args.action==='rename_file'&&typeof args.new_name==='string')result.push(args.new_name);
  return result;
 }
+
+// These are disk reservations, not permission rules. They hold for both agents and
+// isolated members, even with no policy file, and do not inspect source or diff text.
+const store = /^knowledge(?:\.v\d+)?\.(?:json|complete)(?:\.lock)?$/i;
+const localStore = /^knowledge[^/\\]*\.(?:json|complete)(?:\.lock)?$/i;
+const legacyStore = /^[0-9a-f]{64}\.json(?:\.lock)?$/i;
+const legacyFolders = ['knowledge','knowledge-v2','knowledge-sessions','knowledge-order'];
+const win = path.win32;
+
+function diskKey(value:string):string {
+ return value.replace(/^\\\\\?\\UNC\\/i,'\\\\').replace(/^\\\\\?\\/,'').replaceAll('\\','/')
+  .replace(/:(?![/\\])[^/]*$/,'').replace(/[ .\/]+$/,'').toLowerCase();
+}
+
+// Resolve junctions, symlinks and short names. A create can have one or more
+// missing components below the alias; resolve the nearest existing ancestor.
+function realKey(absolute:string):string|undefined {
+ const file=path.sep==='\\'?absolute:absolute.replaceAll('\\','/');
+ for(let current=file;;current=path.dirname(current)){
+  try{return diskKey(fs.realpathSync.native(current)+file.slice(current.length));}
+  catch(error){
+   if((error as NodeJS.ErrnoException).code!=='ENOENT'||path.dirname(current)===current)return;
+  }
+ }
+}
+
+function changesKnowledge(root:string,policyRoot:string,tool:string,input:unknown):boolean {
+ if(!input||typeof input!=='object')return false;
+ const args=input as Record<string,unknown>;
+ const targets=mutationTargets(tool==='edit_buffer_hashline'?'edit':tool,input);
+ if(!targets&&!['rename_project_file','remove_project_file','add_project_file','move','delete','rename'].includes(tool))return false;
+ if(tool==='lsp'&&!targets?.files.length&&!targets?.scopes.length)return false;
+
+ const home=process.env.POMP_USER_HOME||os.homedir();
+ const data=process.env.POMP_DATA_DIR||(process.env.LOCALAPPDATA&&path.join(process.env.LOCALAPPDATA,'Pomp'));
+ const directories=new Map<string,{dir:string;pattern:RegExp}>();
+ function protect(dir:string,pattern:RegExp):void {
+  directories.set(diskKey(dir),{dir,pattern});
+ }
+ function project(workspace:string):void {
+  protect(path.join(workspace,'.pomp'),store);
+  protect(path.join(workspace,'.pomp','local'),localStore);
+ }
+ project(policyRoot);
+ if(root!==policyRoot){
+  // Members can also run from a subfolder of <base>/<id>/m.
+  const base=process.env.POMP_NATIVE_WORKER==='1'?undefined:process.env.POMP_WORKTREE_BASE;
+  project(base&&isolatedCopy(root,base,'sub')?path.join(base,path.relative(base,root).split(path.sep)[0],'m'):root);
+ }
+ protect(path.join(home,'.pomp'),store);
+ if(data)for(const folder of legacyFolders)protect(path.join(data,folder),legacyStore);
+
+ function reserved(key:string):boolean {
+  const slash=key.lastIndexOf('/');
+  return directories.get(key.slice(0,slash))?.pattern.test(key.slice(slash+1))===true;
+ }
+ function blocked(value:unknown):boolean {
+  if(typeof value!=='string')return false;
+  const target=value.trim().replace(/^"(.*)"$/,'$1');
+  const absolute=toAbsolute(/^~[/\\]/.test(target)?home+target.slice(1):target,root);
+  if(!absolute)return false;
+  const key=diskKey(absolute);
+  if(reserved(key))return true;
+  const actual=realKey(absolute);
+  return !!actual&&actual!==key&&reserved(actual);
+ }
+
+ if(targets?.files.some(blocked))return true;
+ if(targets?.scopes.length){
+  let recursive=false;
+  for(const entry of targets.scopes)for(const scope of scopeVariants(entry,root)){
+   if(blocked(scope))return true;
+   if(!recursive){
+    const absolute=toAbsolute(scope,root);
+    if(absolute)recursive=/[*?[\]{}]/.test(scope)||!!fs.statSync(path.sep==='\\'?absolute:absolute.replaceAll('\\','/'),{throwIfNoEntry:false})?.isDirectory();
+   }
+  }
+  if(recursive&&coveredByScope(targets.scopes))return true;
+ }
+ function coveredByScope(scopes:string[]):boolean {
+  // Scope edits and directory renames can reach existing files they do not name
+  // individually. Compare using the same glob semantics as the editor guard.
+  const docs=[];
+  for(const [key,{dir,pattern}] of directories){
+   let files:string[];
+   try{files=fs.readdirSync(dir);}
+   catch(error){
+    if((error as NodeJS.ErrnoException).code==='ENOENT')continue;
+    throw error;
+   }
+   for(const name of files)if(pattern.test(name)){
+    const file=key+'/'+name.toLowerCase();
+    docs.push({display:file,keys:[file]});
+   }
+  }
+  return docs.length>0&&matchDirtyScopes({docs},scopes,root).length>0;
+ }
+ if(tool==='lsp'){
+  if(args.action!=='rename_file'||typeof args.new_name!=='string'||typeof args.file!=='string')return false;
+  return blocked(args.new_name)||blocked(win.resolve(root,win.dirname(args.file),args.new_name));
+ }
+ if(tool==='rename_project_file'&&typeof args.path==='string'&&typeof args.newName==='string'
+    &&blocked(win.join(win.dirname(args.path),args.newName)))return true;
+ if(tool==='add_project_file'&&typeof args.project==='string'&&win.isAbsolute(args.project)&&typeof args.path==='string')
+  return blocked(win.join(win.dirname(args.project),args.path));
+ if((tool==='move'||tool==='rename'||typeof args.destination==='string')&&(blocked(args.source)||blocked(args.from)||blocked(args.to)))return true;
+ if(((!targets||tool==='ast_edit')&&blocked(args.path))||blocked(args.file)||blocked(args.file_path)||blocked(args.filePath)
+    ||blocked(args.destination)||blocked(args.oldPath)||blocked(args.newPath))return true;
+ for(const key of ['files','paths','edits']){
+  const entries=args[key];
+  if(!Array.isArray(entries))continue;
+  for(const entry of entries){
+   if(typeof entry==='string'){
+    if(key==='edits'||key==='paths'&&targets&&tool!=='write')continue;
+    if(blocked(entry))return true;
+   }
+   else if(entry&&typeof entry==='object'&&(blocked(entry.path)||blocked(entry.rename)||blocked(entry.destination)))return true;
+  }
+ }
+ return false;
+}
+
 function contained(root:string,target:string):boolean {
  const rel=path.relative(root,target);return rel===''||(!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep));
 }
@@ -71,8 +194,14 @@ export function isolatedCopy(cwd:string,base:string|undefined,kind:unknown):bool
 /** `policyRoot` holds the policy file when it is not `root` itself (an isolated copy is judged by its workspace's file). */
 export function evaluatePolicy(root:string,tool:string,input:unknown,policyRoot?:string):PolicyDecision {
  root=path.resolve(root);const policyDir=path.resolve(policyRoot??root);const file=path.join(policyDir,'.pomp','permissions.json');
- // No policy file: nothing extra to enforce, omp's and the host's normal approvals apply (installing POMP must be enough).
- try{fs.lstatSync(file);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return{configured:false,allowed:true,reason:'No .pomp/permissions.json: the normal approvals apply.'};return{configured:true,allowed:false,reason:'Project permission policy could not be inspected'};}
+ let configured=true;
+ try{fs.lstatSync(file);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')configured=false;else return{configured:true,allowed:false,reason:'Project permission policy could not be inspected'};}
+ try{
+  if(changesKnowledge(root,policyDir,tool,input))return{configured,allowed:false,reason:pick(
+   '지식 파일은 직접 변경할 수 없어요. 요청한 변경은 manage_knowledge로, 제안은 propose_knowledge로 처리하세요.',
+   'Do not change knowledge files directly. Use manage_knowledge for requested changes or propose_knowledge for suggestions.')};
+ }catch{return{configured,allowed:false,reason:'The file mutation targets could not be verified.'};}
+ if(!configured)return{configured:false,allowed:true,reason:'No .pomp/permissions.json: the normal approvals apply.'};
  try{
   const text=readBounded(policyDir,file);const policy=parsePolicy(text);const fingerprint=createHash('sha256').update(text).digest('hex');
   if(policy.requireSandbox)return{configured:true,allowed:false,fingerprint,reason:'An OS-enforced sandbox was required, but this host does not provide one. Execution is blocked.'};
@@ -101,24 +230,28 @@ function audit(tool:string,decision:PolicyDecision,pi:ExtensionAPI):void {
 }
 export default function projectPermissions(pi:ExtensionAPI):void {
  if(!isPompHost())return;
+ // Private ACP workers are main agents. The host pins their exact copy as
+ // POMP_SOLUTION_ROOT for live edits, separately from the original policy root.
+ const native=process.env.POMP_NATIVE_WORKER==='1';
+ const hostRoot=process.env.POMP_SOLUTION_ROOT;
+ const policyRoot=native?process.env.POMP_NATIVE_POLICY_ROOT:hostRoot;
+ if(native&&(!hostRoot||!policyRoot))throw new Error('Missing POMP worker workspace.');
  pi.on('tool_call',(event,ctx)=>{
   // The POMP plan card only asks the user; it has no project access. The subsequent edit still goes through every rule.
   if(event.toolName===EDIT_PLAN_TOOL)return;
   if(event.toolName==='reject')return;
-  const hostRoot=process.env.POMP_SOLUTION_ROOT;
-  // A member's isolated copy is not the workspace, but its own folder: never the copy's policy file, which the member could edit.
-  const isolated=!!hostRoot&&isolatedCopy(ctx.cwd,process.env.POMP_WORKTREE_BASE,(ctx as {agent?:{kind?:unknown}}).agent?.kind);
+  const isolated=!native&&!!hostRoot&&isolatedCopy(ctx.cwd,process.env.POMP_WORKTREE_BASE,ctx.agent?.kind);
   const decision=hostRoot && !isolated && path.relative(path.resolve(hostRoot),path.resolve(ctx.cwd))!==''
    ? {configured:true,allowed:false,reason:'The working directory differs from the connected POMP workspace.'}
-   : evaluatePolicy(ctx.cwd,event.toolName,event.input,isolated?hostRoot:undefined);
-  if(!decision.configured)return;
-  audit(event.toolName,decision,pi);
+   : evaluatePolicy(ctx.cwd,event.toolName,event.input,policyRoot);
+  if(decision.configured)audit(event.toolName,decision,pi);
   if(!decision.allowed)return{block:true,reason:decision.reason};
  });
  pi.registerCommand('pomp-permissions',{
   description:'Show project tool-policy status without changing permissions',
   handler:async(_args,ctx)=>{
-   const root=ctx.cwd;const decision=evaluatePolicy(root,'__status__',{});
+   const root=policyRoot??ctx.cwd;
+   const decision=evaluatePolicy(root,'__status__',{});
    ctx.ui.notify(decision.configured?`${path.join(root,'.pomp','permissions.json')}\n${decision.fingerprint && !decision.reason.startsWith('An OS-enforced')?'Default deny tool filter loaded.':decision.reason}`:'No project permission file.','info');
   }
  });

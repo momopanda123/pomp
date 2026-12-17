@@ -133,7 +133,7 @@ export function ApiKeySection({ setup, cmd, locale, inert, defaultOpen }: ApiKey
     if (save.pending) { waited.current = true; return; }
     if (!waited.current) return;
     waited.current = false;
-    if (save.done) { closeForm(); refocus('key-toggle'); }
+    if (save.done) { closeForm(); if (!setup.restartRecommended) refocus('key-toggle'); }
     else if (save.error) window.setTimeout(() => (local ? nameRef : keyRef).current?.focus(), 0);
   }, [save.pending, save.done, save.error]);
 
@@ -290,11 +290,18 @@ export function ApiKeySection({ setup, cmd, locale, inert, defaultOpen }: ApiKey
     </ViewSection>
   );
 
-  /** A saved local model server: name, address, edit and delete. */
+  /** A saved local model server: name, address, live reachability status, edit and delete. */
   function localRow(server: SetupLocalServer) {
     // Another PC's server is its address alone (the Remote tab shows no dates either); a server the user runs keeps its saved date.
     const date = server.shared ? '' : formatSavedDate(server.savedUtc, locale);
     const removal = cmd.sent.removeLocalServer?.tag === server.id ? cmd.feedback('removeLocalServer') : undefined;
+    const statusBadge = server.status === 'offline'
+      ? <Badge tone="error" icon="unlink" testId={`local-status-${server.id}`} title={server.statusDetail ? plainControls(server.statusDetail) : undefined}>{t('setup.local.offline')}</Badge>
+      : server.status === 'restartRequired'
+        ? <Badge tone="warn" icon="restart" testId={`local-status-${server.id}`}>{t('setup.local.restartRequired')}</Badge>
+        : server.status === 'online'
+          ? <Badge tone="ok" icon="check" testId={`local-status-${server.id}`}>{t('setup.local.online')}</Badge>
+          : <Badge tone="ok" icon="check" testId={`local-status-${server.id}`}>{t('setup.key.saved')}</Badge>;
     return (
       <Row key={server.id} testId={`saved-local-${server.id}`}>
         <Cell className="key-provider-cell">
@@ -303,10 +310,11 @@ export function ApiKeySection({ setup, cmd, locale, inert, defaultOpen }: ApiKey
               ? <Badge tone="info" icon="screen" testId={`shared-badge-${server.id}`}>{t('setup.local.sharedBadge')}</Badge>
               : <Badge>{t('setup.local.badge')}</Badge>}{server.api !== LOCAL_SERVER_APIS[0] && <Badge testId={`api-badge-${server.id}`}>{LOCAL_SERVER_API_LABELS[server.api]}</Badge>}{server.hasKey && !server.shared && <AccountKindBadge kind="apiKey" />}</span>
             <span className="ui-sub ui-mono" title={server.address}>{revealControls([server.address, date].filter(Boolean).join(' · '))}</span>
+            {server.status === 'offline' && server.statusDetail && !removal?.error && <span className="ui-sub" data-testid={`local-status-detail-${server.id}`}>{revealControls(server.statusDetail)}</span>}
             {removal?.error && <span className="ui-sub ui-err" role="alert">{revealControls(removal.error)}</span>}
           </span>
         </Cell>
-        <Cell><Badge tone="ok" icon="check">{t('setup.key.saved')}</Badge></Cell>
+        <Cell>{statusBadge}</Cell>
         <Actions>
           <IconButton icon="edit" testId={`edit-local-${server.id}`} label={t('setup.local.editFor', { name: server.name })}
             disabled={inert || open || removal?.pending} onClick={() => editServer(server.id)} />

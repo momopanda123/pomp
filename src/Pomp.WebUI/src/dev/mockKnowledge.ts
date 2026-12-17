@@ -1,10 +1,10 @@
 import { isKnowledgeColor, normalizeKnowledgeText, originalContent, usedContent } from '../knowledge';
-import type { HostMessageType, HostToUi, KnowledgeAnchorStatus, KnowledgeCommand, KnowledgeDraft, KnowledgeItem, KnowledgePiece, KnowledgeScope, KnowledgeState, KnowledgeUse } from '../protocol';
+import type { HostMessageType, HostToUi, KnowledgeAnchorStatus, KnowledgeAutoRetention, KnowledgeCommand, KnowledgeDraft, KnowledgeItem, KnowledgeMode, KnowledgePiece, KnowledgeScope, KnowledgeState, KnowledgeUse, SetupLocalServer } from '../protocol';
 
 /**
  * Dev-only stand-in for the host's knowledge store (docs/ui-protocol.md "Knowledge"), kept in memory: nothing is saved beyond the page.
  * It answers every `knowledge/command` with a full `knowledge/state` carrying the same request id, like the host:
- * - same-name create adds the piece to the existing knowledge; a piece whose normalized text (and anchor path) equals a saved piece of the
+ * - create never chooses an existing target by name; a piece whose normalized text (and anchor path) equals a saved piece of the
  *   same knowledge is not added twice (nor kept twice after an edit or an accept);
  * - edits bump the revision of the knowledge they touch; moving a row changes only the workspace's display order;
  * - an optimize first reports the knowledge running (`optimizing`, answering the command), then pushes the result after a short delay;
@@ -14,18 +14,24 @@ import type { HostMessageType, HostToUi, KnowledgeAnchorStatus, KnowledgeCommand
 interface MockPiece { id: string; text: string; source: KnowledgePiece['source']; status: KnowledgePiece['status']; createdAt: string; anchor?: { path: string; startLine: number; endLine: number; status: KnowledgeAnchorStatus } }
 interface MockKnowledge {
   id: string; name: string; color: string; scope: KnowledgeScope; use: KnowledgeUse; pieces: MockPiece[]; optimized?: { text: string; sourceHash: string; createdAt: string };
-  roles: string[]; teams: string[]; createdAt: string; updatedAt: string; revision: number; default?: boolean;
+  roles: string[]; teams: string[]; createdAt: string; updatedAt: string; revision: number; mode: KnowledgeMode; autoRetention: KnowledgeAutoRetention;
 }
 type Post = <K extends HostMessageType>(type: K, payload: HostToUi[K]) => void;
 /** A `knowledge/command` as it reaches the host. */
 type Envelope = { requestId: string; root: string } & KnowledgeCommand;
 
+export interface MockKnowledgeControls {
+  draft: (draft?: Partial<KnowledgeDraft>) => void;
+  propose: (tag: string, text: string) => void;
+  change: (id: string) => void;
+  setOptimizeDelay: (ms: number) => void;
+  failNextOptimize: (message: string) => void;
+}
+
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\x00-\x1f\x7f]/;
 const SLUG = /^[a-z0-9-]{2,40}$/;
 const PIECE_LIMIT = 8000;
-const PIECE_COUNT_LIMIT = 100;
-const KNOWLEDGE_LIMIT = 100;
 const COLORS = ['#4f8ff7', '#34b27b', '#f0a43a', '#e5584f', '#a06be0', '#2cb5c0', '#e0699f', '#8fbf3a'];
 
 /** A small stable hash of the normalized text (the real host uses SHA-256; only equality matters here). */
@@ -52,12 +58,21 @@ function autoContext(defaults: KnowledgeItem[]): Omit<NonNullable<KnowledgeState
   return { enabled: defaults.length, included: sections.length, estimatedTokens: Math.ceil(new TextEncoder().encode(block).length / 4) };
 }
 
-export function createMockKnowledge({ post, root, sessionId }: { post: Post; root: string; sessionId: () => string }) {
+type Server = Pick<SetupLocalServer, 'address' | 'api'>;
+export function createMockKnowledge({ post, root, sessionId, available, serverFor }: {
+  post: Post; root: string; sessionId: () => string; available: (provider: string, modelId: string) => boolean;
+  serverFor: (provider: string) => Server | undefined;
+}) {
   let counter = 0;
   const nextId = (prefix: string) => `${prefix}-${++counter}`;
   const now = () => new Date().toISOString();
   const knowledge: MockKnowledge[] = [];
+  const previous: MockKnowledge[] = [];
   const displayOrder: MockKnowledge[] = [];
+  let migration: KnowledgeState['migration'];
+  let summaryJob: KnowledgeState['summaryJob'];
+  const blocked = (scope: KnowledgeScope) => migration?.blocked.includes(scope) === true;
+  const visibleOrder = () => migration ? displayOrder.filter(item => !blocked(item.scope)) : displayOrder;
   const selections = new Map<string, { picked: string[]; excluded: string[] }>();
   let optimizing: string | undefined;
   let optimizeMs = 900;
@@ -68,21 +83,29 @@ export function createMockKnowledge({ post, root, sessionId }: { post: Post; roo
   const isCandidate = (item: MockKnowledge) => item.pieces.length > 0 && item.pieces.every(piece => piece.status === 'candidate');
   const view = (item: MockKnowledge): KnowledgeItem => ({
     id: item.id, name: item.name, color: item.color, scope: item.scope, use: item.use, revision: item.revision, createdAt: item.createdAt, updatedAt: item.updatedAt,
-    roles: [...item.roles], teams: [...item.teams], candidate: isCandidate(item), default: item.default === true, pieces: item.pieces.map(viewPiece),
+    roles: [...item.roles], teams: [...item.teams], candidate: isCandidate(item), default: item.mode === 'pinned', mode: item.mode, autoRetention: item.autoRetention,
+    pieces: item.pieces.map(viewPiece),
     ...(item.optimized ? { optimized: { text: item.optimized.text, createdAt: item.optimized.createdAt, stale: item.optimized.sourceHash !== hashOf(contentOf(item)) } } : {}),
   });
   const selection = () => {
-    const defaults = knowledge.filter(item => item.default && !isCandidate(item));
+    const defaults = knowledge.filter(item => item.mode === 'pinned' && !isCandidate(item));
     const choice = selections.get(sessionId());
     const selected = new Set(defaults.filter(item => !choice?.excluded.includes(item.id)).map(item => item.id));
     for (const id of choice?.picked ?? []) selected.add(id);
     return { defaults, selected };
   };
+  // Every source edit bumps the revision. The plan covers the full set, not the display order or the current selection.
+  const summaryPlanId = () => {
+    let plan = '';
+    for (const item of knowledge) if (!isCandidate(item)) plan += `${item.id}:${item.scope}:${item.revision};`;
+    return plan ? hashOf(plan) : undefined;
+  };
   const state = (requestId?: string, error?: string): KnowledgeState => {
-    const items = displayOrder.map(view);
+    const items = visibleOrder().map(view);
     const { defaults, selected } = selection();
     return { ...(requestId ? { requestId } : {}), root, sessionId: sessionId(), selected: [...selected], autoContext: { total: items.filter(item => !item.candidate).length, ...autoContext(defaults.map(view)) },
-      ...(optimizing ? { optimizing } : {}), items, ...(error ? { error } : {}) };
+      ...(optimizing ? { optimizing } : {}), items, summaryPlanId: summaryPlanId(), ...(error ? { error } : {}),
+      ...(migration ? { migration: { ...migration } } : {}), ...(summaryJob ? { summaryJob: { ...summaryJob } } : {}) };
   };
   /** The answer to a command arrives a moment later, like a real round trip. */
   const reply = (requestId: string, error?: string) => { window.setTimeout(() => post('knowledge/state', state(requestId, error)), 30); };
@@ -111,8 +134,8 @@ export function createMockKnowledge({ post, root, sessionId }: { post: Post; roo
   };
   /** Keeps the first of the saved pieces that are equal (after an edit or an accept). */
   const dedupe = (item: MockKnowledge) => { item.pieces = item.pieces.filter((piece, index) => piece.status !== 'saved' || item.pieces.findIndex(other => other.status === 'saved' && sameKey(other, piece)) === index); };
-  const create = (name: string, color: string, scope: KnowledgeScope): MockKnowledge => {
-    const item: MockKnowledge = { id: nextId('kn'), name, color, scope, use: 'original', pieces: [], roles: [], teams: [], createdAt: now(), updatedAt: now(), revision: 1 };
+  const create = (name: string, color: string, scope: KnowledgeScope, mode: KnowledgeMode = 'auto', autoRetention: KnowledgeAutoRetention = 'session'): MockKnowledge => {
+    const item: MockKnowledge = { id: nextId('kn'), name, color, scope, use: 'original', mode, autoRetention, pieces: [], roles: [], teams: [], createdAt: now(), updatedAt: now(), revision: 1 };
     knowledge.push(item);
     displayOrder.push(item);
     return item;
@@ -120,6 +143,62 @@ export function createMockKnowledge({ post, root, sessionId }: { post: Post; roo
   const remove = (item: MockKnowledge) => {
     knowledge.splice(knowledge.indexOf(item), 1);
     displayOrder.splice(displayOrder.indexOf(item), 1);
+  };
+
+  // One queue per workspace. Keep failed and unfinished targets, never redo successes or choose another provider.
+  interface Target { id: string; scope: KnowledgeScope; revision: number }
+  let queue: Target[] = [];
+  let failed: Target[] = [];
+  let batchTimer: number | undefined;
+  let batchServer: Server | undefined;
+  const changedServer = 'The server changed. Start a new batch. (mock)';
+  function sameServer(provider: string, expected: Server | undefined) {
+    const current = serverFor(provider);
+    return current?.address === expected?.address && current?.api === expected?.api;
+  }
+  function enqueue(item: MockKnowledge, job: NonNullable<KnowledgeState['summaryJob']>) {
+    const length = contentOf(item).length;
+    if (!length || length > 24000) {
+      job.skipped++; job.error = length ? 'Input limit exceeded. (mock)' : 'No saved sources. (mock)';
+    } else queue.push({ id: item.id, scope: item.scope, revision: item.revision });
+  }
+  function canRun(job: NonNullable<KnowledgeState['summaryJob']>) {
+    if (!sameServer(job.provider, batchServer)) job.error = changedServer;
+    else if (!available(job.provider, job.modelId)) job.error = 'Check the model connection and account. (mock)';
+    else return true;
+    job.status = 'paused'; return false;
+  }
+  function advance() {
+    const job = summaryJob;
+    if (!job || job.status !== 'running') return;
+    const next = queue[0];
+    if (!next) { job.status = 'completed'; job.current = undefined; return; }
+    const item = knowledge.find(entry => entry.id === next.id && entry.scope === next.scope);
+    job.current = item?.name;
+    if (!canRun(job)) return;
+    batchTimer = window.setTimeout(() => {
+      if (!canRun(job)) { push(); return; }
+      queue.shift();
+      if (!item || !knowledge.includes(item) || item.scope !== next.scope || item.revision !== next.revision) {
+        failed.push(next); job.failed++; job.error = 'The source changed. (mock)';
+      } else if (failNextOptimize) {
+        failed.push(next); job.failed++; job.error = `${failNextOptimize} (mock)`; failNextOptimize = undefined;
+      } else {
+        const original = contentOf(item);
+        item.optimized = { text: `Optimized (mock): ${original.replace(/\s+/g, ' ').trim()}`, sourceHash: hashOf(original), createdAt: now() };
+        touch(item); job.completed++;
+      }
+      advance(); push();
+    }, optimizeMs);
+  }
+  const startBatch = (items: MockKnowledge[], provider: string, modelId: string, thinkingLevel?: string, server?: Server) => {
+    queue = []; failed = []; batchServer = server;
+    summaryJob = { jobId: nextId('job'), status: 'running', provider, modelId, ...(thinkingLevel ? { thinkingLevel } : {}), total: 0, completed: 0, skipped: 0, failed: 0 };
+    for (const item of items) {
+      if (isCandidate(item)) continue;
+      summaryJob.total++; enqueue(item, summaryJob);
+    }
+    advance();
   };
 
   const handle = (payload: Envelope): void => {
@@ -133,23 +212,72 @@ export function createMockKnowledge({ post, root, sessionId }: { post: Post; roo
       if (item.revision !== revision) { fail('Revision conflict: the knowledge changed elsewhere.'); return undefined; }
       return item;
     };
-    const fields = (input: { name?: unknown; color?: unknown; scope?: unknown }) => {
+    const modeOk = (value: unknown): value is KnowledgeMode => value === 'pinned' || value === 'auto' || value === 'manual';
+    const retentionOk = (value: unknown): value is KnowledgeAutoRetention => value === 'session' || value === 'turn';
+    const fields = (input: { name?: unknown; color?: unknown; scope?: unknown; mode?: unknown; autoRetention?: unknown }) => {
       const name = typeof input.name === 'string' ? input.name.trim() : '';
       if (name.length < 1 || name.length > 40 || CONTROL.test(name)) return 'The name is invalid.';
       if (!isKnowledgeColor(input.color)) return 'The color is invalid.';
       if (input.scope !== 'project' && input.scope !== 'user') return 'The scope is invalid.';
+      if (blocked(input.scope)) return 'The scope is awaiting a knowledge update.';
+      if (input.mode !== undefined && !modeOk(input.mode)) return 'The apply mode is invalid.';
+      if (input.autoRetention !== undefined && !retentionOk(input.autoRetention)) return 'The auto retention is invalid.';
       return undefined;
     };
     switch (payload.action) {
       case 'refresh': reply(requestId); return;
+      case 'deferMigration':
+      case 'migrate': {
+        if (!migration || !migration.planId || payload.planId !== migration.planId) { fail('The update plan changed.'); return; }
+        if (payload.action === 'deferMigration') { migration.deferred = true; reply(requestId); return; }
+        const { provider, modelId, thinkingLevel, server } = payload;
+        if (!provider || !modelId || !available(provider, modelId) || summaryJob?.status === 'running') {
+          fail('The selected model is not available.'); return;
+        }
+        if (!sameServer(provider, server)) { reply(requestId, changedServer); return; }
+        knowledge.push(...previous);
+        migration = undefined;
+        startBatch(previous, provider, modelId, thinkingLevel, server);
+        reply(requestId); return;
+      }
+      case 'reoptimize':
+        if (!payload.planId || payload.planId !== summaryPlanId()) { fail('The knowledge changed. Confirm again.'); return; }
+        if (!sameServer(payload.provider, payload.server)) { reply(requestId, changedServer); return; }
+        if (summaryJob?.status === 'running' || !available(payload.provider, payload.modelId)) { fail('The model is unavailable or busy.'); return; }
+        startBatch(knowledge, payload.provider, payload.modelId, payload.thinkingLevel, payload.server); reply(requestId); return;
+      case 'cancelReoptimize':
+        if (!summaryJob || summaryJob.jobId !== payload.jobId || summaryJob.status !== 'running') { fail('The job is not running.'); return; }
+        window.clearTimeout(batchTimer);
+        summaryJob.status = 'cancelled'; summaryJob.current = undefined;
+        reply(requestId); return;
+      case 'retryReoptimize': {
+        if (!summaryJob || summaryJob.jobId !== payload.jobId || summaryJob.status === 'running' || !(queue.length || failed.length)) {
+          fail('There is no job to resume.'); return;
+        }
+        if (!sameServer(summaryJob.provider, batchServer)) { reply(requestId, changedServer); return; }
+        if (!available(summaryJob.provider, summaryJob.modelId)) { fail('The model is unavailable.'); return; }
+        const remaining = [...failed, ...queue];
+        queue = []; failed = []; summaryJob.failed = 0; summaryJob.error = undefined; summaryJob.status = 'running';
+        for (const target of remaining) {
+          const item = knowledge.find(entry => entry.id === target.id && entry.scope === target.scope);
+          if (!item || isCandidate(item)) { failed.push(target); summaryJob.failed++; summaryJob.error = 'The source changed. (mock)'; }
+          else enqueue(item, summaryJob);
+        }
+        advance(); reply(requestId); return;
+      }
       case 'move': {
-        const from = displayOrder.findIndex(item => item.id === payload.id);
-        const to = displayOrder.findIndex(item => item.id === payload.targetId);
+        const order = visibleOrder();
+        const from = order.findIndex(item => item.id === payload.id);
+        const to = order.findIndex(item => item.id === payload.targetId);
         if (from < 0 || to < 0) { fail('The knowledge was not found.'); return; }
         if (from !== to) {
-          const item = displayOrder[from]!;
-          displayOrder.splice(from, 1);
-          displayOrder.splice(to - Number(from < to) + Number(payload.after), 0, item);
+          const item = order[from]!;
+          order.splice(from, 1);
+          order.splice(to - Number(from < to) + Number(payload.after), 0, item);
+          if (order !== displayOrder) {
+            let index = 0;
+            displayOrder.forEach((entry, slot) => { if (!blocked(entry.scope)) displayOrder[slot] = order[index++]!; });
+          }
         }
         reply(requestId); return;
       }
@@ -157,22 +285,22 @@ export function createMockKnowledge({ post, root, sessionId }: { post: Post; roo
         const problem = fields(payload.knowledge ?? {}) ?? (payload.piece ? pieceCheck(payload.piece.text, payload.piece.anchor) : undefined);
         if (problem) { fail(problem); return; }
         const name = payload.knowledge.name.trim();
-        // The same tag is the same knowledge: the piece goes into the one that exists.
-        const existing = byName(name);
-        if (!existing && knowledge.length >= KNOWLEDGE_LIMIT) { fail('There are too many knowledge.'); return; }
-        const item = existing ?? create(name, payload.knowledge.color.toLowerCase(), payload.knowledge.scope);
-        if (existing && payload.piece && existing.pieces.length >= PIECE_COUNT_LIMIT) { fail('There are too many pieces.'); return; }
-        const changed = payload.piece ? addPiece(item, payload.piece.text, payload.piece.anchor, payload.piece.anchor ? 'editor' : 'user', 'saved') : false;
-        if (existing && changed) touch(existing);
+        if (byName(name)) { fail('Choose an existing knowledge by ID.'); return; }
+        const item = create(name, payload.knowledge.color.toLowerCase(), payload.knowledge.scope, payload.knowledge.mode ?? 'auto', payload.knowledge.autoRetention ?? 'session');
+        if (payload.piece) addPiece(item, payload.piece.text, payload.piece.anchor, payload.piece.anchor ? 'editor' : 'user', 'saved');
         reply(requestId); return;
       }
       case 'update': {
         const item = target(payload.id, payload.revision); if (!item) return;
         const problem = fields(payload.knowledge ?? {}) ?? (payload.knowledge.use === 'original' || payload.knowledge.use === 'optimized' ? undefined : 'The use is invalid.');
         if (problem) { fail(problem); return; }
-        const name = payload.knowledge.name.trim(); const other = byName(name);
-        if (other && other !== item) { fail('A knowledge with this name exists.'); return; }
-        Object.assign(item, { name, color: payload.knowledge.color.toLowerCase(), scope: payload.knowledge.scope, use: payload.knowledge.use });
+        const name = payload.knowledge.name.trim();
+        if (name !== item.name && knowledge.some(entry => entry !== item && entry.name.toLowerCase() === name.toLowerCase())) { fail('A knowledge with this name exists.'); return; }
+        Object.assign(item, {
+          name, color: payload.knowledge.color.toLowerCase(), scope: payload.knowledge.scope, use: payload.knowledge.use,
+          ...(payload.knowledge.mode ? { mode: payload.knowledge.mode } : {}),
+          ...(payload.knowledge.autoRetention ? { autoRetention: payload.knowledge.autoRetention } : {}),
+        });
         touch(item); reply(requestId); return;
       }
       case 'delete': {
@@ -186,12 +314,20 @@ export function createMockKnowledge({ post, root, sessionId }: { post: Post; roo
       }
       case 'setDefault': {
         const item = target(payload.id, payload.revision); if (!item) return;
-        if (item.default !== payload.on) { item.default = payload.on; touch(item); }
+        const next: KnowledgeMode = payload.on ? 'pinned' : 'manual';
+        if (item.mode !== next) { item.mode = next; touch(item); }
+        reply(requestId); return;
+      }
+      case 'setMode': {
+        const item = target(payload.id, payload.revision); if (!item) return;
+        if (!modeOk(payload.mode)) { fail('The apply mode is invalid.'); return; }
+        if (item.mode !== payload.mode) { item.mode = payload.mode; touch(item); }
         reply(requestId); return;
       }
       case 'addPiece': {
         const item = target(payload.id, payload.revision); if (!item) return;
-        const problem = pieceCheck(payload.piece?.text, payload.piece?.anchor) ?? (item.pieces.length >= PIECE_COUNT_LIMIT ? 'There are too many pieces.' : undefined);
+        if (payload.scope !== item.scope) { fail('The knowledge moved. Choose again.'); return; }
+        const problem = pieceCheck(payload.piece?.text, payload.piece?.anchor);
         if (problem) { fail(problem); return; }
         if (addPiece(item, payload.piece.text, payload.piece.anchor, payload.piece.anchor ? 'editor' : 'user', 'saved')) touch(item);
         reply(requestId); return;
@@ -245,8 +381,13 @@ export function createMockKnowledge({ post, root, sessionId }: { post: Post; roo
       case 'assign': {
         if (payload.kind !== 'role' && payload.kind !== 'team') { fail('The kind is invalid.'); return; }
         if (typeof payload.name !== 'string' || !SLUG.test(payload.name) || !Array.isArray(payload.ids)) { fail('The name is invalid.'); return; }
-        for (const item of knowledge) {
-          const list = payload.kind === 'role' ? item.roles : item.teams; const has = list.includes(payload.name); const want = payload.ids.includes(item.id);
+        if (!Array.isArray(payload.visibleIds)) { fail('The assignment is invalid.'); return; }
+        const visible = new Set(payload.visibleIds);
+        const checked = new Set(payload.ids);
+        const editable = knowledge.filter(item => !isCandidate(item) && visible.has(item.id));
+        if (editable.length !== visible.size || payload.ids.some(id => !visible.has(id))) { fail('The knowledge changed.'); return; }
+        for (const item of editable) {
+          const list = payload.kind === 'role' ? item.roles : item.teams; const has = list.includes(payload.name); const want = checked.has(item.id);
           if (has === want) continue;
           if (want) list.push(payload.name); else list.splice(list.indexOf(payload.name), 1);
           touch(item);
@@ -256,10 +397,13 @@ export function createMockKnowledge({ post, root, sessionId }: { post: Post; roo
       case 'select': {
         if (!Array.isArray(payload.ids) || payload.ids.some(id => typeof id !== 'string')) { fail('The selection is invalid.'); return; }
         const ids = new Set(payload.ids);
-        selections.set(sessionId(), {
-          picked: [...ids].filter(id => knowledge.some(item => item.id === id && !item.default)),
-          excluded: knowledge.filter(item => item.default && !ids.has(item.id)).map(item => item.id),
-        });
+        const picked: string[] = []; const excluded: string[] = [];
+        for (const item of knowledge) {
+          if (isCandidate(item)) continue;
+          if (item.mode === 'pinned') { if (!ids.has(item.id)) excluded.push(item.id); }
+          else if (ids.has(item.id)) picked.push(item.id);
+        }
+        selections.set(sessionId(), { picked, excluded });
         reply(requestId); return;
       }
       default: fail('Unknown knowledge action.');
@@ -282,6 +426,7 @@ export function createMockKnowledge({ post, root, sessionId }: { post: Post; roo
     { text: 'Name files after the type they hold.', status: 'candidate', source: 'agent' },
   ]);
   conventions.roles = ['architect'];
+  conventions.mode = 'pinned';
   const checklist = seed('Review checklist', COLORS[1]!, 'project', 'optimized', [
     { text: 'Check error paths first.', source: 'user' },
     { text: 'return Task.CompletedTask;', source: 'editor', anchor: { path: 'src/Pomp.Core/Hosting/PompSession.Knowledge.cs', startLine: 61, endLine: 61, status: 'moved' } },
@@ -289,11 +434,28 @@ export function createMockKnowledge({ post, root, sessionId }: { post: Post; roo
   ]);
   checklist.optimized = { text: 'Review: check error paths first; every handler answers once.', sourceHash: hashOf(contentOf(checklist)), createdAt: now() };
   checklist.teams = ['feature-dev'];
-  seed('My conventions', COLORS[2]!, 'user', 'original', [
+  checklist.mode = 'auto';
+  const mine = seed('My conventions', COLORS[2]!, 'user', 'original', [
     { text: 'Ask before renaming public types.' },
     { text: 'var removed = true;', source: 'editor', anchor: { path: 'src/Pomp.Core/Features/Removed.cs', startLine: 3, endLine: 3, status: 'missing' } },
   ]);
+  mine.mode = 'manual';
   seed('API quirks', COLORS[3]!, 'project', 'original', [{ text: 'The list endpoint pages by cursor, not by offset.', status: 'candidate', source: 'agent' }]);
+  }
+  if (knowledgeQuery === 'duplicate') seed('coding conventions', COLORS[4]!, 'user', 'original', [{ text: 'Personal conventions.' }]);
+  if (knowledgeQuery === 'selected') {
+    for (let i = 1; i <= 201; i++) seed(`Pinned ${i}`, COLORS[0]!, 'user', 'original', [{ text: `Piece ${i}.` }]).mode = 'pinned';
+  }
+  if (knowledgeQuery === 'migrate' || knowledgeQuery === 'project' || knowledgeQuery === 'user') {
+    const scopes: KnowledgeScope[] = knowledgeQuery === 'migrate' ? ['project', 'user'] : [knowledgeQuery];
+    for (const item of displayOrder) {
+      if (!scopes.includes(item.scope)) continue;
+      previous.push(item);
+      knowledge.splice(knowledge.indexOf(item), 1);
+    }
+    migration = { planId: nextId('plan'), blocked: scopes, share: knowledgeQuery === 'migrate',
+      project: previous.filter(item => item.scope === 'project').length || undefined,
+      user: previous.filter(item => item.scope === 'user').length || undefined };
   }
 
   return {
@@ -308,9 +470,15 @@ export function createMockKnowledge({ post, root, sessionId }: { post: Post; roo
     draft: (draft: Partial<KnowledgeDraft> = {}) => post('knowledge/draft', {
       root, path: 'src/Pomp.Core/Hosting/PompSession.Knowledge.cs', startLine: 61, endLine: 63, text: 'return Task.CompletedTask;\n    }\n', ...draft,
     }),
+    change: (id: string) => {
+      const item = knowledge.find(item => item.id === id);
+      if (item) { touch(item); push(); }
+    },
     /** What an agent's `propose_knowledge` does: a candidate piece in the knowledge with that name, or a new candidate knowledge. */
     propose: (tag: string, text: string) => {
-      const existing = byName(tag);
+      const matching = knowledge.filter(item => item.name.toLowerCase() === tag.toLowerCase());
+      if (matching.length > 1 || (!matching.length && blocked('project'))) { push('Choose an available knowledge. (mock)'); return; }
+      const existing = matching[0];
       const item = existing ?? create(tag, COLORS[knowledge.length % COLORS.length]!, 'project');
       if (addPiece(item, text, undefined, 'agent', 'candidate') && existing) touch(existing);
       push();

@@ -84,7 +84,7 @@ namespace Pomp.Features
             if ((File.GetAttributes(entry) & FileAttributes.ReparsePoint) != 0) throw new IOException(PompLanguage.Pick("경로에 심볼릭 링크나 정션이 있어요.", "The path contains a symbolic link or junction."));
         }
         /// <summary>Writes a new file through a sibling temporary file moved into place: never an overwrite (including a concurrent writer of the same name) and never a half-written file.</summary>
-        internal static void WriteNew(string file, byte[] bytes)
+        internal static void WriteNew(string file, byte[] bytes, Action<string>? validate = null)
         {
             lock (Gate)
             {
@@ -103,6 +103,7 @@ namespace Pomp.Features
 
                     ProjectData.CheckDirectPath(file);
                     ProjectData.CheckDirectPath(temporary);
+                    validate?.Invoke(temporary);
                     File.Move(temporary, file);
                 }
                 finally { if (File.Exists(temporary)) File.Delete(temporary); }

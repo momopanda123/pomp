@@ -177,9 +177,10 @@ function medianHeight(rows: readonly HTMLElement[]): number {
   return heights.length % 2 ? heights[mid]! : (heights[mid - 1]! + heights[mid]!) / 2;
 }
 
-export function Pager({ paged, testId }: {
+export function Pager({ paged, testId, wheelPaging = true }: {
   paged: { page: number; pages: number; total: number; from: number; to: number; setPage: (page: number) => void; _auto?: { setSize: (next: number) => void; resetKey: unknown } };
   testId?: string;
+  wheelPaging?: boolean;
 }) {
   const t = useT();
   const bar = useRef<HTMLDivElement>(null);
@@ -316,7 +317,7 @@ export function Pager({ paged, testId }: {
   useEffect(() => {
     // Only a card's own pager, never a nested preview or dialog. Sibling cards share the panel.
     const pager = bar.current;
-    if (!pager || pages <= 1) return;
+    if (!wheelPaging || !pager || pages <= 1) return;
     const section = pager.closest<HTMLElement>('.ui-page-section');
     const panel = section ? findScrollHost(section) : null;
     if (!section || !panel) return;
@@ -355,7 +356,7 @@ export function Pager({ paged, testId }: {
       panel.removeEventListener('scroll', scroll);
       panel.removeEventListener('wheel', wheel);
     };
-  }, [page, pages, setPage]);
+  }, [page, pages, setPage, wheelPaging]);
   useLayoutEffect(() => {
     const action = navigating.current;
     navigating.current = null;
@@ -406,22 +407,25 @@ export function matches(query: string, ...texts: Array<string | undefined>): boo
 export function Toolbar({ children }: { children: ReactNode }) { return <div className="ui-toolbar">{children}</div>; }
 
 export function Segmented<K extends string>({ options, value, onChange, label, disabled = false, testId }: {
-  options: readonly { id: K; label: ReactNode; badge?: number; icon?: IconName; testId?: string }[]; value: K; onChange: (id: K) => void; label: string; disabled?: boolean; testId?: string;
+  options: readonly { id: K; label: ReactNode; badge?: number; icon?: IconName; testId?: string; disabled?: boolean }[]; value: K; onChange: (id: K) => void; label: string; disabled?: boolean; testId?: string;
 }) {
   // One tab stop: the chosen option (the first while none is). The arrows, Home and End choose and focus another option, wrapping around.
-  const chosen = options.findIndex(option => option.id === value); const stop = chosen < 0 ? 0 : chosen;
+  const chosen = options.findIndex(option => option.id === value && !option.disabled);
+  const stop = chosen < 0 ? options.findIndex(option => !option.disabled) : chosen;
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (disabled || options.length < 2 || event.altKey || event.ctrlKey || event.metaKey) return;
-    const step = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 0;
-    const next = step ? (stop + step + options.length) % options.length : event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1 : -1;
-    if (next < 0) return;
+    if (disabled || stop < 0 || options.length < 2 || event.altKey || event.ctrlKey || event.metaKey) return;
+    const step = event.key === 'ArrowRight' || event.key === 'ArrowDown' || event.key === 'Home' ? 1
+      : event.key === 'ArrowLeft' || event.key === 'ArrowUp' || event.key === 'End' ? -1 : 0;
+    if (!step) return;
+    let next = event.key === 'Home' ? -1 : event.key === 'End' ? options.length : stop;
+    do { next = (next + step + options.length) % options.length; } while (options[next]!.disabled);
     event.preventDefault();
     if (next !== chosen) onChange(options[next]!.id);
     event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')[next]?.focus();
   };
   return <div className="ui-seg" role="radiogroup" aria-label={label} data-testid={testId} onKeyDown={onKeyDown}>
     {options.map((option, index) => <button key={option.id} type="button" role="radio" aria-checked={value === option.id} className={value === option.id ? 'on' : ''}
-      tabIndex={index === stop ? 0 : -1} disabled={disabled} data-testid={option.testId} onClick={() => onChange(option.id)}>
+      tabIndex={index === stop ? 0 : -1} disabled={disabled || option.disabled} data-testid={option.testId} onClick={() => onChange(option.id)}>
       {option.icon && <Icon name={option.icon} size={12} />}{option.label}{option.badge !== undefined && <span className="tab-badge">{option.badge}</span>}
     </button>)}
   </div>;

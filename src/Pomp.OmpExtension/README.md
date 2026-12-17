@@ -227,9 +227,11 @@ Q&A is about code changes only. In both states the system prompt tells the model
    `registerCommand`, `sessionManager.getBranch()` and `ctx.agent.kind`.
 
 
-## Project policy required
+## Required guard and optional project policy
 
-Without `.pomp/permissions.json` nothing extra is enforced: omp's and the host's normal approvals apply, so installing POMP is enough. With the file, unmatched tools are denied; the POMP host also checks the rules before/after approval and refuses startup (and every prompt) in that workspace if this package's policy module is disabled, absent or not registered. The guard reads the file on every tool call, so a saved change applies from the next call without a restart. Every tool is called under its own name (the host runs omp with `tools.commands: false`) and is judged by that name. `ast_edit` only stages its change, and that call is the one the rules judge; omp's `resolve` (apply) and `reject` (discard) add nothing to it and need no rule of their own. Existing user policy files are never overwritten or widened automatically. `/pomp-permissions` remains a read-only status command.
+The guard blocks direct edits to knowledge files in the workspace, isolated copy and user profile even without `.pomp/permissions.json`. POMP requires the guard at startup and before inference, including when optional POMP extensions are disabled.
+
+Without a policy file, other tools follow normal approvals. With the file, unmatched tools are denied; the POMP host also checks the rules before and after approval. The guard reads the file on every tool call, so a saved change applies from the next call without a restart. Every tool is called under its own name (the host runs omp with `tools.commands: false`) and is judged by that name. `ast_edit` only stages its change, and that call is the one the rules judge; omp's `resolve` (apply) and `reject` (discard) add nothing to it and need no rule of their own. Existing user policy files are never overwritten or widened automatically. `/pomp-permissions` remains a read-only status command.
 
 Inspect `examples/permissions.readonly.json` for a small host read/search allowlist. Copy it yourself into the target workspace's `.pomp/permissions.json`, adapting paths and tools only after review. Do not replace an existing policy blindly. The example allows no shell/process execution, native raw writes, external plugins or arbitrary new tool names. Existing policies with `requireReviewedEdits: true` block writes and execution even under a wildcard allow rule. This cooperative tool filter is not an OS filesystem/network sandbox.
 

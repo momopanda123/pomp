@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using Newtonsoft.Json.Linq;
 using Pomp.Hosting;
@@ -10,7 +9,7 @@ namespace Pomp.Features
     /// <summary>Workspace-local display order for the combined project and user list. Never used to build model context.</summary>
     internal sealed class KnowledgeDisplayOrder
     {
-        private static readonly WorkspaceJsonFile.Shape Shape = new WorkspaceJsonFile.Shape
+        internal static readonly WorkspaceJsonFile.Shape Shape = new WorkspaceJsonFile.Shape
         {
             Folder = "knowledge-order", Rows = "items", MaxRows = int.MaxValue, MaxBytes = KnowledgeStore.MaxBytes,
             Fields = new HashSet<string>(StringComparer.Ordinal) { "id" },
@@ -21,14 +20,10 @@ namespace Pomp.Features
 
         private readonly WorkspaceJsonFile preference;
 
-        internal KnowledgeDisplayOrder(string root) => preference = WorkspaceJsonFile.At(
-            Path.Combine(ProjectData.LocalFolder(root), "knowledge-order.json"), Shape);
+        internal KnowledgeDisplayOrder(string data, string root) => preference = KnowledgeStorageLayout.Order(data, root).Current;
 
-        internal IReadOnlyList<KnowledgeStore.Knowledge> Apply(IReadOnlyList<KnowledgeStore.Knowledge> listed)
-        {
-            var saved = preference.Read();
-            return saved.Count == 0 ? listed : Merge(saved, listed);
-        }
+        internal static IReadOnlyList<KnowledgeStore.Knowledge> Apply(JArray? saved, IReadOnlyList<KnowledgeStore.Knowledge> listed) =>
+            saved == null || saved.Count == 0 ? listed : Merge(saved, listed);
 
         // Rebase on the latest preference under its write lease, not on the (possibly filtered or stale) page snapshot.
         internal void Move(KnowledgeStore store, string id, string targetId, bool after) => preference.Mutate(saved =>
@@ -43,8 +38,12 @@ namespace Pomp.Features
             items.RemoveAt(source);
             if (source < target) target--;
             items.Insert(after ? target + 1 : target, moving);
-            saved.Clear();
-            foreach (var item in items) saved.Add(new JObject { ["id"] = item.Id });
+            // A missing id may be in a deferred scope. Refill only visible slots, in their new order.
+            var visible = new HashSet<string>(items.Select(item => item.Id), StringComparer.Ordinal);
+            var index = 0;
+            foreach (var row in saved)
+                if (visible.Contains((string)row["id"]!)) row["id"] = items[index++].Id;
+            while (index < items.Count) saved.Add(new JObject { ["id"] = items[index++].Id });
             return true;
         });
 
@@ -56,7 +55,7 @@ namespace Pomp.Features
             foreach (var row in saved)
             {
                 var id = (string)row["id"]!;
-                if (!remaining.TryGetValue(id, out var item)) continue; // Deleted since the last move.
+                if (!remaining.TryGetValue(id, out var item)) continue;
                 result.Add(item);
                 remaining.Remove(id);
             }

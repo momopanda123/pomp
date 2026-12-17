@@ -28,6 +28,7 @@ namespace Pomp.Hosting
 
         private readonly Dictionary<string, TurnState> _turns = new Dictionary<string, TurnState>(StringComparer.Ordinal);
         private readonly Dictionary<string, AssistantMessageState> _assistantMessages = new Dictionary<string, AssistantMessageState>(StringComparer.Ordinal);
+        private readonly HashSet<string> _suppressedAssistantIds = new HashSet<string>(StringComparer.Ordinal);
         private readonly Dictionary<string, ToolState> _toolStarts = new Dictionary<string, ToolState>(StringComparer.Ordinal);
         private readonly Dictionary<string, OmpRequestState> _ompRequests = new Dictionary<string, OmpRequestState>(StringComparer.Ordinal);
         private string? _currentAssistantId;
@@ -160,7 +161,10 @@ namespace Pomp.Hosting
                         PostNotice("info", PompLanguage.Pick("컨텍스트 압축 중", "Compacting context"));
                         break;
                     case OmpFrameTypes.AutoRetryStart:
-                        PostNotice("info", PompLanguage.Pick("공급자 연결 재시도 중", "Retrying provider connection"));
+                        HandleAutoRetryStart(frame);
+                        break;
+                    case OmpFrameTypes.AutoRetryEnd:
+                        HandleAutoRetryEnd(frame);
                         break;
                     case OmpFrameTypes.BtwRecord:
                     case OmpFrameTypes.BtwDelta:
@@ -209,9 +213,15 @@ namespace Pomp.Hosting
                 return;
             }
 
+            var origin = _bridge.OriginOf(frame);
             var id = messageId ?? NewLocalMessageId();
             lock (_stateLock)
             {
+                if (HasDisconnectErrorLocked(origin) && IsEmptyAbortedMessage(frame.Json.GetObject("message")))
+                {
+                    _suppressedAssistantIds.Add(id);
+                    return;
+                }
                 _currentAssistantId = id;
             }
 
@@ -276,8 +286,26 @@ namespace Pomp.Hosting
                 return;
             }
 
+            var origin = _bridge.OriginOf(frame);
             var message = frame.Json.GetObject("message");
+            bool disconnectAbort;
+            lock (_stateLock)
+            {
+                var suppressed = _suppressedAssistantIds.Remove(messageId);
+                disconnectAbort = HasDisconnectErrorLocked(origin);
+                if (suppressed || (disconnectAbort && IsEmptyAbortedMessage(message) && !_assistantMessages.ContainsKey(messageId)))
+                {
+                    if (_currentAssistantId == messageId) _currentAssistantId = null;
+                    return;
+                }
+            }
+
             var end = AssistantEndPayload(messageId, message);
+            if (disconnectAbort && string.Equals(end.StopReason, "aborted", StringComparison.Ordinal))
+            {
+                // The turn will end with the concrete connection_failed error; avoid showing "Interrupted by user" on the bubble.
+                end.ErrorMessage = null;
+            }
             lock (_stateLock) ObserveTurnUsageLocked(frame, messageId, end);
             // A direct agent answers in the parent session. A team answers through attributed member deliveries.
             lock (_stateLock)
@@ -478,10 +506,81 @@ namespace Pomp.Hosting
             var duration = message.GetDouble("duration");
             return new ChatAssistantEndPayload
             {
-                MessageId = id, StopReason = message.GetString("stopReason"), ErrorMessage = message.GetString("errorMessage"),
+                MessageId = id, StopReason = message.GetString("stopReason"), ErrorMessage = CleanProviderErrorMessage(message.GetString("errorMessage")),
                 OutputTokens = PositiveInteger(message.GetObject("usage")?["output"]),
                 GenerationDurationMs = duration > 0 && !double.IsInfinity(duration.Value) ? duration : null,
             };
+        }
+
+        private bool HasDisconnectErrorLocked(OmpConnection? origin) =>
+            _turns.Values.Any(turn => turn.DisconnectError != null && (origin == null || turn.Connection == null || ReferenceEquals(turn.Connection, origin)));
+
+        private static bool IsEmptyAbortedMessage(JObject? message)
+        {
+            if (message == null || !string.Equals(message.GetString("stopReason"), "aborted", StringComparison.Ordinal)) return false;
+            var content = message["content"];
+            if (content == null || content.Type == JTokenType.Null) return true;
+            if (content is JArray arr) return arr.Count == 0;
+            if (content is JValue val && val.Type == JTokenType.String) return string.IsNullOrEmpty((string?)val);
+            return false;
+        }
+
+        private const string BunVerboseFetchHint = "For more information, pass `verbose: true` in the second argument to fetch()";
+
+        internal static string? CleanProviderErrorMessage(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return raw;
+            var text = raw!.Trim();
+            var idx = text.IndexOf(BunVerboseFetchHint, StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0) text = text.Remove(idx, BunVerboseFetchHint.Length).Trim();
+            return text.Length == 0 ? null : text;
+        }
+
+        private void HandleAutoRetryStart(OmpFrame frame)
+        {
+            var origin = _bridge.OriginOf(frame);
+            lock (_stateLock)
+                if (origin != null && (origin.IsClosed || !ReferenceEquals(origin, _epochConnection))) return;
+            var attempt = frame.Json.GetLong("attempt");
+            var maxAttempts = frame.Json.GetLong("maxAttempts");
+            var delayMs = frame.Json.GetDouble("delayMs");
+            var reason = CleanProviderErrorMessage(frame.Json.GetString("errorMessage"));
+            var message = new StringBuilder(PompLanguage.Pick("공급자 연결 재시도 중", "Retrying provider connection"));
+            if (attempt.HasValue && attempt.Value > 0)
+            {
+                message.Append(" (").Append(attempt.Value.ToString(CultureInfo.InvariantCulture));
+                if (maxAttempts.HasValue && maxAttempts.Value > 0)
+                    message.Append('/').Append(maxAttempts.Value.ToString(CultureInfo.InvariantCulture));
+                message.Append(')');
+            }
+            if (delayMs.HasValue && delayMs.Value >= 1000 && !double.IsInfinity(delayMs.Value))
+            {
+                var seconds = Math.Max(1, (int)Math.Round(delayMs.Value / 1000.0));
+                message.Append(PompLanguage.Pick(
+                    " · " + seconds.ToString(CultureInfo.InvariantCulture) + "초 후",
+                    " · in " + seconds.ToString(CultureInfo.InvariantCulture) + "s"));
+            }
+            if (!string.IsNullOrWhiteSpace(reason))
+            {
+                var oneLine = reason!.Replace('\r', ' ').Replace('\n', ' ').Trim();
+                message.Append(": ").Append(TextUtil.Truncate(oneLine, 180));
+            }
+            PostNotice("warning", message.ToString());
+        }
+
+        private void HandleAutoRetryEnd(OmpFrame frame)
+        {
+            var origin = _bridge.OriginOf(frame);
+            lock (_stateLock)
+                if (origin != null && (origin.IsClosed || !ReferenceEquals(origin, _epochConnection))) return;
+            var success = frame.Json.GetBool("success");
+            if (success == true)
+            {
+                _logger.Debug("omp auto-retry recovered.");
+                return;
+            }
+            var finalError = CleanProviderErrorMessage(frame.Json.GetString("finalError") ?? frame.Json.GetString("errorMessage"));
+            _logger.Warn("omp auto-retry ended without recovery" + (string.IsNullOrWhiteSpace(finalError) ? "." : ": " + finalError));
         }
 
         // RPC message_end carries AssistantMessage.usage.output (including reasoning/tool arguments)
@@ -641,10 +740,12 @@ namespace Pomp.Hosting
             }
             var origin = _bridge.OriginOf(frame);
             bool stopRequested;
+            UiErrorInfo? disconnectError;
             lock (_stateLock)
             {
                 if (!_turns.TryGetValue(result.Id!, out var turn) || (origin != null && (origin.IsClosed || !ReferenceEquals(origin, _epochConnection)))) return;
                 stopRequested = turn.StopRequested;
+                disconnectError = turn.DisconnectError;
                 _chatEngineSettled = result.SessionSettled;
                 _awaitingTurnSettlement = !result.SessionSettled;
                 _streamingRevision++;
@@ -652,19 +753,25 @@ namespace Pomp.Hosting
 
             var status = NormalizeStatus(result.Status);
             UiErrorInfo? error = null;
-            if (status == "error")
+            if (status == "aborted" && !stopRequested && disconnectError != null)
             {
+                status = "error";
+                error = disconnectError;
+            }
+            else if (status == "error")
+            {
+                var cleaned = CleanProviderErrorMessage(result.Error?.Message);
                 error = new UiErrorInfo
                 {
                     Code = result.Error?.HttpStatus is int http ? "http_" + http.ToString(CultureInfo.InvariantCulture) : "provider_error",
-                    Message = string.IsNullOrWhiteSpace(result.Error?.Message) ? PompLanguage.Pick("이번 응답 처리가 실패했어요.", "The turn failed.") : result.Error!.Message,
+                    Message = string.IsNullOrWhiteSpace(cleaned) ? PompLanguage.Pick("이번 응답 처리가 실패했어요.", "The turn failed.") : cleaned!,
                     Retryable = result.Error?.Retryable ?? false,
                 };
             }
             else if (status == "aborted" && !stopRequested)
             {
                 // POMP sent no abort for this turn: omp stopped it by itself. Say so instead of showing it as the user's Stop.
-                var reason = result.Error?.Message;
+                var reason = CleanProviderErrorMessage(result.Error?.Message);
                 _logger.Warn("omp ended prompt " + result.Id + " as aborted although POMP did not stop it" + (string.IsNullOrWhiteSpace(reason) ? "." : ": " + reason));
                 error = new UiErrorInfo
                 {
@@ -675,6 +782,9 @@ namespace Pomp.Hosting
             }
 
             EndTurn(result.Id!, status, error);
+            bool settledIdle;
+            lock (_stateLock) settledIdle = result.SessionSettled && _turns.Count == 0;
+            if (settledIdle) SetStreaming(false, origin);
             RequestInfoRefresh();
         }
 
@@ -715,7 +825,7 @@ namespace Pomp.Hosting
 
         private void EndTurn(string promptId, string status, UiErrorInfo? error)
         {
-            var end = new ChatTurnEndPayload { PromptId = promptId, Status = status, Error = error };
+            ChatTurnEndPayload end;
             Pomp.Features.AgentRunHistory? history; string? runId; string? team; bool fromHook; bool announced;
             List<InboundRelay>? relays = null; string? answer = null;
             TurnState finished; string? source; OmpConnection? connection; CancellationToken epoch;
@@ -726,6 +836,19 @@ namespace Pomp.Hosting
                     return;
                 }
 
+                if (status == "completed" && turn.StopRequested && (turn.NativePipeline != null || turn.TeamPatch != null))
+                    status = "aborted";
+                if (status == "completed" && turn.NativePipeline is { Succeeded: false } incomplete)
+                {
+                    status = "error";
+                    var member = incomplete.Members[incomplete.Stage].Name;
+                    error = new UiErrorInfo
+                    {
+                        Code = "pipeline_incomplete",
+                        Message = PompLanguage.Pick($"순차 실행을 완료하지 못했어요. 미완료 단계: {member}", $"The pipeline did not finish. Incomplete stage: {member}"),
+                    };
+                }
+                end = new ChatTurnEndPayload { PromptId = promptId, Status = status, Error = error };
                 finished = turn; source = _info.SessionId; connection = _epochConnection; epoch = _epoch.Token;
                 turn.Elapsed.Stop();
                 var completeUsage = !turn.BenchmarkIncomplete && turn.BenchmarkOpenCalls == 0 && turn.BenchmarkMessageIds.Count > 0;
@@ -736,6 +859,7 @@ namespace Pomp.Hosting
                     GenerationDurationMs = completeUsage ? (long)turn.GenerationDurationMs : (long?)null,
                 };
                 _turns.Remove(promptId);
+                if (turn.NativePipeline is NativePipeline round) CloseNativePipelineLocked(round);
                 // ACP has no later omp session_settled. This also covers rejection before the prompt was written.
                 if (IsAcp || turn.Acp) _chatEngineSettled = true;
                 _lastCompletedResourceTurn = status == "completed" ? promptId : null;
@@ -756,6 +880,13 @@ namespace Pomp.Hosting
                 // so the page never sees an end before its start.
                 if (!announced) turn.PendingEnd = end;
             }
+            if (finished.TeamPatch is PendingTeamPatch patch)
+            {
+                if (status == "completed" && _isolationResults != null && patch.Session == source && !epoch.IsCancellationRequested)
+                    _isolationResults.ObserveTeamPatch(patch.Path, patch.Title, patch.Job, patch.Root, patch.Session);
+                else DiscardTeamPatch(patch.Path);
+            }
+            ChangeKnowledgeTurn(null, ending: promptId);
             if (status != "completed") _goalRunner.Stop(PompLanguage.Pick("응답이 중단되어 목표 실행을 중지했어요.", "Goal execution stopped because the response was interrupted."));
 
             if (!announced)
@@ -822,6 +953,7 @@ namespace Pomp.Hosting
                 assistantIds = _assistantMessages.Keys.ToList();
                 tools = _toolStarts.ToList();
                 _assistantMessages.Clear();
+                _suppressedAssistantIds.Clear();
                 _toolStarts.Clear();
                 _currentAssistantId = null;
                 _chatEngineSettled = true;
@@ -1473,8 +1605,13 @@ namespace Pomp.Hosting
                 reply = (result, token) => origin.SendFrameAsync(result, token);
             }
 
-            var handling = call.ToolName == "pomp_acp_worker" && origin != null && AcpWorkersEnabled
-                ? _dispatcher.HandleInternalCallAsync(call, origin, reply!, DispatchAcpWorkerAsync)
+            var handling = origin != null && AcpWorkersEnabled
+                ? call.ToolName switch
+                {
+                    "pomp_acp_worker" => _dispatcher.HandleInternalCallAsync(call, origin, reply!, DispatchAcpWorkerAsync),
+                    PipelineWorkspaceOperation => _dispatcher.HandleInternalCallAsync(call, origin, reply!, DispatchNativePipelineAsync),
+                    _ => _dispatcher.HandleCallAsync(call, origin, reply),
+                }
                 : _dispatcher.HandleCallAsync(call, origin, reply);
             handling.Forget(_logger, "host tool '" + call.ToolName + "'");
         }
@@ -1858,11 +1995,15 @@ namespace Pomp.Hosting
             public bool Acp { get; set; }
             /// <summary>POMP sent omp an abort while this turn was open (Stop, a message's cancel, a plan's stop).</summary>
             public bool StopRequested { get; set; }
+            /// <summary>Fast pre-request / watchdog local-server disconnect error captured right before the extension aborted the turn.</summary>
+            public UiErrorInfo? DisconnectError { get; set; }
             public readonly Dictionary<string, JObject> BubbleEnds = new Dictionary<string, JObject>(StringComparer.Ordinal);
             public Pomp.Features.AgentRunHistory? History { get; set; }
             public string? RunId { get; set; }
             public AgentRunTargetPayload? FeedbackTarget { get; set; }
             public string? Team { get; set; }
+            public NativePipeline? NativePipeline { get; set; }
+            public PendingTeamPatch? TeamPatch { get; set; }
             public HashSet<string>? TeamMembers { get; set; }
             public OmpConnection? TeamConnection { get; set; }
             /// <summary>The messages of other conversations this turn answers (<see cref="AcceptRelay"/>): its end is reported to them.</summary>

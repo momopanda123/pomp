@@ -10,6 +10,7 @@ const pompSkills = ([
   ['csharp-testing', 'testing', 'Write and run C# tests with the VS test tools.', true],
   ['systematic-debugging', 'debugging', 'Find the cause of a failure before changing any code.', true],
   ['codebase-design', 'architecture', 'Vocabulary for deep modules and where the seams go.', false],
+  ['codegraph', 'architecture', 'Explore call paths, dependencies and change impact using an existing CodeGraph index.', false],
   ['grilling', 'architecture', 'Question a plan one decision at a time until it holds.', false],
   ['domain-modeling', 'architecture', 'Keep the project glossary and decision records sharp.', false],
   ['improve-architecture', 'architecture', 'Find places where a module can be made deeper.', false],
@@ -175,15 +176,15 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
           const skill = skills.skills.find(skill => skill.name === p.name && skill.source === p.scope);
           if (!skill || !['project', 'user'].includes(skill.source) || !p.expectedHash || skill.hash !== p.expectedHash) error = 'Skill hash conflict. Refresh first.';
           else skills = { ...skills, skills: skills.skills.filter(item => item !== skill) };
-        } else if (p.action === 'enable' || p.action === 'disable' || p.action === 'reset') {
-          // A switch is kept by name; switching on also switches on what the skill requires, and reset puts the built-in rows back to their default.
+        } else if (p.action === 'enable' || p.action === 'disable') {
+          // A switch is kept by name; switching on also switches on what the skill requires.
+          const on = p.action === 'enable';
           const names = new Set([p.name ?? '']);
-          if (p.action === 'enable') for (const name of names) for (const required of skillRequires[name] ?? []) names.add(required);
+          if (on) for (const name of names) for (const required of skillRequires[name] ?? []) names.add(required);
           if (!skills.skills.some(skill => skill.name === p.name)) error = 'This skill is not in the list.';
           else skills = { ...skills, skills: skills.skills.map(skill => {
             if (!names.has(skill.name)) return skill;
-            const on = p.action === 'reset' ? skill.defaultEnabled ?? true : p.action === 'enable';
-            return { ...skill, enabled: on, overridden: p.action !== 'reset', invocable: on && (invocableWhenOn.get(`${skill.source}:${skill.name}`) ?? true) };
+            return { ...skill, enabled: on, overridden: true, invocable: on && (invocableWhenOn.get(`${skill.source}:${skill.name}`) ?? true) };
           }) };
         } else if (p.action === 'pick') skillImport = { ticket: `pick-${++revision}`, name: 'release-notes', description: 'Write release notes from the merged changes.', file: 'C:\\Downloads\\release-notes\\SKILL.md', files: 3, bytes: 5120 };
         else if (p.action === 'import') {

@@ -35,7 +35,7 @@ namespace Pomp.Hosting
         private bool _skillReloadPending;
         /// <summary>The SKILL.md files (path, size, time) seen at the last list refresh: a reply that wrote one makes the engine rediscover.</summary>
         private string _skillFingerprint = "";
-        /// <summary>A /reload-plugins sent by POMP itself is running: its command output is not a chat notice.</summary>
+        /// <summary>A skill reload sent by POMP itself is running: its command output is not a chat notice.</summary>
         private int _skillReloadsRunning;
         private bool _mcpRestartRequired;
         private string? _toolsSession;
@@ -259,6 +259,7 @@ namespace Pomp.Hosting
             var disabled = new List<string>();
             var seenDisabled = new HashSet<string>(StringComparer.Ordinal);
             var disabledProviders = new HashSet<string>(StringComparer.Ordinal);
+            var hasRetryMaxRetries = false;
             foreach (var name in EffectiveOffSkills().OrderBy(n => n, StringComparer.Ordinal))
             {
                 var entry = "skill:" + name;
@@ -271,6 +272,7 @@ namespace Pomp.Hosting
                 foreach (var directory in values.CustomDirectories) if (!directories.Contains(directory)) directories.Add(directory);
                 foreach (var entry in values.DisabledExtensions) if (seenDisabled.Add(entry)) disabled.Add(entry);
                 disabledProviders.UnionWith(values.DisabledProviders);
+                hasRetryMaxRetries |= values.HasRetryMaxRetries;
             }
 
             try
@@ -285,7 +287,7 @@ namespace Pomp.Hosting
 
             var extendedContext = ExtendedContextSetting;
             var modelRoles = ModelRolesForOverlay();
-            OmpOverlayWriter.Write(overlayPath, hostTools, deniedTools, computer, directories, worktreeBase, disabled, DictationOptionsForOverlay(), textQuestionsOnly: !_questionPolicyInstalled, extendedContext: extendedContext, modelRoles: modelRoles, disabledProviders: disabledProviders);
+            OmpOverlayWriter.Write(overlayPath, hostTools, deniedTools, computer, directories, worktreeBase, disabled, DictationOptionsForOverlay(), textQuestionsOnly: !_questionPolicyInstalled, extendedContext: extendedContext, modelRoles: modelRoles, disabledProviders: disabledProviders, defaultMaxRetries: hasRetryMaxRetries ? (int?)null : OmpOverlayWriter.DefaultMaxRetries);
             if (_writtenExtendedContext.HasValue && _writtenExtendedContext.Value != extendedContext && _bridge.State == BridgeState.Running)
                 RefreshContextPolicyAsync(_disposeCts.Token).Forget(_logger, "refresh model context window");
             _writtenExtendedContext = extendedContext;
@@ -295,10 +297,6 @@ namespace Pomp.Hosting
         private void SetSkillEnabled(string name, bool enabled)
         {
             if (StoreSkillSwitch(name, enabled)) RewriteLiveOverlay();
-        }
-        private void ResetSkillEnabled(string name)
-        {
-            if (StoreSkillSwitch(name, null)) RewriteLiveOverlay();
         }
         /// <summary>Validate and persist the requested switch only. A caller holding a context lock must rewrite the overlay after releasing it.</summary>
         private bool StoreSkillSwitch(string name, bool? enabled, ISet<string>? expectedNames = null)
@@ -718,7 +716,6 @@ namespace Pomp.Hosting
                 }
                 else if (command.Action == "delete") SkillFiles().Delete(command.Scope ?? "", command.Name ?? "", command.ExpectedHash);
                 else if (command.Action is "enable" or "disable") SetSkillEnabled(command.Name ?? "", command.Action == "enable");
-                else if (command.Action == "reset") ResetSkillEnabled(command.Name ?? "");
                 else if (command.Action == "open")
                 {
                     await RefreshSkillsAsync().ConfigureAwait(false); SkillInfoPayload[] rows;
@@ -790,16 +787,19 @@ namespace Pomp.Hosting
             lock (_stateLock) if (_skillImport?.Ticket == ticket) _skillImport = null;
         }
         /// <summary>
-        /// Makes the engine rediscover its skills and file commands (omp's <c>/reload-plugins</c>, no model request), so a skill
+        /// Makes the engine rediscover its skills and file commands without breaking the prompt cache or invoking a model, so a skill
         /// file written by the page, the model or by hand is usable without a restart. While a reply or request runs it waits for the reply's end.
         /// </summary>
         private async Task ReloadEngineSkillsAsync()
         {
             OmpConnection? connection;
+            bool legacyReload;
             lock (_stateLock)
             {
                 connection = _epochConnection;
                 if (_bridgeState.State != BridgeState.Running || connection == null || connection.IsClosed || Volatile.Read(ref _workspaceSwitching) == 1) return;
+                // An explicitly configured older engine may still advertise the old native command.
+                legacyReload = _availableCommands.OfType<JObject>().Any(row => row.GetString("name") == "reload-plugins" && row.GetString("source") == "builtin");
             }
             if (ResourcesBusy()) { lock (_stateLock) _skillReloadPending = true; return; }
             // Taken before the reload: a file written while it runs still differs afterwards and is caught at the next reply's end.
@@ -809,7 +809,7 @@ namespace Pomp.Hosting
             Interlocked.Increment(ref _skillReloadsRunning);
             try
             {
-                var response = await connection.SendCommandAsync(OmpCommands.Prompt("/reload-plugins"), TimeSpan.FromSeconds(30), _disposeCts.Token).ConfigureAwait(false);
+                var response = await connection.SendCommandAsync(OmpCommands.Prompt(legacyReload ? "/reload-plugins" : "/reload keep"), TimeSpan.FromSeconds(30), _disposeCts.Token).ConfigureAwait(false);
                 if (!response.Success) throw new InvalidOperationException(PompLanguage.Pick("엔진이 스킬을 다시 불러오지 못했어요. 새로 고침으로 다시 시도하세요.", "The engine could not reload skills. Refresh to try again."));
                 lock (_stateLock) if (ReferenceEquals(connection, _epochConnection)) { _skillReloadPending = false; _skillFingerprint = fingerprint; }
             }
@@ -817,7 +817,10 @@ namespace Pomp.Hosting
         }
         /// <summary>True when <paramref name="frame"/> is the output of POMP's own skill reload (not shown in the chat).</summary>
         private bool ObserveSkillReloadOutput(OmpFrame frame) =>
-            Volatile.Read(ref _skillReloadsRunning) > 0 && frame.Json.GetString("text") == "Reloaded plugin skills and slash commands. Extension hooks and tools are unchanged; restart omp to apply their changes.";
+            Volatile.Read(ref _skillReloadsRunning) > 0 && frame.Json.GetString("text") is
+                "Reloaded plugin skills and slash commands. Extension hooks and tools are unchanged; restart omp to apply their changes." or
+                "Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now.\nExtension hooks and tools are unchanged; restart omp to apply their changes." or
+                "Reloaded; the model already has the current context.\nExtension hooks and tools are unchanged; restart omp to apply their changes.";
         /// <summary>After a reply: when a SKILL.md was added, changed or removed (the model may write one) or a change waited, the list and the engine catch up.</summary>
         private async Task CatchUpSkillsAfterReplyAsync()
         {

@@ -126,7 +126,7 @@ namespace Pomp.Hosting
             try
             {
                 var store = new KnowledgeStore(_environment.DataDirectory, root, _options.UserHome);
-                var items = ConversationItems(store.List(), KnowledgeChoiceFor(session));
+                var items = ConversationItems(store.List(), KnowledgeChoiceFor(session), turnAuto: KnowledgeTurnAutoFor(session));
                 if (items.Count != 0) parts.Add(SessionKnowledgeBlock(items));
             }
             catch (Exception ex) { _logger.Debug("Knowledge left out of the token count: " + ex.Message); }

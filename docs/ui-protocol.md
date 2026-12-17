@@ -409,7 +409,7 @@ shows that the answer was cut.
 - It lists what omp would load from the workspace that runs code, starts processes, changes approvals or includes outside files.
 - `kind`: `settings`, `mcp`, `tools`, `lsp`, `plugins`, `extensions`, `include`.
 - `detail`: for example "MCP 서버 2개" or the outside file an include pulls in.
-- It is posted when omp is about to start, and as the answer to `workspace/trust`.
+- It is posted when omp is about to start, as the answer to `workspace/trust`, and when an operation discovers that the workspace needs trust again. For the current root, `required && !trusted` supersedes a running bridge: close knowledge dialogs, discard pending requests and show the trust card.
 - See "Workspace trust".
 
 ### theme/changed
@@ -656,7 +656,7 @@ It comes from the code editor or Solution Explorer's POMP menu: ask, explain, re
 - `transcript`: `{ agent, messages: [{ role: "user"|"assistant"|"toolResult"|"tool", text }], truncated }`.
   - System/developer messages and engine reminder blocks are removed.
   - An assistant turn that only submitted a result carries that result as `text`.
-- `template`/`preview` are for team export/import.
+- `preview` is for team template import.
 
 ### computer/state
 
@@ -883,7 +883,7 @@ Payload:
 ```
 { requestId,
   action: "refresh"|"saveRole"|"deleteRole"|"saveTeam"|"deleteTeam"|"transcript"
-        |"exportTeam"|"openTeamExport"|"previewTeamImport"|"importTeam"|"openRole"|"builtinRole",
+        |"previewTeamImport"|"importTeam"|"openRole"|"builtinRole",
   scope?, role?, team?, name?, expectedHash?, subagentId?, sessionId?, text?, previewHash? }
 ```
 
@@ -1420,12 +1420,12 @@ between turns, the message starts a new child turn. Codex children use the same 
 
 ```
 { requestId,
-  action: "refresh"|"create"|"pick"|"import"|"delete"|"open"|"read"|"update"|"enable"|"disable"|"reset",
+  action: "refresh"|"create"|"pick"|"import"|"delete"|"open"|"read"|"update"|"enable"|"disable",
   scope?: "project"|"user", name?, description?, body?, content?, expectedHash?, ticket? }
 ```
 
 - `read` and `update` are described under "In-page resource editing".
-- `enable`, `disable` and `reset` are described under "Skill switches, MCP headers and the POMP catalog".
+- `enable` and `disable` are described under "Skill switches, MCP headers and the POMP catalog".
 - A `read` without scope serves a `pomp` row too.
 - The page copies a built-in skill with `read` followed by `create`.
 
@@ -1465,10 +1465,9 @@ Writing:
 
 **Engine rediscovery**
 
-- `refresh`, `create`, `import`, `update` and `delete` send omp's `/reload-plugins` after the list refresh.
-  The engine then rediscovers its skills and file commands without a restart or a model request.
+- `refresh`, `create`, `import`, `update` and `delete` use `/reload keep` to reload skills without a model request or a prompt-cache reset. An older external engine that advertises `/reload-plugins` uses that command.
 - The reply waits for that reload. The page waits up to 60 seconds for any skills reply.
-- Its `Plugins reloaded.` output is not shown as a chat notice.
+- The automatic reload output is not shown as a chat notice.
 - While a reply or request runs, the reload waits for the end of that reply.
 - At the end of every reply the host compares the `SKILL.md` files of both scopes (path, size, write time) with what the engine last saw.
   On a change it refreshes the list and reloads the engine. A skill the model wrote is usable right after its reply.
@@ -1762,8 +1761,6 @@ mcp/command: { requestId, action: "refresh"|"save"|"delete"|"enable"|"disable"|"
 - `skills/command` `enable` and `disable` take `name`. They work on any source, including engine and plugin rows.
 - `enable` is refused, and nothing is stored, when the user's omp configuration disables that skill.
 - A switch change also reaches the other running conversations of the window: their engine overlay is rewritten and their `skills/state` is published again.
-- `skills/command` `reset` takes `name` and clears the explicit on/off of that skill, back to its default.
-- `reset` on a skill without overrides is idempotent.
 - POMP keeps its own per-skill on/off overrides in its data folder.
 - POMP writes the engine overlay's `disabledExtensions` as the effective off-set.
 - That off-set is merged with the `disabledExtensions` of the user's `~/.omp/agent/config.yml`.
@@ -2348,7 +2345,7 @@ While it runs, omp sends `extension_ui_request`s:
                    model?: { provider, id },
                    effective?: { provider, id, name? },
                    resolving?: true, error? } },
-  localServers: [{ id, name, address, api, hasKey, savedUtc, shared? }],
+  localServers: [{ id, name, address, api, hasKey, savedUtc, shared?, status?, statusDetail? }],
   modelShare?: ModelShare,
   restartRecommended? }
 
@@ -2378,7 +2375,7 @@ UsageReport = { provider, account?, plan?, fetchedAt?,
 | `models[].thinkingLevels` | Explicit levels offered by that worker model. Empty for models without controllable effort. |
 | `thinkingLevels` | `get_available_thinking_levels` for the current model. |
 | `currentThinking` | The session's thinking level. |
-| `localServers` | Saved model servers, never the key. `api`: the format requests to it go out in (`openai-completions`, `openai-responses` or `anthropic-messages`). `shared`: saved by connecting to another PC's model sharing (a pinned certificate). |
+| `localServers` | Saved model servers, never the key. `api`: the format requests to it go out in (`openai-completions`, `openai-responses` or `anthropic-messages`). `shared`: saved by connecting to another PC's model sharing (a pinned certificate). `status`: live reachability in the running engine (`"online"`, `"offline"`, or `"restartRequired"` for a server added/changed after launch); absent before probed. `statusDetail`: short localized reason when `"offline"`. |
 | `modelShare` | This PC's model sharing; absent when the host does not offer it. |
 | `restartRecommended` | Credentials changed (in any chat tab) after the selected tab's running engine started, so it does not offer them yet. |
 
@@ -2848,7 +2845,7 @@ Item fields: `{ id, source: "agent"|"compiler", severity: "error"|"warning", cod
 - `tools: custom` means anything else, including `tools: []`.
 - There is no rename. A role's name is its file name; a team's id is its file name.
 - Teams carry `isolation` (boolean, default false).
-  With it, members work in isolated copies.
+  With it, a sequential team uses one isolated copy per run; other modes use one copy per member.
   Their changes come back as isolated results to review and apply; see "Isolated team runs".
 
 **Nested subagents**
@@ -2871,8 +2868,6 @@ The UI sends `agents/command` to manage roles and teams. Each is answered by `ag
 | `saveTeam` | `scope`, `team`, `expectedHash?` | Creates or atomically updates team JSON. |
 | `deleteTeam` | `scope`, `name` or `id`, `expectedHash` | Deletes a team file. |
 | `transcript` | `subagentId`, `sessionId?` | Queries a subagent transcript. |
-| `exportTeam` | `scope`, `name` | Answers `template`, a team template JSON text. |
-| `openTeamExport` | `scope`, `name` | Writes the export text to a file and opens it. |
 | `previewTeamImport` | `text`, `scope` | Answers an import `preview`. |
 | `importTeam` | `text`, `scope`, `previewHash` | Imports the roles and the team as new files. |
 | `mainRole` | | Answers `main`, the base chat instructions. |
@@ -2906,14 +2901,9 @@ The UI sends `agents/command` to manage roles and teams. Each is answered by `ag
 - Returns at most 40 text-only messages, each <= 4,000 chars, <= 64 KB total.
 - Carries a `truncated` flag.
 
-**`exportTeam` and `openTeamExport`**
-
-- `template` is a `pomp-team-template` v1 JSON text, ≤ 256 KiB.
-- It holds the team and its user-defined member roles. Bundled roles are included by name only.
-- `openTeamExport` writes the same text under `%LOCALAPPDATA%\Pomp\exports\` and opens it in the editor.
-
 **`previewTeamImport`**
 
+- Accepts `pomp-team-template` v1 JSON text, ≤ 256 KiB. It holds the team and user-defined member roles; bundled roles are referenced by name.
 - Answers `preview: { hash, team: { id, title, mode, members, status }, roles: [{ name, title, status }], problems }`.
 - `status` is `new`, `same` or `conflict`. Roles may also be `bundled` or `existing`.
 
@@ -2954,16 +2944,20 @@ A knowledge is a user tag holding **pieces**. A tag has a name and color; there 
 
 #### `knowledge/state`
 
-Payload: `{ requestId?, root, sessionId?, selected: string[], optimizing?: string, items: KnowledgeItem[], hidden?: number, autoContext?: { enabled: number, included: number, estimatedTokens: number }, error? }`.
+Payload: `{ requestId?, root, sessionId?, selected: string[], optimizing?: string, items: KnowledgeItem[], hidden?: number, autoContext?: { total: number, enabled: number, included: number, estimatedTokens: number }, migration?, summaryPlanId?, summaryJob?, error? }`.
+
+- `migration`: `{ planId?, project?: number, user?: number, blocked: ("project" | "user")[], share?, localPending?, running?, deferred?, error? }`. Only counts and readiness are exposed before consent, never previous-generation names, text, summaries or paths. `share` means previously local material will become shareable. A blocked scope cannot receive new items or a scope move.
+- `summaryPlanId`: opaque confirmation token for all eligible current knowledge, including hidden rows. Capture it when opening the full-summary dialog, not on submit. A changed target requires a new confirmation.
+- `summaryJob`: `{ jobId, status: "running" | "paused" | "cancelled" | "completed", provider, modelId, thinkingLevel?, total, completed, failed, skipped, current?, error? }`. Job commands return without waiting for the entire batch. Later pushes report progress. Candidate-only knowledge is excluded; empty knowledge counts as skipped.
+- Only a trusted workspace can activate an update. `migrate` requires a selected live model (with optional `thinkingLevel`) to copy confirmed scopes to V3 files and convert newly converted items into the current V3 format (`mode`, `autoRetention`, and structured reference). A changed source invalidates consent; the next snapshot carries the new plan. Ignore responses belonging to a different workspace.
 
 - There is no count limit.
 - Items that would pass one message, 1.75 MiB, are left out and counted in `hidden`.
-- `autoContext` summarizes the Knowledge tab before per-conversation exclusions or additions. `total` counts all non-candidate project and user items. `enabled` counts those marked **Select** (`default: true`), including empty items. `included` counts nonempty items that fit the ordinary conversation selection budget (20 items / 24,000 title and body characters).
+- `autoContext` summarizes the Knowledge tab before per-conversation exclusions or additions. `total` counts all non-candidate project and user items. `enabled` counts those marked **Pinned** (`mode: "pinned"`, `default: true`), including empty items. `included` counts nonempty items that fit the ordinary conversation selection budget (20 items / 24,000 title and body characters).
 - `estimatedTokens` is `ceil(UTF-8 byte length / 4)` for the one rendered `<pomp_knowledge>` block, including its headings, separators and wrapper; no included items means no block and zero tokens. It is an estimate, not a model tokenizer or billing result.
 - This summary covers the host's entire list, even when some items are omitted from the payload. Tools › Knowledge shows it unchanged across search and pagination; if absent, it shows no estimate.
-- `selected` lists the knowledge ids selected for the current conversation: every default knowledge it did not untick, then what it picked.
-- `select` with the ticked ids stores what was picked besides the defaults and which defaults were unticked
-  (`.pomp/local/knowledge-sessions.json` rows `{ ids, excluded? }`). A default made later is ticked in every conversation that did not untick it.
+- `selected` lists the knowledge ids selected for the current conversation: every pinned knowledge it did not untick, then what it explicitly picked, then helper-model auto-selected knowledge (session-retained or active for the current turn).
+- `select` stores explicit picks (`ids`), exclusions (`excluded`) and session-retained auto selections (`autoIds`) in `.pomp/local/knowledge-sessions.v3.json`. Unticking an auto-selected item excludes it for the conversation. Unknown or deferred IDs are retained. Per-turn choices are never persisted.
 - `optimizing` is the id being optimized.
 - Unasked pushes have no `requestId`.
 
@@ -2971,7 +2965,8 @@ Payload: `{ requestId?, root, sessionId?, selected: string[], optimizing?: strin
 
 ```
 { id, name, color: "#rrggbb", scope: "project"|"user", use: "original"|"optimized", revision, createdAt, updatedAt,
-  roles: string[], teams: string[], candidate: boolean, default: boolean, optimized?: { text, createdAt, stale },
+  roles: string[], teams: string[], candidate: boolean, default: boolean, mode: "pinned"|"auto"|"manual", autoRetention: "session"|"turn",
+  optimized?: { text, createdAt, stale },
   pieces: [{ id, text, source: "user"|"agent"|"editor", status: "saved"|"candidate", createdAt,
              anchor?: { path, startLine, endLine, status: "current"|"moved"|"changed"|"missing" } }] }
 ```
@@ -2987,7 +2982,7 @@ Payload: `{ root, path, startLine, endLine, text }`.
 - The page shows Tools › Knowledge with the add form holding that piece.
 - The person picks a knowledge by name or names a new one.
 - The name picker shows up to 8 names containing the typed text.
-- It is sent as `create`, which adds to the knowledge of that name.
+- Existing matches show their scope. With several exact matches, choose one before saving. Only new names use `create`; an existing destination uses `addPiece` with its ID, scope, revision and the original anchor.
 - `path` is workspace-relative. Lines are 1-based inclusive.
 - A page that is not ready gets it at the end of its `ui/ready` snapshot, like `composer/prefill`.
 
@@ -3001,28 +2996,35 @@ Payload: `{ requestId, root, action }` plus the action's fields.
 
 | `action` | Fields | Effect |
 |---|---|---|
-| `refresh` | — | Current state. |
-| `create` | `knowledge: { name, color, scope }`, `piece?: { text, anchor?: { path, startLine, endLine } }` | New knowledge. |
-| `update` | `id`, `revision`, `knowledge: { name, color, scope, use }` | Updates the knowledge. |
+| `refresh` | — | Current knowledge and pending update, if any. Explicit refresh in Tools › Knowledge reopens the update dialog whenever an updatable plan exists. |
+| `migrate` | `planId`, `provider`, `modelId`, optional `thinkingLevel`, and `server` as below | Copy confirmed scopes to V3 files and run AI V3 format conversion with the selected model and thinking level on this update’s newly converted items. |
+| `deferMigration` | `planId` | Suppress this prompt for this run; clicking Refresh in Tools › Knowledge reopens it. |
+| `reoptimize` | `planId` (the captured `summaryPlanId`), `provider`, `modelId`, optional `thinkingLevel`, `server?` | Start a separately confirmed AI V3 format update batch of all current knowledge. |
+| `cancelReoptimize` | `jobId` | Stop unfinished items, keeping completed results. |
+| `retryReoptimize` | `jobId` | Resume remaining or failed work with the confirmed provider, model, and thinking level. |
+| `create` | `knowledge: { name, color, scope, mode?, autoRetention? }`, `piece?: { text, anchor?: { path, startLine, endLine } }` | New knowledge (defaults to `mode: "auto"`, `autoRetention: "session"`). |
+| `update` | `id`, `revision`, `knowledge: { name, color, scope, use, mode?, autoRetention? }` | Updates the knowledge. |
 | `delete` | `id`, `revision` | Removes the knowledge. |
-| `setDefault` | `id`, `revision`, `on` | Makes the knowledge a default or an ordinary one. |
+| `setMode` | `id`, `revision`, `mode` | Sets the apply mode (`pinned`, `auto`, or `manual`). |
+| `setDefault` | `id`, `revision`, `on` | Compatibility alias for `setMode` (`pinned` / `manual`). |
 | `move` | `id`, `targetId`, `after` | Places a knowledge item immediately before or after another in this workspace’s display order. No content revision or conversation selection change. |
-| `addPiece` | `id`, `revision`, `piece: { text, anchor? }` | Adds a saved piece. |
+| `addPiece` | `id`, `scope`, `revision`, `piece: { text, anchor? }` | Adds a saved piece only to that destination. |
 | `updatePiece` | `id`, `revision`, `pieceId`, `text` | Changes a piece's text. |
 | `deletePiece` | `id`, `revision`, `pieceId` | Deletes a piece. |
 | `acceptPiece` | `id`, `revision`, `pieceId` | Candidate → saved. |
 | `optimize` | `id`, `revision` | Runs the editor model. |
-| `assign` | `kind: "role"\|"team"`, `name`, `ids` | Assigns knowledge to a role or team. |
+| `assign` | `kind: "role"\|"team"`, `name`, `ids`, `visibleIds` | Change only the role or team assignments covered by the edit. |
 | `select` | `ids` | Sets the selection of the current conversation. |
 
-- `create`: when the name exists, case-insensitive, the piece is added to it instead.
+- `create`: an existing name (case-insensitive) is an error, even if the item was omitted by the message-size limit.
 - `update`: renaming onto another existing name is an error.
 - `addPiece`: a duplicate adds nothing.
 - `updatePiece`: an anchored piece keeps its path and range.
 - `deletePiece`: deleting the last piece of a candidate knowledge deletes the knowledge.
 - `acceptPiece`: duplicates are removed.
 - `optimize`: a state with `optimizing` follows, then the result or `error`.
-- `assign`: afterwards exactly the knowledge in `ids` lists `name` in its roles/teams.
+- `assign`: `visibleIds` is the set of eligible items being edited. `ids` is its checked subset. Other assignments (including hidden rows) are untouched.
+- `migrate` and `reoptimize` require a live model pair (plus optional `thinkingLevel`). For a saved local or shared server also send `server: { address, api }` from the displayed setup, never its key. A changed endpoint or API requires a new job. `restartRecommended` blocks updates and retries.
 
 #### Limits and storage
 
@@ -3030,13 +3032,13 @@ Payload: `{ requestId, root, action }` plus the action's fields.
 - Piece text ≤ 8,000. Anchor ≤ 200 lines. Optimized text ≤ 16,000.
 - Knowledge, pieces and candidate pieces have no count limit of their own; the store size bounds them.
 - Each file ≤ 4 MiB.
-- `project`: the workspace's `.pomp/knowledge.json` (indented), which is committed. Its lease file stays in `.pomp/local`.
-  A file an earlier POMP kept in `.pomp/local/knowledge.json` is moved there on first use.
-- `user`: `~/.pomp/knowledge.json` (`%USERPROFILE%`), listed in every workspace on this PC. Its lease is next to it.
-- A change takes both leases. Switching the scope moves the knowledge to the other file; the file it moves into is written first.
-- An earlier scope `personal` reads as `project`.
-- The model cannot write either file with an always-allow approval: every write asks.
-- The former `%LOCALAPPDATA%\Pomp\knowledge\` store is migrated once and then removed.
+- `project`: `.pomp/knowledge.v3.json` (indented, shareable). Leases, task records, `.pomp/local/knowledge-order.v3.json` and conversation selections are local.
+- `user`: `~/.pomp/knowledge.v3.json` (`%USERPROFILE%`), available across projects. Its lease and conversion record stay in the user profile.
+- The JSON envelope remains `version: 1`. V3 stores explicit `mode`; the UI's `default` is derived from it. The original files remain unchanged. Current files, including empty ones, take precedence. Corrupt or missing completed files require recovery, not automatic reimport.
+- When only local selection or order is pending, copy it without a dialog or model call. A change of provider, model or POMP version alone never triggers conversion or summarization.
+- Changing scope acquires both leases and writes the destination first. Unknown IDs keep their order and selections while either scope is unavailable.
+- Conflicting project/user IDs are withheld from context and block writes until recovered. A damaged scope is not overwritten; the healthy scope remains usable.
+- General file tools cannot modify knowledge files, regardless of approval mode. Use `manage_knowledge` for requested changes and `propose_knowledge` for unapproved suggestions. Neither guesses between same-named items.
 
 #### Duplicates
 
@@ -3329,12 +3331,14 @@ Payload: `{ notes: [{ advisor, severity?, note }] }`.
 - It sets `worktree.base` to the workspace's `.pomp/local/wt`.
 - A team with `isolation` runs only in a Git workspace and always starts new members.
 - The extension blocks `isolated` task requests outside such a run.
-- The extension blocks member tasks without `isolated: true` inside such a run.
+- Member tasks use `isolated: true` for native roles and host-owned isolation for ACP roles.
+- In sequential mode the host admits the ordered roster for this turn and shares one worktree across those tasks, including mixed native/ACP teams. Only a settled successful task advances the worktree to the next member.
 
 **Result pickup**
 
-- A member ends with a terminal `subagent_lifecycle` frame carrying its `sessionFile`.
-- The host then picks up the engine's patch next to that session file and parses it strictly.
+- The host publishes one final patch for a successful sequential run. Failed, denied, or cancelled runs publish no intermediate patch.
+- In other modes, a native member's terminal `subagent_lifecycle` frame carries `sessionFile`; the host reads the patch next to that file. Host-isolated ACP workers register their own patches.
+- The host parses every patch strictly.
 - Strict UTF-8, ≤ 2 MiB. There is no file count limit per result.
 - Only text add/modify/delete. No renames, copies or binaries.
 - No paths with `..`, a drive, a backslash or control characters.
@@ -3360,7 +3364,7 @@ Payload:
 
 - Pushed with `requestId: null` when a result arrives or changes.
 - Also the answer to every command, with its `requestId`.
-- The page shows only items whose `root` is the current workspace.
+- The page shows only items whose `root` is the current workspace. `agent` names the result producer: the team for a sequential run, or the member otherwise.
 - Applied and failed items stay for reference until discarded.
 - There is no count limit. When held patches pass 64 MiB, the oldest applied and failed items go first.
 - A message that would pass the UI hub's size sends the newest items and counts the rest in `hidden`.

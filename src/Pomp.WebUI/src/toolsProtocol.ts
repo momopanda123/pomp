@@ -37,8 +37,8 @@ export interface ToolsCommand { requestId: string; action: 'refresh' | 'set' | '
  * pick: the host's open-file dialog → reply.skillImport (absent when it was closed). import: scope and the ticket of that preview.
  * refresh and every change also make the engine rediscover its skills.
  */
-/** enable/disable: name (any source; kept in POMP's own overrides and merged into the engine's disabledExtensions, applied without a restart). reset: name (clears the overrides, back to the default). */
-export interface SkillsCommand { requestId: string; action: 'refresh' | 'create' | 'pick' | 'import' | 'delete' | 'open' | 'read' | 'update' | 'enable' | 'disable' | 'reset'; scope?: SkillInfo['source']; name?: string; description?: string; body?: string; content?: string; expectedHash?: string; ticket?: string }
+/** enable/disable: name (any source; kept in POMP's own overrides and merged into the engine's disabledExtensions, applied without a restart). */
+export interface SkillsCommand { requestId: string; action: 'refresh' | 'create' | 'pick' | 'import' | 'delete' | 'open' | 'read' | 'update' | 'enable' | 'disable'; scope?: SkillInfo['source']; name?: string; description?: string; body?: string; content?: string; expectedHash?: string; ticket?: string }
 export interface McpCommand { requestId: string; action: 'refresh' | 'save' | 'delete' | 'enable' | 'disable' | 'test' | 'restart'; scope?: ResourceScope; name?: string; server?: McpServer; expectedHash?: string }
 /** A top-level `.pomp/rules/*.mdc` file; `note` says when only the engine can read its frontmatter. */
 export interface RuleInfo { name: string; scope: ResourceScope; file: string; hash: string; description: string; enabled: boolean; alwaysApply: boolean; globs: string[]; note?: string; unreadable?: boolean }

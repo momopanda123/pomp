@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using Pomp.Hosting;
+using Pomp.Internal;
 
 namespace Pomp.Features
 {
@@ -18,6 +19,7 @@ namespace Pomp.Features
     {
         internal const int MaxBytes = 2 * 1024 * 1024;
         private const int MaxPathChars = 400;
+        private const string FileHeader = "diff --git ";
         private static readonly Regex HunkHeader = new Regex(@"\A@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", RegexOptions.CultureInvariant);
 
         internal enum ChangeKind { Modify, Create, Delete }
@@ -48,14 +50,14 @@ namespace Pomp.Features
             {
                 var header = lines[i].TrimEnd('\r');
                 if (header.Length == 0 && i == lines.Length - 1) break;
-                if (!header.StartsWith("diff --git ", StringComparison.Ordinal)) throw Bad("패치 형식을 알 수 없어요(" + (i + 1) + "번째 줄).", "Unrecognized patch line " + (i + 1) + ".");
+                if (!header.StartsWith(FileHeader, StringComparison.Ordinal)) throw Bad("패치 형식을 알 수 없어요(" + (i + 1) + "번째 줄).", "Unrecognized patch line " + (i + 1) + ".");
                 i++;
                 var kind = ChangeKind.Modify; string? oldPath = null, newPath = null; var sawPaths = false;
                 // Extended header lines up to the first hunk or the next file.
                 for (; i < lines.Length; i++)
                 {
                     var line = lines[i].TrimEnd('\r');
-                    if (line.StartsWith("diff --git ", StringComparison.Ordinal) || line.StartsWith("@@", StringComparison.Ordinal) || (i == lines.Length - 1 && line.Length == 0)) break;
+                    if (line.StartsWith(FileHeader, StringComparison.Ordinal) || line.StartsWith("@@", StringComparison.Ordinal) || (i == lines.Length - 1 && line.Length == 0)) break;
                     if (line.StartsWith("new file mode ", StringComparison.Ordinal)) kind = ChangeKind.Create;
                     else if (line.StartsWith("deleted file mode ", StringComparison.Ordinal)) kind = ChangeKind.Delete;
                     else if (line.StartsWith("index ", StringComparison.Ordinal) || line.StartsWith("old mode ", StringComparison.Ordinal) || line.StartsWith("new mode ", StringComparison.Ordinal)) { }
@@ -70,11 +72,18 @@ namespace Pomp.Features
 
                 var change = new FileChange { Kind = kind };
                 while (i < lines.Length && lines[i].StartsWith("@@", StringComparison.Ordinal)) change.Hunks.Add(ReadHunk(lines, ref i));
-                if (!sawPaths && change.Hunks.Count == 0) continue; // A mode-only change: nothing to review.
-                if (change.Hunks.Count == 0) throw Bad("변경 내용이 없는 파일 항목이 있어요.", "A file entry has no changes.");
-                if (kind == ChangeKind.Create ? oldPath != null || newPath == null : kind == ChangeKind.Delete ? oldPath == null || newPath != null : oldPath == null || newPath == null || !string.Equals(oldPath, newPath, StringComparison.Ordinal))
-                    throw Bad("파일 경로가 맞지 않는 항목이 있어요.", "A file entry has inconsistent paths.");
-                change.Path = newPath ?? oldPath!;
+                if (change.Hunks.Count == 0)
+                {
+                    if (sawPaths) throw Bad("변경 내용이 없는 파일 항목이 있어요.", "A file entry has no changes.");
+                    if (kind == ChangeKind.Modify) continue; // Mode-only change.
+                    change.Path = EmptyFilePath(header);
+                }
+                else
+                {
+                    if (kind == ChangeKind.Create ? oldPath != null || newPath == null : kind == ChangeKind.Delete ? oldPath == null || newPath != null : oldPath == null || newPath == null || !string.Equals(oldPath, newPath, StringComparison.Ordinal))
+                        throw Bad("파일 경로가 맞지 않는 항목이 있어요.", "A file entry has inconsistent paths.");
+                    change.Path = newPath ?? oldPath!;
+                }
                 if (!paths.Add(change.Path)) throw Bad("같은 파일이 두 번 나와요: " + change.Path, "A file appears twice: " + change.Path);
                 changes.Add(change);
             }
@@ -89,6 +98,11 @@ namespace Pomp.Features
         internal static string Apply(FileChange change, string before)
         {
             if (change.Kind == ChangeKind.Create && before.Length != 0) throw Bad("새로 만들 파일이 이미 있어요: " + change.Path, "The file to create already exists: " + change.Path);
+            if (change.Hunks.Count == 0)
+            {
+                if (before.Length != 0) throw Mismatch(change);
+                return "";
+            }
             var ending = before.Length > 0
                 ? (before.Contains("\r\n") ? "\r\n" : "\n")
                 : (change.Hunks.SelectMany(h => h.Lines).Any(l => l.Value.EndsWith("\r", StringComparison.Ordinal)) ? "\r\n" : "\n");
@@ -164,6 +178,21 @@ namespace Pomp.Features
             return hunk;
         }
 
+        // Empty files have no ---/+++ lines. Both names must be identical apart from a/ and b/,
+        // so the separator is exactly in the middle even when the unquoted name contains spaces.
+        private static string EmptyFilePath(string header)
+        {
+            var start = FileHeader.Length;
+            var length = header.Length - start;
+            var separator = start + length / 2;
+            if (length % 2 == 0 || header[separator] != ' ' || header.IndexOf('\t') >= 0)
+                throw Bad("패치의 파일 경로 형식이 올바르지 않아요.", "Invalid file path in the patch.");
+            var path = PathOf(header.Substring(start, length / 2), "a/");
+            if (path == null || path != PathOf(header.Substring(separator + 1), "b/"))
+                throw Bad("파일 경로가 맞지 않는 항목이 있어요.", "A file entry has inconsistent paths.");
+            return path;
+        }
+
         /// <summary>A "--- a/x" or "+++ b/x" path: null for /dev/null; quoted C-style names are decoded.</summary>
         private static string? PathOf(string raw, string prefix)
         {
@@ -172,11 +201,12 @@ namespace Pomp.Features
             if (value.StartsWith("\"", StringComparison.Ordinal)) value = Unquote(value);
             if (!value.StartsWith(prefix, StringComparison.Ordinal)) throw Bad("패치의 파일 경로 형식이 올바르지 않아요.", "Invalid file path in the patch.");
             value = value.Substring(prefix.Length);
-            var segments = value.Split('/');
-            if (value.Length == 0 || value.Length > MaxPathChars || value.Any(char.IsControl) || value.IndexOf('\\') >= 0 || value.IndexOf(':') >= 0
-                || segments.Any(s => s.Length == 0 || s == "." || s == ".."))
-                throw Bad("작업 영역 밖이나 올바르지 않은 경로가 있어요: " + value, "The patch names an invalid path: " + value);
-            return value;
+            if (value.IndexOf('\\') < 0)
+            {
+                try { return PortableRelativePath.Validate(value, MaxPathChars); }
+                catch (ArgumentException) { }
+            }
+            throw Bad("작업 영역 밖이나 올바르지 않은 경로가 있어요: " + value, "The patch names an invalid path: " + value);
         }
 
         private static string Unquote(string quoted)
@@ -186,10 +216,16 @@ namespace Pomp.Features
             for (var i = 1; i < quoted.Length - 1; i++)
             {
                 var c = quoted[i];
-                if (c != '\\') { bytes.AddRange(Encoding.UTF8.GetBytes(c.ToString())); continue; }
+                if (c != '\\')
+                {
+                    var start = i;
+                    while (i + 1 < quoted.Length - 1 && quoted[i + 1] != '\\') i++;
+                    bytes.AddRange(Encoding.UTF8.GetBytes(quoted.Substring(start, i - start + 1)));
+                    continue;
+                }
                 if (++i >= quoted.Length - 1) throw Bad("패치의 파일 경로 형식이 올바르지 않아요.", "Invalid file path in the patch.");
                 var e = quoted[i];
-                if (e >= '0' && e <= '7' && i + 2 < quoted.Length - 1)
+                if (e >= '0' && e <= '3' && i + 2 < quoted.Length - 1 && quoted[i + 1] is >= '0' and <= '7' && quoted[i + 2] is >= '0' and <= '7')
                 {
                     bytes.Add(Convert.ToByte(quoted.Substring(i, 3), 8)); i += 2; continue;
                 }

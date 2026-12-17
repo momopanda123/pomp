@@ -41,9 +41,12 @@ export function ChoiceField({ label, children }: { label: ReactNode; children: R
 }
 
 /** Where a new file goes: this project or every project of the user. */
-export function ScopeChoice({ t, label, value, onChange, testId, disabled = false }: { t: ToolsTranslate; label: string; value: ResourceScope; onChange: (scope: ResourceScope) => void; testId: string; disabled?: boolean }) {
+export function ScopeChoice({ t, label, value, onChange, testId, disabled = false, blocked }: {
+  t: ToolsTranslate; label: string; value: ResourceScope; onChange: (scope: ResourceScope) => void; testId: string; disabled?: boolean; blocked?: readonly ResourceScope[];
+}) {
   return <Segmented<ResourceScope> label={label} testId={testId} value={value} onChange={onChange} disabled={disabled}
-    options={[{ id: 'project', label: t('skills.source.project'), testId: `${testId}-project` }, { id: 'user', label: t('skills.source.user'), testId: `${testId}-user` }]} />;
+    options={[{ id: 'project', label: t('skills.source.project'), testId: `${testId}-project`, disabled: blocked?.includes('project') },
+      { id: 'user', label: t('skills.source.user'), testId: `${testId}-user`, disabled: blocked?.includes('user') }]} />;
 }
 
 /** The delete question of a list row: Cancel starts focused, the destructive button sits on the right. `children`: lines under the question (a refusal, a guard). */

@@ -55,13 +55,9 @@ namespace Pomp.Hosting
 
         private void CheckNativePartner()
         {
-            string? name; string? provider;
-            lock (_stateLock)
-            {
-                name = _partner.Kind == "agent" ? _partner.Id : null;
-                provider = _info.Model?.Provider;
-            }
-            if (AcpCatalog.IsReserved(provider) || (name != null && AcpRole(GetAgentRoster(), name) != null))
+            string? provider;
+            lock (_stateLock) provider = _info.Model?.Provider;
+            if (AcpCatalog.IsReserved(provider))
                 throw new InvalidOperationException(RoleChanged);
         }
 
@@ -69,8 +65,8 @@ namespace Pomp.Hosting
         {
             if (_acpAgent == null) return null;
             var role = SelectedAcpPartner(_acpAgent);
-            if (string.IsNullOrEmpty(role.Model) || role.Model == "inherit") return role;
-            return AcpRole(role) ?? throw new InvalidOperationException(RoleChanged);
+            if (AgentRoster.IsAntigravitySelector(role.Model)) return AcpRole(role) ?? throw new InvalidOperationException(RoleChanged);
+            return role;
         }
 
         private void RequireAcpWorkspace(string root)
@@ -129,6 +125,7 @@ namespace Pomp.Hosting
                 if (!string.Equals(NormalizePath(current), NormalizePath(root), StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "The workspace changed."));
                 RequireAcpWorkspace(root);
+                InitializeKnowledge(root);
                 if (_partner.Kind == "team") AcpTeam(_partner.Id!);
                 var role = CurrentAcpRole();
                 var client = new AcpClient(_options.AcpLauncher ?? _processLauncher, _logger, _options.AntigravityCliLocator);
@@ -323,7 +320,8 @@ namespace Pomp.Hosting
             if (!string.IsNullOrEmpty(model) && model != "default" && model != client.Model.Id)
                 await client.SetModelAsync(model!, token).ConfigureAwait(false);
             var level = role?.ThinkingLevel;
-            if (!string.IsNullOrEmpty(level) && level is not ("inherit" or "default" or "auto") && level != client.Thinking)
+            if (!string.IsNullOrEmpty(level) && level is not ("inherit" or "default" or "auto") && level != client.Thinking &&
+                client.ThinkingLevels.Values<string>().Contains(level, StringComparer.OrdinalIgnoreCase))
                 await client.SetThinkingAsync(level!, token).ConfigureAwait(false);
         }
 
@@ -353,7 +351,7 @@ namespace Pomp.Hosting
             internal AcpAssignment? Worker;
             internal AcpToolPolicy RolePolicy = AcpToolPolicy.All;
             internal string? Limit, Plan;
-            internal bool Deciding, Declined, Prompting, TeamStarted;
+            internal bool Deciding, Declined, Prompting, TeamStarted, TeamSucceeded;
             internal long? Tokens;
             internal long Estimate;
             internal readonly AcpBrief Brief = new AcpBrief();
@@ -532,6 +530,16 @@ namespace Pomp.Hosting
                 run.Prompting = false;
                 run.Deadline?.Dispose();
                 run.Gate.Revoke();
+                // With proposals, a failed run_team call is a tool result. The coordinator
+                // can still return a normal end_turn, which must not turn a failed team green.
+                if (run.Team != null && !run.TeamSucceeded && !run.Declined && !run.Stop.IsCancellationRequested &&
+                    !run.Turn.StopRequested && run.Reason == "end_turn")
+                {
+                    run.Reason = "error";
+                    run.Failure ??= run.TeamStarted
+                        ? new UiErrorInfo { Code = "acp_team_failed", Message = PompLanguage.Pick("팀 실행을 완료하지 못했어요.", "The team run did not finish.") }
+                        : new UiErrorInfo { Code = "acp_team_skipped", Message = PompLanguage.Pick("Antigravity가 팀 실행을 요청하지 않았어요.", "Antigravity did not request the team run.") };
+                }
             }
             var aborted = run.Stop.IsCancellationRequested || run.Turn.StopRequested || run.Reason == "cancelled";
             Cancel(run.Stop);
@@ -542,8 +550,6 @@ namespace Pomp.Hosting
                 catch (Exception ex) { PostNotice("error", PompLanguage.Pick("이전 추론 수준을 복원하지 못했어요: ", "Could not restore thinking level: ") + ex.Message); }
             }
             if (run.Mode is { Mode: "persistent", TokenLimit: > 0 } && run.Tokens >= run.Mode.TokenLimit) run.Limit ??= "limited";
-            if (run.Team != null && !run.TeamStarted && !run.Declined && !aborted)
-                run.Failure ??= new UiErrorInfo { Code = "acp_team_skipped", Message = PompLanguage.Pick("Antigravity가 팀 실행을 요청하지 않았어요.", "Antigravity did not request the team run.") };
             AcpPhase(run, run.Limit ?? (aborted ? "cancelled" : run.Failure == null ? "completed" : "error"));
             lock (_stateLock)
             {

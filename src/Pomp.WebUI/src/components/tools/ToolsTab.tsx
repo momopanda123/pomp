@@ -49,7 +49,8 @@ export function ToolsTab({ locale, workspaceKey, sessionId, connected, busy, act
       {item === 'conversation' && <ConversationTools controller={controller} locale={locale} disabled={disabled} busy={busy} />}
       {item === 'skills' && <SkillsView controller={controller} locale={locale} disabled={disabled} busy={busy} onUseSkill={onUseSkill} />}
       {item === 'mcp' && <McpView controller={controller} locale={locale} disabled={disabled} busy={busy} />}
-      {item === 'knowledge' && <KnowledgeView locale={locale} workspaceKey={workspaceKey} active={active && !inert && view === item} disabled={disabled} draft={knowledgeDraft} draftDone={knowledgeDraftDone} onInsertText={onInsertText} />}
+      {item === 'knowledge' && <KnowledgeView key={knowledge.ready ? 'ready' : 'waiting'} locale={locale} workspaceKey={workspaceKey} active={active && !inert && view === item}
+        disabled={inert || !active || newSessionPending || !knowledge.ready} draft={knowledgeDraft} draftDone={knowledgeDraftDone} onInsertText={onInsertText} />}
       {item === 'rules' && <RulesView controller={controller} locale={locale} disabled={disabled} />}
     </section>)}</div>
   </div>;

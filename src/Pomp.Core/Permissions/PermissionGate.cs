@@ -42,6 +42,9 @@ namespace Pomp.Permissions
         /// </summary>
         internal Func<bool>? AskEveryTime { get; set; }
 
+        internal string? UserHome { get; set; }
+        internal string? DataDirectory { get; set; }
+
         /// <param name="settings">The persisted always-allow list.</param>
         /// <param name="prompt">Asks the user.</param>
         /// <param name="logger">Log sink.</param>
@@ -92,7 +95,7 @@ namespace Pomp.Permissions
         // (18.4.3 through 18.12.1) reads from a workspace as settings, MCP servers, tools, hooks, plugins, LSP servers (also the tool folders it takes
         // language server programs from) and context files (whose @path includes reach outside the workspace).
         private static readonly System.Text.RegularExpressions.Regex ProtectedConfig = new System.Text.RegularExpressions.Regex(
-            @"\.pomp/(?:permissions\.json|knowledge\.json|agents/|local/)|\.omp/|\.claude/(?:settings|tools/|hooks/|commands/)|\.cursor/settings|\.gemini/(?:settings|commands/)|\.codex/|\.windsurf/|\.opencode/|opencode\.jsonc?|mcp\.json|lsp\.(?:json|ya?ml)" +
+            @"\.pomp/(?:permissions\.json|knowledge(?:\.v\d+)?\.json|agents/|local/)|\.omp/|\.claude/(?:settings|tools/|hooks/|commands/)|\.cursor/settings|\.gemini/(?:settings|commands/)|\.codex/|\.windsurf/|\.opencode/|opencode\.jsonc?|mcp\.json|lsp\.(?:json|ya?ml)" +
             @"|node_modules/\.bin/|\.?venv/(?:bin|Scripts)/|\.env/(?:bin|Scripts)/|vendor/bundle/bin/|(?:^|[/\s])bin/" +
             @"|(?:AGENTS|CLAUDE|GEMINI|SYSTEM|SYSTEM_TEMPLATE)\.md|copilot-instructions\.md",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
@@ -162,7 +165,7 @@ namespace Pomp.Permissions
         public Task<PermissionResponse> RequestAsync(PermissionRequest request, CancellationToken cancellationToken) =>
             RequestForSessionAsync(request, cancellationToken, computerEnabled: false);
 
-        internal async Task<PermissionResponse> RequestForSessionAsync(PermissionRequest request, CancellationToken cancellationToken, bool computerEnabled)
+        internal async Task<PermissionResponse> RequestForSessionAsync(PermissionRequest request, CancellationToken cancellationToken, bool computerEnabled, string? worktree = null)
         {
             if (request == null)
             {
@@ -170,7 +173,7 @@ namespace Pomp.Permissions
             }
 
             var remembered = false;
-            var response = await DecideAsync(request, () => remembered = true, cancellationToken, computerEnabled).ConfigureAwait(false);
+            var response = await DecideAsync(request, () => remembered = true, cancellationToken, computerEnabled, worktree).ConfigureAwait(false);
             if (_metrics != null)
             {
                 var outcome = remembered ? "remembered" : response.SystemReason != null ? "system" : response.IsAllowed ? "allowed" : "denied";
@@ -197,11 +200,24 @@ namespace Pomp.Permissions
                 || ex is NotSupportedException || ex is System.Security.SecurityException) { return false; }
         }
 
-        private async Task<PermissionResponse> DecideAsync(PermissionRequest request, Action byRule, CancellationToken cancellationToken, bool computerEnabled)
+        private async Task<PermissionResponse> DecideAsync(PermissionRequest request, Action byRule, CancellationToken cancellationToken, bool computerEnabled, string? worktree)
         {
             if (cancellationToken.IsCancellationRequested)
             {
                 return PermissionResponse.DeniedBySystem("The permission request was cancelled.");
+            }
+
+            // A tag in a dedicated knowledge request is not a disk target. No ordinary approval,
+            // even an explicit one, may create or change the files behind those tools.
+            if (!(request.Source == PermissionSource.HostTool && request.ToolName is "manage_knowledge" or "propose_knowledge")
+                && (request.Kind is PermissionKind.FileWrite or PermissionKind.ProjectChange
+                    || request.ToolName is "write" or "edit" or "ast_edit" or "apply_patch" or "delete" or "move" or "rename"))
+            {
+                var root = _workspaceRoot?.Invoke();
+                var roots = new ToolFileRoots(worktree, UserHome, DataDirectory);
+                foreach (var file in OmpApprovalMapper.DiskTargets(request))
+                    if (KnowledgeFileGuard.Protected(root, file, roots))
+                        return PermissionResponse.DeniedBySystem(KnowledgeFileGuard.Reason);
             }
 
             if (request.CanRemember && request.Source == PermissionSource.OmpApproval && request.ToolName == "ast_edit"

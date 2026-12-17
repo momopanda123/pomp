@@ -64,11 +64,16 @@ try {
     await click(`skill-open-${name}`, 'user'); await visible(`${id('skills-create')}:enabled`); assert.equal((await last('skills', 'open')).scope, 'user');
     await click(`skill-toggle-${name}`); await visible(`${id(`skill-toggle-${name}`)}:focus`);
     assert.deepEqual((await frames('skills', 'disable')).map(p => [p.name, p.scope]), [[name, undefined]]);
-    assert.equal(await page.$$eval(id(`skill-reset-${name}`), buttons => buttons.length), 1);
+    assert.equal(await page.$(id(`skill-reset-${name}`)), null);
     for (const scope of ['project', 'user']) assert.equal(await page.$eval(scoped(`skill-manage-use-${name}`, scope), b => b.disabled), true);
-    await fill('skills-search', 'Updated user notes'); await visible(scoped(`skill-reset-${name}`, 'user'));
-    await click(`skill-reset-${name}`); await gone(`skill-reset-${name}`); await visible(`${scoped(`skill-toggle-${name}`, 'user')}:focus`);
-    assert.deepEqual((await frames('skills', 'reset')).map(p => [p.name, p.scope]), [[name, undefined]]);
+    await fill('skills-search', 'Updated user notes');
+    await visible(`${scoped(`skill-toggle-${name}`, 'user')}[aria-checked="false"]`);
+    await click(`skill-toggle-${name}`, 'user');
+    await visible(`${scoped(`skill-toggle-${name}`, 'user')}[aria-checked="true"]:focus`);
+    assert.deepEqual((await frames('skills', 'enable')).map(p => [p.name, p.scope]), [[name, undefined]]);
+    const shots = path.join(root, 'artifacts/screenshots');
+    await mkdir(shots, { recursive: true });
+    await (await visible(`${id(`skill-row-${name}`)}[data-scope="user"]`)).screenshot({ path: path.join(shots, 'skill-toggle-only.png') });
     await fill('skills-search', name);
     await click(`skill-delete-${name}`, 'user'); await shown('skills-delete-confirm', 'All my projects'); await page.keyboard.press('Escape'); assert.deepEqual(await frames('skills', 'delete'), []);
     await click(`skill-delete-${name}`, 'user'); await click('skills-delete-yes'); await gone('skills-delete-confirm');
@@ -90,18 +95,76 @@ try {
     });
     await emit('skills/state', { skills, diagnostics: [] });
     await visible(scoped(`skill-toggle-${name}`, 'project'));
+
+    // A fresh wheel gesture at either scroll edge must not page; the explicit arrows still do.
+    const pageRange = () => page.$eval(`${id('skills-pager')} .ui-pager-range`, el => el.textContent);
+    const wheelAtEdge = async (deltaY, availableArrow) => {
+      await visible(`${id(availableArrow)}:enabled`);
+      const range = await pageRange();
+      const { x, y, start } = await page.$eval(id('skills-view'), async (panel, down) => {
+        panel.scrollTop = down ? panel.scrollHeight : 0;
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        const section = panel.querySelector('.ui-page-section');
+        const clip = panel.getBoundingClientRect(), card = section.getBoundingClientRect();
+        const x = Math.max(clip.left, card.left) + 16;
+        const y = (Math.max(clip.top, card.top) + Math.min(clip.bottom, card.bottom)) / 2;
+        if (!section.contains(document.elementFromPoint(x, y))) throw new Error('Wheel must target the skills card');
+        return { x, y, start: performance.now() };
+      }, deltaY > 0);
+      // The shared pager treats a wheel arriving within 220 ms of scrolling as the same gesture.
+      await page.waitForFunction(start => performance.now() - start > 240, {}, start);
+      await page.mouse.move(x, y);
+      await page.mouse.wheel({ deltaY });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await pageRange(), range);
+    };
+    await wheelAtEdge(140, 'skills-pager-next');
     while (await page.$eval(id('skills-pager-next'), el => !el.disabled)) await click('skills-pager-next');
     await visible(scoped(`skill-toggle-${name}`, 'pomp'));
-    for (const control of ['toggle', 'reset']) {
-      assert.deepEqual(await page.$$eval(id(`skill-${control}-${name}`), buttons => buttons.map(b => b.closest('[data-scope]').dataset.scope)), ['pomp']);
-    }
+    await wheelAtEdge(-140, 'skills-pager-prev');
+    const lastRange = await pageRange();
+    await click('skills-pager-prev');
+    assert.notEqual(await pageRange(), lastRange);
+    await click('skills-pager-next');
+    assert.deepEqual(await page.$$eval(id(`skill-toggle-${name}`), buttons => buttons.map(b => b.closest('[data-scope]').dataset.scope)), ['pomp']);
     await click('skills-filter-off'); await visible(scoped(`skill-toggle-${name}`, 'project'));
     assert.equal(await page.$$eval(id(`skill-toggle-${name}`), buttons => buttons.length), 1);
-    assert.equal(await page.$$eval(id(`skill-reset-${name}`), buttons => buttons.length), 1);
+    assert.equal(await page.$(id(`skill-reset-${name}`)), null);
     await fill('skills-search', 'copy from installed'); await visible(scoped(`skill-open-${name}`, 'installed'));
-    assert.equal(await page.$(id(`skill-toggle-${name}`)), null); assert.equal(await page.$(id(`skill-reset-${name}`)), null);
+    assert.equal(await page.$(id(`skill-toggle-${name}`)), null);
     await fill('skills-search', 'copy from user'); await visible(scoped(`skill-toggle-${name}`, 'user')); await shown(`skill-row-${name}`, 'all scopes');
   });
+  await test('CodeGraph stays opt-in and prefills the bundled skill command', 'skills', async () => {
+    await fill('skills-search', 'codegraph');
+    await shown('skill-row-codegraph', '호출·변경 영향 분석');
+    const viewport = page.viewport();
+    try {
+      await page.setViewport({ width: 250, height: 650 });
+      const row = await visible(id('skill-row-codegraph'));
+      const { lines, clipped } = await row.evaluate(row => {
+        const text = row.querySelector('.ui-sub');
+        const range = document.createRange();
+        range.selectNodeContents(text);
+        const bounds = text.getBoundingClientRect();
+        const rects = [...range.getClientRects()];
+        return {
+          lines: new Set(rects.map(rect => rect.top)).size,
+          clipped: rects.some(rect => rect.right > bounds.right + 1 || rect.bottom > bounds.bottom + 1),
+        };
+      });
+      assert.ok(lines === 1 && !clipped, 'The full description fits on one line in a narrow skills row');
+      const shots = path.join(root, 'artifacts/screenshots');
+      await mkdir(shots, { recursive: true });
+      await row.screenshot({ path: path.join(shots, 'codegraph-skill-ko-narrow.png') });
+    } finally { await page.setViewport(viewport); }
+    await visible(`${id('skill-toggle-codegraph')}[aria-checked="false"]`);
+    await visible(`${id('skill-manage-use-codegraph')}:disabled`);
+    await click('skill-toggle-codegraph');
+    await visible(`${id('skill-toggle-codegraph')}[aria-checked="true"]`);
+    await emit('commands/state', { commands: [{ name: 'skill:codegraph', source: 'skill' }] });
+    await click('skill-manage-use-codegraph');
+    assert.equal((await value('composer-input')).trim(), '/skill:codegraph');
+  }, 'ko');
   await test('Tools keyboard navigation goes straight to Skills and places Knowledge before Rules', 'conversation', async () => {
     await page.focus(id('tools-tab-conversation'));
     for (const [key, view] of [['ArrowRight', 'skills'], ['End', 'rules'], ['ArrowLeft', 'knowledge']]) {
@@ -109,6 +172,200 @@ try {
       await visible(`${id(`tools-tab-${view}`)}[aria-selected="true"]:focus`);
     }
   });
+  await test('team actions omit Export and still open Import and Edit', null, async () => {
+    await click('tab-agents');
+    await click('agents-tab-teams');
+    const row = `${id('team-card-feature-dev')}:not(.is-shadowed)`;
+    const iconCenters = group => group.evaluate(el => [...el.children].map(icon => {
+      const { x, y, width, height } = icon.getBoundingClientRect();
+      return [x + width / 2, y + height / 2, width];
+    }));
+    for (const [idValue, teamRow, names, mode] of [
+      ['feature-dev', row, ['개인 설계자', '구현자', '꼼꼼한 리뷰어'], 'Discussion'],
+      ['quick-review', id('team-card-quick-review'), ['Scout', '외부 읽기 역할'], 'Pipeline'],
+      ['missing-team', id('team-card-missing-team'), ['개인 설계자', 'ghost-role'], 'Parallel'],
+    ]) {
+      const avatar = await visible(`${teamRow} .team-member-avatars`);
+      assert.deepEqual(await avatar.evaluate(el => el.title.split('\n')), names);
+      assert.equal(await avatar.evaluate(el => el.querySelectorAll('.agents-avatar').length), names.length);
+      assert.equal(await avatar.$('.team-member-overflow'), null);
+      const [[x1, y1, size], [x2, y2], third] = await iconCenters(avatar);
+      if (third) {
+        const [x3, y3] = third;
+        assert.ok(x2 < x1 && x1 < x3 && y1 < y2 && y2 === y3, 'Three members form a triangle');
+        assert.ok(Math.max(x3 - x2, Math.hypot(x2 - x1, y2 - y1), Math.hypot(x3 - x1, y3 - y1)) < size,
+          'The three avatars overlap each other');
+      } else {
+        assert.ok(x1 < x2 && y1 === y2 && x2 - x1 < size, 'Two members overlap side by side');
+      }
+      assert.equal(await page.$eval(`${teamRow} ${id(`team-mode-${idValue}`)}`, el => el.innerText), mode);
+    }
+    const rowHeight = await page.$eval(row, el => el.offsetHeight);
+    const shots = path.join(root, 'artifacts/screenshots');
+    await mkdir(shots, { recursive: true });
+    await (await visible(row)).screenshot({ path: path.join(shots, 'team-avatars-triangle.png') });
+    assert.equal(await page.$eval(`${id('team-card-missing-team')} .ui-sub`, el => el.innerText), '개인 설계자, ghost-role');
+    assert.equal(await page.$(`${id('teams-table')} button[aria-label="Export"]`), null);
+    await click('import-team-btn');
+    await visible(id('team-import-dialog'));
+    await page.keyboard.press('Escape');
+    await gone('team-import-dialog');
+    await (await visible(`${row} ${id('team-edit-feature-dev')}:enabled`)).click();
+    await visible(id('team-editor'));
+    for (const member of ['tester', 'scout']) {
+      await fill('team-member-search', member);
+      await click(`team-member-add-${member}`);
+    }
+    await click('team-save-btn');
+    await gone('team-editor');
+    const stack = `${row} .team-member-avatars`;
+    assert.equal(await (await visible(`${stack} .team-member-overflow`)).evaluate(el => el.innerText), '+2');
+    assert.equal(await page.$$eval(`${stack} .agents-avatar`, avatars => avatars.length), 3);
+    assert.deepEqual(await page.$eval(stack, el => el.title.split('\n')), ['개인 설계자', '구현자', '꼼꼼한 리뷰어', '2 more']);
+    const [[left, top, size], [right, firstRow], [leftAgain, bottom], [lastX, lastY, overflowSize]] = await iconCenters(await visible(stack));
+    assert.ok(left < right && top < bottom && Math.max(right - left, bottom - top) < size && overflowSize === size,
+      'Overflow fits the overlapping 2×2 grid');
+    assert.deepEqual([leftAgain, firstRow, lastX, lastY], [left, top, right, bottom]);
+    assert.equal(await page.$eval(row, el => el.offsetHeight), rowHeight);
+    await (await visible(row)).screenshot({ path: path.join(shots, 'team-avatars-overflow.png') });
+    await (await visible(`${row} ${id('team-edit-feature-dev')}:enabled`)).click();
+    await visible(id('team-member-remove-tester'));
+    await visible(id('team-member-remove-scout'));
+  });
+  await test('team editor puts mode and member search in the requested order', null, async () => {
+    const viewport = page.viewport();
+    try {
+      await page.setViewport({ width: 403, height: 831 });
+      await click('tab-agents');
+      await click('agents-tab-teams');
+      await (await visible(`${id('team-card-feature-dev')}:not(.is-shadowed) ${id('team-edit-feature-dev')}:enabled`)).click();
+      const editor = await visible(id('team-editor'));
+      await visible(id('team-member-search'));
+      const layout = await editor.evaluate(el => {
+        const goal = el.querySelector('#team-goal-input');
+        const mode = el.querySelector('#team-mode-select');
+        const table = el.querySelector('[data-testid="team-member-table"]').getBoundingClientRect();
+        const search = el.querySelector('[data-testid="team-member-search"]');
+        const box = search.closest('.ui-search').getBoundingClientRect();
+        return {
+          modeAfterGoal: goal.closest('.form-field').nextElementSibling === mode.closest('.form-field'),
+          belowList: box.top >= table.bottom,
+          aligned: Math.abs(box.left - table.left) <= 1 && Math.abs(box.right - table.right) <= 1,
+          placeholder: search.placeholder,
+        };
+      });
+      assert.deepEqual(layout, { modeAfterGoal: true, belowList: true, aligned: true, placeholder: '구성원 추가' });
+      const shots = path.join(root, 'artifacts/screenshots');
+      await mkdir(shots, { recursive: true });
+      await editor.screenshot({ path: path.join(shots, 'team-editor-order-ko.png') });
+      await fill('team-member-search', 'yaml-reader');
+      await visible(id('team-member-add-yaml-reader'));
+      assert.equal(await page.$(id('team-member-option-scout')), null);
+      await click('team-member-add-yaml-reader');
+      await visible(id('team-member-remove-yaml-reader'));
+
+      const order = () => editor.$$eval('[data-member-id]', rows => rows.map(row => row.dataset.memberId));
+      const before = await order();
+      assert.equal(before.at(-1), 'yaml-reader');
+      await click(`team-member-mention-only-${before[0]}`);
+      await page.setDragInterception(true);
+      try {
+        const from = await visible(id(`team-member-drag-${before[0]}`));
+        const to = await visible(id(`team-selected-member-${before.length - 1}`));
+        await from.dragAndDrop(to);
+        assert.deepEqual(await order(), [...before.slice(1), before[0]], 'A drop moves one member and shifts the intervening rows');
+        await (await visible(id(`team-member-drag-${before[0]}`))).dragAndDrop(await visible(id('team-selected-member-0')));
+        assert.deepEqual(await order(), before, 'Dragging up restores the original order');
+        await (await visible(id(`team-member-drag-${before.at(-1)}`))).dragAndDrop(await visible(id('team-selected-member-0')));
+      } finally { await page.setDragInterception(false); }
+      assert.deepEqual(await frames('agents', 'saveTeam'), [], 'Reordering stays local until Save');
+      await (await visible(id('team-editor'))).screenshot({ path: path.join(shots, 'team-editor-drag-ko.png') });
+      await click('team-save-btn');
+      await gone('team-editor');
+      const saved = (await last('agents', 'saveTeam')).team;
+      const reordered = [before.at(-1), ...before.slice(0, -1)];
+      assert.deepEqual(saved.members, reordered);
+      assert.ok(saved.mentionOnlyMembers.includes(before[0]), 'Reply settings stay with the member, not the row');
+      await (await visible(`${id('team-card-feature-dev')}:not(.is-shadowed) ${id('team-edit-feature-dev')}:enabled`)).click();
+      assert.deepEqual(await (await visible(id('team-editor'))).$$eval('[data-member-id]', rows => rows.map(row => row.dataset.memberId)), reordered);
+    } finally { await page.setViewport(viewport); }
+  }, 'ko');
+  await test('team member drag crosses a page in both directions', null, async () => {
+    await click('tab-agents');
+    await click('agents-tab-teams');
+    const names = Array.from({ length: 21 }, (_, i) => `test-role-${i + 1}`);
+    // Drive a team larger than a page while keeping the regular mock's role validation and save path.
+    await page.evaluate(members => {
+      const webview = window.chrome.webview;
+      const extendRoster = ({ data }) => {
+        if (data.type !== 'agents/state' || !data.payload.teams.some(t => t.id === 'feature-dev')) return;
+        webview.removeEventListener('message', extendRoster);
+        const { payload } = data;
+        const role = payload.roles.find(r => r.name === 'developer');
+        const template = payload.teams.find(t => t.id === 'feature-dev' && t.scope === 'project');
+        window.pompMockHost.emit({ type: 'agents/state', payload: {
+          ...payload, roles: [...payload.roles, ...members.map(name => ({ ...role, name, title: name, scope: 'project' }))],
+          teams: [...payload.teams, { ...template, id: 'paged-team', title: 'Paged team', members, mentionOnlyMembers: [] }],
+        } });
+      };
+      webview.addEventListener('message', extendRoster);
+      webview.postMessage({ type: 'agents/command', payload: { action: 'refresh', requestId: 'paged-members' } });
+    }, names);
+    await click('team-edit-paged-team');
+    const dragToPage = async (member, direction) => {
+      const target = await visible(`${id(`team-members-pager-${direction}`)}:enabled`);
+      await target.scrollIntoView();
+      await (await visible(id(`team-member-drag-${member}`))).dragAndDrop(target);
+    };
+    await page.setDragInterception(true);
+    try {
+      await dragToPage(names[19], 'next');
+      await visible(`${id('team-selected-member-20')}[data-member-id="${names[19]}"]`);
+      await dragToPage(names[19], 'prev');
+      await visible(`${id('team-selected-member-19')}[data-member-id="${names[19]}"]`);
+    } finally { await page.setDragInterception(false); }
+    await click('team-save-btn');
+    await gone('team-editor');
+    assert.deepEqual((await last('agents', 'saveTeam')).team.members, names);
+  });
+  await test('isolated pipeline result appears as one team patch in the work pane', null, async () => {
+    const items = [{
+      id: 'pipeline-run', root: 'C:\\repo\\Pomp', agent: '순차 개발 팀', status: 'pending',
+      files: [{ path: 'src/first.ts', kind: 'modify', added: 1, removed: 1 }, { path: 'src/empty.txt', kind: 'create', added: 0, removed: 0 }],
+    }];
+    await emit('workspace/isolationState', { items });
+    await click('activity-progress');
+    const refresh = await page.waitForFunction(() => window.pompMockHost.sent.find(m => m.type === 'workspace/isolation' && m.payload.action === 'refresh')?.payload.requestId);
+    await emit('workspace/isolationState', { requestId: await refresh.jsonValue(), items });
+    const result = await visible(id('isolation-item'));
+    assert.equal((await page.$$(id('isolation-item'))).length, 1);
+    assert.equal(await result.$eval('.work-row-toggle', el => el.innerText), '순차 개발 팀');
+    await (await result.$('.work-row-toggle')).click();
+    await shown('isolation-item', 'src/first.ts');
+    await shown('isolation-item', 'src/empty.txt');
+    await visible(`${id('isolation-apply')}:enabled`);
+    const shots = path.join(root, 'artifacts/screenshots');
+    await mkdir(shots, { recursive: true });
+    await (await visible('#work-progress')).screenshot({ path: path.join(shots, 'team-isolation-result-ko.png') });
+    await click('isolation-apply');
+    await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'workspace/isolation' &&
+      m.payload.action === 'apply' && m.payload.id === 'pipeline-run' && m.payload.root === 'C:\\repo\\Pomp'));
+    // Approval of the combined diff is always one-shot, even in a team conversation.
+    await emit('permission/request', {
+      requestId: 'team-patch', source: 'hostTool', kind: 'fileWrite', toolName: 'apply_isolation_result',
+      title: `팀 ${items[0].agent}의 격리 결과를 적용할까요?`, canRemember: false, target: items[0].root,
+      diff: 'diff --git a/src/first.ts b/src/first.ts\n--- a/src/first.ts\n+++ b/src/first.ts\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/src/empty.txt b/src/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\n',
+    });
+    await click('tab-chat');
+    await visible(`${id('perm-allow')}:enabled`);
+    const card = await visible('.request-card');
+    const review = await card.evaluate(el => el.innerText);
+    assert.ok(review.includes(items[0].agent) && items[0].files.every(file => review.includes(file.path)));
+    assert.equal(await card.$(`${id('perm-always')},${id('perm-session')}`), null);
+    await card.screenshot({ path: path.join(shots, 'team-patch-approval-ko.png') });
+    await click('perm-deny');
+    await gone('perm-allow');
+  }, 'ko');
   for (const kind of ['dark', 'light']) {
     await test(`conversation toggles stay distinct with a gray VS tab color (${kind})`, null, async () => {
       await emit('theme/changed', { kind, colors: { '--pomp-button-bg': '#3f3f46', '--pomp-button-fg': '#ffffff' } });

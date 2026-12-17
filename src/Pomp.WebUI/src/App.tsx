@@ -7,6 +7,7 @@ import { USAGE_REPLY_TIMEOUT_MS } from './usage';
 import { Composer, type AppCommand } from './components/Composer';
 import type { ComposerInputElement } from './components/AttachmentInputElement';
 import { ConnectionBanner } from './components/ConnectionBanner';
+import { WorkspaceTrustCard } from './components/WorkspaceTrustCard';
 import { EngineNotice } from './components/EngineNotice';
 import { GenericDialog, PermissionDialog, type DialogResponse } from './components/Dialogs';
 import { GoalCard } from './components/GoalCard';
@@ -35,10 +36,11 @@ import type { ConversationPartner, ConversationPlan } from './conversationProtoc
 import { AutoExpandThinkingContext, RemainingQuotaContext, useEscapeToComposer, useFileDrops, useGlobalErrorLogging, useHostFocusRedirect, useHostPump } from './hooks';
 import { I18nContext, LocaleContext, makeTranslate } from './i18n';
 import { dialogResponseRejection, MAX_BTW_CHARS, MAX_GOAL_CHARS, permissionResponseRejection, promptRejection, type SendResult } from './limits';
-import { requestFilePayload, send, type DraftRequestFile, type MessageAction, type MessageTarget, type PermissionDecision, type SendTarget, type WorkspaceFile } from './protocol';
+import { requestFilePayload, send, WORKSPACE_TRUST_REQUIRED, type DraftRequestFile, type MessageAction, type MessageTarget, type PermissionDecision, type SendTarget, type WorkspaceFile } from './protocol';
 import { matchesShortcut, normalizeShortcuts, vsKeyChord } from './shortcuts';
 import { sameRoot } from './knowledge';
 import { KnowledgeProvider } from './knowledgeState';
+import { KnowledgeActivity, KnowledgeUpdates } from './components/tools/KnowledgeUpdateDialog';
 import { sessionLabel, useSessionHistory } from './sessionHistory';
 import { isAcpSession, isSetupRequired } from './setup';
 import { useSetupCommands } from './setupCommands';
@@ -65,6 +67,7 @@ export function App() {
   const [workView, setWorkView] = useState<WorkView>('progress');
   const [toolsView, setToolsView] = useState<ToolsView>('conversation');
   const [agentsView, setAgentsView] = useState<AgentsView>('roles');
+  const [accountsTopSeq, setAccountsTopSeq] = useState(0);
   const [listOpen, setListOpen] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -102,9 +105,14 @@ export function App() {
   const setupRequired = isSetupRequired(state.bridge);
   const acp = isAcpSession(state.session);
   const workspaceKey = state.session?.workingDirectory ?? '';
+  // Storage belongs to the host, not to an engine connection. Managed tabs can establish the root before a model is configured.
+  const knowledgeRoot = workspaceKey || state.tabs?.root || '';
+  const trustRequired = sameRoot(state.trustRequired?.root, knowledgeRoot) ? state.trustRequired : undefined;
+  const knowledgeHost = !!knowledgeRoot && !!state.hello && !trustRequired && state.bridge.reason !== WORKSPACE_TRUST_REQUIRED;
   const plans = state.tabs && sameRoot(state.tabs.root, workspaceKey) ? state.tabs.plans : NO_PLANS;
   const attention = useWorkAttention(state.session, plans);
-  const accountAttention = setupRequired || state.setup?.restartRecommended === true || state.setup?.usage?.reports.some(report => report.limits.some(limit => limit.status === 'exhausted')) === true;
+  const accountRestart = state.setup?.restartRecommended === true;
+  const accountAttention = setupRequired || accountRestart || state.setup?.usage?.reports.some(report => report.limits.some(limit => limit.status === 'exhausted')) === true;
   const permission = state.permissions[0]; const dialog = state.dialogs[0];
   const modal = permission !== undefined || dialog !== undefined;
   // The page's shortcuts (Tools > Options > Pomp > Shortcuts), with defaults for an older host.
@@ -212,7 +220,7 @@ export function App() {
     return { ok: true };
   }, []);
   const latest = useRef(state); latest.current = state;
-  const activeTab = tab === 'login' || (setupRequired && !availableWhileRequired(tab)) ? 'accounts' : tab;
+  const activeTab = tab === 'login' || (setupRequired && !availableWhileRequired(tab, knowledgeHost)) ? 'accounts' : tab;
   // Approvals and questions of this conversation, and of the tabs in the background (a message sent to another tab can end up waiting there).
   const backgroundWaiting = !state.tabs || !sameRoot(state.tabs.root, workspaceKey) ? 0
     : state.tabs.tabs.filter(item => item.waiting && item.sessionId !== sessionId).length;
@@ -236,7 +244,8 @@ export function App() {
   }, [activeTab, state.dictation?.captureId]);
   const wasRequired = useRef(false);
   useEffect(() => {
-    if (setupRequired) setTab('accounts'); else if (wasRequired.current) setTab('chat');
+    if (setupRequired) setTab(current => current === 'tools' && knowledgeHost ? current : 'accounts');
+    else if (wasRequired.current) setTab(current => current === 'tools' ? current : 'chat');
     wasRequired.current = setupRequired;
   }, [setupRequired]);
   const focused = useRef(false);
@@ -522,9 +531,9 @@ export function App() {
   const draftSeq = state.knowledgeDraft?.seq;
   useEffect(() => {
     const draft = state.knowledgeDraft;
-    if (!draft || (workspaceKey && !sameRoot(draft.payload.root, workspaceKey))) return;
+    if (!draft || !knowledgeHost || !sameRoot(draft.payload.root, knowledgeRoot)) return;
     setToolsView('knowledge'); setTab('tools');
-  }, [draftSeq]);
+  }, [draftSeq, knowledgeHost, knowledgeRoot]);
   /** Puts the text into the chat input (not sent) and shows Chat. */
   const insertIntoChat = (text: string) => { setTab('chat'); setListOpen(false); setInsertText(previous => ({ text, seq: (previous?.seq ?? 0) + 1 })); };
   const head = state.editorPrefills[0];
@@ -538,8 +547,10 @@ export function App() {
   });
   useEffect(() => { if (prefill) { setTab('chat'); setListOpen(false); } }, [prefill]);
   const changeTab = (next: ShellTab, byKeys = false) => {
-    if (setupRequired && !availableWhileRequired(next)) return;
+    if (setupRequired && !availableWhileRequired(next, knowledgeHost)) return;
+    if (setupRequired && next === 'tools') setToolsView('knowledge');
     chatByTabKeys.current = byKeys && next === 'chat';
+    if (next === 'accounts' && activeTab === 'accounts') { setAccountsTopSeq(seq => seq + 1); return; }
     if (next === 'work') openWork();
     else { setTab(next); if (next === 'agents' && connected) send('agents/command', { requestId: newId(), action: 'refresh' }); }
   };
@@ -599,8 +610,12 @@ export function App() {
         : null;
 
   return <ModeContext value={modes.controls}><RemainingQuotaContext value={state.hello?.showRemainingQuota === true}><AutoExpandThinkingContext value={state.hello?.autoExpandThinking === true}>
-    <LocaleContext value={state.locale}><I18nContext value={translate}><KnowledgeProvider root={workspaceKey} sessionId={sessionId} connected={connected}><RosterContext value={agents}><OpenPartnerContext value={openPartner}><div className="app">
-    <TabBar active={activeTab} onChange={changeTab} bridge={state.bridge} required={setupRequired} badges={tabBadges} accountAttention={accountAttention} inert={false} engine={state.engine} />
+    <LocaleContext value={state.locale}><I18nContext value={translate}><KnowledgeProvider root={knowledgeRoot} sessionId={sessionId ?? state.tabs?.sessionId ?? undefined} connected={knowledgeHost}><RosterContext value={agents}><OpenPartnerContext value={openPartner}>
+    <KnowledgeUpdates root={knowledgeRoot} suspended={!knowledgeHost || modal || newSessionPending || !!state.relayApprovals.length}
+      connected={connected} setup={state.setup} cmd={setupCmd}>
+    <TabBar active={activeTab} onChange={changeTab} bridge={state.bridge} required={setupRequired} knowledgeHost={knowledgeHost} badges={tabBadges} accountAttention={accountAttention} accountRestart={accountRestart} inert={false} engine={state.engine} />
+    {trustRequired && state.bridge.reason !== WORKSPACE_TRUST_REQUIRED && <WorkspaceTrustCard key={knowledgeRoot} initial={trustRequired} />}
+    <KnowledgeActivity inKnowledge={activeTab === 'tools' && toolsView === 'knowledge'} />
     <main className="main">
       <section id="page-chat" className="tab-page chat-page" role="tabpanel" aria-labelledby="tab-chat" hidden={activeTab !== 'chat'} inert={activeTab !== 'chat' || undefined}>
         <SessionHeader sessionId={shownId} name={preview ? snapshot?.title : sessionName} title={preview ? sessionLabel(translate, shownId, snapshot?.title || previewRow?.title) : sessionTitle} history={history} disabled={!actionSession} newDisabled={tabBlocked} onNew={newSession} listOpen={listOpen} onToggleList={() => { if (listOpen) closeList(); else openList(); }}>
@@ -662,15 +677,15 @@ export function App() {
         <AgentsPanel replies={state.agentsReplies} setup={state.setup} setupReplies={state.setupReplies} cmd={setupCmd} sessionModel={state.session?.model} connected={connected} inert={activeTab !== 'agents' || preview} sessionId={sessionId} view={agentsView} onViewChange={setAgentsView} onSelectTarget={openPartner} workspaceKey={workspaceKey} busy={busy} />
       </section>
       <section id="page-tools" className="tab-page" role="tabpanel" aria-labelledby="tab-tools" hidden={activeTab !== 'tools'} inert={activeTab !== 'tools' || preview || undefined}>
-        <ToolsTab active={activeTab === 'tools' && !preview} locale={state.locale} workspaceKey={workspaceKey} sessionId={sessionId} connected={connected} busy={busy} newSessionPending={newSessionPending} inert={activeTab !== 'tools' || preview} requestedView={toolsView} onViewChange={setToolsView} onUseSkill={name => { setTab('chat'); setListOpen(false); setInsertSkill(previous => ({ name, seq: (previous?.seq ?? 0) + 1 })); }} knowledgeDraft={state.knowledgeDraft} onInsertText={insertIntoChat} />
+        <ToolsTab active={activeTab === 'tools' && !preview} locale={state.locale} workspaceKey={knowledgeRoot} sessionId={sessionId} connected={connected} busy={busy} newSessionPending={newSessionPending} inert={activeTab !== 'tools' || preview} requestedView={toolsView} onViewChange={setToolsView} onUseSkill={name => { setTab('chat'); setListOpen(false); setInsertSkill(previous => ({ name, seq: (previous?.seq ?? 0) + 1 })); }} knowledgeDraft={knowledgeHost ? state.knowledgeDraft : null} onInsertText={insertIntoChat} />
       </section>
       <section id="page-remote" className="tab-page" role="tabpanel" aria-labelledby="tab-remote" hidden={activeTab !== 'remote'} inert={activeTab !== 'remote' || undefined}>
         {activeTab === 'remote' && <RemotePanel setup={state.setup} replies={state.setupReplies} cmd={setupCmd} required={setupRequired} connected={connected} remote={remote} />}
       </section>
       <section id="page-accounts" className="tab-page" role="tabpanel" aria-labelledby="tab-accounts" hidden={activeTab !== 'accounts'} inert={activeTab !== 'accounts' || undefined}>
-        {activeTab === 'accounts' && <SetupPanel acp={acp} setup={state.setup} cmd={setupCmd} sessionModel={state.session?.model} required={setupRequired} showSignIn={tab === 'login'} connected={connected} locale={state.locale} inert={false} onOpenRemote={() => changeTab('remote')} />}
+        {activeTab === 'accounts' && <SetupPanel acp={acp} setup={state.setup} cmd={setupCmd} sessionModel={state.session?.model} required={setupRequired} showSignIn={tab === 'login'} connected={connected} locale={state.locale} inert={false} scrollTopSeq={accountsTopSeq} onOpenRemote={() => changeTab('remote')} />}
       </section>
     </main>
-  </div></OpenPartnerContext></RosterContext></KnowledgeProvider></I18nContext></LocaleContext>
+  </KnowledgeUpdates></OpenPartnerContext></RosterContext></KnowledgeProvider></I18nContext></LocaleContext>
   </AutoExpandThinkingContext></RemainingQuotaContext></ModeContext>;
 }

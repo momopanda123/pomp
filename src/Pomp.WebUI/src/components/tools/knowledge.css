@@ -1,7 +1,7 @@
 /* Tools › 지식: a table of knowledge (color tag, pieces, scope, actions) whose rows open to their pieces; the form's color row ends with "+". */
 .knowledge-view .knowledge-form > fieldset { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .knowledge-view .knowledge-form p { margin: 0; }
-.knowledge-view .knowledge-form .ui-seg { align-self: flex-start; }
+.knowledge-view .knowledge-form :is(.ui-seg, .knowledge-scope-update) { align-self: flex-start; }
 .knowledge-view .ui-tr.knowledge-row { min-height: 34px; }
 .knowledge-view .knowledge-group + .knowledge-group > .knowledge-row { border-top: 1px solid color-mix(in srgb, var(--pomp-border) 65%, transparent); }
 .knowledge-view .knowledge-group > .ui-tr { border-bottom: 0; }
@@ -40,7 +40,16 @@
   .knowledge-stat { margin-inline-start: 3px; padding-inline-start: 3px; }
 }
 .knowledge-view .knowledge-center { display: block; text-align: center; }
-.knowledge-view .knowledge-center > .ui-switch { vertical-align: middle; }
+.knowledge-view .knowledge-center > .knowledge-mode-select { display: inline-block; width: auto; min-width: 56px; max-width: 100%; height: 22px; min-height: 22px;
+  padding: 0 5px; border: 1px solid var(--pomp-input-border); border-radius: var(--pomp-radius-sm, 3px); background: var(--pomp-input-bg); color: var(--pomp-fg);
+  font-size: 11px; line-height: 20px; white-space: nowrap; vertical-align: middle; cursor: pointer; }
+.knowledge-view .knowledge-mode-select[data-mode='pinned'] { border-color: color-mix(in srgb, var(--pomp-accent) 60%, var(--pomp-border));
+  background: color-mix(in srgb, var(--pomp-accent) 14%, var(--pomp-input-bg)); color: var(--pomp-fg); font-weight: 600; }
+.knowledge-view .knowledge-mode-select[data-mode='auto'] { border-color: color-mix(in srgb, var(--pomp-success) 55%, var(--pomp-border));
+  background: color-mix(in srgb, var(--pomp-success) 13%, var(--pomp-input-bg)); color: var(--pomp-fg); }
+.knowledge-view .knowledge-mode-select:focus-visible { outline: 1px solid var(--pomp-focus-border); outline-offset: 1px; }
+.knowledge-view .knowledge-mode-select:disabled { opacity: .6; cursor: default; }
+.knowledge-view .knowledge-mode-select option { background: var(--pomp-input-bg); color: var(--pomp-fg); font-weight: normal; }
 .knowledge-name { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
 .knowledge-anchor-inline { font-size: 11px; }
 .knowledge-view .knowledge-body { margin: 0; padding: 4px 8px 8px 27px; border-top: 1px dashed color-mix(in srgb, var(--pomp-border) 65%, transparent);
@@ -85,5 +94,27 @@
   background: transparent; color: var(--pomp-fg); text-align: left; white-space: nowrap; }
 .knowledge-view .knowledge-matches button > span:nth-child(2) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .knowledge-view .knowledge-matches button:hover { background: var(--pomp-hover-bg); }
-.knowledge-view .knowledge-existing { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--pomp-muted-fg); }
-.knowledge-view .knowledge-existing > strong { color: var(--pomp-fg); }
+.knowledge-view .knowledge-existing { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 0; color: var(--pomp-muted-fg); }
+.knowledge-view .knowledge-existing > strong { color: var(--pomp-fg); overflow-wrap: anywhere; }
+
+.knowledge-view .knowledge-search-bar { display: flex; flex: 1 1 160px; align-items: center; gap: 4px; min-width: 0; }
+.knowledge-view .knowledge-search-input { flex: 1 1 auto; min-width: 0; height: var(--pomp-control-height); padding: 0 8px;
+  border: 1px solid var(--pomp-input-border); border-radius: var(--pomp-radius); background: var(--pomp-input-bg); color: var(--pomp-input-fg); }
+.knowledge-view .knowledge-search-input:focus { outline: 0; border-color: var(--pomp-focus-border); }
+.knowledge-view .knowledge-search-input::-webkit-search-cancel-button { filter: grayscale(1); }
+.knowledge-view .knowledge-search-btn { flex: none; width: var(--pomp-control-height); min-width: var(--pomp-control-height); height: var(--pomp-control-height); min-height: var(--pomp-control-height); padding: 0;
+  border: 1px solid var(--pomp-input-border); border-radius: var(--pomp-radius); background: var(--pomp-panel-bg); color: var(--pomp-fg); }
+.knowledge-view .knowledge-search-btn:hover { background: var(--pomp-hover-bg); }
+
+/* The update dialog uses the same frame as the agent editors. Progress never blocks chat or knowledge editing. */
+.knowledge-update-count, .knowledge-update-target, .knowledge-job-actions { display: flex; align-items: center; gap: 6px; }
+.knowledge-update-count, .knowledge-update-target { justify-content: space-between; font-variant-numeric: tabular-nums; }
+.knowledge-update-count > :last-child { flex: none; }
+.knowledge-update-target { flex-wrap: wrap; font-size: .92em; }
+.knowledge-update-target > :last-child { text-align: end; }
+.knowledge-update-dialog .dialog-form > * { flex-shrink: 0; }
+.knowledge-model { font-size: .92em; color: var(--pomp-muted-fg); white-space: normal; overflow-wrap: anywhere; }
+.knowledge-activity { display: flex; flex-direction: column; gap: 3px; flex: none; min-width: 0; max-height: 32vh; overflow: auto; overflow-wrap: anywhere;
+  padding: 6px 10px; background: var(--pomp-panel-bg); border-bottom: 1px solid var(--pomp-border); }
+.knowledge-job-actions { flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+.knowledge-job-actions > span { margin-inline-end: auto; }

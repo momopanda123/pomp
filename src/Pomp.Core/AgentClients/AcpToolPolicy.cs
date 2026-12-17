@@ -92,6 +92,20 @@ namespace Pomp.AgentClients
 
         internal static bool IsSubagentTool(string name) => AgySubagentTools.Contains(name);
 
+        internal static bool IsFileRead(string name) => AgyFileReadTools.Contains(name) &&
+            !string.Equals(name, "list_resources", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(name, "read_resource", StringComparison.OrdinalIgnoreCase);
+
+        internal static string? HostTool(string name, JObject call) => name switch
+        {
+            "call_mcp_tool" when call.GetString("server") == AcpMcpServer.Name => call.GetString("tool"),
+            _ when name.StartsWith("mcp_pomp-vs_", StringComparison.Ordinal) || name.StartsWith("mcp_pomp_vs_", StringComparison.Ordinal)
+                => name.Substring("mcp_pomp-vs_".Length),
+            _ when name.StartsWith("mcp__pomp-vs__", StringComparison.Ordinal) || name.StartsWith("mcp__pomp_vs__", StringComparison.Ordinal)
+                => name.Substring("mcp__pomp-vs__".Length),
+            _ => null,
+        };
+
         internal static string NormalizeServerSegment(string server)
         {
             var normalized = Regex.Replace(Regex.Replace(server.ToLowerInvariant(), "[^a-z0-9_]+", "_"), "_+", "_").Trim('_');
@@ -135,6 +149,97 @@ namespace Pomp.AgentClients
                 string.Equals(name, "delete_file", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(name, "move_file", StringComparison.OrdinalIgnoreCase)) return "edit";
             return null;
+        }
+
+        private static readonly HashSet<string> FileTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "path", "file_path", "filePath", "targetFile", "target_file", "targetPath", "target_path",
+        };
+        private static readonly HashSet<string> MoveSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "source", "sourcePath", "source_path", "sourceFile", "source_file", "oldPath", "old_path", "from",
+        };
+        private static readonly HashSet<string> MoveDestinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "destination", "destinationFile", "destination_file", "destinationPath", "destination_path", "newPath", "new_path", "to",
+        };
+
+        private static readonly HashSet<string> ReadTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "absolutePath", "directoryPath", "searchPath", "file",
+        };
+
+        private static string? Endpoint(string key, bool move, bool read)
+        {
+            if (move && MoveSources.Contains(key)) return "path";
+            if (move && MoveDestinations.Contains(key)) return "destination";
+            if (read && ReadTargets.Contains(key)) return "path";
+            if (!FileTargets.Contains(key)) return null;
+            return move && key.StartsWith("target", StringComparison.OrdinalIgnoreCase) ? "destination" : "path";
+        }
+
+        // Convert ACP's structured permission request to the same fields as the PreToolUse
+        // hook. A display title is not a tool identity, and replacement text is not a path.
+        internal static JObject? PermissionCall(JObject call)
+        {
+            var kind = call.GetString("kind");
+            var name = call.GetString("name") ?? kind switch
+            {
+                "edit" => "edit_file", "delete" => "delete_file", "move" => "move_file", "read" => "read_file",
+                _ => null,
+            };
+            if (name == null) return null;
+            var move = string.Equals(name, "move_file", StringComparison.OrdinalIgnoreCase);
+            if ((kind is "edit" or "delete" or "move" && FileMutationKind(name) == null) || (kind == "move" && !move))
+                return null;
+            var read = IsFileRead(name);
+            if (kind == "execute" && (read || FileMutationKind(name) != null)) return null;
+            var result = new JObject { ["name"] = name };
+            if (call.GetObject("rawInput") != null && call.GetObject("args") != null) return null;
+            var args = call.GetObject("rawInput") ?? call.GetObject("args");
+            if (args != null)
+            {
+                foreach (var field in args.Properties())
+                {
+                    var target = Endpoint(field.Name, move, read);
+                    if (target == null) continue;
+                    if (result[target] != null || field.Value.Type != JTokenType.String) return null;
+                    result[target] = (string?)field.Value;
+                }
+                string? Value(string field) => args.GetValue(field, StringComparison.OrdinalIgnoreCase) is JValue { Value: string value } ? value : null;
+                result["command"] = Value("CommandLine") ?? Value("command");
+                result["cwd"] = Value("cwd") ?? Value("workdir");
+                result["action"] = Value("action");
+                result["server"] = Value("ServerName") ?? Value("server");
+                result["tool"] = Value("ToolName") ?? Value("tool");
+            }
+            if (!move && (FileMutationKind(name) != null || read) && result["path"] == null)
+                result["path"] = (call.GetArray("locations")?.First as JObject).GetString("path")
+                    ?? call.GetArray("content")?.OfType<JObject>().FirstOrDefault(b => b.GetString("type") == "diff").GetString("path");
+            return result;
+        }
+
+        // ACP session/request_permission may arrive before a tool_call update. Inspect its
+        // structured endpoints, never the rendered title, edit text or command.
+        internal static bool TargetsKnowledge(string root, JObject call, ToolFileRoots roots)
+        {
+            var name = call.GetString("name");
+            if (name == null ? call.GetString("kind") is not ("edit" or "delete" or "move") : FileMutationKind(name) == null)
+                return false;
+            bool Reserved(string? path) => path != null && KnowledgeFileGuard.Protected(root, path, roots);
+            if (call.GetArray("locations") is JArray locations)
+                foreach (var entry in locations.OfType<JObject>())
+                    if (Reserved(entry.GetString("path"))) return true;
+            if (call.GetArray("content") is JArray blocks)
+                foreach (var block in blocks.OfType<JObject>())
+                    if (block.GetString("type") == "diff" && Reserved(block.GetString("path"))) return true;
+            var args = call.GetObject("rawInput") ?? call.GetObject("args");
+            if (args == null) return false;
+            var move = call.GetString("kind") == "move" || string.Equals(name, "move_file", StringComparison.OrdinalIgnoreCase);
+            foreach (var field in args.Properties())
+                if (field.Value.Type == JTokenType.String && Endpoint(field.Name, move, false) != null
+                    && Reserved((string?)field.Value)) return true;
+            return false;
         }
 
         internal static string CanonicalToolName(string name, string? host, JObject call)
@@ -289,9 +394,11 @@ namespace Pomp.AgentClients
         /// Evaluates workspace <c>.pomp/permissions.json</c> for an ACP tool call when the policy file exists.
         /// Mirrors native <c>ProjectExecutionPolicy.CheckTool</c> and <c>CheckHostPermission</c>.
         /// </summary>
-        internal static string? CheckProjectPolicy(string root, string name, string? host, JObject call)
+        internal static string? CheckProjectPolicy(string root, string name, string? host, JObject call, ToolFileRoots roots = default)
         {
-            if (!ProjectExecutionPolicy.Exists(root)) return null;
+            // File calls must pass the knowledge guard even without a project policy, before
+            // the ACP hook can return auto_approve or force_ask for either endpoint.
+            if (FileMutationKind(name) == null && !ProjectExecutionPolicy.Exists(root)) return null;
             if (host is "choose_edit_plan" or "current_time" or "sleep") return null;
 
             var policyArgs = new JObject();
@@ -301,11 +408,11 @@ namespace Pomp.AgentClients
             if (call.GetString("cwd") is string cwd && cwd.Length > 0) policyArgs["cwd"] = cwd;
 
             var canonical = CanonicalToolName(name, host, call);
-            var error = ProjectExecutionPolicy.CheckTool(root, canonical, policyArgs);
+            var error = ProjectExecutionPolicy.CheckTool(root, canonical, policyArgs, roots);
             if (error != null && !string.Equals(canonical, name, StringComparison.Ordinal) &&
                 error.IndexOf("no matching allow rule", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                var rawError = ProjectExecutionPolicy.CheckTool(root, name, policyArgs);
+                var rawError = ProjectExecutionPolicy.CheckTool(root, name, policyArgs, roots);
                 if (rawError == null) error = null;
             }
             if (error != null) return error;

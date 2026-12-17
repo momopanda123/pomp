@@ -55,11 +55,11 @@ namespace Pomp.Hosting
         }
 
         /// <summary>One <c>/pomp-inline</c> request; null when another one is running and <paramref name="waitForSlot"/> is false.</summary>
-        private Task<InlineReply?> SendInlineAsync(string mode, InlineRequest request, string? model, TimeSpan resultTimeout, bool waitForSlot, CancellationToken cancellationToken, string? expectedSession = null, int? engineTimeoutMs = null, bool idleOnly = false, IReadOnlyDictionary<string, string?>? resolveSpecs = null)
+        private Task<InlineReply?> SendInlineAsync(string mode, InlineRequest request, string? model, TimeSpan resultTimeout, bool waitForSlot, CancellationToken cancellationToken, string? expectedSession = null, int? engineTimeoutMs = null, bool idleOnly = false, IReadOnlyDictionary<string, string?>? resolveSpecs = null, Func<CancellationToken, Task>? beforeSend = null, string? knowledgeServerHash = null, string? thinkingLevel = null)
         {
             // Typing predictions and passive captions are disposable; user-requested edits and knowledge generation are not.
-            var task = RunInlineAsync(mode, request, model, resultTimeout, waitForSlot, cancellationToken, expectedSession, engineTimeoutMs, idleOnly, resolveSpecs);
-            return !task.IsCompleted && (mode == "edit" || mode == "knowledge") ? TrackEditorWorkAsync(task) : task;
+            var task = RunInlineAsync(mode, request, model, resultTimeout, waitForSlot, cancellationToken, expectedSession, engineTimeoutMs, idleOnly, resolveSpecs, beforeSend, knowledgeServerHash, thinkingLevel);
+            return !task.IsCompleted && mode is "edit" or "knowledge" or "knowledge-batch" ? TrackEditorWorkAsync(task) : task;
         }
 
         private async Task<InlineReply?> TrackEditorWorkAsync(Task<InlineReply?> task)
@@ -69,7 +69,7 @@ namespace Pomp.Hosting
             finally { Interlocked.Decrement(ref _explicitEditorRequests); }
         }
 
-        private async Task<InlineReply?> RunInlineAsync(string mode, InlineRequest request, string? model, TimeSpan resultTimeout, bool waitForSlot, CancellationToken cancellationToken, string? expectedSession, int? engineTimeoutMs, bool idleOnly, IReadOnlyDictionary<string, string?>? resolveSpecs)
+        private async Task<InlineReply?> RunInlineAsync(string mode, InlineRequest request, string? model, TimeSpan resultTimeout, bool waitForSlot, CancellationToken cancellationToken, string? expectedSession, int? engineTimeoutMs, bool idleOnly, IReadOnlyDictionary<string, string?>? resolveSpecs, Func<CancellationToken, Task>? beforeSend, string? knowledgeServerHash = null, string? thinkingLevel = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             CheckInlineAdmission(idleOnly);
@@ -81,7 +81,17 @@ namespace Pomp.Hosting
                 if (expectedSession != null && expectedSession != ownerSession)
                     throw new InlineErrorException("conversation-changed", InlineError("conversation-changed"));
             }
+            void RequireCurrentLocked()
+            {
+                if (_sessionSwitchUncertain || WorkspaceSwitchBlock() != null || string.IsNullOrEmpty(ownerSession) ||
+                    ownerSession != _info.SessionId || revision != _inlineSessionRevision || epoch != _epoch.Token ||
+                    !ReferenceEquals(origin, _epochConnection))
+                    throw new InlineErrorException("conversation-changed", InlineError("conversation-changed"));
+            }
+
             if (mode == "prompt" && !_settings.ComposerPredictions) throw new InlineErrorException("disabled", "disabled");
+            var knowledge = mode is "knowledge" or "knowledge-batch";
+            if (knowledge && beforeSend == null) throw new ArgumentNullException(nameof(beforeSend));
             using var admission = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, epoch);
             if (!await inlineSlot.WaitAsync(waitForSlot ? TimeSpan.FromSeconds(60) : TimeSpan.Zero, admission.Token).ConfigureAwait(false))
             {
@@ -90,20 +100,21 @@ namespace Pomp.Hosting
             }
 
             var id = Guid.NewGuid().ToString("N");
-            var ticket = new InlineTicket(id, origin);
+            var authorization = knowledge ? new InlineAuthorization(ownerSession!) : null;
+            var ticket = new InlineTicket(id, origin) { Authorization = authorization };
             var started = System.Diagnostics.Stopwatch.StartNew();
             try
             {
                 admission.Token.ThrowIfCancellationRequested();
                 CheckInlineAdmission(idleOnly, alreadyAdmitted: true);
                 await RequireEngineCommandsAsync(origin, admission.Token, "pomp-permissions", "pomp-inline").ConfigureAwait(false);
+                // Load summary inputs only after both the slot and engine command checks.
+                if (beforeSend != null) await beforeSend(admission.Token).ConfigureAwait(false);
                 admission.Token.ThrowIfCancellationRequested();
                 CheckInlineAdmission(idleOnly, alreadyAdmitted: true);
                 lock (_stateLock)
                 {
-                    if (_sessionSwitchUncertain || string.IsNullOrEmpty(ownerSession) || ownerSession != _info.SessionId ||
-                        revision != _inlineSessionRevision || !ReferenceEquals(origin, _epochConnection))
-                        throw new InlineErrorException("conversation-changed", InlineError("conversation-changed"));
+                    RequireCurrentLocked();
                     _inlineTicket = ticket;
                 }
                 if (mode == "prompt" && !_settings.ComposerPredictions) throw new InlineErrorException("disabled", "disabled");
@@ -112,6 +123,7 @@ namespace Pomp.Hosting
                     ["suffix"] = Bound(request.Suffix, 4000), ["instruction"] = Bound(request.Instruction, 2000),
                     ["language"] = Bound(request.Language, 100) };
                 if (!string.IsNullOrWhiteSpace(model)) payload["model"] = Bound(model!, 512);
+                if (!string.IsNullOrWhiteSpace(thinkingLevel)) payload["thinkingLevel"] = Bound(thinkingLevel!, 32);
                 if (resolveSpecs != null && resolveSpecs.Count > 0)
                 {
                     var specsPayload = new JObject();
@@ -123,31 +135,94 @@ namespace Pomp.Hosting
                     payload["specs"] = specsPayload;
                 }
                 if (engineTimeoutMs != null) payload["timeoutMs"] = engineTimeoutMs.Value;
+                if (authorization != null)
+                {
+                    payload["permit"] = authorization.Permit;
+                    if (mode == "knowledge-batch" && knowledgeServerHash != null) payload["serverHash"] = knowledgeServerHash;
+                }
                 var command = InlineCommand(payload);
+                // The extension bounds the base64 argument too (JSON escaping can exceed the character bound).
+                if (knowledge && ((string)command["message"]!).Length > "/pomp-inline ".Length + 100000)
+                {
+                    if (mode == "knowledge-batch") throw new KnowledgeBatchInputException("large");
+                    throw new InlineErrorException("input-too-large", InlineError("input-too-large"));
+                }
+                admission.Token.ThrowIfCancellationRequested();
                 // In the pinned RPC engine a registered extension command is admitted BEFORE streaming
                 // or queue handling (AgentSession.#dispatchPrompt). Never send a streamingBehavior:
                 // source is only for the extension's tool-free model call, never a steer or follow-up.
-                var response = await origin!.SendCommandAsync(command, TimeSpan.FromSeconds(12), epoch).ConfigureAwait(false);
-                if (!response.Success) throw new InvalidOperationException(PompLanguage.Pick("편집기 요청을 거부했어요.", "The inline request was rejected."));
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(mode == "complete" ? admission.Token : epoch);
-                deadline.CancelAfter(resultTimeout);
-                using var expire = deadline.Token.Register(() => ticket.Completion.TrySetCanceled());
-                InlineReply result;
-                try { result = await ticket.Completion.Task.ConfigureAwait(false); }
-                catch (OperationCanceledException) when (mode == "complete" && cancellationToken.IsCancellationRequested && !epoch.IsCancellationRequested)
+                var cancelable = knowledge || mode == "complete" || mode == "knowledge-select";
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancelable ? admission.Token : epoch);
+                async Task SendAsync(JObject frame, CancellationToken token)
                 {
-                    // The original command was acknowledged. The extension checks both IDs, so a late cancel is harmless.
-                    var cancel = InlineCommand(new JObject { ["id"] = id, ["sessionId"] = ownerSession, ["mode"] = "cancel" });
-                    origin.SendCommandAsync(cancel, TimeSpan.FromSeconds(3), epoch).Observe();
-                    throw;
+                    var response = await origin!.SendCommandAsync(frame, TimeSpan.FromSeconds(12), token).ConfigureAwait(false);
+                    if (!response.Success) throw new InvalidOperationException(PompLanguage.Pick("편집기 요청을 거부했어요.", "The inline request was rejected."));
                 }
-                catch (OperationCanceledException) when (deadline.IsCancellationRequested && !epoch.IsCancellationRequested)
+
+                async Task AuthorizeAsync(InlineAuthorization gate, CancellationToken token)
+                {
+                    // Credentials and local token counting are finished. Re-read the target outside
+                    // the state lock and off the RPC reader; a rejection must reach the caller unchanged.
+                    var challenge = await gate.Ready.Task.WithCancellation(token).ConfigureAwait(false);
+                    var resume = InlineCommand(new JObject { ["id"] = id, ["sessionId"] = ownerSession, ["mode"] = "continue",
+                        ["challenge"] = challenge, ["permit"] = gate.Permit });
+                    token.ThrowIfCancellationRequested();
+                    await beforeSend!(token).ConfigureAwait(false);
+                    CheckInlineAdmission(idleOnly, alreadyAdmitted: true);
+                    Task sending;
+                    lock (_stateLock)
+                    {
+                        RequireCurrentLocked();
+                        token.ThrowIfCancellationRequested();
+                        if (ticket.Completion.Task.IsCompleted) return;
+                        gate.Granted = true;
+                        sending = SendAsync(resume, token);
+                    }
+                    await sending.ConfigureAwait(false);
+                }
+
+                InlineReply result;
+                var cancelOnExit = knowledge;
+                try
+                {
+                    await SendAsync(command, knowledge ? admission.Token : epoch).ConfigureAwait(false);
+                    deadline.CancelAfter(resultTimeout);
+                    using var expire = deadline.Token.Register(() => ticket.Completion.TrySetCanceled());
+                    if (authorization != null)
+                    {
+                        var grant = AuthorizeAsync(authorization, deadline.Token);
+                        // A switch, timeout or authenticated failure can arrive at any stage, including
+                        // while the recheck is waiting for the workspace or the writer gate.
+                        if (await Task.WhenAny(grant, ticket.Completion.Task).ConfigureAwait(false) == grant)
+                            await grant.ConfigureAwait(false);
+                        else { deadline.Cancel(); grant.Observe(); }
+                    }
+                    result = await ticket.Completion.Task.ConfigureAwait(false);
+                    cancelOnExit = false;
+                }
+                catch (Exception ex) when (!knowledge && cancelable && !epoch.IsCancellationRequested && ex is OperationCanceledException or TimeoutException)
+                {
+                    cancelOnExit = true;
+                    if (cancellationToken.IsCancellationRequested) throw new OperationCanceledException(cancellationToken);
+                    throw new TimeoutException(PompLanguage.Pick("보조 모델 요청 시간이 초과됐어요.", "Inline assistance timed out."));
+                }
+                catch (OperationCanceledException) when (deadline.IsCancellationRequested && !epoch.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
                 { throw new TimeoutException(PompLanguage.Pick("보조 모델 요청 시간이 초과됐어요.", "Inline assistance timed out.")); }
+                finally
+                {
+                    // Also cancel a summary whose pre-disclosure check failed or whose command has not
+                    // yet been acknowledged. A late cancel cannot affect a newer request or the chat.
+                    if (cancelOnExit && !epoch.IsCancellationRequested)
+                    {
+                        var cancel = InlineCommand(new JObject { ["id"] = id, ["sessionId"] = ownerSession, ["mode"] = "cancel" });
+                        origin!.SendCommandAsync(cancel, TimeSpan.FromSeconds(3), epoch).Observe();
+                    }
+                }
                 epoch.ThrowIfCancellationRequested();
                 cancellationToken.ThrowIfCancellationRequested();
                 if (mode != "resolve")
                     _logger.Debug("Editor " + mode + " answered by " + ((string?)result.Model?["provider"] ?? "?") + "/" + ((string?)result.Model?["id"] ?? "?") + " in " + started.ElapsedMilliseconds + " ms.");
-                lock (_stateLock) if (_sessionSwitchUncertain || WorkspaceSwitchBlock() != null || revision != _inlineSessionRevision || ownerSession != _info.SessionId || !ReferenceEquals(origin, _epochConnection)) throw new InlineErrorException("conversation-changed", InlineError("conversation-changed"));
+                lock (_stateLock) RequireCurrentLocked();
                 return result;
             }
             finally
@@ -210,13 +285,33 @@ namespace Pomp.Hosting
             try
             {
                 var payload = JObject.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(message.Substring(InlineResultPrefix.Length))));
-                var id = (string?)payload["id"];
-                InlineTicket? ticket; lock (_stateLock) ticket = _inlineTicket;
-                if (ticket == null || id != ticket.Id || !ReferenceEquals(ticket.Origin, origin)) return true;
-                var error = (string?)payload["error"];
-                var text = (string?)payload["text"] ?? string.Empty;
+                var id = payload["id"]?.Type == JTokenType.String ? (string?)payload["id"] : null;
+                var error = payload["error"]?.Type == JTokenType.String ? (string?)payload["error"] : null;
+                InlineTicket? ticket;
+                lock (_stateLock)
+                {
+                    ticket = _inlineTicket;
+                    if (ticket == null || id != ticket.Id || !ReferenceEquals(ticket.Origin, origin) || ticket.Completion.Task.IsCompleted) return true;
+                    if (ticket.Authorization is { } authorization)
+                    {
+                        if (!ReferenceEquals(origin, _epochConnection) || authorization.SessionId != _info.SessionId ||
+                            payload["sessionId"]?.Type != JTokenType.String || (string?)payload["sessionId"] != authorization.SessionId) return true;
+                        if (payload["challenge"] != null)
+                        {
+                            if (payload["challenge"]?.Type == JTokenType.String && payload["text"] == null && payload["error"] == null &&
+                                Guid.TryParseExact((string?)payload["challenge"], "N", out _))
+                                authorization.Ready.TrySetResult((string)payload["challenge"]!);
+                            return true;
+                        }
+                        // The extension never puts the private permit in its readiness notification.
+                        // Only authenticated failures (e.g. context too small) can finish before grant.
+                        if (payload["permit"]?.Type != JTokenType.String || (string?)payload["permit"] != authorization.Permit ||
+                            (!authorization.Granted && error == null)) return true;
+                    }
+                }
+                var text = payload["text"]?.Type == JTokenType.String ? (string?)payload["text"] : null;
                 if (error != null) ticket.Completion.TrySetException(new InlineErrorException(InlineErrorCode(error), InlineError(error)));
-                else if (text.Length > 40000 || text.IndexOf('\0') >= 0) ticket.Completion.TrySetException(new InlineErrorException("invalid-result", PompLanguage.Pick("편집기 결과가 올바르지 않아요.", "The inline result is invalid.")));
+                else if (text == null || text.Length > 40000 || text.IndexOf('\0') >= 0) ticket.Completion.TrySetException(new InlineErrorException("invalid-result", PompLanguage.Pick("편집기 결과가 올바르지 않아요.", "The inline result is invalid.")));
                 else ticket.Completion.TrySetResult(new InlineReply(text, InlineModelOf(payload["model"] as JObject), InlineModelsOf(payload["models"] as JObject)));
             }
             catch (Exception ex) when (ex is FormatException || ex is JsonException || ex is InvalidCastException)
@@ -238,6 +333,7 @@ namespace Pomp.Hosting
                 case "model-unavailable": case "The editor model is unavailable.": case "The editor model is unavailable. Choose another one in POMP (Accounts > Editor model).": return "model-unavailable";
                 case "timed-out": case "Inline model request timed out.": return "timed-out";
                 case "invalid-result": return "invalid-result";
+                case "input-too-large": return "input-too-large";
                 default: return "request-failed";
             }
         }
@@ -256,6 +352,8 @@ namespace Pomp.Hosting
                     return PompLanguage.Pick("보조 모델 요청 시간이 초과됐어요.", "The helper model request timed out.");
                 case "invalid-result":
                     return PompLanguage.Pick("편집기 결과가 올바르지 않아요.", "The editor result is invalid.");
+                case "input-too-large":
+                    return PompLanguage.Pick("입력 한도 초과", "Input too large");
                 default:
                     return PompLanguage.Pick("보조 모델 요청에 실패했어요.", "The helper model request failed.");
             }
@@ -318,11 +416,21 @@ namespace Pomp.Hosting
 
         private static string Bound(string text, int max) => text.Length <= max ? text : text.Substring(0, max);
         private static string Tail(string text, int max) => text.Length <= max ? text : text.Substring(text.Length - max);
+        private sealed class InlineAuthorization
+        {
+            public InlineAuthorization(string sessionId) { SessionId = sessionId; }
+            public string SessionId { get; }
+            public string Permit { get; } = Guid.NewGuid().ToString("N");
+            public TaskCompletionSource<string> Ready { get; } = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            public bool Granted; // Protected by _stateLock.
+        }
+
         private sealed class InlineTicket
         {
             public InlineTicket(string id, OmpConnection? origin) { Id = id; Origin = origin; }
             public string Id { get; }
             public OmpConnection? Origin { get; }
+            public InlineAuthorization? Authorization { get; set; }
             public TaskCompletionSource<InlineReply> Completion { get; } = new TaskCompletionSource<InlineReply>(TaskCreationOptions.RunContinuationsAsynchronously);
         }
 

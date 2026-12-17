@@ -12,17 +12,18 @@ const tabs: { id: ShellTab; icon: IconName }[] = [
   { id: 'accounts', icon: 'user' },
 ];
 
-/** Accounts and Remote can provide a model before the engine starts. */
-export const availableWhileRequired = (tab: ShellTab): boolean => tab === 'accounts' || tab === 'remote';
+/** Accounts and Remote can provide a model; trusted knowledge storage does not require one. */
+export const availableWhileRequired = (tab: ShellTab, knowledgeHost: boolean): boolean =>
+  tab === 'accounts' || tab === 'remote' || (tab === 'tools' && knowledgeHost);
 
 /**
  * `badges`: the red counts of what is new on Chat and Work (zero for the tab on screen); `accountAttention`: a red dot while an account
  * needs the user, not on the Accounts tab itself. The mark sits on the icon's corner and takes no room, so the row never shifts or wraps
  * (docs/screen-guide.md "탭 막대").
  */
-export function TabBar({ active, onChange, bridge, required, badges, accountAttention, inert, engine = null }: {
-  active: ShellTab; onChange: (tab: ShellTab, byKeys?: boolean) => void; bridge: BridgeStatePayload; required: boolean;
-  badges: TabBadges; accountAttention: boolean; inert: boolean; engine?: EngineInfo | null;
+export function TabBar({ active, onChange, bridge, required, knowledgeHost, badges, accountAttention, accountRestart = false, inert, engine = null }: {
+  active: ShellTab; onChange: (tab: ShellTab, byKeys?: boolean) => void; bridge: BridgeStatePayload; required: boolean; knowledgeHost: boolean;
+  badges: TabBadges; accountAttention: boolean; accountRestart?: boolean; inert: boolean; engine?: EngineInfo | null;
 }) {
   const t = useT();
   const root = useRef<HTMLDivElement>(null);
@@ -41,7 +42,7 @@ export function TabBar({ active, onChange, bridge, required, badges, accountAtte
     const target = event.target as HTMLElement;
     if (target.getAttribute('role') !== 'tab' || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault();
-    const enabled = tabs.filter(tab => !required || availableWhileRequired(tab.id));
+    const enabled = tabs.filter(tab => !required || availableWhileRequired(tab.id, knowledgeHost));
     const index = enabled.findIndex(tab => tab.id === target.dataset.tab);
     const next = event.key === 'Home' ? enabled[0]! : event.key === 'End' ? enabled.at(-1)! : enabled[(index + (event.key === 'ArrowRight' ? 1 : -1) + enabled.length) % enabled.length]!;
     onChange(next.id, true); root.current?.querySelector<HTMLButtonElement>(`[data-tab="${next.id}"]`)?.focus();
@@ -53,9 +54,9 @@ export function TabBar({ active, onChange, bridge, required, badges, accountAtte
     <div className="shell-tabs" role="tablist" aria-label="POMP" onKeyDown={keys}>
       {tabs.map(tab => {
         const label = t(`tab.${tab.id}`);
-        const disabled = required && !availableWhileRequired(tab.id);
+        const disabled = required && !availableWhileRequired(tab.id, knowledgeHost);
         const count = tab.id === 'chat' ? badges.chat : tab.id === 'work' ? badges.work : 0;
-        const dot = active !== tab.id && tab.id === 'accounts' && accountAttention;
+        const dot = tab.id === 'accounts' && ((active !== 'accounts' && accountAttention) || accountRestart);
         const shown = count > 99 ? '99+' : String(count);
         const name = count > 0 ? t('tab.unseen', { label, count: shown }) : dot ? t('tab.attention', { label }) : label;
         return <button key={tab.id} id={`tab-${tab.id}`} data-tab={tab.id} data-testid={`tab-${tab.id}`} type="button" role="tab"

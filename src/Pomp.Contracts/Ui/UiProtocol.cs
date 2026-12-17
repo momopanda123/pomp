@@ -1587,7 +1587,7 @@ namespace Pomp.Ui
         /// <summary>False when the skill is switched off (POMP's own overrides or the omp config's <c>disabledExtensions</c>): the engine does not offer it.</summary>
         public bool Enabled { get; set; } = true;
 
-        /// <summary>True when the user can reset an explicit on/off override for this name.</summary>
+        /// <summary>True when this name has an explicit on/off override.</summary>
         public bool Overridden { get; set; }
 
         /// <summary>The POMP catalog entry this skill is built in from (on <c>pomp</c> rows: the entry id).</summary>

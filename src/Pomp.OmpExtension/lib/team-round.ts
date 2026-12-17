@@ -19,7 +19,7 @@ interface Message {
 const textOf = (m: Message): string => typeof m.content === 'string' ? m.content : m.content?.filter(c => c.type === 'text').map(c => c.text).join('\n') ?? '';
 export interface TeamPlan {
   members: string[]; continuing: Map<string, string>; mode: 'lead' | 'parallel' | 'pipeline';
-  isolated: boolean; hostIsolated?: ReadonlySet<string>; context: string; assignment: string; batch: boolean; steps: boolean;
+  isolated: boolean; workspaceId?: string; hostIsolated?: ReadonlySet<string>; context: string; assignment: string; batch: boolean; steps: boolean;
   warn: (roles: string[]) => void;
 }
 export interface TeamRound { next(messages: readonly Message[], live: Live): Call[] }
@@ -54,7 +54,8 @@ export function createTeamRound(plan: TeamPlan): TeamRound {
   const pending = new Map<string, { call: Call; members: Member[] }>();
   let offset = -1, next = 0, sequence = 0, waits = 0, stopped = false;
   const call = (name: Call['name'], args: Call['arguments'], group: Member[]): Call => {
-    const c = { id: `pt${nonce}${++sequence}`, name, arguments: args };
+    const id = plan.workspaceId && name === 'task' ? `pomp-pipeline-${plan.workspaceId}-${randomUUID()}` : `pt${nonce}${++sequence}`;
+    const c = { id, name, arguments: args };
     pending.set(c.id, { call: c, members: group });
     return c;
   };
@@ -91,7 +92,9 @@ export function createTeamRound(plan: TeamPlan): TeamRound {
   }
   function observeReports(m: Message) {
     const d = m.details;
-    if (m.role === 'custom' && m.customType === 'irc:incoming' && typeof d?.message === 'string' && d.progress !== true) {
+    // A peer can post a finding while its worktree still has active writers. Only a
+    // terminal task result can hand off the shared filesystem to the next stage.
+    if (!plan.workspaceId && m.role === 'custom' && m.customType === 'irc:incoming' && typeof d?.message === 'string' && d.progress !== true) {
       const member = members.find(r => r.id === d.from && !r.failed);
       if (member && d.message.trim()) member.report = d.message;
     }
@@ -146,8 +149,8 @@ export function createTeamRound(plan: TeamPlan): TeamRound {
           targets.set(member, `Team${stem}${nonce.slice(0, 8)}N${members.indexOf(member) + 1}`);
         }
       }
-      const peers = [...targets].map(([m, id]) => `${m.role}: ${id}`).join(', ');
-      const instructions = `${plan.assignment}${handoff}\n\nCurrent stage roster (use only matching IRC Peers): ${peers}.`;
+      const instructions = plan.mode === 'pipeline' ? `${plan.assignment}${handoff}`
+        : `${plan.assignment}\n\nCurrent stage roster (use only matching IRC Peers): ${[...targets].map(([m, id]) => `${m.role}: ${id}`).join(', ')}.`;
       for (const member of group) {
         if (member.id) {
           calls.push(call('write', { path: `agent://${member.id}`, content: `${plan.context}\n\n${instructions}` }, [member]));

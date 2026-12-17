@@ -45,8 +45,8 @@ POMP를 빌드하고 디버깅하고 수정하는 사람을 위한 문서다. �
 | 인터넷 연결 | 첫 빌드에서 고정된 소스와 잠긴 종속성을 가져올 때 필요하다 |
 | Git, Bun 1.4.4+, Rust/Cargo (MSVC x64), Visual Studio C++ 빌드 도구 | 패치한 omp 엔진을 로컬에서 처음 빌드할 때 필요하다 |
 
-첫 빌드는 `build/build-omp.ps1`로 고정된 omp 19.7.0 소스에 `engines/omp/pomp-v19.7.0.patch`를 적용한다.
-빌드된 실행 파일은 `artifacts\engines\omp\19.7.0\`에 캐시하며 `engines/omp/engine.props`의 크기·SHA-256과
+첫 빌드는 `build/build-omp.ps1`로 고정된 omp 19.7.1 소스에 `engines/omp/pomp-v19.7.1.patch`를 적용한다.
+빌드된 실행 파일은 `artifacts\engines\omp\19.7.1\`에 캐시하며 `engines/omp/engine.props`의 크기·SHA-256과
 맞아야 패키지에 넣는다. 공식 릴리스 바이너리는 이 패치가 없으므로 대체할 수 없다. 오프라인에서는 같은
 패치 빌드의 로컬 사본을 `-OmpExe`로 지정한다.
 
@@ -86,7 +86,7 @@ POMP를 빌드하고 디버깅하고 수정하는 사람을 위한 문서다. �
 
 ### omp 엔진과 로그인
 
-POMP 릴리스마다 시험한 omp 버전 하나가 VSIX에 들어 있다. 위치는 `<확장 폴더>\omp\omp.exe`이고, 현재는 19.7.0에 POMP 패치를 적용한 빌드다.
+POMP 릴리스마다 시험한 omp 버전 하나가 VSIX에 들어 있다. 위치는 `<확장 폴더>\omp\omp.exe`이고, 현재는 19.7.1에 POMP 패치를 적용한 빌드다.
 
 - 시작할 때 크기와 SHA-256으로 그 파일이 맞는지 확인한다.
 - omp 업데이트는 POMP 업데이트로만 들어온다.
@@ -219,7 +219,7 @@ VS 2026 UI를 수동 검증할 때는 `/rootSuffix POMP` 프로필을 사용한�
 | `%LOCALAPPDATA%\Pomp\` | 로그, 오버레이, VS 상태 파일, WebView2 데이터 |
 | `%LOCALAPPDATA%\Pomp\logs\pomp-vs.log` | 로그 파일 |
 | `%LOCALAPPDATA%\Pomp\workspace\` | 솔루션이 없을 때의 작업 폴더 |
-| `<작업 영역>\.pomp\local\` | 프로젝트별 데이터. 대화, 실행 기록 등. 지식은 커밋되는 `.pomp\knowledge.json`에 있다. |
+| `<작업 영역>\.pomp\local\` | 프로젝트별 데이터. 대화, 실행 기록, 지식 선택과 순서 등. 공유 지식은 `.pomp\knowledge.v3.json`에 있다. |
 
 ## 현재 구현 범위
 
@@ -408,11 +408,11 @@ POMP 하위 메뉴는 다음 순서로 묶는다.
 
 - 읽기는 자동이다.
 - 파일·프로젝트 변경과 실행은 승인 대화상자를 띄운다.
+- 일반 파일 도구의 지식 저장소 직접 변경은 승인 없이 거부한다. 프로젝트 권한 파일 유무와 관계없이 필수 권한 가드를 불러올 수 없으면 시작하지 않는다.
 
 `.pomp/permissions.json`은 프로젝트를 더 좁게 제한하고 싶을 때만 쓰는 선택 사항이다. 파일이 있으면 다음과 같이 동작한다.
 
 - 그 안에서는 기본 거부로 동작한다. 규칙에 없는 도구는 거부한다.
-- 정책을 집행하는 POMP 확장 guard가 꺼져 있거나 없으면 시작을 거부한다.
 - 프로젝트 hook은 정책 파일이 있는 작업 폴더에서만 실행된다.
 
 정책 파일은 다음 순서로 적용한다.

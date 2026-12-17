@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useT, type MessageKey } from '../i18n';
 import { MODEL_ROLES, type ModelInfo, type ModelRoleKey, type SetupModel } from '../protocol';
-import { ACP_PROVIDER, filterModels, groupModels, localizedProviderName, providerName, type SetupState } from '../setup';
+import { ACP_PROVIDER, groupModelsWithServers, hasUnavailableLocalServers, localizedProviderName, providerName, type SetupState } from '../setup';
 import type { SetupCommands } from '../setupCommands';
 import { Icon } from './Icon';
-import { PickerPopover } from './ModelPickers';
+import { PickerPopover, unavailableServerPickerItem } from './ModelPickers';
 import { plainControls, revealControls } from './RevealControls';
 import { Badge } from './ui';
 
@@ -57,11 +57,12 @@ export function RoleModelPicker({ setup, cmd, sessionModel, standalone, value, i
   const models = setup?.models;
   const providers = setup?.providers;
   const keys = setup?.keys;
+  const localServers = setup?.localServers;
   const roleStates = setup?.modelRoles;
   const chatModel = sessionModel ?? setup?.currentModel;
   const providerLabel = useCallback(
-    (provider: string) => localizedProviderName(providerName(providers, provider), t),
-    [providers, t],
+    (provider: string) => localServers?.find(server => server.id === provider)?.name ?? localizedProviderName(providerName(providers, provider), t),
+    [localServers, providers, t],
   );
 
   const presetId = value === '' ? '' : value?.startsWith('@') ? value.toLowerCase() : 'direct';
@@ -82,7 +83,7 @@ export function RoleModelPicker({ setup, cmd, sessionModel, standalone, value, i
     if (!providersAnswer.pending && (refresh || providersMissing || providersError)) {
       post('providers', requestId => ({ requestId, action: 'listProviders' }));
     }
-    if (!modelsAnswer.pending && (refresh || !models || modelsError)) {
+    if (!modelsAnswer.pending && (refresh || !models || modelsError || (localServers?.length ?? 0) > 0)) {
       const action = refresh ? 'refreshModels' : 'listModels';
       post('models', requestId => ({ requestId, action }), action);
     }
@@ -146,25 +147,29 @@ export function RoleModelPicker({ setup, cmd, sessionModel, standalone, value, i
 
   const catalog = useMemo(() => {
     if (open !== 'direct' || !models) return [];
-    // Sign-in methods are already resolved to account IDs by the host. A saved API key can also
-    // connect a provider with no sign-in entry. Neither an offered key type nor a model implies login.
+    // Sign-in methods are already resolved to account IDs by the host. A saved API key or local
+    // server can also connect a provider with no sign-in entry. Neither an offered key type nor a model implies login.
     const connected = new Set<string>();
     for (const key of keys ?? []) connected.add(key.provider);
+    for (const server of localServers ?? []) connected.add(server.id);
     for (const account of providers ?? []) {
       if (!account.available) connected.delete(account.id);
       else if (account.authenticated) connected.add(account.id);
     }
     return models.filter(model => connected.has(model.provider));
-  }, [open, models, keys, providers]);
+  }, [open, models, keys, localServers, providers]);
 
   const modelItems = useMemo(() => {
-    if (!catalog.length) return [];
-    const matches = query.trim() ? filterModels(catalog, query, providerLabel) : catalog;
-    return groupModels(matches, providerLabel).flatMap(group => group.models.map(model => {
-      const path = `${model.provider}/${model.id}`;
-      return { id: path, label: model.name || model.id, title: path, current: value === path, groupKey: group.provider, group: group.label };
-    }));
-  }, [catalog, query, providerLabel, value]);
+    if (open !== 'direct' || !models) return [];
+    return groupModelsWithServers(catalog, localServers, query, providerLabel, t).flatMap(group =>
+      group.unavailable
+        ? [unavailableServerPickerItem(group, t)]
+        : group.models.map(model => {
+            const path = `${model.provider}/${model.id}`;
+            return { id: path, label: model.name || model.id, title: path, current: value === path, groupKey: group.provider, group: group.label };
+          }),
+    );
+  }, [open, models, catalog, localServers, query, providerLabel, value, t]);
 
   // The dialog scrolls separately from the list. Expose the entire picker, including the
   // last preset, rather than only the initially focused row above the fixed Save bar.
@@ -264,7 +269,7 @@ export function RoleModelPicker({ setup, cmd, sessionModel, standalone, value, i
               <button type="button" className="btn subtle" onClick={() => requestCatalog(false)}>{t('picker.retry')}</button>
             </div>
           ) : !modelItems.length ? (
-            <div className="picker-status" role="status">{t(catalog.length ? 'find.none' : 'agents.modelEmpty')}</div>
+            <div className="picker-status" role="status">{t(catalog.length || hasUnavailableLocalServers(models, localServers) ? 'find.none' : 'agents.modelEmpty')}</div>
           ) : null}
           onEscape={close}
           onChoose={item => {

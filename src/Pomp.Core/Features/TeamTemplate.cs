@@ -11,7 +11,7 @@ using Pomp.Internal;
 namespace Pomp.Features
 {
     /// <summary>
-    /// Team template export/import (docs/architecture.md §8.13): one JSON text carrying a team and its user-defined member roles.
+    /// Team template import (docs/architecture.md §8.13): one JSON text carrying a team and its user-defined member roles.
     /// Preview compares parsed fields (never bytes); import creates new files only and removes its own files when a later write fails.
     /// </summary>
     public sealed class TeamTemplate
@@ -39,82 +39,6 @@ namespace Pomp.Features
         public TeamTemplate(AgentRoster roster)
         {
             _roster = roster ?? throw new ArgumentNullException(nameof(roster));
-        }
-
-        /// <summary>Exports a team and its resolvable user-defined member roles; bundled members stay name-only.</summary>
-        public string Export(string scope, string teamId)
-        {
-            teamId = teamId?.Trim() ?? string.Empty;
-            if (teamId.Length == 0)
-            {
-                throw new InvalidOperationException(PompLanguage.Pick("팀 ID가 비어 있어요.", "Team ID is empty."));
-            }
-            var roles = _roster.ListRoles();
-            var team = FindTeam(scope, teamId, roles);
-            var byName = new Dictionary<string, AgentRole>(StringComparer.OrdinalIgnoreCase);
-            foreach (var r in roles)
-            {
-                if (!string.IsNullOrEmpty(r.Error) || byName.ContainsKey(r.Name)) continue;
-                byName[r.Name] = r;
-            }
-
-            var roleObjs = new JArray();
-            foreach (var member in team.Members)
-            {
-                if (!byName.TryGetValue(member, out var role))
-                {
-                    throw new InvalidOperationException(PompLanguage.Pick($"팀 '{team.Id}'의 구성원 '{member}'을(를) 찾을 수 없어 내보낼 수 없어요.", $"Cannot export team '{team.Id}': member '{member}' was not found."));
-                }
-                if (string.Equals(role.Scope, "bundled", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(role.Scope, "extension", StringComparison.OrdinalIgnoreCase) ||
-                    AgentRoster.IsBundledRoleName(role.Name))
-                {
-                    continue;
-                }
-                if (!string.Equals(role.Scope, "project", StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(role.Scope, "user", StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new InvalidOperationException(PompLanguage.Pick($"팀 '{team.Id}'의 구성원 '{member}'을(를) 템플릿에 담을 수 없어요.", $"Cannot export team '{team.Id}': member '{member}' cannot be represented in a template."));
-                }
-                if (!role.Editable || !string.IsNullOrEmpty(role.Note))
-                {
-                    throw new InvalidOperationException(PompLanguage.Pick($"팀 '{team.Id}'의 구성원 '{member}'은(는) POMP에서 다시 쓸 수 없는 파일이라 내보낼 수 없어요.", $"Cannot export team '{team.Id}': member '{member}' is not rewritable by POMP."));
-                }
-                if (!string.Equals(role.Tools, "all", StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(role.Tools, "readOnly", StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new InvalidOperationException(PompLanguage.Pick($"팀 '{team.Id}'의 구성원 '{member}'은(는) 사용자 지정 도구라 내보낼 수 없어요.", $"Cannot export team '{team.Id}': member '{member}' uses custom tools."));
-                }
-                roleObjs.Add(ExportRole(role));
-            }
-
-            var teamJson = new JObject
-            {
-                ["id"] = team.Id,
-                ["title"] = team.Title,
-                ["goal"] = team.Goal,
-                ["members"] = new JArray(team.Members),
-                ["mode"] = team.Mode,
-                ["instructions"] = team.Instructions,
-                ["membersOnly"] = team.MembersOnly,
-                ["isolation"] = team.Isolation
-            };
-            if (team.MentionOnlyMembers.Count > 0) teamJson["mentionOnlyMembers"] = new JArray(team.MentionOnlyMembers);
-
-            var doc = new JObject
-            {
-                ["format"] = TemplateFormat,
-                ["version"] = TemplateVersion,
-                ["team"] = teamJson,
-                ["roles"] = roleObjs
-            };
-
-            var text = doc.ToString(Formatting.Indented);
-            if (Encoding.UTF8.GetByteCount(text) > MaxTemplateBytes)
-            {
-                throw new InvalidOperationException(PompLanguage.Pick("템플릿이 너무 커요.", "Template is too large."));
-            }
-            return text;
         }
 
         /// <summary>How the template text would land in <paramref name="scope"/>; refuses malformed text and unrepresentable content.</summary>
@@ -184,45 +108,6 @@ namespace Pomp.Features
                 }
                 throw;
             }
-        }
-
-        private AgentTeam FindTeam(string scope, string teamId, IReadOnlyList<AgentRole> roles)
-        {
-            var teams = _roster.ListTeams(roles);
-            var match = teams.FirstOrDefault(t => string.Equals(t.Scope, scope, StringComparison.OrdinalIgnoreCase) && string.Equals(t.Id, teamId, StringComparison.OrdinalIgnoreCase));
-            if (match == null)
-            {
-                throw new InvalidOperationException(PompLanguage.Pick($"팀 '{teamId}'을(를) 찾을 수 없어요.", $"Team '{teamId}' was not found."));
-            }
-            if (!string.IsNullOrEmpty(match.Error))
-            {
-                throw new InvalidOperationException(PompLanguage.Pick($"팀 '{teamId}'에 오류가 있어요: {match.Error}", $"Team '{teamId}' has an error: {match.Error}"));
-            }
-            if (match.Members.Count < 2)
-            {
-                throw new InvalidOperationException(PompLanguage.Pick($"팀 '{teamId}'의 구성원이 너무 적어요.", $"Team '{teamId}' has too few members."));
-            }
-            if (match.Missing.Count > 0)
-            {
-                throw new InvalidOperationException(PompLanguage.Pick($"팀 '{teamId}'의 일부 구성원을 찾을 수 없어요: {string.Join(", ", match.Missing)}", $"Some members of team '{teamId}' are missing: {string.Join(", ", match.Missing)}"));
-            }
-            return match;
-        }
-
-        private static JObject ExportRole(AgentRole role)
-        {
-            var obj = new JObject
-            {
-                ["name"] = role.Name,
-                ["title"] = role.Title,
-                ["job"] = role.Job,
-                ["description"] = role.Description,
-                ["instructions"] = role.Instructions,
-                ["tools"] = role.Tools
-            };
-            if (!string.IsNullOrEmpty(role.Model)) obj["model"] = role.Model;
-            if (!string.IsNullOrEmpty(role.ThinkingLevel)) obj["thinkingLevel"] = role.ThinkingLevel;
-            return obj;
         }
 
         private sealed class ParsedTemplate
@@ -315,7 +200,7 @@ namespace Pomp.Features
             {
                 var roleObj = item as JObject ?? throw new InvalidOperationException(PompLanguage.Pick("템플릿 역할이 올바르지 않아요.", "Template has an invalid role."));
                 CheckKeys(roleObj, "role", RoleKeys);
-                // Custom tool lists are not representable in a template (export refuses them too):
+                // Custom tool lists are not representable in a template:
                 // reject before the shared validator, whose string cast would throw a raw ArgumentException.
                 var toolsToken = roleObj["tools"];
                 var toolsText = (toolsToken?.Type == JTokenType.String ? (string?)toolsToken : null)?.Trim();

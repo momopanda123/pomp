@@ -92,6 +92,7 @@ for (const discovery of [false,true]) test(discovery ? 'shipped rpc-ui executes 
   await local('/fast on',/unavailable for/);assert.equal((await rpc('get_state')).data.fastModeEnabled,false);
   // Text/report actions use the actual dispatcher. Refusal branches are intentional for operations that
   // would open external UI, touch credentials, publish data, or create a worktree.
+  await writeFile(join(cwd,'.omp','commands','reload-proof.md'),'Discovered after startup: $ARGUMENTS\n');
   for(const [line,answer] of [
     ['/model',/Current model: local-proof\/audit/], ['/models',/Current model: local-proof\/audit/], ['/switch',/Current model: local-proof\/audit/],
     ['/security status',/Security is disabled/], ['/advisor configure',/only available in the interactive TUI/],
@@ -111,7 +112,7 @@ for (const discovery of [false,true]) test(discovery ? 'shipped rpc-ui executes 
     ['/memory unknown',/Usage: \/memory/], ['/pin',/Session pinned/], ['/unpin',/Session unpinned/],
     ['/wt invalid..branch',/Invalid branch name/], ['/worktree invalid..branch',/Invalid branch name/],
     ['/marketplace help',/Marketplace commands:/], ['/plugins',/No plugins installed/], ['/plugin',/No plugins installed/],
-    ['/reload-plugins',/Reloaded plugin skills and slash commands\. Extension hooks and tools are unchanged/],
+    ['/reload keep',/^Reloaded[.;] [\s\S]*Extension hooks and tools are unchanged/],
     ['/refresh',/^(?:Applied the held context changes\.|Nothing to apply; the model already has the current context\.)/],
     ['/force absent-fixture-tool',/Tool "absent-fixture-tool" is not currently active/], ['/force: absent-fixture-tool',/Tool "absent-fixture-tool" is not currently active/],
     ['/forget-approvals',/Remembered approvals forgotten/],
@@ -149,6 +150,8 @@ for (const discovery of [false,true]) test(discovery ? 'shipped rpc-ui executes 
   assert.ok(!after.some(row=>row.name==='audit:fixture-prompt'),'native reload must not claim to connect newly configured servers');
   await local('/mcp rm audit --scope user',/Removed server/);assert.doesNotMatch(await local('/mcp list',/seed \| stdio \| enabled/),/^audit \|/m);
   assert.ok(after.some(row=>row.name==='audit-file'&&row.source==='file'));assert.match(await modelInput('/audit-file file-arg'),/Expanded local command: file-arg/);
+  assert.ok(after.some(row=>row.name==='reload-proof'&&row.source==='file'),'reload keep picks up a new file command');
+  assert.match(await modelInput('/reload-proof new-command'),/Discovered after startup: new-command/);
   assert.ok(after.some(row=>row.name==='skill:audit-skill'&&row.source==='skill'));const skill=await modelInput('/skill:audit-skill isolated-skill-argument');assert.match(skill,/Fixture skill instruction from disk/);assert.match(skill,/isolated-skill-argument/);
   assert.ok(after.some(row=>row.name==='seed:fixture-prompt'&&row.source==='mcp_prompt'),'startup MCP prompt in native catalogue');
   assert.match(await modelInput('/seed:fixture-prompt prompted-topic'),/Resolved fixture prompt: prompted-topic/);

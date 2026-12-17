@@ -23,6 +23,24 @@ namespace Pomp.Features
 {
     internal enum ModelListRefresh { SavedServers, Reconcile, Online }
 
+    internal sealed class LocalServerStatusEntry
+    {
+        public LocalServerStatusEntry(string id, string address, string status, int models, string? code)
+        {
+            Id = id;
+            Address = address;
+            Status = status;
+            Models = models;
+            Code = code;
+        }
+
+        public string Id { get; }
+        public string Address { get; }
+        public string Status { get; }
+        public int Models { get; }
+        public string? Code { get; }
+    }
+
     /// <summary>
     /// Host-only engine setup (docs/ui-protocol.md "Engine setup"): provider accounts and RPC sign-in through the auth helper
     /// (<see cref="OmpAuthHelper"/>), the console sign-in fallback, sign-out (<c>omp auth-broker logout</c>), encrypted API keys, the
@@ -86,6 +104,7 @@ namespace Pomp.Features
         private string? _providersError;
         private JArray? _models;
         private string? _modelsError;
+        private Dictionary<string, LocalServerStatusEntry>? _localServerStatuses;
         private bool _reconcileModels;
         private JArray? _thinkingLevels;
         private bool _thinkingRefreshQueued;
@@ -332,17 +351,21 @@ namespace Pomp.Features
             lock (_publishLock)
             {
                 JObject state;
+                Dictionary<string, LocalServerStatusEntry>? localServerStatuses;
+                bool stale;
                 var acp = Acp?.Invoke();
                 var native = NativeRunning;
                 lock (_lock)
                 {
                     if (_disposed) return;
+                    stale = native && _engineCredentialsStale();
+                    localServerStatuses = _localServerStatuses == null ? null : new Dictionary<string, LocalServerStatusEntry>(_localServerStatuses, StringComparer.Ordinal);
                     state = new JObject
                     {
                         ["login"] = _loginState.DeepClone(),
                         ["apiKeyProviders"] = ProviderCredentialStore.ApiKeyProviders(),
                         // The running engine started before the latest credential change (in this tab or another): it needs a restart.
-                        ["restartRecommended"] = native && _engineCredentialsStale(),
+                        ["restartRecommended"] = stale,
                         ["usageLoading"] = _usageLoading,
                     };
                     var providers = (JArray?)_providers?.DeepClone() ?? new JArray();
@@ -377,7 +400,7 @@ namespace Pomp.Features
                     state["modelRoles"] = ModelRolesState();
                 }
                 state["keys"] = _credentials.SavedKeys();
-                state["localServers"] = _credentials.LocalServers();
+                state["localServers"] = LocalServersWithStatus(localServerStatuses, native, stale);
                 var modelShare = ModelShareState();
                 if (modelShare != null) state["modelShare"] = modelShare;
                 if (acp != null)
@@ -398,6 +421,73 @@ namespace Pomp.Features
             }
         }
 
+        public void UpdateLocalServerStatuses(IReadOnlyList<LocalServerStatusEntry> entries, bool publish = true)
+        {
+            var next = new Dictionary<string, LocalServerStatusEntry>(StringComparer.Ordinal);
+            foreach (var entry in entries) next[entry.Id] = entry;
+            bool disposed;
+            lock (_lock)
+            {
+                _localServerStatuses = next;
+                disposed = _disposed;
+            }
+            if (publish && !disposed) Publish();
+        }
+
+        public void MarkLocalServerOffline(string? id, string? code)
+        {
+            if (string.IsNullOrWhiteSpace(id) || !id!.StartsWith("local-", StringComparison.Ordinal)) return;
+            var savedAddress = _credentials.LocalServers().OfType<JObject>()
+                .FirstOrDefault(row => string.Equals((string?)row["id"], id, StringComparison.Ordinal))?["address"]?.Value<string>();
+            bool disposed;
+            lock (_lock)
+            {
+                if (_localServerStatuses == null) _localServerStatuses = new Dictionary<string, LocalServerStatusEntry>(StringComparer.Ordinal);
+                var address = savedAddress ?? (_localServerStatuses.TryGetValue(id, out var existing) ? existing.Address : string.Empty);
+                if (string.IsNullOrEmpty(address)) return;
+                _localServerStatuses[id] = new LocalServerStatusEntry(id, address, "offline", 0, code);
+                disposed = _disposed;
+            }
+            if (!disposed) Publish();
+        }
+
+        internal static JArray AnnotateLocalServers(JArray servers, IReadOnlyDictionary<string, LocalServerStatusEntry>? statuses, bool native, bool stale)
+        {
+            if (!native || statuses == null) return servers;
+            foreach (var server in servers.OfType<JObject>())
+            {
+                var id = (string?)server["id"];
+                var address = TrimTrailingSlashes((string?)server["address"]);
+                if (id != null && statuses.TryGetValue(id, out var entry))
+                {
+                    if (string.Equals(TrimTrailingSlashes(entry.Address), address, StringComparison.OrdinalIgnoreCase))
+                    {
+                        server["status"] = entry.Status;
+                        if (entry.Status == "offline")
+                        {
+                            var detail = PompSession.FormatLocalServerStatusDetail(entry.Code);
+                            if (!string.IsNullOrEmpty(detail)) server["statusDetail"] = detail;
+                        }
+                    }
+                    else if (stale)
+                    {
+                        server["status"] = "restartRequired";
+                    }
+                }
+                else if (stale)
+                {
+                    server["status"] = "restartRequired";
+                }
+            }
+            return servers;
+        }
+
+        private JArray LocalServersWithStatus(IReadOnlyDictionary<string, LocalServerStatusEntry>? statuses, bool native, bool stale) =>
+            AnnotateLocalServers(_credentials.LocalServers(), statuses, native, stale);
+
+        private static string TrimTrailingSlashes(string? address) =>
+            string.IsNullOrWhiteSpace(address) ? string.Empty : address!.Trim().TrimEnd('/');
+
         public void BridgeStateChanged(BridgeState state)
         {
             lock (_lock)
@@ -407,6 +497,7 @@ namespace Pomp.Features
                     // A list belongs to the credentials and the model of one running process.
                     _models = null;
                     _modelsError = null;
+                    _localServerStatuses = null;
                     _reconcileModels = false;
                     _thinkingLevels = null;
                 }

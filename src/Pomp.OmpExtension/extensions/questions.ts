@@ -28,28 +28,31 @@ function policyStamp(file: string): string | undefined {
   return undefined;
 }
 
-type Turn = {
+interface EditTurn {
   ui?: ExtensionContext['ui'];
   stamp?: string;
   pending?: AbortController;
   selected?: { plan: string; batch: object };
   stopped?: boolean;
-};
-// POMP runs one top-level conversation per engine. Native task sessions rebind these
-// factories in that process; a child without its parent's live turn never inherits consent.
-let mainTurn: Turn | undefined;
+}
+
+// The engine reloads extensions for native tasks. A module-local variable would
+// leave those copies without a UI. One engine hosts one top-level conversation.
+const key = Symbol.for('pomp.editSession');
+type EditSession = { turn?: EditTurn };
+const editSession: EditSession = (globalThis as typeof globalThis & { [key]?: EditSession })[key] ??= {};
 
 export default function questions(pi: ExtensionAPI): void {
   const file = process.env.POMP_QUESTIONS_FILE;
   if (process.env.POMP_HOST !== '1' || !file) return;
-  let childTurn: Turn | undefined;
+  let childTurn: EditTurn | undefined;
   let batch = {};
-  const current = (ctx: ExtensionContext) => ctx.agent?.kind !== 'sub' || childTurn === mainTurn ? mainTurn : undefined;
+  const current = (ctx: ExtensionContext) => ctx.agent?.kind !== 'sub' || childTurn === editSession.turn ? editSession.turn : undefined;
   const reset = (ctx?: ExtensionContext) => {
-    mainTurn?.pending?.abort();
-    mainTurn = ctx ? { ui: ctx.hasUI ? ctx.ui : undefined, stamp: policyStamp(file) } : undefined;
+    editSession.turn?.pending?.abort();
+    editSession.turn = ctx ? { ui: ctx.hasUI ? ctx.ui : undefined, stamp: policyStamp(file) } : undefined;
   };
-  const refresh = (turn?: Turn) => {
+  const refresh = (turn?: EditTurn) => {
     const stamp = policyStamp(file);
     if (turn && stamp !== turn.stamp) {
       turn.stamp = stamp;
@@ -59,8 +62,8 @@ export default function questions(pi: ExtensionAPI): void {
     return stamp;
   };
   pi.on('before_agent_start', async (event, ctx) => {
-    if (ctx.agent?.kind === 'sub') childTurn = mainTurn;
-    else if (!mainTurn) reset(ctx);
+    if (ctx.agent?.kind === 'sub') childTurn = editSession.turn;
+    else if (!editSession.turn) reset(ctx);
     const on = refresh(current(ctx));
     // Standalone policy and restricted native agent roles do not run the POMP tool picker.
     if (on && typeof pi.getActiveTools === 'function' && typeof pi.setActiveTools === 'function') {
@@ -108,7 +111,8 @@ export default function questions(pi: ExtensionAPI): void {
       const turn = current(ctx);
       const stamp = refresh(turn);
       if (!stamp) return result(textOnly);
-      if (!turn?.ui || turn.stopped || signal?.aborted) return result(stopped);
+      if (!turn?.ui) return result('There is no active parent request with a UI for this edit plan. Do not change files.');
+      if (turn.stopped || signal?.aborted) return result(stopped);
       if (turn.pending) return result('An edit plan card is already waiting for the user.');
       if (turn.selected) return result(`Use the plan already selected: ${turn.selected.plan}`);
       const decline = pick('변경하지 않기', 'Make no changes');
@@ -153,7 +157,7 @@ export default function questions(pi: ExtensionAPI): void {
       } finally {
         signal?.removeEventListener('abort', abort);
         turn.pending = undefined;
-        if (mainTurn === turn && turn.stamp === stamp && !turn.selected) turn.stopped = true;
+        if (editSession.turn === turn && turn.stamp === stamp && !turn.selected) turn.stopped = true;
       }
       return result(stopped);
     },
