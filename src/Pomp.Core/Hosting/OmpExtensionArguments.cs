@@ -12,7 +12,7 @@ namespace Pomp.Hosting
     /// <remarks>
     /// The package is loaded as a directory: <c>-e &lt;absolute path of omp-extension&gt;</c> (two argv elements). omp reads the
     /// <c>omp.extensions</c> manifest of its <c>package.json</c> and discovers <c>skills/</c> only from a directory root.
-    /// When that optional package is off, only its small question policy is loaded as a single file. Ordering rule
+    /// When the optional package is off, load just the question and file policies as individual modules. Ordering rule
     /// (see <see cref="OmpLaunchArguments"/>): omp's argument parser can glue following non-flag tokens onto a <c>-e</c> value that has
     /// no <c>.ts</c>/<c>.js</c> suffix, so the element after the directory must be a flag (<c>--...</c>) or the directory must be last.
     /// </remarks>
@@ -26,16 +26,35 @@ namespace Pomp.Hosting
         /// </summary>
         /// <param name="extensionRoot">The install folder of the extension (<see cref="Pomp.Hosting.IPompHostEnvironment.ExtensionDirectory"/>);
         /// the <c>omp-extension</c> folder itself is accepted too.</param>
-        public static IReadOnlyList<string> Build(string extensionRoot)
+        public static IReadOnlyList<string> Build(string extensionRoot) =>
+            ChatPolicies(FindPackageDirectory(extensionRoot), loadPackage: true, questions: true);
+
+        // Keep explicit files in the same loader as the package. Trusted mode cannot be
+        // combined with -e and would also override the separate extension-discovery option.
+        internal static IReadOnlyList<string> ChatPolicies(string? package, bool loadPackage, bool questions)
         {
             var arguments = new List<string>();
-            var directory = FindPackageDirectory(extensionRoot);
-            if (directory != null)
+            if (!questions)
+            {
+                arguments.Add("--append-system-prompt");
+                arguments.Add(Features.ChatQuestionPreference.TextOnlyInstruction);
+            }
+            if (package == null) return arguments;
+            if (loadPackage)
             {
                 arguments.Add("-e");
-                arguments.Add(directory);
+                arguments.Add(package);
             }
-
+            else
+            {
+                if (questions)
+                {
+                    arguments.Add("-e");
+                    arguments.Add(Path.Combine(package, "extensions", "questions.ts"));
+                }
+                arguments.Add("-e");
+                arguments.Add(Path.Combine(package, "extensions", "permissions.ts"));
+            }
             return arguments;
         }
 

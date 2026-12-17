@@ -177,9 +177,9 @@ export function RolesCard({ models, modelRoles, catalogReady, connected, inert, 
   </ViewSection>;
 }
 
-export function TeamsCard({ connected, inert, editorOpen, exportOpen, importOpen, onNew, onImport, onMessage, onEdit, onExport, onDelete }: {
-  connected: boolean; inert: boolean; editorOpen: boolean; exportOpen: boolean; importOpen: boolean;
-  onNew: () => void; onImport: () => void; onMessage: (team: Team) => void; onEdit: (team: Team) => void; onExport: (team: Team) => void; onDelete: (team: Team) => void;
+export function TeamsCard({ connected, inert, editorOpen, importOpen, onNew, onImport, onMessage, onEdit, onDelete }: {
+  connected: boolean; inert: boolean; editorOpen: boolean; importOpen: boolean;
+  onNew: () => void; onImport: () => void; onMessage: (team: Team) => void; onEdit: (team: Team) => void; onDelete: (team: Team) => void;
 }) {
   const t = useT();
   const [query, setQuery] = useState('');
@@ -205,12 +205,17 @@ export function TeamsCard({ connected, inert, editorOpen, exportOpen, importOpen
       head={[t('ui.col.name'), t('agents.membersLabel'), '']}>
       {paged.slice.map(({ team, shadowed, runnable, acpProblem }) => {
         const mentionOnly = new Set(team.mentionOnlyMembers ?? []);
-        const flow = team.members.map(name => mentionOnly.has(name) ? `@${titleOf(name)}` : titleOf(name)).join(team.mode === 'pipeline' ? ' → ' : ' · ');
+        const visibleMembers = team.members.slice(0, 3);
+        const extraCount = team.members.length - visibleMembers.length;
+        const memberNames = visibleMembers.map(name => mentionOnly.has(name) ? `@${titleOf(name)}` : titleOf(name));
+        if (extraCount > 0) memberNames.push(t('agents.membersMore', { count: extraCount }));
+        const memberLines = memberNames.join('\n');
+        const summary = team.goal || memberNames.join(', ');
         return <Row key={`${team.scope}:${team.id}`} testId={`team-card-${team.id}`} className={`agents-team-row${team.error ? ' has-error' : ''}${shadowed ? ' is-shadowed' : ''}`}>
           <Cell className="agents-name-cell">
             <span className="agents-name-line"><strong>{revealControls(team.title)}</strong><span className="ui-mono ui-muted agents-id">{revealControls(team.id)}</span></span>
             {team.error ? <span className="ui-sub ui-err" role="alert">{revealControls(team.error)}</span>
-              : (team.goal || flow) && <span className="ui-sub" title={plainControls(team.goal ? `${team.goal}\n${flow}` : flow)}>{revealControls(team.goal || flow)}</span>}
+              : summary && <span className="ui-sub" title={plainControls(team.goal ? `${team.goal}\n${memberLines}` : memberLines)}>{revealControls(summary)}</span>}
             <span className="agents-badges">
               <Badge tone="info" testId={`team-mode-${team.id}`}>{t(`agents.mode.${team.mode}`)}</Badge>
               <Badge tone={team.scope === 'project' ? 'accent' : 'neutral'}>{team.scope === 'user' ? t('ui.scope.user') : t('ui.scope.project')}</Badge>
@@ -220,13 +225,13 @@ export function TeamsCard({ connected, inert, editorOpen, exportOpen, importOpen
               {team.error && <Badge tone="error" icon="error">{t('agents.fileError')}</Badge>}
             </span>
           </Cell>
-          <Cell><span className="agents-avatar-stack" title={plainControls(flow)}>
-            {team.members.map(name => { const member = roleOf(name); return <Avatar key={name} name={name} label={roleTitle(member, t, name)} size={20} missing={team.missing?.includes(name)} look={member?.avatar} scope={member?.scope} />; })}
-          </span></Cell>
+          <Cell>{visibleMembers.length > 0 && <span className="team-member-avatars" title={plainControls(memberLines)}>
+            {visibleMembers.map(name => { const member = roleOf(name); return <Avatar key={name} name={name} label={roleTitle(member, t, name)} size={20} missing={team.missing?.includes(name)} look={member?.avatar} scope={member?.scope} />; })}
+            {extraCount > 0 && <span className="team-member-overflow">+{extraCount}</span>}
+          </span>}</Cell>
           <Actions>
             <IconButton icon="message" label={acpProblem ? t(acpProblem) : t('agents.message')} testId={`team-message-${team.id}`} disabled={blocked || !runnable} onClick={() => { if (runnable) onMessage(team); }} />
             <IconButton icon="edit" label={t('agents.edit')} testId={`team-edit-${team.id}`} disabled={blocked || editorOpen} onClick={() => onEdit(team)} />
-            <IconButton icon="upload" label={t('agents.exportTeam')} testId={`team-export-${team.id}`} disabled={blocked || exportOpen} onClick={() => onExport(team)} />
             <IconButton icon="trash" tone="danger" label={t('agents.delete')} testId={`team-delete-${team.id}`} disabled={blocked} onClick={() => onDelete(team)} />
           </Actions>
         </Row>;

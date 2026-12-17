@@ -26,6 +26,7 @@ namespace Pomp.Features
             internal readonly List<string> DisabledExtensions = new List<string>();
             internal readonly List<string> DisabledProviders = new List<string>();
             internal readonly List<string> CustomDirectories = new List<string>();
+            internal bool HasRetryMaxRetries;
         }
 
         internal static LayerValues Read(string path, IPompLogger? logger, bool requireComplete = false)
@@ -39,6 +40,7 @@ namespace Pomp.Features
                 if (doc.TryGetValue("disabledExtensions", out var disabled)) ReadStrings(disabled, values.DisabledExtensions);
                 if (doc.TryGetValue("disabledProviders", out var providers)) ReadStrings(providers, values.DisabledProviders);
                 if (doc.TryGetValue("skills", out var skills) && skills is Dictionary<string, object?> settings && settings.TryGetValue("customDirectories", out var dirs)) ReadStrings(dirs, values.CustomDirectories);
+                if (doc.TryGetValue("retry", out var retry) && retry is Dictionary<string, object?> retrySettings && retrySettings.ContainsKey("maxRetries")) values.HasRetryMaxRetries = true;
                 return values;
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException || ex is YamlException || ex is DecoderFallbackException)

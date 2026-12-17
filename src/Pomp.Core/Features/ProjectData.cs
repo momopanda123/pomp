@@ -6,7 +6,7 @@ namespace Pomp.Features
 {
     /// <summary>
     /// Where a workspace keeps what POMP knows about it: everything lives in <c>&lt;root&gt;/.pomp/</c>, so deleting that one folder resets
-    /// POMP for the project. The shared project files (rules, skills, hooks, teams, agents, permissions.json, knowledge.json) sit directly in
+    /// POMP for the project. The shared project files (rules, skills, hooks, teams, agents, permissions.json, knowledge.v3.json) sit directly in
     /// it; POMP's own data (conversations, command logs, ...) in <c>.pomp/local/</c>, which its own <c>.gitignore</c>
     /// keeps out of commits. Data an earlier POMP kept for the workspace under <c>%LOCALAPPDATA%\Pomp</c> is moved (not copied) on first
     /// use, so it does not come back after the folder is deleted. Workspace trust and remembered tool approvals stay outside the project:

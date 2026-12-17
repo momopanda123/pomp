@@ -38,8 +38,8 @@ export function featuresText(tools: ReadonlySet<string> | undefined): string {
 			? "- `manage_mcp`: inspect, add, edit, enable, disable, delete or test a named MCP server and apply saved changes. Get the row and current hash first. Never ask the user to paste tokens or passwords in chat; use environment references or let the user enter secrets privately in Tools > MCP. Saving is not connecting. Report a queued test or restart as pending, not successful."
 			: "- This role cannot manage MCP servers directly. Use Tools > MCP.",
 		"",
-		"POMP knowledge (Tools > Knowledge): selected or default knowledge arrives as reference material in `<pomp_knowledge>`. Never edit `.pomp/knowledge.json` directly (workspace or user home)." +
-			(has("manage_knowledge") ? " When the user asks to save or change knowledge, use `manage_knowledge` on the named item. Get its current sources before editing; if it changed, read it again rather than overwriting newer work. Do not change other knowledge." : "") +
+		"POMP knowledge (Tools > Knowledge): selected knowledge arrives as reference material in `<pomp_knowledge>`. Never create, edit, move or delete any current or previous knowledge file directly, including `.pomp/knowledge.json`, versioned files, local selections and order, in the workspace or user home. Never bypass this with a shell or migrate old files yourself." +
+			(has("manage_knowledge") ? " For user-requested changes use `manage_knowledge` with its approval flow. Get the intended item's current sources before editing; if it changed, read it again. If names conflict, ask the user to choose the scope in Tools > Knowledge." : " For changes, direct the user to Tools > Knowledge.") +
 			(has("propose_knowledge") ? " For a suggestion the user did not ask you to save, use `propose_knowledge`; the user decides whether to accept it." : ""),
 	].join("\n");
 }

@@ -65,6 +65,8 @@ namespace Pomp.Hosting
             }
         }
 
+        internal bool IsConversationChangeBusy => NeedsOwnEngine;
+
         internal async Task<bool> TryChangeIdleConversationAsync(string? requestId, JObject? history = null, string? historyId = null)
         {
             if (NeedsOwnEngine) return false;

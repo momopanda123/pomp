@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { newId } from '../format';
 import { useT, type MessageKey } from '../i18n';
+import { sameRoot } from '../knowledge';
 import { onMessage, send, type UiToHost, type WorkspaceTrustState } from '../protocol';
 import { Icon } from './Icon';
 import { revealControls } from './RevealControls';
@@ -8,13 +9,12 @@ import { revealControls } from './RevealControls';
 const KINDS = ['settings', 'mcp', 'tools', 'lsp', 'plugins', 'extensions', 'include', 'advisors'];
 
 /**
- * In place of the connection banner when omp did not start because the workspace has engine configuration the user has not trusted
- * (bridge reason `workspaceTrustRequired`, docs/ui-protocol.md "작업 영역 신뢰"): what omp would run, each file openable in VS, and
- * trust (exactly the listed set: its fingerprint) or don't start. Nothing here starts omp but "trust".
+ * Show the workspace configuration requiring trust, either at launch or after the configuration changed.
+ * Approval is for exactly the listed set (its fingerprint).
  */
-export function WorkspaceTrustCard() {
+export function WorkspaceTrustCard({ initial }: { initial?: WorkspaceTrustState }) {
   const t = useT();
-  const [state, setState] = useState<WorkspaceTrustState>();
+  const [state, setState] = useState<WorkspaceTrustState | undefined>(initial);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const [declined, setDeclined] = useState(false);
@@ -32,14 +32,15 @@ export function WorkspaceTrustCard() {
 
   useEffect(() => onMessage(message => {
     if (message.type !== 'workspace/trustState') return;
+    if (initial && !sameRoot(message.payload.root, initial.root)) return;
     if (message.payload.requestId && message.payload.requestId !== request.current) return;
     setState(message.payload);
     if (message.payload.requestId) {
       request.current = undefined; setPending(false); setError(message.payload.error ?? '');
     }
-  }), []);
+  }), [initial]);
   // The launch may have posted its state before this card mounted: ask once.
-  useEffect(() => { command('refresh'); }, []);
+  useEffect(() => { if (!initial) command('refresh'); }, []);
   useEffect(() => {
     if (!pending) return;
     const timer = window.setTimeout(() => { request.current = undefined; setPending(false); setError(t('error.hostUnavailable')); }, 15000);

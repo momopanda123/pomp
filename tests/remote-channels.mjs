@@ -134,7 +134,7 @@ try {
   await page.click(id('tab-remote'));
   await page.waitForSelector(id('remote-m-empty'));
   assert.equal(await page.$(id('remote-connectors')), null);
-  assert.equal(await text(`${id('remote-m-empty')} .hint`), '연결한 메신저가 없어요.');
+  assert.equal(await page.$(`${id('remote-m-empty')} .hint`), null);
   assert.equal(await page.$(id('remote-activity')), null, 'empty activity section is hidden when there is no activity');
   for (const absent of ['remote-activity-filter', 'remote-activity-clear', 'remote-activity-list']) assert.equal(await page.$(id(absent)), null, `${absent} hidden without activity`);
   await page.click(id('remote-m-empty-add'));

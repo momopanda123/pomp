@@ -1,10 +1,15 @@
 // Windows: dotnet run --project tests/AgentRoles. Real files under a disposable workspace and user profile.
 using System;
+using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using Pomp.Features;
 using Pomp.Hosting;
+using Pomp.Ui;
 
 internal static class Program
 {
@@ -146,7 +151,7 @@ internal static class Program
         Check(new PompModePolicy(maxMinutes: 999999).MaxMinutes == 43200, "Values above 30*24h must clamp to 43200.");
         Check(new PompModePolicy(maxMinutes: 0).MaxMinutes == 1, "Values below 1 must clamp to 1.");
 
-        // 2. Team per-agent @mention-only persistence, template export/import, and runtime resolution.
+        // 2. Team per-agent @mention-only persistence, template import, and runtime resolution.
         var ws = Path.Combine(root, "team-mention-ws");
         var usr = Path.Combine(root, "team-mention-user");
         var teamsDir = Path.Combine(root, "team-mention-teams");
@@ -178,12 +183,7 @@ internal static class Program
         badMember["mentionOnlyMembers"] = new JArray("ghost");
         Refuses(() => roster.SaveTeam("project", badMember, null), "Accepted non-member in mentionOnlyMembers.");
 
-        // Template export & preview comparison preserves mentionOnlyMembers.
-        var templates = new TeamTemplate(roster);
-        var exported = templates.Export("project", "review-squad");
-        Check(exported.Contains("mentionOnlyMembers") && exported.Contains("beta"), "Exported template dropped mentionOnlyMembers.");
-        var samePreview = templates.Preview(exported, "project");
-        Check((string?)samePreview["team"]?["status"] == "same", "Identical team with mentionOnlyMembers did not match as same.");
+        CheckTeamTemplateCommands(ws, usr, teamsDir, teamJson, roster);
 
         // Mention resolution edge cases.
         var roles = roster.ListRoles();
@@ -214,6 +214,68 @@ internal static class Program
         Check(tabStore.Read(tabWs).Conversations.Where(c => c.Open).Select(c => c.SessionId).SequenceEqual(new[] { "s1", "s2", "s3" }), "Order after moving s1 before s2 mismatched.");
         Check(!tabStore.Reorder(tabWs, "s1", "s2", after: false), "No-op reorder should return false.");
         Console.WriteLine("PASS: persistent 30*24h policy bounds, team @mention-only routing, and conversation tab reorder persistence.");
+    }
+
+    private static void CheckTeamTemplateCommands(string root, string home, string teams, JObject team, AgentRoster roster)
+    {
+        var profile = new OfflineKnowledgeHost(root, Path.Combine(root, ".pomp", "local", "test-host"));
+        using var channel = new TeamReplyChannel();
+        using var host = profile.Session(new PompSessionOptions { UserHome = home, UserTeamsDirectory = teams });
+        profile.Open(host, "team-templates");
+        host.AttachUi(channel);
+
+        foreach (var action in new[] { "exportTeam", "openTeamExport" })
+        {
+            var reply = channel.Command(action, new JObject { ["name"] = team["id"] });
+            Check((bool?)reply["ok"] == false && ((string?)reply["error"])?.Contains(action) == true && reply["template"] == null,
+                "A removed team export command was still accepted: " + action);
+        }
+        Check(!Directory.Exists(Path.Combine(profile.DataDirectory, "exports")), "The host still wrote team export files.");
+
+        // Input in the previously supported wire format; no exporter is needed for import or comparison.
+        var template = new JObject
+        {
+            ["format"] = "pomp-team-template",
+            ["version"] = 1,
+            ["team"] = team.DeepClone(),
+            ["roles"] = new JArray(Role("alpha", "알파"), Role("beta", "BetaReviewer")),
+        };
+        var same = channel.Command("previewTeamImport", new JObject { ["text"] = template.ToString() });
+        Check((bool?)same["ok"] == true && (string?)same["preview"]?["team"]?["status"] == "same",
+            "An existing template no longer matches its original team: " + same);
+        template["team"]!["id"] = "imported-squad";
+        var text = template.ToString();
+        var preview = channel.Command("previewTeamImport", new JObject { ["text"] = text });
+        Check((bool?)preview["ok"] == true && (string?)preview["preview"]?["team"]?["status"] == "new",
+            "A new team template could not be previewed: " + preview);
+        var imported = channel.Command("importTeam", new JObject { ["text"] = text, ["previewHash"] = preview["preview"]!["hash"] });
+        Check((bool?)imported["ok"] == true && roster.ListTeams().Single(t => t.Id == "imported-squad").MentionOnlyMembers.SequenceEqual(new[] { "beta" }),
+            "The import lost team members or failed: " + imported);
+        Console.WriteLine("PASS: removed team export commands are refused without a file write; existing team templates can still be imported.");
+    }
+
+    private sealed class TeamReplyChannel : IUiChannel, IDisposable
+    {
+        private readonly BlockingCollection<JObject> replies = new BlockingCollection<JObject>();
+        public bool IsReady => true;
+        public event EventHandler<UiMessage>? MessageReceived;
+        public Task PostAsync(UiMessage message, CancellationToken cancellationToken = default)
+        {
+            if (message.Type == UiMessageTypes.AgentsReply && message.Payload is JObject reply) replies.Add(reply, cancellationToken);
+            return Task.CompletedTask;
+        }
+        internal JObject Command(string action, JObject payload)
+        {
+            var id = Guid.NewGuid().ToString("N");
+            payload["action"] = action;
+            payload["requestId"] = id;
+            payload["scope"] = "project";
+            MessageReceived?.Invoke(this, new UiMessage(UiMessageTypes.AgentsCommand, payload));
+            if (!replies.TryTake(out var reply, TimeSpan.FromSeconds(5)) || (string?)reply["requestId"] != id)
+                throw new InvalidOperationException("No correlated team reply: " + action);
+            return reply;
+        }
+        public void Dispose() => replies.Dispose();
     }
 
     private static void Main()
@@ -270,7 +332,14 @@ internal static class Program
             Console.WriteLine("PASS: unique roster; scoped and built-in overrides, restoration, malformed files, duplicate and stale edits.");
             SavedWorkflows(root);
             PersistentPolicyAndTeamMentions(root);
+            DisconnectAndOverlayChecks(root);
+            KnowledgeAutoSelectionChecks(root);
+            KnowledgeMigrationChecks.Run(root);
+            KnowledgeGuardChecks.Run(root);
+            KnowledgeBatchChecks.Run(root);
             AcpPermissions.Verify(root);
+            IsolationPatchChecks.Run(root);
+            NativePipelineIntegration.Run(root);
         }
         catch (Exception ex)
         {
@@ -279,5 +348,285 @@ internal static class Program
             Environment.ExitCode = 1;
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static void DisconnectAndOverlayChecks(string root)
+    {
+        var core = typeof(AgentRoster).Assembly;
+        var layers = core.GetType("Pomp.Features.OmpConfigLayers", throwOnError: true)!;
+        var readLayer = layers.GetMethod("Read", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var hasRetryField = layers.GetNestedType("LayerValues", System.Reflection.BindingFlags.NonPublic)!.GetField("HasRetryMaxRetries", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        var defaultCfg = Path.Combine(root, "cfg-default.yml");
+        File.WriteAllText(defaultCfg, "tools:\n  commands: false\n");
+        var defaultValues = readLayer.Invoke(null, new object?[] { defaultCfg, null, true })!;
+        Check(!(bool)hasRetryField.GetValue(defaultValues)!, "Default config without retry.maxRetries must report HasRetryMaxRetries=false.");
+
+        var customCfg = Path.Combine(root, "cfg-custom.yml");
+        File.WriteAllText(customCfg, "retry:\n  maxRetries: 7\n");
+        var customValues = readLayer.Invoke(null, new object?[] { customCfg, null, true })!;
+        Check((bool)hasRetryField.GetValue(customValues)!, "Config with retry.maxRetries must report HasRetryMaxRetries=true.");
+
+        var writer = core.GetType("Pomp.Hosting.OmpOverlayWriter", throwOnError: true)!;
+        var build = writer.GetMethod("Build", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public)!;
+        string BuildOverlay(string? worktreeBase, bool nativeWorker, int? defaultMaxRetries) =>
+            (string)build.Invoke(null, new object?[] { Array.Empty<string>(), null, null, null, worktreeBase, null, null, false, false, null, null, nativeWorker, defaultMaxRetries })!;
+
+        string? ScalarValue(object? node) => node?.GetType().GetProperty("Value")?.GetValue(node)?.ToString();
+
+        var normalYaml = BuildOverlay(@"C:\wt", nativeWorker: false, defaultMaxRetries: 3);
+        var normalDoc = (Dictionary<string, object?>)core.GetType("Pomp.Features.ResourceYaml", throwOnError: true)!
+            .GetMethod("Mapping", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!
+            .Invoke(null, new object[] { normalYaml })!;
+        Check(normalDoc.TryGetValue("task", out var taskObj) && taskObj is Dictionary<string, object?> taskMap && taskMap.ContainsKey("isolation"),
+            "Overlay must keep task.isolation under task: even when retry.maxRetries is emitted.");
+        Check(normalDoc.TryGetValue("retry", out var retryObj) && retryObj is Dictionary<string, object?> retryMap && ScalarValue(retryMap["maxRetries"]) == "3",
+            "Overlay must emit retry.maxRetries: 3 when defaultMaxRetries is set.");
+
+        var workerYaml = BuildOverlay(null, nativeWorker: true, defaultMaxRetries: 3);
+        var workerDoc = (Dictionary<string, object?>)core.GetType("Pomp.Features.ResourceYaml", throwOnError: true)!
+            .GetMethod("Mapping", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!
+            .Invoke(null, new object[] { workerYaml })!;
+        Check(workerDoc.TryGetValue("retry", out var wRetry) && wRetry is Dictionary<string, object?> wRetryMap && wRetryMap.ContainsKey("modelFallback") && ScalarValue(wRetryMap["maxRetries"]) == "3",
+            "Native worker overlay must merge modelFallback and maxRetries under a single retry: mapping.");
+
+        var userOwnedYaml = BuildOverlay(null, nativeWorker: false, defaultMaxRetries: null);
+        Check(!userOwnedYaml.Contains("maxRetries"), "Overlay must omit retry.maxRetries when the user configured it.");
+
+        var sessionType = core.GetType("Pomp.Hosting.PompSession", throwOnError: true)!;
+        var formatUnreachable = sessionType.GetMethod("FormatUnreachableServerMessage", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var cleanErr = sessionType.GetMethod("CleanProviderErrorMessage", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+
+        var refused = (string)formatUnreachable.Invoke(null, new object?[] { "LocalGPU", "http://100.84.116.92:8080/v1", "100.84.116.92", 8080, "ECONNREFUSED", "connect ECONNREFUSED" })!;
+        Check(refused.Contains("LocalGPU (100.84.116.92:8080)"), "Unreachable message must identify server name and endpoint: " + refused);
+        var timedOut = (string)formatUnreachable.Invoke(null, new object?[] { "LocalGPU", "http://100.84.116.92:8080/v1", "100.84.116.92", 8080, "TIMEOUT", "" })!;
+        Check(timedOut.Contains("LocalGPU (100.84.116.92:8080)"), "Timeout message must identify server name and endpoint: " + timedOut);
+
+        var cleaned = (string?)cleanErr.Invoke(null, new object?[] { "ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()" });
+        Check(cleaned == "ECONNRESET: The socket connection was closed unexpectedly.", "Expected Bun fetch hint to be stripped, got: " + cleaned);
+
+        var parseStatuses = sessionType.GetMethod("ParseLocalServerStatuses", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var formatDetail = sessionType.GetMethod("FormatLocalServerStatusDetail", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var providerSetupType = core.GetType("Pomp.Features.ProviderSetup", throwOnError: true)!;
+        var entryType = core.GetType("Pomp.Features.LocalServerStatusEntry", throwOnError: true)!;
+        var annotate = providerSetupType.GetMethod("AnnotateLocalServers", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+
+        var parsedObj = (System.Collections.IEnumerable)parseStatuses.Invoke(null, new object?[] {
+            new JArray(
+                new JObject { ["id"] = "local-tailscale", ["address"] = "http://100.84.116.92:8080/v1", ["status"] = "online", ["models"] = 1 },
+                new JObject { ["id"] = "local-lan", ["address"] = "http://192.168.0.47:8080/v1", ["status"] = "offline", ["models"] = 0, ["code"] = "TIMEOUT" },
+                new JObject { ["id"] = "local-lan", ["address"] = "http://192.168.0.47:8080/v1", ["status"] = "online", ["models"] = 2 }, // duplicate id ignored
+                new JObject { ["id"] = "not-local", ["address"] = "http://127.0.0.1:8080", ["status"] = "offline" },
+                new JObject { ["id"] = "local-bad", ["address"] = "http://127.0.0.1:8080", ["status"] = "weird" }
+            )
+        })!;
+        var statusDict = (System.Collections.IDictionary)Activator.CreateInstance(typeof(Dictionary<,>).MakeGenericType(typeof(string), entryType), StringComparer.Ordinal)!;
+        foreach (var item in parsedObj) statusDict[(string)entryType.GetProperty("Id")!.GetValue(item)!] = item;
+        Check(statusDict.Count == 2, "Expected 2 valid deduplicated local server statuses, got " + statusDict.Count);
+        Check((string)entryType.GetProperty("Status")!.GetValue(statusDict["local-tailscale"]!)! == "online", "Tailscale must parse as online.");
+        Check((string)entryType.GetProperty("Status")!.GetValue(statusDict["local-lan"]!)! == "offline", "LAN server must parse as offline.");
+        Check((string?)entryType.GetProperty("Code")!.GetValue(statusDict["local-lan"]!) == "TIMEOUT", "LAN server must preserve TIMEOUT code.");
+
+        var timeoutDetail = (string)formatDetail.Invoke(null, new object?[] { "TIMEOUT" })!;
+        Check(!string.IsNullOrWhiteSpace(timeoutDetail), "TIMEOUT status detail must not be empty.");
+        var authDetail = (string)formatDetail.Invoke(null, new object?[] { "HTTP_401" })!;
+        Check(authDetail.Contains("401"), "HTTP_401 detail must include status code: " + authDetail);
+        var serverErrDetail = (string)formatDetail.Invoke(null, new object?[] { "HTTP_502" })!;
+        Check(serverErrDetail.Contains("502"), "HTTP_502 detail must include status code: " + serverErrDetail);
+
+        var savedServers = new JArray(
+            new JObject { ["id"] = "local-tailscale", ["name"] = "Tailscale", ["address"] = "http://100.84.116.92:8080/v1/" },
+            new JObject { ["id"] = "local-lan", ["name"] = "로컬망", ["address"] = "http://192.168.0.47:8080/v1" },
+            new JObject { ["id"] = "local-added", ["name"] = "새 서버", ["address"] = "http://192.168.0.99:8080/v1" }
+        );
+        var annotated = (JArray)annotate.Invoke(null, new object?[] { savedServers.DeepClone(), statusDict, true, true })!;
+        Check((string?)annotated[0]["status"] == "online" && annotated[0]["statusDetail"] == null, "Matching online server (ignoring trailing slash) must be annotated online.");
+        Check((string?)annotated[1]["status"] == "offline" && (string?)annotated[1]["statusDetail"] == timeoutDetail, "Offline server must carry localized statusDetail.");
+        Check((string?)annotated[2]["status"] == "restartRequired", "Newly saved server while engine is stale must be marked restartRequired.");
+
+        var notNative = (JArray)annotate.Invoke(null, new object?[] { savedServers.DeepClone(), statusDict, false, false })!;
+        Check(notNative.OfType<JObject>().All(row => row["status"] == null), "Non-native snapshot must not attach native server status.");
+
+        Console.WriteLine("PASS: overlay retry cap, YAML structure, disconnect error formatting, and local server status annotation.");
+    }
+
+    private static void KnowledgeAutoSelectionChecks(string root)
+    {
+        var dataDir = Path.Combine(root, "knowledge-data");
+        var wsRoot = Path.Combine(root, "knowledge-ws");
+        var userHome = Path.Combine(root, "knowledge-home");
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(wsRoot);
+        Directory.CreateDirectory(userHome);
+
+        // 1. Legacy compatibility: default:true -> pinned, absent default/mode -> manual.
+        var pompDir = Path.Combine(wsRoot, ".pomp");
+        Directory.CreateDirectory(pompDir);
+        var legacyPinnedId = "11111111111111111111111111111111";
+        var legacyManualId = "22222222222222222222222222222222";
+        var now = DateTimeOffset.UtcNow.ToString("O");
+        var legacyJson = new JObject
+        {
+            ["version"] = 1,
+            ["knowledge"] = new JArray(
+                new JObject
+                {
+                    ["id"] = legacyPinnedId, ["name"] = "LegacyPinned", ["color"] = "#E5484D", ["scope"] = "project", ["use"] = "original", ["default"] = true,
+                    ["pieces"] = new JArray(new JObject { ["id"] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ["text"] = "Always apply rules.", ["source"] = "user", ["status"] = "saved", ["createdAt"] = now }),
+                    ["roles"] = new JArray(), ["teams"] = new JArray(), ["createdAt"] = now, ["updatedAt"] = now, ["revision"] = 1,
+                },
+                new JObject
+                {
+                    ["id"] = legacyManualId, ["name"] = "LegacyManual", ["color"] = "#0090FF", ["scope"] = "project", ["use"] = "original",
+                    ["pieces"] = new JArray(new JObject { ["id"] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ["text"] = "Manual reference.", ["source"] = "user", ["status"] = "saved", ["createdAt"] = now }),
+                    ["roles"] = new JArray(), ["teams"] = new JArray(), ["createdAt"] = now, ["updatedAt"] = now, ["revision"] = 1,
+                }
+            ),
+        };
+        var legacyPath = Path.Combine(pompDir, "knowledge.json");
+        File.WriteAllText(legacyPath, legacyJson.ToString(Newtonsoft.Json.Formatting.Indented));
+        var before = File.ReadAllBytes(legacyPath);
+        var store = new KnowledgeStore(dataDir, wsRoot, userHome);
+        Check(store.List().Count == 0, "No legacy knowledge before consent.");
+        var migration = new KnowledgeMigrationService(dataDir, wsRoot, userHome);
+        var profile = new OfflineKnowledgeHost(wsRoot, dataDir);
+        var options = new PompSessionOptions { UserHome = userHome, UserTeamsDirectory = Path.Combine(userHome, "teams") };
+        using var host = profile.Session(options);
+        var plan = migration.Inspect().Id!;
+        profile.Command(host, "migrate", plan, fields: new JObject { ["provider"] = "offline", ["modelId"] = "no-catalog" });
+        Check(migration.Inspect().Id == plan && store.List().Count == 0, "A rejected model must not consume the migration.");
+        profile.Command(host, "migrate", plan);
+        Check(migration.Inspect().Id == plan && store.List().Count == 0, "Migration without a model must be rejected.");
+        migration.Migrate(plan);
+        Check(before.SequenceEqual(File.ReadAllBytes(legacyPath)), "The original knowledge must not be rewritten.");
+        var initial = store.List();
+        var lp = initial.Single(k => k.Id == legacyPinnedId);
+        var lm = initial.Single(k => k.Id == legacyManualId);
+        Check(lp.Mode == KnowledgeStore.ModePinned && lp.Default && lp.AutoRetention == KnowledgeStore.AutoRetentionSession, "Legacy default:true must read as pinned/session.");
+        Check(lm.Mode == KnowledgeStore.ModeManual && !lm.Default && lm.AutoRetention == KnowledgeStore.AutoRetentionSession, "Legacy non-default must read as manual/session.");
+
+        // 2. New items default to auto + session; explicit turn retention and modes round-trip.
+        var autoSessionId = store.Create("AuthFlow", null, "project", new KnowledgeStore.PieceInput { Text = "JWT token refresh rules." });
+        var autoTurnId = store.Create("DbMigrations", null, "project", new KnowledgeStore.PieceInput { Text = "Always create reversible SQL scripts." }, mode: KnowledgeStore.ModeAuto, autoRetention: KnowledgeStore.AutoRetentionTurn);
+        var pinnedId = store.Create("CoreStyle", null, "project", new KnowledgeStore.PieceInput { Text = "Use UTF-8 and LF." }, mode: KnowledgeStore.ModePinned);
+        var manualId = store.Create("ReleaseNotes", null, "project", new KnowledgeStore.PieceInput { Text = "Release checklist." }, mode: KnowledgeStore.ModeManual);
+
+        var listed = store.List();
+        Check(listed.Single(k => k.Id == autoSessionId) is { Mode: KnowledgeStore.ModeAuto, AutoRetention: KnowledgeStore.AutoRetentionSession, Default: false }, "Default create must be auto + session.");
+        Check(listed.Single(k => k.Id == autoTurnId) is { Mode: KnowledgeStore.ModeAuto, AutoRetention: KnowledgeStore.AutoRetentionTurn, Default: false }, "Explicit auto + turn must persist.");
+        Check(listed.Single(k => k.Id == pinnedId) is { Mode: KnowledgeStore.ModePinned, Default: true }, "Explicit pinned must set Default=true.");
+        Check(listed.Single(k => k.Id == manualId) is { Mode: KnowledgeStore.ModeManual, Default: false }, "Explicit manual must set Default=false.");
+
+        // SetMode and SetDefault compatibility.
+        var mItem = listed.Single(k => k.Id == manualId);
+        store.SetMode(manualId, mItem.Revision, KnowledgeStore.ModeAuto);
+        var mAfterAuto = store.List().Single(k => k.Id == manualId);
+        Check(mAfterAuto.Mode == KnowledgeStore.ModeAuto && !mAfterAuto.Default && mAfterAuto.Revision == mItem.Revision + 1, "SetMode(auto) must update mode and bump revision.");
+        store.SetDefault(manualId, mAfterAuto.Revision, true);
+        var mAfterPinned = store.List().Single(k => k.Id == manualId);
+        Check(mAfterPinned.Mode == KnowledgeStore.ModePinned && mAfterPinned.Default, "SetDefault(true) must map to pinned.");
+        store.SetDefault(manualId, mAfterPinned.Revision, false);
+        var mBackManual = store.List().Single(k => k.Id == manualId);
+        Check(mBackManual.Mode == KnowledgeStore.ModeManual && !mBackManual.Default, "SetDefault(false) must map to manual.");
+
+        // Update mode + autoRetention + validation.
+        var asItem = store.List().Single(k => k.Id == autoSessionId);
+        store.Update(autoSessionId, asItem.Revision, asItem.Name, asItem.Color, asItem.Scope, asItem.Use, mode: KnowledgeStore.ModeAuto, autoRetention: KnowledgeStore.AutoRetentionTurn);
+        var asTurn = store.List().Single(k => k.Id == autoSessionId);
+        Check(asTurn.AutoRetention == KnowledgeStore.AutoRetentionTurn, "Update must change autoRetention to turn.");
+        store.Update(autoSessionId, asTurn.Revision, asTurn.Name, asTurn.Color, asTurn.Scope, asTurn.Use, mode: KnowledgeStore.ModeAuto, autoRetention: KnowledgeStore.AutoRetentionSession);
+        var asRestored = store.List().Single(k => k.Id == autoSessionId);
+        Check(asRestored.AutoRetention == KnowledgeStore.AutoRetentionSession, "Update must restore autoRetention to session.");
+        Invalid(() => store.SetMode(autoSessionId, asRestored.Revision, "bogus"), "Invalid mode must be rejected.");
+        Invalid(() => store.Update(autoSessionId, asRestored.Revision, asRestored.Name, asRestored.Color, asRestored.Scope, asRestored.Use, autoRetention: "forever"), "Invalid autoRetention must be rejected.");
+
+        // 3. KnowledgeSelection persists AutoSticky (autoIds) cleanly.
+        var selections = new KnowledgeSelection(dataDir, wsRoot);
+        var choice = new KnowledgeSelection.Choice(new[] { manualId }, new[] { legacyPinnedId }, new[] { autoSessionId });
+        selections.Merge("sess-1", KnowledgeSelection.Choice.None, choice, store.List().Select(k => k.Id));
+        var loaded = selections.Get("sess-1");
+        Check(loaded.Picked.SequenceEqual(new[] { manualId }), "Picked must round-trip.");
+        Check(loaded.Excluded.SequenceEqual(new[] { legacyPinnedId }), "Excluded must round-trip.");
+        Check(loaded.AutoSticky.SequenceEqual(new[] { autoSessionId }), "AutoSticky (autoIds) must round-trip.");
+
+        // 4. EffectiveSelection & DefaultContextUsage & ReconcileSelection semantics.
+        var currentList = store.List();
+        var usage = PompSession.DefaultContextUsage(currentList);
+        Check((int)usage["enabled"]! == 2, "DefaultContextUsage must count only pinned items (LegacyPinned + CoreStyle), got " + usage["enabled"]);
+
+        var eff = PompSession.EffectiveSelection(currentList, choice, new[] { autoTurnId });
+        Check(eff.Contains(pinnedId) && !eff.Contains(legacyPinnedId), "EffectiveSelection must include pinned unless excluded.");
+        Check(eff.Contains(manualId), "EffectiveSelection must include explicitly picked manual item.");
+        Check(eff.Contains(autoSessionId), "EffectiveSelection must include session-retained auto item.");
+        Check(eff.Contains(autoTurnId), "EffectiveSelection must include turn-scoped auto item.");
+        Check(!eff.Contains(legacyManualId), "EffectiveSelection must omit unselected manual item.");
+
+        // Changing auto-session item to manual immediately stops sticky inclusion even if id lingers in AutoSticky.
+        var asNow = currentList.Single(k => k.Id == autoSessionId);
+        store.SetMode(autoSessionId, asNow.Revision, KnowledgeStore.ModeManual);
+        var afterModeChange = store.List();
+        var effAfterChange = PompSession.EffectiveSelection(afterModeChange, choice, new[] { autoTurnId });
+        Check(!effAfterChange.Contains(autoSessionId), "Item switched from auto to manual must not remain active via stale AutoSticky.");
+        store.SetMode(autoSessionId, afterModeChange.Single(k => k.Id == autoSessionId).Revision, KnowledgeStore.ModeAuto);
+        currentList = store.List();
+
+        // ReconcileSelection:
+        // (a) Checking another item preserves untouched sticky & turn auto items without promoting them to Picked,
+        //     and leaves an unselected auto item (not yet auto-selected) OUT of Excluded.
+        var autoUntouchedId = store.Create("UiTokens", null, "project", new KnowledgeStore.PieceInput { Text = "Use --pomp-* CSS tokens." });
+        currentList = store.List();
+        var prevChoice = new KnowledgeSelection.Choice(Array.Empty<string>(), Array.Empty<string>(), new[] { autoSessionId });
+        var prevTurn = new[] { autoTurnId };
+        var r1 = PompSession.ReconcileSelection(currentList, prevChoice, prevTurn, new[] { legacyPinnedId, pinnedId, autoSessionId, autoTurnId, manualId });
+        Check(r1.Choice.Picked.SequenceEqual(new[] { manualId }), "Only newly ticked manual item should be in Picked.");
+        Check(r1.Choice.AutoSticky.SequenceEqual(new[] { autoSessionId }), "Untouched sticky auto item must remain in AutoSticky.");
+        Check(r1.TurnAuto.SequenceEqual(new[] { autoTurnId }), "Untouched turn auto item must remain in TurnAuto.");
+        Check(r1.Choice.Excluded.Count == 0, "Unselected auto item (UiTokens) must NOT be excluded when another item is ticked.");
+
+        // (b) Unticking a sticky auto item and a turn auto item adds both to Excluded and removes them from auto buckets.
+        var r2 = PompSession.ReconcileSelection(currentList, r1.Choice, r1.TurnAuto, new[] { legacyPinnedId, pinnedId, manualId });
+        Check(r2.Choice.Excluded.Contains(autoSessionId) && r2.Choice.Excluded.Contains(autoTurnId), "Unticking auto-selected items must add them to Excluded.");
+        Check(!r2.Choice.AutoSticky.Contains(autoSessionId) && !r2.TurnAuto.Contains(autoTurnId), "Unticking auto-selected items must remove them from auto buckets.");
+        Check(!r2.Choice.Excluded.Contains(autoUntouchedId), "Never-selected auto item must still remain un-excluded.");
+
+        // (c) Re-ticking an excluded auto item removes it from Excluded and force-picks it into Picked.
+        var r3 = PompSession.ReconcileSelection(currentList, r2.Choice, r2.TurnAuto, new[] { legacyPinnedId, pinnedId, manualId, autoSessionId });
+        Check(!r3.Choice.Excluded.Contains(autoSessionId) && r3.Choice.Picked.Contains(autoSessionId), "Re-ticking an excluded auto item must move it to Picked.");
+        Check(r3.Choice.Excluded.Contains(autoTurnId), "Other excluded auto item must remain excluded.");
+
+        // 5. Catalog builder, user context builder, and robust JSON parser.
+        var catalog = PompSession.BuildAutoSelectCatalog(currentList.Select(k => (k, KnowledgeStore.UsedContent(k))).ToList());
+        Check(catalog.Length <= 18000 && catalog.Contains(autoSessionId) && catalog.Contains("AuthFlow"), "Catalog must serialize bounded candidate JSON.");
+        var uctx = PompSession.BuildAutoSelectUserContext("Fix JWT login timeout", new[] { "src/Auth.cs" }, "src/Login.cs");
+        Check(uctx.Contains("Fix JWT login timeout") && uctx.Contains("Active file: src/Login.cs") && uctx.Contains("Attached files: src/Auth.cs"), "User context must carry message, active file, and attachments.");
+
+        var allowed = new[] { autoSessionId, autoTurnId, autoUntouchedId };
+        Check(PompSession.ParseAutoSelectedIds("{\"selected\":[\"" + autoSessionId + "\",\"hallucinated\",\"" + autoSessionId + "\"]}", allowed).SequenceEqual(new[] { autoSessionId }), "Parser must deduplicate and drop unknown ids.");
+        Check(PompSession.ParseAutoSelectedIds("```json\n{\"selected\":[{\"id\":\"" + autoTurnId + "\",\"reason\":\"sql\"}]}\n```", allowed).SequenceEqual(new[] { autoTurnId }), "Parser must tolerate fenced object-array JSON.");
+        Check(PompSession.ParseAutoSelectedIds("Here you go:\n[\"" + autoUntouchedId + "\", \"" + autoSessionId + "\"]", allowed, maxItems: 1).SequenceEqual(new[] { autoUntouchedId }), "Parser must tolerate preamble + bare array and cap at maxItems.");
+        Check(PompSession.ParseAutoSelectedIds("not json at all", allowed).Count == 0, "Malformed output must fail open to empty list.");
+
+        var engine = profile.Open(host, "sess-1");
+        string[] Titles() => JObject.Parse(File.ReadAllText(Path.Combine(engine, "session-knowledge.json")))["items"]!
+            .Select(row => (string)row["title"]!).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+        var retained = new[] { "AuthFlow", "CoreStyle", "ReleaseNotes" };
+        Check(Titles().SequenceEqual(retained), "The conversation did not load pinned, picked and sticky knowledge.");
+        foreach (var input in new string?[] { "/review", null, "   ", "ordinary request while offline" })
+        {
+            OfflineKnowledgeHost.PrepareTurn(host, "previous", "first message");
+            OfflineKnowledgeHost.SelectedForTurn(host, autoTurnId);
+            Check(Titles().Contains("DbMigrations"), "The active turn never received its transient reference.");
+            // Null is the host-generated goal/replay path, not a request for a fresh helper selection.
+            OfflineKnowledgeHost.PrepareTurn(host, "next", input);
+            Check(Titles().SequenceEqual(retained), "Transient knowledge survived a skipped or unavailable helper: " + (input ?? "goal"));
+        }
+        OfflineKnowledgeHost.SelectedForTurn(host, autoTurnId);
+        OfflineKnowledgeHost.FinishTurn(host, "previous");
+        Check(Titles().Contains("DbMigrations"), "A late completion removed the next turn's selection.");
+        OfflineKnowledgeHost.FinishTurn(host, "next");
+        Check(Titles().SequenceEqual(retained) && selections.Get("sess-1").AutoSticky.SequenceEqual(new[] { autoSessionId }),
+            "Ending a turn left stale context or cleared session-retained choices.");
+
+        Console.WriteLine("PASS: knowledge 3-mode storage, legacy migration, autoIds, selection reconciliation, and auto-select JSON parsing.");
     }
 }

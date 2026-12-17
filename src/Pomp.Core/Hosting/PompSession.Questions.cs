@@ -1,7 +1,5 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -29,7 +27,7 @@ namespace Pomp.Hosting
         /// <summary>Marks this conversation as an automation run's, before its engine starts: its engine gets no Q&amp;A edit-plan card or question dialogs.</summary>
         internal void PrepareUnattended() => _unattended = true;
 
-        private IReadOnlyList<string> ConfigureQuestionPolicy(IReadOnlyList<string> extensions, string directory)
+        private void ConfigureQuestionPolicy(string directory)
         {
             _questionPolicyInstalled = !_questionPolicyFailed && OmpExtensionArguments.ContainsModule(_environment.ExtensionDirectory, ChatQuestionPreference.Module);
             if (_questionPolicyInstalled)
@@ -41,26 +39,16 @@ namespace Pomp.Hosting
                     _questionPolicyInstalled = false;
                 }
             }
-            if (!_questionPolicyInstalled)
-            {
-                // No optional package or a broken installation: keep prompts working with the built-in ask tool denied.
-                return new[] { "--append-system-prompt", ChatQuestionPreference.TextOnlyInstruction }.Concat(extensions).ToArray();
-            }
-            if (extensions.Count != 0) return extensions;
-            // Do not turn the optional package back on. Load only the bridge's question policy; discovery is a separate setting.
-            var package = OmpExtensionArguments.FindPackageDirectory(_environment.ExtensionDirectory)!;
-            return new[] { "-e", Path.Combine(package, "extensions", "questions.ts") };
         }
 
-        private async Task VerifyQuestionPolicyAsync(OmpConnection connection, CancellationToken token)
+        private async Task VerifyEnginePoliciesAsync(OmpConnection connection, CancellationToken token)
         {
-            if (!_questionPolicyInstalled) return;
-            try { await RequireEngineCommandsAsync(connection, token, ChatQuestionPreference.Capability).ConfigureAwait(false); }
-            catch (Exception ex) when (!(ex is OperationCanceledException))
+            // Both hooks register commands. Only the question policy can fall back to native ask denial.
+            var commands = await RequireEngineCommandsAsync(connection, token, "pomp-permissions").ConfigureAwait(false);
+            if (_questionPolicyInstalled && !HasExtensionCommand(commands, ChatQuestionPreference.Capability))
             {
-                // No inference has been admitted yet. The bridge retries startup with native ask denial rather than trust uninstalled hooks.
                 _questionPolicyFailed = true;
-                throw new InvalidOperationException(PompLanguage.Pick("질문 정책을 확인하지 못해 텍스트 질문 모드로 연결해요.", "The question policy could not be verified; reconnecting in text-only question mode."), ex);
+                throw new InvalidOperationException(PompLanguage.Pick("질문 정책을 확인하지 못해 텍스트 질문 모드로 연결해요.", "The question policy could not be verified; reconnecting in text-only question mode."));
             }
         }
 

@@ -28,7 +28,7 @@ namespace Pomp.Hosting
         private static readonly Regex DiskWriteHeader = new Regex(
             @"\AAllow tool: write\r?\nPath: ([^\r\n]+)\r?\nContent:\r?\n", RegexOptions.CultureInvariant);
         private static readonly Regex DiskEditDetails = new Regex(
-            @"\AAllow tool: edit(?:\r?\nFile: (?<path>[^\r\n]+))+(?:\r?\nMove: (?<path>[^\r\n]+ → [^\r\n]+))*\z", RegexOptions.CultureInvariant);
+            @"\AAllow tool: edit(?:\r?\nFile: (?<path>[^\r\n]+))+(?:\r?\nMove: (?<path>[^\r\n]+?) → (?<path>[^\r\n]+))*\z", RegexOptions.CultureInvariant);
         private static readonly Regex AmbiguousDiskTarget = new Regex(
             @"[a-zA-Z][a-zA-Z0-9+.\-]+:|[/\\]\.[/\\]|(?:^|[/\\\s])\.\.(?:[/\\\s]|$)", RegexOptions.CultureInvariant);
         private static readonly char[] AstScopeCharacters = { '\r', '\n', '*', '?', '[', '{' };
@@ -168,6 +168,42 @@ namespace Pomp.Hosting
                 CanRemember = !forced && !requiresPerson,
                 RequiresUserDecision = requiresPerson,
             };
+        }
+
+        /// <summary>Disk endpoints only, including targets too ambiguous for a remembered grant.
+        /// Never search a write preview, an AST replacement, a diff or a command for paths.</summary>
+        internal static IEnumerable<string> DiskTargets(PermissionRequest request)
+        {
+            if (request.Target is string target)
+            {
+                yield return target;
+                if (request.ToolName is "ast_edit" or "edit_buffer_hashline" && target.IndexOf(',') >= 0)
+                    foreach (var file in target.Split(',')) yield return file.Trim();
+            }
+            if (request.Source != PermissionSource.OmpApproval || request.Message is not string title) yield break;
+            if (request.ToolName == "write" && request.Target != null) yield break;
+            if (request.ToolName is not ("write" or "edit" or "ast_edit")) yield break;
+
+            // A forced prompt can have a reason between the title and the native details.
+            var header = Regex.Match(title, @"\AAllow tool: (?:write|edit|ast_edit)(?<reason>\r?\nReason: [^\r\n]*)");
+            if (header.Success) title = title.Remove(header.Groups["reason"].Index, header.Groups["reason"].Length);
+            if (request.ToolName == "write")
+            {
+                var path = DiskWriteHeader.Match(title);
+                if (path.Success) yield return path.Groups[1].Value;
+            }
+            else if (request.ToolName == "edit")
+            {
+                var files = DiskEditDetails.Match(title);
+                foreach (Capture row in files.Groups["path"].Captures) yield return row.Value;
+            }
+            else if (request.Target == null)
+            {
+                const string marker = "\nPaths: ";
+                var index = title.LastIndexOf(marker, StringComparison.Ordinal);
+                if (index >= 0)
+                    foreach (var file in title.Substring(index + marker.Length).Split(',')) yield return file.Trim();
+            }
         }
 
         private static bool IsDiskDetail(string text) =>

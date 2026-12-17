@@ -198,6 +198,39 @@ try {
   await click('role-edit-implementer');
   await click('role-model-picker');
   await click('role-model-direct');
+  await click('role-model-direct-picker');
+  await page.waitForSelector(directList, { visible: true });
+  await page.evaluate(() => window.pompMockHost.emit({ type: 'setup/state', payload: {
+    login: { state: 'idle' },
+    providers: [
+      { id: 'openai-codex', name: 'OpenAI', authenticated: true, available: true },
+      { id: 'openai', name: 'OpenAI', authenticated: false, available: true },
+      { id: 'openai-codex-device', name: 'OpenAI', authenticated: false, available: true },
+      { id: 'google', name: 'Google', kind: 'apiKey', authenticated: true, available: true },
+      { id: 'antigravity-acp', name: 'Antigravity ACP', authenticated: false, available: true },
+    ],
+    keys: [{ provider: 'openrouter', envVar: 'OPENROUTER_API_KEY', savedUtc: '2026-01-01T00:00:00Z' }],
+    localServers: [{ id: 'local-qwen4', name: 'Qwen4 Local', address: 'http://127.0.0.1:8080/v1', api: 'openai-completions', hasKey: false, savedUtc: '2026-01-01T00:00:00Z' }],
+    apiKeyProviders: [{ id: 'openai' }, { id: 'openrouter' }],
+    models: [
+      { provider: 'openai-codex', id: 'luna' }, { provider: 'openai', id: 'luna' }, { provider: 'openai-codex-device', id: 'luna' },
+      { provider: 'openrouter', id: 'vendor/Model-A' }, { provider: 'google', id: 'gemini' }, { provider: 'antigravity-acp', id: 'gemini-pro' },
+      { provider: 'local-qwen4', id: 'qwen4-35b-a3b', name: 'qwen4-35b-a3b', thinkingLevels: ['off', 'low', 'high', 'xhigh'] },
+    ],
+  } }));
+  await page.waitForSelector(`${directList} [role="option"][title="local-qwen4/qwen4-35b-a3b"]`, { visible: true });
+  const options = await page.$$eval(`${directList} [role="option"]`, rows => rows.map(row => row.title || row.ariaDescription).sort());
+  assert.deepEqual(options, ['google/gemini', 'local-qwen4/qwen4-35b-a3b', 'openai-codex/luna', 'openrouter/vendor/Model-A']);
+  const groups = await page.$$eval(`${directList} .picker-group`, rows => rows.map(row => row.textContent.trim()));
+  assert.ok(groups.includes('Qwen4 Local'), `local server group must appear in RoleModelPicker: ${JSON.stringify(groups)}`);
+  // Selecting a local reasoning model narrows thinking levels to its supported efforts and resets incompatible medium -> auto.
+  await page.type(id('role-model-direct-popover-search'), 'qwen4');
+  await page.keyboard.press('Enter');
+  assert.deepEqual(await page.$$eval('#role-thinking-select option', opts => opts.map(o => o.value)), ['auto', 'off', 'low', 'high', 'xhigh']);
+  assert.equal(await page.$eval('#role-thinking-select', el => el.value), 'auto');
+  await click('role-model-direct-picker');
+  // Re-emit synthetic state once the localServers-triggered mock listModels finishes so the open popover keeps the synthetic catalog.
+  await page.waitForFunction(() => !document.querySelector('[data-testid="role-model-direct-popover"] .picker-status'));
   await page.evaluate(() => window.pompMockHost.emit({ type: 'setup/state', payload: {
     login: { state: 'idle' },
     providers: [
@@ -214,9 +247,7 @@ try {
       { provider: 'openrouter', id: 'vendor/Model-A' }, { provider: 'google', id: 'gemini' }, { provider: 'antigravity-acp', id: 'gemini-pro' },
     ],
   } }));
-  await click('role-model-direct-picker');
-  const options = await page.$$eval(`${directList} [role="option"]`, rows => rows.map(row => row.title || row.ariaDescription).sort());
-  assert.deepEqual(options, ['google/gemini', 'openai-codex/luna', 'openrouter/vendor/Model-A']);
+  await page.waitForSelector(`${directList} [role="option"][title="openrouter/vendor/Model-A"]`, { visible: true });
   await page.type(id('role-model-direct-popover-search'), 'vendor');
   await page.keyboard.press('Enter');
   await click('role-save-btn');
@@ -416,8 +447,46 @@ try {
   assert.equal(suppressed.defaultPrevented, true, 'background right-click without selection must still suppress browser menu');
   assert.equal(suppressed.menuOpen, false, 'no POMP menu should open on empty background without selection');
 
+  // ---- Part 5: Accounts restart notice shows red dot on Accounts tab header and scrolls active Accounts pane to top ----
+  await page.setViewport({ width: 650, height: 420 });
+  await click('tab-accounts');
+  await page.waitForSelector(id('setup-panel'), { visible: true });
+  await page.waitForSelector(id('key-toggle'), { visible: true });
+  assert.equal(await page.$(id('accounts-attention')), null, 'no attention dot before restart is needed');
+  await click('key-toggle');
+  await page.waitForSelector(id('key-provider-local'), { visible: true });
+  await click('key-provider-local');
+  await page.waitForSelector(id('local-name'), { visible: true });
+  await page.type(id('local-name'), 'Local Test');
+  await page.type(id('local-address'), 'http://127.0.0.1:8080/v1');
+  const scrolledDown = await page.evaluate(() => {
+    const body = document.querySelector('.setup-body');
+    body.scrollTop = body.scrollHeight;
+    return body.scrollTop;
+  });
+  assert.ok(scrolledDown > 50, `setup-body must be scrollable before saving: scrollTop=${scrolledDown}`);
+  await click('key-save');
+  await page.waitForSelector(id('setup-restart'), { visible: true });
+  await page.waitForSelector(id('accounts-attention'), { visible: true });
+  await new Promise(r => setTimeout(r, 100));
+  const afterSaveScroll = await page.$eval('.setup-body', el => el.scrollTop);
+  assert.equal(afterSaveScroll, 0, 'saving a restart-requiring local server must scroll Accounts to the top');
+  const scrolledAgain = await page.evaluate(() => {
+    const body = document.querySelector('.setup-body');
+    body.scrollTop = body.scrollHeight;
+    return body.scrollTop;
+  });
+  assert.ok(scrolledAgain > 50, `setup-body must scroll down again: scrollTop=${scrolledAgain}`);
+  assert.ok(await page.$(id('accounts-attention')), 'red dot must remain on active Accounts tab header while restart is needed');
+  await click('tab-accounts');
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(await page.$eval('.setup-body', el => el.scrollTop), 0, 'clicking active Accounts tab header must scroll back to top');
+  await click('tab-chat');
+  assert.ok(await page.$(id('accounts-attention')), 'red dot must stay on Accounts tab header when viewing another tab');
+  await page.setViewport({ width: 650, height: 900 });
+
   assert.deepEqual(errors, []);
-  console.log('PASS role-model-and-bubble-actions (4 bubble buttons + rewind + agent presets and connected models + right-click selection copy)');
+  console.log('PASS role-model-and-bubble-actions (4 bubble buttons + rewind + agent presets and connected models + right-click selection copy + accounts restart dot & scroll)');
 } finally {
   await browser?.close().catch(() => {});
   await server.close().catch(() => {});

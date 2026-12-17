@@ -35,6 +35,7 @@ namespace Pomp.Features
         {
             public string Id = Guid.NewGuid().ToString("N");
             public string Session = "", Agent = "", Job = "", PatchPath = "", Root = "", RepoRoot = "", PatchText = "", Status = "pending", Message = "";
+            public bool IsTeam;
             public DateTimeOffset CreatedAt = DateTimeOffset.UtcNow;
             public IReadOnlyList<GitPatch.FileChange> Changes = Array.Empty<GitPatch.FileChange>();
         }
@@ -43,7 +44,7 @@ namespace Pomp.Features
         {
             public string Path = "", Display = "", Before = "", After = "";
             public GitPatch.FileChange Change = new GitPatch.FileChange();
-            public bool Existed, Bom;
+            public bool Existed;
         }
 
         private readonly ITextBufferAdapter buffers;
@@ -140,19 +141,18 @@ namespace Pomp.Features
             var sessionFile = payload["sessionFile"]?.Type == JTokenType.String ? (string?)payload["sessionFile"] : null;
             if (sessionFile == null || sessionFile.Length > 2048 || sessionFile.Any(char.IsControl) || !Path.IsPathRooted(sessionFile)
                 || !sessionFile.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase)) return;
-            var agent = Bounded((string?)payload["agent"], 80); var job = Bounded((string?)payload["id"], 256);
             var patch = sessionFile.Substring(0, sessionFile.Length - ".jsonl".Length) + ".patch";
-            CancellationToken token;
-            lock (gate)
-            {
-                if (root.Length == 0 || !string.Equals(workspace, root, StringComparison.OrdinalIgnoreCase) || session != sessionId) return;
-                token = intake.Token;
-            }
-            Task.Run(() => IntakeAsync(patch, agent, job, root, sessionId, token)).Forget(logger, "isolation result");
+            ObservePatch(patch, (string?)payload["agent"] ?? "", (string?)payload["id"] ?? "", root, sessionId);
         }
 
         /// <summary>Registers a patch produced by a host-isolated worker (such as an ACP team member) for the active workspace and session.</summary>
-        internal void ObservePatch(string patchPath, string agent, string job, string root, string sessionId)
+        internal void ObservePatch(string patchPath, string agent, string job, string root, string sessionId) =>
+            QueuePatch(patchPath, agent, job, root, sessionId, isTeam: false);
+
+        internal void ObserveTeamPatch(string patchPath, string teamTitle, string job, string root, string sessionId) =>
+            QueuePatch(patchPath, teamTitle, job, root, sessionId, isTeam: true);
+
+        private void QueuePatch(string patchPath, string agent, string job, string root, string sessionId, bool isTeam)
         {
             if (string.IsNullOrEmpty(patchPath)) return;
             CancellationToken token;
@@ -161,7 +161,7 @@ namespace Pomp.Features
                 if (root.Length == 0 || !string.Equals(workspace, root, StringComparison.OrdinalIgnoreCase) || session != sessionId) return;
                 token = intake.Token;
             }
-            Task.Run(() => IntakeAsync(patchPath, Bounded(agent, 80), Bounded(job, 256), root, sessionId, token)).Forget(logger, "isolation result");
+            Task.Run(() => IntakeAsync(patchPath, Bounded(agent, 80), Bounded(job, 256), root, sessionId, token, isTeam)).Forget(logger, "isolation result");
         }
 
         internal async Task IntakeAsync(string patchPath, string agent, string job, CancellationToken token)
@@ -170,10 +170,10 @@ namespace Pomp.Features
             SetContext(root, "");
             CancellationToken pending; lock (gate) pending = intake.Token;
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, pending, lifetime.Token);
-            await IntakeAsync(patchPath, agent, job, root, "", linked.Token).ConfigureAwait(false);
+            await IntakeAsync(patchPath, agent, job, root, "", linked.Token, isTeam: false).ConfigureAwait(false);
         }
 
-        private async Task IntakeAsync(string patchPath, string agent, string job, string root, string sessionId, CancellationToken token)
+        private async Task IntakeAsync(string patchPath, string agent, string job, string root, string sessionId, CancellationToken token, bool isTeam)
         {
             var deadline = DateTime.UtcNow + PatchWait;
             while (!File.Exists(patchPath))
@@ -183,7 +183,7 @@ namespace Pomp.Features
             }
 
             lock (gate) { token.ThrowIfCancellationRequested(); if (workspace != root || session != sessionId) return; if (seen.Count >= 500) seen.Clear(); if (!seen.Add(Path.GetFullPath(patchPath))) return; }
-            var item = new Item { Root = root, Session = sessionId, Agent = agent, Job = job, PatchPath = patchPath };
+            var item = new Item { Root = root, Session = sessionId, Agent = agent, IsTeam = isTeam, Job = job, PatchPath = patchPath };
             try
             {
                 // omp writes the file just before; a short retry covers a writer that still holds it.
@@ -291,7 +291,9 @@ namespace Pomp.Features
                 var answer = await permissions.RequestAsync(new PermissionRequest
                 {
                     Source = PermissionSource.HostTool, Kind = PermissionKind.FileWrite, ToolName = ApplyToolName, Target = root, CanRemember = false, RequiresUserDecision = true,
-                    Title = PompLanguage.Pick("구성원 " + item.Agent + "의 격리 결과를 적용할까요?", "Apply member " + item.Agent + "'s isolated result?"),
+                    Title = item.IsTeam
+                        ? PompLanguage.Pick("팀 " + item.Agent + "의 격리 결과를 적용할까요?", "Apply team " + item.Agent + "'s isolated result?")
+                        : PompLanguage.Pick("구성원 " + item.Agent + "의 격리 결과를 적용할까요?", "Apply member " + item.Agent + "'s isolated result?"),
                     Message = PompLanguage.Pick("파일 " + plan.Count + "개 · 추가 " + created + "개 · 삭제 " + deleted + "개",
                         plan.Count + " files · " + created + " added · " + deleted + " deleted"),
                     Diff = item.PatchText.Length > ApprovalDiffChars ? item.PatchText.Substring(0, ApprovalDiffChars) : item.PatchText,
@@ -342,8 +344,8 @@ namespace Pomp.Features
                 if (planned.Existed)
                 {
                     var bytes = await Task.Run(() => File.ReadAllBytes(full), token).ConfigureAwait(false);
-                    planned.Bom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
-                    try { planned.Before = StrictUtf8.GetString(bytes, planned.Bom ? 3 : 0, bytes.Length - (planned.Bom ? 3 : 0)); }
+                    // Git includes a UTF-8 BOM in line one. Keep it as text through comparison, write and rollback.
+                    try { planned.Before = StrictUtf8.GetString(bytes); }
                     catch (DecoderFallbackException) { throw new InvalidOperationException(PompLanguage.Pick("UTF-8이 아닌 파일은 적용할 수 없어요: " + change.Path, "Files that are not UTF-8 cannot be applied: " + change.Path)); }
                 }
 
@@ -367,7 +369,7 @@ namespace Pomp.Features
                 {
                     ProjectData.CheckDirectPath(file.Path);
                     if (file.Change.Kind == GitPatch.ChangeKind.Delete) File.Delete(file.Path);
-                    else AtomicFile.WriteAllText(file.Path, file.After, file.Bom);
+                    else AtomicFile.WriteAllText(file.Path, file.After);
                     written++;
                 }
 
@@ -382,7 +384,7 @@ namespace Pomp.Features
                     try
                     {
                         ProjectData.CheckDirectPath(file.Path);
-                        if (file.Existed) AtomicFile.WriteAllText(file.Path, file.Before, file.Bom); else File.Delete(file.Path);
+                        if (file.Existed) AtomicFile.WriteAllText(file.Path, file.Before); else File.Delete(file.Path);
                     }
                     catch (Exception rollback)
                     {

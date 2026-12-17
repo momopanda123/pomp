@@ -55,7 +55,6 @@ export default function partner(pi: ExtensionAPI): void {
     try {
       if (ctx?.agent?.kind === 'sub') return undefined;
       const role = partnerRole(root(), ctx.sessionManager?.getSessionId?.());
-      if (role && antigravitySelector(role.model)) return;
       const previous = event.systemPrompt.filter(part => !part.startsWith(MARKER) && !part.startsWith(ROLE_MEMORY_MARKER));
       const notes = role ? readRoleMemory(role.name, root()) : [];
       const next = role ? [...previous, partnerBlock(role), ...(notes.length ? [roleMemoryBlock(role.name, notes)] : [])] : previous;
@@ -75,10 +74,9 @@ export default function partner(pi: ExtensionAPI): void {
       if (ctx.agent?.kind === 'sub' || !ctx.models) return;
       const partner = conversationPartner(root(), ctx.sessionManager?.getSessionId?.());
       const role = partner?.kind === 'agent' ? resolveRole(partner.id, root()) : null;
-      if (role && antigravitySelector(role.model)) return;
       const current = ctx.models.current();
       const fresh = args.trim() === 'new';
-      const spec = role && fresh && role.model !== 'default' ? role.model : undefined;
+      const spec = role && fresh && role.model !== 'default' && !antigravitySelector(role.model) ? role.model : undefined;
       const target = spec?.split(',').map(item => item.trim()).filter(Boolean).map(item => ctx.models.resolve(item)).find(Boolean);
       if (spec && !target) ctx.ui.notify(pick(`역할 모델(${spec})을 쓸 수 없어 지금 모델로 이어요.`, `The role's model (${spec}) is unavailable; the current model stays.`), 'warning');
       if (target && !same(current, target) && !await pi.setModel(target)) ctx.ui.notify(pick('역할 모델을 선택하지 못했어요.', "The role's model could not be selected."), 'warning');

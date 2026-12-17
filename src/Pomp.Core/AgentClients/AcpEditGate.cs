@@ -48,10 +48,13 @@ namespace Pomp.AgentClients
             string.Equals(name, "browser", StringComparison.OrdinalIgnoreCase) ||
             name.StartsWith("browser_", StringComparison.OrdinalIgnoreCase);
 
+        private readonly string _policyRoot;
+        private readonly ToolFileRoots _roots;
         private readonly PathGuard _workspace;
         private readonly PathGuard _gateGuard;
         private readonly Func<string, OmpApprovalMode?> _mode;
         private readonly Func<bool>? _blockSubagents;
+        private readonly Func<bool>? _isolatedCoordinator;
         private readonly Func<AcpToolPolicy>? _toolPolicy;
         private readonly Func<bool>? _readOnlyRun;
         private readonly Func<ISet<string>?>? _disabledTools;
@@ -60,31 +63,88 @@ namespace Pomp.AgentClients
         internal void Permit() => _permitted = true;
         internal void Revoke() => _permitted = false;
 
+        internal bool IsolatedWorker => _roots.Worktree != null;
+        internal bool IsolatedCoordinator => _isolatedCoordinator?.Invoke() == true;
+
+        // The registry is bound to the live Visual Studio solution, not the CLI's cwd.
+        // Even read_buffer and search_codebase would give an isolated member the wrong files.
+        internal bool AllowsHost(string host) => !IsolatedWorker && (!IsolatedCoordinator || ReadOnly(host) ||
+            host is "choose_edit_plan" or "current_time" or "sleep" or "task_status" or "run_team");
+
+        internal string? CheckPolicy(string name, string? host, JObject call)
+        {
+            var policy = _toolPolicy?.Invoke() ?? AcpToolPolicy.All;
+            return policy.CheckRoleAndToggles(name, host, call, _readOnlyRun?.Invoke() == true, _disabledTools?.Invoke())
+                ?? AcpToolPolicy.CheckProjectPolicy(_policyRoot, name, host, call, _roots);
+        }
+
+        private bool InCopy(string? path, bool allowRoot, out string resolved)
+        {
+            resolved = "";
+            return !string.IsNullOrWhiteSpace(path) && path == path!.Trim() && path[0] != '~' &&
+                _workspace.TryResolve(path, out resolved, out _) && (allowRoot || _workspace.ToDisplayPath(resolved) != ".");
+        }
+
+        private bool WorkerToolAllowed(string name, JObject call)
+        {
+            if (call["cwd"] is not (null or JValue { Value: null }) && !InCopy(call.GetString("cwd"), true, out _)) return false;
+            var read = AcpToolPolicy.IsFileRead(name);
+            if (read || AcpToolPolicy.FileMutationKind(name) != null)
+            {
+                if (!InCopy(call.GetString("path"), read, out _)) return false;
+                if (call["destination"] is not (null or JValue { Value: null }) || string.Equals(name, "move_file", StringComparison.OrdinalIgnoreCase))
+                    return InCopy(call.GetString("destination"), false, out _);
+                return true;
+            }
+            // Commands still run under CLI policy; checking cwd is not an OS sandbox.
+            return name is "run_command" or "manage_task" or "search_web" or "ask_question" or "update_steps" ||
+                AcpToolPolicy.IsSubagentTool(name);
+        }
+
+        // ACP may ask before a tool_call update, or after agy's own rules overrode a hook
+        // decision. Recheck on both sides of the UI prompt. Never turn a denial into Ask.
+        internal bool AllowsPermission(JObject call)
+        {
+            if (!IsolatedWorker && !IsolatedCoordinator) return !AcpToolPolicy.TargetsKnowledge(_policyRoot, call, _roots);
+            var tool = AcpToolPolicy.PermissionCall(call);
+            if (tool == null || Decide(tool) is not (Ask or Automatic or Normal)) return false;
+            if (!IsolatedWorker || call.GetArray("locations") == null && call.GetArray("content") == null) return true;
+
+            // A request may describe additional files in locations or diff blocks. Only
+            // the endpoints that just passed both worktree and project policy are covered.
+            InCopy(tool.GetString("path"), true, out var source);
+            InCopy(tool.GetString("destination"), true, out var destination);
+            bool Covered(string? path)
+            {
+                if (Path.DirectorySeparatorChar == '\\' && path is { Length: > 3 } && path[0] == '/' && path[2] == ':' && path[3] == '/')
+                    path = path.Substring(1);
+                return InCopy(path, true, out var full) && (string.Equals(source, full, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(destination, full, StringComparison.OrdinalIgnoreCase));
+            }
+            if (call.GetArray("locations") is JArray locations)
+                foreach (var entry in locations)
+                    if (entry is not JObject location || !Covered(location.GetString("path"))) return false;
+            if (call.GetArray("content") is JArray content)
+                foreach (var block in content.OfType<JObject>())
+                    if (block.GetString("type") == "diff" && !Covered(block.GetString("path"))) return false;
+            return true;
+        }
+
         // Ask before agy applies its own defaults. auto_approve only replaces a default prompt;
         // an explicit CLI ask/deny or a provider safety check is still authoritative.
         internal string Decide(JObject call)
         {
             var name = call.GetString("name");
             if (string.IsNullOrEmpty(name) || _mode(name!) is not { } mode) return Unavailable;
-            var host = name switch
-            {
-                "call_mcp_tool" when call.GetString("server") == AcpMcpServer.Name => call.GetString("tool"),
-                _ when name!.StartsWith("mcp_pomp-vs_", StringComparison.Ordinal) || name.StartsWith("mcp_pomp_vs_", StringComparison.Ordinal)
-                    => name.Substring("mcp_pomp-vs_".Length),
-                _ when name.StartsWith("mcp__pomp-vs__", StringComparison.Ordinal) || name.StartsWith("mcp__pomp_vs__", StringComparison.Ordinal)
-                    => name.Substring("mcp__pomp-vs__".Length),
-                _ => null,
-            };
+            var host = AcpToolPolicy.HostTool(name!, call);
+            if (IsolatedWorker && !WorkerToolAllowed(name!, call))
+                return Deny("Use the isolated work tree's native file tools only for workspace access. Visual Studio tools target the original workspace.");
+            if (IsolatedCoordinator && (host != null ? !AllowsHost(host) : !AcpToolPolicy.IsAgyReadTool(name!, call.GetString("action"))))
+                return Deny("An isolated team's coordinator is read-only. Only run_team can start work in the isolated copy.");
             if (_blockSubagents?.Invoke() == true && AcpToolPolicy.IsSubagentTool(name!))
                 return SubagentsBlocked;
 
-            var policy = _toolPolicy?.Invoke() ?? AcpToolPolicy.All;
-            var readOnlyRun = _readOnlyRun?.Invoke() == true;
-            var disabled = _disabledTools?.Invoke();
-            if (policy.CheckRoleAndToggles(name!, host, call, readOnlyRun, disabled) is string policyBlocked)
-                return Deny(policyBlocked);
-            if (AcpToolPolicy.CheckProjectPolicy(_workspace.Root, name!, host, call) is string projectBlocked)
-                return Deny(projectBlocked);
+            if (CheckPolicy(name!, host, call) is string blocked) return Deny(blocked);
 
             var bypass = call["bypass"] is not (null or JValue { Value: null or false });
             if (host == null && AcpToolPolicy.IsAgyReadTool(name!, call.GetString("action"))) return bypass ? Ask : Normal;
@@ -93,6 +153,7 @@ namespace Pomp.AgentClients
             // proposal to grant desktop access. Delegation, unlike a VS tool, starts work directly.
             if (host != null && (ReadOnly(host) || host is "choose_edit_plan" or "current_time" or "sleep" or AcpControlTools.Computer))
                 return Automatic;
+            if (host == "task_status" && IsolatedCoordinator) return Automatic;
             if (!Permitted) return PlanRequired;
             if (host is "delegate_task" or "run_team") return mode == OmpApprovalMode.Yolo ? Automatic : Ask;
             if (host != null && (HostToolNames.All.Contains(host) || host is "task_status" or "task_cancel")) return Automatic;
@@ -104,7 +165,7 @@ namespace Pomp.AgentClients
                 var destination = call.GetString("destination");
                 if (TargetsGateDirectory(path) || TargetsGateDirectory(destination)) return GateDirectoryBlocked;
                 // Multiple aliases for one endpoint arrive as an array, not a verified path.
-                if (move && (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(destination))) return Unavailable;
+                if (call["path"] is JArray || move && (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(destination))) return Unavailable;
                 if (bypass || mode == OmpApprovalMode.AlwaysAsk) return Ask;
                 var artifactDir = call.GetString("artifactDir");
                 return CanAutoWrite(mode, name!, path, artifactDir) &&
@@ -118,9 +179,13 @@ namespace Pomp.AgentClients
         {
             if (string.IsNullOrWhiteSpace(path) || path != path!.Trim()) return false;
             if (mode == OmpApprovalMode.Yolo) return true;
-            if (!_workspace.TryResolve(path, out var target, out _)) return IsInsideArtifactDirectory(artifactDir, path);
-            if (target == _workspace.Root || SensitivePath.IsMatch(_workspace.ToDisplayPath(target))) return false;
-            var request = new PermissionRequest { Source = PermissionSource.OmpApproval, ToolName = name, Kind = PermissionKind.FileWrite, Target = target };
+            if (!_workspace.TryResolve(path, out var target, out _)) return !IsolatedWorker && IsInsideArtifactDirectory(artifactDir, path);
+            var relative = _workspace.ToDisplayPath(target);
+            if (relative == "." || SensitivePath.IsMatch(relative)) return false;
+            // The copy itself lives under .pomp/local/wt. Classify its contents, not that
+            // administrative prefix, after checking containment and the original policy.
+            var request = new PermissionRequest { Source = PermissionSource.OmpApproval, ToolName = name, Kind = PermissionKind.FileWrite,
+                Target = IsolatedWorker ? relative : target };
             return PermissionGate.AllowedByMode(mode, request, forced: false);
         }
 
@@ -171,8 +236,10 @@ namespace Pomp.AgentClients
                   if($tool.name -eq 'move_file'){
                     $p=$a.Path,$a.file_path,$a.filePath,$a.Source,$a.SourcePath,$a.source_path,$a.SourceFile,$a.source_file,$a.oldPath,$a.old_path,$a.From | Where-Object { $null -ne $_ }
                     $dest=$a.TargetFile,$a.target_file,$a.TargetPath,$a.target_path,$a.Destination,$a.DestinationFile,$a.destination_file,$a.DestinationPath,$a.destination_path,$a.newPath,$a.new_path,$a.To | Where-Object { $null -ne $_ }
+                  }elseif($tool.name -in 'read_file','list_dir','find_by_name','grep_search','view_file','view_file_outline','view_code_item'){
+                    $p=$a.Path,$a.file_path,$a.filePath,$a.TargetFile,$a.target_file,$a.TargetPath,$a.target_path,$a.AbsolutePath,$a.DirectoryPath,$a.SearchPath,$a.File | Where-Object { $null -ne $_ }
                   }else{
-                    $p=if($null -ne $a.Path){$a.Path}elseif($null -ne $a.file_path){$a.file_path}elseif($null -ne $a.filePath){$a.filePath}else{$a.TargetFile}
+                    $p=$a.Path,$a.file_path,$a.filePath,$a.TargetFile,$a.target_file,$a.TargetPath,$a.target_path | Where-Object { $null -ne $_ }
                   }
                   $cmd=if($null -ne $a.CommandLine){$a.CommandLine}else{$a.command}
                   if($cmd -is [string] -and $cmd.Length -gt 4096){$cmd=$cmd.Substring(0,4096)}
@@ -196,16 +263,20 @@ namespace Pomp.AgentClients
         internal string DirectoryPath { get; } = Path.Combine(Path.GetTempPath(), "pomp-acp-" + Guid.NewGuid().ToString("N"));
         private FileStream? _manifest;
 
-        internal AcpEditGate(int port, string root, Func<string, OmpApprovalMode?> mode,
+        internal AcpEditGate(int port, string root, Func<string, OmpApprovalMode?> mode, ToolFileRoots roots,
             Func<bool>? blockSubagents = null,
             Func<AcpToolPolicy>? toolPolicy = null,
             Func<bool>? readOnlyRun = null,
-            Func<ISet<string>?>? disabledTools = null)
+            Func<ISet<string>?>? disabledTools = null,
+            Func<bool>? isolatedCoordinator = null)
         {
-            _workspace = new PathGuard(root);
+            _policyRoot = root;
+            _roots = roots;
+            _workspace = new PathGuard(roots.Worktree ?? root);
             _gateGuard = new PathGuard(DirectoryPath);
             _mode = mode;
             _blockSubagents = blockSubagents;
+            _isolatedCoordinator = isolatedCoordinator;
             _toolPolicy = toolPolicy;
             _readOnlyRun = readOnlyRun;
             _disabledTools = disabledTools;

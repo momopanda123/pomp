@@ -211,7 +211,7 @@ function driveAlias(value: string): string | undefined {
  * extended-length prefix, '~', /c/... aliases) so a quirky spelling that omp accepts cannot slip
  * past the guard.
  */
-function toAbsolute(input: string, cwd: string): string | undefined {
+export function toAbsolute(input: string, cwd: string): string | undefined {
 	let value = input.replace(NON_PLAIN_SPACE, " ").trim();
 	if (value.length === 0 || value.includes("\0")) return undefined;
 	if (/^:(?=[/\\~]|\.\.?[/\\]|[A-Za-z]:)/.test(value)) value = value.slice(1);
@@ -400,7 +400,7 @@ function literalExists(entry: string, cwd: string): boolean {
  * file with spaces in its name keeps working. Recovery is tried liberally here (whatever omp would pick is among the parts);
  * a wrongly recovered part only matters when it names a file with unsaved changes.
  */
-function scopeVariants(entry: string, cwd: string): string[] {
+export function scopeVariants(entry: string, cwd: string): string[] {
 	const whole = normalizeScopeEntry(entry);
 	if (whole.length === 0) return [];
 	const variants = new Set<string>([whole]);

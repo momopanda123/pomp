@@ -4,15 +4,20 @@ import { useT, type Translate } from '../i18n';
 import { onMessage, type AdvisorDocument, type AdvisorEntry, type AdvisorNote, type AdvisorScope, type AdvisorsReplyPayload, type AdvisorsStatePayload } from '../protocol';
 import { formatCount } from '../format';
 import { SeverityBadge } from './AdvisorNotes';
-import { ompModels, filterModels, groupModels, localizedProviderName, modelKey, providerName, thinkingLabel, type SetupReply, type SetupState } from '../setup';
+import { fixedLevels, ompModels, groupModelsWithServers, localizedProviderName, modelKey, providerName, thinkingLabel, type SetupReply, type SetupState } from '../setup';
+import { useSetupCommands } from '../setupCommands';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
-import { PickerPopover } from './ModelPickers';
+import { PickerPopover, unavailableServerPickerItem } from './ModelPickers';
 import { Note } from './Note';
 import { plainControls, revealControls } from './RevealControls';
 import { SectionRefresh, ViewSection } from './ViewSection';
 import { Actions, Badge, Cell, DataTable, Field, Form, FormActions, IconButton, Pager, Row, SearchBox, Segmented, Switch, Toolbar, byName, matches, refocus, usePaged, type BadgeTone } from './ui';
 import '../styles/advisors.css';
+
+function localServerName(setup: SetupState | null, provider: string): string | undefined {
+  return setup?.localServers.find(server => server.id === provider)?.name;
+}
 
 function modelLabel(selector: string | undefined, setup: SetupState | null, t: Translate): string {
   if (!selector) return t('advisors.default');
@@ -22,13 +27,16 @@ function modelLabel(selector: string | undefined, setup: SetupState | null, t: T
     // A model the list does not have from a connected account (e.g. the engine's own advisor model): its id with the account's name,
     // never the provider id. A selector naming no known account stays as written, so a mistyped file shows what it says.
     const at = parsed.selector.indexOf('/');
-    const providerId = at > 0 ? parsed.selector.slice(0, at) : ''; const provider = providerId ? providerName(setup?.providers, providerId) : '';
-    if (!providerId || provider === providerId) return selector;
-    return [parsed.selector.slice(at + 1), localizedProviderName(provider, t), parsed.level ? thinkingLabel(t, parsed.level) : ''].filter(Boolean).join(' · ');
+    const providerId = at > 0 ? parsed.selector.slice(0, at) : '';
+    const localName = providerId ? localServerName(setup, providerId) : undefined;
+    const provider = localName ?? (providerId ? providerName(setup?.providers, providerId) : '');
+    if (!providerId || (!localName && provider === providerId)) return selector;
+    return [parsed.selector.slice(at + 1), localName ?? localizedProviderName(provider, t), parsed.level ? thinkingLabel(t, parsed.level) : ''].filter(Boolean).join(' · ');
   }
   // An account without a display name adds nothing: the model name alone is shown.
-  const provider = providerName(setup?.providers, model.provider);
-  const name = provider === model.provider ? '' : localizedProviderName(provider, t);
+  const localName = localServerName(setup, model.provider);
+  const provider = localName ?? providerName(setup?.providers, model.provider);
+  const name = localName ?? (provider === model.provider ? '' : localizedProviderName(provider, t));
   return [model.name || model.id, name, parsed.level ? thinkingLabel(t, parsed.level) : ''].filter(Boolean).join(' · ');
 }
 function AdvisorModel({ value, setup }: { value?: string; setup: SetupState | null }) {
@@ -71,10 +79,16 @@ function usageText(advisor: RunningAdvisor): { label: string; title: string } {
 const ADVISOR_PAGE = 8;
 const statusTone = (status: string | undefined): BadgeTone => status === 'active' ? 'ok' : status === 'no-model' || status === 'paused' ? 'warn' : 'neutral';
 
-export function AdvisorsPanel({ controller, setup, connected, selected, inert, root, sessionId }: {
+export function AdvisorsPanel({ controller, setup, setupReplies, connected, selected, inert, root, sessionId }: {
   controller: AdvisorsController; setup: SetupState | null; setupReplies: SetupReply[]; connected: boolean; selected: boolean; inert: boolean; root?: string; sessionId?: string;
 }) {
   const t = useT(); const { state, pending, generation, command } = controller;
+  const setupCmd = useSetupCommands(setupReplies, t);
+  const modelsPending = setupCmd.feedback('models').pending;
+  const requestModels = useCallback(() => {
+    if (!connected || inert || modelsPending) return;
+    setupCmd.post('models', requestId => ({ requestId, action: 'listModels' }));
+  }, [connected, inert, modelsPending, setupCmd]);
   const [scope, setScope] = useState<AdvisorScope>('project');
   const [loaded, setLoaded] = useState<{ scope: AdvisorScope; hash: string; document: AdvisorDocument } | null>(null);
   const [sharedInstructions, setSharedInstructions] = useState(''); const [sharedNotes, setSharedNotes] = useState('');
@@ -276,7 +290,7 @@ export function AdvisorsPanel({ controller, setup, connected, selected, inert, r
       <Toolbar><Segmented<AdvisorScope> label={t('advisors.scope')} testId="advisors-scope" value={scope} disabled={locked || dirty || !!editor || deleting !== null} onChange={changeScope}
         options={[{ id: 'project', label: t('advisors.scope.project'), testId: 'advisors-scope-project' }, { id: 'user', label: t('advisors.scope.user'), testId: 'advisors-scope-user' }]} />
         <SearchBox value={query} onChange={setQuery} testId="advisors-search" disabled={!!editor} /></Toolbar>
-      {editor && document ? <AdvisorForm key={`${scope}:${editor.index}`} entry={editor.entry} names={document.advisors.filter((_, index) => index !== editor.index).map(item => item.name)} setup={setup} disabled={locked} canSave={canSave} onCancel={() => setEditor(null)} onSave={entry => {
+      {editor && document ? <AdvisorForm key={`${scope}:${editor.index}`} entry={editor.entry} names={document.advisors.filter((_, index) => index !== editor.index).map(item => item.name)} setup={setup} requestModels={requestModels} disabled={locked} canSave={canSave} onCancel={() => setEditor(null)} onSave={entry => {
         const advisors = document.advisors.slice(); if (editor.index >= 0) advisors[editor.index] = entry; else advisors.push(entry); void save(advisors);
       }} /> : <><div className="advisor-table-wrap"><DataTable className="advisor-table advisor-roster" testId="advisors-roster" label={t('advisors.title')} columns="minmax(88px, 1fr) minmax(0, 120px) 88px 56px"
         empty={!rosterShown.length} head={[t('advisors.name'), <span className="advisor-col">{t('advisors.model')}</span>, <span className="advisor-col">{t('advisors.mode')}</span>, '']}>
@@ -325,8 +339,8 @@ export function AdvisorsPanel({ controller, setup, connected, selected, inert, r
   </div>;
 }
 
-function AdvisorForm({ entry, names, setup, disabled, canSave, onCancel, onSave }: {
-  entry: AdvisorEntry; names: string[]; setup: SetupState | null; disabled: boolean; canSave: boolean; onCancel: () => void; onSave: (entry: AdvisorEntry) => void;
+function AdvisorForm({ entry, names, setup, requestModels, disabled, canSave, onCancel, onSave }: {
+  entry: AdvisorEntry; names: string[]; setup: SetupState | null; requestModels: () => void; disabled: boolean; canSave: boolean; onCancel: () => void; onSave: (entry: AdvisorEntry) => void;
 }) {
   const t = useT(); const [name, setName] = useState(entry.name); const [paused, setPaused] = useState(entry.enabled === false);
   // The engine knows an advisor by the letters and digits of its name: two names that share them are one advisor.
@@ -335,11 +349,15 @@ function AdvisorForm({ entry, names, setup, disabled, canSave, onCancel, onSave 
   const [mode, setMode] = useState<'turn' | 'agent-end'>(entry.reviewMode ?? 'turn'); const [interval, setInterval] = useState(String(entry.reviewInterval ?? 1));
   const [backlog, setBacklog] = useState(entry.syncBacklog ?? ''); const [toolsMode, setToolsMode] = useState<'default' | 'none' | 'custom'>(entry.tools === undefined ? 'default' : entry.tools.length ? 'custom' : 'none');
   const [tools, setTools] = useState<string[]>(entry.tools ?? ['read', 'grep', 'glob', 'recall']); const [instructions, setInstructions] = useState(entry.instructions ?? ''); const [notes, setNotes] = useState(String(entry.maxNotesPerUpdate ?? ''));
+  const selectedModel = selector ? setup?.models?.find(item => `${item.provider}/${item.id}`.toLowerCase() === selector.toLowerCase()) : undefined;
+  const knownLevels = selectedModel?.thinkingLevels;
+  const availableLevels = knownLevels !== undefined ? fixedLevels.filter(value => knownLevels.includes(value)) : fixedLevels;
+  const levelMismatch = !!level && !availableLevels.some(value => value === level);
   const invalidName = !name.trim() || name.trim().length > 64; const duplicate = clash !== undefined;
   const draft: AdvisorEntry = { name: name.trim(), enabled: !paused, reviewMode: mode, reviewInterval: Number(interval),
     ...(entry.scope ? { scope: entry.scope } : {}), ...(entry.includeReasoning !== undefined ? { includeReasoning: entry.includeReasoning } : {}),
     ...(selector ? { model: `${selector}${level ? `:${level}` : ''}` } : {}), ...(backlog ? { syncBacklog: backlog as AdvisorEntry['syncBacklog'] } : {}), ...(toolsMode === 'none' ? { tools: [] } : toolsMode === 'custom' ? { tools } : {}), ...(instructions ? { instructions } : {}), ...(notes !== '' ? { maxNotesPerUpdate: optionalNumber(notes) } : {}) };
-  const valid = !duplicate && validAdvisorDocument({ advisors: [draft] });
+  const valid = !duplicate && !levelMismatch && validAdvisorDocument({ advisors: [draft] });
   const labelId = useId();
   return <form className="advisor-form ui-form" data-testid="advisor-form" onSubmit={event => { event.preventDefault(); if (!disabled && canSave && valid) onSave(draft); }} onKeyDown={event => {
     if (event.key === 'Escape' && !event.defaultPrevented && !event.nativeEvent.isComposing && event.keyCode !== 229 && !disabled) { event.preventDefault(); event.stopPropagation(); onCancel(); }
@@ -351,10 +369,19 @@ function AdvisorForm({ entry, names, setup, disabled, canSave, onCancel, onSave 
           {(duplicate || (invalidName && name !== '')) && <span className="ui-field-error" role="alert" data-testid="advisor-name-error">{clash === undefined ? t('advisors.nameInvalid')
             : clash.trim() === name.trim() ? t('advisors.nameDuplicate') : t('advisors.nameSameKey', { name: clash })}</span>}
         </>}</Field>
-        <div className="ui-field"><label id={`${labelId}-model`}>{t('advisors.model')}</label><AdvisorModelPicker setup={setup} value={selector} disabled={disabled} labelledBy={`${labelId}-model`} onChange={setSelector} /></div>
+        <div className="ui-field"><label id={`${labelId}-model`}>{t('advisors.model')}</label><AdvisorModelPicker setup={setup} requestModels={requestModels} value={selector} disabled={disabled} labelledBy={`${labelId}-model`} onChange={next => {
+          setSelector(next);
+          if (!next) { setLevel(''); return; }
+          const nextModel = setup?.models?.find(item => `${item.provider}/${item.id}`.toLowerCase() === next.toLowerCase());
+          if (nextModel?.thinkingLevels !== undefined && level && !nextModel.thinkingLevels.includes(level)) setLevel('');
+        }} /></div>
       </div>
       <div className="ui-field-row">
-        <Field label={t('status.thinking')}>{id => <select id={id} data-testid="advisor-thinking" value={level} disabled={!selector} onChange={event => setLevel(event.target.value)}><option value="">{t('thinking.auto')}</option>{['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map(value => <option key={value} value={value}>{thinkingLabel(t, value)}</option>)}</select>}</Field>
+        <Field label={t('status.thinking')}>{id => <select id={id} data-testid="advisor-thinking" value={level} disabled={!selector || (availableLevels.length === 0 && !level)} onChange={event => setLevel(event.target.value)}>
+          <option value="">{t('thinking.auto')}</option>
+          {levelMismatch && <option value={level} disabled>{thinkingLabel(t, level)} · {t('picker.levelUnsupported')}</option>}
+          {availableLevels.map(value => <option key={value} value={value}>{thinkingLabel(t, value)}</option>)}
+        </select>}</Field>
         <Field label={t('advisors.backlog')}>{id => <select id={id} data-testid="advisor-backlog" value={backlog} onChange={event => setBacklog(event.target.value as typeof backlog)}><option value="">{t('advisors.backlog.global')}</option><option value="off">{t('advisors.backlog.off')}</option><option value="1">{t('advisors.backlog.1')}</option><option value="3">{t('advisors.backlog.3')}</option><option value="5">{t('advisors.backlog.5')}</option><option value="strict">{t('advisors.backlog.strict')}</option></select>}</Field>
       </div>
       <div className="ui-field-row">
@@ -376,7 +403,7 @@ function AdvisorForm({ entry, names, setup, disabled, canSave, onCancel, onSave 
   </form>;
 }
 
-function AdvisorModelPicker({ setup, value, onChange, disabled, labelledBy }: { setup: SetupState | null; value: string; onChange: (value: string) => void; disabled: boolean; labelledBy: string }) {
+function AdvisorModelPicker({ setup, requestModels, value, onChange, disabled, labelledBy }: { setup: SetupState | null; requestModels: () => void; value: string; onChange: (value: string) => void; disabled: boolean; labelledBy: string }) {
   const t = useT(); const id = useId(); const root = useRef<HTMLDivElement>(null); const button = useRef<HTMLButtonElement>(null); const [open, setOpen] = useState(false); const [query, setQuery] = useState('');
   useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
   useEffect(() => {
@@ -385,11 +412,29 @@ function AdvisorModelPicker({ setup, value, onChange, disabled, labelledBy }: { 
     document.addEventListener('pointerdown', outside, true); return () => document.removeEventListener('pointerdown', outside, true);
   }, [open]);
   const items = useMemo(() => {
-    const label = (provider: string) => { const name = providerName(setup?.providers, provider); return localizedProviderName(name === provider ? t('setup.key.provider') : name, t); };
-    return [{ id: '', label: t('advisors.default'), current: !value, testId: 'advisor-model-default' }, ...groupModels(filterModels(ompModels(setup?.models) ?? [], query, label), label).flatMap(group => group.models.map(model => ({ id: modelKey(model), label: model.name || model.id, title: `${model.provider}/${model.id}`, current: `${model.provider}/${model.id}`.toLowerCase() === value.toLowerCase(), group: group.label, groupKey: group.provider })))];
+    const label = (provider: string) => {
+      const localName = localServerName(setup, provider);
+      if (localName) return localName;
+      const name = providerName(setup?.providers, provider);
+      return localizedProviderName(name === provider ? t('setup.key.provider') : name, t);
+    };
+    const groups = groupModelsWithServers(ompModels(setup?.models) ?? [], setup?.models ? setup.localServers : undefined, query, label, t);
+    return [
+      { id: '', label: t('advisors.default'), current: !value, testId: 'advisor-model-default' },
+      ...groups.flatMap(group =>
+        group.unavailable
+          ? [unavailableServerPickerItem(group, t)]
+          : group.models.map(model => ({ id: modelKey(model), label: model.name || model.id, title: `${model.provider}/${model.id}`, current: `${model.provider}/${model.id}`.toLowerCase() === value.toLowerCase(), group: group.label, groupKey: group.provider })),
+      ),
+    ];
   }, [setup, query, value, t]);
   return <div ref={root} className="advisor-model-picker" onKeyDown={event => { if (event.key === 'Escape' && open && !event.defaultPrevented && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); event.stopPropagation(); setOpen(false); button.current?.focus(); } }}>
-    <button ref={button} type="button" className="btn subtle" data-testid="advisor-model-picker" disabled={disabled} aria-labelledby={labelledBy} aria-haspopup="listbox" aria-expanded={open} title={plainControls(value)} onClick={() => { setQuery(''); setOpen(previous => !previous); }}><span>{revealControls(modelLabel(value, setup, t))}</span><Icon name="chevronDown" size={11} /></button>
+    <button ref={button} type="button" className="btn subtle" data-testid="advisor-model-picker" disabled={disabled} aria-labelledby={labelledBy} aria-haspopup="listbox" aria-expanded={open} title={plainControls(value)} onClick={() => {
+      const next = !open;
+      setQuery('');
+      setOpen(next);
+      if (next && (!setup?.models || setup.modelsError || setup.localServers.length > 0)) requestModels();
+    }}><span>{revealControls(modelLabel(value, setup, t))}</span><Icon name="chevronDown" size={11} /></button>
     {open && <PickerPopover placement="inline" anchorRef={root} id={id} testId="advisor-model-popover" label={t('advisors.model')} items={items} search={{ value: query, onChange: setQuery, label: t('picker.search'), placeholder: t('picker.search') }} status={setup?.modelsError ? <Note tone="error" text={setup.modelsError} /> : !setup?.models ? <div role="status">{t('picker.loading')}</div> : undefined} onEscape={() => { setOpen(false); button.current?.focus(); }} onChoose={item => {
       const model = setup?.models?.find(model => modelKey(model) === item.id); if (item.id === '') onChange(''); else if (model) onChange(`${model.provider}/${model.id}`); setOpen(false); button.current?.focus();
     }} />}

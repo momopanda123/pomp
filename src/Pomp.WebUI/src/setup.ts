@@ -6,6 +6,7 @@
 import type { MessageKey, Translate } from './i18n';
 import {
   LOCAL_SERVER_APIS,
+  LOCAL_SERVER_STATUSES,
   MODEL_ROLES,
   SETUP_REQUIRED,
   type LocalServerApi,
@@ -14,6 +15,7 @@ import {
   type ModelShareStateName,
   type PersistentThinking,
   type SetupEditorModel,
+  type SetupLocalServer,
   type SetupLogin,
   type SetupLoginStateName,
   type SetupModel,
@@ -338,11 +340,22 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
     keys: rows(source.keys, (row) =>
       typeof row.provider === 'string' && row.provider ? { provider: row.provider, envVar: text(row.envVar) ?? '', savedUtc: text(row.savedUtc) ?? '' } : null,
     ),
-    localServers: rows(source.localServers, (row) =>
-      typeof row.id === 'string' && /^local-[a-z0-9-]{1,40}$/.test(row.id) && typeof row.name === 'string' && typeof row.address === 'string'
-        ? { id: row.id, name: row.name, address: row.address, api: LOCAL_SERVER_APIS.find((api) => api === row.api) ?? LOCAL_SERVER_APIS[0],
-            hasKey: row.hasKey === true, savedUtc: text(row.savedUtc) ?? '', ...(row.shared === true ? { shared: true } : {}) } : null,
-    ),
+    localServers: rows(source.localServers, (row) => {
+      if (typeof row.id !== 'string' || !/^local-[a-z0-9-]{1,40}$/.test(row.id) || typeof row.name !== 'string' || typeof row.address !== 'string') return null;
+      const status = LOCAL_SERVER_STATUSES.find((item) => item === row.status);
+      const statusDetail = status === 'offline' ? text(row.statusDetail)?.trim().slice(0, 200) : undefined;
+      return {
+        id: row.id,
+        name: row.name,
+        address: row.address,
+        api: LOCAL_SERVER_APIS.find((api) => api === row.api) ?? LOCAL_SERVER_APIS[0],
+        hasKey: row.hasKey === true,
+        savedUtc: text(row.savedUtc) ?? '',
+        ...(row.shared === true ? { shared: true } : {}),
+        ...(status ? { status } : {}),
+        ...(statusDetail ? { statusDetail } : {}),
+      };
+    }),
   };
   localServerNames.clear();
   for (const server of next.localServers) localServerNames.set(server.id, server.name);
@@ -538,7 +551,7 @@ export function cleanProviderName(name: string): string {
 
 /** The one name the account tab shows for a provider (connected accounts, add-account tiles, API keys). */
 export function providerLabel(id: string, hostName?: string): string {
-  return PROVIDER_LABELS[id] ?? cleanProviderName(hostName && hostName.trim() ? hostName : id);
+  return PROVIDER_LABELS[id] ?? localServerNames.get(id) ?? cleanProviderName(hostName && hostName.trim() ? hostName : id);
 }
 
 /** The sign-in URL as a normalised http(s) URL, or undefined for anything else (it must never become a link or be opened). */
@@ -558,10 +571,106 @@ export const loginNeedsTerminal = (message: string | undefined): boolean =>
 
 // ---- Models --------------------------------------------------------------------------------------------------------------
 
+export type UnavailableLocalServerKind = 'offline' | 'restartRequired' | 'empty';
+
+export interface UnavailableLocalServer {
+  server: SetupLocalServer;
+  kind: UnavailableLocalServerKind;
+}
+
 export interface ModelGroup {
   provider: string;
   label: string;
   models: SetupModel[];
+  /** Set when a saved local server is offline, waiting for engine restart, or online with 0 models. */
+  unavailable?: UnavailableLocalServer;
+}
+
+/** Concise `host[:port]` extracted from a saved local server URL for display beside its status. */
+export function localServerEndpoint(address: string): string {
+  try {
+    const url = new URL(address);
+    return url.host || address;
+  } catch {
+    return address;
+  }
+}
+
+export function unavailableLocalServerCopy(
+  entry: UnavailableLocalServer,
+  t: Translate,
+): { badge: string; tone: 'error' | 'warn' | 'neutral'; label: string; hint: string; title: string } {
+  const { server, kind } = entry;
+  const hint = localServerEndpoint(server.address);
+  if (kind === 'offline') {
+    const badge = t('picker.serverOffline');
+    const detail = server.statusDetail?.trim();
+    const label = detail || t('picker.serverUnreachable');
+    const title = `${server.name} · ${badge}${detail ? ` (${detail})` : ''}\n${server.address}`;
+    return { badge, tone: 'error', label, hint, title };
+  }
+  if (kind === 'restartRequired') {
+    const badge = t('picker.serverRestartRequired');
+    const label = t('picker.serverRestartDetail');
+    const title = `${server.name} · ${badge}\n${server.address}`;
+    return { badge, tone: 'warn', label, hint, title };
+  }
+  const badge = t('picker.serverNoModels');
+  const label = t('picker.serverNoModelsDetail');
+  const title = `${server.name} · ${badge}\n${server.address}`;
+  return { badge, tone: 'neutral', label, hint, title };
+}
+
+function unavailableKindOf(server: SetupLocalServer, models: readonly SetupModel[]): UnavailableLocalServerKind | undefined {
+  if (server.status === 'offline') return 'offline';
+  if (server.status === 'restartRequired') return 'restartRequired';
+  if (server.status === 'online' && !models.some((model) => model.provider === server.id)) return 'empty';
+  return undefined;
+}
+
+/** True when at least one saved local server needs a status group in model pickers. */
+export function hasUnavailableLocalServers(models: readonly SetupModel[] | undefined, localServers: readonly SetupLocalServer[] | undefined): boolean {
+  if (!models || !localServers?.length) return false;
+  return localServers.some((server) => unavailableKindOf(server, models) !== undefined);
+}
+
+/**
+ * Models grouped by provider, plus saved local servers that are offline, awaiting restart, or serving 0 models,
+ * so disconnected servers stay visible with their live status instead of vanishing from model pickers.
+ */
+export function groupModelsWithServers(
+  models: readonly SetupModel[],
+  localServers: readonly SetupLocalServer[] | undefined,
+  query: string,
+  label: (provider: string) => string,
+  t: Translate,
+): ModelGroup[] {
+  const hiddenProviders = new Set<string>();
+  for (const server of localServers ?? []) {
+    if (server.status === 'offline' || server.status === 'restartRequired') hiddenProviders.add(server.id);
+  }
+  const activeModels = hiddenProviders.size ? models.filter((model) => !hiddenProviders.has(model.provider)) : models;
+  const groups = groupModels(filterModels(activeModels, query, label), label);
+  if (!localServers?.length) return groups;
+
+  const words = query.toLowerCase().split(/[\s-]+/).filter(Boolean);
+  for (const server of localServers) {
+    const kind = unavailableKindOf(server, models);
+    if (!kind) continue;
+    const resolved = label(server.id);
+    const groupLabel = resolved === server.id && server.name ? server.name : resolved;
+    const copy = unavailableLocalServerCopy({ server, kind }, t);
+    if (words.length > 0) {
+      const haystack = `${groupLabel} ${server.name} ${server.id} ${server.address} ${copy.hint} ${copy.badge} ${copy.label}`.toLowerCase();
+      if (!words.every((word) => haystack.includes(word))) continue;
+    }
+    groups.push({ provider: server.id, label: groupLabel, models: [], unavailable: { server, kind } });
+  }
+  return groups.sort(
+    (a, b) => Number(!!a.unavailable) - Number(!!b.unavailable)
+      || modelCollator.compare(a.label, b.label)
+      || modelCollator.compare(a.provider, b.provider),
+  );
 }
 
 /** Models grouped by provider, in the order the host lists them. `label` turns a provider id into what is shown. */

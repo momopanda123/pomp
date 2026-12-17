@@ -248,6 +248,8 @@ export interface AppState {
   editorPrefills: ComposerPrefill[];
   /** The latest `knowledge/draft` (lines of a file on their way into a new knowledge, bounded); `seq` makes every request count. */
   knowledgeDraft: { payload: KnowledgeDraft; seq: number } | null;
+  /** A workspace can require new approval while its existing engine is still running. */
+  trustRequired?: HostToUi['workspace/trustState'];
   bridge: BridgeStatePayload & { since: number };
   session: SessionInfoPayload | null;
   modeResult?: HostToUi['session/modeResult'];
@@ -901,11 +903,15 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
     case 'workspace/terminalTrace':
     case 'workspace/terminalState':
     case 'workspace/interactiveState':
-    case 'workspace/trustState':
     case 'feedback/state':
     case 'feedback/imageResult':
     case 'workspace/isolationState':
       return state; // The corresponding panels own these snapshots.
+    case 'workspace/trustState': {
+      const trust = msg.payload;
+      if (!sameRoot(trust.root, state.session?.workingDirectory || state.tabs?.root)) return state;
+      return { ...state, trustRequired: trust.required && !trust.trusted ? trust : undefined };
+    }
     case 'engine/info':
       return { ...state, engine: msg.payload };
     case 'composer/prefill': {
@@ -1001,6 +1007,7 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
         && !sameRoot(state.session.workingDirectory, session.workingDirectory);
       if (workspaceChanged) state = { ...clearedForNewSession(state, false), composer: emptyComposer, composerTab: '', drafts: {}, warmTabs: undefined, warmReplaySessionId: undefined, chatUsage: undefined,
         tabs: state.tabs && sameRoot(state.tabs.root, session.workingDirectory) ? state.tabs : null,
+        trustRequired: undefined,
         queue: { items: [], paused: false }, agentHistory: { entries: [], truncated: false }, conversationReplies: [],
         pendingMessageAction: undefined,
         pendingNewSession: undefined, switchingFrom: undefined, newConversationRequest: undefined, tabActivation: undefined, editorPrefills: [], btw: null, basketTokens: null };

@@ -6,18 +6,19 @@ using System.Text.RegularExpressions;
 using Newtonsoft.Json.Linq;
 using Pomp.Hosting;
 using Pomp.Internal;
+using Slot = Pomp.Features.KnowledgeStorageLayout.Slot;
 
 namespace Pomp.Features
 {
     /// <summary>
     /// The knowledge a workspace can use, from two files listed as one: <c>project</c> knowledge in the workspace's
-    /// <c>.pomp/knowledge.json</c> (committed, so the project's people share it) and <c>user</c> knowledge in the user's own
-    /// <c>~/.pomp/knowledge.json</c> (this PC, every project). Each knowledge is a user tag (a name and a color) holding pieces of
+    /// <c>.pomp/knowledge.v3.json</c> (committed, so the project's people share it) and <c>user</c> knowledge in the user's own
+    /// <c>~/.pomp/knowledge.v3.json</c> (this PC, every project). Each knowledge is a user tag (a name and a color) holding pieces of
     /// text, used as written (<c>original</c>) or as an editor-model summary (<c>optimized</c>). A knowledge reaches a model when the
     /// conversation selects it, when a role or team it is checked for works, or in every conversation when it is a default.
     /// Agent proposals are <c>candidate</c> pieces; explicit, approved edits can write saved pieces. Duplicates (same normalized
-    /// text and anchor path as another saved piece) are kept only once. Nothing is evicted silently, and a malformed file
-    /// fails closed (mutations throw and never overwrite it). Pieces stay in the order they were added; knowledge newest first.
+    /// text and anchor path as another saved piece) are kept only once. An unreadable scope is unavailable, not an empty file
+    /// to overwrite. Pieces stay in the order they were added; knowledge newest first.
     /// </summary>
     internal sealed class KnowledgeStore
     {
@@ -26,7 +27,11 @@ namespace Pomp.Features
         internal const int MaxNameChars = 40;
         internal const int MaxPieceChars = 8000;
         internal const int MaxOptimizedChars = 16000;
-        internal const string FileName = "knowledge.json";
+        internal const string ModePinned = "pinned";
+        internal const string ModeAuto = "auto";
+        internal const string ModeManual = "manual";
+        internal const string AutoRetentionSession = "session";
+        internal const string AutoRetentionTurn = "turn";
 
         /// <summary>Distinct hues a new knowledge takes in turn (a color default, not a tag).</summary>
         internal static readonly string[] ColorRotation = new[] { "#E5484D", "#F76B15", "#FFB224", "#46A758", "#12A594", "#0090FF", "#8E4EC6", "#D6409F" };
@@ -42,40 +47,46 @@ namespace Pomp.Features
         private static readonly Regex IdRegex = new Regex(@"\A[0-9a-f]{32}\z", RegexOptions.CultureInvariant);
         private static readonly Regex ColorRegex = new Regex(@"\A#[0-9A-Fa-f]{6}\z", RegexOptions.CultureInvariant);
         private static readonly Regex HashRegex = new Regex(@"\A[0-9a-f]{64}\z", RegexOptions.CultureInvariant);
-        private static readonly HashSet<string> RowFields = new HashSet<string>(StringComparer.Ordinal) { "id", "name", "color", "scope", "use", "default", "pieces", "optimized", "roles", "teams", "createdAt", "updatedAt", "revision" };
+        private static readonly HashSet<string> RowFields = new HashSet<string>(StringComparer.Ordinal) { "id", "name", "color", "scope", "use", "default", "mode", "autoRetention", "pieces", "optimized", "roles", "teams", "createdAt", "updatedAt", "revision" };
 
-        private static readonly WorkspaceJsonFile.Shape Shape = new WorkspaceJsonFile.Shape
+        internal static readonly WorkspaceJsonFile.Shape LegacyShape = new WorkspaceJsonFile.Shape
         {
-            Folder = "knowledge-v2", FileName = FileName, Rows = "knowledge", MaxBytes = MaxBytes, MaxRows = int.MaxValue, Shared = true,
+            Folder = "knowledge-v2", Rows = "knowledge", MaxBytes = MaxBytes, MaxRows = int.MaxValue,
             Fields = RowFields, CheckRow = CheckRow,
+            Unreadable = ("이전 지식을 읽지 못했어요: ", "The previous knowledge could not be read: "),
+        };
+
+        internal static readonly WorkspaceJsonFile.Shape Shape = new WorkspaceJsonFile.Shape
+        {
+            Folder = "knowledge-project", Rows = "knowledge", MaxBytes = MaxBytes, MaxRows = int.MaxValue, Shared = true,
+            Fields = RowFields, CheckRow = row => CheckCurrent(row, "project"),
             Busy = ("다른 창에서 지식 저장소를 쓰고 있어요.", "The knowledge store is busy in another window."),
             Full = ("지식 저장소가 가득 찼어요.", "The knowledge store is full."),
             Unreadable = ("지식 저장소 파일을 읽지 못했어요: ", "The knowledge store could not be read: "),
         };
 
-        private static readonly WorkspaceJsonFile.Shape UserShape = new WorkspaceJsonFile.Shape
+        internal static readonly WorkspaceJsonFile.Shape UserShape = new WorkspaceJsonFile.Shape
         {
             Folder = "knowledge-user", Rows = "knowledge", MaxBytes = MaxBytes, MaxRows = int.MaxValue,
-            Fields = RowFields, CheckRow = CheckRow,
+            Fields = RowFields, CheckRow = row => CheckCurrent(row, "user"),
             Busy = ("다른 창에서 PC 전체 지식을 쓰고 있어요.", "This PC's knowledge is busy in another window."),
             Full = ("PC 전체 지식 저장소가 가득 찼어요.", "This PC's knowledge store is full."),
-            Unreadable = ("PC 전체 지식 파일(~/.pomp/knowledge.json)을 읽지 못했어요: ", "This PC's knowledge file (~/.pomp/knowledge.json) could not be read: "),
+            Unreadable = ($"PC 전체 지식 파일(~/.pomp/{KnowledgeStorageLayout.FileName})을 읽지 못했어요: ", $"This PC's knowledge file (~/.pomp/{KnowledgeStorageLayout.FileName}) could not be read: "),
         };
 
-        private readonly WorkspaceJsonFile store;
-        private readonly WorkspaceJsonFile user;
-        private readonly WorkspaceJsonFile? v1;
+        private readonly Slot store;
+        private readonly Slot user;
         private readonly JObject? expectedRow;
         private readonly string? writeScope;
 
         internal KnowledgeStore(string dataDirectory, string workspaceRoot, string? userHome)
         {
-            store = new WorkspaceJsonFile(dataDirectory, workspaceRoot, Shape);
-            user = WorkspaceJsonFile.At(UserFile(userHome), UserShape);
-            v1 = WorkspaceJsonFile.AtOldLocation(dataDirectory, workspaceRoot, V1Shape);
+            store = KnowledgeStorageLayout.Project(dataDirectory, workspaceRoot);
+            user = KnowledgeStorageLayout.User(userHome);
+            CheckSeparate(store.Current, user.Current);
         }
 
-        private KnowledgeStore(WorkspaceJsonFile project, WorkspaceJsonFile user, string scope, JObject? expected)
+        private KnowledgeStore(Slot project, Slot user, string scope, JObject? expected)
         {
             store = project;
             this.user = user;
@@ -90,74 +101,97 @@ namespace Pomp.Features
         internal static KnowledgeStore OpenForAgent(string dataDirectory, string root, string? home, string tag,
             string? id, int revision, string? createScope, out Knowledge? target)
         {
-            var project = WorkspaceJsonFile.At(Path.Combine(ProjectData.ProjectFolder(root), FileName), Shape,
-                Path.Combine(ProjectData.LocalFolder(root), FileName + ".lock"));
-            var mine = WorkspaceJsonFile.At(UserFile(home), UserShape);
-            if (string.Equals(project.FilePath, mine.FilePath, Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-                throw new InvalidOperationException("The project and user knowledge paths overlap.");
-            if (!File.Exists(project.FilePath) && (File.Exists(Path.Combine(ProjectData.LocalFolder(root), FileName))
-                || File.Exists(WorkspaceJsonFile.OldPath(dataDirectory, Shape.Folder, root))
-                || File.Exists(WorkspaceJsonFile.OldPath(dataDirectory, V1Shape.Folder, root))))
-                throw new InvalidOperationException("Open the Knowledge page to migrate the existing store before using this tool.");
+            var project = KnowledgeStorageLayout.Project(dataDirectory, root);
+            var mine = KnowledgeStorageLayout.User(home);
+            CheckSeparate(project.Current, mine.Current);
+            var rows = Rows(ReadCurrent(project) ?? throw Unavailable(), ReadCurrent(mine) ?? throw Unavailable(), rejectConflicts: true);
             target = null;
-            if (createScope != null) return new KnowledgeStore(project, mine, createScope, null);
+            if (createScope != null)
+            {
+                CheckScope(createScope);
+                (createScope == "project" ? project : mine).RequireReady();
+                return new KnowledgeStore(project, mine, createScope, null);
+            }
 
-            var projectRows = project.Read();
-            var userRows = mine.Read();
-            var matches = projectRows.Concat(userRows).OfType<JObject>()
-                .Where(r => string.Equals((string?)r["name"], tag, StringComparison.OrdinalIgnoreCase));
+            var matches = rows.Where(r => string.Equals((string?)r["name"], tag, StringComparison.OrdinalIgnoreCase));
             if (id != null) matches = matches.Where(r => (string?)r["id"] == id && (int)r["revision"]! == revision);
             var row = matches.SingleOrDefault() ?? throw new InvalidOperationException("The named knowledge is missing or changed.");
-            var inProject = ReferenceEquals(row.Parent, projectRows);
-            if ((inProject ? userRows : projectRows).OfType<JObject>().Any(r => (string?)r["id"] == (string?)row["id"]))
-                throw new InvalidOperationException("The named knowledge is ambiguous.");
             row.Remove(); // Retain only the requested row across approval, not the store.
-            row["scope"] = inProject ? "project" : "user";
             target = ToKnowledge(row);
             return new KnowledgeStore(project, mine, target.Scope, row);
         }
 
-        /// <summary><c>~/.pomp/knowledge.json</c>: the knowledge of every project on this PC.</summary>
-        internal static string UserFile(string? userHome) => Path.Combine(ToolResourceFiles.Home(userHome), ".pomp", FileName);
-
-        /// <summary>Both files as one list, newest first. A row is in the file of its scope; an id seen twice (an interrupted move) counts once, the project's.</summary>
-        private JArray ReadAll() => Merge(store.Read(), user.Read());
-
-        private static JArray Merge(JArray project, JArray mine)
+        internal static void CheckSeparate(WorkspaceJsonFile project, WorkspaceJsonFile mine)
         {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            var rows = new List<JObject>();
-            foreach (var (rowsOf, scope) in new[] { (project, "project"), (mine, "user") })
-                foreach (var row in rowsOf.OfType<JObject>())
-                {
-                    if (!seen.Add((string)row["id"]!)) continue;
-                    var copy = (JObject)row.DeepClone();
-                    // The file decides the scope ("personal", an earlier scope, was project knowledge too).
-                    copy["scope"] = scope;
-                    rows.Add(copy);
-                }
-            return new JArray(rows.Select((row, index) => (row, index)).OrderByDescending(x => (string)x.row["createdAt"]!, StringComparer.Ordinal).ThenBy(x => x.index).Select(x => x.row));
+            if (string.Equals(project.FilePath, mine.FilePath, Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                throw new InvalidOperationException("The project and user knowledge paths overlap.");
         }
 
-        /// <summary>Applies <paramref name="change"/> to the merged list and writes each knowledge back to the file of its scope.</summary>
-        private T MutateAll<T>(Func<JArray, T> change) => store.MutateWith(user, (project, mine) =>
+        internal static string DuplicateIdProblem => PompLanguage.Pick(
+            $"프로젝트와 개인 지식에 같은 ID가 있어요. 두 {KnowledgeStorageLayout.FileName} 파일의 중복 ID를 해결해 주세요.",
+            $"Project and user knowledge share an ID. Resolve the duplicate in the two {KnowledgeStorageLayout.FileName} files.");
+
+        private static InvalidOperationException Unavailable() => new InvalidOperationException(PompLanguage.Pick(
+            $"사용할 수 없는 {KnowledgeStorageLayout.FileName} 파일을 확인하거나 복구해 주세요.",
+            $"Check or restore the unavailable {KnowledgeStorageLayout.FileName} file."));
+
+        // Null means unavailable, never a writable empty scope. Inspect reports the problem; ordinary reads
+        // need neither the legacy body nor the details of a parser error to use the other scope.
+        private static JArray? ReadCurrent(Slot slot)
         {
-            var before = writeScope == null ? new HashSet<string>(mine.OfType<JObject>().Select(r => (string)r["id"]!), StringComparer.Ordinal) : null;
-            var merged = Merge(project, mine);
+            try
+            {
+                var rows = slot.Current.Read();
+                return rows.Count == 0 && !Slot.Exists(slot.Target) && Slot.Exists(slot.Marker) ? null : rows;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException) { return null; }
+        }
+
+        // Each file is already validated for scope and unique IDs. A move interrupted between writes, or
+        // a Git checkout, may put an ID in both files. Neither copy is safe to inject, authorize or rewrite.
+        private static IEnumerable<JObject> Rows(JArray? project, JArray? mine, bool rejectConflicts = false)
+        {
+            if (project == null || project.Count == 0) return mine?.OfType<JObject>() ?? Enumerable.Empty<JObject>();
+            if (mine == null || mine.Count == 0) return project.OfType<JObject>();
+            var rows = project.Concat(mine).OfType<JObject>();
+            var conflicts = new HashSet<string>(project.Select(row => (string)row["id"]!), StringComparer.Ordinal);
+            conflicts.IntersectWith(mine.Select(row => (string)row["id"]!));
+            if (conflicts.Count == 0) return rows;
+            if (rejectConflicts) throw new InvalidOperationException(DuplicateIdProblem);
+            return rows.Where(row => !conflicts.Contains((string)row["id"]!));
+        }
+
+        /// <summary>Recheck both bodies under both leases. Only the visible, changed scopes are replaced.</summary>
+        private T MutateAll<T>(Func<JArray, T> change, bool requireBoth = false) => store.Current.MutateWith(user.Current, () =>
+        {
+            var project = ReadCurrent(store);
+            var mine = ReadCurrent(user);
+            if ((requireBoth || writeScope != null) && (project == null || mine == null)) throw Unavailable();
+            var merged = new JArray(Rows(project, mine, rejectConflicts: true));
             if (expectedRow != null)
             {
-                var id = (string)expectedRow["id"]!;
-                var current = Find(merged, id, (int)expectedRow["revision"]!);
-                // A duplicate in the other file (interrupted move) could resurrect a deletion or change its scope.
-                var other = writeScope == "project" ? mine : project;
-                if (!JToken.DeepEquals(current, expectedRow) || other.OfType<JObject>().Any(r => (string?)r["id"] == id))
+                var current = Find(merged, (string)expectedRow["id"]!, (int)expectedRow["revision"]!);
+                if (!JToken.DeepEquals(current, expectedRow))
                     throw new InvalidOperationException("The knowledge changed after preparation.");
             }
             var result = change(merged);
-            var nextProject = writeScope == "user" ? project : new JArray(merged.OfType<JObject>().Where(r => (string?)r["scope"] == "project"));
-            var nextMine = writeScope == "project" ? mine : new JArray(merged.OfType<JObject>().Where(r => (string?)r["scope"] == "user"));
-            // The file a knowledge moved into is written first: an interruption leaves it in both files, never in none.
-            return (result, nextProject, nextMine, before != null && nextMine.OfType<JObject>().Any(r => !before.Contains((string)r["id"]!)));
+            JArray? Replacement(string scope, JArray? previous)
+            {
+                var next = merged.Where(r => (string?)r["scope"] == scope);
+                if (previous == null)
+                {
+                    if (next.Any()) throw Unavailable(); // Create or move into an unreadable scope.
+                    return null;
+                }
+                if (previous.SequenceEqual(next, JToken.EqualityComparer)) return null;
+                if (writeScope != null && scope != writeScope) throw new InvalidOperationException("The knowledge changed scope.");
+                return new JArray(next);
+            }
+
+            var nextProject = Replacement("project", project);
+            var nextMine = Replacement("user", mine);
+            // Publish the destination first. With both sides changed, only a move into user grows that file.
+            return (result, nextProject, nextMine, nextProject != null && nextMine != null && nextMine.Count > mine!.Count);
         });
 
         internal sealed class Knowledge
@@ -175,8 +209,12 @@ namespace Pomp.Features
             public string CreatedAt { get; set; } = "";
             public string UpdatedAt { get; set; } = "";
             public int Revision { get; set; } = 1;
-            /// <summary>Used in every conversation, agent and team without being selected.</summary>
-            public bool Default { get; set; }
+            /// <summary>How this knowledge enters a conversation: <c>pinned</c>, <c>auto</c>, or <c>manual</c>.</summary>
+            public string Mode { get; set; } = ModeAuto;
+            /// <summary>When <see cref="Mode"/> is <c>auto</c>, whether auto-selection stays for the conversation (<c>session</c>) or applies per turn (<c>turn</c>).</summary>
+            public string AutoRetention { get; set; } = AutoRetentionSession;
+            /// <summary>True when <see cref="Mode"/> is <c>pinned</c> (used in every conversation, agent and team without being selected).</summary>
+            public bool Default => Mode == ModePinned;
         }
 
         internal sealed class Piece
@@ -228,25 +266,16 @@ namespace Pomp.Features
             public bool AlreadySaved { get; set; }
         }
 
-        /// <summary>Newest first. Throws when the file is unreadable (the caller reports it; nothing is reset).</summary>
-        internal IReadOnlyList<Knowledge> List()
-        {
-            EnsureMigrated();
-            return ReadAll().OfType<JObject>().Select(ToKnowledge).ToList();
-        }
+        /// <summary>Unambiguous current knowledge from each readable scope, newest first.</summary>
+        internal IReadOnlyList<Knowledge> List() => List(ReadCurrent(store), ReadCurrent(user));
 
-        internal Knowledge? FindByName(string name)
-        {
-            EnsureMigrated();
-            return ReadAll().OfType<JObject>().Where(row => string.Equals((string?)row["name"], name, StringComparison.OrdinalIgnoreCase))
-                .Select(ToKnowledge).FirstOrDefault();
-        }
+        internal static IReadOnlyList<Knowledge> List(JArray? project, JArray? mine) =>
+            Rows(project, mine).OrderByDescending(row => (string)row["createdAt"]!, StringComparer.Ordinal).Select(ToKnowledge).ToList();
 
         /// <summary>The knowledge, or an error when the id is unknown or the revision is stale.</summary>
         internal Knowledge Get(string id, int revision)
         {
-            EnsureMigrated();
-            var row = ReadAll().OfType<JObject>().FirstOrDefault(r => (string?)r["id"] == id);
+            var row = Rows(ReadCurrent(store), ReadCurrent(user)).FirstOrDefault(r => (string?)r["id"] == id);
             if (row == null || (int)row["revision"]! != revision) throw new InvalidOperationException(PompLanguage.Pick("지식이 바뀌었거나 지워졌어요.", "The knowledge changed or was deleted."));
             return ToKnowledge(row);
         }
@@ -269,18 +298,41 @@ namespace Pomp.Features
         internal static string RenderPiece(string text, Anchor? anchor) =>
             anchor == null ? text : "`" + anchor.Path + "` lines " + anchor.StartLine + "–" + anchor.EndLine + ":\n```\n" + text + "\n```";
 
-        /// <summary>Makes the knowledge a default (ticked in every conversation's basket until unticked there) or an ordinary one.</summary>
-        internal void SetDefault(string id, int revision, bool on)
+        /// <summary>Sets how this knowledge enters conversations (<c>pinned</c>, <c>auto</c>, or <c>manual</c>).</summary>
+        internal void SetMode(string id, int revision, string mode)
         {
-            EnsureMigrated();
+            mode = CheckMode(mode);
             MutateAll(rows =>
             {
                 var row = Find(rows, id, revision);
-                if (((bool?)row["default"] == true) == on) return id;
-                if (on) row["default"] = true; else row.Remove("default");
+                if ((string?)row["mode"] == mode) return id;
+                row["mode"] = mode;
                 Touch(row);
                 return id;
             });
+        }
+
+        /// <summary>Makes the knowledge a default (pinned in every conversation's basket until unticked there) or manual.</summary>
+        internal void SetDefault(string id, int revision, bool on) =>
+            SetMode(id, revision, on ? ModePinned : ModeManual);
+
+        internal static string CheckMode(string mode)
+        {
+            if (mode is not (ModePinned or ModeAuto or ModeManual))
+                throw new ArgumentException(PompLanguage.Pick("적용 방식이 올바르지 않아요.", "The knowledge apply mode is invalid."));
+            return mode;
+        }
+
+        internal static string CheckAutoRetention(string retention)
+        {
+            if (retention is not (AutoRetentionSession or AutoRetentionTurn))
+                throw new ArgumentException(PompLanguage.Pick("자동 유지 방식이 올바르지 않아요.", "The auto retention setting is invalid."));
+            return retention;
+        }
+
+        private static void WriteAutoRetention(JObject row, string retention)
+        {
+            if (retention == AutoRetentionTurn) row["autoRetention"] = AutoRetentionTurn; else row.Remove("autoRetention");
         }
 
         private static void CheckScope(string scope)
@@ -351,15 +403,16 @@ namespace Pomp.Features
         }
 
         /// <summary>Creates the knowledge (a null color takes the next rotation color); a duplicate name is an error.</summary>
-        internal string Create(string name, string? color, string scope, PieceInput? piece, string source = "user")
+        internal string Create(string name, string? color, string scope, PieceInput? piece, string source = "user", string? mode = null, string? autoRetention = null)
         {
             name = CheckName(name);
             color = color == null ? null : CheckColor(color);
             CheckScope(scope);
             CheckSource(source);
+            var resolvedMode = mode == null ? ModeAuto : CheckMode(mode);
+            var resolvedRetention = autoRetention == null ? AutoRetentionSession : CheckAutoRetention(autoRetention);
             var text = piece == null ? null : CheckText(piece.Text);
             var anchor = piece?.Anchor == null ? null : CheckAnchor(piece!.Anchor!);
-            EnsureMigrated();
             return MutateAll(rows =>
             {
                 if (rows.OfType<JObject>().Any(r => string.Equals((string?)r["name"], name, StringComparison.OrdinalIgnoreCase)))
@@ -372,28 +425,34 @@ namespace Pomp.Features
                     ["scope"] = scope, ["use"] = "original", ["pieces"] = new JArray(), ["roles"] = new JArray(), ["teams"] = new JArray(),
                     ["createdAt"] = now, ["updatedAt"] = now, ["revision"] = 1,
                 };
+                row["mode"] = resolvedMode;
+                WriteAutoRetention(row, resolvedRetention);
                 if (text != null) ((JArray)row["pieces"]!).Add(PieceRow(Guid.NewGuid().ToString("N"), text, source, "saved", anchor, now));
                 rows.Insert(0, row);
                 return id;
             });
         }
 
-        internal void Update(string id, int revision, string name, string color, string scope, string use)
+        internal void Update(string id, int revision, string name, string color, string scope, string use, string? mode = null, string? autoRetention = null)
         {
             name = CheckName(name);
             color = CheckColor(color);
             CheckScope(scope);
             if (use != "original" && use != "optimized") throw new ArgumentException(PompLanguage.Pick("사용 방식이 올바르지 않아요.", "The knowledge use is invalid."));
-            EnsureMigrated();
+            if (mode != null) mode = CheckMode(mode);
+            if (autoRetention != null) autoRetention = CheckAutoRetention(autoRetention);
             MutateAll(rows =>
             {
                 var row = Find(rows, id, revision);
-                if (rows.OfType<JObject>().Any(r => r != row && string.Equals((string?)r["name"], name, StringComparison.OrdinalIgnoreCase)))
+                if (!string.Equals((string?)row["name"], name, StringComparison.Ordinal) &&
+                    rows.OfType<JObject>().Any(r => r != row && string.Equals((string?)r["name"], name, StringComparison.OrdinalIgnoreCase)))
                     throw new InvalidOperationException(PompLanguage.Pick("같은 이름의 지식이 있어요.", "A knowledge with this name already exists."));
                 row["name"] = name;
                 row["color"] = color;
                 row["scope"] = scope;
                 row["use"] = use;
+                if (mode != null) row["mode"] = mode;
+                if (autoRetention != null) WriteAutoRetention(row, autoRetention);
                 Touch(row);
                 return id;
             });
@@ -401,23 +460,23 @@ namespace Pomp.Features
 
         internal void Delete(string id, int revision)
         {
-            EnsureMigrated();
             MutateAll(rows => { rows.Remove(Find(rows, id, revision)); return id; });
         }
 
         /// <summary>
         /// Adds the piece; a duplicate of another saved piece adds nothing and answers that piece's id (no revision bump).
         /// </summary>
-        internal string AddPiece(string id, int revision, PieceInput piece, string source, string status)
+        internal string AddPiece(string id, int revision, PieceInput piece, string source, string status, string? expectedScope = null)
         {
             var text = CheckText(piece.Text);
             var anchor = piece.Anchor == null ? null : CheckAnchor(piece.Anchor);
             CheckSource(source);
             if (status != "saved" && status != "candidate") throw new ArgumentException(PompLanguage.Pick("상태가 올바르지 않아요.", "The piece status is invalid."));
-            EnsureMigrated();
             return MutateAll(rows =>
             {
                 var row = Find(rows, id, revision);
+                if (expectedScope != null && (string?)row["scope"] != expectedScope)
+                    throw new InvalidOperationException(PompLanguage.Pick("지식의 범위가 바뀌었어요.", "The knowledge changed scope."));
                 var pieces = (JArray)row["pieces"]!;
                 var dupe = pieces.OfType<JObject>().FirstOrDefault(p => (string?)p["status"] == "saved" && SameText((string?)p["text"], text) && SamePath(p["anchor"] as JObject, anchor));
                 if (dupe != null) return (string)dupe["id"]!;
@@ -432,7 +491,6 @@ namespace Pomp.Features
         internal void UpdatePiece(string id, int revision, string pieceId, string text)
         {
             text = CheckText(text);
-            EnsureMigrated();
             MutateAll(rows =>
             {
                 var row = Find(rows, id, revision);
@@ -456,7 +514,6 @@ namespace Pomp.Features
         /// <summary>Deleting the last piece of a candidate knowledge deletes the knowledge itself.</summary>
         internal void DeletePiece(string id, int revision, string pieceId)
         {
-            EnsureMigrated();
             MutateAll(rows =>
             {
                 var row = Find(rows, id, revision);
@@ -474,7 +531,6 @@ namespace Pomp.Features
         /// <summary>A candidate becomes knowledge only through the user; accepting into a duplicate of another saved piece removes the accepted piece instead.</summary>
         internal void AcceptPiece(string id, int revision, string pieceId)
         {
-            EnsureMigrated();
             MutateAll(rows =>
             {
                 var row = Find(rows, id, revision);
@@ -494,46 +550,53 @@ namespace Pomp.Features
         /// Stores the editor-model result; false (nothing written) when the knowledge is gone or its pieces changed since
         /// <paramref name="sourceHash"/> was taken. Overlong text is cut to the limit (normalized again, so it stays readable).
         /// </summary>
-        internal bool SetOptimized(string id, string text, string sourceHash, string? model, bool useOptimized = false)
+        internal bool SetOptimized(string id, string text, string sourceHash, string? model, bool useOptimized = false,
+            string? expectedScope = null, int? expectedRevision = null, DateTimeOffset? optimizedAt = null,
+            string? mode = null, string? autoRetention = null)
         {
             text = KnowledgeText.Normalize(text);
             if (text.Length > MaxOptimizedChars) text = KnowledgeText.Normalize(text.Substring(0, MaxOptimizedChars));
-            if (text.Length == 0) throw new ArgumentException(PompLanguage.Pick("요약본이 올바르지 않아요.", "The summary is invalid."));
-            if (sourceHash == null || !HashRegex.IsMatch(sourceHash)) throw new ArgumentException(PompLanguage.Pick("요약본이 올바르지 않아요.", "The summary is invalid."));
-            if (model != null && (model.Length == 0 || model.Length > 200 || model.Any(char.IsControl))) throw new ArgumentException(PompLanguage.Pick("요약본이 올바르지 않아요.", "The summary is invalid."));
-            EnsureMigrated();
+            if (text.Length == 0) throw new ArgumentException(PompLanguage.Pick("변환 결과가 올바르지 않아요.", "The formatted result is invalid."));
+            if (sourceHash == null || !HashRegex.IsMatch(sourceHash)) throw new ArgumentException(PompLanguage.Pick("변환 결과가 올바르지 않아요.", "The formatted result is invalid."));
+            if (model != null && (model.Length == 0 || model.Length > 200 || model.Any(char.IsControl))) throw new ArgumentException(PompLanguage.Pick("변환 결과가 올바르지 않아요.", "The formatted result is invalid."));
+            if (mode != null) mode = CheckMode(mode);
+            if (autoRetention != null) autoRetention = CheckAutoRetention(autoRetention);
             return MutateAll(rows =>
             {
                 var row = rows.OfType<JObject>().FirstOrDefault(r => (string?)r["id"] == id);
-                if (row == null) return false;
+                if (row == null || (expectedScope != null && (string?)row["scope"] != expectedScope) ||
+                    (expectedRevision != null && (int?)row["revision"] != expectedRevision)) return false;
                 if (KnowledgeText.Hash(OriginalOfRow(row)) != sourceHash) return false;
-                var optimized = new JObject { ["text"] = text, ["sourceHash"] = sourceHash, ["createdAt"] = DateTimeOffset.UtcNow.ToString("O") };
+                var optimized = new JObject { ["text"] = text, ["sourceHash"] = sourceHash, ["createdAt"] = (optimizedAt ?? DateTimeOffset.UtcNow).ToString("O") };
                 if (model != null) optimized["model"] = model;
                 row["optimized"] = optimized;
+                if (mode != null) row["mode"] = mode;
+                if (autoRetention != null) WriteAutoRetention(row, autoRetention);
                 if (useOptimized) row["use"] = "optimized";
                 Touch(row);
                 return true;
             });
         }
 
-        /// <summary>After it, exactly the knowledge in <paramref name="ids"/> has <paramref name="name"/> in its roles or teams.</summary>
-        internal void Assign(string kind, string name, IEnumerable<string> ids)
+        /// <summary>Replace this role or team's assignments only within the checklist the user saw.</summary>
+        internal void Assign(string kind, string name, IEnumerable<string> ids, IEnumerable<string> visibleIds)
         {
             if (kind != "role" && kind != "team") throw new ArgumentException(PompLanguage.Pick("대상이 올바르지 않아요.", "The assign target is invalid."));
             if (name == null || !TeamNameRegex.IsMatch(name))
                 throw new ArgumentException(PompLanguage.Pick(kind == "role" ? "역할 이름이 올바르지 않아요." : "팀 ID가 올바르지 않아요.", kind == "role" ? "The role name is invalid." : "The team id is invalid."));
             var wanted = new HashSet<string>(ids ?? Enumerable.Empty<string>(), StringComparer.Ordinal);
             if (wanted.Any(i => i == null || !IdRegex.IsMatch(i))) throw new ArgumentException(PompLanguage.Pick("지식이 바뀌었거나 지워졌어요.", "The knowledge changed or was deleted."));
-            EnsureMigrated();
-            var known = new HashSet<string>(ReadAll().OfType<JObject>().Select(r => (string)r["id"]!), StringComparer.Ordinal);
-            if (!wanted.All(known.Contains)) throw new InvalidOperationException(PompLanguage.Pick("지식이 바뀌었거나 지워졌어요.", "The knowledge changed or was deleted."));
+            var visible = new HashSet<string>(visibleIds, StringComparer.Ordinal);
+            if (!wanted.IsSubsetOf(visible)) throw new InvalidOperationException(PompLanguage.Pick("지식이 바뀌었거나 지워졌어요.", "The knowledge changed or was deleted."));
             MutateAll(rows =>
             {
                 foreach (var row in rows.OfType<JObject>())
                 {
+                    var id = (string)row["id"]!;
+                    if (!visible.Remove(id)) continue;
                     var list = (JArray)row[kind == "role" ? "roles" : "teams"]!;
                     var has = list.Any(t => (string?)t == name);
-                    if (wanted.Contains((string)row["id"]!))
+                    if (wanted.Contains(id))
                     {
                         if (has) continue;
                         list.Add(name);
@@ -546,6 +609,7 @@ namespace Pomp.Features
                     }
                 }
 
+                if (visible.Count != 0) throw new InvalidOperationException(PompLanguage.Pick("지식이 바뀌었거나 지워졌어요.", "The knowledge changed or was deleted."));
                 return name;
             });
         }
@@ -555,10 +619,9 @@ namespace Pomp.Features
         {
             var name = CheckName(tag);
             text = CheckText(text);
-            EnsureMigrated();
             return MutateAll(rows =>
             {
-                var row = rows.OfType<JObject>().FirstOrDefault(r => string.Equals((string?)r["name"], name, StringComparison.OrdinalIgnoreCase));
+                var row = rows.OfType<JObject>().SingleOrDefault(r => string.Equals((string?)r["name"], name, StringComparison.OrdinalIgnoreCase));
                 if (row != null)
                 {
                     var pieces = (JArray)row["pieces"]!;
@@ -575,13 +638,13 @@ namespace Pomp.Features
                 var created = new JObject
                 {
                     ["id"] = id, ["name"] = name, ["color"] = DefaultColor(rows.OfType<JObject>().Select(r => (string?)r["color"] ?? "")),
-                    ["scope"] = "project", ["use"] = "original",
+                    ["scope"] = "project", ["use"] = "original", ["mode"] = ModeAuto,
                     ["pieces"] = new JArray(PieceRow(Guid.NewGuid().ToString("N"), text, "agent", "candidate", null, now)),
                     ["roles"] = new JArray(), ["teams"] = new JArray(), ["createdAt"] = now, ["updatedAt"] = now, ["revision"] = 1,
                 };
                 rows.Insert(0, created);
                 return new ProposeOutcome { KnowledgeId = id, PieceId = (string)((JArray)created["pieces"]!)[0]!["id"]!, NewKnowledge = true };
-            });
+            }, requireBoth: true);
         }
 
         /// <summary>Silent anchor moves found while building the view: new lines without a revision bump or timestamp change.</summary>
@@ -589,7 +652,6 @@ namespace Pomp.Features
         {
             var list = moves.ToList();
             if (list.Count == 0) return;
-            EnsureMigrated();
             MutateAll(rows =>
             {
                 foreach (var move in list)
@@ -671,7 +733,7 @@ namespace Pomp.Features
             return row;
         }
 
-        private static Knowledge ToKnowledge(JObject row) => new Knowledge
+        internal static Knowledge ToKnowledge(JObject row) => new Knowledge
         {
             Id = (string)row["id"]!, Name = (string)row["name"]!, Color = (string)row["color"]!, Scope = (string)row["scope"]!, Use = (string)row["use"]!,
             Pieces = ((JArray)row["pieces"]!).OfType<JObject>().Select(p => new Piece
@@ -685,13 +747,21 @@ namespace Pomp.Features
             } : null,
             Roles = ((JArray)row["roles"]!).Select(t => (string)t!).ToList(),
             Teams = ((JArray)row["teams"]!).Select(t => (string)t!).ToList(),
-            CreatedAt = (string)row["createdAt"]!, UpdatedAt = (string)row["updatedAt"]!, Revision = (int)row["revision"]!, Default = (bool?)row["default"] == true,
+            CreatedAt = (string)row["createdAt"]!, UpdatedAt = (string)row["updatedAt"]!, Revision = (int)row["revision"]!,
+            Mode = (string)row["mode"]!, AutoRetention = (string?)row["autoRetention"] ?? AutoRetentionSession,
         };
 
         private static Anchor? ToAnchor(JObject? anchor) => anchor == null ? null : new Anchor
         {
             Path = (string)anchor["path"]!, StartLine = (int)anchor["startLine"]!, EndLine = (int)anchor["endLine"]!, Hash = (string)anchor["hash"]!,
         };
+
+        private static void CheckCurrent(JObject row, string scope)
+        {
+            CheckRow(row);
+            if (row["mode"] == null || row["default"] != null || (string?)row["scope"] != scope)
+                throw new InvalidDataException("Invalid knowledge generation or scope.");
+        }
 
         /// <summary>Row types and meaning: wrong types, contents or anchor hashes make the whole store unreadable (it stays as it is).</summary>
         private static void CheckRow(JObject row)
@@ -707,6 +777,10 @@ namespace Pomp.Features
             if ((string)row["scope"]! is not ("project" or "user" or "personal") || (string)row["use"]! is not ("original" or "optimized"))
                 throw new InvalidDataException("Invalid knowledge scope or use.");
             if (row["default"] != null && row["default"]!.Type != JTokenType.Boolean) throw new InvalidDataException("Invalid knowledge default.");
+            if (row["mode"] != null && (row["mode"]!.Type != JTokenType.String || (string)row["mode"]! is not (ModePinned or ModeAuto or ModeManual)))
+                throw new InvalidDataException("Invalid knowledge mode.");
+            if (row["autoRetention"] != null && (row["autoRetention"]!.Type != JTokenType.String || (string)row["autoRetention"]! is not (AutoRetentionSession or AutoRetentionTurn)))
+                throw new InvalidDataException("Invalid knowledge autoRetention.");
             var pieceIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (var token in pieces)
             {
@@ -759,9 +833,8 @@ namespace Pomp.Features
             }
         }
 
-        // ---- one-time migration from the v1 store (read from its old place in the data directory, removed once imported) ----
-
-        private static readonly WorkspaceJsonFile.Shape V1Shape = new WorkspaceJsonFile.Shape
+        // Only the migration service reads this shape. No ordinary reader or writer takes ownership of v1 files.
+        internal static readonly WorkspaceJsonFile.Shape V1Shape = new WorkspaceJsonFile.Shape
         {
             Folder = "knowledge", Rows = "entries", MaxBytes = 1024 * 1024, MaxRows = 200,
             Fields = new HashSet<string>(StringComparer.Ordinal) { "id", "kind", "scope", "team", "role", "title", "body", "status", "source", "createdAt", "updatedAt", "revision" },
@@ -770,77 +843,6 @@ namespace Pomp.Features
             Full = ("지식 저장소가 가득 찼어요.", "The knowledge store is full."),
             Unreadable = ("지식 저장소 파일을 읽지 못했어요: ", "The knowledge store could not be read: "),
         };
-
-        /// <summary>
-        /// Brings an old v1 file in the data directory into the v2 store (unless that exists already) and removes it, so that
-        /// deleting <c>.pomp</c> cannot make it come back.
-        /// </summary>
-        private void EnsureMigrated()
-        {
-            if (v1 == null) return; // Agent access never imports or deletes a legacy file.
-            var old = v1.FilePath;
-            if (!File.Exists(old)) return;
-            if (!File.Exists(store.FilePath)) Import(v1);
-            try { File.Delete(old); File.Delete(old + ".lock"); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-        }
-
-        /// <summary>
-        /// Creates the v2 store from the v1 one once: each entry becomes a piece of the knowledge named by its title (cut to
-        /// 40 chars; same names merge, and a cut title is kept as the piece's first line). Team/role scopes become project
-        /// knowledge assigned to that team/role. Only the newest 100 knowledge and 100 pieces each survive absurd old stores.
-        /// </summary>
-        private void Import(WorkspaceJsonFile legacy)
-        {
-            // Strict like the old store: a broken v1 file fails closed (nothing is written anywhere, the file stays).
-            var entries = legacy.Read().OfType<JObject>().ToList();
-            MutateAll(rows =>
-            {
-                if (rows.OfType<JObject>().Any(r => (string?)r["scope"] == "project")) return 0; // Another process (or window) migrated first.
-                var groups = new Dictionary<string, JObject>(StringComparer.OrdinalIgnoreCase);
-                var order = new List<JObject>();
-                foreach (var entry in entries)
-                {
-                    var title = (string)entry["title"]!;
-                    var name = title.Length > MaxNameChars ? title.Substring(0, MaxNameChars) : title;
-                    var text = KnowledgeText.Normalize(title.Length > MaxNameChars ? title + "\n" + (string)entry["body"]! : (string)entry["body"]!);
-                    if (text.Length == 0) continue;
-                    if (text.Length > MaxPieceChars) text = KnowledgeText.Normalize(text.Substring(0, MaxPieceChars));
-                    if (!groups.TryGetValue(name, out var row))
-                    {
-                        var scope = (string)entry["scope"]!;
-                        row = new JObject
-                        {
-                            ["id"] = Guid.NewGuid().ToString("N"), ["name"] = name, ["color"] = ColorRotation[order.Count % ColorRotation.Length],
-                            ["scope"] = "project", ["use"] = "original",
-                            ["pieces"] = new JArray(), ["roles"] = new JArray(), ["teams"] = new JArray(),
-                            ["createdAt"] = entry["createdAt"], ["updatedAt"] = entry["updatedAt"], ["revision"] = 1,
-                        };
-                        groups[name] = row;
-                        order.Add(row);
-                    }
-
-                    if ((string)entry["scope"]! == "role") AddUnique((JArray)row["roles"]!, (string)entry["role"]!);
-                    if ((string)entry["scope"]! == "team") AddUnique((JArray)row["teams"]!, (string)entry["team"]!);
-                    if (string.Compare((string)entry["createdAt"]!, (string)row["createdAt"]!, StringComparison.Ordinal) < 0) row["createdAt"] = entry["createdAt"];
-                    var pieces = (JArray)row["pieces"]!;
-                    pieces.Add(new JObject
-                    {
-                        ["id"] = Guid.NewGuid().ToString("N"), ["text"] = text, ["source"] = (string)entry["source"]!,
-                        ["status"] = (string)entry["status"]! == "candidate" ? "candidate" : "saved", ["createdAt"] = entry["createdAt"],
-                    });
-                }
-
-                foreach (var row in order) rows.Add(row);
-                return order.Count;
-            });
-        }
-
-        private static void AddUnique(JArray list, string name)
-        {
-            if (!list.Any(t => (string?)t == name)) list.Add(name);
-        }
 
         private static void CheckV1Row(JObject row)
         {

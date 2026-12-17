@@ -1,5 +1,5 @@
 import { isBuiltinRoleName, roleDescription, roleJob, roleTitle } from '../bundledDescriptions';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { newId } from '../format';
 import { useT, type MessageKey } from '../i18n';
 import {
@@ -25,7 +25,7 @@ import { Avatar, RolesCard, TeamsCard } from './AgentsTables';
 import { RunningCard, useObservedAgents } from './AgentsRunning';
 import { AvatarEditor } from './AvatarEditor';
 import { SharedInstructionsEditor } from './MainRoleEditor';
-import { Actions, Badge, Cell, DataTable, IconButton, PAGE_SIZE, Pager, Row, SearchBox, Switch, Toolbar, byName, matches, usePaged, type BadgeTone } from './ui';
+import { Actions, Badge, Cell, DataTable, IconButton, PAGE_SIZE, Pager, Row, SearchBox, Switch, byName, matches, usePaged, type BadgeTone } from './ui';
 import { advisorCount, useAdvisorsController } from '../advisors';
 
 export const agentsViews = ['roles', 'teams', 'advisors', 'running'] as const;
@@ -148,8 +148,6 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
   const [editingRole, setEditingRole] = useState<{ isNew: boolean; role: Partial<Role> & { scope: RoleScope } } | null>(null);
   const [editingTeam, setEditingTeam] = useState<{ isNew: boolean; team: Partial<Team> & { scope: TeamScope } } | null>(null);
 
-  // Team template export/import
-  const [exportingTeam, setExportingTeam] = useState<{ scope: TeamScope; id: string } | null>(null);
   const [importingTeam, setImportingTeam] = useState(false);
 
   // In-page delete confirmation
@@ -179,7 +177,7 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
       } else if (pending.action === 'builtin') {
         setOpenPending(false);
         if (!rep.ok || !rep.role) setActionError(rep.error || t('agents.saveFailed'));
-        else if (editingTeam === null && exportingTeam === null && !importingTeam && deleteTarget === null && avatarRole === null && !editingInstructions) {
+        else if (editingTeam === null && !importingTeam && deleteTarget === null && avatarRole === null && !editingInstructions) {
           // Editing a built-in role writes a role file of its name, which the engine then uses in its place.
           // The answer can take a while: a role editor that is open by now keeps its own role, and no second dialog opens over another one.
           const role = pending.role;
@@ -284,12 +282,11 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
 
       <section id="agents-teams" role="tabpanel" aria-labelledby="agents-tab-teams" className="agents-section" data-testid="agents-teams-section" hidden={view !== 'teams'}>
         <TeamsCard connected={connected} inert={inert}
-          editorOpen={editingTeam !== null} exportOpen={exportingTeam !== null} importOpen={importingTeam}
+          editorOpen={editingTeam !== null} importOpen={importingTeam}
           onNew={() => setEditingTeam({ isNew: true, team: { scope: 'project', mode: 'lead', members: [], membersOnly: true, instructions: '' } })}
           onImport={() => setImportingTeam(true)}
           onMessage={team => onSelectTarget({ kind: 'team', id: team.id })}
           onEdit={team => setEditingTeam({ isNew: false, team: { ...team } })}
-          onExport={team => setExportingTeam({ scope: team.scope, id: team.id })}
           onDelete={team => setDeleteTarget({ kind: 'team', scope: team.scope, id: team.id, title: team.title, hash: team.hash })} />
       </section>
 
@@ -368,16 +365,7 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
         />
       )}
 
-      {/* TEAM TEMPLATE EXPORT/IMPORT DIALOGS */}
-      {exportingTeam && (
-        <TeamExportDialog
-          target={exportingTeam}
-          returnFocus={dialogOpenerRef.current}
-          disabled={!connected || inert}
-          replies={replies}
-          onClose={() => setExportingTeam(null)}
-        />
-      )}
+      {/* TEAM TEMPLATE IMPORT DIALOG */}
       {importingTeam && (
         <TeamImportDialog
           returnFocus={dialogOpenerRef.current}
@@ -430,10 +418,17 @@ function useKnowledgeChoice(kind: 'role' | 'team', name: string, onFailed: (mess
   const checked = (item: KnowledgeItem) => choice[item.id] ?? has(item);
   useEffect(() => { knowledge.refresh(); }, []);
   const assign = () => {
-    if (!name || !items.some(item => item.id in choice && choice[item.id] !== has(item))) return;
-    // A knowledge made only of proposals is not listed: it keeps what it has.
-    const ids = knowledge.items.filter(item => item.candidate ? has(item) : checked(item)).map(item => item.id);
-    void knowledge.command({ action: 'assign', kind, name, ids }).then(reply => { if (!reply.ok && reply.error) onFailed(reply.error); });
+    if (!name) return;
+    // Only checked/cleared rows participate. Unseen, untouched and candidate-only assignments belong to the store.
+    const visibleIds: string[] = []; const ids: string[] = [];
+    for (const item of items) {
+      const value = choice[item.id];
+      if (value === undefined || value === has(item)) continue;
+      visibleIds.push(item.id);
+      if (value) ids.push(item.id);
+    }
+    if (!visibleIds.length) return;
+    void knowledge.command({ action: 'assign', kind, name, visibleIds, ids }).then(reply => { if (!reply.ok && reply.error) onFailed(reply.error); });
   };
   return { items, checked, toggle: (item: KnowledgeItem, value: boolean) => setChoice(previous => ({ ...previous, [item.id]: value })), assign };
 }
@@ -564,10 +559,11 @@ function RoleEditorDialog({
   const lengths: Record<RoleTextField, number> = { title: title.trim().length, job: job.trim().length, description: description.trim().length, instructions: instructions.trim().length };
   const tooLong = (Object.keys(ROLE_LIMITS) as RoleTextField[]).find(field => lengths[field] > ROLE_LIMITS[field]);
   const acpModel = isAcpRole(model);
-  const selectedAcp = acpModel ? setup?.models?.find(item => `${item.provider}/${item.id}` === model) : undefined;
-  const levels = acpModel ? fixedLevels.filter(level => selectedAcp?.thinkingLevels?.includes(level)) : fixedLevels;
-  const effortMismatch = acpModel && thinkingLevel !== 'auto' && !levels.some(level => level === thinkingLevel);
-  const unavailable = reservedModel.test(model ?? '') && !selectedAcp;
+  const selectedModel = model && !model.startsWith('@') ? setup?.models?.find(item => `${item.provider}/${item.id}` === model) : undefined;
+  const knownLevels = acpModel ? (selectedModel?.thinkingLevels ?? []) : selectedModel?.thinkingLevels;
+  const levels = knownLevels !== undefined ? fixedLevels.filter(level => knownLevels.includes(level)) : fixedLevels;
+  const effortMismatch = knownLevels !== undefined && thinkingLevel !== 'auto' && !levels.some(level => level === thinkingLevel);
+  const unavailable = reservedModel.test(model ?? '') && !selectedModel;
   const modelBlocked = model === undefined || unavailable || effortMismatch;
   const invalid = modelBlocked || !!nameError || !title.trim() || descriptionError || !!tooLong || (tools === 'custom' && !ownTools) || disabled;
   // Save was pressed: from then on empty required fields say so (not while the role is being written).
@@ -744,7 +740,9 @@ function RoleEditorDialog({
               labelledBy="role-model-label"
               onChange={next => {
                 setModel(next);
-                if (isAcpRole(next) && !setup?.models?.find(item => `${item.provider}/${item.id}` === next)?.thinkingLevels?.includes(thinkingLevel)) setThinkingLevel('auto');
+                const nextModel = next && !next.startsWith('@') ? setup?.models?.find(item => `${item.provider}/${item.id}` === next) : undefined;
+                const nextLevels = isAcpRole(next) ? (nextModel?.thinkingLevels ?? []) : nextModel?.thinkingLevels;
+                if (nextLevels !== undefined && thinkingLevel !== 'auto' && !nextLevels.includes(thinkingLevel)) setThinkingLevel('auto');
               }}
               disabled={disabled || saving}
             />
@@ -811,7 +809,6 @@ function TeamMemberPicker({ roles, onAdd }: { roles: Role[]; onAdd: (name: strin
     .sort((a, b) => byName(roleTitle(a, t), roleTitle(b, t)) || byName(a.name, b.name)), [roles, query, t]);
   const paged = usePaged(shown, query, 8);
   return <div className="team-member-picker" data-testid="team-member-picker">
-    <Toolbar><SearchBox value={query} onChange={setQuery} label={t('agents.addMember')} testId="team-member-search" /></Toolbar>
     <DataTable columns="auto minmax(0, 1fr) auto" head={['', t('ui.col.name'), '']} label={t('agents.addMember')} testId="team-member-table" empty={!shown.length} emptyRows={1}>
       {paged.slice.map(role => {
         const title = roleTitle(role, t);
@@ -823,8 +820,11 @@ function TeamMemberPicker({ roles, onAdd }: { roles: Role[]; onAdd: (name: strin
       })}
     </DataTable>
     <Pager paged={paged} testId="team-member-pager" />
+    <SearchBox value={query} onChange={setQuery} label={t('agents.addMember')} testId="team-member-search" />
   </div>;
 }
+
+const TEAM_MEMBER_DRAG = 'application/x-pomp-team-member';
 
 function TeamEditorDialog({
   editingTeam,
@@ -851,6 +851,8 @@ function TeamEditorDialog({
   const [goal, setGoal] = useState(editingTeam.team.goal || '');
   const [mode, setMode] = useState<TeamMode>(editingTeam.team.mode || 'lead');
   const [members, setMembers] = useState<string[]>(editingTeam.team.members || []);
+  const memberDrag = useRef<{ name: string; nonce: string } | null>(null);
+  const [memberDrop, setMemberDrop] = useState<number>();
   const [mentionOnlyMembers, setMentionOnlyMembers] = useState<string[]>(editingTeam.team.mentionOnlyMembers || []);
   const [instructions, setInstructions] = useState(editingTeam.team.instructions || '');
   const [membersOnly, setMembersOnly] = useState(editingTeam.team.membersOnly ?? true);
@@ -926,13 +928,10 @@ function TeamEditorDialog({
     setMentionOnlyMembers(prev => prev.includes(roleName) ? prev.filter(name => name !== roleName) : [...prev, roleName]);
   };
 
-  const moveMember = (index: number, direction: -1 | 1) => {
-    const target = index + direction;
-    if (target < 0 || target >= members.length) return;
+  const moveMember = (index: number, target: number) => {
+    if (disabled || saving || index < 0 || target < 0 || target >= members.length || index === target) return;
     const next = [...members];
-    const temp = next[index]!;
-    next[index] = next[target]!;
-    next[target] = temp;
+    next.splice(target, 0, next.splice(index, 1)[0]!);
     setMembers(next);
     // A member moved across a page edge stays in view.
     membersPaged.setPage(Math.floor(target / PAGE_SIZE));
@@ -942,6 +941,27 @@ function TeamEditorDialog({
   const shownMembersError = membersError && (!tooFew || attempted) ? membersError : null;
   const shownIdError = idError && (idError !== 'slugRequired' || attempted) ? idError : null;
   const membersPaged = usePaged(members, editingTeam.team.id ?? '', PAGE_SIZE);
+  const canDragMember = !disabled && !saving && !tooFew;
+  function endMemberDrag() {
+    memberDrag.current = null;
+    setMemberDrop(undefined);
+  }
+  function handleMemberDrop(event: DragEvent<HTMLDivElement>, drop: boolean) {
+    const source = memberDrag.current;
+    if (!source || !canDragMember || !event.dataTransfer.types.includes(TEAM_MEMBER_DRAG)) return;
+    const element = event.target as Element;
+    const row = element.closest<HTMLElement>('.selected-member-row');
+    const arrow = element.closest<HTMLButtonElement>('[data-testid="team-members-pager"] button:enabled');
+    const from = members.indexOf(source.name);
+    // A row is the destination slot. A pager arrow targets the nearest slot on its adjacent page.
+    const target = row ? members.indexOf(row.dataset.memberId!) : arrow
+      ? arrow.value === 'next' ? membersPaged.to : membersPaged.from - 2 : -1;
+    const valid = from >= 0 && target >= 0 && target < members.length && from !== target;
+    if (valid) { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; }
+    if (!drop) { setMemberDrop(valid ? target : undefined); return; }
+    endMemberDrag();
+    if (valid && event.dataTransfer.getData(TEAM_MEMBER_DRAG) === source.nonce) moveMember(from, target);
+  }
   // What a save would write (trimmed), against the host's limits: text over a limit is never cut off, the save waits until it fits.
   const lengths: Record<TeamTextField, number> = { title: title.trim().length, goal: goal.trim().length, instructions: instructions.trim().length };
   const tooLong = (Object.keys(TEAM_LIMITS) as TeamTextField[]).find(field => lengths[field] > TEAM_LIMITS[field]);
@@ -1062,8 +1082,20 @@ function TeamEditorDialog({
             <TooLong label={t('agents.goalLabel')} length={lengths.goal} max={TEAM_LIMITS.goal} testId="team-goal-length-error" />
           </div>
 
+          <div className="form-field">
+            <label htmlFor="team-mode-select">{t('agents.modeLabel')}</label>
+            <select id="team-mode-select" value={mode} onChange={(e) => setMode(e.target.value as TeamMode)}>
+              <option value="lead">{t('agents.mode.lead')}</option>
+              <option value="parallel">{t('agents.mode.parallel')}</option>
+              <option value="pipeline">{t('agents.mode.pipeline')}</option>
+            </select>
+          </div>
+
           {/* Members (two or more, no upper limit), in order, a page at a time */}
-          <div className="form-field" role="group" aria-labelledby="team-members-label">
+          <div className="form-field team-member-order" role="group" aria-labelledby="team-members-label"
+            data-member-drop-page={memberDrop === undefined ? undefined : memberDrop < membersPaged.from - 1 ? 'previous' : memberDrop >= membersPaged.to ? 'next' : undefined}
+            onDragOver={event => handleMemberDrop(event, false)} onDrop={event => handleMemberDrop(event, true)}
+            onDragLeave={event => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setMemberDrop(undefined); }}>
             <label id="team-members-label">{t('agents.membersLabel')}</label>
             {shownMembersError && (
               <span className="field-error" role="alert" data-testid="team-members-error">
@@ -1076,9 +1108,20 @@ function TeamEditorDialog({
                 const memberTitle = roleTitle(roster.role(memName), t, memName);
                 const mentionOnly = mentionOnlyMembers.includes(memName);
                 return (
-                  <div key={memName} className="selected-member-row" data-testid={`team-selected-member-${idx}`} data-member-id={memName}>
-                    <span className="member-index">{idx + 1}.</span>
-                    <span className="member-title">{revealControls(memberTitle)}</span>
+                  <div key={memName} className="selected-member-row" data-testid={`team-selected-member-${idx}`} data-member-id={memName}
+                    data-member-drop={memberDrop === idx && memberDrag.current ? idx > members.indexOf(memberDrag.current.name) ? 'after' : 'before' : undefined}>
+                    <span className="member-handle" title={canDragMember ? t('agents.reorderMember') : undefined}
+                      data-testid={`team-member-drag-${memName}`} draggable={canDragMember}
+                      onDragStart={event => {
+                        const nonce = newId();
+                        memberDrag.current = { name: memName, nonce };
+                        event.dataTransfer.effectAllowed = 'move';
+                        event.dataTransfer.setData(TEAM_MEMBER_DRAG, nonce);
+                      }} onDragEnd={endMemberDrag}>
+                      <Icon name="grip" size={14} />
+                      <span className="member-index">{idx + 1}.</span>
+                      <span className="member-title">{revealControls(memberTitle)}</span>
+                    </span>
                     <span className="member-slug">({memName})</span>
                     <button
                       type="button"
@@ -1091,8 +1134,8 @@ function TeamEditorDialog({
                       {mentionOnly ? t('agents.memberReplyMention') : t('agents.memberReplyAll')}
                     </button>
                     <div className="member-controls">
-                      <IconButton icon="arrowUp" label={t('agents.moveUp')} testId={`team-member-up-${memName}`} disabled={idx === 0} onClick={() => moveMember(idx, -1)} />
-                      <IconButton icon="arrowDown" label={t('agents.moveDown')} testId={`team-member-down-${memName}`} disabled={idx === members.length - 1} onClick={() => moveMember(idx, 1)} />
+                      <IconButton icon="arrowUp" label={t('agents.moveUp')} testId={`team-member-up-${memName}`} disabled={disabled || saving || idx === 0} onClick={() => moveMember(idx, idx - 1)} />
+                      <IconButton icon="arrowDown" label={t('agents.moveDown')} testId={`team-member-down-${memName}`} disabled={disabled || saving || idx === members.length - 1} onClick={() => moveMember(idx, idx + 1)} />
                       <IconButton icon="x" tone="danger" label={t('agents.removeMember')} testId={`team-member-remove-${memName}`} onClick={() => removeMember(idx)} />
                     </div>
                   </div>
@@ -1102,15 +1145,6 @@ function TeamEditorDialog({
 
             <Pager paged={membersPaged} testId="team-members-pager" />
             {availableRolesToAdd.length > 0 && <TeamMemberPicker roles={availableRolesToAdd} onAdd={addMember} />}
-          </div>
-
-          <div className="form-field">
-            <label htmlFor="team-mode-select">{t('agents.modeLabel')}</label>
-            <select id="team-mode-select" value={mode} onChange={(e) => setMode(e.target.value as TeamMode)}>
-              <option value="lead">{t('agents.mode.lead')}</option>
-              <option value="parallel">{t('agents.mode.parallel')}</option>
-              <option value="pipeline">{t('agents.mode.pipeline')}</option>
-            </select>
           </div>
 
           <div className="form-field">
@@ -1152,117 +1186,12 @@ function TeamEditorDialog({
 }
 
 // -------------------------------------------------------------------------------------------------
-// TEAM TEMPLATE EXPORT/IMPORT DIALOGS
+// TEAM TEMPLATE IMPORT DIALOG
 // -------------------------------------------------------------------------------------------------
 
 const TEMPLATE_LIMIT_BYTES = 256 * 1024;
 /** Import preview: what will be created is good news, a name clash blocks the import. */
 const statusTone = (status: string): BadgeTone => status === 'new' ? 'ok' : status === 'conflict' ? 'error' : 'neutral';
-
-function TeamExportDialog({
-  target,
-  returnFocus,
-  disabled,
-  replies,
-  onClose,
-}: {
-  target: { scope: TeamScope; id: string };
-  returnFocus: HTMLElement | null;
-  disabled: boolean;
-  replies: AgentsReplyPayload[];
-  onClose: () => void;
-}) {
-  const t = useT();
-  const [template, setTemplate] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
-  const [pending, setPending] = useState(false);
-  const pendingIdRef = useRef<string | null>(null);
-  const [action, setAction] = useState<'export' | 'open'>('export');
-
-  useEffect(() => {
-    if (!pendingIdRef.current) return;
-    const rep = replies.find((r) => r.requestId === pendingIdRef.current);
-    if (rep) {
-      pendingIdRef.current = null;
-      setPending(false);
-      if (rep.ok) {
-        if (action === 'export' && rep.template !== undefined) setTemplate(rep.template);
-        else if (action === 'open') onClose();
-      } else {
-        setError(rep.error || t('agents.saveFailed'));
-      }
-    }
-  }, [replies, t, onClose, action]);
-
-  useEffect(() => {
-    if (!pending) return;
-    const timer = window.setTimeout(() => { pendingIdRef.current = null; setPending(false); setError(t('setup.noReply')); }, REPLY_TIMEOUT_MS);
-    return () => window.clearTimeout(timer);
-  }, [pending, t]);
-
-  // Fetch once on open: the template answers through the shared agents/reply stream.
-  useEffect(() => {
-    const requestId = newId();
-    pendingIdRef.current = requestId;
-    setAction('export');
-    setPending(true);
-    setError(null);
-    if (!send('agents/command', { requestId, action: 'exportTeam', scope: target.scope, name: target.id })) {
-      pendingIdRef.current = null; setPending(false); setError(t('error.hostUnavailable'));
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const copy = async () => {
-    if (template === null) return;
-    try {
-      await navigator.clipboard.writeText(template);
-      setCopied(true);
-    } catch {
-      setCopied(false);
-      setError(t('agents.templateCopyHint'));
-    }
-  };
-
-  const openInEditor = () => {
-    if (pending) return;
-    const requestId = newId();
-    pendingIdRef.current = requestId;
-    setAction('open');
-    setPending(true);
-    setError(null);
-    if (!send('agents/command', { requestId, action: 'openTeamExport', scope: target.scope, name: target.id })) {
-      pendingIdRef.current = null; setPending(false); setError(t('error.hostUnavailable'));
-    }
-  };
-
-  return (
-    <AgentDialog testId="team-export-dialog" labelledBy="team-export-title" returnFocus={returnFocus} onClose={() => { if (!pending) onClose(); }}>
-      <div className="dialog-head">
-        <h4 id="team-export-title">{t('agents.exportTitle')}</h4>
-      </div>
-      {error && <div className="dialog-error" role="alert"><Icon name="error" size={12} /><span>{revealControls(error)}</span></div>}
-      {template === null ? (
-        <div className="dialog-form dialog-loading">{pending ? <span className="spinner" role="status" aria-label={t('tools.pending')} /> : null}</div>
-      ) : (
-        <>
-          <div className="dialog-form">
-            <div className="form-field">
-              <textarea data-testid="team-export-text" aria-labelledby="team-export-title" rows={12} readOnly value={template} onFocus={(e) => e.target.select()} />
-            </div>
-          </div>
-          {copied && <p className="dialog-status" role="status" data-testid="team-export-copied">{t('agents.templateCopied')}</p>}
-        </>
-      )}
-      <div className="dialog-foot">
-        <button type="button" className="btn subtle" disabled={pending} onClick={onClose}>{t('agents.close')}</button>
-        <button type="button" className="btn subtle" data-testid="team-export-copy" disabled={disabled || pending || template === null} onClick={copy}>{t('agents.templateCopy')}</button>
-        <button type="button" className="btn primary" data-testid="team-export-open" disabled={disabled || pending} onClick={openInEditor}>{t('agents.openInEditor')}</button>
-      </div>
-    </AgentDialog>
-  );
-}
 
 function TeamImportDialog({
   returnFocus,

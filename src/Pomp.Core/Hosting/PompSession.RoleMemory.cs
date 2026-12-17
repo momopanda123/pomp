@@ -38,6 +38,9 @@ namespace Pomp.Hosting
         // The store is shared; selection, engine context files and the visible state belong to this conversation.
         internal void RefreshSharedKnowledge()
         {
+            var root = Volatile.Read(ref _trustedKnowledgeRoot);
+            if (root.Length == 0) return;
+            RestoreKnowledgeSelection(root);
             WriteKnowledgeContext();
             PublishKnowledgeChanged();
             if (_ui.IsReady) _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(null, persistAnchorMoves: false), UiDelivery.State);
@@ -74,7 +77,7 @@ namespace Pomp.Hosting
             var roles = new JObject(); var defaults = new JArray();
             try
             {
-                if (root.Length > 0)
+                if (root.Length > 0 && root == KnowledgeRoot)
                 {
                     var store = new KnowledgeStore(_environment.DataDirectory, root, _options.UserHome);
                     var listed = store.List();
@@ -107,10 +110,10 @@ namespace Pomp.Hosting
             var items = new JArray();
             try
             {
-                if (root.Length > 0 && session.Length > 0)
+                if (root.Length > 0 && root == KnowledgeRoot && session.Length > 0)
                 {
                     var store = new KnowledgeStore(_environment.DataDirectory, root, _options.UserHome);
-                    foreach (var item in ConversationItems(store.List(), KnowledgeChoiceFor(session)))
+                    foreach (var item in ConversationItems(store.List(), KnowledgeChoiceFor(session), turnAuto: KnowledgeTurnAutoFor(session)))
                         items.Add(new JObject { ["title"] = item.Title, ["body"] = item.Body });
                 }
             }

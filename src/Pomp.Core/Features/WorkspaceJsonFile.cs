@@ -51,14 +51,16 @@ namespace Pomp.Features
         private readonly Shape shape;
         private readonly string file, lockFile;
         private readonly object gate;
+        private readonly Action? checkWrite;
 
         internal WorkspaceJsonFile(string dataDirectory, string workspaceRoot, Shape shape)
             : this(shape, shape.Shared ? SharedPathFor(dataDirectory, workspaceRoot, shape) : PathFor(dataDirectory, shape.Folder, workspaceRoot, shape.FileName),
                    shape.Shared ? Path.Combine(ProjectData.LocalFolder(workspaceRoot), NameOf(shape) + ".lock") : null) { }
 
-        private WorkspaceJsonFile(Shape shape, string file, string? lockFile = null)
+        private WorkspaceJsonFile(Shape shape, string file, string? lockFile = null, Action? checkWrite = null)
         {
             this.shape = shape;
+            this.checkWrite = checkWrite;
             this.file = file;
             this.lockFile = lockFile ?? file + ".lock";
             gate = Gates.GetOrAdd(shape.Folder, _ => new object());
@@ -81,11 +83,9 @@ namespace Pomp.Features
             return target;
         }
 
-        /// <summary>A store still at its old place in the data directory, to be read (and imported) only: nothing is created or moved.</summary>
-        internal static WorkspaceJsonFile AtOldLocation(string dataDirectory, string workspaceRoot, Shape shape) => new WorkspaceJsonFile(shape, OldPath(dataDirectory, shape.Folder, workspaceRoot));
-
-        /// <summary>Opens the given file without migration or directory creation. Its lease defaults to the adjacent .lock.</summary>
-        internal static WorkspaceJsonFile At(string file, Shape shape, string? lockFile = null) => new WorkspaceJsonFile(shape, Path.GetFullPath(file), lockFile);
+        /// <summary>Opens without migration or directory creation. Both sides of a move are checked under lease before either write.</summary>
+        internal static WorkspaceJsonFile At(string file, Shape shape, string? lockFile = null, Action? checkWrite = null) =>
+            new WorkspaceJsonFile(shape, Path.GetFullPath(file), lockFile, checkWrite);
 
         /// <summary>The store file.</summary>
         internal string FilePath => file;
@@ -119,27 +119,28 @@ namespace Pomp.Features
                     var rows = ReadLocked();
                     var result = change(rows);
                     var text = Serialize(rows);
+                    checkWrite?.Invoke();
                     Write(text);
                     return result;
                 }
         }
 
         /// <summary>
-        /// Reads both stores under their gates and leases. The callback returns replacement rows without modifying the inputs.
-        /// Both sizes are checked before either file is replaced. Unchanged files are left alone; when both change (a move),
-        /// the destination is written first so interruption leaves a row twice rather than nowhere.
+        /// The callback reads both stores under their gates and leases, returning null for each file to leave untouched.
+        /// Check both replacements before writing either; publish a move's destination before removing its source.
         /// </summary>
-        internal T MutateWith<T>(WorkspaceJsonFile other, Func<JArray, JArray, (T Result, JArray Rows, JArray OtherRows, bool OtherFirst)> change)
+        internal T MutateWith<T>(WorkspaceJsonFile other, Func<(T Result, JArray? Rows, JArray? OtherRows, bool OtherFirst)> change)
         {
             lock (gate)
                 using (Lease())
                 lock (other.gate)
                     using (other.Lease())
                     {
-                        var rows = ReadLocked(); var others = other.ReadLocked();
-                        var (result, next, nextOthers, otherFirst) = change(rows, others);
-                        var text = JToken.DeepEquals(rows, next) ? null : Serialize(next);
-                        var otherText = JToken.DeepEquals(others, nextOthers) ? null : other.Serialize(nextOthers);
+                        var (result, next, nextOthers, otherFirst) = change();
+                        var text = next == null ? null : Serialize(next);
+                        var otherText = nextOthers == null ? null : other.Serialize(nextOthers);
+                        if (text != null) checkWrite?.Invoke();
+                        if (otherText != null) other.checkWrite?.Invoke();
                         if (otherFirst && otherText != null) other.Write(otherText);
                         if (text != null) Write(text);
                         if (!otherFirst && otherText != null) other.Write(otherText);
@@ -147,7 +148,7 @@ namespace Pomp.Features
                     }
         }
 
-        private FileStream Lease()
+        internal FileStream Lease()
         {
             ProjectData.CheckDirectPath(lockFile);
             Directory.CreateDirectory(Path.GetDirectoryName(lockFile)!);
@@ -159,11 +160,12 @@ namespace Pomp.Features
         }
 
         /// <summary>The file text for <paramref name="rows"/>; throws when it is over the store's limits (nothing is written then).</summary>
-        private string Serialize(JArray rows)
+        internal string Serialize(JArray rows)
         {
             var text = new JObject { ["version"] = 1, [shape.Rows] = rows }.ToString(shape.Shared ? Formatting.Indented : Formatting.None);
+            if (shape.Shared) text += "\n";
             if (rows.Count > shape.MaxRows || Encoding.UTF8.GetByteCount(text) > shape.MaxBytes) throw new InvalidOperationException(PompLanguage.Pick(shape.Full.Ko, shape.Full.En));
-            return shape.Shared ? text + "\n" : text;
+            return text;
         }
 
         private void Write(string text)
@@ -173,32 +175,37 @@ namespace Pomp.Features
             AtomicFile.WriteAllText(file, text);
         }
 
-        private JArray ReadLocked()
+        internal JArray ReadLocked()
         {
             ProjectData.CheckDirectPath(file);
             if (!File.Exists(file)) return new JArray();
             try
             {
                 if (new FileInfo(file).Length > shape.MaxBytes) throw new InvalidDataException("The file is too large.");
-                using var reader = new JsonTextReader(new StringReader(File.ReadAllText(file, new UTF8Encoding(false, true)))) { MaxDepth = 6, DateParseHandling = DateParseHandling.None };
-                var root = JObject.Load(reader, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
-                if (reader.Read()) throw new InvalidDataException("Trailing content.");
-                if (root.Properties().Any(p => p.Name != "version" && p.Name != shape.Rows) || root["version"]?.Type != JTokenType.Integer || (int)root["version"]! != 1
-                    || root[shape.Rows] is not JArray rows || rows.Count > shape.MaxRows) throw new InvalidDataException("Invalid store.");
-                var ids = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var token in rows)
-                {
-                    if (token is not JObject row || row.Properties().Any(p => !shape.Fields.Contains(p.Name))) throw new InvalidDataException("Invalid entry.");
-                    if (row["id"]?.Type != JTokenType.String || !IdRegex.IsMatch((string)row["id"]!) || !ids.Add((string)row["id"]!)) throw new InvalidDataException("Invalid entry id.");
-                    shape.CheckRow(row);
-                }
-
-                return rows;
+                return Parse(File.ReadAllText(file, new UTF8Encoding(false, true)), shape);
             }
             catch (Exception ex)
             {
                 throw new InvalidOperationException(PompLanguage.Pick(shape.Unreadable.Ko, shape.Unreadable.En) + ex.Message, ex);
             }
+        }
+
+        internal static JArray Parse(string text, Shape shape)
+        {
+            using var reader = new JsonTextReader(new StringReader(text)) { MaxDepth = 6, DateParseHandling = DateParseHandling.None };
+            var root = JObject.Load(reader, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
+            if (reader.Read()) throw new InvalidDataException("Trailing content.");
+            if (root.Properties().Any(p => p.Name != "version" && p.Name != shape.Rows) || root["version"]?.Type != JTokenType.Integer || (int)root["version"]! != 1
+                || root[shape.Rows] is not JArray rows || rows.Count > shape.MaxRows) throw new InvalidDataException("Invalid store.");
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var token in rows)
+            {
+                if (token is not JObject row || row.Properties().Any(p => !shape.Fields.Contains(p.Name))) throw new InvalidDataException("Invalid entry.");
+                if (row["id"]?.Type != JTokenType.String || !IdRegex.IsMatch((string)row["id"]!) || !ids.Add((string)row["id"]!)) throw new InvalidDataException("Invalid entry id.");
+                shape.CheckRow(row);
+            }
+
+            return rows;
         }
     }
 }

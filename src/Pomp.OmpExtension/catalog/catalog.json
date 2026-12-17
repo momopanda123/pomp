@@ -443,6 +443,25 @@
       "defaultEnabled": false
     },
     {
+      "id": "codegraph",
+      "kind": "skill",
+      "title": "CodeGraph",
+      "titleKo": "CodeGraph",
+      "description": "Explore call paths, dependencies and change impact using an existing CodeGraph index.",
+      "descriptionKo": "CodeGraph 인덱스로 호출 경로, 의존성, 변경 영향 범위를 확인합니다.",
+      "category": "architecture",
+      "version": "1.0.0",
+      "publisher": "POMP",
+      "license": "PolyForm-Noncommercial-1.0.0",
+      "scopes": [
+        "project",
+        "user"
+      ],
+      "requires": [],
+      "needs": [],
+      "defaultEnabled": false
+    },
+    {
       "id": "deployment-patterns",
       "kind": "skill",
       "title": "Deployment Patterns",

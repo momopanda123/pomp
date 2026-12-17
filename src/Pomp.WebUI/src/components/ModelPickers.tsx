@@ -3,7 +3,7 @@ import { isAcpChat, ModeContext, persistentLabel, ultraHint, type PersistentPick
 import { focusControlOrInput } from '../composerControls';
 import { useT, type Translate } from '../i18n';
 import type { SessionInfoPayload } from '../protocol';
-import { filterModels, groupModels, modelKey, parseModelKey, hostProviderName, localizedProviderName, thinkingLabel, type SetupReply, type SetupState } from '../setup';
+import { groupModelsWithServers, modelKey, parseModelKey, hostProviderName, localizedProviderName, thinkingLabel, unavailableLocalServerCopy, type ModelGroup, type SetupReply, type SetupState } from '../setup';
 import { useSetupCommands } from '../setupCommands';
 import { reportStatus } from '../statusBar';
 import { ClampedText } from './ClampedText';
@@ -11,6 +11,7 @@ import { FastToggle } from './ComposerMeters';
 import { Icon, type IconName } from './Icon';
 import { Note } from './Note';
 import { plainControls, revealControls } from './RevealControls';
+import { Badge, type BadgeTone } from './ui';
 import { SectionRefresh } from './ViewSection';
 
 const PAGE_STEP = 6;
@@ -20,24 +21,51 @@ const STANDARD_LEVELS: readonly string[] = ['off', 'minimal', 'low', 'medium', '
 
 // ---- The popover -------------------------------------------------------------------------------------------------------
 
-interface PickerItem {
+export interface PickerItem {
   id: string;
   label: string;
   title?: string;
   current?: boolean;
   /** Muted text at the right edge (the raw level next to its translation). */
   hint?: string;
-  /** Shown but not choosable (a thinking level the current model does not offer). */
+  /** Render `hint` in monospace with clean truncation (e.g. host:port of an offline server). */
+  monoHint?: boolean;
+  /** Shown but not choosable (a thinking level the current model does not offer, or an offline server). */
   disabled?: boolean;
   /** Items with the same `groupKey` follow each other under one header (`group` is its text). */
   groupKey?: string;
   group?: string;
+  /** Optional status badge beside the group header (e.g. Offline for an unreachable model server). */
+  groupBadge?: { text: string; tone?: BadgeTone };
   /** Replaces the generic option test id (a few fixed lists name their rows). */
   testId?: string;
   /** A picture before the label (the send-target list's role and team pictures). */
   icon?: ReactNode;
   /** Keep the first option available to clear the choice, even while filtering. */
   reset?: boolean;
+}
+
+/** One disabled row representing a saved local server that is offline, awaiting restart, or has 0 models. */
+export function unavailableServerPickerItem(
+  group: ModelGroup,
+  t: Translate,
+  options?: { groupKey?: string; group?: string },
+): PickerItem {
+  const unavailable = group.unavailable!;
+  const copy = unavailableLocalServerCopy(unavailable, t);
+  const kindTag = unavailable.kind === 'offline' ? 'offline' : unavailable.kind === 'restartRequired' ? 'restart' : 'empty';
+  return {
+    id: `__local-status:${unavailable.server.id}`,
+    label: copy.label,
+    hint: copy.hint,
+    monoHint: true,
+    title: copy.title,
+    disabled: true,
+    groupKey: options?.groupKey ?? group.provider,
+    group: options?.group ?? group.label,
+    groupBadge: { text: copy.badge, tone: copy.tone },
+    testId: `picker-local-${kindTag}-${unavailable.server.id}`,
+  };
 }
 
 interface PopoverProps {
@@ -78,9 +106,19 @@ export function PickerPopover({ placement, anchorRef, id, testId, label, items, 
 
   const count = items.length;
   const hasReset = items[0]?.reset === true;
-  // Enter after typing chooses the first match, never an implicit reset (even with no matches).
-  const firstMatch = hasReset ? (count > 1 ? 1 : -1) : 0;
-  const defaultIndex = search?.value ? firstMatch : Math.max(0, items.findIndex(item => item.current));
+  const matchStart = hasReset ? 1 : 0;
+  const firstEnabledMatch = items.findIndex((item, index) => index >= matchStart && !item.disabled);
+  // Enter after typing chooses the first enabled match, never an implicit reset (even with no matches).
+  const firstMatch = firstEnabledMatch >= 0 ? firstEnabledMatch : (count > matchStart ? matchStart : -1);
+  const currentIndex = items.findIndex(item => item.current);
+  const firstEnabled = items.findIndex(item => !item.disabled);
+  const defaultIndex = search?.value
+    ? firstMatch
+    : currentIndex >= 0
+      ? currentIndex
+      : firstEnabled >= 0
+        ? firstEnabled
+        : 0;
   const activeIndex = count === 0 ? -1 : Math.min(picked ?? defaultIndex, count - 1);
   const activeId = activeIndex >= 0 ? optionId(id, activeIndex) : undefined;
 
@@ -126,12 +164,12 @@ export function PickerPopover({ placement, anchorRef, id, testId, label, items, 
   }, [activeId, items]);
 
   const runs = useMemo(() => {
-    const out: { key: string; group?: string; entries: { item: PickerItem; index: number }[] }[] = [];
+    const out: { key: string; group?: string; groupBadge?: PickerItem['groupBadge']; entries: { item: PickerItem; index: number }[] }[] = [];
     items.forEach((item, index) => {
       const key = item.groupKey ?? '';
       const last = out[out.length - 1];
       if (last && last.key === key) last.entries.push({ item, index });
-      else out.push({ key, group: item.group, entries: [{ item, index }] });
+      else out.push({ key, group: item.group, groupBadge: item.groupBadge, entries: [{ item, index }] });
     });
     return out;
   }, [items]);
@@ -251,13 +289,14 @@ export function PickerPopover({ placement, anchorRef, id, testId, label, items, 
               </span>}
               {item.icon && <span className="picker-icon" aria-hidden="true">{item.icon}</span>}
               <span className="picker-label">{revealControls(item.label)}</span>
-              {item.hint && <span className="picker-hint">{revealControls(item.hint)}</span>}
+              {item.hint && <span className={item.monoHint ? 'picker-hint ui-mono' : 'picker-hint'}>{revealControls(item.hint)}</span>}
             </button>
           ));
           return run.group !== undefined ? (
-            <div role="group" aria-label={plainControls(run.group)} key={`g:${run.key}`}>
+            <div role="group" aria-label={plainControls(run.groupBadge ? `${run.group} (${run.groupBadge.text})` : run.group)} key={`g:${run.key}`}>
               <div className="picker-group" aria-hidden="true">
-                {revealControls(run.group)}
+                <span className="picker-group-label">{revealControls(run.group)}</span>
+                {run.groupBadge && <Badge tone={run.groupBadge.tone}>{revealControls(run.groupBadge.text)}</Badge>}
               </div>
               {options}
             </div>
@@ -568,19 +607,22 @@ function ModelPickersView({ session, setup, replies, connected, variant, onManag
   }, [levelAfterUltra, modes?.pending, selected, currentLevel, post, session?.sessionId, currentKey]);
 
   // ---- the model list ----
+  const localServers = setup?.localServers;
   const modelItems = useMemo<PickerItem[]>(() => {
     if (!models) return [];
-    return groupModels(filterModels(models, query, label), label).flatMap((group) =>
-      group.models.map((model) => ({
-        id: modelKey(model),
-        label: model.name || model.id,
-        title: `${model.provider}/${model.id}`,
-        current: modelKey(model) === currentKey,
-        groupKey: group.provider,
-        group: group.label,
-      })),
+    return groupModelsWithServers(models, localServers, query, label, t).flatMap((group) =>
+      group.unavailable
+        ? [unavailableServerPickerItem(group, t)]
+        : group.models.map((model) => ({
+            id: modelKey(model),
+            label: model.name || model.id,
+            title: `${model.provider}/${model.id}`,
+            current: modelKey(model) === currentKey,
+            groupKey: group.provider,
+            group: group.label,
+          })),
     );
-  }, [models, query, label, currentKey]);
+  }, [models, localServers, query, label, currentKey, t]);
 
   const modelsError = setup?.modelsError ?? modelsAnswer.error;
   const modelStatus = modelsAnswer.pending || (!models && !modelsError) ? (

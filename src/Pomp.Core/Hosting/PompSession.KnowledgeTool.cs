@@ -86,7 +86,7 @@ namespace Pomp.Hosting
                     }
 
                     lock (owner._stateLock) root = owner._workingDirectory;
-                    if (root.Length == 0) throw new InvalidOperationException("No workspace is open.");
+                    if (root.Length == 0 || root != owner.KnowledgeRoot) throw new InvalidOperationException("No trusted workspace is open.");
                     KnowledgeStore.Piece? piece = null;
                     // For a read, do not even look up the tag until the user permits disclosure.
                     if (action != "get")
@@ -142,7 +142,7 @@ namespace Pomp.Hosting
                     lock (owner._stateLock)
                     {
                         token.ThrowIfCancellationRequested();
-                        if (root != owner._workingDirectory) return Task.FromResult(HostToolResult.Error("The workspace changed after preparation."));
+                        if (root != owner._workingDirectory || root != owner.KnowledgeRoot) return Task.FromResult(HostToolResult.Error("The workspace changed after preparation."));
                         if (action == "get")
                         {
                             try { OpenStore(null, out var item); return Task.FromResult(Page(item!, offset)); }

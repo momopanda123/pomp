@@ -7,11 +7,39 @@ using Pomp.Internal;
 
 namespace Pomp.Hosting
 {
-    // Isolated team runs (docs/architecture.md §8.11): the engine keeps each member's changes as a patch; IsolationResults holds them
-    // for review and applies one only through the approval card.
+    // Isolated team runs (docs/architecture.md §8.11): collect one patch per sequential run or per independent member.
+    // IsolationResults only writes approved patches to the original workspace.
     public sealed partial class PompSession
     {
         private readonly IsolationResults? _isolationResults;
+
+        // A worker can finish before its parent reports an error, is stopped, or
+        // disconnects. Transfer ownership to the turn until it reaches EndTurn.
+        private sealed class PendingTeamPatch
+        {
+            internal readonly string Path, Title, Job, Root, Session;
+            internal PendingTeamPatch(string path, string title, string job, string root, string session)
+            {
+                Path = path;
+                Title = title;
+                Job = job;
+                Root = root;
+                Session = session;
+            }
+        }
+
+        private void DiscardTeamPatch(string path)
+        {
+            try
+            {
+                ProjectData.CheckDirectPath(path);
+                File.Delete(path);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException)
+            {
+                _logger.Warn("Could not remove an unpublished pipeline patch: " + ex.Message);
+            }
+        }
 
         private IsolationResults CreateIsolationResults(IVsAdapterFactory adapters, IPompHostEnvironment environment) =>
             new IsolationResults(adapters.TextBuffers, environment, _gate, _ui, _logger, (level, message) => PostNotice(level, message),

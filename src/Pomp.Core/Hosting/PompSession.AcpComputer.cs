@@ -29,6 +29,7 @@ namespace Pomp.Hosting
         private AcpDesktopGrant? _acpDesktop;
 
         private bool AcpDesktopReadyLocked() => (IsAcp || AcpSelected) && _acpClient != null && _acpMcp?.DesktopScope != null &&
+            _acpMcp.EditGate?.IsolatedCoordinator != true &&
             !_unattended && !_sessionSwitchUncertain && _recoveryStatus == "ready" && _bridgeState.State == BridgeState.Running &&
             !_epoch.IsCancellationRequested && !_disposeCts.IsCancellationRequested && !string.IsNullOrEmpty(_info.SessionId);
 

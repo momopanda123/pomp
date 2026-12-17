@@ -24,7 +24,7 @@ export interface SkillManager {
   /** startImport opens the host's file dialog; a chosen file opens the import preview. */
   startCreate(): void; startImport(): void;
   use(skill: SkillInfo): void; edit(skill: SkillInfo): void; remove(skill: SkillInfo): void;
-  open(skill: SkillInfo): void; toggle(skill: SkillInfo): void; reset(skill: SkillInfo): void;
+  open(skill: SkillInfo): void; toggle(skill: SkillInfo): void;
 }
 
 /**
@@ -125,11 +125,6 @@ export function useSkillManager({ controller, locale, disabled, busy, onUseSkill
     const reply = await controller.command('skills', { action: enabling ? 'enable' : 'disable', name: skill.name });
     if (reply.ok && watch.current) { watch.current.replied = true; setReplied(count => count + 1); } else watch.current = undefined;
   }
-  function reset(skill: SkillInfo) {
-    // Reset disappears once the state is the default: return focus to the shared switch.
-    onControl(skill.name); setTogether([]); watch.current = undefined;
-    void controller.command('skills', { action: 'reset', name: skill.name });
-  }
   const dialogs = <>
     {creating && <InPageDialog title={t('skills.createTitle')} testId="skills-create-form" fallback="skill" onClose={() => setCreating(false)} pending={pending}>
       <form className="ui-form tools-form" noValidate onSubmit={event => { event.preventDefault(); void create(); }}><fieldset disabled={locked}>
@@ -177,7 +172,7 @@ export function useSkillManager({ controller, locale, disabled, busy, onUseSkill
     startImport() { void pick(); },
     use: skill => onUseSkill(skill.name), edit: skill => { void edit(skill); }, remove: setDeleting,
     open: skill => { void controller.command('skills', { action: 'open', scope: skill.source, name: skill.name }); },
-    toggle: skill => { void toggle(skill); }, reset,
+    toggle: skill => { void toggle(skill); },
   };
 }
 

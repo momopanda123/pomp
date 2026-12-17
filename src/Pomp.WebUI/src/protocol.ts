@@ -166,6 +166,10 @@ export interface SetupSavedKey {
 export const LOCAL_SERVER_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'] as const;
 export type LocalServerApi = (typeof LOCAL_SERVER_APIS)[number];
 
+/** Live reachability reported by the running engine for a saved model server. */
+export const LOCAL_SERVER_STATUSES = ['online', 'offline', 'restartRequired'] as const;
+export type LocalServerStatus = (typeof LOCAL_SERVER_STATUSES)[number];
+
 /** A model server the user runs, saved in the key form; its models appear under provider `id`. */
 export interface SetupLocalServer {
   id: string;
@@ -178,6 +182,10 @@ export interface SetupLocalServer {
   savedUtc: string;
   /** Connected from another PC's shared models (`connectSharedModels`); it carries that PC's pinned certificate. */
   shared?: boolean;
+  /** Live reachability in the running engine; absent before the engine probes it. */
+  status?: LocalServerStatus;
+  /** Short localized reason when `status` is `offline` (e.g. "Connection timed out"). */
+  statusDetail?: string;
 }
 
 export type ModelShareStateName = 'off' | 'starting' | 'on' | 'failed';
@@ -420,10 +428,14 @@ export interface WorkspaceTrustState {
 }
 export const WORKSPACE_TRUST_REQUIRED = 'workspaceTrustRequired';
 
-/** `project`: the workspace's `.pomp/knowledge.json` (committed); `user`: `~/.pomp/knowledge.json` (every project on this PC). */
+/** `project`: shared with the workspace; `user`: every project of this user. */
 export type KnowledgeScope = 'project' | 'user';
 /** `original`: the pieces as written; `optimized`: the compact text the editor model made from them. */
 export type KnowledgeUse = 'original' | 'optimized';
+/** `pinned`: included in every conversation; `auto`: helper model selects when relevant; `manual`: only when ticked in the basket. */
+export type KnowledgeMode = 'pinned' | 'auto' | 'manual';
+/** For `auto` knowledge: `session` stays active in the conversation once selected; `turn` is re-evaluated on every turn. */
+export type KnowledgeAutoRetention = 'session' | 'turn';
 /** Where the lines of an anchored piece are now, as the host found them in the file on disk. */
 export type KnowledgeAnchorStatus = 'current' | 'moved' | 'changed' | 'missing';
 export interface KnowledgePieceAnchor { path: string; startLine: number; endLine: number; status: KnowledgeAnchorStatus }
@@ -440,11 +452,25 @@ export interface KnowledgeItem {
   roles: string[]; teams: string[];
   /** Every piece is a candidate: an agent proposed this name and the user has not accepted anything yet. */
   candidate: boolean;
-  /** Preselected in each conversation unless unticked in that conversation's basket. */
+  /** Preselected in each conversation unless unticked in that conversation's basket (`mode === 'pinned'`). */
   default: boolean;
+  /** How this knowledge enters a conversation: pinned, auto-selected by the helper model, or manual. */
+  mode: KnowledgeMode;
+  /** Retention when `mode === 'auto'`: stays in the conversation or applies per turn. */
+  autoRetention: KnowledgeAutoRetention;
   /** `stale`: the pieces changed after the last conversion, so the original is used until it is converted again. */
   optimized?: { text: string; createdAt: string; stale: boolean };
   pieces: KnowledgePiece[];
+}
+/** A host-issued conversion plan contains counts, never previous knowledge or paths. */
+export interface KnowledgeMigration {
+  planId?: string; project?: number; user?: number; share?: boolean; deferred?: boolean; running?: boolean;
+  blocked: KnowledgeScope[]; localPending?: boolean; error?: string;
+}
+export interface KnowledgeSummaryJob {
+  jobId: string; status: 'running' | 'paused' | 'cancelled' | 'completed';
+  provider: string; modelId: string; thinkingLevel?: string; total: number; completed: number; failed: number; skipped: number;
+  current?: string; error?: string;
 }
 /** The full knowledge list of a workspace and the conversation's selection; the answer to every `knowledge/command`. */
 export interface KnowledgeState {
@@ -456,26 +482,34 @@ export interface KnowledgeState {
   /** Global auto-inclusion across both scopes, before basket overrides and independent of the items that fit in this message. */
   autoContext?: { total: number; enabled: number; included: number; estimatedTokens: number };
   hidden?: number;
+  migration?: KnowledgeMigration;
+  /** Opaque approval token for all eligible current knowledge, including rows omitted from `items`. */
+  summaryPlanId?: string;
+  summaryJob?: KnowledgeSummaryJob;
   items: KnowledgeItem[]; error?: string;
 }
 /** The editor's "Add to Knowledge ▸ New": lines of a file that become the first piece of a new knowledge. */
 export interface KnowledgeDraft { root: string; path: string; startLine: number; endLine: number; text: string }
-export interface KnowledgeFields { name: string; color: string; scope: KnowledgeScope }
+export interface KnowledgeFields { name: string; color: string; scope: KnowledgeScope; mode?: KnowledgeMode; autoRetention?: KnowledgeAutoRetention }
 export interface KnowledgePieceInput { text: string; anchor?: { path: string; startLine: number; endLine: number } }
 /** What the page asks of the knowledge store; the host answers each with a full `knowledge/state` carrying the same `requestId`. */
 export type KnowledgeCommand =
   | { action: 'refresh' }
+  | { action: 'migrate' | 'reoptimize'; planId: string; provider: string; modelId: string; thinkingLevel?: string; server?: Pick<SetupLocalServer, 'address' | 'api'> }
+  | { action: 'deferMigration'; planId: string }
+  | { action: 'cancelReoptimize' | 'retryReoptimize'; jobId: string }
   | { action: 'create'; knowledge: KnowledgeFields; piece?: KnowledgePieceInput }
   | { action: 'update'; id: string; revision: number; knowledge: KnowledgeFields & { use: KnowledgeUse } }
   | { action: 'delete'; id: string; revision: number }
   | { action: 'move'; id: string; targetId: string; after: boolean }
   | { action: 'setDefault'; id: string; revision: number; on: boolean }
-  | { action: 'addPiece'; id: string; revision: number; piece: KnowledgePieceInput }
+  | { action: 'setMode'; id: string; revision: number; mode: KnowledgeMode }
+  | { action: 'addPiece'; id: string; scope: KnowledgeScope; revision: number; piece: KnowledgePieceInput }
   | { action: 'updatePiece'; id: string; revision: number; pieceId: string; text: string }
   | { action: 'deletePiece'; id: string; revision: number; pieceId: string }
   | { action: 'acceptPiece'; id: string; revision: number; pieceId: string }
   | { action: 'optimize'; id: string; revision: number }
-  | { action: 'assign'; kind: 'role' | 'team'; name: string; ids: string[] }
+  | { action: 'assign'; kind: 'role' | 'team'; name: string; visibleIds: string[]; ids: string[] }
   | { action: 'select'; ids: string[] };
 /** An ordered, reusable workspace workflow. Each run gets its own conversation plan and task statuses. */
 export interface SavedWorkflow { id: string; revision: number; name: string; tasks: string[] }
@@ -1284,7 +1318,7 @@ export interface AgentsCommand {
    *  avatarImages: the images of `roles` (reply `images`, keyed "scope:name").
    *  mainRole: base chat instructions, the project's and the user's (reply `main`).
    *  saveMain: writes `instructions` to the APPEND_SYSTEM.md of `scope` (blank removes it), refused when its hash is not `expectedHash`. */
-  action: 'refresh' | 'saveRole' | 'deleteRole' | 'saveTeam' | 'deleteTeam' | 'transcript' | 'exportTeam' | 'openTeamExport' | 'previewTeamImport' | 'importTeam' | 'openRole' | 'builtinRole' | 'setAvatar' | 'avatarImages' | 'mainRole' | 'saveMain';
+  action: 'refresh' | 'saveRole' | 'deleteRole' | 'saveTeam' | 'deleteTeam' | 'transcript' | 'previewTeamImport' | 'importTeam' | 'openRole' | 'builtinRole' | 'setAvatar' | 'avatarImages' | 'mainRole' | 'saveMain';
   /** `bundled` is only valid for deleting a built-in role. */
   scope?: 'project' | 'user' | 'bundled';
   /** saveRole with `builtin: true`: an edited built-in role; its new file starts from the engine's definition of it. */
@@ -1322,8 +1356,6 @@ export interface AgentsReplyPayload {
     messages: { role: string; text: string }[];
     truncated: boolean;
   };
-  /** exportTeam: the pomp-team-template JSON text. */
-  template?: string;
   preview?: TeamImportPreview;
   /** builtinRole: the built-in role's form fields. */
   role?: { description: string; instructions: string; model?: string; thinkingLevel?: string; tools: RoleTools };

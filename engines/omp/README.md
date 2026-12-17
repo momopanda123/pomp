@@ -1,7 +1,7 @@
 # POMP의 omp 엔진
 
-VSIX에는 [oh-my-pi](https://github.com/can1357/oh-my-pi) **v19.7.0** 소스(커밋 `3f8bb10314a384db288cd724e52bcb93b590217c`)에
-[`pomp-v19.7.0.patch`](pomp-v19.7.0.patch)를 적용해 빌드한 Windows x64 `omp.exe`가 들어간다. 기존 POMP 패치는 새 Win32 창을 여는
+VSIX에는 [oh-my-pi](https://github.com/can1357/oh-my-pi) **v19.7.1** 소스(커밋 `e79d8af59aee0a1b441c2d7f725d0681f1780918`)에
+[`pomp-v19.7.1.patch`](pomp-v19.7.1.patch)를 적용해 빌드한 Windows x64 `omp.exe`가 들어간다. 기존 POMP 패치는 새 Win32 창을 여는
 `takeover` 클릭과, 다른 앱이 앞에 있을 때의 첫 `takeover`·`raise` 창 활성화를 고친다(Windows는 마지막 입력을 보낸 프로세스에만
 포그라운드를 넘기므로, 활성화 직전 이동 거리 0인 마우스 입력 하나로 그 권한을 얻는다). 또 모델 공유용 auth gateway의 `/v1/models`
 행마다 그 모델의 노력 단계(`reasoning_efforts`)를 넣는다. 공유 PC가 실행 중에 찾은 모델은 연결한 PC의 카탈로그에 없어서, 이 목록이
@@ -13,7 +13,7 @@ VSIX에는 [oh-my-pi](https://github.com/can1357/oh-my-pi) **v19.7.0** 소스(�
 
 깨끗한 작업 트리에서 `build/build-omp.ps1`을 실행하려면 Git, Bun 1.4.4+, Rust/Cargo(MSVC x64), Visual Studio C++
 빌드 도구가 필요하다. 스크립트가 고정 커밋을 가져와 패치를 적용하고 네이티브 애드온과 실행 파일을 만든 뒤
-`artifacts/engines/omp/19.7.0/`에 보관한다. `build/build.ps1`도 캐시가 없거나 해시가 다르면 이 스크립트를 실행한다.
+`artifacts/engines/omp/19.7.1/`에 보관한다. `build/build.ps1`도 캐시가 없거나 해시가 다르면 이 스크립트를 실행한다.
 버전을 올릴 때는 소스 커밋·패치·빌드 스크립트·`engine.props`의 크기/해시/출처를 함께 갱신하고 실제 동작을 검증한다.
 
 18.21.0에서는 격리된 홈의 `--version`·`--smoke-test`와 내장 고지 일치를 확인했다. POMP 확장 명령 23개를 로드한
@@ -29,6 +29,13 @@ MCP 권한 우회 거부·오래된 편집 기준 보호·명령 취소 후 재�
 
 POMP는 엔진이 광고하는 경우에만 쓰는 선택 기능(`pompControlVersion`, `pomp_terminal` 등)을 지원하지만,
 이 패치는 해당 기능을 추가하지 않으므로 번들 엔진에서는 꺼져 있다.
+
+## 19.7.1로 올릴 때
+
+- [상위 호환성 변경](https://github.com/can1357/oh-my-pi/releases/tag/v19.7.1): `/reload-plugins` 대신 `/reload keep`으로 스킬을 다시 읽는다. POMP가 자동으로 다시 읽을 때는 프롬프트 캐시를 초기화하지 않는다. `/refresh`는 `/reload` 별칭이다.
+- `splitBtwInject`의 가져오기 경로도 바뀌었지만 POMP 확장은 그 함수에 의존하지 않는다. 갱신한 패치는 승인 요청을 해당 도구 호출과 연결하는 상위 RPC 필드를 유지한다.
+- 새 엔진의 격리 프로필 `--version`·`--smoke-test`와 내장 고지 해시를 확인했다. Windows에서 스모크 테스트 종료 직후 임시 폴더가 잠겨 있으면 해제되기를 짧게 기다린다.
+- `get_login_providers` 비교에서 로그인 ID 104개의 순서가 같았고 추가·삭제는 없었다. `SingularityAPI Reserved Lanes` 표시 이름만 `SingularityAPI Lanes`로 바뀌었다. 자격 증명을 저장하는 공급자 매핑은 같다.
 
 ## 19.7.0으로 올릴 때
 

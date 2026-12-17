@@ -1,13 +1,40 @@
 // node --test tests/team-discussion.mjs — real OMP task sessions and IRC; only the model endpoint is local/scripted.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { once, EventEmitter } from 'node:events';
 import { createInterface } from 'node:readline';
+import { createTeamRound } from '../src/Pomp.OmpExtension/lib/team-round.ts';
+
+test('a shared pipeline waits for terminal task results rather than peer messages', () => {
+  const warnings = [];
+  const route = createTeamRound({members:['maker','checker','finisher'],mode:'pipeline',isolated:true,
+    workspaceId:'a'.repeat(32),continuing:new Map(),batch:true,steps:false,context:'Context',assignment:'Request',
+    warn: roles=>warnings.push(...roles)});
+  const messages = [];
+  const next = () => route.next(messages, () => undefined);
+  const [maker] = next();
+  messages.push(
+    {role:'toolResult',toolName:'task',toolCallId:maker.id,details:{progress:[{agent:'maker',id:'maker-job',status:'running'}]}},
+    {role:'custom',customType:'irc:incoming',details:{from:'maker-job',message:'Early message; writes in progress.'}},
+  );
+  const [awaitMaker] = next();
+  assert.equal(awaitMaker.name,'wait');
+  messages.push({role:'toolResult',toolName:'wait',toolCallId:awaitMaker.id,details:{jobs:[
+    {id:'maker-job',type:'task',status:'completed',resultText:'Maker settled.'},
+  ]}});
+  const [checker] = next();
+  assert.equal(checker.arguments.tasks[0].agent,'checker');
+  assert.match(checker.arguments.tasks[0].task,/Maker settled/);
+  assert.doesNotMatch(checker.arguments.tasks[0].task,/Early message/);
+  messages.push({role:'toolResult',toolName:'task',toolCallId:checker.id,isError:true});
+  assert.deepEqual(next(),[]);
+  assert.deepEqual(warnings,['checker','finisher']);
+});
 
 test('greeting and follow-up invoke real roles without a parent answer; a fresh denial is final', { timeout: 120000 }, async t => {
   const version = (await readFile('engines/omp/engine.props', 'utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
@@ -25,8 +52,18 @@ test('greeting and follow-up invoke real roles without a parent answer; a fresh 
     await writeFile(join(project,'agents',name+'.md'), `---\nname: ${name}\ndescription: ${name} role\nmodel: antigravity-acp/default\nblocking: ${name === 'first'}\n---\nHOST_ONLY_${name}\n`);
   await writeFile(join(project,'teams','external.json'), JSON.stringify({version:1,id:'external',title:'External',goal:'Share this context.',members:['first','second'],mode:'parallel',membersOnly:false}));
   await writeFile(join(project,'teams','mention-team.json'), JSON.stringify({version:1,id:'mention-team',title:'Mention Team',goal:'Share this context.',members:['first','second'],mentionOnlyMembers:['second'],mode:'parallel',membersOnly:false}));
+  for (const [name, body] of [['maker','PIPELINE_MAKER'], ['checker','PIPELINE_CHECKER']])
+    await writeFile(join(project,'agents',name+'.md'), `---\nname: ${name}\ndescription: ${name} role\ntools: read, write\nmodel: local-proof/local-test\n---\n${body}\n`);
+  await writeFile(join(project,'teams','pipeline.json'), JSON.stringify({version:1,id:'pipeline',title:'Cumulative',members:['maker','first','checker'],mode:'pipeline',isolation:true}));
+  await writeFile(join(project,'teams','sequential.json'), JSON.stringify({version:1,id:'sequential',title:'Ordered',members:['first','second'],mode:'pipeline'}));
   env.POMP_ACP_WORKERS = '1';
+  env.POMP_PIPELINE_WORKSPACE = '1';
+  env.POMP_WORKTREE_BASE = join(project,'.local-wt');
+  await mkdir(env.POMP_WORKTREE_BASE);
   await writeFile(join(cwd,'policy.txt'), 'Keep the existing database keys.');
+  const git = (...args) => execFileSync('git', ['-C',cwd,...args], {env,stdio:'pipe'});
+  git('init','--quiet'); git('add','policy.txt'); git('-c','user.name=POMP','-c','user.email=pomp@example.test','commit','--quiet','-m','baseline');
+  let pipeline;
   const question = '안녕? 짧게 답해줘.', proposal = 'Keep existing keys and add a version field.', response = 'Agreed on the version field; check the old reader.';
   const events = new EventEmitter(), frames = [], trace = []; let engineError = '', mainCalls = 0, sent = false, responded = false, serial = 0;
   const followUp = '그럼 넌?', reopened = 'Review the legacy decoder as well.';
@@ -55,6 +92,19 @@ test('greeting and follow-up invoke real roles without a parent answer; a fresh 
       const end=(why)=>{chunk({},why);res.end('data: [DONE]\n\n');};
       const plain=text=>{chunk({role:'assistant',content:text});end('stop');};
       const call=(name,args)=>{chunk({role:'assistant',tool_calls:[{index:0,id:'c'+ ++serial,type:'function',function:{name,arguments:JSON.stringify(args)}}]});end('tool_calls');};
+      if (sys.includes('PIPELINE_MAKER') || sys.includes('PIPELINE_CHECKER')) {
+        if (names.includes('team_message') || sys.includes("This turn's POMP team discussion") || history.includes('Current stage roster (use only matching IRC Peers)'))
+          throw new Error('A sequential member was instructed to coordinate with concurrent peers.');
+      }
+      if (sys.includes('PIPELINE_MAKER')) {
+        if (history.includes('seed.txt')) return plain('Maker finished without including the file content.');
+        return call('write',{path:'seed.txt',content:'physical seed from maker'});
+      }
+      if (sys.includes('PIPELINE_CHECKER')) {
+        if (!history.includes('physical seed from maker')) return call('read',{path:'seed.txt'});
+        if (!history.includes('physical edit from ACP')) return call('read',{path:'intermediate.txt'});
+        return plain('Checker read both physical files.');
+      }
       if (role === 'main') {
         if (!names.includes('task')) return plain('Design'); // metadata/title request
         mainCalls++;
@@ -86,15 +136,49 @@ test('greeting and follow-up invoke real roles without a parent answer; a fresh 
   });
   server.listen(0,'127.0.0.1'); await once(server,'listening');
   Object.assign(env,{OMP_SKIP_SETUP:'1',PI_NO_TITLE:'1',PI_AUTO_QA:'0',PI_AUTO_QA_PUSH:'0',POMP_HOST:'1',POMP_VERIFY_GATE:'0',POMP_LOCAL_MODELS:JSON.stringify([{id:'local-proof',name:'Local proof',address:`http://127.0.0.1:${server.address().port}/v1`}])});
-  const child = spawn(process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp',version,'omp.exe'),['--mode','rpc-ui','--cwd',cwd,'--session-dir',join(dir,'sessions'),'--no-extensions','--no-skills','--no-rules','--no-context-files','--approval-mode','always-ask','--tools','read,write,task,wait','--plugin-dir',project,'-e',resolve('src/Pomp.OmpExtension'),'--model','local-proof/local-test'],{cwd,env,windowsHide:true,stdio:'pipe'});
+  const config = join(dir,'config.yml');
+  await writeFile(config,'task:\n  isolation:\n    enabled: true\n    merge: patch\n    apply: false\n');
+  const child = spawn(process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp',version,'omp.exe'),['--mode','rpc-ui','--cwd',cwd,'--session-dir',join(dir,'sessions'),'--config',config,'--no-extensions','--no-skills','--no-rules','--no-context-files','--approval-mode','always-ask','--tools','read,write,task,wait','--plugin-dir',project,'-e',resolve('src/Pomp.OmpExtension'),'--model','local-proof/local-test'],{cwd,env,windowsHide:true,stdio:'pipe'});
   const closed=once(child,'close');
   t.after(async()=>{child.stdin.end(); const timer=setTimeout(()=>child.kill(),2000); try{await closed;}finally{clearTimeout(timer); server.closeAllConnections(); await new Promise(done=>server.close(done)); await rm(dir,{recursive:true,force:true,maxRetries:3});}});
   child.stderr.on('data',b=>{engineError=(engineError+b).slice(-1800);});
   createInterface({input:child.stdout}).on('line',line=>{
     const f=JSON.parse(line);frames.push(f);
-    if (f.type === 'host_tool_call' && f.toolName === 'pomp_acp_worker') {
-      const result = {content:[{type:'text',text:`Report by ${f.arguments.workerId}.`}]};
-      child.stdin.write(JSON.stringify({type:'host_tool_result',id:f.id,result})+'\n');
+    if (f.type === 'host_tool_call') {
+      const reply = (text, isError = false) => child.stdin.write(JSON.stringify({
+        type:'host_tool_result', id:f.id, result:{content:[{type:'text',text}]}, isError,
+      })+'\n');
+      if (f.toolName === 'pomp_pipeline_workspace') {
+        void (async () => {
+          const {agent,action,success}=f.arguments;
+          assert.ok(pipeline && f.toolCallId.startsWith(`pomp-pipeline-${pipeline.nonce}-`));
+          if (action === 'open') {
+            if (!pipeline.worktree) {
+              const parent = join(env.POMP_WORKTREE_BASE,pipeline.nonce);
+              await mkdir(parent);
+              pipeline.worktree = join(parent,'m');
+              git('worktree','add','--quiet','--detach',pipeline.worktree,'HEAD');
+            }
+            if (agent === 'first') assert.equal(await readFile(join(pipeline.worktree,'seed.txt'),'utf8'),'physical seed from maker');
+            if (agent === 'checker') assert.equal(await readFile(join(pipeline.worktree,'intermediate.txt'),'utf8'),'physical edit from ACP');
+            reply(pipeline.worktree);
+          } else {
+            assert.equal(action,'finish');
+            if (success && agent === 'checker') {
+              assert.equal(await readFile(join(pipeline.worktree,'seed.txt'),'utf8'),'physical seed from maker');
+              assert.equal(await readFile(join(pipeline.worktree,'intermediate.txt'),'utf8'),'physical edit from ACP');
+              pipeline.published++;
+            }
+            reply('');
+          }
+        })().catch(error => {engineError += String(error); reply(String(error),true);});
+      } else if (f.toolName === 'pomp_acp_worker') {
+        if (pipeline && f.toolCallId.startsWith(`pomp-pipeline-${pipeline.nonce}-`)) {
+          if (pipeline.fail) reply('Scripted worker failure',true);
+          else void writeFile(join(pipeline.worktree,'intermediate.txt'),'physical edit from ACP')
+            .then(() => reply('ACP stage finished without including the file content.'), error => reply(String(error),true));
+        } else reply(`Report by ${f.arguments.workerId}.`);
+      }
     }
     if (f.type==='extension_ui_request' && f.method==='select' && f.title.startsWith('Allow tool:'))
       child.stdin.write(JSON.stringify({ id:f.id, type:'extension_ui_response', value:deny ? 'Deny' : f.options[0] })+'\n');
@@ -186,8 +270,56 @@ test('greeting and follow-up invoke real roles without a parent answer; a fresh 
     const workers = frames.slice(start).filter(f => f.type === 'host_tool_call' && f.toolName === 'pomp_acp_worker');
     assert.deepEqual(workers.map(f => f.arguments.agent).sort(), expected, `Unexpected members for ${id}`);
   }
+  const orderedStart = frames.length;
+  rpc('prompt',{message:'/pomp-team sequential --new hand off your report'},'ordered');
+  await until(()=>frames.some(f=>f.id==='ordered' && f.type==='prompt_result'));
+  const ordered = frames.slice(orderedStart);
+  assert.equal(ordered.find(f=>f.id==='ordered' && f.type==='prompt_result').status,'completed');
+  const calls = ordered.filter(f=>f.type==='host_tool_call');
+  assert.deepEqual(calls.map(f=>[f.toolName,f.arguments.agent]),[['pomp_acp_worker','first'],['pomp_acp_worker','second']]);
+  assert.ok(calls[1].arguments.task.includes(`Report by ${calls[0].arguments.workerId}.`));
+  for (const call of calls) assert.doesNotMatch(call.arguments.task,/using team_message|Current stage roster|Coordinate only with reachable IRC peers/);
+  for (const [id, message] of [
+    ['legacy-pipeline', '/pomp-team pipeline --new verify stage files'],
+    ['unordered-pipeline', `/pomp-team-pipeline pipeline --new --pipeline ${'c'.repeat(32)}:checker,maker verify stage files`],
+  ]) {
+    const start=frames.length;
+    rpc('prompt',{message},id);
+    await until(()=>frames.some(f=>f.id===id && (f.type==='response' || f.type==='prompt_result')));
+    assert.ok(!frames.slice(start).some(f=>f.type==='host_tool_call' || f.type==='tool_execution_start'));
+  }
+  for (const fail of [false,true]) {
+    const id=fail?'pipeline-failed':'pipeline-success', start=frames.length;
+    pipeline={nonce:(fail?'b':'a').repeat(32),fail,published:0};
+    rpc('prompt',{message:`/pomp-team-pipeline pipeline --new --pipeline ${pipeline.nonce}:maker,first,checker verify stage files`},id);
+    await until(()=>frames.some(f=>f.type==='prompt_result' && f.id===id),35000);
+    const round = frames.slice(start);
+    const terminal = round.find(f=>f.type==='prompt_result' && f.id===id);
+    assert.equal(terminal.status, fail ? 'error' : 'completed', `${engineError}\n${JSON.stringify(terminal)}`);
+    const operations = round.filter(f=>f.type==='host_tool_call' && f.toolName==='pomp_pipeline_workspace');
+    assert.deepEqual(operations.filter(f=>f.arguments.action==='open').map(f=>f.arguments.agent),fail?['maker','first']:['maker','first','checker'],
+      `${engineError}\n${round.filter(f=>['notice','extension_error','tool_execution_end','prompt_result'].includes(f.type) || f.type==='extension_ui_request' && f.method==='notify')
+        .map(f=>JSON.stringify(f).slice(0,900)).join('\n')}`);
+    assert.equal(pipeline.published, fail?0:1);
+    if (!fail) {
+      assert.ok(round.some(f=>f.type==='message_end' && JSON.stringify(f.message?.content ?? '').includes('Checker read both physical files.')));
+      assert.deepEqual(operations.map(f=>[f.arguments.agent,f.arguments.action]),['maker','first','checker'].flatMap(agent=>[[agent,'open'],[agent,'finish']]));
+      for (const pair of [operations.slice(0,2),operations.slice(2,4),operations.slice(4)])
+        assert.equal(pair[0].toolCallId,pair[1].toolCallId);
+    }
+    await assert.rejects(readFile(join(cwd,'seed.txt')), {code:'ENOENT'});
+    await assert.rejects(readFile(join(cwd,'intermediate.txt')), {code:'ENOENT'});
+    git('worktree','remove','--force',pipeline.worktree);
+  }
+  pipeline=undefined;
   assert.equal(mainCalls,0);
   deny=true;
+  const refusedStart=frames.length;
+  rpc('prompt',{message:`/pomp-team-pipeline pipeline --new --pipeline ${'d'.repeat(32)}:maker,first,checker denied stage`},'refused-pipeline');
+  await until(()=>frames.some(f=>f.type==='prompt_result' && f.id==='refused-pipeline'));
+  const refused=frames.slice(refusedStart);
+  assert.equal(refused.find(f=>f.type==='prompt_result' && f.id==='refused-pipeline').status,'error');
+  assert.equal(refused.filter(f=>f.type==='host_tool_call').length,0,'A denied stage must not acquire a workspace or dispatch later workers.');
   const lastStart=frames.length;
   rpc('prompt',{message:'/pomp-team design --new 안녕'},'denied');
   await until(()=>frames.some(f=>f.type==='prompt_result' && f.id==='denied'));

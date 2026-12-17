@@ -114,12 +114,16 @@ namespace Pomp.Hosting
             if (role == null) return HostToolResult.Error(RoleChanged);
             var assigned = AcpRole(role);
             string root; string? thinking; string? teamId; string sessionId;
+            NativePipeline? pipeline;
             lock (_stateLock)
             {
                 if (invocation.Origin is not OmpConnection origin || !ReferenceEquals(origin, _epochConnection) || origin.IsClosed ||
                     _sessionSwitchUncertain || _recoveryStatus != "ready" || string.IsNullOrEmpty(_info.SessionId) ||
                     args.GetString("sessionId") != _info.SessionId) return HostToolResult.Error(ModeChangedMessage);
                 var owner = LocalAcpOwnerLocked();
+                pipeline = owner.NativePipeline;
+                if (pipeline == null && invocation.ToolCallId?.StartsWith(PipelineTaskPrefix, StringComparison.Ordinal) == true)
+                    return HostToolResult.Error(PipelineTaskChanged);
                 teamId = owner.Team;
                 sessionId = _info.SessionId!;
                 var ultra = teamId == null && _info.Mode?.Mode == "ultra" ? _info.Mode : null;
@@ -132,6 +136,9 @@ namespace Pomp.Hosting
                 root = _workingDirectory;
             }
 
+            if (pipeline != null)
+                return await DispatchPipelineAcpWorkerAsync(pipeline, invocation, role, selector!, thinking, task!, token).ConfigureAwait(false);
+
             var blockSubagents = false;
             var isolated = false;
             if (teamId != null)
@@ -141,6 +148,7 @@ namespace Pomp.Hosting
                     return HostToolResult.Error(AcpLocalOnly);
                 blockSubagents = team.MembersOnly;
                 isolated = team.Isolation;
+                if (isolated && team.Mode == "pipeline") return HostToolResult.Error(PipelineTaskChanged);
             }
             if (isolated)
             {

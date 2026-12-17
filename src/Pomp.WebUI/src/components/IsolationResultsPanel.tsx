@@ -17,7 +17,7 @@ const REPLY_TIMEOUT_MS = 15000;
 const COLUMNS = 'minmax(0, 1fr) auto auto auto';
 
 /**
- * Results of isolated team members (docs/architecture.md §8.11). Nothing here writes files: Apply asks the host, which shows
+ * Isolated team and member results (docs/architecture.md §8.11). Nothing here writes files: Apply asks the host, which shows
  * its approval card and writes after approval. One request at a time; pushes refresh the list only.
  */
 export function IsolationResultsPanel({ locale, inert, connected = true }: { locale: string; inert: boolean; connected?: boolean; layout?: WorkLayout }) {
@@ -60,7 +60,7 @@ export function IsolationResultsPanel({ locale, inert, connected = true }: { loc
   const toggle = (id: string) => setOpen(before => { const next = new Set(before); if (next.has(id)) next.delete(id); else next.add(id); return next; });
   return <ViewSection sectionKey="work-isolation" className="ui-page-section" headingLevel="h2" title={t('work.isolation.title')} bodyClassName="ui-flush" inert={inert || undefined}
     status={items.reduce((count, item) => isolationNeedsAttention(item) ? count + 1 : count, 0)}>
-    <DataTable columns={COLUMNS} label={t('work.isolation.title')} head={[t('work.isolation.member'), t('ui.col.status'), t('work.lines'), '']}>
+    <DataTable columns={COLUMNS} label={t('work.isolation.title')} head={[t('work.isolation.source'), t('ui.col.status'), t('work.lines'), '']}>
       {paged.slice.map(item => {
         const shown = open.has(item.id) || item.status === 'blocked' || item.status === 'failed';
         const added = item.files.reduce((n, file) => n + file.added, 0); const removed = item.files.reduce((n, file) => n + file.removed, 0);

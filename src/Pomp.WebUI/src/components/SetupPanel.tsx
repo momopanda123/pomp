@@ -34,10 +34,13 @@ interface SetupPanelProps {
   /** The account tab is a page, never a closable modal. */
   /** Opens the Remote tab (another PC's models): offered on the first-run page, where a PC without internet starts. */
   onOpenRemote?: () => void;
+  /** Incremented when the active Accounts tab header is clicked again: scrolls the body back to the top. */
+  scrollTopSeq?: number;
 }
 
 /** What this page posts through the shared commands: an answer the user has seen here is forgotten when the page goes off screen. */
 const ACCOUNT_SLOTS: readonly Slot[] = ['refresh', 'providers', 'usage', 'login', 'cancel', 'answer', 'saveKey', 'removeKey', 'saveLocalServer', 'removeLocalServer', 'accountModels', 'setEditorModel', 'setModelRole', 'resolveEditorModel', 'logout'];
+const RESTART_SLOTS: readonly Slot[] = ['saveKey', 'removeKey', 'saveLocalServer', 'removeLocalServer', 'logout'];
 
 /**
  * Accounts: connected accounts with their usage, adding an account (sign-in in the browser, no terminal), connecting
@@ -48,10 +51,11 @@ const ACCOUNT_SLOTS: readonly Slot[] = ['refresh', 'providers', 'usage', 'login'
  * carries them; they are cleared as soon as that is posted and are never put into reducer state, storage, a log message or an
  * error text.
  */
-export function SetupPanel({ acp, setup, cmd, sessionModel, required, showSignIn, connected, locale, inert, onOpenRemote }: SetupPanelProps) {
+export function SetupPanel({ acp, setup, cmd, sessionModel, required, showSignIn, connected, locale, inert, scrollTopSeq = 0, onOpenRemote }: SetupPanelProps) {
   const t = useT();
   const id = useId();
   const panelRef = useRef<HTMLElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const { post, feedback } = cmd;
 
   const loadProviders = (): void => {
@@ -91,7 +95,7 @@ export function SetupPanel({ acp, setup, cmd, sessionModel, required, showSignIn
   const listState: ListState = providers && (providers.length !== 1 || providers[0]?.id !== ACP_PROVIDER || (providersAnswer.done && !providersError)) ? 'ready' : providersError || providersAnswer.done ? 'error' : 'loading';
   const signIns = useMemo(() => providers?.filter((provider) => provider.kind !== 'apiKey') ?? [], [providers]);
   const consoleFallback = listState !== 'loading' && !signIns.some(provider => provider.available);
-  const hasAccount = providers?.some(provider => provider.authenticated) || (setup?.keys.length ?? 0) > 0;
+  const hasAccount = providers?.some(provider => provider.authenticated) || (setup?.keys.length ?? 0) > 0 || (setup?.localServers.length ?? 0) > 0;
 
   // ---- Sign in ----
   const login = setup?.login;
@@ -106,6 +110,31 @@ export function SetupPanel({ acp, setup, cmd, sessionModel, required, showSignIn
   };
   // A sign-in that is still running when the page goes off screen keeps its command: its result is shown on return.
   useRetireSeenOnLeave(cmd, ACCOUNT_SLOTS, (slot) => slot === 'login' && login?.state === 'running');
+
+  // Scroll the Accounts pane to the top whenever a change triggers (or repeats) the restart notice, or the active Accounts tab is clicked.
+  const restartRecommended = setup?.restartRecommended === true;
+  const restartActionKey = RESTART_SLOTS.map((slot) => (feedback(slot).done ? cmd.sent[slot]?.requestId ?? '' : '')).join('|');
+  const prevRestart = useRef(restartRecommended);
+  const prevRestartAction = useRef(restartActionKey);
+  const prevScrollTopSeq = useRef(scrollTopSeq);
+  useEffect(() => {
+    const becameRecommended = !prevRestart.current && restartRecommended;
+    const repeatedWhileRecommended = restartRecommended && restartActionKey !== prevRestartAction.current;
+    const tabReclicked = scrollTopSeq !== prevScrollTopSeq.current;
+    prevRestart.current = restartRecommended;
+    prevRestartAction.current = restartActionKey;
+    prevScrollTopSeq.current = scrollTopSeq;
+    if (!becameRecommended && !repeatedWhileRecommended && !tabReclicked) return;
+    const scrollToTop = (): void => {
+      const body = bodyRef.current;
+      if (!body) return;
+      body.scrollTo?.({ top: 0 });
+      body.scrollTop = 0;
+    };
+    scrollToTop();
+    const frame = window.requestAnimationFrame(scrollToTop);
+    return () => window.cancelAnimationFrame(frame);
+  }, [restartRecommended, restartActionKey, scrollTopSeq]);
 
   const refreshAnswer = feedback('refresh');
   const showAccounts = !required || hasAccount;
@@ -125,7 +154,7 @@ export function SetupPanel({ acp, setup, cmd, sessionModel, required, showSignIn
           </span>
         </div>
 
-        <div className="setup-body">
+        <div className="setup-body" ref={bodyRef}>
           {setup?.restartRecommended && (
             <div className="setup-notice" role="status" data-testid="setup-restart">
               <Icon name="info" size={13} />

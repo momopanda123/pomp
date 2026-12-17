@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using Pomp.Bridge;
 using Pomp.Diagnostics;
+using Pomp.Features;
 using Pomp.Internal;
 using Pomp.Ui;
 
@@ -18,6 +19,24 @@ namespace Pomp.Hosting
 
         private void PublishTrust(WorkspaceTrustStatePayload state, string? requestId = null)
         {
+            if (state.Required && !state.Trusted)
+            {
+                var root = KnowledgeRoot;
+                var revoked = NormalizePath(state.Root);
+                _options.KnowledgeBatches.StopWorkspace(revoked);
+                if (root.Length != 0 && string.Equals(NormalizePath(root), revoked, StringComparison.OrdinalIgnoreCase) &&
+                    Interlocked.CompareExchange(ref _trustedKnowledgeRoot, "", root) == root)
+                {
+                    lock (_knowledgeLock)
+                    {
+                        _knowledgeChoice = KnowledgeSelection.Choice.Unavailable;
+                        _knowledgeTurnPrompt = null;
+                        _knowledgeTurnAuto = Array.Empty<string>();
+                        _knowledgeAutoQueued.Clear();
+                    }
+                    WriteKnowledgeContext(refreshAcp: false);
+                }
+            }
             state.RequestId = requestId;
             _ui.Post(UiMessageTypes.WorkspaceTrustState, state, UiDelivery.State);
         }

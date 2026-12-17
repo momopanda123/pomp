@@ -18,15 +18,25 @@ namespace Pomp.Hosting
 {
     public sealed partial class PompSession
     {
-        private AcpMcpServer AcpChatTools(AcpClient client, string root) => new AcpMcpServer(_registry, _dispatcher, _logger,
-            _ => WorkspaceSwitchBlock() == null, () => AcpTurnToken(client),
-            (call, token) => AcpControlAsync(client, call, token), _environment is IDesktopControl ? client : null,
-            (name, toolCallId) => { if (name == "report_review_findings") _codeReview?.NoteReporter(toolCallId, CurrentReviewReporter()); },
-            approvals: (root, () => AcpApprovalMode(client)),
-            blockSubagents: () => AcpBlockSubagents(client),
-            toolPolicy: () => AcpCurrentRolePolicy(client),
-            readOnlyRun: () => AutomationApprovalBlock() != null,
-            disabledTools: AcpDisabledToolsSnapshot);
+        private AcpMcpServer AcpChatTools(AcpClient client, string root)
+        {
+            // Discovery can precede the first turn. Once a turn starts, its resolved team
+            // (not a roster file that can change mid-request) owns the capability.
+            var initialIsolation = _partner.Kind == "team" && AcpTeam(_partner.Id!).Isolation;
+            bool IsolatedCoordinator()
+            {
+                lock (_stateLock) return _acpClient == client && _acpRun != null ? _acpRun.TeamInfo?.Isolation == true : initialIsolation;
+            }
+            return new AcpMcpServer(_registry, _dispatcher, _logger,
+                _ => WorkspaceSwitchBlock() == null, () => AcpTurnToken(client),
+                (call, token) => AcpControlAsync(client, call, token), _environment is IDesktopControl ? client : null,
+                (name, toolCallId) => { if (name == "report_review_findings") _codeReview?.NoteReporter(toolCallId, CurrentReviewReporter()); },
+                approvals: (root, () => AcpApprovalMode(client)), roots: ToolRoots(),
+                blockSubagents: () => AcpBlockSubagents(client),
+                toolPolicy: () => AcpCurrentRolePolicy(client),
+                readOnlyRun: () => AutomationApprovalBlock() != null,
+                disabledTools: AcpDisabledToolsSnapshot, isolatedCoordinator: IsolatedCoordinator);
+        }
 
         private AcpToolPolicy AcpCurrentRolePolicy(AcpClient client)
         {
@@ -49,16 +59,17 @@ namespace Pomp.Hosting
             return RunAsksEveryApproval() ? OmpApprovalMode.AlwaysAsk : _settings.ApprovalMode;
         }
 
-        private bool AcpPermissionAllowed(AcpClient client, JObject? call)
+        private AcpEditGate? AcpPermissionGate(AcpClient client, JObject? call)
         {
             lock (_stateLock)
             {
-                if (_acpClient != client || _acpRun == null) return false;
-                if (call.GetString("name") is "mcp_pomp-vs_computer" or "mcp_pomp_vs_computer") return AcpDesktopEnabled(client);
-                if (_acpRun.Gate.Permitted) return true;
-                return call.GetString("kind") is "read" or "search" or "think" or "fetch" ||
+                if (_acpClient != client || _acpRun == null) return null;
+                var gate = _acpRun.Gate;
+                if (gate.IsolatedCoordinator) return gate; // Recheck the structured call, never the title.
+                if (call.GetString("name") is "mcp_pomp-vs_computer" or "mcp_pomp_vs_computer") return AcpDesktopEnabled(client) ? gate : null;
+                return gate.Permitted || call.GetString("kind") is "read" or "search" or "think" or "fetch" ||
                     call.GetString("name") is "choose_edit_plan" or "current_time" or "sleep" or "read_file" ||
-                    call.GetString("title")?.EndsWith("choose_edit_plan", StringComparison.Ordinal) == true;
+                    call.GetString("title")?.EndsWith("choose_edit_plan", StringComparison.Ordinal) == true ? gate : null;
             }
         }
 
@@ -77,6 +88,8 @@ namespace Pomp.Hosting
                 case AcpControlTools.Computer: return await AcpComputerAsync(client, run, call.Arguments, token).ConfigureAwait(false);
                 case "current_time": case "sleep": return await AcpClockAsync(run, call, token).ConfigureAwait(false);
                 case "choose_edit_plan": return await AcpChoiceAsync(run, call.Arguments, token).ConfigureAwait(false);
+                case "task_status" when run.TeamInfo?.Isolation == true:
+                    return await AcpTaskControlAsync(run, call, token).ConfigureAwait(false);
                 case "run_team":
                     if (run.Team == null || !run.Gate.Permitted) return HostToolResult.Error(run.Team == null ? "No team selected." : AcpEditGate.Reason);
                     return HostToolResult.Text(await AcpTeamReportsAsync(run, token).ConfigureAwait(false));
@@ -153,11 +166,13 @@ namespace Pomp.Hosting
             bool proposals, AcpBrief brief, AcpRun? run = null, string? activeFile = null)
         {
             var controls = new StringBuilder("POMP controls for this request only (pomp-vs MCP): ");
-            controls.AppendLine(AcpDesktopPrompt(client));
+            var roles = role == null ? GetAgentRoster().ListRoles() : null;
+            var team = role == null ? AcpTeam(teamId!, roles) : null;
+            controls.AppendLine(team?.Isolation == true ? AcpNoDesktop : AcpDesktopPrompt(client));
             var listed = Knowledge()?.List();
             if (listed != null)
             {
-                var items = ConversationItems(listed, KnowledgeChoiceFor(session));
+                var items = ConversationItems(listed, KnowledgeChoiceFor(session), turnAuto: KnowledgeTurnAutoFor(session));
                 if (items.Count != 0)
                 {
                     var knowledge = SessionKnowledgeBlock(items).Replace("<!-- /pomp-agent -->", "");
@@ -189,12 +204,10 @@ namespace Pomp.Hosting
                 }
                 return AcpRolePrompt(role, "", controls.ToString(), brief, listed);
             }
-            var roles = GetAgentRoster().ListRoles();
-            var team = AcpTeam(teamId!, roles);
-            IReadOnlyList<string> activeMembers = team.Members;
+            IReadOnlyList<string> activeMembers = team!.Members;
             if (run != null)
             {
-                activeMembers = AgentRoster.ResolveActiveTeamMembers(team, run.Turn.SubmittedText, roles);
+                activeMembers = AgentRoster.ResolveActiveTeamMembers(team, run.Turn.SubmittedText, roles!);
                 if (activeMembers.Count == 0)
                 {
                     var tags = string.Join(", ", team.Members.Select(m => "@" + m));
@@ -211,7 +224,13 @@ namespace Pomp.Hosting
             brief.SystemContext += EstimateTokens(notes);
             controls.Append("POMP team: ").AppendLine(team.Title).AppendLine(team.Goal).AppendLine(team.Instructions)
                 .AppendLine(notes).Append("Members: ").AppendLine(string.Join(", ", activeMembers));
-            if (team.Isolation) controls.AppendLine("Members work in isolated work trees; their changes return as review patches.");
+            if (team.Isolation)
+            {
+                controls.AppendLine("You are a read-only coordinator. Do not edit the workspace, run commands or copy team changes into it.");
+                controls.AppendLine(team.Mode == "pipeline"
+                    ? "Members work in order in one shared isolated work tree. Only a successful team's combined changes return as one review patch."
+                    : "Members work in isolated work trees; their changes return as review patches.");
+            }
             controls.Append(proposals ? "Call run_team({}) once after plan selection. " : "POMP is supplying the team's reports with this request. ")
                 .Append("Synthesize the results, distinguish failed members, and do not invent reports or run other subagents.");
             return "<!-- pomp-agent:team -->\n" + controls + "\n<!-- /pomp-agent -->\n\n";

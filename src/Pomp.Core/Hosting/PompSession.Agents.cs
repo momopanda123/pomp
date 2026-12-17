@@ -257,31 +257,6 @@ namespace Pomp.Hosting
                         break;
                     }
 
-                    case "exportTeam":
-                    {
-                        var scope = (string?)payload["scope"] ?? "project";
-                        var name = (string?)payload["name"] ?? (string?)payload["id"] ?? throw new InvalidOperationException(PompLanguage.Pick("팀 ID가 비어 있어요.", "The team id is empty."));
-                        var template = new TeamTemplate(roster).Export(scope, name);
-                        _ui.Post(UiMessageTypes.AgentsReply, new JObject { ["requestId"] = requestId, ["ok"] = true, ["template"] = template }, UiDelivery.State);
-                        break;
-                    }
-
-                    case "openTeamExport":
-                    {
-                        var scope = (string?)payload["scope"] ?? "project";
-                        var name = (string?)payload["name"] ?? (string?)payload["id"] ?? throw new InvalidOperationException(PompLanguage.Pick("팀 ID가 비어 있어요.", "The team id is empty."));
-                        var template = new TeamTemplate(roster).Export(scope, name);
-                        var exportsDir = Path.Combine(Path.GetFullPath(_environment.DataDirectory), "exports");
-                        ProjectData.CheckDirectPath(exportsDir);
-                        Directory.CreateDirectory(exportsDir);
-                        var file = Path.Combine(exportsDir, name.Trim() + ".pomp-team.json");
-                        AtomicFile.WriteAllText(file, template);
-                        var opened = await AdapterGuard.TryRunAsync(token => _adapters.Editor.OpenDocumentAsync(file, null, token), _options.AdapterTimeout, _logger, "open team export", _disposeCts.Token).ConfigureAwait(false);
-                        if (!opened.Succeeded || !opened.Value) throw new InvalidOperationException(PompLanguage.Pick("팀 내보내기 파일을 VS 편집기에서 열지 못했어요.", "Could not open the team export in the VS editor."));
-                        _ui.Post(UiMessageTypes.AgentsReply, new JObject { ["requestId"] = requestId, ["ok"] = true }, UiDelivery.State);
-                        break;
-                    }
-
                     case "openRole":
                     {
                         var scope = (string?)payload["scope"] ?? "project";
@@ -464,7 +439,7 @@ namespace Pomp.Hosting
         }
 
         /// <summary>A native team conversation dispatches to its own members; any other native message goes as typed.</summary>
-        private string ApplyTarget(ChatSendPayload send, ref string body, bool replay)
+        private string ApplyTarget(TurnState turn, ChatSendPayload send, ref string body, bool replay)
         {
             // A registered slash action belongs to this conversation's engine, even on a team tab. Do not turn it into a task for the members.
             if (string.IsNullOrWhiteSpace(send.Team) || send.ExpectedCommand != null)
@@ -484,9 +459,16 @@ namespace Pomp.Hosting
                     $"응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. ({tags})",
                     $"No team members matched. Tag a member with @ to ask them. ({tags})"));
             }
+            var continuation = TeamContinuation(team);
+            var command = "pomp-team";
+            if (team.Isolation && team.Mode == "pipeline")
+            {
+                continuation += AdmitNativePipeline(turn, team, activeMembers, roles);
+                command = PipelineTeamCommand;
+            }
             _backgroundAgents.SetCurrentTurnTeam(team.Id);
             if (!replay) body += TeamKnowledge(team.Id);
-            return "/pomp-team " + team.Id + TeamContinuation(team) + " " + body;
+            return "/" + command + " " + team.Id + continuation + " " + body;
         }
 
         private void ValidateAgentInstance(string id)

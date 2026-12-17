@@ -10,7 +10,7 @@ namespace Pomp.Features
 {
     /// <summary>
     /// Optional project tool policy (<c>.pomp/permissions.json</c>): when present it is default-deny and only narrows what the
-    /// normal approvals allow; when absent nothing extra is blocked. Never an OS isolation guarantee.
+    /// normal approvals allow. Knowledge file reservations apply with or without a policy. Never an OS isolation guarantee.
     /// </summary>
     internal static class ProjectExecutionPolicy
     {
@@ -70,20 +70,23 @@ namespace Pomp.Features
         // Without .pomp/permissions.json the normal approval model applies (reads run, changes and execution ask first): installing the
         // extension must be enough. A policy file only narrows that; project hooks alone require one (HookExecutionPolicy).
         internal const string MissingPolicy = "No .pomp/permissions.json is configured.";
-        public static string? CheckTool(string root, string tool, JObject args)
+        public static string? CheckTool(string root, string tool, JObject args, ToolFileRoots roots = default)
         {
             try
             {
+                if (TouchesKnowledge(root, tool, args, roots)) return KnowledgeFileGuard.Reason;
                 var policy=Read(root); if(policy==null)return null;
+                // Rules belong to the original workspace; their relative paths apply in the tool's copy.
+                var cwdRoot = roots.Worktree ?? root;
                 if((bool?)policy["requireSandbox"]==true)return "Required OS sandbox has not been verified; project tools are blocked.";
                 var cwd=args["cwd"]; if(cwd==null || cwd.Type==JTokenType.Null)cwd=args["workdir"];
-                if(cwd!=null && cwd.Type!=JTokenType.Null && (cwd.Type!=JTokenType.String || !SamePath(Path.GetFullPath(root),Path.GetFullPath(Path.Combine(root,(string)cwd!)))))return "Tool-specific working-directory override is not allowed by the project filter.";
+                if(cwd!=null && cwd.Type!=JTokenType.Null && (cwd.Type!=JTokenType.String || !SamePath(Path.GetFullPath(cwdRoot),Path.GetFullPath(Path.Combine(cwdRoot,(string)cwd!)))))return "Tool-specific working-directory override is not allowed by the project filter.";
                 var allowed=false;
                 foreach(var rule in ((JArray)policy["rules"]!).Cast<JObject>())
                 {
                     if((string?)rule["tool"]!="*" && (string?)rule["tool"]!=tool)continue;
                     var deny=(string?)rule["effect"]=="deny";
-                    if(rule["paths"] is JArray paths && !PathsMatch(root,paths,tool,args,deny))continue;
+                    if(rule["paths"] is JArray paths && !PathsMatch(cwdRoot,paths,tool,args,deny))continue;
                     if(rule["commands"] is JArray commands && (args["command"]?.Type!=JTokenType.String || !commands.Values<string>().Contains((string)args["command"]!,StringComparer.Ordinal)))continue;
                     if(deny)return "Denied by a matching .pomp/permissions.json rule.";
                     allowed=true;
@@ -148,18 +151,17 @@ namespace Pomp.Features
         /// A move or rename writes its destination too (hashline <c>MV</c>, <c>*** Move to</c>, <c>edits[].rename</c>, <c>lsp rename_file</c>):
         /// a path rule judges it like the file it starts from. Mirrors targetPaths in the engine guard (Pomp.OmpExtension extensions/permissions.ts).
         /// </summary>
-        private static void AddMoveTargets(string tool,JObject args,List<string> targets)
+        private static void AddMoveTargets(string tool,JObject args,Action<string> addTarget)
         {
             if(tool=="lsp")
             {
-                if(args["action"]?.Type==JTokenType.String&&(string?)args["action"]=="rename_file"&&args["new_name"]?.Type==JTokenType.String)targets.Add((string)args["new_name"]!);
+                if(args["action"]?.Type==JTokenType.String&&(string?)args["action"]=="rename_file"&&args["new_name"]?.Type==JTokenType.String)addTarget((string)args["new_name"]!);
                 return;
             }
             if(tool!="edit"&&tool!="apply_patch")return;
             void AddLiteral(string? value)
             {
-                // Past the limit the rule is refused anyway (PathsMatch), so nothing more needs collecting.
-                if(!string.IsNullOrEmpty(value)&&targets.Count<=100&&!targets.Contains(value!))targets.Add(value!);
+                if(!string.IsNullOrEmpty(value))addTarget(value!);
             }
             void Add(string? value)
             {
@@ -173,13 +175,53 @@ namespace Pomp.Features
             if(args["edits"] is JArray edits)foreach(var edit in edits)if(edit is JObject item&&item["rename"]?.Type==JTokenType.String)Add((string?)item["rename"]);
             foreach(var key in new[]{"input","_input"})if(args[key]?.Type==JTokenType.String)CollectPatchPaths((string)args[key]!,Add,AddLiteral);
         }
+        // Evaluate actual mutation endpoints independently of the optional policy and its 100-target limit.
+        private static bool TouchesKnowledge(string root, string tool, JObject args, ToolFileRoots roots)
+        {
+            if (tool == "lsp")
+            {
+                if (args["action"]?.ToString() switch
+                {
+                    "rename" or "rename_file" => (bool?)args["apply"] == false,
+                    "code_actions" => (bool?)args["apply"] != true,
+                    _ => true,
+                }) return false;
+            }
+            else if (tool is not ("write" or "edit" or "apply_patch" or "ast_edit" or "delete" or "move" or "rename"
+                or "edit_buffer_hashline" or "rename_project_file" or "remove_project_file" or "apply_inline_edit" or IsolationResults.ApplyToolName))
+                return false; // add_project_file is relative to a VS project: PermissionGate checks its prepared absolute path.
+
+            var blocked = false;
+            void Check(string path) => blocked = blocked || KnowledgeFileGuard.Protected(root, path, roots);
+            bool Protected(JToken? token) => token?.Type == JTokenType.String && KnowledgeFileGuard.Protected(root, (string)token!, roots);
+            if (Protected(args["path"]) || Protected(args["file"]) || Protected(args["filePath"]) || Protected(args["file_path"])
+                || Protected(args["destination"]) || Protected(args["oldPath"]) || Protected(args["newPath"])) return true;
+            if ((tool is "move" or "rename" || args["destination"] != null)
+                && (Protected(args["source"]) || Protected(args["from"]) || Protected(args["to"]))) return true;
+            if ((tool == "rename_project_file" || tool == "lsp" && (string?)args["action"] == "rename_file")
+                && (args["path"] ?? args["file"])?.Type == JTokenType.String
+                && (args["newName"] ?? args["new_name"])?.Type == JTokenType.String)
+            {
+                var file = (string)(args["path"] ?? args["file"])!;
+                var name = (string)(args["newName"] ?? args["new_name"])!;
+                if (KnowledgeFileGuard.Protected(root, Path.Combine(Path.GetDirectoryName(file) ?? "", name), roots)) return true;
+            }
+            foreach (var key in new[] { "paths", "files", "edits" })
+                if (args[key] is JArray entries)
+                    foreach (var entry in entries)
+                        if (entry is JObject item ? Protected(item["path"]) || Protected(item["rename"]) || Protected(item["destination"]) : key != "edits" && Protected(entry))
+                            return true;
+            AddMoveTargets(tool == "edit_buffer_hashline" ? "edit" : tool, args, Check);
+            return blocked;
+        }
+
         private static bool PathsMatch(string root,JArray folders,string tool,JObject args,bool deny)
         {
             var targets=new List<string>();
             foreach(var key in new[]{"path","file","file_path","filePath","source","destination","oldPath","newPath"})if(args[key]?.Type==JTokenType.String)targets.Add((string)args[key]!);
             if(args["files"] is JArray files)foreach(var file in files.Take(101)) { if(file.Type==JTokenType.String)targets.Add((string)file!);else if(file is JObject item&&item["path"]?.Type==JTokenType.String)targets.Add((string)item["path"]!); }
             if(args["paths"] is JArray paths)foreach(var value in paths.Take(101))if(value.Type==JTokenType.String)targets.Add((string)value!);
-            AddMoveTargets(tool,args,targets);
+            AddMoveTargets(tool,args,value=>{if(targets.Count<=100&&!targets.Contains(value))targets.Add(value);});
             if(targets.Count==0||targets.Count>100)return deny;
             root=Path.GetFullPath(root);
             bool Match(string value)

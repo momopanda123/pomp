@@ -163,12 +163,12 @@ namespace Pomp.Hosting
 
         private void OnKnowledgeStoreMutated(PompSession writer)
         {
-            var root = writer.ConversationRoot;
+            var root = writer.KnowledgeRoot;
             PompSession[] others;
             lock (_gate)
             {
                 if (_disposed || _channels.Count < 2 || !_channels.ContainsKey(writer)) return;
-                others = _channels.Keys.Where(s => s != writer && SameRoot(s.ConversationRoot, root)).ToArray();
+                others = _channels.Keys.Where(s => s != writer && SameRoot(s.KnowledgeRoot, root)).ToArray();
             }
             foreach (var session in others) session.RefreshSharedKnowledge();
         }
@@ -460,7 +460,10 @@ namespace Pomp.Hosting
                     await source.TryChangeIdleConversationAsync(requestId).ConfigureAwait(false)) return;
                 if (!SameRoot(root, await WorkspaceRootAsync(_workspaceEpoch.Token).ConfigureAwait(false)))
                     throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "Workspace changed."));
-                await ActivateAsync(root, null, partner, requestId, slot: Guid.NewGuid().ToString("N"),
+                var replaceIdle = !source.IsConversationChangeBusy;
+                await ActivateAsync(root, null, partner, requestId,
+                    slot: replaceIdle ? source.ConversationSlot : Guid.NewGuid().ToString("N"),
+                    closeSessionId: replaceIdle ? source.ConversationId : null,
                     acp: acp, modelId: acp ? model : null).ConfigureAwait(false);
             }
             catch (Exception ex) { Reply(UiMessageTypes.SessionNewResult, requestId, ex.Message); }
@@ -482,8 +485,14 @@ namespace Pomp.Hosting
                 {
                     var selected = current.ResolveAcpHistory(args);
                     var entry = _tabs.Read(root).Conversations.FirstOrDefault(e => e.SessionId == selected);
-                    await ActivateAsync(root, selected, entry?.Partner ?? RequireDefaultPartner(root), requestId,
-                        slot: entry?.Slot ?? Guid.NewGuid().ToString("N")).ConfigureAwait(false);
+                    var historyPartner = entry?.Partner ?? RequireDefaultPartner(root);
+                    var currentPartner = _tabs.Get(root, sourceId);
+                    var replaceIdle = !current.IsConversationChangeBusy && entry?.Open != true &&
+                        currentPartner.Kind == historyPartner.Kind && currentPartner.Id == historyPartner.Id;
+                    await ActivateAsync(root, selected, historyPartner, requestId,
+                        slot: entry?.Open == true ? entry.Slot : replaceIdle ? current.ConversationSlot : entry?.Slot ?? Guid.NewGuid().ToString("N"),
+                        openTab: entry?.Open == true,
+                        closeSessionId: replaceIdle && selected != sourceId ? sourceId : null).ConfigureAwait(false);
                     await ActiveSession.PublishAcpHistoryAsync(new JObject { ["requestId"] = requestId }).ConfigureAwait(false);
                     return;
                 }

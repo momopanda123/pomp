@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useT, type MessageKey } from '../i18n';
 import { MODEL_ROLES, type ModelInfo, type ModelRoleKey, type SetupModel, type SetupModelRole } from '../protocol';
-import { ompModels, filterModels, groupModels, modelKey, parseModelKey, providerName, localizedProviderName, type SetupState } from '../setup';
+import { ompModels, groupModelsWithServers, modelKey, parseModelKey, providerName, localizedProviderName, type SetupState } from '../setup';
 import type { SetupCommands } from '../setupCommands';
 import { ClampedText } from './ClampedText';
 import { Icon } from './Icon';
-import { PickerPopover } from './ModelPickers';
+import { PickerPopover, unavailableServerPickerItem } from './ModelPickers';
 import { Note } from './Note';
 import { plainControls, revealControls } from './RevealControls';
 import { SectionRefresh, ViewSection } from './ViewSection';
@@ -122,7 +122,10 @@ export function EditorModelSection({ setup, cmd, sessionModel, connected, inert,
     }
   };
 
-  const filteredModels = useMemo(() => groupModels(filterModels(models ?? [], query, label), label), [models, query, label]);
+  const filteredModels = useMemo(
+    () => groupModelsWithServers(models ?? [], models ? setup.localServers : undefined, query, label, t),
+    [models, setup.localServers, query, label, t],
+  );
 
   const pickerItems = useMemo(() => {
     if (!openTarget) return [];
@@ -138,14 +141,18 @@ export function EditorModelSection({ setup, cmd, sessionModel, connected, inert,
       reset: true,
       testId: isEditor ? 'editor-model-auto' : 'model-role-auto',
     };
-    const modelItems = filteredModels.flatMap((group) => group.models.map((model) => ({
-      id: modelKey(model),
-      label: model.name || model.id,
-      title: `${model.provider}/${model.id}`,
-      current: !isAuto && modelKey(model) === pinnedKey,
-      groupKey: group.provider,
-      group: group.label,
-    })));
+    const modelItems = filteredModels.flatMap((group) =>
+      group.unavailable
+        ? [unavailableServerPickerItem(group, t)]
+        : group.models.map((model) => ({
+            id: modelKey(model),
+            label: model.name || model.id,
+            title: `${model.provider}/${model.id}`,
+            current: !isAuto && modelKey(model) === pinnedKey,
+            groupKey: group.provider,
+            group: group.label,
+          })),
+    );
     return [autoItem, ...modelItems];
   }, [openTarget, choice, selectedKey, roleStates, filteredModels, t]);
 

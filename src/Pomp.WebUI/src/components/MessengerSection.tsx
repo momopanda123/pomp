@@ -137,7 +137,6 @@ export function MessengerSection({ remote, inert }: { remote: RemoteChannels; in
           ? <ConnectorList state={state} remote={remote} inert={inert} selected={selected} onSelect={id => guard(() => setSelected(id === selected ? null : id))} />
           : <div className="remote-empty" data-testid="remote-m-empty">
             <span className="remote-empty-icon" aria-hidden="true"><Icon name="remote" size={20} /></span>
-            <span className="hint">{t('remote.m.empty')}</span>
             <button type="button" className="btn primary small" data-testid="remote-m-empty-add" disabled={inert} onClick={() => setAdding(true)}>
               <Icon name="plus" size={12} />{t('remote.m.emptyAdd')}
             </button>

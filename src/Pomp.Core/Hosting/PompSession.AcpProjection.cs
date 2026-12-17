@@ -40,9 +40,11 @@ namespace Pomp.Hosting
             private bool _replaying, _workerFailed;
             private int _serial;
 
-            internal AcpProjection(PompSession owner, AcpClient client, bool replaying)
+            private readonly bool _isolatedWorker;
+
+            internal AcpProjection(PompSession owner, AcpClient client, bool replaying, bool isolatedWorker = false)
             {
-                _owner = owner; _client = client; _replaying = replaying;
+                _owner = owner; _client = client; _replaying = replaying; _isolatedWorker = isolatedWorker;
             }
 
             private string NextId() => _idPrefix + (++_serial).ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -397,7 +399,9 @@ namespace Pomp.Hosting
                     var status = update.GetString("status");
                     // Never treat a replayed or orphaned result as a new edit, or count an MCP
                     // buffer edit a second time. The CLI's actual full diff is on the final update.
-                    if (first && update.GetString("sessionUpdate") == "tool_call" && update.GetString("kind") == "edit" &&
+                    // Disk-edit holds resolve relative paths against the open VS workspace.
+                    if (first && !_isolatedWorker && update.GetString("sessionUpdate") == "tool_call" && update.GetString("kind") == "edit" &&
+                        (worker != null || _owner._acpMcp?.EditGate?.IsolatedCoordinator != true) &&
                         status is not ("failed" or "cancelled") && !(worker ?? _owner.AcpTurnToken(_client)).IsCancellationRequested)
                         tool!.Edit = AcpDiskEdit.Start(_owner, update);
                     if (tool!.Edit != null && status is "completed" or "failed" or "cancelled")
@@ -446,13 +450,13 @@ namespace Pomp.Hosting
             internal async Task<JToken> RequestPermissionAsync(JObject parameters, CancellationToken token)
             {
                 var turn = _owner.AcpTurnToken(_client);
-                if (!_owner.AcpPermissionAllowed(_client, parameters.GetObject("toolCall")))
+                if (_owner.AcpPermissionGate(_client, parameters.GetObject("toolCall")) is not { } gate)
                     return new JObject { ["outcome"] = new JObject { ["outcome"] = "cancelled" } };
                 // ACP can request permission before emitting a tool_call.
                 lock (_sync) PauseGeneration();
                 try
                 {
-                    return await RequestPermissionAsync(parameters, token, turn, () => ReferenceEquals(_owner._acpClient, _client), null).ConfigureAwait(false);
+                    return await RequestPermissionAsync(parameters, token, turn, () => ReferenceEquals(_owner._acpClient, _client), null, gate).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -462,7 +466,7 @@ namespace Pomp.Hosting
             }
 
             internal async Task<JToken> RequestPermissionAsync(JObject parameters, CancellationToken token,
-                CancellationToken turn, Func<bool> current, string? worker)
+                CancellationToken turn, Func<bool> current, string? worker, AcpEditGate gate)
             {
                 static JObject Cancelled() => new JObject { ["outcome"] = new JObject { ["outcome"] = "cancelled" } };
                 if (parameters["options"] is not JArray options || parameters["toolCall"] is not JObject call) return Cancelled();
@@ -474,7 +478,8 @@ namespace Pomp.Hosting
                 bool Valid() => !turn.IsCancellationRequested && !token.IsCancellationRequested && current() &&
                     _owner.WorkspaceSwitchBlock() == null && !_owner._unattended &&
                     _owner.AutomationApprovalBlock() == null &&
-                    ProjectExecutionPolicy.CheckHostPermission(_owner.ConversationRoot, permissionKind) == null;
+                    ProjectExecutionPolicy.CheckHostPermission(_owner.ConversationRoot, permissionKind) == null &&
+                    gate.AllowsPermission(call);
                 if (!Valid()) return Cancelled();
                 using var pending = CancellationTokenSource.CreateLinkedTokenSource(turn, token);
                 var title = call.GetString("title") ?? call.GetString("name");

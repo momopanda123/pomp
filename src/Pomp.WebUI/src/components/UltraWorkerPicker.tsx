@@ -3,11 +3,11 @@ import { roleTitle } from '../bundledDescriptions';
 import { newId } from '../format';
 import { useT } from '../i18n';
 import { send } from '../protocol';
-import { isAcpRole, filterModels, groupModels, hostProviderName, localizedProviderName, thinkingLabel, type SetupState } from '../setup';
+import { isAcpRole, groupModelsWithServers, hostProviderName, localizedProviderName, thinkingLabel, type SetupState } from '../setup';
 import type { Feedback } from '../setupCommands';
 import { useRoster } from '../teamsCache';
 import { Icon } from './Icon';
-import { PickerPopover } from './ModelPickers';
+import { PickerPopover, unavailableServerPickerItem } from './ModelPickers';
 import { plainControls, revealControls } from './RevealControls';
 import { matches } from './ui';
 
@@ -54,18 +54,22 @@ export function UltraWorkerPicker({ button, setup, models, requestModels, worker
     const label = (provider: string) => localizedProviderName(hostProviderName(setup?.providers, provider), t);
     const agents = roles.filter(role => matches(query, role.name, role.title, role.model)
       && (!isAcpRole(role.model) || setup?.models?.some(item => `${item.provider}/${item.id}` === role.model)));
-    const groups = groupModels(filterModels(setup?.models ?? [], query, label), label);
+    const groups = groupModelsWithServers(setup?.models ?? [], setup?.models ? setup.localServers : undefined, query, label, t);
     return [
       ...(matches(query, auto) ? [{ id: 'auto', label: auto, current: !worker, testId: 'ultra-worker-auto' }] : []),
       ...agents.map(role => ({ id: `agent:${role.name}`, label: roleTitle(role, t), title: role.name, hint: role.model,
         groupKey: 'agents', group: t('mode.workerAgents'), current: worker === `agent:${role.name}`, testId: 'ultra-worker-agent' })),
-      ...groups.flatMap(group => group.models.map(model => {
-        const path = `${model.provider}/${model.id}`;
-        return { id: `model:${path}`, label: model.name || model.id, title: path, groupKey: `models:${group.provider}`,
-          group: t('mode.workerModels', { provider: group.label }), current: worker === `model:${path}`, testId: 'ultra-worker-model' };
-      })),
+      ...groups.flatMap(group =>
+        group.unavailable
+          ? [unavailableServerPickerItem(group, t, { groupKey: `models:${group.provider}`, group: t('mode.workerModels', { provider: group.label }) })]
+          : group.models.map(model => {
+              const path = `${model.provider}/${model.id}`;
+              return { id: `model:${path}`, label: model.name || model.id, title: path, groupKey: `models:${group.provider}`,
+                group: t('mode.workerModels', { provider: group.label }), current: worker === `model:${path}`, testId: 'ultra-worker-model' };
+            }),
+      ),
     ];
-  }, [open, query, roles, setup?.models, setup?.providers, worker, thinking, levels, t]);
+  }, [open, query, roles, setup?.models, setup?.localServers, setup?.providers, worker, thinking, levels, t]);
   const name = worker && plainControls(worker.slice(6));
   const value = !name ? t('mode.ultraAuto') : worker?.startsWith('agent:') ? t('mode.workerRole', { name }) : name;
   const label = `${t('mode.submodel')}: ${value}`;

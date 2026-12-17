@@ -47,6 +47,8 @@ namespace Pomp.Hosting
             RequireCurrent();
             var workerRules = AcpRules();
             var workerControls = workerRules.Length == 0 ? AcpNoDesktop : AcpNoDesktop + "\n" + workerRules;
+            if (workRoot != null)
+                workerControls += "\nUse native file tools only in your isolated working directory. Visual Studio tools refer to the original solution and are unavailable.";
             var content = AcpContent(role == null
                 ? "<!-- pomp-agent:worker -->\n" + workerControls + "\n<!-- /pomp-agent -->\n\n" + body
                 : AcpRolePrompt(role, body, workerControls));
@@ -59,12 +61,12 @@ namespace Pomp.Hosting
                 _ => Current(),
                 () => Volatile.Read(ref prompting) && Current() ? stop : new CancellationToken(true),
                 onToolCall: (name, toolCallId) => { if (name == "report_review_findings") _codeReview?.NoteReporter(toolCallId, role?.Name ?? CurrentReviewReporter()); },
-                approvals: (runRoot, () => AcpApprovalMode(client)),
+                approvals: (root, () => AcpApprovalMode(client)), roots: ToolRoots(workRoot),
                 blockSubagents: blockSubagents ? () => true : null,
                 toolPolicy: () => rolePolicy,
                 readOnlyRun: () => AutomationApprovalBlock() != null,
                 disabledTools: AcpDisabledToolsSnapshot);
-            await client.OpenAsync(runRoot, null, false, mcp, stop, extraMcpServers: rolePolicy.IsReadOnly ? null : AcpExternalMcpServers).ConfigureAwait(false);
+            await client.OpenAsync(runRoot, null, false, mcp, stop, extraMcpServers: workRoot != null || rolePolicy.IsReadOnly ? null : AcpExternalMcpServers).ConfigureAwait(false);
             if (AcpCatalog.IsOrchestratorPreset(modelId)) modelId = "default";
             if (modelId == "default" && AcpCatalog.IsOrchestratorPreset(client.Model.Id))
                 modelId = client.Models.OfType<JObject>().Select(m => m.GetString("id")).FirstOrDefault(id => !string.IsNullOrEmpty(id) && id != "default") ?? "default";
@@ -80,10 +82,10 @@ namespace Pomp.Hosting
                     "Antigravity did not apply the requested model or thinking level."));
 
             RequireCurrent();
-            var projection = new AcpProjection(this, client, false);
+            var projection = new AcpProjection(this, client, false, isolatedWorker: workRoot != null);
             var model = string.IsNullOrEmpty(client.Model.Id) ? modelId : client.Model.Id;
             var worker = role == null ? model : role.Name + " (" + model + ")";
-            client.Permission = (args, request) => projection.RequestPermissionAsync(args, request, stop, Current, worker);
+            client.Permission = (args, request) => projection.RequestPermissionAsync(args, request, stop, Current, worker, mcp.EditGate!);
             client.Update += update =>
             {
                 if (Volatile.Read(ref prompting) && Current()) projection.WorkerUpdate(update, progress, stop);

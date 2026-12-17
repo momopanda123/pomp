@@ -30,6 +30,7 @@
  *   compact   = ok (default) | error | slow   compression (1.2 s normally; 3 s when slow)
  *   switch    = ok (default) | error | slow   switch session and replay a short transcript
  *   messages  = ok (default) | error | slow   40-message pages with nextCursor
+ *   knowledge = empty | many | duplicate | migrate (both scopes) | project | user (one pending scope)
  *   knowledgeDraft = 1   the editor's "Add to Knowledge > New" arrives at the start (knowledge/draft), as window.pompMockHost.knowledge.draft() sends it later
  *
  * Whatever the scenario, typing a message in the composer starts a turn of the scenario's kind.
@@ -88,7 +89,8 @@ import type {
 import { createMockToolsHandler } from './mockTools';
 import { createMockConversations } from './mockConversations';
 import type { ConversationPartner } from '../conversationProtocol';
-import { createMockKnowledge } from './mockKnowledge';
+import { isKnowledgeModel } from '../knowledge';
+import { createMockKnowledge, type MockKnowledgeControls } from './mockKnowledge';
 import { createMockAdvisors } from './mockAdvisors';
 import { createMockWork } from './mockWork';
 import { createMockRemote } from './mockRemote';
@@ -100,8 +102,8 @@ declare global {
       emit: (message: HostMessage) => void;
       replay: (truncated?: boolean, messages?: HostMessage[]) => void;
       sent: unknown[];
-      /** The in-memory knowledge store: `draft` sends the editor's knowledge/draft, `propose` an agent's proposal, the rest control optimize. */
-      knowledge: Pick<ReturnType<typeof createMockKnowledge>, 'draft' | 'propose' | 'setOptimizeDelay' | 'failNextOptimize'>;
+      /** Editor drafts, agent proposals, concurrent changes and model response controls. */
+      knowledge: MockKnowledgeControls;
       /** The automation run history: change `runs` in place, then `push` posts agentHooks/state as the host does after a run changes. */
       automation: { runs: AutomationRun[]; push: () => void };
     };
@@ -403,6 +405,7 @@ const MODEL_LIST: SetupModel[] = [
   { provider: 'google-ai-ultra', id: 'gemini-3-flash', name: 'Gemini 3 Flash' },
   { provider: 'openai', id: 'gpt-6-luna' },
   { provider: 'openai', id: 'gpt-4.1-mini', name: 'GPT-4.1 mini' },
+  { provider: 'ollama', id: 'llama3.2', name: 'Llama 3.2' },
   { provider: 'openrouter', id: 'meta/llama-4-maverick', name: 'Llama 4 Maverick' },
   { provider: 'openrouter', id: 'qwen/qwen3-coder-480b-a35b-instruct-extremely-long-model-identifier', name: 'Qwen3 Coder 480B A35B Instruct (a very long display name that must be cut off with an ellipsis)' },
   ...Array.from({ length: 24 }, (_, index) => ({ provider: 'openrouter', id: `vendor/model-${index + 1}`, name: `Vendor model ${index + 1}` })),
@@ -588,7 +591,12 @@ export function installMockHost(): void {
   // ?localServers=N seeds N saved local model servers.
   let localServers: SetupLocalServer[] = Array.from({ length: Math.max(0, Math.min(1000, Number(new URLSearchParams(window.location.search).get('localServers')) || 0)) },
     (_, index) => ({ id: `local-box-${index + 1}`, name: `Box ${index + 1}`, address: `http://10.0.0.${(index % 250) + 1}:8000/v1`, api: LOCAL_SERVER_APIS[index % 5 === 4 ? 2 : 0], hasKey: index % 2 === 0, savedUtc: new Date(Date.UTC(2026, 9, 1)).toISOString() }));
-  const availableModels = (): SetupModel[] => MODEL_LIST.filter((item) => authenticated.has(item.provider) || keys.some((key) => key.provider === item.provider));
+  const availableModels = (): SetupModel[] => {
+    const catalog = MODEL_LIST.filter(item => authenticated.has(item.provider) || keys.some(key => key.provider === item.provider));
+    // A seeded server included in ?accounts=... offers a model independently of the cloud providers.
+    for (const server of localServers) if (authenticated.has(server.id)) catalog.push({ provider: server.id, id: 'llama3.2', name: 'Llama 3.2' });
+    return catalog;
+  };
   const chatModels = (): SetupModel[] => {
     if (isAcp()) return ACP_MODELS;
     const catalog = availableModels();
@@ -1410,7 +1418,7 @@ export function installMockHost(): void {
       const nativeModel = model.provider === ACP_PROVIDER ? nativeSelection.model : model;
       const findModel = (ref?: { provider: string; id: string }) =>
         ref ? catalog.find((item) => item.provider === ref.provider && item.id === ref.id) : undefined;
-      const defaultSmol = { provider: 'openai-codex', id: 'gpt-5.6-luna', name: 'GPT-5.6-Luna' };
+      const defaultSmol = findModel({ provider: 'openai-codex', id: 'gpt-6-luna' }) ?? findModel({ provider: 'anthropic', id: 'claude-haiku-4-5' }) ?? catalog[0];
       const defaultSlow = { provider: 'anthropic', id: 'claude-opus-4-6', name: 'Claude Opus 4.6' };
       for (const role of MODEL_ROLES) {
         const entry = modelRoles[role];
@@ -1616,7 +1624,10 @@ export function installMockHost(): void {
   };
 
   // ---- Knowledge (in-memory only; nothing here is persisted beyond the page) ----
-  const knowledge = createMockKnowledge({ post, root: MOCK_ROOT, sessionId: () => sessionId });
+  const knowledge = createMockKnowledge({ post, root: MOCK_ROOT, sessionId: () => sessionId,
+    serverFor: provider => localServers.find(server => server.id === provider),
+    available: (provider, modelId) => bridgeRunning && !restartRecommended && !isAcp() && isKnowledgeModel(provider, modelId)
+      && availableModels().some(item => item.provider === provider && item.id === modelId) });
   const advisors = createMockAdvisors({ post, root: MOCK_ROOT, sessionId: () => sessionId, model: () => {
     const native = model.provider === ACP_PROVIDER ? nativeSelection.model : model;
     return `${native.provider}/${native.id}`;
@@ -2760,7 +2771,7 @@ export function installMockHost(): void {
           else if (action === 'open') error = files.some(file => file.path === path) ? 'Opening this file requires Visual Studio.' : 'The file is not listed.';
           const trusted = action === 'trust' && !error;
           post('workspace/trustState', { requestId, root: MOCK_ROOT, required: true, trusted, files, fingerprint: config, error });
-          if (trusted) void bridgeStart();
+          if (trusted && !bridgeRunning) void bridgeStart();
           break;
         }
         case 'workspace/hooks': {
@@ -3006,10 +3017,7 @@ export function installMockHost(): void {
             if (idx >= 0) mockTeams.splice(idx, 1);
             post('agents/reply', { requestId, ok: true, name: cmd.name });
             postAgents();
-          } else if (action === 'exportTeam') {
-            const team = mockTeams.find(item => item.id === cmd.name && item.scope === cmd.scope);
-            post('agents/reply', team ? { requestId, ok: true, template: JSON.stringify({ version: 1, team: { id: team.id, title: team.title, goal: team.goal, mode: team.mode, members: team.members }, roles: team.members.map(name => ({ name })) }, null, 2) } : { requestId, ok: false, error: '팀을 찾을 수 없어요.' });
-          } else if (action === 'openTeamExport' || action === 'openRole') {
+          } else if (action === 'openRole') {
             post('agents/reply', { requestId, ok: true, name: cmd.name });
           } else if (action === 'mainRole') {
             post('agents/reply', { requestId, ok: true, main: { scope: mainScope(), project: mainFile('project'), user: mainFile('user') } });

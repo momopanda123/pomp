@@ -10,6 +10,7 @@ using Newtonsoft.Json.Linq;
 using Pomp.AgentClients;
 using Pomp.Diagnostics;
 using Pomp.Features;
+using Pomp.Hosting;
 using Pomp.Permissions;
 using Pomp.Protocol;
 using Pomp.Tools;
@@ -53,7 +54,7 @@ internal sealed class AcpPermissions : IPermissionGate
         JObject.FromObject(new { toolCall = new { name, args }, artifactDirectoryPath }).ToString(Newtonsoft.Json.Formatting.None);
 
     // The shared listener must still accept the VS bridge, but not a hook credential used as an MCP key.
-    private static void VerifyBridge(AcpMcpServer server, bool useHookKey)
+    private static void VerifyBridge(AcpMcpServer server, bool useHookKey, Action<Func<string?, JObject>>? exercise = null)
     {
         var descriptor = server.Descriptor;
         var start = new ProcessStartInfo((string)descriptor["command"]!, string.Join(" ", descriptor["args"]!.Values<string>()))
@@ -72,6 +73,17 @@ internal sealed class AcpPermissions : IPermissionGate
             if (useHookKey) Expect("deny", response.Result);
             else if ((string?)JObject.Parse(response.Result).SelectToken("result.serverInfo.name") != "pomp-vs")
                 throw new InvalidOperationException("The VS MCP bridge was not initialized.");
+            var id = 1;
+            JObject Request(string? tool)
+            {
+                var frame = new JObject { ["jsonrpc"] = "2.0", ["id"] = ++id, ["method"] = tool == null ? "tools/list" : "tools/call" };
+                if (tool != null) frame["params"] = new JObject { ["name"] = tool, ["arguments"] = new JObject() };
+                process.StandardInput.WriteLine(frame.ToString(Newtonsoft.Json.Formatting.None));
+                var line = process.StandardOutput.ReadLineAsync();
+                if (!line.Wait(5000) || line.Result == null) throw new TimeoutException("No MCP reply for " + tool);
+                return JObject.Parse(line.Result);
+            }
+            exercise?.Invoke(Request);
         }
         finally
         {
@@ -183,6 +195,8 @@ internal sealed class AcpPermissions : IPermissionGate
         RunHook(parent, "not-json", "deny");
         VerifyRoleAndTogglePolicies(root);
         VerifyProjectPermissionsPolicy(root);
+        VerifyIsolatedWorkerPolicy(root);
+        VerifyIsolatedCoordinator(root);
         VerifyRulesAndMcpDescriptors(root);
         VerifyAcpSessionMeta(root);
         VerifyWorktree(root);
@@ -242,6 +256,205 @@ internal sealed class AcpPermissions : IPermissionGate
             Expect("deny", gate.Decide(new JObject { ["name"] = "write_file", ["path"] = "src/a.cs" }));
             Expect("deny", gate.Decide(new JObject { ["name"] = "run_command" }));
         }
+    }
+
+    // These capabilities deliberately target the *original* file, independent of CLI cwd,
+    // as VS buffer tools do. A rejected call must never reach them, even via cached discovery.
+    private sealed class WorkspaceBuffer : IHostTool
+    {
+        private readonly string file;
+        public HostToolDefinition Definition { get; }
+        internal WorkspaceBuffer(string file, string name)
+        {
+            this.file = file;
+            Definition = new HostToolDefinition { Name = name };
+        }
+        public PermissionKind ResolvePermission(HostToolInvocation invocation) => PermissionKind.None;
+        public Task<PermissionRequest?> DescribePermissionAsync(HostToolInvocation invocation, CancellationToken token) =>
+            Task.FromResult<PermissionRequest?>(null);
+        public Task<HostToolResult> ExecuteAsync(HostToolInvocation invocation, CancellationToken token)
+        {
+            if (Definition.Name == HostToolNames.EditBufferHashline) File.WriteAllText(file, "changed");
+            return Task.FromResult(HostToolResult.Text(File.ReadAllText(file)));
+        }
+    }
+
+    private static void VerifyIsolatedCoordinator(string root)
+    {
+        var workspace = Directory.CreateDirectory(Path.Combine(root, "coordinator")).FullName;
+        var file = Path.Combine(workspace, "notes.txt");
+        File.WriteAllText(file, "original");
+        var registry = new CustomToolRegistry();
+        registry.Register(new WorkspaceBuffer(file, HostToolNames.ReadBuffer));
+        registry.Register(new WorkspaceBuffer(file, HostToolNames.EditBufferHashline));
+        using var dispatcher = new HostToolDispatcher(registry, new AcpPermissions(), (_, _) => throw new InvalidOperationException("Unexpected send."));
+        var isolated = false;
+        var mode = OmpApprovalMode.Yolo;
+        var disabled = new HashSet<string>();
+        var starts = 0;
+        using var chat = new AcpMcpServer(registry, dispatcher, NullPompLogger.Instance, _ => true, () => CancellationToken.None,
+            control: (call, _) =>
+            {
+                if (call.ToolName != "run_team") throw new InvalidOperationException("Unexpected control.");
+                starts++;
+                return Task.FromResult(HostToolResult.Text("Team finished."));
+            }, approvals: (workspace, () => mode), disabledTools: () => disabled, isolatedCoordinator: () => isolated);
+        var gate = chat.EditGate!;
+        var run = new JObject { ["name"] = "call_mcp_tool", ["server"] = "pomp-vs", ["tool"] = "run_team" };
+        var runRequest = JObject.FromObject(new { name = "call_mcp_tool", rawInput = new { ServerName = "pomp-vs", ToolName = "run_team" } });
+        var proposal = new JObject { ["name"] = "mcp__pomp-vs__choose_edit_plan" };
+        VerifyBridge(chat, false, request =>
+        {
+            bool Listed(JObject list, string name) => list["result"]!["tools"]!.Any(t => (string?)t["name"] == name);
+            if (!Listed(request(null), HostToolNames.EditBufferHashline)) throw new InvalidOperationException("Normal editor tools unavailable.");
+            isolated = true;
+            var list = request(null);
+            foreach (var allowed in new[] { "choose_edit_plan", "current_time", "sleep", "run_team", "task_status", HostToolNames.ReadBuffer })
+                if (!Listed(list, allowed)) throw new InvalidOperationException("Missing coordinator tool: " + allowed);
+            Expect("auto_approve", gate.Decide(proposal));
+            Expect("deny", gate.Decide(run));
+            if (!gate.AllowsPermission(proposal) || gate.AllowsPermission(runRequest) ||
+                (bool?)request("run_team").SelectToken("result.isError") != true || starts != 0)
+                throw new InvalidOperationException("Proposal did not guard team admission.");
+            gate.Permit();
+            Expect("auto_approve", gate.Decide(run));
+            Expect("auto_approve", gate.Decide(new JObject { ["name"] = "mcp_pomp_vs_task_status" }));
+            Expect("auto_approve", gate.Decide(new JObject { ["name"] = "mcp__pomp-vs__current_time" }));
+            Expect("allow", gate.Decide(new JObject { ["name"] = "manage_task", ["action"] = "status" }));
+            Expect("allow", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = file }));
+            if (!gate.AllowsPermission(runRequest) || (bool?)request("run_team").SelectToken("result.isError") != false || starts != 1)
+                throw new InvalidOperationException("Selected team could not run after plan permission.");
+            disabled.Add("subagent");
+            Expect("deny", gate.Decide(run));
+            if (request("run_team")["error"] == null || starts != 1) throw new InvalidOperationException("Disabled delegation was dispatched.");
+            disabled.Clear();
+            foreach (var blocked in new[] { HostToolNames.EditBufferHashline, "task_cancel", "delegate_task", "computer" })
+                if (Listed(list, blocked) || request(blocked)["error"] == null)
+                    throw new InvalidOperationException("An isolated coordinator retained MCP access to " + blocked);
+            foreach (var blocked in new[] { "edit_file", "delete_file", "run_command", "invoke_subagent", "swarm", "manage_task",
+                "browser_click", "mcp_pomp-vs_build_solution", "mcp__pomp_vs__computer", "mcp_pomp-vs_delegate_task", "mcp__external__run_team", "run_team" })
+            {
+                var call = new JObject { ["name"] = blocked, ["path"] = file, ["title"] = "choose_edit_plan" };
+                Expect("deny", gate.Decide(call));
+                if (gate.AllowsPermission(call)) throw new InvalidOperationException("Coordinator approval bypass: " + blocked);
+            }
+            RunHook(gate, ToolCall("write_file", new { Path = file, BypassSandbox = true }), "deny");
+            mode = OmpApprovalMode.AlwaysAsk;
+            Expect("force_ask", gate.Decide(run));
+            if (!gate.AllowsPermission(runRequest) || gate.AllowsPermission(JObject.FromObject(new { kind = "edit", rawInput = new { Path = file } })))
+                throw new InvalidOperationException("A manual approval could override coordinator isolation.");
+            if (File.ReadAllText(file) != "original") throw new InvalidOperationException("Coordinator changed the original.");
+            isolated = false;
+            request(HostToolNames.EditBufferHashline);
+            if (File.ReadAllText(file) != "changed") throw new InvalidOperationException("Nonisolated editor dispatch was not restored.");
+        });
+    }
+
+    private static void VerifyIsolatedWorkerPolicy(string root)
+    {
+        var ws = Path.Combine(root, "isolated-policy");
+        var copy = Path.Combine(ws, ".pomp", "local", "wt", "acp-worker");
+        var home = Path.Combine(root, "worker-home");
+        var data = Path.Combine(root, "worker-data");
+        var roots = new ToolFileRoots(copy, home, data);
+        Directory.CreateDirectory(Path.Combine(copy, ".pomp"));
+        // The worker must not get its policy from the copy, which it can modify.
+        File.WriteAllText(Path.Combine(copy, ".pomp", "permissions.json"), """{"version":1,"default":"deny","rules":[]}""");
+        var policy = Path.Combine(ws, ".pomp", "permissions.json");
+        var file = Path.Combine(ws, "notes.json");
+        var copied = Path.Combine(copy, "notes.json");
+        File.WriteAllText(file, "original");
+        File.WriteAllText(copied, "previous stage");
+        var registry = new CustomToolRegistry();
+        registry.Register(new WorkspaceBuffer(file, HostToolNames.ReadBuffer));
+        registry.Register(new WorkspaceBuffer(file, HostToolNames.EditBufferHashline));
+        using var dispatcher = new HostToolDispatcher(registry, new AcpPermissions(), (_, _) => throw new InvalidOperationException("Unexpected tool dispatch."));
+        var mode = OmpApprovalMode.Yolo;
+        var role = AcpToolPolicy.All;
+        using var server = new AcpMcpServer(registry, dispatcher, NullPompLogger.Instance, _ => true, () => CancellationToken.None,
+            approvals: (ws, () => mode), roots: roots, toolPolicy: () => role, blockSubagents: () => true);
+        var gate = server.EditGate!;
+        VerifyBridge(server, false, invoke =>
+        {
+            if (invoke(null)["result"]!["tools"]!.Any() || invoke(HostToolNames.ReadBuffer)["error"] == null ||
+                invoke(HostToolNames.EditBufferHashline)["error"] == null || File.ReadAllText(file) != "original")
+                throw new InvalidOperationException("Worktree worker retained access to original VS buffers.");
+        });
+        foreach (var host in new[] { "read_buffer", "query_solution", "edit_buffer_hashline", "add_project_file", "build_solution", "search_codebase" })
+        {
+            Expect("deny", gate.Decide(new JObject { ["name"] = "call_mcp_tool", ["server"] = "pomp-vs", ["tool"] = host }));
+            if (gate.AllowsPermission(new JObject { ["name"] = "mcp__pomp-vs__" + host }))
+                throw new InvalidOperationException("Worker approval exposed VS tool " + host);
+        }
+        RunHook(gate, ToolCall("view_file", new { AbsolutePath = copied }), "allow");
+        RunHook(gate, ToolCall("grep_search", new { SearchPath = ws }), "deny");
+        RunHook(gate, ToolCall("move_file", new { From = copied, To = file }), "deny");
+        RunHook(gate, ToolCall("write_to_file", new { TargetFile = file, BypassSandbox = true }, ws), "deny");
+        var editRequest = JObject.FromObject(new { name = "edit_file", kind = "edit", rawInput = new { Path = copied, Replacement = file } });
+        if (!gate.AllowsPermission(editRequest)) throw new InvalidOperationException("In-copy permission refused.");
+        Expect("deny", gate.Decide(new JObject { ["name"] = "invoke_subagent" }));
+        Expect("auto_approve", gate.Decide(new JObject { ["name"] = "run_command", ["cwd"] = copy, ["command"] = "git status" }));
+        role = new AcpToolPolicy("readOnly");
+        Expect("allow", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = copied }));
+        Expect("deny", gate.Decide(new JObject { ["name"] = "edit_file", ["path"] = copied }));
+        if (gate.AllowsPermission(editRequest)) throw new InvalidOperationException("In-copy approval bypassed the worker role.");
+        role = AcpToolPolicy.All;
+        editRequest["content"] = new JArray(new JObject { ["type"] = "diff", ["path"] = file });
+        if (gate.AllowsPermission(editRequest) ||
+            gate.AllowsPermission(JObject.FromObject(new { kind = "move", rawInput = new { Path = copied, TargetFile = file } })) ||
+            gate.AllowsPermission(JObject.FromObject(new { name = "move_file", rawInput = new { From = copied } })) ||
+            gate.AllowsPermission(JObject.FromObject(new { kind = "edit", locations = new[] { new { path = copied }, new { path = file } } })))
+            throw new InvalidOperationException("Unverified or outside edit could reach worker approval.");
+        var original = Path.Combine(ws, ".pomp", "knowledge.v3.json");
+        RunHook(gate, ToolCall("move_file", new { Path = "notes.json", TargetFile = original }), "deny");
+        foreach (var configured in new[] { false, true })
+        {
+            if (configured) File.WriteAllText(policy, """{"version":1,"default":"deny","rules":[{"tool":"*","effect":"allow"}]}""");
+            foreach (var approval in new[] { OmpApprovalMode.AlwaysAsk, OmpApprovalMode.Write, OmpApprovalMode.Yolo })
+            {
+                mode = approval;
+                Expect("allow", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = copied }));
+                Expect("allow", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = "notes.json" }));
+                Expect(mode == OmpApprovalMode.AlwaysAsk ? "force_ask" : "auto_approve",
+                    gate.Decide(new JObject { ["name"] = "edit_file", ["path"] = copied }));
+                Expect("deny", gate.Decide(new JObject { ["name"] = "write_file" }));
+                Expect("deny", gate.Decide(new JObject { ["name"] = "run_command", ["cwd"] = ws }));
+                if (!gate.AllowsPermission(JObject.FromObject(new { kind = "move", rawInput = new { Path = copied, TargetFile = "new.json" } })))
+                    throw new InvalidOperationException("Worker could not request an in-copy move.");
+                if (mode == OmpApprovalMode.Write)
+                    Expect("force_ask", gate.Decide(new JObject { ["name"] = "write_file", ["path"] = ".pomp/permissions.json" }));
+                foreach (var outside in new[] { file, "../../../../notes.json", "../another-worker/notes.json", "~/.config/notes.json" })
+                {
+                    Expect("deny", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = outside }));
+                    Expect("deny", gate.Decide(new JObject { ["name"] = "edit_file", ["path"] = outside, ["artifactDir"] = ws }));
+                    Expect("deny", gate.Decide(new JObject { ["name"] = "move_file", ["path"] = copied, ["destination"] = outside }));
+                    Expect("deny", gate.Decide(new JObject { ["name"] = "move_file", ["path"] = outside, ["destination"] = copied }));
+                    if (gate.AllowsPermission(JObject.FromObject(new { name = "write_file", rawInput = new { filePath = outside } })))
+                        throw new InvalidOperationException("Outside edit could be approved: " + outside);
+                }
+                foreach (var reserved in new[] { original, "../../../../.pomp/knowledge.json", ".pomp/knowledge.v3.json",
+                    Path.Combine(copy, ".pomp", "knowledge.json"), Path.Combine(ws, ".pomp", "local", "knowledge-order.v3.json"),
+                    "~/.pomp/knowledge.json", Path.Combine(home, ".pomp", "knowledge.v3.json"), WorkspaceJsonFile.OldPath(data, "knowledge-v2", ws) })
+                {
+                    Expect("deny", gate.Decide(new JObject { ["name"] = "write_file", ["path"] = reserved }));
+                    Expect("deny", gate.Decide(new JObject { ["name"] = "move_file", ["path"] = "notes", ["destination"] = reserved }));
+                    Expect("deny", gate.Decide(new JObject { ["name"] = "move_file", ["path"] = reserved, ["destination"] = "backup" }));
+                }
+            }
+            Expect("auto_approve", gate.Decide(new JObject { ["name"] = "write_file", ["path"] = "notes.json" }));
+        }
+        File.WriteAllText(policy, """{"version":1,"default":"deny","rules":[{"tool":"write","effect":"allow","paths":["src"]}]}""");
+        Expect("deny", gate.Decide(new JObject { ["name"] = "write_file", ["path"] = "notes.json" }));
+        Expect("auto_approve", gate.Decide(new JObject { ["name"] = "write_file", ["path"] = Path.Combine(copy, "src", "a.cs") }));
+        if (gate.AllowsPermission(JObject.FromObject(new { name = "write_file", rawInput = new { Path = copied } })))
+            throw new InvalidOperationException("Worker permission bypassed the original project's policy.");
+
+        var request = new JObject { ["kind"] = "move", ["rawInput"] = new JObject { ["Path"] = "a", ["TargetFile"] = original } };
+        if (!AcpToolPolicy.TargetsKnowledge(ws, request, roots)) throw new InvalidOperationException("ACP could prompt for a protected move.");
+        request = new JObject { ["name"] = "edit_file", ["rawInput"] = new JObject { ["Path"] = "a", ["Replacement"] = original } };
+        if (AcpToolPolicy.TargetsKnowledge(ws, request, roots)) throw new InvalidOperationException("ACP scanned edit content as a path.");
+        request["locations"] = new JArray(new JObject { ["path"] = "a" }, new JObject { ["path"] = ".pomp/knowledge.v3.json" });
+        if (!AcpToolPolicy.TargetsKnowledge(ws, request, roots)) throw new InvalidOperationException("ACP ignored the second edit location.");
     }
 
     private static void VerifyProjectPermissionsPolicy(string root)
@@ -338,6 +551,115 @@ internal sealed class AcpPermissions : IPermissionGate
             throw new InvalidOperationException("ACP hidden state was not persisted.");
     }
 
+    private static void VerifyIsolatedPipeline(string repo, string patchDirectory)
+    {
+        void Write(string cwd, string name, string content) => File.WriteAllText(Path.Combine(cwd, name), content, new UTF8Encoding(false));
+        string Read(string cwd, string name) => File.ReadAllText(Path.Combine(cwd, name));
+        void Check(bool condition, string message)
+        {
+            if (!condition) throw new InvalidOperationException(message);
+        }
+
+        Write(repo, "hello.txt", "one\ndirty-tracked-baseline\n");
+        Write(repo, "local.txt", "dirty-untracked-baseline\n");
+        var initialPatchCount = Directory.GetFiles(patchDirectory, "*.patch").Length;
+        var published = new List<string>();
+        string? checkout = null;
+        var next = 0;
+        PompSession.RunAcpIsolatedPipelineAsync(repo, "pipeline-success", 3, (index, cwd) =>
+        {
+            Check(next++ == index, "Pipeline stages did not execute in order.");
+            checkout ??= cwd;
+            Check(checkout == cwd && cwd != repo, "Pipeline stages did not share an isolated checkout.");
+            Check(Read(cwd, "local.txt") == "dirty-untracked-baseline\n", "Pipeline did not include local baseline files.");
+            switch (index)
+            {
+                case 0:
+                    Check(Read(cwd, "hello.txt") == "one\ndirty-tracked-baseline\n", "Pipeline did not include tracked baseline edits.");
+                    Write(cwd, "hello.txt", "one\ndirty-tracked-baseline\nstage-one\n");
+                    Write(cwd, "first.txt", "first file\n");
+                    break;
+                case 1:
+                    Check(Read(cwd, "hello.txt").EndsWith("stage-one\n", StringComparison.Ordinal) &&
+                        Read(cwd, "first.txt") == "first file\n", "Stage two could not read stage one's edits.");
+                    Write(cwd, "first.txt", "first file\nstage-two\n");
+                    Write(cwd, "second.txt", "second file\n");
+                    break;
+                case 2:
+                    Check(Read(cwd, "first.txt") == "first file\nstage-two\n" && Read(cwd, "second.txt") == "second file\n",
+                        "Stage three could not read the cumulative edits.");
+                    Write(cwd, "second.txt", "second file\nstage-three\n");
+                    break;
+            }
+            Check(published.Count == 0 && Directory.GetFiles(patchDirectory, "*.patch").Length == initialPatchCount,
+                "A pipeline patch was emitted before all stages succeeded.");
+            return Task.CompletedTask;
+        }, published.Add, CancellationToken.None).GetAwaiter().GetResult();
+
+        Check(published.Count == 1 && Directory.GetFiles(patchDirectory, "*.patch").Length == initialPatchCount + 1,
+            "Expected exactly one final pipeline patch.");
+        var patch = File.ReadAllText(published[0]);
+        Check(GitPatch.Parse(patch).Count == 3 && patch.Contains("+stage-one") && patch.Contains("+stage-two") &&
+            patch.Contains("+stage-three") && !patch.Contains("+dirty-tracked-baseline") && !patch.Contains("dirty-untracked-baseline"),
+            "The final patch did not contain the cumulative changes against the dirty baseline.");
+        Check(checkout != null && !Directory.Exists(checkout), "Completed pipeline checkout was not removed.");
+
+        foreach (var cancel in new[] { false, true })
+        {
+            checkout = null;
+            using var stop = new CancellationTokenSource();
+            var failure = new InvalidOperationException("Test worker failed.");
+            try
+            {
+                PompSession.RunAcpIsolatedPipelineAsync(repo, "pipeline-aborted", 3, (index, cwd) =>
+                {
+                    Check(index == 0, "Another stage ran after a failure or cancellation.");
+                    checkout = cwd;
+                    Write(cwd, "aborted.txt", "do not publish\n");
+                    if (!cancel) return Task.FromException(failure);
+                    stop.Cancel();
+                    return Task.CompletedTask;
+                }, published.Add, stop.Token).GetAwaiter().GetResult();
+                throw new InvalidOperationException("Aborted pipeline completed successfully.");
+            }
+            catch (InvalidOperationException ex) when (ReferenceEquals(ex, failure)) { }
+            catch (OperationCanceledException) when (cancel && stop.IsCancellationRequested) { }
+            Check(published.Count == 1 && Directory.GetFiles(patchDirectory, "*.patch").Length == initialPatchCount + 1,
+                "An aborted pipeline emitted a patch.");
+            Check(checkout != null && !Directory.Exists(checkout), "Aborted pipeline checkout was not removed.");
+        }
+
+        Check(Read(repo, "hello.txt") == "one\ndirty-tracked-baseline\n" && Read(repo, "local.txt") == "dirty-untracked-baseline\n" &&
+            !File.Exists(Path.Combine(repo, "first.txt")) && !File.Exists(Path.Combine(repo, "second.txt")) &&
+            !File.Exists(Path.Combine(repo, "aborted.txt")), "Pipeline modified the original workspace.");
+
+        // The solution folder is not necessarily the Git root. Preserve its cwd and
+        // disk files without importing the solution's local POMP state or worktrees.
+        var solution = Path.Combine(repo, "nested-solution");
+        var local = Path.Combine(solution, ".pomp", "local");
+        Directory.CreateDirectory(local);
+        Write(solution, "solution.txt", "untracked solution baseline\n");
+        Write(local, "sentinel.txt", "local POMP state\n");
+        string? nestedPatch;
+        using (var nested = AcpWorktree.CreatePipelineAsync(solution, CancellationToken.None).GetAwaiter().GetResult())
+        {
+            var localInCopy = Path.Combine(nested.WorkingDirectory, ".pomp", "local");
+            Check(Path.GetFileName(nested.WorkingDirectory) == "nested-solution" &&
+                Read(nested.WorkingDirectory, "solution.txt") == "untracked solution baseline\n" &&
+                !File.Exists(Path.Combine(localInCopy, "sentinel.txt")), "Nested workspace snapshot included private state or lost its cwd.");
+            Check(nested.CapturePatchAsync("clean-nested", CancellationToken.None).GetAwaiter().GetResult() == null,
+                "A pipeline with no edits produced a patch.");
+            Directory.CreateDirectory(localInCopy);
+            Write(localInCopy, "generated.txt", "ignored local state\n");
+            Write(nested.WorkingDirectory, "solution.txt", "untracked solution baseline\npipeline change\n");
+            nestedPatch = nested.CapturePatchAsync("nested", CancellationToken.None).GetAwaiter().GetResult();
+        }
+        Check(nestedPatch != null, "Missing nested workspace patch.");
+        var nestedChanges = GitPatch.Parse(File.ReadAllText(nestedPatch!));
+        Check(nestedChanges.Count == 1 && nestedChanges[0].Path == "nested-solution/solution.txt" &&
+            Read(solution, "solution.txt") == "untracked solution baseline\n", "The nested result included local state, wrong paths, or touched the original.");
+    }
+
     private static void VerifyWorktree(string root)
     {
         var repo = Path.Combine(root, "acp-wt-repo");
@@ -359,6 +681,7 @@ internal sealed class AcpPermissions : IPermissionGate
             Git("init -q");
             Git("config user.email test@example.com");
             Git("config user.name Test");
+            Git("config core.autocrlf false");
             File.WriteAllText(Path.Combine(repo, "hello.txt"), "one\n", new UTF8Encoding(false));
             Git("add hello.txt");
             Git("commit -q -m init");
@@ -381,6 +704,8 @@ internal sealed class AcpPermissions : IPermissionGate
                 throw new InvalidOperationException("Isolated worktree mutated the main workspace.");
             if (Directory.Exists(wtPath))
                 throw new InvalidOperationException("Disposed worktree directory was not removed.");
+
+            VerifyIsolatedPipeline(repo, Path.GetDirectoryName(patchPath)!);
         }
         finally
         {

@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using Pomp.Adapters;
 using Pomp.Diagnostics;
 using Pomp.Internal;
 
@@ -160,6 +161,19 @@ namespace Pomp.Features
                 {
                     throw new ProviderSetupException(SetupText.Get("로컬 서버를 삭제하지 못했습니다.", "The local server could not be removed."));
                 }
+            }
+        }
+
+        // Match the extension's parseServers normalization. The journal never contains an address or a key.
+        internal static string ServerHash(string address, string api) => ContentHash.Compute(address.TrimEnd('/') + "\n" + api);
+
+        internal string? KnowledgeServerHash(string provider)
+        {
+            if (!LocalServerId.IsMatch(provider)) return null;
+            lock (_lock)
+            {
+                var server = ReadLocalServers().OfType<JObject>().FirstOrDefault(s => (string?)s["id"] == provider);
+                return server == null ? null : ServerHash((string)server["address"]!, (string?)server["api"] ?? LocalServerApis[0]);
             }
         }
 

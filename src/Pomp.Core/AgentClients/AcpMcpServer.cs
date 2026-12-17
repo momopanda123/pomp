@@ -13,6 +13,7 @@ using Newtonsoft.Json.Linq;
 using Pomp.Diagnostics;
 using Pomp.Internal;
 using Pomp.Json;
+using Pomp.Permissions;
 using Pomp.Protocol;
 using Pomp.Tools;
 using Pomp.Transport;
@@ -79,7 +80,8 @@ namespace Pomp.AgentClients
             Func<HostToolInvocation, CancellationToken, Task<HostToolResult>>? control = null, AcpClient? desktopClient = null,
             Action<string, string>? onToolCall = null, (string Root, Func<OmpApprovalMode?> Mode)? approvals = null,
             Func<bool>? blockSubagents = null, Func<AcpToolPolicy>? toolPolicy = null,
-            Func<bool>? readOnlyRun = null, Func<ISet<string>?>? disabledTools = null)
+            Func<bool>? readOnlyRun = null, Func<ISet<string>?>? disabledTools = null, ToolFileRoots roots = default,
+            Func<bool>? isolatedCoordinator = null)
         {
             _registry = registry;
             _dispatcher = dispatcher;
@@ -112,7 +114,7 @@ namespace Pomp.AgentClients
                 {
                     EditGate = new AcpEditGate(port, policy.Root, name =>
                         _turnToken().IsCancellationRequested || !_allowed(name) ? null : policy.Mode(),
-                        blockSubagents, toolPolicy, readOnlyRun, disabledTools);
+                        roots, blockSubagents, toolPolicy, readOnlyRun, disabledTools, isolatedCoordinator);
                     // The parent already gated delegation. Workers cannot request their own edit plan.
                     if (!HasControls) EditGate.Permit();
                 }

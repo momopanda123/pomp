@@ -156,7 +156,7 @@ namespace Pomp.Hosting
                     Task.Run(() => HandlePreviewOpenAsync(preview)).Forget(_logger, "preview");
                     break;
                 case UiMessageTypes.KnowledgeCommand:
-                    // Local file edits only (no model request): not held behind a running reply, and off the page's thread.
+                    // Storage and opt-in job controls must not wait behind the current reply.
                     var knowledge = message.Payload ?? new JObject();
                     Task.Run(() => HandleKnowledgeAsync(knowledge)).Forget(_logger, "knowledge");
                     break;
@@ -654,6 +654,9 @@ namespace Pomp.Hosting
                 var body = replay?.Text ?? engineText ?? await ComposeMessageAsync(editorContext?.Text, text, attachments, sending.Token, send.RequestFiles, expectedCommand: send.ExpectedCommand).ConfigureAwait(false);
                 sending.Token.ThrowIfCancellationRequested();
                 ValidateChatTarget(send);
+                var selectionText = replay == null && engineText == null && send.ExpectedCommand == null ? text : null;
+                await PrepareTurnKnowledgeAsync(promptId, selectionText, attachments, started.EditorContext?.Path, sending.Token).ConfigureAwait(false);
+                sending.Token.ThrowIfCancellationRequested();
                 var useAcp = IsAcp || (AcpSelected && send.ExpectedCommand == null);
                 if (replay != null && (useAcp != (replay.Acp != null) || (useAcp && !ReferenceEquals(replay.Acp, _acpClient)))) throw StaleBubble();
                 if (useAcp)
@@ -672,8 +675,10 @@ namespace Pomp.Hosting
                 CheckNativePartner();
                 // Team dispatch and new agent assignments go through their extension commands.
                 // Existing subagents were already sent directly by steer_subagent above.
-                var message = ApplyTarget(send, ref body, replay != null);
+                var message = ApplyTarget(turn, send, ref body, replay != null);
                 sending.Token.ThrowIfCancellationRequested();
+                if (turn.NativePipeline != null)
+                    await RequireEngineCommandsAsync(connection, sending.Token, PipelineTeamCommand).ConfigureAwait(false);
                 // An agent conversation answers as the agent only with the engine extension that gives it the role (extensions/partner.ts).
                 if (partner?.Kind == "agent") await RequireEngineCommandsAsync(connection, sending.Token, "pomp-partner").ConfigureAwait(false);
 
@@ -789,24 +794,32 @@ namespace Pomp.Hosting
             finally { FinishMcpCommand(nativeMcp); }
         }
 
-        /// <summary>
-        /// Confirms that omp loaded the named POMP extension commands before inference. The policy guard (<c>pomp-permissions</c>)
-        /// is required only in a workspace with <c>.pomp/permissions.json</c>; without one the normal approvals apply and no guard is needed.
-        /// </summary>
-        private async Task RequireEngineCommandsAsync(OmpConnection? connection, CancellationToken token, params string[] required)
+        internal static bool HasExtensionCommand(ResponseFrame response, string name)
+        {
+            if (!response.Success || response.Data is not JObject data || data["commands"] is not JArray commands || commands.Count > 4096)
+                return false;
+            foreach (var item in commands)
+                if (item is JObject command && command.GetString("name") == name && command.GetString("source") == "extension") return true;
+            return false;
+        }
+
+        /// <summary>Check the live command list, not the installed manifest or an earlier connection's capabilities.</summary>
+        private async Task<ResponseFrame> RequireEngineCommandsAsync(OmpConnection? connection, CancellationToken token, params string[] required)
         {
             token.ThrowIfCancellationRequested();
-            if(connection==null)throw new OmpBridgeException(PompLanguage.Pick("이 요청을 시작했을 때 연결이 없었어요.", "There was no connection when this request started."));
-            string root;
-            lock(_stateLock)root=_workingDirectory;
-            if(!ProjectExecutionPolicy.Exists(root))required=required.Where(name=>name!="pomp-permissions").ToArray();
-            if(required.Length==0)return;
+            if (connection == null) throw new OmpBridgeException(PompLanguage.Pick("이 요청을 시작했을 때 연결이 없었어요.", "There was no connection when this request started."));
+            static string Missing() => PompLanguage.Pick("필요한 POMP 구성 요소가 로드되지 않았어요. 메시지는 보내지 않았어요.", "A required POMP component is not loaded. The message was not sent.");
             ResponseFrame response;
-            try { response=await connection.SendCommandAsync(new JObject { ["type"] = "get_available_commands" },TimeSpan.FromSeconds(5),token).ConfigureAwait(false); }
-            catch(TimeoutException ex){throw new InvalidOperationException(PompLanguage.Pick("필요한 POMP 구성 요소가 로드되지 않았어요. 메시지는 보내지 않았어요.", "A required POMP component is not loaded. The message was not sent."),ex);}
-            if(!response.Success || response.Data?["commands"] is not JArray commands || commands.Count>4096 || required.Any(name=>!commands.OfType<JObject>().Any(command=>(string?)command["name"]==name && (string?)command["source"]=="extension")))
-                throw new InvalidOperationException(PompLanguage.Pick("필요한 POMP 구성 요소가 로드되지 않았어요. 메시지는 보내지 않았어요.", "A required POMP component is not loaded. The message was not sent."));
-            lock(_stateLock)if(!ReferenceEquals(connection,_epochConnection))throw new OperationCanceledException(PompLanguage.Pick("확인하는 동안 연결이 바뀌었어요.", "The connection changed during the check."),token);
+            try
+            {
+                response = await connection.SendCommandAsync(new JObject { ["type"] = OmpCommandTypes.GetAvailableCommands }, TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+            }
+            catch (TimeoutException ex) { throw new InvalidOperationException(Missing(), ex); }
+            foreach (var name in required)
+                if (!HasExtensionCommand(response, name)) throw new InvalidOperationException(Missing());
+            lock (_stateLock)
+                if (!ReferenceEquals(connection, _epochConnection)) throw new OperationCanceledException(PompLanguage.Pick("확인하는 동안 연결이 바뀌었어요.", "The connection changed during the check."), token);
+            return response;
         }
 
         /// <summary>
@@ -871,6 +884,16 @@ namespace Pomp.Hosting
                 }
                 _chatStopGeneration++;
                 _queuePaused = true;
+                foreach (var turn in _turns.Values)
+                {
+                    // Stop wins against a pipeline capture now, rather than after the abort command reaches omp.
+                    if (turn.NativePipeline is NativePipeline round)
+                    {
+                        turn.StopRequested = true;
+                        RequestNativePipelineStopLocked(round);
+                    }
+                    else if (turn.Acp && turn.Team != null) turn.StopRequested = true;
+                }
                 sending = _sendingPrompt;
                 // Release a preceding prompt response wait, but keep abort behind its already-written frame.
                 completion = _commands.Enqueue(stop ?? (() => HandleChatStopAsync()));
@@ -899,7 +922,11 @@ namespace Pomp.Hosting
             {
                 if (currentLocked != null && !currentLocked()) throw StaleBubble();
                 open = _turns.Keys.ToList();
-                foreach (var turn in _turns.Values) turn.StopRequested = true;
+                foreach (var turn in _turns.Values)
+                {
+                    turn.StopRequested = true;
+                    if (turn.NativePipeline is NativePipeline round) RequestNativePipelineStopLocked(round);
+                }
             }
             _logger.Info("Stopping the reply: " + open.Count + " open turn(s).");
             if (IsAcp || _acpRun != null) { CancelAcpPrompt(); return true; }

@@ -31,8 +31,8 @@ try {
     let model = cached[0], thinkingLevel = 'medium', models, thinkingLevels, editorModel, modelRoles = {}, pending;
     const info = () => emit('session/info', { sessionId: 'picker', workingDirectory: root, model, thinkingLevel, isStreaming: false, hasPendingAsyncWork: false });
     const accounts = [{ id: provider, name: 'Fixture', authenticated: true, available: true }];
-    let providers = accounts, providersError, login = { state: 'idle' };
-    const setup = (requestId, error) => emit('setup/state', { requestId, error, login, keys: [], apiKeyProviders: [], providers, providersError, currentModel: model, models, editorModel, modelRoles, thinkingLevels });
+    let providers = accounts, providersError, login = { state: 'idle' }, localServers = [], autoReplyModels = false;
+    const setup = (requestId, error) => emit('setup/state', { requestId, error, login, keys: [], apiKeyProviders: [], localServers, providers, providersError, currentModel: model, models, editorModel, modelRoles, thinkingLevels });
     bridge.postMessage = ({ type, payload }) => {
       if (type === 'ui/ready') setTimeout(() => {
         emit('host/hello', { version: 'test', locale: 'en-US' });
@@ -43,7 +43,10 @@ try {
       if (type !== 'setup/command') return;
       commands.push(payload);
       const { action, requestId, provider, modelId } = payload;
-      if (action === 'listModels' || action === 'refreshModels') { pending = payload; return; }
+      if (action === 'listModels' || action === 'refreshModels') {
+        if (autoReplyModels) { setTimeout(() => setup(requestId), 0); return; }
+        pending = payload; return;
+      }
       setTimeout(() => {
         if (action === 'setModel') { model = { provider, id: modelId }; info(); }
         if (action === 'setEditorModel') editorModel = { choice: payload.choice, model: payload.choice === 'model' ? { provider, id: modelId } : undefined };
@@ -68,10 +71,21 @@ try {
         setup();
       },
       emptyProviders() { providers = []; providersError = undefined; setup(); },
+      setLocalCatalog(nextServers, nextModels, locale) {
+        autoReplyModels = true;
+        providers = accounts;
+        providersError = undefined;
+        login = { state: 'idle' };
+        if (locale) emit('host/hello', { version: 'test', locale });
+        emit('bridge/state', { state: 'running' });
+        localServers = nextServers;
+        models = nextModels;
+        setup();
+      },
       reply(error, large) {
         // A late discovery must still be selectable past the former 5,000-row cutoff.
         const extra = large ? Array.from({ length: 5000 }, (_, i) => ({ provider, id: `other-${i}` })) : [];
-        if (!error) models = pending.action === 'listModels' ? cached : [...cached, ...extra, target];
+        if (!error) models = pending.action === 'listModels' ? (models ?? cached) : [...cached, ...extra, target];
         setup(pending.requestId, error);
         pending = undefined;
       },
@@ -208,8 +222,86 @@ try {
       assert.deepEqual(await page.evaluate(() => window.fixture.commands.filter(c => c.action === 'loginConsole').map(c => c.provider ?? null)), [null, target.provider]);
     }
   }
+  // Offline, empty-online, and restart-required local servers stay visible with status badges in model pickers and Accounts.
+  await page.evaluate(() => {
+    window.fixture.setLocalCatalog([
+      { id: 'local-tailscale', name: 'Tailscale', address: 'http://100.84.116.92:8080/v1', api: 'openai-completions', hasKey: false, savedUtc: '2026-12-16T00:00:00Z', status: 'online' },
+      { id: 'local-lan', name: '로컬망', address: 'http://192.168.0.47:8080/v1', api: 'openai-completions', hasKey: false, savedUtc: '2026-12-16T00:00:00Z', status: 'offline', statusDetail: '연결 시간 초과' },
+      { id: 'local-empty', name: 'LM Studio', address: 'http://127.0.0.1:1234/v1', api: 'openai-completions', hasKey: false, savedUtc: '2026-12-16T00:00:00Z', status: 'online' },
+      { id: 'local-new', name: '새 서버', address: 'http://192.168.0.99:8080/v1', api: 'openai-completions', hasKey: false, savedUtc: '2026-12-16T00:00:00Z', status: 'restartRequired' },
+    ], [
+      { provider: 'local-tailscale', id: 'qwen4-35b-a3b', name: 'qwen4-35b-a3b' },
+      // Even if a previously online server still has a cached model in omp while now offline, it must show as offline instead of clickable.
+      { provider: 'local-lan', id: 'qwen4-35b-a3b', name: 'qwen4-35b-a3b' },
+    ], 'ko-KR');
+  });
+  // Accounts > Saved keys / local servers shows live online/offline/restart badges.
+  await click(id('tab-accounts'));
+  await page.waitForSelector(id('local-status-local-lan'), { visible: true });
+  assert.equal(await page.$eval(id('local-status-local-tailscale'), el => el.textContent.trim()), '온라인');
+  assert.equal(await page.$eval(id('local-status-local-lan'), el => el.textContent.trim()), '오프라인');
+  assert.equal(await page.$eval(id('local-status-detail-local-lan'), el => el.textContent.trim()), '연결 시간 초과');
+  assert.equal(await page.$eval(id('local-status-local-new'), el => el.textContent.trim()), '재시작 필요');
+
+  // Accounts > Model selection picker shows offline, empty, and restart-required local servers as disabled groups.
+  await click(id('editor-model-model'));
+  await page.waitForSelector(id('picker-local-offline-local-lan'), { visible: true });
+  assert.equal(await page.$eval(id('picker-local-offline-local-lan'), el => el.getAttribute('aria-disabled')), 'true');
+  assert.ok(await page.$(id('picker-local-empty-local-empty')), 'online server with 0 models must appear');
+  assert.ok(await page.$(id('picker-local-restart-local-new')), 'newly added server awaiting restart must appear');
+  await page.keyboard.press('Escape');
+
+  // Switch back to Chat tab and verify Composer model picker behavior.
+  await click(id('tab-chat'));
+  await click(id('model-chip'));
+  await page.waitForSelector(id('picker-local-offline-local-lan'), { visible: true });
+  const composerGroups = await page.$$eval(`${id(model)} [role="group"]`, nodes => nodes.map(node => ({
+    aria: node.getAttribute('aria-label'),
+    badge: node.querySelector('.picker-group .ui-badge')?.textContent?.trim() ?? null,
+    options: [...node.querySelectorAll('[role="option"]')].map(opt => ({
+      label: opt.querySelector('.picker-label')?.textContent?.trim(),
+      hint: opt.querySelector('.picker-hint')?.textContent?.trim() ?? null,
+      disabled: opt.getAttribute('aria-disabled') === 'true',
+      title: opt.title || opt.ariaDescription,
+    })),
+  })));
+  const lanGroup = composerGroups.find(g => g.aria?.startsWith('로컬망'));
+  assert.ok(lanGroup, `offline local server group missing: ${JSON.stringify(composerGroups)}`);
+  assert.equal(lanGroup.badge, '오프라인');
+  assert.deepEqual(lanGroup.options.map(o => ({ label: o.label, hint: o.hint, disabled: o.disabled })), [
+    { label: '연결 시간 초과', hint: '192.168.0.47:8080', disabled: true },
+  ]);
+  const tailscaleGroup = composerGroups.find(g => g.aria === 'Tailscale');
+  assert.ok(tailscaleGroup && tailscaleGroup.badge === null && tailscaleGroup.options.length === 1 && !tailscaleGroup.options[0].disabled);
+  assert.ok(composerGroups.indexOf(tailscaleGroup) < composerGroups.indexOf(lanGroup), 'online providers must appear before offline servers');
+
+  // Clicking the offline row must NOT send setModel or close the popover.
+  const setModelBefore = await page.evaluate(() => window.fixture.commands.filter(c => c.action === 'setModel').length);
+  await click(id('picker-local-offline-local-lan'));
+  assert.ok(await page.$(id(model)), 'clicking offline row must keep model popover open');
+  assert.equal(await page.evaluate(() => window.fixture.commands.filter(c => c.action === 'setModel').length), setModelBefore);
+
+  // Searching by address or offline keyword finds the offline server; searching by model picks the online server on Enter.
+  await click(id(`${model}-search`));
+  await page.keyboard.type('192.168.0.47');
+  assert.equal(await page.$$eval(`${id(model)} [role="option"]`, rows => rows.length), 1);
+  assert.ok(await page.$(id('picker-local-offline-local-lan')));
+  await page.keyboard.down('Control'); await page.keyboard.press('a'); await page.keyboard.up('Control');
+  await page.keyboard.type('오프라인');
+  assert.equal(await page.$$eval(`${id(model)} [role="option"]`, rows => rows.length), 1);
+  assert.ok(await page.$(id('picker-local-offline-local-lan')));
+  await page.keyboard.down('Control'); await page.keyboard.press('a'); await page.keyboard.up('Control');
+  await page.keyboard.type('qwen4');
+  assert.equal(await page.$$eval(`${id(model)} [role="option"]`, rows => rows.length), 1);
+  await page.keyboard.press('Enter');
+  await page.waitForSelector(id(model), { hidden: true });
+  assert.deepEqual(
+    await page.evaluate(() => window.fixture.commands.filter(c => c.action === 'setModel').at(-1)),
+    { requestId: await page.evaluate(() => window.fixture.commands.filter(c => c.action === 'setModel').at(-1).requestId), action: 'setModel', provider: 'local-tailscale', modelId: 'qwen4-35b-a3b' },
+  );
+
   assert.deepEqual(errors, []);
-  console.log('PASS: model listing, discovery and retries, search, exact chat/editor choices, thinking levels and account recovery.');
+  console.log('PASS: model listing, discovery and retries, search, exact chat/editor choices, thinking levels, offline local servers, and account recovery.');
 } finally {
   try { await browser?.close(); } finally { await server.close(); await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }); }
 }

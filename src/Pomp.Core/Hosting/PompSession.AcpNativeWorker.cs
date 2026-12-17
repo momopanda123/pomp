@@ -97,7 +97,7 @@ namespace Pomp.Hosting
                     ? new WorkerDiskEdits(owner) : null;
             try
             {
-                var launch = NativeWorkerLaunch(resolution.Path!, directory, workRoot ?? root, model, level, guarded, blocked, modelRoles, edits != null);
+                var launch = NativeWorkerLaunch(resolution.Path!, directory, root, workRoot ?? root, model, level, guarded, blocked, modelRoles, edits != null);
                 RequireCurrent();
                 var done = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
                 var admission = guarded ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
@@ -175,7 +175,7 @@ namespace Pomp.Hosting
                             var state = RegisterOmpRequest(permission.RequestId, pending, connection);
                             try
                             {
-                                var decision = await _gate.RequestAsync(permission, pending.Token).ConfigureAwait(false);
+                                var decision = await _gate.RequestForSessionAsync(permission, pending.Token, computerEnabled: false, worktree: workRoot).ConfigureAwait(false);
                                 if (state.CancelledByOmp) return;
                                 var allow = decision.IsAllowed && !pending.IsCancellationRequested && Current() && ApprovalBlock(permission.Kind) == null;
                                 response = OmpCommands.ExtensionUiValue(request.Id, allow ? OmpApprovalMapper.ApproveThisCall(request) : OmpApprovalPrompt.Deny);
@@ -202,12 +202,11 @@ namespace Pomp.Hosting
                     (level != null && level != state.GetString("thinkingLevel"))) throw new InvalidOperationException(NativeWorkerUnavailable);
                 if ((state?["dumpTools"] as JArray)?.OfType<JObject>().Any(t => t.GetString("name") == "task") == true)
                     throw new InvalidOperationException(NativeWorkerPolicyError);
+                var commands = await connection.SendCommandAsync(new JObject { ["type"] = OmpCommandTypes.GetAvailableCommands }, _options.PromptTimeout, stop).ConfigureAwait(false);
+                if (!HasExtensionCommand(commands, "pomp-permissions") || guarded && !HasExtensionCommand(commands, "pomp-native-worker"))
+                    throw new InvalidOperationException(NativeWorkerPolicyError);
                 if (guarded)
                 {
-                    var commands = await connection.SendCommandAsync(new JObject { ["type"] = OmpCommandTypes.GetAvailableCommands }, _options.PromptTimeout, stop).ConfigureAwait(false);
-                    if (!commands.Success || commands.Data?["commands"] is not JArray list ||
-                        !list.OfType<JObject>().Any(c => c.GetString("name") == "pomp-native-worker" && c.GetString("source") == "extension"))
-                        throw new InvalidOperationException(NativeWorkerPolicyError);
                     var settings = new JObject { ["id"] = id };
                     if (tools != null) settings["tools"] = new JArray(tools);
                     if (alias) settings["alias"] = model;
@@ -284,7 +283,7 @@ namespace Pomp.Hosting
             { throw new InvalidOperationException(NativeWorkerPolicyError); }
         }
 
-        private OmpLaunchOptions NativeWorkerLaunch(string engine, string directory, string root, string model, string? thinking,
+        private OmpLaunchOptions NativeWorkerLaunch(string engine, string directory, string policyRoot, string root, string model, string? thinking,
             bool guarded, bool blockNetwork, IReadOnlyDictionary<string, string> modelRoles, bool trackEdits)
         {
             var data = Path.GetFullPath(_environment.DataDirectory);
@@ -293,15 +292,20 @@ namespace Pomp.Hosting
             Directory.CreateDirectory(directory);
             var profile = OmpProfile();
             var disabled = new HashSet<string>(StringComparer.Ordinal);
+            var hasRetryMaxRetries = false;
             foreach (var file in new[] { OmpConfigLayers.UserConfigPath(_options.UserHome, profile, launch.WorkingDirectory), OmpConfigLayers.ProjectConfigPath(root) })
-                disabled.UnionWith(OmpConfigLayers.Read(file, _logger, requireComplete: true).DisabledProviders);
+            {
+                var values = OmpConfigLayers.Read(file, _logger, requireComplete: true);
+                disabled.UnionWith(values.DisabledProviders);
+                hasRetryMaxRetries |= values.HasRetryMaxRetries;
+            }
             var overlay = Path.Combine(directory, "config.yml");
             // A private worker has no conversation guard. A help://eval mention can switch on a
             // prelude despite its startup setting, so deny both control tools at invocation too.
             AtomicFile.WriteAllText(overlay, OmpOverlayWriter.Build(Array.Empty<string>(), blockNetwork ? OmpNetworkTools.Names : new[] { "browser" },
                 new ComputerUseOptions(ComputerUsePolicy.Off, browser: false, confirmReads: false),
                 textQuestionsOnly: true, extendedContext: ExtendedContextSetting, modelRoles: modelRoles,
-                disabledProviders: disabled, nativeWorker: true));
+                disabledProviders: disabled, nativeWorker: true, defaultMaxRetries: hasRetryMaxRetries ? (int?)null : OmpOverlayWriter.DefaultMaxRetries));
             var extra = new List<string> { "--no-session", "--no-prewalk", "--no-skills" };
             if (profile != null) { extra.Add("--profile"); extra.Add(profile); }
             void Load(string name)
@@ -313,6 +317,7 @@ namespace Pomp.Hosting
                 if (!File.Exists(path)) throw new InvalidOperationException(NativeWorkerPolicyError);
                 extra.Add("--trusted-extension"); extra.Add(path);
             }
+            Load("permissions");
             if (guarded) Load("native-worker");
             if (trackEdits) Load("live-edits");
             BundledEngine.UseOwnNatives(launch, data);
@@ -328,8 +333,12 @@ namespace Pomp.Hosting
             launch.Environment["POMP_HOST"] = "1";
             launch.Environment["POMP_NATIVE_WORKER"] = "1";
             launch.Environment["POMP_ACP_WORKERS"] = "0";
+            // Live edits are confined to the actual copy; policy and original stores belong to the host workspace.
             launch.Environment["POMP_SOLUTION_ROOT"] = root;
+            launch.Environment["POMP_NATIVE_POLICY_ROOT"] = policyRoot;
             launch.Environment["POMP_STATE_DIR"] = directory;
+            launch.Environment["POMP_DATA_DIR"] = data;
+            launch.Environment["POMP_USER_HOME"] = ToolResourceFiles.Home(_options.UserHome);
             launch.Environment["POMP_NETWORK"] = blockNetwork ? "block" : "allow";
             launch.Environment["PI_AUTO_QA"] = "0";
             launch.Environment["OMP_DAEMON_DIR"] = Path.Combine(directory, "daemon");
