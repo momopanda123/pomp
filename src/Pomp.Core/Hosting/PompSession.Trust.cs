@@ -32,7 +32,7 @@ namespace Pomp.Hosting
                         _knowledgeChoice = KnowledgeSelection.Choice.Unavailable;
                         _knowledgeTurnPrompt = null;
                         _knowledgeTurnAuto = Array.Empty<string>();
-                        _knowledgeAutoQueued.Clear();
+                        _ruleTurnAuto = Array.Empty<(string, string)>();
                     }
                     WriteKnowledgeContext(refreshAcp: false);
                 }

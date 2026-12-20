@@ -47,15 +47,15 @@ test('greeting and follow-up invoke real roles without a parent answer; a fresh 
   for (const folder of ['agents','teams']) await mkdir(join(project, folder), {recursive: true});
   // Role bodies distinguish the actual model contexts; they are not included in the leader's team brief.
   for (const name of ['designer','auditor']) await writeFile(join(project,'agents',name+'.md'), `---\nname: ${name}\ndescription: ${name} role\ntools: read\nmodel: local-proof/local-test\n---\nSESSION_ROLE_${name.toUpperCase()}\n`);
-  await writeFile(join(project,'teams','design.json'), JSON.stringify({version:1,id:'design',title:'Design',members:['designer','auditor'],mode:'lead'}));
+  await writeFile(join(project,'teams','design.json'), JSON.stringify({id:'design',title:'Design',members:['designer','auditor'],mode:'lead'}));
   for (const name of ['first','second'])
     await writeFile(join(project,'agents',name+'.md'), `---\nname: ${name}\ndescription: ${name} role\nmodel: antigravity-acp/default\nblocking: ${name === 'first'}\n---\nHOST_ONLY_${name}\n`);
-  await writeFile(join(project,'teams','external.json'), JSON.stringify({version:1,id:'external',title:'External',goal:'Share this context.',members:['first','second'],mode:'parallel',membersOnly:false}));
-  await writeFile(join(project,'teams','mention-team.json'), JSON.stringify({version:1,id:'mention-team',title:'Mention Team',goal:'Share this context.',members:['first','second'],mentionOnlyMembers:['second'],mode:'parallel',membersOnly:false}));
+  await writeFile(join(project,'teams','external.json'), JSON.stringify({id:'external',title:'External',goal:'Share this context.',members:['first','second'],mode:'parallel',membersOnly:false}));
+  await writeFile(join(project,'teams','mention-team.json'), JSON.stringify({id:'mention-team',title:'Mention Team',goal:'Share this context.',members:['first','second'],mentionOnlyMembers:['second'],mode:'parallel',membersOnly:false}));
   for (const [name, body] of [['maker','PIPELINE_MAKER'], ['checker','PIPELINE_CHECKER']])
     await writeFile(join(project,'agents',name+'.md'), `---\nname: ${name}\ndescription: ${name} role\ntools: read, write\nmodel: local-proof/local-test\n---\n${body}\n`);
-  await writeFile(join(project,'teams','pipeline.json'), JSON.stringify({version:1,id:'pipeline',title:'Cumulative',members:['maker','first','checker'],mode:'pipeline',isolation:true}));
-  await writeFile(join(project,'teams','sequential.json'), JSON.stringify({version:1,id:'sequential',title:'Ordered',members:['first','second'],mode:'pipeline'}));
+  await writeFile(join(project,'teams','pipeline.json'), JSON.stringify({id:'pipeline',title:'Cumulative',members:['maker','first','checker'],mode:'pipeline',isolation:true}));
+  await writeFile(join(project,'teams','sequential.json'), JSON.stringify({version:99,id:'sequential',title:'Ordered',members:['first','second'],mode:'pipeline'}));
   env.POMP_ACP_WORKERS = '1';
   env.POMP_PIPELINE_WORKSPACE = '1';
   env.POMP_WORKTREE_BASE = join(project,'.local-wt');
@@ -81,6 +81,7 @@ test('greeting and follow-up invoke real roles without a parent answer; a fresh 
     try {
       if (req.url === '/v1/models') {res.setHeader('content-type','application/json'); res.end(JSON.stringify({data:[{id:'local-test',context_length:128000,max_output_tokens:4096}]}));return;}
       if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {res.writeHead(404).end();return;}
+      assert.equal(req.headers.authorization, 'Bearer test-pipeline-key');
       let raw=''; for await (const c of req) raw+=c;
       const {messages,tools} = JSON.parse(raw); const sys=JSON.stringify(messages.filter(m => ['developer','system'].includes(m.role)));
       const role = ['designer','auditor'].find(r => sys.includes('SESSION_ROLE_'+r.toUpperCase())) ?? 'main';
@@ -135,7 +136,7 @@ test('greeting and follow-up invoke real roles without a parent answer; a fresh 
     } catch(e){engineError+=String(e); res.destroy(); events.emit('change');}
   });
   server.listen(0,'127.0.0.1'); await once(server,'listening');
-  Object.assign(env,{OMP_SKIP_SETUP:'1',PI_NO_TITLE:'1',PI_AUTO_QA:'0',PI_AUTO_QA_PUSH:'0',POMP_HOST:'1',POMP_VERIFY_GATE:'0',POMP_LOCAL_MODELS:JSON.stringify([{id:'local-proof',name:'Local proof',address:`http://127.0.0.1:${server.address().port}/v1`}])});
+  Object.assign(env,{OMP_SKIP_SETUP:'1',PI_NO_TITLE:'1',PI_AUTO_QA:'0',PI_AUTO_QA_PUSH:'0',POMP_HOST:'1',POMP_VERIFY_GATE:'0',POMP_LOCAL_MODELS:JSON.stringify([{id:'local-proof',name:'Local proof',address:`http://127.0.0.1:${server.address().port}/v1`,key:'test-pipeline-key'}])});
   const config = join(dir,'config.yml');
   await writeFile(config,'task:\n  isolation:\n    enabled: true\n    merge: patch\n    apply: false\n');
   const child = spawn(process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp',version,'omp.exe'),['--mode','rpc-ui','--cwd',cwd,'--session-dir',join(dir,'sessions'),'--config',config,'--no-extensions','--no-skills','--no-rules','--no-context-files','--approval-mode','always-ask','--tools','read,write,task,wait','--plugin-dir',project,'-e',resolve('src/Pomp.OmpExtension'),'--model','local-proof/local-test'],{cwd,env,windowsHide:true,stdio:'pipe'});
@@ -295,7 +296,10 @@ test('greeting and follow-up invoke real roles without a parent answer; a fresh 
     await until(()=>frames.some(f=>f.type==='prompt_result' && f.id===id),35000);
     const round = frames.slice(start);
     const terminal = round.find(f=>f.type==='prompt_result' && f.id===id);
-    assert.equal(terminal.status, fail ? 'error' : 'completed', `${engineError}\n${JSON.stringify(terminal)}`);
+    if (terminal.status !== (fail ? 'error' : 'completed')) {
+      const failures = round.filter(f=>f.type==='tool_execution_end' || f.type==='prompt_result' || f.type==='extension_error');
+      assert.fail(`${engineError}\n${trace.slice(-8).join('\n')}\n${failures.slice(-8).map(f=>JSON.stringify(f).slice(0,1200)).join('\n')}`);
+    }
     const operations = round.filter(f=>f.type==='host_tool_call' && f.toolName==='pomp_pipeline_workspace');
     assert.deepEqual(operations.filter(f=>f.arguments.action==='open').map(f=>f.arguments.agent),fail?['maker','first']:['maker','first','checker'],
       `${engineError}\n${round.filter(f=>['notice','extension_error','tool_execution_end','prompt_result'].includes(f.type) || f.type==='extension_ui_request' && f.method==='notify')

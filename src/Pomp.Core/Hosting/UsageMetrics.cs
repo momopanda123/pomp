@@ -144,7 +144,7 @@ namespace Pomp.Hosting
                             throw new IOException("another Visual Studio instance is saving the usage metrics");
                         }
 
-                        var merged = Merge(TryRead(_path), counters, timings, DateTime.UtcNow);
+                        var merged = Merge(Read(_path), counters, timings, DateTime.UtcNow);
                         AtomicFile.WriteAllText(_path, merged.ToString(Formatting.Indented));
                     }
                     finally
@@ -269,20 +269,24 @@ namespace Pomp.Hosting
             return _counters.ContainsKey(name) || _timings.ContainsKey(name) || _counters.Count + _timings.Count < MaxKeys ? name : OverflowKey;
         }
 
+        private static JObject? Read(string path)
+        {
+            var data = StoreJson.Read(path, 4 * 1024 * 1024, 6);
+            if (data == null) return null;
+            if (data["counters"] is not JObject counters || data["timings"] is not JObject timings
+                || counters.Properties().Any(p => p.Value.Type != JTokenType.Integer)
+                || timings.Properties().Any(p => p.Value is not JObject value || value["count"]?.Type != JTokenType.Integer
+                    || value["totalMs"]?.Type is not (JTokenType.Integer or JTokenType.Float)
+                    || value["maxMs"]?.Type is not (JTokenType.Integer or JTokenType.Float)))
+                throw new InvalidDataException("Invalid usage metrics.");
+            return data;
+        }
+
         private JObject? TryRead(string path)
         {
-            try
+            try { return Read(path); }
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException || ex is JsonException)
             {
-                if (!File.Exists(path))
-                {
-                    return null;
-                }
-
-                return JObject.Parse(File.ReadAllText(path, Encoding.UTF8));
-            }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException)
-            {
-                // A damaged file starts over (it only holds statistics).
                 _logger.Debug("Ignoring the usage metrics file '" + path + "': " + ex.Message);
                 return null;
             }
@@ -338,7 +342,6 @@ namespace Pomp.Hosting
                 : new JValue(now.ToString("o", CultureInfo.InvariantCulture));
             var result = new JObject
             {
-                ["version"] = 1,
                 ["since"] = since.Type == JTokenType.Date ? new JValue(((DateTime)since).ToUniversalTime().ToString("o", CultureInfo.InvariantCulture)) : since,
                 ["updated"] = now.ToString("o", CultureInfo.InvariantCulture),
                 ["counters"] = new JObject(mergedCounters.Select(pair => new JProperty(pair.Key, pair.Value))),

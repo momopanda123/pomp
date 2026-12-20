@@ -47,6 +47,25 @@ namespace Pomp.Hosting
             return true;
         }
 
+        /// <summary>Stops any active work in a background conversation (reply, pending approval/dialog, queued messages, goal, terminal).</summary>
+        internal bool StopBackgroundWork()
+        {
+            var hadQueue = false;
+            lock (_stateLock)
+            {
+                if (_chatQueue.Count > 0)
+                {
+                    _chatQueue.Clear();
+                    _queueSession = null;
+                    hadQueue = true;
+                }
+            }
+            if (hadQueue) PublishChatQueue();
+            if (!ConversationRunning && !ConversationWaiting && !HasWorkAtRisk && !hadQueue) return false;
+            QueueChatStop().Forget(_logger, "background stop");
+            return true;
+        }
+
         /// <summary>The models this conversation's engine can switch to, as "provider/id"; throws when it cannot tell.</summary>
         internal async Task<IReadOnlyList<string>> AvailableModelsAsync(CancellationToken token)
         {

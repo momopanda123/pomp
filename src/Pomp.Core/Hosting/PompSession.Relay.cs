@@ -275,7 +275,7 @@ namespace Pomp.Hosting
                 }
                 record = new JObject
                 {
-                    ["v"] = 1, ["kind"] = "sent", ["relayId"] = relayId, ["target"] = new JObject { ["kind"] = target.Kind, ["id"] = target.Id },
+                    ["kind"] = "sent", ["relayId"] = relayId, ["target"] = new JObject { ["kind"] = target.Kind, ["id"] = target.Id },
                     ["text"] = text.Length > RestoredTextLimit ? text.Substring(0, RestoredTextLimit) : text,
                     ["attachments"] = attachments.Count == 0 ? null : new JArray(attachments.Take(50).ToArray<object>()),
                     ["requestFiles"] = PromptDisplay.RequestFilesJson(send.RequestFiles),
@@ -359,7 +359,7 @@ namespace Pomp.Hosting
             });
             AddRelayRecord(sourceSession, new JObject
             {
-                ["v"] = 1, ["kind"] = "result", ["relayId"] = update.RelayId, ["target"] = new JObject { ["kind"] = update.Target.Kind, ["id"] = update.Target.Id },
+                ["kind"] = "result", ["relayId"] = update.RelayId, ["target"] = new JObject { ["kind"] = update.Target.Kind, ["id"] = update.Target.Id },
                 ["status"] = update.Status, ["text"] = text, ["truncated"] = update.Truncated ? true : (bool?)null,
                 ["error"] = update.Error ?? update.Detail, ["sessionId"] = update.SessionId, ["at"] = DateTimeOffset.UtcNow.ToString("O"),
             });

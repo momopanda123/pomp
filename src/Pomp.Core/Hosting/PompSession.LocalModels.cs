@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -26,7 +27,8 @@ namespace Pomp.Hosting
         private const string LocalModelsResultPrefix = "pomp-local-models-result:";
         private const string LocalModelsStatusPrefix = "pomp-local-models-status:";
         private const string LocalModelsUnreachablePrefix = "pomp-local-models-unreachable:";
-        private const int MaxLocalModelsPayloadChars = 65536;
+        // A status reply repeats the saved addresses (up to 3 UTF-8 bytes per UTF-16 unit), plus per-row status and Base64.
+        private const int MaxLocalModelsPayloadChars = 256 * 1024;
         private static readonly TimeSpan LocalModelsTimeout = TimeSpan.FromSeconds(10);
         private readonly ConcurrentDictionary<string, LocalModelsTicket> _localModelTickets = new ConcurrentDictionary<string, LocalModelsTicket>(StringComparer.Ordinal);
 
@@ -36,25 +38,41 @@ namespace Pomp.Hosting
         /// </summary>
         private async Task RefreshModelSourcesAsync(ModelListRefresh refresh, CancellationToken token)
         {
-            if (refresh == ModelListRefresh.SavedServers && _providerCredentials.LocalServersLaunchValue() == null) return;
+            var pendingLocalSync = LocalServersSyncPending || refresh == ModelListRefresh.SyncLocalServers;
+            if (refresh == ModelListRefresh.SavedServers && !pendingLocalSync && _providerCredentials.LocalServersLaunchValue() == null) return;
             var online = refresh == ModelListRefresh.Online;
             if (!_settings.LoadOmpExtensions)
             {
-                if (online) throw new ProviderSetupException(SetupText.Get("모델 목록을 새로 고치려면 POMP 확장을 켜 주세요.", "Enable POMP extensions to refresh the model list."));
+                if (online || pendingLocalSync) throw new ProviderSetupException(SetupText.Get("모델 목록을 새로 고치려면 POMP 확장을 켜 주세요.", "Enable POMP extensions to refresh the model list."));
                 return;
             }
             OmpConnection? connection;
+            string? syncToken;
             lock (_stateLock)
             {
                 connection = _info.IsStreaming || _sessionSwitchUncertain ? null : _epochConnection;
+                syncToken = _localModelsToken;
             }
             if (connection == null)
             {
-                if (online) throw new ProviderSetupException(SetupText.Get("대화가 준비되면 모델 목록을 다시 새로 고쳐 주세요.", "Refresh the model list once the conversation is idle."));
+                if (online || pendingLocalSync) throw new ProviderSetupException(SetupText.Get("대화가 준비되면 모델 목록을 다시 새로 고쳐 주세요.", "Refresh the model list once the conversation is idle."));
                 return;
             }
             var option = online ? " online" : refresh == ModelListRefresh.Reconcile ? " cached" : "";
             var id = Guid.NewGuid().ToString("N");
+            var syncArg = "";
+            var targetGeneration = 0;
+            if (pendingLocalSync)
+            {
+                // Capture generation before reading the store: any concurrent edit advances it further and stays pending.
+                targetGeneration = _credentialEpoch.LocalServersGeneration;
+                var syncJson = _providerCredentials.NonSharedLocalServersSyncValue();
+                if (string.IsNullOrEmpty(syncToken) || syncJson == null)
+                    throw new ProviderSetupException(SetupText.Get("로컬 서버 변경 사항을 적용할 수 없습니다.", "Local server changes could not be applied."));
+                var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(syncJson));
+                var signature = SignLocalModelsSync(syncToken!, id, encoded);
+                syncArg = " sync " + signature + " " + encoded;
+            }
             var ticket = new LocalModelsTicket(connection);
             _localModelTickets[id] = ticket;
             try
@@ -63,17 +81,59 @@ namespace Pomp.Hosting
                 {
                     timeout.CancelAfter(LocalModelsTimeout);
                     await RequireEngineCommandsAsync(connection, timeout.Token, LocalModelsCommand).ConfigureAwait(false);
-                    var response = await connection.SendCommandAsync(OmpCommands.Prompt("/" + LocalModelsCommand + " " + id + option), LocalModelsTimeout, timeout.Token).ConfigureAwait(false);
+                    var response = await connection.SendCommandAsync(OmpCommands.Prompt("/" + LocalModelsCommand + " " + id + option + syncArg), LocalModelsTimeout, timeout.Token).ConfigureAwait(false);
                     if (!response.Success) throw new InvalidOperationException("The engine rejected the model list refresh.");
                     await ticket.Completion.Task.WithCancellation(timeout.Token).ConfigureAwait(false);
+                    if (pendingLocalSync)
+                    {
+                        lock (_stateLock)
+                        {
+                            if (ReferenceEquals(_epochConnection, connection) && targetGeneration > _syncedLocalServersGeneration)
+                                Volatile.Write(ref _syncedLocalServersGeneration, targetGeneration);
+                        }
+                    }
                 }
             }
             catch (Exception ex) when (!token.IsCancellationRequested && (ex is OperationCanceledException || ex is InvalidOperationException || ex is OmpBridgeException || ex is TimeoutException))
             {
                 _logger.Debug("The model list was not refreshed: " + ex.GetType().Name);
-                if (online) throw new ProviderSetupException(SetupText.Get("모델 목록을 새로 고치지 못했습니다.", "The model list could not be refreshed."));
+                if (online || pendingLocalSync) throw new ProviderSetupException(SetupText.Get("모델 목록을 새로 고치지 못했습니다.", "The model list could not be refreshed."));
             }
             finally { _localModelTickets.TryRemove(id, out _); }
+        }
+
+        internal static string CreateLocalModelsToken()
+        {
+            var bytes = new byte[32];
+            using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(bytes);
+            return HexLower(bytes);
+        }
+
+        internal static string SignLocalModelsSync(string token, string requestId, string encodedPayload)
+        {
+            var key = Encoding.UTF8.GetBytes(token);
+            var data = Encoding.UTF8.GetBytes(requestId + "\n" + encodedPayload);
+            try
+            {
+                using (var hmac = new HMACSHA256(key)) return HexLower(hmac.ComputeHash(data));
+            }
+            finally
+            {
+                Array.Clear(key, 0, key.Length);
+                Array.Clear(data, 0, data.Length);
+            }
+        }
+
+        private static string HexLower(byte[] bytes)
+        {
+            var chars = new char[bytes.Length * 2];
+            const string hex = "0123456789abcdef";
+            for (var i = 0; i < bytes.Length; i++)
+            {
+                chars[i * 2] = hex[bytes[i] >> 4];
+                chars[i * 2 + 1] = hex[bytes[i] & 0x0F];
+            }
+            return new string(chars);
         }
 
         /// <summary>The extension's answer to <see cref="RefreshModelSourcesAsync"/>, startup server status, or a fast local-server disconnect report; raw payloads are never shown in chat.</summary>
@@ -152,7 +212,9 @@ namespace Pomp.Hosting
                 return;
             }
 
-            var error = new UiErrorInfo { Code = "connection_failed", Message = text, Retryable = true };
+            var normalizedCode = (code ?? string.Empty).Trim().ToUpperInvariant();
+            var configGone = normalizedCode == "SERVER_REMOVED" || normalizedCode == "SERVER_CHANGED";
+            var error = new UiErrorInfo { Code = "connection_failed", Message = text, Retryable = !configGone };
             var attached = false;
             lock (_stateLock)
             {
@@ -165,7 +227,7 @@ namespace Pomp.Hosting
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(provider))
+            if (!configGone && !string.IsNullOrWhiteSpace(provider))
                 _providerSetup.MarkLocalServerOffline(provider!, code);
             _logger.Warn("Local model server unreachable: " + text);
             if (!attached) PostNotice("error", text);
@@ -234,6 +296,8 @@ namespace Pomp.Hosting
                     return PompLanguage.Pick("인증서 오류", "Certificate error");
                 case "INVALID_RESPONSE":
                     return PompLanguage.Pick("올바르지 않은 응답", "Invalid response");
+                case "REGISTRATION_FAILED":
+                    return PompLanguage.Pick("모델 서버 등록 실패", "Model server registration failed");
                 default:
                     return PompLanguage.Pick("연결할 수 없음", "Cannot connect");
             }
@@ -278,6 +342,14 @@ namespace Pomp.Hosting
                     return PompLanguage.Pick(
                         label + " 서버와의 연결이 끊겼어요.",
                         "Connection to " + label + " was closed unexpectedly.");
+                case "SERVER_REMOVED":
+                    return PompLanguage.Pick(
+                        label + " 로컬 모델 서버가 삭제되었어요. 다른 모델을 선택해 주세요.",
+                        label + " local model server was removed. Select another model.");
+                case "SERVER_CHANGED":
+                    return PompLanguage.Pick(
+                        label + " 로컬 모델 서버 설정이 바뀌었어요. 모델을 다시 선택해 주세요.",
+                        label + " local model server settings changed. Select a model again.");
                 default:
                     var reason = !string.IsNullOrWhiteSpace(code) ? code!.Trim() : CleanProviderErrorMessage(detail);
                     return string.IsNullOrWhiteSpace(reason)

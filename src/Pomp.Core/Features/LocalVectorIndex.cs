@@ -59,11 +59,11 @@ namespace Pomp.Features
             {
                 token.ThrowIfCancellationRequested();
                 var signature = ContentHash.Compute(url + "\n" + modelName);
-                var file = ProjectData.File(root, "vectors.bin", Path.Combine(dataDirectory, "vectors", ContentHash.Compute(root) + ".bin"));
-                Dictionary<string, float[]> cached;
-                try { cached = rebuild ? new Dictionary<string, float[]>() : ReadCache(file, signature); }
-                catch { cached = new Dictionary<string, float[]>(); }
+                var file = ProjectData.File(root, "vectors.bin");
+                var current = false;
+                var cached = rebuild ? new Dictionary<string, float[]>(StringComparer.Ordinal) : ReadCache(file, signature, out current);
                 var items = chunks.Select(chunk => new { Chunk = chunk, Text = EmbeddingText(chunk), Key = Key(chunk) }).GroupBy(x => x.Key).Select(g => g.First()).ToArray();
+                var changed = rebuild || !current || cached.Count != items.Length;
                 var result = new Dictionary<string, float[]>(StringComparer.Ordinal);
                 using var client = createClient(url, modelName);
                 int dimensions = 0;
@@ -73,7 +73,11 @@ namespace Pomp.Features
                     var batch = items.Skip(offset).Take(16).ToArray();
                     var missing = batch.Where(item => !cached.ContainsKey(item.Key)).ToArray();
                     IReadOnlyList<float[]> embedded = Array.Empty<float[]>();
-                    if (missing.Length > 0) embedded = await client.EmbedAsync(missing.Select(item => item.Text).ToArray(), token).ConfigureAwait(false);
+                    if (missing.Length > 0)
+                    {
+                        changed = true;
+                        embedded = await client.EmbedAsync(missing.Select(item => item.Text).ToArray(), token).ConfigureAwait(false);
+                    }
                     if (embedded.Count != missing.Length) throw new InvalidOperationException(PompLanguage.Pick("로컬 임베딩 응답이 요청과 맞지 않아요.", "The local embedding service returned an inconsistent batch."));
                     for (var i = 0; i < missing.Length; i++) cached[missing[i].Key] = embedded[i];
                     foreach (var item in batch)
@@ -87,7 +91,7 @@ namespace Pomp.Features
                 }
                 token.ThrowIfCancellationRequested();
                 var persistWarning = "";
-                try { WriteCache(file, signature, result, token); } catch (Exception ex) when (!(ex is OperationCanceledException)) { persistWarning = PompLanguage.Pick(" · 캐시 저장 실패", " · Cache save failed"); }
+                try { if (changed) WriteCache(file, signature, result, token); } catch (Exception ex) when (!(ex is OperationCanceledException)) { persistWarning = PompLanguage.Pick(" · 캐시 저장 실패", " · Cache save failed"); }
                 lock (gate)
                 {
                     if (target != identity) return; vectors = result; state = "ready";
@@ -137,22 +141,36 @@ namespace Pomp.Features
         private static string EmbeddingText(CodeChunk chunk)
         { var text = Path.GetFileName(chunk.Path) + "\n" + chunk.Symbol + "\n" + chunk.Text; return text.Length <= 4096 ? text : text.Substring(0, 4096); }
         private static string Key(CodeChunk chunk) => ContentHash.Compute(EmbeddingText(chunk));
-        private static Dictionary<string, float[]> ReadCache(string file, string signature)
+        private static Dictionary<string, float[]> ReadCache(string file, string signature, out bool current)
         {
+            current = false;
             var result = new Dictionary<string, float[]>(StringComparer.Ordinal);
-            if (!File.Exists(file)) return result;
-            ProjectData.CheckDirectPath(file);
-            using var stream = File.OpenRead(file); if (stream.Length > 34 * 1024 * 1024) return result;
+            if (!LocalStoreJson.Exists(file)) return result;
+            using var stream = File.OpenRead(file);
             using var reader = new BinaryReader(stream, Encoding.UTF8);
-            if (reader.ReadInt32() != 0x504F4D50 || reader.ReadInt32() != 1 || reader.ReadString() != signature) return result;
+            if (stream.Length > 34 * 1024 * 1024 || reader.ReadInt32() != 0x504F4D50) throw new InvalidDataException("Invalid vector cache.");
+            // A length-prefixed 64-character hexadecimal hash starts with '@', which cannot occur inside a hash.
+            // Some caches have an unused four-byte field between the magic and that prefix.
+            stream.Position = 8;
+            stream.Position = stream.ReadByte() == 64 ? 8 : 4;
+            string ReadHash()
+            {
+                if (reader.ReadByte() != 64) throw new InvalidDataException("Invalid vector cache hash.");
+                var hash = new string(reader.ReadChars(64));
+                if (hash.Length != 64 || !hash.All(Uri.IsHexDigit)) throw new InvalidDataException("Invalid vector cache hash.");
+                return hash;
+            }
+            current = ReadHash() == signature;
             var count = reader.ReadInt32(); if (count < 0 || count > 2000) throw new InvalidDataException("Vector cache count exceeds its budget.");
             for (var row = 0; row < count; row++)
             {
-                var key = reader.ReadString(); var dimensions = reader.ReadInt32();
-                if (key.Length != 64 || dimensions < 1 || dimensions > 4096) throw new InvalidDataException("Invalid vector cache row.");
+                var key = ReadHash(); var dimensions = reader.ReadInt32();
+                if (dimensions < 1 || dimensions > 4096) throw new InvalidDataException("Invalid vector cache row.");
                 var vector = new float[dimensions]; for (var i = 0; i < dimensions; i++) vector[i] = reader.ReadSingle();
                 LoopbackEmbeddingClient.Normalize(vector); result.Add(key, vector);
             }
+            if (stream.Position != stream.Length) throw new InvalidDataException("Trailing vector cache data.");
+            if (!current) result.Clear();
             return result;
         }
         private static void WriteCache(string file, string signature, IReadOnlyDictionary<string, float[]> vectors, CancellationToken token)
@@ -164,7 +182,7 @@ namespace Pomp.Features
                 using (var stream = File.Create(temp))
                 using (var writer = new BinaryWriter(stream, Encoding.UTF8))
                 {
-                    writer.Write(0x504F4D50); writer.Write(1); writer.Write(signature); writer.Write(vectors.Count);
+                    writer.Write(0x504F4D50); writer.Write(signature); writer.Write(vectors.Count);
                     foreach (var row in vectors) { token.ThrowIfCancellationRequested(); writer.Write(row.Key); writer.Write(row.Value.Length); foreach (var value in row.Value) writer.Write(value); }
                 }
                 token.ThrowIfCancellationRequested(); if (File.Exists(file)) File.Replace(temp, file, null); else File.Move(temp, file);

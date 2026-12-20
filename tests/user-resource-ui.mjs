@@ -75,7 +75,7 @@ try {
     await mkdir(shots, { recursive: true });
     await (await visible(`${id(`skill-row-${name}`)}[data-scope="user"]`)).screenshot({ path: path.join(shots, 'skill-toggle-only.png') });
     await fill('skills-search', name);
-    await click(`skill-delete-${name}`, 'user'); await shown('skills-delete-confirm', 'All my projects'); await page.keyboard.press('Escape'); assert.deepEqual(await frames('skills', 'delete'), []);
+    await click(`skill-delete-${name}`, 'user'); await shown('skills-delete-confirm', 'Global'); await page.keyboard.press('Escape'); assert.deepEqual(await frames('skills', 'delete'), []);
     await click(`skill-delete-${name}`, 'user'); await click('skills-delete-yes'); await gone('skills-delete-confirm');
     assert.equal((await last('skills', 'delete')).scope, 'user'); assert.equal(await page.$(`${id(`skill-row-${name}`)}[data-scope="user"]`), null);
     await click('skills-refresh'); await visible(`${scoped(`skill-manage-use-${name}`, 'project')}:enabled`);
@@ -519,7 +519,7 @@ try {
     await fill('mcp-url', 'http://127.0.0.1:12345/other'); await click('mcp-save'); await shown('mcp-validation', 'Re-enter');
     await fill('mcp-url', 'http://127.0.0.1/newpath'); await fill('mcp-header-name-0', 'x-fixture'); await click('mcp-save'); await gone('mcp-editor');
     assert.deepEqual((await last('mcp', 'save')).server.headers, { 'x-fixture': '••••' });
-    await click(`mcp-delete-${name}`, 'user'); await shown('mcp-delete-confirm', 'All my projects'); await page.keyboard.press('Escape'); assert.deepEqual(await frames('mcp', 'delete'), []);
+    await click(`mcp-delete-${name}`, 'user'); await shown('mcp-delete-confirm', 'Global'); await page.keyboard.press('Escape'); assert.deepEqual(await frames('mcp', 'delete'), []);
     await click(`mcp-delete-${name}`, 'user'); await click('mcp-delete-yes'); await gone('mcp-delete-confirm'); assert.equal((await last('mcp', 'delete')).scope, 'user');
     await visible(`${scoped(`mcp-test-${name}`, 'project')}:enabled`); await click('mcp-refresh'); await click('mcp-restart'); await gone('mcp-restart-banner');
   });
@@ -527,7 +527,7 @@ try {
     for (const scope of ['project', 'user']) {
       await click('mcp-add'); await click(`mcp-scope-${scope}`); await fill('mcp-name', 'github'); await fill('mcp-command', 'fixture'); await click('mcp-save'); await gone('mcp-editor');
       if (scope === 'project') {
-        await click('catalog-install-github'); await shown('catalog-install', 'All my projects'); assert.equal(await page.$eval(id('mcp-add'), e => e.disabled), true);
+        await click('catalog-install-github'); await shown('catalog-install', 'Global'); assert.equal(await page.$eval(id('mcp-add'), e => e.disabled), true);
         await page.keyboard.press('Escape'); await gone('catalog-install');
       }
     }

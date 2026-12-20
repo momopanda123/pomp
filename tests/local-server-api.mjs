@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once, EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
+import { createHash, createHmac } from 'node:crypto';
 import { access, mkdir, mkdtemp, readFile, rm, watch, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -335,30 +336,32 @@ test('llama.cpp / Strata local reasoning model discovers efforts, vision, limits
   assert.equal(inlineSent.chat_template_kwargs?.enable_thinking, false);
   assert.equal(inlineSent.chat_template_kwargs?.reasoning_effort, undefined);
 
-  // knowledge-select mode must also disable Qwen4 reasoning and send delimited request + candidates.
-  const selectId = '0123456789abcdef0123456789abcdef';
-  const selectPayload = Buffer.from(JSON.stringify({
-    id: selectId,
-    mode: 'knowledge-select',
-    prefix: 'Fix SQL migration script\nActive file: db/migrate.sql',
-    selection: JSON.stringify([{ id: '11111111111111111111111111111111', name: 'DB', summary: 'Use reversible SQL migrations.' }]),
-    suffix: '',
-    instruction: '',
-    language: '',
-    sessionId,
-  })).toString('base64');
-  const beforeSelect = chatPosts().length;
-  send('prompt', 'inline-ks', { message: `/pomp-inline ${selectPayload}` });
-  const selectFrame = await wait(f => f.method === 'notify' && f.message?.startsWith(inlinePrefix) && JSON.parse(Buffer.from(f.message.slice(inlinePrefix.length), 'base64')).id === selectId);
-  const selectResult = JSON.parse(Buffer.from(selectFrame.message.slice(inlinePrefix.length), 'base64'));
-  assert.equal(selectResult.error, undefined, `knowledge-select returned error: ${selectResult.error}`);
-  const selectSent = chatPosts().at(-1)?.body;
-  assert.ok(chatPosts().length > beforeSelect && selectSent, 'knowledge-select must reach local server');
-  assert.equal(selectSent.enable_thinking, false, 'knowledge-select must disable thinking');
-  assert.equal(selectSent.reasoning_effort, undefined, 'knowledge-select must omit reasoning_effort');
-  const userContent = JSON.stringify(selectSent.messages ?? []);
-  assert.match(userContent, /<user_request>/);
-  assert.match(userContent, /<knowledge_candidates>/);
+  // Each stage is a separate tool-free helper request, with its own delimited catalog.
+  for (const [mode, id, candidate] of [
+    ['rule-select', '0123456789abcdef0123456789abcdef', { id: 'rule:0', name: 'SQL', body: 'In migrations, include rollback.' }],
+    ['knowledge-select', '1123456789abcdef0123456789abcdef', { id: '11111111111111111111111111111111', name: 'DB', summary: 'Use reversible SQL migrations.' }],
+  ]) {
+    const request = Buffer.from(JSON.stringify({ id, mode, prefix: 'Fix SQL migration script\nTarget file: db/migrate.sql',
+      selection: JSON.stringify([candidate]), suffix: '', instruction: '', language: '', sessionId })).toString('base64');
+    const before = chatPosts().length;
+    send('prompt', 'inline-' + mode, { message: `/pomp-inline ${request}` });
+    const frame = await wait(f => f.method === 'notify' && f.message?.startsWith(inlinePrefix) && JSON.parse(Buffer.from(f.message.slice(inlinePrefix.length), 'base64')).id === id);
+    const result = JSON.parse(Buffer.from(frame.message.slice(inlinePrefix.length), 'base64'));
+    assert.equal(result.error, undefined, `${mode} returned error: ${result.error}`);
+    const sent = chatPosts().at(-1)?.body;
+    assert.ok(chatPosts().length > before && sent, `${mode} must reach local server`);
+    assert.equal(sent.enable_thinking, false);
+    assert.equal(sent.reasoning_effort, undefined);
+    const content = JSON.stringify(sent.messages);
+    assert.match(content, /<user_request>[\s\S]*db\/migrate\.sql/);
+    if (mode === 'rule-select') {
+      assert.match(content, /<rule_candidates>[\s\S]*In migrations, include rollback\./);
+      assert.doesNotMatch(content, /<knowledge_candidates>/);
+    } else {
+      assert.match(content, /<knowledge_candidates>[\s\S]*Use reversible SQL migrations\./);
+      assert.doesNotMatch(content, /<rule_candidates>|In migrations, include rollback\./);
+    }
+  }
 });
 
 test('Ollama local server discovers thinking, vision, and context length from /api/show', async t => {
@@ -561,4 +564,319 @@ test('local-models reports online, offline, HTTP error, empty, and recovery stat
   assert.equal(byId(downRes.statuses)['local-tailscale']?.status, 'offline');
   assert.equal(byId(downRes.statuses)['local-tailscale']?.code, 'ECONNREFUSED');
   assert.equal(byId(downRes.statuses)['local-lan']?.status, 'offline');
+});
+
+test('local-models hot-syncs non-shared add, edit, key change, rebind, removal, and rejects forged sync without restart', { timeout: 90000 }, async t => {
+  const version = (await readFile('engines/omp/engine.props', 'utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
+  const engine = process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp', version, 'omp.exe');
+  await access(engine);
+  const temp = await mkdtemp(join(tmpdir(), 'pomp-local-hotsync-'));
+  const env = Object.fromEntries(['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP'].filter(k => process.env[k]).map(k => [k, process.env[k]]));
+  const cwd = join(temp, 'workspace'); await mkdir(cwd);
+  for (const [key, dir] of Object.entries({ HOME: 'home', USERPROFILE: 'home', APPDATA: 'app', LOCALAPPDATA: 'local', XDG_DATA_HOME: 'data', XDG_CONFIG_HOME: 'config', XDG_CACHE_HOME: 'cache', XDG_STATE_HOME: 'state', OMP_AGENT_DIR: 'agent', PI_CODING_AGENT_DIR: 'agent', PI_NATIVE_CACHE_DIR: 'native' })) {
+    env[key] = join(temp, dir); await mkdir(env[key], { recursive: true });
+  }
+
+  let dispatched = false, childReply;
+  const startMockServer = async (modelId, expectedKey, replyText, port = 0) => {
+    const authHeaders = [];
+    let chatHits = 0, listHits = 0;
+    const srv = createServer((req, res) => {
+      const url = new URL(req.url, 'http://loopback');
+      const chunks = []; req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        if (req.method === 'GET' && url.pathname === '/v1/models') {
+          listHits++;
+          if (expectedKey && req.headers.authorization !== `Bearer ${expectedKey}`) { res.writeHead(401).end(); return; }
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ object: 'list', data: [{ id: modelId, object: 'model', owned_by: 'loopback' }] }));
+          return;
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/chat/completions') {
+          chatHits++;
+          authHeaders.push(req.headers.authorization);
+          if (expectedKey && req.headers.authorization !== `Bearer ${expectedKey}`) { res.writeHead(401).end(); return; }
+          res.setHeader('content-type', 'text/event-stream');
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          const input = JSON.stringify(body.messages.filter(m => m.role === 'user'));
+          let delta = { role: 'assistant', content: replyText };
+          if (input.includes('CHECK_CHILD_ROUTE') && body.tools?.length) {
+            childReply = replyText;
+          } else if (!dispatched && input.includes('Launch a worker') && body.tools?.some(t => t.function.name === 'task')) {
+            dispatched = true;
+            const args = { context: 'Read-only check.', tasks: [{ agent: 'scout', task: 'CHECK_CHILD_ROUTE: reply with OK.', solutionSpace: 'one answer' }] };
+            delta = { role: 'assistant', tool_calls: [{ index: 0, id: 'child', type: 'function', function: { name: 'task', arguments: JSON.stringify(args) } }] };
+          }
+          const id = 'chatcmpl-' + chatHits;
+          const chunk = delta => `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created: 0, model: modelId, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`;
+          res.end(
+            chunk(delta)
+            + `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created: 0, model: modelId, choices: [{ index: 0, delta: {}, finish_reason: delta.tool_calls ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } })}\n\n`
+            + 'data: [DONE]\n\n',
+          );
+          return;
+        }
+        res.writeHead(404).end();
+      });
+    });
+    srv.listen(port, '127.0.0.1'); await once(srv, 'listening');
+    return {
+      address: `http://127.0.0.1:${srv.address().port}/v1`,
+      hits: () => chatHits,
+      lists: () => listHits,
+      authHeaders,
+      close: () => { srv.closeAllConnections(); return new Promise(done => srv.close(done)); },
+    };
+  };
+
+  const sharedSrv = await startMockServer('shared-only', 'shared-key', 'SHARED_OK');
+  const srvA = await startMockServer('alpha', 'key-alpha', 'FROM_A');
+  const srvB = await startMockServer('alpha', 'key-beta', 'FROM_B');
+  const deadProbe = createServer((_req, res) => res.end());
+  deadProbe.listen(0, '127.0.0.1'); await once(deadProbe, 'listening');
+  const deadPort = deadProbe.address().port;
+  const deadAddress = `http://127.0.0.1:${deadPort}/v1`;
+  let recovered;
+  await new Promise(done => deadProbe.close(done));
+
+  const syncToken = 'a'.repeat(64);
+  const sign = (reqId, encoded) => createHmac('sha256', syncToken).update(`${reqId}\n${encoded}`).digest('hex');
+
+  Object.assign(env, {
+    OMP_SKIP_SETUP: '1', PI_AUTO_QA: '0', PI_AUTO_QA_PUSH: '0', PI_NO_TITLE: '1', POMP_HOST: '1',
+    OMP_DAEMON_DIR: join(temp, 'daemon'),
+    POMP_LOCAL_MODELS_TOKEN: syncToken,
+    POMP_LOCAL_MODELS: JSON.stringify([
+      { id: 'local-shared', name: 'Shared PC', address: sharedSrv.address, key: 'shared-key', shared: true },
+      { id: 'local-old', name: 'Removed after launch', address: srvA.address, key: 'key-alpha' },
+    ]),
+  });
+  const config = join(temp, 'tools.yml');
+  await writeFile(config, 'tools:\n  commands: false\ntask:\n  agentModelOverrides:\n    scout: local-hot/alpha\n');
+  await mkdir(env.OMP_DAEMON_DIR);
+  const changes = watch(env.OMP_DAEMON_DIR, { signal: AbortSignal.timeout(20000) });
+  const ready = (async () => { for await (const event of changes) if (event.filename === 'token') return; })();
+  const daemon = spawn(engine, ['__omp_worker_daemon'], { cwd: env.OMP_DAEMON_DIR, env: { ...env, OMP_DAEMON_IDLE_GRACE_MS: '120000' }, windowsHide: true, stdio: 'ignore' });
+  const daemonClosed = once(daemon, 'close');
+  let closeClient;
+  t.after(async () => {
+    try { await closeClient?.(); } finally {
+      await Promise.all([sharedSrv.close(), srvA.close(), srvB.close(), recovered?.close()]);
+      daemon.kill(); await daemonClosed;
+      await rm(temp, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+  await Promise.race([ready, daemonClosed.then(() => { throw Error('Private daemon exited before startup'); })]);
+  const child = spawn(engine, ['--mode', 'rpc-ui', '--cwd', cwd, '--session-dir', join(temp, 'sessions'), '--config', config, '--no-extensions', '--no-skills', '--no-rules', '--no-context-files',
+    '-e', resolve('src/Pomp.OmpExtension/extensions/local-models.ts'),
+    '-e', resolve('src/Pomp.OmpExtension/extensions/inline.ts'),
+    '--tools', 'read,task,wait', '--model', 'local-shared/shared-only'], { cwd, env, windowsHide: true, stdio: 'pipe' });
+  const closed = once(child, 'close');
+  let stderr = ''; child.stderr.on('data', c => stderr = (stderr + c).slice(-1500));
+  const frames = [], changed = new EventEmitter();
+  createInterface({ input: child.stdout }).on('line', line => { try { frames.push(JSON.parse(line)); } catch { return; } changed.emit('frame'); });
+  closeClient = async () => {
+    child.stdin.end(); const kill = setTimeout(() => child.kill(), 2000);
+    try { await closed; } finally { clearTimeout(kill); }
+  };
+  const send = (type, id, payload = {}) => child.stdin.write(JSON.stringify({ type, id, ...payload }) + '\n');
+  const wait = async (match, from = 0) => {
+    const signal = AbortSignal.timeout(40000); let next = from;
+    for (;;) {
+      while (next < frames.length) { const frame = frames[next++]; if (match(frame)) return frame; if (frame.type === 'extension_error') assert.fail(JSON.stringify(frame)); }
+      try { await once(changed, 'frame', { signal }); } catch {
+        const trace = frames.slice(from).filter(f => ['subagent_lifecycle', 'tool_execution_end', 'prompt_result'].includes(f.type));
+        assert.fail(`No matching frame for ${match}; ${JSON.stringify(trace.slice(-5)).slice(-1200)}; ${stderr}`);
+      }
+    }
+  };
+  await wait(f => f.type === 'ready');
+  send('negotiate_protocol', 'hello', { protocolVersion: 2 });
+  await wait(f => f.id === 'hello' && f.success);
+
+  const resultPrefix = 'pomp-local-models-result:';
+  const unreachablePrefix = 'pomp-local-models-unreachable:';
+  const listModels = async reqId => {
+    send('get_available_models', reqId);
+    const res = await wait(f => f.type === 'response' && f.id === reqId);
+    assert.ok(res.success, res.error);
+    return (res.data?.models ?? res.data ?? []).map(m => `${m.provider}/${m.id}`);
+  };
+  const syncNonShared = async (reqHex, list) => {
+    let message = `/pomp-local-models ${reqHex}`;
+    if (list) {
+      const encoded = Buffer.from(JSON.stringify(list)).toString('base64');
+      message += ` sync ${sign(reqHex, encoded)} ${encoded}`;
+    }
+    send('prompt', `sync-${reqHex}`, { message });
+    const ack = await wait(f => f.type === 'response' && f.id === `sync-${reqHex}`);
+    assert.ok(ack.success, ack.error);
+    const frame = await wait(f => f.type === 'extension_ui_request' && f.method === 'notify' && f.message?.startsWith(resultPrefix) &&
+      JSON.parse(Buffer.from(f.message.slice(resultPrefix.length), 'base64').toString('utf8')).id === reqHex);
+    return JSON.parse(Buffer.from(frame.message.slice(resultPrefix.length), 'base64').toString('utf8'));
+  };
+
+  // 1. Forged sync signature must be silently ignored (no provider added).
+  const forgedEncoded = Buffer.from(JSON.stringify([{ id: 'local-evil', name: 'Evil', address: srvA.address }])).toString('base64');
+  send('prompt', 'forged', { message: `/pomp-local-models aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa sync ${'0'.repeat(64)} ${forgedEncoded}` });
+  const forgedAck = await wait(f => f.type === 'response' && f.id === 'forged');
+  assert.ok(forgedAck.success);
+  const afterForged = await listModels('m-forged');
+  assert.ok(afterForged.includes('local-shared/shared-only'));
+  assert.ok(!afterForged.some(id => id.startsWith('local-evil/')), 'Forged sync must not register a provider');
+
+  // 2. Authenticated sync adds non-shared local-hot -> Server A while preserving shared server.
+  const added = await syncNonShared('11111111111111111111111111111111', [
+    { id: 'local-hot', name: 'Hot A', address: srvA.address, key: 'key-alpha' },
+  ]);
+  const addedById = Object.fromEntries(added.statuses.map(s => [s.id, s]));
+  assert.equal(addedById['local-shared']?.status, 'online');
+  assert.equal(addedById['local-hot']?.status, 'online');
+  assert.equal(addedById['local-hot']?.models, 1);
+  const modelsAfterAdd = await listModels('m-add');
+  assert.ok(modelsAfterAdd.includes('local-shared/shared-only') && modelsAfterAdd.includes('local-hot/alpha'));
+
+  // Select local-hot/alpha and send a real turn -> must hit Server A with key-alpha.
+  send('set_model', 'sel-a', { provider: 'local-hot', modelId: 'alpha' });
+  assert.ok((await wait(f => f.type === 'response' && f.id === 'sel-a')).success);
+  const beforeTurnA = frames.length;
+  send('prompt', 'turn-a', { message: 'hello a' });
+  await wait(f => f.type === 'agent_end', beforeTurnA);
+  assert.equal(srvA.hits(), 1);
+  assert.equal(srvA.authHeaders[0], 'Bearer key-alpha');
+
+  // 3. Authenticated sync edits local-hot -> Server B (new address + new key, same model id) -> rebinds active model with zero restart.
+  const edited = await syncNonShared('22222222222222222222222222222222', [
+    { id: 'local-hot', name: 'Hot B', address: srvB.address, key: 'key-beta' },
+  ]);
+  assert.equal(Object.fromEntries(edited.statuses.map(s => [s.id, s]))['local-hot']?.status, 'online');
+  const beforeTurnB = frames.length;
+  send('prompt', 'turn-b', { message: 'hello b' });
+  await wait(f => f.type === 'agent_end', beforeTurnB);
+  assert.equal(srvA.hits(), 1, 'Edited server must not send traffic to previous endpoint');
+  assert.equal(srvB.hits(), 1, 'Active model must rebind to updated endpoint without restart');
+  assert.equal(srvB.authHeaders[0], 'Bearer key-beta');
+
+  // Verify inline.ts matchesServer sees the live edited Server B hash and rejects Server A's stale hash.
+  send('get_state', 'st-inline');
+  const stRes = await wait(f => f.type === 'response' && f.id === 'st-inline');
+  const sessionId = stRes.data.sessionId;
+  const inlinePrefix = 'pomp-inline-result:';
+  const staleHash = createHash('sha256').update(`${srvA.address}\nopenai-completions`).digest('hex');
+  const staleInlineReq = Buffer.from(JSON.stringify({
+    id: '55555555555555555555555555555555', mode: 'knowledge-batch', model: 'local-hot/alpha',
+    serverHash: staleHash, permit: '66666666666666666666666666666666', sessionId,
+    prefix: 'Name', selection: 'Notes', suffix: '', instruction: '', language: '',
+  })).toString('base64');
+  const beforeInline = frames.length;
+  send('prompt', 'inline-stale', { message: `/pomp-inline ${staleInlineReq}` });
+  const staleInlineNote = await wait(f => f.type === 'extension_ui_request' && f.method === 'notify' && f.message?.startsWith(inlinePrefix), beforeInline);
+  const staleInlineResult = JSON.parse(Buffer.from(staleInlineNote.message.slice(inlinePrefix.length), 'base64').toString('utf8'));
+  assert.equal(staleInlineResult.error, 'model-unavailable', 'inline.ts must reject stale pre-edit serverHash without restart');
+
+  let inlineSerial = 0;
+  const inline = async (mode, extra = {}) => {
+    const id = (++inlineSerial).toString(16).padStart(32, '0');
+    const data = { id, mode, sessionId, prefix: 'private code', selection: 'private notes', suffix: '', instruction: '', language: 'C#', ...extra };
+    const start = frames.length;
+    send('prompt', `inline-${id}`, { message: '/pomp-inline ' + Buffer.from(JSON.stringify(data)).toString('base64') });
+    const note = await wait(f => f.method === 'notify' && f.message?.startsWith(inlinePrefix), start);
+    const answer = JSON.parse(Buffer.from(note.message.slice(inlinePrefix.length), 'base64'));
+    assert.equal(answer.id, id);
+    return answer;
+  };
+  assert.equal((await inline('complete', { localServerSyncPending: true })).error, 'model-unavailable');
+  // A reachable replacement with a different roster must not lend its key to the old chat model.
+  await syncNonShared('a1'.repeat(16), [{ id: 'local-hot', name: 'Other', address: sharedSrv.address, key: 'shared-key' }]);
+  assert.equal((await inline('edit', { model: '@chat' })).error, 'model-unavailable');
+  assert.equal(srvB.hits(), 1);
+  assert.equal(sharedSrv.hits(), 0);
+
+  // 4. Editing local-hot to an offline address clears old models and refuses sending to Server B.
+  const offlineRes = await syncNonShared('33333333333333333333333333333333', [
+    { id: 'local-hot', name: 'Hot Dead', address: deadAddress, key: 'key-recovered' },
+  ]);
+  assert.equal(Object.fromEntries(offlineRes.statuses.map(s => [s.id, s]))['local-hot']?.status, 'offline');
+  assert.ok(!(await listModels('m-offline')).includes('local-hot/alpha'), 'Edited offline server must not retain old endpoint models');
+  for (const mode of ['complete', 'edit', 'caption', 'prompt', 'rule-select', 'knowledge-select']) {
+    assert.equal((await inline(mode)).error, 'model-unavailable', mode);
+  }
+  const beforeOfflineTurn = frames.length;
+  send('prompt', 'turn-offline', { message: 'should fail fast' });
+  const offlineNote = await wait(f => f.type === 'extension_ui_request' && f.method === 'notify' && f.message?.startsWith(unreachablePrefix), beforeOfflineTurn);
+  const offlinePayload = JSON.parse(Buffer.from(offlineNote.message.slice(unreachablePrefix.length), 'base64').toString('utf8'));
+  assert.equal(offlinePayload.provider, 'local-hot');
+  assert.equal(offlinePayload.code, 'ECONNREFUSED');
+  await wait(f => f.type === 'agent_end' || f.type === 'prompt_result', beforeOfflineTurn);
+  assert.equal(srvB.hits(), 1, 'Stale model must not hit previous server B after endpoint edit');
+
+  // No second edit, set_model or restart: an ordinary listing should reconnect the still-selected model.
+  recovered = await startMockServer('alpha', 'key-recovered', 'RECOVERED', deadPort);
+  const refreshed = await syncNonShared('a2'.repeat(16));
+  assert.equal(refreshed.statuses.find(s => s.id === 'local-hot').status, 'online');
+  assert.equal((await inline('caption', { model: '@chat' })).text, 'RECOVERED');
+  const beforeRecovery = frames.length;
+  send('prompt', 'turn-recovered', { message: 'hello again' });
+  await wait(f => f.type === 'agent_end', beforeRecovery);
+  assert.deepEqual(recovered.authHeaders, ['Bearer key-recovered', 'Bearer key-recovered']);
+  assert.equal(srvB.hits(), 1);
+
+  // Rebinding the extension for an actual worker must neither probe the removed launch server nor reset inline routing.
+  send('set_subagent_subscription', 'listen', { level: 'progress' });
+  await wait(f => f.id === 'listen' && f.success);
+  const oldLists = srvA.lists();
+  const beforeChild = frames.length;
+  send('prompt', 'turn-child', { message: 'Launch a worker' });
+  const started = await wait(f => f.type === 'subagent_lifecycle' && f.payload.status === 'started', beforeChild);
+  const finished = await wait(f => f.type === 'subagent_lifecycle' && f.payload.id === started.payload.id && f.payload.status !== 'started', beforeChild);
+  assert.equal(finished.payload.status, 'completed', JSON.stringify(finished.payload));
+  assert.equal(childReply, 'RECOVERED', 'The worker must use the new address and credential');
+  await wait(f => f.type === 'session_settled', beforeChild);
+  assert.equal(srvA.lists(), oldLists, 'A worker probed the removed launch address');
+  assert.equal((await inline('caption')).text, 'RECOVERED');
+  assert.ok(recovered.authHeaders.every(value => value === 'Bearer key-recovered'));
+  const beforeRemoval = recovered.hits();
+
+  // 5. Removing local-hot unregisters it while keeping local-shared and blocks stale inline and chat requests.
+  const removed = await syncNonShared('44444444444444444444444444444444', []);
+  assert.deepEqual(removed.statuses.map(s => s.id), ['local-shared']);
+  const modelsAfterRemove = await listModels('m-remove');
+  assert.ok(modelsAfterRemove.includes('local-shared/shared-only'));
+  assert.ok(!modelsAfterRemove.some(id => id.startsWith('local-hot/')));
+  assert.equal((await inline('complete')).error, 'model-unavailable');
+  const beforeRemovedTurn = frames.length;
+  send('prompt', 'turn-removed', { message: 'should reject removed provider' });
+  const rejected = await wait(f =>
+    (f.type === 'response' && f.id === 'turn-removed' && f.success === false)
+    || (f.type === 'prompt_result' && f.id === 'turn-removed' && f.error)
+    || (f.type === 'extension_ui_request' && f.method === 'notify' && f.message?.startsWith(unreachablePrefix)), beforeRemovedTurn);
+  assert.ok(rejected, 'Prompt on removed local server must be rejected');
+  if (rejected.type === 'response' || rejected.type === 'prompt_result') {
+    assert.match(String(rejected.error ?? ''), /No API key found for local-hot/i);
+  } else {
+    const removedPayload = JSON.parse(Buffer.from(rejected.message.slice(unreachablePrefix.length), 'base64').toString('utf8'));
+    assert.equal(removedPayload.code, 'SERVER_REMOVED');
+  }
+  assert.equal(srvB.hits(), 1);
+  assert.equal(recovered.hits(), beforeRemoval);
+
+  // A legal Windows launch value can exceed both the old sync and status limits after UTF-8/Base64 encoding.
+  const korean = Array.from({ length: 16 }, (_, i) => ({
+    id: `local-kr-${i}`, name: `한글 서버 ${i}`, address: `${srvA.address}/${'가'.repeat(1450)}/${i}/v1`,
+  }));
+  let padding = 30000 - JSON.stringify(korean).length;
+  for (const row of korean) {
+    const length = Math.min(500, padding);
+    row.address = row.address.replace('/v1/', `/v1/${'a'.repeat(length)}`);
+    padding -= length;
+  }
+  const json = JSON.stringify(korean);
+  assert.equal(json.length, 30000);
+  assert.ok(Buffer.from(json).toString('base64').length > 65536);
+  const unicode = await syncNonShared('a3'.repeat(16), korean);
+  assert.equal(unicode.failed, undefined);
+  assert.deepEqual(unicode.statuses.filter(s => s.id.startsWith('local-kr-')).map(s => s.address), korean.map(s => s.address));
+  korean[0].name += 'x';
+  assert.equal((await syncNonShared('a4'.repeat(16), korean)).failed, true);
+  assert.ok((await listModels('after-oversize')).includes('local-shared/shared-only'));
 });

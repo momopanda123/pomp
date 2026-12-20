@@ -447,6 +447,39 @@ namespace Pomp.Hosting
             }
         }
 
+        /// <summary>First user prompt in the live transcript (trimmed single-line, max 120 chars), used as a fallback title before a session is named.</summary>
+        internal string? FirstPromptTitle()
+        {
+            lock (_lock)
+            {
+                for (var i = 0; i < _transcript.Count; i++)
+                {
+                    var frame = _transcript[i];
+                    if (frame.Type != UiMessageTypes.ChatTurnStarted) continue;
+                    var raw = (string?)frame.Payload?["text"];
+                    if (string.IsNullOrWhiteSpace(raw)) continue;
+                    var sb = new StringBuilder(Math.Min(120, raw!.Length));
+                    var prevSpace = false;
+                    foreach (var ch in raw)
+                    {
+                        if (char.IsControl(ch) || char.IsWhiteSpace(ch))
+                        {
+                            if (sb.Length > 0 && !prevSpace) { sb.Append(' '); prevSpace = true; }
+                        }
+                        else
+                        {
+                            sb.Append(ch);
+                            prevSpace = false;
+                        }
+                        if (sb.Length >= 120) break;
+                    }
+                    var trimmed = sb.ToString().Trim();
+                    if (trimmed.Length > 0) return trimmed;
+                }
+            }
+            return null;
+        }
+
         private static bool IsTranscriptType(string type) => type.StartsWith("chat/", StringComparison.Ordinal);
 
         private static UiMessage Clone(UiMessage message) => new UiMessage(message.Type, message.Payload?.DeepClone(), message.Id);

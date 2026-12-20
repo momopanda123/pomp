@@ -3,7 +3,7 @@ import { useRemainingQuota } from '../hooks';
 import { useT } from '../i18n';
 import type { UsageLimit, UsageReport } from '../protocol';
 import { ACP_PROVIDER, providerLabel, providerName, type SetupState } from '../setup';
-import { acpPool, limitName, limitStatus, limitWindowText, planLabel, quotaGauge, usageSlots } from '../usage';
+import { acpPool, formatUsageAccountLabel, limitName, limitStatus, limitWindowText, planLabel, quotaGauge, usageSlots } from '../usage';
 import { revealControls } from './RevealControls';
 import { UsageRow } from './UsageRow';
 
@@ -51,8 +51,9 @@ export function SubscriptionUsage({ report, modelId, now, locale }: { report: Us
 }
 
 /** "Pro Lite 요금제 · user@example.com": the plan and account a report belongs to, when the provider says. */
-export function reportCaption(t: ReturnType<typeof useT>, report: UsageReport): string | undefined {
-  const parts = [report.plan ? t('usage.plan', { plan: planLabel(report.plan) }) : undefined, report.account].filter(Boolean);
+export function reportCaption(t: ReturnType<typeof useT>, report: UsageReport, peers?: readonly UsageReport[]): string | undefined {
+  const account = peers ? formatUsageAccountLabel(report, peers) : report.account;
+  const parts = [report.plan ? t('usage.plan', { plan: planLabel(report.plan) }) : undefined, account].filter(Boolean);
   return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
@@ -70,16 +71,23 @@ export function UsageOverview({ setup, provider, modelId, now, locale }: { setup
   const reports = setup?.usage?.reports ?? [];
   const missingAcp = setup?.usage?.unreportedProviders?.includes(ACP_PROVIDER);
   if (reports.length === 0 && !missingAcp) return null;
+  const providerTotals = new Map<string, number>();
+  for (const report of reports) providerTotals.set(report.provider, (providerTotals.get(report.provider) ?? 0) + 1);
+  const providerSeen = new Map<string, number>();
   return (
     <ul className="usage-overview">
       {reports.map((report, index) => {
-        const caption = reportCaption(t, report);
+        const ordinal = (providerSeen.get(report.provider) ?? 0) + 1;
+        providerSeen.set(report.provider, ordinal);
+        const multi = (providerTotals.get(report.provider) ?? 0) > 1;
+        const baseCaption = reportCaption(t, report, reports);
+        const caption = baseCaption ?? (multi ? `#${ordinal}` : undefined);
         return (
-          <li key={`${report.provider}:${index}`} className="usage-overview-item" data-testid="usage-overview-item">
+          <li key={`${report.provider}:${report.credentialId ?? ''}:${index}`} className="usage-overview-item" data-testid="usage-overview-item">
             <div className="acct-head">
               <span className="acct-name">{revealControls(providerLabel(report.provider, providerName(setup?.providers, report.provider)))}</span>
             </div>
-            {caption && <div className="acct-label">{revealControls(caption)}</div>}
+            {caption && <div className="acct-label" title={caption}>{revealControls(caption)}</div>}
             <SubscriptionUsage report={report} modelId={report.provider === provider ? modelId : undefined} now={now} locale={locale} />
           </li>
         );

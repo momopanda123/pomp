@@ -84,7 +84,7 @@ namespace Pomp.Features
                 using var reader = new JsonTextReader(new StringReader(ToolResourceFiles.Text(bytes))) { MaxDepth = 10, DateParseHandling = DateParseHandling.None };
                 var root = JObject.Load(reader, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
                 if (reader.Read()) throw new JsonException("Trailing catalog content.");
-                if ((int?)root["version"] != 1 || root["entries"] is not JArray list) throw new JsonException("Not a POMP catalog.");
+                if (root["entries"] is not JArray list) throw new JsonException("Not a POMP catalog.");
                 var entries = new List<Entry>();
                 foreach (var item in list.Take(MaxEntries + 1))
                 {
@@ -356,8 +356,8 @@ namespace Pomp.Features
             // A secret input stays in the user's own file; an optional secret left empty keeps the project scope allowed.
             var secrets = entry.Inputs.Where(i => i.Secret).ToList();
             var filledSecrets = secrets.Where(i => inputs.TryGetValue(i.Key, out var value) && value.Length > 0).ToList();
-            if (scope == "project" && filledSecrets.Count > 0) throw new ArgumentException(PompLanguage.Pick("비밀 값이 있어 사용자 범위에만 설치할 수 있어요.", "With a secret value this installs into the user scope only."));
-            if (scope == "project" && secrets.Any(i => i.Required)) throw new ArgumentException(PompLanguage.Pick("비밀 값이 필요해 사용자 범위에만 설치할 수 있어요.", "This needs a secret value, so it installs into the user scope only."));
+            if (scope == "project" && filledSecrets.Count > 0) throw new ArgumentException(PompLanguage.Pick("비밀 값이 있어 전역 범위에만 설치할 수 있어요.", "With a secret value this installs into the global scope only."));
+            if (scope == "project" && secrets.Any(i => i.Required)) throw new ArgumentException(PompLanguage.Pick("비밀 값이 필요해 전역 범위에만 설치할 수 있어요.", "This needs a secret value, so it installs into the global scope only."));
             foreach (var input in entry.Inputs)
             {
                 inputs.TryGetValue(input.Key, out var value);

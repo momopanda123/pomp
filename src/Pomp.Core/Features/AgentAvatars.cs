@@ -2,7 +2,6 @@ using System;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
-using System.Text;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -22,7 +21,7 @@ namespace Pomp.Features
         public static readonly string[] Shapes = { "circle", "rounded", "square", "hexagon" };
         /// <summary>The page sends a small square picture (96 px); a data URL longer than this is refused.</summary>
         public const int MaxImageChars = 64 * 1024;
-        private const long MaxFileBytes = 64L * 1024 * 1024;
+        private const int MaxFileBytes = 64 * 1024 * 1024;
         private static readonly Regex Color = new Regex("^#[0-9a-fA-F]{6}$", RegexOptions.CultureInvariant);
         private static readonly Regex Image = new Regex("^data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$", RegexOptions.CultureInvariant);
         private static readonly ConcurrentDictionary<string, object> Locks = new ConcurrentDictionary<string, object>(StringComparer.OrdinalIgnoreCase);
@@ -46,54 +45,53 @@ namespace Pomp.Features
         /// <summary>The checked picture to store: <c>{ shape, color?, image? }</c>; anything else is refused.</summary>
         public static JObject Normalize(JObject avatar)
         {
+            var shape = Validate(avatar);
+            var result = new JObject { ["shape"] = shape };
+            if (avatar["color"]?.Type == JTokenType.String) result["color"] = ((string)avatar["color"]!).ToLowerInvariant();
+            if (avatar["image"]?.Type == JTokenType.String) result["image"] = (string)avatar["image"]!;
+            return result;
+        }
+
+        private static string Validate(JObject avatar)
+        {
             var shape = (string?)avatar["shape"] ?? "circle";
             if (!Shapes.Contains(shape)) throw new InvalidOperationException(PompLanguage.Pick("모양이 올바르지 않아요.", "The shape is not valid."));
-            var result = new JObject { ["shape"] = shape };
             if (avatar["color"] is JValue color && color.Type == JTokenType.String)
             {
                 if (!Color.IsMatch((string)color!)) throw new InvalidOperationException(PompLanguage.Pick("색이 올바르지 않아요.", "The color is not valid."));
-                result["color"] = ((string)color!).ToLowerInvariant();
             }
             if (avatar["image"] is JValue image && image.Type == JTokenType.String)
             {
                 var data = (string)image!;
                 if (data.Length > MaxImageChars) throw new InvalidOperationException(PompLanguage.Pick("이미지가 너무 커요.", "The image is too large."));
                 if (!Image.IsMatch(data)) throw new InvalidOperationException(PompLanguage.Pick("이미지 형식이 올바르지 않아요.", "The image format is not valid."));
-                result["image"] = data;
             }
-            return result;
+            return shape;
         }
 
-        /// <summary>The pictures of one store by role name; an unreadable or corrupt store reads as none.</summary>
+        /// <summary>Only a missing file is empty. Never discard a damaged picture when changing another role.</summary>
         public static JObject Read(string? file)
         {
             if (file == null) return new JObject();
-            try
+            ProjectData.CheckDirectPath(file);
+            return Pictures(StoreJson.Read(file, MaxFileBytes, 8));
+        }
+
+        private static JObject Pictures(JObject? data)
+        {
+            if (data == null) return new JObject();
+            if (data["roles"] is not JObject roles) throw new InvalidDataException("Invalid avatar store.");
+            foreach (var entry in roles.Properties())
             {
-                if (!File.Exists(file)) return new JObject();
-                ProjectData.CheckDirectPath(file);
-                if (new FileInfo(file).Length > MaxFileBytes) return new JObject();
-                using var reader = new JsonTextReader(new StreamReader(file, Encoding.UTF8, true)) { MaxDepth = 8, DateParseHandling = DateParseHandling.None };
-                var data = JObject.Load(reader);
-                if (data["version"]?.Type != JTokenType.Integer || (int)data["version"]! != 1 || !(data["roles"] is JObject roles)) return new JObject();
-                var result = new JObject();
-                foreach (var entry in roles.Properties())
-                {
-                    if (!AgentRoster.IsValidName(entry.Name) || !(entry.Value is JObject value)) continue;
-                    try
-                    {
-                        var avatar = Normalize(value);
-                        avatar["rev"] = value["rev"]?.Type == JTokenType.Integer ? (long)value["rev"]! : 1;
-                        result[entry.Name] = avatar;
-                    }
-                    catch (InvalidOperationException) { }
-                }
-                return result;
+                if (!AgentRoster.IsValidName(entry.Name) || entry.Value is not JObject value
+                    || value["shape"]?.Type != JTokenType.String || value["color"]?.Type is not (null or JTokenType.String)
+                    || value["image"]?.Type is not (null or JTokenType.String)
+                    || value["rev"]?.Type != JTokenType.Integer || (long)value["rev"]! <= 0 || (long)value["rev"]! == long.MaxValue)
+                    throw new InvalidDataException("Invalid saved avatar.");
+                Validate(value);
             }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is InvalidDataException)
-            {
-                return new JObject();
-            }
+            data["roles"] = null;
+            return roles;
         }
 
         /// <summary>
@@ -104,9 +102,12 @@ namespace Pomp.Features
         {
             lock (Locks.GetOrAdd(Path.GetFullPath(file), _ => new object()))
             {
-                var roles = Read(file);
-                var rev = roles[name]?["rev"]?.Type == JTokenType.Integer ? (long)roles[name]!["rev"]! : 0;
-                if (avatar == null) roles.Remove(name);
+                var roles = Pictures(LocalStoreJson.Read(file, MaxFileBytes, true, out var hash));
+                var rev = (long?)roles[name]?["rev"] ?? 0;
+                if (avatar == null)
+                {
+                    if (!roles.Remove(name)) return;
+                }
                 else
                 {
                     var stored = Normalize(avatar);
@@ -114,10 +115,8 @@ namespace Pomp.Features
                     stored["rev"] = NextRevision(rev);
                     roles[name] = stored;
                 }
-                var directory = Path.GetDirectoryName(file)!;
-                ProjectData.CheckDirectPath(directory);
-                Directory.CreateDirectory(directory);
-                AtomicFile.WriteAllText(file, new JObject { ["version"] = 1, ["roles"] = roles }.ToString(Formatting.None));
+                var text = new JObject { ["roles"] = roles }.ToString(Formatting.None);
+                LocalStoreJson.Write(file, text, MaxFileBytes, hash);
             }
         }
 

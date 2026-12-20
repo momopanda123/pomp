@@ -6,7 +6,7 @@ const ko = {
   'bubble.actions': '메시지 작업', 'bubble.rewind': '되돌리기', 'bubble.retry': '다시 실행', 'bubble.fork': '분기',
   'bubble.failed': '메시지 작업을 완료하지 못했어요.',
   'ui.col.name': '이름', 'ui.col.scope': '범위', 'ui.col.status': '상태', 'ui.col.model': '모델', 'ui.col.time': '시각', 'ui.col.file': '파일',
-  'ui.scope.project': '프로젝트', 'ui.scope.user': '사용자',
+  'ui.scope.project': '프로젝트', 'ui.scope.user': '전역',
   'ui.sub': '구독', 'ui.apiKey': 'API 키',
 } as const;
 
@@ -17,7 +17,7 @@ const en: Record<keyof typeof ko, string> = {
   'bubble.actions': 'Message actions', 'bubble.rewind': 'Rewind', 'bubble.retry': 'Retry', 'bubble.fork': 'Fork',
   'bubble.failed': 'The message action could not be completed.',
   'ui.col.name': 'Name', 'ui.col.scope': 'Scope', 'ui.col.status': 'Status', 'ui.col.model': 'Model', 'ui.col.time': 'Time', 'ui.col.file': 'File',
-  'ui.scope.project': 'Project', 'ui.scope.user': 'User',
+  'ui.scope.project': 'Project', 'ui.scope.user': 'Global',
   'ui.sub': 'Subscription', 'ui.apiKey': 'API key',
 };
 

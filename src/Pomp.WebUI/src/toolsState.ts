@@ -119,8 +119,15 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
     });
   }, [draftKey]);
 
+  const previousWorkspace = useRef(workspaceKey);
   useEffect(() => {
-    setTools(emptyTools()); setSkills(emptySkills()); setMcp(emptyMcp()); setCatalog(emptyCatalog()); setRules(emptyRules()); setHooks(emptyHooks()); setActions({});
+    setTools(emptyTools());
+    // Skills, MCP, catalog, rules and hooks are workspace-scoped; keep them across conversation switches in the same workspace
+    // so sub-tab counts and unseen diagnostic badges do not reset when switching conversations.
+    if (previousWorkspace.current !== workspaceKey) {
+      previousWorkspace.current = workspaceKey;
+      setSkills(emptySkills()); setMcp(emptyMcp()); setCatalog(emptyCatalog()); setRules(emptyRules()); setHooks(emptyHooks()); setActions({});
+    }
     // The shell extends protocol.ts's typed maps and HOST_TYPES with the types in toolsProtocol.ts.
     const off = onMessage(raw => {
       const message = raw as unknown as ToolsHostMessage;
@@ -172,7 +179,7 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
           break;
         case 'rules/state':
           if (Array.isArray(message.payload.rules)) setRules({ rules: message.payload.rules.filter(rule => typeof rule.name === 'string' && typeof rule.file === 'string' && ['project', 'user'].includes(rule.scope))
-            .map(rule => ({ ...rule, enabled: rule.enabled !== false, alwaysApply: rule.alwaysApply === true, globs: Array.isArray(rule.globs) ? rule.globs.filter(glob => typeof glob === 'string').slice(0, 32) : [], unreadable: rule.unreadable === true })),
+            .map(rule => ({ ...rule, mode: rule.mode === 'auto' || rule.mode === 'disabled' ? rule.mode : 'pinned', unreadable: rule.unreadable === true })),
             diagnostics: Array.isArray(message.payload.diagnostics) ? message.payload.diagnostics : [] });
           break;
         case 'hooks/state':

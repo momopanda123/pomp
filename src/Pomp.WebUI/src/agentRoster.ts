@@ -5,7 +5,7 @@ import { isAcpRole, reservedModel } from './setup';
 const roleRank = { user: 0, project: 1, extension: 2, bundled: 3 };
 const reserved = (name: string) => name === 'main' || name === 'sub';
 
-/** Older hosts sent every definition. Usable beats broken, then explicit winner beats inferred scope. */
+/** Usable beats broken, then explicit winner beats inferred scope. */
 export function resolveRoles(files: readonly Role[], includeBroken = false) {
   const byName = new Map<string, Role>();
   for (const role of files) {

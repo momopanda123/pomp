@@ -1,7 +1,7 @@
 import { useId, useMemo, useState } from 'react';
 import { useT } from '../i18n';
 import type { SetupProvider } from '../protocol';
-import { isProviderId, POPULAR_PROVIDERS, providerLabel } from '../setup';
+import { ACP_PROVIDER, isProviderId, POPULAR_PROVIDERS, providerLabel } from '../setup';
 import { Icon } from './Icon';
 import { plainControls, revealControls } from './RevealControls';
 import { ViewSection } from './ViewSection';
@@ -22,7 +22,7 @@ interface ProvidersSectionProps {
 
 const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
 
-/** Whether a provider's tile can start a sign-in. */
+/** Whether a provider's tile can start a sign-in (already-connected providers stay clickable to add another account). */
 const canSignIn = (provider: SetupProvider, busy: boolean, inert: boolean): boolean => !busy && !inert && provider.available && isProviderId(provider.id);
 
 /**
@@ -75,6 +75,10 @@ export function ProvidersSection({ signIns, loading, required, revealOnMount, bu
           <div className="prov-grid" data-testid="provider-list" role="list" aria-label={t('setup.add.title')}>
             {paged.slice.map(({ provider, label }) => {
               const popular = POPULAR_PROVIDERS.includes(provider.id);
+              const accountCount = provider.accounts?.length ?? 0;
+              const tileTitle = provider.authenticated && provider.id !== ACP_PROVIDER
+                ? `${label} (${provider.id}) · ${t('setup.add.addAnother')}`
+                : `${label} (${provider.id})`;
               return (
                 <div role="listitem" key={provider.id} className="prov-cell">
                   <button
@@ -83,7 +87,7 @@ export function ProvidersSection({ signIns, loading, required, revealOnMount, bu
                     data-testid={popular ? `login-${provider.id}` : `provider-${provider.id}`}
                     data-provider={provider.id}
                     disabled={!canSignIn(provider, busy, inert)}
-                    title={plainControls(`${label} (${provider.id})`)}
+                    title={plainControls(tileTitle)}
                     onClick={() => onSignIn(provider.id)}
                   >
                     <span className="prov-tile-text">
@@ -91,7 +95,8 @@ export function ProvidersSection({ signIns, loading, required, revealOnMount, bu
                     </span>
                     {!provider.available && <Badge>{t('setup.add.unavailable')}</Badge>}
                     {provider.authenticated && (
-                      <span className="prov-tile-check" data-testid="provider-connected" title={t('setup.accounts.connected')}>
+                      <span className="prov-tile-check" data-testid="provider-connected">
+                        {accountCount > 1 && <span className="prov-tile-count" data-testid="provider-account-count">{accountCount}</span>}
                         <Icon name="check" size={13} />
                         <span className="sr-only">{t('setup.accounts.connected')}</span>
                       </span>

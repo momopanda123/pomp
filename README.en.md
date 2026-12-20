@@ -3,12 +3,12 @@
 [한국어](README.md) | **English**
 
 **An AI coding partner inside Visual Studio.** In a window next to the editor, an AI agent reads and changes code, builds,
-runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+), 2022 and 2026, in English and Korean.
+runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+), 2022 and 2026.
 
 | Component | Version | What it does |
 |---|---|---|
-| POMP | 0.7.5 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
-| omp | 19.7.1 | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT), including GPT-6.3 Astra for Codex accounts that offer it |
+| POMP | 0.7.6 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
+| omp | 19.8.6 | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT), including GPT-6.3 Astra for Codex accounts that offer it |
 
 ![POMP intro](docs/media/pomp-intro.gif)
 
@@ -34,11 +34,11 @@ runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+)
 <table>
   <tr>
     <td align="center" valign="top" width="50%"><b>Inline autocomplete & AI explain captions</b><br>Accept inline ghost completions with <code>Tab</code>, and click the inline AI summary caption on declarations to explain code in place.</td>
-    <td align="center" valign="top" width="50%"><b>Add to knowledge & AI summary</b><br>Save selected lines as named knowledge, summarize them with AI, and include them with chats and agents.</td>
+    <td align="center" valign="top" width="50%"><b>Add to knowledge</b><br>Save selected lines as named knowledge and include them with chats and agents.</td>
   </tr>
   <tr>
     <td align="center" valign="top" width="50%"><img src="docs/media/howto-editor-ai.gif" width="100%" alt="Inline autocomplete & AI explain captions"></td>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-knowledge.gif" width="100%" alt="Add to knowledge & AI summary"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-knowledge.gif" width="100%" alt="Add to knowledge"></td>
   </tr>
   <tr>
     <td align="center" valign="top" width="50%"><b>Context basket & breakdown bar</b><br>Add files and knowledge to the basket with <code>@</code> mentions and inspect per-category token usage from the segmented context bar.</td>
@@ -112,7 +112,6 @@ runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+)
 | Accounts · models | Subscription sign-in, API keys or your own model server; pick a model per chat and agent and see usage. |
 | Remote tab | A PC without internet borrows the models of a signed-in PC on the same network, with a connection code; editing and builds stay in its own Visual Studio. |
 | Messenger remote control | Continue conversations from Telegram, Discord, Slack, Mattermost, Matrix or an in-house messenger, answer approvals there, and route each room to an agent or team. |
-| draw.io diagrams | Draw diagrams from the code, and apply edits made in the diagram back to the code. |
 | `.pomp` folder | Project agents, rules, skills and policies travel with the repository; conversations stay in `.pomp\local\` (not committed). |
 
 ## Screenshots
@@ -191,8 +190,6 @@ Every key, including the chat window's, is set in Tools > Options > Pomp > Gener
 
 ## Documentation
 
-The detailed docs are in Korean.
-
 | Document | Contents |
 |---|---|
 | [Overview](docs/overview.md) | What POMP is, how it works, what it can do, safety model |
@@ -224,7 +221,7 @@ The detailed docs are in Korean.
 commercial use. See [`LICENSE.txt`](LICENSE.txt). Marketplace publisher ID: **`momopanda123`**.
 
 POMP's conversation and agent engine **omp** is built from the **MIT-licensed** source of
-[oh-my-pi](https://github.com/can1357/oh-my-pi) with POMP's [local patch](engines/omp/pomp-v19.7.1.patch).
+[oh-my-pi](https://github.com/can1357/oh-my-pi) with POMP's [local patch](engines/omp/pomp-v19.8.6.patch).
 POMP's PolyForm license does not change the upstream code's MIT rights; the patch POMP wrote follows this repository's license. The VSIX's
 `omp/THIRD-PARTY-NOTICES.txt` carries the licenses of omp itself and its bundled open-source components (MIT and others).
 Other bundled open-source components keep their own licenses as well (see the bundled components' `LICENSE.txt` and

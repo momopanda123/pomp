@@ -159,8 +159,6 @@ namespace Pomp.Features
         public string UserTeamsDirectory => _userTeamsDirectory;
 
         public string? ProjectRolesDirectory => _workspaceRoot != null ? Path.Combine(ProjectData.ProjectFolder(_workspaceRoot), "agents") : null;
-        /// <summary>Where an earlier POMP kept project roles: the engine's own project folder.</summary>
-        private string? LegacyProjectRolesDirectory => _workspaceRoot != null ? Path.Combine(_workspaceRoot, ".omp", "agents") : null;
         public string UserRolesDirectory => Path.Combine(_userHome, ".omp", "agent", "agents");
         private string DisabledRolesDirectory => Path.Combine(UserRolesDirectory, ".disabled");
         private static string DisabledRoleMarker(string directory, string name) => Path.Combine(directory, name + ".off");
@@ -279,7 +277,12 @@ namespace Pomp.Features
                 string file;
                 try { file = AvatarsFileFor(scope); }
                 catch (Exception ex) when (ex is InvalidOperationException || ex is ArgumentException) { continue; }
-                if (!stores.TryGetValue(file, out var store)) stores[file] = store = AgentAvatars.Read(file);
+                if (!stores.TryGetValue(file, out var store))
+                {
+                    try { store = AgentAvatars.Read(file); }
+                    catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex)) { store = new JObject(); }
+                    stores[file] = store;
+                }
                 if (!(store[name]?["image"] is JValue image) || image.Type != JTokenType.String) continue;
                 var data = (string)image!;
                 if (used + data.Length > budgetChars && used > 0) break;
@@ -291,7 +294,6 @@ namespace Pomp.Features
 
         private IEnumerable<AgentRole> RoleFiles()
         {
-            MoveLegacyProjectRoles();
             // omp reads user files before the project plugin (SyncEngineAgents).
             if (Directory.Exists(UserRolesDirectory))
                 foreach (var role in LoadRolesFromDirectory(UserRolesDirectory, "user", null)) yield return role;
@@ -420,8 +422,17 @@ namespace Pomp.Features
             var teams = ListTeams(roles);
             var diagnostics = new List<string>();
 
-            var projectAvatars = AgentAvatars.Read(ProjectAvatarsFile);
-            var userAvatars = AgentAvatars.Read(UserAvatarsFile);
+            JObject Pictures(string? file)
+            {
+                try { return AgentAvatars.Read(file); }
+                catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
+                {
+                    diagnostics.Add(PompLanguage.Pick("사진을 읽을 수 없어요: ", "Could not load avatars: ") + ex.Message);
+                    return new JObject();
+                }
+            }
+            var projectAvatars = Pictures(ProjectAvatarsFile);
+            var userAvatars = Pictures(UserAvatarsFile);
             void Describe(AgentRole r)
             {
                 if (!string.IsNullOrEmpty(r.Error))
@@ -596,8 +607,9 @@ namespace Pomp.Features
                 {
                     throw new InvalidOperationException(PompLanguage.Pick("expectedHash가 없어요.", "expectedHash is missing."));
                 }
-                var currentHash = ComputeFileHash(targetFile);
-                if (!string.Equals(currentHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                var bytes = ToolResourceFiles.Read(targetFile, MaxFileSizeTeamBytes);
+                ParseSavedTeam(bytes, id);
+                if (!string.Equals(ComputeSha256(bytes), expectedHash, StringComparison.OrdinalIgnoreCase))
                 {
                     throw new InvalidOperationException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
                 }
@@ -612,7 +624,6 @@ namespace Pomp.Features
 
             var doc = new JObject
             {
-                ["version"] = 1,
                 ["id"] = id,
                 ["title"] = fields.Title,
                 ["goal"] = fields.Goal,
@@ -621,7 +632,6 @@ namespace Pomp.Features
                 ["instructions"] = fields.Instructions,
                 ["membersOnly"] = fields.MembersOnly
             };
-            // Written only when on: files of teams without isolation or mention-only rules stay byte-identical to before.
             if (fields.Isolation) doc["isolation"] = true;
             if (fields.MentionOnlyMembers.Count > 0) doc["mentionOnlyMembers"] = new JArray(fields.MentionOnlyMembers);
 
@@ -632,7 +642,7 @@ namespace Pomp.Features
                 throw new InvalidOperationException(PompLanguage.Pick("팀 파일이 너무 커요.", "Team file is too large."));
             }
 
-            AtomicFile.WriteAllText(targetFile, json);
+            LocalStoreJson.Write(targetFile, json, MaxFileSizeTeamBytes, exists ? expectedHash!.ToLowerInvariant() : null);
 
             return ReadTeamFile(targetFile, scope);
         }
@@ -665,32 +675,6 @@ namespace Pomp.Features
         }
 
         /// <summary>
-        /// Moves the project roles an earlier POMP kept in the engine's project folder (<c>.omp/agents</c>) into <c>.pomp/agents</c>, never over a
-        /// file of the same name (that one stays where it was), and removes the old folders once they are empty.
-        /// </summary>
-        internal void MoveLegacyProjectRoles()
-        {
-            var legacy = LegacyProjectRolesDirectory; var target = ProjectRolesDirectory;
-            if (legacy == null || target == null || !Directory.Exists(legacy)) return;
-            try
-            {
-                ProjectData.CheckDirectPath(legacy); ProjectData.CheckDirectPath(target);
-                Directory.CreateDirectory(target);
-                foreach (var file in Directory.EnumerateFiles(legacy, "*.md").ToList())
-                {
-                    var moved = Path.Combine(target, Path.GetFileName(file));
-                    if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0 || File.Exists(moved)) continue;
-                    File.Move(file, moved);
-                }
-                if (!Directory.EnumerateFileSystemEntries(legacy).Any()) Directory.Delete(legacy);
-                var engineFolder = Path.GetDirectoryName(legacy)!;
-                if (!Directory.EnumerateFileSystemEntries(engineFolder).Any()) Directory.Delete(engineFolder);
-            }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-        }
-
-        /// <summary>
         /// The engine's copy of the project roles: <c>.pomp/local/engine-plugin/agents</c>, given to omp as a plugin folder (<c>--plugin-dir</c>).
         /// omp would load skills and commands too from a plugin folder, so it never gets <c>.pomp</c> itself: only the role files, direct and
         /// bounded like the roster reads them, are copied, and copies whose role is gone are removed. Returns the plugin folder, or null
@@ -699,7 +683,6 @@ namespace Pomp.Features
         internal string? SyncEngineAgents()
         {
             if (_workspaceRoot == null || ProjectRolesDirectory == null) return null;
-            MoveLegacyProjectRoles();
             var plugin = ProjectData.Folder(_workspaceRoot, "engine-plugin");
             var agents = Path.Combine(plugin, "agents");
             ProjectData.CheckDirectPath(plugin);
@@ -767,7 +750,6 @@ namespace Pomp.Features
                 {
                     throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 열려 있지 않아 프로젝트 역할을 저장할 수 없어요.", "Cannot access project roles without an active workspace."));
                 }
-                MoveLegacyProjectRoles();
                 if (forWrite && !Directory.Exists(ProjectRolesDirectory))
                 {
                     ProjectData.CheckDirectPath(ProjectRolesDirectory);
@@ -970,7 +952,7 @@ namespace Pomp.Features
                 throw new InvalidOperationException(PompLanguage.Pick("격리 설정 형식이 올바르지 않아요.", "Isolation setting is invalid."));
             }
             var isolation = teamObj["isolation"]?.Type == JTokenType.Boolean && (bool)teamObj["isolation"]!;
-            var mentionOnlyMembers = ParseMentionOnlyMembers(teamObj["mentionOnlyMembers"], members, strict: true);
+            var mentionOnlyMembers = ParseMentionOnlyMembers(teamObj["mentionOnlyMembers"], members);
 
             return new ValidatedTeam
             {
@@ -991,14 +973,12 @@ namespace Pomp.Features
             @"<(pomp_file_reference|pomp_code_reference|vs_context|pomp_knowledge|pomp_request_files)\b[^>]*>[\s\S]*?</\1>",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-        private static List<string> ParseMentionOnlyMembers(JToken? token, IReadOnlyList<string> members, bool strict)
+        private static List<string> ParseMentionOnlyMembers(JToken? token, IReadOnlyList<string> members)
         {
             if (token == null || token.Type == JTokenType.Null) return new List<string>();
             if (token is not JArray arr)
             {
-                throw strict
-                    ? (Exception)new InvalidOperationException(PompLanguage.Pick("@태그 응답 설정 형식이 올바르지 않아요.", "The mention-only members setting is invalid."))
-                    : new InvalidDataException(PompLanguage.Pick("@태그 응답 설정 형식이 올바르지 않아요.", "The mention-only members setting is invalid."));
+                throw new InvalidOperationException(PompLanguage.Pick("@태그 응답 설정 형식이 올바르지 않아요.", "The mention-only members setting is invalid."));
             }
 
             var canonical = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -1012,19 +992,16 @@ namespace Pomp.Features
             {
                 if (item.Type != JTokenType.String)
                 {
-                    if (strict) throw new InvalidOperationException(PompLanguage.Pick("@태그 응답 설정에 잘못된 구성원 항목이 있어요.", "Invalid member entry in mention-only members."));
-                    continue;
+                    throw new InvalidOperationException(PompLanguage.Pick("@태그 응답 설정에 잘못된 구성원 항목이 있어요.", "Invalid member entry in mention-only members."));
                 }
                 var name = ((string?)item)?.Trim();
                 if (string.IsNullOrEmpty(name))
                 {
-                    if (strict) throw new InvalidOperationException(PompLanguage.Pick("@태그 응답 설정에 비어 있는 구성원 이름이 있어요.", "Empty member name in mention-only members."));
-                    continue;
+                    throw new InvalidOperationException(PompLanguage.Pick("@태그 응답 설정에 비어 있는 구성원 이름이 있어요.", "Empty member name in mention-only members."));
                 }
                 if (!canonical.TryGetValue(name!, out var resolved))
                 {
-                    if (strict) throw new InvalidOperationException(PompLanguage.Pick($"@태그 응답 설정의 '{name}'은(는) 팀 구성원이 아니에요.", $"Mention-only member '{name}' is not in the team."));
-                    continue;
+                    throw new InvalidOperationException(PompLanguage.Pick($"@태그 응답 설정의 '{name}'은(는) 팀 구성원이 아니에요.", $"Mention-only member '{name}' is not in the team."));
                 }
                 selected.Add(resolved);
             }
@@ -1477,6 +1454,18 @@ namespace Pomp.Features
         /// <summary>An indented line or a list item: it belongs to the key line above it.</summary>
         private static bool IsContinuation(string line) => line.Length > 0 && (char.IsWhiteSpace(line[0]) || line[0] == '-');
 
+        private static ValidatedTeam ParseSavedTeam(byte[] bytes, string id)
+        {
+            using var text = new StringReader(ToolResourceFiles.Text(bytes));
+            var json = StoreJson.Parse(text, 8);
+            if (json["id"]?.Type != JTokenType.String || (string?)json["id"] != id
+                || json["title"]?.Type != JTokenType.String || json["members"] is not JArray members || members.Any(m => m.Type != JTokenType.String)
+                || json["goal"]?.Type is not (null or JTokenType.String) || json["instructions"]?.Type is not (null or JTokenType.String)
+                || json["mode"]?.Type is not (null or JTokenType.String) || json["isolation"]?.Type is not (null or JTokenType.Boolean))
+                throw new InvalidDataException("Invalid team file.");
+            return ValidateTeamContent(json);
+        }
+
         private AgentTeam ParseTeamFile(string filePath, string scope, string? workspaceRoot, HashSet<string> knownRoleNames)
         {
             var fileInfo = new FileInfo(filePath);
@@ -1492,89 +1481,23 @@ namespace Pomp.Features
                 };
             }
 
-            byte[] bytes = File.ReadAllBytes(filePath);
-            string hash = ComputeSha256(bytes);
-            string text = Encoding.UTF8.GetString(bytes).TrimStart('﻿');
-
-            JObject json;
-            try
-            {
-                json = JObject.Parse(text);
-            }
-            catch (Exception ex)
-            {
-                return new AgentTeam
-                {
-                    Id = Path.GetFileNameWithoutExtension(filePath),
-                    Title = Path.GetFileNameWithoutExtension(filePath),
-                    Scope = scope,
-                    File = FormatDisplayPath(filePath, workspaceRoot),
-                    Hash = hash,
-                    Error = PompLanguage.Pick("JSON 파싱 오류: " + ex.Message, "JSON parse error: " + ex.Message)
-                };
-            }
-
-            if ((int?)json["version"] != 1)
-            {
-                return new AgentTeam
-                {
-                    Id = (string?)json["id"] ?? Path.GetFileNameWithoutExtension(filePath),
-                    Title = (string?)json["title"] ?? Path.GetFileNameWithoutExtension(filePath),
-                    Scope = scope,
-                    File = FormatDisplayPath(filePath, workspaceRoot),
-                    Hash = hash,
-                    Error = PompLanguage.Pick("지원되지 않거나 잘못된 팀 버전이에요.", "Unsupported team version.")
-                };
-            }
-
-            var id = (string?)json["id"] ?? Path.GetFileNameWithoutExtension(filePath);
-            var title = (string?)json["title"] ?? id;
-            var goal = (string?)json["goal"] ?? string.Empty;
-            var instructions = (string?)json["instructions"] ?? string.Empty;
-            var mode = ((string?)json["mode"])?.ToLowerInvariant() ?? "lead";
-            if (mode != "lead" && mode != "parallel" && mode != "pipeline") mode = "lead";
-            // Never coerce a string such as "false" into permission to dispatch outside the restricted team.
-            if (json["membersOnly"]?.Type is not (null or JTokenType.Null or JTokenType.Boolean) || json["isolation"]?.Type is not (null or JTokenType.Boolean))
-                throw new InvalidDataException(PompLanguage.Pick("팀원 전용 또는 격리 설정 형식이 올바르지 않아요.", "Invalid members-only or isolation setting."));
-            var membersOnly = json["membersOnly"] == null || json["membersOnly"]!.Type == JTokenType.Null || (bool)json["membersOnly"]!;
-            var isolation = json["isolation"]?.Type == JTokenType.Boolean && (bool)json["isolation"]!;
-
-            var members = new List<string>();
-            var missing = new List<string>();
-            if (json["members"] is JArray arr)
-            {
-                foreach (var item in arr)
-                {
-                    var m = (string?)item;
-                    if (!string.IsNullOrWhiteSpace(m))
-                    {
-                        var trimmed = m!.Trim();
-                        members.Add(trimmed);
-                        if (!knownRoleNames.Contains(trimmed))
-                        {
-                            missing.Add(trimmed);
-                        }
-                    }
-                }
-            }
-
-            var mentionOnlyMembers = ParseMentionOnlyMembers(json["mentionOnlyMembers"], members, strict: false);
-
+            var bytes = ToolResourceFiles.Read(filePath, MaxFileSizeTeamBytes);
+            var fields = ParseSavedTeam(bytes, Path.GetFileNameWithoutExtension(filePath));
             return new AgentTeam
             {
-                Id = id,
-                Title = title,
-                Goal = goal,
-                Members = members,
-                MentionOnlyMembers = mentionOnlyMembers,
-                Mode = mode,
-                Instructions = instructions,
-                MembersOnly = membersOnly,
-                Isolation = isolation,
+                Id = fields.Id,
+                Title = fields.Title,
+                Goal = fields.Goal,
+                Members = fields.Members,
+                MentionOnlyMembers = fields.MentionOnlyMembers,
+                Mode = fields.Mode,
+                Instructions = fields.Instructions,
+                MembersOnly = fields.MembersOnly,
+                Isolation = fields.Isolation,
                 Scope = scope,
                 File = FormatDisplayPath(filePath, workspaceRoot),
-                Hash = hash,
-                Missing = missing
+                Hash = ComputeSha256(bytes),
+                Missing = fields.Members.Where(member => !knownRoleNames.Contains(member)).ToList()
             };
         }
 

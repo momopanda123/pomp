@@ -49,7 +49,7 @@ namespace Pomp.Features
         internal AgentHookStore(string dataDirectory, string workspaceRoot)
         {
             store = new WorkspaceJsonFile(dataDirectory, workspaceRoot, Shape);
-            workflows = WorkspaceJsonFile.At(WorkspaceJsonFile.OldPath(dataDirectory, WorkflowShape.Folder, workspaceRoot), WorkflowShape);
+            workflows = WorkspaceJsonFile.At(WorkspaceJsonFile.UserDataPath(dataDirectory, WorkflowShape.Folder, workspaceRoot), WorkflowShape);
         }
 
         internal sealed class Rule

@@ -22,6 +22,7 @@ namespace Pomp.Features
         /// <summary>The file's size (no conversation count limit); past it the closed conversations listed first are forgotten first.</summary>
         internal const int MaxBytes = 1024 * 1024;
         private static readonly object Gate = new object();
+        internal static object StoreGate => Gate;
         private readonly string dataDirectory;
         private readonly IPompLogger logger;
         public ConversationTabStore(string dataDirectory, IPompLogger logger) { this.dataDirectory = dataDirectory; this.logger = logger; }
@@ -36,24 +37,36 @@ namespace Pomp.Features
         }
         internal sealed class Snapshot
         {
+            internal string? SourceHash { get; set; }
             public string? StoredMain { get; set; }
-            public string? Main => IsLegacyId(StoredMain) ? null : StoredMain;
+            public string? Main => StoredMain;
             public bool MainOpen { get; set; } = true;
             // Only a visible tab selection moves this pointer, never a background engine starting a turn.
             public string? Selected { get; set; }
-            // Keep older, non-native rows on disk without exposing them as sessions or counting them as open tabs.
-            public List<JToken>? OtherRows { get; set; }
             public List<Entry> Conversations { get; } = new List<Entry>();
         }
 
-        public Snapshot Read(string root) { lock (Gate) return Load(FileFor(root)); }
+        public Snapshot Read(string root) { lock (Gate) return Restore(FileFor(root), forWrite: false) ?? new Snapshot(); }
+
+        private Snapshot? Restore(string file, bool forWrite)
+        {
+            try { return Load(file, forWrite); }
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
+            {
+                // Startup must reach the file-update check even if ownership could not be restored.
+                logger.Warn("Could not restore chat tabs: " + ex.Message);
+                return null;
+            }
+        }
 
         /// <summary>Adopt pre-roster conversations without renaming journals or stealing an already selected agent's tab.</summary>
         internal Snapshot PrepareWorkspace(string root, ConversationPartnerPayload? initial, Func<ConversationPartnerPayload, bool> available)
         {
             lock (Gate)
             {
-                var file = FileFor(root); var data = Load(file);
+                var file = FileFor(root);
+                var data = Restore(file, forWrite: true);
+                if (data == null) return new Snapshot();
                 var changed = false;
                 foreach (var row in data.Conversations)
                 {
@@ -134,7 +147,7 @@ namespace Pomp.Features
         /// stays listed with its partner); any other conversation becomes the Default tab's. Returns the conversation's partner.
         /// </summary>
         public ConversationPartnerPayload Observe(string root, string sessionId, ConversationPartnerPayload? assign, string? slot = null,
-            ConversationPartnerPayload? unlisted = null)
+            ConversationPartnerPayload? unlisted = null, bool replaceSlot = false)
         {
             Check(sessionId);
             lock (Gate)
@@ -144,10 +157,11 @@ namespace Pomp.Features
                 // Its owner, order and selected marker have not changed: do not rewrite the manifest.
                 var entry = data.Conversations.FirstOrDefault(e => e.SessionId == sessionId);
                 if (entry == null && assign == null) assign = unlisted;
-                if (entry?.Open == true && data.Main != sessionId && (slot == null || slot == entry.Slot)
+                var slotMatches = replaceSlot ? entry?.Slot == slot : (slot == null || slot == entry?.Slot);
+                if (entry?.Open == true && data.Main != sessionId && slotMatches
                     && (assign == null || assign.Kind == "main" || Same(assign, entry.Partner))) return Copy(entry.Partner);
                 if ((assign != null && assign.Kind != "main" && (entry == null || !Same(entry.Partner, assign)))
-                    || (slot != null && entry?.Slot != slot))
+                    || (replaceSlot ? entry?.Slot != slot : (slot != null && entry?.Slot != slot)))
                 {
                     if (entry != null) data.Conversations.Remove(entry);
                     entry = new Entry { SessionId = sessionId, Partner = Copy(assign ?? entry?.Partner ?? new ConversationPartnerPayload()), Slot = slot };
@@ -180,6 +194,23 @@ namespace Pomp.Features
                 }
                 Write(file, data);
                 return entry == null ? new ConversationPartnerPayload() : Copy(entry.Partner);
+            }
+        }
+
+        /// <summary>Records ownership for a hidden background session without opening a tab or changing the active selection.</summary>
+        public ConversationPartnerPayload ObserveBackground(string root, string sessionId, ConversationPartnerPayload? partner)
+        {
+            Check(sessionId);
+            lock (Gate)
+            {
+                var file = FileFor(root); var data = Load(file);
+                var entry = data.Conversations.FirstOrDefault(e => e.SessionId == sessionId);
+                if (entry != null) return Copy(entry.Partner);
+                if (partner == null || partner.Kind == "main") return new ConversationPartnerPayload();
+                entry = new Entry { SessionId = sessionId, Partner = Copy(partner), Open = false };
+                data.Conversations.Add(entry);
+                Write(file, data);
+                return Copy(entry.Partner);
             }
         }
 
@@ -235,10 +266,10 @@ namespace Pomp.Features
 
         private static bool Same(ConversationPartnerPayload a, ConversationPartnerPayload b) => a.Kind == b.Kind && a.Id == b.Id;
         private static ConversationPartnerPayload Copy(ConversationPartnerPayload value) => new ConversationPartnerPayload { Kind = value.Kind, Id = value.Id };
-        private static bool IsLegacyId(string? id) => id?.StartsWith("antigravity-acp:", StringComparison.Ordinal) == true;
+        private static bool ValidId(string? id) => !string.IsNullOrWhiteSpace(id) && id!.Length <= 256 && !id.Any(char.IsControl);
         private static void Check(string sessionId)
         {
-            if (string.IsNullOrWhiteSpace(sessionId) || sessionId.Length > 256 || sessionId.Any(char.IsControl) || IsLegacyId(sessionId)) throw new ArgumentException("Invalid native conversation id.");
+            if (!ValidId(sessionId)) throw new ArgumentException("Invalid native conversation id.");
         }
         private string FileFor(string root) => ProjectData.File(string.IsNullOrWhiteSpace(root) ? Path.Combine(dataDirectory, "workspace") : root, FileName);
 
@@ -251,8 +282,7 @@ namespace Pomp.Features
                 if (entry.Slot != null) row["slot"] = entry.Slot;
                 rows.Add(row);
             }
-            if (data.OtherRows != null) rows.Add(data.OtherRows);
-            var obj = new JObject { ["version"] = 1, ["main"] = data.StoredMain, ["selected"] = data.Selected, ["conversations"] = rows };
+            var obj = new JObject { ["main"] = data.StoredMain, ["selected"] = data.Selected, ["conversations"] = rows };
             if (!data.MainOpen) obj["mainOpen"] = false;
             return obj;
         }
@@ -266,69 +296,79 @@ namespace Pomp.Features
                 length = Encoding.UTF8.GetByteCount(json);
             }
             if (length > MaxBytes) throw new InvalidDataException("Chat tab store exceeds its byte budget.");
-            ProjectData.CheckDirectPath(file);
-            AtomicFile.WriteAllText(file, json);
+            LocalStoreJson.Write(file, json, MaxBytes, data.SourceHash);
         }
-        private Snapshot Load(string file)
+        private static Snapshot Load(string file, bool forWrite = true)
         {
-            var data = new Snapshot();
-            try
+            ProjectData.CheckDirectPath(file);
+            string? hash = null;
+            var root = forWrite ? LocalStoreJson.Read(file, MaxBytes, true, out hash) : StoreJson.Read(file, MaxBytes, 8);
+            if (root == null) return new Snapshot();
+            if (LegacyStoreUpdates.CountLegacyChatTabs(root) > 0)
+                throw new InvalidOperationException(PompLanguage.Pick("대화 탭 파일 형식을 먼저 업데이트해 주세요.", "Update the chat tab file format first."));
+            var data = ValidateCurrent(root);
+            data.SourceHash = hash;
+            return data;
+        }
+
+        internal static Snapshot ValidateCurrent(JObject obj)
+        {
+            if (obj["conversations"] is not JArray rows || obj["mainOpen"]?.Type is not (null or JTokenType.Boolean)
+                || obj["main"]?.Type is not (null or JTokenType.Null or JTokenType.String)
+                || obj["selected"]?.Type is not (null or JTokenType.Null or JTokenType.String))
+                throw new InvalidDataException("Invalid chat tab store.");
+            var data = new Snapshot { StoredMain = (string?)obj["main"], MainOpen = (bool?)obj["mainOpen"] ?? true };
+            var selected = (string?)obj["selected"];
+            if (data.StoredMain != null && !ValidId(data.StoredMain) || selected != null && !ValidId(selected))
+                throw new InvalidDataException("Invalid chat tab id.");
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var row in rows)
             {
-                ProjectData.CheckDirectPath(file); if (!File.Exists(file)) return data;
-                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                if (stream.Length > MaxBytes) throw new InvalidDataException("Chat tab store exceeds its byte budget.");
-                using var text = new StreamReader(stream, Encoding.UTF8, true);
-                using var reader = new JsonTextReader(text) { MaxDepth = 8, DateParseHandling = DateParseHandling.None };
-                var root = JObject.Load(reader);
-                if (reader.Read() || (int?)root["version"] != 1 || root["conversations"] is not JArray rows) throw new InvalidDataException("Invalid chat tab store.");
-                var main = root["main"];
-                if (main != null && main.Type != JTokenType.Null)
-                {
-                    var id = main.Type == JTokenType.String ? (string?)main : null;
-                    if (!IsLegacyId(id)) Check(id ?? "");
-                    data.StoredMain = id;
-                }
-                var seen = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var row in rows)
-                {
-                    var id = (string?)(row as JObject)?["sessionId"];
-                    if (IsLegacyId(id) || (row["backend"]?.Type == JTokenType.String && (string?)row["backend"] != "omp"))
-                    {
-                        (data.OtherRows ??= new List<JToken>()).Add(row);
-                        continue;
-                    }
-                    var kind = (string?)row["partner"]?["kind"]; var target = (string?)row["partner"]?["id"];
-                    var slot = (string?)row["slot"];
-                    if (id == null || row["open"]?.Type != JTokenType.Boolean
-                        || (slot != null && !Guid.TryParseExact(slot, "N", out _))
-                        || !(kind == "main" && slot != null && target == null || (kind == "agent" || kind == "team") && AgentRoster.IsValidName(target ?? "")))
-                        throw new InvalidDataException("Invalid chat tab entry.");
-                    Check(id); if (!seen.Add(id)) throw new InvalidDataException("Duplicate chat tab entry.");
-                    data.Conversations.Add(new Entry { SessionId = id, Partner = new ConversationPartnerPayload { Kind = kind!, Id = target }, Slot = slot, Open = (bool)row["open"]! });
-                }
-                if (root["mainOpen"]?.Type == JTokenType.Boolean) data.MainOpen = (bool)root["mainOpen"]!;
-                if (root["selected"]?.Type == JTokenType.String && data.Conversations.Any(e => e.Open && e.SessionId == (string?)root["selected"]))
-                    data.Selected = (string?)root["selected"];
-                if (!data.MainOpen && !data.Conversations.Any(e => e.Open)) data.MainOpen = true;
-                return data;
+                if (row is not JObject || row["sessionId"] is not JValue { Value: string id } || !ValidId(id)
+                    || row["open"]?.Type != JTokenType.Boolean || row["partner"] is not JObject partner
+                    || partner["kind"] is not JValue { Value: string kind } || partner["id"]?.Type is not (null or JTokenType.Null or JTokenType.String)
+                    || row["slot"]?.Type is not (null or JTokenType.String))
+                    throw new InvalidDataException("Invalid chat tab entry.");
+                var target = (string?)partner["id"];
+                var slot = (string?)row["slot"];
+                if (slot != null && !Guid.TryParseExact(slot, "N", out _)
+                    || !(kind == "main" && slot != null && target == null || (kind == "agent" || kind == "team") && AgentRoster.IsValidName(target ?? "")))
+                    throw new InvalidDataException("Invalid chat tab partner.");
+                if (!seen.Add(id)) throw new InvalidDataException("Duplicate chat tab entry.");
+                var open = (bool)row["open"]!;
+                if (open && id == selected) data.Selected = id;
+                data.Conversations.Add(new Entry { SessionId = id, Partner = new ConversationPartnerPayload { Kind = kind, Id = target }, Slot = slot, Open = open });
             }
-            catch (Exception ex) { logger.Warn("Chat tab store was reset: " + ex.Message); return new Snapshot(); }
+            if (!data.Conversations.Any(e => e.Open)) data.MainOpen = true;
+            else if (data.Main == null && obj["mainOpen"] == null) data.MainOpen = false;
+            return data;
         }
 
         internal sealed class AcpMeta
         {
+            internal string? SourceHash { get; set; }
             public Dictionary<string, string> Titles { get; } = new Dictionary<string, string>(StringComparer.Ordinal);
             public HashSet<string> Hidden { get; } = new HashSet<string>(StringComparer.Ordinal);
         }
 
         private string AcpMetaFile(string root) => ProjectData.File(string.IsNullOrWhiteSpace(root) ? Path.Combine(dataDirectory, "workspace") : root, "acp-sessions.json");
 
-        internal AcpMeta ReadAcpMeta(string root) { lock (Gate) return LoadAcpMeta(AcpMetaFile(root)); }
+        internal AcpMeta ReadAcpMeta(string root) { lock (Gate) return RestoreAcpMeta(AcpMetaFile(root)); }
 
         internal string? GetAcpTitle(string root, string? sessionId)
         {
             if (string.IsNullOrWhiteSpace(sessionId)) return null;
-            lock (Gate) return LoadAcpMeta(AcpMetaFile(root)).Titles.TryGetValue(sessionId!, out var title) ? title : null;
+            lock (Gate) return RestoreAcpMeta(AcpMetaFile(root)).Titles.TryGetValue(sessionId!, out var title) ? title : null;
+        }
+
+        private AcpMeta RestoreAcpMeta(string file)
+        {
+            try { return LoadAcpMeta(file, forWrite: false); }
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
+            {
+                logger.Warn("Could not restore ACP session metadata: " + ex.Message);
+                return new AcpMeta();
+            }
         }
 
         internal void SetAcpTitle(string root, string sessionId, string title)
@@ -338,7 +378,7 @@ namespace Pomp.Features
             lock (Gate)
             {
                 var file = AcpMetaFile(root);
-                var meta = LoadAcpMeta(file);
+                var meta = LoadAcpMeta(file, forWrite: true);
                 meta.Titles[sessionId] = title;
                 meta.Hidden.Remove(sessionId);
                 WriteAcpMeta(file, meta);
@@ -352,32 +392,31 @@ namespace Pomp.Features
             lock (Gate)
             {
                 var file = AcpMetaFile(root);
-                var meta = LoadAcpMeta(file);
+                var meta = LoadAcpMeta(file, forWrite: true);
                 meta.Hidden.Add(sessionId);
                 meta.Titles.Remove(sessionId);
                 WriteAcpMeta(file, meta);
             }
         }
 
-        private AcpMeta LoadAcpMeta(string file)
+        private static AcpMeta LoadAcpMeta(string file, bool forWrite = false)
         {
-            var meta = new AcpMeta();
-            try
+            ProjectData.CheckDirectPath(file);
+            string? hash = null;
+            var obj = forWrite ? LocalStoreJson.Read(file, MaxBytes, true, out hash) : StoreJson.Read(file, MaxBytes, 8);
+            var meta = new AcpMeta { SourceHash = hash };
+            if (obj == null) return meta;
+            if (obj["titles"] is not JObject titles || obj["hidden"] is not JArray hidden)
+                throw new InvalidDataException("Invalid ACP session metadata.");
+            foreach (var p in titles.Properties())
             {
-                ProjectData.CheckDirectPath(file);
-                if (!File.Exists(file)) return meta;
-                var text = File.ReadAllText(file, Encoding.UTF8);
-                var obj = JObject.Parse(text);
-                if (obj["titles"] is JObject titles)
-                    foreach (var p in titles.Properties())
-                        if (p.Value.Type == JTokenType.String && !string.IsNullOrWhiteSpace((string?)p.Value))
-                            meta.Titles[p.Name] = (string)p.Value!;
-                if (obj["hidden"] is JArray hidden)
-                    foreach (var item in hidden)
-                        if (item.Type == JTokenType.String && !string.IsNullOrWhiteSpace((string?)item))
-                            meta.Hidden.Add((string)item!);
+                if (!ValidId(p.Name) || p.Value is not JValue { Value: string title })
+                    throw new InvalidDataException("Invalid ACP session title.");
+                meta.Titles.Add(p.Name, title);
             }
-            catch (Exception ex) { logger.Warn("ACP session metadata was reset: " + ex.Message); }
+            foreach (var item in hidden)
+                if (item is not JValue { Value: string id } || !ValidId(id) || !meta.Hidden.Add(id) || meta.Titles.ContainsKey(id))
+                    throw new InvalidDataException("Invalid hidden ACP session.");
             return meta;
         }
 
@@ -387,12 +426,10 @@ namespace Pomp.Features
             foreach (var pair in meta.Titles) titles[pair.Key] = pair.Value;
             var obj = new JObject
             {
-                ["version"] = 1,
                 ["titles"] = titles,
                 ["hidden"] = new JArray(meta.Hidden.OrderBy(x => x, StringComparer.Ordinal)),
             };
-            ProjectData.CheckDirectPath(file);
-            AtomicFile.WriteAllText(file, obj.ToString(Formatting.None));
+            LocalStoreJson.Write(file, obj.ToString(Formatting.None), MaxBytes, meta.SourceHash);
         }
     }
 }

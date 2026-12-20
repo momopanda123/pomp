@@ -13,6 +13,7 @@
  * the list it had (a first one is registered without models), so a later refresh can find them. omp runs this module again for
  * every subagent: those runs reuse what the server answered last and never ask it again.
  */
+import { createHmac, timingSafeEqual } from "node:crypto";
 import * as dns from "node:dns/promises";
 import * as net from "node:net";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -33,6 +34,8 @@ export interface LocalServer {
 	key?: string;
 	/** Absent: {@link LOCAL_APIS}' first. */
 	api?: LocalApi;
+	/** Connected from another PC's shared models (pinned CA via NODE_EXTRA_CA_CERTS): managed at engine launch only. */
+	shared?: boolean;
 }
 
 export interface LocalModel {
@@ -69,7 +72,11 @@ type FetchInit = { method?: string; headers: Record<string, string>; body?: stri
 type Fetch = (url: string, init: FetchInit) => Promise<{ ok: boolean; status?: number; text(): Promise<string> }>;
 
 const SERVER_ID = /^local-[a-z0-9-]{1,40}$/;
-const REFRESH_REQUEST = /^([a-f0-9]{32})(?: (online|cached))?$/;
+const SYNC_TOKEN_HEX = /^[a-f0-9]{64}$/;
+// ProviderCredentialStore.MaxLocalLaunchChars counts UTF-16 units. Each needs at most three UTF-8 bytes.
+const MAX_SYNC_JSON_CHARS = 30_000;
+const MAX_SYNC_PAYLOAD_CHARS = 4 * MAX_SYNC_JSON_CHARS;
+const REFRESH_REQUEST = /^([a-f0-9]{32})(?: (online|cached))?(?: sync ([a-f0-9]{64}) ([A-Za-z0-9+/=]+))?$/;
 const FETCH_MS = 3000;
 const PROBE_MS = 1500;
 const CONNECT_PROBE_MS = 4000;
@@ -257,17 +264,21 @@ const bundledCatalog: CatalogLookup = (provider, id) => {
 	try { return getBundledModel(provider, id) ?? undefined; } catch { return undefined; }
 };
 
-/** The servers of `POMP_LOCAL_MODELS`; anything malformed is left out. */
-export function parseServers(raw: string | undefined): LocalServer[] {
+/** The servers of `POMP_LOCAL_MODELS` (or an authenticated sync payload); anything malformed is left out. */
+export function parseServers(raw: string | undefined, allowShared = true): LocalServer[] {
 	if (!raw) return [];
 	let rows: unknown;
 	try { rows = JSON.parse(raw); } catch { return []; }
 	if (!Array.isArray(rows)) return [];
+	return parseServerRows(rows, allowShared);
+}
+
+function parseServerRows(rows: readonly unknown[], allowShared: boolean): LocalServer[] {
 	const servers: LocalServer[] = [];
 	const ids = new Set<string>();
 	for (const row of rows) {
 		if (!row || typeof row !== "object") continue;
-		const { id, name, address, key, api } = row as Record<string, unknown>;
+		const { id, name, address, key, api, shared } = row as Record<string, unknown>;
 		if (typeof id !== "string" || !SERVER_ID.test(id) || ids.has(id) || typeof name !== "string" || typeof address !== "string") continue;
 		// A format this module does not know would go out as the wrong one: such a server is left out, like any malformed row.
 		const format = api === undefined ? LOCAL_APIS[0] : LOCAL_APIS.find(known => known === api);
@@ -276,9 +287,31 @@ export function parseServers(raw: string | undefined): LocalServer[] {
 		try { url = new URL(address); } catch { continue; }
 		if (url.protocol !== "http:" && url.protocol !== "https:") continue;
 		ids.add(id);
-		servers.push({ id, name, address: address.replace(/\/+$/, ""), ...(typeof key === "string" && key ? { key } : {}), api: format });
+		servers.push({
+			id,
+			name,
+			address: address.replace(/\/+$/, ""),
+			...(typeof key === "string" && key ? { key } : {}),
+			api: format,
+			...(allowShared && shared === true ? { shared: true } : {}),
+		});
 	}
 	return servers;
+}
+
+function verifySyncSignature(token: string, requestId: string, encoded: string, signatureHex: string): boolean {
+	if (!SYNC_TOKEN_HEX.test(token) || !SYNC_TOKEN_HEX.test(signatureHex) || encoded.length > MAX_SYNC_PAYLOAD_CHARS) return false;
+	const expected = createHmac("sha256", token).update(`${requestId}\n${encoded}`).digest();
+	const actual = Buffer.from(signatureHex, "hex");
+	return expected.length === actual.length && timingSafeEqual(expected, actual);
+}
+
+function modelMatchesServer(model: { baseUrl?: string; api?: string }, server: LocalServer): boolean {
+	const api = server.api ?? LOCAL_APIS[0];
+	if (model.api && model.api !== api) return false;
+	if (!model.baseUrl) return true;
+	const base = model.baseUrl.trim().replace(/\/+$/, "");
+	return base === server.address || (!/\/v1$/i.test(server.address) && base === `${server.address}/v1`);
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
@@ -737,7 +770,8 @@ export type ProviderRegistry = Pick<ExtensionAPI, "registerProvider" | "unregist
  */
 export function registerServer(pi: ProviderRegistry, server: LocalServer, baseUrl: string, models: LocalModel[], replace: boolean, warn: (message: string, data: object) => void): boolean {
 	try {
-		if (replace && models.length === 0) pi.unregisterProvider(server.id);
+		// Always clear prior runtime provider state on replace so stale independent routes, keys or detected endpoints cannot linger.
+		if (replace) pi.unregisterProvider(server.id);
 		pi.registerProvider(server.id, { baseUrl, api: server.api ?? LOCAL_APIS[0], apiKey: server.key ?? KEYLESS, models });
 		return true;
 	} catch (error) {
@@ -751,221 +785,363 @@ export function registerServer(pi: ProviderRegistry, server: LocalServer, baseUr
  * for every subagent, and the providers are shared with the main conversation: asking the server again there would delay every
  * subagent, and a server that happens not to answer would put its bare address over the working one.
  */
-const answers = new Map<string, { baseUrl: string; models: LocalModel[] } | null>();
+type Route = Readonly<{ address: string; api: LocalApi }>;
+type Answer = { baseUrl: string; models: LocalModel[]; route: Route };
+// Reloaded import graphs (including isolated workers) share model metadata. Only the
+// owning module reads credentials; its binder registers the current routes in another registry.
+const catalogKey = Symbol.for("pomp.localModelCatalog");
+type LiveCatalog = {
+	bind?: (pi: ProviderRegistry) => Promise<void>;
+	serverById: Map<string, Omit<LocalServer, "key">>;
+	answers: Map<string, Answer | null>;
+};
+const live: LiveCatalog = (globalThis as typeof globalThis & { [catalogKey]?: LiveCatalog })[catalogKey] ??= {
+	serverById: new Map(), answers: new Map(),
+};
+const { serverById, answers } = live;
 const serverStatuses = new Map<string, LocalServerStatus>();
-const answerKey = (server: LocalServer): string => `${server.id}\n${server.address}\n${server.key ?? ""}\n${server.api ?? LOCAL_APIS[0]}`;
+let servers: LocalServer[] = [];
+
+function publishServers(next: LocalServer[]): void {
+	servers = next;
+	serverById.clear();
+	for (const { id, name, address, api, shared } of next) {
+		serverById.set(id, { id, name, address, api, ...(shared ? { shared: true } : {}) });
+	}
+}
+
+/** Live local model server metadata (without API keys) for sibling extensions such as inline.ts and doctor.ts. */
+export function getActiveLocalServers(): LocalServer[] {
+	return Array.from(serverById.values());
+}
+
+function rememberAnswer(server: LocalServer, found: { baseUrl: string; models: LocalModel[] }): void {
+	const previous = answers.get(server.id);
+	const route = previous?.baseUrl === found.baseUrl ? previous.route : { address: server.address, api: server.api ?? LOCAL_APIS[0] };
+	answers.set(server.id, { baseUrl: found.baseUrl, models: found.models, route });
+}
+
+/** Non-local: undefined. Missing/stale local model: null. A key, URL or API change invalidates the route identity. */
+export function localModelRoute(model: { provider: string; id: string; baseUrl?: string; api?: string }): Route | null | undefined {
+	if (!SERVER_ID.test(model.provider)) return undefined;
+	const answer = answers.get(model.provider);
+	if (!answer || model.baseUrl !== answer.baseUrl || model.api !== answer.route.api ||
+		!answer.models.some(entry => entry.id === model.id)) return null;
+	return answer.route;
+}
 
 /**
- * Reads every server again and replaces each answering server's model list; one that does not answer keeps its registered list
- * while reporting `offline` (with its failure code) so the host and UI can show its live status.
+ * Reads every server again and replaces each answering server's model list; an unchanged server that does not answer keeps its
+ * registered list while reporting `offline` (with its failure code), whereas a newly added or edited server clears any prior models.
  */
-export async function refreshServers(pi: ProviderRegistry, servers: LocalServer[], warn: (message: string, data: object) => void, fetchImpl: Fetch = fetch as unknown as Fetch, catalog: CatalogLookup = bundledCatalog): Promise<{ servers: number; models: number; statuses: LocalServerStatus[] }> {
+export async function refreshServers(
+	pi: ProviderRegistry,
+	snapshot: LocalServer[],
+	warn: (message: string, data: object) => void,
+	fetchImpl: Fetch = fetch as unknown as Fetch,
+	catalog: CatalogLookup = bundledCatalog,
+): Promise<{ servers: number; models: number; statuses: LocalServerStatus[]; failed?: boolean }> {
 	let answered = 0;
 	let count = 0;
-	const statuses = await Promise.all(servers.map(async (server): Promise<LocalServerStatus> => {
-		const key = answerKey(server);
+	let failed = false;
+	const current = servers;
+	const statuses = await Promise.all(snapshot.map(async (server): Promise<LocalServerStatus> => {
 		const result = await readModelsDetailed(server, fetchImpl, catalog);
-		if (!result.ok) {
-			const status: LocalServerStatus = { id: server.id, address: server.address, status: "offline", models: 0, code: result.code };
-			serverStatuses.set(key, status);
-			return status;
+		const { id, address } = server;
+		let status: LocalServerStatus;
+		if (current !== servers) {
+			// A newer sync won while discovery was awaiting the network.
+			failed = true;
+			return { id, address, status: "offline", models: 0 };
 		}
-		const found = { baseUrl: result.baseUrl, models: result.models };
-		answers.set(key, found);
-		if (registerServer(pi, server, found.baseUrl, found.models, true, warn)) { answered++; count += found.models.length; }
-		const status: LocalServerStatus = { id: server.id, address: server.address, status: "online", models: found.models.length };
-		serverStatuses.set(key, status);
+		if (result.ok && registerServer(pi, server, result.baseUrl, result.models, true, warn)) {
+			rememberAnswer(server, result);
+			answered++;
+			count += result.models.length;
+			status = { id, address, status: "online", models: result.models.length };
+		} else if (!result.ok && (answers.has(id) || registerServer(pi, server, address, [], true, warn))) {
+			if (!answers.has(id)) answers.set(id, null);
+			status = { id, address, status: "offline", models: 0, code: result.code };
+		} else {
+			answers.delete(id);
+			failed = true;
+			status = { id, address, status: "offline", models: 0, code: "REGISTRATION_FAILED" };
+		}
+		serverStatuses.set(id, status);
 		return status;
 	}));
-	return { servers: answered, models: count, statuses };
+	return { servers: answered, models: count, statuses, ...(failed && { failed }) };
 }
 
 export default async function localModels(pi: ExtensionAPI): Promise<void> {
 	if (!isPompHost()) return;
-	const servers = parseServers(process.env.POMP_LOCAL_MODELS);
+	const rawToken = process.env.POMP_LOCAL_MODELS_TOKEN;
+	const syncToken = typeof rawToken === "string" && SYNC_TOKEN_HEX.test(rawToken) ? rawToken : undefined;
+	if (rawToken !== undefined) delete process.env.POMP_LOCAL_MODELS_TOKEN;
+
 	const warn = (message: string, data: object): void => { try { pi.logger?.warn?.(message, data); } catch { /* logging only */ } };
-	await Promise.all(servers.map(async server => {
-		const key = answerKey(server);
-		const last = answers.get(key);
-		if (last !== undefined) {
-			// A later run of this module: the provider exists already. One that never answered is left as it is.
-			if (last) registerServer(pi, server, last.baseUrl, last.models, false, warn);
-			return;
-		}
-		const result = await readModelsDetailed(server);
-		if (result.ok) {
-			const found = { baseUrl: result.baseUrl, models: result.models };
-			answers.set(key, found);
-			serverStatuses.set(key, { id: server.id, address: server.address, status: "online", models: found.models.length });
-			registerServer(pi, server, found.baseUrl, found.models, false, warn);
-		} else {
-			answers.set(key, null);
-			serverStatuses.set(key, { id: server.id, address: server.address, status: "offline", models: 0, code: result.code });
-			registerServer(pi, server, server.address, [], false, warn);
-		}
-	}));
-	if (servers.length > 0) {
-		const serverById = new Map(servers.map(server => [server.id, server]));
-		let pompMode: string | undefined;
-		let probedForNextRequest = false;
-		let watchdogToken = 0;
-		let watchdogTimer: ReturnType<typeof setInterval> | undefined;
-		let watchdogProbing = false;
-		let lastStreamActivityAt = 0;
+	if (live.bind) {
+		await live.bind(pi);
+	} else {
+		publishServers(parseServers(process.env.POMP_LOCAL_MODELS));
+		const discovered = Promise.all(servers.map(async server => {
+			const { id, address } = server;
+			const result = await readModelsDetailed(server);
+			if (!registerServer(pi, server, result.ok ? result.baseUrl : address, result.ok ? result.models : [], false, warn)) {
+				serverStatuses.set(id, { id, address, status: "offline", models: 0, code: "REGISTRATION_FAILED" });
+			} else if (result.ok) {
+				rememberAnswer(server, result);
+				serverStatuses.set(id, { id, address, status: "online", models: result.models.length });
+			} else {
+				answers.set(id, null);
+				serverStatuses.set(id, { id, address, status: "offline", models: 0, code: result.code });
+			}
+		}));
+		live.bind = async registry => {
+			await discovered;
+			for (const server of servers) {
+				const last = answers.get(server.id);
+				if (last) registerServer(registry, server, last.baseUrl, last.models, false, warn);
+			}
+		};
+		await discovered;
+	}
 
-		const publishStatuses = (ctx: { agent?: { kind?: string }; ui?: { notify?: (message: string, type?: "info" | "warning" | "error") => void } }): void => {
-			if (ctx.agent?.kind === "sub") return;
-			const statuses = servers
-				.map(server => serverStatuses.get(answerKey(server)))
-				.filter((status): status is LocalServerStatus => status !== undefined);
-			if (statuses.length === 0) return;
+	let pompMode: string | undefined;
+	let probedForNextRequest = false;
+	let watchdogToken = 0;
+	let watchdogTimer: ReturnType<typeof setInterval> | undefined;
+	let watchdogProbing = false;
+	let lastStreamActivityAt = 0;
+
+	const publishStatuses = (ctx: { agent?: { kind?: string }; ui?: { notify?: (message: string, type?: "info" | "warning" | "error") => void } }): void => {
+		if (ctx.agent?.kind === "sub") return;
+		const statuses = servers
+			.map(server => serverStatuses.get(server.id))
+			.filter((status): status is LocalServerStatus => status !== undefined);
+		if (statuses.length === 0) return;
+		try {
+			ctx.ui?.notify?.(STATUS_PREFIX + Buffer.from(JSON.stringify({ statuses })).toString("base64"), "info");
+		} catch {
+			// Best-effort host status notification only.
+		}
+	};
+
+	pi.on("session_start", (_event, ctx) => {
+		publishStatuses(ctx as { agent?: { kind?: string }; ui?: { notify?: (message: string, type?: "info" | "warning" | "error") => void } });
+	});
+
+	const stopWatchdog = (): void => {
+		watchdogToken++;
+		watchdogProbing = false;
+		if (watchdogTimer !== undefined) {
+			clearInterval(watchdogTimer);
+			watchdogTimer = undefined;
+		}
+	};
+
+	const reportUnreachable = (
+		ctx: { agent?: { kind?: string }; ui?: { notify?: (message: string, type?: "info" | "warning" | "error") => void }; abort?: () => void },
+		server: LocalServer,
+		baseUrl: string,
+		failure: Extract<TcpProbeResult, { ok: false }>,
+		recordStatus = true,
+	): void => {
+		if (recordStatus && serverById.get(server.id) === server) {
+			serverStatuses.set(server.id, { id: server.id, address: server.address, status: "offline", models: 0, code: failure.code });
+		}
+		if (ctx.agent?.kind !== "sub") {
 			try {
-				ctx.ui?.notify?.(STATUS_PREFIX + Buffer.from(JSON.stringify({ statuses })).toString("base64"), "info");
+				const payload = {
+					provider: server.id,
+					name: server.name,
+					address: baseUrl,
+					host: failure.host,
+					port: failure.port,
+					code: failure.code,
+					detail: failure.detail,
+				};
+				ctx.ui?.notify?.(UNREACHABLE_PREFIX + Buffer.from(JSON.stringify(payload)).toString("base64"), "error");
 			} catch {
-				// Best-effort host status notification only.
+				// Best-effort host notification only.
 			}
-		};
+		}
+		try { ctx.abort?.(); } catch { /* abort best-effort */ }
+	};
 
-		pi.on("session_start", (_event, ctx) => {
-			publishStatuses(ctx as { agent?: { kind?: string }; ui?: { notify?: (message: string, type?: "info" | "warning" | "error") => void } });
-		});
+	const armWatchdog = (
+		ctx: { agent?: { kind?: string }; ui?: { notify?: (message: string, type?: "info" | "warning" | "error") => void }; abort?: () => void },
+		server: LocalServer,
+		baseUrl: string,
+	): void => {
+		stopWatchdog();
+		const token = watchdogToken;
+		lastStreamActivityAt = Date.now();
+		watchdogTimer = setInterval(() => {
+			if (token !== watchdogToken || watchdogProbing) return;
+			if (Date.now() - lastStreamActivityAt < WATCHDOG_SILENCE_MS) return;
+			watchdogProbing = true;
+			void probeTcpReachable(baseUrl, CONNECT_PROBE_MS).then(result => {
+				watchdogProbing = false;
+				if (token !== watchdogToken || result.ok) return;
+				stopWatchdog();
+				reportUnreachable(ctx, server, baseUrl, result);
+			}, () => {
+				watchdogProbing = false;
+			});
+		}, WATCHDOG_INTERVAL_MS);
+		watchdogTimer.unref?.();
+	};
 
-		const stopWatchdog = (): void => {
-			watchdogToken++;
-			watchdogProbing = false;
-			if (watchdogTimer !== undefined) {
-				clearInterval(watchdogTimer);
-				watchdogTimer = undefined;
-			}
-		};
-
-		const reportUnreachable = (
-			ctx: { agent?: { kind?: string }; ui?: { notify?: (message: string, type?: "info" | "warning" | "error") => void }; abort?: () => void },
-			server: LocalServer,
-			baseUrl: string,
-			failure: Extract<TcpProbeResult, { ok: false }>,
-		): void => {
-			serverStatuses.set(answerKey(server), { id: server.id, address: server.address, status: "offline", models: 0, code: failure.code });
-			if (ctx.agent?.kind !== "sub") {
-				try {
-					const payload = {
-						provider: server.id,
-						name: server.name,
-						address: baseUrl,
-						host: failure.host,
-						port: failure.port,
-						code: failure.code,
-						detail: failure.detail,
-					};
-					ctx.ui?.notify?.(UNREACHABLE_PREFIX + Buffer.from(JSON.stringify(payload)).toString("base64"), "error");
-				} catch {
-					// Best-effort host notification only.
-				}
-			}
-			try { ctx.abort?.(); } catch { /* abort best-effort */ }
-		};
-
-		const armWatchdog = (
-			ctx: { agent?: { kind?: string }; ui?: { notify?: (message: string, type?: "info" | "warning" | "error") => void }; abort?: () => void },
-			server: LocalServer,
-			baseUrl: string,
-		): void => {
-			stopWatchdog();
-			const token = watchdogToken;
-			lastStreamActivityAt = Date.now();
-			watchdogTimer = setInterval(() => {
-				if (token !== watchdogToken || watchdogProbing) return;
-				if (Date.now() - lastStreamActivityAt < WATCHDOG_SILENCE_MS) return;
-				watchdogProbing = true;
-				void probeTcpReachable(baseUrl, CONNECT_PROBE_MS).then(result => {
-					watchdogProbing = false;
-					if (token !== watchdogToken || result.ok) return;
-					stopWatchdog();
-					reportUnreachable(ctx, server, baseUrl, result);
-				}, () => {
-					watchdogProbing = false;
-				});
-			}, WATCHDOG_INTERVAL_MS);
-			watchdogTimer.unref?.();
-		};
-
-		const resolveLocalTarget = (model: { provider?: string; baseUrl?: string } | undefined): { server: LocalServer; baseUrl: string } | null => {
-			if (!model || typeof model.provider !== "string") return null;
-			const server = serverById.get(model.provider);
-			if (!server) return null;
+	const resolveLocalTarget = (
+		model: { provider?: string; baseUrl?: string } | undefined,
+	): { server: LocalServer; baseUrl: string } | null => {
+		if (!model || typeof model.provider !== "string" || !SERVER_ID.test(model.provider)) return null;
+		const server = serverById.get(model.provider);
+		if (server) {
 			const baseUrl = typeof model.baseUrl === "string" && model.baseUrl.trim() ? model.baseUrl.trim() : server.address;
 			if (usesProxy(baseUrl)) return null;
 			return { server, baseUrl };
-		};
-
-		pi.events.on("pomp:mode", (data: unknown) => {
-			if (isRecord(data) && typeof data.mode === "string") pompMode = data.mode;
-		});
-
-		// Fail fast before omp's nested HTTP + auto-retry loops burn minutes on an unreachable local/LAN server.
-		pi.on("before_agent_start", async (_event, ctx) => {
-			probedForNextRequest = false;
-			stopWatchdog();
-			const target = resolveLocalTarget(ctx.model as { provider?: string; baseUrl?: string } | undefined);
-			if (!target) return;
-			const probe = await probeTcpReachable(target.baseUrl, CONNECT_PROBE_MS);
-			if (!probe.ok) {
-				reportUnreachable(ctx, target.server, target.baseUrl, probe);
-				return;
-			}
-			probedForNextRequest = true;
-		});
-
-		pi.on("before_provider_request", async (event, ctx) => {
-			const model = ctx.model as { provider?: string; id?: string; baseUrl?: string; compat?: Record<string, unknown> } | undefined;
-			const target = resolveLocalTarget(model);
-			if (target) {
-				if (probedForNextRequest) {
-					probedForNextRequest = false;
-				} else {
-					const probe = await probeTcpReachable(target.baseUrl, CONNECT_PROBE_MS);
-					if (!probe.ok) {
-						stopWatchdog();
-						reportUnreachable(ctx, target.server, target.baseUrl, probe);
-						return;
-					}
-				}
-				armWatchdog(ctx, target.server, target.baseUrl);
-			} else {
-				stopWatchdog();
-			}
-			if (!model || typeof model.provider !== "string" || !SERVER_ID.test(model.provider) || model.compat?.qwenTemplateReasoningEffort !== true) return;
-			// Persistent mode can override the session's base `off` level per turn; leave its outgoing effort untouched.
-			if (pompMode === "persistent" || pi.getThinkingLevel() !== "off") return;
-			if (!isRecord(event.payload)) return;
-			if (typeof event.payload.model === "string" && event.payload.model !== model.id) return;
-			return disableQwenReasoningPayload(event.payload);
-		});
-
-		pi.on("message_update" as never, (event: unknown) => {
-			if (isRecord(event) && isRecord(event.message) && event.message.role === "assistant") {
-				lastStreamActivityAt = Date.now();
-			}
-		});
-		pi.on("message_end", event => {
-			if (isRecord(event) && isRecord(event.message) && event.message.role === "assistant") {
-				stopWatchdog();
-			}
-		});
-		pi.on("tool_call", () => { stopWatchdog(); });
-		pi.on("turn_end", () => { stopWatchdog(); });
-		pi.on("agent_end", () => { probedForNextRequest = false; stopWatchdog(); });
-		for (const lifecycle of ["session_switch", "session_clear", "session_branch", "session_shutdown"] as const) {
-			pi.on(lifecycle, () => { probedForNextRequest = false; stopWatchdog(); });
 		}
+		return null;
+	};
+
+	const checkLiveServerConfig = async (
+		model: { provider?: string; id?: string; baseUrl?: string; api?: string } | undefined,
+		ctx: { agent?: { kind?: string }; ui?: { notify?: (message: string, type?: "info" | "warning" | "error") => void }; abort?: () => void },
+	): Promise<boolean> => {
+		if (!model || typeof model.provider !== "string" || !SERVER_ID.test(model.provider)) return true;
+		const server = serverById.get(model.provider);
+		if (!server) {
+			reportUnreachable(
+				ctx,
+				{ id: model.provider, name: model.provider, address: model.baseUrl ?? "" },
+				model.baseUrl ?? "",
+				{ ok: false, host: "", port: 0, code: "SERVER_REMOVED", detail: "Local model server was removed." },
+				false,
+			);
+			return false;
+		}
+		if (!modelMatchesServer(model, server)) {
+			if (!usesProxy(server.address)) {
+				const probe = await probeTcpReachable(server.address, CONNECT_PROBE_MS);
+				if (!probe.ok) {
+					reportUnreachable(ctx, server, server.address, probe);
+					return false;
+				}
+			}
+			reportUnreachable(
+				ctx,
+				server,
+				server.address,
+				{ ok: false, host: "", port: 0, code: "SERVER_CHANGED", detail: "Local model server settings changed." },
+				false,
+			);
+			return false;
+		}
+		return true;
+	};
+
+	pi.events.on("pomp:mode", (data: unknown) => {
+		if (isRecord(data) && typeof data.mode === "string") pompMode = data.mode;
+	});
+
+	// Fail fast before omp's nested HTTP + auto-retry loops burn minutes on an unreachable local/LAN server.
+	pi.on("before_agent_start", async (_event, ctx) => {
+		probedForNextRequest = false;
+		stopWatchdog();
+		const model = ctx.model as { provider?: string; id?: string; baseUrl?: string; api?: string } | undefined;
+		if (!(await checkLiveServerConfig(model, ctx))) return;
+		const target = resolveLocalTarget(model);
+		if (!target) return;
+		const probe = await probeTcpReachable(target.baseUrl, CONNECT_PROBE_MS);
+		if (!probe.ok) {
+			reportUnreachable(ctx, target.server, target.baseUrl, probe);
+			return;
+		}
+		probedForNextRequest = true;
+	});
+
+	pi.on("before_provider_request", async (event, ctx) => {
+		const model = ctx.model as { provider?: string; id?: string; baseUrl?: string; api?: string; compat?: Record<string, unknown> } | undefined;
+		if (!(await checkLiveServerConfig(model, ctx))) {
+			stopWatchdog();
+			return;
+		}
+		const target = resolveLocalTarget(model);
+		if (target) {
+			if (probedForNextRequest) {
+				probedForNextRequest = false;
+			} else {
+				const probe = await probeTcpReachable(target.baseUrl, CONNECT_PROBE_MS);
+				if (!probe.ok) {
+					stopWatchdog();
+					reportUnreachable(ctx, target.server, target.baseUrl, probe);
+					return;
+				}
+			}
+			armWatchdog(ctx, target.server, target.baseUrl);
+		} else {
+			stopWatchdog();
+		}
+		if (!model || typeof model.provider !== "string" || !SERVER_ID.test(model.provider) || model.compat?.qwenTemplateReasoningEffort !== true) return;
+		// Persistent mode can override the session's base `off` level per turn; leave its outgoing effort untouched.
+		if (pompMode === "persistent" || pi.getThinkingLevel() !== "off") return;
+		if (!isRecord(event.payload)) return;
+		if (typeof event.payload.model === "string" && event.payload.model !== model.id) return;
+		return disableQwenReasoningPayload(event.payload);
+	});
+
+	pi.on("message_update" as never, (event: unknown) => {
+		if (isRecord(event) && isRecord(event.message) && event.message.role === "assistant") {
+			lastStreamActivityAt = Date.now();
+		}
+	});
+	pi.on("message_end", event => {
+		if (isRecord(event) && isRecord(event.message) && event.message.role === "assistant") {
+			stopWatchdog();
+		}
+	});
+	pi.on("tool_call", () => { stopWatchdog(); });
+	pi.on("turn_end", () => { stopWatchdog(); });
+	pi.on("agent_end", () => { probedForNextRequest = false; stopWatchdog(); });
+	for (const lifecycle of ["session_switch", "session_clear", "session_branch", "session_shutdown"] as const) {
+		pi.on(lifecycle, () => { probedForNextRequest = false; stopWatchdog(); });
 	}
+
 	pi.registerCommand("pomp-local-models", {
 		description: "POMP: refresh model lists",
 		handler: async (args, ctx) => {
 			const request = REFRESH_REQUEST.exec(args.trim());
-			if (!request) return;
-			const [, id, mode] = request;
+			if (!request || ctx.agent?.kind === "sub") return;
+			const [, id, mode, syncSig, syncEncoded] = request;
+			const reply = (result: object): void => ctx.ui.notify(REFRESH_RESULT_PREFIX + Buffer.from(JSON.stringify({ id, ...result })).toString("base64"), "info");
 			let failed = false;
+			if (syncSig && syncEncoded) {
+				if (!syncToken || !verifySyncSignature(syncToken, id, syncEncoded, syncSig)) return;
+				let decoded: unknown;
+				try {
+					const json = Buffer.from(syncEncoded, "base64").toString("utf8");
+					if (json.length > MAX_SYNC_JSON_CHARS) return reply({ failed: true });
+					decoded = JSON.parse(json);
+				} catch {
+					return reply({ failed: true });
+				}
+				if (!Array.isArray(decoded)) return reply({ failed: true });
+				const incoming = parseServerRows(decoded, false);
+				if (incoming.length !== decoded.length) return reply({ failed: true });
+				const nextServers = [...servers.filter(server => server.shared), ...incoming];
+				const nextById = new Map(nextServers.map(server => [server.id, server]));
+				if (nextById.size !== nextServers.length) return reply({ failed: true });
+				for (const prev of servers) {
+					const next = nextById.get(prev.id);
+					if (next && prev.address === next.address && prev.api === next.api && prev.key === next.key) continue;
+					answers.delete(prev.id);
+					serverStatuses.delete(prev.id);
+					try { pi.unregisterProvider(prev.id); } catch { return reply({ failed: true }); }
+				}
+				publishServers(nextServers);
+			}
 			if (mode) {
 				// get_available_models alone only waits for startup. A logged-in provider can add models mid-session.
 				try {
@@ -976,7 +1152,15 @@ export default async function localModels(pi: ExtensionAPI): Promise<void> {
 				}
 			}
 			const result = await refreshServers(pi, servers, warn);
-			ctx.ui.notify(REFRESH_RESULT_PREFIX + Buffer.from(JSON.stringify({ id, ...result, ...(failed && { failed }) })).toString("base64"), "info");
+			// An edit can precede discovery by several refreshes. Only rebind the still-selected exact model.
+			const current = ctx.model;
+			if (current && serverById.has(current.provider) && ctx.isIdle()) {
+				const updated = ctx.modelRegistry.find(current.provider, current.id);
+				if (updated && localModelRoute(updated) && (updated.baseUrl !== current.baseUrl || updated.api !== current.api)) {
+					try { if (!await pi.setModel(updated)) failed = true; } catch { failed = true; }
+				}
+			}
+			reply({ ...result, ...(failed && { failed }) });
 		},
 	});
 }

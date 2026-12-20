@@ -15,19 +15,19 @@ namespace Pomp.Features
 {
     /// <summary>
     /// The rows of one workspace store in the workspace's own data folder: <c>&lt;root&gt;/.pomp/local/&lt;name&gt;.json</c> holding
-    /// <c>{"version":1,"&lt;rows&gt;":[...]}</c>, or for a <see cref="Shape.Shared"/> store <c>&lt;root&gt;/.pomp/&lt;name&gt;.json</c>, which
+    /// <c>{"&lt;rows&gt;":[...]}</c>, or for a <see cref="Shape.Shared"/> store <c>&lt;root&gt;/.pomp/&lt;name&gt;.json</c>, which
     /// is committed. Every row is an object with a unique 32-hex <c>id</c>, known fields only and whatever the store's own row check
     /// accepts. Reads are bounded and strict and fail closed: a broken file throws and is never reset. A mutation holds the store's
     /// process gate and a cross-process lease (<c>.lock</c> in <c>.pomp/local</c>, no sharing) across read, change, limits and atomic
-    /// write, so it never writes a file that its own read would refuse. A store an earlier POMP kept in the data directory
-    /// (<c>&lt;folder&gt;/&lt;hash of the root&gt;.json</c>), or a shared one it kept in <c>.pomp/local</c>, is moved here on first use.
+    /// write, so it never writes a file that its own read would refuse. Stores from earlier POMP locations or formats are moved here
+    /// explicitly by the startup update dialog rather than silently on first use.
     /// </summary>
     internal sealed class WorkspaceJsonFile
     {
         /// <summary>What one store keeps and how its problems read to the user.</summary>
         internal sealed class Shape
         {
-            /// <summary>Where an earlier POMP kept the store under the data directory; also the new file's name unless <see cref="FileName"/> is set.</summary>
+            /// <summary>The store identifier and default file name (<c>&lt;Folder&gt;.json</c> unless <see cref="FileName"/> is set).</summary>
             public string Folder { get; set; } = "";
             /// <summary>The file in <c>.pomp/local</c>; <c>&lt;Folder&gt;.json</c> when empty.</summary>
             public string FileName { get; set; } = "";
@@ -54,7 +54,7 @@ namespace Pomp.Features
         private readonly Action? checkWrite;
 
         internal WorkspaceJsonFile(string dataDirectory, string workspaceRoot, Shape shape)
-            : this(shape, shape.Shared ? SharedPathFor(dataDirectory, workspaceRoot, shape) : PathFor(dataDirectory, shape.Folder, workspaceRoot, shape.FileName),
+            : this(shape, shape.Shared ? Path.Combine(ProjectData.ProjectFolder(workspaceRoot), NameOf(shape)) : PathFor(dataDirectory, shape.Folder, workspaceRoot, shape.FileName),
                    shape.Shared ? Path.Combine(ProjectData.LocalFolder(workspaceRoot), NameOf(shape) + ".lock") : null) { }
 
         private WorkspaceJsonFile(Shape shape, string file, string? lockFile = null, Action? checkWrite = null)
@@ -68,37 +68,19 @@ namespace Pomp.Features
 
         private static string NameOf(Shape shape) => string.IsNullOrEmpty(shape.FileName) ? shape.Folder + ".json" : shape.FileName;
 
-        /// <summary><c>.pomp/&lt;name&gt;</c>; the file an earlier POMP kept in <c>.pomp/local</c> (or, before that, in the data directory) is moved there first.</summary>
-        private static string SharedPathFor(string dataDirectory, string workspaceRoot, Shape shape)
-        {
-            var target = Path.Combine(ProjectData.ProjectFolder(workspaceRoot), NameOf(shape));
-            var local = PathFor(dataDirectory, shape.Folder, workspaceRoot, shape.FileName);
-            try
-            {
-                ProjectData.CheckDirectPath(target);
-                if (!File.Exists(target) && File.Exists(local)) File.Move(local, target);
-            }
-            catch (IOException) { } // Another window moved it first, or it cannot move: the next use tries again.
-            catch (UnauthorizedAccessException) { }
-            return target;
-        }
-
-        /// <summary>Opens without migration or directory creation. Both sides of a move are checked under lease before either write.</summary>
+        /// <summary>Opens without directory creation. Both sides of a move are checked under lease before either write.</summary>
         internal static WorkspaceJsonFile At(string file, Shape shape, string? lockFile = null, Action? checkWrite = null) =>
             new WorkspaceJsonFile(shape, Path.GetFullPath(file), lockFile, checkWrite);
 
         /// <summary>The store file.</summary>
         internal string FilePath => file;
 
-        /// <summary>
-        /// The store file of a workspace: <c>.pomp/local/&lt;name&gt;</c> (<c>&lt;folder&gt;.json</c> unless a name is given). The file an
-        /// earlier POMP kept in the data directory is moved there first.
-        /// </summary>
+        /// <summary>The store file of a workspace: <c>.pomp/local/&lt;name&gt;</c> (<c>&lt;folder&gt;.json</c> unless a name is given).</summary>
         internal static string PathFor(string dataDirectory, string folder, string workspaceRoot, string? name = null)
-            => ProjectData.File(workspaceRoot, string.IsNullOrEmpty(name) ? folder + ".json" : name!, OldPath(dataDirectory, folder, workspaceRoot));
+            => ProjectData.File(workspaceRoot, string.IsNullOrEmpty(name) ? folder + ".json" : name!);
 
-        /// <summary>Where an earlier POMP kept a store: the full root without a trailing separator, case-folded on Windows, hashed.</summary>
-        internal static string OldPath(string dataDirectory, string folder, string workspaceRoot)
+        /// <summary>A user-owned store file kept outside the repository under <paramref name="dataDirectory"/>.</summary>
+        internal static string UserDataPath(string dataDirectory, string folder, string workspaceRoot)
         {
             var root = Path.GetFullPath(workspaceRoot).TrimEnd('\\', '/');
             return Path.Combine(dataDirectory, folder, ContentHash.Compute(Path.DirectorySeparatorChar == '\\' ? root.ToLowerInvariant() : root) + ".json");
@@ -162,7 +144,7 @@ namespace Pomp.Features
         /// <summary>The file text for <paramref name="rows"/>; throws when it is over the store's limits (nothing is written then).</summary>
         internal string Serialize(JArray rows)
         {
-            var text = new JObject { ["version"] = 1, [shape.Rows] = rows }.ToString(shape.Shared ? Formatting.Indented : Formatting.None);
+            var text = new JObject { [shape.Rows] = rows }.ToString(shape.Shared ? Formatting.Indented : Formatting.None);
             if (shape.Shared) text += "\n";
             if (rows.Count > shape.MaxRows || Encoding.UTF8.GetByteCount(text) > shape.MaxBytes) throw new InvalidOperationException(PompLanguage.Pick(shape.Full.Ko, shape.Full.En));
             return text;
@@ -178,11 +160,10 @@ namespace Pomp.Features
         internal JArray ReadLocked()
         {
             ProjectData.CheckDirectPath(file);
-            if (!File.Exists(file)) return new JArray();
             try
             {
-                if (new FileInfo(file).Length > shape.MaxBytes) throw new InvalidDataException("The file is too large.");
-                return Parse(File.ReadAllText(file, new UTF8Encoding(false, true)), shape);
+                var root = StoreJson.Read(file, shape.MaxBytes, 6);
+                return root == null ? new JArray() : Validate(root, shape);
             }
             catch (Exception ex)
             {
@@ -192,10 +173,13 @@ namespace Pomp.Features
 
         internal static JArray Parse(string text, Shape shape)
         {
-            using var reader = new JsonTextReader(new StringReader(text)) { MaxDepth = 6, DateParseHandling = DateParseHandling.None };
-            var root = JObject.Load(reader, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
-            if (reader.Read()) throw new InvalidDataException("Trailing content.");
-            if (root.Properties().Any(p => p.Name != "version" && p.Name != shape.Rows) || root["version"]?.Type != JTokenType.Integer || (int)root["version"]! != 1
+            using var input = new StringReader(text);
+            return Validate(StoreJson.Parse(input, 6), shape);
+        }
+
+        private static JArray Validate(JObject root, Shape shape)
+        {
+            if (root.Properties().Any(p => p.Name != "version" && p.Name != shape.Rows)
                 || root[shape.Rows] is not JArray rows || rows.Count > shape.MaxRows) throw new InvalidDataException("Invalid store.");
             var ids = new HashSet<string>(StringComparer.Ordinal);
             foreach (var token in rows)

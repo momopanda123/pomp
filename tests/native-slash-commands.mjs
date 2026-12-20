@@ -90,6 +90,8 @@ for (const discovery of [false,true]) test(discovery ? 'shipped rpc-ui executes 
   await local('/effort low',/Thinking set to low/);assert.equal((await rpc('get_state')).data.thinkingLevel,'low');
   await local('/fast nonsense',/Usage: \/fast/); await rpc('set_model',{provider:'local-proof',modelId:'audit'});
   await local('/fast on',/unavailable for/);assert.equal((await rpc('get_state')).data.fastModeEnabled,false);
+  await local('/plan on',/Plan mode on\./);
+  await local('/plan off',/Plan mode off\./);
   // Text/report actions use the actual dispatcher. Refusal branches are intentional for operations that
   // would open external UI, touch credentials, publish data, or create a worktree.
   await writeFile(join(cwd,'.omp','commands','reload-proof.md'),'Discovered after startup: $ARGUMENTS\n');

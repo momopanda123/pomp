@@ -10,7 +10,8 @@ using Pomp.Internal;
 
 namespace Pomp.Features
 {
-    // Sign-out: omp 18.7 added an RPC logout per account (not used yet); the host runs the CLI's `omp auth-broker logout <provider>` (hidden, one-shot).
+    // Sign-out: per-account RPC logout (`get_logout_accounts` / `logout { providerId, credentialId }`) through the auth helper when
+    // `credentialId` is supplied; otherwise falls back to the CLI's `omp auth-broker logout <provider>` (hidden, one-shot).
     internal sealed partial class ProviderSetup
     {
         /// <summary>The longest a sign-out may take; the usage limit applies instead when it is shorter.</summary>
@@ -21,17 +22,28 @@ namespace Pomp.Features
         private readonly TimeSpan _logoutTimeout;
 
         /// <summary>
-        /// <c>logout</c>: omp soft-deletes every stored sign-in of the provider (OAuth logins and keys typed into a login flow; it cannot tell
-        /// the accounts of one provider apart). API keys saved in POMP, environment variables and omp's config are not touched, so the
-        /// provider may still be authenticated afterwards. Like <c>removeKey</c> it changes what a running engine would see: it adopts the change
-        /// lazily, so a restart is recommended (or the engine, when it is not running, is started by the caller).
+        /// <c>logout</c>: with <c>credentialId</c>, removes that single stored sign-in through the auth helper's RPC <c>logout</c>.
+        /// Without <c>credentialId</c>, runs <c>omp auth-broker logout &lt;provider&gt;</c> which soft-deletes every stored sign-in of the
+        /// provider. API keys saved in POMP, environment variables and omp's config are not touched, so the provider may still be
+        /// authenticated afterwards. Like <c>removeKey</c> it changes what a running engine would see: it adopts the change lazily, so a
+        /// restart is recommended (or the engine, when it is not running, is started by the caller).
         /// </summary>
         /// <returns>Whether the engine, which is not running, should be started now.</returns>
         private async Task<bool> LogoutAsync(JObject request)
         {
+            long? credentialId = null;
+            if (request["credentialId"] != null && request["credentialId"]!.Type != JTokenType.Null)
+            {
+                credentialId = OmpUsageReader.SafePositiveId(request["credentialId"]);
+                if (!credentialId.HasValue)
+                    throw new ProviderSetupException(SetupText.Get("계정 ID 형식이 올바르지 않습니다.", "The account ID is invalid."));
+            }
+
             var rawProvider = Text(request, "provider");
             if (rawProvider == AcpCatalog.Provider)
             {
+                if (credentialId.HasValue)
+                    throw new ProviderSetupException(SetupText.Get("이 공급자는 계정별 로그아웃을 지원하지 않습니다.", "This provider does not support per-account sign-out."));
                 lock (_lock)
                 {
                     if (_disposed) throw new OperationCanceledException();
@@ -62,12 +74,7 @@ namespace Pomp.Features
                     _acpReport = null;
                     _acpChecked = false;
                     ++_acpEpoch;
-                    if (_usage?["reports"] is JArray reports)
-                    {
-                        foreach (var report in reports.OfType<JObject>().Where(item => item.GetString("provider") == AcpCatalog.Provider).ToList()) report.Remove();
-                        (_usage["unreportedProviders"] as JArray)?.Remove(AcpCatalog.Provider);
-                        (_usage["reauthProviders"] as JArray)?.Remove(AcpCatalog.Provider);
-                    }
+                    RemoveProviderUsageLocked(AcpCatalog.Provider);
                 }
                 return false;
             }
@@ -79,6 +86,11 @@ namespace Pomp.Features
                 // A sign-in writes the same profile and owns the helper: one change at a time.
                 if (_login != null || _run != null)
                     throw new ProviderSetupException(SetupText.Get("로그인이 진행 중이어서 로그아웃할 수 없습니다.", "A provider login is running, so signing out is not possible."));
+            }
+
+            if (credentialId.HasValue)
+            {
+                return await LogoutCredentialAsync(provider, credentialId.Value).ConfigureAwait(false);
             }
 
             var launch = NewAuxiliaryLaunch();
@@ -97,18 +109,93 @@ namespace Pomp.Features
             }
 
             _logger.Info("Signed out of " + provider + ".");
+            lock (_lock) RemoveProviderUsageLocked(provider);
+
+            return CredentialsChanged();
+        }
+
+        private async Task<bool> LogoutCredentialAsync(string provider, long credentialId)
+        {
+            Pomp.Protocol.ResponseFrame response;
+            try
+            {
+                var command = new JObject { ["type"] = LogoutCommand, ["providerId"] = provider, ["credentialId"] = credentialId };
+                response = await _helper.SendAsync(command, _logoutTimeout, _token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (ProviderSetupException) { throw; }
+            catch (AuthHelperStartException)
+            {
+                throw new ProviderSetupException(SetupText.Get("로그아웃하지 못했습니다.", "Sign-out could not be started."));
+            }
+            catch (TimeoutException)
+            {
+                var seconds = _logoutTimeout.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture);
+                throw new ProviderSetupException(SetupText.Get("로그아웃이 시간 초과되었습니다 (" + seconds + "초).", "Signing out timed out (" + seconds + " s)."));
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn("Signing out a credential of " + provider + " failed: " + ex.GetType().Name);
+                throw new ProviderSetupException(SetupText.Get("로그아웃하지 못했습니다.", "Sign-out failed."));
+            }
+
+            if (!response.Success)
+            {
+                _logger.Warn("Signing out a credential of " + provider + " was refused.");
+                if (response.Error != null && response.Error.IndexOf("is not stored", StringComparison.OrdinalIgnoreCase) >= 0)
+                    throw new ProviderSetupException(SetupText.Get("이미 로그아웃되었거나 찾을 수 없는 계정입니다.", "That account is already signed out or could not be found."));
+                throw new ProviderSetupException(SetupText.Get("로그아웃하지 못했습니다.", "Sign-out failed."));
+            }
+
+            var data = response.Data as JObject;
+            if (data != null && Text(data, "signOutError") != null)
+                _logger.Warn("Upstream sign-out reported an error for " + provider + "; the stored credential was removed.");
+            var remainingSource = data == null ? null : Text(data, "remainingSource");
+
+            _logger.Info("Signed out one account of " + provider + ".");
             lock (_lock)
             {
-                // The account's limits are not shown any more (the page asks for the usage again when it wants to).
-                if (_usage?["reports"] is JArray reports)
-                {
-                    foreach (var report in reports.OfType<JObject>().Where(item => item.GetString("provider") == provider).ToList()) report.Remove();
-                    (_usage["unreportedProviders"] as JArray)?.Remove(provider);
-                    (_usage["reauthProviders"] as JArray)?.Remove(provider);
-                }
+                if (string.IsNullOrEmpty(remainingSource)) RemoveProviderUsageLocked(provider);
+                else RemoveCredentialUsageLocked(provider, credentialId);
             }
 
             return CredentialsChanged();
+        }
+
+        private void RemoveProviderUsageLocked(string provider)
+        {
+            if (_usage?["reports"] is JArray reports)
+            {
+                foreach (var report in reports.OfType<JObject>().Where(item => item.GetString("provider") == provider).ToList()) report.Remove();
+                RemoveStringEntries(_usage["unreportedProviders"] as JArray, provider);
+                RemoveStringEntries(_usage["reauthProviders"] as JArray, provider);
+            }
+        }
+
+        private static void RemoveStringEntries(JArray? array, string value)
+        {
+            if (array == null) return;
+            foreach (var token in array.Where(t => t.Type == JTokenType.String && (string?)t == value).ToList())
+                token.Remove();
+        }
+
+        private void RemoveCredentialUsageLocked(string provider, long credentialId)
+        {
+            if (!(_usage?["reports"] is JArray reports)) return;
+            foreach (var report in reports.OfType<JObject>().Where(item => item.GetString("provider") == provider).ToList())
+            {
+                if (report["credentialIds"] is JArray ids)
+                {
+                    var matches = ids.Where(t => OmpUsageReader.SafePositiveId(t) == credentialId).ToList();
+                    foreach (var token in matches) token.Remove();
+                    var matchesSingle = OmpUsageReader.SafePositiveId(report["credentialId"]) == credentialId;
+                    if (ids.Count == 0 && (matches.Count > 0 || matchesSingle)) report.Remove();
+                    else if (matchesSingle && ids.Count > 0)
+                        report["credentialId"] = ids[0]!.DeepClone();
+                    continue;
+                }
+                if (OmpUsageReader.SafePositiveId(report["credentialId"]) == credentialId) report.Remove();
+            }
         }
 
         /// <summary>

@@ -49,7 +49,7 @@ export function PartnerPicker({ tabs, replies, sessionId, sessionTitles, disable
   onCreateRole: () => void;
 }) {
   const t = useT(); const [open, setOpen] = useState(false);
-  const [confirming, setConfirming] = useState<{ tab: Tab; name: string }>();
+  const [confirming, setConfirming] = useState<{ tab: Tab; name: string; bgCount: number }>();
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: string; after: boolean } | null>(null);
   const suppressClick = useRef(false);
@@ -76,6 +76,16 @@ export function PartnerPicker({ tabs, replies, sessionId, sessionTitles, disable
   for (const tab of listed) {
     const id = partnerKey(tab.partner);
     if (firstForPartner.has(id)) sharedPartner.add(id); else firstForPartner.set(id, tab);
+  }
+  const bgByPartner = new Map<string, { waiting: number; done: number; running: number }>();
+  for (const bg of tabs?.backgroundSessions ?? []) {
+    if (!named(bg.partner)) continue;
+    const key = partnerKey(bg.partner);
+    const agg = bgByPartner.get(key) ?? { waiting: 0, done: 0, running: 0 };
+    if (bg.waiting) agg.waiting++;
+    else if (bg.isRunning) agg.running++;
+    else if (bg.completedUnseen) agg.done++;
+    bgByPartner.set(key, agg);
   }
   // Tabs are named by their agent/team (never raw first-prompt sentences or session UUIDs).
   // Only an explicit user/automation/remote name is used as a qualifier when multiple tabs share a partner.
@@ -190,7 +200,11 @@ export function PartnerPicker({ tabs, replies, sessionId, sessionTitles, disable
   const close = (tab: Tab, label: string) => {
     if (locked || keys.length <= 1) return;
     const running = tab.sessionId === activeKey ? busy : tab.isRunning;
-    if (running) { setConfirming({ tab, name: label }); setOpen(false); return; }
+    const key = partnerKey(tab.partner);
+    const isPrimary = !tab.remote && firstForPartner.get(key) === tab;
+    const bgAgg = isPrimary ? bgByPartner.get(key) : undefined;
+    const bgCount = bgAgg ? bgAgg.waiting + bgAgg.running : 0;
+    if (running || bgCount > 0) { setConfirming({ tab, name: label, bgCount }); setOpen(false); return; }
     closeConfirmed(tab);
   };
   const closeConfirmed = (tab: Tab) => {
@@ -366,9 +380,15 @@ export function PartnerPicker({ tabs, replies, sessionId, sessionTitles, disable
       {listed.map((tab, index) => {
         const key = tab.sessionId;
         const label = labels[index]!; const active = key === revealKey;
-        // Work or a question in a tab that is not on screen (a message sent to it from another tab, or its own run): waiting outranks running.
-        const mark = active ? undefined : tab.waiting ? 'waiting' as const : tab.isRunning ? 'running' as const : undefined;
-        const markText = mark ? t(mark === 'waiting' ? 'partner.tabWaiting' : 'partner.tabRunning') : '';
+        const pKey = partnerKey(tab.partner);
+        const bgAgg = !tab.remote && firstForPartner.get(pKey) === tab ? bgByPartner.get(pKey) : undefined;
+        // Work or a question in a tab that is not on screen (a message sent to it from another tab, its own run, or its hidden background sessions): waiting > unseen done > running.
+        const mark = active ? undefined
+          : (tab.waiting || (bgAgg?.waiting ?? 0) > 0) ? 'waiting' as const
+          : (bgAgg?.done ?? 0) > 0 ? 'done' as const
+          : (tab.isRunning || (bgAgg?.running ?? 0) > 0) ? 'running' as const
+          : undefined;
+        const markText = mark ? t(mark === 'waiting' ? 'partner.tabWaiting' : mark === 'done' ? 'partner.tabDone' : 'partner.tabRunning') : '';
         const testKey = firstForPartner.get(partnerKey(tab.partner)) === tab ? partnerKey(tab.partner) : key;
         // A conversation mapped to a messenger (docs/remote-channels.md "탭 배지"): a compact glyph of its type, its label in the tooltip.
         const remoteText = tab.remote ? t('remote.m.badge', { label: tab.remote.label }) : '';
@@ -403,7 +423,8 @@ export function PartnerPicker({ tabs, replies, sessionId, sessionTitles, disable
         {tabs.pendingAction === 'new' ? t('partner.pendingNew') : pendingName ? t('partner.pending', { name: pendingName }) : t('partner.locked')}
       </span>}
     {confirming && <ConfirmPopover anchorRef={root} testId="partner-close-confirm" className="partner-close-confirm"
-      label={t('partner.close', { name: confirming.name })} question={t('partner.closeRunningQuestion', { name: confirming.name })}
+      label={t('partner.close', { name: confirming.name })}
+      question={confirming.bgCount > 0 ? t('partner.closeRunningBackgroundQuestion', { name: confirming.name, count: confirming.bgCount }) : t('partner.closeRunningQuestion', { name: confirming.name })}
       cancelLabel={t('session.cancel')} confirmLabel={t('partner.closeRunning')}
       cancelTestId="partner-close-cancel" confirmTestId="partner-close-accept" confirmDisabled={locked}
       onCancel={() => { setConfirming(undefined); tabButtons.current.get(confirming.tab.sessionId)?.focus(); }}

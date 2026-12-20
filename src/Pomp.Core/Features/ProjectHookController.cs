@@ -20,13 +20,13 @@ namespace Pomp.Features
         /// <summary>The run history keeps its newest rows while they fit this many bytes: no count limit (the page pages it).</summary>
         private const int MaxHistoryBytes=256*1024;
         private void TrimHistory(){long total=0;var keep=0;foreach(var row in history){total+=System.Text.Encoding.UTF8.GetByteCount(row.ToString(Newtonsoft.Json.Formatting.None))+1;if(total>MaxHistoryBytes)break;keep++;}if(keep<history.Count)history.RemoveRange(keep,history.Count-keep);}
-        private readonly List<JObject> history=new List<JObject>();private string root="",session="",message="";private bool enabled,disposed;private int running,attempts,skipped;private DateTimeOffset lastFinished;
+        private readonly List<JObject> history=new List<JObject>();private string root="",session="",message="";private bool enabled=true,disposed;private int running,attempts,skipped;private DateTimeOffset lastFinished;
         public ProjectHookController(IProjectEventSource source,IPompHostEnvironment environment,IPermissionGate permissions,TerminalJobs terminal,UiHub ui,Func<bool> agentBusy)
         {this.source=source;this.environment=environment;this.permissions=permissions;this.terminal=terminal;this.ui=ui;this.agentBusy=agentBusy;source.Occurred+=OnEvent;}
         public void SetSession(string workspace,string sessionId)
         {
             CancellationTokenSource? cancel;
-            lock(gate){if(root==workspace&&session==sessionId)return;root=workspace;session=sessionId;enabled=false;attempts=0;skipped=0;message="";history.Clear();cancel=active;}
+            lock(gate){if(root==workspace&&session==sessionId)return;root=workspace;session=sessionId;enabled=true;attempts=0;skipped=0;message="";history.Clear();cancel=active;}
             try{cancel?.Cancel();}catch(ObjectDisposedException){} Publish();
         }
         public JObject View(){lock(gate)return new JObject{["root"]=root,["sessionId"]=session,["enabled"]=enabled,["running"]=Volatile.Read(ref running)!=0,["attempts"]=attempts,["skipped"]=skipped,["message"]=message,["history"]=new JArray(history.Select(h=>h.DeepClone()))};}

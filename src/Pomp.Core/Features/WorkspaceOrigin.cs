@@ -74,11 +74,7 @@ namespace Pomp.Features
             string? quarantine = null;
             using (var lease = await AcquireAsync(marker + ".lock", token).ConfigureAwait(false))
             {
-                List<string> previous;
-                string? recorded;
-                try { recorded = ReadMarker(marker, out previous); }
-                catch (JsonException) { recorded = null; previous = new List<string>(); }
-                recorded ??= RecordedRoot(local);
+                var recorded = ReadMarker(marker, out var previous) ?? RecordedRoot(local);
                 if (recorded == null || SamePath(recorded, root))
                 {
                     if (recorded == null || !File.Exists(marker)) WriteMarker(marker, root, previous);
@@ -117,7 +113,7 @@ namespace Pomp.Features
                 ReadMarker(Path.Combine(ProjectData.LocalFolder(root), MarkerName), out var previous);
                 return previous.Any(p => SamePath(p, path));
             }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is ArgumentException || ex is NotSupportedException) { return false; }
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException || ex is JsonException || ex is ArgumentException || ex is NotSupportedException) { return false; }
         }
 
         private static async Task<FileStream> AcquireAsync(string path, CancellationToken token)
@@ -134,19 +130,24 @@ namespace Pomp.Features
         {
             previous = new List<string>();
             ProjectData.CheckDirectPath(marker);
-            if (!File.Exists(marker)) return null;
-            var data = JObject.Parse(File.ReadAllText(marker));
-            if ((int?)data["version"] != 1 || !(data["root"] is JValue rootValue) || rootValue.Type != JTokenType.String) return null;
+            var data = StoreJson.Read(marker, MaxRebaseBytes, 6);
+            if (data == null) return null;
+            if (data["root"] is not JValue { Value: string root } || !Path.IsPathRooted(root)
+                || data["previousRoots"]?.Type is not (null or JTokenType.Array))
+                throw new InvalidDataException("Invalid workspace origin.");
             if (data["previousRoots"] is JArray roots)
-                previous.AddRange(roots.Where(r => r.Type == JTokenType.String).Select(r => (string)r!).Where(r => r.Length > 0 && Path.IsPathRooted(r)));
-            var root = (string)rootValue!;
-            return Path.IsPathRooted(root) ? root : null;
+                foreach (var item in roots)
+                {
+                    if (item is not JValue { Value: string path } || !Path.IsPathRooted(path)) throw new InvalidDataException("Invalid previous workspace root.");
+                    previous.Add(path);
+                }
+            return root;
         }
 
         private static void WriteMarker(string marker, string root, IEnumerable<string> previous)
         {
             ProjectData.CheckDirectPath(marker);
-            AtomicFile.WriteAllText(marker, new JObject { ["version"] = 1, ["root"] = Normalize(root), ["previousRoots"] = new JArray(previous.Cast<object>().ToArray()) }.ToString(Formatting.Indented));
+            AtomicFile.WriteAllText(marker, new JObject { ["root"] = Normalize(root), ["previousRoots"] = new JArray(previous) }.ToString(Formatting.Indented));
         }
 
         /// <summary>A <c>.pomp/local</c> from before the marker: the root its root-stamped stores were written for.</summary>
@@ -159,11 +160,11 @@ namespace Pomp.Features
             {
                 try
                 {
-                    if (!File.Exists(file) || new FileInfo(file).Length > MaxRebaseBytes) continue;
-                    var root = JObject.Parse(File.ReadAllText(file))["root"];
+                    ProjectData.CheckDirectPath(file);
+                    var root = StoreJson.Read(file, MaxRebaseBytes, 64)?["root"];
                     if (root?.Type == JTokenType.String && Path.IsPathRooted((string)root!)) return (string)root!;
                 }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException) { }
+                catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException || ex is JsonException) { }
             }
             return null;
         }
@@ -214,16 +215,26 @@ namespace Pomp.Features
                 try
                 {
                     ProjectData.CheckDirectPath(file);
-                    if (new FileInfo(file).Length > MaxRebaseBytes) continue;
-                    var data = JToken.Parse(File.ReadAllText(file));
-                    var changed = RebaseValues(data, old, to);
-                    // Remembered conversations are identified by the hash of their path.
-                    if (string.Equals(Path.GetFileName(file), "recent-sessions.json", StringComparison.OrdinalIgnoreCase) && data["entries"] is JArray rows)
-                        foreach (var row in rows.OfType<JObject>())
-                            if (row["path"]?.Type == JTokenType.String) row["id"] = ContentHash.Compute((string)row["path"]!);
-                    if (changed) AtomicFile.WriteAllText(file, data.ToString(Formatting.None));
+                    var data = StoreJson.Read(file, MaxRebaseBytes, 64);
+                    if (data == null) continue;
+                    // A move must not repair malformed rows, in particular a path whose recorded hash doesn't match.
+                    var name = Path.GetFileName(file);
+                    var owner = data["root"]?.Type == JTokenType.String ? (string)data["root"]! : from;
+                    if (!SamePath(owner, from)) continue;
+                    switch (name)
+                    {
+                        case "recent-sessions.json": RecentSessionStore.Validate(data, owner); break;
+                        case "background-agents.json": BackgroundAgents.ValidateArchive(data, owner); break;
+                        case "code-summaries.json": CodeSummaryCache.Validate(data, owner); break;
+                        case "reviews.json": CodeReviewController.ValidateSnapshot(data, owner); break;
+                    }
+                    if (!RebaseValues(data, old, to)) continue;
+                    if (name == "recent-sessions.json" && data["entries"] is JArray rows)
+                        foreach (var row in rows) row["id"] = ContentHash.Compute((string)row["path"]!);
+                    data.Remove("version");
+                    AtomicFile.WriteAllText(file, data.ToString(Formatting.None));
                 }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is InvalidOperationException)
+                catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
                 {
                     logger.Warn("Could not move " + file + " to the new workspace root: " + ex.Message);
                 }
@@ -242,7 +253,7 @@ namespace Pomp.Features
             foreach (var file in Directory.EnumerateFiles(sessions, "*.jsonl", SearchOption.AllDirectories))
             {
                 try { RebaseSessionHeader(file, old, to); }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is InvalidOperationException)
+                catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
                 {
                     logger.Warn("Could not move the conversation " + file + " to the new workspace root: " + ex.Message);
                 }
@@ -259,7 +270,8 @@ namespace Pomp.Features
                 for (var index = 0; index < SessionHeaderLines && reader.Next(out var start, out var line, out var length); index++)
                 {
                     if (line.IndexOf("\"session\"", StringComparison.Ordinal) < 0) continue;
-                    var header = JObject.Parse(line);
+                    using var text = new StringReader(line.TrimStart('\uFEFF'));
+                    var header = StoreJson.Parse(text, 64);
                     if ((string?)header["type"] != "session") continue;
                     if (!RebaseValues(header, old, root)) return;
                     replaced = header.ToString(Formatting.None); prefix = start; headerBytes = length;
@@ -314,7 +326,7 @@ namespace Pomp.Features
                 if (value < 0 && bytes.Count == 0) return false;
                 length = bytes.Count;
                 if (length > 0 && bytes[length - 1] == '\r') length--;
-                line = System.Text.Encoding.UTF8.GetString(bytes.ToArray(), 0, length);
+                line = new System.Text.UTF8Encoding(false, true).GetString(bytes.ToArray(), 0, length);
                 return true;
             }
         }

@@ -10,6 +10,18 @@
 .work-plan > .view-section-header > .view-section-actions { flex: 1 1 100%; margin-left: 0; justify-content: flex-start; }
 .work-plan > .view-section-header > .view-section-actions > .btn { flex: 1 1 6em; min-width: 0; max-width: 100%; align-self: stretch; padding-inline: 2px; white-space: normal; }
 .agent-plan .plan-conversation-field { flex: 1 1 100%; min-width: 0; }
+.plan-conversation-picker { position: relative; }
+.plan-conversation-trigger { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; max-width: 100%;
+  height: var(--pomp-control-height); padding: 0 8px; border: 1px solid var(--pomp-input-border); border-radius: var(--pomp-radius);
+  background: var(--pomp-input-bg); color: var(--pomp-input-fg); text-align: left; font: inherit; cursor: pointer; }
+.plan-conversation-trigger:hover:not(:disabled),
+.plan-conversation-trigger[aria-expanded='true'] { border-color: var(--pomp-focus-border); }
+.plan-conversation-trigger:disabled { opacity: .55; cursor: default; }
+.plan-conversation-icon { display: inline-flex; flex: none; align-items: center; }
+.plan-conversation-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plan-conversation-caret { flex: none; color: var(--pomp-muted-fg); }
+.work-plan > .view-section-header:has(.plan-conversation-picker .picker-pop) { z-index: 30; }
+.plan-conversation-picker .picker-pop { position: absolute; top: calc(100% + 4px); right: 0; left: 0; z-index: 30; margin-top: 0; }
 .agent-plan .plan-task-handle { cursor: grab; }
 .agent-plan .plan-task-handle:disabled { cursor: default; }
 .interactive-meta { display: flex; flex-wrap: wrap; gap: 6px; }

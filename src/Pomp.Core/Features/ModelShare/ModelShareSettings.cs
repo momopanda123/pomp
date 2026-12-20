@@ -29,7 +29,7 @@ namespace Pomp.Features.ModelShare
     }
 
     /// <summary>
-    /// <c>model-share\settings.json</c>: <c>{ version:1, enabled, address, port, clients:[{ name, tokenSha256, createdUtc }] }</c>, and the
+    /// <c>model-share\settings.json</c>: <c>{ enabled, address, port, clients:[{ name, tokenSha256, createdUtc }] }</c>, and the
     /// stock omp gateway clients file derived from it. Immutable; a change is a new instance written atomically.
     /// </summary>
     internal sealed class ModelShareSettings
@@ -70,47 +70,46 @@ namespace Pomp.Features.ModelShare
 
         public static bool ValidPort(int port) => port >= 1024 && port <= 65535;
 
-        /// <summary>Reads the file; a missing file gives the defaults, a damaged one is logged and gives the defaults (clients that do not validate are dropped).</summary>
+        /// <summary>A damaged file must not enable sharing or become the starting point of an edit.</summary>
         public static ModelShareSettings Read(string path, IPompLogger logger)
         {
-            try
+            try { return Load(path); }
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
             {
-                var info = new FileInfo(path);
-                if (!info.Exists) return Default;
-                if (info.Length > MaxFileBytes) throw new InvalidDataException("too large");
-                JObject root;
-                using (var reader = new JsonTextReader(new StringReader(File.ReadAllText(path))) { DateParseHandling = DateParseHandling.None })
-                {
-                    root = JObject.Load(reader);
-                }
-
-                var enabled = root["enabled"]?.Type == JTokenType.Boolean && (bool)root["enabled"]!;
-                var address = root["address"]?.Type == JTokenType.String ? NormalizeAddress((string?)root["address"]) : null;
-                var port = root["port"]?.Type == JTokenType.Integer ? (long)root["port"]! : DefaultPort;
-                var clients = new List<ModelShareClient>();
-                var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var item in (root["clients"] as JArray ?? new JArray()).OfType<JObject>())
-                {
-                    var name = item["name"]?.Type == JTokenType.String ? (string?)item["name"] : null;
-                    var hash = item["tokenSha256"]?.Type == JTokenType.String ? (string?)item["tokenSha256"] : null;
-                    var created = item["createdUtc"]?.Type == JTokenType.String ? (string?)item["createdUtc"] : null;
-                    if (name == null || SanitizeName(name) != name || hash == null || !Sha256Hex.IsMatch(hash) || !names.Add(name)) continue;
-                    if (clients.Any(client => client.TokenSha256 == hash)) continue;
-                    clients.Add(new ModelShareClient(name, hash, created != null && created.Length <= 64 ? created : string.Empty));
-                    if (clients.Count == MaxClients) break;
-                }
-
-                return new ModelShareSettings(enabled, address, port >= 1024 && port <= 65535 ? (int)port : DefaultPort, clients);
-            }
-            catch (Exception ex)
-            {
-                logger.Warn("The model share settings could not be read (" + ex.GetType().Name + "); using defaults.");
+                logger.Warn("The model share settings could not be read (" + ex.GetType().Name + "); sharing disabled.");
                 return Default;
             }
         }
 
+        internal static ModelShareSettings Load(string path)
+        {
+            var root = StoreJson.Read(path, MaxFileBytes, 6);
+            if (root == null) return Default;
+            if (root["enabled"]?.Type != JTokenType.Boolean || root["address"]?.Type is not (null or JTokenType.Null or JTokenType.String)
+                || root["port"]?.Type != JTokenType.Integer || !ValidPort((int)root["port"]!)
+                || root["clients"] is not JArray rows || rows.Count > MaxClients)
+                throw new InvalidDataException("Invalid model share settings.");
+            var address = NormalizeAddress((string?)root["address"]);
+            if (address == null && root["address"]?.Type == JTokenType.String) throw new InvalidDataException("Invalid sharing address.");
+            var clients = new List<ModelShareClient>(rows.Count);
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var hashes = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in rows)
+            {
+                if (item is not JObject || item["name"] is not JValue { Value: string name } || SanitizeName(name) != name || !names.Add(name)
+                    || item["tokenSha256"] is not JValue { Value: string hash } || !Sha256Hex.IsMatch(hash) || !hashes.Add(hash)
+                    || item["createdUtc"] is not JValue { Value: string created } || created.Length > 64)
+                    throw new InvalidDataException("Invalid model share client.");
+                clients.Add(new ModelShareClient(name, hash, created));
+            }
+            return new ModelShareSettings((bool)root["enabled"]!, address, (int)root["port"]!, clients);
+        }
+
         public void Write(string path)
         {
+            // The sharing process may have cached settings before the file became unreadable.
+            Load(path);
+            if (Clients.Count > MaxClients) throw new InvalidDataException("Too many model share clients.");
             var clients = new JArray();
             foreach (var client in Clients)
             {
@@ -119,7 +118,6 @@ namespace Pomp.Features.ModelShare
 
             var root = new JObject
             {
-                ["version"] = 1,
                 ["enabled"] = Enabled,
                 ["address"] = Address,
                 ["port"] = Port,

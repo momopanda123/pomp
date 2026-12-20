@@ -34,22 +34,39 @@ try {
     const emit = (type, payload) => bridge.dispatchEvent(new MessageEvent('message', { data: { type, payload } }));
     const ultra = 'google-ai-ultra', codex = 'openai-codex';
     const expires = new Date(Date.now() + 3600_000).toISOString();
+    const separate = location.search === '?partners';
     const limits = percent => [
-      { provider: codex, limits: [{ label: 'Weekly', usedFraction: 0.24, status: 'ok' }] },
+      { provider: codex, limits: [{ label: 'Weekly', usedFraction: separate ? percent / 100 : 0.24, status: 'ok' }] },
       { provider: ultra, limits: [{ label: 'Hydrogen', modelId: 'gemini-4-hydrogen', window: 'Allowance', resetsAt: expires, usedFraction: percent / 100, status: 'ok' }, { label: 'Neon', modelId: 'gemini-4-neon', window: 'Allowance', resetsAt: expires, usedFraction: 0.19, status: 'ok' }] },
     ];
     const fetchedAt = new Date().toISOString();
-    let model = { provider: codex, id: 'codex-fixture' }, session = 'Source', usage = { fetchedAt, revision: 1, reports: limits(37) }, loading = false;
+    const snapshots = new Map();
+    let model = { provider: codex, id: 'codex-fixture' }, session = 'Source', usage = separate ? undefined : { fetchedAt, revision: 1, reports: limits(37) }, loading = false;
     let login = { state: 'idle' };
     const setup = requestId => emit('setup/state', { ...(requestId ? { requestId } : {}), login, keys: [], apiKeyProviders: [], providers: [ultra, codex].map(id => ({ id, name: id, kind: 'signIn', authenticated: true, available: true })), currentModel: model, usageLoading: loading, usage });
     const info = () => emit('session/info', { sessionId: session, sessionName: session, workingDirectory: root, model, isStreaming: false, hasPendingAsyncWork: false });
     const partner = { kind: 'agent', id: 'pomp' };
-    const tabs = () => emit('conversation/tabsState', { root, sessionId: session, partner, plans: [],
-      tabs: [{ sessionId: 'Source', partner }, ...(session === 'Source' ? [] : [{ sessionId: session, partner, title: session }])] });
+    const agents = [{ sessionId: 'Source', partner }, { sessionId: 'Dev', partner: { kind: 'agent', id: 'developer' } },
+      { sessionId: 'Review', partner: { kind: 'agent', id: 'reviewer' } }];
+    const tabs = () => emit('conversation/tabsState', { root, sessionId: session, partner: agents.find(row => row.sessionId === session)?.partner ?? partner, plans: [],
+      tabs: separate ? agents : [{ sessionId: 'Source', partner }, ...(session === 'Source' ? [] : [{ sessionId: session, partner, title: session }])] });
     bridge.postMessage = frame => {
       sent.push(frame);
       if (frame.type === 'ui/ready') setTimeout(() => { window.fixture.locale('en-US', location.search === '?remaining' ? true : undefined); emit('bridge/state', { state: 'running' }); tabs(); info(); setup(); }, 0);
-      if (frame.type === 'setup/command' && frame.payload.action === 'listUsage') { loading = true; setTimeout(() => setup(frame.payload.requestId), 0); }
+      if (frame.type === 'setup/command' && frame.payload.action === 'listUsage') {
+        loading = true;
+        const owner = session;
+        // A detached tab's acknowledgement may never reach the page.
+        if (!separate || owner !== 'Source') setTimeout(() => { if (session === owner) setup(frame.payload.requestId); }, 0);
+      }
+      if (frame.type === 'conversation/tab' && frame.payload.action === 'activate') setTimeout(() => {
+        snapshots.set(session, { usage, loading });
+        session = frame.payload.sessionId;
+        ({ usage, loading = false } = snapshots.get(session) ?? {});
+        emit('session/newResult', { requestId: frame.payload.requestId, status: 'completed' });
+        tabs(); info();
+        if (session !== 'Review') setup();
+      }, 0);
       if (frame.type === 'session/new') setTimeout(() => { session = 'Other'; emit('session/newResult', { requestId: frame.payload.requestId, status: 'completed' }); tabs(); info(); setup(); }, 0);
     };
     (window.chrome ??= {}).webview = bridge;
@@ -61,7 +78,8 @@ try {
       modelCalls: () => sent.filter(m => m.type === 'chat/send' || m.type === 'chat/steer').length,
       setModel(provider, id) { model = provider ? { provider, id } : undefined; info(); setup(); },
       report(provider, id, report) { model = provider ? { provider, id } : undefined; loading = false; usage = report; info(); setup(); },
-      complete(percent, failure) { loading = false; usage = { fetchedAt, revision: usage.revision + 1, reports: percent == null ? [] : limits(percent), ...(failure ? { error: failure } : {}) }; setup(); },
+      publishSetup: () => setup(),
+      complete(percent, failure) { loading = false; usage = { fetchedAt, revision: (usage?.revision ?? 0) + 1, reports: percent == null ? [] : limits(percent), ...(failure ? { error: failure } : {}) }; setup(); },
     };
   });
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/`);
@@ -136,6 +154,36 @@ try {
   await page.keyboard.press('Escape');
   await command('/accounts'); await page.waitForSelector('#page-accounts:not([hidden])');
   await show('#page-accounts .acct-list', '76% left');
+  // Actual partner buttons, same provider/model, all within one automatic refresh interval.
+  await page.goto(new URL('?partners', page.url()).href);
+  const activate = async session => {
+    const tab = `.partner-tab[data-session-id="${session}"]`;
+    await page.click(`${tab} [role="tab"]`);
+    await page.waitForSelector(`${tab}.active`);
+    await page.waitForSelector(`${input}:enabled`);
+  };
+  await show(id('quota-meter'), 'Checking usage');
+  assert.equal(await requests(), 1);
+  await activate('Dev');
+  await page.waitForFunction(() => window.fixture.requests() === 2);
+  await show(id('quota-meter'), 'Checking usage');
+  await complete(52);
+  await show(id('quota-open'), '52%');
+  if (process.env.SHOT_DIR) await page.screenshot({ path: path.join(process.env.SHOT_DIR, 'agent-quota.png') });
+  await activate('Review');
+  // The setup snapshot can arrive after session/info, replacing a fresh report by an empty cache.
+  await page.evaluate(() => window.fixture.publishSetup());
+  await show(id('quota-meter'), 'Checking usage');
+  assert.equal(await requests(), 3);
+  await complete(48);
+  await show(id('quota-open'), '48%');
+  await activate('Dev');
+  await show(id('quota-open'), '52%');
+  await activate('Source');
+  await show(id('quota-meter'), 'Checking usage');
+  assert.equal(await requests(), 3, 'Revisiting a fresh or already loading tab must not duplicate lookups');
+  await complete(50);
+  await show(id('quota-open'), '50%');
   assert.deepEqual(errors, []);
   console.log('PASS: Ultra carousel, unmatched and exact model; /usage fresh chat report, pending coalescence, reset, empty/error, session switch, no model call; /accounts and /login navigation.');
 } finally {

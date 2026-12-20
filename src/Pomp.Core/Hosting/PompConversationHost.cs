@@ -77,6 +77,7 @@ namespace Pomp.Hosting
             _tabCommands = new SerialQueue(_logger);
             _credentialEpoch.Advanced += OnCredentialsAdvanced;
             _credentialEpoch.ModelListsChanged += OnModelListsChanged;
+            _credentialEpoch.LocalServersChanged += OnLocalServersChanged;
             _lastDefaultAgent = NormalizeDefaultAgent((_settings as IDefaultAgentSettings)?.DefaultAgent);
             _settings.Changed += OnSettingsChanged;
             _active = CreateChild();
@@ -175,6 +176,7 @@ namespace Pomp.Hosting
 
         private void OnConversationStateChanged(object? sender, EventArgs e)
         {
+            if (sender is PompSession changed) SyncBackgroundSessionState(changed);
             PublishTabs();
             if (!(sender is PompSession session)) return;
             bool identityChanged = false;
@@ -220,6 +222,15 @@ namespace Pomp.Hosting
             lock (_gate) { if (_disposed) return; sessions = _channels.Keys.ToArray(); }
             ForgetRemoteModels();
             Task.Run(() => { foreach (var session in sessions) session.ForgetModelList(sender); }).Forget(_logger, "refresh the other tabs' model lists");
+        }
+
+        /// <summary>Non-shared local model servers changed in one tab: sync every other running engine without restarting it.</summary>
+        private void OnLocalServersChanged(object? sender, EventArgs e)
+        {
+            PompSession[] sessions;
+            lock (_gate) { if (_disposed) return; sessions = _channels.Keys.ToArray(); }
+            ForgetRemoteModels();
+            Task.Run(() => { foreach (var session in sessions) session.SyncLocalServersFromOtherTab(sender); }).Forget(_logger, "sync local model servers to the other tabs");
         }
 
         public void AttachUi(IUiChannel channel)
@@ -309,6 +320,7 @@ namespace Pomp.Hosting
             {
                 _tabCommands.Enqueue(async () =>
                 {
+                    var deletedId = (string?)message.Payload?["sessionId"];
                     // Keep tab open/close/history switches serialized until recycling has finished.
                     await owner.RunHistoryCommandAsync(message.Payload ?? new JObject(), (id, path) =>
                     {
@@ -317,6 +329,12 @@ namespace Pomp.Hosting
                         return sessions.Any(session => session.JournalOwner.Id == id ||
                             string.Equals(session.ConversationFile, path, StringComparison.OrdinalIgnoreCase));
                     }).ConfigureAwait(false);
+                    if (!string.IsNullOrEmpty(deletedId))
+                    {
+                        var removed = false;
+                        lock (_gate) removed = _unseenCompleted.Remove(deletedId!);
+                        if (removed) PublishTabs();
+                    }
                 });
                 return;
             }
@@ -324,6 +342,8 @@ namespace Pomp.Hosting
             {
                 _tabCommands.Enqueue(async () =>
                 {
+                    var renamedSessionId = (string?)message.Payload?["sessionId"];
+                    var renamedTitle = ((string?)message.Payload?["name"])?.Trim();
                     // Serialize list-row renames with tab lifecycle so a target cannot open or close mid-rename.
                     await owner.RunHistoryCommandAsync(message.Payload ?? new JObject(), renameElsewhere: async (id, path, newName, token) =>
                     {
@@ -335,6 +355,19 @@ namespace Pomp.Hosting
                         await sibling.RenameLiveConversationAsync(id, newName, token).ConfigureAwait(false);
                         return true;
                     }).ConfigureAwait(false);
+                    if (!string.IsNullOrEmpty(renamedSessionId) && !string.IsNullOrEmpty(renamedTitle))
+                    {
+                        var updated = false;
+                        lock (_gate)
+                        {
+                            if (_unseenCompleted.TryGetValue(renamedSessionId!, out var unseen))
+                            {
+                                unseen.Title = renamedTitle;
+                                updated = true;
+                            }
+                        }
+                        if (updated) PublishTabs();
+                    }
                 });
                 return;
             }
@@ -414,6 +447,7 @@ namespace Pomp.Hosting
                             }
                             _root = root; _active = replacement;
                             _activeConversationId = replacement.ConversationId;
+                            ClearAllBackgroundTrackingLocked();
                         }
                     }
                     catch { if (created != null) RemoveChild(created); throw; }
@@ -461,9 +495,13 @@ namespace Pomp.Hosting
                 if (!SameRoot(root, await WorkspaceRootAsync(_workspaceEpoch.Token).ConfigureAwait(false)))
                     throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "Workspace changed."));
                 var replaceIdle = !source.IsConversationChangeBusy;
+                if (!replaceIdle) EnsureBackgroundCapacity(root);
                 await ActivateAsync(root, null, partner, requestId,
-                    slot: replaceIdle ? source.ConversationSlot : Guid.NewGuid().ToString("N"),
+                    slot: source.ConversationSlot,
+                    replaceSlot: true,
                     closeSessionId: replaceIdle ? source.ConversationId : null,
+                    demoteToBackground: replaceIdle ? null : source,
+                    demotePartner: replaceIdle ? null : partner,
                     acp: acp, modelId: acp ? model : null).ConfigureAwait(false);
             }
             catch (Exception ex) { Reply(UiMessageTypes.SessionNewResult, requestId, ex.Message); }
@@ -484,63 +522,185 @@ namespace Pomp.Hosting
                 if (current.IsAcp)
                 {
                     var selected = current.ResolveAcpHistory(args);
+                    if (selected == sourceId)
+                    {
+                        Reply(UiMessageTypes.SessionNewResult, requestId, null);
+                        await ActiveSession.PublishAcpHistoryAsync(new JObject { ["requestId"] = requestId }).ConfigureAwait(false);
+                        return;
+                    }
+                    var acpLive = Find(root, selected);
                     var entry = _tabs.Read(root).Conversations.FirstOrDefault(e => e.SessionId == selected);
-                    var historyPartner = entry?.Partner ?? RequireDefaultPartner(root);
+                    var historyPartner = entry?.Partner ?? (acpLive != null ? BackgroundPartner(acpLive) : null) ?? RequireDefaultPartner(root);
                     var currentPartner = _tabs.Get(root, sourceId);
-                    var replaceIdle = !current.IsConversationChangeBusy && entry?.Open != true &&
-                        currentPartner.Kind == historyPartner.Kind && currentPartner.Id == historyPartner.Id;
-                    await ActivateAsync(root, selected, historyPartner, requestId,
-                        slot: entry?.Open == true ? entry.Slot : replaceIdle ? current.ConversationSlot : entry?.Slot ?? Guid.NewGuid().ToString("N"),
-                        openTab: entry?.Open == true,
-                        closeSessionId: replaceIdle && selected != sourceId ? sourceId : null).ConfigureAwait(false);
+                    if (currentPartner.Kind == "main") currentPartner = RequireDefaultPartner(root);
+                    var samePartner = SamePartner(currentPartner, historyPartner);
+                    if (acpLive != null && acpLive.IsHiddenBackground)
+                    {
+                        await ActivateHiddenBackgroundAsync(root, acpLive, historyPartner, current, currentPartner, requestId).ConfigureAwait(false);
+                    }
+                    else if (entry?.Open == true)
+                    {
+                        await ActivateAsync(root, selected, historyPartner, requestId, existing: acpLive, slot: entry.Slot, openTab: true).ConfigureAwait(false);
+                    }
+                    else if (samePartner)
+                    {
+                        var replaceIdle = !current.IsConversationChangeBusy;
+                        if (!replaceIdle) EnsureBackgroundCapacity(root);
+                        await ActivateAsync(root, selected, historyPartner, requestId,
+                            existing: acpLive,
+                            slot: current.ConversationSlot,
+                            replaceSlot: true,
+                            closeSessionId: replaceIdle ? sourceId : null,
+                            demoteToBackground: replaceIdle ? null : current,
+                            demotePartner: replaceIdle ? null : currentPartner).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await ActivateAsync(root, selected, historyPartner, requestId, existing: acpLive, slot: null, replaceSlot: true).ConfigureAwait(false);
+                    }
                     await ActiveSession.PublishAcpHistoryAsync(new JObject { ["requestId"] = requestId }).ConfigureAwait(false);
                     return;
                 }
-                var store = new RecentSessionStore(_environment.DataDirectory, root);
-                var (id, path) = store.ResolveForOpen(args.GetString("root") ?? "", args.GetString("id") ?? "", current.ConversationFile);
+
+                var rawId = args.GetString("id") ?? "";
+                var directLive = string.IsNullOrEmpty(rawId) ? null : Find(root, rawId);
+                string id;
+                string? path;
+                if (directLive != null && directLive.IsHiddenBackground)
+                {
+                    id = rawId;
+                    path = directLive.ConversationFile;
+                }
+                else
+                {
+                    var store = new RecentSessionStore(_environment.DataDirectory, root);
+                    (id, path) = store.ResolveForOpen(args.GetString("root") ?? "", rawId, current.ConversationFile);
+                }
+
                 var saved = _tabs.Read(root);
                 var row = saved.Conversations.FirstOrDefault(e => e.SessionId == id);
-                var partner = row?.Partner ?? RequireDefaultPartner(root);
-                var live = Find(root, id);
-                if (live == null)
+                var live = directLive ?? Find(root, id);
+                if (live == null && !string.IsNullOrEmpty(path))
                 {
                     lock (_gate) live = _channels.Keys.FirstOrDefault(s => SameRoot(s.ConversationRoot, root) &&
                         string.Equals(s.ConversationFile, path, StringComparison.OrdinalIgnoreCase));
                 }
-                if (live != null && (live.JournalOwner.Id != id || (live.ConversationId == id && live.ConversationFile is string liveFile && !string.Equals(liveFile, path, StringComparison.OrdinalIgnoreCase))))
+                if (live != null && path != null && (live.JournalOwner.Id != id || (live.ConversationId == id && live.ConversationFile is string liveFile && !string.Equals(liveFile, path, StringComparison.OrdinalIgnoreCase))))
                     throw new InvalidOperationException(PompLanguage.Pick("선택한 대화와 파일의 세션 ID가 달라요.", "The selected conversation and the file have different session IDs."));
 
-                // Never switch a live writer to its own file. Reattaching also restores its
-                // transcript and pending dialogs without aborting or re-authorizing anything.
-                var slot = row?.Slot;
+                var partner = row?.Partner ?? (live != null ? BackgroundPartner(live) : null) ?? RequireDefaultPartner(root);
+                var currentPartnerRow = saved.Conversations.FirstOrDefault(e => e.SessionId == sourceId)?.Partner ?? current.ConversationPartner;
+                if (currentPartnerRow.Kind == "main") currentPartnerRow = RequireDefaultPartner(root);
+
+                if (live != null && ReferenceEquals(live, current))
+                {
+                    lock (_gate) ClearUnseenCompletedLocked(id);
+                    Reply(UiMessageTypes.SessionNewResult, requestId, null);
+                    PublishTabs();
+                    await ActiveSession.PublishManagedHistoryAsync(root, requestId, null).ConfigureAwait(false);
+                    return;
+                }
+
+                // Promoting a live hidden background session back into its agent tab never spawns a duplicate tab.
+                if (live != null && live.IsHiddenBackground)
+                {
+                    await ActivateHiddenBackgroundAsync(root, live, partner, current, currentPartnerRow, requestId).ConfigureAwait(false);
+                    await ActiveSession.PublishManagedHistoryAsync(root, requestId, null).ConfigureAwait(false);
+                    return;
+                }
+
+                // Already an open visible tab (another agent/team tab or a dedicated remote/automation tab): jump to it directly.
+                if (live != null && row?.Open == true)
+                {
+                    await ActivateAsync(root, id, partner, requestId, existing: live, openTab: true, requireOpenRow: true).ConfigureAwait(false);
+                    await ActiveSession.PublishManagedHistoryAsync(root, requestId, null).ConfigureAwait(false);
+                    return;
+                }
+
+                var samePartnerSwitch = SamePartner(currentPartnerRow, partner);
                 if (live == null && row?.Open != true)
                 {
-                    var ownerId = slot != null ? saved.Conversations.FirstOrDefault(e => e.Open && e.Slot == slot)?.SessionId
+                    var ownerId = samePartnerSwitch ? sourceId
+                        : row?.Slot != null ? saved.Conversations.FirstOrDefault(e => e.Open && e.Slot == row.Slot)?.SessionId
                         : _tabs.OpenSession(root, partner);
-                    // Reuse an idle additional tab of this family when browsing the archive.
-                    // Reading the next journal does not require another engine per entry.
-                    var currentPartner = saved.Conversations.FirstOrDefault(e => e.SessionId == sourceId)?.Partner;
-                    var compatibleSlot = current.ConversationSlot != null && slot == null &&
-                        currentPartner != null && currentPartner.Kind == partner.Kind && currentPartner.Id == partner.Id;
-                    var owner = compatibleSlot ? current : ownerId == null ? null : Find(root, ownerId);
+                    var owner = ownerId == null ? null : (ownerId == sourceId ? current : Find(root, ownerId));
                     if (owner != null)
                     {
                         if (await owner.TryChangeIdleConversationAsync(requestId, args, id).ConfigureAwait(false))
                         {
-                            if (ReferenceEquals(owner, current)) return; // Its page already got the result.
-                            if (owner.ConversationId != id || !string.Equals(owner.ConversationFile, path, StringComparison.OrdinalIgnoreCase))
+                            lock (_gate) ClearUnseenCompletedLocked(id);
+                            if (ReferenceEquals(owner, current))
+                            {
+                                PublishTabs();
+                                await ActiveSession.PublishManagedHistoryAsync(root, requestId, null).ConfigureAwait(false);
+                                return;
+                            }
+                            if (owner.ConversationId != id || (path != null && !string.Equals(owner.ConversationFile, path, StringComparison.OrdinalIgnoreCase)))
                                 throw new InvalidOperationException(PompLanguage.Pick("요청한 대화를 복원하지 못했어요.", "The requested conversation was not restored."));
-                            live = owner;
-                            slot = owner.ConversationSlot;
+                            await ActivateAsync(root, id, partner, requestId, existing: owner, slot: owner.ConversationSlot, openTab: true).ConfigureAwait(false);
+                            await ActiveSession.PublishManagedHistoryAsync(root, requestId, null).ConfigureAwait(false);
+                            return;
                         }
-                        else slot = Guid.NewGuid().ToString("N");
+                        // Owner is busy: keep it running in hidden background and switch the agent's visible tab to the chosen conversation.
+                        EnsureBackgroundCapacity(root);
+                        await ActivateAsync(root, id, partner, requestId,
+                            slot: owner.ConversationSlot,
+                            file: path,
+                            replaceSlot: true,
+                            demoteToBackground: owner,
+                            demotePartner: partner).ConfigureAwait(false);
+                        await ActiveSession.PublishManagedHistoryAsync(root, requestId, null).ConfigureAwait(false);
+                        return;
                     }
                 }
-                await ActivateAsync(root, id, partner, requestId, existing: live, slot: slot, file: path).ConfigureAwait(false);
+                await ActivateAsync(root, id, partner, requestId, existing: live, slot: row?.Open == true ? row.Slot : null, file: path, replaceSlot: row?.Open != true).ConfigureAwait(false);
             }
             catch (Exception ex) { error = ex.Message; Reply(UiMessageTypes.SessionNewResult, requestId, error); }
             if (current.IsAcp) await current.PublishAcpHistoryAsync(new JObject { ["requestId"] = requestId }, error).ConfigureAwait(false);
             else await ActiveSession.PublishManagedHistoryAsync(root, requestId, error).ConfigureAwait(false);
+        }
+
+        private async Task ActivateHiddenBackgroundAsync(string root, PompSession live, ConversationPartnerPayload livePartner,
+            PompSession current, ConversationPartnerPayload currentPartner, string? requestId)
+        {
+            var id = live.ConversationId ?? live.JournalOwner.Id;
+            if (SamePartner(currentPartner, livePartner))
+            {
+                var replaceIdle = !current.IsConversationChangeBusy;
+                await ActivateAsync(root, id, livePartner, requestId,
+                    existing: live,
+                    slot: current.ConversationSlot,
+                    replaceSlot: true,
+                    closeSessionId: replaceIdle ? current.ConversationId : null,
+                    demoteToBackground: replaceIdle ? null : current,
+                    demotePartner: replaceIdle ? null : currentPartner).ConfigureAwait(false);
+                return;
+            }
+            var partnerOpenId = _tabs.OpenSession(root, livePartner);
+            var partnerOpen = partnerOpenId == null ? null : Find(root, partnerOpenId);
+            if (partnerOpen != null && !ReferenceEquals(partnerOpen, live))
+            {
+                if (partnerOpen.IsConversationChangeBusy)
+                {
+                    await ActivateAsync(root, id, livePartner, requestId,
+                        existing: live,
+                        slot: null,
+                        replaceSlot: true,
+                        demoteToBackground: partnerOpen,
+                        demotePartner: livePartner).ConfigureAwait(false);
+                }
+                else
+                {
+                    await ActivateAsync(root, id, livePartner, requestId,
+                        existing: live,
+                        slot: null,
+                        replaceSlot: true,
+                        closeSessionId: partnerOpen.ConversationId,
+                        disposeReplaced: partnerOpen).ConfigureAwait(false);
+                }
+                return;
+            }
+            await ActivateAsync(root, id, livePartner, requestId, existing: live, slot: null, replaceSlot: true).ConfigureAwait(false);
         }
 
         private async Task<string> WorkspaceRootAsync(CancellationToken token)
@@ -631,6 +791,7 @@ namespace Pomp.Hosting
 
         private void OnSettingsChanged(object? sender, EventArgs e)
         {
+            ScheduleBackgroundSweep();
             var next = NormalizeDefaultAgent((_settings as IDefaultAgentSettings)?.DefaultAgent);
             string root;
             lock (_gate)
@@ -704,8 +865,10 @@ namespace Pomp.Hosting
 
         public async Task RestartAsync(CancellationToken token)
         {
+            DisposeIdleBackgroundSessions();
             PompSession[] sessions;
             lock (_gate) { if (_disposed) throw new ObjectDisposedException(nameof(PompConversationHost)); sessions = _channels.Keys.ToArray(); }
+            _options.KnowledgeUpdates.ClearDeferred();
             // Settings affect all engines, not just the selected conversation. Every restart restores its own session.
             foreach (var session in sessions) await session.RestartAsync(token).ConfigureAwait(false);
             PublishTabs();
@@ -739,13 +902,58 @@ namespace Pomp.Hosting
                     var live = id == null ? null : Find(root, id);
                     if (live != null && live.ConversationId == id && !ReferenceEquals(live, current))
                     {
+                        if (live.IsHiddenBackground)
+                        {
+                            var livePartner = BackgroundPartner(live);
+                            var currentPartner = _tabs.Get(root, current.ConversationId);
+                            if (currentPartner.Kind == "main") currentPartner = RequireDefaultPartner(root);
+                            await ActivateHiddenBackgroundAsync(root, live, livePartner, current, currentPartner, requestId).ConfigureAwait(false);
+                            return;
+                        }
                         await ActivateAsync(root, id, null, requestId, existing: live, openTab: true, requireOpenRow: true).ConfigureAwait(false);
                         return;
                     }
-                    var entry = _tabs.Read(root).Conversations.FirstOrDefault(e => e.Open && e.SessionId == id)
-                        ?? throw new InvalidOperationException(PompLanguage.Pick("탭을 찾을 수 없어요.", "The tab was not found."));
-                    if (id == current.ConversationId) throw new InvalidOperationException(PompLanguage.Pick("이미 열려 있는 탭이에요.", "That tab is already open."));
-                    await ActivateAsync(root, id, entry.Partner, requestId, slot: entry.Slot, openTab: true).ConfigureAwait(false);
+                    var savedTabs = _tabs.Read(root);
+                    var entry = savedTabs.Conversations.FirstOrDefault(e => e.Open && e.SessionId == id);
+                    if (entry != null)
+                    {
+                        if (id == current.ConversationId) throw new InvalidOperationException(PompLanguage.Pick("이미 열려 있는 탭이에요.", "That tab is already open."));
+                        await ActivateAsync(root, id, entry.Partner, requestId, slot: entry.Slot, openTab: true).ConfigureAwait(false);
+                        return;
+                    }
+                    // Fallback when a hidden background session was auto-reaped right before activation (or clicked as an unseen-completed entry).
+                    var unseen = id == null ? null : GetUnseenCompleted(root, id);
+                    var archived = id == null ? null : savedTabs.Conversations.FirstOrDefault(e => e.SessionId == id);
+                    var fallbackPartner = unseen?.Partner ?? archived?.Partner;
+                    if (id == null || fallbackPartner == null)
+                        throw new InvalidOperationException(PompLanguage.Pick("탭을 찾을 수 없어요.", "The tab was not found."));
+                    if (id == current.ConversationId)
+                    {
+                        lock (_gate) ClearUnseenCompletedLocked(id);
+                        Reply(UiMessageTypes.SessionNewResult, requestId, null);
+                        PublishTabs();
+                        return;
+                    }
+                    var currentPartnerFallback = _tabs.Get(root, current.ConversationId);
+                    if (currentPartnerFallback.Kind == "main") currentPartnerFallback = RequireDefaultPartner(root);
+                    var samePartnerFallback = SamePartner(currentPartnerFallback, fallbackPartner);
+                    var ownerFallback = samePartnerFallback ? current : (_tabs.OpenSession(root, fallbackPartner) is string openId ? Find(root, openId) : null);
+                    var busyOwner = ownerFallback != null && ownerFallback.IsConversationChangeBusy;
+                    if (busyOwner) EnsureBackgroundCapacity(root);
+                    await ActivateAsync(root, id, fallbackPartner, requestId,
+                        slot: ownerFallback?.ConversationSlot,
+                        replaceSlot: true,
+                        closeSessionId: !busyOwner ? ownerFallback?.ConversationId : null,
+                        disposeReplaced: !busyOwner && ownerFallback != null && !ReferenceEquals(ownerFallback, current) ? ownerFallback : null,
+                        demoteToBackground: busyOwner ? ownerFallback : null,
+                        demotePartner: busyOwner ? fallbackPartner : null).ConfigureAwait(false);
+                }
+                else if (action == "stop")
+                {
+                    var id = (string?)args["sessionId"];
+                    if (string.IsNullOrEmpty(id)) throw new ArgumentException(PompLanguage.Pick("대화 정보가 올바르지 않아요.", "The conversation id is invalid."));
+                    StopBackgroundSession(root, id!);
+                    Reply(UiMessageTypes.ConversationTabReply, requestId, null);
                 }
                 else if (action == "close")
                 {
@@ -754,18 +962,22 @@ namespace Pomp.Hosting
                     var index = open.FindIndex(e => e.SessionId == id);
                     if (id == null || index < 0) throw new InvalidOperationException(PompLanguage.Pick("탭을 찾을 수 없어요.", "The tab was not found."));
                     if (open.Count == 1) throw new InvalidOperationException(PompLanguage.Pick("마지막 탭은 닫을 수 없어요.", "The last tab cannot be closed."));
+                    var closingEntry = open[index];
                     var target = Find(root, id);
+                    var closingPrimary = closingEntry.Slot == null && !open.Any(e => e.SessionId != id && e.Slot == null && SamePartner(e.Partner, closingEntry.Partner));
                     if (ReferenceEquals(target, current) || current.ConversationId == id)
                     {
                         var next = open[index > 0 ? index - 1 : 1];
                         await ActivateAsync(root, next.SessionId, next.Partner, expectSwitch ? requestId : null,
                             slot: next.Slot, openTab: true, closeSessionId: id).ConfigureAwait(false);
+                        if (closingPrimary) ClosePartnerBackgroundSessions(root, closingEntry.Partner);
                         if (!expectSwitch) Reply(UiMessageTypes.ConversationTabReply, requestId, null);
                     }
                     else
                     {
                         var detached = target != null && DetachChild(target);
                         _tabs.Close(root, id);
+                        if (closingPrimary) ClosePartnerBackgroundSessions(root, closingEntry.Partner);
                         PublishTabs();
                         Reply(UiMessageTypes.ConversationTabReply, requestId, null);
                         if (detached) target!.Dispose();
@@ -814,6 +1026,8 @@ namespace Pomp.Hosting
         private async Task ActivateAsync(string root, string? id, ConversationPartnerPayload? partner, string? requestId,
             PompSession? existing = null, string? slot = null, string? file = null,
             bool openTab = false, bool requireOpenRow = false, string? closeSessionId = null,
+            bool replaceSlot = false, PompSession? demoteToBackground = null, ConversationPartnerPayload? demotePartner = null,
+            PompSession? disposeReplaced = null,
             bool acp = false, string? modelId = null)
         {
             CancellationToken epoch;
@@ -827,10 +1041,11 @@ namespace Pomp.Hosting
             }
             PompSession previous; IUiChannel? page; Channel oldProxy, newProxy;
             ConversationTabStore.Snapshot selectedTabs; long selectedPublication;
+            var demotedIdleAtZeroTimeout = false;
             try
             {
-                if ((partner != null || slot != null) && destination.ConversationId is string destinationId && (!openTab || created || id != destinationId))
-                    _tabs.Observe(root, destinationId, created ? partner : null, slot);
+                if ((partner != null || slot != null || replaceSlot) && destination.ConversationId is string destinationId && (!openTab || created || id != destinationId || replaceSlot))
+                    _tabs.Observe(root, destinationId, created || replaceSlot ? partner : null, slot, replaceSlot: replaceSlot);
                 lock (_gate)
                 {
                     if (_disposed) throw new ObjectDisposedException(nameof(PompConversationHost));
@@ -841,6 +1056,14 @@ namespace Pomp.Hosting
                     selectedTabs = _tabs.Select(root, selectedId, requireOpenRow, closeSessionId: closeSessionId);
                     selectedPublication = _tabsPublication;
                     previous = _active; page = _page; oldProxy = _channels[previous]; newProxy = _channels[destination];
+                    if (destination.IsHiddenBackground) PromoteFromBackgroundLocked(destination, slot);
+                    if (demoteToBackground != null && !ReferenceEquals(demoteToBackground, destination) && _channels.ContainsKey(demoteToBackground))
+                    {
+                        DemoteToBackgroundLocked(demoteToBackground, root, demotePartner ?? demoteToBackground.ConversationPartner);
+                        if (BackgroundPolicy.IdleTimeoutSeconds == 0 && !IsSessionActiveForBackground(demoteToBackground))
+                            demotedIdleAtZeroTimeout = true;
+                    }
+                    ClearUnseenCompletedLocked(selectedId);
                     if (page != null)
                     {
                         newProxy.DeferReady();
@@ -856,8 +1079,9 @@ namespace Pomp.Hosting
                 throw;
             }
             if (!ReferenceEquals(previous, destination)) ActiveSessionChanged?.Invoke(this, EventArgs.Empty);
-            var closingPrevious = closeSessionId != null && !ReferenceEquals(previous, destination);
+            var closingPrevious = closeSessionId != null && !ReferenceEquals(previous, destination) && !ReferenceEquals(previous, demoteToBackground) && disposeReplaced == null;
             var detachedPrevious = closingPrevious && DetachChild(previous);
+            var detachedReplaced = disposeReplaced != null && !ReferenceEquals(disposeReplaced, destination) && !ReferenceEquals(disposeReplaced, previous) && DetachChild(disposeReplaced);
             if (page != null)
             {
                 if (!closingPrevious && !ReferenceEquals(previous, destination)) previous.DetachUi(oldProxy);
@@ -873,13 +1097,15 @@ namespace Pomp.Hosting
                 catch (Exception ex) { _logger.Warn("Could not announce the active conversation: " + ex.Message); }
                 finally { newProxy.AllowReady(resumeTab: !created); }
             }
-            else if (closingPrevious)
+            else if (closingPrevious || detachedReplaced || demoteToBackground != null)
             {
                 PublishTabs();
             }
             if (detachedPrevious) previous.Dispose();
             // The tab left behind may still run with accounts or model servers from before a change.
             else previous.RestartIfCredentialsStale();
+            if (detachedReplaced) disposeReplaced!.Dispose();
+            if (demotedIdleAtZeroTimeout) ScheduleBackgroundSweep();
         }
 
         /// <summary>
@@ -930,7 +1156,16 @@ namespace Pomp.Hosting
         private bool DetachChild(PompSession child)
         {
             Channel? proxy;
-            lock (_gate) { if (!_channels.TryGetValue(child, out proxy)) return false; _channels.Remove(child); }
+            lock (_gate)
+            {
+                if (!_channels.TryGetValue(child, out proxy)) return false;
+                _channels.Remove(child);
+                if (_background.Remove(child))
+                {
+                    child.SetHiddenBackground(false);
+                    StopBackgroundTimerIfEmptyLocked();
+                }
+            }
             child.DetachUi(proxy);
             child.ConversationStateChanged -= OnConversationStateChanged;
             child.AgentRosterChanged -= OnAgentRosterChanged;
@@ -1021,6 +1256,7 @@ namespace Pomp.Hosting
                 }
             }
             state.Plans = live.Select(session => session.ConversationPlan).OfType<ConversationPlanPayload>().ToList();
+            state.BackgroundSessions = BuildBackgroundSessionPayloads(root, new HashSet<string>(rows.Keys, StringComparer.Ordinal));
             ApplyRemoteMarks(root, state.Tabs);
             lock (_gate)
             {
@@ -1055,12 +1291,14 @@ namespace Pomp.Hosting
                 automation = _automationTimer; _automationTimer = null;
             }
             automation?.Dispose();
+            DisposeBackgroundTimer();
             // The hub stops its adapters and releases its leases (sockets, processes, files); VS disposes the host on its UI thread, so
             // that runs beside the rest of the shutdown and is waited for only briefly (a lease left behind is taken over after 30 s).
             var hub = Task.Run(_remote.Dispose);
             StopAutomationRuns();
             _credentialEpoch.Advanced -= OnCredentialsAdvanced;
             _credentialEpoch.ModelListsChanged -= OnModelListsChanged;
+            _credentialEpoch.LocalServersChanged -= OnLocalServersChanged;
             _settings.Changed -= OnSettingsChanged;
             try { _adapters.Solution.SolutionChanged -= OnSolutionChanged; }
             catch (Exception ex) { _logger.Warn("Could not unsubscribe from workspace changes: " + ex.Message); }

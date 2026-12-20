@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { roleTitle } from '../../bundledDescriptions';
 import type { ConversationPlan } from '../../conversationProtocol';
 import { newId } from '../../format';
@@ -7,6 +7,10 @@ import type { SendResult } from '../../limits';
 import { onMessage, send } from '../../protocol';
 import { useRoster } from '../../teamsCache';
 import { AgentPlan } from '../AgentPlan';
+import { DestinationAvatar } from '../AgentsTables';
+import { Icon } from '../Icon';
+import { PickerPopover, type PickerItem } from '../ModelPickers';
+import { revealControls } from '../RevealControls';
 
 interface ConversationPlansProps {
   root: string;
@@ -38,25 +42,78 @@ function WorkspacePlans({ root, plans, activeSessionId, locale, inert = false, d
   const selected = explicit ?? fallback;
   // Follow the active chat until the user chooses a plan; forget a closed choice instead of reviving it later.
   if (selectedId !== undefined && !explicit) setSelectedId(undefined);
-  const partnerName = (partner: ConversationPlan['partner']) => {
+  const partnerRef = useCallback((partner: ConversationPlan['partner']): { kind: 'agent' | 'team'; id: string } =>
+    partner.kind === 'team' ? { kind: 'team', id: partner.id || '' } : { kind: 'agent', id: partner.kind === 'agent' && partner.id ? partner.id : 'pomp' }, []);
+  const partnerName = useCallback((partner: ConversationPlan['partner']) => {
     if (partner.kind === 'team') return (partner.id && runnableTeam(partner.id)?.title) || partner.id || t('work.plan.partner.team');
     const id = partner.kind === 'agent' && partner.id ? partner.id : 'pomp';
     return roleTitle(role(id), t, id === 'pomp' ? 'POMP' : id);
-  };
-  const label = (plan: ConversationPlan) => {
+  }, [role, runnableTeam, t]);
+  const label = useCallback((plan: ConversationPlan) => {
     const who = partnerName(plan.partner);
     return plan.title ? `(${who}) ${plan.title}` : `(${who})`;
-  };
+  }, [partnerName]);
   return <div className="ui-gap" data-testid="conversation-plans" inert={inert || undefined}>
     {/* No open conversation: the plan card keeps its header and blank rows, with nothing to act on. */}
     {!selected ? <AgentPlan root={root} session={null} locale={locale} layout="page" busy={false} disabled inert={inert}
       onContinue={() => {}} onRunTask={() => ({ ok: false, reason: 'busy' })} onStop={() => {}} /> :
       <SelectedPlan key={scopeKey(root, selected.sessionId)} root={root} plan={selected} locale={locale} inert={inert} disabled={disabled} onSaveWorkflow={onSaveWorkflow}
-        selector={<div className="ui-field plan-conversation-field">
-          <select aria-label={t('work.plan.conversation')} data-testid="plan-conversation" value={selected.sessionId} disabled={inert}
-            title={label(selected)} onChange={event => setSelectedId(event.target.value)}>
-            {plans.map(plan => <option key={plan.sessionId} value={plan.sessionId}>{label(plan)}</option>)}
-          </select></div>} />}
+        selector={<PlanConversationPicker plans={plans} selected={selected} disabled={inert} partnerRef={partnerRef} partnerName={partnerName} fullLabel={label} onSelect={setSelectedId} />} />}
+  </div>;
+}
+
+function PlanConversationPicker({ plans, selected, disabled, partnerRef, partnerName, fullLabel, onSelect }: {
+  plans: ConversationPlan[];
+  selected: ConversationPlan;
+  disabled: boolean;
+  partnerRef: (partner: ConversationPlan['partner']) => { kind: 'agent' | 'team'; id: string };
+  partnerName: (partner: ConversationPlan['partner']) => string;
+  fullLabel: (plan: ConversationPlan) => string;
+  onSelect: (sessionId: string) => void;
+}) {
+  const t = useT();
+  const id = useId();
+  const root = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: PointerEvent) => { if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false); };
+    document.addEventListener('pointerdown', outside, true);
+    return () => document.removeEventListener('pointerdown', outside, true);
+  }, [open]);
+  const items = useMemo<PickerItem[]>(() => plans.map(plan => {
+    const ref = partnerRef(plan.partner);
+    const who = partnerName(plan.partner);
+    return {
+      id: plan.sessionId,
+      label: plan.title || who,
+      title: fullLabel(plan),
+      current: plan.sessionId === selected.sessionId,
+      icon: <DestinationAvatar kind={ref.kind} id={ref.id} size={16} />,
+      testId: `plan-conversation-option-${plan.sessionId}`,
+    };
+  }), [plans, selected.sessionId, partnerRef, partnerName, fullLabel]);
+  const selectedRef = partnerRef(selected.partner);
+  const selectedText = selected.title || partnerName(selected.partner);
+  const selectedTitle = fullLabel(selected);
+  return <div ref={root} className="ui-field plan-conversation-field plan-conversation-picker" onKeyDown={event => {
+    if (event.key === 'Escape' && open && !event.defaultPrevented && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+      event.preventDefault(); event.stopPropagation(); setOpen(false); button.current?.focus();
+    }
+  }}>
+    <button ref={button} type="button" className="plan-conversation-trigger" data-testid="plan-conversation" disabled={disabled}
+      aria-label={`${t('work.plan.conversation')}: ${selectedTitle}`} aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? id : undefined}
+      title={selectedTitle} onClick={() => setOpen(previous => !previous)}>
+      <span className="plan-conversation-icon"><DestinationAvatar kind={selectedRef.kind} id={selectedRef.id} size={16} /></span>
+      <span className="plan-conversation-label">{revealControls(selectedText)}</span>
+      <Icon name="chevronDown" size={11} className="plan-conversation-caret" />
+    </button>
+    {open && <PickerPopover placement="inline" anchorRef={root} id={id} testId="plan-conversation-popover" label={t('work.plan.conversation')}
+      items={items} markCurrent="background" onEscape={() => { setOpen(false); button.current?.focus(); }} onChoose={item => {
+        onSelect(item.id); setOpen(false); button.current?.focus();
+      }} />}
   </div>;
 }
 

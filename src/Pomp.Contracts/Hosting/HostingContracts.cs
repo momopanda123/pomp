@@ -93,6 +93,39 @@ namespace Pomp.Hosting
         PompModePolicy ModePolicy { get; }
     }
 
+    /// <summary>Applied options for hidden background chat sessions kept running when switching conversations.</summary>
+    public interface IBackgroundSessionSettings
+    {
+        BackgroundSessionPolicy BackgroundSessions { get; }
+    }
+
+    /// <summary>Idle cleanup delay and concurrency cap for hidden background chat sessions. Immutable and clamped.</summary>
+    public sealed class BackgroundSessionPolicy
+    {
+        public const int DefaultIdleTimeoutSeconds = 60;
+        public const int MinIdleTimeoutSeconds = 0;
+        public const int MaxIdleTimeoutSeconds = 3600;
+        public const int DefaultMaxConcurrent = 5;
+        public const int MinMaxConcurrent = 1;
+        public const int MaxMaxConcurrent = 20;
+
+        public static readonly BackgroundSessionPolicy Default = new BackgroundSessionPolicy();
+
+        public BackgroundSessionPolicy(int idleTimeoutSeconds = DefaultIdleTimeoutSeconds, int maxConcurrent = DefaultMaxConcurrent)
+        {
+            IdleTimeoutSeconds = Clamp(idleTimeoutSeconds, MinIdleTimeoutSeconds, MaxIdleTimeoutSeconds);
+            MaxConcurrent = Clamp(maxConcurrent, MinMaxConcurrent, MaxMaxConcurrent);
+        }
+
+        /// <summary>Seconds to keep an idle hidden background session's engine alive before disposing it (0 = dispose immediately on idle).</summary>
+        public int IdleTimeoutSeconds { get; }
+
+        /// <summary>Maximum simultaneous hidden background sessions kept alive per workspace.</summary>
+        public int MaxConcurrent { get; }
+
+        private static int Clamp(int value, int min, int max) => value < min ? min : value > max ? max : value;
+    }
+
     public sealed class PompModePolicy
     {
         public const int DefaultMaxDurationMinutes = 24 * 60;

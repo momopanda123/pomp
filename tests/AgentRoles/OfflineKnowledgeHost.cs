@@ -15,6 +15,7 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
 {
     private readonly string root;
     private const BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Instance;
+    internal readonly List<(string Path, int? Line)> OpenedDocuments = new List<(string Path, int? Line)>();
 
     internal OfflineKnowledgeHost(string workspace, string data)
     {
@@ -23,8 +24,8 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
         File.WriteAllText(Path.Combine(root, "source.cs"), "\n\n\n\nprivate line 8\n\nselected();");
     }
 
-    internal PompSession Session(PompSessionOptions options) => new PompSession(new KnowledgeGuardChecks.Approver(), this, this,
-        new CustomToolRegistry(), NullPompLogger.Instance, null, options);
+    internal PompSession Session(PompSessionOptions options, CustomToolRegistry? tools = null) => new PompSession(new KnowledgeGuardChecks.Approver(), this, this,
+        tools ?? new CustomToolRegistry(), NullPompLogger.Instance, null, options);
 
     internal void Command(PompSession session, string action, string? plan = null, string? requested = null, JObject? fields = null)
     {
@@ -35,10 +36,57 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
         ((Task)command.Invoke(session, new object[] { payload })!).GetAwaiter().GetResult();
     }
 
+    private sealed class CaptureChannel : Pomp.Ui.IUiChannel
+    {
+        private readonly TaskCompletionSource<JObject> reply = new TaskCompletionSource<JObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly string reqId;
+        internal CaptureChannel(string reqId) => this.reqId = reqId;
+        public bool IsReady => true;
+        public event EventHandler<Pomp.Ui.UiMessage>? MessageReceived;
+        internal void SignalReady() => MessageReceived?.Invoke(this, new Pomp.Ui.UiMessage(Pomp.Ui.UiMessageTypes.UiReady));
+        internal Task<JObject> ReplyTask => reply.Task;
+        public Task PostAsync(Pomp.Ui.UiMessage message, CancellationToken cancellationToken = default)
+        {
+            if (message.Type is Pomp.Ui.UiMessageTypes.RulesReply or Pomp.Ui.UiMessageTypes.KnowledgeState &&
+                message.Payload is JObject obj && (string?)obj["requestId"] == reqId)
+                reply.TrySetResult(obj);
+            return Task.CompletedTask;
+        }
+    }
+
+    internal JObject RulesCommand(PompSession session, string action, JObject? fields = null) =>
+        Request(session, "HandleRulesAsync", action, fields);
+
+    internal JObject KnowledgeCommand(PompSession session, string action, JObject fields) =>
+        Request(session, "HandleKnowledgeAsync", action, fields);
+
+    private JObject Request(PompSession session, string handler, string action, JObject? fields)
+    {
+        var reqId = Guid.NewGuid().ToString("N");
+        var payload = new JObject { ["requestId"] = reqId, ["action"] = action };
+        if (handler == "HandleKnowledgeAsync") payload["root"] = root;
+        if (fields != null) payload.Merge(fields);
+        var channel = new CaptureChannel(reqId);
+        session.AttachUi(channel);
+        try
+        {
+            channel.SignalReady();
+            var command = typeof(PompSession).GetMethod(handler, Private)!;
+            ((Task)command.Invoke(session, new object[] { payload })!).GetAwaiter().GetResult();
+            if (!channel.ReplyTask.Wait(TimeSpan.FromSeconds(5)))
+                throw new InvalidOperationException("No reply from " + handler + " for " + action);
+            return channel.ReplyTask.Result;
+        }
+        finally
+        {
+            session.DetachUi(channel);
+        }
+    }
+
     internal static void PrepareTurn(PompSession session, string promptId, string? selectionText)
     {
-        var prepare = typeof(PompSession).GetMethod("PrepareTurnKnowledgeAsync", Private)!;
-        ((Task)prepare.Invoke(session, new object?[] { promptId, selectionText, null, null, CancellationToken.None })!).GetAwaiter().GetResult();
+        var prepare = typeof(PompSession).GetMethod("PrepareTurnContextAsync", Private)!;
+        ((Task)prepare.Invoke(session, new object?[] { promptId, selectionText, null, null, null, CancellationToken.None })!).GetAwaiter().GetResult();
     }
 
     internal static void SelectedForTurn(PompSession session, string id)
@@ -48,7 +96,7 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
     }
 
     internal static void FinishTurn(PompSession session, string promptId) =>
-        typeof(PompSession).GetMethod("ChangeKnowledgeTurn", Private)!.Invoke(session, new object?[] { null, promptId });
+        typeof(PompSession).GetMethod("ChangeContextTurn", Private)!.Invoke(session, new object?[] { null, promptId });
 
     internal string Open(PompSession session, string id)
     {
@@ -94,7 +142,11 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
     public Task<IReadOnlyList<PackageInfo>> ListPackagesAsync(string? project, CancellationToken token) => throw new NotSupportedException();
     public Task<ActiveDocumentInfo?> GetActiveDocumentAsync(CancellationToken token) => Task.FromResult<ActiveDocumentInfo?>(null);
     public Task<IReadOnlyList<OpenDocumentInfo>> GetOpenDocumentsAsync(CancellationToken token) => Task.FromResult<IReadOnlyList<OpenDocumentInfo>>(Array.Empty<OpenDocumentInfo>());
-    public Task<bool> OpenDocumentAsync(string path, int? line, CancellationToken token) => throw new NotSupportedException();
+    public Task<bool> OpenDocumentAsync(string path, int? line, CancellationToken token)
+    {
+        OpenedDocuments.Add((path, line));
+        return Task.FromResult(true);
+    }
     public Task<CommandExecutionResult> ExecuteCommandAsync(string name, string? args, CancellationToken token) => throw new NotSupportedException();
     public Task<IReadOnlyList<ErrorListItem>> ReadAsync(ErrorListFilter filter, CancellationToken token) => Task.FromResult<IReadOnlyList<ErrorListItem>>(Array.Empty<ErrorListItem>());
 }

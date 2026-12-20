@@ -18,7 +18,7 @@ export type BadgeTone = 'neutral' | 'info' | 'ok' | 'warn' | 'error' | 'accent';
 export function Badge({ tone = 'neutral', icon, children, title, mono = false, testId }: {
   tone?: BadgeTone; icon?: IconName; children: ReactNode; title?: string; mono?: boolean; testId?: string;
 }) {
-  return <span className={`ui-badge ui-badge-${tone}${mono ? ' ui-mono' : ''}`} title={title} data-testid={testId}>{icon && <Icon name={icon} size={11} />}{children}</span>;
+  return <span className={`ui-badge ui-badge-${tone}${mono ? ' ui-mono' : ''}`} title={title} data-testid={testId}>{icon && <Icon name={icon} size={11} />}<span className="ui-badge-text">{children}</span></span>;
 }
 
 /** `pressed`: a toggle (aria-pressed); `keys`: the shortcut it answers (aria-keyshortcuts). */

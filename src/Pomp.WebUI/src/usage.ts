@@ -130,6 +130,17 @@ export function planLabel(plan: string): string {
   return PLAN_NAMES[key] ?? key.split('_').filter(Boolean).map((word) => word[0]!.toUpperCase() + word.slice(1)).join(' ');
 }
 
+/** Human-friendly account label for a usage report, qualifying with org/accountId only when two reports for the same provider share `account`. */
+export function formatUsageAccountLabel(report: UsageReport, peers: readonly UsageReport[]): string | undefined {
+  const base = report.account;
+  if (!base) return report.org ?? report.accountId;
+  const baseKey = base.trim().toLowerCase();
+  const collides = peers.some((peer) => peer !== report && peer.provider === report.provider && peer.account?.trim().toLowerCase() === baseKey);
+  if (!collides) return base;
+  const qualifier = report.org ?? report.accountId;
+  return qualifier && qualifier.trim().toLowerCase() !== baseKey ? `${base} (${qualifier})` : base;
+}
+
 /** The limit closest to running out among the reports of `provider` (counting for `modelId` when given): worst status first, then the most used. */
 export function tightestLimit(reports: readonly UsageReport[], provider: string, modelId?: string, now: number = Date.now()): { limit: UsageLimit; report: UsageReport } | undefined {
   let best: { limit: UsageLimit; report: UsageReport } | undefined;
@@ -184,8 +195,9 @@ function resetAfterReport(usage: SetupUsage, now: number): number | undefined {
 export const usageStale = (usage: SetupUsage | undefined, now: number, maxAgeMs: number): boolean => usage === undefined || usageAge(usage, now) > maxAgeMs
   || resetAfterReport(usage, now) !== undefined;
 
-/** Remember whether the last automatic request could include the newly connected CLI. */
-const lastAutomaticAsk = { at: 0, acp: false };
+// Each conversation has its own ProviderSetup and usage cache. Share the throttle with
+// Accounts in that conversation, never with a different agent on the same provider.
+const automaticAsks = new Map<string | undefined, { at: number; acp: boolean }>();
 
 /**
  * Decides whether the page should ask the host for usage by itself (`omp usage` asks every signed-in provider over the network, up to
@@ -193,22 +205,22 @@ const lastAutomaticAsk = { at: 0, acp: false };
  * whatever the answer was, except once right after a limit reset (the new window). The caller posts `listUsage` when this returns
  * true. The refresh button does not use this.
  */
-export function claimUsageRequest(usage: SetupUsage | undefined, loading: boolean, now: number, needsAcp = false): boolean {
+export function claimUsageRequest(sessionId: string | undefined, usage: SetupUsage | undefined, loading: boolean, now: number, needsAcp = false): boolean {
   if (loading) return false;
-  const newAccount = needsAcp && !lastAutomaticAsk.acp;
-  if (!newAccount && !usageStale(usage, now, USAGE_MAX_AGE_MS)) return false;
-  const reset = usage === undefined ? undefined : resetAfterReport(usage, now);
-  if (!newAccount && now - lastAutomaticAsk.at < USAGE_MAX_AGE_MS && (reset === undefined || lastAutomaticAsk.at >= reset)) return false;
-  lastAutomaticAsk.at = now;
-  lastAutomaticAsk.acp = needsAcp;
+  const previous = automaticAsks.get(sessionId);
+  const newAccount = needsAcp && !previous?.acp;
+  if (!newAccount) {
+    if (previous && now - previous.at < USAGE_MAX_AGE_MS) {
+      const reset = usage && resetAfterReport(usage, now);
+      if (reset === undefined || previous.at >= reset) return false;
+    } else if (!usageStale(usage, now, USAGE_MAX_AGE_MS)) return false;
+  }
+  for (const [id, ask] of automaticAsks) {
+    if (now - ask.at >= USAGE_MAX_AGE_MS) automaticAsks.delete(id);
+  }
+  automaticAsks.set(sessionId, { at: now, acp: needsAcp });
   return true;
 }
-
-/** Forgets the last automatic request (tests). */
-export const resetUsageClaim = (): void => {
-  lastAutomaticAsk.at = 0;
-  lastAutomaticAsk.acp = false;
-};
 
 const WINDOW_UNITS: Readonly<Record<string, 'minute' | 'hour' | 'day' | 'week' | 'month'>> = {
   m: 'minute', min: 'minute', mins: 'minute', minute: 'minute', minutes: 'minute',

@@ -9,18 +9,15 @@
  *     solution in `${POMP_STATE_DIR}/vs-state.json` changes (checked on each new prompt).
  *     The announcement is a hidden custom message; whether it was already sent is derived
  *     from the session history, so the handler stays stateless and safe to re-run.
- *  3. Announces the applicable scoped `.mdc` rules the same way: a hidden custom message
- *     that is re-sent only when its rendered text changes (a stale copy embedded in the
- *     system prompt by an older prompt is removed once). The system prompt therefore stays
- *     byte-stable within a session and keeps the provider's prompt-cache prefix valid.
+ *  3. Places this request's project and user rules before reference knowledge in the main
+ *     system prompt. Rule text is never appended to conversation history.
  *
  * Volatile data (active file, selection, dirty flags) is deliberately NOT injected here: the
  * host puts the editor summary into the prompt itself, and `get_editor_context` covers the rest.
  */
 import path from "node:path";
 import { acceptsNoArguments } from "../lib/status-command.ts";
-import { announceIfChanged } from "../lib/announce.ts";
-import { loadRules, RULE_ANNOUNCE_MARKER, RULE_ANNOUNCE_TYPE, type ProjectRule } from "../lib/project-rules.ts";
+import { loadRules, scanRules, RULE_MARKER } from "../lib/project-rules.ts";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import {
 	buildDirtyIndex,
@@ -130,65 +127,46 @@ export function solutionText(state: VsState, previous: SolutionDetails | undefin
 	return `Visual Studio solution changed: now ${state.solutionPath}${root}${was}. Earlier paths and solution query results may be stale.`;
 }
 
-/** What a typed /rules shows: the scoped rules that apply to the active document now, and the diagnostics of the rule files. */
+/** What a typed /rules shows: current rule names and file diagnostics, never the instructions. */
 export function rulesText(state: VsState | undefined, cwd: string): string {
-	const selected = loadRules(state?.solutionRoot ?? cwd, state?.activeDocument ?? null);
-	const lines = selected.rules.map(rule => {
-		const name = path.basename(rule.file, ".mdc");
-		return `- ${name} (${rule.always ? pick("항상", "always") : rule.globs.join(", ")})`;
-	});
-	const head = lines.length > 0 ? pick(`지금 적용되는 규칙 ${lines.length}개:`, `Rules that apply now (${lines.length}):`) : pick("지금 적용되는 규칙이 없어요.", "No rules apply now.");
+	const selected = scanRules(state?.solutionRoot ?? cwd);
+	const lines = selected.enabled.map(({ file, mode }) =>
+		`- ${path.parse(file).name} (${mode === "pinned" ? pick("고정", "pinned") : pick("자동", "auto")})`);
+	const head = lines.length > 0 ? pick(`켜진 규칙 ${lines.length}개:`, `Enabled rules (${lines.length}):`) : pick("켜진 규칙이 없어요.", "No rules enabled.");
 	return [head, ...lines, ...selected.diagnostics.map(diagnostic => `! ${diagnostic}`)].join("\n");
 }
 
 export default function pompContext(pi: ExtensionAPI): void {
 	if (!isPompHost()) return;
-	// Only this prompt's rule announcement should reach the provider. The branch still retains
-	// its history for replay, but an older rule must not remain an instruction after it is switched off.
-	let currentRules = "";
-	pi.on("context", (event, ctx) => {
-		const applicable = ctx.agent?.kind === "sub" ? "" : currentRules;
-		let keep = -1;
-		let count = 0;
-		for (let i = 0; i < event.messages.length; i++) {
-			const message = event.messages[i];
-			if (message.role !== "custom" || message.customType !== RULE_ANNOUNCE_TYPE) continue;
-			count++;
-			if (applicable && message.content === applicable) keep = i;
-		}
-		if (count > (keep === -1 ? 0 : 1)) return { messages: event.messages.filter((message, i) =>
-			i === keep || message.role !== "custom" || message.customType !== RULE_ANNOUNCE_TYPE) };
+	// Old conversations can still contain rule announcements. Never replay them as user messages.
+	pi.on("context", event => {
+		if (!event.messages.some(m => m.role === "custom" && m.customType === "pomp-rules")) return;
+		return { messages: event.messages.filter(m => m.role !== "custom" || m.customType !== "pomp-rules") };
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
+		const previous = event.systemPrompt;
+		const systemPrompt = previous.filter(part => typeof part !== "string" || !part.startsWith(RULE_MARKER));
+		const cleared = systemPrompt.length !== previous.length ? { systemPrompt } : undefined;
+		if (ctx.agent?.kind === "sub") return cleared;
 		try {
-			// Subagents (task/eval) may not have the host tools; only the main agent gets VS guidance. It names only the host tools this
-			// conversation can call: an agent conversation has its role's tools only (tools.ts).
-			if (ctx.agent?.kind === "sub") return;
-			currentRules = "";
-
 			const result: {
 				systemPrompt?: string[];
 				message?: { customType: string; content: string; display: boolean; details: unknown; attribution: "agent" };
 			} = {};
 
-			if (!event.systemPrompt.some(part => typeof part === "string" && part.includes(GUIDANCE_MARKER))) {
-				result.systemPrompt = [...event.systemPrompt, guidance(preEditMode(), callableHostTools(pi))];
-			}
-			// H3: scoped rules no longer touch the system prompt (their active set changes with the active file, which broke
-			// the provider's prompt-cache prefix). A stale rule part from an earlier prompt is removed once; the rules travel
-			// as a hidden announcement message that is re-sent only when its content changes.
-			const withoutRules = (result.systemPrompt ?? event.systemPrompt).filter(
-				part => typeof part !== "string" || !part.startsWith(RULE_ANNOUNCE_MARKER),
-			);
-			if (withoutRules.length !== (result.systemPrompt ?? event.systemPrompt).length) {
-				result.systemPrompt = withoutRules;
-			}
-
 			const state = readVsState();
-			const rules = loadRules(state?.solutionRoot ?? ctx.cwd, state?.activeDocument ?? null);
-			currentRules = rules.text;
+			const rules = loadRules(state?.solutionRoot ?? ctx.cwd, undefined, ctx.sessionManager.getSessionId?.());
 			for (const diagnostic of rules.diagnostics) pi.logger?.warn?.("pomp-rules", { diagnostic });
+			if (!systemPrompt.some(part => typeof part === "string" && part.includes(GUIDANCE_MARKER))) {
+				systemPrompt.push(guidance(preEditMode(), callableHostTools(pi)));
+			}
+			if (rules.text) {
+				// role-memory normally appends knowledge after this hook. Also handle reversed hook order.
+				const knowledge = systemPrompt.findIndex(part => typeof part === "string" && part.startsWith("<pomp_knowledge>"));
+				systemPrompt.splice(knowledge < 0 ? systemPrompt.length : knowledge, 0, rules.text);
+			}
+			if (systemPrompt.length !== previous.length || systemPrompt.some((part, i) => part !== previous[i])) result.systemPrompt = systemPrompt;
 			const branch = ctx.sessionManager.getBranch();
 			if (state) {
 				const previous = lastAnnouncement(branch);
@@ -204,13 +182,6 @@ export default function pompContext(pi: ExtensionAPI): void {
 					};
 				}
 			}
-			// Only one custom message can be returned; the rules win over the solution notice when both are due (rules steer
-			// every tool call, the solution path is also visible in the prompt context), and the solution notice follows on
-			// the next prompt (its branch check still finds it missing).
-			const rulesMessage = announceIfChanged(branch, RULE_ANNOUNCE_TYPE, rules.text, {
-				files: rules.rules.map((rule: ProjectRule) => rule.file),
-			});
-			result.message = rulesMessage ?? result.message ?? undefined;
 			return result.systemPrompt || result.message ? result : undefined;
 		} catch (error) {
 			try {
@@ -218,12 +189,12 @@ export default function pompContext(pi: ExtensionAPI): void {
 			} catch {
 				// ignore
 			}
-			return undefined;
+			return cleared;
 		}
 	});
 
 	pi.registerCommand("pomp-rules", {
-		description: "Show the scoped rules that apply now and their diagnostics",
+		description: "Show current project and user rules and their diagnostics",
 		handler: async (args, ctx) => { if (acceptsNoArguments("rules", args, ctx)) ctx.ui.notify(rulesText(readVsState(), ctx.cwd), "info"); },
 	});
 

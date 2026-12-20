@@ -1,48 +1,55 @@
 import { roleTitle as bundledRoleTitle } from '../../bundledDescriptions';
 import { useLocale, useT, type Translate } from '../../i18n';
 import { useEffect, useId, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type ReactNode } from 'react';
-import { KNOWLEDGE_SWATCHES, anchorLabel, candidatePieces, defaultKnowledgeColor, isKnowledgeColor, knowledgeUse, normalizeKnowledgeText, sameRoot, savedPieces, usedContent } from '../../knowledge';
+import { KNOWLEDGE_BYTES, KNOWLEDGE_SWATCHES, anchorLabel, defaultKnowledgeColor, fileBaseName, isKnowledgeColor, sameRoot, slugifyRuleName, usableKnowledge } from '../../knowledge';
 import { useKnowledge } from '../../knowledgeState';
 import { newId } from '../../format';
-import type { KnowledgeAutoRetention, KnowledgeDraft, KnowledgeItem, KnowledgeMode, KnowledgePiece, KnowledgeScope, KnowledgeUse } from '../../protocol';
+import type { KnowledgeAutoRetention, KnowledgeDraft, KnowledgeItem, KnowledgeLocation, KnowledgeMode, KnowledgeScope } from '../../protocol';
+import { RULE_BYTES, composeRule } from '../../resourceBytes';
 import { useRoster } from '../../teamsCache';
+import type { MoveTarget, ResourceForm, ResourceScope, RuleMode, ToolsReply } from '../../toolsProtocol';
 import { useRefreshOnShow } from '../../useRefreshOnShow';
 import { Icon } from '../Icon';
 import { KnowledgeDot } from '../KnowledgeChecklist';
 import { plainControls, revealControls } from '../RevealControls';
 import { SectionRefresh, ViewSection } from '../ViewSection';
-import { Actions, Badge, Cell, DataTable, Field, FormActions, IconButton, Pager, Row, Toolbar, matches, usePaged } from '../ui';
-import { ChoiceField, ConfirmDelete, InPageDialog, ScopeChoice } from './InPageDialog';
+import { Actions, Badge, Cell, DataTable, Field, FormActions, IconButton, Pager, Row, Segmented, Toolbar, matches, usePaged } from '../ui';
+import { ApplyMode, bytesOver, ChoiceField, ConfirmDelete, InPageDialog, ScopeChoice } from './InPageDialog';
 import { useKnowledgeUpdate } from './KnowledgeUpdateDialog';
 import './knowledge.css';
 
 /** How many knowledge the add form offers for the name typed so far. */
 const NAME_MATCHES = 8;
-/** The longest text of one piece, and the longest text the chat input takes from a knowledge. */
-const PIECE_LIMIT = 8000;
+/** The longest text the chat input takes from a knowledge. */
 const INSERT_LIMIT = 24000;
 // eslint-disable-next-line no-control-regex
 const control = /[\x00-\x1f\x7f]/;
-const COLUMNS = 'minmax(0, 1fr) max-content max-content 84px';
+const COLUMNS = 'minmax(0, 1fr) max-content auto';
 const DRAG_TYPE = 'application/x-pomp-knowledge-order';
 interface DropTarget { id: string; after: boolean; page?: number }
 
-interface Anchor { path: string; startLine: number; endLine: number }
 /**
  * The new-knowledge and edit form. `color` stays unset until the person picks one: the default follows the list as it loads. `adding`: lines from the
  * code editor, which go to the knowledge the person picks by name (a new one when no knowledge has that name).
  */
 interface Editor {
-  id?: string; revision?: number; name: string; color?: string; scope: KnowledgeScope; use: KnowledgeUse; mode: KnowledgeMode;
-  autoRetention: KnowledgeAutoRetention; text: string; anchor?: Anchor; rebase?: boolean; adding?: boolean; draftSeq?: number;
-  /** A name match selected for adding a piece, distinct from editing a knowledge's own fields. */
-  target?: Pick<KnowledgeItem, 'id' | 'scope' | 'revision'> & { explicit: boolean };
+  item?: KnowledgeItem; name: string; color?: string; scope: KnowledgeScope; mode: KnowledgeMode;
+  autoRetention: KnowledgeAutoRetention; text: string; anchor?: KnowledgeLocation; adding?: boolean; draftSeq?: number;
+  /** A name match selected for appending, distinct from editing a knowledge's own fields. */
+  target?: { item: KnowledgeItem; explicit: boolean };
 }
-/** The form of one piece: a new piece of a knowledge, or the text of an existing one (an anchored piece keeps its lines). `rebase`: the last submit failed. */
-interface PieceEditor { id: string; scope: KnowledgeScope; revision: number; pieceId?: string; text: string; anchor?: Anchor; rebase?: boolean }
+const editTarget = ({ id, revision, rowHash }: KnowledgeItem) => ({ id, revision, expectedHash: rowHash });
+/** Knowledge -> Rule conversion dialog state. */
+interface RuleTransfer extends ResourceForm {
+  item: KnowledgeItem;
+  name: string;
+  scope: ResourceScope;
+  mode: RuleMode;
+  transfer: 'copy' | 'move';
+  created?: MoveTarget;
+}
 
 const nameOk = (name: string) => name.length >= 1 && name.length <= 40 && !control.test(name);
-const textOk = (text: string) => text.length <= PIECE_LIMIT;
 
 export interface KnowledgeViewProps {
   locale: string;
@@ -52,7 +59,7 @@ export interface KnowledgeViewProps {
   active: boolean;
   /** The host cannot be used now (tab not shown, disconnected, or a new conversation starting). */
   disabled: boolean;
-  /** The editor's "Add to Knowledge ▸ New": opens the new-knowledge form with these lines as its first piece (each request once). */
+  /** The editor's "Add to Knowledge ▸ New": opens the new-knowledge form with the selected lines (each request once). */
   draft?: { payload: KnowledgeDraft; seq: number } | null;
   /**
    * The `seq` of the last draft that is done with (its form was saved, cancelled or replaced, or it was for another workspace). The Tools tab
@@ -61,13 +68,14 @@ export interface KnowledgeViewProps {
   draftDone?: { current: number };
   /** Puts the text into the chat input and opens Chat. */
   onInsertText?: (text: string) => void;
+  /** Creates a rule file from a knowledge item (Tools › Rules interop). */
+  onCreateRule?: (rule: ResourceForm & { scope: ResourceScope; name: string; mode: RuleMode; moveRoot?: string }) => Promise<ToolsReply>;
+  /** Switches the Tools sub-tab to Rules after a conversion succeeds. */
+  onSwitchToRules?: () => void;
 }
 
-/**
- * Tools › Knowledge: the knowledge of the workspace (a name and a color the user chose) as a table, the pieces collected under each, the agents'
- * proposed pieces, and what each one is used as. Everything is text; no piece is ever rendered as markup.
- */
-export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone, onInsertText }: KnowledgeViewProps) {
+/** Markdown is edited as plain text; agent proposals are shown separately until accepted. */
+export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone, onInsertText, onCreateRule, onSwitchToRules }: KnowledgeViewProps) {
   const t = useT();
   const locale = useLocale();
   const knowledge = useKnowledge();
@@ -76,15 +84,12 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
   const [queryInput, setQueryInput] = useState('');
   const [query, setQuery] = useState('');
   const searchInput = useRef<HTMLInputElement>(null);
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
-  const [editor, setEditor] = useState<Editor>(); const [pieceEditor, setPieceEditor] = useState<PieceEditor>(); const [deleting, setDeleting] = useState<KnowledgeItem>();
+  const [editor, setEditor] = useState<Editor>(); const [deleting, setDeleting] = useState<KnowledgeItem>();
+  const [toRule, setToRule] = useState<RuleTransfer>();
   const [validation, setValidation] = useState(''); const [formError, setFormError] = useState(''); const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
-  /** Knowledge whose optimize was asked for and not yet ended: the button is busy from the click, before the host has said anything. */
-  const [starting, setStarting] = useState<ReadonlySet<string>>(new Set());
   const items = knowledge.items;
   const usage = knowledge.autoContext;
-  const itemsRef = useRef(items); itemsRef.current = items;
   const locked = disabled || knowledge.pending;
   const migration = knowledge.migration;
   const blocked = migration?.blocked;
@@ -93,22 +98,25 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
   // A pending update is a selectable destination in a new draft, not permission to write there.
   const firstScope = !blocked?.includes('project') ? 'project' : !blocked.includes('user') ? 'user'
     : canUpdateScope('project') ? 'project' : canUpdateScope('user') ? 'user' : undefined;
-  const scopeChoicesBlocked = editor?.id || !planId ? blocked : blocked?.filter(scope => !canUpdateScope(scope));
+  const scopeChoicesBlocked = editor?.item || !planId ? blocked : blocked?.filter(scope => !canUpdateScope(scope));
   const orderLocked = locked || knowledge.migration?.localPending === true;
   const view = useRef<HTMLDivElement>(null);
   const drag = useRef<{ id: string; nonce: string; root: string } | null>(null);
   const [marker, setMarker] = useState<DropTarget>();
   function endDrag() { drag.current = null; setMarker(undefined); }
   useEffect(endDrag, [workspaceKey, active, orderLocked]);
-  /** Asks the host for the list again; explicit refresh checks for updatable knowledge and opens the update dialog when found. */
+  /** Explicit refresh opens the update dialog for pending updates or unfinished jobs. */
   async function refresh(checkUpdate = false) {
     setError('');
     const reply = await knowledge.command({ action: 'refresh' });
-    if (!reply.ok) { setError(reply.error || t('tools.failed')); return; }
-    const planId = reply.migration?.planId;
-    if (checkUpdate && planId && !reply.migration?.running) {
+    if (!reply.ok) setError(reply.error || t('tools.failed'));
+    const nextPlanId = reply.migration?.planId;
+    const job = reply.summaryJob;
+    const jobNeedsAttention = !!job && job.status !== 'running' && (job.failed > 0 || job.completed + job.failed + job.skipped < job.total || !!job.error);
+    if (checkUpdate && !reply.migration?.running) {
       const trigger = view.current?.querySelector<HTMLElement>('[data-testid="knowledge-refresh"]') ?? null;
-      updates?.open(trigger, planId);
+      if (nextPlanId) updates?.open(trigger, nextPlanId);
+      else if (reply.migration?.error || jobNeedsAttention) updates?.open(trigger);
     }
   }
   useRefreshOnShow(active && !disabled, () => { void refresh(false); });
@@ -117,7 +125,7 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
     searchInput.current?.focus();
   }
 
-  // The editor's draft opens the new-knowledge form with its lines as the first piece; a draft for another workspace is not ours.
+  // A draft for another workspace is not ours.
   // A draft is done with once its form is saved, cancelled or replaced. A form still open comes back when the view is rebuilt.
   const ownDone = useRef(0); const done = draftDone ?? ownDone;
   const opened = useRef(0);
@@ -128,8 +136,8 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
     const { root, path, startLine, endLine, text } = draft.payload;
     if (workspaceKey && !sameRoot(root, workspaceKey)) { done.current = draft.seq; return; }
     opened.current = draft.seq;
-    setValidation(''); setFormError(''); setPieceEditor(undefined); setDeleting(undefined);
-    setEditor({ name: '', scope: firstScope ?? 'project', use: 'original', mode: 'auto', autoRetention: 'session', text, anchor: { path, startLine, endLine }, adding: true, draftSeq: draft.seq });
+    setValidation(''); setFormError(''); setDeleting(undefined);
+    setEditor({ name: '', scope: firstScope ?? 'project', mode: 'auto', autoRetention: 'session', text, anchor: { path, startLine, endLine }, adding: true, draftSeq: draft.seq });
     setNameFocus(count => count + 1);
   }, [draft, workspaceKey, done, knowledge.ready, firstScope]);
   /** Opens, replaces or closes the knowledge form. A draft's form that goes away is done with: it never opens by itself again. */
@@ -159,44 +167,40 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
     return () => { window.cancelAnimationFrame(frame); window.clearTimeout(stop); document.removeEventListener('focusin', onFocusIn, true); document.removeEventListener('focusout', onFocusOut, true); window.removeEventListener('focus', onWindowFocus); };
   }, [nameFocus]);
 
-  const closeForms = () => { setValidation(''); setFormError(''); setPieceEditor(undefined); setDeleting(undefined); };
-  const usable = items.filter(item => !item.candidate);
-  const listed = usable.filter(item => matches(query, item.name, ...savedPieces(item).map(piece => piece.text)));
+  const closeForms = () => { setValidation(''); setFormError(''); setDeleting(undefined); setToRule(undefined); };
+  const usable = usableKnowledge(items);
+  const listed = query ? usable.filter(item => matches(query, item.name, item.body)) : usable;
   const paged = usePaged(listed, `${workspaceKey}:${query}`);
-  const proposals = items.flatMap(item => candidatePieces(item).map(piece => ({ item, piece })));
+  const proposals = items.flatMap(item => item.proposals.map(proposal => ({ item, proposal })));
   const color = editor?.color ?? defaultKnowledgeColor(items);
   // Resolve names only on user input. Never rebind a selection to a newer revision or another item in a later snapshot.
   function enterName(form: Editor, name: string, choice?: KnowledgeItem) {
     const explicit = !!choice;
-    if (!form.id && !choice) {
+    if (!form.item && !choice) {
       const key = name.trim().toLowerCase();
       const matching = usable.filter(item => item.name.toLowerCase() === key);
       if (matching.length === 1 && !knowledge.hidden) choice = matching[0];
     }
-    const target = choice && { id: choice.id, scope: choice.scope, revision: choice.revision, explicit };
+    const target = choice && { item: choice, explicit };
     setEditor({ ...form, name, target });
     setFormError(''); setValidation('');
   }
-  const typed = editor && !editor.id ? editor.name.trim().toLowerCase() : '';
+  const typed = editor && !editor.item ? editor.name.trim().toLowerCase() : '';
   const exact = typed ? usable.filter(item => item.name.toLowerCase() === typed) : [];
   const target = editor?.target;
   const existing = target && (target.explicit || (exact.length === 1 && !knowledge.hidden))
-    ? exact.find(item => item.id === target.id && item.revision === target.revision && item.scope === target.scope && !blocked?.includes(item.scope)) : undefined;
+    ? exact.find(item => item.id === target.item.id && item.revision === target.item.revision && item.rowHash === target.item.rowHash && item.scope === target.item.scope && !blocked?.includes(item.scope)) : undefined;
   const needChoice = !existing && (!!target || exact.length > 0);
-  const nameMatches = !editor || editor.id || existing ? [] : exact.length ? exact : (typed
+  const nameMatches = !editor || editor.item || existing ? [] : exact.length ? exact : (typed
     ? usable.filter(item => item.name.toLowerCase().includes(typed))
     : [...usable].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))).slice(0, NAME_MATCHES);
   const scopeBlocked = editor && blocked?.includes(editor.scope);
   const saveLocked = submitting || locked || needChoice || (existing
     ? !editor?.text.trim()
-    : !editor || scopeBlocked || (!!editor.id && !items.some(item => item.id === editor.id)));
+    : !editor || scopeBlocked || (!!editor.item && !items.some(item => item.id === editor.item?.id)));
 
-  /** The revision a form is sent with: the one it was opened at, or after a failed submit the list's own (the person has seen the error and sends the form again). */
-  const revisionOf = (id: string, opened: number, rebase: boolean | undefined) => rebase ? itemsRef.current.find(item => item.id === id)?.revision ?? opened : opened;
-
-  /** A command that changes one thing right away (accept, reject, delete a piece, optimize). */
   async function act(command: Parameters<typeof knowledge.command>[0]) {
-    if (locked && command.action !== 'optimize') return;
+    if (locked) return;
     setError('');
     const reply = await knowledge.command(command);
     if (!reply.ok) setError(reply.error || t('tools.failed'));
@@ -253,67 +257,91 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
     const to = index + (down ? 1 : -1);
     if (index >= 0 && listed[to]) void move(id, { id: listed[to].id, after: down, page: Math.floor(to / paged.size) }, true);
   }
-  async function optimize(item: KnowledgeItem) {
-    const mark = (on: boolean) => setStarting(previous => { const next = new Set(previous); if (on) next.add(item.id); else next.delete(item.id); return next; });
-    mark(true);
-    await act({ action: 'optimize', id: item.id, revision: item.revision });
-    mark(false);
-  }
   async function save() {
     if (!editor || saveLocked) return;
-    const name = editor.name.trim(); const text = editor.text; const hasText = normalizeKnowledgeText(text).length > 0;
+    const name = editor.name.trim(); const { text, anchor } = editor;
     if (!nameOk(name)) { setValidation(t('knowledge.nameInvalid')); return; }
     if (!existing && !isKnowledgeColor(color)) { setValidation(t('knowledge.colorInvalid')); return; }
-    if (!editor.id && hasText && !textOk(text)) { setValidation(t('knowledge.textInvalid')); return; }
+    if (anchor && (!text.trim() || text.length > 8000)) { setValidation(t('knowledge.textInvalid')); return; }
+    const changed = text !== (editor.item?.body ?? '');
+    const over = changed && bytesOver(t, text, KNOWLEDGE_BYTES);
+    if (over) { setValidation(over); return; }
     setValidation(''); setFormError(''); setSubmitting(true);
-    const fields = { name, color, scope: editor.scope, mode: editor.mode, autoRetention: editor.autoRetention };
-    const piece = { text, ...(editor.anchor ? { anchor: editor.anchor } : {}) };
-    const reply = await knowledge.command(editor.id
-      ? { action: 'update', id: editor.id, revision: revisionOf(editor.id, editor.revision ?? 0, editor.rebase), knowledge: { ...fields, use: editor.use } }
-      : existing ? { action: 'addPiece', id: existing.id, scope: existing.scope, revision: existing.revision, piece }
-      : { action: 'create', knowledge: fields, ...(hasText ? { piece } : {}) });
+    const fields = { name, color, scope: editor.scope, mode: editor.mode, autoRetention: editor.autoRetention, ...(changed ? { body: text } : {}) };
+    const reply = await knowledge.command(editor.item
+      ? { action: 'update', ...editTarget(editor.item), knowledge: fields }
+      : existing ? { action: 'append', ...editTarget(existing), scope: existing.scope, text, ...(anchor ? { anchor } : {}) }
+      : { action: 'create', knowledge: fields, ...(anchor ? { anchor } : {}) });
     setSubmitting(false);
     if (reply.ok) { showEditor(); return; }
     setFormError(reply.error || t('tools.failed'));
-    setEditor(previous => previous && { ...previous, rebase: true });
-  }
-  const changedTarget = pieceEditor && !pieceEditor.pieceId && !items.some(item =>
-    item.id === pieceEditor.id && item.scope === pieceEditor.scope && item.revision === pieceEditor.revision);
-  async function savePiece() {
-    if (!pieceEditor || submitting || locked || changedTarget) return;
-    const { id, scope, revision, pieceId, text } = pieceEditor;
-    if (!normalizeKnowledgeText(text) || !textOk(text)) { setValidation(t('knowledge.textInvalid')); return; }
-    setValidation(''); setFormError(''); setSubmitting(true);
-    const reply = await knowledge.command(pieceId
-      ? { action: 'updatePiece', id, revision: revisionOf(id, revision, pieceEditor.rebase), pieceId, text }
-      : { action: 'addPiece', id, scope, revision, piece: { text } });
-    setSubmitting(false);
-    if (reply.ok) { setPieceEditor(undefined); return; }
-    setFormError(reply.error || t('tools.failed'));
-    setPieceEditor(previous => previous && { ...previous, rebase: true });
   }
   async function remove() {
     if (!deleting || locked) return;
     setSubmitting(true); setFormError('');
-    const reply = await knowledge.command({ action: 'delete', id: deleting.id, revision: deleting.revision });
+    const reply = await knowledge.command({ action: 'delete', ...editTarget(deleting) });
     setSubmitting(false);
     if (reply.ok) setDeleting(undefined); else setFormError(reply.error || t('tools.failed'));
   }
-  const toggle = (id: string, open?: boolean) => setExpanded(previous => { const next = new Set(previous); if (open ?? !next.has(id)) next.add(id); else next.delete(id); return next; });
+  function openToRule(item: KnowledgeItem, body: string, mode: KnowledgeMode) {
+    if (!onCreateRule || item.candidate) return;
+    closeForms();
+    showEditor();
+    setToRule({
+      item,
+      name: slugifyRuleName(item.name),
+      scope: item.scope,
+      mode: mode === 'pinned' ? 'pinned' : 'auto',
+      description: item.name,
+      body,
+      transfer: 'copy',
+    });
+  }
+  async function submitToRule() {
+    if (!toRule || !onCreateRule || submitting || locked) return;
+    // A rule contains saved material only. Moving a mixed row would discard its pending proposals.
+    if (toRule.transfer === 'move' && toRule.item.proposals.length) {
+      setValidation(`${t('knowledge.candidates')} · ${t('tools.failed')}`);
+      return;
+    }
+    const name = toRule.name.trim();
+    const description = toRule.description.trim();
+    const body = toRule.body.trim();
+    const valid = /^[a-z0-9-]{2,40}$/.test(name) && description.length <= 500 && !control.test(description) && body.length > 0;
+    if (!valid) { setValidation(t('rules.invalid')); return; }
+    const composed = composeRule(name, description, body);
+    const over = bytesOver(t, composed, RULE_BYTES);
+    if (over) { setValidation(over); return; }
+    setValidation(''); setFormError(''); setSubmitting(true);
+    let created = toRule.created;
+    if (!created) {
+      const reply = await onCreateRule({ scope: toRule.scope, name, mode: toRule.mode, description, body,
+        ...(toRule.transfer === 'move' ? { moveRoot: workspaceKey } : {}) });
+      if (!reply.ok) {
+        setSubmitting(false);
+        setFormError(reply.error || t('tools.failed'));
+        return;
+      }
+      created = reply.created;
+    }
+    if (toRule.transfer === 'move') {
+      const del = created && await knowledge.command({ action: 'delete', ...editTarget(toRule.item), forRule: created });
+      if (!del?.ok) {
+        setSubmitting(false);
+        setToRule({ ...toRule, created });
+        setFormError(t('knowledge.movePartialFailed', { error: del?.error || t('tools.failed') }));
+        return;
+      }
+    }
+    setSubmitting(false);
+    setToRule(undefined);
+    onSwitchToRules?.();
+  }
   const roleTitle = (name: string) => bundledRoleTitle(roster.role(name), t, name);
   const teamTitle = (id: string) => roster.team(id)?.title || id;
 
-  const message = error || knowledge.notice;
+  const message = error || knowledge.notice || migration?.error;
   const formAlert = (testId: string) => (validation || formError) ? <p className="ui-err" role="alert" data-testid={testId}>{revealControls(validation || formError)}</p> : null;
-  const pieceForm = (item: KnowledgeItem) => pieceEditor?.id === item.id && <InPageDialog title={t(pieceEditor.pieceId ? 'knowledge.pieceEditTitle' : 'knowledge.pieceAddTitle')} testId="knowledge-piece-editor" onClose={() => setPieceEditor(undefined)} pending={submitting}>
-    <form noValidate className="ui-form knowledge-form" onSubmit={event => { event.preventDefault(); void savePiece(); }}><fieldset disabled={submitting}>
-      {pieceEditor.anchor && <p className="knowledge-anchor"><Icon name="file" size={12} /><code>{revealControls(anchorLabel(pieceEditor.anchor))}</code></p>}
-      <Field label={t('knowledge.text')}>{id => <textarea id={id} value={pieceEditor.text} data-testid="knowledge-piece-input" rows={6} spellCheck={false} onChange={event => setPieceEditor({ ...pieceEditor, text: event.target.value })} />}</Field>
-    </fieldset>{formAlert('knowledge-piece-error')}
-    {changedTarget && <span className="ui-err" role="alert">{t('knowledge.chooseAgain')}</span>}
-    <FormActions><button type="button" className="btn" disabled={submitting} onClick={() => setPieceEditor(undefined)}>{t('tools.cancel')}</button>
-      <button type="submit" className="btn primary" data-testid="knowledge-piece-save" disabled={submitting || locked || changedTarget}>{t('tools.save')}</button></FormActions></form>
-  </InPageDialog>;
 
   return <div ref={view} className="tools-scroll-body knowledge-view" data-testid="knowledge-view"
     onDragStart={startDrag} onDragEnd={endDrag} onDragEnter={event => handleDrag(event, false)} onDragOver={event => handleDrag(event, false)} onDrop={event => handleDrag(event, true)}
@@ -321,13 +349,17 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
     onKeyDown={step} data-drop-page={marker?.page === undefined ? undefined : marker.page > paged.page ? 'next' : 'previous'}>
     {proposals.length > 0 && <ViewSection sectionKey="tools-knowledge-candidates" title={t('knowledge.candidates')} status={proposals.length} bodyClassName="ui-flush" data-testid="knowledge-candidates">
       <DataTable columns="minmax(0, 1fr) 56px" label={t('knowledge.candidates')} head={[t('knowledge.col.proposal'), '']}>
-        {proposals.map(({ item, piece }) => <Row key={piece.id} testId={`knowledge-candidate-${piece.id}`}>
+        {proposals.map(({ item, proposal }) => <Row key={proposal.id} testId={`knowledge-candidate-${proposal.id}`}>
           <Cell wrap><span className="knowledge-name"><KnowledgeDot color={item.color} /><strong>{revealControls(item.name)}</strong>
-            {piece.anchor && <span className="ui-mono ui-muted knowledge-anchor-inline">{revealControls(anchorLabel(piece.anchor))}</span>}</span>
-            <PieceText text={piece.text} /></Cell>
+            {proposal.anchor && <button type="button" className="knowledge-anchor-link knowledge-anchor-inline"
+              data-testid={`knowledge-candidate-anchor-${proposal.id}`}
+              title={t('knowledge.openAnchor')} disabled={locked || proposal.anchor.status === 'missing'}
+              onClick={() => { void act({ action: 'openAnchor', path: proposal.anchor!.path, line: proposal.anchor!.startLine }); }}>
+              <Icon name="file" size={11} /><code>{revealControls(anchorLabel(proposal.anchor))}</code></button>}</span>
+            <pre className="knowledge-text">{revealControls(proposal.text)}</pre></Cell>
           <Actions>
-            <IconButton icon="check" label={t('knowledge.accept')} disabled={locked} testId={`knowledge-accept-${piece.id}`} onClick={() => { void act({ action: 'acceptPiece', id: item.id, revision: item.revision, pieceId: piece.id }); }} />
-            <IconButton icon="x" tone="danger" label={t('knowledge.reject')} disabled={locked} testId={`knowledge-reject-${piece.id}`} onClick={() => { void act({ action: 'deletePiece', id: item.id, revision: item.revision, pieceId: piece.id }); }} />
+            <IconButton icon="check" label={t('knowledge.accept')} disabled={locked} testId={`knowledge-accept-${proposal.id}`} onClick={() => { void act({ action: 'acceptProposal', ...editTarget(item), proposalId: proposal.id }); }} />
+            <IconButton icon="x" tone="danger" label={t('knowledge.reject')} disabled={locked} testId={`knowledge-reject-${proposal.id}`} onClick={() => { void act({ action: 'rejectProposal', ...editTarget(item), proposalId: proposal.id }); }} />
           </Actions>
         </Row>)}
       </DataTable>
@@ -339,7 +371,7 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
           {t('tokens.estimate', { count: usage.estimatedTokens.toLocaleString(locale) })}
         </span></>}
       actions={<><button type="button" className="btn small knowledge-create" title={t('knowledge.create')} aria-label={t('knowledge.create')} data-testid="knowledge-create" data-tools-dialog-fallback disabled={locked || !firstScope}
-        onClick={() => { if (firstScope) { closeForms(); showEditor({ name: '', scope: firstScope, use: 'original', mode: 'auto', autoRetention: 'session', text: '' }); } }}><Icon name="plus" size={12} /><span>{t('knowledge.create')}</span></button>
+        onClick={() => { if (firstScope) { closeForms(); showEditor({ name: '', scope: firstScope, mode: 'auto', autoRetention: 'session', text: '' }); } }}><Icon name="plus" size={12} /><span>{t('knowledge.create')}</span></button>
         <SectionRefresh onClick={() => { void refresh(true); }} disabled={disabled || knowledge.pending} testId="knowledge-refresh" /></>}>
       <Toolbar>
         <form className="knowledge-search-bar" role="search" onSubmit={event => { event.preventDefault(); applySearch(); }}>
@@ -354,65 +386,90 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
       </Toolbar>
       {message && <p className="ui-note" role="alert" data-testid="knowledge-error">{revealControls(message)}</p>}
       {knowledge.hidden > 0 && <p className="ui-note ui-muted" role="status" data-testid="knowledge-hidden">{t('knowledge.hidden', { count: knowledge.hidden })}</p>}
-      {editor && <InPageDialog title={t(editor.id ? 'knowledge.editTitle' : editor.adding ? 'knowledge.addTitle' : 'knowledge.createTitle')} testId="knowledge-editor" onClose={() => showEditor()} pending={submitting}>
+      {editor && <InPageDialog title={t(editor.item ? 'knowledge.editTitle' : editor.adding ? 'knowledge.addTitle' : 'knowledge.createTitle')} testId="knowledge-editor" onClose={() => showEditor()} pending={submitting}>
         <form noValidate className="ui-form knowledge-form" onSubmit={event => { event.preventDefault(); void save(); }}><fieldset disabled={submitting}>
+          {editor.item?.file && <div className="knowledge-file-bar" data-testid="knowledge-editor-file">
+            <Icon name="file" size={12} />
+            <code title={editor.item.file}>{revealControls(fileBaseName(editor.item.file))}</code>
+            <button type="button" className="btn small subtle" data-testid="knowledge-editor-open-file" disabled={locked}
+              onClick={() => { void act({ action: 'open', id: editor.item!.id }); }}>
+              <Icon name="external" size={12} />{t('knowledge.open')}</button>
+            {onCreateRule && !editor.item.candidate && <button type="button" className="btn small subtle" data-testid="knowledge-editor-to-rule" disabled={locked || !editor.text.trim()}
+              onClick={() => openToRule(editor.item!, editor.text, editor.mode)}><Icon name="file" size={12} />{t('knowledge.toRule')}</button>}
+          </div>}
           <Field label={t('knowledge.name')}>{id => <input id={id} ref={nameField} value={editor.name} data-testid="knowledge-name" maxLength={40} autoComplete="off" onChange={event => enterName(editor, event.target.value)} />}</Field>
           {needChoice && <span className="ui-muted" role="status">{t(target ? 'knowledge.chooseAgain' : 'knowledge.chooseTarget')}</span>}
           {nameMatches.length > 0 && <ul className="knowledge-matches" aria-label={t('tools.knowledge')} data-testid="knowledge-name-matches">{nameMatches.map(item => <li key={item.id}>
             <button type="button" data-testid={`knowledge-name-match-${item.id}`} disabled={blocked?.includes(item.scope)} onClick={() => enterName(editor, item.name, item)}><KnowledgeDot color={item.color} /><span>{revealControls(item.name)}</span>
-              <Badge>{t(`knowledge.scope.${item.scope}`)}</Badge>
-              <span className="ui-muted">{t('knowledge.pieces', { count: savedPieces(item).length })}</span></button>
+              <Badge>{t(`knowledge.scope.${item.scope}`)}</Badge></button>
           </li>)}</ul>}
           {existing
-            ? <p className="knowledge-existing" data-testid="knowledge-existing"><KnowledgeDot color={existing.color} /><strong>{revealControls(existing.name)}</strong><Badge>{t(`knowledge.scope.${existing.scope}`)}</Badge><span>{t('knowledge.pieces', { count: savedPieces(existing).length })}</span></p>
+            ? <p className="knowledge-existing" data-testid="knowledge-existing"><KnowledgeDot color={existing.color} /><strong>{revealControls(existing.name)}</strong><Badge>{t(`knowledge.scope.${existing.scope}`)}</Badge></p>
             : !needChoice && <>
               <ColorField t={t} value={color} onChange={value => setEditor({ ...editor, color: value })} />
               <ChoiceField label={t('skills.scope')}>
                 <ScopeChoice t={t} label={t('skills.scope')} testId="knowledge-scope" value={editor.scope} blocked={scopeChoicesBlocked} onChange={scope => setEditor({ ...editor, scope })} />
-                {!editor.id && scopeBlocked && planId && canUpdateScope(editor.scope) &&
+                {!editor.item && scopeBlocked && planId && canUpdateScope(editor.scope) &&
                   <button type="button" className="btn small knowledge-scope-update" data-testid="knowledge-scope-update"
                     disabled={locked || migration?.running || !updates}
                     onClick={event => updates?.open(event.currentTarget, planId)}>{t('knowledge.update')}</button>}
               </ChoiceField>
-              <Field label={t('knowledge.modeField')}>{id => <select id={id} data-testid="knowledge-mode" value={editor.mode} onChange={event => setEditor({ ...editor, mode: event.target.value as KnowledgeMode })}>
-                <option value="pinned">{t('knowledge.mode.pinned')}</option>
-                <option value="auto">{t('knowledge.mode.auto')}</option>
-                <option value="manual">{t('knowledge.mode.manual')}</option></select>}</Field>
+              <ApplyMode t={t} testId="knowledge-mode" value={editor.mode} onChange={mode => setEditor({ ...editor, mode })} />
               {editor.mode === 'auto' && <Field label={t('knowledge.autoRetention')}>{id => <select id={id} data-testid="knowledge-auto-retention" value={editor.autoRetention} onChange={event => setEditor({ ...editor, autoRetention: event.target.value as KnowledgeAutoRetention })}>
                 <option value="session">{t('knowledge.autoRetention.session')}</option>
                 <option value="turn">{t('knowledge.autoRetention.turn')}</option></select>}</Field>}
             </>}
-          {editor.id
-            ? <Field label={t('knowledge.use')}>{id => <select id={id} data-testid="knowledge-use" value={editor.use} onChange={event => setEditor({ ...editor, use: event.target.value as KnowledgeUse })}>
-              <option value="original">{t('knowledge.use.original')}</option><option value="optimized">{t('knowledge.use.optimized')}</option></select>}</Field>
-            : <>
-              {editor.anchor && <p className="knowledge-anchor" data-testid="knowledge-anchor"><Icon name="file" size={12} /><code>{revealControls(anchorLabel(editor.anchor))}</code></p>}
-              {/* The lines of an anchored piece stay as the editor sent them, so the anchor stays true. */}
-              <Field label={t('knowledge.text')}>{id => <textarea id={id} value={editor.text} data-testid="knowledge-text" rows={6} spellCheck={false} readOnly={!!editor.anchor} onChange={event => setEditor({ ...editor, text: event.target.value })} />}</Field>
-            </>}
+          {editor.anchor && <p className="knowledge-anchor" data-testid="knowledge-anchor"><Icon name="file" size={12} /><code>{revealControls(anchorLabel(editor.anchor))}</code></p>}
+          <Field label={t('knowledge.text')}>{id => <textarea id={id} value={editor.text} data-testid="knowledge-text" rows={6} spellCheck={false} readOnly={!!editor.anchor} onChange={event => setEditor({ ...editor, text: event.target.value })} />}</Field>
+          {editor.item?.anchors.map(anchor => <span key={anchor.id} className="knowledge-anchor">
+            <button type="button" className="knowledge-anchor-link" data-testid={`knowledge-anchor-open-${anchor.id}`}
+              title={`${t('knowledge.openAnchor')} · ${anchorLabel(anchor)}`} disabled={locked || anchor.status === 'missing'}
+              onClick={() => { void act({ action: 'openAnchor', path: anchor.path, line: anchor.startLine }); }}>
+              <Icon name="file" size={12} /><code>{revealControls(anchorLabel(anchor))}</code>
+            </button>
+            <Badge tone={anchor.status === 'current' ? 'ok' : anchor.status === 'missing' ? 'error' : 'warn'}>{t(`knowledge.anchor.${anchor.status}`)}</Badge>
+          </span>)}
         </fieldset>{formAlert('knowledge-editor-error')}
         <FormActions><button type="button" className="btn" data-testid="knowledge-cancel" disabled={submitting} onClick={() => showEditor()}>{t('tools.cancel')}</button>
           <button type="submit" className="btn primary" data-testid="knowledge-save" disabled={saveLocked}>{t('tools.save')}</button></FormActions></form>
       </InPageDialog>}
+      {toRule && <InPageDialog title={t('knowledge.toRuleTitle')} testId="knowledge-to-rule-dialog" onClose={() => setToRule(undefined)} pending={submitting}>
+        <form noValidate className="ui-form knowledge-form" onSubmit={event => { event.preventDefault(); void submitToRule(); }}><fieldset disabled={submitting || !!toRule.created}>
+          <div className="ui-field-row">
+            <Field label={t('rules.name')}>{id => <input id={id} value={toRule.name} spellCheck={false} data-testid="knowledge-to-rule-name" maxLength={40}
+              placeholder={t('knowledge.ruleNameHint')} onChange={event => setToRule({ ...toRule, name: event.target.value })} />}</Field>
+            <ChoiceField label={t('skills.scope')}><ScopeChoice t={t} label={t('skills.scope')} testId="knowledge-to-rule-scope" value={toRule.scope} onChange={scope => setToRule({ ...toRule, scope })} /></ChoiceField>
+          </div>
+          <ApplyMode rule t={t} testId="knowledge-to-rule-mode" value={toRule.mode} onChange={mode => setToRule({ ...toRule, mode })} />
+          <Field label={t('rules.description')}>{id => <input id={id} value={toRule.description} data-testid="knowledge-to-rule-description" maxLength={500}
+            onChange={event => setToRule({ ...toRule, description: event.target.value })} />}</Field>
+          <Field label={t('rules.body')}>{id => <textarea id={id} className="tools-mono" value={toRule.body} data-testid="knowledge-to-rule-body" rows={7} spellCheck={false}
+            onChange={event => setToRule({ ...toRule, body: event.target.value })} />}</Field>
+          <ChoiceField label={t('knowledge.transferMode')}>
+            <Segmented label={t('knowledge.transferMode')} value={toRule.transfer} testId="knowledge-to-rule-transfer"
+              options={[{ id: 'copy', label: t('knowledge.transfer.copy') }, { id: 'move', label: t('knowledge.transfer.move') }]}
+              onChange={transfer => setToRule({ ...toRule, transfer })} />
+          </ChoiceField>
+        </fieldset>{formAlert('knowledge-to-rule-error')}
+        <FormActions><button type="button" className="btn" disabled={submitting} onClick={() => setToRule(undefined)}>{t('tools.cancel')}</button>
+          <button type="submit" className="btn primary" data-testid="knowledge-to-rule-submit" disabled={submitting || locked || !onCreateRule}>{t('rules.save')}</button></FormActions></form>
+      </InPageDialog>}
+      <div className="tools-narrow" style={{ '--ui-cols-narrow': COLUMNS } as CSSProperties}>
       <DataTable columns={COLUMNS} label={t('tools.knowledge')} testId="knowledge-list" empty={!listed.length}
-        head={[t('knowledge.name'), <span key="mode" className="knowledge-center">{t('knowledge.mode')}</span>, <span key="pieces" className="knowledge-center">{t('knowledge.col.pieces')}</span>, '']}>
-        {paged.slice.map(item => <KnowledgeRow key={item.id} item={item} t={t} open={expanded.has(item.id)} onToggle={() => toggle(item.id)}
+        head={[t('knowledge.name'), <span key="mode" className="tools-mode">{t('knowledge.mode')}</span>, '']}>
+        {paged.slice.map(item => <KnowledgeRow key={item.id} item={item} t={t}
           dropSide={marker?.id === item.id ? (marker.after ? 'after' : 'before') : undefined}
-          locked={locked} orderLocked={orderLocked} busy={knowledge.optimizing === item.id || starting.has(item.id)} roleTitle={roleTitle} teamTitle={teamTitle} canInsert={!!onInsertText}
-          onInsert={() => onInsertText?.(usedContent(item))}
-          onAddPiece={() => { closeForms(); showEditor(); toggle(item.id, true); setPieceEditor({ id: item.id, scope: item.scope, revision: item.revision, text: '' }); }}
-          onEditPiece={piece => { closeForms(); showEditor(); setPieceEditor({ id: item.id, scope: item.scope, revision: item.revision, pieceId: piece.id, text: piece.text, anchor: piece.anchor }); }}
-          onDeletePiece={piece => { void act({ action: 'deletePiece', id: item.id, revision: item.revision, pieceId: piece.id }); }}
-          onOptimize={() => { void optimize(item); }}
-          onMode={mode => { void act({ action: 'setMode', id: item.id, revision: item.revision, mode }); }}
-          onEdit={() => { closeForms(); showEditor({ id: item.id, revision: item.revision, name: item.name, color: item.color, scope: item.scope, use: item.use, mode: item.mode, autoRetention: item.autoRetention, text: '' }); }}
+          locked={locked} orderLocked={orderLocked} roleTitle={roleTitle} teamTitle={teamTitle} canInsert={!!onInsertText}
+          onInsert={() => onInsertText?.(item.body)}
+          onMode={mode => { void act({ action: 'setMode', ...editTarget(item), mode }); }}
+          onEdit={() => { closeForms(); showEditor({ item, name: item.name, color: item.color, scope: item.scope, mode: item.mode, autoRetention: item.autoRetention, text: item.body }); }}
           onDelete={() => { closeForms(); showEditor(); setDeleting(item); }}
-          pieceForm={pieceForm(item)}
           confirm={deleting?.id === item.id && <ConfirmDelete t={t} testId="knowledge-delete-confirm" yesTestId="knowledge-delete-yes" question={t('knowledge.deleteQuestion', { name: deleting.name })}
             locked={locked || submitting} pending={submitting} onCancel={() => setDeleting(undefined)} onConfirm={() => { void remove(); }}>
             {formError && <p className="ui-err" role="alert" data-testid="knowledge-delete-error">{revealControls(formError)}</p>}
           </ConfirmDelete>} />)}
       </DataTable>
+      </div>
       <Pager paged={paged} testId="knowledge-pager" />
     </ViewSection>
   </div>;
@@ -446,76 +503,38 @@ function ColorField({ t, value, onChange }: { t: Translate; value: string; onCha
   </div>;
 }
 
-/** A piece's text exactly as written: preformatted plain text, never markup. */
-function PieceText({ text }: { text: string }) {
-  return <pre className="knowledge-text">{revealControls(text)}</pre>;
-}
-
 interface RowProps {
-  item: KnowledgeItem; t: Translate; open: boolean; locked: boolean; orderLocked: boolean; busy: boolean; canInsert: boolean;
+  item: KnowledgeItem; t: Translate; locked: boolean; orderLocked: boolean; canInsert: boolean;
   dropSide?: 'before' | 'after';
   roleTitle: (name: string) => string; teamTitle: (id: string) => string;
-  onToggle: () => void; onInsert: () => void; onAddPiece: () => void; onEditPiece: (piece: KnowledgePiece) => void; onDeletePiece: (piece: KnowledgePiece) => void;
-  onOptimize: () => void; onMode: (mode: KnowledgeMode) => void; onEdit: () => void; onDelete: () => void; pieceForm: ReactNode; confirm: ReactNode;
+  onInsert: () => void; onMode: (mode: KnowledgeMode) => void; onEdit: () => void; onDelete: () => void; confirm: ReactNode;
 }
 
-/** One knowledge: its row (name, pieces, scope, actions) and, opened, its tools, optimized text and saved pieces. */
-function KnowledgeRow({ item, t, open, locked, orderLocked, busy, canInsert, roleTitle, teamTitle, onToggle, onInsert, onAddPiece, onEditPiece, onDeletePiece, onOptimize, onMode, onEdit, onDelete, pieceForm, confirm, dropSide }: RowProps) {
-  const bodyId = useId();
-  const saved = savedPieces(item); const use = knowledgeUse(item); const content = usedContent(item);
+function KnowledgeRow({ item, t, locked, orderLocked, canInsert, roleTitle, teamTitle, onInsert, onMode, onEdit, onDelete, confirm, dropSide }: RowProps) {
   return <div role="rowgroup" className="knowledge-group" data-knowledge-id={item.id} data-drop-side={dropSide} data-testid={`knowledge-row-${item.id}`}>
     <Row className="knowledge-row">
       <Cell className="knowledge-line">
-        <button type="button" className="knowledge-toggle" data-knowledge-handle={item.id} draggable={!orderLocked} aria-keyshortcuts={orderLocked ? undefined : 'Alt+ArrowUp Alt+ArrowDown'}
-          data-testid={`knowledge-toggle-${item.id}`} aria-expanded={open} aria-controls={bodyId} title={`${t(open ? 'section.collapse' : 'section.expand')}${orderLocked ? '' : ` · ${t('knowledge.reorder')}`}`} onClick={onToggle}>
-          <Icon name={open ? 'chevronDown' : 'chevron'} size={12} /><span className="knowledge-tag" style={{ '--knowledge-color': item.color } as CSSProperties}><KnowledgeDot color={item.color} /><span>{revealControls(item.name)}</span></span>
-        </button>
+        <span className="knowledge-tag" style={{ '--knowledge-color': item.color } as CSSProperties}
+          data-knowledge-handle={item.id} draggable={!orderLocked} tabIndex={orderLocked ? undefined : 0}
+          aria-keyshortcuts={orderLocked ? undefined : 'Alt+ArrowUp Alt+ArrowDown'} title={orderLocked ? undefined : t('knowledge.reorder')}>
+          <KnowledgeDot color={item.color} /><span>{revealControls(item.name)}</span>
+        </span>
         <span className="knowledge-badges">
           <Badge tone={item.scope === 'project' ? 'accent' : 'neutral'} testId={`knowledge-scope-${item.id}`}>{t(`knowledge.scope.${item.scope}`)}</Badge>
-          {use !== 'original' && <Badge tone="info" testId={`knowledge-use-${item.id}`}>{t(`knowledge.use.${use}`)}</Badge>}
           {item.roles.map(name => <Badge key={`role:${name}`} icon="user">{roleTitle(name)}</Badge>)}
           {item.teams.map(id => <Badge key={`team:${id}`} icon="users">{teamTitle(id)}</Badge>)}
         </span>
       </Cell>
-      <Cell className="knowledge-center">
-        <select className="knowledge-mode-select" data-mode={item.mode} value={item.mode} disabled={locked}
-          aria-label={t('knowledge.modeLabel', { name: plainControls(item.name) })}
-          data-testid={`knowledge-mode-${item.id}`}
-          onChange={event => onMode(event.target.value as KnowledgeMode)}>
-          <option value="pinned">{t('knowledge.mode.pinned')}</option>
-          <option value="auto">{t('knowledge.mode.auto')}</option>
-          <option value="manual">{t('knowledge.mode.manual')}</option>
-        </select>
+      <Cell className="tools-mode">
+        <ApplyMode t={t} value={item.mode} disabled={locked} rowLabel={t('knowledge.modeLabel', { name: plainControls(item.name) })}
+          testId={`knowledge-mode-${item.id}`} onChange={onMode} />
       </Cell>
-      <Cell className="knowledge-count knowledge-center"><span data-testid={`knowledge-count-${item.id}`}>{saved.length}</span></Cell>
       <Actions>
-        <IconButton icon="send" label={t('knowledge.insert')} testId={`knowledge-insert-${item.id}`} disabled={!canInsert || !content.trim() || content.length > INSERT_LIMIT} onClick={onInsert} />
+        <IconButton icon="send" label={t('knowledge.insert')} testId={`knowledge-insert-${item.id}`} disabled={!canInsert || item.body.length > INSERT_LIMIT || !item.body.trim()} onClick={onInsert} />
         <IconButton icon="edit" label={t('knowledge.edit')} testId={`knowledge-edit-${item.id}`} disabled={locked} onClick={onEdit} />
         <IconButton icon="trash" tone="danger" label={t('knowledge.delete')} testId={`knowledge-delete-${item.id}`} disabled={locked} onClick={onDelete} />
       </Actions>
     </Row>
     {confirm}
-    <div id={bodyId} className="knowledge-body" hidden={!open}>{open && <>
-      <div className="knowledge-body-bar">
-        <span className="ui-muted">{t('knowledge.pieces', { count: saved.length })}</span>
-        <button type="button" className="btn small subtle" data-testid={`knowledge-optimize-${item.id}`} title={t('knowledge.optimizeHint')} aria-busy={busy} disabled={locked || busy || !saved.length} onClick={onOptimize}>
-          {busy && <span className="spinner" aria-hidden="true" />}{t(busy ? 'knowledge.optimizing' : 'knowledge.optimize')}</button>
-        <button type="button" className="btn small" data-testid={`knowledge-add-piece-${item.id}`} disabled={locked} onClick={onAddPiece}><Icon name="plus" size={12} />{t('knowledge.addPiece')}</button>
-      </div>
-      {pieceForm}
-      {item.use === 'optimized' && item.optimized && <div className="knowledge-optimized" data-testid={`knowledge-optimized-${item.id}`}>
-        <Badge tone={use === 'optimized' ? 'info' : 'warn'}>{t(`knowledge.use.${use === 'optimized' ? 'optimized' : 'stale'}`)}</Badge><PieceText text={item.optimized.text} /></div>}
-      <ul className="knowledge-pieces" data-testid={`knowledge-pieces-${item.id}`} aria-label={t('knowledge.col.pieces')}>{saved.map(piece => <li key={piece.id} className="knowledge-piece" data-testid={`knowledge-piece-${piece.id}`}>
-        <div className="knowledge-piece-main">
-          {piece.anchor && <span className="knowledge-anchor" title={anchorLabel(piece.anchor)}><Icon name="file" size={12} /><code>{revealControls(anchorLabel(piece.anchor))}</code>
-            <Badge tone={piece.anchor.status === 'current' ? 'ok' : piece.anchor.status === 'missing' ? 'error' : 'warn'} testId={`knowledge-piece-status-${piece.id}`}>{t(`knowledge.anchor.${piece.anchor.status}`)}</Badge></span>}
-          <PieceText text={piece.text} />
-        </div>
-        <span className="ui-actions">
-          <IconButton icon="edit" label={t('knowledge.edit')} testId={`knowledge-piece-edit-${piece.id}`} disabled={locked} onClick={() => onEditPiece(piece)} />
-          <IconButton icon="trash" tone="danger" label={t('knowledge.delete')} testId={`knowledge-piece-delete-${piece.id}`} disabled={locked} onClick={() => onDeletePiece(piece)} />
-        </span>
-      </li>)}</ul>
-    </>}</div>
   </div>;
 }

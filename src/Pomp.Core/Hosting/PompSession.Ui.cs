@@ -232,6 +232,8 @@ namespace Pomp.Hosting
                     break;
                 case UiMessageTypes.BridgeRestart:
                     _goalRunner?.Stop(PompLanguage.Pick("다시 시작을 요청해서 목표 실행을 중지했어요.", "Goal execution stopped for restart."));
+                    // Re-offer any deferred startup updates when the user restarts POMP.
+                    _options.KnowledgeUpdates.ClearDeferred();
                     // Not queued behind chat commands: a restart can take a while (graceful stop, handshake, retries).
                     RestartAsync(_disposeCts.Token).Forget(_logger, "restart");
                     break;
@@ -654,8 +656,15 @@ namespace Pomp.Hosting
                 var body = replay?.Text ?? engineText ?? await ComposeMessageAsync(editorContext?.Text, text, attachments, sending.Token, send.RequestFiles, expectedCommand: send.ExpectedCommand).ConfigureAwait(false);
                 sending.Token.ThrowIfCancellationRequested();
                 ValidateChatTarget(send);
+                // A queued turn may beat the idle notification that retries a deferred server edit.
+                if (LocalServersSyncPending && !AcpSelected)
+                {
+                    bool local;
+                    lock (_stateLock) local = _info.Model?.Provider?.StartsWith("local-", StringComparison.Ordinal) == true;
+                    if (local) await _providerSetup.SyncLocalServersAsync().WithCancellation(sending.Token).ConfigureAwait(false);
+                }
                 var selectionText = replay == null && engineText == null && send.ExpectedCommand == null ? text : null;
-                await PrepareTurnKnowledgeAsync(promptId, selectionText, attachments, started.EditorContext?.Path, sending.Token).ConfigureAwait(false);
+                await PrepareTurnContextAsync(promptId, selectionText, attachments, started.EditorContext?.Path, started.RequestFiles, sending.Token).ConfigureAwait(false);
                 sending.Token.ThrowIfCancellationRequested();
                 var useAcp = IsAcp || (AcpSelected && send.ExpectedCommand == null);
                 if (replay != null && (useAcp != (replay.Acp != null) || (useAcp && !ReferenceEquals(replay.Acp, _acpClient)))) throw StaleBubble();
@@ -668,7 +677,7 @@ namespace Pomp.Hosting
                     BeginRun(turn, send, relay);
                     turn.SubmittedText = body;
                     BeginAcpExchange(turn, body, started.Timestamp);
-                    await StartAcpPromptAsync(turn, body, epoch, sending.Token, started.EditorContext?.Path).ConfigureAwait(false);
+                    await StartAcpPromptAsync(turn, body, epoch, sending.Token).ConfigureAwait(false);
                     lock (_stateLock) if (!epoch.IsCancellationRequested) _acpContext.Text = null;
                     return true;
                 }
@@ -788,6 +797,10 @@ namespace Pomp.Hosting
             await RequireEngineCommandsAsync(connection, cancellationToken, "pomp-permissions").ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             if (WorkspaceSwitchBlock() is string workspaceBlock) throw new InvalidOperationException(workspaceBlock);
+            lock (_stateLock)
+                if (LocalServersSyncPending && _info.Model?.Provider?.StartsWith("local-", StringComparison.Ordinal) == true)
+                    throw new InvalidOperationException(PompLanguage.Pick("로컬 서버 변경 사항이 적용되지 않았어요. 계정에서 새로고침해 주세요.",
+                        "Local server changes have not been applied. Refresh in Accounts."));
             // Never look up the bridge's newest connection after composition; send only to this epoch's process.
             var nativeMcp = TrackMcpCommand(command.GetString("message"));
             try { return await connection!.SendCommandAsync(command, _options.PromptTimeout, cancellationToken).ConfigureAwait(false); }

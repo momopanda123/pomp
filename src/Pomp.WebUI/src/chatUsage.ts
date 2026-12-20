@@ -1,7 +1,7 @@
 import { makeTranslate, type Locale, type Translate } from './i18n';
 import { ACP_PROVIDER, providerLabel, type SetupState, type SetupUsage } from './setup';
 import type { NoticeItem, TranscriptItem } from './state';
-import { limitName, limitTimeText, limitWindowText, planLabel, reportedFraction, usageAmountText, usagePercent, usageStatusText } from './usage';
+import { formatUsageAccountLabel, limitName, limitTimeText, limitWindowText, planLabel, reportedFraction, usageAmountText, usagePercent, usageStatusText } from './usage';
 
 /** A local command result is not part of the engine replay. Keep the latest invocation at its place in its own chat. */
 interface Entry { after?: string; notice: NoticeItem }
@@ -55,7 +55,8 @@ function formatChatUsage(usage: SetupUsage, setup: SetupState, locale: Locale, a
   for (const report of usage.reports) {
     if (!report.limits.length) continue;
     const provider = providerLabel(report.provider, setup.providers?.find(row => row.id === report.provider)?.name);
-    lines.push([provider, report.plan && t('usage.plan', { plan: planLabel(report.plan) }), report.account].filter(Boolean).join(' · '));
+    const account = formatUsageAccountLabel(report, usage.reports);
+    lines.push([provider, report.plan && t('usage.plan', { plan: planLabel(report.plan) }), account].filter(Boolean).join(' · '));
     for (const limit of report.limits) {
       const name = limitName(t, limit);
       const fraction = reportedFraction(limit);

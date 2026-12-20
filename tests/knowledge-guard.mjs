@@ -38,8 +38,8 @@ for(const configured of [false,true])test(`native ACP worker protects both copie
  writeFileSync(join(member,'.pomp','permissions.json'),JSON.stringify({version:1,default:'deny',rules:[]}));
  const write=path=>call('write',{path,content:''},member);
  assert.equal(write('src/file.cs'),undefined);
- for(const path of ['.pomp/knowledge.v3.json',join(root,'.pomp','knowledge.json'),join(root,'.pomp','knowledge.v3.json'),
-  join(member,'.pomp','local','knowledge-order.v3.json'),join(home,'.pomp','knowledge.v3.json'),'~/.pomp/knowledge.json',
+ for(const path of ['.pomp/knowledge.v3.json','.pomp/knowledge/notes.md',join(root,'.pomp','knowledge.json'),join(root,'.pomp','knowledge','team.md'),join(root,'.pomp','knowledge.v3.json'),
+  join(member,'.pomp','local','knowledge-order.v3.json'),join(member,'.pomp','local','knowledge.lock'),join(home,'.pomp','knowledge.v3.json'),join(home,'.pomp','knowledge','mine.md'),'~/.pomp/knowledge.json','~/.pomp/knowledge/mine.md',
   join(data,'knowledge-v2','d'.repeat(64)+'.json')]){
   assert.equal(write(path)?.block,true,path);
   assert.equal(call('move',{source:'notes.json',destination:path},member)?.block,true,path);
@@ -55,9 +55,11 @@ for(const configured of [false,true])test(`knowledge writes never reach ordinary
  if(configured)writeFileSync(join(root,'.pomp','permissions.json'),JSON.stringify({version:1,default:'deny',rules:[{tool:'*',effect:'allow'}]}));
  const mine=join(home,'.pomp','knowledge.v3.json'),project='.pomp/knowledge.v3.json';
  const denied=(tool,args,...context)=>assert.equal(call(tool,args,...context)?.block,true,`${tool}: ${JSON.stringify(args)}`);
- for(const path of [project,'.pomp/knowledge.json','src/../.pomp/knowledge.v79.json','.POMP\\KNOWLEDGE.V3.JSON',
-  '.pomp/local/knowledge.json','.pomp/local/knowledge-order.v3.json','.pomp/local/knowledge-sessions.json',
+ for(const path of [project,'.pomp/knowledge.json','.pomp/knowledge/notes.md','.pomp/knowledge/sub/a.md','.pomp/knowledge','src/../.pomp/knowledge.v79.json','.POMP\\KNOWLEDGE.V3.JSON',
+  '.pomp/local/knowledge.json','.pomp/local/knowledge.lock','.pomp/local/knowledge.backup.json','~/.pomp/knowledge.backup.json','~/.pomp/knowledge.lock','~/.pomp/knowledge/personal.md','.pomp/local/knowledge-order.v3.json','.pomp/local/knowledge-sessions.json',
   '~/.pomp/knowledge.v3.complete',mine,pathToFileURL(mine).href,
+  '.pomp/local/knowledge-backups/original.bak','~/.pomp/knowledge/knowledge-backups/mine.bak',
+  '~/.pomp/knowledge-backups','~/.pomp/knowledge-backups/mine.bak',
   join(data,'knowledge-v2','a'.repeat(64)+'.json'),join(data,'knowledge','0'.repeat(64)+'.json')]){
   denied('write',{path,content:''});
   denied('edit',{input:`[ordinary.txt#aaaa]\nREM\n[${path}#baba]\nREM`},root,'sub');
@@ -68,6 +70,7 @@ for(const configured of [false,true])test(`knowledge writes never reach ordinary
  denied('edit',{path:'ordinary.txt',edits:[{op:'update',rename:project}]});
  denied('move',{source:project,destination:'backup.json'});
  denied('delete',{files:[...Array(110).fill('notes.txt'),{path:project}]});
+ denied('delete',{files:[{path:join(home,'.pomp','knowledge-backups','mine.bak')}]},member,'sub');
  denied('lsp',{action:'rename_file',file:'.pomp/new.json',new_name:'knowledge.v3.json'});
  denied('ast_edit',{paths:['ordinary.json',project]});
  denied('rename_project_file',{path:'.pomp/copy.json',newName:'knowledge.json'});
@@ -79,12 +82,17 @@ for(const configured of [false,true])test(`knowledge writes never reach ordinary
  denied('write',{path:'alias/knowledge.v9.json'});
  writeFileSync(join(root,project),'{}');
  denied('ast_edit',{paths:['.pomp/*.json']});
+ mkdirSync(join(root,'.pomp','knowledge'),{recursive:true});
+ writeFileSync(join(root,'.pomp','knowledge','notes.md'),'hello');
+ denied('ast_edit',{paths:['.pomp/knowledge/*.md']});
 
  for(const [tool,input] of [
   ['write',{path:'README.md',content:`File: ${project}\nPath: ${mine}`}],
   ['write',{path:'fixtures/.pomp/knowledge.v3.json',content:'example'}],
+  ['write',{path:'fixtures/.pomp/knowledge/example.md',content:'example'}],
+  ['write',{path:'.pomp/knowledge-notes.md',content:'example'}],
   ['write',{path:'.pomp/knowledge.v3.json.example'}],['write',{path:'.pomp/permissions.json'}],
-  ['write',{path:'local://.pomp/knowledge.json'}],['read',{path:project}],
+  ['write',{path:'local://.pomp/knowledge.json'}],['read',{path:project}],['read',{path:'.pomp/knowledge/notes.md'}],
   ['edit',{input:`@@:open ordinary.txt\n@@:find\nx\n@@:rep\nMV ${project}\n*** Delete File: ${mine}`}],
   ['edit',{path:'ordinary.txt',new_string:project}],['ast_edit',{paths:['*.cs'],replacement:project}],
   ['lsp',{action:'rename_file',file:project,new_name:'backup',apply:false}],

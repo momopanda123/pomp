@@ -47,11 +47,10 @@ namespace Pomp.Hosting
             return options;
         }
 
-        private async Task<string?> ChooseAcpEditPlanAsync(JObject args, CancellationToken token)
+        private async Task<string?> ChooseAcpEditPlanAsync(JObject args, List<string> options, CancellationToken token)
         {
             const string tool = "choose_edit_plan";
             const int ownPlanChars = 2000;
-            var options = AcpPlanOptions(args);
             var own = PompLanguage.Pick(AcpOwnPlanKo, AcpOwnPlanEn);
             var decline = PompLanguage.Pick(AcpDeclinePlanKo, AcpDeclinePlanEn);
             options.Add(own);
@@ -73,8 +72,8 @@ namespace Pomp.Hosting
             }
             bool Current()
             {
-                lock (_stateLock) return !token.IsCancellationRequested && run == _acpRun && !run.Turn.StopRequested
-                    && !run.Stop.IsCancellationRequested && !_sessionSwitchUncertain && WorkspaceSwitchBlock() == null;
+                lock (_stateLock) return !token.IsCancellationRequested && run == _acpRun && run.Prompting && !run.Turn.StopRequested
+                    && !_sessionSwitchUncertain && WorkspaceSwitchBlock() == null;
             }
 
             // Only a fresh, local UiHub request can supply an answer. The hub removes the waiter

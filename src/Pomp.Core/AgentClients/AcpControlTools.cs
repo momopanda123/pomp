@@ -14,7 +14,7 @@ namespace Pomp.AgentClients
         // The host checks the owning turn and mode again for every invocation.
         internal static readonly HostToolDefinition[] Definitions =
         {
-            Tool("choose_edit_plan", "When POMP edit proposals are ON, present 1-4 concrete alternative plans before changes. Supply a short title and up to six lines of detail per plan. Wait for the human's selection. Call alone.",
+            Tool("choose_edit_plan", "When POMP edit proposals are ON, present 1-4 concrete alternative plans before changes. Supply a short title and up to six lines of detail per plan. Wait for the human's selection. Call alone. If it reports the user is still deciding, call choose_edit_plan again without ending the turn.",
                 "plans", Strings(4, 1200)),
             Tool("current_time", "In Persistent, check UTC time and the remaining time for this request."),
             Tool("sleep", "In Persistent, pause only when necessary for an external change. Wakes on steering, stop or deadline.",

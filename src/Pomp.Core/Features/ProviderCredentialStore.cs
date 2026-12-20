@@ -20,8 +20,11 @@ namespace Pomp.Features
         /// <summary>The DPAPI purpose of the saved API keys and local server keys (changing it would orphan every saved key).</summary>
         private const string KeyPurpose = "POMP provider key v1";
         private static readonly Regex ProviderId = new Regex("\\A[a-z0-9][a-z0-9.-]{0,63}\\z", RegexOptions.CultureInvariant);
+        private static readonly Regex KeyEntryId = new Regex("\\A[a-z0-9][a-z0-9-]{0,31}\\z", RegexOptions.CultureInvariant);
+        private const int MaxKeyLabelLength = 40;
         /// <summary>More entries than any catalog has: a file beyond it is not one this store wrote.</summary>
         private const int MaxSavedKeys = 512;
+        internal const int MaxBytes = 1024 * 1024;
         /// <summary>
         /// POMP's own entries: the large providers, several of which omp signs in to another way (Anthropic, OpenRouter, Mistral) or not at
         /// all (OpenAI, Groq) and reads a key for from the environment. Their names and variables stay as they were.
@@ -53,29 +56,85 @@ namespace Pomp.Features
 
         public ProviderCredentialStore(string dataDirectory, IPompLogger logger)
         {
-            _file = Path.Combine(Path.GetFullPath(dataDirectory), "credentials", "provider-keys.json");
-            _lock = FileLocks.GetOrAdd(_file, _ => new object());
+            _file = FileOf(dataDirectory);
+            _lock = LockForFile(_file);
             _logger = logger;
         }
 
+        internal static string FileOf(string dataDirectory) =>
+            Path.Combine(Path.GetFullPath(dataDirectory), "credentials", "provider-keys.json");
+
+        internal static object LockForFile(string file) =>
+            FileLocks.GetOrAdd(Path.GetFullPath(file), _ => new object());
+
         public static JArray ApiKeyProviders() => new JArray(Providers.Select(p => new JObject { ["id"] = p.Id, ["label"] = p.Label, ["envVar"] = p.EnvVar }));
 
-        public void Save(string? provider, string? key)
+        /// <summary>
+        /// Adds an API key for <paramref name="provider"/>, or updates the saved key with <paramref name="id"/>.
+        /// When updating, an empty <paramref name="key"/> keeps the saved secret and a null <paramref name="label"/> keeps the saved label
+        /// (an empty string clears it).
+        /// </summary>
+        public string Save(string? provider, string? key, string? id = null, string? label = null) =>
+            Save(provider, key, id, label, out _);
+
+        internal string Save(string? provider, string? key, string? id, string? label, out bool launchChanged)
         {
+            launchChanged = false;
             RequireProvider(provider);
-            ValidateKey(key);
+            var updating = !string.IsNullOrEmpty(id);
+            if (updating && !KeyEntryId.IsMatch(id!))
+                throw new ProviderSetupException(SetupText.Get("API 키 ID 형식이 올바르지 않습니다.", "The API key ID is invalid."));
+            var normalizedLabel = label == null ? null : ValidateLabel(label);
+            if (!updating || !string.IsNullOrEmpty(key)) ValidateKey(key);
             lock (_lock)
             {
                 try
                 {
-                    var bytes = Encoding.UTF8.GetBytes(key!);
-                    byte[] encrypted;
-                    try { encrypted = Dpapi.Transform(bytes, false, KeyPurpose); }
-                    finally { Array.Clear(bytes, 0, bytes.Length); }
-                    var keys = ReadKeys();
-                    keys[provider!] = new JObject { ["data"] = Convert.ToBase64String(encrypted), ["savedUtc"] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture) };
-                    WriteKeys(keys);
+                    var keys = ReadKeys(forWrite: true, out var hash);
+                    var entries = keys[provider!] as JArray;
+                    if (updating)
+                    {
+                        var existing = entries?.OfType<JObject>().FirstOrDefault(e => (string?)e["id"] == id);
+                        if (existing == null)
+                            throw new ProviderSetupException(SetupText.Get("저장된 API 키를 찾을 수 없습니다.", "That saved API key was not found."));
+                        if (!string.IsNullOrEmpty(key))
+                        {
+                            existing["data"] = EncryptKey(key!);
+                            existing["savedUtc"] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+                            launchChanged = existing["active"]?.Type == JTokenType.Boolean && (bool)existing["active"]!;
+                        }
+                        if (label != null)
+                        {
+                            if (normalizedLabel == null) existing.Remove("label");
+                            else existing["label"] = normalizedLabel;
+                        }
+                        WriteKeys(keys, hash);
+                        return id!;
+                    }
+
+                    if (TotalEntries(keys) >= MaxSavedKeys)
+                        throw new ProviderSetupException(SetupText.Get("저장할 수 있는 API 키 개수를 초과했습니다.", "The maximum number of saved API keys has been reached."));
+                    if (entries == null)
+                    {
+                        entries = new JArray();
+                        keys[provider!] = entries;
+                    }
+                    var newId = NewKeyId(entries);
+                    var active = entries.Count == 0;
+                    var entry = new JObject
+                    {
+                        ["id"] = newId,
+                        ["data"] = EncryptKey(key!),
+                        ["savedUtc"] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+                        ["active"] = active,
+                    };
+                    if (normalizedLabel != null) entry["label"] = normalizedLabel;
+                    entries.Add(entry);
+                    WriteKeys(keys, hash);
+                    launchChanged = active;
+                    return newId;
                 }
+                catch (ProviderSetupException) { throw; }
                 catch (Exception)
                 {
                     // Never retain an exception whose text could contain credential material.
@@ -84,16 +143,78 @@ namespace Pomp.Features
             }
         }
 
-        public void Remove(string? provider)
+        /// <summary>Marks <paramref name="id"/> as the active key passed to omp for <paramref name="provider"/>. Returns false if it was already active.</summary>
+        public bool SetActiveKey(string? provider, string? id)
         {
             RequireProvider(provider);
+            if (string.IsNullOrEmpty(id) || !KeyEntryId.IsMatch(id!))
+                throw new ProviderSetupException(SetupText.Get("API 키 ID 형식이 올바르지 않습니다.", "The API key ID is invalid."));
             lock (_lock)
             {
                 try
                 {
-                    var keys = ReadKeys();
-                    if (keys.Remove(provider!)) WriteKeys(keys);
+                    var keys = ReadKeys(forWrite: true, out var hash);
+                    var entries = keys[provider!] as JArray;
+                    var target = entries?.OfType<JObject>().FirstOrDefault(e => (string?)e["id"] == id);
+                    if (target == null)
+                        throw new ProviderSetupException(SetupText.Get("저장된 API 키를 찾을 수 없습니다.", "That saved API key was not found."));
+                    if (target["active"]?.Type == JTokenType.Boolean && (bool)target["active"]!) return false;
+                    foreach (var entry in entries!.OfType<JObject>())
+                        entry["active"] = ReferenceEquals(entry, target);
+                    WriteKeys(keys, hash);
+                    return true;
                 }
+                catch (ProviderSetupException) { throw; }
+                catch (Exception)
+                {
+                    throw new ProviderSetupException(SetupText.Get("사용할 API 키를 변경하지 못했습니다.", "The active API key could not be changed."));
+                }
+            }
+        }
+
+        public void Remove(string? provider, string? id = null) => Remove(provider, id, out _);
+
+        internal void Remove(string? provider, string? id, out bool launchChanged)
+        {
+            launchChanged = false;
+            RequireProvider(provider);
+            if (!string.IsNullOrEmpty(id) && !KeyEntryId.IsMatch(id!))
+                throw new ProviderSetupException(SetupText.Get("API 키 ID 형식이 올바르지 않습니다.", "The API key ID is invalid."));
+            lock (_lock)
+            {
+                try
+                {
+                    var keys = ReadKeys(forWrite: true, out var hash);
+                    if (!(keys[provider!] is JArray entries) || entries.Count == 0) return;
+                    JObject? target;
+                    if (string.IsNullOrEmpty(id))
+                    {
+                        if (entries.Count > 1)
+                            throw new ProviderSetupException(SetupText.Get("삭제할 API 키를 지정하지 않았습니다.", "No API key was specified to remove."));
+                        target = entries[0] as JObject;
+                    }
+                    else
+                    {
+                        target = entries.OfType<JObject>().FirstOrDefault(e => (string?)e["id"] == id);
+                        if (target == null)
+                            throw new ProviderSetupException(SetupText.Get("저장된 API 키를 찾을 수 없습니다.", "That saved API key was not found."));
+                    }
+                    if (target == null) return;
+                    var wasActive = target["active"]?.Type == JTokenType.Boolean && (bool)target["active"]!;
+                    entries.Remove(target);
+                    if (entries.Count == 0)
+                    {
+                        keys.Remove(provider!);
+                    }
+                    else if (wasActive || !entries.OfType<JObject>().Any(e => e["active"]?.Type == JTokenType.Boolean && (bool)e["active"]!))
+                    {
+                        foreach (var entry in entries.OfType<JObject>()) entry["active"] = false;
+                        entries[0]!["active"] = true;
+                    }
+                    WriteKeys(keys, hash);
+                    launchChanged = wasActive;
+                }
+                catch (ProviderSetupException) { throw; }
                 catch (Exception)
                 {
                     throw new ProviderSetupException(SetupText.Get("저장된 API 키를 삭제하지 못했습니다.", "The saved API key could not be removed."));
@@ -106,14 +227,30 @@ namespace Pomp.Features
             lock (_lock)
             {
                 var keys = ReadKeys();
-                return new JArray(Providers.Where(p => keys[p.Id] != null).Select(p => new JObject
+                var result = new JArray();
+                foreach (var provider in Providers)
                 {
-                    ["provider"] = p.Id, ["envVar"] = p.EnvVar, ["savedUtc"] = keys[p.Id]!["savedUtc"]!.DeepClone(),
-                }));
+                    if (!(keys[provider.Id] is JArray entries)) continue;
+                    foreach (var entry in entries.OfType<JObject>())
+                    {
+                        var row = new JObject
+                        {
+                            ["id"] = entry["id"]!.DeepClone(),
+                            ["provider"] = provider.Id,
+                            ["envVar"] = provider.EnvVar,
+                            ["savedUtc"] = entry["savedUtc"]!.DeepClone(),
+                            ["active"] = entry["active"]?.Type == JTokenType.Boolean && (bool)entry["active"]!,
+                        };
+                        if (entry["label"]?.Type == JTokenType.String && !string.IsNullOrEmpty((string?)entry["label"]))
+                            row["label"] = entry["label"]!.DeepClone();
+                        result.Add(row);
+                    }
+                }
+                return result;
             }
         }
 
-        /// <summary>Only the environment-variable names of the provider list can reach an omp launch.</summary>
+        /// <summary>Only the environment-variable names of the provider list can reach an omp launch (the active key per provider).</summary>
         public IReadOnlyDictionary<string, string> GetLaunchEnvironment()
         {
             lock (_lock)
@@ -122,7 +259,8 @@ namespace Pomp.Features
                 var keys = ReadKeys();
                 foreach (var provider in Providers)
                 {
-                    if (!(keys[provider.Id] is JObject entry)) continue;
+                    if (!(keys[provider.Id] is JArray entries) || entries.Count == 0) continue;
+                    var entry = entries.OfType<JObject>().First(e => (bool)e["active"]!);
                     try
                     {
                         var bytes = Dpapi.Transform(Convert.FromBase64String((string)entry["data"]!), true, KeyPurpose);
@@ -144,6 +282,36 @@ namespace Pomp.Features
             }
         }
 
+        private static string EncryptKey(string key)
+        {
+            var bytes = Encoding.UTF8.GetBytes(key);
+            byte[] encrypted;
+            try { encrypted = Dpapi.Transform(bytes, false, KeyPurpose); }
+            finally { Array.Clear(bytes, 0, bytes.Length); }
+            return Convert.ToBase64String(encrypted);
+        }
+
+        private static string? ValidateLabel(string label)
+        {
+            var trimmed = label.Trim();
+            if (trimmed.Length == 0) return null;
+            if (trimmed.Length > MaxKeyLabelLength || trimmed.Any(char.IsControl))
+                throw new ProviderSetupException(SetupText.Get("API 키 이름이 올바르지 않습니다.", "The API key label is invalid."));
+            return trimmed;
+        }
+
+        private static string NewKeyId(JArray existing)
+        {
+            var taken = new HashSet<string>(existing.OfType<JObject>().Select(e => (string?)e["id"] ?? string.Empty), StringComparer.Ordinal);
+            string id;
+            do { id = "k-" + Guid.NewGuid().ToString("N").Substring(0, 12); }
+            while (taken.Contains(id));
+            return id;
+        }
+
+        private static int TotalEntries(JObject keys) =>
+            keys.Properties().Sum(p => p.Value is JArray arr ? arr.Count : 0);
+
         internal static void ValidateKey(string? key)
         {
             if (key == null || key.Length < 8 || key.Length > 1024 || key.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || char.IsSurrogate(c)
@@ -156,37 +324,65 @@ namespace Pomp.Features
             if (!Providers.Any(p => p.Id == id)) throw new ProviderSetupException(SetupText.Get("API 키 공급자 목록에 없는 공급자입니다.", "The provider is not in the API-key provider list."));
         }
 
-        private JObject ReadKeys()
+        // Validate the entire document, including uncatalogued providers. The catalog only controls
+        // which credentials can be changed or launched, never which records survive another save.
+        internal static JObject ValidateCurrent(JObject root, out int count, bool allowVersionStamp = false)
+        {
+            var extra = allowVersionStamp && root["version"] != null && root["version"] is not JContainer ? 1 : 0;
+            if (root.Count != 1 + extra || root["keys"] is not JObject keys) throw new InvalidDataException();
+            count = 0;
+            foreach (var property in keys.Properties())
+            {
+                if (!ProviderId.IsMatch(property.Name) || property.Value is not JArray entries) throw new InvalidDataException();
+                var ids = new HashSet<string>(StringComparer.Ordinal);
+                var active = 0;
+                foreach (var token in entries)
+                {
+                    if (++count > MaxSavedKeys || token is not JObject entry
+                        || entry["id"]?.Type != JTokenType.String || !KeyEntryId.IsMatch((string)entry["id"]!) || !ids.Add((string)entry["id"]!)
+                        || entry["data"]?.Type != JTokenType.String || ((string)entry["data"]!).Length > 32768
+                        || entry["savedUtc"]?.Type != JTokenType.String || !DateTimeOffset.TryParse((string)entry["savedUtc"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out _)
+                        || entry["active"]?.Type != JTokenType.Boolean)
+                        throw new InvalidDataException();
+                    if (Convert.FromBase64String((string)entry["data"]!).Length == 0) throw new InvalidDataException();
+                    if (entry["label"] != null && (entry["label"]!.Type != JTokenType.String || ((string)entry["label"]!).Length > MaxKeyLabelLength || ((string)entry["label"]!).Any(char.IsControl)))
+                        throw new InvalidDataException();
+                    if ((bool)entry["active"]!) active++;
+                }
+                if (entries.Count > 0 && active != 1) throw new InvalidDataException();
+            }
+            return keys;
+        }
+
+        private JObject ReadKeys() => ReadKeys(forWrite: false, out _);
+
+        private JObject ReadKeys(bool forWrite, out string? hash)
         {
             try
             {
-                if (!File.Exists(_file)) return new JObject();
-                using var stream = new FileStream(_file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-                if (stream.Length > 1024 * 1024) throw new InvalidDataException();
-                using var text = new StreamReader(stream, Encoding.UTF8, true);
-                using var reader = new JsonTextReader(text) { MaxDepth = 6, DateParseHandling = DateParseHandling.None };
-                var data = JObject.Load(reader);
-                if (reader.Read() || data["version"]?.Type != JTokenType.Integer || (int)data["version"]! != 1 || !(data["keys"] is JObject keys)
-                    || keys.Properties().Count() > MaxSavedKeys) throw new InvalidDataException();
-                foreach (var property in keys.Properties())
-                {
-                    // A key of a provider this build does not list (saved by a build with another omp) is kept and not used.
-                    if (!ProviderId.IsMatch(property.Name)) throw new InvalidDataException();
-                    if (!(property.Value is JObject entry) || entry["data"]?.Type != JTokenType.String || ((string)entry["data"]!).Length > 32768
-                        || entry["savedUtc"]?.Type != JTokenType.String || !DateTimeOffset.TryParse((string)entry["savedUtc"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out _))
-                        throw new InvalidDataException();
-                    Convert.FromBase64String((string)entry["data"]!);
-                }
-                return keys;
+                var root = LocalStoreJson.Read(_file, MaxBytes, forWrite, out hash);
+                return root == null ? new JObject() : ValidateCurrent(root, out _, allowVersionStamp: !forWrite);
             }
-            catch (Exception)
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
             {
+                if (forWrite)
+                {
+                    _logger.Warn("The provider credential file could not be read or was corrupt; refusing to overwrite existing keys.");
+                    throw new ProviderSetupException(SetupText.Get(
+                        "기존 API 키 파일을 읽을 수 없어 저장을 중단했습니다. 파일이 사용 중이거나 손상되었는지 확인해 주세요.",
+                        "Could not read the existing API key file, so saving was aborted. Check whether the file is in use or corrupt."));
+                }
                 _logger.Warn("The provider credential file could not be read or was corrupt; treating it as empty.");
+                hash = null;
                 return new JObject();
             }
         }
 
-        private void WriteKeys(JObject keys) => AtomicFile.WriteAllText(_file, new JObject { ["version"] = 1, ["keys"] = keys }.ToString(Formatting.None));
+        private void WriteKeys(JObject keys, string? hash)
+        {
+            var payload = new JObject { ["keys"] = keys }.ToString(Formatting.None);
+            LocalStoreJson.Write(_file, payload, MaxBytes, hash);
+        }
 
         private sealed class Provider
         {

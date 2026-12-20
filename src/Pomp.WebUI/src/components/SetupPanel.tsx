@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef } from 'react';
 import { useT } from '../i18n';
-import { send, type ModelInfo } from '../protocol';
+import type { ModelInfo } from '../protocol';
 import { EditorModelSection } from './EditorModelSection';
 import { ACP_PROVIDER, isProviderId, type SetupState } from '../setup';
 import { useRetireSeenOnLeave, type SetupCommands, type Slot } from '../setupCommands';
@@ -20,6 +20,7 @@ interface SetupPanelProps {
   setup: SetupState | null;
   /** The setup commands of the Accounts, Remote and Agents pages (one for all, created in `App`). */
   cmd: SetupCommands;
+  sessionId?: string;
   sessionModel?: ModelInfo;
   acp: boolean;
   /** The engine failed because omp has no model provider: this panel is the main content and cannot be closed. */
@@ -39,8 +40,7 @@ interface SetupPanelProps {
 }
 
 /** What this page posts through the shared commands: an answer the user has seen here is forgotten when the page goes off screen. */
-const ACCOUNT_SLOTS: readonly Slot[] = ['refresh', 'providers', 'usage', 'login', 'cancel', 'answer', 'saveKey', 'removeKey', 'saveLocalServer', 'removeLocalServer', 'accountModels', 'setEditorModel', 'setModelRole', 'resolveEditorModel', 'logout'];
-const RESTART_SLOTS: readonly Slot[] = ['saveKey', 'removeKey', 'saveLocalServer', 'removeLocalServer', 'logout'];
+const ACCOUNT_SLOTS: readonly Slot[] = ['refresh', 'providers', 'usage', 'login', 'cancel', 'answer', 'saveKey', 'activateKey', 'removeKey', 'saveLocalServer', 'removeLocalServer', 'refreshKeys', 'accountModels', 'setEditorModel', 'setModelRole', 'resolveEditorModel', 'logout'];
 
 /**
  * Accounts: connected accounts with their usage, adding an account (sign-in in the browser, no terminal), connecting
@@ -51,7 +51,7 @@ const RESTART_SLOTS: readonly Slot[] = ['saveKey', 'removeKey', 'saveLocalServer
  * carries them; they are cleared as soon as that is posted and are never put into reducer state, storage, a log message or an
  * error text.
  */
-export function SetupPanel({ acp, setup, cmd, sessionModel, required, showSignIn, connected, locale, inert, scrollTopSeq = 0, onOpenRemote }: SetupPanelProps) {
+export function SetupPanel({ acp, setup, cmd, sessionId, sessionModel, required, showSignIn, connected, locale, inert, scrollTopSeq = 0, onOpenRemote }: SetupPanelProps) {
   const t = useT();
   const id = useId();
   const panelRef = useRef<HTMLElement>(null);
@@ -71,7 +71,7 @@ export function SetupPanel({ acp, setup, cmd, sessionModel, required, showSignIn
     post('refresh', (requestId) => ({ requestId, action: 'refresh' }));
     loadProviders();
     // Accounts mounts on each activation. Guard effect replay without changing the host-driven first-run flow.
-    if (!required && claimUsageRequest(setup?.usage, setup?.usageLoading === true, Date.now())) loadUsage();
+    if (!required && claimUsageRequest(sessionId, setup?.usage, setup?.usageLoading === true, Date.now())) loadUsage();
   });
 
   const usageAnswer = feedback('usage');
@@ -111,20 +111,12 @@ export function SetupPanel({ acp, setup, cmd, sessionModel, required, showSignIn
   // A sign-in that is still running when the page goes off screen keeps its command: its result is shown on return.
   useRetireSeenOnLeave(cmd, ACCOUNT_SLOTS, (slot) => slot === 'login' && login?.state === 'running');
 
-  // Scroll the Accounts pane to the top whenever a change triggers (or repeats) the restart notice, or the active Accounts tab is clicked.
-  const restartRecommended = setup?.restartRecommended === true;
-  const restartActionKey = RESTART_SLOTS.map((slot) => (feedback(slot).done ? cmd.sent[slot]?.requestId ?? '' : '')).join('|');
-  const prevRestart = useRef(restartRecommended);
-  const prevRestartAction = useRef(restartActionKey);
+  // Scroll the Accounts pane back to the top when the active Accounts tab header is clicked again.
   const prevScrollTopSeq = useRef(scrollTopSeq);
   useEffect(() => {
-    const becameRecommended = !prevRestart.current && restartRecommended;
-    const repeatedWhileRecommended = restartRecommended && restartActionKey !== prevRestartAction.current;
     const tabReclicked = scrollTopSeq !== prevScrollTopSeq.current;
-    prevRestart.current = restartRecommended;
-    prevRestartAction.current = restartActionKey;
     prevScrollTopSeq.current = scrollTopSeq;
-    if (!becameRecommended && !repeatedWhileRecommended && !tabReclicked) return;
+    if (!tabReclicked) return;
     const scrollToTop = (): void => {
       const body = bodyRef.current;
       if (!body) return;
@@ -134,7 +126,7 @@ export function SetupPanel({ acp, setup, cmd, sessionModel, required, showSignIn
     scrollToTop();
     const frame = window.requestAnimationFrame(scrollToTop);
     return () => window.cancelAnimationFrame(frame);
-  }, [restartRecommended, restartActionKey, scrollTopSeq]);
+  }, [scrollTopSeq]);
 
   const refreshAnswer = feedback('refresh');
   const showAccounts = !required || hasAccount;
@@ -152,28 +144,14 @@ export function SetupPanel({ acp, setup, cmd, sessionModel, required, showSignIn
           <span id={`${id}-title`} className="setup-title">
             {required ? t('setup.titleRequired') : t('setup.title')}
           </span>
+          {required && onOpenRemote && (
+            <button type="button" className="btn subtle small" data-testid="setup-remote-open" disabled={inert} onClick={onOpenRemote}>
+              <Icon name="remote" size={13} />{t('setup.remoteOpen')}
+            </button>
+          )}
         </div>
 
         <div className="setup-body" ref={bodyRef}>
-          {setup?.restartRecommended && (
-            <div className="setup-notice" role="status" data-testid="setup-restart">
-              <Icon name="info" size={13} />
-              <span className="setup-notice-text">{t('setup.restartNotice')}</span>
-              <button type="button" className="btn primary" disabled={!connected || inert} onClick={() => send('bridge/restart', {})}>
-                <Icon name="restart" size={12} />
-                {t('setup.restart')}
-              </button>
-            </div>
-          )}
-
-          {required && onOpenRemote && (
-            <div className="setup-notice" role="note" data-testid="setup-remote-hint">
-              <Icon name="remote" size={13} />
-              <span className="setup-notice-text">{t('setup.remoteHint')}</span>
-              <button type="button" className="btn subtle" data-testid="setup-remote-open" disabled={inert} onClick={onOpenRemote}>{t('setup.remoteOpen')}</button>
-            </div>
-          )}
-
           {!setup && (
             <div className="setup-loading" role={refreshAnswer.error ? 'alert' : 'status'}>
               {refreshAnswer.error ? <Icon name="error" size={12} /> : <span className="spinner" aria-hidden="true" />}
@@ -216,7 +194,7 @@ export function SetupPanel({ acp, setup, cmd, sessionModel, required, showSignIn
 
               {!required && loginCard}
 
-              <ApiKeySection setup={setup} cmd={cmd} locale={locale} inert={inert} defaultOpen={!hasAccount && (providers !== undefined || required)} />
+              <ApiKeySection setup={setup} cmd={cmd} connected={connected && !acp} locale={locale} inert={inert} defaultOpen={!hasAccount && (providers !== undefined || required)} />
 
               {required && <>{loginCard}{accountsSection}{editorSection}</>}
 

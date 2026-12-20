@@ -19,7 +19,7 @@ export interface VsDocument {
 	isDirty: boolean;
 }
 
-/** Subset of the host-written `${POMP_STATE_DIR}/vs-state.json` (version 1) used here. */
+/** Subset of the host-written `${POMP_STATE_DIR}/vs-state.json` used here. */
 export interface VsState {
 	solutionPath: string | null;
 	solutionRoot: string | null;

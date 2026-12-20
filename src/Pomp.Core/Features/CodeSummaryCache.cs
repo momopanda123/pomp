@@ -16,7 +16,7 @@ namespace Pomp.Features
     {
         private readonly string root, file;
         public CodeSummaryCache(string dataDirectory, string workspaceRoot)
-        { root = workspaceRoot; file = ProjectData.File(workspaceRoot, "code-summaries.json", Path.Combine(dataDirectory, "code-summaries", ContentHash.Compute(workspaceRoot) + ".json")); }
+        { root = workspaceRoot; file = ProjectData.File(workspaceRoot, "code-summaries.json"); }
         private static string Key(string path) => path.Replace('\\', '/').TrimEnd('/');
         internal static CodeChunk[] Members(CodeIndexSnapshot snapshot, string kind, string path)
         {
@@ -33,12 +33,16 @@ namespace Pomp.Features
         internal static string Fingerprint(CodeChunk[] members) => ContentHash.Compute(string.Join("\n", members.Select(Signature).OrderBy(s => s, StringComparer.Ordinal)));
         private JArray Read()
         {
-            ProjectData.CheckDirectPath(file); if (!File.Exists(file)) return new JArray();
-            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            if (stream.Length > 1024 * 1024) throw new InvalidDataException("Summary cache exceeds its byte budget.");
-            using var reader = new JsonTextReader(new StreamReader(stream)) { MaxDepth = 8 };
-            var data = JObject.Load(reader);
-            if ((int?)data["version"] != 1 || (string?)data["root"] != root || !(data["entries"] is JArray entries) || entries.Count > 128) throw new InvalidDataException("Invalid summary cache.");
+            ProjectData.CheckDirectPath(file);
+            var data = StoreJson.Read(file, 1024 * 1024, 8);
+            if (data == null) return new JArray();
+            var entries = Validate(data, root);
+            data["entries"] = null; // Detach the array so trimming updates the object being serialized.
+            return entries;
+        }
+        internal static JArray Validate(JObject data, string root)
+        {
+            if (data["root"]?.Type != JTokenType.String || (string?)data["root"] != root || data["entries"] is not JArray entries || entries.Count > 128) throw new InvalidDataException("Invalid summary cache.");
             foreach (var row in entries)
                 if (!(row is JObject) || row["kind"]?.Type != JTokenType.String || !new[] { "file", "folder", "workspace" }.Contains((string?)row["kind"]) || row["path"]?.Type != JTokenType.String || ((string)row["path"]!).Length > 4096 || row["summary"]?.Type != JTokenType.String || ((string)row["summary"]!).Length > 2000 || row["fingerprint"]?.Type != JTokenType.String || ((string)row["fingerprint"]!).Length > 128)
                     throw new InvalidDataException("Invalid summary cache entry.");
@@ -62,9 +66,14 @@ namespace Pomp.Features
             foreach (var row in entries.Where(r => (string?)r["kind"] == kind && string.Equals((string?)r["path"], path, StringComparison.OrdinalIgnoreCase)).ToArray()) row.Remove();
             var stored = new JObject { ["kind"] = kind, ["path"] = path, ["summary"] = summary, ["fingerprint"] = Fingerprint(members), ["indexedFiles"] = members.Select(c => c.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count(), ["origin"] = "agent-authored", ["savedUtc"] = DateTimeOffset.UtcNow.ToString("O") };
             entries.Insert(0, stored); while (entries.Count > 128) entries.Last!.Remove();
-            var data = new JObject { ["version"] = 1, ["root"] = root, ["entries"] = entries };
-            while (Encoding.UTF8.GetByteCount(data.ToString(Formatting.None)) > 1024 * 1024 && entries.Count > 1) entries.Last!.Remove();
-            token.ThrowIfCancellationRequested(); AtomicFile.WriteAllText(file, data.ToString(Formatting.None));
+            var data = new JObject { ["root"] = root, ["entries"] = entries };
+            var text = data.ToString(Formatting.None);
+            while (Encoding.UTF8.GetByteCount(text) > 1024 * 1024 && entries.Count > 1)
+            {
+                entries.Last!.Remove();
+                text = data.ToString(Formatting.None);
+            }
+            token.ThrowIfCancellationRequested(); AtomicFile.WriteAllText(file, text);
             return (JObject)stored.DeepClone(); // evidence quotes are checked, not copied into the cache
         }
         public JObject Context(CodeIndexSnapshot snapshot, int budget, CancellationToken token)

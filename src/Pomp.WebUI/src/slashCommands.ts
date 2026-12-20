@@ -38,10 +38,15 @@ const isEngineShipped = (command: CommandInfo): boolean => command.source !== un
  * the host sends the registered name (`pomp-…`, which keeps them clear of the engine's own commands) and keeps the typed text in the
  * conversation. Typing the registered name still works, it is just not listed (docs/ui-protocol.md, slash commands).
  */
-export const POMP_COMMANDS: Readonly<Record<string, { engine: string; label: MessageKey }>> = {
+export const POMP_COMMANDS: Readonly<Record<string, { engine: string; label: MessageKey; subcommands?: readonly { name: string; label?: MessageKey }[] }>> = {
   plan: { engine: 'pomp-plan', label: 'slash.plan' },
   map: { engine: 'pomp-map', label: 'slash.map' },
   review: { engine: 'pomp-review', label: 'slash.review' },
+  doctor: {
+    engine: 'pomp-doctor',
+    label: 'slash.doctor',
+    subcommands: [{ name: 'prompt-audit', label: 'slash.doctor.promptAudit' }],
+  },
   max: { engine: 'pomp-max', label: 'slash.max' },
   rules: { engine: 'pomp-rules', label: 'slash.rules' },
   resources: { engine: 'pomp-resources', label: 'slash.resources' },
@@ -88,7 +93,11 @@ export function commandCatalog(host: readonly CommandInfo[], t: Translate, skill
   const taken = (plain: string): boolean => host.some(command => command.name === plain && command.source !== 'builtin');
   const pomp: PaletteCommand[] = Object.entries(POMP_COMMANDS)
     .filter(([plain, command]) => extensions.has(command.engine) && !isBuiltinCommand(plain) && !taken(plain))
-    .map(([plain, command]) => ({ name: plain, description: t(command.label) }));
+    .map(([plain, command]) => ({
+      name: plain,
+      description: t(command.label),
+      ...(command.subcommands ? { subcommands: command.subcommands.map(sub => ({ name: sub.name, ...(sub.label ? { description: t(sub.label) } : {}) })) } : {}),
+    }));
   const shown = new Set([...own, ...pomp].map(command => command.name));
   // A builtin of the engine is listed only when it is on the list (under POMP's label); a command somebody added is theirs and keeps its place.
   const labelOf = (command: CommandInfo): MessageKey | undefined => command.source === 'builtin' ? LISTED_ENGINE_COMMANDS.get(command.name) : undefined;

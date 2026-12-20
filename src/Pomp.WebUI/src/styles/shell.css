@@ -9,16 +9,18 @@
 .tab-actions { display: flex; flex: none; gap: 0; margin-left: auto; }
 .tab-actions .icon-btn, .connection-state { width: var(--pomp-bar-height); height: var(--pomp-bar-height); }
 .connection-state { display: grid; place-items: center; }
-.tab-badge { display: inline-flex; justify-content: center; min-width: 13px; padding: 0 3px; border-radius: var(--pomp-radius-sm); background: var(--pomp-active-bg); color: var(--pomp-fg); font-size: 10px; font-variant-numeric: tabular-nums; }
+.tab-badge { display: inline-flex; flex: none; justify-content: center; min-width: 13px; padding: 0 3px; border-radius: var(--pomp-radius-sm); background: var(--pomp-active-bg); color: var(--pomp-fg); font-size: 10px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.work-chip-unseen { display: inline-flex; flex: none; align-items: center; justify-content: center; min-width: 13px; height: 13px; padding: 0 3px; border-radius: 7px; background: var(--pomp-badge-bg); color: var(--pomp-badge-fg); font-size: 9px; font-weight: 700; line-height: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 /* The red mark of what is new on a tab sits on its icon's corner: it takes no room, so the tab row never shifts or wraps. It ends where
    the label starts and a longer count grows over the icon. The ring in the bar's color keeps it apart from the icon. */
 .tab-icon { position: relative; display: inline-flex; flex: none; }
 .tab-count, .tab-dot { position: absolute; border: 1px solid var(--pomp-panel-bg); background: var(--pomp-badge-bg); pointer-events: none; }
 .tab-count { top: -7px; right: -4px; min-width: 13px; height: 13px; padding: 0 3px; border-radius: 7px; color: var(--pomp-badge-fg); font-size: 9px; font-weight: 700; line-height: 11px; text-align: center; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .tab-dot { top: -3px; right: -3px; width: 8px; height: 8px; border-radius: 50%; }
+.tab-actions .tab-count { top: -5px; right: -4px; }
 .shell-menu, .session-quick-menu { position: absolute; z-index: 35; display: flex; flex-direction: column; max-width: calc(100vw - 12px); padding: 3px; border: 1px solid var(--pomp-border); border-radius: var(--pomp-radius); background: var(--pomp-panel-bg); box-shadow: 0 4px 18px rgba(0, 0, 0, 0.4); }
 .shell-menu { top: 100%; right: 4px; }
-.shell-menu button, .session-quick-menu button { min-width: 0; padding: 5px 8px; border: 0; border-radius: var(--pomp-radius-sm); background: transparent; color: var(--pomp-fg); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.shell-menu button, .session-quick-menu button { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding: 5px 8px; border: 0; border-radius: var(--pomp-radius-sm); background: transparent; color: var(--pomp-fg); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
 .shell-menu button:hover, .session-quick-menu button:hover { background: var(--pomp-hover-bg); }
 .session-quick-menu button:disabled { color: var(--pomp-muted-fg); cursor: default; }
 .tab-page { display: flex; flex: 1; flex-direction: column; width: 100%; min-height: 0; min-width: 0; overflow: hidden; }
@@ -27,6 +29,12 @@
 .session-header { position: relative; display: flex; align-items: center; flex-wrap: wrap; min-height: 29px; padding: 1px 6px; gap: 1px; border-bottom: 1px solid var(--pomp-border); }
 .session-name { flex: 1; min-width: 0; padding: 2px 4px; border: 0; background: transparent; color: var(--pomp-fg); font-size: .94em; font-weight: 600; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .session-name:disabled { cursor: default; }
+.session-quick-btn { position: relative; }
+.session-quick-count, .session-quick-dot { position: absolute; border: 1px solid var(--pomp-panel-bg); pointer-events: none; }
+.session-quick-count { top: -2px; right: -2px; min-width: 13px; height: 13px; padding: 0 3px; border-radius: 7px; background: var(--pomp-badge-bg); color: var(--pomp-badge-fg); font-size: 9px; font-weight: 700; line-height: 11px; text-align: center; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.session-quick-dot { top: 1px; right: 1px; width: 7px; height: 7px; border-radius: 50%; }
+.session-quick-dot.done { background: var(--pomp-badge-bg); }
+.session-quick-dot.running { background: var(--pomp-accent); animation: pulse 1.6s ease-in-out infinite; }
 .session-quick-menu { top: 100%; left: 6px; right: 6px; max-height: 50vh; overflow-y: auto; }
 .session-rename { min-width: 0; min-height: var(--pomp-control-height); padding: 2px 7px; border: 1px solid var(--pomp-input-border); border-radius: var(--pomp-radius); background: var(--pomp-input-bg); color: var(--pomp-input-fg); }
 .session-rename { flex: 1; width: 0; }

@@ -23,6 +23,7 @@ namespace Pomp.Hosting
             ["plan"] = "pomp-plan",
             ["map"] = "pomp-map",
             ["review"] = "pomp-review",
+            ["doctor"] = "pomp-doctor",
             ["max"] = "pomp-max",
             ["rules"] = "pomp-rules",
             ["resources"] = "pomp-resources",

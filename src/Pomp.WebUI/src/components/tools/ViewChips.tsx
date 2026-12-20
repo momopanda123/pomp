@@ -1,7 +1,7 @@
 import { useRef, type KeyboardEvent } from 'react';
 
 /** A chip shows its label and badge only; `description` is accepted for older callers but never rendered (no tooltip, no aria-description). */
-export interface ViewChip<K extends string> { id: K; label: string; badge?: number; description?: string }
+export interface ViewChip<K extends string> { id: K; label: string; badge?: number; unseen?: number; description?: string }
 /** Wrapped chips with roving focus and automatic activation; both arrow axes work at narrow widths. */
 export function ViewChips<K extends string>({ prefix, label, views, active, onChange, inert = false }: {
   prefix: string; label: string; views: readonly ViewChip<K>[]; active: K; onChange: (id: K) => void; inert?: boolean;
@@ -18,10 +18,16 @@ export function ViewChips<K extends string>({ prefix, label, views, active, onCh
     event.preventDefault(); onChange(views[next].id); buttons.current[next]?.focus();
   }
   return <div className="work-nav" role="tablist" aria-label={label}>
-    {views.map((view, index) => <button key={view.id} ref={button => { buttons.current[index] = button; }} className={`work-chip${view.badge === 0 ? ' work-chip-empty' : ''}`} type="button" role="tab"
-      id={`${prefix}-tab-${view.id}`} data-testid={`${prefix}-tab-${view.id}`} aria-controls={`${prefix}-${view.id}`} aria-selected={active === view.id}
-      tabIndex={active === view.id ? 0 : -1} disabled={inert} onClick={() => onChange(view.id)} onKeyDown={event => key(event, index)}>
-      {view.label}{view.badge !== undefined && <span className="tab-badge">{view.badge}</span>}
-    </button>)}
+    {views.map((view, index) => {
+      const unseen = view.unseen ?? 0;
+      const shown = unseen > 99 ? '99+' : String(unseen);
+      return <button key={view.id} ref={button => { buttons.current[index] = button; }} className={`work-chip${view.badge === 0 && !unseen ? ' work-chip-empty' : ''}`} type="button" role="tab"
+        id={`${prefix}-tab-${view.id}`} data-testid={`${prefix}-tab-${view.id}`} aria-controls={`${prefix}-${view.id}`} aria-selected={active === view.id}
+        aria-label={unseen > 0 ? `${view.label} (${shown})` : undefined}
+        tabIndex={active === view.id ? 0 : -1} disabled={inert} onClick={() => onChange(view.id)} onKeyDown={event => key(event, index)}>
+        {view.label}{view.badge !== undefined && <span className="tab-badge">{view.badge}</span>}
+        {unseen > 0 && <span className="work-chip-unseen" data-testid={`${prefix}-tab-${view.id}-unseen`} aria-hidden="true">{shown}</span>}
+      </button>;
+    })}
   </div>;
 }

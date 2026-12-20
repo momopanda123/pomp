@@ -1,5 +1,4 @@
 {
-  "version": 1,
   "id": "code-delivery",
   "title": "개발·리뷰 팀",
   "goal": "요청한 변경을 구현한 뒤 실제 변경 내용을 검토한다.",

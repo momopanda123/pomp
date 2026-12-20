@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useT } from '../i18n';
+import type { BackgroundSession } from '../conversationProtocol';
 import type { SessionHistoryController } from '../sessionHistory';
 import { Icon } from './Icon';
 import { revealControls } from './RevealControls';
@@ -28,8 +29,8 @@ function SessionRename({ name, disabled, onSave, onDone }: { name: string; disab
     }} />;
 }
 
-export function SessionHeader({ readOnly, sessionId, name, title, history, disabled, newDisabled, onNew, listOpen, onToggleList, children }: {
-  readOnly?: boolean; sessionId?: string; name?: string; title: string; history: SessionHistoryController; disabled: boolean; newDisabled: boolean; onNew: () => void;
+export function SessionHeader({ readOnly, sessionId, name, title, history, backgroundSessions, disabled, newDisabled, onNew, listOpen, onToggleList, children }: {
+  readOnly?: boolean; sessionId?: string; name?: string; title: string; history: SessionHistoryController; backgroundSessions?: readonly BackgroundSession[]; disabled: boolean; newDisabled: boolean; onNew: () => void;
   listOpen: boolean; onToggleList: () => void; children?: ReactNode;
 }) {
   const t = useT(); const [editing, setEditing] = useState(false); const nameButton = useRef<HTMLButtonElement>(null);
@@ -44,10 +45,26 @@ export function SessionHeader({ readOnly, sessionId, name, title, history, disab
   // A failed rename or conversation-list request is reported in the VS status bar, not as a line under the header (the open list
   // shows its own error).
   useStatusReport(listOpen ? null : history.error);
+  const bg = backgroundSessions ?? [];
+  const bgWaiting = bg.filter(item => item.waiting).length;
+  const bgDone = bg.filter(item => item.completedUnseen && !item.waiting && !item.isRunning).length;
+  const bgRunning = bg.filter(item => item.isRunning && !item.waiting).length;
+  const quickParts = [t('session.quick')];
+  if (bgWaiting > 0) quickParts.push(t('session.bg.summaryWaiting', { count: bgWaiting }));
+  if (bgDone > 0) quickParts.push(t('session.bg.summaryDone', { count: bgDone }));
+  if (bgRunning > 0) quickParts.push(t('session.bg.summaryRunning', { count: bgRunning }));
+  const quickTitle = quickParts.join(' · ');
+  const badgeTotal = bgWaiting + bgDone;
   return <div className="session-header" data-testid="session-header">
     {readOnly ? <span className="session-name" data-testid="session-name">{revealControls(title)}</span> : editing ? <SessionRename name={name || ''} disabled={renameDisabled} onSave={value => history.command('rename', value)} onDone={restoreFocus => { returnToName.current = restoreFocus; setEditing(false); }} />
       : <button ref={nameButton} className="session-name" type="button" disabled={renameDisabled} title={t('session.rename')} data-testid="session-name" onClick={() => setEditing(true)}>{revealControls(title)}</button>}
-    <button className="icon-btn" type="button" data-testid="session-quick" aria-label={t('session.quick')} title={t('session.quick')} aria-controls="conversation-list" aria-expanded={listOpen} onClick={onToggleList}><Icon name="chevronDown" size={12} /></button>
+    <button className="icon-btn session-quick-btn" type="button" data-testid="session-quick" aria-label={quickTitle} title={quickTitle} aria-controls="conversation-list" aria-expanded={listOpen} onClick={onToggleList}>
+      <Icon name="chevronDown" size={12} />
+      {bgWaiting > 0 ? <span className="session-quick-count" data-testid="session-quick-badge" aria-hidden="true">{badgeTotal > 99 ? '99+' : badgeTotal}</span>
+        : bgDone > 0 ? <span className="session-quick-dot done" data-testid="session-quick-dot" data-state="done" aria-hidden="true" />
+        : bgRunning > 0 ? <span className="session-quick-dot running" data-testid="session-quick-dot" data-state="running" aria-hidden="true" />
+        : null}
+    </button>
     <button className="icon-btn" type="button" data-testid="new-session" disabled={newDisabled} title={t('status.newSession')} aria-label={t('status.newSession')} onClick={onNew}><Icon name="plus" /></button>
     {children}
   </div>;

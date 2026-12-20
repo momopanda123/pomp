@@ -175,7 +175,7 @@ namespace Pomp.Features
                 throw new InvalidOperationException(PompLanguage.Pick("그 사이 설정 파일이 바뀌었어요.", "The configuration changed meanwhile."));
             lock (_gate)
             {
-                var all = Load().Where(w => !Same(w.Root, state.Root)).ToList();
+                var all = Load(forWrite: true).Where(w => !Same(w.Root, state.Root)).ToList();
                 all.Insert(0, new TrustedWorkspace { Root = state.Root, Fingerprint = state.Fingerprint, TrustedUtc = DateTimeOffset.UtcNow.ToString("O"), Files = state.Files.Count });
                 Save(all);
             }
@@ -217,7 +217,7 @@ namespace Pomp.Features
             {
                 lock (_gate)
                 {
-                    var all = Load();
+                    var all = Load(forWrite: true);
                     var index = all.FindIndex(w => Same(w.Root, before.Root) && w.Fingerprint == original);
                     if (index < 0) return;
                     all.RemoveAt(index);
@@ -501,21 +501,30 @@ namespace Pomp.Features
             public int Files { get; set; }
         }
 
-        private List<TrustedWorkspace> Load()
+        private List<TrustedWorkspace> Load(bool forWrite = false)
         {
             try
             {
                 ProjectData.CheckDirectPath(_store);
-                if (!File.Exists(_store)) return new List<TrustedWorkspace>();
-                var json = JObject.Parse(File.ReadAllText(_store));
-                return (json["workspaces"] as JArray ?? new JArray()).OfType<JObject>()
-                    .Select(w => new TrustedWorkspace { Root = (string?)w["root"] ?? "", Fingerprint = (string?)w["fingerprint"] ?? "", TrustedUtc = (string?)w["trustedUtc"] ?? "", Files = (int?)w["files"] ?? 0 })
-                    .Where(w => w.Root.Length > 0 && w.Fingerprint.Length > 0).ToList();
+                var json = StoreJson.Read(_store, MaxStoreBytes, 6);
+                var list = new List<TrustedWorkspace>();
+                if (json == null) return list;
+                if (json["workspaces"] is not JArray rows) throw new InvalidDataException("Invalid workspace trust list.");
+                foreach (var row in rows)
+                {
+                    if (row is not JObject || row["root"] is not JValue { Value: string root } || root.Length == 0
+                        || row["fingerprint"] is not JValue { Value: string fingerprint } || fingerprint.Length == 0
+                        || row["trustedUtc"]?.Type is not (null or JTokenType.String) || row["files"]?.Type is not (null or JTokenType.Integer))
+                        throw new InvalidDataException("Invalid workspace trust entry.");
+                    list.Add(new TrustedWorkspace { Root = root, Fingerprint = fingerprint, TrustedUtc = (string?)row["trustedUtc"] ?? "", Files = (int?)row["files"] ?? 0 });
+                }
+                return list;
             }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is InvalidOperationException || ex is ArgumentException)
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
             {
-                // An unreadable list trusts nothing (fail closed); the next trust rewrites it.
+                // An unreadable list trusts nothing and cannot be replaced by a new grant.
                 _logger.Warn("Could not read the workspace trust list: " + ex.Message);
+                if (forWrite) throw new InvalidOperationException("Could not read the workspace trust list.", ex);
                 return new List<TrustedWorkspace>();
             }
         }
@@ -526,7 +535,6 @@ namespace Pomp.Features
             Directory.CreateDirectory(Path.GetDirectoryName(_store)!);
             string Compose() => new JObject
             {
-                ["version"] = 1,
                 ["workspaces"] = new JArray(all.Select(w => new JObject { ["root"] = w.Root, ["fingerprint"] = w.Fingerprint, ["trustedUtc"] = w.TrustedUtc, ["files"] = w.Files })),
             }.ToString(Formatting.Indented);
             var text = Compose();

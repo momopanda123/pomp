@@ -5,7 +5,7 @@ import { reportStatus } from '../statusBar';
 import { UserTextPreview } from './SentCaseFeedback';
 import { useT } from '../i18n';
 import { sessionLabel, type SessionHistoryController } from '../sessionHistory';
-import type { ConversationPartner } from '../conversationProtocol';
+import type { BackgroundSession, ConversationPartner } from '../conversationProtocol';
 import { ConfirmPopover } from './ConfirmPopover';
 import { Icon } from './Icon';
 import { revealControls } from './RevealControls';
@@ -16,8 +16,9 @@ import { Pager, SearchBox, usePaged } from './ui';
  * expand under their row. It lists only the conversations with the tab's partner (POMP conversations in the Default tab), and a chosen one
  * opens in this tab.
  */
-export function SessionHistory({ readOnly, locale, sessionId, sessionTitle, currentName, partner, history, disabled, renameDisabled, switchDisabled, onClose }: {
+export function SessionHistory({ readOnly, locale, sessionId, sessionTitle, currentName, partner, history, backgroundSessions, onOpenBackground, onStopBackground, disabled, renameDisabled, switchDisabled, onClose }: {
   readOnly?: boolean; locale: string; sessionId?: string; sessionTitle: string; currentName?: string; partner: ConversationPartner; history: SessionHistoryController;
+  backgroundSessions?: readonly BackgroundSession[]; onOpenBackground?: (sessionId: string) => boolean; onStopBackground?: (sessionId: string) => void;
   disabled: boolean; renameDisabled?: boolean; switchDisabled: boolean; onClose: () => void;
 }) {
   const t = useT(); const [query, setQuery] = useState('');
@@ -51,7 +52,15 @@ export function SessionHistory({ readOnly, locale, sessionId, sessionTitle, curr
   // keyboard on the search when there is one, else on the current conversation's row.
   // A filter in use keeps its field, so a list that shrinks to ten or fewer while filtered can still be cleared.
   const tabEntries = history.state.entries.filter(entry => (entry.partner?.kind ?? 'main') === partner.kind && (partner.kind === 'main' || entry.partner?.id === partner.id));
-  const searchable = tabEntries.length > 10 || query !== '';
+  const entryBySessionId = new Map(tabEntries.filter(e => e.sessionId).map(e => [e.sessionId!, e] as const));
+  const bgPriority = (item: BackgroundSession) => item.waiting ? 0 : item.isRunning ? 1 : item.completedUnseen ? 2 : 3;
+  const bgState = (item: BackgroundSession): 'waiting' | 'running' | 'done' | 'idle' =>
+    item.waiting ? 'waiting' : item.isRunning ? 'running' : item.completedUnseen ? 'done' : 'idle';
+  const partnerBg = (backgroundSessions ?? [])
+    .filter(item => item.sessionId !== sessionId && item.partner.kind === partner.kind && (partner.kind === 'main' || item.partner.id === partner.id))
+    .slice()
+    .sort((a, b) => bgPriority(a) - bgPriority(b));
+  const searchable = tabEntries.length + partnerBg.length > 10 || query !== '';
   const panel = useRef<HTMLDivElement>(null);
   const opening = useRef(true);
   useEffect(() => { if (menu) panel.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:enabled')?.focus(); }, [menu]);
@@ -71,7 +80,14 @@ export function SessionHistory({ readOnly, locale, sessionId, sessionTitle, curr
   // The confirmation sits under the list: in a long or scrolled list it would open out of sight, and the delete would seem to do nothing.
   useEffect(() => { if (deleting) deleteAnchor.current?.scrollIntoView?.({ block: 'nearest' }); }, [deleting]);
   useEffect(() => { if (renaming) renameAnchor.current?.scrollIntoView?.({ block: 'nearest' }); }, [renaming]);
-  const entries = tabEntries.filter(entry => `${entry.title ?? ''} ${entry.name ?? ''} ${entry.sessionId ?? ''}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
+  const lowerQuery = query.toLocaleLowerCase();
+  const visibleBg = partnerBg.filter(bg => {
+    const matched = entryBySessionId.get(bg.sessionId);
+    return `${bg.title ?? ''} ${matched?.name ?? ''} ${matched?.title ?? ''} ${bg.sessionId}`.toLocaleLowerCase().includes(lowerQuery);
+  });
+  const bgIds = new Set(partnerBg.map(bg => bg.sessionId));
+  const entries = tabEntries.filter(entry => !(entry.sessionId && bgIds.has(entry.sessionId))
+    && `${entry.title ?? ''} ${entry.name ?? ''} ${entry.sessionId ?? ''}`.toLocaleLowerCase().includes(lowerQuery));
   const paged = usePaged(entries, query);
   const date = (value?: string) => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString(locale) : '';
   return <div ref={panel} className="sessions-panel" data-testid="sessions-panel" tabIndex={-1} onKeyDown={event => {
@@ -85,6 +101,34 @@ export function SessionHistory({ readOnly, locale, sessionId, sessionTitle, curr
     {switchDisabled && <p className="hint" data-testid="session-switch-blocked">{t('session.blocked')}</p>}
     {history.pending && <div className="picker-status" role="status" data-testid="session-loading"><span className="spinner" aria-hidden="true" /><span>{t('session.loading')}</span></div>}
     {history.error && <div className="composer-error" role="alert" data-testid="session-error"><Icon name="error" size={12} /><span>{revealControls(history.error)}</span></div>}
+    {visibleBg.length > 0 && <div className="session-bg-section" data-testid="session-bg-section">
+      <div className="session-bg-heading">{t('session.bg.heading')}</div>
+      <ol className="session-list session-bg-list" data-testid="session-bg-list">{visibleBg.map(bg => {
+        const state = bgState(bg);
+        const matched = entryBySessionId.get(bg.sessionId);
+        const bgTitle = sessionLabel(t, bg.sessionId, bg.title || matched?.name || matched?.title);
+        const stateLabel = t(state === 'waiting' ? 'session.bg.waiting' : state === 'running' ? 'session.bg.running' : state === 'done' ? 'session.bg.done' : 'session.bg.idle');
+        const stoppable = !readOnly && (bg.isRunning || bg.waiting) && !!onStopBackground;
+        return <li key={bg.sessionId} className={`session-bg-row state-${state}`} data-testid={`session-bg-row-${bg.sessionId}`} data-state={state}>
+          <div className="session-row-main">
+            <button className="session-row-open" type="button" data-testid={`session-bg-open-${bg.sessionId}`} disabled={switchDisabled} onClick={() => {
+              const ok = onOpenBackground ? onOpenBackground(bg.sessionId) : (matched ? history.command('switch', matched.id) : false);
+              if (ok) onClose();
+            }}>
+              <strong className="session-title">
+                {state === 'running'
+                  ? <span className="spinner session-bg-spinner" data-testid={`session-bg-spinner-${bg.sessionId}`} aria-hidden="true" />
+                  : <span className={`session-bg-dot ${state}`} aria-hidden="true" />}
+                <span className="session-title-text">{revealControls(bgTitle)}</span>
+                <span className={`session-bg-status ${state}`}>{stateLabel}</span>
+              </strong>
+              {matched && <span className="session-meta">{date(matched.modifiedUtc || matched.visitedUtc)}{matched.messageCount !== undefined && <> · {t('session.messages', { count: matched.messageCount })}</>}</span>}
+            </button>
+            {stoppable && <button type="button" className="icon-btn" data-testid={`session-bg-stop-${bg.sessionId}`} title={t('session.bg.stop')} aria-label={`${bgTitle} · ${t('session.bg.stop')}`} onClick={() => onStopBackground!(bg.sessionId)}><Icon name="stop" size={11} /></button>}
+          </div>
+        </li>;
+      })}</ol>
+    </div>}
     <ol className="session-list" data-testid="session-list">{paged.slice.map(entry => {
       const current = sessionId !== undefined ? entry.sessionId === sessionId : entry.current === true;
       const title = current ? sessionTitle : sessionLabel(t, entry.sessionId ?? entry.id, entry.name || entry.title);

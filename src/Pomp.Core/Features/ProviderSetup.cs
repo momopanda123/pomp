@@ -21,7 +21,7 @@ using Pomp.Ui;
 
 namespace Pomp.Features
 {
-    internal enum ModelListRefresh { SavedServers, Reconcile, Online }
+    internal enum ModelListRefresh { SavedServers, SyncLocalServers, Reconcile, Online }
 
     internal sealed class LocalServerStatusEntry
     {
@@ -50,7 +50,9 @@ namespace Pomp.Features
     internal sealed partial class ProviderSetup : IDisposable
     {
         private const string GetLoginProvidersCommand = "get_login_providers";
+        private const string GetLogoutAccountsCommand = "get_logout_accounts";
         private const string LoginCommand = "login";
+        private const string LogoutCommand = "logout";
         private const string GetThinkingLevelsCommand = "get_available_thinking_levels";
 
         private static readonly string[] ThinkingAllowlist = { "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto" };
@@ -93,6 +95,7 @@ namespace Pomp.Features
         internal Func<string, CancellationToken, Task>? SelectAcpModel { get; set; }
         internal Action? NativeModelSelected { get; set; }
         internal Func<bool>? HasNativeEngine { get; set; }
+        internal Func<bool>? LocalServersPending { get; set; }
         internal Action? AcpConfigurationChanged { get; set; }
 
         private bool NativeRunning => HasNativeEngine?.Invoke() ?? (_bridgeState() == BridgeState.Running && Acp?.Invoke() == null);
@@ -192,22 +195,40 @@ namespace Pomp.Features
                         observe = StartConsoleLogin(request);
                         break;
                     case "saveKey":
-                        _credentials.Save(Text(request, "provider"), Text(request, "key"));
-                        restart = CredentialsChanged();
-                        CredentialSourcesChanged();
+                        _credentials.Save(
+                            Text(request, "provider"),
+                            Text(request, "key"),
+                            Text(request, "id"),
+                            request["label"]?.Type == JTokenType.String ? Text(request, "label") : null,
+                            out var saveChangedLaunch);
+                        if (saveChangedLaunch)
+                        {
+                            restart = CredentialsChanged();
+                            CredentialSourcesChanged();
+                        }
+                        break;
+                    case "activateKey":
+                        if (_credentials.SetActiveKey(Text(request, "provider"), Text(request, "id")))
+                        {
+                            restart = CredentialsChanged();
+                            CredentialSourcesChanged();
+                        }
                         break;
                     case "removeKey":
-                        _credentials.Remove(Text(request, "provider"));
-                        restart = CredentialsChanged();
-                        CredentialSourcesChanged();
+                        _credentials.Remove(Text(request, "provider"), Text(request, "id"), out var removeChangedLaunch);
+                        if (removeChangedLaunch)
+                        {
+                            restart = CredentialsChanged();
+                            CredentialSourcesChanged();
+                        }
                         break;
                     case "saveLocalServer":
-                        _credentials.SaveLocalServer(Text(request, "id"), Text(request, "name"), Text(request, "address"), Text(request, "key"), Text(request, "api"));
-                        restart = CredentialsChanged();
+                        _credentials.SaveLocalServer(Text(request, "id"), Text(request, "name"), Text(request, "address"), Text(request, "key"), Text(request, "api"), out var saveIsShared);
+                        restart = saveIsShared ? CredentialsChanged() : await LocalServersChangedAsync().ConfigureAwait(false);
                         break;
                     case "removeLocalServer":
-                        _credentials.RemoveLocalServer(Text(request, "id"));
-                        restart = CredentialsChanged();
+                        _credentials.RemoveLocalServer(Text(request, "id"), out var removeIsShared);
+                        restart = removeIsShared ? CredentialsChanged() : await LocalServersChangedAsync().ConfigureAwait(false);
                         break;
                     case "connectSharedModels":
                         await ConnectSharedModelsAsync(request).ConfigureAwait(false);
@@ -400,6 +421,9 @@ namespace Pomp.Features
                     state["modelRoles"] = ModelRolesState();
                 }
                 state["keys"] = _credentials.SavedKeys();
+                // A persisted edit is not a failed save. Keep its retry notice even after deletion of the last row.
+                var pending = native && LocalServersPending?.Invoke() == true;
+                if (pending) state["localServerSyncPending"] = true;
                 state["localServers"] = LocalServersWithStatus(localServerStatuses, native, stale);
                 var modelShare = ModelShareState();
                 if (modelShare != null) state["modelShare"] = modelShare;
@@ -469,12 +493,12 @@ namespace Pomp.Features
                             if (!string.IsNullOrEmpty(detail)) server["statusDetail"] = detail;
                         }
                     }
-                    else if (stale)
+                    else if (stale && server.GetBool("shared") == true)
                     {
                         server["status"] = "restartRequired";
                     }
                 }
-                else if (stale)
+                else if (stale && server.GetBool("shared") == true)
                 {
                     server["status"] = "restartRequired";
                 }
@@ -565,6 +589,62 @@ namespace Pomp.Features
         }
 
         /// <summary>
+        /// Non-shared local model servers changed: sync them live into the running engine without advancing the restart epoch.
+        /// Starts the engine only when no native engine is running yet (e.g. adding the first local server).
+        /// </summary>
+        private async Task<bool> LocalServersChangedAsync()
+        {
+            lock (_lock)
+            {
+                _models = null;
+                _modelsError = null;
+                ForgetEditorModel();
+            }
+
+            _credentialEpoch.AdvanceLocalServers(this);
+            if (Acp?.Invoke() == null && _bridgeState() != BridgeState.Running) return true;
+            if (!NativeRunning || !_settings.LoadOmpExtensions) return false;
+            await ApplyLocalServersAsync().ConfigureAwait(false);
+            return false;
+        }
+
+        private async Task ApplyLocalServersAsync()
+        {
+            try
+            {
+                await FetchModelsAsync(ModelListRefresh.SyncLocalServers).ConfigureAwait(false);
+                _refreshInfo();
+            }
+            catch (Exception ex) when (ex is ProviderSetupException || ex is OmpBridgeException || ex is TimeoutException ||
+                (ex is OperationCanceledException && !_token.IsCancellationRequested))
+            {
+                // Do not report a write error or repopulate the picker from an unconfirmed engine.
+                _logger.Debug("Local model server sync did not complete: " + ex.GetType().Name);
+                lock (_lock) _modelsError = SetupText.Get("모델 목록을 새로 고치지 못했습니다.", "The model list could not be refreshed.");
+            }
+        }
+
+        /// <summary>Applies pending non-shared local server edits to this tab's running engine without restarting it.</summary>
+        public async Task SyncLocalServersAsync()
+        {
+            try { await _commands.WaitAsync(_token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+            try
+            {
+                if (_disposed || !NativeRunning || !_settings.LoadOmpExtensions || LocalServersPending?.Invoke() == false) return;
+                lock (_lock)
+                {
+                    _models = null;
+                    _modelsError = null;
+                    ForgetEditorModel();
+                }
+                await ApplyLocalServersAsync().ConfigureAwait(false);
+            }
+            finally { _commands.Release(); }
+            Publish();
+        }
+
+        /// <summary>
         /// The saved keys (or another process's sign-in) changed what omp sees: the helper's environment is stale, so it is ended (after a
         /// running sign-in, which must not be cut short) and a loaded provider list is read again from a fresh one.
         /// </summary>
@@ -579,6 +659,17 @@ namespace Pomp.Features
 
             if (!defer) _helper.Kill("the saved credentials changed");
             ScheduleProvidersRefresh();
+        }
+
+        /// <summary>
+        /// Refreshes provider state and credentials epoch after the startup update upgrades legacy <c>provider-keys.json</c>.
+        /// </summary>
+        internal void NotifyApiKeysUpgraded()
+        {
+            CredentialSourcesChanged();
+            var restart = CredentialsChanged();
+            Publish();
+            if (restart) RestartSafelyAsync().Forget(_logger, "engine restart after API key upgrade");
         }
 
         private async Task RestartSafelyAsync()
@@ -654,6 +745,7 @@ namespace Pomp.Features
                     var providers = ParseProviders(response.Data);
                     if (providers != null)
                     {
+                        await LoadProviderAccountsAsync(providers).ConfigureAwait(false);
                         lock (_lock) { _providers = providers; _providersError = null; }
                         return;
                     }
@@ -744,6 +836,65 @@ namespace Pomp.Features
             return providers;
         }
 
+        private async Task LoadProviderAccountsAsync(JArray providers)
+        {
+            foreach (var item in providers.OfType<JObject>())
+            {
+                if (item.GetBool("authenticated") != true) continue;
+                var id = Text(item, "id");
+                if (id == null || StoredUnder.ContainsKey(id)) continue;
+                try
+                {
+                    var response = await _helper.SendAsync(new JObject { ["type"] = GetLogoutAccountsCommand, ["providerId"] = id }, _providersTimeout, _token).ConfigureAwait(false);
+                    if (response.Success)
+                    {
+                        var accounts = ParseLogoutAccounts(response.Data);
+                        if (accounts != null) item["accounts"] = accounts;
+                    }
+                    else
+                    {
+                        _logger.Debug("Stored account listing was not available for " + id + ".");
+                    }
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex) when (ex is TimeoutException || ex is AuthHelperStartException || ex is ProviderSetupException)
+                {
+                    _logger.Debug("Could not load stored accounts for " + id + ": " + ex.GetType().Name);
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _logger.Debug("Could not load stored accounts for " + id + ": " + ex.GetType().Name);
+                }
+            }
+        }
+
+        internal static JArray? ParseLogoutAccounts(JToken? data)
+        {
+            var raw = (data as JObject)?["accounts"] as JArray ?? data as JArray;
+            if (raw == null) return null;
+            var seen = new HashSet<long>();
+            var accounts = new JArray();
+            foreach (var item in raw.OfType<JObject>())
+            {
+                if (OmpUsageReader.SafePositiveId(item["credentialId"]) is not long credentialId || !seen.Add(credentialId)) continue;
+                var label = SetupSanitize.Line(Text(item, "label"), 200) ?? ("#" + credentialId.ToString(CultureInfo.InvariantCulture));
+                var detail = SetupSanitize.Line(Text(item, "detail"), 200);
+                var type = Text(item, "type") == "api_key" ? "api_key" : "oauth";
+                var entry = new JObject
+                {
+                    ["credentialId"] = credentialId,
+                    ["label"] = label,
+                    ["type"] = type,
+                    ["active"] = item.GetBool("active") ?? false,
+                };
+                if (detail != null) entry["detail"] = detail;
+                accounts.Add(entry);
+                if (accounts.Count == 64) break;
+            }
+            return accounts;
+        }
+
         private string HelperStartText() => SetupText.Get(
             "로그인을 시작하지 못했습니다.",
             "Sign-in could not be started.");
@@ -821,6 +972,8 @@ namespace Pomp.Features
         {
             if (!NativeRunning) throw new ProviderSetupException(SetupText.Get("연결되어 있지 않습니다.", "Not connected."));
             await _refreshModelSources(refresh, _token).ConfigureAwait(false);
+            if (LocalServersPending?.Invoke() == true)
+                throw new ProviderSetupException(SetupText.Get("로컬 서버 변경 사항을 기다리고 있습니다.", "Local server changes are pending."));
             var response = await _send(OmpCommands.GetAvailableModels(), _token).ConfigureAwait(false);
             if (!response.Success) throw new ProviderSetupException(SetupText.Get("모델 목록을 가져오지 못했습니다.", "The model list could not be loaded."));
             var raw = response.Data is JArray array ? array : (response.Data as JObject)?["models"] as JArray;
@@ -864,7 +1017,7 @@ namespace Pomp.Features
             catch (Exception ex)
             {
                 var message = ex is ProviderSetupException ? ex.Message : SetupText.Get("모델 목록을 불러오지 못했습니다.", "Available models could not be loaded.");
-                lock (_lock) { _modelsError = message; _reconcileModels |= refresh != ModelListRefresh.SavedServers; }
+                lock (_lock) { _modelsError = message; _reconcileModels |= refresh is ModelListRefresh.Online or ModelListRefresh.Reconcile; }
                 throw new ProviderSetupException(message);
             }
         }

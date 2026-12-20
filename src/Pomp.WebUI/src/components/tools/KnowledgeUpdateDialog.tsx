@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useId, useMemo, useRef, useState,
 import { useLocale, useT } from '../../i18n';
 import { isKnowledgeModel } from '../../knowledge';
 import { useKnowledge } from '../../knowledgeState';
-import type { KnowledgeCommand, KnowledgeMigration, KnowledgeSummaryJob, SetupModel } from '../../protocol';
+import type { BridgeStatePayload, KnowledgeCommand, KnowledgeMigration, KnowledgeSummaryJob, SetupModel } from '../../protocol';
 import { localizedProviderName, modelKey, ompModels, providerName, thinkingLabel, type SetupState } from '../../setup';
 import type { SetupCommands } from '../../setupCommands';
 import { AgentDialog } from '../AgentDialog';
@@ -12,68 +12,210 @@ import { Field, IconButton } from '../ui';
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 interface ModelSource { connected: boolean; setup: SetupState | null; cmd: SetupCommands }
-interface Offer { root: string; planId: string; opener: HTMLElement | null }
-const UpdateContext = createContext<{ open: (opener: HTMLElement | null, planId: string) => void; connected: boolean } | null>(null);
+interface Offer { root: string; opener: HTMLElement | null; previousJobId?: string; runningJobId?: string }
+export interface KnowledgeUpdateContextValue {
+  open: (opener: HTMLElement | null, planId?: string) => void;
+  /** Clears per-page seen memory so pending updates re-open on POMP restart. */
+  rearm: () => void;
+  connected: boolean;
+  visible: boolean;
+  /** Number of pending update items/categories (0 when up to date or actively running). */
+  pendingCount: number;
+  /** Localized labels of pending update categories for tooltips and menu hints. */
+  pendingLabels: readonly string[];
+  planId?: string;
+}
+const UpdateContext = createContext<KnowledgeUpdateContextValue | null>(null);
 
 export const useKnowledgeUpdate = () => useContext(UpdateContext);
 
-/** Lives above conversation tabs so each opaque plan is offered once. Explicit refresh can reopen a deferred plan. */
-export function KnowledgeUpdates({ root, suspended, children, ...source }: ModelSource & { root: string; suspended: boolean; children: ReactNode }) {
-  const { migration, ready } = useKnowledge();
+function summaryNeedsAttention(job: KnowledgeSummaryJob | undefined): boolean {
+  if (!job || job.status === 'running') return false;
+  const processed = job.completed + job.failed + job.skipped;
+  return job.failed > 0 || processed < job.total || !!job.error;
+}
+
+function categoryLabel(t: ReturnType<typeof useT>, id: string): string {
+  switch (id) {
+    case 'knowledgeProject': return t('update.cat.knowledgeProject');
+    case 'knowledgeUser': return t('update.cat.knowledgeUser');
+    case 'knowledgeLocal': return t('update.cat.knowledgeLocal');
+    case 'apiKeys': return t('update.cat.apiKeys');
+    case 'skillSwitches': return t('update.cat.skillSwitches');
+    case 'projectRoles': return t('update.cat.projectRoles');
+    case 'workspaceFiles': return t('update.cat.workspaceFiles');
+    case 'sessions': return t('update.cat.sessions');
+    case 'sessionTitles': return t('update.cat.sessionTitles');
+    case 'chatTabs': return t('update.cat.chatTabs');
+    default: return id;
+  }
+}
+
+/** Lives above conversation tabs so each update plan is offered once and stays locked inside the modal while running. */
+export function KnowledgeUpdates({ root, suspended, bridgeState, children, ...source }: ModelSource & {
+  root: string; suspended: boolean; bridgeState?: BridgeStatePayload['state']; children: ReactNode;
+}) {
+  const t = useT();
+  const { migration, summaryJob, notice, ready } = useKnowledge();
   const seen = useRef(new Set<string>());
+  const seenJobs = useRef(new Set<string>());
+  const prevDeferred = useRef(migration?.deferred);
+  const prevBridgeState = useRef(bridgeState);
   const [offer, setOffer] = useState<Offer>();
   const planId = migration?.planId;
-  // A progress push can keep the same plan. A changed target set must never inherit approval from the open form.
-  const current = offer && ready && offer.root === root && offer.planId === planId;
+  // An unreadable file can prevent creation of a plan. Offer a rescan, not a stale approval.
+  const offerKey = planId ?? (migration?.error ? `${root}\0${migration.error}` : undefined);
+  const jobId = summaryJob?.jobId;
+  const jobRunning = summaryJob?.status === 'running';
+  const running = migration?.running === true || jobRunning;
+  const attention = summaryNeedsAttention(summaryJob);
+  const currentOffer = offer?.root === root ? offer : undefined;
+  // A persisted result belongs to the earlier job, not the new plan. Keep it available on
+  // explicit reopen, but only follow a running or replacement job through the file handoff.
+  // Finish the existing bar only for a job we saw running. Never reopen a persisted success.
+  const finishing = !running && !planId && !migration?.error && !notice && !attention &&
+    summaryJob?.status === 'completed' && currentOffer?.runningJobId === jobId;
+  const activeJob = jobRunning || finishing || (!running && !planId && attention && jobId !== currentOffer?.previousJobId) ? summaryJob : undefined;
+  const visible = ready && (running || (!suspended && !!currentOffer && !!(planId || activeJob || migration?.error || notice)));
   useEffect(() => {
-    if (ready && !suspended && planId && !migration?.running && !migration?.deferred && !seen.current.has(planId)) {
-      seen.current.add(planId);
-      setOffer({ root, planId, opener: document.activeElement instanceof HTMLElement ? document.activeElement : null });
-    } else if (offer && !current) setOffer(undefined);
-  }, [root, ready, suspended, planId, migration?.running, migration?.deferred, offer, current]);
-  const visible = current && !suspended;
+    const bridgeRestarted = prevBridgeState.current !== undefined && prevBridgeState.current !== 'running' && bridgeState === 'running';
+    prevBridgeState.current = bridgeState;
+    const deferredCleared = prevDeferred.current === true && migration?.deferred === false;
+    prevDeferred.current = migration?.deferred;
+    if ((deferredCleared || bridgeRestarted) && planId && !migration?.deferred) {
+      seen.current.delete(planId);
+    }
+
+    if (!ready) return;
+    if (suspended && !running) {
+      if (offer) setOffer(undefined);
+      return;
+    }
+    if (finishing) {
+      // Allow the existing width transition to reach 100% after the final checkpoint.
+      const timer = window.setTimeout(() => setOffer(undefined), 200);
+      return () => window.clearTimeout(timer);
+    }
+    const newOffer = offerKey ? !migration?.deferred && !seen.current.has(offerKey) : attention && jobId && !seenJobs.current.has(jobId);
+    if (visible || newOffer) {
+      if (offerKey) seen.current.add(offerKey);
+      if (jobId) seenJobs.current.add(jobId);
+      const enteringPlan = planId && (!running || !currentOffer);
+      const previousJobId = jobRunning ? undefined : enteringPlan ? jobId : currentOffer?.previousJobId;
+      const runningJobId = jobRunning ? jobId : undefined;
+      if (!currentOffer || currentOffer.previousJobId !== previousJobId || currentOffer.runningJobId !== runningJobId) {
+        const opener = currentOffer ? currentOffer.opener : document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        setOffer({ root, opener, previousJobId, runningJobId });
+      }
+    } else if (offer) setOffer(undefined);
+    return undefined;
+  }, [root, ready, suspended, bridgeState, planId, offerKey, migration?.deferred, running, finishing, attention, jobId, jobRunning, offer, currentOffer, visible]);
+
   const connected = source.connected && !source.setup?.restartRecommended;
-  const value = useMemo(() => ({
+  const { pendingCount, pendingLabels } = useMemo(() => {
+    if (!ready || running) return { pendingCount: 0, pendingLabels: [] as string[] };
+    if (planId) {
+      if (migration?.categories?.length) {
+        return {
+          pendingCount: migration.categories.length,
+          pendingLabels: migration.categories.map(c => categoryLabel(t, c.id)),
+        };
+      }
+      const scopes = (['project', 'user'] as const).filter(s => !!migration?.[s]);
+      if (scopes.length > 0) {
+        return {
+          pendingCount: scopes.length,
+          pendingLabels: scopes.map(s => categoryLabel(t, s === 'project' ? 'knowledgeProject' : 'knowledgeUser')),
+        };
+      }
+      return { pendingCount: 1, pendingLabels: [t('knowledge.update')] };
+    }
+    if (migration?.error || attention) {
+      return { pendingCount: 1, pendingLabels: [t('knowledge.update')] };
+    }
+    return { pendingCount: 0, pendingLabels: [] as string[] };
+  }, [ready, running, planId, migration?.categories, migration?.project, migration?.user, migration?.error, attention, t]);
+
+  const value = useMemo<KnowledgeUpdateContextValue>(() => ({
     connected,
-    open: (opener: HTMLElement | null, id: string) => {
-      seen.current.add(id);
-      setOffer({ root, planId: id, opener });
+    visible,
+    pendingCount,
+    pendingLabels,
+    planId,
+    open: (opener: HTMLElement | null, id?: string) => {
+      if (id) seen.current.add(id);
+      if (jobId) seenJobs.current.add(jobId);
+      setOffer({ root, opener, previousJobId: id ? jobId : undefined });
     },
-  }), [root, connected]);
+    rearm: () => {
+      seen.current.clear();
+      seenJobs.current.clear();
+    },
+  }), [root, connected, visible, pendingCount, pendingLabels, planId, jobId]);
+  const close = () => {
+    if (running) return;
+    if (jobId) seenJobs.current.add(jobId);
+    if (planId) seen.current.add(planId);
+    setOffer(undefined);
+  };
   return <UpdateContext value={value}>
     <div className="app" inert={visible || undefined}>{children}</div>
-    {visible && migration && <KnowledgeUpdateDialog key={offer.planId} {...source} connected={connected}
-      planId={offer.planId} migration={migration}
-      opener={offer.opener} close={() => setOffer(active => active === offer ? undefined : active)} />}
+    {visible && <KnowledgeUpdateDialog
+      key={root}
+      {...source}
+      connected={connected}
+      migration={migration}
+      summaryJob={activeJob}
+      opener={currentOffer?.opener ?? null}
+      close={close}
+    />}
   </UpdateContext>;
 }
 
-function KnowledgeUpdateDialog({ planId, migration, opener, close, connected, setup, cmd }: ModelSource & {
-  planId: string; migration: KnowledgeMigration; opener: HTMLElement | null; close: () => void;
+function KnowledgeUpdateDialog({ migration, summaryJob, opener, close, connected, setup, cmd }: ModelSource & {
+  migration?: KnowledgeMigration; summaryJob?: KnowledgeSummaryJob; opener: HTMLElement | null; close: () => void;
 }) {
   const t = useT(); const locale = useLocale(); const title = useId();
-  const { command, summaryJob } = useKnowledge();
+  const { command, notice } = useKnowledge();
   const [picked, setPicked] = useState<string>();
   const [thinking, setThinking] = useState('');
   const [pending, setPending] = useState(false);
+  const [actionPending, setActionPending] = useState(false);
   const [error, setError] = useState('');
-  const busy = summaryJob?.status === 'running';
+  const [reselect, setReselect] = useState(false);
+  const planId = migration?.planId;
+  const fileRunning = migration?.running === true;
+  const jobRunning = summaryJob?.status === 'running';
+  const finishing = summaryJob?.status === 'completed' && !summaryNeedsAttention(summaryJob);
+  const running = fileRunning || jobRunning || finishing;
+  const locked = pending || running || actionPending;
+  const retryJob = reselect && !running ? summaryJob : undefined;
+  const activeSummaryJob = retryJob ? undefined : summaryJob;
+  const needsModel = !!retryJob || (!!planId && (migration?.needsModel
+    ?? !!(migration?.project || migration?.user || migration?.categories?.some(c => c.id === 'knowledgeProject' || c.id === 'knowledgeUser'))));
+  // Keep the choice across a rescan or a local step. It is not approval to run a new plan.
+  const canPickModel = connected && !running && !activeSummaryJob;
+  const keysFirst = !!planId && migration?.categories?.some(c => c.id === 'apiKeys');
+  useEffect(() => { setError(''); }, [planId]);
+
   const requested = useRef(false);
   useEffect(() => {
-    if (!connected) { requested.current = false; return; }
-    if (requested.current || busy) return;
+    if (!canPickModel) { requested.current = false; return; }
+    if (requested.current) return;
     requested.current = true;
     if (!setup?.models && !cmd.feedback('models').pending) cmd.post('models', requestId => ({ action: 'listModels', requestId }));
     if (!setup?.editorModel?.effective && !setup?.editorModel?.resolving && !cmd.feedback('resolveEditorModel').pending)
       cmd.post('resolveEditorModel', requestId => ({ action: 'resolveEditorModel', requestId }));
     if (!setup?.providers?.some(provider => provider.authenticated) && !cmd.feedback('providers').pending)
       cmd.post('providers', requestId => ({ action: 'listProviders', requestId }));
-  }, [connected, busy, setup, cmd]);
+  }, [canPickModel, setup, cmd]);
 
   const { catalog, groups } = useMemo(() => {
     const models = new Map<string, SetupModel>();
     const grouped = new Map<string, { label: string; items: { key: string; model: SetupModel }[] }>();
-    if (!connected || setup?.modelsError) return { catalog: models, groups: [] as { provider: string; label: string; items: { key: string; model: SetupModel }[] }[] };
+    if (!canPickModel || setup?.modelsError) {
+      return { catalog: models, groups: [] as { provider: string; label: string; items: { key: string; model: SetupModel }[] }[] };
+    }
     const providerLabel = (provider: string) =>
       setup?.localServers.find(item => item.id === provider)?.name ?? localizedProviderName(providerName(setup?.providers, provider), t);
     for (const model of ompModels(setup?.models) ?? []) {
@@ -93,11 +235,10 @@ function KnowledgeUpdateDialog({ planId, migration, opener, close, connected, se
       catalog: models,
       groups: Array.from(grouped, ([provider, entry]) => ({ provider, ...entry })),
     };
-  }, [connected, setup?.models, setup?.modelsError, setup?.localServers, setup?.providers, t]);
+  }, [canPickModel, setup?.models, setup?.modelsError, setup?.localServers, setup?.providers, t]);
 
   const editor = setup?.editorModel;
   const helper = editor?.choice === 'model' ? editor.model : editor?.effective;
-  // Auto-select helper model, else current chat model, else first available catalog model.
   useEffect(() => {
     if (picked !== undefined && catalog.has(picked)) return;
     if (helper && catalog.has(modelKey(helper))) { setPicked(modelKey(helper)); return; }
@@ -117,113 +258,163 @@ function KnowledgeUpdateDialog({ planId, migration, opener, close, connected, se
   }, [thinking, availableLevels]);
 
   const server = model ? setup?.localServers.find(item => item.id === model.provider) : undefined;
-  const unavailable = busy || !catalog.size;
-  const disabled = pending || migration.running || !model || unavailable;
+  const unavailable = !catalog.size;
+  const hasDeterministic = !!migration?.categories?.some(c => c.id !== 'knowledgeProject' && c.id !== 'knowledgeUser');
+  // Updating keys invalidates the catalog. Never submit an old selection with the credentials step.
+  const localFirst = !!planId && (keysFirst || (unavailable && hasDeterministic));
+  const rescan = !planId && !retryJob;
+  const confirmDisabled = locked || (needsModel && !localFirst && !model);
 
-  const targets = (['project', 'user'] as const)
-    .map(scope => migration[scope] ? `${t(`skills.source.${scope}`)} ${t('knowledge.count', { count: migration[scope]!.toLocaleString(locale) })}` : '')
-    .filter(Boolean)
-    .join(' · ');
+  const categoryRows = useMemo(() => {
+    if (migration?.categories?.length) {
+      return migration.categories.map(item => ({
+        id: item.id,
+        label: categoryLabel(t, item.id),
+        count: t('knowledge.count', { count: item.count.toLocaleString(locale) }),
+      }));
+    }
+    return (['project', 'user'] as const)
+      .filter(scope => !!migration?.[scope])
+      .map(scope => ({
+        id: scope,
+        label: categoryLabel(t, scope === 'project' ? 'knowledgeProject' : 'knowledgeUser'),
+        count: t('knowledge.count', { count: migration![scope]!.toLocaleString(locale) }),
+      }));
+  }, [migration, t, locale]);
+
+  const showProgress = running || !!activeSummaryJob;
+  const progressData = useMemo(() => {
+    const job = activeSummaryJob;
+    const p = job ?? migration?.progress;
+    const fileSteps = job?.fileSteps ?? 0;
+    const total = fileSteps + (p?.total ?? 0);
+    const completed = fileSteps + (p?.completed ?? 0);
+    const skipped = p?.skipped ?? 0;
+    // A failed item remains outstanding across retry. Rounding up must not signal an early finish.
+    const processed = completed + skipped;
+    const pct = total ? Math.min(job && !finishing ? 99 : 100, Math.floor(100 * processed / total)) : 0;
+    const heading = job && !finishing ? t(`knowledge.job.${job.status}`) : t('knowledge.updating');
+    const modelText = job && (job.thinkingLevel
+      ? `${job.provider} / ${job.modelId} · ${thinkingLabel(t, job.thinkingLevel)}`
+      : `${job.provider} / ${job.modelId}`);
+    return {
+      heading, processed, total, completed, failed: p?.failed ?? 0, skipped, pct,
+      current: job || !p?.current ? p?.current : categoryLabel(t, p.current),
+      modelText, errorText: job?.error,
+    };
+  }, [activeSummaryJob, finishing, migration?.progress, t]);
 
   async function submit(payload: KnowledgeCommand) {
     setPending(true); setError('');
     const result = await command(payload);
-    if (result.ok) close();
-    else { setError(result.error || t('tools.failed')); setPending(false); }
+    if (result.ok) setReselect(false);
+    else setError(result.error || t('tools.failed'));
+    setPending(false);
   }
   function dismiss() {
-    if (pending) return;
-    void command({ action: 'deferMigration', planId });
+    if (locked) return;
+    if (planId && !showProgress) void command({ action: 'deferMigration', planId });
     close();
   }
   function confirm() {
-    if (disabled || !model) return;
-    void submit({
-      action: 'migrate',
-      planId,
-      provider: model.provider,
-      modelId: model.id,
-      ...(thinking ? { thinkingLevel: thinking } : {}),
-      ...(server ? { server: { address: server.address, api: server.api } } : {}),
-    });
+    if (confirmDisabled) return;
+    if (rescan) {
+      void submit({ action: 'refresh' });
+      return;
+    }
+    if (needsModel && !localFirst && model) {
+      const choice = {
+        provider: model.provider,
+        modelId: model.id,
+        ...(thinking ? { thinkingLevel: thinking } : {}),
+        ...(server ? { server: { address: server.address, api: server.api } } : {}),
+      };
+      if (retryJob) void submit({ action: 'retryReoptimize', jobId: retryJob.jobId, ...choice });
+      else if (planId) void submit({ action: 'migrate', planId, ...choice });
+    } else if (planId) void submit({ action: 'migrate', planId });
   }
-  return <AgentDialog className="knowledge-update-dialog" testId="knowledge-update-dialog" labelledBy={title} onClose={dismiss} returnFocus={opener}>
+  async function jobAction(action: 'cancelReoptimize' | 'retryReoptimize') {
+    if (!activeSummaryJob || actionPending) return;
+    if (action === 'retryReoptimize' && (activeSummaryJob.status === 'paused' || (activeSummaryJob.large ?? 0) > 0)) {
+      setReselect(true);
+      return;
+    }
+    setActionPending(true); setError('');
+    const reply = await command({ action, jobId: activeSummaryJob.jobId });
+    if (!reply.ok) {
+      setError(reply.error || t('tools.failed'));
+      if (action === 'retryReoptimize') setReselect(true);
+    }
+    setActionPending(false);
+  }
+
+  const displayError = error || progressData.errorText || retryJob?.error || migration?.error || notice;
+  const retryAvailable = !!activeSummaryJob && !jobRunning && (activeSummaryJob.failed > 0 || activeSummaryJob.completed + activeSummaryJob.failed + activeSummaryJob.skipped < activeSummaryJob.total);
+
+  return <AgentDialog className="knowledge-update-dialog" testId="knowledge-update-dialog" labelledBy={title} onClose={dismiss} returnFocus={opener} dismissible={!locked}>
     <div className="dialog-head"><h4 id={title}>{t('knowledge.update')}</h4>
-      <IconButton icon="x" label={t('agents.close')} disabled={pending} testId="knowledge-update-close" onClick={dismiss} /></div>
+      {!locked && <IconButton icon="x" label={t('agents.close')} testId="knowledge-update-close" onClick={dismiss} />}</div>
     <div className="dialog-form">
-      {targets && <div className="knowledge-update-target" data-testid="knowledge-update-target">
+      {!showProgress && categoryRows.length > 0 && <div className="knowledge-update-targets" data-testid="knowledge-update-target">
         <span className="ui-muted">{t('knowledge.target')}</span>
-        <strong>{targets}</strong>
+        <ul className="knowledge-update-list">
+          {categoryRows.map(row => <li key={row.id} className="knowledge-update-target">
+            <span>{row.label}</span>
+            <strong>{row.count}</strong>
+          </li>)}
+        </ul>
       </div>}
-      <Field label={t('knowledge.model')}>{id => <select id={id} data-testid="knowledge-update-model" disabled={pending || unavailable}
-        value={model ? picked : ''} onChange={event => { setPicked(event.target.value); }}>
-        <option value="" disabled>{t('setup.editorModel.title')}</option>
-        {groups.map(group => <optgroup key={group.provider} label={group.label}>
-          {group.items.map(({ key, model: item }) => <option key={key} value={key}>{item.name || item.id}</option>)}
-        </optgroup>)}
-      </select>}</Field>
-      <Field label={t('status.thinking')}>{id => <select id={id} data-testid="knowledge-update-thinking"
-        disabled={pending || unavailable || !model || availableLevels.length === 0}
-        value={thinking} onChange={event => setThinking(event.target.value)}>
-        <option value="">{t('thinking.auto')}</option>
-        {availableLevels.map(level => <option key={level} value={level}>{thinkingLabel(t, level)}</option>)}
-      </select>}</Field>
-      {unavailable && <span className="ui-muted" role="status">{t(busy ? 'knowledge.updating' : setup?.restartRecommended ? 'setup.restartNotice'
-        : connected && cmd.feedback('models').pending ? 'picker.loading' : 'knowledge.noModel')}</span>}
-      {(error || migration.error) && <span className="ui-err" role="alert">{revealControls(error || migration.error!)}</span>}
+
+      {!showProgress && <>
+        <Field label={t('knowledge.model')}>{id => <select id={id} data-testid="knowledge-update-model" disabled={locked || unavailable}
+          value={model ? picked : ''} onChange={event => { setPicked(event.target.value); }}>
+          <option value="" disabled>{t('setup.editorModel.title')}</option>
+          {groups.map(group => <optgroup key={group.provider} label={group.label}>
+            {group.items.map(({ key, model: item }) => <option key={key} value={key}>{item.name || item.id}</option>)}
+          </optgroup>)}
+        </select>}</Field>
+        <Field label={t('status.thinking')}>{id => <select id={id} data-testid="knowledge-update-thinking"
+          disabled={locked || unavailable || !model || availableLevels.length === 0}
+          value={thinking} onChange={event => setThinking(event.target.value)}>
+          <option value="">{t('thinking.auto')}</option>
+          {availableLevels.map(level => <option key={level} value={level}>{thinkingLabel(t, level)}</option>)}
+        </select>}</Field>
+        {needsModel && (unavailable || keysFirst) && <span className="ui-muted" role="status">{t(localFirst
+          ? (keysFirst ? 'update.apiKeysFirstNote' : 'update.localFirstNote')
+          : setup?.restartRecommended ? 'setup.restartNotice'
+          : connected && cmd.feedback('models').pending ? 'picker.loading' : 'knowledge.noModel')}</span>}
+      </>}
+
+      {showProgress && <section className="knowledge-update-progress" data-testid="knowledge-update-progress">
+        <div className="knowledge-update-count" role="status">
+          <strong>{progressData.heading}</strong>
+          {progressData.total > 0 && <span>{`${progressData.processed} / ${progressData.total} (${progressData.pct}%)`}</span>}
+        </div>
+        <div className="knowledge-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={Math.max(progressData.total, 1)} aria-valuenow={progressData.processed}>
+          <div className={`knowledge-progress-fill${progressData.total === 0 ? ' is-indeterminate' : ''}`} data-testid="knowledge-update-progress-bar"
+            style={progressData.total > 0 ? { width: `${progressData.pct}%` } : undefined} />
+        </div>
+        {progressData.current && <span className="knowledge-progress-current">{revealControls(progressData.current)}</span>}
+        {progressData.modelText && <span className="ui-mono knowledge-model">{progressData.modelText}</span>}
+        {progressData.total > 0 && <span className="ui-muted">{t('knowledge.results', { completed: progressData.completed, failed: progressData.failed, skipped: progressData.skipped })}</span>}
+      </section>}
+
+      {displayError && <span className="ui-err" role="alert">{revealControls(displayError)}</span>}
     </div>
     <div className="dialog-foot">
-      <button type="button" className="btn" disabled={pending} data-testid="knowledge-update-later" onClick={dismiss}>{t('knowledge.later')}</button>
-      <button type="button" className="btn primary" disabled={disabled} data-testid="knowledge-update-confirm" onClick={confirm}>{t(migration.running ? 'knowledge.updating' : 'knowledge.confirmUpdate')}</button>
+      {!showProgress && <>
+        <button type="button" className="btn" disabled={locked} data-testid="knowledge-update-later" onClick={dismiss}>{t('knowledge.later')}</button>
+        <button type="button" className="btn primary" disabled={confirmDisabled} data-testid="knowledge-update-confirm" onClick={confirm}>
+          {t(locked ? 'knowledge.updating' : rescan ? 'setup.retry' : 'knowledge.confirmUpdate')}
+        </button>
+      </>}
+      {showProgress && jobRunning && <button type="button" className="btn" disabled={actionPending} data-testid="knowledge-job-cancel"
+        onClick={() => void jobAction('cancelReoptimize')}>{t('knowledge.stop')}</button>}
+      {showProgress && !locked && <>
+        {retryAvailable && <button type="button" className="btn primary" disabled={actionPending || !connected} data-testid="knowledge-job-retry"
+          onClick={() => void jobAction('retryReoptimize')}>{t('setup.retry')}</button>}
+        <button type="button" className="btn" disabled={actionPending} data-testid="knowledge-update-done-close" onClick={dismiss}>{t('agents.close')}</button>
+      </>}
     </div>
   </AgentDialog>;
-}
-
-/** A non-modal progress strip: commands acknowledge startup, the job itself outlives its initiating conversation. */
-export function KnowledgeActivity({ inKnowledge }: { inKnowledge: boolean }) {
-  const { migration, summaryJob, notice } = useKnowledge();
-  const t = useT();
-  const [dismissed, setDismissed] = useState<string>();
-  const error = migration?.error || (inKnowledge ? undefined : notice);
-  return <>
-    {(migration?.running || (error && (inKnowledge || dismissed !== error))) && <div className="knowledge-activity" data-testid="knowledge-update-status">
-      {migration?.running ? <span role="status">{t('knowledge.updating')}</span> : <div className="knowledge-update-count">
-        <span role="alert">{revealControls(error!)}</span>
-        {!inKnowledge && <IconButton icon="x" label={t('agents.close')} onClick={() => setDismissed(error)} />}
-      </div>}
-    </div>}
-    {summaryJob && <SummaryProgress key={summaryJob.jobId} job={summaryJob} inKnowledge={inKnowledge} />}
-  </>;
-}
-
-function SummaryProgress({ job, inKnowledge }: { job: KnowledgeSummaryJob; inKnowledge: boolean }) {
-  const { pending, command } = useKnowledge(); const t = useT();
-  const updates = useContext(UpdateContext);
-  const [dismissed, setDismissed] = useState<KnowledgeSummaryJob['status']>();
-  const [error, setError] = useState('');
-  const processed = job.completed + job.failed + job.skipped;
-  const running = job.status === 'running';
-  const retry = !running && (job.failed > 0 || processed < job.total);
-  if (job.status === 'completed' && !retry && !job.error) return null;
-  if (!running && dismissed === job.status && !(inKnowledge && retry)) return null;
-  async function change() {
-    setError(''); setDismissed(undefined);
-    const reply = await command({ action: running ? 'cancelReoptimize' : 'retryReoptimize', jobId: job.jobId });
-    if (!reply.ok) setError(reply.error || t('tools.failed'));
-  }
-  const modelText = job.thinkingLevel
-    ? `${job.provider} / ${job.modelId} · ${thinkingLabel(t, job.thinkingLevel)}`
-    : `${job.provider} / ${job.modelId}`;
-  return <section className="knowledge-activity" data-testid="knowledge-job">
-    <div className="knowledge-update-count" role="status"><strong>{t(`knowledge.job.${job.status}`)}</strong><span>{processed} / {job.total}</span></div>
-    {job.current && <span>{revealControls(job.current)}</span>}
-    <span className="ui-mono knowledge-model">{modelText}</span>
-    <div className="knowledge-job-actions">
-      <span>{t('knowledge.results', { completed: job.completed, failed: job.failed, skipped: job.skipped })}</span>
-      {(running || retry) && <button type="button" className="btn small" disabled={pending || (retry && !updates?.connected)} onClick={() => void change()}
-        data-testid={running ? 'knowledge-job-cancel' : 'knowledge-job-retry'}>{t(running ? 'knowledge.stop' : 'setup.retry')}</button>}
-      {!running && !(inKnowledge && retry) && <IconButton icon="x" label={t('agents.close')} testId="knowledge-job-close" onClick={() => setDismissed(job.status)} />}
-    </div>
-    {(error || job.error) && <span role="alert">{revealControls(error || job.error!)}</span>}
-  </section>;
 }

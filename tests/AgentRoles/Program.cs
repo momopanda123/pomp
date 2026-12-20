@@ -25,6 +25,62 @@ internal static class Program
         throw new InvalidOperationException(message);
     }
 
+    private static void KnowledgeMoveRetries(string parent)
+    {
+        var root = Directory.CreateDirectory(Path.Combine(parent, "moves")).FullName;
+        var home = Directory.CreateDirectory(Path.Combine(parent, "moves-home")).FullName;
+        var host = new OfflineKnowledgeHost(root, Path.Combine(parent, "moves-data"));
+        using var session = host.Session(new PompSessionOptions { UserHome = home, UserTeamsDirectory = Path.Combine(home, "teams") });
+        host.Open(session, "moves");
+        var store = new KnowledgeStore(host.DataDirectory, root, home);
+        var rules = new RuleCatalog(root, home);
+
+        // Simulate a transient sharing violation, then a missing or edited destination on retry.
+        void Retry(string source, string destination, Func<bool> finish)
+        {
+            var original = File.ReadAllBytes(source);
+            var saved = File.ReadAllBytes(destination);
+            using (File.Open(source, FileMode.Open, FileAccess.Read, FileShare.Read))
+                Check(!finish(), "A locked source should leave both files intact.");
+            File.Delete(destination);
+            Check(!finish() && original.SequenceEqual(File.ReadAllBytes(source)), "Retry discarded the only remaining copy.");
+            File.WriteAllBytes(destination, saved);
+            File.AppendAllText(destination, "\n");
+            Check(!finish() && original.SequenceEqual(File.ReadAllBytes(source)), "Retry accepted a byte edit without a revision change.");
+            File.WriteAllBytes(destination, saved);
+            Check(finish() && !File.Exists(source) && saved.SequenceEqual(File.ReadAllBytes(destination)),
+                "Restoring the approved destination did not complete the move.");
+        }
+
+        var id = store.Create("Source note", null, "project", "Keep this.");
+        var note = store.Get(id, 1);
+        var rule = host.RulesCommand(session, "create", new JObject
+        {
+            ["moveRoot"] = root, ["scope"] = "user", ["name"] = "transfer-rule", ["body"] = "Keep this.",
+        });
+        Check(rule["created"] is JObject, "Missing rule creation receipt: " + rule);
+        var removeNote = new JObject
+        {
+            ["id"] = id, ["revision"] = note.Revision, ["expectedHash"] = note.RowHash, ["forRule"] = rule["created"],
+        };
+        var ruleFile = rules.FileOf("user", "transfer-rule");
+        Retry(note.File, ruleFile, () => host.KnowledgeCommand(session, "delete", removeNote)["error"] == null);
+
+        var created = host.KnowledgeCommand(session, "create", new JObject
+        {
+            ["forMove"] = true, ["knowledge"] = new JObject { ["scope"] = "project", ["name"] = "Destination note", ["body"] = "Keep this." },
+        });
+        Check(created["created"] is JObject, "Missing knowledge creation receipt: " + created);
+        var removeRule = new JObject
+        {
+            ["scope"] = "user", ["name"] = "transfer-rule", ["expectedHash"] = rules.Document("user", "transfer-rule").Hash,
+            ["forKnowledge"] = created["created"],
+        };
+        Retry(ruleFile, store.FileOf((string)created["created"]!["id"]!),
+            () => (bool?)host.RulesCommand(session, "delete", removeRule)["ok"] == true);
+        Console.WriteLine("PASS: knowledge/rule move retries protect both directions after destination deletion or edit.");
+    }
+
     private static JObject Role(string name, string title) => new JObject
     {
         ["name"] = name, ["title"] = title, ["description"] = "Check the change.", ["instructions"] = "Report findings."
@@ -127,7 +183,7 @@ internal static class Program
         {
             ["id"] = i.ToString("x32"), ["name"] = "Job " + i, ["revision"] = 1, ["tasks"] = new JArray("Run")
         }));
-        var userFile = WorkspaceJsonFile.OldPath(data, "workflows", workspace);
+        var userFile = WorkspaceJsonFile.UserDataPath(data, "workflows", workspace);
         File.WriteAllText(userFile, new JObject { ["version"] = 1, ["entries"] = entries }.ToString());
         var firstId = (string)entries[0]["id"]!;
         store.SaveWorkflow(Workflow("First", "review"), firstId, 1);
@@ -335,10 +391,14 @@ internal static class Program
             DisconnectAndOverlayChecks(root);
             KnowledgeAutoSelectionChecks(root);
             KnowledgeMigrationChecks.Run(root);
+            KnowledgeMoveRetries(root);
+            InternalStoreChecks.Run(root);
             KnowledgeGuardChecks.Run(root);
             KnowledgeBatchChecks.Run(root);
             AcpPermissions.Verify(root);
             IsolationPatchChecks.Run(root);
+            MultiAccountChecks.Run(root);
+            BackgroundSessionChecks.Run(root);
             NativePipelineIntegration.Run(root);
         }
         catch (Exception ex)
@@ -434,15 +494,22 @@ internal static class Program
         var serverErrDetail = (string)formatDetail.Invoke(null, new object?[] { "HTTP_502" })!;
         Check(serverErrDetail.Contains("502"), "HTTP_502 detail must include status code: " + serverErrDetail);
 
+        var removedMsg = (string)formatUnreachable.Invoke(null, new object?[] { "LocalGPU", "http://100.84.116.92:8080/v1", "", 0, "SERVER_REMOVED", "" })!;
+        Check(removedMsg.Contains("LocalGPU"), "Removed server message must identify server: " + removedMsg);
+        var changedMsg = (string)formatUnreachable.Invoke(null, new object?[] { "LocalGPU", "http://100.84.116.92:8080/v1", "", 0, "SERVER_CHANGED", "" })!;
+        Check(changedMsg.Contains("LocalGPU"), "Changed server message must identify server: " + changedMsg);
+
         var savedServers = new JArray(
             new JObject { ["id"] = "local-tailscale", ["name"] = "Tailscale", ["address"] = "http://100.84.116.92:8080/v1/" },
             new JObject { ["id"] = "local-lan", ["name"] = "로컬망", ["address"] = "http://192.168.0.47:8080/v1" },
-            new JObject { ["id"] = "local-added", ["name"] = "새 서버", ["address"] = "http://192.168.0.99:8080/v1" }
+            new JObject { ["id"] = "local-added-shared", ["name"] = "공유 서버", ["address"] = "https://192.168.0.99:9000/v1", ["shared"] = true },
+            new JObject { ["id"] = "local-added-direct", ["name"] = "새 서버", ["address"] = "http://192.168.0.100:8080/v1" }
         );
         var annotated = (JArray)annotate.Invoke(null, new object?[] { savedServers.DeepClone(), statusDict, true, true })!;
         Check((string?)annotated[0]["status"] == "online" && annotated[0]["statusDetail"] == null, "Matching online server (ignoring trailing slash) must be annotated online.");
         Check((string?)annotated[1]["status"] == "offline" && (string?)annotated[1]["statusDetail"] == timeoutDetail, "Offline server must carry localized statusDetail.");
-        Check((string?)annotated[2]["status"] == "restartRequired", "Newly saved server while engine is stale must be marked restartRequired.");
+        Check((string?)annotated[2]["status"] == "restartRequired", "Newly saved shared server while engine is stale must be marked restartRequired.");
+        Check(annotated[3]["status"] == null, "Unsynced non-shared server must not be marked restartRequired.");
 
         var notNative = (JArray)annotate.Invoke(null, new object?[] { savedServers.DeepClone(), statusDict, false, false })!;
         Check(notNative.OfType<JObject>().All(row => row["status"] == null), "Non-native snapshot must not attach native server status.");
@@ -498,7 +565,8 @@ internal static class Program
         profile.Command(host, "migrate", plan);
         Check(migration.Inspect().Id == plan && store.List().Count == 0, "Migration without a model must be rejected.");
         migration.Migrate(plan);
-        Check(before.SequenceEqual(File.ReadAllBytes(legacyPath)), "The original knowledge must not be rewritten.");
+        var backupPath = Path.Combine(ProjectData.LocalFolder(wsRoot), KnowledgeStorageLayout.BackupFileName);
+        Check(File.Exists(backupPath) && before.SequenceEqual(File.ReadAllBytes(backupPath)), "The original knowledge must be backed up before in-place update.");
         var initial = store.List();
         var lp = initial.Single(k => k.Id == legacyPinnedId);
         var lm = initial.Single(k => k.Id == legacyManualId);
@@ -506,10 +574,10 @@ internal static class Program
         Check(lm.Mode == KnowledgeStore.ModeManual && !lm.Default && lm.AutoRetention == KnowledgeStore.AutoRetentionSession, "Legacy non-default must read as manual/session.");
 
         // 2. New items default to auto + session; explicit turn retention and modes round-trip.
-        var autoSessionId = store.Create("AuthFlow", null, "project", new KnowledgeStore.PieceInput { Text = "JWT token refresh rules." });
-        var autoTurnId = store.Create("DbMigrations", null, "project", new KnowledgeStore.PieceInput { Text = "Always create reversible SQL scripts." }, mode: KnowledgeStore.ModeAuto, autoRetention: KnowledgeStore.AutoRetentionTurn);
-        var pinnedId = store.Create("CoreStyle", null, "project", new KnowledgeStore.PieceInput { Text = "Use UTF-8 and LF." }, mode: KnowledgeStore.ModePinned);
-        var manualId = store.Create("ReleaseNotes", null, "project", new KnowledgeStore.PieceInput { Text = "Release checklist." }, mode: KnowledgeStore.ModeManual);
+        var autoSessionId = store.Create("AuthFlow", null, "project", "JWT token refresh rules.");
+        var autoTurnId = store.Create("DbMigrations", null, "project", "Always create reversible SQL scripts.", mode: KnowledgeStore.ModeAuto, autoRetention: KnowledgeStore.AutoRetentionTurn);
+        var pinnedId = store.Create("CoreStyle", null, "project", "Use UTF-8 and LF.", mode: KnowledgeStore.ModePinned);
+        var manualId = store.Create("ReleaseNotes", null, "project", "Release checklist.", mode: KnowledgeStore.ModeManual);
 
         var listed = store.List();
         Check(listed.Single(k => k.Id == autoSessionId) is { Mode: KnowledgeStore.ModeAuto, AutoRetention: KnowledgeStore.AutoRetentionSession, Default: false }, "Default create must be auto + session.");
@@ -531,14 +599,14 @@ internal static class Program
 
         // Update mode + autoRetention + validation.
         var asItem = store.List().Single(k => k.Id == autoSessionId);
-        store.Update(autoSessionId, asItem.Revision, asItem.Name, asItem.Color, asItem.Scope, asItem.Use, mode: KnowledgeStore.ModeAuto, autoRetention: KnowledgeStore.AutoRetentionTurn);
+        store.Update(autoSessionId, asItem.Revision, asItem.Name, asItem.Color, asItem.Scope, mode: KnowledgeStore.ModeAuto, autoRetention: KnowledgeStore.AutoRetentionTurn);
         var asTurn = store.List().Single(k => k.Id == autoSessionId);
         Check(asTurn.AutoRetention == KnowledgeStore.AutoRetentionTurn, "Update must change autoRetention to turn.");
-        store.Update(autoSessionId, asTurn.Revision, asTurn.Name, asTurn.Color, asTurn.Scope, asTurn.Use, mode: KnowledgeStore.ModeAuto, autoRetention: KnowledgeStore.AutoRetentionSession);
+        store.Update(autoSessionId, asTurn.Revision, asTurn.Name, asTurn.Color, asTurn.Scope, mode: KnowledgeStore.ModeAuto, autoRetention: KnowledgeStore.AutoRetentionSession);
         var asRestored = store.List().Single(k => k.Id == autoSessionId);
         Check(asRestored.AutoRetention == KnowledgeStore.AutoRetentionSession, "Update must restore autoRetention to session.");
         Invalid(() => store.SetMode(autoSessionId, asRestored.Revision, "bogus"), "Invalid mode must be rejected.");
-        Invalid(() => store.Update(autoSessionId, asRestored.Revision, asRestored.Name, asRestored.Color, asRestored.Scope, asRestored.Use, autoRetention: "forever"), "Invalid autoRetention must be rejected.");
+        Invalid(() => store.Update(autoSessionId, asRestored.Revision, asRestored.Name, asRestored.Color, asRestored.Scope, autoRetention: "forever"), "Invalid autoRetention must be rejected.");
 
         // 3. KnowledgeSelection persists AutoSticky (autoIds) cleanly.
         var selections = new KnowledgeSelection(dataDir, wsRoot);
@@ -573,7 +641,7 @@ internal static class Program
         // ReconcileSelection:
         // (a) Checking another item preserves untouched sticky & turn auto items without promoting them to Picked,
         //     and leaves an unselected auto item (not yet auto-selected) OUT of Excluded.
-        var autoUntouchedId = store.Create("UiTokens", null, "project", new KnowledgeStore.PieceInput { Text = "Use --pomp-* CSS tokens." });
+        var autoUntouchedId = store.Create("UiTokens", null, "project", "Use --pomp-* CSS tokens.");
         currentList = store.List();
         var prevChoice = new KnowledgeSelection.Choice(Array.Empty<string>(), Array.Empty<string>(), new[] { autoSessionId });
         var prevTurn = new[] { autoTurnId };
@@ -595,10 +663,20 @@ internal static class Program
         Check(r3.Choice.Excluded.Contains(autoTurnId), "Other excluded auto item must remain excluded.");
 
         // 5. Catalog builder, user context builder, and robust JSON parser.
-        var catalog = PompSession.BuildAutoSelectCatalog(currentList.Select(k => (k, KnowledgeStore.UsedContent(k))).ToList());
-        Check(catalog.Length <= 18000 && catalog.Contains(autoSessionId) && catalog.Contains("AuthFlow"), "Catalog must serialize bounded candidate JSON.");
-        var uctx = PompSession.BuildAutoSelectUserContext("Fix JWT login timeout", new[] { "src/Auth.cs" }, "src/Login.cs");
-        Check(uctx.Contains("Fix JWT login timeout") && uctx.Contains("Active file: src/Login.cs") && uctx.Contains("Attached files: src/Auth.cs"), "User context must carry message, active file, and attachments.");
+        var autoRules = Enumerable.Range(0, 100).Select(i => new RuleCatalog.PromptRule { Name = "rule-" + i, File = "r" + i, Body = new string('a', 400) }).ToArray();
+        var ruleCatalog = PompSession.RuleCandidates(autoRules);
+        var knowledgeCatalog = PompSession.KnowledgeCandidates(currentList);
+        var reply = new JArray("rule:99", "rule:0", "rule:1", "rule:2", "rule:3", "rule:4", "rule:5", autoSessionId).ToString();
+        var acceptedRules = ruleCatalog.Select(reply, RuleCatalog.MaxRules);
+        Check(ruleCatalog.Json.Length <= 18000 && !ruleCatalog.Json.Contains("rule:99") && acceptedRules.Count == 5 && acceptedRules[0].File == "r0" &&
+            knowledgeCatalog.Select(reply, PompSession.AutoSelectMaxItems).Single().Id == autoSessionId && knowledgeCatalog.Json.Contains("AuthFlow"),
+            "The two selectors shared a budget or accepted a missing or foreign candidate.");
+        var conditional = new RuleCatalog.PromptRule { Name = "conditional", Body = new string('a', 16000) + " Only when editing .cs files." };
+        Check(PompSession.RuleCandidates(new[] { conditional }).Json.Contains("Only when editing .cs files."), "A trailing condition was lost.");
+        var uctx = PompSession.BuildAutoSelectUserContext("Fix JWT login timeout", new[] { "src/Auth.cs" }, "src/Login.cs",
+            new[] { new ChatAttachment { Path = new string('x', 300) + "/Policy.sql" } });
+        Check(uctx.Contains("Fix JWT login timeout") && uctx.Contains("Active file: src/Login.cs") && uctx.Contains("Attached files: src/Auth.cs") &&
+            uctx.Contains("Target file: ") && uctx.Contains("/Policy.sql"), "Selector lost the user request, explicit target extension, editor or attachment.");
 
         var allowed = new[] { autoSessionId, autoTurnId, autoUntouchedId };
         Check(PompSession.ParseAutoSelectedIds("{\"selected\":[\"" + autoSessionId + "\",\"hallucinated\",\"" + autoSessionId + "\"]}", allowed).SequenceEqual(new[] { autoSessionId }), "Parser must deduplicate and drop unknown ids.");

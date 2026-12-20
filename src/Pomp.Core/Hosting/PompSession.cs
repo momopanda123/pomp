@@ -138,8 +138,13 @@ namespace Pomp.Hosting
         private readonly CredentialEpoch _credentialEpoch;
         private int _engineCredentialEpoch;
         private int _credentialRestart;
-        /// <summary>True while the engine runs with credentials from before the window's latest change (it lacks new keys or model servers).</summary>
+        private int _syncedLocalServersGeneration;
+        private int _localServersSyncing;
+        private string? _localModelsToken;
+        /// <summary>True while the engine runs with credentials from before the window's latest change (it lacks new keys or shared servers).</summary>
         internal bool EngineCredentialsStale => !IsAcp && Volatile.Read(ref _engineCredentialEpoch) != _credentialEpoch.Current;
+        /// <summary>True while non-shared local model servers changed after the last live sync to this engine.</summary>
+        internal bool LocalServersSyncPending => !IsAcp && _settings.LoadOmpExtensions && Volatile.Read(ref _syncedLocalServersGeneration) != _credentialEpoch.LocalServersGeneration;
 
         /// <summary>
         /// A background tab's engine that runs with credentials older than the window's latest change restarts once nothing is in flight
@@ -168,6 +173,33 @@ namespace Pomp.Hosting
         {
             if (Volatile.Read(ref _disposed) == 0 && !ReferenceEquals(origin, _providerSetup)) _providerSetup.ForgetModels();
         }
+
+        /// <summary>Non-shared local servers changed in another tab: drop cached models and sync this engine once idle.</summary>
+        internal void SyncLocalServersFromOtherTab(object? origin)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || ReferenceEquals(origin, _providerSetup)) return;
+            _providerSetup.ForgetModels();
+            SyncLocalServersIfNeeded();
+        }
+
+        internal void SyncLocalServersIfNeeded()
+        {
+            if (Volatile.Read(ref _disposed) == 1 || !LocalServersSyncPending || _bridge.State != BridgeState.Running || SessionChangeBusy()) return;
+            if (Interlocked.CompareExchange(ref _localServersSyncing, 1, 0) != 0) return;
+            var before = Volatile.Read(ref _syncedLocalServersGeneration);
+            Task.Run(async () =>
+            {
+                try { await _providerSetup.SyncLocalServersAsync().ConfigureAwait(false); }
+                catch (ObjectDisposedException) { }
+                catch (OperationCanceledException) { }
+                finally
+                {
+                    Volatile.Write(ref _localServersSyncing, 0);
+                    if (Volatile.Read(ref _syncedLocalServersGeneration) != before && LocalServersSyncPending)
+                        SyncLocalServersIfNeeded();
+                }
+            }).Forget(_logger, "sync local model servers");
+        }
         internal event EventHandler? ConversationStateChanged;
         internal string? ConversationId { get { lock (_stateLock) return _info.SessionId; } }
         // Recovery claims its saved journal before a newly starting process reports any id.
@@ -193,7 +225,13 @@ namespace Pomp.Hosting
             }
         }
         internal string? ConversationName { get { lock (_stateLock) return _info.SessionName; } }
+        internal string? ConversationTitle { get { var name = ConversationName; return !string.IsNullOrWhiteSpace(name) ? name : _ui.FirstPromptTitle(); } }
+        internal ConversationPartnerPayload ConversationPartner { get { lock (_stateLock) return CopyPartner(_partner); } }
+        private volatile bool _hiddenBackground;
+        internal bool IsHiddenBackground => _hiddenBackground;
+        internal void SetHiddenBackground(bool value) => _hiddenBackground = value;
         internal string? ConversationSlot { get; private set; }
+        internal void SetConversationSlot(string? slot) { lock (_stateLock) ConversationSlot = slot; }
         internal string ConversationRoot { get { lock (_stateLock) return _workingDirectory; } }
         internal ConversationTabsStatePayload GetConversationTabs(string root, Dictionary<(string, string?), string?> titles, ConversationTabStore.Snapshot? tabs) =>
             TabsView(includePlan: false, workspace: root, titles: titles, tabs: tabs);
@@ -222,7 +260,11 @@ namespace Pomp.Hosting
         private WorkspaceOrigin.Outcome? _adoptedWorkspaceOrigin;
         internal void AdoptWorkspaceOrigin(WorkspaceOrigin.Outcome origin) { lock (_stateLock) _adoptedWorkspaceOrigin = origin; }
         internal void FreezeWorkspace() { Interlocked.Exchange(ref _workspaceSwitching, 1); _gate.ResetSession(); }
-        private void NotifyConversationChanged() => ConversationStateChanged?.Invoke(this, EventArgs.Empty);
+        private void NotifyConversationChanged()
+        {
+            ConversationStateChanged?.Invoke(this, EventArgs.Empty);
+            SyncLocalServersIfNeeded();
+        }
         internal void UnfreezeWorkspace() => Interlocked.Exchange(ref _workspaceSwitching, 0);
 
         private readonly object _stateLock = new object();
@@ -294,6 +336,7 @@ namespace Pomp.Hosting
             _managedWorkspace = managedWorkspace;
             _credentialEpoch = credentialEpoch ?? new CredentialEpoch();
             _engineCredentialEpoch = _credentialEpoch.Current;
+            _syncedLocalServersGeneration = _credentialEpoch.LocalServersGeneration;
 
             _ownsMetrics = _options.Metrics == null;
             _metrics = _options.Metrics ?? new UsageMetrics(MetricsPath(environment), _logger);
@@ -358,6 +401,7 @@ namespace Pomp.Hosting
                 FindAcpExecutable = _options.AntigravityCliLocator ?? (() => AgentClients.AcpExecutable.Find(string.IsNullOrWhiteSpace(ConversationRoot) ? null : new PathGuard(ConversationRoot))),
                 AcpConfigurationChanged = PublishAcpInfo,
                 HasNativeEngine = () => !IsAcp && _bridge.State == BridgeState.Running,
+                LocalServersPending = () => LocalServersSyncPending,
                 ConnectAcp = ConnectAcpAsync,
                 DisconnectAcp = () => (AcpLogoutRequested ?? DisconnectAcp)(),
                 SelectAcpModel = SelectAcpModelAsync,
@@ -530,7 +574,6 @@ namespace Pomp.Hosting
 
             solutionTimer?.Dispose();
             StopKnowledgeBatch();
-            DisposeKnowledgeTimer();
             _bridge.StateChanged -= OnBridgeStateChanged;
             _bridge.FrameReceived -= OnFrameReceived;
             _bridge.DiagnosticReceived -= OnDiagnostic;
@@ -721,13 +764,8 @@ namespace Pomp.Hosting
             var computer = PrepareComputerUse(stateDirectory, computerGuardInstalled, blockNetwork);
             // Isolated tasks only with the extension that limits them to isolation teams (docs/architecture.md §8.11).
             var worktreeBase = loadPackage && OmpExtensionArguments.ContainsModule(_environment.ExtensionDirectory, "./extensions/teams.ts") ? ProjectData.Folder(root, "wt") : null;
-            // The conversations live in the workspace's .pomp folder; the ones omp kept in its own folder move there first.
-            var sessionDirectory = ProjectData.Sessions(root, ToolResourceFiles.Home(_options.UserHome), out var movedSessions);
-            if (movedSessions != null)
-            {
-                try { new RecentSessionStore(dataDirectory, root).Relocate(movedSessions, sessionDirectory); }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException) { _logger.Warn("Could not update the remembered conversations: " + ex.Message); }
-            }
+            // The conversations live in the workspace's .pomp folder.
+            var sessionDirectory = ProjectData.Sessions(root);
             // The project's roles reach omp as a copy in a plugin folder (never .pomp itself, whose skills and commands omp would load too).
             string? pluginDirectory = null;
             try { pluginDirectory = new AgentRoster(root, _options.UserHome, _options.UserTeamsDirectory) { AcpWorkers = AcpWorkersEnabled }.SyncEngineAgents(); }
@@ -770,6 +808,7 @@ namespace Pomp.Hosting
 
             // Counted before the credentials are read: a change while this launch is built leaves the engine stale, never missed.
             Volatile.Write(ref _engineCredentialEpoch, _credentialEpoch.Current);
+            Volatile.Write(ref _syncedLocalServersGeneration, _credentialEpoch.LocalServersGeneration);
             // The store emits only allowlisted API-key names; host-owned POMP_* values are assigned afterwards.
             foreach (var pair in _providerCredentials.GetLaunchEnvironment())
             {
@@ -783,6 +822,16 @@ namespace Pomp.Hosting
             {
                 launch.Environment["POMP_LOCAL_MODELS"] = localServers;
                 _providerCredentials.ApplyLocalServersCertificates(launch.Environment);
+            }
+            if (_settings.LoadOmpExtensions)
+            {
+                var syncToken = CreateLocalModelsToken();
+                lock (_stateLock) _localModelsToken = syncToken;
+                launch.Environment["POMP_LOCAL_MODELS_TOKEN"] = syncToken;
+            }
+            else
+            {
+                lock (_stateLock) _localModelsToken = null;
             }
             launch.Environment["POMP_HOST"] = "1";
             launch.Environment["POMP_NATIVE_WORKER"] = "0";
@@ -1114,8 +1163,8 @@ namespace Pomp.Hosting
                 BeginSessionRecoveryLocked();
                 _sessionFile = null;
                 _recordedSession = "";
-                // A new engine connection never resumes automatic forwarding of event rules.
-                _hookAutoForward = false;
+                // Individual rule switches govern event rules; reset per-session runtime state on a new engine connection.
+                _hookAutoForward = true;
                 info = _info;
             }
 

@@ -278,6 +278,22 @@ namespace Pomp.Features
             if (account != null) result["account"] = account;
             // The subscription plan when the provider names it (Codex: metadata.planType, e.g. "prolite", "plus", "pro").
             var metadata = report["metadata"] as JObject;
+            var org = SetupSanitize.Line(metadata?.GetString("orgName"), MaxText)
+                ?? SetupSanitize.Line(metadata?.GetString("orgId"), MaxText);
+            if (org != null && !string.Equals(org, account, StringComparison.Ordinal)) result["org"] = org;
+            var accountId = Label(metadata?["accountId"], true) ?? Label(report["accountId"], true) ?? ScopedAccountId(report);
+            if (accountId != null && !string.Equals(accountId, account, StringComparison.Ordinal)) result["accountId"] = accountId;
+            if (SafePositiveId(metadata?["credentialId"]) is long credentialId) result["credentialId"] = credentialId;
+            if (metadata?["credentialIds"] is JArray rawIds)
+            {
+                var ids = new JArray();
+                foreach (var token in rawIds)
+                {
+                    if (SafePositiveId(token) is long id && !ids.Any(existing => (long)existing == id)) ids.Add(id);
+                    if (ids.Count == 16) break;
+                }
+                if (ids.Count > 0) result["credentialIds"] = ids;
+            }
             var plan = SetupSanitize.Line(metadata?.GetString("subscriptionPlan"), 40)
                 ?? SetupSanitize.Line(metadata?.GetString("planType") ?? metadata?.GetString("plan") ?? metadata?.GetString("subscriptionType"), 40);
             if (plan != null) result["plan"] = plan;
@@ -362,6 +378,26 @@ namespace Pomp.Features
             return value.HasValue ? Math.Max(0, Math.Min(1, value.Value)) : (double?)null;
         }
 
+        private static string? ScopedAccountId(JObject report)
+        {
+            foreach (var limit in (report["limits"] as JArray ?? new JArray()).OfType<JObject>())
+            {
+                var label = Label((limit["scope"] as JObject)?["accountId"], true);
+                if (label != null) return label;
+            }
+            return null;
+        }
+
+        internal static long? SafePositiveId(JToken? token)
+        {
+            if (token is not JValue value || token.Type != JTokenType.Integer) return null;
+            long id;
+            if (value.Value is long l) id = l;
+            else if (value.Value is int i) id = i;
+            else return null;
+            return id >= 1 && id <= 9007199254740991L ? id : (long?)null;
+        }
+
         /// <summary>The label of the account a report belongs to: an e-mail address first, then whatever account name or id omp reports.</summary>
         private static string? AccountLabel(JObject report)
         {
@@ -370,13 +406,7 @@ namespace Pomp.Features
             var label = Label(metadata?["email"], false) ?? Label(report["email"], false) ?? Label(report["account"], true) ?? Label(metadata?["account"], true)
                 ?? Label(metadata?["username"], false) ?? Label(metadata?["accountId"], true) ?? Label(report["accountId"], true) ?? Label(metadata?["userId"], true);
             if (label != null) return label;
-            foreach (var limit in (report["limits"] as JArray ?? new JArray()).OfType<JObject>())
-            {
-                label = Label((limit["scope"] as JObject)?["accountId"], true);
-                if (label != null) return label;
-            }
-
-            return null;
+            return ScopedAccountId(report);
         }
 
         private static string? Label(JToken? token, bool allowNumber)

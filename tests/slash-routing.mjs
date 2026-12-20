@@ -62,3 +62,19 @@ test('MCP subcommand completion only offers RPC verbs, without hiding a user-def
   assert.deepEqual(list(builtin('mcp')), ['list','add','test','reauth']);
   assert.deepEqual(list(file('mcp')), names(verbs));
 });
+
+test('doctor maps to pomp-doctor, autocompletes prompt-audit, and does not attach basket references', () => {
+  const rows = [extension('pomp-doctor')];
+  assert.equal(resolveEngineCommand('doctor', rows), 'pomp-doctor');
+  assert.equal(resolveEngineCommand('doctor', []), undefined);
+  assert.equal(resolveEngineCommand('pomp-doctor', []), undefined);
+  assert.equal(expectedEngineCommand('/doctor prompt-audit .pomp/skills', rows), 'pomp-doctor');
+  assert.equal(slashTakesReferences('/doctor', rows), false);
+  assert.equal(slashTakesReferences('/doctor prompt-audit', rows), false);
+  const subs = slashMatches('/doctor ', 8, 8, palette(rows));
+  assert.deepEqual(subs?.map(item => ({ name: item.name, value: item.value })), [
+    { name: 'prompt-audit', value: '/doctor prompt-audit ' },
+  ]);
+  const filtered = slashMatches('/doctor pr', 10, 10, palette(rows));
+  assert.deepEqual(filtered?.map(item => item.name), ['prompt-audit']);
+});

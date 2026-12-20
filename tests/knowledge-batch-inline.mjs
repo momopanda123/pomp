@@ -22,6 +22,7 @@ test('knowledge waits for a one-shot disclosure decision and batches pin the exa
   }
   const events = new EventEmitter();
   const received = [], unexpectedRoutes = [];
+  const settings = '{"mode":"auto","autoRetention":"turn"}';
   const server = createServer(async (req, res) => {
     if (req.url === '/v1/models') return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
       data: ['chat', 'summary'].map(id => ({ id, context_length: 128000, max_output_tokens: 4096, reasoning: true })),
@@ -34,7 +35,7 @@ test('knowledge waits for a one-shot disclosure decision and batches pin the exa
     const data = JSON.parse(body); received.push(data);
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const send = (delta, finish_reason) => res.write(`data: ${JSON.stringify({ id: 'note', model: data.model, object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
-    send({ role: 'assistant', content: 'Compact notes.' }, null);
+    send({ role: 'assistant', content: settings }, null);
     if (body.includes('HOLD_NOTE')) {
       res.once('close', () => events.emit('aborted'));
       events.emit('started');
@@ -111,7 +112,7 @@ test('knowledge waits for a one-shot disclosure decision and batches pin the exa
     assert.equal(reply.permit, payload.permit);
     return reply;
   }
-  async function summarize(payload) {
+  async function applySettings(payload) {
     await inline(payload);
     const grant = await handoff(payload);
     await inline(grant);
@@ -177,22 +178,18 @@ test('knowledge waits for a one-shot disclosure decision and batches pin the exa
   const stopped = once(events, 'aborted', { signal: AbortSignal.timeout(5000) });
   await inline({ mode: 'cancel', id: held.id }); await stopped;
 
-  assert.equal((await summarize(request('CUT_NOTE'))).error, 'invalid-result', 'A truncated answer was accepted.');
-  const reply = await summarize(request('SAVED_NOTE', { prefix: '{"scope":"project","currentMode":"manual"}', thinkingLevel: 'high' }));
-  assert.equal(reply.text, 'Compact notes.', JSON.stringify(reply));
+  assert.equal((await applySettings(request('CUT_NOTE'))).error, 'invalid-result', 'A truncated answer was accepted.');
+  const reply = await applySettings(request('SAVED_NOTE', { prefix: '{"scope":"project","currentMode":"manual"}', thinkingLevel: 'high' }));
+  assert.equal(reply.text, settings, JSON.stringify(reply));
   assert.equal(`${reply.model.provider}/${reply.model.id}`, approved);
   assert.match(JSON.stringify(received.at(-1).messages), /<knowledge_meta>.*<knowledge_notes>.*SAVED_NOTE/);
   assert.equal(received.at(-1).reasoning_effort, 'high', 'knowledge-batch must honor requested thinkingLevel');
 
-  // Single summaries retain helper-model resolution but must also wait for the host.
-  const single = { mode: 'knowledge', model: '@chat', serverHash: undefined };
-  const withdrawn = request('WITHDRAWN_NOTE', single);
+  const withdrawn = request('WITHDRAWN_NOTE');
   await inline(withdrawn);
   const late = await handoff(withdrawn);
   await inline({ mode: 'cancel', id: withdrawn.id });
   await inline(late);
-  assert.equal((await summarize(request('SINGLE_NOTE', single))).model.id, 'chat');
-  assert.match(JSON.stringify(received.at(-1).messages), /<knowledge_notes>.*SINGLE_NOTE/);
   assert.ok(!frames.some(frame => frame.reply?.id === interrupted.id), 'Cancelled credential lookup still requested permission.');
   for (const cancelled of [held, rejected, withdrawn])
     assert.ok(!frames.some(frame => frame.reply?.id === cancelled.id && !frame.reply.challenge), 'A cancelled request produced a delayed result.');
@@ -207,10 +204,10 @@ test('knowledge waits for a one-shot disclosure decision and batches pin the exa
   assert.notEqual(sessionId, previous);
   await inline({ ...oldGrant, sessionId: previous });
   await inline(oldGrant);
-  assert.equal((await summarize(request('FRESH_NOTE', { thinkingLevel: 'off' }))).text, 'Compact notes.');
+  assert.equal((await applySettings(request('FRESH_NOTE', { thinkingLevel: 'off' }))).text, settings);
   assert.equal(received.at(-1).reasoning_effort, undefined, 'thinkingLevel=off must disable reasoning_effort');
   assert.deepEqual(unexpectedRoutes, []);
-  assert.deepEqual(received.map(item => item.model), ['summary', 'summary', 'summary', 'chat', 'summary']);
+  assert.deepEqual(received.map(item => item.model), ['summary', 'summary', 'summary', 'summary']);
   assert.ok(received.every(item => !item.tools?.length));
   assert.doesNotMatch(JSON.stringify(received), /INTERRUPTED_NOTE|STALE_NOTE|REJECTED_NOTE|WITHDRAWN_NOTE|SWITCHED_NOTE/);
 });

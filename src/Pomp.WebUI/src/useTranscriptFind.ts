@@ -314,7 +314,7 @@ export function useTranscriptFind({ wrap, scroller, content, items, t, enabled, 
       if (isFindKey(event)) {
         const target = event.target;
         // A chord another shortcut owns, a terminal (Ctrl+F moves the cursor there) and a dialog on top keep the key.
-        if (engine.environment.reserved.includes('Ctrl+F') || (target instanceof Element && target.closest('.xterm')) || document.querySelector('.overlay .dialog')) return;
+        if (engine.environment.reserved.includes('Ctrl+F') || (target instanceof Element && target.closest('.xterm')) || document.querySelector('.overlay .dialog, [role="dialog"][aria-modal="true"]')) return;
         event.preventDefault();
         event.stopPropagation();
         if (!event.repeat) engine.openOrFocus();

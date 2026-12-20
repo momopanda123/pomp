@@ -77,7 +77,9 @@ try {
   await click(`workflow-edit-${workflow}`); assert.equal(await value('workflow-task-0'), first);
   const renamed = '변경 검증'; await fill('workflow-name', renamed); await fill('workflow-task-1', '테스트 결과 요약'); await click('workflow-save');
   assert.equal(await rowId('workflow-row-', renamed), workflow); await shot('workflows');
-  await click('work-tab-automation'); await click(`hooks-open-${rule}`);
+  await click('work-tab-automation');
+  assert.equal(await page.$(id('automation-use')), null);
+  await click(`hooks-open-${rule}`);
   assert.equal(await value('hooks-workflow'), workflow);
   assert.equal(await page.$eval(id('hooks-workflow'), el => el.selectedOptions[0].textContent), renamed);
   await page.select(id('hooks-event'), 'schedule'); await fill('hooks-message', '요약은 한국어로'); await click('hooks-save');
@@ -104,10 +106,25 @@ try {
   await openWork('&work=1');
   await click('plan-edit-1-0'); await page.select(`${id('plan-task-form')} select`, 'abandoned'); await click('plan-task-save');
   await page.waitForFunction(key => document.querySelector(key)?.textContent.includes('중단'), {}, id('plan-task-1-0'));
-  const option = await page.$eval(id('plan-conversation'), el => el.selectedOptions[0].textContent);
-  assert.match(option, /^\([^)]+\) .+/);
-  assert.doesNotMatch(option, / — |에이전트:|· \d+\/\d+/);
-  const planName = option.replace(/^\([^)]+\)\s*/, '') || '대화 워크플로';
+  const combo = await page.$eval(id('plan-conversation'), el => ({
+    label: el.querySelector('.plan-conversation-label')?.textContent ?? '',
+    title: el.getAttribute('title') ?? '',
+    hasIcon: !!el.querySelector('.plan-conversation-icon > *'),
+  }));
+  assert.ok(combo.hasIcon, 'Conversation combobox must render partner icon');
+  assert.ok(combo.label.length > 0 && !combo.label.startsWith('('), combo.label);
+  assert.match(combo.title, /^\([^)]+\) .+/);
+  assert.doesNotMatch(combo.label, / — |에이전트:|· \d+\/\d+/);
+  const planName = combo.label || '대화 워크플로';
+  await click('plan-conversation'); await visible(id('plan-conversation-popover'));
+  await shot('workflow-plan-picker');
+  const firstOption = await page.$eval(`${id('plan-conversation-popover')} [role="option"]`, el => ({
+    label: el.querySelector('.picker-label')?.textContent ?? '',
+    hasIcon: !!el.querySelector('.picker-icon > *'),
+  }));
+  assert.ok(firstOption.hasIcon, 'Conversation combobox option must render partner icon');
+  assert.ok(!firstOption.label.startsWith('('), firstOption.label);
+  await page.keyboard.press('Escape'); await page.waitForSelector(id('plan-conversation-popover'), { hidden: true });
   await click('plan-save-workflow'); await visible(id('workflow-editor'));
   assert.equal(await value('workflow-name'), planName);
   assert.deepEqual(await taskValues(), ['주문 할인 규칙 정리', '할인 계산 테스트 작성', 'CalculateTotal 수정', '빌드와 테스트 실행']);
@@ -135,10 +152,16 @@ try {
   await click('tab-work'); await click('work-tab-progress');
   await click('plan-add'); await fill('plan-task-content', '예외 경로 목록 만들기'); await click('plan-task-save');
   await page.waitForFunction(key => document.querySelector(key)?.textContent.includes('예외 경로'), {}, id('plan-task-0-0'));
-  const unnamedOption = await page.$eval(id('plan-conversation'), el => el.selectedOptions[0].textContent);
-  assert.match(unnamedOption, /^\([^)]+\) /);
-  assert.ok(unnamedOption.endsWith(`) ${question}`), unnamedOption);
-  assert.doesNotMatch(unnamedOption, / — |에이전트:|· \d+\/\d+/);
+  const unnamedCombo = await page.$eval(id('plan-conversation'), el => ({
+    label: el.querySelector('.plan-conversation-label')?.textContent ?? '',
+    title: el.getAttribute('title') ?? '',
+    hasIcon: !!el.querySelector('.plan-conversation-icon > *'),
+  }));
+  assert.ok(unnamedCombo.hasIcon, 'Unnamed conversation combobox must render partner icon');
+  assert.equal(unnamedCombo.label, question);
+  assert.match(unnamedCombo.title, /^\([^)]+\) /);
+  assert.ok(unnamedCombo.title.endsWith(`) ${question}`), unnamedCombo.title);
+  assert.doesNotMatch(unnamedCombo.label, / — |에이전트:|· \d+\/\d+/);
   await click('plan-save-workflow'); await visible(id('workflow-editor'));
   assert.equal(await value('workflow-name'), question);
   await page.focus(id('workflow-name')); await page.keyboard.press('Escape'); await page.waitForSelector(id('workflow-editor'), { hidden: true });

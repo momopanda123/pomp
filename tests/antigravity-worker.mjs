@@ -23,7 +23,7 @@ test('ACP roles, mixed teams and Ultra workers run through native task/wait in o
   await role('research','antigravity-acp/flash');
   await role('restricted','antigravity-acp/flash','tools: read\n');
   await role('native','local-proof/local-test','tools: read\n');
-  await writeFile(join(project,'teams','mixed.json'), JSON.stringify({version:1,id:'mixed',title:'Mixed',mode:'parallel',membersOnly:true,members:['research','native']}));
+  await writeFile(join(project,'teams','mixed.json'), JSON.stringify({id:'mixed',title:'Mixed',mode:'parallel',membersOnly:true,members:['research','native']}));
   const frames = [], events = new EventEmitter();
   let scenario, next = 0, turns = 0, serial = 0, error = '', closed = false;
   const server = createServer(async (req,res) => {

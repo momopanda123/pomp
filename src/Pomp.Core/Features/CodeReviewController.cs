@@ -158,35 +158,13 @@ namespace Pomp.Features
                     if (id.Length > 0 && string.Equals(root, workspace, StringComparison.OrdinalIgnoreCase)) return;
                     root = workspace; id = ""; findings.Clear(); notices = Array.Empty<string>(); status = "empty"; message = "";
                 }
-                var file = SnapshotPath(workspace);
-                if (!File.Exists(file)) return;
-                var data = await Task.Run(() => {
-                    ProjectData.CheckDirectPath(file);
-                    if (new FileInfo(file).Length > 2 * 1024 * 1024) throw new InvalidOperationException(PompLanguage.Pick("저장된 검토가 너무 커요.", "Saved review is too large."));
-                    using var stream = File.OpenRead(file);
-                    using var reader = new Newtonsoft.Json.JsonTextReader(new StreamReader(stream)) { MaxDepth = 12 };
-                    return JObject.Load(reader);
-                }, token).ConfigureAwait(false);
-                if (!string.Equals((string?)data["root"], workspace, StringComparison.OrdinalIgnoreCase) || !Guid.TryParseExact((string?)data["id"], "N", out _) || !(data["findings"] is JArray saved) || saved.Count > 200) throw new InvalidOperationException(PompLanguage.Pick("저장된 검토의 ID나 스키마가 올바르지 않아요.", "Saved review identity or schema is invalid."));
                 var restored = new List<ReviewFinding>();
-                foreach (var row in saved)
-                {
-                    var origin = (string?)row["origin"] ?? ""; var severity = (string?)row["severity"] ?? "";
-                    var path = (string?)row["path"] ?? ""; var description = (string?)row["message"] ?? ""; var evidence = (string?)row["evidence"] ?? "";
-                    if (!new[] { "syntax", "ide", "agent" }.Contains(origin) || !new[] { "error", "warning", "suggestion" }.Contains(severity) || path.Length > 4096 || description.Length > 1001 || evidence.Length > 500) throw new InvalidOperationException(PompLanguage.Pick("저장된 검토 항목이 올바르지 않아요.", "Saved review entry is invalid."));
-                    var code = (string?)row["code"] ?? ""; var sourceHash = (string?)row["sourceHash"] ?? ""; var line = (int?)row["line"] ?? 0;
-                    var reporter = row["reporter"]?.Type == JTokenType.String ? (string)row["reporter"]! : "";
-                    if (reporter.Length > 0 && !ReporterName.IsMatch(reporter)) reporter = "";
-                    if (code.Length > 100 || (sourceHash.Length != 0 && (sourceHash.Length != 64 || !sourceHash.All(Uri.IsHexDigit))) || line < 0 || line > 10000000) throw new InvalidOperationException(PompLanguage.Pick("저장된 검토의 소스 메타데이터가 올바르지 않아요.", "Saved review source metadata is invalid."));
-                    if (string.IsNullOrWhiteSpace(description) && string.IsNullOrWhiteSpace(code)) continue;
-                    var finding = new ReviewFinding(origin, severity, code, description, path, line, sourceHash, evidence, reporter);
-                    if ((string?)row["id"] != finding.Id) throw new InvalidOperationException(PompLanguage.Pick("저장된 검토 발견 항목의 ID가 일치하지 않아요.", "Saved review finding identity mismatch."));
-                    restored.Add(finding);
-                }
+                var savedId = await Task.Run(() => ReadSnapshot(SnapshotPath(workspace), workspace, restored), token).ConfigureAwait(false);
+                if (savedId == null) return;
                 if (!string.Equals(workspace, await environment.GetWorkspaceRootAsync(token).ConfigureAwait(false), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException(PompLanguage.Pick("검토 스냅샷을 복원하는 동안 작업 영역이 바뀌었어요.", "Workspace changed while restoring the review snapshot."));
                 lock (gate)
                 {
-                    id = (string)data["id"]!; findings = restored;
+                    id = savedId; findings = restored;
                     notices = new[] { PompLanguage.Pick("로컬 검토 스냅샷을 복원했어요.", "Restored local review snapshot.") };
                     status = "archived"; message = PompLanguage.Pick("이전 검토 스냅샷이에요.", "Previous review snapshot.");
                 }
@@ -194,11 +172,46 @@ namespace Pomp.Features
             catch (Exception ex) { lock (gate) { status = "failed"; message = PompLanguage.Pick("검토 스냅샷을 복원하지 못했어요: " + ex.Message, "Could not restore review snapshot: " + ex.Message); } }
             finally { operation.Release(); }
         }
-        private string SnapshotPath(string workspace) => ProjectData.File(workspace, "reviews.json", Path.Combine(environment.DataDirectory, "reviews", ContentHash.Compute(Path.DirectorySeparatorChar == '\\' ? workspace.ToLowerInvariant() : workspace) + ".json"));
+        private string SnapshotPath(string workspace) => ProjectData.File(workspace, "reviews.json");
+
+        private const int MaxSnapshotBytes = 2 * 1024 * 1024;
+        private static string? ReadSnapshot(string file, string workspace, List<ReviewFinding>? restored)
+        {
+            ProjectData.CheckDirectPath(file);
+            var data = StoreJson.Read(file, MaxSnapshotBytes, 12);
+            return data == null ? null : ValidateSnapshot(data, workspace, restored);
+        }
+
+        internal static string ValidateSnapshot(JObject data, string workspace, List<ReviewFinding>? restored = null)
+        {
+            if (!string.Equals((string?)data["root"], workspace, StringComparison.OrdinalIgnoreCase) || !Guid.TryParseExact((string?)data["id"], "N", out _) || !(data["findings"] is JArray saved) || saved.Count > 200) throw new InvalidOperationException(PompLanguage.Pick("저장된 검토의 ID나 스키마가 올바르지 않아요.", "Saved review identity or schema is invalid."));
+            foreach (var row in saved)
+            {
+                var origin = (string?)row["origin"] ?? ""; var severity = (string?)row["severity"] ?? "";
+                var path = (string?)row["path"] ?? ""; var description = (string?)row["message"] ?? ""; var evidence = (string?)row["evidence"] ?? "";
+                if (!new[] { "syntax", "ide", "agent" }.Contains(origin) || !new[] { "error", "warning", "suggestion" }.Contains(severity) || path.Length > 4096 || description.Length > 1001 || evidence.Length > 500) throw new InvalidOperationException(PompLanguage.Pick("저장된 검토 항목이 올바르지 않아요.", "Saved review entry is invalid."));
+                var code = (string?)row["code"] ?? ""; var sourceHash = (string?)row["sourceHash"] ?? ""; var line = (int?)row["line"] ?? 0;
+                var reporter = row["reporter"]?.Type == JTokenType.String ? (string)row["reporter"]! : "";
+                if (reporter.Length > 0 && !ReporterName.IsMatch(reporter)) reporter = "";
+                if (code.Length > 100 || (sourceHash.Length != 0 && (sourceHash.Length != 64 || !sourceHash.All(Uri.IsHexDigit))) || line < 0 || line > 10000000) throw new InvalidOperationException(PompLanguage.Pick("저장된 검토의 소스 메타데이터가 올바르지 않아요.", "Saved review source metadata is invalid."));
+                if (string.IsNullOrWhiteSpace(description) && string.IsNullOrWhiteSpace(code)) throw new InvalidDataException("Empty saved finding.");
+                var finding = new ReviewFinding(origin, severity, code, description, path, line, sourceHash, evidence, reporter);
+                if ((string?)row["id"] != finding.Id) throw new InvalidOperationException(PompLanguage.Pick("저장된 검토 발견 항목의 ID가 일치하지 않아요.", "Saved review finding identity mismatch."));
+                restored?.Add(finding);
+            }
+            return (string)data["id"]!;
+        }
 
         private void Save()
         {
-            try { var file = SnapshotPath(root); ProjectData.CheckDirectPath(file); var state = View(); state.Remove("prior"); AtomicFile.WriteAllText(file, state.ToString()); }
+            try
+            {
+                var file = SnapshotPath(root);
+                ReadSnapshot(file, root, null);
+                var text = View().ToString();
+                if (Encoding.UTF8.GetByteCount(text) > MaxSnapshotBytes) throw new InvalidDataException("Saved review is too large.");
+                AtomicFile.WriteAllText(file, text);
+            }
             catch (Exception ex) { lock (gate) message = PompLanguage.Pick("검토 저장 실패 · ", "Review save failed · ") + ex.Message; Publish(); }
         }
         public void Dispose() { lifetime.Cancel(); }

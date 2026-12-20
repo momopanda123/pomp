@@ -43,7 +43,7 @@ namespace Pomp.Hosting
             RestoreKnowledgeSelection(root);
             WriteKnowledgeContext();
             PublishKnowledgeChanged();
-            if (_ui.IsReady) _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(null, persistAnchorMoves: false), UiDelivery.State);
+            if (_ui.IsReady) _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(null), UiDelivery.State);
         }
 
         /// <summary>At each omp start, before the spawn: the directory the extension reads, with the current notes.</summary>
@@ -80,7 +80,9 @@ namespace Pomp.Hosting
                 if (root.Length > 0 && root == KnowledgeRoot)
                 {
                     var store = new KnowledgeStore(_environment.DataDirectory, root, _options.UserHome);
-                    var listed = store.List();
+                    var listed = store.List(out var unavailable);
+                    if (unavailable && _ui.IsReady && !_options.KnowledgeUpdates.IsRunning(root))
+                        _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(null), UiDelivery.State);
                     foreach (var pair in KnowledgeStore.RoleKnowledge(listed, RoleMemoryNotes, RoleMemoryChars))
                         roles[pair.Key] = new JArray(pair.Value.Select(note => new JObject { ["title"] = note.Title, ["body"] = note.Body }));
                     // Every agent and team member gets the default knowledge the conversation did not untick in its basket.
@@ -94,7 +96,7 @@ namespace Pomp.Hosting
                 _logger.Warn("Role memory was left empty: " + ex.Message);
             }
 
-            WriteStateFile(directory, RoleMemoryFileName, new JObject { ["version"] = 1, ["root"] = root, ["roles"] = roles, ["defaults"] = defaults });
+            WriteStateFile(directory, RoleMemoryFileName, new JObject { ["root"] = root, ["roles"] = roles, ["defaults"] = defaults });
         }
 
         /// <summary>
@@ -123,7 +125,13 @@ namespace Pomp.Hosting
                 _logger.Warn("Session knowledge was left empty: " + ex.Message);
             }
 
-            WriteStateFile(directory, SessionKnowledgeFileName, new JObject { ["version"] = 1, ["root"] = root, ["sessionId"] = session, ["items"] = items });
+            var context = new JObject { ["root"] = root, ["sessionId"] = session, ["items"] = items };
+            if (root.Length > 0 && root == KnowledgeRoot && session.Length > 0)
+            {
+                var rules = RuleChoicesFor(session);
+                if (rules.Length != 0) context["rules"] = new JArray(rules.Select(r => new JObject { ["file"] = r.File, ["hash"] = r.Hash }));
+            }
+            WriteStateFile(directory, SessionKnowledgeFileName, context);
         }
 
         private void WriteStateFile(string directory, string fileName, JObject content)

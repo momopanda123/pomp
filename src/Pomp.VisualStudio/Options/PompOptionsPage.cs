@@ -82,7 +82,7 @@ namespace Pomp.VisualStudio.Options
     /// </summary>
     [Guid(PompGuids.OptionsPageGuidString)]
     [ComVisible(true)]
-    public class PompOptionsPage : DialogPage, IPompSettings, IDefaultAgentSettings, IModelContextSettings, IPompModeSettings, IInlineModelSettings, IInlineModelSettingsWriter, IModelRoleSettings, IModelRoleSettingsWriter, IApprovalModeWriter, IUiShortcutSettings, IEditorShortcutSettings, ILocalEmbeddingSettings, IIsolatedExecutionSettings, IInteractiveTerminalSettings, IComputerUseSettings, IDictationSettings, IKnowledgeSettings, IEditorContextSettings
+    public class PompOptionsPage : DialogPage, IPompSettings, IDefaultAgentSettings, IModelContextSettings, IPompModeSettings, IBackgroundSessionSettings, IInlineModelSettings, IInlineModelSettingsWriter, IModelRoleSettings, IModelRoleSettingsWriter, IApprovalModeWriter, IUiShortcutSettings, IEditorShortcutSettings, ILocalEmbeddingSettings, IIsolatedExecutionSettings, IInteractiveTerminalSettings, IComputerUseSettings, IDictationSettings, IKnowledgeSettings, IEditorContextSettings
     {
         static PompOptionsPage() => TypeDescriptor.AddProvider(new PompOptionsDescriptionProvider(TypeDescriptor.GetProvider(typeof(PompOptionsPage))), typeof(PompOptionsPage));
 
@@ -490,16 +490,10 @@ namespace Pomp.VisualStudio.Options
         // ---- Knowledge (Tools > Knowledge in the chat window) ----------------------------------------
 
         [PompCategory("지식", "Knowledge")]
-        [PompDisplayName("지식 자동 요약", "Summarize knowledge automatically")]
-        [Description("")]
-        public bool KnowledgeAutoOptimize { get; set; } = false;
-
-        [PompCategory("지식", "Knowledge")]
         [PompDisplayName("지식 줄 색", "Knowledge line colors")]
         [Description("")]
         public bool KnowledgeLineColors { get; set; } = true;
 
-        bool IKnowledgeSettings.KnowledgeAutoOptimize => Applied.KnowledgeAutoOptimize;
         bool IKnowledgeSettings.KnowledgeLineColors => Applied.KnowledgeLineColors;
 
         // ---- Chat ------------------------------------------------------------------------------------
@@ -587,6 +581,20 @@ namespace Pomp.VisualStudio.Options
             "Automatically expand new thinking blocks.")]
         public bool AutoExpandThinking { get; set; } = false;
 
+        [PompCategory("채팅", "Chat")]
+        [PompDisplayName("백그라운드 세션 유휴 정리 시간(초)", "Background session idle cleanup (seconds)")]
+        [PompDescription("작업이 끝난 백그라운드 대화의 엔진을 자동 종료하기까지 유지하는 시간(0~3600초, 기본 60초)입니다. 0이면 작업이 끝나자마자 정리합니다. 대화 기록은 유지됩니다.",
+            "Seconds to keep an idle background conversation's engine before stopping it (0–3600, default 60). 0 stops it as soon as work finishes. Conversation history is kept.")]
+        public int BackgroundSessionIdleSeconds { get; set; } = BackgroundSessionPolicy.DefaultIdleTimeoutSeconds;
+
+        [PompCategory("채팅", "Chat")]
+        [PompDisplayName("동시 백그라운드 세션 상한", "Maximum background sessions")]
+        [PompDescription("같은 작업 영역에서 백그라운드로 동시에 유지할 수 있는 최대 대화 수(1~20, 기본 5)입니다.",
+            "Maximum background conversations kept alive simultaneously per workspace (1–20, default 5).")]
+        public int MaxBackgroundSessions { get; set; } = BackgroundSessionPolicy.DefaultMaxConcurrent;
+
+        BackgroundSessionPolicy IBackgroundSessionSettings.BackgroundSessions => Applied.BackgroundSessions;
+
         // Voice input (docs/settings.md "음성 입력"): the composer's microphone button dictates into the draft with a model that runs on this PC.
 
         [PompCategory("채팅", "Chat")]
@@ -663,13 +671,6 @@ namespace Pomp.VisualStudio.Options
         [PompDisplayName("권한 모드", "Permission mode")]
         [Description("")]
         public string ShortcutPermissionMode { get; set; } = "Alt+Q";
-
-        /// <summary>
-        /// Which shortcut defaults the stored settings know (0: saved before the permission-mode chord had a default). Not shown; stored
-        /// with the other settings on the next Apply.
-        /// </summary>
-        [Browsable(false)]
-        public int ShortcutDefaultsVersion { get; set; }
 
         [PompCategory("단축키", "Shortcuts")]
         [PompDisplayName("허용", "Allow")]
@@ -892,35 +893,7 @@ namespace Pomp.VisualStudio.Options
         public override void LoadSettingsFromStorage()
         {
             base.LoadSettingsFromStorage();
-            MigrateChatQuestions();
-            // Settings saved while the permission-mode chord had no default keep a blank there: that blank was the old default, not a
-            // choice, so it takes the new default (Alt+Q) once.
-            if (ShortcutDefaultsVersion < 1)
-            {
-                if (string.IsNullOrWhiteSpace(ShortcutPermissionMode)) ShortcutPermissionMode = "Alt+Q";
-                ShortcutDefaultsVersion = 1;
-            }
-
             TakeAppliedSnapshot();
-        }
-
-        private static void MigrateChatQuestions()
-        {
-            // Read the retired DialogPage value without re-exposing it or persisting unrelated option drafts.
-            var directory = Pomp.VisualStudio.Hosting.VsHostEnvironment.ResolveDataDirectory();
-            if (System.IO.File.Exists(ChatQuestionPreference.FilePath(directory))) return;
-            try
-            {
-                using var root = VSRegistry.RegistryRoot(Microsoft.VisualStudio.Shell.Interop.__VsLocalRegistryType.RegType_UserSettings, false);
-                using var key = root?.OpenSubKey(@"DialogPage\" + typeof(PompOptionsPage).FullName);
-                var stored = key?.GetValue("UseRpcUiMode");
-                if (bool.TryParse(stored?.ToString(), out var legacy)) ChatQuestionPreference.Initialize(directory, legacy);
-                else if (stored is int number && (number == 0 || number == 1)) ChatQuestionPreference.Initialize(directory, number == 1);
-            }
-            catch (Exception ex) when (ex is System.IO.IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException || ex is COMException)
-            {
-                // An inaccessible legacy profile must not stop the rest of the VS options from loading.
-            }
         }
 
         /// <inheritdoc />
@@ -1352,6 +1325,7 @@ namespace Pomp.VisualStudio.Options
                 ExtendedContext = page.ExtendedContext;
                 ModePolicy = new PompModePolicy(page.DefaultPersistent, page.PersistentMaxMinutes, page.ModeTokenLimit,
                     page.ConfirmReasoningMode, page.InheritReasoningMode);
+                BackgroundSessions = new BackgroundSessionPolicy(page.BackgroundSessionIdleSeconds, page.MaxBackgroundSessions);
                 ThinkingLevel = NullIfBlank(page.ThinkingLevel);
                 ExtraArguments = NullIfBlank(page.ExtraArguments);
                 LoadOmpExtensions = page.LoadOmpExtensions;
@@ -1392,7 +1366,6 @@ namespace Pomp.VisualStudio.Options
                 ComputerUseMode = page.ComputerUseMode;
                 BrowserControl = page.BrowserControl;
                 ComputerConfirmReads = page.ComputerConfirmReads;
-                KnowledgeAutoOptimize = page.KnowledgeAutoOptimize;
                 KnowledgeLineColors = page.KnowledgeLineColors;
                 AlwaysAllowedPolicyKeys = ParseKeys(page.AlwaysAllowedPolicyKeys).AsReadOnly();
             }
@@ -1429,6 +1402,7 @@ namespace Pomp.VisualStudio.Options
                 Model = source.Model;
                 ExtendedContext = source.ExtendedContext;
                 ModePolicy = source.ModePolicy;
+                BackgroundSessions = source.BackgroundSessions;
                 ThinkingLevel = source.ThinkingLevel;
                 ExtraArguments = source.ExtraArguments;
                 LoadOmpExtensions = source.LoadOmpExtensions;
@@ -1468,7 +1442,6 @@ namespace Pomp.VisualStudio.Options
                 ComputerUseMode = source.ComputerUseMode;
                 BrowserControl = source.BrowserControl;
                 ComputerConfirmReads = source.ComputerConfirmReads;
-                KnowledgeAutoOptimize = source.KnowledgeAutoOptimize;
                 KnowledgeLineColors = source.KnowledgeLineColors;
                 AlwaysAllowedPolicyKeys = keys;
             }
@@ -1509,6 +1482,8 @@ namespace Pomp.VisualStudio.Options
 
             public bool ExtendedContext { get; }
             public PompModePolicy ModePolicy { get; }
+
+            public BackgroundSessionPolicy BackgroundSessions { get; }
 
             public string? ThinkingLevel { get; }
 
@@ -1569,7 +1544,6 @@ namespace Pomp.VisualStudio.Options
             public bool BrowserControl { get; }
             public bool ComputerConfirmReads { get; }
 
-            public bool KnowledgeAutoOptimize { get; }
             public bool KnowledgeLineColors { get; }
 
             public IReadOnlyCollection<string> AlwaysAllowedPolicyKeys { get; }

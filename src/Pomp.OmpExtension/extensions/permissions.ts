@@ -42,8 +42,8 @@ function targetPaths(tool: string, input: unknown): string[] {
 
 // These are disk reservations, not permission rules. They hold for both agents and
 // isolated members, even with no policy file, and do not inspect source or diff text.
-const store = /^knowledge(?:\.v\d+)?\.(?:json|complete)(?:\.lock)?$/i;
-const localStore = /^knowledge[^/\\]*\.(?:json|complete)(?:\.lock)?$/i;
+const store = /^knowledge(?:\.v\d+|\.backup)?\.(?:json|complete|lock)(?:\.lock)?$/i;
+const localStore = /^knowledge[^/\\]*\.(?:json|complete|lock)(?:\.lock)?$/i;
 const legacyStore = /^[0-9a-f]{64}\.json(?:\.lock)?$/i;
 const legacyFolders = ['knowledge','knowledge-v2','knowledge-sessions','knowledge-order'];
 const win = path.win32;
@@ -75,11 +75,18 @@ function changesKnowledge(root:string,policyRoot:string,tool:string,input:unknow
  const home=process.env.POMP_USER_HOME||os.homedir();
  const data=process.env.POMP_DATA_DIR||(process.env.LOCALAPPDATA&&path.join(process.env.LOCALAPPDATA,'Pomp'));
  const directories=new Map<string,{dir:string;pattern:RegExp}>();
+ const protectedTrees:{key:string;dir:string}[]=[];
  function protect(dir:string,pattern:RegExp):void {
   directories.set(diskKey(dir),{dir,pattern});
  }
+ function protectTree(dir:string):void {
+  const key=diskKey(dir);
+  if(!protectedTrees.some(entry=>entry.key===key))protectedTrees.push({key,dir});
+ }
  function project(workspace:string):void {
   protect(path.join(workspace,'.pomp'),store);
+  protectTree(path.join(workspace,'.pomp','knowledge'));
+  protectTree(path.join(workspace,'.pomp','local','knowledge-backups'));
   protect(path.join(workspace,'.pomp','local'),localStore);
  }
  project(policyRoot);
@@ -89,9 +96,12 @@ function changesKnowledge(root:string,policyRoot:string,tool:string,input:unknow
   project(base&&isolatedCopy(root,base,'sub')?path.join(base,path.relative(base,root).split(path.sep)[0],'m'):root);
  }
  protect(path.join(home,'.pomp'),store);
+ protectTree(path.join(home,'.pomp','knowledge'));
+ protectTree(path.join(home,'.pomp','knowledge-backups'));
  if(data)for(const folder of legacyFolders)protect(path.join(data,folder),legacyStore);
 
  function reserved(key:string):boolean {
+  if(protectedTrees.some(tree=>key===tree.key||key.startsWith(tree.key+'/')))return true;
   const slash=key.lastIndexOf('/');
   return directories.get(key.slice(0,slash))?.pattern.test(key.slice(slash+1))===true;
  }
@@ -132,6 +142,23 @@ function changesKnowledge(root:string,policyRoot:string,tool:string,input:unknow
    for(const name of files)if(pattern.test(name)){
     const file=key+'/'+name.toLowerCase();
     docs.push({display:file,keys:[file]});
+   }
+  }
+  for(const {key,dir} of protectedTrees){
+   const stack=[{disk:key,real:dir}];
+   while(stack.length){
+    const current=stack.pop()!;
+    let entries:fs.Dirent[];
+    try{entries=fs.readdirSync(current.real,{withFileTypes:true});}
+    catch(error){
+     if((error as NodeJS.ErrnoException).code==='ENOENT'||(error as NodeJS.ErrnoException).code==='ENOTDIR')continue;
+     throw error;
+    }
+    for(const entry of entries){
+     const childKey=current.disk+'/'+entry.name.toLowerCase();
+     if(entry.isDirectory())stack.push({disk:childKey,real:path.join(current.real,entry.name)});
+     else docs.push({display:childKey,keys:[childKey]});
+    }
    }
   }
   return docs.length>0&&matchDirtyScopes({docs},scopes,root).length>0;

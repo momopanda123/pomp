@@ -1,8 +1,9 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react';
 import type { ToolsTranslate } from '../../i18n/toolsStrings';
+import type { KnowledgeMode } from '../../protocol';
 import { measureBytes } from '../../resourceBytes';
-import type { ResourceScope } from '../../toolsProtocol';
-import { FormActions, Segmented } from '../ui';
+import type { ResourceScope, RuleMode } from '../../toolsProtocol';
+import { Field, FormActions, Segmented } from '../ui';
 
 // Where the cursor belongs when a dialog opens: text inputs and textareas, not checkboxes or buttons.
 const TEXT_FIELD = 'textarea:not(:disabled), input:not(:disabled):is(:not([type]), [type="text"], [type="search"], [type="url"], [type="email"], [type="tel"], [type="number"], [type="password"])';
@@ -21,7 +22,9 @@ export function InPageDialog({ title, children, onClose, pending, testId, fallba
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const fallback = (panel.current?.closest('.view-section') ?? panel.current?.closest('.tools-scroll-body'))?.querySelector<HTMLElement>(group ? `[data-tools-dialog-fallback="${group}"]` : '[data-tools-dialog-fallback]');
     const first = (selector: string) => panel.current?.querySelector<HTMLElement>(selector) ?? undefined;
-    (first('[data-autofocus]:not(:disabled)') ?? first(TEXT_FIELD) ?? first('select:not(:disabled)') ?? first('input:not(:disabled), button:not(:disabled)'))?.focus();
+    const target = first('[data-autofocus]:not(:disabled)') ?? first(TEXT_FIELD) ?? first('select:not(:disabled)') ?? first('input:not(:disabled), button:not(:disabled)');
+    target?.focus({ preventScroll: true });
+    panel.current?.scrollIntoView({ block: 'nearest' });
     return () => { if (opener?.isConnected) opener.focus(); else if (fallback?.isConnected) fallback.focus(); };
   }, []);
   return <div ref={panel} className="tools-editor" role="dialog" aria-label={title} data-testid={testId} onKeyDown={event => {
@@ -47,6 +50,23 @@ export function ScopeChoice({ t, label, value, onChange, testId, disabled = fals
   return <Segmented<ResourceScope> label={label} testId={testId} value={value} onChange={onChange} disabled={disabled}
     options={[{ id: 'project', label: t('skills.source.project'), testId: `${testId}-project`, disabled: blocked?.includes('project') },
       { id: 'user', label: t('skills.source.user'), testId: `${testId}-user`, disabled: blocked?.includes('user') }]} />;
+}
+
+/** A compact Apply dropdown in a row, or a labelled field in an editor. */
+export function ApplyMode(props: { t: ToolsTranslate; testId: string; rowLabel?: string; disabled?: boolean } & (
+  | { rule: true; value: RuleMode; onChange: (value: RuleMode) => void }
+  | { rule?: false; value: KnowledgeMode; onChange: (value: KnowledgeMode) => void }
+)) {
+  const { t, rowLabel, value } = props;
+  const select = (id?: string) => <select id={id} aria-label={rowLabel} data-testid={props.testId}
+    data-mode={rowLabel ? value : undefined} value={value} disabled={props.disabled}
+    onChange={event => props.rule ? props.onChange(event.target.value as RuleMode) : props.onChange(event.target.value as KnowledgeMode)}>
+    {props.rule && <option value="disabled">{t('rules.mode.disabled')}</option>}
+    <option value="pinned">{t('knowledge.mode.pinned')}</option>
+    <option value="auto">{t('knowledge.mode.auto')}</option>
+    {!props.rule && <option value="manual">{t('knowledge.mode.manual')}</option>}
+  </select>;
+  return rowLabel ? select() : <Field label={t('knowledge.modeField')}>{select}</Field>;
 }
 
 /** The delete question of a list row: Cancel starts focused, the destructive button sits on the right. `children`: lines under the question (a refusal, a guard). */

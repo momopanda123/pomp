@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once, EventEmitter } from 'node:events';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -40,16 +41,24 @@ test('POMP registered chat commands act on this RPC session, its available tools
  async function file(path,body){await mkdir(dirname(path),{recursive:true});await writeFile(path,body);}
  await file(join(cwd,'note.cs'),'// untouched');
  await file(join(env.POMP_STATE_DIR,'vs-state.json'),JSON.stringify({solutionPath:join(cwd,'Fixture.sln'),solutionRoot:cwd,activeDocument:join(cwd,'note.cs'),openDocuments:[{path:join(cwd,'note.cs'),isDirty:true}]}));
- await file(join(cwd,'.pomp/rules/only-csharp.mdc'),'---\nglobs: "*.cs"\n---\nCheck C#.');
- await file(join(cwd,'.pomp/rules/not-today.mdc'),'---\nglobs: "*.ts"\n---\nCheck TS.');
- await file(join(cwd,'.pomp/rules/broken.mdc'),'---\nglobs: true\n---\nBad globs.');
- const originPosts=[]; let attemptWrite=false, plannedCall;
+ await file(join(cwd,'.pomp/rules/plain.mdc'),'Check C#.');
+ await file(join(cwd,'.pomp/rules/typescript.mdc'),'---\nglobs: "*.ts"\nalwaysApply: false\n---\nCheck TS.');
+ await file(join(cwd,'.pomp/rules/broken.mdc'),'---\ndescription: [private-rule-header\n---\nPrivate invalid body.');
+ await file(join(cwd,'note.cs.mdc'),'Private companion.');
+ await file(join(cwd,'.pomp/rules/sub/nested.mdc'),'Private nested.');
+ const autoFile=join(cwd,'.pomp/rules/topic.mdc'), autoBody='Turn-specific topic text.';
+ await file(autoFile,autoBody);
+ await file(join(cwd,'.pomp/rules/.disabled/topic.auto'),'');
+ await file(join(cwd,'.pomp/rules/muted.mdc'),'Private disabled.');
+ await file(join(cwd,'.pomp/rules/.disabled/muted.off'),'');
+ const originPosts=[]; let attemptWrite=false, plannedCall, latestMessages;
  const server=createServer(async(req,res)=>{
   if(req.url==='/v1/models')return res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({data:[{id:'small',context_length:64000},{id:'huge',context_length:1000000}]}));
   if(req.url!=='/v1/chat/completions'||req.method!=='POST')return res.writeHead(404).end();
   let raw='';for await(const chunk of req)raw+=chunk;
   const {messages,tools}=JSON.parse(raw);
-  // omp may put hidden context/rules announcements after the user message in the provider request.
+  latestMessages=messages;
+  // Resource announcements can follow the user message; rules belong only in the background instructions.
   const texts=messages.filter(m=>m.role==='user').flatMap(m=>typeof m.content==='string'?[m.content]:m.content.filter(p=>p.type==='text').map(p=>p.text));
   originPosts.push(...texts);
   const write=attemptWrite&&texts.some(s=>s.includes('POMP plan-only task:'))&&tools?.some(t=>t.function?.name==='write');
@@ -68,7 +77,7 @@ test('POMP registered chat commands act on this RPC session, its available tools
  await file(config,'tools:\n  commands: false\n  approval:\n'+tools.map(name=>'    '+name+': allow\n').join(''));
  Object.assign(env,{OMP_SKIP_SETUP:'1',PI_AUTO_QA:'0',PI_AUTO_QA_PUSH:'0',PI_AI_CODEX_CLIENT_VERSION:'0.1.0',POMP_HOST:'1',POMP_LANGUAGE:'en',POMP_VS_VERSION:'FixtureVS',POMP_PRE_EDIT_MODE:'warn',POMP_HOST_TOOLS:[...tools,'report_review_findings'].join(','),POMP_LOCAL_MODELS:JSON.stringify([{id:'local-proof',name:'Test',address}]),HTTP_PROXY:'http://127.0.0.1:1',HTTPS_PROXY:'http://127.0.0.1:1',ALL_PROXY:'http://127.0.0.1:1',NO_PROXY:'127.0.0.1,localhost'});
  const ext=resolve('src/Pomp.OmpExtension/extensions');
- const child=spawn(process.env.POMP_TEST_ENGINE??resolve('artifacts/engines/omp',version,'omp.exe'),['--mode','rpc-ui','--offline','--cwd',cwd,'--config',config,'--no-session','--no-extensions','--no-skills','--no-rules','--no-context-files',...['local-models','resources','pre-edit','plan-guard','pomp-context','commands'].flatMap(n=>['-e',join(ext,n+'.ts')]),'--model','local-proof/small'],{cwd,env,windowsHide:true});
+ const child=spawn(process.env.POMP_TEST_ENGINE??resolve('artifacts/engines/omp',version,'omp.exe'),['--mode','rpc-ui','--offline','--cwd',cwd,'--config',config,'--no-session','--no-extensions','--no-skills','--no-rules','--no-context-files',...['local-models','resources','pre-edit','plan-guard','pomp-context','role-memory','commands'].flatMap(n=>['-e',join(ext,n+'.ts')]),'--model','local-proof/small'],{cwd,env,windowsHide:true});
  const closed=once(child,'close');t.after(async()=>{child.stdin.end();const timer=setTimeout(()=>child.kill(),1500);try{await closed;}finally{clearTimeout(timer);server.closeAllConnections();await new Promise(done=>server.close(done));await rm(root,{recursive:true,force:true,maxRetries:4});}});
  const frames=[],events=new EventEmitter();let serial=0,stderr='',ended=false,confirm=true;
  const send=f=>child.stdin.write(JSON.stringify(f)+'\n');
@@ -87,7 +96,8 @@ test('POMP registered chat commands act on this RPC session, its available tools
  for(const [cmd,re] of [['review test',/source review tool is unavailable/],['map test',/codebase context is unavailable/]])await notice(cmd,re);
  assert.equal(originPosts.length,0,'unavailable host tools should never trigger model work');
  await rpc('set_host_tools',{tools:tools.map(name=>({name,description:'Fixture '+name,loadMode:'essential',parameters:{type:'object',properties:{characterBudget:{type:'integer'}}}}))});
- const rules=await notice('rules',/only-csharp/);assert.match(rules,/broken\.mdc/);assert.doesNotMatch(rules,/not-today/);
+ const rules=await notice('rules',/plain \(pinned\)/);assert.match(rules,/broken\.mdc/);assert.match(rules,/typescript \(pinned\)/);
+ assert.match(rules,/topic \(auto\)/);assert.doesNotMatch(rules,/muted|private-rule-header|Private |Check TS|note\.cs\.mdc|nested|\*\.ts|Turn-specific/);
  await notice('guard',/guard: warn, 1 open documents, 1 unsaved files[\s\S]*note\.cs/);
  await notice('context',new RegExp(`FixtureVS[\\s\\S]*Fixture\\.sln[\\s\\S]*${tools.length} of ${tools.length + 1} VS tools callable`));
  for(const n of ['guard','context','rules','resources'])await notice(n+' ignored',/takes no arguments/);
@@ -112,6 +122,22 @@ test('POMP registered chat commands act on this RPC session, its available tools
   const index=originPosts.length;attemptWrite=command==='plan';
   plannedCall=attemptWrite?['todo',{op:'init',list:[{phase:'Inspection',items:['Read note.cs before editing']}]}]:call;
   const batch=await slash(line);
+  if(command==='map'){
+   const sent=JSON.stringify(latestMessages);
+   assert.match(sent,/Check C#\./);assert.match(sent,/Check TS\./);
+   assert.doesNotMatch(sent,/Turn-specific topic text|Private (companion|nested|invalid body|disabled)/);
+   const sessionId=(await rpc('get_state')).sessionId;
+   await file(join(env.POMP_STATE_DIR,'session-knowledge.json'),JSON.stringify({root:cwd,sessionId,items:[{title:'Example',body:'Reference note for review.'}],rules:[{file:autoFile,hash:createHash('sha256').update(autoBody).digest('hex')}]}));
+  }else if(command==='review'){
+   const system=JSON.stringify(latestMessages.filter(m=>m.role==='system'||m.role==='developer'));
+   assert.match(system,/Check C#\.[\s\S]*Turn-specific topic text[\s\S]*Reference note for review\./);
+   assert.equal(system.split(autoBody).length,2,'exactly one copy in the system context');
+   assert.doesNotMatch(JSON.stringify(latestMessages.filter(m=>m.role==='user')),/Turn-specific topic text|Check C#\./);
+   await rm(join(env.POMP_STATE_DIR,'session-knowledge.json'));
+  }else if(command==='skill'){
+   assert.doesNotMatch(JSON.stringify(latestMessages),/Turn-specific topic text|Reference note for review/);
+   assert.match(JSON.stringify(latestMessages),/Check C#\./);
+  }
   if(call)assert.deepEqual(batch.find(f=>f.type==='host_tool_call'&&f.toolName===call[0])?.arguments,call[1],line);
   const message=originPosts.slice(index).find(x=>re.test(x));assert.ok(message,`${line}: ${batch.filter(f=>f.method==='notify').map(f=>f.message)}; ${originPosts.slice(index).map(x=>x?.slice(0,140))}`);if(not)assert.doesNotMatch(message,not);
   if(command==='plan'){

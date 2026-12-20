@@ -30,7 +30,7 @@ let state = emptyState();
 let scope: { root: string; sessionId?: string } | undefined;
 const listeners = new Set<() => void>();
 let release: (() => void) | undefined;
-const rootKey = (root: string) => root.replaceAll('\\', '/').toLowerCase();
+const rootKey = (root: string) => root.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
 const notify = () => listeners.forEach(listener => listener());
 
 /**
@@ -66,7 +66,7 @@ function receive(message: HostMessage): void {
       if (!Array.isArray(items)) return;
       const hidden = message.payload.hidden;
       state = { ...state, isolationHidden: Number.isSafeInteger(hidden) && (hidden as number) > 0 ? hidden as number : 0,
-        isolation: items.filter(item => typeof item?.id === 'string' && typeof item.root === 'string' && Array.isArray(item.files) && !!scope?.root && matchesWorkScope(item.root)) };
+        isolation: items.filter(item => typeof item?.id === 'string' && typeof item.root === 'string' && Array.isArray(item.files) && matchesWorkScope(item.root)) };
       break;
     }
     case 'workspace/problemsState': {
@@ -81,7 +81,13 @@ function receive(message: HostMessage): void {
       break;
     case 'workspace/terminalState':
       if (!Array.isArray(message.payload.jobs)) return;
-      state = { ...state, terminal: message.payload };
+      state = {
+        ...state,
+        terminal: {
+          ...message.payload,
+          jobs: message.payload.jobs.filter(job => !job?.root || matchesWorkScope(job.root)),
+        },
+      };
       break;
     case 'workspace/interactiveState':
       if (!matchesWorkScope(message.payload.root, message.payload.sessionId)) return;
@@ -92,7 +98,7 @@ function receive(message: HostMessage): void {
       state = { ...state, background: message.payload };
       break;
     case 'workspace/hooksState':
-      if ((scope?.root && message.payload.root !== scope.root) || !matchesWorkScope(message.payload.root, message.payload.sessionId)) return;
+      if ((scope?.root && rootKey(message.payload.root) !== rootKey(scope.root)) || !matchesWorkScope(message.payload.root, message.payload.sessionId)) return;
       state = { ...state, hooks: message.payload };
       break;
     case 'agentHooks/state':

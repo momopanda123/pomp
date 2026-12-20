@@ -19,7 +19,7 @@ export const BubbleMeta = memo(function BubbleMeta({ item }: { item: UserItem | 
   }, [stamp, locale]);
   const turn = item.kind === 'assistant' ? item.turnBenchmark : undefined;
   const hasCall = item.kind === 'assistant' && (item.outputTokens != null || item.generationDurationMs != null);
-  // An older host may only report the whole turn. Never divide a single call's tokens by a turn's duration or vice versa.
+  // Never divide a single call's tokens by a turn's duration or vice versa.
   const ms = hasCall ? item.generationDurationMs : turn?.generationDurationMs;
   const tokens = hasCall ? item.outputTokens : turn?.outputTokens;
   const duration = typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? ms : undefined;

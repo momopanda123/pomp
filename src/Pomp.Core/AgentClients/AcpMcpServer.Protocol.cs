@@ -40,16 +40,24 @@ namespace Pomp.AgentClients
             return (_registry.GetDefinitions().Where(Offered).Sum(Count), AcpControlTools.Definitions.Where(ControlOffered).Sum(Count));
         }
 
+        private static JObject ToolEntry(HostToolDefinition tool, bool readOnly)
+        {
+            var entry = new JObject { ["name"] = tool.Name, ["description"] = tool.Description, ["inputSchema"] = tool.Parameters.DeepClone() };
+            if (readOnly)
+                entry["annotations"] = new JObject { ["readOnlyHint"] = true, ["destructiveHint"] = false };
+            return entry;
+        }
+
         private JObject Tools()
         {
             var tools = new JArray();
             foreach (var entry in AcpControlTools.Definitions)
                 if (ControlOffered(entry))
-                    tools.Add(new JObject { ["name"] = entry.Name, ["description"] = entry.Description, ["inputSchema"] = entry.Parameters.DeepClone() });
+                    tools.Add(ToolEntry(entry, entry.Name is "choose_edit_plan" or "current_time" or "sleep" or "task_status"));
             foreach (var tool in _registry.GetDefinitions())
             {
                 if (!Offered(tool)) continue;
-                tools.Add(new JObject { ["name"] = tool.Name, ["description"] = tool.Description, ["inputSchema"] = tool.Parameters.DeepClone() });
+                tools.Add(ToolEntry(tool, AcpEditGate.ReadOnly(tool.Name)));
             }
             return new JObject { ["tools"] = tools };
         }
@@ -166,22 +174,56 @@ namespace Pomp.AgentClients
                     return Error(id, -32602, blocked);
                 if (!_server._calls.Wait(0))
                     return Error(id, -32000, PompLanguage.Pick("실행 중인 도구가 너무 많아요.", "Too many concurrent tool calls."));
+                var progressToken = parameters["_meta"] is JObject callMeta && callMeta["progressToken"] is JValue { Value: long or string } tokenValue
+                    ? tokenValue.DeepClone() : null;
                 var call = new Pending();
                 if (!_pending.TryAdd(id, call))
                 {
                     _server._calls.Release();
                     return Error(id, -32600, "Duplicate request id");
                 }
-                DispatchAsync(id, call, name, arguments, turn, control).Forget(_server._logger, "ACP MCP tool call");
+                DispatchAsync(id, call, name, arguments, turn, control, progressToken).Forget(_server._logger, "ACP MCP tool call");
                 return null;
             }
 
             private void Cancel(Pending call) => _server._dispatcher.HandleCancel(new HostToolCancelFrame { TargetId = call.HostId }, this);
 
-            private async Task DispatchAsync(object id, Pending call, string name, JObject arguments, CancellationToken turn, bool control)
+            private async Task SendProgressAsync(JToken progressToken, long tick, string? message, CancellationToken stop)
             {
+                if (stop.IsCancellationRequested || _closed.IsCancellationRequested) return;
+                var progressParams = new JObject { ["progressToken"] = progressToken.DeepClone(), ["progress"] = tick };
+                if (!string.IsNullOrEmpty(message)) progressParams["message"] = message;
+                var frame = new JObject { ["jsonrpc"] = "2.0", ["method"] = "notifications/progress", ["params"] = progressParams };
+                try { await SendAsync(frame).ConfigureAwait(false); }
+                catch (Exception) { }
+            }
+
+            private async Task DispatchAsync(object id, Pending call, string name, JObject arguments, CancellationToken turn, bool control, JToken? progressToken)
+            {
+                CancellationTokenSource? done = null;
+                Task? heartbeat = null;
+                long progressTick = 0;
                 try
                 {
+                    done = CancellationTokenSource.CreateLinkedTokenSource(turn, _closed);
+                    var doneToken = done.Token;
+                    if (progressToken != null)
+                    {
+                        heartbeat = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                while (!doneToken.IsCancellationRequested && !call.ClientCancelled)
+                                {
+                                    await Task.Delay(TimeSpan.FromSeconds(15), doneToken).ConfigureAwait(false);
+                                    if (doneToken.IsCancellationRequested || call.ClientCancelled) break;
+                                    var tick = Interlocked.Increment(ref progressTick);
+                                    await SendProgressAsync(progressToken, tick, null, doneToken).ConfigureAwait(false);
+                                }
+                            }
+                            catch (OperationCanceledException) { }
+                        });
+                    }
                     JObject? result = null;
                     _server._onToolCall?.Invoke(name, call.HostId);
                     var frame = new HostToolCallFrame { Id = call.HostId, ToolCallId = call.HostId, ToolName = name, Arguments = arguments };
@@ -189,7 +231,13 @@ namespace Pomp.AgentClients
                     // so even a token cancelled during registration finds the correct call in the dispatcher.
                     var dispatch = _server._dispatcher.HandleInternalCallAsync(frame, this, (reply, _) =>
                     {
-                        if ((string?)reply["type"] == OmpCommandTypes.HostToolResult) result = Project(reply);
+                        var type = (string?)reply["type"];
+                        if (type == OmpCommandTypes.HostToolResult) result = Project(reply);
+                        else if (type == OmpCommandTypes.HostToolUpdate && progressToken != null && !call.ClientCancelled)
+                        {
+                            var tick = Interlocked.Increment(ref progressTick);
+                            return SendProgressAsync(progressToken, tick, (string?)reply["text"], doneToken);
+                        }
                         return Task.CompletedTask;
                     }, control ? (invocation, token) =>
                     {
@@ -199,6 +247,12 @@ namespace Pomp.AgentClients
                     using (turn.Register(() => Cancel(call)))
                     using (_closed.Register(() => Cancel(call)))
                         await dispatch.ConfigureAwait(false);
+                    done.Cancel();
+                    if (heartbeat != null)
+                    {
+                        try { await heartbeat.ConfigureAwait(false); } catch (Exception) { }
+                        heartbeat = null;
+                    }
                     if (!call.ClientCancelled && !_closed.IsCancellationRequested)
                     {
                         var response = result == null || turn.IsCancellationRequested
@@ -208,6 +262,15 @@ namespace Pomp.AgentClients
                 }
                 finally
                 {
+                    if (done != null)
+                    {
+                        try { done.Cancel(); } catch (ObjectDisposedException) { }
+                    }
+                    if (heartbeat != null)
+                    {
+                        try { await heartbeat.ConfigureAwait(false); } catch (Exception) { }
+                    }
+                    done?.Dispose();
                     _pending.TryRemove(id, out _);
                     _server._calls.Release();
                 }

@@ -19,6 +19,7 @@
       "./extensions/tools.ts",
       "./extensions/resources.ts",
       "./extensions/commands.ts",
+      "./extensions/doctor.ts",
       "./extensions/teams.ts",
       "./extensions/delegation.ts",
       "./extensions/computer-guard.ts",
@@ -43,7 +44,6 @@
     "build:vendor": "node scripts/build-vendor.mjs"
   },
   "devDependencies": {
-    "minimatch": "10.2.6",
     "yaml": "2.9.1",
     "esbuild": "0.28.2"
   }

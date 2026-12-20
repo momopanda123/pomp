@@ -3,19 +3,17 @@
 **한국어** | [English](README.en.md)
 
 **Visual Studio 안의 AI 코딩 파트너.** 편집기 옆 창에서 AI 에이전트에게 코드 읽기·수정·빌드·테스트·디버깅을 맡긴다.
-Visual Studio 2017(15.9) · 2019(16.10+) · 2022 · 2026을 지원하고, 화면은 한국어와 영어로 나온다.
+Visual Studio 2017(15.9) · 2019(16.10+) · 2022 · 2026을 지원한다.
 
 | 구성 요소 | 버전 | 맡는 일 |
 |---|---|---|
-| POMP | 0.7.5 | Visual Studio 확장: 채팅 화면, VS 도구, 승인 카드, 에이전트·팀 관리 |
-| omp | 19.7.1 | [oh-my-pi](https://github.com/can1357/oh-my-pi)(MIT) 대화·에이전트 엔진. Codex 계정에서 제공하는 경우 GPT-6.3 Astra도 선택 가능 |
+| POMP | 0.7.6 | Visual Studio 확장: 채팅 화면, VS 도구, 승인 카드, 에이전트·팀 관리 |
+| omp | 19.8.6 | [oh-my-pi](https://github.com/can1357/oh-my-pi)(MIT) 대화·에이전트 엔진. Codex 계정에서 제공하는 경우 GPT-6.3 Astra도 선택 가능 |
 
 ![POMP 소개](docs/media/pomp-intro.gif)
 
 <!-- howto-videos -->
 ## 기능별 영상
-
-영상은 POMP 언어를 영어로 둔 화면이다. 한국어로 두면 POMP 메뉴와 화면이 한국어로 나온다.
 
 **편집기 코드 블록 연동** — 코드를 선택하고 우클릭 아이콘으로 `파일:줄` 코드 참조를 입력창에 바로 넣거나 `Alt+M`으로 그 자리에서 질문·수정 미리 보기·입력창 이동까지 처리한다.
 
@@ -36,11 +34,11 @@ Visual Studio 2017(15.9) · 2019(16.10+) · 2022 · 2026을 지원하고, 화면
 <table>
   <tr>
     <td align="center" valign="top" width="50%"><b>인라인 자동완성 · AI 설명 캡션</b><br>편집 중 인라인 고스트 제안을 <code>Tab</code>으로 수락하고, 선언 줄의 AI 설명 캡션으로 메서드 동작을 바로 확인한다.</td>
-    <td align="center" valign="top" width="50%"><b>지식 추가 · AI 요약</b><br>선택한 코드 줄을 지식에 담아 AI로 요약·정리하고, 대화나 에이전트 요청에 함께 전달한다.</td>
+    <td align="center" valign="top" width="50%"><b>지식 추가</b><br>선택한 코드 줄을 지식에 저장하고, 대화나 에이전트 요청에 함께 전달한다.</td>
   </tr>
   <tr>
     <td align="center" valign="top" width="50%"><img src="docs/media/howto-editor-ai.gif" width="100%" alt="인라인 자동완성 · AI 설명 캡션"></td>
-    <td align="center" valign="top" width="50%"><img src="docs/media/howto-knowledge.gif" width="100%" alt="지식 추가 · AI 요약"></td>
+    <td align="center" valign="top" width="50%"><img src="docs/media/howto-knowledge.gif" width="100%" alt="지식 추가"></td>
   </tr>
   <tr>
     <td align="center" valign="top" width="50%"><b>컨텍스트 바구니 · 구성 막대</b><br><code>@</code> 멘션으로 파일과 지식을 바구니에 담고, 컨텍스트 구성 막대에서 항목별 토큰 비중을 한눈에 확인한다.</td>
@@ -114,7 +112,6 @@ Visual Studio 2017(15.9) · 2019(16.10+) · 2022 · 2026을 지원하고, 화면
 | 계정 · 모델 | 구독 로그인, API 키, 직접 띄운 모델 서버. 채팅·에이전트마다 모델을 고르고 사용량을 본다. |
 | 원격 탭 | 인터넷 없는 PC가 같은 네트워크에서 로그인한 PC의 모델을 연결 코드로 빌려 쓴다. 편집·빌드는 그 PC의 VS에서 그대로 한다. |
 | 메신저 원격 제어 | Telegram·Discord·Slack·Mattermost·Matrix·사내 메신저에서 대화를 이어 가고, 승인에 답하고, 방마다 에이전트·팀을 정한다. |
-| draw.io 다이어그램 | 코드에서 다이어그램을 그리고, 다이어그램에서 고친 내용을 코드에 반영한다. |
 | `.pomp` 폴더 | 프로젝트용 에이전트·규칙·스킬·정책은 저장소와 함께, 대화 기록은 `.pomp\local\`(커밋 제외)에 둔다. |
 
 ## 화면
@@ -206,7 +203,7 @@ VS 2017·2019는 32비트, 2022·2026은 64비트 프로그램이어서 패키�
 전체 조건은 [`LICENSE.txt`](LICENSE.txt). Marketplace Publisher ID는 **momopanda123**이다.
 
 POMP의 대화·에이전트 엔진 **omp**는 [oh-my-pi](https://github.com/can1357/oh-my-pi)의 **MIT 라이선스** 소스에
-POMP의 [로컬 패치](engines/omp/pomp-v19.7.1.patch)를 적용해 빌드한다.
+POMP의 [로컬 패치](engines/omp/pomp-v19.8.6.patch)를 적용해 빌드한다.
 상위 코드의 MIT 권리는 POMP의 PolyForm 라이선스로 바뀌지 않으며, POMP가 작성한 패치는 이 저장소의 라이선스를 따른다. VSIX의
 `omp/THIRD-PARTY-NOTICES.txt`에 포함된 오픈 소스 구성 요소의 고지가 들어 있다. 그 밖의 포함된 구성 요소도
 각자의 라이선스를 유지한다(포함된 구성 요소의 `LICENSE.txt`·`THIRD-PARTY-NOTICES.txt` 참조).

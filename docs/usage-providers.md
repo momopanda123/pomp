@@ -1,6 +1,6 @@
 # 입력창 아래의 공급자 사용 한도
 
-POMP에 포함된 **omp 19.7.1** 기준입니다. 모델을 호출하며 센 토큰 수와, 공급자가 알려 준 계정의 잔여 한도는 다른 값입니다. 키로 대화할 수 있어도 그 키로 잔액을 조회할 수 있다는 뜻은 아닙니다. 공급자가 답하지 않은 값은 0%가 아닙니다.
+POMP에 포함된 **omp 19.8.6** 기준입니다. 모델을 호출하며 센 토큰 수와, 공급자가 알려 준 계정의 잔여 한도는 다른 값입니다. 키로 대화할 수 있어도 그 키로 잔액을 조회할 수 있다는 뜻은 아닙니다. 공급자가 답하지 않은 값은 0%가 아닙니다.
 
 새로 고칠 때 길이가 0 이하인 사용 구간은 표시하지 않습니다. 실제 사용량이 0%인 구간, 기간이 정해지지 않은 모델별 한도와 잔액은 그대로 표시합니다.
 
@@ -23,7 +23,7 @@ POMP에 포함된 **omp 19.7.1** 기준입니다. 모델을 호출하며 센 토
 | `kiro` | 지역을 알 수 있는 OAuth 또는 지원하는 Kiro 키. 관리 API의 월간·추가 크레딧. 지역 없는 키는 조회하지 않음. |
 | `alibaba-token-plan` | QwenCloud/Bailian 콘솔 쿠키를 포함한 묶음 키. 추론용 키 하나만으로는 조회하지 않음. |
 | `minimax-code` | 국제 Token Plan 키. 모델 그룹·구간별 잔여량. 중국용 `minimax-code-cn`은 제외. |
-| `factory-droid` | Factory OAuth 전용. Standard 및 Droid Core 크레딧 구간. |
+| `stencil` | omp pass 로그인. 5시간·주간 한도와 초기화 시각. 사용량 API와 응답 헤더를 반영. |
 | `muse-code` | Muse Code 구조화 OAuth 자격 증명. 구독 사용 구간. `meta`의 종량제 키와 별개. |
 | `cline-pass` | ClinePass 키. 플랜 구간별 한도. |
 | `commandcode` | Command Code 키. 5시간·주간 한도와 잔여 크레딧. |
@@ -34,7 +34,7 @@ POMP에 포함된 **omp 19.7.1** 기준입니다. 모델을 호출하며 센 토
 | `opencode-go` | Go 구독 키. 5시간·주간·월간 구간. `opencode-zen`과 환경 변수는 같지만 조회 결과는 Go에만 속함. |
 | `litellm` | 엔진의 LiteLLM 관리 URL과 실제 요청 키. 키/사용자 예산 또는 상한 없는 지출. 일반 로컬 서버 추가 양식과 다름. |
 
-**POMP에 저장한 일반 키**는 72개 항목에 대해 엔진의 환경 변수로 전달됩니다. 위 표에서 일반 키 양식으로 수치를 받을 수 있는 항목은 `zai`, `umans`, `minimax-code`, `cline-pass`, `commandcode`, `charm-hyper`, `venice`, `synthetic`, `opencode-go`입니다. 요금제와 권한이 맞아야 합니다. Anthropic 키 칸에 실제 Claude OAuth 토큰을 넣은 경우는 별도이며 일반 API 키에는 해당하지 않습니다. OpenCode Go와 Console 키를 모두 저장하면 먼저 등록된 Go 값이 공통 변수에 들어갑니다. 이것이 Console 계정의 한도를 입증하지는 않습니다.
+**POMP에 저장한 일반 키**는 엔진의 환경 변수로 전달됩니다. 위 표에서 일반 키 양식으로 수치를 받을 수 있는 항목은 `zai`, `umans`, `minimax-code`, `cline-pass`, `commandcode`, `charm-hyper`, `venice`, `synthetic`, `opencode-go`입니다. 요금제와 권한이 맞아야 합니다. Anthropic 키 칸에 실제 Claude OAuth 토큰을 넣은 경우는 별도이며 일반 API 키에는 해당하지 않습니다. OpenCode Go와 Console 키를 모두 저장하면 먼저 등록된 Go 값이 공통 변수에 들어갑니다. 이것이 Console 계정의 한도를 입증하지는 않습니다.
 
 ## 기본 조회 경로가 없는 항목
 
@@ -42,8 +42,8 @@ POMP에 포함된 **omp 19.7.1** 기준입니다. 모델을 호출하며 센 토
 
 | 연결 방식 | 공급자 ID |
 |---|---|
-| 엔진 로그인/별도 설정 | `openrouter`, `gitlab-duo`, `gitlab-duo-agent`, `alibaba-coding-plan`, `xiaomi`, `perplexity`, `cloudflare-ai-gateway`, `cloudflare-workers-ai`, `snowflake`, `kilo`, `stencil`, `mistral`, `otari` |
-| 엔진의 키 항목 | `google`, `zhipu-coding-plan`, `moonshot`, `xai`, `qwen-portal`, `aiand`, `abliteration`, `arkanecloud`, `refuseless`, `sakana`, `sambanova`, `minimax-code-cn`, `xiaomi-token-plan-sgp`, `xiaomi-token-plan-ams`, `xiaomi-token-plan-cn`, `firepass`, `fireworks`, `deepseek`, `stepfun`, `meta`, `inception`, `cerebras`, `chutes`, `baseten`, `helmcode`, `together`, `nvidia`, `novita`, `deepinfra`, `huggingface`, `modal`, `qianfan`, `siliconflow`, `siliconflow-cn`, `nanogpt`, `wafer-serverless`, `coreweave`, `vercel-ai-gateway`, `bifrost`, `zenmux`, `opencode-zen`, `yolo-auto`, `tavily`, `kagi`, `exa`, `parallel`, `typesafe`, `liquid`, `nace`, `gmi-cloud`, `singularityapi-dev`, `singularityapi-tech`, `coralbricks`, `coralbricks-subscription`, `modular`, `scaleway`, `verda` |
+| 엔진 로그인/별도 설정 | `openrouter`, `gitlab-duo`, `gitlab-duo-agent`, `alibaba-coding-plan`, `xiaomi`, `perplexity`, `cloudflare-ai-gateway`, `cloudflare-workers-ai`, `snowflake`, `kilo`, `mistral`, `otari` |
+| 엔진의 키 항목 | `google`, `zhipu-coding-plan`, `moonshot`, `xai`, `qwen-portal`, `aiand`, `abliteration`, `arkanecloud`, `refuseless`, `sakana`, `sambanova`, `minimax-code-cn`, `xiaomi-token-plan-sgp`, `xiaomi-token-plan-ams`, `xiaomi-token-plan-cn`, `firepass`, `fireworks`, `deepseek`, `stepfun`, `meta`, `inception`, `cerebras`, `chutes`, `baseten`, `helmcode`, `together`, `nvidia`, `novita`, `deepinfra`, `huggingface`, `modal`, `qianfan`, `siliconflow`, `siliconflow-cn`, `nanogpt`, `wafer-serverless`, `coreweave`, `vercel-ai-gateway`, `bifrost`, `zenmux`, `opencode-zen`, `yolo-auto`, `tavily`, `kagi`, `exa`, `parallel`, `typesafe`, `liquid`, `nace`, `gmi-cloud`, `singularityapi-dev`, `singularityapi-tech`, `coralbricks`, `coralbricks-subscription`, `modular`, `scaleway`, `verda`, `subq` |
 | 엔진에 직접 등록한 서버 | `lm-studio`, `llama.cpp`, `vllm` |
 
 **Antigravity ACP**에 연결하면 공식 CLI(`agy usage --json`)에서 제공하는 Gemini 및 Claude/GPT 그룹별 5시간·주간 한도와 초기화 시각을 **구독별 사용량**과 **계정**에서 확인할 수 있습니다. 같은 그룹의 모델들은 한도를 공유합니다. Google AI Ultra의 월간 한도나 대화 컨텍스트 사용량과는 별개입니다. 조회에 실패하면 터미널에서 `agy usage --json`으로 로그인 상태와 명령 지원 여부를 확인하세요.
@@ -55,4 +55,4 @@ POMP에 포함된 **omp 19.7.1** 기준입니다. 모델을 호출하며 센 토
 
 ## 기준
 
-104개 엔진 로그인 ID(일반 키 67개·서버 5개 포함)와 POMP 키 전용 ID 2개를 합한 **106개 고유 ID**입니다. 로그인 화면의 이름·그룹으로 쿼터 지원 여부를 추정하지 않았습니다. 같은 회사라도 지역·플랜·인증 방식이 다른 항목은 위 목록에서 별개입니다. 확인 근거: [POMP 키 목록](../src/Pomp.Core/Features/ProviderCredentialStore.cs), [핀 버전의 로그인·저장 별칭](../src/Pomp.Core/Features/OmpProviderCatalog.g.cs), [엔진 버전과 패치](../engines/omp/engine.props), [기본 사용량 처리기 목록](https://github.com/can1357/oh-my-pi/blob/e79d8af59aee0a1b441c2d7f725d0681f1780918/packages/ai/src/usage/registry.ts), [엔진의 사용량 수집 및 제한 대기 처리](https://github.com/can1357/oh-my-pi/blob/e79d8af59aee0a1b441c2d7f725d0681f1780918/packages/ai/src/auth/usage.ts). 실제 계정의 구독이나 현재 공급자 서버 상태를 검증한 목록은 아닙니다.
+번들 엔진의 로그인 목록과 POMP에서 별도로 저장하는 키를 기준으로 합니다. 같은 회사라도 지역·플랜·인증 방식이 다른 항목은 위 목록에서 별개입니다. 확인 근거: [POMP 키 목록](../src/Pomp.Core/Features/ProviderCredentialStore.cs), [핀 버전의 로그인·저장 별칭](../src/Pomp.Core/Features/OmpProviderCatalog.g.cs), [엔진 버전과 패치](../engines/omp/engine.props), [기본 사용량 처리기 목록](https://github.com/can1357/oh-my-pi/blob/d2bc257862d32a378efb5d776714949235aa3153/packages/ai/src/usage/registry.ts), [엔진의 사용량 수집 및 제한 대기 처리](https://github.com/can1357/oh-my-pi/blob/d2bc257862d32a378efb5d776714949235aa3153/packages/ai/src/auth/usage.ts). 실제 계정의 구독이나 현재 공급자 서버 상태를 검증한 목록은 아닙니다.

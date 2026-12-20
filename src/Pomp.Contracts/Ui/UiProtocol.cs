@@ -1647,9 +1647,8 @@ namespace Pomp.Ui
         public string File { get; set; } = string.Empty;
         public string Hash { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
-        public bool Enabled { get; set; } = true;
-        public bool AlwaysApply { get; set; }
-        public List<string> Globs { get; set; } = new List<string>();
+        /// <summary>disabled, pinned or auto.</summary>
+        public string Mode { get; set; } = "pinned";
 
         /// <summary>Why the catalog could not read the metadata (the engine's own parser still decides).</summary>
         public string? Note { get; set; }
@@ -1658,17 +1657,27 @@ namespace Pomp.Ui
         public bool Unreadable { get; set; }
     }
 
+    /// <summary>The exact destination created for a move. Id is the rule name or knowledge id, never a file path.</summary>
+    public sealed class MoveTargetPayload
+    {
+        public string Root { get; set; } = string.Empty;
+        public string Scope { get; set; } = string.Empty;
+        public string Id { get; set; } = string.Empty;
+        public string Hash { get; set; } = string.Empty;
+    }
+
     public sealed class RulesCommandPayload
     {
         public string RequestId { get; set; } = string.Empty;
 
-        /// <summary>refresh, create, import, open, delete, read, update, enable or disable (the switch requires expectedHash).</summary>
+        /// <summary>refresh, create, import, open, delete, read, update or setMode (the latter requires expectedHash).</summary>
         public string Action { get; set; } = string.Empty;
         public string? Scope { get; set; }
         public string? Name { get; set; }
         public string? Description { get; set; }
-        public bool AlwaysApply { get; set; }
-        public List<string>? Globs { get; set; }
+        public string? Mode { get; set; }
+        public string? MoveRoot { get; set; }
+        public MoveTargetPayload? ForKnowledge { get; set; }
 
         /// <summary>create/update: the Markdown body under the frontmatter (create: empty means a starter body).</summary>
         public string? Body { get; set; }
@@ -1900,6 +1909,21 @@ namespace Pomp.Ui
         public string? PlanRevision { get; set; }
     }
 
+    /// <summary>A conversation kept running or recently finished in the background for its agent or team tab.</summary>
+    public sealed class BackgroundSessionPayload
+    {
+        public string SessionId { get; set; } = string.Empty;
+        public ConversationPartnerPayload Partner { get; set; } = new ConversationPartnerPayload();
+        public string? Title { get; set; }
+        public bool IsRunning { get; set; }
+        /// <summary>An approval or question waits for the user in this background conversation.</summary>
+        public bool Waiting { get; set; }
+        /// <summary>True when a background run finished while off screen and has not been opened yet.</summary>
+        public bool CompletedUnseen { get; set; }
+        /// <summary>True while its engine process is still alive in memory; false after idle auto-cleanup (reopens from history).</summary>
+        public bool IsLive { get; set; }
+    }
+
     /// <summary>conversation/tabsState: the current conversation's partner and the workspace's chat tabs (docs/architecture.md §8.8).</summary>
     public sealed class ConversationTabsStatePayload
     {
@@ -1915,6 +1939,7 @@ namespace Pomp.Ui
         public ConversationPartnerPayload? PendingPartner { get; set; }
         public string? PendingSessionId { get; set; }
         public List<ConversationTabPayload> Tabs { get; set; } = new List<ConversationTabPayload>();
+        public List<BackgroundSessionPayload> BackgroundSessions { get; set; } = new List<BackgroundSessionPayload>();
     }
 
     /// <summary>Exactly one reply to a tab close, queue or run-history command.</summary>
@@ -1923,6 +1948,8 @@ namespace Pomp.Ui
         public string RequestId { get; set; } = string.Empty;
         public bool Ok { get; set; }
         public string? Error { get; set; }
+
+        public MoveTargetPayload? Created { get; set; }
 
         /// <summary>A skills/rules <c>read</c>: the file for the in-page editor.</summary>
         public ResourceDocumentPayload? Document { get; set; }
@@ -1937,7 +1964,7 @@ namespace Pomp.Ui
         public string Content { get; set; } = string.Empty;
         public string Hash { get; set; } = string.Empty;
 
-        /// <summary>Skills: <c>{description, body}</c>; rules: <c>{description, alwaysApply, globs, body}</c>.</summary>
+        /// <summary>Skills and rules: <c>{description, body}</c>.</summary>
         public JObject? Form { get; set; }
     }
 

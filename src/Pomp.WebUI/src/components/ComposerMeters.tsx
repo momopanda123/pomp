@@ -8,7 +8,7 @@ import { breakdownTokens, CONTEXT_SEGMENT_KEYS, gapFor, layoutSegments, type Con
 import '../styles/context-meter.css';
 import { ACP_PROVIDER, providerLabel, providerName, type SetupReply, type SetupState } from '../setup';
 import { useSetupCommands } from '../setupCommands';
-import { claimUsageRequest, limitName, limitStatus, limitTimeText, quotaGauge, USAGE_REPLY_TIMEOUT_MS, usageSlots } from '../usage';
+import { claimUsageRequest, formatUsageAccountLabel, limitName, limitStatus, limitTimeText, quotaGauge, USAGE_REPLY_TIMEOUT_MS, usageSlots } from '../usage';
 import { Icon } from './Icon';
 import { plainControls, revealControls } from './RevealControls';
 import { UsageOverview } from './SubscriptionUsage';
@@ -372,24 +372,23 @@ function QuotaMeterView({ session, setup, replies, connected, busy, locale, onMa
   // At a limit's reset time the meter shows the new window at once, also while POMP answers; a fresh report is asked for when it does not.
   const clock = useUsageNow(usage);
   const now = Math.max(askedAt, clock);
+  const sessionId = session?.sessionId;
+  // The destination's setup/state can follow session/info. Reconsider the first lookup when
+  // the previous report or loading flag disappears, even if the model has not changed.
+  const missing = !usage || needsAcp;
   useEffect(() => {
-    if (!connected || !ready || busy) return;
-    if (claimUsageRequest(latest.current.usage, latest.current.loading, clock, needsAcp)) post('usage', (requestId) => ({ requestId, action: 'listUsage' }), undefined, USAGE_REPLY_TIMEOUT_MS);
-  }, [clock, needsAcp, needsAcp && loading]);
-
-  useEffect(() => {
-    if (!connected || !ready || busy) return;
+    if (!connected || !ready || (busy && !missing)) return;
     const ask = (): void => {
       const at = Date.now();
       setAskedAt(at);
-      if (claimUsageRequest(latest.current.usage, latest.current.loading, at, needsAcp)) {
+      if (claimUsageRequest(sessionId, latest.current.usage, latest.current.loading, at, needsAcp)) {
         post('usage', (requestId) => ({ requestId, action: 'listUsage' }), undefined, USAGE_REPLY_TIMEOUT_MS);
       }
     };
     ask();
     const timer = window.setInterval(ask, AUTO_REFRESH_MS);
     return () => window.clearInterval(timer);
-  }, [connected, ready, provider, busy, post, needsAcp]);
+  }, [sessionId, connected, ready, provider, busy, post, clock, needsAcp, missing, missing && loading]);
 
   // The usage popover closes on a click outside it or Escape (like the other composer popovers).
   const [open, setOpen] = useState(false);
@@ -448,13 +447,21 @@ function QuotaMeterView({ session, setup, replies, connected, busy, locale, onMa
 
   const current = shownProvider === provider;
   const modelId = model?.id;
-  const reports = (usage?.reports ?? []).filter((report) => report.provider === shownProvider);
+  const activeCredId = setup?.providers?.find((p) => p.id === shownProvider)?.accounts?.find((a) => a.active)?.credentialId;
+  const reports = (usage?.reports ?? [])
+    .filter((report) => report.provider === shownProvider)
+    .sort((a, b) => {
+      if (activeCredId === undefined) return 0;
+      const aActive = a.credentialId === activeCredId || a.credentialIds?.includes(activeCredId) ? 1 : 0;
+      const bActive = b.credentialId === activeCredId || b.credentialIds?.includes(activeCredId) ? 1 : 0;
+      return bActive - aActive;
+    });
   const error = usageFeedback.error || (shownProvider === ACP_PROVIDER ? undefined : usage?.error);
   // Shared windows and the current model come first; other model quotas retain their own scope, even without a selected model.
   const allItems: { name: string; value: string; share?: number; status: UsageStatus; detail?: string }[] = [];
   for (const [index, report] of reports.entries()) {
     const slots = usageSlots(report.limits, current ? modelId : undefined);
-    const account = reports.length > 1 ? report.account || `#${index + 1}` : undefined;
+    const account = reports.length > 1 ? formatUsageAccountLabel(report, reports) || `#${index + 1}` : undefined;
     const start = allItems.length;
     const add = (limit: UsageLimit): void => {
       const label = limitName(t, limit), gauge = quotaGauge(limit, report.fetchedAt, now, remaining, locale, t);

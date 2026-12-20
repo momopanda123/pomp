@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
 namespace Pomp.Features.RemoteChannels
@@ -30,26 +29,23 @@ namespace Pomp.Features.RemoteChannels
         public static RemoteUsage Load(string path, DateTimeOffset now)
         {
             var usage = new RemoteUsage { Day = LocalDay(now) };
-            JObject? json;
-            try
-            {
-                json = RemoteJson.ReadFile(path);
-            }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException)
-            {
-                json = null;
-            }
+            var json = RemoteJson.ReadFile(path);
             if (json == null) return usage;
+            if (json["day"] is not JValue { Value: string day } || !DateTime.TryParseExact(day, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
+                || json["tokens"]?.Type != JTokenType.Integer || json["messages"]?.Type != JTokenType.Integer || json["recent"] is not JArray recent)
+                throw new InvalidDataException("Invalid remote usage data.");
             usage.LastAt = RemoteJson.ParseDate(RemoteJson.Str(json, "lastAt"));
-            if (RemoteJson.Str(json, "day") == usage.Day)
+            if (day == usage.Day)
             {
                 usage.Tokens = Math.Max(0, RemoteJson.Long(json, "tokens", 0));
                 usage.Messages = Math.Max(0, RemoteJson.Long(json, "messages", 0));
             }
-            if (json["recent"] is JArray recent)
-                foreach (var item in recent)
-                    if (item.Type == JTokenType.String && RemoteJson.ParseDate((string?)item) is DateTimeOffset at && now - at < TimeSpan.FromHours(1) && at <= now + TimeSpan.FromMinutes(5))
-                        usage.Recent.Add(at);
+            foreach (var item in recent)
+            {
+                if (item.Type != JTokenType.String || RemoteJson.ParseDate((string?)item) is not DateTimeOffset at)
+                    throw new InvalidDataException("Invalid remote usage timestamp.");
+                if (now - at < TimeSpan.FromHours(1) && at <= now + TimeSpan.FromMinutes(5)) usage.Recent.Add(at);
+            }
             return usage;
         }
 

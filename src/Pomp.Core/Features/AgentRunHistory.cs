@@ -32,7 +32,7 @@ namespace Pomp.Features
         {
             lock (Gate)
             {
-                var state = Read();
+                var state = Read(forDisplay: true);
                 // The envelope has a lower delivery budget than the on-disk file. Never fault chat delivery for a large history.
                 while (state.Entries.Count > 0 && Encoding.UTF8.GetByteCount(PompJson.Serialize(state)) > 1800 * 1024) { var drop = state.Entries.FindLastIndex(e => !e.Pinned); state.Entries.RemoveAt(drop < 0 ? state.Entries.Count - 1 : drop); state.Truncated = true; }
                 return state;
@@ -41,7 +41,7 @@ namespace Pomp.Features
         /// <summary>The run targets, newest run first (repeats included); no view budget, so cheaper than <see cref="View"/>.</summary>
         public List<AgentRunTargetPayload> Targets()
         {
-            lock (Gate) return Read().Entries.Select(e => e.Target).ToList();
+            lock (Gate) return Read(forDisplay: true).Entries.Select(e => e.Target).ToList();
         }
         public string Begin(string sessionId, AgentRunTargetPayload target, string text, string? promptId = null, IReadOnlyList<ChatAttachment>? requestFiles = null)
         {
@@ -127,32 +127,28 @@ namespace Pomp.Features
             lock (Gate)
             {
                 var state = Read();
-                state.Entries.RemoveAll(entry => entry.SessionId == sessionId);
-                Save(state);
+                if (state.Entries.RemoveAll(entry => entry.SessionId == sessionId) > 0) Save(state);
             }
         }
         private void Save(AgentsHistoryStatePayload state)
         {
-            string Encode() => new JObject { ["version"] = 1, ["truncated"] = state.Truncated, ["entries"] = PompJson.ToJObject(state)["entries"] }.ToString(Formatting.None);
-            var encoded = Encode();
+            var encoded = PompJson.Serialize(state);
             while (Encoding.UTF8.GetByteCount(encoded) > MaxBytes && state.Entries.Count > 0)
             {
                 var drop = state.Entries.FindLastIndex(e => !e.Pinned); if (drop < 0) drop = state.Entries.Count - 1;
-                state.Entries.RemoveAt(drop); state.Truncated = true; encoded = Encode();
+                state.Entries.RemoveAt(drop); state.Truncated = true; encoded = PompJson.Serialize(state);
             }
             ProjectData.CheckDirectPath(file); AtomicFile.WriteAllText(file, encoded);
         }
-        private AgentsHistoryStatePayload Read()
+        private AgentsHistoryStatePayload Read(bool forDisplay = false)
         {
             try
             {
-                ProjectData.CheckDirectPath(file); if (!File.Exists(file)) return new AgentsHistoryStatePayload();
-                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                if (stream.Length > MaxFileBytes) throw new InvalidDataException("Run history exceeds its byte budget.");
-                using var text = new StreamReader(stream, Encoding.UTF8, true);
-                using var reader = new JsonTextReader(text) { MaxDepth = 12, DateParseHandling = DateParseHandling.None };
-                var raw = JObject.Load(reader);
-                if (reader.Read() || (int?)raw["version"] != 1 || raw["entries"] is not JArray) throw new InvalidDataException("Invalid run history.");
+                ProjectData.CheckDirectPath(file);
+                var raw = StoreJson.Read(file, MaxFileBytes, 12);
+                if (raw == null) return new AgentsHistoryStatePayload();
+                if (raw["entries"] is not JArray || raw["truncated"]?.Type is not (null or JTokenType.Boolean))
+                    throw new InvalidDataException("Invalid run history.");
                 var state = PompJson.ToObject<AgentsHistoryStatePayload>(raw) ?? throw new InvalidDataException("Invalid run history.");
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var e in state.Entries)
@@ -163,7 +159,12 @@ namespace Pomp.Features
                 }
                 return state;
             }
-            catch (Exception ex) { logger.Warn("Agent run history was reset: " + ex.Message); return new AgentsHistoryStatePayload(); }
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
+            {
+                logger.Warn("Could not read agent run history: " + ex.Message);
+                if (forDisplay) return new AgentsHistoryStatePayload();
+                throw new InvalidOperationException("Could not read agent run history.", ex);
+            }
         }
         private static bool ValidTarget(AgentRunTargetPayload target) => target.Kind == "main"
             ? target.Id == ""

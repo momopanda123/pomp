@@ -40,11 +40,10 @@ export function composeSkill(name: string, description: string, body: string): s
   return `---\nname: ${jsonString(name)}\ndescription: ${jsonString(description)}\n---\n\n${text}\n`;
 }
 
-/** RuleCatalog.Compose: a flow list of trimmed globs, a trimmed body (CRLF → LF) or the starter text. */
-export function composeRule(name: string, description: string, alwaysApply: boolean, globs: string[], body: string): string {
+/** RuleCatalog.Compose: the description and a trimmed body (CRLF → LF) or the starter text. */
+export function composeRule(name: string, description: string, body: string): string {
   const text = csTrim(body.replace(/\r\n/g, '\n')) || `# ${name}\n\nWrite the guidance for the agent here. Rules add guidance only; they never grant tool permissions.`;
-  return `---\n${description.length > 0 ? `description: ${jsonString(description)}\n` : ''}alwaysApply: ${alwaysApply ? 'true' : 'false'}\n` +
-    `${globs.length > 0 ? `globs: [${globs.map(glob => jsonString(csTrim(glob))).join(',')}]\n` : ''}---\n\n${text}\n`;
+  return `---\ndescription: ${jsonString(description)}\n---\n\n${text}\n`;
 }
 
 /** HookCatalog.Compose: scalar frontmatter and the (CRLF → LF, trimmed) script in one powershell fence. */

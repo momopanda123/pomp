@@ -121,6 +121,7 @@ export function RolesCard({ models, modelRoles, catalogReady, connected, inert, 
       <Icon name="warning" size={13} className="ui-warn" /><span className="ui-grow">{t('agents.restartRequired')}</span>
       <button type="button" className="btn small" data-testid="main-role-restart" disabled={blocked || busy} onClick={() => send('bridge/restart', {})}><Icon name="restart" size={12} />{t('setup.restart')}</button>
     </div>}
+    {(source?.diagnostics ?? []).map((message, index) => <p className="ui-note ui-muted" role="status" data-testid="agents-diagnostic" key={'d' + index}>{revealControls(message)}</p>)}
     <DataTable columns="auto minmax(0, 1fr) auto" label={t('agents.roles')} testId="roles-table" empty={!visible.length} emptyRows={3}
       head={['', t('ui.col.name'), '']}>
       {paged.slice.map(role => {

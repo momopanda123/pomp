@@ -12,7 +12,7 @@ using Pomp.Internal;
 namespace Pomp.Hosting
 {
     /// <summary>
-    /// Maintains <c>&lt;POMP_STATE_DIR&gt;\vs-state.json</c> (version 1): solution, active document and the open documents with their
+    /// Maintains <c>&lt;POMP_STATE_DIR&gt;\vs-state.json</c>: solution, active document and the open documents with their
     /// dirty flag. omp-side hooks read it to protect unsaved editor buffers. The file is rewritten (atomically, through a temp file)
     /// only when the content changed; a failed adapter call keeps the previously known value instead of overwriting good data.
     /// </summary>
@@ -161,7 +161,6 @@ namespace Pomp.Hosting
 
             return new JObject
             {
-                ["version"] = 1,
                 ["solutionPath"] = NullIfEmpty(solution?.SolutionPath),
                 ["solutionRoot"] = NullIfEmpty(solution?.RootDirectory),
                 ["activeDocument"] = NullIfEmpty(active?.Path),
