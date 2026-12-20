@@ -59,17 +59,28 @@ namespace Pomp.Hosting
             return RunAsksEveryApproval() ? OmpApprovalMode.AlwaysAsk : _settings.ApprovalMode;
         }
 
-        private AcpEditGate? AcpPermissionGate(AcpClient client, JObject? call)
+        private bool AcpProposalsActive(AcpClient client)
+        {
+            lock (_stateLock)
+                return _acpClient == client && _acpRun is { Proposals: true, Declined: false, Plan: null };
+        }
+
+        private AcpEditGate? AcpPermissionGate(AcpClient client, JObject? call, string? trackedName = null)
         {
             lock (_stateLock)
             {
                 if (_acpClient != client || _acpRun == null) return null;
                 var gate = _acpRun.Gate;
                 if (gate.IsolatedCoordinator) return gate; // Recheck the structured call, never the title.
-                if (call.GetString("name") is "mcp_pomp-vs_computer" or "mcp_pomp_vs_computer") return AcpDesktopEnabled(client) ? gate : null;
+                if (AcpToolPolicy.PermissionHostTool(call, trackedName) is { Host: var host })
+                {
+                    if (host == AcpControlTools.Computer) return AcpDesktopEnabled(client) ? gate : null;
+                    return gate.Permitted || AcpEditGate.ReadOnly(host) || host is "choose_edit_plan" or "current_time" or "sleep" ? gate : null;
+                }
+                var callName = call.GetString("name") is string rawName ? AcpToolPolicy.NormalizeToolName(rawName) : null;
                 return gate.Permitted || call.GetString("kind") is "read" or "search" or "think" or "fetch" ||
-                    call.GetString("name") is "choose_edit_plan" or "current_time" or "sleep" or "read_file" ||
-                    call.GetString("title")?.EndsWith("choose_edit_plan", StringComparison.Ordinal) == true ? gate : null;
+                    callName is "choose_edit_plan" or "current_time" or "sleep" or "read_file" ||
+                    AcpToolPolicy.IsChooseEditPlanPermission(call, trackedName) ? gate : null;
             }
         }
 
@@ -100,21 +111,69 @@ namespace Pomp.Hosting
             }
         }
 
+        // Keep each choose_edit_plan MCP call safely below agy's per-tool-call timeout while
+        // the user-facing proposal dialog stays open for the entire turn without losing drafts.
+        internal static TimeSpan AcpChoiceWaitSlice { get; set; } = TimeSpan.FromSeconds(45);
+
+        internal static async Task<(bool Completed, string? Choice)> WaitForChoiceSliceAsync(
+            Task<string?> choiceTask, TimeSpan slice, CancellationToken callToken, CancellationToken turnToken)
+        {
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(callToken, turnToken);
+            var first = await Task.WhenAny(choiceTask, Task.Delay(slice, wait.Token)).ConfigureAwait(false);
+            wait.Cancel();
+            if (first != choiceTask)
+            {
+                turnToken.ThrowIfCancellationRequested();
+                callToken.ThrowIfCancellationRequested();
+                return (false, null);
+            }
+            return (true, await choiceTask.ConfigureAwait(false));
+        }
+
         private async Task<HostToolResult> AcpChoiceAsync(AcpRun run, JObject args, CancellationToken token)
         {
+            Task<string?>? choiceTask;
+            List<string>? options = null;
+            CancellationToken stopToken;
             lock (_stateLock)
             {
-                if (!run.Proposals || run != _acpRun || run.Declined || run.Deciding || run.Plan != null)
+                if (!run.Proposals || run != _acpRun || !run.Prompting || run.Declined || run.Deciding || run.Plan != null)
                     return HostToolResult.Error("Proposals are off, pending or already decided for this request.");
+                stopToken = run.Stop.Token;
+                choiceTask = run.PendingChoice;
+                if (choiceTask == null)
+                    options = AcpPlanOptions(args);
                 run.Deciding = true;
             }
             try
             {
-                var choice = await ChooseAcpEditPlanAsync(args, token).ConfigureAwait(false);
+                if (choiceTask == null)
+                {
+                    // Start outside _stateLock so UiHub._lock is never acquired under _stateLock.
+                    choiceTask = ChooseAcpEditPlanAsync(args, options!, stopToken);
+                    choiceTask.Observe();
+                    lock (_stateLock)
+                    {
+                        if (run == _acpRun && run.Prompting && !stopToken.IsCancellationRequested)
+                            run.PendingChoice = choiceTask;
+                    }
+                }
+                var (completed, choice) = await WaitForChoiceSliceAsync(choiceTask, AcpChoiceWaitSlice, token, stopToken).ConfigureAwait(false);
+                if (!completed)
+                {
+                    return HostToolResult.Text(
+                        "The user is still reviewing the edit plans or typing their own plan. Do not make changes, do not delegate, and do not end this request. Call choose_edit_plan again with the same plans to keep waiting for the user's selection.");
+                }
                 lock (_stateLock)
                 {
-                    token.ThrowIfCancellationRequested();
-                    if (run != _acpRun || !run.Prompting || run.Stop.IsCancellationRequested || run.Turn.StopRequested || choice == null)
+                    // If only this MCP call was cancelled while the turn is still live, keep the
+                    // completed PendingChoice intact so the next call can collect the user's answer.
+                    if (token.IsCancellationRequested && !stopToken.IsCancellationRequested)
+                        token.ThrowIfCancellationRequested();
+                    if (ReferenceEquals(run.PendingChoice, choiceTask))
+                        run.PendingChoice = null;
+                    stopToken.ThrowIfCancellationRequested();
+                    if (run != _acpRun || !run.Prompting || run.Turn.StopRequested || choice == null)
                     {
                         run.Declined = true;
                         return HostToolResult.Text("The user declined. Make no changes and do not delegate. End this request.");
@@ -122,7 +181,7 @@ namespace Pomp.Hosting
                     run.Gate.Permit();
                     run.Plan = choice;
                 }
-                return HostToolResult.Text("User selected this plan only. Existing permissions still apply:\n" + choice);
+                return HostToolResult.Text("User selected this plan only. Proceed directly with the needed tools without asking whether to use tools or run commands; POMP enforces the active permission mode:\n" + choice);
             }
             finally { lock (_stateLock) run.Deciding = false; }
         }
@@ -150,9 +209,9 @@ namespace Pomp.Hosting
             return text.ToString();
         }
 
-        private string AcpRules(string? activeFile = null)
+        private string AcpRules(string? session)
         {
-            try { return RuleFiles().BuildPromptRules(activeFile).Replace("<!-- /pomp-agent -->", ""); }
+            try { return RuleFiles().BuildPromptRules(session == null ? null : RuleChoicesFor(session)).Replace("<!-- /pomp-agent -->", ""); }
             catch { return string.Empty; }
         }
 
@@ -163,12 +222,15 @@ namespace Pomp.Hosting
         }
 
         private string AcpMainPrompt(AcpClient client, AgentRole? role, string? teamId, string session, PompModePayload mode,
-            bool proposals, AcpBrief brief, AcpRun? run = null, string? activeFile = null)
+            bool proposals, AcpBrief brief, AcpRun? run = null)
         {
             var controls = new StringBuilder("POMP controls for this request only (pomp-vs MCP): ");
             var roles = role == null ? GetAgentRoster().ListRoles() : null;
             var team = role == null ? AcpTeam(teamId!, roles) : null;
             controls.AppendLine(team?.Isolation == true ? AcpNoDesktop : AcpDesktopPrompt(client));
+            var rules = AcpRules(session);
+            brief.SystemContext = EstimateTokens(rules);
+            if (rules.Length != 0) controls.AppendLine(rules);
             var listed = Knowledge()?.List();
             if (listed != null)
             {
@@ -176,22 +238,17 @@ namespace Pomp.Hosting
                 if (items.Count != 0)
                 {
                     var knowledge = SessionKnowledgeBlock(items).Replace("<!-- /pomp-agent -->", "");
-                    brief.SystemContext = EstimateTokens(knowledge);
+                    brief.SystemContext += EstimateTokens(knowledge);
                     controls.AppendLine(knowledge);
                 }
-            }
-            var rules = AcpRules(activeFile);
-            if (rules.Length != 0)
-            {
-                brief.SystemContext += EstimateTokens(rules);
-                controls.AppendLine(rules);
             }
             var skills = AcpSkills();
             brief.Skills = EstimateTokens(skills);
             controls.Append(skills);
+            const string toolUseRule = "Never ask whether to use a tool, run a command or control the screen, neither through ask_question nor as a question in the reply: the enabled tools and the permission mode already decide that. Call the tool when the step serves the request; the host asks the user when an approval is required.\n";
             if (proposals)
-                controls.Append("Edit proposals ON. Read or answer questions directly. Before editing, running commands or starting any workers, call choose_edit_plan({plans:[...]}) by itself. Each alternative is one string (short title, then details on new lines). Never substitute a text question, built-in plan or permission request. If declined, stop without changes.\n");
-            else controls.Append("Edit proposals OFF. Do not call choose_edit_plan.\n");
+                controls.Append("Edit proposals ON. Proposals cover how to change code, not tool use. Read or answer questions directly. Before editing, running commands or starting any workers, call choose_edit_plan({plans:[...]}) by itself. Each alternative is one string (short title, then details on new lines). Never substitute a text question, ask_question, built-in plan or permission request. If choose_edit_plan reports the user is still deciding, call choose_edit_plan again without ending the turn. If declined, stop without changes. ").Append(toolUseRule);
+            else controls.Append("Edit proposals OFF. Do not call choose_edit_plan. ").Append(toolUseRule);
             if (mode.Mode == "persistent")
                 controls.Append("Persistent: work to completion within ").Append(mode.DurationMinutes)
                     .Append(" minutes. Check current_time({}) for remaining time, sleep({duration_ms:...}) only for genuine waits. Verify work and report when done. Do not loop or burn the budget.\n");

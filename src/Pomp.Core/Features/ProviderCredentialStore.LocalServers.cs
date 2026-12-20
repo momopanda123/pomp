@@ -37,8 +37,12 @@ namespace Pomp.Features
         /// Adds a server, or replaces the one with <paramref name="id"/>. An empty key keeps that server's saved key, an empty format its
         /// format (a new server then speaks the first of <see cref="LocalServerApis"/>).
         /// </summary>
-        public string SaveLocalServer(string? id, string? name, string? address, string? key, string? api = null)
+        public string SaveLocalServer(string? id, string? name, string? address, string? key, string? api = null) =>
+            SaveLocalServer(id, name, address, key, api, out _);
+
+        public string SaveLocalServer(string? id, string? name, string? address, string? key, string? api, out bool isShared)
         {
+            isShared = false;
             name = name?.Trim();
             address = address?.Trim();
             if (string.IsNullOrEmpty(key)) key = null;
@@ -52,7 +56,7 @@ namespace Pomp.Features
             {
                 try
                 {
-                    var servers = ReadLocalServers();
+                    var servers = ReadLocalServers(forWrite: true);
                     JObject? entry = null;
                     if (!string.IsNullOrEmpty(id))
                     {
@@ -88,6 +92,7 @@ namespace Pomp.Features
                     if (LaunchValue(servers).Length > MaxLocalLaunchChars)
                         throw new ProviderSetupException(SetupText.Get("로컬 서버 목록이 너무 커서 더 저장할 수 없습니다.", "The local server list is too large to save more."));
                     WriteLocalServers(servers);
+                    isShared = entry["certificate"] != null;
                     return (string)entry["id"]!;
                 }
                 catch (ProviderSetupException) { throw; }
@@ -115,7 +120,7 @@ namespace Pomp.Features
             {
                 try
                 {
-                    var servers = ReadLocalServers();
+                    var servers = ReadLocalServers(forWrite: true);
                     var entry = servers.OfType<JObject>().FirstOrDefault(server => string.Equals((string?)server["address"], address, StringComparison.OrdinalIgnoreCase));
                     if (entry == null)
                     {
@@ -144,17 +149,22 @@ namespace Pomp.Features
             }
         }
 
-        public void RemoveLocalServer(string? id)
+        public void RemoveLocalServer(string? id) => RemoveLocalServer(id, out _);
+
+        public void RemoveLocalServer(string? id, out bool isShared)
         {
+            isShared = false;
             lock (_lock)
             {
                 try
                 {
-                    var servers = ReadLocalServers();
+                    var servers = ReadLocalServers(forWrite: true);
                     var entry = servers.OfType<JObject>().FirstOrDefault(server => (string?)server["id"] == id)
                         ?? throw new ProviderSetupException(SetupText.Get("그 로컬 서버를 찾을 수 없습니다.", "That local server was not found."));
+                    var shared = entry["certificate"] != null;
                     servers.Remove(entry);
                     WriteLocalServers(servers);
+                    isShared = shared;
                 }
                 catch (ProviderSetupException) { throw; }
                 catch (Exception)
@@ -228,7 +238,7 @@ namespace Pomp.Features
             }
         }
 
-        /// <summary>The value of <c>POMP_LOCAL_MODELS</c>: <c>[{ id, name, address, key? }]</c> as JSON, or null without servers.</summary>
+        /// <summary>The value of <c>POMP_LOCAL_MODELS</c>: <c>[{ id, name, address, key?, api?, shared? }]</c> as JSON, or null without servers.</summary>
         public string? LocalServersLaunchValue()
         {
             lock (_lock)
@@ -242,6 +252,23 @@ namespace Pomp.Features
             }
         }
 
+        /// <summary>
+        /// Non-shared local model servers for live sync into a running engine (<c>[]</c> when none remain).
+        /// Shared servers carry pinned CA certificates loaded via <c>NODE_EXTRA_CA_CERTS</c> at startup and stay managed by engine launch.
+        /// </summary>
+        public string? NonSharedLocalServersSyncValue()
+        {
+            lock (_lock)
+            {
+                // A read failure must not masquerade as the intentional removal of every server.
+                var nonShared = new JArray(ReadLocalServers(forWrite: true).OfType<JObject>().Where(server => server["certificate"] == null));
+                var value = LaunchValue(nonShared);
+                if (value.Length <= MaxLocalLaunchChars) return value;
+                _logger.Warn("The non-shared local model servers exceed the live sync payload limit.");
+                return null;
+            }
+        }
+
         private string LaunchValue(JArray servers)
         {
             var rows = new JArray();
@@ -249,6 +276,7 @@ namespace Pomp.Features
             {
                 var row = new JObject { ["id"] = server["id"]!.DeepClone(), ["name"] = server["name"]!.DeepClone(), ["address"] = server["address"]!.DeepClone() };
                 if (server["api"] != null) row["api"] = server["api"]!.DeepClone();
+                if (server["certificate"] != null) row["shared"] = true;
                 if (server["key"] is JValue encrypted && encrypted.Type == JTokenType.String)
                 {
                     try
@@ -326,17 +354,13 @@ namespace Pomp.Features
                 throw new ProviderSetupException(SetupText.Get("주소 형식이 올바르지 않습니다.", "The address is invalid."));
         }
 
-        private JArray ReadLocalServers()
+        private JArray ReadLocalServers(bool forWrite = false)
         {
             try
             {
-                if (!File.Exists(LocalFile)) return new JArray();
-                using var stream = new FileStream(LocalFile, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-                if (stream.Length > MaxLocalFileBytes) throw new InvalidDataException();
-                using var text = new StreamReader(stream, Encoding.UTF8, true);
-                using var reader = new JsonTextReader(text) { MaxDepth = 6, DateParseHandling = DateParseHandling.None };
-                var data = JObject.Load(reader);
-                if (reader.Read() || data["version"]?.Type != JTokenType.Integer || (int)data["version"]! != 1 || !(data["servers"] is JArray servers))
+                var data = StoreJson.Read(LocalFile, MaxLocalFileBytes, 6, FileShare.Read | FileShare.Delete);
+                if (data == null) return new JArray();
+                if (data["servers"] is not JArray servers)
                     throw new InvalidDataException();
                 var ids = new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
                 foreach (var token in servers)
@@ -351,16 +375,23 @@ namespace Pomp.Features
                     ValidateAddress((string)server["address"]!);
                     if (server["key"] != null) Convert.FromBase64String((string)server["key"]!);
                 }
+                data["servers"] = null;
                 return servers;
             }
-            catch (Exception)
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex) || ex is ProviderSetupException)
             {
-                _logger.Warn("The local model server file could not be read or was corrupt; treating it as empty.");
+                _logger.Warn("The local model server file could not be read.");
+                if (forWrite) throw new ProviderSetupException(SetupText.Get("로컬 서버 파일을 읽을 수 없습니다.", "The local model server file could not be read."));
                 return new JArray();
             }
         }
 
-        private void WriteLocalServers(JArray servers) =>
-            AtomicFile.WriteAllText(LocalFile, new JObject { ["version"] = 1, ["servers"] = servers }.ToString(Formatting.None));
+        private void WriteLocalServers(JArray servers)
+        {
+            var text = new JObject { ["servers"] = servers }.ToString(Formatting.None);
+            if (Encoding.UTF8.GetByteCount(text) > MaxLocalFileBytes)
+                throw new ProviderSetupException(SetupText.Get("로컬 서버 목록이 너무 커서 더 저장할 수 없습니다.", "The local server list is too large to save more."));
+            AtomicFile.WriteAllText(LocalFile, text);
+        }
     }
 }

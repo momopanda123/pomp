@@ -45,7 +45,8 @@ namespace Pomp.Hosting
             }
 
             RequireCurrent();
-            var workerRules = AcpRules();
+            // A delegated session uses pinned rules, not the main turn's automatic choices.
+            var workerRules = AcpRules(null);
             var workerControls = workerRules.Length == 0 ? AcpNoDesktop : AcpNoDesktop + "\n" + workerRules;
             if (workRoot != null)
                 workerControls += "\nUse native file tools only in your isolated working directory. Visual Studio tools refer to the original solution and are unavailable.";

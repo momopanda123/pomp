@@ -32,8 +32,9 @@ namespace Pomp.AgentClients
         private static readonly string[] ReadTools =
         {
             HostToolNames.GetEditorContext, HostToolNames.ReadBuffer, HostToolNames.QuerySolution,
-            HostToolNames.ReadErrorList, HostToolNames.ReadOutputWindow, HostToolNames.ListBreakpoints, HostToolNames.GetDebugState,
-            HostToolNames.ListBookmarks, "search_codebase", "build_codebase_context",
+            HostToolNames.GetMsBuildProperties, HostToolNames.ReadErrorList, HostToolNames.ReadOutputWindow,
+            HostToolNames.ListBreakpoints, HostToolNames.GetDebugState, HostToolNames.ListBookmarks,
+            "search_codebase", "build_codebase_context",
         };
 
         internal static bool ReadOnly(string name) => Array.IndexOf(ReadTools, name) >= 0;
@@ -103,10 +104,12 @@ namespace Pomp.AgentClients
 
         // ACP may ask before a tool_call update, or after agy's own rules overrode a hook
         // decision. Recheck on both sides of the UI prompt. Never turn a denial into Ask.
-        internal bool AllowsPermission(JObject call)
+        internal bool AllowsPermission(JObject call, string? trackedName = null)
         {
             if (!IsolatedWorker && !IsolatedCoordinator) return !AcpToolPolicy.TargetsKnowledge(_policyRoot, call, _roots);
-            var tool = AcpToolPolicy.PermissionCall(call);
+            var tool = AcpToolPolicy.PermissionCall(call, trackedName)
+                ?? (!IsolatedWorker && AcpToolPolicy.IsChooseEditPlanPermission(call, trackedName)
+                    ? new JObject { ["name"] = "mcp_pomp-vs_choose_edit_plan" } : null);
             if (tool == null || Decide(tool) is not (Ask or Automatic or Normal)) return false;
             if (!IsolatedWorker || call.GetArray("locations") == null && call.GetArray("content") == null) return true;
 
@@ -130,24 +133,33 @@ namespace Pomp.AgentClients
             return true;
         }
 
+        internal bool AutoApproves(JObject call) => Decide(call) == Automatic;
+
         // Ask before agy applies its own defaults. auto_approve only replaces a default prompt;
         // an explicit CLI ask/deny or a provider safety check is still authoritative.
         internal string Decide(JObject call)
         {
-            var name = call.GetString("name");
-            if (string.IsNullOrEmpty(name) || _mode(name!) is not { } mode) return Unavailable;
-            var host = AcpToolPolicy.HostTool(name!, call);
-            if (IsolatedWorker && !WorkerToolAllowed(name!, call))
+            var rawName = call.GetString("name");
+            if (string.IsNullOrEmpty(rawName)) return Unavailable;
+            var name = AcpToolPolicy.NormalizeToolName(rawName!);
+            if (string.IsNullOrEmpty(name) || _mode(name) is not { } mode) return Unavailable;
+            var host = AcpToolPolicy.HostTool(name, call);
+            if (IsolatedWorker && !WorkerToolAllowed(name, call))
                 return Deny("Use the isolated work tree's native file tools only for workspace access. Visual Studio tools target the original workspace.");
-            if (IsolatedCoordinator && (host != null ? !AllowsHost(host) : !AcpToolPolicy.IsAgyReadTool(name!, call.GetString("action"))))
+            if (IsolatedCoordinator && (host != null ? !AllowsHost(host) : !AcpToolPolicy.IsAgyReadTool(name, call.GetString("action"))))
                 return Deny("An isolated team's coordinator is read-only. Only run_team can start work in the isolated copy.");
-            if (_blockSubagents?.Invoke() == true && AcpToolPolicy.IsSubagentTool(name!))
+            if (_blockSubagents?.Invoke() == true && AcpToolPolicy.IsSubagentTool(name))
                 return SubagentsBlocked;
 
-            if (CheckPolicy(name!, host, call) is string blocked) return Deny(blocked);
+            if (CheckPolicy(name, host, call) is string blocked) return Deny(blocked);
 
             var bypass = call["bypass"] is not (null or JValue { Value: null or false });
-            if (host == null && AcpToolPolicy.IsAgyReadTool(name!, call.GetString("action"))) return bypass ? Ask : Normal;
+            if (host == null && AcpToolPolicy.IsAgyReadTool(name, call.GetString("action")))
+            {
+                if (bypass) return Ask;
+                return mode == OmpApprovalMode.Yolo && !string.Equals(name, "ask_question", StringComparison.OrdinalIgnoreCase)
+                    ? Automatic : Normal;
+            }
 
             // POMP dispatches these through its own gates. Do not ask twice, and never use an edit
             // proposal to grant desktop access. Delegation, unlike a VS tool, starts work directly.
@@ -158,20 +170,20 @@ namespace Pomp.AgentClients
             if (host is "delegate_task" or "run_team") return mode == OmpApprovalMode.Yolo ? Automatic : Ask;
             if (host != null && (HostToolNames.All.Contains(host) || host is "task_status" or "task_cancel")) return Automatic;
 
-            if (AcpToolPolicy.FileMutationKind(name!) != null)
+            if (AcpToolPolicy.FileMutationKind(name) != null)
             {
                 var move = string.Equals(name, "move_file", StringComparison.OrdinalIgnoreCase);
                 var path = call.GetString("path");
                 var destination = call.GetString("destination");
                 if (TargetsGateDirectory(path) || TargetsGateDirectory(destination)) return GateDirectoryBlocked;
                 // Multiple aliases for one endpoint arrive as an array, not a verified path.
-                if (call["path"] is JArray || move && (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(destination))) return Unavailable;
+                if (call["path"] is JArray || call["destination"] is JArray || move && (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(destination))) return Unavailable;
                 if (bypass || mode == OmpApprovalMode.AlwaysAsk) return Ask;
                 var artifactDir = call.GetString("artifactDir");
-                return CanAutoWrite(mode, name!, path, artifactDir) &&
-                    (destination == null || CanAutoWrite(mode, name!, destination, artifactDir)) ? Automatic : Ask;
+                return CanAutoWrite(mode, name, path, artifactDir) &&
+                    (destination == null || CanAutoWrite(mode, name, destination, artifactDir)) ? Automatic : Ask;
             }
-            if (IsBrowserTool(name!) || bypass) return Ask;
+            if (IsBrowserTool(name) || bypass) return Ask;
             return mode == OmpApprovalMode.Yolo ? Automatic : Ask;
         }
 
@@ -223,20 +235,19 @@ namespace Pomp.AgentClients
             var script = $$"""
                 $ErrorActionPreference='Stop'
                 $result='{{Unavailable}}'
+                $client=$null
                 try {
-                  $key=[Convert]::FromBase64String('{{Convert.ToBase64String(Key)}}')
-                  $port={{port.ToString(CultureInfo.InvariantCulture)}}
-                  $client=[Net.Sockets.TcpClient]::new()
-                  {{AcpMcpServer.Connect}}
                   $inputData=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.Encoding]::UTF8).ReadToEnd()
                   $raw=($inputData | ConvertFrom-Json)
                   $tool=$raw.toolCall
                   $a=$tool.args
+                  $tname=[string]$tool.name
+                  if($tname.StartsWith('default_api:',[StringComparison]::Ordinal)){$tname=$tname.Substring(12)}
                   $dest=$null
-                  if($tool.name -eq 'move_file'){
+                  if($tname -eq 'move_file'){
                     $p=$a.Path,$a.file_path,$a.filePath,$a.Source,$a.SourcePath,$a.source_path,$a.SourceFile,$a.source_file,$a.oldPath,$a.old_path,$a.From | Where-Object { $null -ne $_ }
                     $dest=$a.TargetFile,$a.target_file,$a.TargetPath,$a.target_path,$a.Destination,$a.DestinationFile,$a.destination_file,$a.DestinationPath,$a.destination_path,$a.newPath,$a.new_path,$a.To | Where-Object { $null -ne $_ }
-                  }elseif($tool.name -in 'read_file','list_dir','find_by_name','grep_search','view_file','view_file_outline','view_code_item'){
+                  }elseif($tname -in 'read_file','list_dir','find_by_name','grep_search','view_file','view_file_outline','view_code_item'){
                     $p=$a.Path,$a.file_path,$a.filePath,$a.TargetFile,$a.target_file,$a.TargetPath,$a.target_path,$a.AbsolutePath,$a.DirectoryPath,$a.SearchPath,$a.File | Where-Object { $null -ne $_ }
                   }else{
                     $p=$a.Path,$a.file_path,$a.filePath,$a.TargetFile,$a.target_file,$a.TargetPath,$a.target_path | Where-Object { $null -ne $_ }
@@ -244,9 +255,13 @@ namespace Pomp.AgentClients
                   $cmd=if($null -ne $a.CommandLine){$a.CommandLine}else{$a.command}
                   if($cmd -is [string] -and $cmd.Length -gt 4096){$cmd=$cmd.Substring(0,4096)}
                   $cwd=if($null -ne $a.Cwd){$a.Cwd}else{$a.workdir}
-                  $srv=if($null -ne $a.ServerName){$a.ServerName}else{$a.server}
-                  $tl=if($null -ne $a.ToolName){$a.ToolName}else{$a.tool}
-                  $line=@{name=$tool.name;path=$p;destination=$dest;command=$cmd;cwd=$cwd;server=$srv;tool=$tl;bypass=$a.BypassSandbox;action=$a.Action;artifactDir=$raw.artifactDirectoryPath} | ConvertTo-Json -Compress
+                  $srv=if($null -ne $a.ServerName){$a.ServerName}elseif($null -ne $a.server){$a.server}else{$a.server_name}
+                  $tl=if($null -ne $a.ToolName){$a.ToolName}elseif($null -ne $a.tool){$a.tool}else{$a.tool_name}
+                  $line=@{name=$tname;path=$p;destination=$dest;command=$cmd;cwd=$cwd;server=$srv;tool=$tl;bypass=$a.BypassSandbox;action=$a.Action;artifactDir=$raw.artifactDirectoryPath} | ConvertTo-Json -Compress
+                  $key=[Convert]::FromBase64String('{{Convert.ToBase64String(Key)}}')
+                  $port={{port.ToString(CultureInfo.InvariantCulture)}}
+                  $client=[Net.Sockets.TcpClient]::new()
+                  {{AcpMcpServer.Connect}}
                   $data=[Text.Encoding]::UTF8.GetBytes($line+"`n")
                   $stream.Write($data,0,$data.Length)
                   $reply=[IO.StreamReader]::new($stream).ReadLine()

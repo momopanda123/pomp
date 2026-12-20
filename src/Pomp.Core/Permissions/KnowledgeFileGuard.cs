@@ -33,8 +33,8 @@ namespace Pomp.Permissions
             "Do not change knowledge files directly. Use manage_knowledge for requested changes or propose_knowledge for suggestions.");
 
         private const RegexOptions Options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
-        private static readonly Regex Store = new Regex(@"\Aknowledge(?:\.v\d+)?\.(?:json|complete)(?:\.lock)?\z", Options);
-        private static readonly Regex Local = new Regex(@"\Aknowledge[^/\\]*\.(?:json|complete)(?:\.lock)?\z", Options);
+        private static readonly Regex Store = new Regex(@"\Aknowledge(?:\.v\d+|\.backup)?\.(?:json|complete|lock)(?:\.lock)?\z", Options);
+        private static readonly Regex Local = new Regex(@"\Aknowledge[^/\\]*\.(?:json|complete|lock)(?:\.lock)?\z", Options);
         private static readonly Regex Legacy = new Regex(@"\A[0-9a-f]{64}\.json(?:\.lock)?\z", Options);
         private static readonly Regex LegacyFolder = new Regex(@"\Aknowledge(?:-v2|-sessions|-order)?\z", Options);
         private static readonly Regex DriveAlias = new Regex(@"\A/(?:mnt/)?([a-z])(?:/|\z)", Options);
@@ -88,18 +88,31 @@ namespace Pomp.Permissions
 
         private static bool Matches(string file, string workspace, ToolFileRoots roots)
         {
+            var projectFolder = ProjectData.ProjectFolder(workspace);
+            var homeFolder = ProjectData.ProjectFolder(ToolResourceFiles.Home(roots.UserHome));
+            if (InsideOrSame(file, Path.Combine(projectFolder, KnowledgeStorageLayout.FolderName))
+                || InsideOrSame(file, Path.Combine(ProjectData.LocalFolder(workspace), "knowledge-backups"))
+                || roots.Worktree != null && InsideOrSame(file, Path.Combine(ProjectData.LocalFolder(roots.Worktree), "knowledge-backups"))
+                || roots.Worktree != null && InsideOrSame(file, Path.Combine(ProjectData.ProjectFolder(roots.Worktree), KnowledgeStorageLayout.FolderName))
+                || InsideOrSame(file, Path.Combine(homeFolder, KnowledgeStorageLayout.FolderName))
+                || InsideOrSame(file, Path.Combine(homeFolder, "knowledge-backups")))
+                return true;
+
             var name = Path.GetFileName(file);
             var folder = Path.GetDirectoryName(file);
             if (folder == null) return false;
             if (Local.IsMatch(name) && (Same(folder, ProjectData.LocalFolder(workspace))
                 || roots.Worktree != null && Same(folder, ProjectData.LocalFolder(roots.Worktree)))) return true;
-            if (Store.IsMatch(name) && (Same(folder, ProjectData.ProjectFolder(workspace))
+            if (Store.IsMatch(name) && (Same(folder, projectFolder)
                 || roots.Worktree != null && Same(folder, ProjectData.ProjectFolder(roots.Worktree))
-                || Same(folder, ProjectData.ProjectFolder(ToolResourceFiles.Home(roots.UserHome))))) return true;
+                || Same(folder, homeFolder))) return true;
             if (!Legacy.IsMatch(name) || !LegacyFolder.IsMatch(Path.GetFileName(folder))) return false;
             var data = roots.DataDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Pomp");
             return Same(Path.GetDirectoryName(folder), Path.GetFullPath(data).TrimEnd('/', '\\'));
         }
+
+        private static bool InsideOrSame(string path, string folder) =>
+            Same(path, folder) || path.StartsWith(folder + Path.DirectorySeparatorChar, Windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
         private static bool Same(string? a, string b) => string.Equals(a, b, Windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 

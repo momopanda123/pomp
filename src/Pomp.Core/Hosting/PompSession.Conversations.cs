@@ -310,9 +310,11 @@ namespace Pomp.Hosting
             {
                 ConversationPartnerPayload? fallback;
                 lock (_stateLock) fallback = _managedWorkspace && _partner.Kind != "main" ? _partner : null;
-                value = string.IsNullOrEmpty(sessionId) ? new ConversationPartnerPayload() : _tabs.Observe(root, sessionId!, assign, ConversationSlot, fallback);
+                value = string.IsNullOrEmpty(sessionId) ? new ConversationPartnerPayload()
+                    : _hiddenBackground ? _tabs.ObserveBackground(root, sessionId!, assign ?? fallback)
+                    : _tabs.Observe(root, sessionId!, assign, ConversationSlot, fallback);
             }
-            catch (Exception ex) when (ex is ArgumentException || ex is IOException || ex is UnauthorizedAccessException) { _logger.Warn("Chat tabs could not be saved: " + ex.Message); value = assign ?? new ConversationPartnerPayload(); }
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex)) { _logger.Warn("Chat tabs could not be saved: " + ex.Message); value = assign ?? new ConversationPartnerPayload(); }
             lock (_stateLock) { _partnerSession = sessionId; _partner = value; _teamInstances.Clear(); _unavailableTeams.Clear(); _peerDispatch = null; _partnerMessage = null; }
             PauseChatQueue(PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed."), onlyIfItems: !hadSession);
             PublishTabs();

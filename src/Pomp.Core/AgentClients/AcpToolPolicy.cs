@@ -84,27 +84,41 @@ namespace Pomp.AgentClients
         internal bool IsReadOnly => string.Equals(RoleTools, "readOnly", StringComparison.OrdinalIgnoreCase);
         internal bool IsCustom => string.Equals(RoleTools, "custom", StringComparison.OrdinalIgnoreCase);
 
-        internal static bool IsAgyReadTool(string name, string? action) =>
-            AgyReadTools.Contains(name) ||
-            ((string.Equals(name, "manage_task", StringComparison.OrdinalIgnoreCase) ||
-              string.Equals(name, "manage_subagents", StringComparison.OrdinalIgnoreCase)) &&
-             action is "status" or "list");
+        internal static string NormalizeToolName(string name) =>
+            name.StartsWith("default_api:", StringComparison.Ordinal) ? name.Substring("default_api:".Length) : name;
 
-        internal static bool IsSubagentTool(string name) => AgySubagentTools.Contains(name);
-
-        internal static bool IsFileRead(string name) => AgyFileReadTools.Contains(name) &&
-            !string.Equals(name, "list_resources", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(name, "read_resource", StringComparison.OrdinalIgnoreCase);
-
-        internal static string? HostTool(string name, JObject call) => name switch
+        internal static bool IsAgyReadTool(string name, string? action)
         {
-            "call_mcp_tool" when call.GetString("server") == AcpMcpServer.Name => call.GetString("tool"),
-            _ when name.StartsWith("mcp_pomp-vs_", StringComparison.Ordinal) || name.StartsWith("mcp_pomp_vs_", StringComparison.Ordinal)
-                => name.Substring("mcp_pomp-vs_".Length),
-            _ when name.StartsWith("mcp__pomp-vs__", StringComparison.Ordinal) || name.StartsWith("mcp__pomp_vs__", StringComparison.Ordinal)
-                => name.Substring("mcp__pomp-vs__".Length),
-            _ => null,
-        };
+            name = NormalizeToolName(name);
+            return AgyReadTools.Contains(name) ||
+                ((string.Equals(name, "manage_task", StringComparison.OrdinalIgnoreCase) ||
+                  string.Equals(name, "manage_subagents", StringComparison.OrdinalIgnoreCase)) &&
+                 action is "status" or "list");
+        }
+
+        internal static bool IsSubagentTool(string name) => AgySubagentTools.Contains(NormalizeToolName(name));
+
+        internal static bool IsFileRead(string name)
+        {
+            name = NormalizeToolName(name);
+            return AgyFileReadTools.Contains(name) &&
+                !string.Equals(name, "list_resources", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(name, "read_resource", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static string? HostTool(string name, JObject call)
+        {
+            name = NormalizeToolName(name);
+            return name switch
+            {
+                "call_mcp_tool" when call.GetString("server") == AcpMcpServer.Name => call.GetString("tool"),
+                _ when name.StartsWith("mcp_pomp-vs_", StringComparison.Ordinal) || name.StartsWith("mcp_pomp_vs_", StringComparison.Ordinal)
+                    => name.Substring("mcp_pomp-vs_".Length),
+                _ when name.StartsWith("mcp__pomp-vs__", StringComparison.Ordinal) || name.StartsWith("mcp__pomp_vs__", StringComparison.Ordinal)
+                    => name.Substring("mcp__pomp-vs__".Length),
+                _ => null,
+            };
+        }
 
         internal static string NormalizeServerSegment(string server)
         {
@@ -114,6 +128,7 @@ namespace Pomp.AgentClients
 
         internal static string? ExtractExternalMcpServer(string name, JObject call)
         {
+            name = NormalizeToolName(name);
             if (string.Equals(name, "call_mcp_tool", StringComparison.Ordinal))
             {
                 var server = call.GetString("server");
@@ -141,6 +156,7 @@ namespace Pomp.AgentClients
         // Role filters, project rules and the approval gate must classify the same file tools.
         internal static string? FileMutationKind(string name)
         {
+            name = NormalizeToolName(name);
             if (string.Equals(name, "write_file", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(name, "write_to_file", StringComparison.OrdinalIgnoreCase)) return "write";
             if (string.Equals(name, "edit_file", StringComparison.OrdinalIgnoreCase) ||
@@ -178,25 +194,67 @@ namespace Pomp.AgentClients
             return move && key.StartsWith("target", StringComparison.OrdinalIgnoreCase) ? "destination" : "path";
         }
 
+        // Only infer an unnamed call_mcp_tool wrapper when no file locations/diffs are attached and
+        // every argument key strictly belongs to the call_mcp_tool schema without duplicate aliases.
+        private static bool IsStrictMcpWrapperCall(JObject call, JObject? args)
+        {
+            if (args == null) return false;
+            if (call.GetArray("locations") is { Count: > 0 } || call.GetArray("content") is { Count: > 0 }) return false;
+            var servers = 0;
+            var tools = 0;
+            var payloads = 0;
+            foreach (var prop in args.Properties())
+            {
+                if (string.Equals(prop.Name, "ServerName", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(prop.Name, "server", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(prop.Name, "server_name", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (++servers > 1 || prop.Value is not JValue { Value: string s } || string.IsNullOrEmpty(s)) return false;
+                }
+                else if (string.Equals(prop.Name, "ToolName", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(prop.Name, "tool", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(prop.Name, "tool_name", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (++tools > 1 || prop.Value is not JValue { Value: string t } || string.IsNullOrEmpty(t)) return false;
+                }
+                else if (string.Equals(prop.Name, "Arguments", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(prop.Name, "arguments", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(prop.Name, "args", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (++payloads > 1 || prop.Value is not (JObject or JValue { Value: null })) return false;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            return servers == 1 && tools == 1;
+        }
+
         // Convert ACP's structured permission request to the same fields as the PreToolUse
         // hook. A display title is not a tool identity, and replacement text is not a path.
-        internal static JObject? PermissionCall(JObject call)
+        internal static JObject? PermissionCall(JObject call, string? trackedName = null)
         {
             var kind = call.GetString("kind");
-            var name = call.GetString("name") ?? kind switch
-            {
-                "edit" => "edit_file", "delete" => "delete_file", "move" => "move_file", "read" => "read_file",
-                _ => null,
-            };
-            if (name == null) return null;
-            var move = string.Equals(name, "move_file", StringComparison.OrdinalIgnoreCase);
-            if ((kind is "edit" or "delete" or "move" && FileMutationKind(name) == null) || (kind == "move" && !move))
-                return null;
-            var read = IsFileRead(name);
-            if (kind == "execute" && (read || FileMutationKind(name) != null)) return null;
-            var result = new JObject { ["name"] = name };
             if (call.GetObject("rawInput") != null && call.GetObject("args") != null) return null;
             var args = call.GetObject("rawInput") ?? call.GetObject("args");
+            string? Arg(string field) => args?.GetValue(field, StringComparison.OrdinalIgnoreCase) is JValue { Value: string value } ? value : null;
+            var server = Arg("ServerName") ?? Arg("server") ?? Arg("server_name");
+            var mcpTool = Arg("ToolName") ?? Arg("tool") ?? Arg("tool_name");
+            var explicitName = call.GetString("name") ?? trackedName;
+            var name = explicitName != null ? NormalizeToolName(explicitName) : kind switch
+            {
+                "edit" => "edit_file", "delete" => "delete_file", "move" => "move_file", "read" => "read_file",
+                null or "other" when IsStrictMcpWrapperCall(call, args) => "call_mcp_tool",
+                _ => null,
+            };
+            if (string.IsNullOrEmpty(name)) return null;
+            var move = string.Equals(name, "move_file", StringComparison.OrdinalIgnoreCase);
+            if ((kind is "edit" or "delete" or "move" && FileMutationKind(name!) == null) || (kind == "move" && !move))
+                return null;
+            var read = IsFileRead(name!);
+            if (kind == "execute" && (read || FileMutationKind(name!) != null)) return null;
+            var result = new JObject { ["name"] = name };
             if (args != null)
             {
                 foreach (var field in args.Properties())
@@ -206,24 +264,58 @@ namespace Pomp.AgentClients
                     if (result[target] != null || field.Value.Type != JTokenType.String) return null;
                     result[target] = (string?)field.Value;
                 }
-                string? Value(string field) => args.GetValue(field, StringComparison.OrdinalIgnoreCase) is JValue { Value: string value } ? value : null;
-                result["command"] = Value("CommandLine") ?? Value("command");
-                result["cwd"] = Value("cwd") ?? Value("workdir");
-                result["action"] = Value("action");
-                result["server"] = Value("ServerName") ?? Value("server");
-                result["tool"] = Value("ToolName") ?? Value("tool");
+                result["command"] = Arg("CommandLine") ?? Arg("command");
+                result["cwd"] = Arg("cwd") ?? Arg("workdir");
+                result["action"] = Arg("action");
+                result["server"] = server;
+                result["tool"] = mcpTool;
             }
-            if (!move && (FileMutationKind(name) != null || read) && result["path"] == null)
+            if (!move && (FileMutationKind(name!) != null || read) && result["path"] == null)
                 result["path"] = (call.GetArray("locations")?.First as JObject).GetString("path")
                     ?? call.GetArray("content")?.OfType<JObject>().FirstOrDefault(b => b.GetString("type") == "diff").GetString("path");
             return result;
+        }
+
+        internal static (JObject Tool, string Host)? PermissionHostTool(JObject? call, string? trackedName = null)
+        {
+            if (call == null) return null;
+            var tool = PermissionCall(call, trackedName);
+            if (tool == null) return null;
+            var host = HostTool(tool.GetString("name") ?? "", tool);
+            return string.IsNullOrEmpty(host) ? null : (tool, host!);
+        }
+
+        // ACP ToolCallUpdate may omit `name` on MCP permission requests. Only match choose_edit_plan
+        // when kind, locations, content, plans payload and server-qualified identity all strictly match.
+        internal static bool IsChooseEditPlanPermission(JObject? call, string? trackedName = null)
+        {
+            if (call == null) return false;
+            if (PermissionHostTool(call, trackedName) is { Host: "choose_edit_plan" }) return true;
+            if (call.GetString("name") != null) return false;
+            if (call.GetString("kind") is not (null or "other")) return false;
+            if (call.GetArray("locations") is { Count: > 0 } || call.GetArray("content") is { Count: > 0 }) return false;
+            if (call.GetObject("rawInput") != null && call.GetObject("args") != null) return false;
+            var args = call.GetObject("rawInput") ?? call.GetObject("args");
+            if (args is not { Count: 1 } || args["plans"] is not JArray { Count: >= 1 and <= 4 } plans) return false;
+            foreach (var item in plans)
+            {
+                if (item.Type != JTokenType.String || (string?)item is not string plan || string.IsNullOrWhiteSpace(plan) || plan.Length > 1200)
+                    return false;
+            }
+            var rawLabel = trackedName ?? call.GetString("title");
+            if (string.IsNullOrEmpty(rawLabel)) return false;
+            var label = NormalizeToolName(rawLabel!);
+            return label is "mcp_pomp-vs_choose_edit_plan" or "mcp_pomp_vs_choose_edit_plan"
+                or "mcp__pomp-vs__choose_edit_plan" or "mcp__pomp_vs__choose_edit_plan"
+                or "pomp-vs: choose_edit_plan" or "pomp-vs/choose_edit_plan" or "pomp-vs.choose_edit_plan";
         }
 
         // ACP session/request_permission may arrive before a tool_call update. Inspect its
         // structured endpoints, never the rendered title, edit text or command.
         internal static bool TargetsKnowledge(string root, JObject call, ToolFileRoots roots)
         {
-            var name = call.GetString("name");
+            var rawName = call.GetString("name");
+            var name = rawName != null ? NormalizeToolName(rawName) : null;
             if (name == null ? call.GetString("kind") is not ("edit" or "delete" or "move") : FileMutationKind(name) == null)
                 return false;
             bool Reserved(string? path) => path != null && KnowledgeFileGuard.Protected(root, path, roots);
@@ -244,6 +336,7 @@ namespace Pomp.AgentClients
 
         internal static string CanonicalToolName(string name, string? host, JObject call)
         {
+            name = NormalizeToolName(name);
             if (host != null) return host;
             if (AgyFileReadTools.Contains(name)) return "read";
             if (FileMutationKind(name) is string kind) return kind;

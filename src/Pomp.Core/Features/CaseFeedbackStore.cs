@@ -804,7 +804,7 @@ namespace Pomp.Features
 
         private void Save(JArray state)
         {
-            var encoded = new JObject { ["version"] = 1, ["proposals"] = state }.ToString(Formatting.None);
+            var encoded = new JObject { ["proposals"] = state }.ToString(Formatting.None);
             if (Encoding.UTF8.GetByteCount(encoded) > MaxBytes)
                 throw new InvalidOperationException(PompLanguage.Pick("제안 보관함이 가득 찼어요.", "The proposal store is full."));
             ProjectData.CheckDirectPath(file);
@@ -820,54 +820,19 @@ namespace Pomp.Features
         private JArray ReadLocked()
         {
             ProjectData.CheckDirectPath(file);
-            if (!File.Exists(file))
-            {
-                return new JArray();
-            }
-            // Byte budget on the decoded text, not just the raw length: overlong UTF-8 sequences or a hostile
-            // encoding could otherwise inflate memory past the budget while stream.Length looks acceptable.
-            string text;
-            try
-            {
-                using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                {
-                    if (stream.Length > MaxBytes)
-                        throw new InvalidOperationException(PompLanguage.Pick("제안 보관함 파일이 너무 커요.", "Case feedback file is too large."));
-                    using (var reader = new StreamReader(stream, Encoding.UTF8, true))
-                    {
-                        var sb = new StringBuilder();
-                        var buffer = new char[16 * 1024];
-                        int read;
-                        while ((read = reader.Read(buffer, 0, buffer.Length)) > 0)
-                        {
-                            sb.Append(buffer, 0, read);
-                            if (sb.Length > MaxBytes)
-                                throw new InvalidOperationException(PompLanguage.Pick("제안 보관함 파일이 너무 커요.", "Case feedback file is too large."));
-                        }
-                        text = sb.ToString();
-                    }
-                }
-            }
-            catch (InvalidOperationException) { throw; }
-            catch (Exception ex)
-            {
-                throw new InvalidOperationException(PompLanguage.Pick("제안 보관함을 읽을 수 없어요: " + UserMessage(ex), "Case feedback store is unreadable: " + UserMessage(ex)), ex);
-            }
-            JObject raw;
-            try
-            {
-                using (var reader = new JsonTextReader(new StringReader(text)) { MaxDepth = 12, DateParseHandling = DateParseHandling.None })
-                {
-                    raw = JObject.Load(reader, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
-                    if (reader.Read()) throw new InvalidDataException("Trailing content.");
-                }
-            }
-            catch (Exception ex)
+            JObject? raw;
+            try { raw = StoreJson.Read(file, MaxBytes, 12); }
+            catch (JsonException ex)
             {
                 throw new InvalidOperationException(PompLanguage.Pick("제안 보관함 JSON 형식이 올바르지 않아요.", "Case feedback JSON is invalid."), ex);
             }
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException)
+            {
+                throw new InvalidOperationException(PompLanguage.Pick("제안 보관함을 읽을 수 없어요: " + UserMessage(ex), "Case feedback store is unreadable: " + UserMessage(ex)), ex);
+            }
+            if (raw == null) return new JArray();
             RejectUnknownFields(raw, new HashSet<string>(StringComparer.Ordinal) { "version", "proposals" }, "store");
-            if (raw["version"]?.Type != JTokenType.Integer || (int?)raw["version"] != 1 || raw["proposals"] is not JArray rows || rows.Count > MaxProposals)
+            if (raw["proposals"] is not JArray rows || rows.Count > MaxProposals)
                 throw new InvalidOperationException(PompLanguage.Pick("제안 보관함 형식이 올바르지 않아요.", "Case feedback store has an invalid format."));
             var seen = new HashSet<string>(StringComparer.Ordinal);
             try

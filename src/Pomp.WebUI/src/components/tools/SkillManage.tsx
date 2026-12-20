@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { toolsTranslate, type ToolsTranslate } from '../../i18n/toolsStrings';
 import { SKILL_BYTES, composeSkill, csTrim } from '../../resourceBytes';
-import type { ResourceDocument, ResourceScope, SkillImportPreview, SkillInfo } from '../../toolsProtocol';
+import type { ResourceDocument, ResourceForm, ResourceScope, SkillImportPreview, SkillInfo } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';
 import { Field, FormActions } from '../ui';
 import { skillOn, writableSkill } from './extensionRows';
 import { bytesOver, ChoiceField, ConfirmDelete, InPageDialog, ScopeChoice } from './InPageDialog';
 
-interface CreateDraft { name: string; description: string; scope: ResourceScope; body: string }
-interface Editor { skill: SkillInfo; document: ResourceDocument; description: string; body: string; content: string }
+interface CreateDraft extends ResourceForm { name: string; scope: ResourceScope }
+interface Editor extends ResourceForm { skill: SkillInfo; document: ResourceDocument; content: string }
 const blankCreate = (): CreateDraft => ({ name: '', description: '', scope: 'project', body: '' });
 
 export interface SkillManager {
@@ -51,7 +51,7 @@ export function useSkillManager({ controller, locale, disabled, busy, onUseSkill
   }, [controller.skills, replied]);
   const pending = controller.pending('skills'); const locked = disabled || busy || pending;
   // The exact file the host will write for the open dialog: its limit counts UTF-8 bytes, not characters.
-  const editForm = !!editor?.document.form && 'body' in editor.document.form;
+  const editForm = editor?.document.form;
   const createText = creating ? composeSkill(draft.name, draft.description.trim(), draft.body) : '';
   const editText = !editor ? '' : editForm ? composeSkill(editor.skill.name, editor.description.trim(), editor.body) : editor.content;
   function patchDraft(patch: Partial<CreateDraft>) { setDraft(previous => ({ ...previous, ...patch })); }
@@ -94,13 +94,12 @@ export function useSkillManager({ controller, locale, disabled, busy, onUseSkill
   async function edit(skill: SkillInfo) {
     const document = await read(skill);
     if (!document) return;
-    const form = document.form && 'body' in document.form ? document.form : undefined;
+    const { form } = document;
     setEditor({ skill, document, description: form?.description ?? '', body: form?.body ?? '', content: document.content });
   }
   async function saveEdit() {
     if (!editor || locked || !writableSkill(editor.skill)) return;
-    const form = editor.document.form && 'body' in editor.document.form ? editor.document.form : undefined;
-    if (form) {
+    if (editForm) {
       const summary = editor.description.trim();
       // eslint-disable-next-line no-control-regex
       if (summary.length < 1 || summary.length > 500 || /[\x00-\x1f\x7f-\x9f]/.test(summary)) { setEditorError(t('skills.invalidDescription')); return; }
@@ -110,7 +109,7 @@ export function useSkillManager({ controller, locale, disabled, busy, onUseSkill
     if (over) { setEditorError(over); return; }
     setEditorError('');
     const reply = await controller.command('skills', { action: 'update', scope: editor.skill.source as ResourceScope, name: editor.skill.name, expectedHash: editor.document.hash,
-      ...(form ? { description: editor.description.trim(), body: editor.body } : { content: editor.content }) });
+      ...(editForm ? { description: editor.description.trim(), body: editor.body } : { content: editor.content }) });
     if (reply.ok) setEditor(undefined); else setEditorError(reply.error ?? t('tools.failed'));
   }
   async function remove() {
@@ -155,7 +154,7 @@ export function useSkillManager({ controller, locale, disabled, busy, onUseSkill
     </InPageDialog>}
     {editor && <InPageDialog title={`${t('skills.editorEdit')} · ${editor.skill.name} · ${t(`skills.source.${editor.skill.source as ResourceScope}`)}`} testId="skills-editor" fallback="skill" onClose={() => setEditor(undefined)} pending={pending}>
       <form className="ui-form tools-form" noValidate onSubmit={event => { event.preventDefault(); void saveEdit(); }}><fieldset disabled={locked}>
-        {editor.document.form && 'body' in editor.document.form ? <>
+        {editForm ? <>
           <Field label={t('skills.description')}>{id => <input id={id} value={editor.description} maxLength={500} data-testid="skills-edit-description" onChange={event => patchEditor({ description: event.target.value })} />}</Field>
           <Field label={t('skills.body')}>{id => <textarea id={id} value={editor.body} rows={14} spellCheck={false} data-testid="skills-edit-body" className="tools-mono" onChange={event => patchEditor({ body: event.target.value })} />}</Field>
         </> : <Field label="SKILL.md">{id => <textarea id={id} className="tools-mono" value={editor.content} rows={14} spellCheck={false} data-testid="skills-edit-content" onChange={event => patchEditor({ content: event.target.value })} />}</Field>}

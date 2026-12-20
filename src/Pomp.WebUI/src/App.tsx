@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import { roleTitle } from './bundledDescriptions';
 import { engineAbortText } from './engineAbortText';
 import { emptyComposer } from './composerState';
@@ -22,7 +22,7 @@ import { LiveAgentProgress } from './components/LiveAgentProgress';
 import { BtwPanel } from './components/BtwPanel';
 import { availableWhileRequired, TabBar, type ShellTab } from './components/TabBar';
 import { SetupPanel } from './components/SetupPanel';
-import { RemotePanel } from './components/RemotePanel';
+import { RemotePanel, type RemoteView } from './components/RemotePanel';
 import { useRemoteChannels } from './remoteChannels';
 import { AgentsPanel, type AgentsView } from './components/AgentsPanel';
 import { WorkTab, type WorkView } from './components/work/WorkTab';
@@ -40,14 +40,14 @@ import { requestFilePayload, send, WORKSPACE_TRUST_REQUIRED, type DraftRequestFi
 import { matchesShortcut, normalizeShortcuts, vsKeyChord } from './shortcuts';
 import { sameRoot } from './knowledge';
 import { KnowledgeProvider } from './knowledgeState';
-import { KnowledgeActivity, KnowledgeUpdates } from './components/tools/KnowledgeUpdateDialog';
+import { KnowledgeUpdates, useKnowledgeUpdate } from './components/tools/KnowledgeUpdateDialog';
 import { sessionLabel, useSessionHistory } from './sessionHistory';
-import { isAcpSession, isSetupRequired } from './setup';
+import { isAcpSession, isSetupRequired, needsAccountRestart } from './setup';
 import { useSetupCommands } from './setupCommands';
 import { expectedEngineCommand } from './slashCommands';
 import { btwTurns, editorSession, initialState, isBusy, reducer, type AppState, type RequestOutcome, type TurnErrorItem } from './state';
 import { useWorkAttention } from './workAttention';
-import { useTabBadges } from './tabBadges';
+import { EMPTY_TOOLS_SUB_KEYS, TabBadgesProvider, useTabBadgeState, type TabBadgeOptions, type ToolsSubKeys } from './tabBadges';
 import { createRoster } from './agentRoster';
 import { OpenPartnerContext, RosterContext, targetPayload } from './teamsCache';
 import { rememberPrompt } from './promptHistory';
@@ -60,6 +60,43 @@ import { Icon } from './components/Icon';
 const PERMISSION_OUTCOME: Record<PermissionDecision, RequestOutcome> = { allow: 'allow', deny: 'deny', alwaysAllow: 'always', allowForSession: 'session' };
 const NO_PLANS: ConversationPlan[] = [];
 
+function ShellBadges({ tab, toolsView, agentsView, remoteView, preview, root, chat, agents, remote, toolsSubKeys, children }: {
+  tab: ShellTab;
+  toolsView: ToolsView;
+  agentsView: AgentsView;
+  remoteView: RemoteView;
+  preview: boolean;
+  root: string;
+  chat: { sessionId?: string; items: AppState['items']; replaying: boolean; replayRevision: number; requests: number };
+  agents: TabBadgeOptions['agents'];
+  remote: TabBadgeOptions['remote'];
+  toolsSubKeys: ToolsSubKeys;
+  children: ReactNode;
+}) {
+  const updateOpen = useKnowledgeUpdate()?.visible === true;
+  const shown = !preview && !updateOpen;
+  return <TabBadgesProvider tab={tab} chat={chat} options={{
+    root,
+    workVisible: tab === 'work' && shown,
+    agentsRolesVisible: tab === 'agents' && agentsView === 'roles' && shown,
+    agentsRunningVisible: tab === 'agents' && agentsView === 'running' && shown,
+    skillsVisible: tab === 'tools' && toolsView === 'skills' && shown,
+    mcpVisible: tab === 'tools' && toolsView === 'mcp' && shown,
+    knowledgeVisible: tab === 'tools' && toolsView === 'knowledge' && shown,
+    rulesVisible: tab === 'tools' && toolsView === 'rules' && shown,
+    remoteVisible: tab === 'remote' && remoteView === 'messenger' && !updateOpen,
+    agents,
+    remote,
+    toolsSubKeys,
+  }}>
+    {children}
+  </TabBadgesProvider>;
+}
+
+function BadgedTabBar(props: Omit<ComponentProps<typeof TabBar>, 'badges'>) {
+  return <TabBar {...props} badges={useTabBadgeState()} />;
+}
+
 export function App() {
   const [state, dispatch] = useReducer(reducer, initialState);
   const inputRef = useRef<ComposerInputElement>(null);
@@ -67,6 +104,8 @@ export function App() {
   const [workView, setWorkView] = useState<WorkView>('progress');
   const [toolsView, setToolsView] = useState<ToolsView>('conversation');
   const [agentsView, setAgentsView] = useState<AgentsView>('roles');
+  const [remoteView, setRemoteView] = useState<RemoteView>('messenger');
+  const [toolsSubKeys, setToolsSubKeys] = useState<ToolsSubKeys>(EMPTY_TOOLS_SUB_KEYS);
   const [accountsTopSeq, setAccountsTopSeq] = useState(0);
   const [listOpen, setListOpen] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
@@ -111,11 +150,30 @@ export function App() {
   const knowledgeHost = !!knowledgeRoot && !!state.hello && !trustRequired && state.bridge.reason !== WORKSPACE_TRUST_REQUIRED;
   const plans = state.tabs && sameRoot(state.tabs.root, workspaceKey) ? state.tabs.plans : NO_PLANS;
   const attention = useWorkAttention(state.session, plans);
-  const accountRestart = state.setup?.restartRecommended === true;
-  const accountAttention = setupRequired || accountRestart || state.setup?.usage?.reports.some(report => report.limits.some(limit => limit.status === 'exhausted')) === true;
+  const accountAttention = setupRequired
+    || state.setup?.usage?.reports.some(report => report.limits.some(limit => limit.status === 'exhausted')) === true
+    || state.setup?.localServers.some(server => server.status === 'offline') === true
+    || state.setup?.localServerSyncPending === true
+    || state.setup?.login.state === 'failed'
+    || !!state.setup?.providersError
+    || !!state.setup?.modelsError;
+  const accountRestart = needsAccountRestart(state.setup);
+  const restartReasons = useMemo(() => {
+    const list: string[] = [];
+    if (accountRestart) {
+      list.push(translate('tab.restartReason.accounts'));
+    }
+    if (state.agents?.main?.restartRequired === true) {
+      list.push(translate('tab.restartReason.agents'));
+    }
+    if (toolsSubKeys.mcp.includes('mcp-restart')) {
+      list.push(translate('tab.restartReason.mcp'));
+    }
+    return list;
+  }, [accountRestart, state.agents?.main?.restartRequired, toolsSubKeys.mcp, translate]);
   const permission = state.permissions[0]; const dialog = state.dialogs[0];
   const modal = permission !== undefined || dialog !== undefined;
-  // The page's shortcuts (Tools > Options > Pomp > Shortcuts), with defaults for an older host.
+  // The page's shortcuts (Tools > Options > Pomp > Shortcuts).
   const shortcuts = useMemo(() => normalizeShortcuts(state.hello?.shortcuts), [state.hello?.shortcuts]);
   // Editor ↔ chat focus: keystrokes inside the WebView never reach Visual Studio's key bindings, so the page sends the host-chrome
   // message itself for the same chord the IDE binding uses (Tools > Options > Pomp > Shortcuts).
@@ -164,7 +222,9 @@ export function App() {
   const roster = state.tabs && sameRoot(state.tabs.root, workspaceKey) ? state.tabs : null;
   const preview = !!activation || !!state.warmReplaySessionId;
   const previewId = activation ? activation.desired : state.warmReplaySessionId;
-  const previewRow = preview && previewId ? roster?.tabs.find(row => row.sessionId === previewId) : undefined;
+  const previewRow = preview && previewId
+    ? roster?.tabs.find(row => row.sessionId === previewId) ?? roster?.backgroundSessions?.find(row => row.sessionId === previewId)
+    : undefined;
   const knownPreview = previewId && previewRow ? previewId : undefined;
   const snapshot = knownPreview ? state.warmTabs?.get(knownPreview) : undefined;
   const shownId = preview ? knownPreview : sessionId;
@@ -221,10 +281,19 @@ export function App() {
   }, []);
   const latest = useRef(state); latest.current = state;
   const activeTab = tab === 'login' || (setupRequired && !availableWhileRequired(tab, knowledgeHost)) ? 'accounts' : tab;
-  // Approvals and questions of this conversation, and of the tabs in the background (a message sent to another tab can end up waiting there).
+  // Approvals and questions of this conversation, of other tabs, and of hidden background sessions (plus unseen completed background work).
+  const backgroundSessions = !state.tabs || !sameRoot(state.tabs.root, workspaceKey) ? [] : (state.tabs.backgroundSessions ?? []);
+  const activePartner = shownPartner ?? scopedTabs?.partner ?? { kind: 'main' as const };
+  const partnerBackgroundSessions = backgroundSessions.filter(item =>
+    item.sessionId !== shownId && item.partner.kind === activePartner.kind && (activePartner.kind === 'main' || item.partner.id === activePartner.id));
   const backgroundWaiting = !state.tabs || !sameRoot(state.tabs.root, workspaceKey) ? 0
-    : state.tabs.tabs.filter(item => item.waiting && item.sessionId !== sessionId).length;
-  const tabBadges = useTabBadges(activeTab, { sessionId, items: state.items, replaying: state.replaying, replayRevision: state.replayRevision, requests: state.permissions.length + state.dialogs.length + backgroundWaiting });
+    : state.tabs.tabs.filter(item => item.waiting && item.sessionId !== sessionId).length
+      + backgroundSessions.filter(item => item.waiting && item.sessionId !== sessionId).length;
+  const backgroundUnseenDone = backgroundSessions.filter(item => item.completedUnseen && !item.waiting && !item.isRunning && item.sessionId !== sessionId).length;
+  const chatBadgeInput = useMemo(() => ({
+    sessionId, items: state.items, replaying: state.replaying, replayRevision: state.replayRevision,
+    requests: state.permissions.length + state.dialogs.length + Math.max(backgroundWaiting, state.relayApprovals.length) + backgroundUnseenDone,
+  }), [sessionId, state.items, state.replaying, state.replayRevision, state.permissions.length, state.dialogs.length, backgroundWaiting, state.relayApprovals.length, backgroundUnseenDone]);
   const activeTabRef = useRef(activeTab); activeTabRef.current = activeTab;
   const chatShown = useCallback(() => activeTabRef.current === 'chat', []);
   useHostFocusRedirect(inputRef, chatShown);
@@ -612,16 +681,16 @@ export function App() {
   return <ModeContext value={modes.controls}><RemainingQuotaContext value={state.hello?.showRemainingQuota === true}><AutoExpandThinkingContext value={state.hello?.autoExpandThinking === true}>
     <LocaleContext value={state.locale}><I18nContext value={translate}><KnowledgeProvider root={knowledgeRoot} sessionId={sessionId ?? state.tabs?.sessionId ?? undefined} connected={knowledgeHost}><RosterContext value={agents}><OpenPartnerContext value={openPartner}>
     <KnowledgeUpdates root={knowledgeRoot} suspended={!knowledgeHost || modal || newSessionPending || !!state.relayApprovals.length}
-      connected={connected} setup={state.setup} cmd={setupCmd}>
-    <TabBar active={activeTab} onChange={changeTab} bridge={state.bridge} required={setupRequired} knowledgeHost={knowledgeHost} badges={tabBadges} accountAttention={accountAttention} accountRestart={accountRestart} inert={false} engine={state.engine} />
+      bridgeState={state.bridge.state} connected={connected} setup={state.setup} cmd={setupCmd}>
+    <ShellBadges tab={activeTab} toolsView={toolsView} agentsView={acp && agentsView !== 'roles' && agentsView !== 'teams' ? 'roles' : agentsView} remoteView={setupRequired ? 'share' : remoteView} preview={preview} root={knowledgeRoot} chat={chatBadgeInput} agents={state.agents} remote={remote.state} toolsSubKeys={toolsSubKeys}>
+    <BadgedTabBar active={activeTab} onChange={changeTab} bridge={state.bridge} required={setupRequired} knowledgeHost={knowledgeHost} accountAttention={accountAttention} restartReasons={restartReasons} inert={false} engine={state.engine} />
     {trustRequired && state.bridge.reason !== WORKSPACE_TRUST_REQUIRED && <WorkspaceTrustCard key={knowledgeRoot} initial={trustRequired} />}
-    <KnowledgeActivity inKnowledge={activeTab === 'tools' && toolsView === 'knowledge'} />
     <main className="main">
       <section id="page-chat" className="tab-page chat-page" role="tabpanel" aria-labelledby="tab-chat" hidden={activeTab !== 'chat'} inert={activeTab !== 'chat' || undefined}>
-        <SessionHeader sessionId={shownId} name={preview ? snapshot?.title : sessionName} title={preview ? sessionLabel(translate, shownId, snapshot?.title || previewRow?.title) : sessionTitle} history={history} disabled={!actionSession} newDisabled={tabBlocked} onNew={newSession} listOpen={listOpen} onToggleList={() => { if (listOpen) closeList(); else openList(); }}>
+        <SessionHeader sessionId={shownId} name={preview ? snapshot?.title : sessionName} title={preview ? sessionLabel(translate, shownId, snapshot?.title || previewRow?.title) : sessionTitle} history={history} backgroundSessions={partnerBackgroundSessions} disabled={!actionSession} newDisabled={tabBlocked} onNew={newSession} listOpen={listOpen} onToggleList={() => { if (listOpen) closeList(); else openList(); }}>
           <PartnerPicker key={workspaceKey} tabs={roster} replies={state.conversationReplies} sessionId={sessionId} sessionTitles={sessionTitles} disabled={!connected || (recovering && !activation) || (navigationPending && !activation)} activating={activation?.desired} replaySessionId={state.warmReplaySessionId} busy={busy || state.session?.hasPendingAsyncWork === true} lockedTitle={newSessionPending ? translate('partner.locked') : undefined} openRef={openPartnerTab} shortcuts={shortcuts} input={inputRef} onSwitch={switchTab} onCreateRole={() => { setAgentsView('roles'); changeTab('agents'); }} onRefreshRoster={() => { if (connected) send('agents/command', { requestId: newId(), action: 'refresh' }); }} />
         </SessionHeader>
-        <div className="conversation-list-anchor">{listOpen && <div ref={listRef} id="conversation-list" className="conversation-list"><SessionHistory locale={state.locale} sessionId={sessionId} sessionTitle={sessionTitle} currentName={sessionName} partner={scopedTabs?.partner ?? { kind: 'main' }} history={history} disabled={sessionBlocked} renameDisabled={!actionSession} switchDisabled={tabBlocked} onClose={closeList} /></div>}</div>
+        <div className="conversation-list-anchor">{listOpen && <div ref={listRef} id="conversation-list" className="conversation-list"><SessionHistory locale={state.locale} sessionId={sessionId} sessionTitle={sessionTitle} currentName={sessionName} partner={scopedTabs?.partner ?? { kind: 'main' }} history={history} backgroundSessions={partnerBackgroundSessions} onOpenBackground={id => switchTab({ action: 'activate', sessionId: id })} onStopBackground={id => { send('conversation/tab', { requestId: newId(), action: 'stop', sessionId: id }); }} disabled={sessionBlocked} renameDisabled={!actionSession} switchDisabled={tabBlocked} onClose={closeList} /></div>}</div>
         <ConnectionBanner bridge={state.bridge} onRestart={() => send('bridge/restart', {})} onOpenLog={() => send('log/open', {})} /><EngineNotice engine={state.engine} /><UndeliveredStatusBanner />
         {!preview && (recovering || recoveryFailed) && <div className={recoveryFailed ? 'banner error' : 'banner warning'} role="status" data-testid="session-recovery">
           {recoveryFailed ? <Icon name="error" size={14} /> : <span className="spinner" aria-hidden="true" />}
@@ -677,15 +746,16 @@ export function App() {
         <AgentsPanel replies={state.agentsReplies} setup={state.setup} setupReplies={state.setupReplies} cmd={setupCmd} sessionModel={state.session?.model} connected={connected} inert={activeTab !== 'agents' || preview} sessionId={sessionId} view={agentsView} onViewChange={setAgentsView} onSelectTarget={openPartner} workspaceKey={workspaceKey} busy={busy} />
       </section>
       <section id="page-tools" className="tab-page" role="tabpanel" aria-labelledby="tab-tools" hidden={activeTab !== 'tools'} inert={activeTab !== 'tools' || preview || undefined}>
-        <ToolsTab active={activeTab === 'tools' && !preview} locale={state.locale} workspaceKey={knowledgeRoot} sessionId={sessionId} connected={connected} busy={busy} newSessionPending={newSessionPending} inert={activeTab !== 'tools' || preview} requestedView={toolsView} onViewChange={setToolsView} onUseSkill={name => { setTab('chat'); setListOpen(false); setInsertSkill(previous => ({ name, seq: (previous?.seq ?? 0) + 1 })); }} knowledgeDraft={knowledgeHost ? state.knowledgeDraft : null} onInsertText={insertIntoChat} />
+        <ToolsTab active={activeTab === 'tools' && !preview} locale={state.locale} workspaceKey={knowledgeRoot} sessionId={sessionId} connected={connected} busy={busy} newSessionPending={newSessionPending} inert={activeTab !== 'tools' || preview} requestedView={toolsView} onViewChange={setToolsView} onUseSkill={name => { setTab('chat'); setListOpen(false); setInsertSkill(previous => ({ name, seq: (previous?.seq ?? 0) + 1 })); }} knowledgeDraft={knowledgeHost ? state.knowledgeDraft : null} onInsertText={insertIntoChat} onSubKeysChange={setToolsSubKeys} />
       </section>
       <section id="page-remote" className="tab-page" role="tabpanel" aria-labelledby="tab-remote" hidden={activeTab !== 'remote'} inert={activeTab !== 'remote' || undefined}>
-        {activeTab === 'remote' && <RemotePanel setup={state.setup} replies={state.setupReplies} cmd={setupCmd} required={setupRequired} connected={connected} remote={remote} />}
+        {activeTab === 'remote' && <RemotePanel setup={state.setup} replies={state.setupReplies} cmd={setupCmd} required={setupRequired} remote={remote} view={setupRequired ? 'share' : remoteView} onViewChange={setRemoteView} />}
       </section>
       <section id="page-accounts" className="tab-page" role="tabpanel" aria-labelledby="tab-accounts" hidden={activeTab !== 'accounts'} inert={activeTab !== 'accounts' || undefined}>
-        {activeTab === 'accounts' && <SetupPanel acp={acp} setup={state.setup} cmd={setupCmd} sessionModel={state.session?.model} required={setupRequired} showSignIn={tab === 'login'} connected={connected} locale={state.locale} inert={false} scrollTopSeq={accountsTopSeq} onOpenRemote={() => changeTab('remote')} />}
+        {activeTab === 'accounts' && <SetupPanel acp={acp} setup={state.setup} cmd={setupCmd} sessionId={sessionId} sessionModel={state.session?.model} required={setupRequired} showSignIn={tab === 'login'} connected={connected} locale={state.locale} inert={false} scrollTopSeq={accountsTopSeq} onOpenRemote={() => changeTab('remote')} />}
       </section>
     </main>
+    </ShellBadges>
   </KnowledgeUpdates></OpenPartnerContext></RosterContext></KnowledgeProvider></I18nContext></LocaleContext>
   </AutoExpandThinkingContext></RemainingQuotaContext></ModeContext>;
 }

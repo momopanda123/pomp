@@ -11,64 +11,122 @@ using Slot = Pomp.Features.KnowledgeStorageLayout.Slot;
 
 namespace Pomp.Features
 {
-    /// <summary>The only legacy importer. A plan is a snapshot, never authority to overwrite or send a file.</summary>
+    /// <summary>Read-only inspection, then one confirmed update against the same source bytes.</summary>
     internal sealed class KnowledgeMigrationService
     {
+        private readonly string data;
         private readonly string root;
+        private readonly string? home;
         private readonly Slot[] slots;
 
         internal KnowledgeMigrationService(string data, string root, string? home)
         {
+            this.data = Path.GetFullPath(data);
             this.root = Path.GetFullPath(root);
-            // Same lease order as KnowledgeStore.MutateWith. Publish local exclusions before any new body.
-            slots = new[] { KnowledgeStorageLayout.Project(data, root), KnowledgeStorageLayout.User(home),
-                KnowledgeStorageLayout.Sessions(data, root), KnowledgeStorageLayout.Order(data, root) };
-            KnowledgeStore.CheckSeparate(slots[0].Current, slots[1].Current);
+            this.home = home;
+            slots = new[]
+            {
+                KnowledgeStorageLayout.Project(this.data, this.root), KnowledgeStorageLayout.User(home),
+                KnowledgeStorageLayout.Sessions(this.data, this.root), KnowledgeStorageLayout.Order(this.data, this.root),
+            };
+            KnowledgeStore.CheckSeparate(slots[0].Directory!, slots[1].Directory!);
         }
 
-        internal sealed record Pending(Slot Slot, string Source, string Hash, bool Share, JArray Rows);
+        internal sealed record Source(string Path, string Hash);
+        internal sealed record Pending(Slot Slot, Source? Input, Source? Previous, bool Share, JArray Rows,
+            KnowledgeDirectory.Snapshot? Existing = null, HashSet<string>? Repairs = null)
+        {
+            private static bool HasSaved(JObject row) => (string)row["body"]! != "";
+            internal bool NeedsModel => Slot.Body && Rows.OfType<JObject>().Any(HasSaved);
+            // Match KnowledgeBatchJob.Create: empty rows are terminal skips, proposals alone are not targets.
+            internal int BatchTargets => Slot.Body ? Rows.OfType<JObject>().Count(row => !row["proposals"]!.HasValues || HasSaved(row)) : 0;
+        }
+
+        internal sealed record Progress(int Completed, int Total, int Failed, int Skipped, string? Current)
+        {
+            internal JObject ToJson() => new JObject
+            {
+                ["completed"] = Completed, ["total"] = Total, ["failed"] = Failed,
+                ["skipped"] = Skipped, ["current"] = Current,
+            };
+        }
+
+        internal static bool HasPendingSource(Slot slot)
+        {
+            if (Slot.Exists(KnowledgeImport.PriorFile(slot))) return true;
+            if (slot.Body && Slot.Exists(slot.LegacyJsonPath!)) return true;
+            return !slot.TargetExists() && KnowledgeImport.OldLocation(slot) != null;
+        }
 
         internal sealed class Plan
         {
             internal readonly List<Pending> Files = new List<Pending>();
+            internal readonly List<LegacyStoreUpdates.Item> Other = new List<LegacyStoreUpdates.Item>();
             internal readonly Dictionary<string, string> Issues = new Dictionary<string, string>();
             internal readonly Dictionary<string, JArray> Current = new Dictionary<string, JArray>();
-            internal readonly List<Slot> Finish = new List<Slot>();
+            internal readonly Dictionary<string, KnowledgeDirectory.Snapshot> CurrentSnapshots = new Dictionary<string, KnowledgeDirectory.Snapshot>();
             internal string? Id;
-            internal bool LocalOnly => Id == null && Files.Count != 0 && !Issues.ContainsKey("project") && !Issues.ContainsKey("user");
+            internal bool NeedsModel => Files.Any(p => p.NeedsModel);
+            internal bool LocalOnly => !NeedsModel && HasPendingUpdates;
+            internal bool HasPendingUpdates => Files.Count != 0 || Other.Count != 0;
             internal bool SelectionPending => Issues.ContainsKey(KnowledgeSelection.Shape.Folder) || Files.Any(p => p.Slot.Kind == KnowledgeSelection.Shape.Folder);
+            internal bool UpdateKeysFirst => NeedsModel && Other.Any(item => item.Category == "apiKeys");
+            internal int FileSteps(bool localOnly) => Other.Count + (Files.Any(p => !localOnly || !p.NeedsModel) ? 1 : 0);
 
-            // Do not include parser messages: they may quote names, text or other fields of an unconfirmed file.
-            internal JObject? View(bool deferred, bool running)
+            internal int TotalSteps(bool localOnly)
             {
-                if (Files.Count == 0 && Issues.Count == 0 && !running) return null;
+                var files = FileSteps(localOnly);
+                if (!NeedsModel) return files;
+                // A credentials/offline pass leaves the model-bound files for a separate publication after consent.
+                return files + (localOnly ? 1 : 0) + Files.Sum(p => !localOnly || p.NeedsModel ? p.BatchTargets : 0);
+            }
+
+            internal JObject? View(bool deferred, bool running, Progress? progress = null)
+            {
+                if (!HasPendingUpdates && Issues.Count == 0 && !running) return null;
                 var blocked = new JArray();
-                var view = new JObject { ["blocked"] = blocked, ["deferred"] = deferred, ["running"] = running };
-                if (Id != null) view["planId"] = Id;
-                foreach (var file in Files)
+                var categories = new JArray();
+                var view = new JObject
                 {
-                    if (!file.Slot.Body) { view["localPending"] = true; continue; }
+                    ["blocked"] = blocked, ["deferred"] = deferred, ["running"] = running, ["needsModel"] = NeedsModel,
+                };
+                if (Id != null) view["planId"] = Id;
+                foreach (var file in Files.Where(p => p.Slot.Body))
+                {
+                    var count = Math.Max(file.Rows.Count, 1);
                     blocked.Add(file.Slot.Kind);
-                    view[file.Slot.Kind] = file.Rows.Count;
+                    view[file.Slot.Kind] = count;
+                    categories.Add(new JObject { ["id"] = file.Slot.Kind == "project" ? "knowledgeProject" : "knowledgeUser", ["count"] = count });
                     if (file.Share) view["share"] = true;
                 }
+                var local = Files.Count(p => !p.Slot.Body);
+                if (local > 0)
+                {
+                    view["localPending"] = true;
+                    categories.Add(new JObject { ["id"] = "knowledgeLocal", ["count"] = local });
+                }
+                foreach (var item in Other) categories.Add(new JObject { ["id"] = item.Category, ["count"] = item.Count });
+                if (categories.Count > 0) view["categories"] = categories;
+                if (progress != null) view["progress"] = progress.ToJson();
                 foreach (var kind in Issues.Keys)
-                    if (kind is "project" or "user") blocked.Add(kind); else view["localPending"] = true;
+                {
+                    if (kind is "project" or "user") blocked.Add(kind);
+                    else if (kind is "knowledge-sessions" or "knowledge-order") view["localPending"] = true;
+                }
                 if (Issues.Count > 0) view["error"] = string.Join(" · ", Issues.Values.Distinct());
                 return view;
             }
         }
 
-        // A normal writer may initialize a scope whose most recent source is valid and empty. Do not relay
-        // parser errors from an unconfirmed source to a page or a proposing agent.
-        internal static bool IsEmpty(string path, WorkspaceJsonFile.Shape shape)
+        internal Plan Inspect()
         {
-            try { return WorkspaceJsonFile.At(path, shape).ReadLocked().Count == 0; }
-            catch (InvalidOperationException) { return false; }
+            var result = InspectKnowledge();
+            result.Other.AddRange(LegacyStoreUpdates.Inspect(data, root, home, result.Issues));
+            if (result.HasPendingUpdates) result.Id = Fingerprint(result);
+            return result;
         }
 
-        /// <summary>Pure inspection, including when only a legacy local selection or display order remains.</summary>
-        internal Plan Inspect()
+        private Plan InspectKnowledge()
         {
             var result = new Plan();
             var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -76,194 +134,350 @@ namespace Pomp.Features
             {
                 try
                 {
-                    if (Slot.Exists(slot.Target))
+                    var prior = KnowledgeImport.PriorFile(slot);
+                    var path = slot.LegacyJsonPath ?? slot.Target;
+                    var previous = Slot.Exists(path);
+                    var input = Slot.Exists(prior) ? prior : previous ? path : slot.TargetExists() ? null : KnowledgeImport.OldLocation(slot);
+                    if (!slot.Body && input == null) continue;
+                    if (!slot.Body && input == slot.Target)
                     {
-                        var rows = slot.Current.ReadLocked();
-                        result.Current[slot.Kind] = rows;
-                        if (slot.Body)
-                            foreach (var row in rows)
-                                if (!ids.Add((string)row["id"]!))
-                                    result.Issues["project"] = result.Issues["user"] = KnowledgeStore.DuplicateIdProblem;
-                        if (Slot.Exists(slot.Marker) && Encoding.UTF8.GetString(ToolResourceFiles.Read(slot.Marker, 256)).StartsWith("creating:", StringComparison.Ordinal))
-                            result.Finish.Add(slot);
-                        continue;
+                        try { result.Current[slot.Kind] = slot.Current.ReadLocked(); continue; }
+                        catch (InvalidOperationException) { /* Only a structurally recoverable selection/order is offered. */ }
                     }
-                    if (slot.Source() is not { } source) continue;
-                    var snapshot = ToolResourceFiles.Examine(source.Path, source.Shape.MaxBytes);
-                    if (snapshot.Unreadable) throw new InvalidDataException(snapshot.Problem);
-                    var previous = WorkspaceJsonFile.Parse(snapshot.Text, source.Shape);
-                    if (slot.Body && previous.Count == 0) continue; // Empty is final: do not try an earlier generation.
-                    var converted = source.Shape == KnowledgeStore.V1Shape ? FromEntries(previous) : previous;
-                    if (slot.Body)
-                        foreach (var row in converted.OfType<JObject>())
+
+                    var repairs = new HashSet<string>(StringComparer.Ordinal);
+                    var incoming = new JArray();
+                    var existing = slot.Directory?.ReadLocked((text, file, stamp) =>
+                    {
+                        try { return KnowledgeMarkdownCodec.Parse(text, file, slot.Kind, stamp); }
+                        catch (Exception ex) when (KnowledgeImport.Recoverable(ex))
                         {
-                            row["mode"] ??= (bool?)row["default"] == true ? KnowledgeStore.ModePinned : KnowledgeStore.ModeManual;
-                            row.Remove("default");
-                            row["scope"] = slot.Kind;
+                            var repaired = KnowledgeMarkdownCodec.Recover(text, file, slot.Kind, stamp);
+                            repairs.Add((string)repaired["id"]!);
+                            incoming.Add(repaired);
+                            return repaired;
                         }
-                    result.Files.Add(new Pending(slot, source.Path, snapshot.Hash!, source.Share, converted));
+                    });
+                    Source? source = null, displaced = null;
+                    if (input != null)
+                    {
+                        var read = Read(input, slot.Shape.MaxBytes);
+                        source = new Source(input, read.Hash!);
+                        var stamp = File.GetLastWriteTimeUtc(input).ToString("O");
+                        if (previous && input != path) displaced = new Source(path, Read(path, slot.Shape.MaxBytes).Hash!);
+                        if (!slot.Body) incoming = KnowledgeImport.Local(read.Text, slot, stamp);
+                        else
+                        {
+                            foreach (var row in KnowledgeImport.Body(read.Text, slot.Kind, stamp).OfType<JObject>())
+                                incoming.Add(row);
+                        }
+                    }
+
+                    if (existing != null)
+                    {
+                        // After an interrupted publication only the exact rows already written may be reused.
+                        var byId = existing.Rows.OfType<JObject>().ToDictionary(row => (string)row["id"]!, StringComparer.Ordinal);
+                        var unique = new HashSet<string>(StringComparer.Ordinal);
+                        foreach (var row in incoming.OfType<JObject>())
+                        {
+                            var id = (string)row["id"]!;
+                            if (!unique.Add(id) || byId.TryGetValue(id, out var saved) && !JToken.DeepEquals(saved, row))
+                                throw new InvalidDataException(KnowledgeStore.DuplicateIdProblem);
+                            byId[id] = row;
+                        }
+                        foreach (var id in byId.Keys)
+                            if (!ids.Add(id)) result.Issues["project"] = result.Issues["user"] = KnowledgeStore.DuplicateIdProblem;
+                        if (input == null && repairs.Count == 0)
+                        {
+                            result.CurrentSnapshots[slot.Kind] = existing;
+                            result.Current[slot.Kind] = existing.Rows;
+                            continue;
+                        }
+                    }
+                    result.Files.Add(new Pending(slot, source, displaced, slot.Body && input != null && input != path && input != prior,
+                        incoming, existing, repairs));
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or InvalidDataException
-                    or ArgumentException or NotSupportedException or OverflowException or Newtonsoft.Json.JsonException or FormatException)
+                catch (Exception ex) when (KnowledgeImport.Recoverable(ex))
                 {
-                    result.Issues[slot.Kind] = ScopeLabel(slot.Kind) + ": " + (ex is NotSupportedException
-                        ? PompLanguage.Pick("POMP 업데이트 필요", "Update POMP") : PompLanguage.Pick("파일 확인·복구 필요", "Check or restore the file"));
+                    result.Issues[slot.Kind] = ScopeLabel(slot.Kind) + ": " + PompLanguage.Pick("파일 확인·복구 필요", "Check or restore the file");
                 }
             }
-            foreach (var file in result.Files.Where(f => f.Slot.Body).ToArray())
-            {
-                if (!file.Rows.Any(row => ids.Contains((string)row["id"]!)))
-                {
-                    foreach (var row in file.Rows) ids.Add((string)row["id"]!);
-                    continue;
-                }
-                result.Files.Remove(file);
-                result.Issues[file.Slot.Kind] = ScopeLabel(file.Slot.Kind) + PompLanguage.Pick(": 지식 ID 중복", ": Duplicate knowledge ID");
-            }
-            result.Finish.RemoveAll(slot => result.Issues.ContainsKey(slot.Kind));
-            if (result.Files.Any(p => p.Slot.Body)) result.Id = Fingerprint(result);
+            result.Files.RemoveAll(file => result.Issues.ContainsKey(file.Slot.Kind));
             return result;
+        }
+
+        private static ExaminedFile Read(string path, int limit)
+        {
+            var read = ToolResourceFiles.Examine(path, limit);
+            if (read.Unreadable) throw new InvalidDataException(read.Problem);
+            return read;
         }
 
         private static string ScopeLabel(string kind) => kind switch
         {
-            "project" => PompLanguage.Pick("이 프로젝트", "Project"),
-            "user" => PompLanguage.Pick("내 모든 프로젝트", "All my projects"),
+            "project" => PompLanguage.Pick("프로젝트", "Project"),
+            "user" => PompLanguage.Pick("전역", "Global"),
             "knowledge-sessions" => PompLanguage.Pick("대화별 선택", "Conversation selection"),
             _ => PompLanguage.Pick("표시 순서", "Display order"),
         };
 
-        private string Fingerprint(Plan plan)
+        // Carry progress (never approval) only if the next scan finds exactly the expected remainder.
+        internal string RemainingModelPlanId(Plan plan) => Fingerprint(plan, knowledgeOnly: true, modelOnly: true);
+
+        private string Fingerprint(Plan plan, bool knowledgeOnly = false, bool modelOnly = false)
         {
-            var key = new StringBuilder().Append(KnowledgeStorageLayout.Generation).Append('\0').Append(root);
+            var key = new StringBuilder(root);
             foreach (var file in plan.Files)
-                key.Append('\0').Append(file.Slot.Kind).Append('\0').Append(file.Slot.Target).Append('\0').Append(file.Source).Append('\0').Append(file.Hash);
+            {
+                if (modelOnly && !file.NeedsModel) continue;
+                key.Append('\0').Append(file.Slot.Kind).Append('\0').Append(file.Slot.Target);
+                foreach (var source in new[] { file.Input, file.Previous })
+                    if (source != null) key.Append('\0').Append(source.Path).Append('\0').Append(source.Hash);
+                if (file.Existing != null)
+                    foreach (var id in file.Existing.FilesById.Keys.OrderBy(id => id, StringComparer.Ordinal))
+                        key.Append('\0').Append(file.Existing.FilesById[id]).Append('\0').Append(file.Existing.HashesById[id]);
+            }
+            foreach (var slot in slots)
+                if (plan.Issues.ContainsKey(slot.Kind)) key.Append('\0').Append(slot.Kind).Append("!");
+            if (!knowledgeOnly) foreach (var item in plan.Other) key.Append('\0').Append(item.Key);
             return ContentHash.Compute(key.ToString());
         }
 
-        private static InvalidOperationException Changed() => new InvalidOperationException(PompLanguage.Pick(
-            "업데이트 대상이 바뀌었어요. 다시 확인해 주세요.", "The knowledge update changed. Review it again."));
+        private static InvalidOperationException Changed() => LocalStoreJson.Changed();
 
-        /// <summary>After trusted inspection, finish a journal interrupted after publication, or copy local-only state.</summary>
-        internal bool PrepareLocal()
+        internal IReadOnlyList<KnowledgeStore.Knowledge> Migrate(string id, Action<Progress>? onProgress = null,
+            bool deterministicOnly = false, ISet<string>? appliedCategories = null,
+            Action<IReadOnlyList<KnowledgeStore.Knowledge>>? beforePublish = null, Action? checkWorkspace = null,
+            Func<Action>? saveCheckpoint = null, Action? checkSession = null)
         {
             var plan = Inspect();
-            foreach (var slot in plan.Finish)
+            if (!plan.HasPendingUpdates && plan.Issues.Count == 0) return Array.Empty<KnowledgeStore.Knowledge>();
+            if (plan.Id != id) throw Changed();
+            deterministicOnly |= plan.UpdateKeysFirst;
+            var total = plan.FileSteps(deterministicOnly);
+            var done = 0;
+            void Report(string? current, int failed = 0) => onProgress?.Invoke(new Progress(done, total, failed, 0, current));
+            foreach (var item in plan.Other)
             {
-                using var lease = slot.Current.Lease();
-                if (!Slot.Exists(slot.Target)) throw Changed();
-                slot.Current.ReadLocked();
-                slot.Record("complete");
+                Report(item.Category);
+                checkWorkspace?.Invoke();
+                // A multi-file category may commit some files before a later one fails.
+                if (item.Category is "sessions" or "sessionTitles" or "workspaceFiles" or "projectRoles")
+                    appliedCategories?.Add(item.Category);
+                try { item.Apply(); }
+                catch (Exception ex) when (KnowledgeImport.Recoverable(ex)) { Report(item.Category, 1); throw; }
+                appliedCategories?.Add(item.Category);
+                done++;
+                Report(null);
             }
-            if (!plan.LocalOnly) return plan.Finish.Count != 0;
-            Commit(plan, localOnly: true);
-            return true;
+            if (done == total) return Array.Empty<KnowledgeStore.Knowledge>();
+            var first = plan.Files.First(p => !deterministicOnly || !p.NeedsModel);
+            Report(!first.Slot.Body ? "knowledgeLocal" : first.Slot.Kind == "project" ? "knowledgeProject" : "knowledgeUser");
+            checkWorkspace?.Invoke();
+            var result = Commit(plan, deterministicOnly, beforePublish, checkWorkspace, saveCheckpoint, checkSession);
+            done++;
+            Report(null);
+            return result;
         }
 
-        /// <summary>Only rows published by this call may be offered to a freshly consented summary job.</summary>
-        internal IReadOnlyList<KnowledgeStore.Knowledge> Migrate(string id)
-        {
-            var plan = Inspect();
-            if (plan.Id == null && plan.Files.Count == 0 && plan.Issues.Count == 0) return Array.Empty<KnowledgeStore.Knowledge>();
-            if (plan.Id == null || plan.Id != id) throw Changed();
-            return Commit(plan, localOnly: false);
-        }
-
-        private IReadOnlyList<KnowledgeStore.Knowledge> Commit(Plan plan, bool localOnly)
+        private IReadOnlyList<KnowledgeStore.Knowledge> Commit(Plan plan, bool localOnly,
+            Action<IReadOnlyList<KnowledgeStore.Knowledge>>? beforePublish, Action? checkWorkspace, Func<Action>? saveCheckpoint,
+            Action? checkSession)
         {
             var held = new Stack<FileStream>();
             try
             {
-                ProjectData.CheckDirectPath(ProjectData.LocalFolder(root));
                 ProjectData.Prepare(root);
-                // The existing body must stay stable during the cross-scope ID check, including user
-                // knowledge being changed from a different workspace.
                 foreach (var slot in slots)
-                    if (slot.Body ? !localOnly : plan.Files.Any(f => f.Slot == slot)) held.Push(Acquire(slot));
-                // Pin the exact source bytes against replacement by older versions until the last publish.
-                foreach (var file in plan.Files)
-                {
-                    ProjectData.CheckDirectPath(file.Source);
-                    held.Push(new FileStream(file.Source, FileMode.Open, FileAccess.Read, FileShare.Read));
-                }
-                var fresh = Inspect();
-                if (fresh.Files.Count == 0 && fresh.Issues.Count == 0 && plan.Files.All(f => fresh.Current.ContainsKey(f.Slot.Kind)))
-                    return Array.Empty<KnowledgeStore.Knowledge>(); // Another window won. Never send its content to our model.
-                if (localOnly)
-                {
-                    if (!fresh.LocalOnly || !fresh.Files.Select(f => f.Slot.Kind).SequenceEqual(plan.Files.Select(f => f.Slot.Kind)) ||
-                        fresh.Files.Any(f => !plan.Files.Any(p => p.Source == f.Source))) throw Changed();
-                }
-                else if (fresh.Id != plan.Id) throw Changed();
+                    if (slot.Body ? plan.Files.Any(p => p.Slot.Body && (!localOnly || !p.NeedsModel)) : plan.Files.Any(p => p.Slot == slot))
+                        held.Push(Acquire(slot));
+                var fresh = InspectKnowledge();
+                if (fresh.Files.Count == 0 && fresh.Issues.Count == 0 && plan.Files.All(f =>
+                        fresh.Current.TryGetValue(f.Slot.Kind, out var rows) && f.Slot.TargetExists() &&
+                        (f.Slot.Body ? f.Rows.All(item => rows.Any(row => JToken.DeepEquals(item, row))) : JToken.DeepEquals(rows, f.Rows))))
+                    return Array.Empty<KnowledgeStore.Knowledge>(); // A different window finished. Never send its results.
+                if (Fingerprint(plan, true) != Fingerprint(fresh, true)) throw Changed();
 
-                // Validate all conversions and bounds before any publication, even across volumes.
-                var staged = fresh.Files.OrderBy(f => f.Slot.Body).Select(f => (File: f, Bytes: Encoding.UTF8.GetBytes(f.Slot.Current.Serialize(f.Rows)))).ToArray();
-                var published = new List<KnowledgeStore.Knowledge>();
-                foreach (var (file, bytes) in staged)
+                var publish = new List<Action>();
+                var staged = new List<(KnowledgeDirectory Directory, KnowledgeDirectory.WritePlan Plan)>();
+                var targets = new List<KnowledgeStore.Knowledge>();
+                Action? undoCheckpoint = null;
+                void Published() => undoCheckpoint = null;
+                foreach (var pending in fresh.Files.OrderBy(p => p.Slot.Body))
                 {
-                    var slot = file.Slot;
-                    slot.Record("creating:" + file.Hash);
-                    try
+                    if (localOnly && pending.NeedsModel) continue;
+                    var slot = pending.Slot;
+                    Action? published = saveCheckpoint != null && pending.NeedsModel ? Published : null;
+                    if (slot.Body)
                     {
-                        ToolResourceFiles.WriteNew(slot.Target, bytes, temp =>
+                        var snapshot = pending.Existing!;
+                        var rows = new JArray(snapshot.Rows);
+                        foreach (var row in pending.Rows.OfType<JObject>())
                         {
-                            var readBack = WorkspaceJsonFile.At(temp, slot.Shape).ReadLocked();
-                            if (!JToken.DeepEquals(file.Rows, readBack)) throw new InvalidDataException("Knowledge verification failed.");
+                            var id = (string)row["id"]!;
+                            if (!snapshot.FilesById.ContainsKey(id)) rows.Add(row);
+                            targets.Add(snapshot.FilesById.TryGetValue(id, out var file) && !pending.Repairs!.Contains(id)
+                                ? KnowledgeStore.ToKnowledge(row, file, snapshot.HashesById[id]) : KnowledgeStore.ToKnowledge(row));
+                        }
+                        var writes = slot.Directory!.Stage(rows, snapshot, pending.Repairs);
+                        staged.Add((slot.Directory, writes));
+                        publish.Add(() =>
+                        {
+                            if (pending.Share)
+                            {
+                                PublishFirstDirectory(slot, writes, checkSession);
+                                published?.Invoke();
+                            }
+                            else
+                            {
+                                if (rows.Count == 0) Directory.CreateDirectory(slot.Target);
+                                slot.Directory.Apply(writes, checkSession, published);
+                            }
+                            var actual = slot.Directory.ReadLocked().Rows.OfType<JObject>().ToDictionary(r => (string)r["id"]!);
+                            foreach (var row in pending.Rows.OfType<JObject>())
+                                if (!actual.TryGetValue((string)row["id"]!, out var value) || !JToken.DeepEquals(row, value)) throw Changed();
                         });
-                        if (slot.Body) published.AddRange(file.Rows.OfType<JObject>().Select(KnowledgeStore.ToKnowledge));
                     }
-                    catch (IOException) when (Slot.Exists(slot.Target))
+                    else
                     {
-                        slot.Current.ReadLocked(); // External creator: verify, don't replace or authorize it.
+                        var content = slot.Current.Serialize(pending.Rows);
+                        if (!JToken.DeepEquals(pending.Rows, WorkspaceJsonFile.Parse(content, slot.Shape))) throw Changed();
+                        var previous = pending.Previous ?? (pending.Input?.Path == slot.Target ? pending.Input : null);
+                        publish.Add(() =>
+                        {
+                            var bytes = Encoding.UTF8.GetBytes(content);
+                            if (previous == null) ToolResourceFiles.WriteNew(slot.Target, bytes);
+                            else ToolResourceFiles.Replace(slot.Target, bytes, previous.Hash, slot.Shape.MaxBytes);
+                            if (!JToken.DeepEquals(pending.Rows, slot.Current.ReadLocked())) throw Changed();
+                        });
                     }
-                    slot.Record("complete");
+                    publish.Add(() => RetireSources(pending, published));
                 }
-                return published;
+                void VerifyBoundary()
+                {
+                    checkWorkspace?.Invoke();
+                    foreach (var pending in fresh.Files.Where(p => !localOnly || !p.NeedsModel))
+                        foreach (var source in new[] { pending.Input, pending.Previous })
+                            if (source != null && ToolResourceFiles.HashFile(source.Path, pending.Slot.Shape.MaxBytes) != source.Hash)
+                                throw Changed();
+                    foreach (var (directory, writes) in staged) directory.VerifySnapshot(writes);
+                    checkSession?.Invoke();
+                }
+                foreach (var pending in fresh.Files.Where(p => !localOnly || !p.NeedsModel)) Backup(pending);
+                if (targets.Any(k => k.Body.Length != 0))
+                {
+                    beforePublish?.Invoke(targets);
+                    if (saveCheckpoint != null)
+                    {
+                        VerifyBoundary();
+                        undoCheckpoint = saveCheckpoint();
+                    }
+                }
+                // Journal first for crash recovery. Only real model-target publication makes it
+                // permanent; backups, local selections and temporary files do not count.
+                try
+                {
+                    VerifyBoundary();
+                    foreach (var apply in publish)
+                    {
+                        checkSession?.Invoke();
+                        apply();
+                    }
+                    undoCheckpoint = null;
+                    return targets;
+                }
+                finally { undoCheckpoint?.Invoke(); }
             }
             finally { while (held.Count != 0) held.Pop().Dispose(); }
         }
 
-        private static FileStream Acquire(Slot slot)
+        // Old local sources remain in place. An empty or half-written target would hide them on
+        // the next scan. Publish the complete first directory with a single no-overwrite rename.
+        private void PublishFirstDirectory(Slot slot, KnowledgeDirectory.WritePlan writes, Action? checkSession)
         {
-            // Another VS may be inside the same short transaction. Only wait on a real sharing violation.
-            var elapsed = System.Diagnostics.Stopwatch.StartNew();
-            for (;;)
+            var folder = Path.Combine(ProjectData.LocalFolder(root), "knowledge-backups", Guid.NewGuid().ToString("N"));
+            ProjectData.CheckDirectPath(folder);
+            Directory.CreateDirectory(folder);
+            try
             {
-                try { return slot.Current.Lease(); }
-                catch (InvalidOperationException ex) when (ex.InnerException is IOException io && (io.HResult & 0xffff) is 32 or 33 && elapsed.ElapsedMilliseconds < 3000)
-                { Thread.Sleep(25); }
+                foreach (var (path, content) in writes.Writes)
+                    ToolResourceFiles.WriteNew(Path.Combine(folder, Path.GetFileName(path)), content);
+                ProjectData.CheckDirectPath(slot.Target);
+                checkSession?.Invoke();
+                Directory.Move(folder, slot.Target);
+            }
+            finally
+            {
+                if (Directory.Exists(folder))
+                {
+                    foreach (var (path, content) in writes.Writes)
+                    {
+                        var file = Path.Combine(folder, Path.GetFileName(path));
+                        if (Slot.Exists(file)) ToolResourceFiles.DeleteIfHash(file, ToolResourceFiles.Hash(content), Changed().Message);
+                    }
+                    Directory.Delete(folder);
+                }
             }
         }
 
-        private static JArray FromEntries(JArray entries)
+        private static void Backup(Pending pending)
         {
-            var result = new JArray();
-            foreach (var entry in entries.OfType<JObject>())
+            var slot = pending.Slot;
+            var local = slot.Root != null ? ProjectData.LocalFolder(slot.Root) : Path.GetDirectoryName(slot.Target)!;
+            void Save(Source source, string? standard = null)
             {
-                var id = (string)entry["id"]!;
-                var title = (string)entry["title"]!;
-                var nameLength = Math.Min(title.Length, KnowledgeStore.MaxNameChars);
-                if (char.IsHighSurrogate(title[nameLength - 1])) nameLength--;
-                // V1 has one body per entry. Bind its new pieces deterministically to the original id, never the title.
-                JObject Piece(string kind, string text) => new JObject
+                var bytes = ToolResourceFiles.Read(source.Path, slot.Shape.MaxBytes);
+                if (ToolResourceFiles.Hash(bytes) != source.Hash) throw Changed();
+                var path = standard ?? Path.Combine(local, "knowledge-backups", source.Hash + ".bak");
+                if (Slot.Exists(path))
                 {
-                    ["id"] = ContentHash.Compute("knowledge-v1:" + id + ":" + kind).Substring(0, 32), ["text"] = KnowledgeStore.CheckText(text),
-                    ["source"] = entry["source"], ["status"] = entry["status"], ["createdAt"] = entry["createdAt"],
-                };
-                var pieces = new JArray();
-                if (nameLength < title.Length) pieces.Add(Piece("title", title));
-                pieces.Add(Piece("body", (string)entry["body"]!));
-                result.Add(new JObject
-                {
-                    ["id"] = id, ["name"] = KnowledgeStore.CheckName(title.Substring(0, nameLength)),
-                    ["color"] = KnowledgeStore.ColorRotation[result.Count % KnowledgeStore.ColorRotation.Length],
-                    ["scope"] = "project", ["use"] = "original", ["mode"] = KnowledgeStore.ModeManual, ["pieces"] = pieces,
-                    ["roles"] = entry["role"] is JToken role ? new JArray(role) : new JArray(),
-                    ["teams"] = entry["team"] is JToken team ? new JArray(team) : new JArray(),
-                    ["createdAt"] = entry["createdAt"], ["updatedAt"] = entry["updatedAt"], ["revision"] = entry["revision"],
-                });
+                    if (ToolResourceFiles.Hash(ToolResourceFiles.Read(path, slot.Shape.MaxBytes)) == source.Hash) return;
+                    if (standard == null) throw Changed();
+                    Save(source);
+                    return;
+                }
+                ToolResourceFiles.WriteNew(path, bytes);
             }
-            return result;
+            if (pending.Previous != null) Save(pending.Previous, slot.Backup);
+            if (pending.Input != null && (slot.Body ? !pending.Share : pending.Input.Path == slot.Target || pending.Input.Path == KnowledgeImport.PriorFile(slot)))
+                Save(pending.Input, pending.Previous == null ? slot.Backup : null);
+            if (pending.Repairs != null && pending.Existing != null)
+                foreach (var id in pending.Repairs)
+                    Save(new Source(pending.Existing.FilesById[id], pending.Existing.HashesById[id]));
+        }
+
+        private static void RetireSources(Pending pending, Action? published)
+        {
+            var slot = pending.Slot;
+            if (pending.Input == null || pending.Share || pending.Input.Path == slot.Target) return;
+            var prior = pending.Input.Path == KnowledgeImport.PriorFile(slot);
+            if (!prior && !slot.Body) return; // External local state is a copy, not an owned file.
+            if (slot.Body && pending.Previous != null)
+            {
+                ToolResourceFiles.DeleteIfHash(pending.Previous.Path, pending.Previous.Hash, Changed().Message);
+                published?.Invoke();
+            }
+            ToolResourceFiles.DeleteIfHash(pending.Input.Path, pending.Input.Hash, Changed().Message);
+            // A retry can already have every Markdown row, leaving only retirement to publish it.
+            published?.Invoke();
+            if (prior)
+            {
+                var local = slot.Root == null ? Path.GetDirectoryName(pending.Input.Path)! : ProjectData.LocalFolder(slot.Root);
+                var marker = Path.Combine(local, (slot.Body ? "knowledge" : slot.Kind) + ".v3.complete");
+                ProjectData.CheckDirectPath(marker);
+                File.Delete(marker);
+            }
+        }
+
+        private static FileStream Acquire(Slot slot)
+        {
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            for (;;)
+            {
+                try { return slot.Body ? slot.Directory!.Lease() : slot.Current.Lease(); }
+                catch (InvalidOperationException ex) when (ex.InnerException is IOException io && (io.HResult & 0xffff) is 32 or 33 && elapsed.ElapsedMilliseconds < 3000)
+                { Thread.Sleep(25); }
+            }
         }
     }
 }

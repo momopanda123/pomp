@@ -44,8 +44,8 @@ export function readRoleMemory(role: string, root: string | undefined, env: Env 
 		if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
 		const data: unknown = JSON.parse(text);
 		if (!data || typeof data !== "object") return [];
-		const { version, root: owner, roles } = data as { version?: unknown; root?: unknown; roles?: unknown };
-		if (version !== 1 || typeof owner !== "string" || rootKey(owner) !== rootKey(root) || !roles || typeof roles !== "object") return [];
+		const { root: owner, roles } = data as { root?: unknown; roles?: unknown };
+		if (typeof owner !== "string" || rootKey(owner) !== rootKey(root) || !roles || typeof roles !== "object" || Array.isArray(roles)) return [];
 		// Own properties only: a role named like an Object member ("constructor") must not reach the prototype.
 		const raw = Object.prototype.hasOwnProperty.call(roles, role) ? (roles as Record<string, unknown>)[role] : undefined;
 		if (!Array.isArray(raw)) return [];
@@ -109,8 +109,8 @@ export function readDefaultKnowledge(root: string | undefined, env: Env = proces
 		if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
 		const data: unknown = JSON.parse(text);
 		if (!data || typeof data !== "object") return [];
-		const { version, root: owner, defaults } = data as { version?: unknown; root?: unknown; defaults?: unknown };
-		if (version !== 1 || typeof owner !== "string" || rootKey(owner) !== rootKey(root)) return [];
+		const { root: owner, defaults } = data as { root?: unknown; defaults?: unknown };
+		if (typeof owner !== "string" || rootKey(owner) !== rootKey(root)) return [];
 		return boundedNotes(defaults);
 	} catch {
 		return [];
@@ -130,8 +130,8 @@ export function readSessionKnowledge(sessionId: string | undefined, root: string
 		if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
 		const data: unknown = JSON.parse(text);
 		if (!data || typeof data !== "object") return [];
-		const { version, root: owner, sessionId: ownerSession, items } = data as { version?: unknown; root?: unknown; sessionId?: unknown; items?: unknown };
-		if (version !== 1 || typeof owner !== "string" || rootKey(owner) !== rootKey(root)) return [];
+		const { root: owner, sessionId: ownerSession, items } = data as { root?: unknown; sessionId?: unknown; items?: unknown };
+		if (typeof owner !== "string" || rootKey(owner) !== rootKey(root)) return [];
 		if (typeof ownerSession !== "string" || !ownerSession || ownerSession !== sessionId) return [];
 		return boundedNotes(items);
 	} catch {

@@ -290,8 +290,8 @@ namespace Pomp.Features
             return options;
         }
         /// <summary>
-        /// Saves the metadata (never the output) of one workspace's jobs to its <c>.pomp/local/terminal-jobs.json</c>. The single file an earlier
-        /// POMP kept for all workspaces is moved in by the first save and replaced by it.
+        /// Saves the metadata (never the output) of one workspace's jobs to its <c>.pomp/local/terminal-jobs.json</c>.
+        /// Earlier shared files are migrated explicitly by the startup update dialog.
         /// </summary>
         private void PersistMetadata(string root)
         {
@@ -301,7 +301,12 @@ namespace Pomp.Features
                 if (!Directory.Exists(root)) return; // A workspace that is gone is not brought back by a late job.
                 JObject data;
                 lock (gate) data = new JObject { ["jobs"] = new JArray(jobs.Where(j => string.Equals(j.Root, root, StringComparison.OrdinalIgnoreCase)).Select(j => new JObject { ["id"] = j.Id, ["root"] = j.Root, ["state"] = j.State, ["origin"] = j.Origin.DeepClone(), ["createdUtc"] = j.Created.ToString("O"), ["exitCode"] = j.ExitCode })) };
-                var file = ProjectData.File(root, "terminal-jobs.json", Path.Combine(environment.DataDirectory, "terminal-jobs.json")); ProjectData.CheckDirectPath(file); AtomicFile.WriteAllText(file, data.ToString());
+                var file = ProjectData.File(root, "terminal-jobs.json");
+                ProjectData.CheckDirectPath(file);
+                var saved = StoreJson.Read(file, long.MaxValue, 16);
+                if (saved != null && (saved["jobs"] is not JArray rows || rows.Any(row => row is not JObject || row["id"]?.Type != JTokenType.String)))
+                    throw new InvalidDataException("Invalid terminal metadata.");
+                AtomicFile.WriteAllText(file, data.ToString());
             }
             catch { lock (gate) persistenceWarning = "Terminal metadata could not be saved; keep this session open to inspect its results."; }
         }

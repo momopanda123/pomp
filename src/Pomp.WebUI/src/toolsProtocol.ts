@@ -23,14 +23,15 @@ export interface CatalogEntry { id: string; kind: CatalogKind; title: string; de
 export interface CatalogStatePayload { entries: CatalogEntry[]; message?: string }
 /** install: id, scope, inputs (MCP). Installs create files only, never overwrite; a skill is on after install, an MCP server off. */
 export interface CatalogCommand { requestId: string; action: 'refresh' | 'install'; id?: string; scope?: ResourceScope; inputs?: Record<string, string> }
-/** Fields the in-page editor can change without losing anything else in the file (docs/ui-protocol.md, in-page resource editing). */
-export interface SkillForm { description: string; body: string }
-export interface RuleForm { description: string; alwaysApply: boolean; globs: string[]; body: string }
-/** A file read for editing: the whole text and its hash; `form` only when every frontmatter key is one the form edits. */
-export interface ResourceDocument { content: string; hash: string; form?: SkillForm | RuleForm }
+/** Fields shared by the skill and rule editors. */
+export interface ResourceForm { description: string; body: string }
+/** A file read for editing: the whole text and its hash; custom frontmatter requires whole-file editing. */
+export interface ResourceDocument { content: string; hash: string; form?: ResourceForm }
 /** What a skills `import` with `ticket` would copy: a chosen SKILL.md brings its whole folder, any other Markdown file only itself. */
 export interface SkillImportPreview { ticket: string; name: string; description: string; file: string; files: number; bytes: number }
-export interface ToolsReply { requestId: string; ok: boolean; error?: string; output?: string; document?: ResourceDocument; skillImport?: SkillImportPreview }
+/** Host receipt for the exact destination bytes. Id is a rule name or a knowledge id. */
+export interface MoveTarget { root: string; scope: ResourceScope; id: string; hash: string }
+export interface ToolsReply { requestId: string; ok: boolean; error?: string; output?: string; document?: ResourceDocument; skillImport?: SkillImportPreview; created?: MoveTarget }
 export interface ToolsCommand { requestId: string; action: 'refresh' | 'set' | 'reset'; active?: string[] }
 /**
  * create: name, scope, description and an optional body (empty: a starter body). read: the file of one row (scope is the listed source) → reply.document. update: expectedHash plus either the form fields (description, body) or the whole text (content).
@@ -40,11 +41,12 @@ export interface ToolsCommand { requestId: string; action: 'refresh' | 'set' | '
 /** enable/disable: name (any source; kept in POMP's own overrides and merged into the engine's disabledExtensions, applied without a restart). */
 export interface SkillsCommand { requestId: string; action: 'refresh' | 'create' | 'pick' | 'import' | 'delete' | 'open' | 'read' | 'update' | 'enable' | 'disable'; scope?: SkillInfo['source']; name?: string; description?: string; body?: string; content?: string; expectedHash?: string; ticket?: string }
 export interface McpCommand { requestId: string; action: 'refresh' | 'save' | 'delete' | 'enable' | 'disable' | 'test' | 'restart'; scope?: ResourceScope; name?: string; server?: McpServer; expectedHash?: string }
-/** A top-level `.pomp/rules/*.mdc` file; `note` says when only the engine can read its frontmatter. */
-export interface RuleInfo { name: string; scope: ResourceScope; file: string; hash: string; description: string; enabled: boolean; alwaysApply: boolean; globs: string[]; note?: string; unreadable?: boolean }
+export type RuleMode = 'disabled' | 'pinned' | 'auto';
+/** A top-level `.pomp/rules/*.mdc` file. Its mode is independent of the document and its hash. */
+export interface RuleInfo { name: string; scope: ResourceScope; file: string; hash: string; description: string; mode: RuleMode; note?: string; unreadable?: boolean }
 export interface RulesStatePayload { rules: RuleInfo[]; diagnostics: string[] }
 /** As SkillsCommand: create takes an optional body; read → reply.document; update takes the form fields or the whole text. */
-export interface RulesCommand { requestId: string; action: 'refresh' | 'create' | 'import' | 'open' | 'delete' | 'read' | 'update' | 'enable' | 'disable'; scope?: ResourceScope; name?: string; description?: string; alwaysApply?: boolean; globs?: string[]; body?: string; content?: string; expectedHash?: string }
+export interface RulesCommand { requestId: string; action: 'refresh' | 'create' | 'import' | 'open' | 'delete' | 'read' | 'update' | 'setMode'; scope?: ResourceScope; name?: string; mode?: RuleMode; description?: string; body?: string; content?: string; expectedHash?: string; moveRoot?: string; forKnowledge?: MoveTarget }
 export type HookEvent = 'onFileSave' | 'onBuild';
 /** A project hook file `.pomp/hooks/<id>.md`; a file that does not parse has `note`, event '' and no script, and can only be opened or deleted. */
 export interface HookInfo { id: string; name: string; file: string; hash: string; description: string; event: HookEvent | ''; glob: string; timeoutSeconds: number; enabled: boolean; script: string; note?: string; unreadable?: boolean }

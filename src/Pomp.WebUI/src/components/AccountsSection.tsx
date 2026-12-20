@@ -1,15 +1,16 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useUsageNow } from '../hooks';
 import { useT } from '../i18n';
-import type { UsageReport } from '../protocol';
-import { ACP_PROVIDER, providerLabel, providerName, type AccountKind, type SetupState } from '../setup';
+import { send, type SetupProviderAccount, type UsageReport } from '../protocol';
+import { ACP_PROVIDER, needsAccountRestart, providerLabel, providerName, type AccountKind, type SetupState } from '../setup';
 import { LOGOUT_REPLY_TIMEOUT_MS, type SetupCommands } from '../setupCommands';
 import { Icon } from './Icon';
 import { Note } from './Note';
 import { plainControls, revealControls } from './RevealControls';
 import { LimitSummary, SubscriptionUsage } from './SubscriptionUsage';
+import { useKnowledgeUpdate } from './tools/KnowledgeUpdateDialog';
 import { SectionRefresh, useRememberedOpen, ViewSection } from './ViewSection';
-import { tightestLimit } from '../usage';
+import { formatUsageAccountLabel, tightestLimit } from '../usage';
 import { Badge } from './ui';
 
 /** "구독" (an engine sign-in) or "API 키" (a saved or environment key): the only thing said about how an account is connected. */
@@ -36,7 +37,21 @@ interface AccountsSectionProps {
 }
 
 interface Account {
+  /** Unique row key (`${providerId}:${credentialId}` when stored account id is known). */
+  rowKey: string;
+  /** Stable DOM test-id suffix: `providerId` when only one row exists for that provider, else `${providerId}-${credentialId}`. */
+  testKey: string;
+  /** Storage key for disclosure preference. */
+  openKey: string;
   id: string;
+  /** Stored omp credential row id for per-account sign-out. */
+  credentialId?: number;
+  /** Whether this stored account is currently active when multiple accounts exist for the provider. */
+  active?: boolean;
+  /** Whether the provider currently has more than one stored account row. */
+  multiAccount?: boolean;
+  /** Display label for this specific account (email / org / plan). */
+  accountLabel?: string;
   /** The tab's display name (providerLabel). */
   name: string;
   kind: AccountKind;
@@ -46,21 +61,60 @@ interface Account {
   reports: UsageReport[];
 }
 
+function normalizeMatchText(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+function isGenericCredentialLabel(label: string): boolean {
+  return /^(?:oauth credential|api key)?\s*#\d+$/i.test(label.trim());
+}
+
+function reportMatchesAccountById(report: UsageReport, stored: SetupProviderAccount): boolean {
+  if (report.credentialId !== undefined && report.credentialId === stored.credentialId) return true;
+  if (report.credentialIds?.includes(stored.credentialId)) return true;
+  return false;
+}
+
+function reportMatchesAccountFallback(report: UsageReport, stored: SetupProviderAccount, providerReports: readonly UsageReport[]): boolean {
+  if (report.credentialId !== undefined || report.credentialIds?.length) return false;
+
+  const label = normalizeMatchText(stored.label);
+  const detail = stored.detail ? normalizeMatchText(stored.detail) : '';
+  const account = report.account ? normalizeMatchText(report.account) : '';
+  const org = report.org ? normalizeMatchText(report.org) : '';
+  const accountId = report.accountId ? normalizeMatchText(report.accountId) : '';
+
+  if (account && org && label === `${account} (${org})`) return true;
+  if (account) {
+    const collides = providerReports.some((other) => other !== report && other.account && normalizeMatchText(other.account) === account);
+    if (!collides && (label === account || label.startsWith(`${account} (`) || detail.includes(account))) return true;
+  }
+  if (accountId && (label === accountId || detail.includes(`account ${accountId}`))) return true;
+  return false;
+}
+
+function logoutMatchesAccount(tag: string | undefined, account: Account): boolean {
+  if (!tag) return false;
+  if (tag === account.rowKey) return true;
+  return account.credentialId === undefined && tag.startsWith(`${account.id}:`);
+}
+
 /**
- * Sign out of a provider. "Sign out" asks first, inline under the row's head (Cancel has the focus, Esc closes it), then posts
- * `logout`. The host removes every stored sign-in of the provider (omp cannot tell its accounts apart) and answers with the provider
- * list as it is afterwards: a provider that is authenticated another way (an API key, an environment variable) is still in it.
+ * Sign out of an account (or, when `credentialId` is absent, every stored sign-in of the provider).
+ * "Sign out" asks first, inline under the row's head (Cancel has the focus, Esc closes it), then posts `logout`.
  */
 function AccountLogout({ account, cmd, disabled }: { account: Account; cmd: SetupCommands; disabled: boolean }) {
   const t = useT();
   const [asking, setAsking] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
-  const answer = cmd.sent.logout?.tag === account.id ? cmd.feedback('logout') : undefined;
+  const answer = logoutMatchesAccount(cmd.sent.logout?.tag, account) ? cmd.feedback('logout') : undefined;
   const pending = answer?.pending === true;
   // One sign-out at a time, whichever row asked for it.
   const busy = cmd.feedback('logout').pending;
-  const title = t('setup.accounts.logoutTitle', { name: account.name });
+  const displayName = account.accountLabel && account.credentialId !== undefined ? `${account.name} (${account.accountLabel})` : account.name;
+  const title = t('setup.accounts.logoutTitle', { name: displayName });
+  const question = t(account.multiAccount ? 'setup.accounts.logoutQuestionSingle' : 'setup.accounts.logoutQuestion');
 
   useEffect(() => {
     if (asking) cancel.current?.focus();
@@ -79,7 +133,17 @@ function AccountLogout({ account, cmd, disabled }: { account: Account; cmd: Setu
   };
   const confirm = (): void => {
     setAsking(false);
-    cmd.post('logout', (requestId) => ({ requestId, action: 'logout', provider: account.id }), account.id, LOGOUT_REPLY_TIMEOUT_MS);
+    cmd.post(
+      'logout',
+      (requestId) => ({
+        requestId,
+        action: 'logout',
+        provider: account.id,
+        ...(account.credentialId !== undefined ? { credentialId: account.credentialId } : {}),
+      }),
+      account.rowKey,
+      LOGOUT_REPLY_TIMEOUT_MS,
+    );
   };
 
   return (
@@ -88,7 +152,7 @@ function AccountLogout({ account, cmd, disabled }: { account: Account; cmd: Setu
         ref={opener}
         type="button"
         className="btn subtle small acct-logout"
-        data-testid={`logout-${account.id}`}
+        data-testid={`logout-${account.testKey}`}
         disabled={disabled || busy}
         aria-busy={pending || undefined}
         aria-expanded={asking}
@@ -109,7 +173,7 @@ function AccountLogout({ account, cmd, disabled }: { account: Account; cmd: Setu
           className="acct-confirm"
           role="group"
           aria-label={plainControls(title)}
-          data-testid={`logout-confirm-${account.id}`}
+          data-testid={`logout-confirm-${account.testKey}`}
           // A click on its text leaves the focus inside, so Esc still closes it (instead of moving to the composer).
           tabIndex={-1}
           onKeyDown={(event) => {
@@ -121,12 +185,12 @@ function AccountLogout({ account, cmd, disabled }: { account: Account; cmd: Setu
           }}
         >
           <span className="acct-confirm-title">{revealControls(title)}</span>
-          <span className="acct-confirm-question">{t('setup.accounts.logoutQuestion')}</span>
+          <span className="acct-confirm-question">{question}</span>
           <div className="ui-form-actions">
-            <button ref={cancel} type="button" className="btn subtle small" data-testid={`logout-cancel-${account.id}`} onClick={close}>
+            <button ref={cancel} type="button" className="btn subtle small" data-testid={`logout-cancel-${account.testKey}`} onClick={close}>
               {t('dialog.cancel')}
             </button>
-            <button type="button" className="btn small danger" data-testid={`logout-yes-${account.id}`} disabled={disabled || busy} onClick={confirm}>
+            <button type="button" className="btn small danger" data-testid={`logout-yes-${account.testKey}`} disabled={disabled || busy} onClick={confirm}>
               {t('setup.accounts.logout')}
             </button>
           </div>
@@ -134,7 +198,7 @@ function AccountLogout({ account, cmd, disabled }: { account: Account; cmd: Setu
       )}
       {answer?.error && <div className="acct-note"><Note tone="error" text={answer.error} onDismiss={() => cmd.clear('logout')} /></div>}
       {answer?.done && (
-        <span className="hint warn acct-note" role="status" data-testid={`logout-still-${account.id}`}>
+        <span className="hint warn acct-note" role="status" data-testid={`logout-still-${account.testKey}`}>
           {t('setup.accounts.stillSignedIn')}
         </span>
       )}
@@ -143,51 +207,57 @@ function AccountLogout({ account, cmd, disabled }: { account: Account; cmd: Setu
 }
 
 /**
- * The connected accounts (providers with `authenticated`), each with its usage: a labelled bar per limit and the local time it
- * resets, and a "Sign out". An entry omp takes an API key for is an API-key account; with its key saved here there is nothing to
- * sign out of (the key is deleted in the API-key table). Usage that the host reports for a provider the list does not mark as signed
- * in (an API key, an environment variable) is shown too: the user should see every limit that applies.
- */
-/**
  * One connected account: the head (name, kind, address, sign-out) opens and closes its usage like a section. The current model's
  * provider is open until the viewer chooses; a closed account names its tightest limit in the head.
  */
-function AccountItem({ account, cmd, disabled, current, modelId, loading, now, locale }: { account: Account; cmd: SetupCommands; disabled: boolean; current: boolean; modelId: string | undefined; loading: boolean; now: number; locale: string }) {
+function AccountItem({ account, allReports, cmd, disabled, current, modelId, loading, now, locale }: { account: Account; allReports: readonly UsageReport[]; cmd: SetupCommands; disabled: boolean; current: boolean; modelId: string | undefined; loading: boolean; now: number; locale: string }) {
   const t = useT(); const bodyId = useId();
-  const [open, setOpen] = useRememberedOpen(`account:${account.id}`, current);
-  const emails = [...new Set(account.reports.map((report) => report.account).filter((value): value is string => !!value))];
+  const [open, setOpen] = useRememberedOpen(account.openKey, current);
+  const emails = [...new Set(account.reports.map((report) => formatUsageAccountLabel(report, allReports)).filter((value): value is string => !!value))];
+  const headLabel = account.accountLabel ?? (emails.length === 1 ? emails[0] : undefined);
   const hasBody = account.reports.length > 0 || loading;
   const top = tightestLimit(account.reports, account.id, modelId, now);
+  const passiveLogout = !account.authenticated && logoutMatchesAccount(cmd.sent.logout?.tag, account) ? cmd.feedback('logout') : undefined;
   return (
-    <li className="acct" data-testid={`account-${account.id}`}>
+    <li className="acct" data-testid={`account-${account.testKey}`} data-provider={account.id} data-credential-id={account.credentialId}>
       <div className="acct-head">
-        <button type="button" className="acct-toggle" data-testid={`account-toggle-${account.id}`} aria-expanded={hasBody ? open : undefined} aria-controls={hasBody ? bodyId : undefined}
+        <button type="button" className="acct-toggle" data-testid={`account-toggle-${account.testKey}`} aria-expanded={hasBody ? open : undefined} aria-controls={hasBody ? bodyId : undefined}
           disabled={!hasBody} title={t(open ? 'section.collapse' : 'section.expand')} onClick={() => setOpen(!open)}>
           {hasBody && <Icon name={open ? 'chevronDown' : 'chevron'} size={12} />}
           <span className="acct-who">
             <span className="acct-title">
               <span className="acct-name">{revealControls(account.name)}</span>
-              <AccountKindBadge kind={account.kind} testId={`account-kind-${account.id}`} />
+              <AccountKindBadge kind={account.kind} testId={`account-kind-${account.testKey}`} />
+              {account.multiAccount && account.active && <Badge tone="ok" icon="check" testId={`account-active-${account.testKey}`}>{t('setup.keys.active')}</Badge>}
             </span>
-            {emails.length === 1 && <span className="acct-label" data-testid="account-label">{revealControls(emails[0])}</span>}
-            {account.id === ACP_PROVIDER && emails.length === 0 && <span className="acct-label">{t('setup.acp.signIn')}</span>}
+            {headLabel && <span className="acct-label" data-testid="account-label" title={plainControls(headLabel)}>{revealControls(headLabel)}</span>}
+            {account.id === ACP_PROVIDER && !headLabel && <span className="acct-label">{t('setup.acp.signIn')}</span>}
           </span>
-          {!open && top && <LimitSummary limit={top.limit} observedAt={top.report.fetchedAt} now={now} locale={locale} testId={`account-summary-${account.id}`} />}
+          {!open && top && <LimitSummary limit={top.limit} observedAt={top.report.fetchedAt} now={now} locale={locale} testId={`account-summary-${account.testKey}`} />}
           {!open && account.reports.length === 0 && loading && <span className="acct-summary usage-row unknown" role="status"><span className="acct-summary-name">{t('setup.usage.loading')}</span></span>}
           {account.reauth && !loading && <span className="acct-summary usage-row unknown" role="status"><span className="acct-summary-name">{t('meter.quotaReauth')}</span></span>}
         </button>
         {account.authenticated && <AccountLogout account={account} cmd={cmd} disabled={disabled} />}
+        {passiveLogout?.error && <div className="acct-note"><Note tone="error" text={passiveLogout.error} onDismiss={() => cmd.clear('logout')} /></div>}
+        {passiveLogout?.done && (
+          <span className="hint warn acct-note" role="status" data-testid={`logout-still-${account.testKey}`}>
+            {t('setup.accounts.stillSignedIn')}
+          </span>
+        )}
       </div>
       {open && hasBody && (
         <div className="acct-body" id={bodyId}>
           {account.reports.length === 0
             ? <span className="acct-usage-status ui-muted" role="status">{t('setup.usage.loading')}</span>
-            : account.reports.map((report, index) => (
-              <div className="acct-report" key={`${report.account ?? ''}:${index}`}>
-                {emails.length > 1 && report.account && <div className="acct-label" data-testid="account-label">{revealControls(report.account)}</div>}
-                {report.limits.length > 0 && <SubscriptionUsage report={report} modelId={modelId} now={now} locale={locale} />}
-              </div>
-            ))}
+            : account.reports.map((report, index) => {
+              const reportLabel = formatUsageAccountLabel(report, allReports);
+              return (
+                <div className="acct-report" key={`${report.account ?? ''}:${report.org ?? ''}:${index}`}>
+                  {emails.length > 1 && reportLabel && <div className="acct-label" data-testid="account-label" title={plainControls(reportLabel)}>{revealControls(reportLabel)}</div>}
+                  {report.limits.length > 0 && <SubscriptionUsage report={report} modelId={modelId} now={now} locale={locale} />}
+                </div>
+              );
+            })}
         </div>
       )}
     </li>
@@ -197,6 +267,8 @@ function AccountItem({ account, cmd, disabled, current, modelId, loading, now, l
 export function AccountsSection({ setup, cmd, state, usageBusy, usageError, locale, inert, onRefreshUsage }: AccountsSectionProps) {
   const t = useT();
   const titleId = useId();
+  const updates = useKnowledgeUpdate();
+  const restart = needsAccountRestart(setup);
   const usage = setup.usage;
   const providers = setup.providers;
   const now = useUsageNow(usage);
@@ -204,26 +276,115 @@ export function AccountsSection({ setup, cmd, state, usageBusy, usageError, loca
   const currentModelId = setup.currentModel?.id;
   const loginState = setup.login.state;
 
+  const allReports = useMemo(() => (providers ? usage?.reports ?? [] : []), [providers, usage]);
+
   const accounts = useMemo<Account[]>(() => {
     // Until the provider list arrives a usage report has only the provider's internal id: wait instead of showing that id.
-    const reports = providers ? usage?.reports ?? [] : [];
+    const reports = allReports;
+    const matchedReports = new Set<UsageReport>();
     const savedKeys = new Set(setup.keys.map((saved) => saved.provider));
-    const list: Account[] = (providers ?? [])
-      .filter((provider) => provider.authenticated)
-      .map((provider) => {
-        const apiKey = provider.kind === 'apiKey';
-        return { id: provider.id, name: providerLabel(provider.id, provider.name), kind: apiKey ? 'apiKey' as const : 'subscription' as const,
-          authenticated: !(apiKey && savedKeys.has(provider.id)), reauth: usage?.reauthProviders?.includes(provider.id),
-          reports: reports.filter((report) => report.provider === provider.id) };
+    const list: Account[] = [];
+
+    for (const provider of providers ?? []) {
+      if (!provider.authenticated) continue;
+      const providerReports = reports.filter((report) => report.provider === provider.id);
+      const displayName = providerLabel(provider.id, provider.name);
+      const stored = provider.accounts;
+      if (stored && stored.length > 0) {
+        const providerReauth = usage?.reauthProviders?.includes(provider.id) === true;
+        for (const entry of stored) {
+          // Explicit credentialId / credentialIds matches may belong to multiple stored accounts (merged org/plan reports).
+          let entryReports = providerReports.filter((report) =>
+            reportMatchesAccountById(report, entry) || (!matchedReports.has(report) && reportMatchesAccountFallback(report, entry, providerReports)),
+          );
+          if (entryReports.length === 0 && stored.length === 1) {
+            const unmatched = providerReports.filter((report) => !matchedReports.has(report)
+              && (report.credentialId === undefined || report.credentialId === entry.credentialId)
+              && (!report.credentialIds?.length || report.credentialIds.includes(entry.credentialId)));
+            if (unmatched.length === 1) entryReports = unmatched;
+          }
+          for (const report of entryReports) matchedReports.add(report);
+          const single = stored.length === 1;
+          const kind: AccountKind = provider.kind === 'apiKey' || entry.type === 'api_key' ? 'apiKey' : 'subscription';
+          const fallbackLabel = entryReports.length === 1 ? formatUsageAccountLabel(entryReports[0]!, reports) : undefined;
+          const accountLabel = isGenericCredentialLabel(entry.label) && fallbackLabel ? fallbackLabel : entry.label;
+          list.push({
+            rowKey: `${provider.id}:${entry.credentialId}`,
+            testKey: single ? provider.id : `${provider.id}-${entry.credentialId}`,
+            openKey: single ? `account:${provider.id}` : `account:${provider.id}:${entry.credentialId}`,
+            id: provider.id,
+            credentialId: entry.credentialId,
+            active: entry.active === true,
+            multiAccount: !single,
+            accountLabel,
+            name: displayName,
+            kind,
+            authenticated: true,
+            reauth: providerReauth && entryReports.length === 0,
+            reports: entryReports,
+          });
+        }
+        continue;
+      }
+
+      // No stored credential rows (ACP, older engine without get_logout_accounts, or env/API-key-only auth).
+      const hasStoredRowsList = Array.isArray(stored);
+      const apiKey = provider.kind === 'apiKey' || (hasStoredRowsList && stored.length === 0 && provider.id !== ACP_PROVIDER);
+      const canSignOut = !hasStoredRowsList && !(apiKey && savedKeys.has(provider.id));
+      for (const report of providerReports) matchedReports.add(report);
+      list.push({
+        rowKey: provider.id,
+        testKey: provider.id,
+        openKey: `account:${provider.id}`,
+        id: provider.id,
+        name: displayName,
+        kind: apiKey ? 'apiKey' : 'subscription',
+        authenticated: canSignOut,
+        reauth: usage?.reauthProviders?.includes(provider.id),
+        reports: providerReports,
       });
+    }
+
+    const unmatchedByProvider = new Map<string, UsageReport[]>();
     for (const report of reports) {
-      if (!list.some((account) => account.id === report.provider)) {
-        // Usage of a provider nobody signed in to comes from an API key (saved here or in the environment).
-        list.push({ id: report.provider, name: providerLabel(report.provider, providerName(providers, report.provider)), kind: 'apiKey', authenticated: false, reports: reports.filter((other) => other.provider === report.provider) });
+      if (matchedReports.has(report)) continue;
+      const bucket = unmatchedByProvider.get(report.provider);
+      if (bucket) bucket.push(report);
+      else unmatchedByProvider.set(report.provider, [report]);
+    }
+    for (const [providerId, providerReports] of unmatchedByProvider) {
+      const displayName = providerLabel(providerId, providerName(providers, providerId));
+      const existingCount = list.filter((account) => account.id === providerId).length;
+      if (existingCount === 0 && providerReports.length === 1) {
+        list.push({
+          rowKey: providerId,
+          testKey: providerId,
+          openKey: `account:${providerId}`,
+          id: providerId,
+          name: displayName,
+          kind: 'apiKey',
+          authenticated: false,
+          reports: providerReports,
+        });
+      } else {
+        providerReports.forEach((report, index) => {
+          const suffix = report.credentialId ?? index;
+          list.push({
+            rowKey: `${providerId}:report:${suffix}`,
+            testKey: `${providerId}-report-${suffix}`,
+            openKey: `account:${providerId}:report:${suffix}`,
+            id: providerId,
+            accountLabel: formatUsageAccountLabel(report, reports),
+            name: displayName,
+            kind: 'apiKey',
+            authenticated: false,
+            reports: [report],
+          });
+        });
       }
     }
     return list;
-  }, [providers, usage, setup.keys]);
+  }, [providers, allReports, usage, setup.keys]);
 
   // A new sign-in retires the note of an earlier sign-out (the provider may be signed in again).
   useEffect(() => {
@@ -231,6 +392,8 @@ export function AccountsSection({ setup, cmd, state, usageBusy, usageError, loca
   }, [loginState]);
 
   const updated = usage?.fetchedAt !== undefined ? new Date(usage.fetchedAt).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : undefined;
+  const showTime = accounts.length > 0 && !usageBusy && updated;
+  const showLoading = accounts.length > 0 && usageBusy && usage;
   // The host reports a failed fetch in the usage itself and, for this page's own command, as the answer: show the text once.
   const usageFailure = usage?.error ?? usageError;
 
@@ -250,25 +413,30 @@ export function AccountsSection({ setup, cmd, state, usageBusy, usageError, loca
       {accounts.length > 0 && (
         <ul className="acct-list" data-testid="account-list">
           {accounts.map((account) => (
-            <AccountItem key={account.id} account={account} cmd={cmd} disabled={inert || loginState === 'running'} current={account.id === currentProvider}
+            <AccountItem key={account.rowKey} account={account} allReports={allReports} cmd={cmd} disabled={inert || loginState === 'running'} current={account.id === currentProvider}
               modelId={account.id === currentProvider ? currentModelId : undefined} loading={usageBusy && !account.reports.length} now={now} locale={locale} />
           ))}
         </ul>
       )}
 
-      {accounts.length > 0 && (usageBusy && usage || !usageBusy && updated) && (
+      {(showLoading || showTime || restart) && (
         <div className="ui-card-foot acct-foot">
-          {usageBusy && usage ? (
+          {showLoading && (
             <span className="hint usage-status" role="status" data-testid="usage-loading">
               <span className="spinner" aria-hidden="true" />
               {t('setup.usage.loading')}
             </span>
-          ) : (
+          )}
+          {showTime && (
             <span className="hint usage-status" data-testid="usage-updated">
               <Icon name="history" size={12} />
-              {t('setup.usage.updated', { time: updated! })}
+              {t('setup.usage.updated', { time: showTime })}
             </span>
           )}
+          {restart && <button type="button" className="btn small" data-testid="accounts-restart"
+            disabled={inert || loginState === 'running'} onClick={() => { updates?.rearm(); send('bridge/restart', {}); }}>
+            <Icon name="restart" size={12} />{t('setup.restart')}
+          </button>}
         </div>
       )}
       {usageFailure && !usageBusy && <div className="acct-inset"><Note tone="error" text={t('setup.usage.failed')} detail={usageFailure} /></div>}

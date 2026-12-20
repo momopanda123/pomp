@@ -1,11 +1,13 @@
 import type { HostMessageType, HostToUi, UiToHost } from '../protocol';
-import type { AgentHistoryEntry, ConversationPartner, ConversationPlan, HistoryFilter, QueueState, RemoteTabMark } from '../conversationProtocol';
+import type { AgentHistoryEntry, BackgroundSession, ConversationPartner, ConversationPlan, HistoryFilter, QueueState, RemoteTabMark } from '../conversationProtocol';
 
 /** Browser-only chat tabs, queue and bounded history fixtures. Never invokes a provider. */
 export function createMockConversations(post: <K extends HostMessageType>(type: K, payload: HostToUi[K]) => void, options: {
   root: string; plan: (id: string, partner: ConversationPartner) => ConversationPlan;
   /** A tab's own title (the conversation's history title); the plan only carries the engine's session name, like the host. */
   tabTitle: (id: string, partner: ConversationPartner) => string | undefined;
+  /** Hidden background conversations kept running or recently completed off screen. */
+  background?: () => BackgroundSession[];
   sessionId: () => string; busy: () => boolean; start: (input: UiToHost['chat/send']) => void;
   /** The queue's "send now": to the running agent (`chat/steered`), or a turn when nothing runs. */
   steer: (input: UiToHost['chat/send']) => void;
@@ -41,7 +43,8 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
     const partner = partners.get(options.sessionId()) ?? { kind: 'main' as const };
     const plans = open.map(id => options.plan(id, partners.get(id)!));
     post('conversation/tabsState', { root: options.root, plans, sessionId: options.sessionId(), partner, title: titleOf(partner),
-      tabs: open.map(id => ({ sessionId: id, partner: partners.get(id)!, title: remote.get(id)?.title || options.tabTitle(id, partners.get(id)!) || titleOf(partners.get(id)!), isRunning: marks.has(id) || plans.some(plan => plan.sessionId === id && (plan.isStreaming || plan.hasPendingAsyncWork)), waiting: marks.get(id) === 'waiting', remote: remote.get(id)?.mark ?? null })) });
+      tabs: open.map(id => ({ sessionId: id, partner: partners.get(id)!, title: remote.get(id)?.title || options.tabTitle(id, partners.get(id)!) || titleOf(partners.get(id)!), isRunning: marks.has(id) || plans.some(plan => plan.sessionId === id && (plan.isStreaming || plan.hasPendingAsyncWork)), waiting: marks.get(id) === 'waiting', remote: remote.get(id)?.mark ?? null })),
+      backgroundSessions: options.background?.() ?? [] });
   };
   const snapshot = () => { publishTabs(); publishQueue(); publishHistory(); };
   const matches = (entry: AgentHistoryEntry, filter?: HistoryFilter) => (!filter?.kind || entry.target.kind === filter.kind) && (!filter?.id || entry.target.id === filter.id) && (!filter?.status || entry.status === filter.status) && (!entry.pinned || filter?.includePinned === true);
@@ -70,7 +73,7 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
   };
   const tryQueue = (input: UiToHost['chat/send']) => { if (!options.busy() && !queue.items.length) return false; enqueue(route(input), canSteer(input)); return true; };
   const pause = (reason: string) => { if (!queue.items.length) return; queue.paused = true; queue.reason = reason; publishQueue(); };
-  /** Select an open conversation; keep both when starting a sibling while its owner is busy. */
+  /** Select an open conversation; same-partner switches keep one visible tab (previous busy work moves to hidden background). */
   const changedSession = (assign?: ConversationPartner, sibling = false) => {
     const id = options.sessionId();
     if (assign) partners.set(id, assign);
@@ -78,7 +81,8 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
     partners.set(id, partner);
     if (!open.includes(id)) {
       const previousTab = open.indexOf(queueOwner);
-      if (!sibling && previousTab >= 0 && same(partners.get(queueOwner), partner)) open[previousTab] = id;
+      if (previousTab >= 0 && same(partners.get(queueOwner), partner)) open[previousTab] = id;
+      else if (!sibling) open.push(id);
       else open.push(id);
     }
     if (queueOwner !== id) {

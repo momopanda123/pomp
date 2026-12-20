@@ -424,8 +424,9 @@ button.acct-toggle > .acct-who {
 }
 
 .acct-usage-status { font-size: .92em; }
-.acct-foot { min-height: 30px; padding-top: 4px; padding-bottom: 4px; }
-.acct-foot .usage-status { color: var(--pomp-muted-fg); font-size: .92em; }
+.acct-foot { flex-wrap: nowrap; min-height: 30px; padding-top: 4px; padding-bottom: 4px; }
+.acct-foot .usage-status { min-width: 0; color: var(--pomp-muted-fg); font-size: .92em; }
+.acct-foot .btn { margin-inline-start: auto; flex: none; }
 
 /* In the account rows a limit is one line — name · bar · value — with the reset time under the bar; the rows of an account share
    their columns (subgrid), so the bars line up. */
@@ -597,7 +598,8 @@ button.acct-toggle > .acct-who {
 }
 
 .prov-tile > .ui-badge { flex: none; }
-.prov-tile-check { display: inline-flex; flex: none; color: var(--pomp-success); }
+.prov-tile-check { display: inline-flex; flex: none; align-items: center; gap: 3px; color: var(--pomp-success); }
+.prov-tile-count { font-size: .85em; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; }
 .prov-section.required .prov-tile { min-height: 46px; }
 .prov-empty { --ui-empty-rows: 1; }
 
@@ -669,27 +671,6 @@ button.acct-toggle > .acct-who {
   overflow: visible;
 }
 
-.setup-notice {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 8px;
-  padding: 7px 9px;
-  border: 1px solid color-mix(in srgb, var(--pomp-warning) 55%, transparent);
-  border-radius: var(--pomp-radius);
-  background: color-mix(in srgb, var(--pomp-warning) 12%, transparent);
-}
-
-.setup-notice > .icon {
-  color: var(--pomp-warning);
-}
-
-.setup-notice-text {
-  flex: 1 1 10em;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
 /* Model sharing: the address and one-time code to enter on the other PC, the connected PCs, and the connect form on that PC. */
 .share-block { gap: 8px; }
 .share-block + .share-block, .share-block + .share-clients, .share-clients + .share-block { border-top: 1px solid var(--pomp-border); }
@@ -712,7 +693,36 @@ button.acct-toggle > .acct-who {
 .share-confirm { margin: 0 10px 10px; }
 .share-client-name { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* Narrow pane: tighter padding. */
+/* Narrow pane: stack key/server rows below 440px so badges and controls never clip. */
+@media (max-width: 440px) {
+  .key-section .ui-table {
+    grid-template-columns: minmax(0, 1fr);
+    column-gap: 0;
+  }
+
+  .key-section .ui-th {
+    display: none;
+  }
+
+  .key-section .ui-tr:not(.ui-th) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 6px;
+    row-gap: 4px;
+    padding: 6px 8px;
+  }
+
+  .key-section .ui-tr > .key-provider-cell {
+    flex: 1 1 100%;
+  }
+
+  .key-section .ui-tr > .ui-actions {
+    flex: none;
+    margin-left: auto;
+  }
+}
+
 @media (max-width: 360px) {
   .setup-head {
     padding-left: 8px;

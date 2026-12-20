@@ -257,7 +257,7 @@
     <_PompWebUiSource Include="$(PompWebUiDir)src\**\*;$(PompWebUiDir)index.html;$(PompWebUiDir)package.json;$(PompWebUiDir)package-lock.json;$(PompWebUiDir)vite.config.ts;$(PompWebUiDir)tsconfig*.json" />
   </ItemGroup>
   <!--
-    omp-extension\vendor\ (minimatch + yaml bundled for the rule extensions) is generated from the pinned lockfile and not committed:
+    omp-extension\vendor\ (yaml bundled for the rule extensions) is generated from the pinned lockfile and not committed:
     build\build.ps1 runs "npm ci" (scripts ignored) and "npm run build:vendor" in src\Pomp.OmpExtension. Without it the project rules
     and resources extensions cannot load, so a Release package must not be built without it.
   -->

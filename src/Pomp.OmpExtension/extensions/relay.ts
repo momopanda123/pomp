@@ -22,7 +22,6 @@ const RESULT_CHARS = 8000;
 const MAX_ENCODED_RECORD = 1024 * 1024 - 2048;
 
 export interface RelayRecord {
-	v: 1;
 	kind: "sent" | "result" | "acp";
 	answer?: string | null;
 	relayId: string;
@@ -60,8 +59,9 @@ export function parseRelayRecord(encoded: string, currentSession: string | undef
 	let request: { sessionId?: unknown; record?: unknown };
 	try { request = JSON.parse(Buffer.from(encoded, "base64").toString("utf8")); } catch { return "invalid"; }
 	if (typeof request?.sessionId !== "string" || request.sessionId !== currentSession) return "stale-session";
-	const record = request.record as Partial<RelayRecord> | null | undefined;
-	if (!record || typeof record !== "object" || record.v !== 1 || (record.kind !== "sent" && record.kind !== "result" && record.kind !== "acp")) return "invalid";
+	const record = request.record as (Partial<RelayRecord> & { v?: unknown }) | null | undefined;
+	if (!record || typeof record !== "object" || (record.kind !== "sent" && record.kind !== "result" && record.kind !== "acp")) return "invalid";
+	delete record.v;
 	if (typeof record.relayId !== "string" || !ID.test(record.relayId)) return "invalid";
 	const target = record.target;
 	if (!target || (target.kind === "main" ? target.id != null :

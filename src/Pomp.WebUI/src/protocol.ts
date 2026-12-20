@@ -6,7 +6,7 @@
 
 import type { CodeReference } from './codeReferences';
 import type { ConversationHostToUi, ConversationPartner, ConversationUiToHost } from './conversationProtocol';
-import type { ToolsHostToUi, ToolsUiToHost } from './toolsProtocol';
+import type { MoveTarget, ToolsHostToUi, ToolsUiToHost } from './toolsProtocol';
 import type { RemoteHostToUi, RemoteUiToHost } from './remoteChannels';
 
 // ---- Shared enumerations -------------------------------------------------------------------
@@ -138,6 +138,15 @@ export interface SetupLogin {
   prompt?: SetupLoginPrompt;
 }
 
+/** One stored sign-in credential of a provider, from omp's `get_logout_accounts`. */
+export interface SetupProviderAccount {
+  credentialId: number;
+  label: string;
+  detail?: string;
+  type: 'oauth' | 'api_key';
+  active?: boolean;
+}
+
 /** An entry omp can sign in to (about 100), from the host's auth helper (`listProviders`). */
 export interface SetupProvider {
   id: string;
@@ -146,6 +155,8 @@ export interface SetupProvider {
   kind: 'apiKey' | 'signIn';
   authenticated: boolean;
   available: boolean;
+  /** Stored credentials for this provider (OAuth accounts or login-entered API keys); absent when unavailable (older engine / ACP). */
+  accounts?: SetupProviderAccount[];
 }
 
 /** A provider the host lets a key be saved for, with the environment variable omp reads it from. */
@@ -157,9 +168,14 @@ export interface SetupApiKeyProvider {
 
 /** A saved key. The key itself never leaves the host. */
 export interface SetupSavedKey {
+  id: string;
   provider: string;
   envVar: string;
   savedUtc: string;
+  /** Optional user-friendly label (e.g. "Personal", "Work"). */
+  label?: string;
+  /** True for the key passed in the provider's env var when starting omp. */
+  active: boolean;
 }
 
 /** The API formats a local model server can speak, as omp's own ids; a server saved without one speaks the first. */
@@ -291,6 +307,14 @@ export interface UsageReport {
   provider: string;
   /** Email / account id label, when omp reports one. */
   account?: string;
+  /** Organization / workspace name or id when distinct from `account`. */
+  org?: string;
+  /** Account id when distinct from `account`. */
+  accountId?: string;
+  /** Stored omp credential row id that produced this report, when known. */
+  credentialId?: number;
+  /** Contributing credential row ids when omp merged duplicate reports for one account. */
+  credentialIds?: number[];
   limits: UsageLimit[];
 }
 
@@ -319,6 +343,8 @@ export interface SetupStatePayload {
   apiKeyProviders: SetupApiKeyProvider[];
   keys: SetupSavedKey[];
   localServers: SetupLocalServer[];
+  /** Saved local server edits not yet acknowledged by this engine, including removal of the last server. */
+  localServerSyncPending?: boolean;
   models?: SetupModel[];
   modelsError?: string;
   currentModel?: { provider: string; id: string };
@@ -344,8 +370,9 @@ export type SetupCommand = { requestId: string } & (
   | { action: 'login'; provider: string }
   | { action: 'loginConsole'; provider?: string }
   | { action: 'answerPrompt'; promptId: string; value?: string }
-  | { action: 'saveKey'; provider: string; key: string }
-  | { action: 'removeKey'; provider: string }
+  | { action: 'saveKey'; provider: string; key?: string; id?: string; label?: string }
+  | { action: 'activateKey'; provider: string; id: string }
+  | { action: 'removeKey'; provider: string; id?: string }
   /** Adds a local model server, or replaces the one with `id`; an empty `key` keeps its saved key, a missing `api` its format. */
   | { action: 'saveLocalServer'; id?: string; name: string; address: string; key?: string; api?: LocalServerApi }
   | { action: 'removeLocalServer'; id: string }
@@ -359,8 +386,8 @@ export type SetupCommand = { requestId: string } & (
   | { action: 'shareRevoke'; name: string }
   /** Connects to another PC's shared models: `address` is `host[:port]`, `code` the normalized one-time code (a secret). */
   | { action: 'connectSharedModels'; address: string; code: string }
-  /** Signs out of every login omp stored for the provider (omp has no per-account logout over RPC); POMP-saved API keys stay. */
-  | { action: 'logout'; provider: string }
+  /** Signs out of one stored account (`credentialId`), or every login omp stored for the provider when omitted; POMP-saved API keys stay. */
+  | { action: 'logout'; provider: string; credentialId?: number }
   | { action: 'setModel'; provider: string; modelId: string }
   | { action: 'setEditorModel'; choice: 'auto' | 'chat' }
   | { action: 'setEditorModel'; choice: 'model'; provider: string; modelId: string }
@@ -430,27 +457,25 @@ export const WORKSPACE_TRUST_REQUIRED = 'workspaceTrustRequired';
 
 /** `project`: shared with the workspace; `user`: every project of this user. */
 export type KnowledgeScope = 'project' | 'user';
-/** `original`: the pieces as written; `optimized`: the compact text the editor model made from them. */
-export type KnowledgeUse = 'original' | 'optimized';
 /** `pinned`: included in every conversation; `auto`: helper model selects when relevant; `manual`: only when ticked in the basket. */
 export type KnowledgeMode = 'pinned' | 'auto' | 'manual';
 /** For `auto` knowledge: `session` stays active in the conversation once selected; `turn` is re-evaluated on every turn. */
 export type KnowledgeAutoRetention = 'session' | 'turn';
-/** Where the lines of an anchored piece are now, as the host found them in the file on disk. */
+/** Where the selected lines are now, as the host found them in the file on disk. */
 export type KnowledgeAnchorStatus = 'current' | 'moved' | 'changed' | 'missing';
-export interface KnowledgePieceAnchor { path: string; startLine: number; endLine: number; status: KnowledgeAnchorStatus }
-/** A saved source or an agent suggestion awaiting the user's acceptance. */
-export interface KnowledgePiece {
-  id: string; text: string; source: 'user' | 'agent' | 'editor'; status: 'saved' | 'candidate'; createdAt: string;
-  /** Workspace-relative path with `/` and the lines the text was taken from. */
-  anchor?: KnowledgePieceAnchor;
-}
-/** A knowledge: a name and a color the user chose, and the pieces collected under it (docs/ui-protocol.md "Knowledge"). */
+export interface KnowledgeLocation { path: string; startLine: number; endLine: number }
+export interface KnowledgeAnchor extends KnowledgeLocation { status: KnowledgeAnchorStatus }
+export interface KnowledgeProposal { id: string; text: string; anchor?: KnowledgeAnchor }
+/** One Markdown document. Proposals are not part of its body until accepted. */
 export interface KnowledgeItem {
-  id: string; name: string; color: string; scope: KnowledgeScope; use: KnowledgeUse; revision: number; createdAt: string; updatedAt: string;
+  id: string; name: string; color: string; scope: KnowledgeScope; revision: number; createdAt: string; updatedAt: string;
+  /** Opaque digest of the entire stored row, including edits outside the page that do not bump revision. */
+  rowHash: string;
+  /** Full path of the knowledge Markdown file on disk (`<root>/.pomp/knowledge/<slug>.md` or `~/.pomp/knowledge/<slug>.md`). */
+  file?: string;
   /** Names of the roles and ids of the teams that always get this knowledge. */
   roles: string[]; teams: string[];
-  /** Every piece is a candidate: an agent proposed this name and the user has not accepted anything yet. */
+  /** An agent proposed this name and the user has not accepted anything yet. */
   candidate: boolean;
   /** Preselected in each conversation unless unticked in that conversation's basket (`mode === 'pinned'`). */
   default: boolean;
@@ -458,27 +483,31 @@ export interface KnowledgeItem {
   mode: KnowledgeMode;
   /** Retention when `mode === 'auto'`: stays in the conversation or applies per turn. */
   autoRetention: KnowledgeAutoRetention;
-  /** `stale`: the pieces changed after the last conversion, so the original is used until it is converted again. */
-  optimized?: { text: string; createdAt: string; stale: boolean };
-  pieces: KnowledgePiece[];
+  body: string;
+  anchors: Array<KnowledgeAnchor & { id: string }>;
+  proposals: KnowledgeProposal[];
 }
-/** A host-issued conversion plan contains counts, never previous knowledge or paths. */
+/** A host-issued startup update plan contains category IDs, counts, and live progress — never private contents or paths. */
+export interface KnowledgeUpdateCategory { id: string; count: number }
+export interface KnowledgeUpdateProgress { completed: number; total: number; failed: number; skipped: number; current?: string }
 export interface KnowledgeMigration {
   planId?: string; project?: number; user?: number; share?: boolean; deferred?: boolean; running?: boolean;
+  needsModel?: boolean; categories?: KnowledgeUpdateCategory[]; progress?: KnowledgeUpdateProgress;
   blocked: KnowledgeScope[]; localPending?: boolean; error?: string;
 }
 export interface KnowledgeSummaryJob {
   jobId: string; status: 'running' | 'paused' | 'cancelled' | 'completed';
   provider: string; modelId: string; thinkingLevel?: string; total: number; completed: number; failed: number; skipped: number;
-  current?: string; error?: string;
+  /** Already committed update steps, outside the per-knowledge outcome counters. */
+  fileSteps?: number;
+  large?: number; current?: string; error?: string;
 }
 /** The full knowledge list of a workspace and the conversation's selection; the answer to every `knowledge/command`. */
 export interface KnowledgeState {
   requestId?: string | null; root: string; sessionId?: string | null;
+  created?: MoveTarget;
   /** Ids of the knowledge selected for the current conversation. */
   selected: string[];
-  /** Id of the knowledge being converted right now. */
-  optimizing?: string | null;
   /** Global auto-inclusion across both scopes, before basket overrides and independent of the items that fit in this message. */
   autoContext?: { total: number; enabled: number; included: number; estimatedTokens: number };
   hidden?: number;
@@ -488,29 +517,32 @@ export interface KnowledgeState {
   summaryJob?: KnowledgeSummaryJob;
   items: KnowledgeItem[]; error?: string;
 }
-/** The editor's "Add to Knowledge ▸ New": lines of a file that become the first piece of a new knowledge. */
-export interface KnowledgeDraft { root: string; path: string; startLine: number; endLine: number; text: string }
+/** The editor's "Add to Knowledge ▸ New": selected lines to save with their location. */
+export interface KnowledgeDraft extends KnowledgeLocation { root: string; text: string }
 export interface KnowledgeFields { name: string; color: string; scope: KnowledgeScope; mode?: KnowledgeMode; autoRetention?: KnowledgeAutoRetention }
-export interface KnowledgePieceInput { text: string; anchor?: { path: string; startLine: number; endLine: number } }
+interface KnowledgeTarget { id: string; revision: number; expectedHash: string }
 /** What the page asks of the knowledge store; the host answers each with a full `knowledge/state` carrying the same `requestId`. */
 export type KnowledgeCommand =
   | { action: 'refresh' }
-  | { action: 'migrate' | 'reoptimize'; planId: string; provider: string; modelId: string; thinkingLevel?: string; server?: Pick<SetupLocalServer, 'address' | 'api'> }
+  | { action: 'migrate'; planId: string; provider?: string; modelId?: string; thinkingLevel?: string; server?: Pick<SetupLocalServer, 'address' | 'api'> }
+  | { action: 'reoptimize'; planId: string; provider: string; modelId: string; thinkingLevel?: string; server?: Pick<SetupLocalServer, 'address' | 'api'> }
   | { action: 'deferMigration'; planId: string }
-  | { action: 'cancelReoptimize' | 'retryReoptimize'; jobId: string }
-  | { action: 'create'; knowledge: KnowledgeFields; piece?: KnowledgePieceInput }
-  | { action: 'update'; id: string; revision: number; knowledge: KnowledgeFields & { use: KnowledgeUse } }
-  | { action: 'delete'; id: string; revision: number }
+  | { action: 'cancelReoptimize'; jobId: string }
+  | { action: 'retryReoptimize'; jobId: string; provider?: string; modelId?: string; thinkingLevel?: string; server?: Pick<SetupLocalServer, 'address' | 'api'> }
+  | { action: 'create'; knowledge: KnowledgeFields & { body?: string }; anchor?: KnowledgeLocation; forMove?: boolean }
   | { action: 'move'; id: string; targetId: string; after: boolean }
-  | { action: 'setDefault'; id: string; revision: number; on: boolean }
-  | { action: 'setMode'; id: string; revision: number; mode: KnowledgeMode }
-  | { action: 'addPiece'; id: string; scope: KnowledgeScope; revision: number; piece: KnowledgePieceInput }
-  | { action: 'updatePiece'; id: string; revision: number; pieceId: string; text: string }
-  | { action: 'deletePiece'; id: string; revision: number; pieceId: string }
-  | { action: 'acceptPiece'; id: string; revision: number; pieceId: string }
-  | { action: 'optimize'; id: string; revision: number }
-  | { action: 'assign'; kind: 'role' | 'team'; name: string; visibleIds: string[]; ids: string[] }
-  | { action: 'select'; ids: string[] };
+  | (KnowledgeTarget & (
+    | { action: 'update'; knowledge: Required<KnowledgeFields> & { body?: string } }
+    | { action: 'delete'; forRule?: MoveTarget }
+    | { action: 'setDefault'; on: boolean }
+    | { action: 'setMode'; mode: KnowledgeMode }
+    | { action: 'append'; scope: KnowledgeScope; text: string; anchor?: KnowledgeLocation }
+    | { action: 'acceptProposal' | 'rejectProposal'; proposalId: string }
+  ))
+  | { action: 'assign'; kind: 'role' | 'team'; name: string; visibleIds: string[]; ids: string[]; expectedHashes: Record<string, string> }
+  | { action: 'select'; ids: string[] }
+  | { action: 'open'; id: string }
+  | { action: 'openAnchor'; path: string; line: number };
 /** An ordered, reusable workspace workflow. Each run gets its own conversation plan and task statuses. */
 export interface SavedWorkflow { id: string; revision: number; name: string; tasks: string[] }
 /** An automation rule (AgentHookStore): an event, a schedule or Run now only triggers it. Event-driven actions that send messages need the per-conversation switch. */

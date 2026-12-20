@@ -5,6 +5,16 @@ export interface ConversationPartner { kind: 'main' | 'agent' | 'team'; id?: str
 export interface RemoteTabMark { type: string; label: string }
 /** An open conversation other than the Default tab, identified by sessionId even when several tabs share a partner. */
 export interface ConversationTab { sessionId: string; partner: ConversationPartner; title?: string; isRunning?: boolean; waiting?: boolean; remote?: RemoteTabMark | null }
+/** A conversation kept running or recently completed in the background for its agent or team tab. */
+export interface BackgroundSession {
+  sessionId: string;
+  partner: ConversationPartner;
+  title?: string;
+  isRunning?: boolean;
+  waiting?: boolean;
+  completedUnseen?: boolean;
+  isLive?: boolean;
+}
 /** Live plan metadata; task pages remain on the engine that owns this conversation. */
 export interface ConversationPlan {
   sessionId: string; title: string; partner: ConversationPartner; ready: boolean;
@@ -13,6 +23,7 @@ export interface ConversationPlan {
 }
 /** All open conversations, including the initial agent, use the same tab records. */
 export interface TabsState { root: string; plans: ConversationPlan[]; sessionId?: string | null; partner: ConversationPartner; title?: string; message?: string; tabs: ConversationTab[];
+  backgroundSessions?: BackgroundSession[];
   pendingAction?: 'open' | 'activate' | 'close' | 'new'; pendingRequestId?: string; pendingPartner?: ConversationPartner; pendingSessionId?: string }
 export interface CommandReply { requestId: string; ok: boolean; error?: string }
 export interface QueueItem {
@@ -41,8 +52,8 @@ export interface ConversationHostToUi {
   'agents/historyReply': CommandReply;
 }
 export interface ConversationUiToHost {
-  /** Open a partner, or activate/close/reorder the tab identified by its session id. */
-  'conversation/tab': { requestId: string; action: 'open' | 'activate' | 'close' | 'reorder'; partner?: ConversationPartner; sessionId?: string; targetSessionId?: string; after?: boolean; switching?: boolean };
+  /** Open a partner, or activate/close/stop/reorder the tab or background session identified by its session id. */
+  'conversation/tab': { requestId: string; action: 'open' | 'activate' | 'close' | 'stop' | 'reorder'; partner?: ConversationPartner; sessionId?: string; targetSessionId?: string; after?: boolean; switching?: boolean };
   /** steer: the item leaves the queue and goes to the running agent now (with nothing running it is sent normally). */
   'chat/queue': { requestId: string; action: 'edit' | 'remove' | 'move' | 'clear' | 'pause' | 'resume' | 'steer'; id?: string; text?: string; index?: number };
   'agents/history': { requestId: string; action: 'refresh' | 'delete' | 'clear' | 'pin' | 'unpin' | 'label' | 'rerun'; id?: string; label?: string; filter?: HistoryFilter };

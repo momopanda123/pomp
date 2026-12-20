@@ -197,7 +197,7 @@ namespace Pomp.Hosting
             var first = exchange.Messages[0];
             var record = new JObject
             {
-                ["v"] = 1, ["kind"] = "acp", ["relayId"] = exchange.Id,
+                ["kind"] = "acp", ["relayId"] = exchange.Id,
                 ["target"] = exchange.Agent != null ? new JObject { ["kind"] = "agent", ["id"] = exchange.Agent } : new JObject { ["kind"] = "main" },
                 ["text"] = TextUtil.Truncate(first.Display, RestoredTextLimit), ["answer"] = answer,
                 ["status"] = count == exchange.Messages.Count ? exchange.Status : "completed", ["model"] = exchange.Model,

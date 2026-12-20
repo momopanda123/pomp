@@ -13,10 +13,9 @@ using Pomp.Ui;
 
 namespace Pomp.Hosting
 {
-    // Event rules between agents and teams (AgentHookStore). Notify rules always run; forward rules queue an ordinary chat
-    // message only while the user has switched automatic forwarding on for this conversation. A forwarded message goes through
-    // the chat queue and approvals like any other; events of a turn a rule started never forward again (chain depth 1); each
-    // event fires once; a conversation forwards at most MaxHookForwards times; switching or reconnecting turns forwarding off.
+    // Event rules between agents and teams (AgentHookStore). Individual rule switches govern execution; forwarded messages go
+    // through the chat queue and approvals like any other; events of a turn a rule started never forward again (chain depth 1);
+    // each event fires once; a conversation forwards at most MaxHookForwards times.
     public sealed partial class PompSession
     {
         private const int MaxHookForwards = 10;
@@ -26,7 +25,7 @@ namespace Pomp.Hosting
         internal Func<DateTimeOffset> RoutineClock = () => DateTimeOffset.UtcNow;
 
         private string _hookSession = "";
-        private bool _hookAutoForward;
+        private bool _hookAutoForward = true;
         private int _hookForwards;
         private readonly HashSet<string> _hookSeen = new HashSet<string>(StringComparer.Ordinal);
         private readonly List<JObject> _hookLog = new List<JObject>();
@@ -289,7 +288,7 @@ namespace Pomp.Hosting
         private void ResetHooksIfSessionChangedLocked(string session)
         {
             if (_hookSession == session) return;
-            _hookSession = session; _hookAutoForward = false; _hookForwards = 0; _hookSeen.Clear(); _hookLog.Clear(); _hookJobs.Clear(); _hookOriginJobs.Clear(); _hookPrompts.Clear(); _routineLastFired.Clear(); _routineSeen.Clear();
+            _hookSession = session; _hookAutoForward = true; _hookForwards = 0; _hookSeen.Clear(); _hookLog.Clear(); _hookJobs.Clear(); _hookOriginJobs.Clear(); _hookPrompts.Clear(); _routineLastFired.Clear(); _routineSeen.Clear();
         }
 
         private JObject AgentHooksView(string? requestId, string? error = null)

@@ -154,10 +154,15 @@ namespace Pomp.Features.RemoteChannels
 
         public static RemoteConnector? FromJson(JObject? json)
         {
-            if (json == null) return null;
-            var id = RemoteJson.Str(json, "id");
-            var type = RemoteJson.Str(json, "type");
-            if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(type)) return null;
+            if (json == null || json["id"] is not JValue { Value: string id } || string.IsNullOrEmpty(id)
+                || json["type"] is not JValue { Value: string type } || string.IsNullOrEmpty(type)
+                || json["enabled"]?.Type is not (null or JTokenType.Boolean)
+                || json["allowDirect"]?.Type is not (null or JTokenType.Boolean) || json["allowRooms"]?.Type is not (null or JTokenType.Boolean)
+                || json["values"]?.Type is not (null or JTokenType.Object) || json["secrets"]?.Type is not (null or JTokenType.Object)
+                || json["routes"]?.Type is not (null or JTokenType.Array) || json["users"]?.Type is not (null or JTokenType.Array)
+                || json["rooms"]?.Type is not (null or JTokenType.Array) || json["limits"]?.Type is not (null or JTokenType.Object)
+                || json["pairing"]?.Type is not (null or JTokenType.Null or JTokenType.Object)
+                || json["defaultTarget"] != null && RemoteJson.ParseTarget(json["defaultTarget"] as JObject) == null) return null;
             var connector = new RemoteConnector
             {
                 Id = id!,
@@ -175,37 +180,37 @@ namespace Pomp.Features.RemoteChannels
             if (json["values"] is JObject values)
                 foreach (var property in values.Properties())
                     if (property.Value.Type == JTokenType.String) connector.Values[property.Name] = (string)property.Value!;
+                    else return null;
             if (json["secrets"] is JObject secrets)
                 foreach (var property in secrets.Properties())
                     if (property.Value.Type == JTokenType.String) connector.Secrets[property.Name] = (string)property.Value!;
+                    else return null;
             if (json["routes"] is JArray routes)
-                foreach (var route in routes.OfType<JObject>())
+                foreach (var item in routes)
                 {
-                    var room = RemoteJson.Str(route, "room");
-                    if (string.IsNullOrEmpty(room)) continue;
+                    if (item is not JObject route || route["room"] is not JValue { Value: string room } || string.IsNullOrEmpty(room)
+                        || RemoteJson.ParseTarget(route["target"] as JObject) is not RemoteTarget target) return null;
                     connector.Routes.Add(new RemoteRoute
                     {
                         Id = RemoteJson.Str(route, "id") ?? RemoteJson.NewId("r-", 6),
                         Room = room!,
                         Thread = RemoteJson.Str(route, "thread"),
                         Label = RemoteJson.Str(route, "label"),
-                        Target = RemoteJson.ParseTarget(route["target"] as JObject) ?? new RemoteTarget(),
+                        Target = target,
                         Access = RemoteJson.Str(route, "access"),
                     });
                 }
             if (json["users"] is JArray users)
-                foreach (var user in users.OfType<JObject>())
+                foreach (var item in users)
                 {
-                    var userId = RemoteJson.Str(user, "id");
-                    if (!string.IsNullOrEmpty(userId))
-                        connector.Users.Add(new RemoteConnectorUser { Id = userId!, Name = RemoteJson.Str(user, "name"), PairedAt = RemoteJson.ParseDate(RemoteJson.Str(user, "pairedAt")) });
+                    if (item is not JObject user || user["id"] is not JValue { Value: string userId } || string.IsNullOrEmpty(userId)) return null;
+                    connector.Users.Add(new RemoteConnectorUser { Id = userId, Name = RemoteJson.Str(user, "name"), PairedAt = RemoteJson.ParseDate(RemoteJson.Str(user, "pairedAt")) });
                 }
             if (json["rooms"] is JArray rooms)
-                foreach (var room in rooms.OfType<JObject>())
+                foreach (var item in rooms)
                 {
-                    var roomId = RemoteJson.Str(room, "id");
-                    if (!string.IsNullOrEmpty(roomId))
-                        connector.Rooms.Add(new RemoteConnectorRoom { Id = roomId!, Name = RemoteJson.Str(room, "name"), AddedAt = RemoteJson.ParseDate(RemoteJson.Str(room, "addedAt")) });
+                    if (item is not JObject room || room["id"] is not JValue { Value: string roomId } || string.IsNullOrEmpty(roomId)) return null;
+                    connector.Rooms.Add(new RemoteConnectorRoom { Id = roomId, Name = RemoteJson.Str(room, "name"), AddedAt = RemoteJson.ParseDate(RemoteJson.Str(room, "addedAt")) });
                 }
             if (json["limits"] is JObject limits)
             {
@@ -214,8 +219,12 @@ namespace Pomp.Features.RemoteChannels
                 connector.Limits.MessagesPerHour = RemoteJson.Long(limits, "messagesPerHour", RemoteLimits.DefaultMessagesPerHour);
                 connector.Limits.StaleMinutes = RemoteLimits.ClampStale(RemoteJson.Long(limits, "staleMinutes", RemoteLimits.DefaultStaleMinutes));
             }
-            if (json["pairing"] is JObject pairing && RemoteJson.ParseDate(RemoteJson.Str(pairing, "expiresAt")) is DateTimeOffset expires)
-                connector.Pairing = new RemotePairing { Hash = RemoteJson.Str(pairing, "hash") ?? "", ExpiresAt = expires, Tries = (int)RemoteJson.Long(pairing, "tries", 0) };
+            if (json["pairing"] is JObject pairing)
+            {
+                if (RemoteJson.ParseDate(RemoteJson.Str(pairing, "expiresAt")) is not DateTimeOffset expires
+                    || pairing["hash"] is not JValue { Value: string hash } || pairing["tries"]?.Type != JTokenType.Integer) return null;
+                connector.Pairing = new RemotePairing { Hash = hash, ExpiresAt = expires, Tries = (int)pairing["tries"]! };
+            }
             return connector;
         }
     }
@@ -289,7 +298,7 @@ namespace Pomp.Features.RemoteChannels
                     var error = change(connectors);
                     result = connectors;
                     if (error != null) return error;
-                    var json = new JObject { ["version"] = 1, ["connectors"] = new JArray(connectors.Select(c => c.ToJson())) };
+                    var json = new JObject { ["connectors"] = new JArray(connectors.Select(c => c.ToJson())) };
                     AtomicFile.WriteAllText(FilePath, json.ToString(Formatting.Indented));
                     return null;
                 }
@@ -298,18 +307,22 @@ namespace Pomp.Features.RemoteChannels
 
         private List<RemoteConnector>? LoadUnlocked()
         {
-            if (!File.Exists(FilePath)) return new List<RemoteConnector>();
             try
             {
                 var json = RemoteJson.ReadFile(FilePath);
                 if (json == null) return new List<RemoteConnector>();
-                var list = new List<RemoteConnector>();
-                if (json["connectors"] is JArray array)
-                    foreach (var item in array.OfType<JObject>())
-                        if (RemoteConnector.FromJson(item) is RemoteConnector connector && !list.Any(c => c.Id == connector.Id)) list.Add(connector);
+                if (json["connectors"] is not JArray array) throw new InvalidDataException("Invalid connector store.");
+                var list = new List<RemoteConnector>(array.Count);
+                var ids = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var item in array)
+                {
+                    if (RemoteConnector.FromJson(item as JObject) is not RemoteConnector connector || !ids.Add(connector.Id))
+                        throw new InvalidDataException("Invalid connector.");
+                    list.Add(connector);
+                }
                 return list;
             }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException)
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
             {
                 _logger.Warn("Remote channels: connectors.json could not be read (" + ex.GetType().Name + ").");
                 return null;
@@ -370,15 +383,18 @@ namespace Pomp.Features.RemoteChannels
     {
         private const string Base32 = "abcdefghijklmnopqrstuvwxyz234567";
 
-        public static JObject? ReadFile(string path)
+        public static JObject? ReadFile(string path) => ReadFile(path, forWrite: false, out _);
+
+        public static JObject? ReadFile(string path, bool forWrite, out string? hash)
         {
+            hash = null;
             for (var attempt = 0; ; attempt++)
             {
                 try
                 {
-                    if (!File.Exists(path)) return null;
-                    var text = File.ReadAllText(path, Encoding.UTF8);
-                    return Parse(text);
+                    return forWrite
+                        ? LocalStoreJson.Read(path, int.MaxValue, true, out hash)
+                        : StoreJson.Read(path, long.MaxValue, 16, FileShare.Read | FileShare.Delete);
                 }
                 catch (IOException) when (attempt < 4)
                 {

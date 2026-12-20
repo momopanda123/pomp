@@ -173,7 +173,15 @@ namespace Pomp.Features.RemoteChannels
             else
                 foreach (var key in c.Secrets.Keys) secrets[key] = true;
             RemoteUsage usage;
-            lock (_usageGate) usage = RemoteUsage.Load(UsagePath(c.Id), now);
+            lock (_usageGate)
+            {
+                try { usage = RemoteUsage.Load(UsagePath(c.Id), now); }
+                catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
+                {
+                    _logger.Warn("Remote channels: usage not read (" + ex.GetType().Name + ").");
+                    usage = new RemoteUsage { Day = RemoteUsage.LocalDay(now) };
+                }
+            }
             var active = c.Pairing != null && c.Pairing.ExpiresAt > now;
             if (!active || code == null || PairHash(c.Id, code) != c.Pairing!.Hash) code = null; // Another window restarted pairing.
             var pairing = active

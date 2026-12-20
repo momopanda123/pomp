@@ -38,13 +38,33 @@ export const isolationNeedsAttention = (item: WorkState['isolation'][number]) =>
 const RUN_NEEDS_USER: Partial<Record<AutomationRun['status'], true>> = { approval: true, waiting: true, failed: true, stopped: true };
 function automationRunsForUser(state: WorkState) { return state.automationRuns.filter(run => RUN_NEEDS_USER[run.status]); }
 
-/** One Work badge key per item waiting for the user. Compiler warnings and plan progress are not news. */
+/** Hook history entries that failed, errored, or are waiting for approval. */
+const HOOK_NEEDS_USER = new Set(['failed', 'error', 'awaitingApproval', 'awaiting approval', 'blocked or failed']);
+
+/** One Work badge key per item waiting for the user (including status so transitions like waiting -> failed count as new). */
 export function workBadgeKeys(state: WorkState): string[] {
-  return [
-    ...state.isolation.filter(isolationNeedsAttention).map(item => `isolation:${item.id}`),
-    ...state.problems.items.filter(item => item.source === 'agent' || item.severity === 'error').map(item => `problem:${item.id}`),
-    ...automationRunsForUser(state).map(run => `automation:${run.id}`),
+  const hookJobIds = new Set(
+    (state.hooks?.history ?? [])
+      .map(entry => entry.jobId)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0),
+  );
+  const keys = [
+    ...state.isolation.filter(isolationNeedsAttention).map(item => `isolation:${item.id}:${item.status}`),
+    ...state.problems.items.filter(item => item.source === 'agent' || item.severity === 'error').map(item => `problem:${item.id}:${item.source}:${item.severity}`),
+    ...automationRunsForUser(state).map(run => `automation:${run.id}:${run.status}`),
+    ...(state.hooks?.history ?? [])
+      .filter(entry => !!entry.error || HOOK_NEEDS_USER.has(entry.status))
+      .map(entry => `hook:${entry.jobId || `${entry.createdUtc}:${entry.name}`}:${entry.status}:${entry.error ?? ''}`),
+    // Exclude hook-backed jobs (already counted above) and Chat run_terminal tool calls (shown inline in Chat).
+    ...state.terminal.jobs
+      .filter(job => !hookJobIds.has(job.id) && !job.origin?.toolCallId
+        && (job.state === 'failed' || (job.state === 'exited' && typeof job.exitCode === 'number' && job.exitCode !== 0)))
+      .map(job => `terminal:${job.id}:${job.state}:${job.exitCode ?? ''}`),
   ];
+  if (state.interactive.enabled && state.interactive.supported && (state.interactive.error || state.interactive.uncertain)) {
+    keys.push(`interactive:${state.interactive.terminalId || 'pty'}:${state.interactive.error || 'uncertain'}`);
+  }
+  return keys;
 }
 
 /** Session identity scopes the shared panel store; switching workspace/session clears stale badges and panel data. */

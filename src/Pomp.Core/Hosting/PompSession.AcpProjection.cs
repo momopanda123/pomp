@@ -352,6 +352,7 @@ namespace Pomp.Hosting
             private sealed class Tool
             {
                 internal string Id = "";
+                internal string? RawName;
                 internal string Title = "";
                 internal JObject? Args;
                 internal string Text = "";
@@ -410,7 +411,9 @@ namespace Pomp.Hosting
                         tool.Edit = null;
                     }
                 }
-                var title = update.GetString("name") ?? update.GetString("title");
+                var rawName = update.GetString("name");
+                if (!string.IsNullOrEmpty(rawName)) tool!.RawName = rawName;
+                var title = rawName ?? update.GetString("title");
                 if (title != null) tool!.Title = title is "choose_edit_plan" or "ask" ? "Antigravity: " + title : LimitPlanText(title, 500);
                 if (update["rawInput"] is JObject args) tool!.Args = Pomp.Internal.JsonExtensions.Compact(args, 1500);
                 changed = first || title != null || update["rawInput"] is JObject;
@@ -450,7 +453,14 @@ namespace Pomp.Hosting
             internal async Task<JToken> RequestPermissionAsync(JObject parameters, CancellationToken token)
             {
                 var turn = _owner.AcpTurnToken(_client);
-                if (_owner.AcpPermissionGate(_client, parameters.GetObject("toolCall")) is not { } gate)
+                var call = parameters.GetObject("toolCall");
+                string? trackedName = null;
+                lock (_sync)
+                {
+                    if (call?.GetString("toolCallId") is string id && _tools.TryGetValue(id, out var tool))
+                        trackedName = tool.RawName;
+                }
+                if (_owner.AcpPermissionGate(_client, call, trackedName) is not { } gate)
                     return new JObject { ["outcome"] = new JObject { ["outcome"] = "cancelled" } };
                 // ACP can request permission before emitting a tool_call.
                 lock (_sync) PauseGeneration();
@@ -475,22 +485,31 @@ namespace Pomp.Hosting
                 if (string.IsNullOrEmpty(allow) || reject == allow) return Cancelled();
                 var kind = call.GetString("kind");
                 var permissionKind = kind == "execute" ? PermissionKind.ProcessExec : kind is "edit" or "delete" or "move" ? PermissionKind.FileWrite : PermissionKind.Other;
-                bool Valid() => !turn.IsCancellationRequested && !token.IsCancellationRequested && current() &&
-                    _owner.WorkspaceSwitchBlock() == null && !_owner._unattended &&
-                    _owner.AutomationApprovalBlock() == null &&
-                    ProjectExecutionPolicy.CheckHostPermission(_owner.ConversationRoot, permissionKind) == null &&
-                    gate.AllowsPermission(call);
-                if (!Valid()) return Cancelled();
-                using var pending = CancellationTokenSource.CreateLinkedTokenSource(turn, token);
                 var title = call.GetString("title") ?? call.GetString("name");
+                string? trackedName = null;
                 string? message = call["rawInput"]?.ToString(Formatting.Indented);
                 lock (_sync)
                 {
                     if (call.GetString("toolCallId") is string id && _tools.TryGetValue(id, out var tool))
                     {
+                        trackedName = tool.RawName;
                         title ??= tool.Title;
                         message ??= tool.Args?.ToString(Formatting.Indented);
                     }
+                }
+                bool Valid() => !turn.IsCancellationRequested && !token.IsCancellationRequested && current() &&
+                    _owner.WorkspaceSwitchBlock() == null && !_owner._unattended &&
+                    _owner.AutomationApprovalBlock() == null &&
+                    ProjectExecutionPolicy.CheckHostPermission(_owner.ConversationRoot, permissionKind) == null &&
+                    gate.AllowsPermission(call, trackedName);
+                if (!Valid()) return Cancelled();
+                using var pending = CancellationTokenSource.CreateLinkedTokenSource(turn, token);
+                // POMP's own private pomp-vs tools (choose_edit_plan, read-only VS queries, and VS/computer
+                // tools already gated inside POMP's own HostToolDispatcher/PermissionGate) must never trigger
+                // a duplicate "Antigravity ACP" permission prompt when AcpEditGate already auto-approves them.
+                if (ShouldAutoApprovePompHostPermission(call, trackedName, worker, gate))
+                {
+                    return new JObject { ["outcome"] = new JObject { ["outcome"] = "selected", ["optionId"] = allow } };
                 }
                 if (worker != null) title = worker + " — " + (title ?? "Antigravity ACP");
                 var request = new PermissionRequest
@@ -505,6 +524,21 @@ namespace Pomp.Hosting
                 var selected = response.IsAllowed ? allow : reject;
                 if (string.IsNullOrEmpty(selected) || response.SystemReason != null || !Valid()) return Cancelled();
                 return new JObject { ["outcome"] = new JObject { ["outcome"] = "selected", ["optionId"] = selected } };
+            }
+
+            private bool ShouldAutoApprovePompHostPermission(JObject call, string? trackedName, string? worker, AcpEditGate gate)
+            {
+                if (AcpToolPolicy.PermissionHostTool(call, trackedName) is { Tool: var tool, Host: var host })
+                {
+                    if (host == AcpControlTools.Computer && (worker != null || !_owner.AcpDesktopEnabled(_client)))
+                        return false;
+                    return gate.AutoApproves(tool);
+                }
+                if (worker == null && _owner.AcpProposalsActive(_client) && AcpToolPolicy.IsChooseEditPlanPermission(call, trackedName))
+                {
+                    return gate.AutoApproves(new JObject { ["name"] = "mcp_pomp-vs_choose_edit_plan" });
+                }
+                return false;
             }
 
             private void StartReplayTurn(string text)

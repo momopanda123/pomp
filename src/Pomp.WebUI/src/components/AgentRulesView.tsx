@@ -84,12 +84,6 @@ export function AgentRulesView({ rules, locale, workspaceKey, sessionId, connect
     : matches(query, item.name, item.rule.message, workflowNames.get(item.rule.workflowId ?? ''))).sort((a, b) => byName(a.name, b.name));
   const paged = usePaged(visible, `${workspaceKey}:${sessionId}:${query}`);
 
-  // One switch for this conversation: event rules may send chat messages or open conversations, and hook scripts listen to
-  // saves and builds. Schedules and Run now do not need it.
-  const runtimeOn = runtime.state ? runtime.state.enabled : true;
-  const using = rules.autoForward && runtimeOn;
-  const setUsing = (next: boolean) => { if (rules.run({ action: 'autoForward', enabled: next })) runtime.command('enable', next); };
-
   const kindLabel = (kind: Kind) => t(`hooks.kind.${kind}`);
   const kindIcon = (kind: Kind): IconName => kind === 'notify' ? 'bell' : kind === 'forward' ? 'send' : kind === 'prompt' ? 'chat' : kind === 'workflow' ? 'branch' : 'terminal';
   const kindTone = (kind: Kind): BadgeTone => kind === 'notify' ? 'warn' : kind === 'forward' ? 'info' : kind === 'prompt' ? 'ok' : 'accent';
@@ -190,8 +184,7 @@ export function AgentRulesView({ rules, locale, workspaceKey, sessionId, connect
   return <div className="automation" data-testid="automation-view">
     <ViewSection sectionKey="agents-automation" title={t('hooks.rulesTitle')} status={items.length} bodyClassName="ui-flush"
       actions={<>
-        {using && rules.maxForwards > 0 && rules.forwards >= rules.maxForwards && <Badge tone="warn" testId="hooks-forwards" title={`${rules.forwards}/${rules.maxForwards}`}>{t('hooks.forwardLimit')}</Badge>}
-        <Switch label={t('hooks.useInConversation')} title={t('automation.useTitle')} testId="automation-use" checked={using} disabled={rulesLocked || newSessionPending} onChange={setUsing} />
+        {rules.maxForwards > 0 && rules.forwards >= rules.maxForwards && <Badge tone="warn" testId="hooks-forwards" title={`${rules.forwards}/${rules.maxForwards}`}>{t('hooks.forwardLimit')}</Badge>}
         <button type="button" className="btn small" data-testid="hooks-create" disabled={!connected || !shown || !!editing || !sessionId} onClick={openNew}><Icon name="plus" size={12} />{t('hooks.newRule')}</button>
         <SectionRefresh onClick={refresh} disabled={!connected || !shown || rules.pending} testId="hooks-refresh" />
       </>}>

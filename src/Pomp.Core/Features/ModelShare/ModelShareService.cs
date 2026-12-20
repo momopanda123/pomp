@@ -664,24 +664,38 @@ namespace Pomp.Features.ModelShare
                 throw new ProviderSetupException(SaveFailedText());
             }
 
-            _share = ModelShareSettings.Read(_settingsPath, _logger);
-            return lease;
+            try
+            {
+                _share = ModelShareSettings.Load(_settingsPath);
+                return lease;
+            }
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
+            {
+                lease.Dispose();
+                _logger.Warn("The model share settings could not be read: " + ex.GetType().Name);
+                throw new ProviderSetupException(SaveFailedText());
+            }
         }
 
         /// <summary>Writes settings and the gateway clients file and adopts <paramref name="next"/>; caller holds <see cref="_lock"/>.</summary>
         private void SaveLocked(ModelShareSettings next)
         {
+            var settingsSaved = false;
             try
             {
                 next.Write(_settingsPath);
+                settingsSaved = true;
                 next.WriteGatewayClients(_gatewayClientsPath);
             }
             catch (Exception ex)
             {
                 _logger.Warn("The model share settings could not be saved: " + ex.GetType().Name);
-                // Keep the gateway on the last good list.
-                try { _share.WriteGatewayClients(_gatewayClientsPath); }
-                catch (Exception) { /* The gateway keeps what it read last. */ }
+                // Never publish defaults obtained from a failed read.
+                if (settingsSaved)
+                {
+                    try { _share.WriteGatewayClients(_gatewayClientsPath); }
+                    catch (Exception) { /* The gateway keeps what it read last. */ }
+                }
                 throw new ProviderSetupException(SaveFailedText());
             }
 
@@ -738,12 +752,12 @@ namespace Pomp.Features.ModelShare
                 var certificate = LoadPfx(pfx);
                 if (certificate.HasPrivateKey) return certificate;
                 certificate.Dispose();
-                return null;
+                throw new InvalidDataException("Missing model share private key.");
             }
             catch (Exception ex)
             {
-                _logger.Warn("The saved model share certificate could not be read (" + ex.GetType().Name + "); a new one is created.");
-                return null;
+                _logger.Warn("The saved model share certificate could not be read (" + ex.GetType().Name + ").");
+                throw new ProviderSetupException(SetupText.Get("공유용 인증서를 준비하지 못했습니다.", "The sharing certificate could not be prepared."));
             }
             finally
             {

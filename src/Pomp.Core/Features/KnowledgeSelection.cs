@@ -10,7 +10,7 @@ using Pomp.Hosting;
 namespace Pomp.Features
 {
     /// <summary>
-    /// Which knowledge is selected in each conversation (<c>.pomp/local/knowledge-sessions.v3.json</c>): the page's context basket,
+    /// Which knowledge is selected in each conversation (<c>.pomp/local/knowledge-sessions.json</c>): the page's context basket,
     /// continued in every message of the conversation. A conversation keeps what it picked besides the default knowledge (<c>ids</c>)
     /// and the default knowledge it unticked (<c>excluded</c>); every other default knowledge is selected in it. The newest 200
     /// conversations are kept; a malformed file fails closed (selections fall back to empty and nothing is overwritten).

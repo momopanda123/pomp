@@ -29,11 +29,10 @@ namespace Pomp.Features
         public string Text { get; set; } = string.Empty;
     }
 
-    /// <summary>A saved piece of a knowledge that is anchored to lines of one file, for the editor's line colors.</summary>
+    /// <summary>A code link in a knowledge document, for the editor's line colors.</summary>
     public sealed class KnowledgeLineMark
     {
         public string KnowledgeId { get; set; } = string.Empty;
-        public string PieceId { get; set; } = string.Empty;
         /// <summary><c>#RRGGBB</c> of the knowledge.</summary>
         public string Color { get; set; } = string.Empty;
         /// <summary>Where the lines were last seen (1-based, inclusive); the editor looks there first.</summary>
@@ -51,15 +50,15 @@ namespace Pomp.Features
         IReadOnlyList<KnowledgeTagInfo> ListKnowledge();
 
         /// <summary>
-        /// Adds the lines to that knowledge as a piece anchored to them (a duplicate of a saved piece adds nothing). Throws
+        /// Appends the lines as a linked code block (a duplicate adds nothing). Throws
         /// <see cref="InvalidOperationException"/> or <see cref="ArgumentException"/> with a message for the user.
         /// </summary>
         Task AddKnowledgeLinesAsync(KnowledgeTagInfo target, KnowledgeDraft lines, CancellationToken cancellationToken);
 
-        /// <summary>Opens the page's new-knowledge form with these lines as its first piece (Tools › Knowledge).</summary>
+        /// <summary>Opens the page's new-knowledge form with the selected code (Tools › Knowledge).</summary>
         void OpenKnowledgeDraft(KnowledgeDraft lines);
 
-        /// <summary>The saved anchored pieces in one file (full path); empty when there are none or the store cannot be read.</summary>
+        /// <summary>The saved code links in one file (full path); empty when there are none or the store cannot be read.</summary>
         IReadOnlyList<KnowledgeLineMark> KnowledgeLines(string fullPath);
 
         /// <summary>Raised after any change of the knowledge (any thread).</summary>
@@ -69,10 +68,7 @@ namespace Pomp.Features
     /// <summary>The knowledge options of Tools › Options › Pomp (implemented by the options page).</summary>
     public interface IKnowledgeSettings
     {
-        /// <summary>A knowledge that is used in its optimized form is optimized again when its pieces change.</summary>
-        bool KnowledgeAutoOptimize { get; }
-
-        /// <summary>The editor colors the lines of anchored pieces with their knowledge's color.</summary>
+        /// <summary>The editor colors linked lines with their knowledge's color.</summary>
         bool KnowledgeLineColors { get; }
     }
 

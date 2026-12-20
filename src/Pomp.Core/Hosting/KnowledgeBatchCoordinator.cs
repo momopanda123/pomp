@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
@@ -69,47 +70,75 @@ namespace Pomp.Hosting
             return normalized;
         }
 
-        internal static (string Mode, string AutoRetention, string Formatted) ParseFormatResult(string? raw)
+        // Json.NET accepts comments, bare keys, single quotes and trailing commas. Restrict the
+        // wire grammar to exactly two JSON string pairs before decoding their names and values.
+        private const string Space = @"[ \t\r\n]*";
+        private const string Quoted = @"""(?>[^""\\\x00-\x1F]+|\\(?:[""\\/bfnrt]|u[0-9a-fA-F]{4}))*""";
+        private const string Pair = Space + Quoted + Space + ":" + Space + Quoted + Space;
+        private static readonly Regex FormatObject = new Regex(@"\A" + Space + @"\{" + Pair + "," + Pair + @"\}" + Space + @"\z");
+
+        private static (string Mode, string AutoRetention) ParseFormatResult(string? raw)
         {
-            if (string.IsNullOrWhiteSpace(raw)) throw new KnowledgeBatchInputException("failed");
-            var text = raw!.Trim();
-            if (text.StartsWith("```", StringComparison.Ordinal))
-            {
-                var nl = text.IndexOf('\n');
-                if (nl >= 0) text = text.Substring(nl + 1);
-                var close = text.LastIndexOf("```", StringComparison.Ordinal);
-                if (close >= 0) text = text.Substring(0, close);
-                text = text.Trim();
-            }
-            JObject? obj = null;
-            try { obj = JToken.Parse(text) as JObject; }
-            catch (JsonException)
-            {
-                var start = text.IndexOf('{');
-                var end = text.LastIndexOf('}');
-                if (start >= 0 && end > start)
-                {
-                    try { obj = JToken.Parse(text.Substring(start, end - start + 1)) as JObject; }
-                    catch (JsonException) { }
-                }
-            }
-            if (obj == null) throw new KnowledgeBatchInputException("failed");
+            if (raw == null || raw.Length > 1024 || !FormatObject.IsMatch(raw)) throw new KnowledgeBatchInputException("failed");
+            using var reader = new JsonTextReader(new StringReader(raw)) { DateParseHandling = DateParseHandling.None };
+            JObject obj;
+            try { obj = JObject.Load(reader); }
+            catch (JsonException) { throw new KnowledgeBatchInputException("failed"); }
             var mode = (string?)obj["mode"];
-            if (mode is not (KnowledgeStore.ModePinned or KnowledgeStore.ModeAuto or KnowledgeStore.ModeManual))
-                throw new KnowledgeBatchInputException("failed");
             var retention = (string?)obj["autoRetention"];
-            if (string.IsNullOrEmpty(retention)) retention = KnowledgeStore.AutoRetentionSession;
-            else if (retention is not (KnowledgeStore.AutoRetentionSession or KnowledgeStore.AutoRetentionTurn))
+            if (mode is not (KnowledgeStore.ModePinned or KnowledgeStore.ModeAuto or KnowledgeStore.ModeManual) ||
+                retention is not (KnowledgeStore.AutoRetentionSession or KnowledgeStore.AutoRetentionTurn))
                 throw new KnowledgeBatchInputException("failed");
-            if (mode != KnowledgeStore.ModeAuto) retention = KnowledgeStore.AutoRetentionSession;
-            var rawFormatted = obj["formatted"]?.Type == JTokenType.String ? (string?)obj["formatted"]
-                : obj["summary"]?.Type == JTokenType.String ? (string?)obj["summary"] : null;
-            if (rawFormatted == null || rawFormatted.IndexOf('\0') >= 0)
-                throw new KnowledgeBatchInputException("failed");
-            var formatted = KnowledgeText.Normalize(rawFormatted);
-            if (formatted.Length == 0 || formatted.Length > KnowledgeStore.MaxOptimizedChars)
-                throw new KnowledgeBatchInputException("failed");
-            return (mode, retention, formatted);
+            return (mode, mode == KnowledgeStore.ModeAuto ? retention : KnowledgeStore.AutoRetentionSession);
+        }
+
+        private static async Task<(string Mode, string AutoRetention)> FormatAsync(
+            KnowledgeBatchJob job, KnowledgeBatchJob.Target target, string model, KnowledgeStore store,
+            Func<bool> ready, Dispatch send, CancellationToken token)
+        {
+            // Allow room for JSON escaping and base64 under the inline command's byte limit.
+            var limit = 12000;
+            var offset = 0;
+            var mode = KnowledgeStore.ModePinned;
+            var retention = KnowledgeStore.AutoRetentionSession;
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                var count = 0;
+                (string? Provider, string? ModelId, string Text) reply;
+                try
+                {
+                    reply = await send(model, job.ThinkingLevel, job.ServerHash, request =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        // The host calls this both at admission and before granting disclosure.
+                        // Never advance the cursor until a validated reply arrives.
+                        target.ReadForSend(store, request, offset, limit);
+                        count = request.Selection.Length;
+                        if (!ready()) throw new OperationCanceledException();
+                        token.ThrowIfCancellationRequested();
+                    }, token).ConfigureAwait(false);
+                }
+                catch (KnowledgeBatchInputException ex) when (ex.Outcome == "large" && count > 256)
+                {
+                    // A smaller context or an unusually expensive encoding. Retry only the unsent
+                    // range, never a previously completed segment or a different model.
+                    limit = Math.Max(256, count / 2);
+                    continue;
+                }
+                token.ThrowIfCancellationRequested();
+                if (count == 0 || reply.Provider != job.Provider || reply.ModelId != job.ModelId)
+                    throw new KnowledgeBatchInputException("failed");
+                var part = ParseFormatResult(reply.Text);
+                offset += count;
+
+                // A narrow recommendation must not be broadened by another segment: manual
+                // wins over auto, auto over pinned, and turn over session for auto knowledge.
+                if (part.Mode == KnowledgeStore.ModeManual || mode == KnowledgeStore.ModePinned) mode = part.Mode;
+                if (part.AutoRetention == KnowledgeStore.AutoRetentionTurn) retention = part.AutoRetention;
+                if (offset == target.SourceLength)
+                    return (mode, mode == KnowledgeStore.ModeAuto ? retention : KnowledgeStore.AutoRetentionSession);
+            }
         }
 
         // Admission and the first checkpoint finish before the command is acknowledged. No provider
@@ -131,7 +160,7 @@ namespace Pomp.Hosting
                     }
                     RequireModel(job.Provider, job.ModelId, Ready());
                     epoch.ThrowIfCancellationRequested();
-                    journal.Save(job);
+                    journal.SaveInitial(job);
                     root = journal.Root;
                     owner = session;
                     cancelled = false;
@@ -165,28 +194,17 @@ namespace Pomp.Hosting
                     changed = false;
                     try
                     {
-                        var reply = await send(model, job.ThinkingLevel, job.ServerHash, request =>
-                        {
-                            token.ThrowIfCancellationRequested();
-                            target.ReadForSend(store, request);
-                            if (!ready()) throw new OperationCanceledException();
-                            token.ThrowIfCancellationRequested();
-                        }, token).ConfigureAwait(false);
-                        token.ThrowIfCancellationRequested();
-                        if (reply.Provider != job.Provider || reply.ModelId != job.ModelId)
-                            throw new KnowledgeBatchInputException("failed");
-                        var (mode, autoRetention, result) = ParseFormatResult(reply.Text);
+                        var (mode, autoRetention) = await FormatAsync(job, target, model, store, ready, send, token).ConfigureAwait(false);
 
-                        var optimizedAt = target.BeginSave(result, mode, autoRetention);
+                        var updatedAt = target.BeginSave(mode, autoRetention);
                         journal.Save(job);
                         if (!ready()) throw new OperationCanceledException();
                         lock (gate)
                         {
                             token.ThrowIfCancellationRequested();
-                            // SetOptimized checks the scope, revision AND saved-source hash inside the write lock.
-                            changed = store.SetOptimized(target.Id, result, target.Hash, model,
-                                expectedScope: target.Scope, expectedRevision: target.Revision, optimizedAt: optimizedAt,
-                                mode: mode, autoRetention: autoRetention);
+                            // Bind the active result and its mode to the exact approved row under the write lock.
+                            changed = store.ApplyFormat(target.Id, target.Hash, target.Scope, target.Revision,
+                                target.RowHash, mode, autoRetention, updatedAt);
                             target.Outcome = changed ? "done" : "changed";
                             target.SaveHash = null;
                         }
@@ -234,6 +252,6 @@ namespace Pomp.Hosting
             }
         }
 
-        private static string StorageError() => PompLanguage.Pick("요약 작업을 저장하지 못했어요. 파일을 확인해 주세요.", "Could not save the summary job. Check the files.");
+        private static string StorageError() => PompLanguage.Pick("업데이트 진행 상황을 저장하지 못했어요. 파일을 확인해 주세요.", "Could not save update progress. Check the files.");
     }
 }

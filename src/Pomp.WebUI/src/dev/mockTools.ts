@@ -1,4 +1,5 @@
-import { MASKED_ENV, type CatalogCommand, type CatalogEntry, type CatalogStatePayload, type ConversationTool, type HooksCommand, type HooksStatePayload, type HookDraft, type HookInfo, type McpCommand, type McpServer, type ResourceDocument, type SkillImportPreview, type SkillInfo, type RulesCommand, type RulesStatePayload, type SkillsCommand, type SkillsStatePayload, type ToolsCommand, type ToolsDomain, type ToolsHostMessage, type ToolsStatePayload } from '../toolsProtocol';
+import { composeRule, csTrim, jsonString, RULE_BYTES, utf8Bytes } from '../resourceBytes';
+import { MASKED_ENV, type CatalogCommand, type CatalogEntry, type CatalogStatePayload, type ConversationTool, type HooksCommand, type HooksStatePayload, type HookDraft, type HookInfo, type McpCommand, type McpServer, type MoveTarget, type ResourceDocument, type ResourceForm, type RuleInfo, type SkillImportPreview, type SkillInfo, type RulesCommand, type RulesStatePayload, type SkillsCommand, type SkillsStatePayload, type ToolsCommand, type ToolsDomain, type ToolsHostMessage, type ToolsStatePayload } from '../toolsProtocol';
 
 /**
  * The skills built into POMP (source `pomp`): [name, category, description, default state, current state (default when omitted)].
@@ -37,7 +38,9 @@ const catalogServers: Record<string, (inputs: Record<string, string>) => Omit<Mc
 };
 
 /** One instance per mock host. No provider, process, filesystem or user-profile calls. */
-export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void, options: { delay?: number; sessionId?: string; busy?: () => boolean } = {}) {
+export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void, options: {
+  root: string; knowledgeMatches: (target: MoveTarget) => boolean; delay?: number; sessionId?: string; busy?: () => boolean;
+}) {
   const definitions: Array<[ConversationTool['group'], string[], string?]> = [
     ['files', ['read', 'find', 'grep', 'glob', 'lsp']], ['edit', ['ast_edit', 'edit', 'write', 'notebook']], ['exec', ['bash', 'debug', 'eval']], ['web', ['fetch', 'web_search']], ['agents', ['task', 'wait', 'agent_message']],
     ['host', ['read_buffer', 'read_error_list', 'review_source', 'build_solution', 'manage_tests']], ['mcp', ['mcp_docs_search', 'mcp_docs_read'], 'docs'], ['mcp', ['mcp_tracker_list', 'mcp_tracker_create'], 'tracker'],
@@ -69,12 +72,12 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
     { name: 'context7', scope: 'user', type: 'stdio', command: 'npx', args: ['-y', '@upstash/context7-mcp@4.3.0'], enabled: false, hash: 'mcp-user-2', catalogId: 'context7' },
   ];
   const rules: RulesStatePayload = { rules: [
-    { name: 'csharp-style', scope: 'project', file: 'C:\\workspace\\.pomp\\rules\\csharp-style.mdc', hash: 'rule-1', description: 'C# conventions for this solution.', enabled: true, alwaysApply: false, globs: ['src/**/*.cs'] },
-    { name: 'review-tone', scope: 'user', file: 'C:\\mock-user\\.pomp\\rules\\review-tone.mdc', hash: 'rule-2', description: 'Keep review comments short.', enabled: true, alwaysApply: true, globs: [] },
-    { name: 'legacy-rule', scope: 'project', file: 'C:\\workspace\\.pomp\\rules\\legacy-rule.mdc', hash: 'rule-3', description: 'Legacy rule with custom keys.', enabled: false, alwaysApply: false, globs: [] },
+    { name: 'csharp-style', scope: 'project', file: 'C:\\workspace\\.pomp\\rules\\csharp-style.mdc', hash: 'rule-1', description: 'C# conventions for this solution.', mode: 'pinned' },
+    { name: 'review-tone', scope: 'user', file: 'C:\\mock-user\\.pomp\\rules\\review-tone.mdc', hash: 'rule-2', description: 'Keep review comments short.', mode: 'pinned' },
+    { name: 'legacy-rule', scope: 'project', file: 'C:\\workspace\\.pomp\\rules\\legacy-rule.mdc', hash: 'rule-3', description: 'Legacy rule with custom keys.', mode: 'disabled' },
   ], diagnostics: [] };
   if (bulk) {
-    rules.rules.push(...Array.from({ length: 24 }, (_, i) => ({ name: `area-rule-${i + 1}`, scope: (i % 2 ? 'user' : 'project') as 'user' | 'project', file: `C:\\workspace\\.pomp\\rules\\area-rule-${i + 1}.mdc`, hash: `rule-bulk-${i}`, description: `Conventions for area ${i + 1}.`, enabled: true, alwaysApply: i % 5 === 0, globs: i % 5 === 0 ? [] : [`src/Area${i + 1}/**/*.cs`] })));
+    rules.rules.push(...Array.from({ length: 24 }, (_, i): RuleInfo => ({ name: `area-rule-${i + 1}`, scope: i % 2 ? 'user' : 'project', file: `C:\\workspace\\.pomp\\rules\\area-rule-${i + 1}.mdc`, hash: `rule-bulk-${i}`, description: `Conventions for area ${i + 1}.`, mode: i % 5 === 0 ? 'pinned' : 'auto' })));
   }
   let hooks: HookInfo[] = [
     { id: 'format-on-save', name: 'format-on-save', file: 'C:\\workspace\\.pomp\\hooks\\format-on-save.md', hash: 'hook-1', description: 'Format saved C# files.', event: 'onFileSave', glob: 'src/**/*.cs', timeoutSeconds: 120, enabled: true, script: 'dotnet format $POMP_FILE' },
@@ -88,9 +91,9 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
     ['skill:project:deep-local', { content: '---\nname: deep-local\ndescription: A nested local recipe.\nextra: nested-only\n---\n# Deep\nNested content the form cannot edit.', hash: 'skill-nested-1-doc' }],
     ['skill:omp:planning', { content: '---\nname: planning\ndescription: Create an implementation plan.\nextra: engine-only\n---\n# Planning\nEngine metadata the form cannot edit.', hash: 'skill-omp-1-doc' }],
     ['skill:installed:visual-studio', { content: '---\nname: visual-studio\ndescription: Use Visual Studio integration safely.\n---\n# Visual Studio\nInstalled skill body for copying.', hash: 'skill-installed-1-doc' }],
-    ['rule:project:csharp-style', { content: '---\ndescription: "C# conventions for this solution."\nalwaysApply: false\nglobs: ["src/**/*.cs"]\n---\n# C# style\nFollow these conventions.', hash: 'rule-1-doc' }],
-    ['rule:user:review-tone', { content: '---\ndescription: "Keep review comments short."\nalwaysApply: true\nglobs: []\n---\n# Review tone\nBe brief.', hash: 'rule-2-doc' }],
-    ['rule:project:legacy-rule', { content: '---\ndescription: "Legacy rule with custom keys."\ncustom: engine-only\n---\n# Legacy\nCustom frontmatter the form cannot edit.', hash: 'rule-3-doc' }],
+    ['rule:project:csharp-style', { content: composeRule('csharp-style', 'C# conventions for this solution.', '# C# style\nFollow these conventions.'), hash: 'rule-1' }],
+    ['rule:user:review-tone', { content: composeRule('review-tone', 'Keep review comments short.', '# Review tone\nBe brief.'), hash: 'rule-2' }],
+    ['rule:project:legacy-rule', { content: '---\ndescription: "Legacy rule with custom keys."\ncustom: engine-only\n---\n# Legacy\nCustom frontmatter the form cannot edit.', hash: 'rule-3' }],
   ]);
   for (const row of pompSkills) bodies.set(`skill:pomp:${row.name}`, { content: `---\nname: ${row.name}\ndescription: ${row.description}\n---\n# ${row.name}\nBuilt-in skill body.`, hash: `skill-pomp-${row.name}-doc` });
   bodies.set('skill:project:api-design', { content: '---\nname: api-design\ndescription: Design a stable HTTP API before writing it.\n---\n# API design\nA copy of the catalog skill.', hash: 'skill-copy-1-doc' });
@@ -105,7 +108,7 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
     if (!domain || domain === 'rules') emit({ type: 'rules/state', payload: structuredClone(rules) });
     if (!domain || domain === 'hooks') { const payload: HooksStatePayload = { hooks: structuredClone(hooks), diagnostics: [], policy: hooksPolicy }; emit({ type: 'hooks/state', payload }); }
   }
-  function reply(domain: ToolsDomain, requestId: string, error?: string, output?: string, document?: ResourceDocument, skillImport?: SkillImportPreview) { emit({ type: `${domain}/reply`, payload: { requestId, ok: !error, error, output, document, skillImport } }); }
+  function reply(domain: ToolsDomain, requestId: string, error?: string, output?: string, document?: ResourceDocument, skillImport?: SkillImportPreview, created?: MoveTarget) { emit({ type: `${domain}/reply`, payload: { requestId, ok: !error, error, output, document, skillImport, created } }); }
   function handle(message: { type: string; payload?: unknown }): boolean {
     if (!['tools/command', 'skills/command', 'mcp/command', 'catalog/command', 'rules/command', 'hooks/command'].includes(message.type)) return false;
     const domain = message.type.split('/')[0] as ToolsDomain;
@@ -115,7 +118,7 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
     pendingDomains.add(domain);
     if (domain === 'tools') { tools = { ...tools, pending: true }; snapshot('tools'); }
     const namePattern = /^[a-z0-9-]{2,40}$/;
-    function skillForm(content: string): { description: string; body: string } | undefined {
+    function skillForm(content: string): ResourceForm | undefined {
       const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/.exec(content);
       if (!match) return undefined;
       const keys = match[1].split('\n').map(line => line.split(':')[0]?.trim()).filter(Boolean);
@@ -123,18 +126,30 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
       const description = (/^description:\s*(.+)$/m.exec(match[1])?.[1] ?? '').trim();
       return { description, body: match[2] };
     }
-    function ruleForm(content: string): { description: string; alwaysApply: boolean; globs: string[]; body: string } | undefined {
-      const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/.exec(content);
-      if (!match) return undefined;
-      const keys = match[1].split('\n').map(line => line.split(':')[0]?.trim()).filter(Boolean);
-      if (!keys.length || keys.some(key => key !== 'description' && key !== 'alwaysApply' && key !== 'globs')) return undefined;
-      const description = (/^description:\s*"(.*)"\s*$/m.exec(match[1])?.[1] ?? '').trim();
-      const alwaysApply = /^alwaysApply:\s*true\s*$/m.test(match[1]);
-      const globsRaw = /^globs:\s*\[(.*)\]\s*$/m.exec(match[1])?.[1] ?? '';
-      return { description, alwaysApply, globs: [...globsRaw.matchAll(/"([^"]*)"/g)].map(entry => entry[1]), body: match[2] };
+    function readRule(content: string): { description: string; form?: ResourceForm } | undefined {
+      const text = content.replace(/\r\n/g, '\n');
+      const header = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(text);
+      const body = csTrim(header ? text.slice(header[0].length) : text);
+      if (!body || text.includes('\0') || (!header && text.startsWith('---\n')) || utf8Bytes(content) > RULE_BYTES) return undefined;
+      if (!header) return { description: '', form: { description: '', body } };
+      // Only the managed description is editable. Keep custom YAML intact in the whole-file editor.
+      const lines = header[1].split('\n').filter(line => line.trim());
+      const descriptions = lines.filter(line => line.startsWith('description:'));
+      const scalar = descriptions[0]?.slice('description:'.length).trim() ?? '""';
+      let description: string;
+      if (scalar.startsWith('"')) {
+        try { description = JSON.parse(scalar); } catch { return { description: '' }; }
+      } else if (/^'(?:[^']|'')*'$/.test(scalar)) description = scalar.slice(1, -1).replace(/''/g, "'");
+      else if (/^[\p{L}_]/u.test(scalar) && !scalar.includes(': ') && !/^(true|false|null)$/i.test(scalar)) description = scalar.replace(/\s+#.*$/, '');
+      else return { description: '' };
+      const custom = descriptions.length > 1 || description.length > 500 || /\p{Cc}/u.test(description)
+        || (header[1].includes('#') && header[1] !== `description: ${jsonString(description)}`)
+        || lines.some(line => !/^(description|alwaysApply|globs):|^ +- /.test(line));
+      return custom ? { description } : { description, form: { description, body } };
     }
     setTimeout(() => {
       let error: string | undefined; let output: string | undefined; let document: ResourceDocument | undefined; let skillImport: SkillImportPreview | undefined;
+      let created: MoveTarget | undefined;
       if (domain === 'tools') {
         const p = command as ToolsCommand;
         if (p.action === 'set') {
@@ -201,41 +216,54 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
         const existing = p.name ? rules.rules.find(rule => rule.name === p.name && (!p.scope || rule.scope === p.scope)) : undefined;
         const scope = `C:\\mock-${p.scope ?? 'project'}`;
         const key = (name?: string) => `rule:${p.scope ?? 'project'}:${name}`;
-        if (p.action === 'create') {
+        if (p.mode !== undefined && !['disabled', 'pinned', 'auto'].includes(p.mode)) error = 'Invalid rule mode.';
+        else if (p.action === 'create' || p.action === 'import') {
           if (!p.name || !namePattern.test(p.name) || !['project', 'user'].includes(p.scope ?? '')) error = 'Invalid rule name or scope.';
-          else if (rules.rules.some(rule => rule.name === p.name && rule.scope === p.scope)) error = 'The rule already exists.';
+          else if (p.moveRoot !== undefined && p.moveRoot !== options.root) error = 'The workspace changed.';
+          else if (existing) error = 'The rule already exists.';
           else {
-            const record = { name: p.name, scope: p.scope!, file: `${scope}\\.pomp\\rules\\${p.name}.mdc`, hash: `rule-${++revision}`, description: p.description ?? '', enabled: true, alwaysApply: p.alwaysApply ?? false, globs: p.globs ?? [] };
-            (rules as { rules: typeof rules.rules }).rules = [...rules.rules, record];
-            bodies.set(key(p.name), { content: `---\ndescription: "${p.description ?? ''}"\nalwaysApply: ${p.alwaysApply ? 'true' : 'false'}\nglobs: []\n---\n${p.body ?? '# Rule\nStarter body.'}`, hash: `rule-${revision}-doc` });
+            const content = p.action === 'import' ? p.content ?? '' : composeRule(p.name, p.description ?? '', p.body ?? '');
+            const parsed = readRule(content);
+            if (!parsed) error = 'Invalid rule content.';
+            else {
+              const record: RuleInfo = { name: p.name, scope: p.scope!, file: `${scope}\\.pomp\\rules\\${p.name}.mdc`, hash: `rule-${++revision}`, description: parsed.description, mode: p.mode ?? 'auto' };
+              rules.rules.push(record);
+              if (p.moveRoot) created = { root: p.moveRoot, scope: record.scope, id: record.name, hash: record.hash };
+              bodies.set(key(p.name), { content, hash: record.hash });
+            }
           }
         } else if (p.action === 'read') {
           const stored = p.name ? bodies.get(key(p.name)) : undefined;
           if (!existing || !stored) error = 'Rule not found.';
-          else document = { ...stored, form: ruleForm(stored.content) };
+          else document = { ...stored, form: readRule(stored.content)?.form };
         } else if (p.action === 'update') {
           const stored = p.name ? bodies.get(key(p.name)) : undefined;
           if (!existing || !stored) error = 'Rule not found.';
           else if (!p.expectedHash || stored.hash !== p.expectedHash) error = 'Rule hash conflict. Refresh first.';
+          else if (p.content === undefined && !p.body?.trim()) error = 'The rule body is empty.';
           else {
-            const content = p.content ?? `---\ndescription: "${p.description ?? ''}"\nalwaysApply: ${p.alwaysApply ? 'true' : 'false'}\nglobs: []\n---\nbody`;
-            const next = `rule-${++revision}-doc`;
-            bodies.set(key(p.name), { content, hash: next });
-            existing.hash = next;
-            existing.description = p.description ?? existing.description;
-            existing.alwaysApply = p.alwaysApply ?? existing.alwaysApply;
-            existing.globs = p.globs ?? existing.globs;
-            document = { content, hash: next };
+            const content = p.content ?? composeRule(existing.name, p.description ?? '', p.body ?? '');
+            const parsed = readRule(content);
+            if (!parsed) error = 'Invalid rule content.';
+            else {
+              if (content !== stored.content) existing.hash = `rule-${++revision}-doc`;
+              existing.description = parsed.description;
+              if (p.mode) existing.mode = p.mode;
+              bodies.set(key(p.name), { content, hash: existing.hash });
+              document = { content, hash: existing.hash, form: parsed.form };
+            }
           }
-        } else if (p.action === 'enable' || p.action === 'disable') {
+        } else if (p.action === 'setMode') {
           if (!existing || !p.expectedHash || existing.hash !== p.expectedHash) error = 'Rule hash conflict. Refresh first.';
-          else existing.enabled = p.action === 'enable';
+          else if (!p.mode) error = 'Invalid rule mode.';
+          else existing.mode = p.mode;
         } else if (p.action === 'delete') {
-          const rule = rules.rules.find(rule => rule.name === p.name && rule.scope === p.scope);
-          if (!rule || !p.expectedHash || rule.hash !== p.expectedHash) error = 'Rule hash conflict. Refresh first.';
-          else { (rules as { rules: typeof rules.rules }).rules = rules.rules.filter(item => item !== rule); bodies.delete(key(p.name)); }
-        } else if (command.action !== 'refresh' && command.action !== 'import' && command.action !== 'open') error = 'Rule files can be changed only by the real host; this preview did not write anything.';
-        else if (command.action === 'import') error = 'Rule import requires the real host; this preview does not write rule files.';
+          if (p.forKnowledge && !options.knowledgeMatches(p.forKnowledge)) error = 'The destination knowledge changed.';
+          else if (!existing || !p.expectedHash || existing.hash !== p.expectedHash) error = 'Rule hash conflict. Refresh first.';
+          else { rules.rules = rules.rules.filter(item => item !== existing); bodies.delete(key(p.name)); }
+        } else if (p.action === 'open') {
+          if (!existing) error = 'Rule not found.';
+        } else if (p.action !== 'refresh') error = 'Unknown rule command.';
       } else if (domain === 'hooks') {
         const p = command as HooksCommand;
         const draft = p.hook as HookDraft | undefined;
@@ -270,8 +298,8 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
           if (!entry) error = 'This catalog entry does not exist.';
           else if (!p.scope || !entry.scopes.includes(p.scope)) error = 'This entry cannot be installed into this scope.';
           else if (servers.some(server => server.name === entry.id && server.scope === p.scope)) error = 'This server name already exists.';
-          else if (p.scope === 'project' && secrets.some(input => (inputs[input.key] ?? '').length > 0)) error = 'With a secret value this installs into the user scope only.';
-          else if (p.scope === 'project' && secrets.some(input => input.required)) error = 'This needs a secret value, so it installs into the user scope only.';
+          else if (p.scope === 'project' && secrets.some(input => (inputs[input.key] ?? '').length > 0)) error = 'With a secret value this installs into the global scope only.';
+          else if (p.scope === 'project' && secrets.some(input => input.required)) error = 'This needs a secret value, so it installs into the global scope only.';
           else if (entry.inputs.some(input => input.required && !(inputs[input.key] ?? ''))) error = 'A required input is empty.';
           else {
             servers = [...servers, { name: entry.id, scope: p.scope, enabled: false, hash: `mcp-${++revision}`, catalogId: entry.id, ...catalogServers[entry.id](inputs) }];
@@ -309,10 +337,11 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
       }
       pendingDomains.delete(domain); snapshot(domain);
       if (domain === 'mcp') snapshot('catalog');
-      reply(domain, command.requestId, error, output, document, skillImport);
+      reply(domain, command.requestId, error, output, document, skillImport, created);
     }, options.delay ?? 220);
     return true;
   }
   return Object.assign(handle, { snapshot, setHooksPolicy(policy: HooksStatePayload['policy']) { hooksPolicy = policy; snapshot('hooks'); },
+    ruleMatches: (target: MoveTarget): boolean => target.root === options.root && rules.rules.some(rule => rule.scope === target.scope && rule.name === target.id && rule.hash === target.hash),
     resetConversation(sessionId: string) { tools = { ...tools, sessionId, tools: tools.tools.map(tool => ({ ...tool, active: tool.defaultActive })) }; snapshot('tools'); snapshot('rules'); } });
 }

@@ -45,8 +45,8 @@ POMP를 빌드하고 디버깅하고 수정하는 사람을 위한 문서다. �
 | 인터넷 연결 | 첫 빌드에서 고정된 소스와 잠긴 종속성을 가져올 때 필요하다 |
 | Git, Bun 1.4.4+, Rust/Cargo (MSVC x64), Visual Studio C++ 빌드 도구 | 패치한 omp 엔진을 로컬에서 처음 빌드할 때 필요하다 |
 
-첫 빌드는 `build/build-omp.ps1`로 고정된 omp 19.7.1 소스에 `engines/omp/pomp-v19.7.1.patch`를 적용한다.
-빌드된 실행 파일은 `artifacts\engines\omp\19.7.1\`에 캐시하며 `engines/omp/engine.props`의 크기·SHA-256과
+첫 빌드는 `build/build-omp.ps1`로 고정된 omp 19.8.6 소스에 `engines/omp/pomp-v19.8.6.patch`를 적용한다.
+빌드된 실행 파일은 `artifacts\engines\omp\19.8.6\`에 캐시하며 `engines/omp/engine.props`의 크기·SHA-256과
 맞아야 패키지에 넣는다. 공식 릴리스 바이너리는 이 패치가 없으므로 대체할 수 없다. 오프라인에서는 같은
 패치 빌드의 로컬 사본을 `-OmpExe`로 지정한다.
 
@@ -86,7 +86,7 @@ POMP를 빌드하고 디버깅하고 수정하는 사람을 위한 문서다. �
 
 ### omp 엔진과 로그인
 
-POMP 릴리스마다 시험한 omp 버전 하나가 VSIX에 들어 있다. 위치는 `<확장 폴더>\omp\omp.exe`이고, 현재는 19.7.1에 POMP 패치를 적용한 빌드다.
+POMP 릴리스마다 시험한 omp 버전 하나가 VSIX에 들어 있다. 위치는 `<확장 폴더>\omp\omp.exe`이고, 현재는 19.8.6에 POMP 패치를 적용한 빌드다.
 
 - 시작할 때 크기와 SHA-256으로 그 파일이 맞는지 확인한다.
 - omp 업데이트는 POMP 업데이트로만 들어온다.
@@ -203,6 +203,8 @@ Release VSIX를 실험 인스턴스(`/rootSuffix:<이름>`)에 다시 설치하�
 
 VS 2026 UI를 수동 검증할 때는 `/rootSuffix POMP` 프로필을 사용한다. 우상단 프로필 정보 버튼이 `POMP`로 표시되어 긴 이름이 말줄임표로 잘리지 않는다. 설치기의 `/rootSuffix:POMP`, 캐시 갱신의 `devenv /rootSuffix POMP /updateconfiguration`, 실행의 `devenv /rootSuffix POMP <솔루션 경로>`를 맞춘다. 일반 프로필과 이전 실험 프로필은 삭제하지 않는다. VS 설정은 프로필별로 분리되며 프로젝트의 채팅 데이터는 그대로 사용한다.
 
+시작 인자에 `/command Pomp.ShowChatWindow`를 붙이지 않는다. 확장 명령이 등록되기 전에 실행되면 VS가 잘못된 명령으로 처리한다. 도구 창이 복원되지 않으면 솔루션을 연 뒤 **보기 > 다른 창 > POMP**를 선택한다.
+
 ### 실행 중 동작
 
 - WebView2 런타임이 없거나 오래되면 도구 창에 설치 안내가 나온다. 이때 omp는 시작하지 않는다.
@@ -219,7 +221,7 @@ VS 2026 UI를 수동 검증할 때는 `/rootSuffix POMP` 프로필을 사용한�
 | `%LOCALAPPDATA%\Pomp\` | 로그, 오버레이, VS 상태 파일, WebView2 데이터 |
 | `%LOCALAPPDATA%\Pomp\logs\pomp-vs.log` | 로그 파일 |
 | `%LOCALAPPDATA%\Pomp\workspace\` | 솔루션이 없을 때의 작업 폴더 |
-| `<작업 영역>\.pomp\local\` | 프로젝트별 데이터. 대화, 실행 기록, 지식 선택과 순서 등. 공유 지식은 `.pomp\knowledge.v3.json`에 있다. |
+| `<작업 영역>\.pomp\local\` | 프로젝트별 데이터. 대화, 실행 기록, 지식 선택과 순서, 업데이트 백업 등. 공유 지식은 `.pomp\knowledge\*.md`에 있다. |
 
 ## 현재 구현 범위
 

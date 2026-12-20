@@ -447,12 +447,13 @@ try {
   assert.equal(suppressed.defaultPrevented, true, 'background right-click without selection must still suppress browser menu');
   assert.equal(suppressed.menuOpen, false, 'no POMP menu should open on empty background without selection');
 
-  // ---- Part 5: Accounts restart notice shows red dot on Accounts tab header and scrolls active Accounts pane to top ----
+  // ---- Part 5: Accounts restart-needed marks shell-more (...) -> Restart with red circle (no top panel banner), and clicking active Accounts tab scrolls to top ----
   await page.setViewport({ width: 650, height: 420 });
   await click('tab-accounts');
   await page.waitForSelector(id('setup-panel'), { visible: true });
   await page.waitForSelector(id('key-toggle'), { visible: true });
   assert.equal(await page.$(id('accounts-attention')), null, 'no attention dot before restart is needed');
+  assert.equal(await page.$(id('shell-more-badge')), null, 'no restart badge on ... before restart is needed');
   await click('key-toggle');
   await page.waitForSelector(id('key-provider-local'), { visible: true });
   await click('key-provider-local');
@@ -466,27 +467,27 @@ try {
   });
   assert.ok(scrolledDown > 50, `setup-body must be scrollable before saving: scrollTop=${scrolledDown}`);
   await click('key-save');
-  await page.waitForSelector(id('setup-restart'), { visible: true });
-  await page.waitForSelector(id('accounts-attention'), { visible: true });
-  await new Promise(r => setTimeout(r, 100));
-  const afterSaveScroll = await page.$eval('.setup-body', el => el.scrollTop);
-  assert.equal(afterSaveScroll, 0, 'saving a restart-requiring local server must scroll Accounts to the top');
-  const scrolledAgain = await page.evaluate(() => {
-    const body = document.querySelector('.setup-body');
-    body.scrollTop = body.scrollHeight;
-    return body.scrollTop;
-  });
-  assert.ok(scrolledAgain > 50, `setup-body must scroll down again: scrollTop=${scrolledAgain}`);
-  assert.ok(await page.$(id('accounts-attention')), 'red dot must remain on active Accounts tab header while restart is needed');
+  await page.waitForSelector(id('shell-more-badge'), { visible: true });
+  assert.equal(await page.$eval(id('shell-more-badge'), el => el.textContent.trim()), '1', 'shell-more badge must show 1 restart reason');
+  assert.equal(await page.$(id('setup-restart')), null, 'Accounts panel must not render a top restart banner');
+  assert.equal(await page.$(id('accounts-attention')), null, 'active Accounts tab must not show a red dot for restart');
+  await click('shell-more');
+  await page.waitForSelector(id('shell-menu-restart-badge'), { visible: true });
+  assert.equal(await page.$eval(id('shell-menu-restart-badge'), el => el.textContent.trim()), '1', 'Restart menu item must show red badge 1');
+  assert.equal(await page.$(id('shell-menu-update-badge')), null, 'Update menu item must not appear when only restart is needed');
+  await click('shell-more');
   await click('tab-accounts');
   await new Promise(r => setTimeout(r, 60));
   assert.equal(await page.$eval('.setup-body', el => el.scrollTop), 0, 'clicking active Accounts tab header must scroll back to top');
   await click('tab-chat');
-  assert.ok(await page.$(id('accounts-attention')), 'red dot must stay on Accounts tab header when viewing another tab');
+  assert.ok(await page.$(id('shell-more-badge')), 'restart badge must remain on ... across tab switches');
+  await click('shell-more');
+  await click('shell-menu-restart');
+  await page.waitForSelector(id('shell-more-badge'), { hidden: true, timeout: 8000 });
   await page.setViewport({ width: 650, height: 900 });
 
   assert.deepEqual(errors, []);
-  console.log('PASS role-model-and-bubble-actions (4 bubble buttons + rewind + agent presets and connected models + right-click selection copy + accounts restart dot & scroll)');
+  console.log('PASS role-model-and-bubble-actions (4 bubble buttons + rewind + agent presets and connected models + right-click selection copy + unified ... restart badge)');
 } finally {
   await browser?.close().catch(() => {});
   await server.close().catch(() => {});

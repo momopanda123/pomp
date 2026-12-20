@@ -1020,7 +1020,14 @@ namespace Pomp.Features.RemoteChannels
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var connector in connectors)
                 {
-                    foreach (var entry in RemoteSessionMap.Load(RemoteSessionMap.PathFor(_folder, connector.Id, root!)).Values)
+                    Dictionary<string, RemoteSessionEntry> map;
+                    try { map = RemoteSessionMap.Load(RemoteSessionMap.PathFor(_folder, connector.Id, root!)); }
+                    catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
+                    {
+                        _logger.Warn("Remote channels: session map not read (" + ex.GetType().Name + ").");
+                        continue;
+                    }
+                    foreach (var entry in map.Values)
                     {
                         if (string.IsNullOrEmpty(entry.SessionId) || !seen.Add(entry.SessionId!)) continue;
                         marks.Add(new RemoteSessionMark { SessionId = entry.SessionId!, ChannelType = connector.Type, ChannelLabel = connector.Name });

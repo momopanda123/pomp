@@ -281,7 +281,6 @@ export function RuleFields({ draft, action, onChange, locale, workflows }: {
         <input id={id} data-testid="hooks-cron" className="ui-mono" value={schedule.cron} placeholder="0 9 * * 1-5" spellCheck={false} aria-describedby={`${id}-hint`} onChange={event => setSchedule({ cron: event.target.value })} />
         <span id={`${id}-hint`} className="automation-hint">{t('automation.cronHint')}</span>
       </>}</Field>}
-      <p className="automation-hint" data-testid="hooks-schedule-note">{t('automation.scheduleNote')}</p>
     </>}
     {action === 'workflow' && <Field label={t('hooks.kind.workflow')}>{id =>
       <select id={id} data-testid="hooks-workflow" disabled={!workflows.length} value={draft.workflowId}

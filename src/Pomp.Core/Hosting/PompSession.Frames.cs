@@ -886,7 +886,7 @@ namespace Pomp.Hosting
                     _isolationResults.ObserveTeamPatch(patch.Path, patch.Title, patch.Job, patch.Root, patch.Session);
                 else DiscardTeamPatch(patch.Path);
             }
-            ChangeKnowledgeTurn(null, ending: promptId);
+            ChangeContextTurn(null, ending: promptId);
             if (status != "completed") _goalRunner.Stop(PompLanguage.Pick("응답이 중단되어 목표 실행을 중지했어요.", "Goal execution stopped because the response was interrupted."));
 
             if (!announced)

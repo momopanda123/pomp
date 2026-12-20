@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { sameRoot } from '../knowledge';
 import { onMessage, send } from '../protocol';
 import { useWorkScope, useWorkState } from '../work/store';
 import { useRefreshOnShow } from '../useRefreshOnShow';
@@ -9,7 +10,7 @@ export function useProjectHooks({ sessionId, workspaceKey, disabled, inert }: { 
   const state = useWorkState('hooks');
   const [transportError, setTransportError] = useState(false);
   useEffect(() => onMessage(message => {
-    if (message.type !== 'workspace/hooksState' || (workspaceKey && message.payload.root !== workspaceKey) || (sessionId && message.payload.sessionId !== sessionId)) return;
+    if (message.type !== 'workspace/hooksState' || (workspaceKey && !sameRoot(message.payload.root, workspaceKey)) || (sessionId && message.payload.sessionId !== sessionId)) return;
     setTransportError(false);
   }), [workspaceKey, sessionId]);
   useRefreshOnShow(!disabled && !inert, () => { send('workspace/hooks', { action: 'refresh' }); });

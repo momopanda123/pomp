@@ -33,8 +33,7 @@ namespace Pomp.Hosting
         private JObject? KnowledgeBatchState(string root) => string.IsNullOrWhiteSpace(root) ? null :
             _options.KnowledgeBatches.State(new KnowledgeBatchJournal(root, _options.UserHome));
 
-        // Validate before migration publishes anything. A stale model list or changed address
-        // must leave the user free to choose an offline, format-only update instead.
+        // Validate the live model and endpoint before committing any knowledge files.
         private (string Provider, string ModelId, string? ThinkingLevel, string? ServerHash) ConfirmKnowledgeModel(JObject args)
         {
             var provider = args.GetString("provider") ?? "";
@@ -53,26 +52,43 @@ namespace Pomp.Hosting
             return (provider, modelId, thinkingLevel, hash);
         }
 
-        private void SummarizeKnowledgeLibrary(string root, JObject args)
+        private void UpdateKnowledgeLibrary(string root, JObject args)
         {
+            var approval = CaptureKnowledgeBatchSession(root);
             var model = ConfirmKnowledgeModel(args);
             var planId = args.GetString("planId");
-            BeginKnowledgeBatch(root, (_, store) => KnowledgeBatchJob.ForLibrary(root, planId, store, model.Provider, model.ModelId, model.ServerHash, model.ThinkingLevel));
+            BeginKnowledgeBatch(root, approval, (_, store) => KnowledgeBatchJob.ForLibrary(root, planId, store, model.Provider, model.ModelId, model.ServerHash, model.ThinkingLevel));
         }
 
-        private void ControlKnowledgeBatch(string root, string jobId, bool retry)
+        private void ControlKnowledgeBatch(string root, string jobId, bool retry, JObject args)
         {
             if (!retry)
             {
                 _options.KnowledgeBatches.Cancel(NormalizePath(root), jobId);
                 return;
             }
-            BeginKnowledgeBatch(root, (journal, store) => journal.Resume(jobId, store), resume: true);
+            var approval = CaptureKnowledgeBatchSession(root);
+            if (args["provider"] == null && args["modelId"] == null)
+            {
+                BeginKnowledgeBatch(root, approval, (journal, store) => journal.Resume(jobId, store), resume: true);
+                return;
+            }
+            var model = ConfirmKnowledgeModel(args);
+            BeginKnowledgeBatch(root, approval, (journal, store) =>
+            {
+                // First recover any result written by the previous model before its last checkpoint.
+                var job = journal.Resume(jobId, store);
+                job.Provider = model.Provider;
+                job.ModelId = model.ModelId;
+                job.ServerHash = model.ServerHash;
+                job.ThinkingLevel = model.ThinkingLevel;
+                return job;
+            });
         }
 
         private void StopKnowledgeBatch() => _options.KnowledgeBatches.Stop(this);
 
-        private async Task RequireSummaryWorkspaceAsync(string root, CancellationToken token)
+        private async Task RequireKnowledgeWorkspaceAsync(string root, CancellationToken token)
         {
             var current = await _environment.GetWorkspaceRootAsync(token).WithCancellation(token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
@@ -82,26 +98,40 @@ namespace Pomp.Hosting
             RequireKnowledgeTrust(root);
         }
 
-        private void BeginKnowledgeBatch(string root, Func<KnowledgeBatchJournal, KnowledgeStore, KnowledgeBatchJob> prepare, bool resume = false)
+        private readonly record struct KnowledgeBatchSession(string? Id, CancellationToken Epoch, long Revision);
+
+        private KnowledgeBatchSession CaptureKnowledgeBatchSession(string root)
         {
+            lock (_stateLock)
+            {
+                if (KnowledgeRoot != root || IsAcp || Volatile.Read(ref _disposed) != 0 || _sessionSwitchUncertain ||
+                    _recoveryStatus != "ready" || WorkspaceSwitchBlock() != null || string.IsNullOrEmpty(_info.SessionId) ||
+                    _epoch.IsCancellationRequested || !string.Equals(NormalizePath(_workingDirectory), NormalizePath(root), StringComparison.OrdinalIgnoreCase))
+                    return default;
+                return new KnowledgeBatchSession(_info.SessionId, _epoch.Token, _inlineSessionRevision);
+            }
+        }
+
+        private bool KnowledgeBatchSessionCurrent(string root, KnowledgeBatchSession approval) =>
+            approval.Id != null && CaptureKnowledgeBatchSession(root) == approval;
+
+        private void RequireKnowledgeBatchSessionReady(string root, KnowledgeBatchSession approval)
+        {
+            if (!KnowledgeBatchSessionCurrent(root, approval))
+                throw new InvalidOperationException(PompLanguage.Pick("대화 연결이 준비된 뒤 다시 시도해 주세요.", "Try again once the conversation is ready."));
+        }
+
+        private void BeginKnowledgeBatch(string root, KnowledgeBatchSession approval,
+            Func<KnowledgeBatchJournal, KnowledgeStore, KnowledgeBatchJob> prepare, bool resume = false)
+        {
+            RequireKnowledgeBatchSessionReady(root, approval);
             var journal = new KnowledgeBatchJournal(root, _options.UserHome);
             var store = new KnowledgeStore(_environment.DataDirectory, root, _options.UserHome);
-            CancellationToken epoch;
-            long revision;
-            string? session;
-            lock (_stateLock) { epoch = _epoch.Token; revision = _inlineSessionRevision; session = _info.SessionId; }
 
-            bool Available(string provider, string modelId)
-            {
-                lock (_stateLock)
-                    if (KnowledgeRoot != root || IsAcp || Volatile.Read(ref _disposed) != 0 || _sessionSwitchUncertain || _recoveryStatus != "ready" ||
-                        WorkspaceSwitchBlock() != null || string.IsNullOrEmpty(session) || _info.SessionId != session ||
-                        _inlineSessionRevision != revision || epoch.IsCancellationRequested || _epoch.Token != epoch ||
-                        !string.Equals(NormalizePath(_workingDirectory), journal.Root, StringComparison.OrdinalIgnoreCase)) return false;
-                return _settings.LoadOmpExtensions && (resume
+            bool Available(string provider, string modelId) =>
+                _settings.LoadOmpExtensions && (resume
                     ? _bridge.State == BridgeState.Running && !EngineCredentialsStale
-                    : _providerSetup.OffersKnowledgeModel(provider, modelId));
-            }
+                    : _providerSetup.OffersKnowledgeModel(provider, modelId)) && KnowledgeBatchSessionCurrent(root, approval);
 
             // A retry after restart may precede opening any model picker. Verify the authenticated
             // pair against this engine's live catalog without changing the user's setup or chat model.
@@ -112,7 +142,7 @@ namespace Pomp.Hosting
                 try
                 {
                     var reply = await SendInlineAsync("knowledge-batch", request, model, TimeSpan.FromSeconds(70),
-                        waitForSlot: true, token, expectedSession: session, beforeSend: async admitted =>
+                        waitForSlot: true, token, expectedSession: approval.Id, beforeSend: async admitted =>
                         {
                             if (checkCatalog)
                             {
@@ -120,10 +150,10 @@ namespace Pomp.Hosting
                                 if (!models.Contains(model, StringComparer.Ordinal)) throw new OperationCanceledException();
                                 checkCatalog = false;
                             }
-                            await RequireSummaryWorkspaceAsync(root, admitted).ConfigureAwait(false);
+                            await RequireKnowledgeWorkspaceAsync(root, admitted).ConfigureAwait(false);
                             load(request);
                         }, knowledgeServerHash: serverHash, thinkingLevel: thinkingLevel).ConfigureAwait(false);
-                    await RequireSummaryWorkspaceAsync(root, token).ConfigureAwait(false);
+                    await RequireKnowledgeWorkspaceAsync(root, token).ConfigureAwait(false);
                     return ((string?)reply?.Model?["provider"], (string?)reply?.Model?["id"], reply?.Text ?? "");
                 }
                 catch (InlineErrorException ex) when (ex.Code is "invalid-result" or "input-too-large")
@@ -143,11 +173,11 @@ namespace Pomp.Hosting
                 }
                 // The visible page may now belong to a sibling tab. Refresh it even on a pause or stop.
                 OnKnowledgeStoreMutated();
-                if (_ui.IsReady) _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(null, persistAnchorMoves: false), UiDelivery.State);
+                if (_ui.IsReady) _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(null), UiDelivery.State);
             }
 
-            _options.KnowledgeBatches.Start(journal, store, this, epoch, () => prepare(journal, store), _providerCredentials, Available, Dispatch, Publish)
-                .Forget(_logger, "knowledge summary batch");
+            _options.KnowledgeBatches.Start(journal, store, this, approval.Epoch, () => prepare(journal, store), _providerCredentials, Available, Dispatch, Publish)
+                .Forget(_logger, "knowledge update batch");
         }
     }
 }

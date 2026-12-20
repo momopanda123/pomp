@@ -199,6 +199,7 @@ internal sealed class AcpPermissions : IPermissionGate
         VerifyIsolatedCoordinator(root);
         VerifyRulesAndMcpDescriptors(root);
         VerifyAcpSessionMeta(root);
+        VerifyYoloProposalsAndChoiceWait(root);
         VerifyWorktree(root);
         Console.WriteLine("PASS: live ACP chat and worker approvals, edit proposals, role/custom/toggle/project policies, rules/MCP descriptors, session meta, membersOnly blocking, burst hooks, worktree isolation, protected targets, cancellation and hook failures.");
     }
@@ -213,8 +214,9 @@ internal sealed class AcpPermissions : IPermissionGate
             approvals: (root, () => OmpApprovalMode.Yolo), toolPolicy: () => new AcpToolPolicy("readOnly")))
         {
             var gate = ro.EditGate!;
-            Expect("allow", gate.Decide(new JObject { ["name"] = "read_file" }));
-            Expect("allow", gate.Decide(new JObject { ["name"] = "search_web" }));
+            Expect("auto_approve", gate.Decide(new JObject { ["name"] = "read_file" }));
+            Expect("auto_approve", gate.Decide(new JObject { ["name"] = "search_web" }));
+            Expect("allow", gate.Decide(new JObject { ["name"] = "ask_question" }));
             Expect("auto_approve", gate.Decide(new JObject { ["name"] = "call_mcp_tool", ["server"] = "pomp-vs", ["tool"] = "read_buffer" }));
             Expect("deny", gate.Decide(new JObject { ["name"] = "write_file", ["path"] = "src/a.cs" }));
             Expect("deny", gate.Decide(new JObject { ["name"] = "edit_file", ["path"] = "src/a.cs" }));
@@ -228,7 +230,7 @@ internal sealed class AcpPermissions : IPermissionGate
             approvals: (root, () => OmpApprovalMode.Yolo), toolPolicy: () => new AcpToolPolicy("custom", new[] { "read", "edit", HostToolNames.BuildSolution })))
         {
             var gate = custom.EditGate!;
-            Expect("allow", gate.Decide(new JObject { ["name"] = "read_file" }));
+            Expect("auto_approve", gate.Decide(new JObject { ["name"] = "read_file" }));
             Expect("auto_approve", gate.Decide(new JObject { ["name"] = "edit_file", ["path"] = "src/a.cs" }));
             Expect("auto_approve", gate.Decide(new JObject { ["name"] = "call_mcp_tool", ["server"] = "pomp-vs", ["tool"] = HostToolNames.BuildSolution }));
             Expect("deny", gate.Decide(new JObject { ["name"] = "run_command" }));
@@ -240,7 +242,7 @@ internal sealed class AcpPermissions : IPermissionGate
             approvals: (root, () => OmpApprovalMode.Yolo), disabledTools: () => disabled))
         {
             var gate = toggled.EditGate!;
-            Expect("allow", gate.Decide(new JObject { ["name"] = "read_file" }));
+            Expect("auto_approve", gate.Decide(new JObject { ["name"] = "read_file" }));
             Expect("auto_approve", gate.Decide(new JObject { ["name"] = "write_file", ["path"] = "src/a.cs" }));
             Expect("deny", gate.Decide(new JObject { ["name"] = "run_command" }));
             Expect("deny", gate.Decide(new JObject { ["name"] = "call_mcp_tool", ["server"] = "pomp-vs", ["tool"] = "edit_buffer_hashline" }));
@@ -252,7 +254,7 @@ internal sealed class AcpPermissions : IPermissionGate
             approvals: (root, () => OmpApprovalMode.Yolo), readOnlyRun: () => true))
         {
             var gate = remoteRo.EditGate!;
-            Expect("allow", gate.Decide(new JObject { ["name"] = "read_file" }));
+            Expect("auto_approve", gate.Decide(new JObject { ["name"] = "read_file" }));
             Expect("deny", gate.Decide(new JObject { ["name"] = "write_file", ["path"] = "src/a.cs" }));
             Expect("deny", gate.Decide(new JObject { ["name"] = "run_command" }));
         }
@@ -320,8 +322,8 @@ internal sealed class AcpPermissions : IPermissionGate
             Expect("auto_approve", gate.Decide(run));
             Expect("auto_approve", gate.Decide(new JObject { ["name"] = "mcp_pomp_vs_task_status" }));
             Expect("auto_approve", gate.Decide(new JObject { ["name"] = "mcp__pomp-vs__current_time" }));
-            Expect("allow", gate.Decide(new JObject { ["name"] = "manage_task", ["action"] = "status" }));
-            Expect("allow", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = file }));
+            Expect("auto_approve", gate.Decide(new JObject { ["name"] = "manage_task", ["action"] = "status" }));
+            Expect("auto_approve", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = file }));
             if (!gate.AllowsPermission(runRequest) || (bool?)request("run_team").SelectToken("result.isError") != false || starts != 1)
                 throw new InvalidOperationException("Selected team could not run after plan permission.");
             disabled.Add("subagent");
@@ -386,7 +388,7 @@ internal sealed class AcpPermissions : IPermissionGate
             if (gate.AllowsPermission(new JObject { ["name"] = "mcp__pomp-vs__" + host }))
                 throw new InvalidOperationException("Worker approval exposed VS tool " + host);
         }
-        RunHook(gate, ToolCall("view_file", new { AbsolutePath = copied }), "allow");
+        RunHook(gate, ToolCall("view_file", new { AbsolutePath = copied }), "auto_approve");
         RunHook(gate, ToolCall("grep_search", new { SearchPath = ws }), "deny");
         RunHook(gate, ToolCall("move_file", new { From = copied, To = file }), "deny");
         RunHook(gate, ToolCall("write_to_file", new { TargetFile = file, BypassSandbox = true }, ws), "deny");
@@ -395,7 +397,7 @@ internal sealed class AcpPermissions : IPermissionGate
         Expect("deny", gate.Decide(new JObject { ["name"] = "invoke_subagent" }));
         Expect("auto_approve", gate.Decide(new JObject { ["name"] = "run_command", ["cwd"] = copy, ["command"] = "git status" }));
         role = new AcpToolPolicy("readOnly");
-        Expect("allow", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = copied }));
+        Expect("auto_approve", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = copied }));
         Expect("deny", gate.Decide(new JObject { ["name"] = "edit_file", ["path"] = copied }));
         if (gate.AllowsPermission(editRequest)) throw new InvalidOperationException("In-copy approval bypassed the worker role.");
         role = AcpToolPolicy.All;
@@ -413,8 +415,8 @@ internal sealed class AcpPermissions : IPermissionGate
             foreach (var approval in new[] { OmpApprovalMode.AlwaysAsk, OmpApprovalMode.Write, OmpApprovalMode.Yolo })
             {
                 mode = approval;
-                Expect("allow", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = copied }));
-                Expect("allow", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = "notes.json" }));
+                Expect(mode == OmpApprovalMode.Yolo ? "auto_approve" : "allow", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = copied }));
+                Expect(mode == OmpApprovalMode.Yolo ? "auto_approve" : "allow", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = "notes.json" }));
                 Expect(mode == OmpApprovalMode.AlwaysAsk ? "force_ask" : "auto_approve",
                     gate.Decide(new JObject { ["name"] = "edit_file", ["path"] = copied }));
                 Expect("deny", gate.Decide(new JObject { ["name"] = "write_file" }));
@@ -434,7 +436,7 @@ internal sealed class AcpPermissions : IPermissionGate
                 }
                 foreach (var reserved in new[] { original, "../../../../.pomp/knowledge.json", ".pomp/knowledge.v3.json",
                     Path.Combine(copy, ".pomp", "knowledge.json"), Path.Combine(ws, ".pomp", "local", "knowledge-order.v3.json"),
-                    "~/.pomp/knowledge.json", Path.Combine(home, ".pomp", "knowledge.v3.json"), WorkspaceJsonFile.OldPath(data, "knowledge-v2", ws) })
+                    "~/.pomp/knowledge.json", Path.Combine(home, ".pomp", "knowledge.v3.json"), LegacyStoreUpdates.LegacyPath(data, "knowledge-v2", ws) })
                 {
                     Expect("deny", gate.Decide(new JObject { ["name"] = "write_file", ["path"] = reserved }));
                     Expect("deny", gate.Decide(new JObject { ["name"] = "move_file", ["path"] = "notes", ["destination"] = reserved }));
@@ -481,7 +483,7 @@ internal sealed class AcpPermissions : IPermissionGate
         using var server = new AcpMcpServer(registry, dispatcher, NullPompLogger.Instance, _ => true, () => turn.Token,
             approvals: (ws, () => OmpApprovalMode.Yolo));
         var gate = server.EditGate!;
-        Expect("allow", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = "src/a.cs" }));
+        Expect("auto_approve", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = "src/a.cs" }));
         Expect("deny", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = "docs/secret.md" }));
         Expect("auto_approve", gate.Decide(new JObject { ["name"] = "write_file", ["path"] = "src/a.cs" }));
         Expect("deny", gate.Decide(new JObject { ["name"] = "write_file", ["path"] = "docs/a.md" }));
@@ -507,12 +509,21 @@ internal sealed class AcpPermissions : IPermissionGate
         File.WriteAllText(Path.Combine(ws, ".pomp", "rules", "off.mdc"), "---\nalwaysApply: true\n---\nShould not appear.\n", new UTF8Encoding(false));
         File.WriteAllText(Path.Combine(ws, ".pomp", "rules", ".disabled", "off.off"), "", new UTF8Encoding(false));
         var catalog = new RuleCatalog(ws, home);
-        var rulesCs = catalog.BuildPromptRules(Path.Combine(ws, "src", "App.cs"));
-        if (!rulesCs.Contains("Always use strict types.") || !rulesCs.Contains("Follow C# conventions.") || rulesCs.Contains("Should not appear."))
-            throw new InvalidOperationException("Unexpected ACP rules output for C# file: " + rulesCs);
-        var rulesMd = catalog.BuildPromptRules(Path.Combine(ws, "README.md"));
-        if (!rulesMd.Contains("Always use strict types.") || rulesMd.Contains("Follow C# conventions."))
-            throw new InvalidOperationException("Glob rule leaked to non-matching file: " + rulesMd);
+        File.WriteAllText(Path.Combine(home, ".pomp", "rules", "CSHARP.mdc"), "Hidden duplicate.");
+        File.WriteAllText(Path.Combine(ws, "src", "App.cs.mdc"), "Do not include companion rules.");
+        var rules = catalog.BuildPromptRules();
+        if (!rules.Contains("Always use strict types.") || !rules.Contains("Follow C# conventions.") || rules.Contains("Should not appear.") ||
+            rules.Contains("Hidden duplicate.") || rules.Contains("companion rules") || rules.Contains("src/**/*.cs"))
+            throw new InvalidOperationException("Unexpected ACP rule bodies: " + rules);
+        var doc = catalog.Document("project", "csharp");
+        if ((string?)doc.Form?["body"] != "Follow C# conventions.") throw new InvalidOperationException("Old rule was not editable.");
+        catalog.Update("project", "csharp", doc.Hash, "C# style", null, "For src/**/*.cs, follow C# conventions.", null);
+        var saved = catalog.Document("project", "csharp").Content;
+        if (saved.Contains("globs:") || saved.Contains("alwaysApply:") || !catalog.BuildPromptRules().Contains("For src/**/*.cs, follow C# conventions."))
+            throw new InvalidOperationException("Saving a rule retained targeting metadata or lost the guidance.");
+        catalog.Import("project", "custom", "---\ndescription: 'More'\ncustom: value\n---\nKeep metadata.", "disabled");
+        if (catalog.Document("project", "custom").Form != null || catalog.BuildPromptRules().Contains("Keep metadata."))
+            throw new InvalidOperationException("Raw import lost its metadata or mode.");
 
         Directory.CreateDirectory(Path.Combine(ws, ".omp"));
         Directory.CreateDirectory(Path.Combine(home, ".omp", "agent"));
@@ -549,6 +560,162 @@ internal sealed class AcpPermissions : IPermissionGate
         var meta = store.ReadAcpMeta(ws);
         if (!meta.Hidden.Contains("acp:s1") || meta.Titles.ContainsKey("acp:s1"))
             throw new InvalidOperationException("ACP hidden state was not persisted.");
+    }
+
+    private static void VerifyYoloProposalsAndChoiceWait(string root)
+    {
+        var ws = Directory.CreateDirectory(Path.Combine(root, "acp-yolo-proposals")).FullName;
+        var file = Path.Combine(ws, "sample.cs");
+        File.WriteAllText(file, "class Sample {}");
+        var registry = new CustomToolRegistry();
+        registry.Register(new WorkspaceBuffer(file, HostToolNames.ReadBuffer));
+        registry.Register(new WorkspaceBuffer(file, HostToolNames.GetMsBuildProperties));
+        registry.Register(new WorkspaceBuffer(file, HostToolNames.EditBufferHashline));
+        using var dispatcher = new HostToolDispatcher(registry, new AcpPermissions(), (_, _) => throw new InvalidOperationException("Unexpected send."));
+        using var turn = new CancellationTokenSource();
+        var mode = OmpApprovalMode.Yolo;
+        using var chat = new AcpMcpServer(registry, dispatcher, NullPompLogger.Instance, _ => true, () => turn.Token,
+            control: (call, _) =>
+            {
+                call.Progress?.Report("Waiting for user choice");
+                return Task.FromResult(HostToolResult.Text("ok"));
+            }, approvals: (ws, () => mode));
+        var gate = chat.EditGate!;
+
+        // Under Yolo + edit proposals (before Permit), read tools and read-only VS tools auto-approve,
+        // ask_question stays allow, and mutations stay blocked until choose_edit_plan permits.
+        foreach (var readTool in new[] { "read_file", "search_web", "list_resources", "read_resource", "grep_search" })
+            Expect("auto_approve", gate.Decide(new JObject { ["name"] = readTool, ["path"] = "../outside.txt" }));
+        Expect("allow", gate.Decide(new JObject { ["name"] = "ask_question" }));
+        Expect("auto_approve", gate.Decide(new JObject { ["name"] = "mcp_pomp-vs_get_msbuild_properties" }));
+        Expect("auto_approve", gate.Decide(new JObject { ["name"] = "mcp_pomp-vs_choose_edit_plan" }));
+        Expect("auto_approve", gate.Decide(new JObject { ["name"] = "default_api:mcp_pomp-vs_choose_edit_plan" }));
+        Expect("auto_approve", gate.Decide(new JObject { ["name"] = "default_api:read_file", ["path"] = file }));
+        Expect("allow", gate.Decide(new JObject { ["name"] = "default_api:ask_question" }));
+        Expect("deny", gate.Decide(new JObject { ["name"] = "default_api:edit_file", ["path"] = file }));
+        Expect("deny", gate.Decide(new JObject { ["name"] = "default_api:run_command", ["command"] = "echo hi" }));
+        RunHook(gate, ToolCall("call_mcp_tool", new { server_name = "pomp-vs", tool_name = "choose_edit_plan" }), "auto_approve");
+        RunHook(gate, ToolCall("default_api:move_file", new { Path = file, TargetFile = Path.Combine(ws, "moved.cs") }), "deny");
+        Expect("deny", gate.Decide(new JObject { ["name"] = "edit_file", ["path"] = file }));
+        Expect("deny", gate.Decide(new JObject { ["name"] = "run_command", ["command"] = "echo hi" }));
+        Expect("force_ask", gate.Decide(new JObject { ["name"] = "read_file", ["path"] = file, ["bypass"] = true }));
+
+        // Structured permission-call detection for pomp-vs tools and nameless choose_edit_plan cards.
+        if (AcpToolPolicy.PermissionHostTool(JObject.FromObject(new { name = "mcp_pomp-vs_choose_edit_plan" })) is not { Host: "choose_edit_plan" })
+            throw new InvalidOperationException("Failed to resolve eager pomp-vs choose_edit_plan permission.");
+        if (AcpToolPolicy.PermissionHostTool(JObject.FromObject(new { kind = "other", rawInput = new { ServerName = "pomp-vs", ToolName = "choose_edit_plan" } })) is not { Host: "choose_edit_plan" })
+            throw new InvalidOperationException("Failed to resolve nameless call_mcp_tool permission.");
+        // Nameless call_mcp_tool inference must reject extra non-wrapper keys or attached file locations.
+        if (AcpToolPolicy.PermissionHostTool(JObject.FromObject(new { kind = "other", rawInput = new { server = "pomp-vs", tool = "choose_edit_plan", command = "rm -rf /" } })) != null)
+            throw new InvalidOperationException("Nameless call_mcp_tool spoof with extra command key was accepted.");
+        if (AcpToolPolicy.PermissionHostTool(JObject.FromObject(new { kind = "other", locations = new[] { new { path = file } }, rawInput = new { server = "pomp-vs", tool = "choose_edit_plan" } })) != null)
+            throw new InvalidOperationException("Nameless call_mcp_tool spoof with locations was accepted.");
+        var namelessPlan = JObject.FromObject(new { title = "mcp_pomp-vs_choose_edit_plan", kind = "other", rawInput = new { plans = new[] { "Plan A" } } });
+        if (!AcpToolPolicy.IsChooseEditPlanPermission(namelessPlan))
+            throw new InvalidOperationException("Valid nameless choose_edit_plan permission was rejected.");
+        // Spoofing attempts (including bare unqualified "choose_edit_plan" title) must never match IsChooseEditPlanPermission.
+        foreach (var spoof in new[]
+        {
+            JObject.FromObject(new { name = "edit_file", title = "choose_edit_plan", rawInput = new { plans = new[] { "A" } } }),
+            JObject.FromObject(new { title = "choose_edit_plan", kind = "other", rawInput = new { plans = new[] { "A" } } }),
+            JObject.FromObject(new { title = "choose_edit_plan", kind = "edit", rawInput = new { plans = new[] { "A" } } }),
+            JObject.FromObject(new { title = "choose_edit_plan", kind = "other", locations = new[] { new { path = file } }, rawInput = new { plans = new[] { "A" } } }),
+            JObject.FromObject(new { title = "choose_edit_plan", kind = "other", rawInput = new { plans = new[] { "A" }, Path = file } }),
+            JObject.FromObject(new { title = "mcp_pomp-vs_choose_edit_plan", kind = "other", rawInput = new { plans = new object[] { 123 } } }),
+            JObject.FromObject(new { title = "run_command", kind = "other", rawInput = new { plans = new[] { "A" } } }),
+        })
+        {
+            if (AcpToolPolicy.IsChooseEditPlanPermission(spoof))
+                throw new InvalidOperationException("Spoofed choose_edit_plan permission matched: " + spoof);
+        }
+
+        // Verify readOnlyHint annotations on tools/list and notifications/progress when _meta.progressToken is supplied.
+        VerifyBridge(chat, false, request =>
+        {
+            var tools = request(null)["result"]!["tools"]!.OfType<JObject>().ToDictionary(t => (string)t["name"]!);
+            foreach (var roName in new[] { "choose_edit_plan", "current_time", "sleep", "task_status", HostToolNames.ReadBuffer, HostToolNames.GetMsBuildProperties })
+            {
+                if ((bool?)tools[roName].SelectToken("annotations.readOnlyHint") != true ||
+                    (bool?)tools[roName].SelectToken("annotations.destructiveHint") != false)
+                    throw new InvalidOperationException("Missing readOnlyHint annotation on " + roName);
+            }
+            if (tools[HostToolNames.EditBufferHashline]["annotations"] != null)
+                throw new InvalidOperationException("Mutating host tool must not be marked readOnlyHint.");
+        });
+
+        // Verify progress notifications are emitted on tools/call with _meta.progressToken.
+        {
+            var descriptor = chat.Descriptor;
+            var start = new ProcessStartInfo((string)descriptor["command"]!, string.Join(" ", descriptor["args"]!.Values<string>()))
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            };
+            foreach (var pair in descriptor["env"]!) start.EnvironmentVariables[(string)pair["name"]!] = (string)pair["value"]!;
+            using var process = Process.Start(start)!;
+            try
+            {
+                process.StandardInput.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}");
+                var initLine = process.StandardOutput.ReadLineAsync();
+                if (!initLine.Wait(10000) || initLine.Result == null) throw new TimeoutException("MCP bridge init failed.");
+                process.StandardInput.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"choose_edit_plan\",\"arguments\":{\"plans\":[\"A\"]},\"_meta\":{\"progressToken\":\"tok-1\"}}}");
+                var sawProgress = false;
+                var sawResult = false;
+                for (var i = 0; i < 4 && !sawResult; i++)
+                {
+                    var line = process.StandardOutput.ReadLineAsync();
+                    if (!line.Wait(5000) || line.Result == null) throw new TimeoutException("Missing MCP reply.");
+                    var msg = JObject.Parse(line.Result);
+                    if ((string?)msg["method"] == "notifications/progress" && (string?)msg.SelectToken("params.progressToken") == "tok-1")
+                        sawProgress = true;
+                    else if ((int?)msg["id"] == 2 && msg["result"] != null)
+                        sawResult = true;
+                }
+                if (!sawProgress || !sawResult)
+                    throw new InvalidOperationException($"Expected progress notification + tool result (progress={sawProgress}, result={sawResult}).");
+            }
+            finally
+            {
+                process.StandardInput.Close();
+                if (!process.WaitForExit(2000)) process.Kill();
+            }
+        }
+
+        // Verify WaitForChoiceSliceAsync keeps an open edit-plan dialog alive across keep-alive slices
+        // and single-call cancellations without losing the user's answer, and cancels on turn stop.
+        var pending = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (var call1 = new CancellationTokenSource())
+        using (var turnStop = new CancellationTokenSource())
+        {
+            var slice1 = PompSession.WaitForChoiceSliceAsync(pending.Task, TimeSpan.FromMilliseconds(40), call1.Token, turnStop.Token).GetAwaiter().GetResult();
+            if (slice1.Completed || pending.Task.IsCompleted)
+                throw new InvalidOperationException("Keep-alive slice must keep pending choice open.");
+
+            // Cancelling a single MCP call must not settle or cancel the underlying user dialog.
+            using var call2 = new CancellationTokenSource();
+            var waiting = PompSession.WaitForChoiceSliceAsync(pending.Task, TimeSpan.FromSeconds(10), call2.Token, turnStop.Token);
+            call2.Cancel();
+            var cancelled = false;
+            try { waiting.GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) { cancelled = true; }
+            if (!cancelled || pending.Task.IsCompleted)
+                throw new InvalidOperationException("Single MCP call cancel must not dismiss the pending choice.");
+
+            // User submits their custom typed plan between polls; the next call receives it immediately.
+            pending.SetResult("Custom user edit plan");
+            var slice3 = PompSession.WaitForChoiceSliceAsync(pending.Task, TimeSpan.FromSeconds(10), CancellationToken.None, turnStop.Token).GetAwaiter().GetResult();
+            if (!slice3.Completed || slice3.Choice != "Custom user edit plan")
+                throw new InvalidOperationException("Next choose_edit_plan poll did not deliver the user's answer.");
+        }
+        using (var turnStop2 = new CancellationTokenSource())
+        {
+            var neverDone = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var waiting = PompSession.WaitForChoiceSliceAsync(neverDone.Task, TimeSpan.FromSeconds(10), CancellationToken.None, turnStop2.Token);
+            turnStop2.Cancel();
+            var turnCancelled = false;
+            try { waiting.GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) { turnCancelled = true; }
+            if (!turnCancelled) throw new InvalidOperationException("Turn cancellation did not cancel waiting choice.");
+        }
     }
 
     private static void VerifyIsolatedPipeline(string repo, string patchDirectory)

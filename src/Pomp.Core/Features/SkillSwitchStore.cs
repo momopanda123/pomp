@@ -5,7 +5,6 @@ using System.Linq;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Pomp.Hosting;
-using Pomp.Internal;
 
 namespace Pomp.Features
 {
@@ -17,7 +16,6 @@ namespace Pomp.Features
     /// <c>disabledExtensions</c> (see <see cref="OmpConfigLayers"/>); the merge keeps applying a user's
     /// hand-written disables that POMP's overlay would otherwise wipe. Names come from the engine
     /// (its command catalog), so anything the engine reports is accepted here, bounded in length (and the file in bytes).
-    /// A file written by the older single-list store (<c>{disabled: [...]}</c>) loads as explicit offs.
     /// </summary>
     internal sealed class SkillSwitchStore
     {
@@ -50,57 +48,45 @@ namespace Pomp.Features
             internal readonly HashSet<string> Off = new HashSet<string>(StringComparer.Ordinal);
         }
 
-        internal Overrides Load() => Load(forWrite: false);
-        private Overrides Load(bool forWrite)
+        internal Overrides Load() => Load(forWrite: false, out _);
+
+        private Overrides Load(bool forWrite, out string? hash)
         {
-            var result = new Overrides();
             try
             {
-                ProjectData.CheckDirectPath(file);
-                if (!File.Exists(file)) return result;
-                var bytes = ToolResourceFiles.Read(file, MaxBytes);
-                using var reader = new JsonTextReader(new StringReader(ToolResourceFiles.Text(bytes))) { MaxDepth = 5, DateParseHandling = DateParseHandling.None };
-                var json = JToken.Load(reader, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
-                if (reader.Read()) throw new JsonException("Trailing content.");
-                if (json is not JObject root) throw new JsonException("Not a skill-switch file.");
-                if (forWrite && (root.Properties().Any(p => p.Name is not ("version" or "disabled" or "on" or "off"))
-                    || (root["version"] != null && !JToken.DeepEquals(root["version"], new JValue(1)))
-                    || (root["disabled"] != null && (root["disabled"] is not JArray || root["on"] != null || root["off"] != null))))
-                    throw new JsonException("Unknown skill-switch format.");
-                // The older single-list shape migrates to explicit offs; the next successful switch rewrites the file.
-                if (root["on"] == null && root["off"] == null && root["disabled"] is JArray legacy)
-                {
-                    foreach (var name in Names(legacy)) result.Off.Add(name);
-                    return result;
-                }
-
-                if (root["on"] is JArray on) foreach (var name in Names(on)) result.On.Add(name);
-                else if (root["on"] != null) throw new JsonException("Not a skill-switch file.");
-                if (root["off"] is JArray off) foreach (var name in Names(off)) result.Off.Add(name);
-                else if (root["off"] != null) throw new JsonException("Not a skill-switch file.");
-                // A name in both sets (hand-edited) reads as off: the safer direction.
-                result.On.ExceptWith(result.Off);
-                return result;
+                var root = LocalStoreJson.Read(file, MaxBytes, forWrite, out hash);
+                return root == null ? new Overrides() : ValidateCurrent(root, allowVersionStamp: !forWrite);
             }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is ArgumentException || ex is System.Security.SecurityException)
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
             {
-                if (forWrite) throw new InvalidOperationException(PompLanguage.Pick("스킬 설정 파일을 읽을 수 없어 바꾸지 않았어요.", "The skill switch file could not be read and was not changed."), ex);
+                if (forWrite) throw new InvalidOperationException(PompLanguage.Pick("스킬 설정 파일을 읽을 수 없어 바꾸지 않았어요.", "The skill switch file could not be read and was not changed."));
+                hash = null;
                 return new Overrides();
             }
         }
 
-        private static List<string> Names(JArray list)
+        internal static Overrides ValidateCurrent(JObject root, bool allowVersionStamp = false)
         {
-            var names = new List<string>();
+            var extra = allowVersionStamp && root["version"] != null && root["version"] is not JContainer ? 1 : 0;
+            if (root.Count != 2 + extra || root["on"] is not JArray on || root["off"] is not JArray off)
+                throw new InvalidDataException("Invalid skill switches.");
+            var result = new Overrides();
+            ReadNames(on, result.On);
+            ReadNames(off, result.Off);
+            // A name in both sets (hand-edited) reads as off: the safer direction.
+            result.On.ExceptWith(result.Off);
+            return result;
+        }
+
+        private static void ReadNames(JArray list, HashSet<string> names)
+        {
             foreach (var item in list)
             {
-                if (item.Type != JTokenType.String) throw new JsonException("Not a skill-switch file.");
+                if (item.Type != JTokenType.String) throw new InvalidDataException("Invalid skill name.");
                 var name = (string)item!;
                 ValidateName(name);
-                names.Add(name); // The caller's sets handle duplicates.
+                names.Add(name);
             }
-
-            return names;
         }
 
         internal static void ValidateName(string name)
@@ -122,7 +108,7 @@ namespace Pomp.Features
             foreach (var name in wanted) ValidateName(name);
             lock (ToolResourceFiles.Gate)
             {
-                var current = Load(forWrite: true);
+                var current = Load(forWrite: true, out var hash);
                 var changed = false;
                 foreach (var name in wanted)
                 {
@@ -131,7 +117,7 @@ namespace Pomp.Features
                 }
 
                 if (!changed) return false;
-                Save(current);
+                Save(current, hash);
             }
 
             Changed?.Invoke(file, owner);
@@ -144,22 +130,24 @@ namespace Pomp.Features
             ValidateName(name);
             lock (ToolResourceFiles.Gate)
             {
-                var current = Load(forWrite: true);
+                var current = Load(forWrite: true, out var hash);
                 if (!current.On.Remove(name) && !current.Off.Remove(name)) return false;
-                Save(current);
+                Save(current, hash);
             }
 
             Changed?.Invoke(file, owner);
             return true;
         }
 
-        private void Save(Overrides overrides)
+        internal static void NotifyUpdated(string file) => Changed?.Invoke(file, null);
+
+        private void Save(Overrides overrides, string? hash)
         {
-            var text = new JObject { ["version"] = 1,
+            var text = new JObject {
                 ["on"] = new JArray(overrides.On.OrderBy(n => n, StringComparer.Ordinal)),
                 ["off"] = new JArray(overrides.Off.OrderBy(n => n, StringComparer.Ordinal)) }.ToString(Formatting.None);
-            if (System.Text.Encoding.UTF8.GetByteCount(text) > MaxBytes) throw new InvalidOperationException(PompLanguage.Pick("스킬 켜기·끄기 파일이 너무 커요.", "The skill switch file is too large."));
-            AtomicFile.WriteAllText(file, text);
+            try { LocalStoreJson.Write(file, text, MaxBytes, hash); }
+            catch (InvalidDataException) { throw new InvalidOperationException(PompLanguage.Pick("스킬 켜기·끄기 파일이 너무 커요.", "The skill switch file is too large.")); }
         }
     }
 }

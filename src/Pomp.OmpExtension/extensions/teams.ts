@@ -8,7 +8,6 @@ import { isPompHost, pick, readVsState } from '../lib/vs-state.ts';
 // Teams (docs/architecture.md §8.2): /pomp-team and membersOnly.
 
 interface TeamData {
-  version: 1;
   id: string;
   title: string;
   goal: string;
@@ -288,7 +287,7 @@ export default function teams(pi: ExtensionAPI): void {
         return;
       }
 
-      if (team === null || typeof team !== 'object' || team.version !== 1 || typeof team.id !== 'string' || team.id !== teamId) {
+      if (team === null || typeof team !== 'object' || team.id !== teamId) {
         ctx.ui.notify(`Invalid team format or ID in ${teamId}`, 'warning');
         return;
       }

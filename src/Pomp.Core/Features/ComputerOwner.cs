@@ -111,7 +111,7 @@ namespace Pomp.Features
             ComputerOwner? holder = null;
             var taken = Locked(() =>
             {
-                var record = Read();
+                var record = Read(forWrite: true);
                 var held = (string?)record?["sessionId"];
                 if (record != null && Live(record) && !(Mine(record) && (held == sessionId || (replaces != null && held == replaces))))
                 {
@@ -140,7 +140,7 @@ namespace Pomp.Features
         {
             Locked(() =>
             {
-                var record = Read();
+                var record = Read(forWrite: true);
                 if (record == null || !Mine(record) || (sessionId != null && (string?)record["sessionId"] != sessionId)) return;
                 File.Delete(_file);
             });
@@ -173,7 +173,7 @@ namespace Pomp.Features
                 action();
                 return true;
             }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
             {
                 _logger.Warn("Could not update " + FileName + ": " + ex.Message);
                 return false;
@@ -202,15 +202,18 @@ namespace Pomp.Features
 
         private static string View(ComputerOwner? owner) => owner == null ? "" : (owner.Mine ? "1" : "0") + "\n" + owner.SessionId + "\n" + owner.Label + "\n" + owner.Workspace;
 
-        private JObject? Read()
+        private JObject? Read(bool forWrite = false)
         {
             try
             {
-                var info = new FileInfo(_file);
-                if (!info.Exists || info.Length > MaxRecordBytes) return null;
-                return JObject.Parse(File.ReadAllText(_file));
+                var record = StoreJson.Read(_file, MaxRecordBytes, 4);
+                if (record != null && (record["instance"]?.Type != JTokenType.String || record["sessionId"]?.Type != JTokenType.String
+                    || record["pid"]?.Type != JTokenType.Integer || record["processStart"]?.Type != JTokenType.Integer
+                    || record["label"]?.Type != JTokenType.String || record["workspace"]?.Type != JTokenType.String))
+                    throw new InvalidDataException("Invalid computer owner record.");
+                return record;
             }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is Newtonsoft.Json.JsonException)
+            catch (Exception ex) when (!forWrite && LocalStoreJson.IsReadFailure(ex))
             {
                 return null;
             }

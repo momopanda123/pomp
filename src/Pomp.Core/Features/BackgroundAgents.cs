@@ -460,13 +460,7 @@ namespace Pomp.Features
             }
 
             // No engine command and no transcript edits. Commit the archive before dropping the in-memory rows.
-            if (archived)
-            {
-                var cached = Load(workspace);
-                if (cached != null && ((string?)cached["sessionId"] ?? "") != owner
-                    || archiveStamp != null && (string?)cached?["savedUtc"] != archiveStamp) throw HistoryChanged();
-            }
-            Save(workspace, owner, retained, keys, token);
+            Save(workspace, owner, retained, keys, token, archived);
             lock (gate)
             {
                 token.ThrowIfCancellationRequested();
@@ -497,7 +491,7 @@ namespace Pomp.Features
         }
         public JObject View() { lock (gate) return new JObject { ["root"] = root, ["sessionId"] = ViewSession, ["state"] = status, ["message"] = message, ["controlVersion"] = controlVersion, ["stopAvailable"] = stopAvailable, ["controlPending"] = controlPending, ["controlMessage"] = controlMessage, ["controlRequestId"] = controlRequestId, ["jobs"] = jobs.DeepClone() }; }
         public void Publish() => ui.Post(StateMessage, View(), UiDelivery.State);
-        private string FilePath(string workspace) => ProjectData.File(workspace, "background-agents.json", Path.Combine(environment.DataDirectory, "background-agents", ContentHash.Compute(workspace) + ".json"));
+        private string FilePath(string workspace) => ProjectData.File(workspace, "background-agents.json");
         /// <summary>
         /// Takes the first job snapshot (with the progress subscription) before a prompt goes out. Jobs in that baseline are never
         /// attributed to a turn, so an agent a prompt starts must come after it to be reported as new and remembered for its
@@ -534,7 +528,7 @@ namespace Pomp.Features
                 if (!live || (baseline && currentSession.Length > 0))
                 {
                     JObject? cached = null;
-                    try { cached = await Task.Run(() => Load(workspace), linked.Token).ConfigureAwait(false); }
+                    try { cached = await Task.Run(() => Load(FilePath(workspace), workspace), linked.Token).ConfigureAwait(false); }
                     catch (Exception ex) when (live && (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is InvalidDataException))
                     {
                         // A damaged or inaccessible archive must not prevent subscribing to live work.
@@ -653,11 +647,14 @@ namespace Pomp.Features
             catch (Exception ex) { lock (gate) { if (!linked.IsCancellationRequested) { status = "unavailable"; message = ex.Message; } } }
             finally { operation.Release(); if (!lifetime.IsCancellationRequested) Publish(); }
         }
-        private void Save(string workspace, string currentSession, JArray values, HashSet<string> removed, CancellationToken token)
+        private void Save(string workspace, string currentSession, JArray values, HashSet<string> removed, CancellationToken token, bool archived = false)
         {
-            var file = FilePath(workspace); ProjectData.CheckDirectPath(file);
+            var file = FilePath(workspace);
+            var cached = Load(file, workspace);
+            if (archived && (cached != null && ((string?)cached["sessionId"] ?? "") != currentSession
+                || archiveStamp != null && (string?)cached?["savedUtc"] != archiveStamp)) throw HistoryChanged();
             var stamp = DateTimeOffset.UtcNow.ToString("O");
-            var data = new JObject { ["version"] = 1, ["root"] = workspace, ["sessionId"] = currentSession, ["savedUtc"] = stamp, ["jobs"] = Project(values) };
+            var data = new JObject { ["root"] = workspace, ["sessionId"] = currentSession, ["savedUtc"] = stamp, ["jobs"] = Project(values) };
             // Only fingerprints survive deletion; keep the existing bounded archive and never write job content for them.
             if (removed.Count != 0) data["deleted"] = new JArray(removed);
             var text = data.ToString(Formatting.None);
@@ -670,28 +667,32 @@ namespace Pomp.Features
             await operation.WaitAsync().ConfigureAwait(false);
             try
             {
-                var file = FilePath(workspace); ProjectData.CheckDirectPath(file);
-                if (!File.Exists(file)) return;
-                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                if (stream.Length > 512 * 1024) throw new InvalidDataException();
-                using var text = new StreamReader(stream); using var reader = new JsonTextReader(text) { MaxDepth = 6 };
-                var data = JObject.Load(reader);
-                if ((string?)data["sessionId"] == sessionId)
-                    AtomicFile.WriteAllText(file, new JObject { ["version"] = 1, ["root"] = workspace, ["jobs"] = new JArray() }.ToString(Formatting.None));
+                var file = FilePath(workspace);
+                var data = Load(file, workspace);
+                if (data != null && (string?)data["sessionId"] == sessionId)
+                    AtomicFile.WriteAllText(file, new JObject { ["root"] = workspace, ["jobs"] = new JArray() }.ToString(Formatting.None));
             }
             finally { operation.Release(); }
         }
-        private JObject? Load(string workspace)
+        private static JObject? Load(string file, string workspace)
         {
-            var file = FilePath(workspace); ProjectData.CheckDirectPath(file); if (!File.Exists(file)) return null;
-            using var stream = new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
-            if (stream.Length > 512 * 1024) throw new InvalidDataException(PompLanguage.Pick("보관된 백그라운드 메타데이터가 너무 커요.", "Archived background metadata is too large."));
-            using var text = new StreamReader(stream); using var reader = new JsonTextReader(text) { MaxDepth = 6, DateParseHandling = DateParseHandling.None }; var data = JObject.Load(reader);
-            if (data["version"]?.Type != JTokenType.Integer || data["version"]!.ToString() != "1" || data["root"]?.Type != JTokenType.String
-                || (string?)data["root"] != workspace || data["jobs"] is not JArray || data["sessionId"]?.Type is not (null or JTokenType.String)
-                || data["savedUtc"]?.Type is not (null or JTokenType.String))
-                throw new InvalidDataException(PompLanguage.Pick("보관된 백그라운드 메타데이터가 올바르지 않아요.", "Invalid archived background metadata."));
+            ProjectData.CheckDirectPath(file);
+            var data = StoreJson.Read(file, 512 * 1024, 6);
+            if (data != null) ValidateArchive(data, workspace);
             return data;
+        }
+        internal static void ValidateArchive(JObject data, string workspace)
+        {
+            if (data["root"]?.Type != JTokenType.String || (string?)data["root"] != workspace || data["jobs"] is not JArray rows
+                || data["sessionId"]?.Type is not (null or JTokenType.String) || data["savedUtc"]?.Type is not (null or JTokenType.String)
+                || data["deleted"]?.Type is not (null or JTokenType.Array)
+                || data["deleted"] is JArray keys && keys.Any(item => item is not JValue { Value: string key } || key.Length != 24 || !key.All(Uri.IsHexDigit)))
+                throw new InvalidDataException(PompLanguage.Pick("보관된 백그라운드 메타데이터가 올바르지 않아요.", "Invalid archived background metadata."));
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var job in rows)
+                if (job is not JObject || job["id"] is not JValue { Value: string id } || string.IsNullOrWhiteSpace(id)
+                    || id.Length > 256 || id.Any(char.IsControl) || !seen.Add(id) || job["status"]?.Type != JTokenType.String)
+                    throw new InvalidDataException("Invalid archived job.");
         }
         public void Dispose() { lock (gate) { if (disposed) return; disposed = true; lifetime.Cancel(); generation.Cancel(); timer.Dispose(); } }
     }

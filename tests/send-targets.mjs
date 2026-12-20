@@ -96,9 +96,14 @@ try {
 
   // Editing a built-in keeps its locked name. Saving and deleting its override must not change the count.
   await click('role-edit-scout'); await page.waitForSelector(`${id('role-name-input')}:disabled`);
-  await fill('#role-title-input', 'Project scout'); await click('role-save-btn');
+  await fill('#role-title-input', 'Project scout');
+  await fill('#role-instr-input', 'Check project references.'); await click('role-save-btn');
   await page.waitForSelector(id('role-avatar-project-scout'), { visible: true });
-  assert.equal(await page.$(id('role-copy-scout')), null);
+  // The override is a project role: copying it must prefill its own instructions, not the built-in defaults.
+  await click('role-copy-scout'); await page.waitForSelector(`${id('role-name-input')}:enabled`);
+  assert.equal(await page.$eval(id('role-name-input'), el => el.value), 'scout-copy');
+  assert.equal(await page.$eval('#role-instr-input', el => el.value), 'Check project references.');
+  await page.keyboard.press('Escape'); await page.waitForSelector(id('role-editor'), { hidden: true });
   assert.deepEqual(await checkRoster(), original);
   await click('tab-chat'); await click('send-target-chip');
   await page.waitForSelector(option('scout'), { visible: true });

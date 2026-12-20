@@ -351,6 +351,7 @@ namespace Pomp.Hosting
             internal AcpAssignment? Worker;
             internal AcpToolPolicy RolePolicy = AcpToolPolicy.All;
             internal string? Limit, Plan;
+            internal Task<string?>? PendingChoice;
             internal bool Deciding, Declined, Prompting, TeamStarted, TeamSucceeded;
             internal long? Tokens;
             internal long Estimate;
@@ -399,7 +400,7 @@ namespace Pomp.Hosting
             return content;
         }
 
-        private Task StartAcpPromptAsync(TurnState turn, string body, CancellationToken epoch, CancellationToken token, string? activeFile = null)
+        private Task StartAcpPromptAsync(TurnState turn, string body, CancellationToken epoch, CancellationToken token)
         {
             var client = _acpClient ?? throw new InvalidOperationException(PompLanguage.Pick(
                 "Antigravity 연결이 끊어졌어요. 사용할 모델을 다시 선택해 주세요.", "Antigravity disconnected. Select a model again."));
@@ -422,7 +423,7 @@ namespace Pomp.Hosting
             JArray content;
             try
             {
-                var header = AcpMainPrompt(client, role, turn.Team, _info.SessionId!, run.Mode, proposals, run.Brief, run, activeFile);
+                var header = AcpMainPrompt(client, role, turn.Team, _info.SessionId!, run.Mode, proposals, run.Brief, run);
                 run.Brief.Total = EstimateTokens(header);
                 content = AcpContent(header + AcpBranchPrompt(client, body));
                 lock (_stateLock)
@@ -521,6 +522,7 @@ namespace Pomp.Hosting
                 error = new UiErrorInfo { Code = "acp_prompt_failed", Message = ex.Message, Retryable = false };
             }
             bool current;
+            Task<string?>? pendingChoice;
             lock (_stateLock)
             {
                 if (reason != "end_turn") run.Reason = reason;
@@ -528,6 +530,8 @@ namespace Pomp.Hosting
                 if (--run.Pending != 0) return;
                 current = _acpRun == run;
                 run.Prompting = false;
+                pendingChoice = run.PendingChoice;
+                run.PendingChoice = null;
                 run.Deadline?.Dispose();
                 run.Gate.Revoke();
                 // With proposals, a failed run_team call is a tool result. The coordinator
@@ -544,6 +548,11 @@ namespace Pomp.Hosting
             var aborted = run.Stop.IsCancellationRequested || run.Turn.StopRequested || run.Reason == "cancelled";
             Cancel(run.Stop);
             await DrainAcpTasksAsync(run).ConfigureAwait(false);
+            if (pendingChoice != null)
+            {
+                try { await pendingChoice.ConfigureAwait(false); }
+                catch (Exception) { }
+            }
             if (current && run.NormalThinking != null && run.Effort != run.NormalThinking && client.Thinking != run.NormalThinking)
             {
                 try { await client.SetThinkingAsync(run.NormalThinking, CurrentEpochToken()).ConfigureAwait(false); }

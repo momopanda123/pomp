@@ -642,7 +642,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       const forContext = !forTarget && !step && !forPermission && !forBasket && !!contextChord && matchesShortcut(event, contextChord);
       if (!forTarget && !forPermission && !step && !forBasket && !forContext) return;
       if (settingsLocked || draft.composing) return;
-      if (document.querySelector('.overlay .dialog')) return;
+      if (document.querySelector('.overlay .dialog, [role="dialog"][aria-modal="true"]')) return;
       if (mention || (slash && slash.length > 0)) return;
       event.preventDefault();
       if (forBasket) {
@@ -1371,7 +1371,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
           {questions.pending ? <span className="spinner" aria-hidden="true" /> : <Icon name={questionsEnabled === false ? 'questionOff' : 'question'} size={14} />}
         </button>
       </div>
-      <QuotaMeter session={session} setup={setup} replies={setupReplies} connected={connected} busy={busy} locale={locale} onManage={onManageAccounts} />
+      <QuotaMeter key={sessionId} session={session} setup={setup} replies={setupReplies} connected={connected && !newSessionPending} busy={busy} locale={locale} onManage={onManageAccounts} />
       {renderControlsMenu()}
     </div>
   );

@@ -42,8 +42,9 @@ button:is([aria-pressed]:not(.dictation-btn):not(.icon-btn), .icon-btn[aria-pres
 .ui-switch:focus-visible { outline: 1px solid var(--pomp-focus-border); outline-offset: 1px; border-radius: var(--pomp-radius); }
 
 .ui-badge { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; height: 18px; padding: 0 6px; border-radius: 9px;
-  font-size: 11px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle;
+  font-size: 11px; line-height: 18px; white-space: nowrap; overflow: hidden; vertical-align: middle;
   background: color-mix(in srgb, var(--pomp-fg) 12%, transparent); color: var(--pomp-fg); }
+.ui-badge-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .ui-badge .icon { flex: none; }
 .ui-badge-info { background: color-mix(in srgb, var(--pomp-accent) 18%, transparent); color: color-mix(in srgb, var(--pomp-accent) 70%, var(--pomp-fg)); }
 .ui-badge-accent { background: color-mix(in srgb, var(--pomp-ctx-messages) 22%, transparent); color: color-mix(in srgb, var(--pomp-ctx-messages) 65%, var(--pomp-fg)); }

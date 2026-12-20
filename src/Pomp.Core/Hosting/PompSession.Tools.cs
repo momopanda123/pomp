@@ -793,13 +793,10 @@ namespace Pomp.Hosting
         private async Task ReloadEngineSkillsAsync()
         {
             OmpConnection? connection;
-            bool legacyReload;
             lock (_stateLock)
             {
                 connection = _epochConnection;
                 if (_bridgeState.State != BridgeState.Running || connection == null || connection.IsClosed || Volatile.Read(ref _workspaceSwitching) == 1) return;
-                // An explicitly configured older engine may still advertise the old native command.
-                legacyReload = _availableCommands.OfType<JObject>().Any(row => row.GetString("name") == "reload-plugins" && row.GetString("source") == "builtin");
             }
             if (ResourcesBusy()) { lock (_stateLock) _skillReloadPending = true; return; }
             // Taken before the reload: a file written while it runs still differs afterwards and is caught at the next reply's end.
@@ -809,7 +806,7 @@ namespace Pomp.Hosting
             Interlocked.Increment(ref _skillReloadsRunning);
             try
             {
-                var response = await connection.SendCommandAsync(OmpCommands.Prompt(legacyReload ? "/reload-plugins" : "/reload keep"), TimeSpan.FromSeconds(30), _disposeCts.Token).ConfigureAwait(false);
+                var response = await connection.SendCommandAsync(OmpCommands.Prompt("/reload keep"), TimeSpan.FromSeconds(30), _disposeCts.Token).ConfigureAwait(false);
                 if (!response.Success) throw new InvalidOperationException(PompLanguage.Pick("엔진이 스킬을 다시 불러오지 못했어요. 새로 고침으로 다시 시도하세요.", "The engine could not reload skills. Refresh to try again."));
                 lock (_stateLock) if (ReferenceEquals(connection, _epochConnection)) { _skillReloadPending = false; _skillFingerprint = fingerprint; }
             }
@@ -818,7 +815,6 @@ namespace Pomp.Hosting
         /// <summary>True when <paramref name="frame"/> is the output of POMP's own skill reload (not shown in the chat).</summary>
         private bool ObserveSkillReloadOutput(OmpFrame frame) =>
             Volatile.Read(ref _skillReloadsRunning) > 0 && frame.Json.GetString("text") is
-                "Reloaded plugin skills and slash commands. Extension hooks and tools are unchanged; restart omp to apply their changes." or
                 "Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now.\nExtension hooks and tools are unchanged; restart omp to apply their changes." or
                 "Reloaded; the model already has the current context.\nExtension hooks and tools are unchanged; restart omp to apply their changes.";
         /// <summary>After a reply: when a SKILL.md was added, changed or removed (the model may write one) or a change waited, the list and the engine catch up.</summary>
@@ -845,29 +841,42 @@ namespace Pomp.Hosting
         private async Task HandleRulesAsync(JObject payload)
         {
             var id = payload.GetString("requestId") ?? ""; string? error = null; ResourceDocumentPayload? document = null;
+            MoveTargetPayload? created = null;
             try
             {
                 var command = new UiMessage("", payload).PayloadAs<RulesCommandPayload>() ?? throw new ArgumentException(); string? open = null;
                 if (command.Action is not ("refresh" or "read")) RequireResourceScope();
                 // Created and imported files are edited in the page now; only the explicit open action opens the VS editor.
-                if (command.Action == "create") RuleFiles().Create(command.Scope ?? "", command.Name ?? "", command.Description ?? "", command.AlwaysApply, command.Globs, command.Body);
-                else if (command.Action == "import") RuleFiles().Import(command.Scope ?? "", command.Name ?? "", command.Content ?? "");
+                if (command.Action == "create")
+                {
+                    var catalog = command.MoveRoot == null ? RuleFiles() :
+                        new RuleCatalog(await KnowledgeCommandRootAsync(command.MoveRoot).ConfigureAwait(false), _options.UserHome);
+                    if (command.MoveRoot != null) created = new MoveTargetPayload();
+                    catalog.Create(command.Scope ?? "", command.Name ?? "", command.Description ?? "", command.Mode, command.Body, created);
+                }
+                else if (command.Action == "import") RuleFiles().Import(command.Scope ?? "", command.Name ?? "", command.Content ?? "", command.Mode);
                 else if (command.Action == "read") document = RuleFiles().Document(command.Scope ?? "", command.Name ?? "");
-                else if (command.Action == "update") RuleFiles().Update(command.Scope ?? "", command.Name ?? "", command.ExpectedHash, command.Description, command.AlwaysApply, command.Globs, command.Body, command.Content);
-                else if (command.Action is "enable" or "disable") RuleFiles().SetEnabled(command.Scope ?? "", command.Name ?? "", command.ExpectedHash, command.Action == "enable");
+                else if (command.Action == "update") RuleFiles().Update(command.Scope ?? "", command.Name ?? "", command.ExpectedHash, command.Description, command.Mode, command.Body, command.Content);
+                else if (command.Action == "setMode") RuleFiles().SetMode(command.Scope ?? "", command.Name ?? "", command.ExpectedHash, command.Mode ?? "");
+                else if (command.Action == "delete" && payload["forKnowledge"] != null)
+                {
+                    var target = command.ForKnowledge ?? throw LocalStoreJson.Changed();
+                    var root = await KnowledgeCommandRootAsync(target.Root).ConfigureAwait(false);
+                    var store = new KnowledgeStore(_environment.DataDirectory, root, _options.UserHome);
+                    var file = store.FileOf(target.Id, target.Scope);
+                    using var pin = LocalStoreJson.Pin(file, target.Hash, KnowledgeMarkdownCodec.MaxFileBytes, FileShare.Read);
+                    new RuleCatalog(root, _options.UserHome).Delete(command.Scope ?? "", command.Name ?? "", command.ExpectedHash);
+                }
                 else if (command.Action == "delete") RuleFiles().Delete(command.Scope ?? "", command.Name ?? "", command.ExpectedHash);
                 else if (command.Action == "open") open = RuleFiles().FileOf(command.Scope ?? "", command.Name ?? "");
-                if (command.Action is not ("refresh" or "read" or "open") && (IsAcp || AcpSelected)) RefreshAcpBrief();
                 else if (command.Action != "refresh") throw new ArgumentException(PompLanguage.Pick("알 수 없는 규칙 동작이에요.", "Unknown rules action."));
+                if (command.Action is not ("refresh" or "read" or "open") && (IsAcp || AcpSelected)) RefreshAcpBrief();
                 if (command.Action != "read") RefreshRules();
                 if (open != null)
-                {
-                    var opened = await AdapterGuard.TryRunAsync(token => _adapters.Editor.OpenDocumentAsync(open, null, token), _options.AdapterTimeout, _logger, "open rule", _disposeCts.Token).ConfigureAwait(false);
-                    if (!opened.Succeeded || !opened.Value) throw new InvalidOperationException(PompLanguage.Pick("규칙 파일을 VS 편집기에서 열지 못했어요.", "Could not open the rule in the VS editor."));
-                }
+                    await OpenResourceAsync(open, "open rule", PompLanguage.Pick("규칙 파일을 VS 편집기에서 열지 못했어요.", "Could not open the rule in the VS editor.")).ConfigureAwait(false);
             }
             catch (Exception ex) { error = ResourceError(ex); RefreshRules(); }
-            _ui.Post(UiMessageTypes.RulesReply, new UiCommandReplyPayload { RequestId = id, Ok = error == null, Error = error, Document = error == null ? document : null }, UiDelivery.State);
+            _ui.Post(UiMessageTypes.RulesReply, new UiCommandReplyPayload { RequestId = id, Ok = error == null, Error = error, Document = error == null ? document : null, Created = error == null ? created : null }, UiDelivery.State);
         }
         private static readonly System.Text.RegularExpressions.Regex NativeMcpWrite = new System.Text.RegularExpressions.Regex(
             @"\A/mcp(?:\s+|:\s*)(?i:add|enable|disable|remove|rm)(?:\s|\z)", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
@@ -1086,14 +1095,19 @@ namespace Pomp.Hosting
                 lock (ToolResourceFiles.Gate)
                 {
                     var done = new HashSet<string>(StringComparer.Ordinal);
-                    if (File.Exists(file) && JObject.Parse(File.ReadAllText(file))["ids"] is JArray ids)
-                        foreach (var id in ids) if (id.Type == JTokenType.String) done.Add((string)id!);
+                    var saved = StoreJson.Read(file, 1024 * 1024, 4);
+                    if (saved != null)
+                    {
+                        if (saved["ids"] is not JArray ids) throw new InvalidDataException("Invalid MCP registration history.");
+                        foreach (var id in ids)
+                            if (id is not JValue { Value: string name } || !done.Add(name)) throw new InvalidDataException("Invalid MCP registration.");
+                    }
                     var before = done.Count;
                     catalog.Seed(store, done);
                     if (done.Count != before) AtomicFile.WriteAllText(file, new JObject { ["ids"] = new JArray(done.OrderBy(i => i, StringComparer.Ordinal)) }.ToString(Formatting.Indented));
                 }
             }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is ArgumentException)
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
             {
                 _logger.Warn("Registering the bundled MCP servers failed: " + ex.Message);
             }

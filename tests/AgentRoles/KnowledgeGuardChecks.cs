@@ -136,19 +136,35 @@ internal static class KnowledgeGuardChecks
         {
             approver.ApprovalMode = mode;
             Denied(Write(Path.Combine(copy, ".pomp", "knowledge.v3.json")), copy);
+            Denied(Write(Path.Combine(copy, ".pomp", "knowledge", "notes.md")), copy);
             Denied(Write("../../../../.pomp/knowledge.json"), copy);
+            Denied(Write("../../../../.pomp/knowledge/team.md"), copy);
             Denied(Write(userFile), copy);
-            Denied(Write(WorkspaceJsonFile.OldPath(data, "knowledge", workspace)), copy);
+            Denied(Write(Path.Combine(home, ".pomp", "knowledge", "personal.md")), copy);
+            Denied(Write(LegacyStoreUpdates.LegacyPath(data, "knowledge", workspace)), copy);
             Denied(Write(".pomp/knowledge.json"));
+            Denied(Write(".pomp/knowledge/coding-conventions.md"));
+            Denied(Write(".pomp/knowledge/sub/nested.md"));
+            Denied(Write(".pomp/knowledge"));
+            Denied(Write("~/.pomp/knowledge/personal.md"));
+            Denied(Write(".pomp/local/knowledge.lock"));
+            Denied(Write("~/.pomp/knowledge.lock"));
             Denied(Write("src/../.pomp/knowledge.v3.json"));
             Denied(Write("~/.pomp/knowledge.v24.json"));
             Denied(Write(new Uri(userFile).AbsoluteUri));
             Denied(Write(".pomp/local/knowledge.json"));
+            Denied(Write(".pomp/local/knowledge.backup.json"));
+            Denied(Write(".pomp/local/knowledge-backups/original.bak"));
+            Denied(Write("~/.pomp/knowledge/knowledge-backups/mine.bak"));
+            Denied(Write("~/.pomp/knowledge-backups"));
+            Denied(Write("~/.pomp/knowledge-backups/mine.bak"));
+            Denied(Write(Path.Combine(home, ".pomp", "knowledge-backups", "mine.bak")), copy);
+            Denied(Write("~/.pomp/knowledge.backup.json"));
             Denied(Write(".pomp/local/knowledge-order.v3.json"));
             Denied(Write(".pomp/local/knowledge-sessions.json"));
             Denied(Write("~/.pomp/knowledge.v3.complete"));
-            Denied(Write(WorkspaceJsonFile.OldPath(data, "knowledge-v2", workspace)));
-            Denied(Native("edit\nFile: note.txt\nFile: " + WorkspaceJsonFile.OldPath(data, "knowledge", workspace)));
+            Denied(Write(LegacyStoreUpdates.LegacyPath(data, "knowledge-v2", workspace)));
+            Denied(Native("edit\nFile: note.txt\nFile: " + LegacyStoreUpdates.LegacyPath(data, "knowledge", workspace)));
             Denied(Native("edit\nFile: note.txt\nMove: note.txt → " + userFile));
             Denied(Native("edit\nFile: note.txt\nMove: .pomp/knowledge.v3.json → note.txt"));
             Denied(Native("write\nReason: protected folder\nPath: .pomp/knowledge.v3.json\nContent:\ntext"));
@@ -159,7 +175,7 @@ internal static class KnowledgeGuardChecks
         {
             Native("write\nPath: notes.md\nContent:\nFile: .pomp/knowledge.json\nPath: " + userFile),
             Native("ast_edit\nPattern: old\nReplacement: .pomp/knowledge.v3.json\nPaths: source.cs"),
-            Write(".pomp/permissions.json"), Write("fixtures/.pomp/knowledge.v3.json"), Write(".pomp/knowledge.v3.json.example"),
+            Write(".pomp/permissions.json"), Write("fixtures/.pomp/knowledge.v3.json"), Write("fixtures/.pomp/knowledge/example.md"), Write(".pomp/knowledge-notes.md"), Write(".pomp/knowledge.v3.json.example"),
             new PermissionRequest { Source = PermissionSource.HostTool, ToolName = "manage_knowledge", Kind = PermissionKind.FileWrite,
                 RequiresUserDecision = true, Target = ".pomp/knowledge.json" },
         })

@@ -1,6 +1,6 @@
 /**
  * Shared helpers for POMP's on-change announcement messages (H3): hidden custom messages
- * that carry volatile text (scoped rules, resource catalog, time) and are re-sent only when
+ * that carry volatile text (resource catalog, time) and are re-sent only when
  * their content changes. Same stateless technique as the solution announcement in
  * pomp-context.ts: what was already announced is derived from the session branch, so the
  * handler survives omp's hook re-runs, session switches and restarts.

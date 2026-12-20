@@ -11,6 +11,7 @@ namespace Pomp.Features
     internal sealed class CredentialEpoch
     {
         private int _value;
+        private int _localServersGeneration;
 
         /// <summary>Raised after every change, on the thread that made it.</summary>
         public event EventHandler? Advanced;
@@ -21,7 +22,15 @@ namespace Pomp.Features
         /// </summary>
         public event EventHandler? ModelListsChanged;
 
+        /// <summary>
+        /// Raised, with the setup that made it as sender, after a non-shared local model server is added, edited, or removed: running
+        /// engines sync their dynamic provider list without restarting.
+        /// </summary>
+        public event EventHandler? LocalServersChanged;
+
         public int Current => Volatile.Read(ref _value);
+
+        public int LocalServersGeneration => Volatile.Read(ref _localServersGeneration);
 
         public void Advance()
         {
@@ -30,5 +39,11 @@ namespace Pomp.Features
         }
 
         public void NotifyModelListsChanged(object origin) => ModelListsChanged?.Invoke(origin, EventArgs.Empty);
+
+        public void AdvanceLocalServers(object origin)
+        {
+            Interlocked.Increment(ref _localServersGeneration);
+            LocalServersChanged?.Invoke(origin, EventArgs.Empty);
+        }
     }
 }

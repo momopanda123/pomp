@@ -43,7 +43,22 @@
 .session-row-open { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; padding: 2px; color: var(--pomp-fg); background: transparent; border: 0; text-align: left; cursor: pointer; }
 .session-row-open:disabled { cursor: default; color: var(--pomp-muted-fg); }
 .session-title { display: flex; gap: 4px; max-width: 100%; }
+.session-bg-row .session-title { align-items: center; }
 .session-title .icon { flex: none; }
+.session-title-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-bg-section { margin: 4px 0 6px; padding-bottom: 6px; border-bottom: 1px solid var(--pomp-border); }
+.session-bg-heading { padding: 2px 4px 4px; color: var(--pomp-muted-fg); font-size: .78rem; font-weight: 600; }
+.session-bg-list { margin: 0; }
+.session-bg-list > li { padding: 5px 6px; border-bottom: 1px solid color-mix(in srgb, var(--pomp-border) 55%, transparent); }
+.session-bg-list > li:last-child { border-bottom: 0; }
+.session-bg-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--pomp-muted-fg); }
+.session-bg-dot.waiting { background: var(--pomp-warning); }
+.session-bg-dot.done { background: var(--pomp-badge-bg); }
+.session-bg-spinner { box-sizing: border-box; width: 10px; height: 10px; }
+.session-bg-status { flex: none; margin-inline-start: auto; padding: 0 5px; border-radius: 999px; font-size: .74rem; font-weight: 600; line-height: 1.5; white-space: nowrap; background: var(--pomp-active-bg); color: var(--pomp-muted-fg); }
+.session-bg-status.running { color: var(--pomp-accent); }
+.session-bg-status.waiting { color: var(--pomp-warning); }
+.session-bg-status.done { background: var(--pomp-badge-bg); color: var(--pomp-badge-fg); }
 .session-row-actions, .conversation-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; }
 .session-row-id { display: inline-flex; align-items: center; gap: 2px; flex: 1 1 8em; min-width: 0; margin-inline-end: auto; color: var(--pomp-muted-fg); }
 .session-row-id > code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--pomp-font-mono); font-size: .82em; user-select: all; }
@@ -138,9 +153,10 @@
 .relay-result.stopped { border-left-color: var(--pomp-muted-fg); }
 .relay-result-note { color: var(--pomp-muted-fg); font-size: .85em; }
 .relay-result-error { color: var(--pomp-error); overflow-wrap: anywhere; }
-/* The dot on a chat tab that is not on screen: work in it, or an approval or question that waits for the user. */
+/* The dot on a chat tab that is not on screen: work in it, an unseen background completion, or an approval/question waiting for the user. */
 .partner-tab-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--pomp-accent); }
 .partner-tab-dot.waiting { background: var(--pomp-warning); }
+.partner-tab-dot.done { background: var(--pomp-badge-bg); }
 /* A chat tab mapped to a messenger conversation: the messenger's short glyph (tooltip: the connection and sender). */
 .partner-tab-remote { flex: none; display: inline-flex; align-items: center; justify-content: center; min-width: 14px; height: 12px; padding: 0 2px; box-sizing: border-box;
   border-radius: 3px; background: color-mix(in srgb, var(--pomp-accent) 22%, transparent); color: var(--pomp-fg); font-size: 8px; font-weight: 700; line-height: 1; letter-spacing: 0; }

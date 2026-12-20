@@ -22,6 +22,7 @@ import {
   type SetupModelRole,
   type SetupModelRoles,
   type SetupProvider,
+  type SetupProviderAccount,
   type SetupModelShare,
   type SetupStatePayload,
   type UsageLimit,
@@ -41,6 +42,9 @@ export interface SetupUsage {
 
 /** What the page keeps of a `setup/state`: the payload without the answer-to-a-command fields (those go to {@link SetupReply}). */
 export type SetupState = Omit<SetupStatePayload, 'requestId' | 'error' | 'usage'> & { usage?: SetupUsage };
+
+export const needsAccountRestart = (setup: SetupState | null): boolean =>
+  setup?.restartRecommended === true || setup?.localServers.some(server => server.status === 'restartRequired') === true;
 
 export const ACP_PROVIDER = 'antigravity-acp';
 export const isAcpOrchestratorPreset = (id: string): boolean => /^(?:gemini-pro-orchestrator|orchestrator)(?:-|$)/i.test(id);
@@ -181,6 +185,17 @@ function normalizeUsage(value: unknown): SetupUsage | undefined {
         if (typeof row.fetchedAt === 'string' && Number.isFinite(Date.parse(row.fetchedAt))) report.fetchedAt = row.fetchedAt;
         const account = text(row.account);
         if (account) report.account = account;
+        const org = text(row.org);
+        if (org) report.org = org;
+        const accountId = text(row.accountId);
+        if (accountId) report.accountId = accountId;
+        if (typeof row.credentialId === 'number' && Number.isSafeInteger(row.credentialId) && row.credentialId >= 1) {
+          report.credentialId = row.credentialId;
+        }
+        if (Array.isArray(row.credentialIds)) {
+          const ids = row.credentialIds.filter((item): item is number => typeof item === 'number' && Number.isSafeInteger(item) && item >= 1);
+          if (ids.length) report.credentialIds = [...new Set(ids)].slice(0, 16);
+        }
         const plan = text(row.plan);
         if (plan && /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,39}$/.test(plan)) report.plan = plan;
         return report;
@@ -337,9 +352,40 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
     apiKeyProviders: rows(source.apiKeyProviders, (row) =>
       typeof row.id === 'string' && row.id && !reservedModel.test(row.id) ? { id: row.id, label: text(row.label) || row.id, envVar: text(row.envVar) ?? '' } : null,
     ),
-    keys: rows(source.keys, (row) =>
-      typeof row.provider === 'string' && row.provider ? { provider: row.provider, envVar: text(row.envVar) ?? '', savedUtc: text(row.savedUtc) ?? '' } : null,
-    ),
+    keys: (() => {
+      const seen = new Set<string>();
+      const parsed = rows(source.keys, (row) => {
+        if (typeof row.provider !== 'string' || !row.provider) return null;
+        const id = text(row.id) || 'default';
+        const dedupeKey = `${row.provider}\0${id}`;
+        if (seen.has(dedupeKey)) return null;
+        seen.add(dedupeKey);
+        const label = text(row.label)?.trim().slice(0, 40);
+        return {
+          id,
+          provider: row.provider,
+          envVar: text(row.envVar) ?? '',
+          savedUtc: text(row.savedUtc) ?? '',
+          ...(label ? { label } : {}),
+          active: row.active !== false,
+        };
+      });
+      // Guarantee at most one active key per provider (promoting the first when none is marked active).
+      const hasActive = new Set<string>();
+      for (const entry of parsed) {
+        if (entry.active) {
+          if (hasActive.has(entry.provider)) entry.active = false;
+          else hasActive.add(entry.provider);
+        }
+      }
+      for (const entry of parsed) {
+        if (!hasActive.has(entry.provider)) {
+          entry.active = true;
+          hasActive.add(entry.provider);
+        }
+      }
+      return parsed;
+    })(),
     localServers: rows(source.localServers, (row) => {
       if (typeof row.id !== 'string' || !/^local-[a-z0-9-]{1,40}$/.test(row.id) || typeof row.name !== 'string' || typeof row.address !== 'string') return null;
       const status = LOCAL_SERVER_STATUSES.find((item) => item === row.status);
@@ -367,7 +413,28 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
       (row): SetupProvider | null => {
         if (typeof row.id !== 'string' || !row.id || row.id.length > 128 || seen.has(row.id) || (row.id !== ACP_PROVIDER && reservedModel.test(row.id))) return null;
         seen.add(row.id);
-        return { id: row.id, name: text(row.name) || row.id, kind: row.kind === 'apiKey' ? 'apiKey' : 'signIn', authenticated: row.authenticated === true, available: row.available !== false };
+        const provider: SetupProvider = { id: row.id, name: text(row.name) || row.id, kind: row.kind === 'apiKey' ? 'apiKey' : 'signIn', authenticated: row.authenticated === true, available: row.available !== false };
+        if (Array.isArray(row.accounts)) {
+          const seenCreds = new Set<number>();
+          provider.accounts = rows(
+            row.accounts,
+            (item): SetupProviderAccount | null => {
+              const credentialId = item.credentialId;
+              if (typeof credentialId !== 'number' || !Number.isSafeInteger(credentialId) || credentialId < 1 || seenCreds.has(credentialId)) return null;
+              seenCreds.add(credentialId);
+              const detail = text(item.detail)?.slice(0, 200);
+              return {
+                credentialId,
+                label: text(item.label)?.slice(0, 200) || `#${credentialId}`,
+                ...(detail ? { detail } : {}),
+                type: item.type === 'api_key' ? 'api_key' : 'oauth',
+                active: item.active === true,
+              };
+            },
+            64,
+          );
+        }
+        return provider;
       },
       MAX_PROVIDERS,
     );
@@ -405,6 +472,7 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
   const usage = normalizeUsage(source.usage);
   if (usage) next.usage = usage;
   if (source.usageLoading === true) next.usageLoading = true;
+  if (source.localServerSyncPending === true) next.localServerSyncPending = true;
   if (source.restartRecommended === true) next.restartRecommended = true;
   const modelShare = normalizeModelShare(source.modelShare);
   if (modelShare) next.modelShare = modelShare;

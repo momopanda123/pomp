@@ -275,9 +275,8 @@ namespace Pomp.Features.RemoteChannels
         {
             var p = command.Prefix;
             var key = SessionKey(connector, m);
-            var mapPath = RemoteSessionMap.PathFor(_folder, connector.Id, root);
-            var map = RemoteSessionMap.Load(mapPath);
-            map.TryGetValue(key, out var entry);
+            var map = RemoteSessionMap.LoadForEdit(RemoteSessionMap.PathFor(_folder, connector.Id, root));
+            map.Entries.TryGetValue(key, out var entry);
             var target = ResolveTarget(connector, m, entry);
             // The conversation this room talks to now: none when the mapped one belongs to another partner (a /agent switch).
             var current = entry?.SessionId != null && entry.Target.SameAs(target) ? entry.SessionId : null;
@@ -290,7 +289,7 @@ namespace Pomp.Features.RemoteChannels
                         entry.SessionId = null;
                         entry.Title = null;
                         entry.UpdatedAt = _clock();
-                        RemoteSessionMap.Save(mapPath, map);
+                        map.Save();
                         UpdateMarks();
                     }
                     return RemoteChannelTexts.NewConversation(TargetTitle(root, target));
@@ -316,12 +315,12 @@ namespace Pomp.Features.RemoteChannels
                         return RemoteChannelTexts.SessionNumberInvalid;
                     var chosen = sessions[number - 1];
                     entry ??= new RemoteSessionEntry();
-                    map[key] = entry;
+                    map.Entries[key] = entry;
                     entry.SessionId = chosen.SessionId;
                     entry.Target = target.Clone();
                     entry.Title = chosen.Title;
                     entry.UpdatedAt = _clock();
-                    RemoteSessionMap.Save(mapPath, map);
+                    map.Save();
                     UpdateMarks();
                     return RemoteChannelTexts.SessionSwitched(string.IsNullOrWhiteSpace(chosen.Title) ? chosen.SessionId : chosen.Title!);
                 }
@@ -348,11 +347,11 @@ namespace Pomp.Features.RemoteChannels
                     var found = targets.FirstOrDefault(t => string.Equals(t.Target.Id, name, StringComparison.OrdinalIgnoreCase))
                         ?? targets.FirstOrDefault(t => string.Equals(t.Title, name, StringComparison.OrdinalIgnoreCase));
                     if (found == null) return RemoteChannelTexts.TargetNotFound(name);
-                    SetOverride(map, mapPath, key, entry, found.Target);
+                    SetOverride(map, key, entry, found.Target);
                     return RemoteChannelTexts.TargetSet(found.Title);
                 }
                 case "main":
-                    SetOverride(map, mapPath, key, entry, new RemoteTarget { Kind = RemoteTargetKind.Main });
+                    SetOverride(map, key, entry, new RemoteTarget { Kind = RemoteTargetKind.Main });
                     return RemoteChannelTexts.TargetSet("POMP");
                 case "stop":
                 {
@@ -425,12 +424,12 @@ namespace Pomp.Features.RemoteChannels
         /// Sets the room's own target. Another partner means another conversation: the mapped one is let go (the next message opens
         /// one), so /status, /model, /stop and /resume never act on the previous partner's conversation.
         /// </summary>
-        private void SetOverride(Dictionary<string, RemoteSessionEntry> map, string mapPath, string key, RemoteSessionEntry? entry, RemoteTarget target)
+        private void SetOverride(RemoteSessionMap map, string key, RemoteSessionEntry? entry, RemoteTarget target)
         {
             if (entry == null)
             {
                 entry = new RemoteSessionEntry { Target = target.Clone() };
-                map[key] = entry;
+                map.Entries[key] = entry;
             }
             var released = entry.SessionId != null && !entry.Target.SameAs(target);
             if (released)
@@ -441,7 +440,7 @@ namespace Pomp.Features.RemoteChannels
             }
             entry.Override = target.Clone();
             entry.UpdatedAt = _clock();
-            RemoteSessionMap.Save(mapPath, map);
+            map.Save();
             if (released) UpdateMarks();
         }
 
@@ -495,7 +494,21 @@ namespace Pomp.Features.RemoteChannels
 
             var now = _clock();
             RemoteUsage usage;
-            lock (_usageGate) usage = RemoteUsage.Load(UsagePath(connector.Id), now);
+            lock (_usageGate)
+            {
+                try { usage = RemoteUsage.Load(UsagePath(connector.Id), now); }
+                catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
+                {
+                    _logger.Warn("Remote channels: usage not read (" + ex.GetType().Name + ").");
+                    AddActivity(new RemoteActivityEntry { Connector = rt.Id, Level = "error", Kind = RemoteActivityKind.Message, User = Sender(m), Room = Place(m), Text = RemoteChannelTexts.DeliverFailed });
+                    usage = null!;
+                }
+            }
+            if (usage == null)
+            {
+                await ReplyAsync(rt, m, RemoteChannelTexts.DeliverFailed).ConfigureAwait(false);
+                return;
+            }
             string? limit = null;
             if (connector.Limits.MessagesPerHour > 0 && usage.Recent.Count >= connector.Limits.MessagesPerHour)
                 limit = RemoteChannelTexts.LimitHour(connector.Limits.MessagesPerHour);
@@ -513,9 +526,16 @@ namespace Pomp.Features.RemoteChannels
             if (text.Length == 0 && attachments.Count == 0) return;
 
             var key = SessionKey(connector, m);
-            var mapPath = RemoteSessionMap.PathFor(_folder, connector.Id, root!);
-            var map = RemoteSessionMap.Load(mapPath);
-            map.TryGetValue(key, out var entry);
+            RemoteSessionMap map;
+            try { map = RemoteSessionMap.LoadForEdit(RemoteSessionMap.PathFor(_folder, connector.Id, root!)); }
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
+            {
+                _logger.Warn("Remote channels: session map not read (" + ex.GetType().Name + ").");
+                AddActivity(new RemoteActivityEntry { Connector = rt.Id, Level = "error", Kind = RemoteActivityKind.Message, User = Sender(m), Room = Place(m), Text = RemoteChannelTexts.DeliverFailed });
+                await ReplyAsync(rt, m, RemoteChannelTexts.DeliverFailed).ConfigureAwait(false);
+                return;
+            }
+            map.Entries.TryGetValue(key, out var entry);
             var route = MatchRoute(connector, m);
             var target = ResolveTarget(connector, m, entry);
             var access = route?.Access ?? connector.Access;
@@ -576,7 +596,7 @@ namespace Pomp.Features.RemoteChannels
                         current.LastAt = now;
                         current.Save(UsagePath(connector.Id));
                     }
-                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
                     {
                         _logger.Warn("Remote channels: usage not saved (" + ex.GetType().Name + ").");
                     }
@@ -585,16 +605,16 @@ namespace Pomp.Features.RemoteChannels
 
                 var sameSession = entry != null && entry.SessionId == deliveredTo;
                 entry ??= new RemoteSessionEntry();
-                map[key] = entry;
+                map.Entries[key] = entry;
                 entry.Title = sameSession ? entry.Title ?? title : title;
                 entry.SessionId = deliveredTo;
                 entry.Target = target.Clone();
                 entry.UpdatedAt = now;
                 try
                 {
-                    RemoteSessionMap.Save(mapPath, map);
+                    map.Save();
                 }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
                 {
                     _logger.Warn("Remote channels: conversation mapping not saved (" + ex.GetType().Name + ").");
                 }

@@ -1,6 +1,6 @@
 /**
  * The partner of a conversation (docs/architecture.md §8.8): the host keeps the workspace's chat tabs in `<root>/.pomp/local/chat-tabs.json`
- * (`{ version: 1, main, conversations: [{ sessionId, partner: { kind, id }, open }] }`). A conversation that is not listed there is a POMP
+ * (`{ main, conversations: [{ sessionId, partner: { kind, id }, open }] }`). A conversation that is not listed there is a POMP
  * conversation.
  */
 import fs from 'node:fs';
@@ -23,8 +23,8 @@ export function conversationPartner(root: string | undefined, sessionId: unknown
     if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
     const data: unknown = JSON.parse(text);
     if (!data || typeof data !== 'object') return null;
-    const { version, conversations } = data as { version?: unknown; conversations?: unknown };
-    if (version !== 1 || !Array.isArray(conversations)) return null;
+    const { conversations } = data as { conversations?: unknown };
+    if (!Array.isArray(conversations)) return null;
     for (const row of conversations) {
       const entry = row as { sessionId?: unknown; partner?: { kind?: unknown; id?: unknown } } | null;
       if (entry?.sessionId !== sessionId) continue;

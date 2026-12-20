@@ -76,6 +76,7 @@ import type {
   SetupModel,
   SetupModelRole,
   SetupProvider,
+  SetupProviderAccount,
   SetupSavedKey,
   SetupLocalServer,
   SetupModelShare,
@@ -88,7 +89,7 @@ import type {
 } from '../protocol';
 import { createMockToolsHandler } from './mockTools';
 import { createMockConversations } from './mockConversations';
-import type { ConversationPartner } from '../conversationProtocol';
+import type { BackgroundSession, ConversationPartner } from '../conversationProtocol';
 import { isKnowledgeModel } from '../knowledge';
 import { createMockKnowledge, type MockKnowledgeControls } from './mockKnowledge';
 import { createMockAdvisors } from './mockAdvisors';
@@ -431,6 +432,7 @@ const ENGINE_COMMANDS: CommandInfo[] = [
   ] },
   { name: 'skill:review', source: 'skill', description: '코드 리뷰 스킬 실행', hint: '[검토할 파일 또는 변경 내용]' },
   { name: 'compact-notes', source: 'file', description: '최근 결정 사항을 작업 노트로 정리', hint: '[노트 제목]' },
+  { name: 'pomp-doctor', source: 'extension', description: '환경·지침 진단 및 프롬프트 감사' },
   { name: 'git', source: 'extension', description: '저장소 읽기 전용 도우미', subcommands: [
     { name: 'status', description: '현재 변경 사항 요약' },
     { name: 'diff', description: '선택한 파일의 변경 비교' },
@@ -587,7 +589,21 @@ export function installMockHost(): void {
 
   // ---- Accounts that are signed in and the models they offer (shared by the session and the setup scripts below) ----
   const authenticated = new Set<string>(opts.accounts ?? (opts.scenario === 'setup' ? [] : ['openai-codex', 'anthropic']));
+  let nextCredentialId = 1;
+  const storedAccounts = new Map<string, SetupProviderAccount[]>();
+  const seedAccount = (providerId: string, label: string): void => {
+    if (providerId === ACP_PROVIDER) return;
+    const list = storedAccounts.get(providerId) ?? [];
+    list.push({ credentialId: nextCredentialId++, label, type: 'oauth', active: list.length === 0 });
+    storedAccounts.set(providerId, list);
+  };
+  for (const id of authenticated) {
+    if (id === 'openai-codex') seedAccount(id, 'dev.user@example.com');
+    else if (id === 'anthropic') seedAccount(id, 'dev.user@anthropic-example.com');
+    else if (id !== ACP_PROVIDER) seedAccount(id, `user@${id}.example.com`);
+  }
   let keys: SetupSavedKey[] = [];
+  let nextKeyId = 1;
   // ?localServers=N seeds N saved local model servers.
   let localServers: SetupLocalServer[] = Array.from({ length: Math.max(0, Math.min(1000, Number(new URLSearchParams(window.location.search).get('localServers')) || 0)) },
     (_, index) => ({ id: `local-box-${index + 1}`, name: `Box ${index + 1}`, address: `http://10.0.0.${(index % 250) + 1}:8000/v1`, api: LOCAL_SERVER_APIS[index % 5 === 4 ? 2 : 0], hasKey: index % 2 === 0, savedUtc: new Date(Date.UTC(2026, 9, 1)).toISOString() }));
@@ -637,8 +653,82 @@ export function installMockHost(): void {
   let sessionName = currentEntry.name;
   let tokens = 12_840;
   let streaming = false;
-  const mockTools = createMockToolsHandler(message => post(message.type, message.payload as never), { sessionId, busy: () => streaming });
+  const mockTools = createMockToolsHandler(message => post(message.type, message.payload as never), {
+    root: MOCK_ROOT, sessionId, busy: () => streaming, knowledgeMatches: (target): boolean => knowledge.matches(target),
+  });
   const untitled = (partner: { id?: string }) => partner.id || (opts.locale.startsWith('ko') ? '새 대화' : 'New conversation');
+  const bgIdleMs = Math.max(0, Number(new URLSearchParams(window.location.search).get('bgIdleMs') ?? '60000') || 0);
+  const maxBgSessions = Math.max(1, Math.min(20, Number(new URLSearchParams(window.location.search).get('maxBg') ?? '5') || 5));
+  const bgSessions = new Map<string, { partner: ConversationPartner; title?: string; isLive: boolean; completedUnseen: boolean; manuallyStopped?: boolean; idleSince?: number; idleTimer?: number }>();
+  const clearBgTimer = (id: string) => {
+    const item = bgSessions.get(id);
+    if (item?.idleTimer !== undefined) { window.clearTimeout(item.idleTimer); item.idleTimer = undefined; }
+  };
+  const scheduleBgReap = (id: string) => {
+    const item = bgSessions.get(id);
+    if (!item || !item.isLive) return;
+    clearBgTimer(id);
+    item.idleSince = Date.now();
+    item.idleTimer = window.setTimeout(() => {
+      const latest = bgSessions.get(id);
+      if (!latest || runs.has(id) || id === sessionId) return;
+      latest.idleTimer = undefined;
+      latest.isLive = false;
+      if (!latest.completedUnseen) bgSessions.delete(id);
+      conversations.tabs.publish();
+    }, bgIdleMs);
+  };
+  const ensureBgCapacity = (swappingId?: string): string | undefined => {
+    const liveEntries = [...bgSessions.entries()].filter(([id, item]) => item.isLive && id !== swappingId);
+    if (liveEntries.length < maxBgSessions) return undefined;
+    const idleEntries = liveEntries
+      .filter(([id]) => !runs.has(id) && !work.isPlanRunning(id))
+      .sort((a, b) => (a[1].idleSince ?? 0) - (b[1].idleSince ?? 0));
+    const needed = liveEntries.length - maxBgSessions + 1;
+    if (idleEntries.length < needed) {
+      return opts.locale.startsWith('ko')
+        ? `동시 백그라운드 세션 상한(${maxBgSessions}개)에 도달했어요. 진행 중인 백그라운드 대화가 끝나거나 중단한 뒤 다시 시도해 주세요.`
+        : `Background session limit (${maxBgSessions}) reached. Wait for or stop an active background conversation before starting another.`;
+    }
+    for (let i = 0; i < needed; i++) {
+      const [evictId, evict] = idleEntries[i]!;
+      clearBgTimer(evictId);
+      evict.isLive = false;
+      if (!evict.completedUnseen) bgSessions.delete(evictId);
+    }
+    return undefined;
+  };
+  const demoteCurrentToBg = (prevId: string, partner: ConversationPartner, title?: string) => {
+    const active = runs.has(prevId) || work.isPlanRunning(prevId);
+    bgSessions.set(prevId, { partner, title, isLive: true, completedUnseen: false });
+    if (!active) scheduleBgReap(prevId);
+  };
+  const takeFromBg = (id: string) => {
+    clearBgTimer(id);
+    bgSessions.delete(id);
+  };
+  const snapshotBackground = (): BackgroundSession[] => {
+    const openSet = new Set(conversations?.tabs.openIds() ?? []);
+    const list: BackgroundSession[] = [];
+    for (const [id, item] of bgSessions) {
+      if (id === sessionId || openSet.has(id)) continue;
+      const run = runs.get(id);
+      const isRunning = !!run || work.isPlanRunning(id);
+      const waiting = !!run?.waiting.size;
+      const entry = sessions.find(s => s.sessionId === id);
+      list.push({
+        sessionId: id,
+        partner: item.partner,
+        title: entry?.name || entry?.title || item.title,
+        isRunning,
+        waiting,
+        completedUnseen: item.completedUnseen && !isRunning && !waiting,
+        isLive: item.isLive,
+      });
+    }
+    return list;
+  };
+
   const conversations = createMockConversations(post, {
     root: MOCK_ROOT, sessionId: () => sessionId, busy: () => streaming,
     // Like the host: a plan carries only the engine's session name, so an unnamed conversation's plan is "새 대화" (or its partner's id).
@@ -647,6 +737,7 @@ export function installMockHost(): void {
       ready: bridgeRunning, isStreaming: runs.has(id) || work.isPlanRunning(id), hasPendingAsyncWork: false, ...work.sessionInfo(id),
     }),
     tabTitle: (id, partner) => sessions.find(entry => entry.sessionId === id)?.title ?? untitled(partner),
+    background: snapshotBackground,
     start: input => startTurn(input, opts.scenario, true), steer: input => steerTurn(input),
     // A tab mapped to a messenger (its badge). Off under browser automation unless asked for (?remoteTab=1): scripted checks count the tabs.
     messengerTab: new URLSearchParams(window.location.search).get('remoteTab') === '1' || (!navigator.webdriver && new URLSearchParams(window.location.search).get('remoteTab') !== '0'),
@@ -924,10 +1015,18 @@ export function installMockHost(): void {
   const runTurn = async (run: Run, kind: Scenario, input: UiToHost['chat/send']): Promise<void> => {
     const post = run.post;
     const finish = (status: string) => {
-      runs.delete(run.entry.sessionId!);
-      finishMode(run.entry.sessionId!, status);
+      const finishedId = run.entry.sessionId!;
+      runs.delete(finishedId);
+      finishMode(finishedId, status);
       if (run.entry === currentEntry) { postSession(false); conversations.finish(run.promptId, status); }
-      else { conversations.record(run.promptId, status); conversations.tabs.publish(); }
+      else {
+        const bg = bgSessions.get(finishedId);
+        if (bg) {
+          if (!bg.manuallyStopped) bg.completedUnseen = true;
+          scheduleBgReap(finishedId);
+        }
+        conversations.record(run.promptId, status); conversations.tabs.publish();
+      }
     };
     const promptId = run.promptId;
     if (input.text.startsWith('/')) {
@@ -1382,7 +1481,11 @@ export function installMockHost(): void {
       providers: [
         { id: ACP_PROVIDER, name: 'Antigravity ACP', kind: 'signIn', authenticated: authenticated.has(ACP_PROVIDER), available: true },
         ...(providersLoaded && opts.providers !== 'error'
-          ? PROVIDERS.map(item => ({ ...item, authenticated: !(item.id in STORED_UNDER) && authenticated.has(item.id) })) : []),
+          ? PROVIDERS.map((item) => {
+              const isAuth = !(item.id in STORED_UNDER) && authenticated.has(item.id);
+              const accounts = isAuth ? storedAccounts.get(item.id) : undefined;
+              return { ...item, authenticated: isAuth, ...(accounts ? { accounts: accounts.map((a) => ({ ...a })) } : {}) };
+            }) : []),
       ],
       ...(providersLoaded && opts.providers === 'error' ? { providersError: 'The sign-in helper could not be started (mock failure).' } : {}),
       login,
@@ -1454,36 +1557,80 @@ export function installMockHost(): void {
       ] });
     }
     if (authenticated.has('openai-codex')) {
-      reports.push({
-        provider: 'openai-codex',
-        account: 'dev.user@example.com',
-        limits: [
-          // ?usageReset=1: a 5-hour window whose reset time already passed, reported full (as a report taken before the reset).
-          // ?usageReset=soon: full until 20 seconds after the page opened, then a new window.
-          new URLSearchParams(window.location.search).get('usageReset') === '1'
-            ? { label: 'Codex', window: '5 Hour', resetsAt: inMinutes(-10), usedFraction: 1, status: 'exhausted' }
-            : new URLSearchParams(window.location.search).get('usageReset') === 'soon'
-              ? Date.now() < usageSoonAt
-                ? { label: 'Codex', window: '5 Hour', resetsAt: new Date(usageSoonAt).toISOString(), usedFraction: 1, status: 'exhausted' }
-                : { label: 'Codex', window: '5 Hour', resetsAt: new Date(usageSoonAt + 5 * 3_600_000).toISOString(), usedFraction: 0.02, status: 'ok' }
-              : { label: 'Codex', window: '5 Hour', resetsAt: inMinutes(95), usedFraction: 0.32, status: 'ok' },
-          { label: 'Codex', window: '7 Day', resetsAt: inMinutes(60 * 24 * 3 + 40), usedFraction: 0.61, status: 'ok' },
-        ],
-      });
+      const codexAccounts = storedAccounts.get('openai-codex') ?? [];
+      if (codexAccounts.length === 0) {
+        reports.push({
+          provider: 'openai-codex',
+          account: 'dev.user@example.com',
+          limits: [
+            new URLSearchParams(window.location.search).get('usageReset') === '1'
+              ? { label: 'Codex', window: '5 Hour', resetsAt: inMinutes(-10), usedFraction: 1, status: 'exhausted' }
+              : new URLSearchParams(window.location.search).get('usageReset') === 'soon'
+                ? Date.now() < usageSoonAt
+                  ? { label: 'Codex', window: '5 Hour', resetsAt: new Date(usageSoonAt).toISOString(), usedFraction: 1, status: 'exhausted' }
+                  : { label: 'Codex', window: '5 Hour', resetsAt: new Date(usageSoonAt + 5 * 3_600_000).toISOString(), usedFraction: 0.02, status: 'ok' }
+                : { label: 'Codex', window: '5 Hour', resetsAt: inMinutes(95), usedFraction: 0.32, status: 'ok' },
+            { label: 'Codex', window: '7 Day', resetsAt: inMinutes(60 * 24 * 3 + 40), usedFraction: 0.61, status: 'ok' },
+          ],
+        });
+      } else {
+        for (const [index, acct] of codexAccounts.entries()) {
+          reports.push({
+            provider: 'openai-codex',
+            account: acct.label,
+            credentialId: acct.credentialId,
+            limits: index === 0 ? [
+              new URLSearchParams(window.location.search).get('usageReset') === '1'
+                ? { label: 'Codex', window: '5 Hour', resetsAt: inMinutes(-10), usedFraction: 1, status: 'exhausted' }
+                : new URLSearchParams(window.location.search).get('usageReset') === 'soon'
+                  ? Date.now() < usageSoonAt
+                    ? { label: 'Codex', window: '5 Hour', resetsAt: new Date(usageSoonAt).toISOString(), usedFraction: 1, status: 'exhausted' }
+                    : { label: 'Codex', window: '5 Hour', resetsAt: new Date(usageSoonAt + 5 * 3_600_000).toISOString(), usedFraction: 0.02, status: 'ok' }
+                  : { label: 'Codex', window: '5 Hour', resetsAt: inMinutes(95), usedFraction: 0.32, status: 'ok' },
+              { label: 'Codex', window: '7 Day', resetsAt: inMinutes(60 * 24 * 3 + 40), usedFraction: 0.61, status: 'ok' },
+            ] : [
+              { label: 'Codex', window: '5 Hour', resetsAt: inMinutes(180), usedFraction: 0.14, status: 'ok' },
+              { label: 'Codex', window: '7 Day', resetsAt: inMinutes(60 * 24 * 5), usedFraction: 0.28, status: 'ok' },
+            ],
+          });
+        }
+      }
     }
     if (authenticated.has('anthropic')) {
-      reports.push({
-        provider: 'anthropic',
-        account: 'dev.user@anthropic-example.com',
-        limits: [
-          new URLSearchParams(window.location.search).get('usageReset') === 'soon'
-            ? Date.now() < usageSoonAt
-              ? { label: 'Session', window: '5 Hour', resetsAt: new Date(usageSoonAt).toISOString(), usedFraction: 1, status: 'exhausted' }
-              : { label: 'Session', window: '5 Hour', resetsAt: new Date(usageSoonAt + 5 * 3_600_000).toISOString(), usedFraction: 0.03, status: 'ok' }
-            : { label: 'Session', window: '5 Hour', resetsAt: inMinutes(48), usedFraction: 0.86, status: 'warning' },
-          { label: 'Weekly (all models)', window: '7 Day', resetsAt: inMinutes(60 * 30), usedFraction: 1, status: 'exhausted' },
-        ],
-      });
+      const anthropicAccounts = storedAccounts.get('anthropic') ?? [];
+      if (anthropicAccounts.length === 0) {
+        reports.push({
+          provider: 'anthropic',
+          account: 'dev.user@anthropic-example.com',
+          limits: [
+            new URLSearchParams(window.location.search).get('usageReset') === 'soon'
+              ? Date.now() < usageSoonAt
+                ? { label: 'Session', window: '5 Hour', resetsAt: new Date(usageSoonAt).toISOString(), usedFraction: 1, status: 'exhausted' }
+                : { label: 'Session', window: '5 Hour', resetsAt: new Date(usageSoonAt + 5 * 3_600_000).toISOString(), usedFraction: 0.03, status: 'ok' }
+              : { label: 'Session', window: '5 Hour', resetsAt: inMinutes(48), usedFraction: 0.86, status: 'warning' },
+            { label: 'Weekly (all models)', window: '7 Day', resetsAt: inMinutes(60 * 30), usedFraction: 1, status: 'exhausted' },
+          ],
+        });
+      } else {
+        for (const [index, acct] of anthropicAccounts.entries()) {
+          reports.push({
+            provider: 'anthropic',
+            account: acct.label,
+            credentialId: acct.credentialId,
+            limits: index === 0 ? [
+              new URLSearchParams(window.location.search).get('usageReset') === 'soon'
+                ? Date.now() < usageSoonAt
+                  ? { label: 'Session', window: '5 Hour', resetsAt: new Date(usageSoonAt).toISOString(), usedFraction: 1, status: 'exhausted' }
+                  : { label: 'Session', window: '5 Hour', resetsAt: new Date(usageSoonAt + 5 * 3_600_000).toISOString(), usedFraction: 0.03, status: 'ok' }
+                : { label: 'Session', window: '5 Hour', resetsAt: inMinutes(48), usedFraction: 0.86, status: 'warning' },
+              { label: 'Weekly (all models)', window: '7 Day', resetsAt: inMinutes(60 * 30), usedFraction: 1, status: 'exhausted' },
+            ] : [
+              { label: 'Session', window: '5 Hour', resetsAt: inMinutes(210), usedFraction: 0.21, status: 'ok' },
+              { label: 'Weekly (all models)', window: '7 Day', resetsAt: inMinutes(60 * 24 * 4), usedFraction: 0.35, status: 'ok' },
+            ],
+          });
+        }
+      }
     }
     if (authenticated.has('github-copilot')) {
       reports.push({
@@ -1625,6 +1772,7 @@ export function installMockHost(): void {
 
   // ---- Knowledge (in-memory only; nothing here is persisted beyond the page) ----
   const knowledge = createMockKnowledge({ post, root: MOCK_ROOT, sessionId: () => sessionId,
+    ruleMatches: mockTools.ruleMatches,
     serverFor: provider => localServers.find(server => server.id === provider),
     available: (provider, modelId) => bridgeRunning && !restartRecommended && !isAcp() && isKnowledgeModel(provider, modelId)
       && availableModels().some(item => item.provider === provider && item.id === modelId) });
@@ -1654,7 +1802,7 @@ export function installMockHost(): void {
       access: 'readOnly', tokensPerRun: 300000, tokensPerDay: 1000000, runsPerHour: 2, notify: 'always' },
   ];
   const mockWorkflows: SavedWorkflow[] = [];
-  let mockHookAutoForward = false;
+  let mockHookAutoForward = true;
   const mockHookLog = [
     { at: '2026-10-05T00:00:00Z', rule: '실패 알림', event: 'agent.failed', source: 'agent architect', outcome: 'notified' },
   ];
@@ -1936,7 +2084,15 @@ export function installMockHost(): void {
     if (error) {
       login = { state: 'failed', ...(provider ? { provider } : {}), message: error };
     } else {
-      if (provider) authenticated.add(STORED_UNDER[provider] ?? provider);
+      if (provider) {
+        const target = STORED_UNDER[provider] ?? provider;
+        authenticated.add(target);
+        if (target !== ACP_PROVIDER) {
+          const existing = storedAccounts.get(target) ?? [];
+          const nextNum = existing.length + 1;
+          seedAccount(target, nextNum === 1 ? `dev.user@${target}.example.com` : `dev.user+${nextNum}@${target}.example.com`);
+        }
+      }
       login = { state: 'succeeded', ...(provider ? { provider } : {}), message: 'Login completed.' };
       credentialsChanged('login');
     }
@@ -2050,12 +2206,66 @@ export function installMockHost(): void {
           postSetup(requestId, 'This provider does not accept an API key.');
           break;
         }
-        if (!/^[\x21-\x7e]{8,1024}$/.test(command.key)) {
+        const label = typeof command.label === 'string' ? command.label.trim() : undefined;
+        if (label !== undefined && label.length > 40) {
+          postSetup(requestId, 'The API key label is invalid.');
+          break;
+        }
+        if (command.id) {
+          const target = keys.find((item) => item.provider === provider.id && item.id === command.id);
+          if (!target) {
+            postSetup(requestId, 'That saved API key was not found.');
+            break;
+          }
+          if (command.key && !/^[\x21-\x7e]{8,1024}$/.test(command.key)) {
+            postSetup(requestId, 'The key must be 8 to 1024 printable characters without spaces.');
+            break;
+          }
+          keys = keys.map((item) => {
+            if (item !== target) return item;
+            const next: SetupSavedKey = {
+              ...item,
+              ...(command.key ? { savedUtc: new Date().toISOString() } : {}),
+            };
+            if (label !== undefined) {
+              if (label) next.label = label;
+              else delete next.label;
+            }
+            return next;
+          });
+          if (command.key && target.active) credentialsChanged('key');
+          postSetup(requestId);
+          break;
+        }
+        if (!command.key || !/^[\x21-\x7e]{8,1024}$/.test(command.key)) {
           postSetup(requestId, 'The key must be 8 to 1024 printable characters without spaces.');
           break;
         }
-        keys = [...keys.filter((item) => item.provider !== provider.id), { provider: provider.id, envVar: provider.envVar, savedUtc: new Date().toISOString() }];
-        credentialsChanged('key');
+        const firstForProvider = !keys.some((item) => item.provider === provider.id);
+        const id = `k-${nextKeyId++}`;
+        keys = [...keys, {
+          id,
+          provider: provider.id,
+          envVar: provider.envVar,
+          savedUtc: new Date().toISOString(),
+          ...(label ? { label } : {}),
+          active: firstForProvider,
+        }];
+        if (firstForProvider) credentialsChanged('key');
+        postSetup(requestId);
+        break;
+      }
+      case 'activateKey': {
+        const providerKeys = keys.filter((item) => item.provider === command.provider);
+        const target = providerKeys.find((item) => item.id === command.id);
+        if (!target) {
+          postSetup(requestId, 'That saved API key was not found.');
+          break;
+        }
+        if (!target.active) {
+          keys = keys.map((item) => (item.provider === command.provider ? { ...item, active: item.id === command.id } : item));
+          credentialsChanged('key');
+        }
         postSetup(requestId);
         break;
       }
@@ -2070,16 +2280,23 @@ export function installMockHost(): void {
         const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'server';
         let id = existing?.id ?? `local-${slug}`;
         for (let n = 2; !existing && localServers.some((item) => item.id === id); n++) id = `local-${slug}-${n}`;
-        const row: SetupLocalServer = { id, name, address: command.address, api: command.api ?? existing?.api ?? LOCAL_SERVER_APIS[0], hasKey: !!command.key || !!existing?.hasKey, savedUtc: new Date().toISOString(), ...(existing?.shared ? { shared: true } : {}) };
+        const row: SetupLocalServer = {
+          id, name, address: command.address, api: command.api ?? existing?.api ?? LOCAL_SERVER_APIS[0],
+          hasKey: !!command.key || !!existing?.hasKey, savedUtc: new Date().toISOString(),
+          ...(existing?.shared ? { shared: true } : { status: 'online' }),
+        };
         localServers = existing ? localServers.map((item) => (item.id === id ? row : item)) : [...localServers, row];
-        credentialsChanged('key');
+        if (existing?.shared) credentialsChanged('key');
         postSetup(requestId);
         break;
       }
-      case 'removeLocalServer':
+      case 'removeLocalServer': {
+        const removed = localServers.find((item) => item.id === command.id);
         localServers = localServers.filter((item) => item.id !== command.id);
+        if (removed?.shared) credentialsChanged('key');
         postSetup(requestId);
         break;
+      }
       case 'shareEnable':
         if (command.enabled) {
           if (modelShare.state === 'on' || modelShare.state === 'starting') { postSetup(requestId); break; }
@@ -2160,16 +2377,33 @@ export function installMockHost(): void {
         });
         break;
       }
-      case 'removeKey':
-        if (!keys.some((item) => item.provider === command.provider)) {
+      case 'removeKey': {
+        const providerKeys = keys.filter((item) => item.provider === command.provider);
+        if (providerKeys.length === 0) {
           postSetup(requestId, 'No saved key for this provider.');
           break;
         }
-        keys = keys.filter((item) => item.provider !== command.provider);
+        if (!command.id && providerKeys.length > 1) {
+          postSetup(requestId, 'No API key was specified to remove.');
+          break;
+        }
+        const target = command.id ? providerKeys.find((item) => item.id === command.id) : providerKeys[0];
+        if (!target) {
+          postSetup(requestId, 'That saved API key was not found.');
+          break;
+        }
+        keys = keys.filter((item) => !(item.provider === command.provider && item.id === target.id));
+        if (target.active) {
+          const next = keys.find((item) => item.provider === command.provider);
+          if (next) keys = keys.map((item) => (item === next ? { ...item, active: true } : item));
+          credentialsChanged('key');
+        }
         postSetup(requestId);
         break;
+      }
       case 'logout': {
         const provider = command.provider;
+        const credentialId = command.credentialId;
         if (!/^[a-z0-9][a-z0-9.-]{0,63}$/.test(provider)) {
           postSetup(requestId, 'Login provider must contain 1–64 lowercase letters, digits, hyphens or dots, starting with a letter or digit.');
           break;
@@ -2178,15 +2412,52 @@ export function installMockHost(): void {
           postSetup(requestId, 'A provider login is running, so signing out has to wait. Finish or cancel it first.');
           break;
         }
-        // The real host runs `omp auth-broker logout <provider>` and reads the provider list again before it answers.
         later(opts.logout === 'slow' ? 6_000 : 700, () => {
           if (opts.logout === 'error') {
             postSetup(requestId, 'Signing out exited with code 1 (mock failure).');
             return;
           }
-          // Every stored sign-in of the provider goes; one that has an API key or an environment variable stays authenticated ("env").
-          if (opts.logout !== 'env') authenticated.delete(provider);
-          if (usage) usage = { ...usage, reports: usage.reports.filter((report) => report.provider !== provider) };
+          if (credentialId !== undefined && provider !== ACP_PROVIDER) {
+            const list = storedAccounts.get(provider) ?? [];
+            const next = list.filter((item) => item.credentialId !== credentialId);
+            if (next.length === list.length) {
+              postSetup(requestId, 'That account is already signed out or could not be found.');
+              return;
+            }
+            if (next.length > 0) {
+              if (!next.some((item) => item.active)) next[0] = { ...next[0]!, active: true };
+              storedAccounts.set(provider, next);
+            }
+            else {
+              storedAccounts.delete(provider);
+              if (opts.logout !== 'env') authenticated.delete(provider);
+            }
+            if (usage) {
+              const nextReports: UsageReport[] = [];
+              for (const report of usage.reports) {
+                if (report.provider !== provider) { nextReports.push(report); continue; }
+                if (next.length === 0 && opts.logout !== 'env') continue;
+                if (report.credentialIds?.length) {
+                  const remainingIds = report.credentialIds.filter((id) => id !== credentialId);
+                  if (remainingIds.length === 0) continue;
+                  nextReports.push({
+                    ...report,
+                    credentialIds: remainingIds,
+                    ...(report.credentialId === credentialId ? { credentialId: remainingIds[0] } : {}),
+                  });
+                  continue;
+                }
+                if (report.credentialId === credentialId) continue;
+                nextReports.push(report);
+              }
+              usage = { ...usage, reports: nextReports };
+            }
+          } else {
+            storedAccounts.delete(provider);
+            // Every stored sign-in of the provider goes; one that has an API key or an environment variable stays authenticated ("env").
+            if (opts.logout !== 'env') authenticated.delete(provider);
+            if (usage) usage = { ...usage, reports: usage.reports.filter((report) => report.provider !== provider) };
+          }
           if (provider === ACP_PROVIDER) {
             if (model.provider === ACP_PROVIDER) {
               model = nativeSelection.model;
@@ -2412,7 +2683,19 @@ export function installMockHost(): void {
       post('session/newResult', { requestId, status: opts.newSession, message: opts.newSession === 'failed' ? 'Could not start a new session: mock failure' : 'An extension cancelled the new session.' });
       return;
     }
+    const prevId = sessionId;
+    const prevPartner = partner ?? conversations.tabs.current() ?? { kind: 'agent' as const, id: 'pomp' };
+    const prevTitle = sessionName || currentEntry.name || currentEntry.title;
     const sibling = streaming || !!current?.waiting.size || work.isPlanRunning(sessionId);
+    const samePartner = prevPartner.kind === (conversations.tabs.current()?.kind ?? 'agent') && prevPartner.id === conversations.tabs.current()?.id;
+    if (sibling && samePartner) {
+      const capError = ensureBgCapacity();
+      if (capError) {
+        post('session/newResult', { requestId, status: 'failed', message: capError });
+        return;
+      }
+      demoteCurrentToBg(prevId, prevPartner, prevTitle);
+    }
     current = null;
     const acpId = acp ? 'acp:' + nextId('mock') : undefined;
     currentEntry = { id: acpId ?? nextId('mock-entry-new'), sessionId: acpId ?? nextId('mock-session-new'), title: '', modifiedUtc: new Date().toISOString(), visitedUtc: new Date().toISOString(), messageCount: 0, current: true, partner: partner ?? conversations.tabs.current() };
@@ -2549,7 +2832,7 @@ export function installMockHost(): void {
             mockTools.resetConversation(sessionId); postComputer(); conversations.changedSession(entry.partner); sessionName = undefined;
             transcripts.set(currentEntry.id, []); tokens = 0; touchSession(); postSession(false); knowledge.snapshot();
           }
-          sessions = sessions.filter(item => item.id !== entry.id); transcripts.delete(entry.id); if (entry.sessionId) conversations.tabs.forget(entry.sessionId);
+          sessions = sessions.filter(item => item.id !== entry.id); transcripts.delete(entry.id); if (entry.sessionId) { takeFromBg(entry.sessionId); conversations.tabs.forget(entry.sessionId); }
           postHistory(requestId); break;
         }
         case 'rename': {
@@ -2597,19 +2880,33 @@ export function installMockHost(): void {
           break;
         }
         case 'switch': {
-          const entry = sessions.find((item) => item.id === command.id);
+          const entry = sessions.find((item) => item.id === command.id || item.sessionId === command.id);
           if (command.root !== MOCK_ROOT || !entry?.sessionId) {
             refuse('The session entry is no longer available in this workspace.');
             break;
           }
-          const sibling = streaming;
+          const prevId = sessionId;
+          const prevPartner = conversations.tabs.current() ?? { kind: 'agent' as const, id: 'pomp' };
+          const prevTitle = sessionName || currentEntry.name || currentEntry.title;
+          const targetPartner = entry.partner ?? prevPartner;
+          const samePartner = prevPartner.kind === targetPartner.kind && prevPartner.id === targetPartner.id;
+          const sibling = streaming || !!current?.waiting.size || work.isPlanRunning(prevId);
+          const swappingLiveBg = bgSessions.get(entry.sessionId)?.isLive === true;
+          if (sibling && samePartner && prevId !== entry.sessionId) {
+            if (!swappingLiveBg) {
+              const capError = ensureBgCapacity();
+              if (capError) { refuse(capError); break; }
+            }
+            demoteCurrentToBg(prevId, prevPartner, prevTitle);
+          }
+          takeFromBg(entry.sessionId);
           current = runs.get(entry.sessionId) ?? null;
           currentEntry = entry;
           selectSession(entry.sessionId);
           // Like the real host (PompSession.History): a completed switch also answers the page's pending new-session request.
           post('session/newResult', { requestId, status: 'completed' });
           mockTools.resetConversation(sessionId); postComputer();
-          conversations.changedSession(undefined, sibling);
+          conversations.changedSession(targetPartner, sibling);
           sessionName = entry.name;
           tokens = contextTokens.get(sessionId) ?? (entry.messageCount ?? 0) * 145;
           entry.visitedUtc = new Date().toISOString();
@@ -2639,7 +2936,7 @@ export function installMockHost(): void {
   ] : [];
   const postProblems = () => post('workspace/problemsState', { root: MOCK_ROOT, items: problemItems, truncated: false, updatedUtc: new Date().toISOString() });
   // This conversation's hook runtime (workspace/hooksState): the listening switch and the run history of the hook scripts.
-  let projectHooksEnabled = false;
+  let projectHooksEnabled = true;
   const projectHookRuns = [{ name: 'format-on-save', event: 'onFileSave', path: 'src/Program.cs', status: 'completed', createdUtc: '2026-10-11T05:02:00Z' }, { name: 'verify-build', event: 'onBuild', path: '', status: 'failed', createdUtc: '2026-10-11T04:47:00Z', error: 'exit code 1' }];
   const postProjectHooks = () => post('workspace/hooksState', { root: MOCK_ROOT, sessionId, enabled: projectHooksEnabled, running: false, attempts: 2, skipped: 0, message: '', history: projectHookRuns });
   let interactive: HostToUi['workspace/interactiveState'] = { root: MOCK_ROOT, sessionId, enabled: new URLSearchParams(window.location.search).get('interactive') === '1', supported: new URLSearchParams(window.location.search).get('interactiveSupported') === '1', connected: true, state: 'empty' };
@@ -2674,6 +2971,7 @@ export function installMockHost(): void {
 
   const sent: unknown[] = [];
   window.pompMockHost = { emit: message => {
+    if (message.type === 'bridge/state') bridgeRunning = message.payload.state === 'running';
     // Refreshes and history edits operate on the same snapshot as externally scripted job updates.
     if (message.type === 'workspace/backgroundState' && message.payload.root === MOCK_ROOT &&
         (message.payload.state !== 'live' || message.payload.sessionId === sessionId)) backgroundBySession.set(sessionId, message.payload);
@@ -2907,6 +3205,20 @@ export function installMockHost(): void {
             }
             break;
           }
+          if (command.action === 'stop') {
+            const targetId = command.sessionId;
+            const bg = targetId ? bgSessions.get(targetId) : undefined;
+            if (bg) { bg.manuallyStopped = true; bg.completedUnseen = false; }
+            const run = targetId ? runs.get(targetId) : undefined;
+            if (run && targetId) {
+              abortRun(run);
+              runs.delete(targetId);
+              if (bg) scheduleBgReap(targetId);
+            }
+            conversations.tabs.publish();
+            post('conversation/tabReply', { requestId: command.requestId, ok: true });
+            break;
+          }
           if (command.action === 'close') {
           const targetId = command.sessionId;
           const isActive = targetId === sessionId;
@@ -2915,6 +3227,17 @@ export function installMockHost(): void {
               if (command.switching) post('session/newResult', { requestId: command.requestId, status: 'failed', message: 'The last tab cannot be closed.' });
               else post('conversation/tabReply', { requestId: command.requestId, ok: false, error: 'The last tab cannot be closed.' });
               break;
+            }
+            const closingEntry = sessions.find(item => item.sessionId === targetId);
+            const closingPartner = closingEntry?.partner;
+            if (closingPartner) {
+              for (const [bgId, bg] of [...bgSessions.entries()]) {
+                if (bg.partner.kind === closingPartner.kind && bg.partner.id === closingPartner.id) {
+                  const bgRun = runs.get(bgId);
+                  if (bgRun) { abortRun(bgRun); runs.delete(bgId); }
+                  takeFromBg(bgId);
+                }
+              }
             }
             if (!isActive) {
               const closed = targetId ? runs.get(targetId) : undefined;
@@ -2952,6 +3275,7 @@ export function installMockHost(): void {
         }
         case 'bridge/restart':
           if (mockMain.restartRequired) { mockMain.restartRequired = false; postAgents(); }
+          knowledge.clearDeferred();
           void bridgeStart();
           break;
         case 'setup/command':

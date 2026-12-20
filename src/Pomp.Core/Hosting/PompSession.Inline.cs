@@ -59,7 +59,7 @@ namespace Pomp.Hosting
         {
             // Typing predictions and passive captions are disposable; user-requested edits and knowledge generation are not.
             var task = RunInlineAsync(mode, request, model, resultTimeout, waitForSlot, cancellationToken, expectedSession, engineTimeoutMs, idleOnly, resolveSpecs, beforeSend, knowledgeServerHash, thinkingLevel);
-            return !task.IsCompleted && mode is "edit" or "knowledge" or "knowledge-batch" ? TrackEditorWorkAsync(task) : task;
+            return !task.IsCompleted && mode is "edit" or "knowledge-batch" ? TrackEditorWorkAsync(task) : task;
         }
 
         private async Task<InlineReply?> TrackEditorWorkAsync(Task<InlineReply?> task)
@@ -90,7 +90,7 @@ namespace Pomp.Hosting
             }
 
             if (mode == "prompt" && !_settings.ComposerPredictions) throw new InlineErrorException("disabled", "disabled");
-            var knowledge = mode is "knowledge" or "knowledge-batch";
+            var knowledge = mode == "knowledge-batch";
             if (knowledge && beforeSend == null) throw new ArgumentNullException(nameof(beforeSend));
             using var admission = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, epoch);
             if (!await inlineSlot.WaitAsync(waitForSlot ? TimeSpan.FromSeconds(60) : TimeSpan.Zero, admission.Token).ConfigureAwait(false))
@@ -108,7 +108,7 @@ namespace Pomp.Hosting
                 admission.Token.ThrowIfCancellationRequested();
                 CheckInlineAdmission(idleOnly, alreadyAdmitted: true);
                 await RequireEngineCommandsAsync(origin, admission.Token, "pomp-permissions", "pomp-inline").ConfigureAwait(false);
-                // Load summary inputs only after both the slot and engine command checks.
+                // Load knowledge only after both the slot and engine command checks.
                 if (beforeSend != null) await beforeSend(admission.Token).ConfigureAwait(false);
                 admission.Token.ThrowIfCancellationRequested();
                 CheckInlineAdmission(idleOnly, alreadyAdmitted: true);
@@ -123,6 +123,8 @@ namespace Pomp.Hosting
                     ["suffix"] = Bound(request.Suffix, 4000), ["instruction"] = Bound(request.Instruction, 2000),
                     ["language"] = Bound(request.Language, 100) };
                 if (!string.IsNullOrWhiteSpace(model)) payload["model"] = Bound(model!, 512);
+                // Only the engine knows whether a helper role or @chat resolves to a local model.
+                if (LocalServersSyncPending) payload["localServerSyncPending"] = true;
                 if (!string.IsNullOrWhiteSpace(thinkingLevel)) payload["thinkingLevel"] = Bound(thinkingLevel!, 32);
                 if (resolveSpecs != null && resolveSpecs.Count > 0)
                 {
@@ -138,20 +140,17 @@ namespace Pomp.Hosting
                 if (authorization != null)
                 {
                     payload["permit"] = authorization.Permit;
-                    if (mode == "knowledge-batch" && knowledgeServerHash != null) payload["serverHash"] = knowledgeServerHash;
+                    if (knowledgeServerHash != null) payload["serverHash"] = knowledgeServerHash;
                 }
                 var command = InlineCommand(payload);
                 // The extension bounds the base64 argument too (JSON escaping can exceed the character bound).
                 if (knowledge && ((string)command["message"]!).Length > "/pomp-inline ".Length + 100000)
-                {
-                    if (mode == "knowledge-batch") throw new KnowledgeBatchInputException("large");
-                    throw new InlineErrorException("input-too-large", InlineError("input-too-large"));
-                }
+                    throw new KnowledgeBatchInputException("large");
                 admission.Token.ThrowIfCancellationRequested();
                 // In the pinned RPC engine a registered extension command is admitted BEFORE streaming
                 // or queue handling (AgentSession.#dispatchPrompt). Never send a streamingBehavior:
                 // source is only for the extension's tool-free model call, never a steer or follow-up.
-                var cancelable = knowledge || mode == "complete" || mode == "knowledge-select";
+                var cancelable = knowledge || mode is "complete" or "rule-select" or "knowledge-select";
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancelable ? admission.Token : epoch);
                 async Task SendAsync(JObject frame, CancellationToken token)
                 {
@@ -210,7 +209,7 @@ namespace Pomp.Hosting
                 { throw new TimeoutException(PompLanguage.Pick("보조 모델 요청 시간이 초과됐어요.", "Inline assistance timed out.")); }
                 finally
                 {
-                    // Also cancel a summary whose pre-disclosure check failed or whose command has not
+                    // Also cancel an update whose pre-disclosure check failed or whose command has not
                     // yet been acknowledged. A late cancel cannot affect a newer request or the chat.
                     if (cancelOnExit && !epoch.IsCancellationRequested)
                     {

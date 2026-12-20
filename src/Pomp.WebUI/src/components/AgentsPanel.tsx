@@ -39,6 +39,7 @@ import { Icon } from './Icon';
 import { revealControls } from './RevealControls';
 import { ScopeChoice } from './tools/InPageDialog';
 import { ViewChips } from './tools/ViewChips';
+import { useTabBadgeState } from '../tabBadges';
 import { useViewChoice } from '../useViewChoice';
 import { usableKnowledge } from '../knowledge';
 import { useKnowledge } from '../knowledgeState';
@@ -111,6 +112,7 @@ interface AgentsPanelProps {
 
 export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, connected, inert, onSelectTarget, sessionId, view: requestedView, onViewChange, workspaceKey, busy }: AgentsPanelProps) {
   const t = useT();
+  const { unseenAgentRoles, unseenAgentRunning } = useTabBadgeState();
   const acp = isAcpSession({ sessionId });
   const views = acp ? acpViews : agentsViews;
   const advisors = useAdvisorsController({ root: workspaceKey, sessionId, connected: connected && !acp });
@@ -265,7 +267,10 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
     <div className="agents-panel" data-testid="agents-panel" inert={inert || undefined} onClickCapture={event => {
       if (event.target instanceof Element && !event.target.closest('.agents-dialog')) dialogOpenerRef.current = event.target.closest<HTMLElement>('button');
     }}>
-      <ViewChips prefix="agents" label={t('tab.agents')} views={views.map(id => ({ id, label: t(`agents.view.${id}`), badge: id === 'running' ? observed.active.length : counts[id] }))} active={view}
+      <ViewChips prefix="agents" label={t('tab.agents')} views={views.map(id => {
+        const subUnseen = id === 'roles' ? unseenAgentRoles : id === 'running' ? unseenAgentRunning : 0;
+        return { id, label: t(`agents.view.${id}`), badge: id === 'running' ? observed.active.length : counts[id], ...(view !== id && subUnseen > 0 ? { unseen: subUnseen } : {}) };
+      })} active={view}
         onChange={id => { setTaskRole(undefined); chooseView(id); }} inert={inert} />
       <div className="agents-scroll">
       {actionError && (
@@ -413,34 +418,44 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
 function useKnowledgeChoice(kind: 'role' | 'team', name: string, onFailed: (message: string) => void) {
   const knowledge = useKnowledge();
   const items = usableKnowledge(knowledge.items);
-  const [choice, setChoice] = useState<Record<string, boolean>>({});
+  const [choice, setChoice] = useState<Record<string, { value: boolean; rowHash: string }>>({});
   const has = (item: KnowledgeItem) => (kind === 'role' ? item.roles : item.teams).includes(name);
-  const checked = (item: KnowledgeItem) => choice[item.id] ?? has(item);
+  const checked = (item: KnowledgeItem) => choice[item.id]?.value ?? has(item);
+  const toggle = (item: KnowledgeItem, value: boolean) => setChoice(previous => {
+    const next = { ...previous };
+    if (value === has(item)) delete next[item.id];
+    else next[item.id] = { value, rowHash: item.rowHash };
+    return next;
+  });
   useEffect(() => { knowledge.refresh(); }, []);
   const assign = () => {
     if (!name) return;
     // Only checked/cleared rows participate. Unseen, untouched and candidate-only assignments belong to the store.
-    const visibleIds: string[] = []; const ids: string[] = [];
-    for (const item of items) {
-      const value = choice[item.id];
-      if (value === undefined || value === has(item)) continue;
-      visibleIds.push(item.id);
-      if (value) ids.push(item.id);
-    }
+    const visibleIds = Object.keys(choice);
     if (!visibleIds.length) return;
-    void knowledge.command({ action: 'assign', kind, name, visibleIds, ids }).then(reply => { if (!reply.ok && reply.error) onFailed(reply.error); });
+    const ids = visibleIds.filter(id => choice[id]!.value);
+    const expectedHashes = Object.fromEntries(visibleIds.map(id => [id, choice[id]!.rowHash]));
+    void knowledge.command({ action: 'assign', kind, name, visibleIds, ids, expectedHashes }).then(reply => { if (!reply.ok && reply.error) onFailed(reply.error); });
   };
-  return { items, checked, toggle: (item: KnowledgeItem, value: boolean) => setChoice(previous => ({ ...previous, [item.id]: value })), assign };
+  return { items, checked, toggle, assign };
 }
 
-/** The knowledge of a role or team editor: every knowledge with its color and name. Nothing is shown when there is none. */
+const KNOWLEDGE_PAGE_SIZE = 10;
+
+/** The knowledge of a role or team editor: fixed-height scrollable list with paging so the dialog never grows with count. */
 function KnowledgeField({ choice, disabled, testId }: { choice: ReturnType<typeof useKnowledgeChoice>; disabled: boolean; testId: string }) {
   const t = useT();
+  const paged = usePaged(choice.items, testId, KNOWLEDGE_PAGE_SIZE);
+  const boxRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (boxRef.current) boxRef.current.scrollTop = 0; }, [paged.page]);
   if (!choice.items.length) return null;
   return (
-    <div className="form-field" role="group" aria-labelledby={`${testId}-label`} data-testid={`${testId}-field`}>
+    <div className="form-field knowledge-checklist-field" role="group" aria-labelledby={`${testId}-label`} data-testid={`${testId}-field`}>
       <label id={`${testId}-label`}>{t('tools.knowledge')}</label>
-      <KnowledgeChecklist items={choice.items} checked={choice.checked} onToggle={choice.toggle} disabled={disabled} testId={testId} />
+      <div ref={boxRef} className="knowledge-checklist-box" data-testid={`${testId}-box`}>
+        <KnowledgeChecklist items={paged.slice} checked={choice.checked} onToggle={choice.toggle} disabled={disabled} testId={testId} />
+      </div>
+      <Pager paged={paged} testId={`${testId}-pager`} wheelPaging={false} />
     </div>
   );
 }

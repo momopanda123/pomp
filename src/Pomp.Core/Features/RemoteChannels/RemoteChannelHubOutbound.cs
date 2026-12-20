@@ -567,7 +567,7 @@ namespace Pomp.Features.RemoteChannels
                     usage.LastAt = now;
                     usage.Save(UsagePath(connectorId));
                 }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
                 {
                     _logger.Debug("Remote channels: usage not saved (" + ex.GetType().Name + ").");
                 }

@@ -126,22 +126,30 @@ namespace Pomp.Features
             if (changed) Changed?.Invoke();
         }
 
+        private static JArray? ReadModels(string file)
+        {
+            var data = StoreJson.Read(file, MaxBytes, 6, FileShare.Read | FileShare.Delete);
+            if (data == null) return null;
+            if (data["models"] is not JArray rows || rows.Count == 0 || rows.Count > MaxModels)
+                throw new InvalidDataException("Invalid ACP catalog.");
+            foreach (var item in rows)
+                if (item is not JObject || item["provider"]?.Type != JTokenType.String || (string?)item["provider"] != Provider
+                    || item["id"]?.Type != JTokenType.String || string.IsNullOrWhiteSpace((string?)item["id"])
+                    || item["name"]?.Type is not (null or JTokenType.String)
+                    || item["thinkingLevels"]?.Type is not (null or JTokenType.Array))
+                    throw new InvalidDataException("Invalid ACP model.");
+            return rows;
+        }
+
         private static JArray? Load(string file, IPompLogger logger)
         {
             try
             {
-                if (!File.Exists(file)) return null;
-                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-                if (stream.Length == 0 || stream.Length > MaxBytes) return null;
-                using var text = new StreamReader(stream, Encoding.UTF8, true);
-                using var reader = new JsonTextReader(text) { MaxDepth = 6, DateParseHandling = DateParseHandling.None };
-                var data = JObject.Load(reader);
-                if (reader.Read() || data["version"]?.Type != JTokenType.Integer || (int)data["version"]! != 1
-                    || data["models"] is not JArray raw || raw.Count == 0 || raw.Count > MaxModels) return null;
+                var raw = ReadModels(file);
+                if (raw == null) return null;
                 var sanitized = new JArray();
                 foreach (var item in raw.Children<JObject>())
                 {
-                    if ((string?)item["provider"] != Provider) continue;
                     var id = SetupSanitize.Line((string?)item["id"], 200);
                     if (id == null || IsOrchestratorPreset(id)) continue;
                     var name = SetupSanitize.Line((string?)item["name"], 200) ?? id;
@@ -175,12 +183,16 @@ namespace Pomp.Features
         {
             try
             {
+                var saved = ReadModels(file);
                 if (models == null || models.Count == 0)
                 {
-                    if (File.Exists(file)) File.Delete(file);
+                    if (saved != null) File.Delete(file);
                     return;
                 }
-                var payload = new JObject { ["version"] = 1, ["models"] = models }.ToString(Formatting.None);
+                if (JToken.DeepEquals(saved, models)) return;
+                var payload = new JObject { ["models"] = models }.ToString(Formatting.None);
+                if (models.Count > MaxModels || Encoding.UTF8.GetByteCount(payload) > MaxBytes)
+                    throw new InvalidDataException("ACP catalog is too large.");
                 AtomicFile.WriteAllText(file, payload);
             }
             catch (Exception ex)

@@ -1,6 +1,5 @@
 import { useId, useState } from 'react';
 import { useT } from '../i18n';
-import { send } from '../protocol';
 import type { RemoteChannels } from '../remoteChannels';
 import type { SetupReply, SetupState } from '../setup';
 import { useRetireSeenOnLeave, type SetupCommands, type Slot } from '../setupCommands';
@@ -11,6 +10,7 @@ import { ModelShareSection } from './ModelShareSection';
 import { revealControls } from './RevealControls';
 import { SharedModelConnectSection } from './SharedModelConnectSection';
 import { ViewChips } from './tools/ViewChips';
+import { useTabBadgeState } from '../tabBadges';
 
 interface RemotePanelProps {
   /** Latest `setup/state` of the host; null until the first one arrives. */
@@ -21,13 +21,14 @@ interface RemotePanelProps {
   cmd: SetupCommands;
   /** omp has no model yet (first run): only connecting to another PC is offered, there is nothing to share. */
   required: boolean;
-  /** omp is running: the restart after a new connection can be asked for. */
-  connected: boolean;
   /** Messenger connections (`remote/state` / `remote/command`), kept by `App` while this page is off screen. */
   remote: RemoteChannels;
+  /** Active sub-view controlled by `App` so tab badges know whether Messenger or Share is visible. */
+  view?: RemoteView;
+  onViewChange?: (view: RemoteView) => void;
 }
 
-type RemoteView = 'messenger' | 'share';
+export type RemoteView = 'messenger' | 'share';
 /** The view last chosen on this page: it stays while the page is unmounted (another tab on screen). */
 let lastView: RemoteView = 'messenger';
 
@@ -43,11 +44,13 @@ const REMOTE_SLOTS: readonly Slot[] = ['refresh', 'shareEnable', 'shareConfigure
  * The typed connection code is a secret: it exists only in the connect form's input state and in the one `connectSharedModels`
  * command, is cleared as soon as that is posted, and is never put into reducer state, storage, a log message or an error text.
  */
-export function RemotePanel({ setup, cmd, required, connected, remote }: RemotePanelProps) {
+export function RemotePanel({ setup, cmd, required, remote, view: controlledView, onViewChange }: RemotePanelProps) {
   const t = useT();
+  const { unseenRemoteMessenger } = useTabBadgeState();
   const id = useId();
-  const [view, setView] = useState<RemoteView>(() => required ? 'share' : lastView);
-  const choose = (next: RemoteView) => { lastView = next; setView(next); };
+  const [localView, setLocalView] = useState<RemoteView>(() => required ? 'share' : lastView);
+  const view = controlledView ?? localView;
+  const choose = (next: RemoteView) => { lastView = next; setLocalView(next); onViewChange?.(next); };
   useRetireSeenOnLeave(cmd, REMOTE_SLOTS);
 
   useRefreshOnShow(true, () => {
@@ -64,21 +67,13 @@ export function RemotePanel({ setup, cmd, required, connected, remote }: RemoteP
 
         {/* The same view chips as the Work, Tools and Agents tabs. */}
         <ViewChips<RemoteView> prefix="remote" label={t('remote.view.label')} active={view} onChange={choose}
-          views={[{ id: 'messenger', label: t('remote.view.messenger') }, { id: 'share', label: t('remote.view.share') }]} />
+          views={[
+            { id: 'messenger', label: t('remote.view.messenger'), ...(view !== 'messenger' && unseenRemoteMessenger > 0 ? { unseen: unseenRemoteMessenger } : {}) },
+            { id: 'share', label: t('remote.view.share') },
+          ]} />
 
         <div className="setup-body" id={`remote-${view}`} role="tabpanel" aria-labelledby={`remote-tab-${view}`}>
           {view === 'messenger' && <MessengerSection remote={remote} inert={false} />}
-
-          {view === 'share' && setup?.restartRecommended && (
-            <div className="setup-notice" role="status" data-testid="remote-restart">
-              <Icon name="info" size={13} />
-              <span className="setup-notice-text">{t('setup.restartNotice')}</span>
-              <button type="button" className="btn primary" disabled={!connected} onClick={() => send('bridge/restart', {})}>
-                <Icon name="restart" size={12} />
-                {t('setup.restart')}
-              </button>
-            </div>
-          )}
 
           {view === 'share' && !setup && (
             <div className="setup-loading" role={refreshAnswer.error ? 'alert' : 'status'}>
