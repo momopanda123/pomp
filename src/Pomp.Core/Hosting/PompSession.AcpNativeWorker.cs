@@ -54,6 +54,7 @@ namespace Pomp.Hosting
             {
                 if (!Current()) throw new OperationCanceledException(stop);
                 RequireAcpWorkspace(root);
+                RefuseInReviewOnlyWorkspace();
             }
             RequireCurrent();
             if (role != null && model != role.Model) throw new InvalidOperationException(RoleChanged);
@@ -81,6 +82,8 @@ namespace Pomp.Hosting
             // Even a task beginning with '/' or '!' must be ordinary input, never a local omp command.
             var message = "POMP delegated task. Do the work yourself. Return your final report as text.\n\n" +
                 (role == null ? body : AcpRolePrompt(role, body));
+            if (AutomationApprovalBlock() != null && !PromptDisplay.IsReadOnlyRequest(message))
+                message = PromptDisplay.ReadOnlyRequest(message);
             var id = Guid.NewGuid().ToString("N");
             var directory = Path.Combine(Path.GetFullPath(_environment.DataDirectory), "omp", "worker-" + id);
             var blocked = _settings.BlockOmpNetworkTools;

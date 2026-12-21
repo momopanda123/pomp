@@ -1,6 +1,9 @@
+import { validRequestPath } from './protocol';
+
 /** An immutable excerpt of the editor buffer, not a path to dereference at send time. */
 export interface CodeReference {
   path: string;
+  projectPath?: string;
   startLine: number;
   endLine: number;
   text: string;
@@ -8,8 +11,9 @@ export interface CodeReference {
 
 export function validCodeReference(value: unknown): value is CodeReference {
   if (!value || typeof value !== 'object') return false;
-  const { path, startLine, endLine, text } = value as Partial<CodeReference>;
+  const { path, projectPath, startLine, endLine, text } = value as Partial<CodeReference>;
   return typeof path === 'string' && path.length <= 4096 && path.trim().length > 0 && !/[\u0000-\u001f\u007f-\u009f]/u.test(path)
+    && (projectPath === undefined || validRequestPath(projectPath))
     && typeof startLine === 'number' && Number.isSafeInteger(startLine) && startLine > 0
     && typeof endLine === 'number' && Number.isSafeInteger(endLine) && endLine >= startLine && endLine <= 2_147_483_647
     && typeof text === 'string' && text.length > 0 && text.length <= 100_000;
@@ -34,8 +38,8 @@ const open = '<pomp_code_reference>';
 const close = '</pomp_code_reference>';
 
 /** Data only: even XML/HTML routing markers from the selected code cannot close its wrapper or impersonate host context. */
-export function encodeCodeReference({ path, startLine, endLine, text }: CodeReference): string {
-  return open + JSON.stringify({ path, startLine, endLine, text }).replaceAll('<', '\\u003c') + close;
+export function encodeCodeReference({ path, projectPath, startLine, endLine, text }: CodeReference): string {
+  return open + JSON.stringify({ path, projectPath, startLine, endLine, text }).replaceAll('<', '\\u003c') + close;
 }
 
 export function splitCodeReferences(text: string): (string | CodeReference)[] {

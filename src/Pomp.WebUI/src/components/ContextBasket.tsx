@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type Dispatch, type DragEvent } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type Dispatch, type DragEvent } from 'react';
+import { requestFileIdentity } from '../composerState';
 import { copyText, newId } from '../format';
-import type { KnowledgeItem, WorkspaceFile, ModelInfo, RequestFile } from '../protocol';
+import type { DraftRequestFile, KnowledgeItem, WorkspaceFile, ModelInfo, RequestFile } from '../protocol';
 import type { Action } from '../state';
+import { describeRequestFiles } from './AttachmentSummary';
 import { DraftTokenCounter } from './DraftTokenCounter';
 import { markMenuHandled, useContextMenu, type ContextMenuItem } from './ContextMenu';
 import { revealControls } from './RevealControls';
@@ -14,12 +16,44 @@ import { useT } from '../i18n';
 import { Actions, DataTable, IconButton, Pager, usePaged } from './ui';
 import { Icon } from './Icon';
 
-/**
- * The context basket: the files attached to the next message (sent once, as a path list) and the knowledge the conversation uses (ticked
- * defaults and picks, kept for every message of the conversation). The header counts the selected context, not the typed message.
- */
-export function ContextBasket({ files, requestFiles, dispatch, locale, workspaceKey, sessionId, model, connected, disabled, visible = false }: {
-  visible?: boolean; files: WorkspaceFile[]; requestFiles?: RequestFile[];
+const RequestScope = memo(function RequestScope({ draftRequestFiles, dispatch, disabled }: {
+  draftRequestFiles: DraftRequestFile[]; dispatch: Dispatch<Action>; disabled: boolean;
+}) {
+  const t = useT();
+  const title = t('composer.requestScope');
+  const { labels } = describeRequestFiles(draftRequestFiles, t);
+  return <ViewSection sectionKey="context-scope" title={title} status={draftRequestFiles.length} bodyClassName="ui-flush" data-testid="request-files"
+    actions={draftRequestFiles.length > 1 ? <IconButton icon="x" label={t('composer.clearFiles')} testId="request-files-clear" disabled={disabled}
+      onClick={() => dispatch({ type: 'requestFilesSet', files: [] })} /> : null}>
+    <DataTable columns="auto minmax(0, 1fr) auto" label={title} empty={!draftRequestFiles.length} emptyRows={1}>
+      {draftRequestFiles.map((file, index) => {
+        const { icon, kindLabel, primary, secondary, detail } = labels[index]!;
+        const modeTip = t(file.strict ? 'basket.scope.strictTip' : 'basket.scope.defaultTip');
+        return <div className="ui-tr" role="row" key={requestFileIdentity(file)} data-testid="request-file" title={detail} aria-description={detail}>
+          <span role="cell" className="ui-cell ui-muted context-scope-kind" title={kindLabel} aria-label={kindLabel}><Icon name={icon} size={13} /></span>
+          <span role="cell" className="ui-cell context-scope-item">
+            <span className="context-scope-primary">{revealControls(primary)}</span>
+            {secondary && <span className="context-scope-secondary ui-muted">{revealControls(secondary)}</span>}
+          </span>
+          <Actions>
+            <button type="button" className={file.strict ? 'scope-mode-toggle strict' : 'scope-mode-toggle'} data-testid="request-file-strict"
+              aria-pressed={!!file.strict} aria-label={modeTip} title={modeTip} disabled={disabled}
+              onClick={() => dispatch({
+                type: 'requestFilesSet',
+                files: draftRequestFiles.map(other => other === file ? { ...other, strict: other.strict ? undefined : true } : other),
+              })}>{t(file.strict ? 'basket.scope.strict' : 'basket.scope.default')}</button>
+            <IconButton icon="x" label={t('composer.removeFile', { name: detail })} testId="request-file-remove" disabled={disabled}
+              onClick={() => dispatch({ type: 'requestFilesSet', files: draftRequestFiles.filter(other => other !== file) })} />
+          </Actions>
+        </div>;
+      })}
+    </DataTable>
+  </ViewSection>;
+});
+
+/** Work targets and attachments go with the next message; selected knowledge stays with the conversation. */
+export function ContextBasket({ files, draftRequestFiles, requestFiles, readOnly, dispatch, locale, workspaceKey, sessionId, model, connected, disabled, visible = false }: {
+  visible?: boolean; files: WorkspaceFile[]; draftRequestFiles?: DraftRequestFile[]; requestFiles?: RequestFile[]; readOnly?: boolean;
   dispatch: Dispatch<Action>; locale: string; workspaceKey?: string; sessionId?: string; model?: ModelInfo; connected: boolean; disabled: boolean;
 }) {
   const t = useT();
@@ -75,8 +109,9 @@ export function ContextBasket({ files, requestFiles, dispatch, locale, workspace
   return <section className="context-basket">
     <header className="context-basket-summary">
       <h3>{ko ? '컨텍스트 바구니' : 'Context basket'}</h3>
-      {visible && <DraftTokenCounter files={files} requestFiles={requestFiles} selectionVersion={selectionVersion} root={workspaceKey} sessionId={sessionId} model={model} connected={connected} locale={locale} />}
+      {visible && <DraftTokenCounter files={files} requestFiles={requestFiles} readOnly={readOnly} selectionVersion={selectionVersion} root={workspaceKey} sessionId={sessionId} model={model} connected={connected} locale={locale} />}
     </header>
+    {visible && <RequestScope draftRequestFiles={draftRequestFiles ?? []} dispatch={dispatch} disabled={disabled} />}
     <ViewSection sectionKey="context-files" title={t('composer.attachments')} status={files.length} bodyClassName="ui-flush">
       <div onDragOver={event => { event.preventDefault(); event.dataTransfer.dropEffect = !disabled && drag.current ? 'move' : 'none'; }} onDrop={event => drop(event)}>
         <DataTable columns="auto auto minmax(0, 1fr) auto" label={t('composer.attachments')} testId="basket-files" empty={!files.length} emptyRows={1}>

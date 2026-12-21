@@ -210,8 +210,10 @@ namespace Pomp.Hosting
                 }
                 if (role == "assistant" || text.Length > 0 || requestFiles?.Count > 0 || PromptDisplay.ReferenceAttachments(ChatMessageBranch.RequestText(message)) != null)
                 {
-                    if (text.Length > RestoredTextLimit)
-                        text = role == "assistant" && turn.Status == "aborted" ? "…" + text.Substring(text.Length - RestoredTextLimit + 1) : text.Substring(0, RestoredTextLimit);
+                    // User prompts already fit the transport budget. Cutting them here can bisect a code
+                    // reference and turn a restored copy into ordinary, incomplete JSON.
+                    if (role == "assistant" && text.Length > RestoredTextLimit)
+                        text = turn.Status == "aborted" ? "…" + text.Substring(text.Length - RestoredTextLimit + 1) : text.Substring(0, RestoredTextLimit);
                     Show(role!, text, editorContext, requestFiles: requestFiles, message: message);
                 }
                 if (role == "assistant" && message["content"] is JArray blocks)
@@ -382,6 +384,7 @@ namespace Pomp.Hosting
 
                 if (role == "user")
                 {
+                    var raw = ChatMessageBranch.RequestText(message);
                     items.Add(new RestoredDisplayItem
                     {
                         Turn = itemTurn,
@@ -390,8 +393,11 @@ namespace Pomp.Hosting
                         Text = text,
                         Timestamp = MessageTimestamp(message),
                         EditorContext = editorContext,
+                        HasEditorContext = PromptDisplay.HasEditorContext(raw),
+                        ReadOnly = PromptDisplay.IsReadOnlyRequest(raw),
                         RequestFiles = requestFiles,
-                        Attachments = PromptDisplay.ReferenceAttachments(ChatMessageBranch.RequestText(message)),
+                        Attachments = PromptDisplay.ReferenceAttachments(raw),
+                        Team = raw == null ? null : PromptDisplay.RequestTeam(raw),
                         EntryId = entry,
                         RetryEntryId = retryEntryId,
                         CanRetry = canRetry,
@@ -513,8 +519,11 @@ namespace Pomp.Hosting
                     emit(UiMessageTypes.ChatTurnStarted, new ChatTurnStartedPayload
                     {
                         PromptId = item.Id,
+                        Team = item.Team, Main = item.Team == null ? true : null,
                         Text = item.Text,
                         EditorContext = item.EditorContext,
+                        HasEditorContext = item.HasEditorContext,
+                        ReadOnly = item.ReadOnly,
                         RequestFiles = item.RequestFiles,
                         Attachments = item.Attachments,
                         Timestamp = item.Timestamp,
@@ -649,6 +658,9 @@ namespace Pomp.Hosting
             public string Text = string.Empty;
             public long? Timestamp;
             public ChatEditorContext? EditorContext;
+            public bool HasEditorContext;
+            public bool ReadOnly;
+            public string? Team;
             public List<ChatAttachment>? RequestFiles;
             public List<ChatAttachment>? Attachments;
             public ChatAssistantEndPayload? AssistantEnd;

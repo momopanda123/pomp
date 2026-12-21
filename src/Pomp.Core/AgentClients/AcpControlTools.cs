@@ -1,4 +1,5 @@
 using Newtonsoft.Json.Linq;
+using Pomp.Hosting;
 using Pomp.Tools;
 
 namespace Pomp.AgentClients
@@ -20,7 +21,7 @@ namespace Pomp.AgentClients
             Tool("sleep", "In Persistent, pause only when necessary for an external change. Wakes on steering, stop or deadline.",
                 "duration_ms", new JObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 43200000 }),
             Tool("delegate_task", "In Ultra, start independent POMP workers in parallel. Give each a self-contained assignment, with disjoint files. The user controls their role and model. Returns task IDs; collect each with task_status.",
-                "tasks", Strings(Parallelism, TaskChars)),
+                "tasks", Strings(PompModePolicy.MaxUltraWorkersLimit, TaskChars)),
             Tool("task_status", "Wait for one of this request's delegated tasks and receive its final report. If still running, call again to wait.", "taskId", Id()),
             Tool("task_cancel", "Cancel one of this request's delegated tasks.", "taskId", Id()),
             Tool("run_team", "Run the user-selected POMP team on the current request and collect its reports. Only in a team conversation."),

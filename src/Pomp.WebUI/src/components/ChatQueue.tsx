@@ -10,7 +10,7 @@ import { engineAbortText } from '../engineAbortText';
 import { promptRejection } from '../limits';
 import { useStatusReport } from '../statusBar';
 import type { UserItem } from '../state';
-import { useRoleTitle, useTeamTitle } from '../teamsCache';
+import { targetPayload, useRoleTitle, useTeamTitle } from '../teamsCache';
 import { AgentDialog } from './AgentDialog';
 import { AttachmentSummary } from './AttachmentSummary';
 import { ConfirmPopover } from './ConfirmPopover';
@@ -21,21 +21,25 @@ import { Badge, Pager, SearchBox, matches, usePaged } from './ui';
 
 const QUEUE_PAGE = 10;
 
-function QueueDestination({ item }: { item: QueueItem }) {
+function QueueDestination({ item }: { item: Pick<QueueItem, 'agent' | 'team' | 'agentInstance'> }) {
   const t = useT(); const role = useRoleTitle(item.agent || ''); const team = useTeamTitle(item.team || '');
   return <small className="hint">{revealControls(item.team ? team : item.agent ? role : item.agentInstance || t('composer.sendTargetThisChat'))}</small>;
 }
 
-export function ChatQueue({ state, replies, sessionId, disabled, pendingSends, onRecover }: {
-  state: QueueState; replies: CommandReply[]; sessionId?: string; disabled: boolean; pendingSends: UserItem[]; onRecover: (item: UserItem) => void;
+export function ChatQueue({ state, replies, sessionId, disabled, pendingSends, recoverDisabled, onRecover }: {
+  state: QueueState; replies: CommandReply[]; sessionId?: string; disabled: boolean; pendingSends: UserItem[]; recoverDisabled: boolean; onRecover: (item: UserItem) => void;
 }) {
-  const t = useT(); const [open, setOpen] = useState(false); const [editing, setEditing] = useState<QueueItem & { rich: boolean }>();
+  const t = useT(); const [open, setOpen] = useState(false); const [editing, setEditing] = useState<QueueItem & { rich: boolean; saving?: boolean }>();
   const [draft, setDraft] = useState<ReferenceDraft>({ text: '' });
   const editor = useRef<ComposerInputElement>(null);
   const previousSelection = useInputSelection(editor, editing?.id, editing?.rich ?? false);
   const text = useMemo(() => expandReferenceDraft(draft), [draft]);
   const [clear, setClear] = useState(false); const opener = useRef<HTMLElement | null>(null); const actions = useRef<HTMLDivElement>(null);
   const { post, pending, error } = useConversationCommands(replies, sessionId);
+  // Do not discard edits on a rejected save (e.g. the range moved or the expanded prompt is too large).
+  useEffect(() => {
+    if (editing?.saving && !pending) setEditing(error ? { ...editing, saving: false } : undefined);
+  }, [editing, pending, error]);
   const other = state.items.length > 0 && state.sessionId !== sessionId;
   useEffect(() => { setEditing(undefined); setClear(false); }, [sessionId]);
   useEffect(() => { if (!open) setClear(false); }, [open]);
@@ -46,10 +50,11 @@ export function ChatQueue({ state, replies, sessionId, disabled, pendingSends, o
   const shown = state.items.map((item, index) => ({ item, index })).filter(({ item }) => matches(query, item.text, item.agent, item.team, item.agentInstance));
   const paged = usePaged(shown, (sessionId ?? '') + ':' + query, QUEUE_PAGE);
   // A failed queue action is reported in the VS status bar, not as a line inside the queue strip.
-  useStatusReport(error ? engineAbortText(error, t) : null);
+  const scopedCommand = !!editing?.requestFiles?.length && text.trimStart().startsWith('/');
+  useStatusReport(scopedCommand ? t('composer.filesCommand') : error ? engineAbortText(error, t) : null);
   if (!state.items.length && !pendingSends.length) return null;
   const blocked = disabled || pending;
-  const editInvalid = !text.trim() || !!promptRejection(text, { type: 'chat/send', payload: { clientMessageId: 'queue-edit', text, includeEditorContext: editing?.includeEditorContext ?? false, attachments: editing?.attachments, requestFiles: editing?.requestFiles } }, editing?.attachments?.map(file => file.path));
+  const editInvalid = scopedCommand || !text.trim() || !!promptRejection(text, { type: 'chat/send', payload: { clientMessageId: 'queue-edit', text, includeEditorContext: editing?.includeEditorContext ?? false, attachments: editing?.attachments, requestFiles: editing?.requestFiles } }, editing?.attachments?.map(file => file.path));
   const capture = () => { opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; };
   return <div className="chat-queue" data-testid="chat-queue">
     <button type="button" className="conversation-strip-toggle" data-testid="queue-toggle" aria-expanded={open} onClick={() => setOpen(!open)}><Icon name={open ? 'chevronDown' : 'chevron'} size={12} /><strong>{t('queue.title', { count: state.items.length + pendingSends.length })}</strong>{state.paused && <Badge tone="warn">{t('queue.pausedBadge')}</Badge>}</button>
@@ -81,19 +86,21 @@ export function ChatQueue({ state, replies, sessionId, disabled, pendingSends, o
       </li>)}</ol>
       <Pager paged={paged} testId="queue-pager" />
       {pendingSends.map(item => <div className="queue-awaiting" key={item.clientMessageId} data-testid="queue-awaiting"><p><UserTextPreview text={item.text} /></p>
+        {item.failed && <QueueDestination item={targetPayload(item.target)} />}
+        {!!item.attachments?.length && <AttachmentSummary files={item.attachments} testId="queue-awaiting-attachments" />}
         {!!item.requestFiles?.length && <AttachmentSummary files={item.requestFiles} requestScope testId="queue-awaiting-request-files" />}
         {item.failed ? <div className="composer-error" role="alert"><Icon name="error" size={12} /><span>{revealControls(engineAbortText(item.failed.message || t('queue.unconfirmed'), t))}</span></div>
           : <small className="hint" role="status">{t('queue.awaiting')}</small>}
-        {item.failed && <button className="btn subtle small" type="button" onClick={() => onRecover(item)}>{t('queue.edit')}</button>}</div>)}
+        {item.failed && <button className="btn subtle small" type="button" data-testid="queue-recover" disabled={blocked || recoverDisabled} onClick={() => onRecover(item)}>{t('queue.edit')}</button>}</div>)}
     </div>}
     {editing && <AgentDialog testId="queue-editor" labelledBy="queue-editor-title" returnFocus={opener.current} onClose={() => setEditing(undefined)}>
-      <div className="dialog-head"><h4 id="queue-editor-title">{t('queue.edit')}</h4></div><div className="dialog-form"><div className="form-field composer-input-shell"><ComposerField inputRef={editor} data-testid="queue-edit-input" aria-label={t('queue.edit')} rows={5} draft={draft} rich={editing.rich}
+      <div className="dialog-head"><h4 id="queue-editor-title">{t('queue.edit')}</h4></div><div className="dialog-form"><div className="form-field composer-input-shell"><ComposerField inputRef={editor} data-testid="queue-edit-input" aria-label={t('queue.edit')} rows={5} draft={draft} rich={editing.rich} readOnly={editing.saving}
         onInput={event => {
           const edit = fieldInput(event.currentTarget, draft, previousSelection());
           setDraft(edit.richDraft ?? editTextareaDraft(draft, edit.text, edit.caret, edit.previous));
         }} /></div></div>
       {!!editing.requestFiles?.length && <AttachmentSummary files={editing.requestFiles} requestScope testId="queue-editor-request-files" />}
-      <div className="dialog-foot"><button className="btn subtle" type="button" onClick={() => setEditing(undefined)}>{t('dialog.cancel')}</button><button className="btn primary" type="button" data-testid="queue-edit-save" disabled={blocked || editInvalid} onClick={() => { if (post('chat/queue', { action: 'edit', id: editing.id, text })) setEditing(undefined); }}>{t('session.save')}</button></div>
+      <div className="dialog-foot"><button className="btn subtle" type="button" onClick={() => setEditing(undefined)}>{t('dialog.cancel')}</button><button className="btn primary" type="button" data-testid="queue-edit-save" disabled={blocked || editInvalid} onClick={() => { if (post('chat/queue', { action: 'edit', id: editing.id, text })) setEditing({ ...editing, saving: true }); }}>{t('session.save')}</button></div>
     </AgentDialog>}
   </div>;
 }

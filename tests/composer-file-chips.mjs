@@ -12,6 +12,7 @@ const webui = path.join(root, 'src/Pomp.WebUI');
 const require = createRequire(path.join(root, '.agents/webui/tools/package.json'));
 const puppeteer = require('puppeteer-core');
 const { createServer } = await import(pathToFileURL(path.join(webui, 'node_modules/vite/dist/node/index.js')));
+const shots = path.join(root, 'artifacts/screenshots');
 const temp = await mkdtemp(path.join(tmpdir(), 'pomp-file-chips-'));
 const server = await createServer({ root: webui, cacheDir: path.join(temp, 'vite'), logLevel: 'error', server: { host: '127.0.0.1', port: 0 } });
 let browser;
@@ -22,7 +23,7 @@ try {
   const input = '[data-testid="composer-input"]', chip = `${input} [data-testid="draft-file-chip"]`, errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.setViewport({ width: 505, height: 710 });
-  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/?scenario=idle&autosend=0&wordCompletion=0`);
+  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/?scenario=idle&autosend=0&wordCompletion=0&knowledge=empty`);
   await page.waitForSelector(`textarea${input}:enabled`);
   const cdp = await page.createCDPSession();
   await cdp.send('Browser.grantPermissions', { origin: new URL(page.url()).origin, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
@@ -56,7 +57,7 @@ try {
   };
   const positions = () => page.$eval(input, el => [el.value, el.selectionStart, el.selectionEnd, el === document.activeElement]);
 
-  // 1. A file chosen from the @ list is a chip, not "@path" text; the engine still gets the @ token.
+  // 1. A chosen file or symbol and a literal @path can have exactly the same readable spelling.
   const program = file('src/Pomp.Sample/Program.cs');
   await page.type(input, 'look @Prog');
   await page.waitForSelector('.mention-option');
@@ -78,6 +79,7 @@ try {
   await page.keyboard.type('and');
   // A symbol names its line: the chip shows it and the token carries it.
   const worker = { ...file('src/Pomp.Sample/Worker.cs'), kind: 'symbol', symbol: 'Run', line: 12 };
+  const workerChip = [`${worker.fullPath}:12 · Run`, 'Worker.cs:12'];
   await page.keyboard.type(' @Run');
   const lookup = await (await page.waitForFunction(() => window.pompMockHost.sent.filter(m => m.type === 'workspace/findFiles').map(m => m.payload).find(p => p.query === 'Run'))).jsonValue();
   await new Promise(done => setTimeout(done, 200)); // the mock's own answer for "Run" came first
@@ -85,18 +87,155 @@ try {
   await page.waitForFunction(() => document.querySelector('.mention-option .mention-symbol')?.textContent === 'Run:12');
   await page.keyboard.press('Enter');
   await chipCount(2); await frames();
-  assert.deepEqual(await chips(), [[program.fullPath, 'Program.cs'], [worker.fullPath, 'Worker.cs:12']]);
+  assert.deepEqual(await chips(), [[program.fullPath, 'Program.cs'], workerChip]);
   assert.equal(await value(), 'look \uFFFC and \uFFFC ');
   await dragFile(1, await face(0, 0.1));
   assert.deepEqual(await positions(), ['look \uFFFC\uFFFC and  ', 6, 6, true], 'dragging a symbol to the left of a file moves just the symbol');
-  assert.deepEqual(await chips(), [[worker.fullPath, 'Worker.cs:12'], [program.fullPath, 'Program.cs']]);
+  assert.deepEqual(await chips(), [workerChip, [program.fullPath, 'Program.cs']]);
   await chord('Control', 'z'); await frames();
   assert.equal(await value(), 'look \uFFFC and \uFFFC ', 'one undo restores both chips and all spaces');
-  await page.keyboard.press('ArrowRight');
+  await chord('Control', 'End');
+  const token = `@${worker.path}#L12`;
+  const literal = `literal ${token} and name@example.org`;
+  await cdp.send('Input.insertText', { text: literal });
   await page.keyboard.press('Enter');
   const [mentioned] = await (await page.waitForFunction(() => { const all = window.pompMockHost.sent.filter(m => m.type === 'chat/send'); return all.length ? all.map(m => m.payload) : null; })).jsonValue();
-  assert.equal(mentioned.text.trimEnd(), 'look @src/Pomp.Sample/Program.cs and @src/Pomp.Sample/Worker.cs#L12', 'the message is sent with the @ tokens the engine reads');
+  const record = /<pomp_file_reference>([^<]*)<\/pomp_file_reference>/gu;
+  assert.deepEqual([...mentioned.text.matchAll(record)].map(m => JSON.parse(m[1])), [
+    { ...program, mention: `@${program.path}` }, { ...file(worker.path), mention: token, line: 12, symbol: worker.symbol },
+  ], 'only the selected @ references carry identity on the wire');
+  const readable = `look @${program.path} and ${token} ${literal}`;
+  assert.equal(mentioned.text.replace(record, (_, json) => JSON.parse(json).mention), readable);
   assert.equal(mentioned.attachments, undefined, 'a file that is only a chip is not listed as an attachment as well');
+  const sentChip = '.msg.user [data-testid="inline-file-chip"] .editor-context-name';
+  await page.waitForSelector(sentChip);
+  assert.deepEqual(await page.$$eval(sentChip, els => els.map(el => el.textContent)), ['Program.cs', 'Worker.cs:12']);
+  await page.focus(input); await page.keyboard.press('ArrowUp'); await chipCount(2);
+  assert.equal(await value(), `look \uFFFC and \uFFFC ${literal}`);
+  assert.deepEqual(await chips(), [[program.fullPath, 'Program.cs'], workerChip]);
+  assert.equal(await basket(), 2);
+  await page.keyboard.press('ArrowDown'); await chipCount(0);
+  assert.equal(await basket(), 0, 'leaving prompt history releases the mirrored files');
+  await page.click('.msg.user [data-testid="bubble-copy"]');
+  await page.waitForFunction(text => navigator.clipboard.readText().then(value => value === text), {}, readable);
+  await page.focus(input); await chord('Control', 'v'); await chipCount(2);
+  assert.deepEqual(await chips(), [[program.fullPath, 'Program.cs'], workerChip]);
+  assert.equal(await value(), `look \uFFFC and \uFFFC ${literal}`);
+  await page.click('[data-testid="context-chip"]');
+  await page.waitForSelector('[data-testid="basket-file-remove"]');
+  await (await page.$$('[data-testid="basket-file-remove"]'))[1].click(); await chipCount(1);
+  assert.equal(await value(), `look \uFFFC and  ${literal}`, 'removing a symbol does not edit an identical literal token');
+  await page.keyboard.press('Escape');
+  await page.click('[data-testid="send"]');
+  await page.waitForFunction(() => window.pompMockHost.sent.filter(m => m.type === 'chat/send').length === 2);
+  const [, edited] = await sent('chat/send');
+  assert.equal(edited.attachments, undefined, 'restoring and editing a mirrored file never promotes it to an explicit attachment');
+  assert.deepEqual([...edited.text.matchAll(record)].map(m => JSON.parse(m[1])), [{ ...program, mention: `@${program.path}` }]);
+
+  // A linked declaration and another overload can have the same token, even the same project basename.
+  await page.reload(); await page.waitForSelector(`textarea${input}:enabled`);
+  const north = { ...worker, symbol: 'Run<T>(T value)', column: 8, projectPath: file('North/App.csproj').fullPath };
+  const south = { ...north, projectPath: file('South/App.csproj').fullPath };
+  const overload = { ...north, symbol: 'Run(int value)', column: 37 };
+  const matches = [north, south, overload];
+  const chosen = [south, north, overload];
+  await page.type(input, 'Compare ');
+  for (const [i, entry] of chosen.entries()) {
+    await page.keyboard.type('@#Run');
+    // Let the fixture host finish its own empty search before providing the IDE declarations.
+    await page.waitForFunction(() => document.querySelector('.mention-popup .mention-status')?.textContent === '');
+    const request = (await sent('workspace/findFiles')).at(-1);
+    assert.equal(request.query, '#Run');
+    await emit('workspace/files', { requestId: request.requestId, files: matches, truncated: false });
+    await page.waitForFunction(() => document.querySelectorAll('.mention-popup .mention-option').length === 3);
+    if (!i) {
+      const options = await page.$$eval('.mention-popup .mention-option', els => els.map(el => [el.textContent, el.title || el.getAttribute('aria-description')]));
+      await mkdir(shots, { recursive: true });
+      await page.screenshot({ path: path.join(shots, 'composer-linked-mentions.png') });
+      assert.match(options[0][0], /North/u); assert.match(options[1][0], /South/u);
+      assert.notEqual(options[0][0], options[2][0], 'same-line overloads are distinct before selection');
+      matches.forEach(({ symbol, projectPath }, j) => assert.ok(options[j][1].includes(symbol) && options[j][1].includes(projectPath)));
+    }
+    for (let j = 0; j < matches.indexOf(entry); j++) await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter'); await chipCount(i + 1); await frames();
+  }
+  const labelsBeforeSend = await chips();
+  assert.equal(new Set(labelsBeforeSend.map(([, name]) => name)).size, 3);
+  chosen.forEach(({ projectPath, symbol }, i) => assert.ok(labelsBeforeSend[i][0].includes(projectPath) && labelsBeforeSend[i][0].includes(symbol)));
+  assert.equal(await basket(), 1, 'three mentions mirror just one physical file');
+  await page.keyboard.type('please'); await page.click('[data-testid="send"]');
+  await page.waitForSelector(sentChip);
+  const [compared] = await sent('chat/send');
+  assert.deepEqual([...compared.text.matchAll(record)].map(m => JSON.parse(m[1])),
+    chosen.map(({ path, fullPath, line, column, symbol, projectPath }) => ({ path, fullPath, mention: token, line, column, symbol, projectPath })));
+  assert.deepEqual([compared.requestFiles, compared.attachments], [undefined, undefined], 'neither the projects nor the file were attached or targeted');
+  await page.reload(); await page.waitForSelector(`textarea${input}:enabled`);
+  await emit('chat/replayBegin', { truncated: false });
+  await emit('chat/turnStarted', { promptId: 'links', text: compared.text });
+  await emit('chat/turnEnd', { promptId: 'links', status: 'completed' });
+  await emit('chat/replayEnd', {});
+  await page.waitForSelector(sentChip);
+  assert.deepEqual(await page.$$eval(sentChip, els => els.map(el => el.textContent)), labelsBeforeSend.map(([, name]) => name));
+  await page.click('.msg.user [data-testid="bubble-copy"]');
+  await page.waitForFunction(text => navigator.clipboard.readText().then(value => value === text), {}, `Compare ${token} ${token} ${token} please`);
+  await page.focus(input); await chord('Control', 'v'); await chipCount(3);
+  assert.deepEqual(await chips(), labelsBeforeSend);
+  assert.equal(await basket(), 1);
+  await page.click('[data-testid="send"]');
+  await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
+  const [resent] = await sent('chat/send');
+  assert.deepEqual([resent.text, resent.attachments, resent.requestFiles], [compared.text, undefined, undefined]);
+  await page.reload(); await page.waitForSelector(`textarea${input}:enabled`);
+  await page.focus(input); await page.keyboard.press('ArrowUp'); await chipCount(3);
+  assert.deepEqual(await chips(), labelsBeforeSend, 'persisted recall preserves the project and signature behind every identical token');
+  await page.click(`${chip} button`); await chipCount(2);
+  assert.equal(await basket(), 1, 'removing one link keeps the other references');
+  await page.click('[data-testid="send"]');
+  await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
+  const [remaining] = await sent('chat/send');
+  assert.deepEqual([...remaining.text.matchAll(record)].map(m => JSON.parse(m[1]).projectPath), [north.projectPath, north.projectPath]);
+
+  // Use the shortest distinguishing suffix independently for each file and each nonempty owner.
+  await page.reload(); await page.waitForSelector(`textarea${input}:enabled`);
+  const sameName = [
+    file('lib/DirA/Foo.cs'), file('src/DirB/Foo.cs'),
+    ...['One/common/Bar.cs', 'Two/common/Bar.cs', 'Three/Bar.cs'].map(path => ({ ...file(path), projectPath: north.projectPath })),
+    program, { ...program, projectPath: north.projectPath }, { ...program, projectPath: south.projectPath },
+  ];
+  const suffixes = ['DirA/Foo.cs', 'DirB/Foo.cs', 'One/common/Bar.cs', 'Two/common/Bar.cs', 'Three/Bar.cs',
+    'Program.cs', 'North/App.csproj · Program.cs', 'South/App.csproj · Program.cs'];
+  const sameNameWire = sameName.map(part => `<pomp_file_reference>${JSON.stringify({ ...part, mention: `@${part.path}` })}</pomp_file_reference>`).join(' ');
+  await emit('chat/turnStarted', { promptId: 'suffixes', text: sameNameWire });
+  await emit('chat/turnEnd', { promptId: 'suffixes', status: 'completed' });
+  await page.waitForSelector(sentChip);
+  assert.deepEqual(await page.$$eval(sentChip, els => els.map(el => el.textContent)), suffixes);
+  await page.click('.msg.user [data-testid="bubble-copy"]');
+  await page.waitForFunction(() => navigator.clipboard.readText().then(value => value.includes('DirA/Foo.cs')));
+  await page.focus(input); await chord('Control', 'v'); await chipCount(sameName.length);
+  assert.deepEqual((await chips()).map(([, name]) => name), suffixes);
+
+  // Older records have no symbol label. A project-qualified plain file still has no line;
+  // a malformed owner must not be reinterpreted as a different, unqualified attachment.
+  await page.reload(); await page.waitForSelector(`textarea${input}:enabled`);
+  const legacy = { ...file(worker.path), mention: token, line: 12 };
+  const owned = { ...program, mention: `@${program.path}`, projectPath: south.projectPath };
+  const tagged = [legacy, owned, { ...owned, projectPath: ['not a path'] }]
+    .map(part => `<pomp_file_reference>${JSON.stringify(part)}</pomp_file_reference>`).join(' ');
+  await emit('chat/turnStarted', { promptId: 'old-mention', text: tagged });
+  await emit('chat/turnEnd', { promptId: 'old-mention', status: 'completed' });
+  await page.waitForSelector(sentChip);
+  assert.deepEqual(await page.$$eval(sentChip, els => els.map(el => el.textContent)), ['Worker.cs:12', 'Program.cs']);
+  await page.click('.msg.user [data-testid="bubble-copy"]');
+  await page.waitForFunction(() => navigator.clipboard.readText().then(value => value.includes('not a path')));
+  await page.focus(input); await chord('Control', 'v'); await chipCount(2);
+  const restoredTags = await chips();
+  assert.ok(restoredTags[1][0].includes(south.projectPath));
+  assert.ok((await value()).includes('not a path'));
+  await page.click('[data-testid="send"]');
+  await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
+  const [restoredTagsSend] = await sent('chat/send');
+  assert.equal(restoredTagsSend.text, tagged);
+  assert.equal(restoredTagsSend.attachments, undefined);
 
   // 2. Files dropped on the input become chips where they were dropped; the host is asked for them like for a paste.
   await page.reload();
@@ -128,7 +267,7 @@ try {
     return (el?.title || el?.getAttribute('aria-description')) === title;
   }, {}, chip, a.fullPath);
   assert.equal(await value(), 'one\uFFFC two', 'the chip is where the file was dropped');
-  assert.equal(await basket(), 1);
+  assert.equal(await basket(), 0, 'a path in the sentence is not an attachment');
   // Now the input is the rich editor: a second drop at its end, two files at once.
   const end = await page.$eval(input, el => { const box = el.getBoundingClientRect(); return { x: box.right - 6, y: box.bottom - 6 }; });
   assert.equal(await drop(end, [uri(b), uri(c)]), 'composer-input');
@@ -144,7 +283,7 @@ try {
   assert.deepEqual((await chips()).map(([title]) => title), [a.fullPath, b.fullPath, c.fullPath]);
   await dragFile(1, await face(2, 0.9));
   assert.deepEqual((await chips()).map(([title]) => title), [a.fullPath, c.fullPath, b.fullPath], 'adjacent chips from the same host result swap without a text change');
-  assert.equal(await basket(), 3);
+  assert.equal(await basket(), 0);
   assert.equal((await sent('ui/dropFiles')).length, 2, 'internal moves never request another attachment');
   await chord('Control', 'z'); await frames();
   assert.deepEqual((await chips()).map(([title]) => title), [a.fullPath, b.fullPath, c.fullPath]);
@@ -164,34 +303,69 @@ try {
   await chipCount(3);
 
   // 3. A message copied from the chat and pasted into the input comes back with its chips and its attached files.
-  const attached = file('자료/따로.txt');
-  await emit('composer/prefill', { sessionId: first.sessionId, files: [attached] });
-  await page.waitForFunction(() => Number(document.querySelector('[data-testid="context-chip"] .context-count-value')?.textContent ?? 0) === 4);
+  const attached = a; // The same file can have both roles.
+  const declaration = { ...file('src/Order.cs'), kind: 'symbol', projectPath: 'C:\\repo\\App.csproj',
+    range: { label: 'Order(string name)', startLine: 4, startColumn: 0, endLine: 7, endColumn: 0, fingerprint: 'b'.repeat(64),
+      symbolId: 'd'.repeat(64), symbolKind: 'roslyn.Constructor', nameLine: 4, nameColumn: 7, nameLength: 5 } };
+  const linked = { ...declaration, projectPath: 'C:\\repo\\Linked.csproj' };
+  await emit('composer/prefill', { sessionId: first.sessionId, files: [b, attached], requestFiles: [linked, declaration], readOnly: true, text: 'Review' });
+  await page.waitForFunction(() => Number(document.querySelector('[data-testid="context-chip"] .context-count-value')?.textContent) === 4);
+  assert.equal(await page.$('[data-testid="request-files"]'), null);
   await page.click('[data-testid="send"]');
   await page.waitForSelector('.user-text-content [data-testid="inline-file-chip"]');
   const [original] = await sent('chat/send');
-  assert.deepEqual(original.attachments, [{ path: attached.fullPath }]);
+  assert.deepEqual(original.attachments, [{ path: b.fullPath }, { path: attached.fullPath }]);
+  assert.equal(original.readOnly, true);
   await page.waitForFunction(css => document.querySelector(css)?.value === '', {}, `textarea${input}`);
   await page.click('.msg.user [data-testid="bubble-copy"]');
   await page.waitForFunction(() => navigator.clipboard.readText().then(text => text.startsWith('one')));
-  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), `one${a.fullPath} two${b.fullPath}${c.fullPath}`, 'the clipboard itself holds readable text');
+  const plainCopy = `one${a.fullPath} two${b.fullPath}${c.fullPath}\n\nReview`;
+  assert.equal((await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n?/gu, '\n'), plainCopy, 'the clipboard itself holds readable text');
+  const changed = { ...declaration, range: { ...declaration.range, fingerprint: 'c'.repeat(64) } };
+  await emit('composer/prefill', { requestFiles: [changed] });
+  await page.waitForFunction(() => document.querySelector('[data-testid="context-chip"] .context-count-value').textContent === '1');
+  await page.focus(input); await chord('Control', 'v'); await frames();
+  assert.equal(await value(), '', 'a different fingerprint on the same declaration rejects the entire paste');
+  assert.equal(await basket(), 1);
+  await page.click('[data-testid="context-chip"]');
+  assert.equal((await page.$$('[data-testid="request-file"]')).length, 1);
+  await page.click('[data-testid="request-file-remove"]');
+  await page.waitForSelector('[data-testid="request-file"]', { hidden: true });
+  await page.click('[data-testid="context-chip"]');
   await page.focus(input);
   await chord('Control', 'v');
   await chipCount(3);
-  assert.equal(await value(), 'one\uFFFC two\uFFFC\uFFFC', 'the pasted message has its chips, not their paths as text');
+  assert.equal(await value(), 'one\uFFFC two\uFFFC\uFFFC\n\nReview', 'the pasted message has its chips, not their paths as text');
   assert.deepEqual((await chips()).map(([title]) => title), [a.fullPath, b.fullPath, c.fullPath]);
-  await page.waitForFunction(() => Number(document.querySelector('[data-testid="context-chip"] .context-count-value')?.textContent ?? 0) === 4);
+  assert.equal(await basket(), 4);
   await page.click('[data-testid="send"]');
   const again = await (await page.waitForFunction(() => { const all = window.pompMockHost.sent.filter(m => m.type === 'chat/send'); return all.length > 1 ? all[1].payload : null; })).jsonValue();
   assert.equal(again.text, original.text, 'the pasted copy is sent as the same message');
   assert.deepEqual(again.attachments, original.attachments, 'with the same attached files');
-  // Other text on the clipboard is pasted as text, also when an older message was copied before.
+  assert.equal(await basket(), 0);
+  assert.deepEqual(again.requestFiles, [linked, declaration].map(({ fullPath: path, projectPath, kind, range }) => ({ path, projectPath, kind, range })));
+  assert.equal(again.includeEditorContext, false);
+  assert.equal(again.readOnly, true);
+  // The same visible text copied externally has no message identity and must not revive the old scope.
   await page.waitForFunction(css => document.querySelector(css)?.value === '', {}, `textarea${input}`);
-  await page.evaluate(() => navigator.clipboard.writeText('just text'));
+  await page.evaluate(text => navigator.clipboard.writeText(text), plainCopy);
   await page.focus(input);
   await chord('Control', 'v');
-  await page.waitForFunction(css => document.querySelector(css)?.value === 'just text', {}, input);
+  await page.waitForFunction((css, expected) => document.querySelector(css)?.value === expected, {}, input, plainCopy);
   assert.equal(await basket(), 0);
+  await page.click('[data-testid="context-chip"]');
+  assert.equal(await page.$('[data-testid="request-file"]'), null);
+  await page.click('[data-testid="context-chip"]');
+  assert.equal((await chips()).length, 0);
+  // Recall from persisted history, not from the live clipboard or the previous transcript.
+  await page.reload(); await page.waitForSelector(`textarea${input}:enabled`);
+  await page.focus(input); await page.keyboard.press('ArrowUp'); await chipCount(3);
+  assert.deepEqual((await chips()).map(([title]) => title), [a.fullPath, b.fullPath, c.fullPath]);
+  await page.click('[data-testid="send"]');
+  await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
+  const [recalled] = await sent('chat/send');
+  assert.deepEqual([recalled.text, recalled.attachments, recalled.requestFiles, recalled.readOnly],
+    [original.text, original.attachments, original.requestFiles, true]);
   // 4. Mentioning a different role in a message addressed to a team must not redirect delivery.
   await page.reload();
   await page.waitForSelector(`textarea${input}:enabled`);
@@ -241,6 +415,7 @@ try {
   assert.equal(prefix, `${korean}⟦주문.cs:L5-L7⟧`);
   const paths = ['C:\\repo\\첫째\\파일.cpp', 'C:\\repo\\둘째\\파일.cpp'];
   await emit('composer/prefill', { inlinePaths: paths }); await chipCount(2); await frames();
+  assert.equal(await basket(), 0);
   const middle = await page.$eval(input, el => {
     const range = document.createRange();
     range.setStart(el.firstChild, 2); range.collapse(true);
@@ -251,8 +426,6 @@ try {
   await dragFile(1, middle, () => page.keyboard.press('Escape'));
   assert.equal(await value(), `${prefix}\uFFFC\uFFFC`, 'dropping outside or pressing Escape leaves the draft intact');
   await dragFile(1, middle, async () => {
-    const shots = path.join(root, 'artifacts/screenshots');
-    await mkdir(shots, { recursive: true });
     await page.screenshot({ path: path.join(shots, 'composer-file-drag.png') });
   });
   const moved = `시작\uFFFC${prefix.slice(2)}\uFFFC`;
@@ -265,6 +438,19 @@ try {
   assert.equal(await value(), moved);
   await dragFile(0, await face(1, 0.9));
   assert.deepEqual(await positions(), [`${prefix}\uFFFC\uFFFC`, prefix.length + 2, prefix.length + 2, true], 'moving right accounts for the removed atom');
+  // Cut and paste the last path back beside an explicit attachment to the same file.
+  await emit('composer/prefill', { files: [{ path: '파일.cpp', fullPath: paths[1] }] }); await frames();
+  await chord('Shift', 'ArrowLeft');
+  await chord('Control', 'x'); await chipCount(1);
+  assert.equal(await basket(), 1, 'cutting an inline path keeps a same-path attachment');
+  await chord('Control', 'v'); await chipCount(2);
+  assert.deepEqual((await chips()).map(([title]) => title), paths);
+  assert.equal(await basket(), 1);
+  await page.click('[data-testid="context-chip"]');
+  await page.click('[data-testid="basket-file-remove"]');
+  await page.keyboard.press('Escape'); await frames();
+  assert.equal(await basket(), 0);
+  await page.focus(input); await chord('Control', 'End');
   await cdp.send('Input.insertText', { text: '확인' });
   await page.click('[data-testid="send"]');
   await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));

@@ -363,11 +363,9 @@ namespace Pomp.Hosting
             {
                 if (isCurrent != null && !isCurrent()) return;
                 if (delivery == UiDelivery.State) _statePostedDuringResume?.Add(message.Type);
-                if (delivery == UiDelivery.Transcript)
-                {
-                    // Logged whether or not a page is attached and ready: the next ui/ready replays it.
-                    LogTranscriptLocked(message);
-                }
+                // A send can finish validation while its tab has no page. Keep its receipt in this
+                // session's bounded replay log; only a page still tracking the id can act on it.
+                if (delivery == UiDelivery.Transcript || IsSendRejection(message)) LogTranscriptLocked(message);
 
                 startDrain = EnqueueLocked(message, delivery);
             }
@@ -480,19 +478,23 @@ namespace Pomp.Hosting
             return null;
         }
 
-        private static bool IsTranscriptType(string type) => type.StartsWith("chat/", StringComparison.Ordinal);
+        private static bool IsSendRejection(UiMessage message) => message.Type == UiMessageTypes.Error &&
+            message.Payload.GetString("code") == "queue_rejected" && !string.IsNullOrEmpty(message.Payload.GetString("clientMessageId"));
+
+        private static bool IsTranscriptMessage(UiMessage message) =>
+            message.Type.StartsWith("chat/", StringComparison.Ordinal) || IsSendRejection(message);
 
         private static UiMessage Clone(UiMessage message) => new UiMessage(message.Type, message.Payload?.DeepClone(), message.Id);
 
-        /// <summary>Appends a copy of a chat/* message to the replay log (lock held); consecutive deltas/updates fold like in the outbox.</summary>
+        /// <summary>Appends a copy to the replay log (lock held); consecutive deltas/updates fold like in the outbox.</summary>
         private void LogTranscriptLocked(UiMessage message)
         {
-            if (!IsTranscriptType(message.Type))
+            if (!IsTranscriptMessage(message))
             {
                 return;
             }
 
-            if (_transcriptResyncing)
+            if (_transcriptResyncing && !IsSendRejection(message) && message.Type != UiMessageTypes.ChatQueued)
             {
                 if (message.Type != UiMessageTypes.ChatTurnStarted)
                 {
@@ -1141,7 +1143,7 @@ namespace Pomp.Hosting
             if (!_ready)
             {
                 // chat/* messages are replayed from the transcript log on ui/ready, so only the other transcript messages wait here.
-                if (delivery == UiDelivery.Transcript && !IsTranscriptType(message.Type))
+                if (delivery == UiDelivery.Transcript && !IsTranscriptMessage(message))
                 {
                     if (bytes > MaxMessageBytes || _preReadyBytes + bytes > MaxQueueBytes || _preReady.Count >= MaxPreReadyMessages)
                     {

@@ -6,8 +6,8 @@ import type { ComposerState } from '../composerState';
 import { plainControls } from './RevealControls';
 
 /** Mounted only while the basket is open. The host renders the session's actual selected knowledge and file references together. */
-export function DraftTokenCounter({ files, requestFiles, selectionVersion, root, sessionId, model, connected, locale }: {
-  files: ComposerState['attachments']; requestFiles?: RequestFile[]; selectionVersion: string; root?: string; sessionId?: string; model?: ModelInfo; connected: boolean; locale: string;
+export function DraftTokenCounter({ files, requestFiles, readOnly, selectionVersion, root, sessionId, model, connected, locale }: {
+  files: ComposerState['attachments']; requestFiles?: RequestFile[]; readOnly?: boolean; selectionVersion: string; root?: string; sessionId?: string; model?: ModelInfo; connected: boolean; locale: string;
 }) {
   const [result, setResult] = useState<HostToUi['workspace/tokenCount']>();
   const t = useT();
@@ -33,12 +33,12 @@ export function DraftTokenCounter({ files, requestFiles, selectionVersion, root,
     const debounce = window.setTimeout(() => {
       timeout = window.setTimeout(() => setResult({ requestId, error: t('setup.noReply') }), 12000);
       if (!send('workspace/countDraftTokens', { requestId, root, sessionId, modelId, provider, text: '', attachments: files.filter(file => !file.inlineOnly).map(file => ({ path: file.fullPath })),
-        ...(requestFiles?.length ? { requestFiles } : {}) })) {
+        ...(requestFiles?.length ? { requestFiles } : {}), ...(readOnly ? { readOnly: true } : {}) })) {
         window.clearTimeout(timeout); setResult({ requestId, error: t('error.hostUnavailable') });
       }
     }, 180);
     return () => { unsubscribe(); window.clearTimeout(debounce); window.clearTimeout(timeout); };
-  }, [available, root, sessionId, modelId, provider, files, requestFiles, selectionVersion, t]);
+  }, [available, root, sessionId, modelId, provider, files, requestFiles, readOnly, selectionVersion, t]);
 
   const estimated = result?.estimated || result?.method === 'byte-estimate' || result?.method === 'byte-upperbound';
   return <span role="status" className="draft-token-result" data-testid="basket-token-result"

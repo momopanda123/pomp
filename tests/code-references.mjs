@@ -19,10 +19,17 @@ try {
   browser = await puppeteer.launch({ executablePath: process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', headless: true, userDataDir: path.join(temp, 'edge'), args: ['--no-first-run'] });
   const page = await browser.newPage();
   const input = '[data-testid="composer-input"]', errors = [];
+  const chord = async (...keys) => {
+    for (const modifier of keys.slice(0, -1)) await page.keyboard.down(modifier);
+    try { await page.keyboard.press(keys.at(-1)); }
+    finally { for (const modifier of keys.slice(0, -1).reverse()) await page.keyboard.up(modifier); }
+  };
   page.on('pageerror', error => errors.push(error.message));
   await page.setViewport({ width: 505, height: 710 });
-  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/?scenario=idle&autosend=0&wordCompletion=0`);
+  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/?scenario=idle&autosend=0&wordCompletion=0&knowledge=empty`);
   await page.waitForSelector(`${input}:enabled`);
+  const cdp = await page.createCDPSession();
+  await cdp.send('Browser.grantPermissions', { origin: new URL(page.url()).origin, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
   const first = { path: 'src/주문.cs', startLine: 17, endLine: 18, text: 'if (x < 7)\r\n    First("</pomp_code_reference>");' };
   const second = { ...first, text: '// unsaved edit\r\nSecond();' };
   const removed = { ...first, text: 'MustNotReachTheModel();' };
@@ -33,6 +40,12 @@ try {
   }, { text, encoded: Buffer.from(JSON.stringify(ref)).toString('base64'), html });
   const refsInDraft = n => page.waitForFunction(n => document.querySelectorAll('.composer-reference-highlight').length === n, {}, n);
   const sendFrames = () => page.evaluate(() => window.pompMockHost.sent.filter(m => m.type === 'chat/send'));
+  const checkScope = async () => {
+    await page.click('[data-testid="context-chip"]');
+    await page.waitForSelector('[data-testid="context-popover"] [data-testid="request-file"]', { visible: true });
+    assert.equal((await page.$$('[data-testid="request-file"]')).length, 1);
+    await page.click('[data-testid="context-chip"]');
+  };
   await page.type(input, 'before|after'); await page.keyboard.press('Home');
   for (let i = 0; i < 6; ++i) await page.keyboard.press('ArrowRight');
   await page.keyboard.down('Shift'); await page.keyboard.press('ArrowRight'); await page.keyboard.up('Shift');
@@ -50,6 +63,12 @@ try {
   const label = await page.$eval('.composer-reference-highlight', el => el.textContent);
   await page.keyboard.down('Shift'); for (let i = 0; i < label.length; ++i) await page.keyboard.press('ArrowLeft'); await page.keyboard.up('Shift');
   await page.keyboard.press('Backspace'); await refsInDraft(2);
+  // A code-only draft still uses the native textarea. Identical labels must not alias the captured text.
+  await chord('Control', 'a'); await chord('Control', 'c');
+  const copiedLabels = `before${label}${label}after`;
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), copiedLabels);
+  await page.keyboard.press('Backspace'); await refsInDraft(0);
+  await chord('Control', 'v'); await refsInDraft(2);
   assert.equal((await sendFrames()).length, 0, 'neither command auto-sends');
   await page.click('[data-testid="send"]');
   await page.waitForSelector('.user-text-content .editor-context-chip');
@@ -61,6 +80,163 @@ try {
   const body = '.user-text-content:has(.editor-context-chip)';
   assert.deepEqual(await page.$$eval(body + ' .editor-context-chip', els => els.map(el => el.title)), [first.path, second.path]);
   assert.doesNotMatch(await page.$eval(body, el => el.textContent), /Second\(|pomp_code_reference/);
+  await page.click('.msg.user [data-testid="bubble-copy"]');
+  await page.waitForFunction(() => navigator.clipboard.readText().then(text => text.includes('Second();')));
+  const readable = await page.evaluate(() => navigator.clipboard.readText());
+  await page.focus(input); await chord('Control', 'v'); await refsInDraft(2);
+  assert.equal(await page.$eval(input, el => el.value), copiedLabels);
+  await page.click('[data-testid="send"]');
+  await page.waitForFunction(() => window.pompMockHost.sent.filter(m => m.type === 'chat/send').length === 2);
+  assert.equal((await sendFrames())[1].payload.text, message.payload.text, 'message copy preserves exact CRLF and both captured sources');
+  await page.evaluate(text => navigator.clipboard.writeText(text), readable);
+  await page.focus(input); await chord('Control', 'v');
+  assert.equal(await page.$eval(input, el => el.value), readable.replace(/\r\n?/gu, '\n'));
+  await refsInDraft(0);
+  // An independent editor question carries only its own references. It never consumes or alters the current draft.
+  await page.reload(); await page.waitForSelector(`textarea${input}:enabled`);
+  await page.type(input, 'stay here');
+  const scope = { path: 'Order.cs', fullPath: 'C:\\repo\\Order.cs' };
+  const related = { path: 'Tests.cs', fullPath: 'C:\\repo\\Tests.cs' };
+  const question = { text: 'Review', send: true, readOnly: true, requestFiles: [scope], codeReferences: [first, second], files: [related] };
+  await page.evaluate(payload => window.pompMockHost.emit({ type: 'composer/prefill', payload }), question);
+  await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
+  const [{ payload: independent }] = await sendFrames();
+  assert.deepEqual([independent.requestFiles, independent.attachments, independent.readOnly], [[{ path: scope.fullPath }], [{ path: related.fullPath }], true]);
+  assert.match(independent.text, /^Review<pomp_code_reference>/u);
+  assert.deepEqual([...independent.text.matchAll(/<pomp_code_reference>([^<]*)<\/pomp_code_reference>/gu)].map(m => JSON.parse(m[1])), [first, second]);
+  assert.equal(await page.$eval(input, el => el.value), 'stay here');
+  await refsInDraft(0);
+  // Two projects link the same source; selecting the intervening file must not group the snapshots or change the work scope.
+  const sourceA = { ...first, projectPath: 'C:\\repo\\App.csproj' };
+  const sourceB = { ...second, projectPath: 'C:\\repo\\Library.csproj' };
+  const relatedFile = { ...related, projectPath: sourceB.projectPath };
+  const mixed = { ...question, referenceOrder: 'cfc', codeReferences: [sourceA, sourceB], files: [relatedFile] };
+  const prefill = payload => page.evaluate(payload => window.pompMockHost.emit({ type: 'composer/prefill', payload }), payload);
+  const ordered = message => [...message.text.matchAll(/<pomp_(code|file)_reference>([^<]+)<\/pomp_\1_reference>/gu)].map(match => JSON.parse(match[2]));
+  const verifyMixed = message => {
+    const [a, file, b, ...extra] = ordered(message);
+    assert.deepEqual([a, b, ...extra], [sourceA, sourceB]);
+    assert.deepEqual([file.path, file.fullPath, file.projectPath], [related.path, related.fullPath, sourceB.projectPath]);
+    assert.deepEqual(message.requestFiles, [{ path: scope.fullPath }]);
+    assert.equal(message.attachments?.length ?? 0, 0);
+    assert.equal(message.readOnly, true);
+  };
+  await prefill(mixed);
+  await page.waitForFunction(() => window.pompMockHost.sent.filter(m => m.type === 'chat/send').length === 2);
+  verifyMixed((await sendFrames())[1].payload);
+  assert.equal(await page.$eval(input, el => el.value), 'stay here');
+  await page.reload(); await page.waitForSelector(`textarea${input}:enabled`);
+  for (const referenceOrder of ['cf', 'fxc', 'ccfF', 'ffc']) await prefill({ ...mixed, referenceOrder });
+  await prefill({ ...mixed, send: false });
+  await page.waitForSelector(`${input} [data-testid="draft-file-chip"]`);
+  assert.equal((await sendFrames()).length, 0);
+  assert.equal(await page.$eval(input, el => el.value), `Review${label}\uFFFC${label}`);
+  assert.equal(await page.$eval('[data-testid="context-chip"] .context-count-value', el => Number(el.textContent)), 2);
+  await page.click('[data-testid="send"]');
+  await page.waitForSelector('.user-text-content [data-testid="inline-file-chip"]');
+  const originalMixed = (await sendFrames())[0].payload;
+  verifyMixed(originalMixed);
+  assert.deepEqual(await page.$$eval(body + ' .editor-context-chip', els => els.map(el => el.dataset.testid)),
+    ['editor-context-chip', 'inline-file-chip', 'editor-context-chip']);
+  await page.click('.msg.user [data-testid="bubble-copy"]');
+  await page.waitForFunction(() => navigator.clipboard.readText().then(text => text.includes('Review') && text.includes('Second();')));
+  await page.focus(input); await chord('Control', 'v');
+  await page.waitForSelector(`${input} [data-testid="draft-file-chip"]`);
+  await page.click('[data-testid="send"]');
+  await page.waitForFunction(() => window.pompMockHost.sent.filter(m => m.type === 'chat/send').length === 2);
+  verifyMixed((await sendFrames())[1].payload);
+  assert.equal((await sendFrames())[1].payload.text, originalMixed.text);
+  await page.reload(); await page.waitForSelector(`textarea${input}:enabled`);
+  await prefill({ ...mixed, text: '/goal refused' });
+  await page.waitForSelector(`${input} [data-testid="draft-file-chip"]`);
+  assert.equal(await page.$eval(input, el => el.value), `/goal refused${label}\uFFFC${label}`);
+  assert.equal((await sendFrames()).length, 0);
+  await page.click(`${input} [data-testid="draft-file-chip"] button`);
+  await page.waitForFunction(() => !document.querySelector('[data-testid="draft-file-chip"]'));
+  assert.equal(await page.$eval(input, el => el.value), `/goal refused${label}${label}`);
+  assert.equal(await page.$eval('[data-testid="context-chip"] .context-count-value', el => Number(el.textContent)), 1);
+  await checkScope();
+  // The rich editor retains native undo after removing the last file. Inspect the
+  // actual snapshots on retry, not the textarea overlay of the plain editor.
+  await page.focus(input); await chord('Control', 'Home'); await page.keyboard.press('Delete');
+  await page.click('[data-testid="send"]');
+  await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
+  const retried = (await sendFrames())[0].payload;
+  assert.deepEqual(ordered(retried), [sourceA, sourceB]);
+  assert.deepEqual(retried.requestFiles, [{ path: scope.fullPath }]);
+  assert.equal(retried.readOnly, true);
+  assert.equal(retried.attachments?.length ?? 0, 0);
+  // Shift+Enter appends to a rich draft, even across an old selection containing a chip.
+  await page.reload(); await page.waitForSelector(`textarea${input}:enabled`);
+  await page.type(input, 'Keep @Prog');
+  await page.waitForSelector('.mention-option'); await page.keyboard.press('Enter');
+  await page.waitForSelector(`${input} [data-testid="draft-file-chip"]`);
+  await page.keyboard.type('intact');
+  const richText = 'Keep \uFFFC intact';
+  await page.$eval(input, el => el.setSelectionRange(2, 9, 'backward'));
+  await prefill({ ...mixed, text: 'Review\r\nthis', send: false });
+  const appended = `${richText}\n\nReview\nthis${label}\uFFFC${label}`;
+  await page.waitForFunction(css => document.querySelectorAll(`${css} [data-testid="draft-file-chip"]`).length === 2, {}, input);
+  const selection = () => page.$eval(input, el => [el.value, el.selectionStart, el.selectionEnd]);
+  assert.deepEqual(await selection(), [appended, appended.length, appended.length]);
+  await page.$eval(input, el => el.setSelectionRange(3, 3));
+  await prefill({ text: 'Ask', requestFiles: [scope], pickTarget: true, codeReference: first });
+  await page.locator('[data-testid="send-target-popover"] [role="option"][title="tester"]').click();
+  const confirmed = `${appended}\n\nAsk${label}`;
+  await page.waitForFunction(css => document.querySelector(css).value.includes('Ask'), {}, input);
+  assert.deepEqual(await selection(), [confirmed, confirmed.length, confirmed.length]);
+  await page.focus(input); await page.$eval(input, el => el.setSelectionRange(1, 3));
+  await prefill({ codeReference: second });
+  await page.waitForFunction(css => document.querySelector(css).value.startsWith('K⟦'), {}, input);
+  assert.equal((await selection())[0], `K${label}${confirmed.slice(3)}`);
+  await page.click('[data-testid="send"]');
+  await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
+  const [confirmedSend] = await sendFrames();
+  assert.deepEqual(ordered(confirmedSend.payload).map(ref => ref.text ?? ref.path),
+    [second.text, 'src/Pomp.Sample/Program.cs', sourceA.text, related.path, sourceB.text, first.text]);
+  assert.deepEqual([confirmedSend.payload.agent, confirmedSend.payload.readOnly], ['tester', undefined]);
+  // A reference-only picker action waits for composition and inserts at the saved caret,
+  // not the end of the draft. Two linked files must not collapse into one mention.
+  await page.reload(); await page.waitForSelector(`textarea${input}:enabled`);
+  await prefill({ requestFiles: [scope] });
+  await checkScope();
+  await page.type(input, 'LR'); await page.keyboard.press('ArrowLeft');
+  await cdp.send('Input.imeSetComposition', { text: 'ㅎ', selectionStart: 1, selectionEnd: 1 });
+  await prefill({ referenceOrder: 'fcf', files: [{ ...relatedFile, projectPath: sourceA.projectPath }, relatedFile],
+    codeReferences: [sourceA], send: true, text: 'Must not send' });
+  await cdp.send('Input.imeSetComposition', { text: '한', selectionStart: 1, selectionEnd: 1 });
+  assert.equal(await page.$eval(input, el => el.value), 'L한R');
+  await cdp.send('Input.insertText', { text: '한' });
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="draft-file-chip"]').length === 2);
+  assert.equal(await page.$eval(input, el => el.value), `L한\uFFFC${label}\uFFFCR`);
+  assert.equal((await sendFrames()).length, 0);
+  await page.click('[data-testid="send"]');
+  await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
+  const atCaret = (await sendFrames())[0].payload;
+  assert.deepEqual(ordered(atCaret).map(ref => [ref.fullPath ?? ref.path, ref.projectPath]),
+    [[related.fullPath, sourceA.projectPath], [first.path, sourceA.projectPath], [related.fullPath, sourceB.projectPath]]);
+  assert.deepEqual(atCaret.requestFiles, [{ path: scope.fullPath }]);
+  assert.equal(atCaret.attachments?.length ?? 0, 0);
+  // A refused slash request returns to the empty draft once, including its singular codeReference.
+  await page.reload(); await page.waitForSelector(`textarea${input}:enabled`);
+  await page.evaluate(payload => window.pompMockHost.emit({ type: 'composer/prefill', payload }),
+    { text: '/goal refused', send: true, requestFiles: [scope], codeReference: first, files: [related] });
+  await refsInDraft(1);
+  assert.equal(await page.$eval(input, el => el.value), `/goal refused${label}`);
+  assert.equal((await sendFrames()).length, 0);
+  await checkScope();
+  assert.equal(await page.$eval('[data-testid="context-chip"] .context-count-value', el => Number(el.textContent)), 2);
+  // An unscoped read-only instruction cannot run an engine command via a wrapper. Clearing the draft ends it.
+  await page.reload(); await page.waitForSelector(`textarea${input}:enabled`);
+  await page.evaluate(() => window.pompMockHost.emit({ type: 'composer/prefill', payload: { text: '/steer /context', readOnly: true } }));
+  await page.waitForFunction(css => document.querySelector(css).value === '/steer /context', {}, input);
+  await page.click('[data-testid="send"]');
+  assert.equal(await page.$eval(input, el => el.value), '/steer /context');
+  assert.equal(await page.evaluate(() => window.pompMockHost.sent.some(m => ['chat/send', 'chat/steer'].includes(m.type))), false);
+  await page.focus(input); await chord('Control', 'a'); await page.keyboard.press('Backspace');
+  await page.keyboard.type('New instruction'); await page.click('[data-testid="send"]');
+  await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
+  assert.equal((await sendFrames())[0].payload.readOnly, undefined);
   // Explorer references use the saved insertion point, not the currently open file, basket or request scope.
   await page.reload();
   await page.waitForSelector(`textarea${input}:enabled`);
@@ -81,6 +257,17 @@ try {
   const copied = ['C:\\repo\\a.cpp', 'C:\\repo\\b.cpp'];
   assert.equal(await pastePaths(copied.join('\r\n')), false);
   await page.waitForFunction(() => document.querySelectorAll('[data-testid="draft-file-chip"]').length === 5);
+  const count = () => page.$eval('[data-testid="context-chip"] .context-count-value', el => Number(el.textContent));
+  assert.equal(await count(), 0, 'explorer folders, project paths and clipboard paths are not counted as attachments');
+  const same = { path: 'a.cpp', fullPath: copied[0] };
+  await page.evaluate(file => window.pompMockHost.emit({ type: 'composer/prefill', payload: { files: [file] } }), same);
+  await page.waitForFunction(() => document.querySelector('[data-testid="context-chip"] .context-count-value').textContent === '1');
+  await page.click('[data-testid="context-chip"]');
+  assert.deepEqual(await page.$$eval('[data-testid="basket-file"] [data-attachment-menu]', els => els.map(el => el.textContent)), [same.path]);
+  await page.click('[data-testid="basket-file-remove"]');
+  await page.waitForFunction(() => document.querySelector('[data-testid="context-chip"] .context-count-value').textContent === '0');
+  assert.equal((await page.$$('[data-testid="draft-file-chip"]')).length, 5, 'removing a basket file leaves its path in the sentence');
+  await page.keyboard.press('Escape');
   assert.equal((await sendFrames()).length, 0);
   await page.click('[data-testid="send"]');
   await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
@@ -93,13 +280,6 @@ try {
   await page.setViewport({ width: 320, height: 710 });
   await page.reload();
   await page.waitForSelector(`textarea${input}:enabled`);
-  const cdp = await page.createCDPSession();
-  await cdp.send('Browser.grantPermissions', { origin: new URL(page.url()).origin, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
-  const chord = async (...keys) => {
-    for (const modifier of keys.slice(0, -1)) await page.keyboard.down(modifier);
-    try { await page.keyboard.press(keys.at(-1)); }
-    finally { for (const modifier of keys.slice(0, -1).reverse()) await page.keyboard.up(modifier); }
-  };
   const value = () => page.$eval(input, el => el.value);
   const selected = () => page.$eval(input, el => [el.value.slice(el.selectionStart, el.selectionEnd), el.selectionDirection]);
   const drag = async (from, to) => {

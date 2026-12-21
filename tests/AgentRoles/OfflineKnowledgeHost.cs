@@ -11,7 +11,7 @@ using Pomp.Hosting;
 using Pomp.Tools;
 
 // Desktop boundary for a real PompSession without VS. The knowledge-only checks also supply native session notifications.
-internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFactory, ISolutionAdapter, IEditorAdapter, IErrorListAdapter, ITextBufferAdapter
+internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFactory, ISolutionAdapter, IEditorAdapter, IErrorListAdapter, ITextBufferAdapter, IWorkSymbolResolver, IWorkspaceSymbolSearch
 {
     private readonly string root;
     private const BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Instance;
@@ -47,7 +47,8 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
         internal Task<JObject> ReplyTask => reply.Task;
         public Task PostAsync(Pomp.Ui.UiMessage message, CancellationToken cancellationToken = default)
         {
-            if (message.Type is Pomp.Ui.UiMessageTypes.RulesReply or Pomp.Ui.UiMessageTypes.KnowledgeState &&
+            if (message.Type is Pomp.Ui.UiMessageTypes.RulesReply or Pomp.Ui.UiMessageTypes.KnowledgeState
+                or Pomp.Ui.UiMessageTypes.WorkspaceBasketTokens or "workspace/tokenCount" &&
                 message.Payload is JObject obj && (string?)obj["requestId"] == reqId)
                 reply.TrySetResult(obj);
             return Task.CompletedTask;
@@ -60,11 +61,14 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
     internal JObject KnowledgeCommand(PompSession session, string action, JObject fields) =>
         Request(session, "HandleKnowledgeAsync", action, fields);
 
+    internal JObject CountTokens(PompSession session, JObject fields, bool draft = false) =>
+        Request(session, draft ? "CountDraftTokensAsync" : "HandleCountBasketTokensAsync", "count", fields);
+
     private JObject Request(PompSession session, string handler, string action, JObject? fields)
     {
         var reqId = Guid.NewGuid().ToString("N");
         var payload = new JObject { ["requestId"] = reqId, ["action"] = action };
-        if (handler == "HandleKnowledgeAsync") payload["root"] = root;
+        if (handler is "HandleKnowledgeAsync" or "CountDraftTokensAsync" or "HandleCountBasketTokensAsync") payload["root"] = root;
         if (fields != null) payload.Merge(fields);
         var channel = new CaptureChannel(reqId);
         session.AttachUi(channel);
@@ -120,7 +124,21 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
     public ISolutionAdapter Solution => this;
     public IErrorListAdapter ErrorList => this;
     public ITextBufferAdapter TextBuffers => this;
-    public Task<BufferSnapshot?> ReadAsync(string path, CancellationToken token) => Task.FromResult<BufferSnapshot?>(null);
+    internal Dictionary<string, string>? LiveBuffers;
+    internal readonly List<string> BufferReads = new List<string>();
+    public Task<BufferSnapshot?> ReadAsync(string path, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (LiveBuffers == null) return Task.FromResult<BufferSnapshot?>(null);
+        BufferReads.Add(path);
+        var open = LiveBuffers.TryGetValue(path, out var text);
+        if (!open && !File.Exists(path)) return Task.FromResult<BufferSnapshot?>(null);
+        var content = open ? text! : File.ReadAllText(path);
+        return Task.FromResult<BufferSnapshot?>(new BufferSnapshot
+        {
+            Path = path, Text = content, ContentHash = ContentHash.Compute(content), IsOpenInEditor = open, IsDirty = open,
+        });
+    }
     public Task<BufferEditResult> ApplyEditsAsync(BufferEditRequest request, CancellationToken token) => throw new NotSupportedException();
     public Task HoldDiskEditAsync(Guid id, IReadOnlyList<string> paths, CancellationToken token) => throw new NotSupportedException();
     public Task ShowDiskEditAsync(Guid id, string path, byte[]? before, byte[]? after, CancellationToken token) => throw new NotSupportedException();
@@ -132,15 +150,25 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
     public ITestAdapter Tests => throw new NotSupportedException();
     public event EventHandler? SolutionChanged;
     public void Close() => SolutionChanged?.Invoke(this, EventArgs.Empty);
-    public Task<SolutionInfo?> GetSolutionInfoAsync(CancellationToken token) => throw new NotSupportedException();
+    internal SolutionNode? Hierarchy;
+    public Task<SolutionInfo?> GetSolutionInfoAsync(CancellationToken token) => Hierarchy == null ? throw new NotSupportedException()
+        : Task.FromResult<SolutionInfo?>(new SolutionInfo { Name = Hierarchy.Name, SolutionPath = Hierarchy.Path, RootDirectory = root });
     public Task<SolutionInfo?> GetSolutionLocationAsync(CancellationToken token) => Task.FromResult<SolutionInfo?>(null);
-    public Task<IReadOnlyList<SolutionNode>> QueryAsync(SolutionQuery query, CancellationToken token) => throw new NotSupportedException();
+    public Task<IReadOnlyList<SolutionNode>> QueryAsync(SolutionQuery query, CancellationToken token) =>
+        Task.FromResult<IReadOnlyList<SolutionNode>>(new[] { Hierarchy ?? throw new NotSupportedException() });
     public Task<ProjectItemResult> AddFileAsync(string projectName, string path, string? content, CancellationToken token) => throw new NotSupportedException();
     public Task<ProjectItemResult> RemoveFileAsync(string path, CancellationToken token) => throw new NotSupportedException();
     public Task<ProjectItemResult> RenameFileAsync(string path, string name, CancellationToken token) => throw new NotSupportedException();
     public Task<IReadOnlyDictionary<string, string?>> GetMsBuildPropertiesAsync(string project, IReadOnlyList<string> names, CancellationToken token) => throw new NotSupportedException();
     public Task<IReadOnlyList<PackageInfo>> ListPackagesAsync(string? project, CancellationToken token) => throw new NotSupportedException();
-    public Task<ActiveDocumentInfo?> GetActiveDocumentAsync(CancellationToken token) => Task.FromResult<ActiveDocumentInfo?>(null);
+    internal ActiveDocumentInfo? ActiveDocument;
+    public Task<ActiveDocumentInfo?> GetActiveDocumentAsync(CancellationToken token) => Task.FromResult(ActiveDocument);
+    internal Func<Func<Task>, Task<List<Pomp.Ui.WorkspaceFileEntry>?>>? FindDeclarations;
+    public Task<List<Pomp.Ui.WorkspaceFileEntry>?> FindSymbolsAsync(string workspace, string query, int limit, Func<Task> populateIndex, CancellationToken token) =>
+        workspace == root && FindDeclarations != null ? FindDeclarations(populateIndex) : Task.FromResult<List<Pomp.Ui.WorkspaceFileEntry>?>(null);
+    internal Func<IReadOnlyList<Pomp.Ui.ComposerPrefillFile>, string, IReadOnlyList<Pomp.Ui.WorkRange>?>? Resolve;
+    public Task<IReadOnlyList<Pomp.Ui.WorkRange>?> ResolveSymbolsAsync(string workspace, IReadOnlyList<Pomp.Ui.ComposerPrefillFile> files, string text, CancellationToken token) =>
+        Task.FromResult(workspace == root ? Resolve?.Invoke(files, text) : null);
     public Task<IReadOnlyList<OpenDocumentInfo>> GetOpenDocumentsAsync(CancellationToken token) => Task.FromResult<IReadOnlyList<OpenDocumentInfo>>(Array.Empty<OpenDocumentInfo>());
     public Task<bool> OpenDocumentAsync(string path, int? line, CancellationToken token)
     {

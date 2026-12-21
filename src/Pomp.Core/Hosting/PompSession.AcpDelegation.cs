@@ -76,16 +76,22 @@ namespace Pomp.Hosting
             var args = call.Arguments;
             if (call.ToolName == "delegate_task")
             {
-                if (args.Count != 1 || args["tasks"] is not JArray tasks || tasks.Count is < 1 or > AcpControlTools.Parallelism ||
+                var maxParallel = Math.Max(PompModePolicy.MinMaxUltraWorkers, ModePolicy.MaxUltraWorkers);
+                var maxTotal = Math.Max(16, maxParallel * 4);
+                if (args.Count != 1 || args["tasks"] is not JArray tasks || tasks.Count < 1 || tasks.Count > maxParallel ||
                     tasks.Any(t => t.Type != JTokenType.String || string.IsNullOrWhiteSpace((string?)t) || ((string)t!).Length > AcpControlTools.TaskChars) ||
                     tasks.Values<string>().Distinct(StringComparer.Ordinal).Count() != tasks.Count)
-                    return HostToolResult.Error("Supply tasks: one to four distinct non-empty assignment strings up to 16000 characters each.");
+                    return HostToolResult.Error($"Supply tasks: 1 to {maxParallel} distinct non-empty assignment strings up to 16000 characters each.");
                 var jobs = new List<AcpTask>(tasks.Count);
+                var workers = run.Workers!;
+                int startOffset;
                 lock (_stateLock)
                 {
                     if (_acpRun != run || !run.Prompting || run.Stop.IsCancellationRequested) return HostToolResult.Error(ModeChangedMessage);
-                    if (run.Jobs.Count + tasks.Count > 16 || run.Jobs.Values.Count(j => !j.Completion.Task.IsCompleted) + tasks.Count > AcpControlTools.Parallelism)
-                        return HostToolResult.Error("At most four workers at once and sixteen tasks per request. Collect existing reports first.");
+                    if (run.Jobs.Count + tasks.Count > maxTotal || run.Jobs.Values.Count(j => !j.Completion.Task.IsCompleted) + tasks.Count > maxParallel)
+                        return HostToolResult.Error($"At most {maxParallel} workers at once and {maxTotal} tasks per request. Collect existing reports first.");
+                    // Jobs remain addressable until the turn drains. Reserve this batch's slots under the admission lock.
+                    startOffset = run.Jobs.Count;
                     foreach (var task in tasks)
                     {
                         var job = new AcpTask(run.Stop.Token);
@@ -94,7 +100,7 @@ namespace Pomp.Hosting
                     }
                 }
                 for (var index = 0; index < jobs.Count; index++)
-                    ExecuteAcpTaskAsync(run, jobs[index], run.Worker!, (string)tasks[index]!).Forget(_logger, "ACP delegation");
+                    ExecuteAcpTaskAsync(run, jobs[index], workers[(startOffset + index) % workers.Length], (string)tasks[index]!).Forget(_logger, "ACP delegation");
                 return HostToolResult.Text(new JObject { ["taskIds"] = new JArray(jobs.Select(j => j.Id)) }.ToString(Newtonsoft.Json.Formatting.None));
             }
 
@@ -138,6 +144,7 @@ namespace Pomp.Hosting
                 stop.ThrowIfCancellationRequested();
                 var root = ConversationRoot;
                 RequireAcpWorkspace(root);
+                RefuseInReviewOnlyWorkspace();
                 _ui.Post(UiMessageTypes.ChatToolStart, new ChatToolStartPayload
                 {
                     ToolName = tool, ToolCallId = job.Id, IsHostTool = true,
@@ -187,6 +194,7 @@ namespace Pomp.Hosting
 
         private async Task<string> AcpTeamReportsAsync(AcpRun run, CancellationToken token)
         {
+            RefuseInReviewOnlyWorkspace();
             lock (_stateLock)
             {
                 if (_acpRun != run || run.TeamStarted || run.Stop.IsCancellationRequested || !run.Gate.Permitted)

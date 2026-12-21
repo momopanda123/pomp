@@ -21,7 +21,22 @@ try {
   const id = name => `[data-testid="${name}"]`, input = id('composer-input');
   const visible = async selector => page.waitForSelector(selector, { visible: true });
   const click = async selector => (await visible(selector)).click();
-  const fill = async text => { await page.focus(input); await page.keyboard.down('Control'); await page.keyboard.press('A'); await page.keyboard.up('Control'); await page.keyboard.sendCharacter(text); };
+  const openBasket = async () => {
+    if (await page.$(`${id('context-chip')}[aria-expanded="false"]`)) await click(`${id('context-chip')}:enabled`);
+    await visible(id('context-popover'));
+  };
+  const openScope = async () => {
+    await openBasket();
+    await visible(`${id('context-popover')} ${id('request-file')}`);
+  };
+  const expectNoScope = async () => {
+    await openBasket();
+    await visible(id('request-files'));
+    await page.waitForSelector(id('request-file'), { hidden: true });
+    await click(id('context-chip'));
+  };
+  const selectDraft = async () => { await page.focus(input); await page.keyboard.down('Control'); await page.keyboard.press('A'); await page.keyboard.up('Control'); };
+  const fill = async text => { await selectDraft(); await page.keyboard.sendCharacter(text); };
   const draft = () => page.$eval(input, el => el.value);
   const command = async (name, key = false) => { await fill(name); if (key) await page.keyboard.press('Enter'); else await click(`${id('send')}:enabled`); };
   const shown = (sel, text) => page.waitForFunction((s, t) => [...document.querySelectorAll(s)].some(el => el.innerText.includes(t)), {}, sel, text);
@@ -338,7 +353,7 @@ try {
     await page.waitForFunction(before => { const current = document.querySelector('.partner-tab.active')?.dataset.sessionId; return current && current !== before; }, {}, original);
     const project = { path: 'src/App.csproj', fullPath: 'C:\\workspace\\src\\App.csproj', kind: 'project' };
     await emit('composer/prefill', { requestFiles: [project], text: 'Review this project.', send: false });
-    await visible(id('request-file'));
+    await openScope();
     assert.equal(await draft(), 'Review this project.');
     await click(`${id('send')}:enabled`);
     await shown(id('user-request-files'), 'Project');
@@ -357,21 +372,28 @@ try {
     await warning('/skill:demo go', '/skill:demo is not available');
     await warning('/demo go', '/demo is not available'); await warning('/map go', '/map is not available');
     await emit('composer/prefill', { requestFiles: [{ path: 'sample.cs', fullPath: 'C:\\workspace\\sample.cs' }] });
-    await visible(id('request-file'));
-    for (const cmd of ['/context', '/steer /context', '/agent architect /context', '/btw What changed?', '/goal Verify files']) await warning(cmd, 'Clear the request scope');
-    await command('/work'); await visible('#page-work:not([hidden])'); await click(id('tab-chat')); await visible(id('request-file'));
+    await openScope();
+    for (const cmd of ['/context', '/steer /context', '/agent architect /context', '/btw What changed?', '/goal Verify files']) await warning(cmd, 'Unavailable with request scope');
+    await command('/work'); await visible('#page-work:not([hidden])'); await click(id('tab-chat')); await openScope();
     assert.equal((await frames('chat/send')).length, 0);
     assert.equal(await page.$(id('request-files-clear')), null);
     await click(id('request-file-remove'));
+    await expectNoScope();
     await emit('composer/prefill', { requestFiles: ['a.cs', 'b.cs'].map(path => ({ path, fullPath: `C:\\workspace\\${path}` })) });
+    await shown(`${id('context-chip')}.filled[aria-expanded="false"] .context-count-value`, '2');
+    assert.equal(await page.$(id('request-files')), null, 'no separate work scope bar above the input');
+    await openScope();
+    await visible(`${id('request-files')} + [data-section-key="context-files"]`);
     await click(id('request-files-clear'));
-    await page.waitForSelector(id('request-files'), { hidden: true });
+    await expectNoScope();
+    assert.equal(await page.$eval(id('context-chip'), el => el.textContent), '0');
+    assert.equal(await page.$(`${id('context-chip')}.filled`), null);
     await emit('commands/state', { commands: [{ name: 'plan', source: 'file' }, { name: 'pomp-plan', source: 'extension' }] });
     await warning('/agent architect /plan', 'recipient’s conversation tab'); assert.equal((await frames('chat/send')).length, 0);
     await command('/plan'); const plan = (await frames('chat/send')).at(-1);
     assert.equal(plan.text, '/plan', 'the user command does not require a POMP task');
     assert.equal(plan.expectedCommand, 'plan', 'a queued file command must not silently become inference if the catalog changes');
-  });
+  }, 'knowledge=empty');
 
   await test('refusals preserve text and cannot launch work', async () => {
     for (const name of ['new', 'sessions', 'model', 'thinking', 'effort', 'permissions', 'accounts', 'login', 'usage', 'work', 'agents', 'computer', 'help']) await warning(`/${name} unexpected task`, `/${name} takes no arguments`);
@@ -380,6 +402,524 @@ try {
     for (const type of ['session/new', 'chat/send', 'chat/steer', 'computer/set', 'btw/ask', 'workspace/goal']) assert.equal((await frames(type)).length, 0, type);
     assert.equal((await frames('session/history')).some(f => ['compact', 'rename'].includes(f.action)), false);
   }, 'computer=owned');
+  const project = { path: 'Shop.csproj', fullPath: 'C:\\A\\Shop.csproj', kind: 'project' };
+  const sharedFile = { path: 'shared/주문.cs', fullPath: 'C:\\Shared\\주문.cs', projectPath: 'C:\\A\\Shop.csproj' };
+  const method = { ...sharedFile, kind: 'symbol', range: {
+    label: 'Calculate(Order order)', startLine: 41, startColumn: 4, endLine: 68, endColumn: 0, fingerprint: 'a'.repeat(64),
+    symbolId: 'b'.repeat(64), symbolKind: 'roslyn.Method', nameLine: 41, nameColumn: 16, nameLength: 9,
+  } };
+  const overload = { ...method, range: { label: 'Calculate(int count)', startLine: 68, startColumn: 0, endLine: 68, endColumn: 35 } };
+  const linked = { ...method, projectPath: 'C:\\B\\Shop.csproj' };
+  const selection = { ...sharedFile, kind: 'range', range: { label: 'count', startLine: 68, startColumn: 14, endLine: 68, endColumn: 19 } };
+  const wire = ({ fullPath, ...file }) => ({ ...file, path: fullPath });
+  const targets = async () => {
+    await openScope();
+    return page.$$eval(id('request-file'), els => els.map(el => el.getAttribute('aria-description')));
+  };
+
+  for (const [locale, placeholder, conflict] of [
+    ['en', 'Message input', 'Unavailable with editor context'],
+    ['ko-KR', '메시지 입력', '편집기 컨텍스트와 함께 사용 불가'],
+  ]) {
+    await test(`work targets: ${locale} empty scope and captured context command conflict`, async () => {
+      await emit('composer/prefill', { requestFiles: [method] });
+      await openScope();
+      assert.equal(await draft(), '');
+      assert.equal(await page.$eval(input, el => el.placeholder ?? el.dataset.placeholder), placeholder);
+      await emit('composer/prefill', { text: 'Review', editorSnapshot: '<vs_context>\nCaptured\n</vs_context>' });
+      await expectNoScope();
+      await warning('/context', conflict);
+      assert.equal((await frames('chat/send')).length, 0);
+    }, `locale=${locale}`);
+  }
+
+  await test('work targets: exact identity, invalid batches, old hosts and context switching', async () => {
+    await page.setViewport({ width: 345, height: 780 });
+    try {
+      const occurrence = { ...selection, range: { ...selection.range, startColumn: 27, endColumn: 32 } };
+      const duplicate = { ...method, path: 'alias.cs', fullPath: 'c:/shared/주문.cs', projectPath: 'c:/a/shop.csproj' };
+      const files = [method, linked, duplicate, overload, selection, occurrence, sharedFile];
+      await emit('composer/prefill', { requestFiles: files, text: 'Review' });
+      const labels = await targets();
+      assert.equal(labels.length, 6);
+      assert.match(labels[0], /Calculate\(Order order\).*lines 42–68/);
+      assert.ok(labels[0].includes(method.projectPath) && labels[1].includes(linked.projectPath));
+      const displayed = await page.$$eval(`${id('request-file')} .context-scope-item`, elements => elements.map(el => el.innerText.replace(/\s+/g, ' ').trim()));
+      assert.match(displayed[0], /Calculate\(Order order\).*A[\\/]Shop\.csproj.*주문\.cs:42:5–68/u);
+      assert.match(displayed[1], /Calculate\(Order order\).*B[\\/]Shop\.csproj.*주문\.cs:42:5–68/u);
+      assert.equal(displayed[2].includes('Shop.csproj'), false, 'non-colliding symbol must not append project name');
+      assert.notEqual(displayed[3], displayed[4], 'same-line uses must show different columns');
+      assert.match(labels[2], /Calculate\(int count\).*line 69/);
+      assert.match(labels[3], /69:15–69:19/); assert.match(labels[4], /69:28–69:32/);
+      assert.match(labels[5], /Whole file/);
+      assert.ok(await page.$eval(id('request-files'), el => el.scrollWidth <= el.clientWidth));
+      await (await page.$$(id('request-file-remove')))[1].click();
+      const remaining = [labels[0], ...labels.slice(2)];
+      await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'workspace/countBasketTokens' && m.payload.requestFiles?.length === 5));
+      const estimate = (await frames('workspace/countBasketTokens')).at(-1);
+      assert.equal(estimate.includeEditorContext, false);
+      assert.deepEqual(estimate.requestFiles, [method, overload, selection, occurrence, sharedFile].map(wire));
+      await emit('composer/prefill', { requestFiles: [sharedFile, { ...selection, range: { ...selection.range, endColumn: 14 } }], send: true, text: 'Do not send' });
+      await page.waitForFunction(() => document.querySelector('[data-testid="composer-notice"]').textContent === 'Invalid target or reference');
+      assert.deepEqual(await targets(), remaining);
+      assert.equal(await draft(), 'Review');
+      await warning('/steer /context', 'Unavailable with request scope');
+      await fill('Review');
+      await emit('host/hello', { version: 'legacy', locale: 'en', includeEditorContextByDefault: true });
+      await page.waitForFunction(() => document.querySelector('[data-testid="composer-notice"]').textContent.includes('Unsupported scope'));
+      await page.keyboard.press('Enter');
+      assert.deepEqual(await targets(), remaining);
+      assert.equal(await draft(), 'Review');
+      assert.equal((await frames('chat/send')).length, 0);
+      await click(id('editor-context'));
+      await expectNoScope();
+      assert.equal(await page.$eval(id('editor-context'), el => el.getAttribute('aria-pressed')), 'true');
+    } finally { await page.setViewport({ width: 850, height: 900 }); }
+  });
+
+  for (const policy of [{ readOnly: true }, { editorSnapshot: '<vs_context>\nCaptured\n</vs_context>' }]) {
+    await test(`work targets: legacy host refuses an unscoped ${Object.keys(policy)[0]} send and its restored draft`, async () => {
+      await emit('host/hello', { version: 'legacy', locale: 'en', includeEditorContextByDefault: true });
+      await emit('composer/prefill', { ...policy, text: 'Protected request', send: true });
+      await shown('.transcript .notice.warning', 'Unsupported scope');
+      await page.waitForFunction(() => document.querySelector('[data-testid="composer-notice"]').textContent.includes('Unsupported scope'));
+      assert.equal(await draft(), 'Protected request');
+      assert.equal(await page.$eval(id('send'), el => el.disabled), true);
+      await page.focus(input); await page.keyboard.press('Enter');
+      assert.equal((await frames('chat/send')).length, 0);
+      if (policy.editorSnapshot) {
+        await click(id('editor-context'));
+        await click(`${id('send')}:enabled`);
+        const [sent] = await frames('chat/send');
+        assert.deepEqual([sent.text, sent.editorSnapshot, sent.includeEditorContext], ['Protected request', undefined, false]);
+      }
+    });
+  }
+
+  await test('work targets: per-item strict mode survives duplicate additions and send', async () => {
+    await emit('composer/prefill', { requestFiles: [project, { ...method, strict: true }] });
+    await openScope();
+    const modes = () => page.$$eval('[data-testid="request-file"]', rows => rows.map(row => {
+      const toggle = row.querySelector('[data-testid="request-file-strict"]');
+      const remove = row.querySelector('[data-testid="request-file-remove"]');
+      return [toggle.innerText, toggle.getAttribute('aria-pressed'), toggle.getBoundingClientRect().right <= remove.getBoundingClientRect().left];
+    }));
+    const normal = ['Default', 'false', true], strict = ['Strict', 'true', true];
+    assert.deepEqual(await modes(), [normal, strict]);
+    const toggles = await page.$$(id('request-file-strict'));
+    await toggles[0].click();
+    assert.deepEqual(await modes(), [strict, strict]);
+    await toggles[1].click();
+    assert.deepEqual(await modes(), [strict, normal]);
+
+    await emit('composer/prefill', { requestFiles: [project], appendRequestFiles: true, text: 'Review scope' });
+    await page.waitForFunction(() => document.querySelector('[data-testid="composer-input"]').value === 'Review scope');
+    assert.deepEqual(await modes(), [strict, normal]);
+    const labels = await targets();
+    assert.match(labels[0], /\[Strict\]/);
+    assert.doesNotMatch(labels[1], /\[Strict\]/);
+    assert.equal(await page.$eval('.context-scope-item', el => el.innerText), project.path);
+    await click(`${id('send')}:enabled`);
+    const [sent] = await frames('chat/send');
+    assert.deepEqual(sent.requestFiles, [wire({ ...project, strict: true }), wire(method)]);
+    await click(id('user-request-files-toggle'));
+    await shown(id('user-request-files'), '[Strict]');
+  });
+
+  await test('work targets: appendRequestFiles accumulates deduplicated targets without replacing', async () => {
+    await emit('composer/prefill', { requestFiles: [project], appendRequestFiles: true });
+    await shown(`${id('context-chip')}.filled[aria-expanded="false"] .context-count-value`, '1');
+    assert.equal(await page.$(id('request-files')), null, 'no separate work scope bar above the input');
+    let scope = await targets();
+    assert.equal(await page.$eval('[data-section-key="context-scope"]', el => el.querySelectorAll('[data-testid="request-file"]').length), 1);
+    assert.equal(scope.length, 1);
+    assert.ok(scope[0].includes(project.fullPath));
+    assert.equal(await page.$eval(id('editor-context'), el => el.getAttribute('aria-pressed')), 'false');
+
+    await emit('composer/prefill', { requestFiles: [project, method], appendRequestFiles: true });
+    await page.waitForFunction(() => document.querySelectorAll('[data-section-key="context-scope"] [data-testid="request-file"]').length === 2);
+    scope = await targets();
+    assert.equal(scope.length, 2);
+    assert.ok(scope[0].includes(project.fullPath));
+    assert.ok(scope[1].includes(method.range.label));
+    await shown(`${id('context-chip')} .context-count-value`, '2');
+
+    await emit('composer/prefill', { requestFiles: [overload] });
+    await page.waitForFunction(label => {
+      const rows = [...document.querySelectorAll('[data-section-key="context-scope"] [data-testid="request-file"]')];
+      return rows.length === 1 && rows[0].getAttribute('aria-description')?.includes(label);
+    }, {}, overload.range.label);
+    scope = await targets();
+    assert.equal(scope.length, 1);
+    assert.ok(scope[0].includes(overload.range.label));
+    await shown(`${id('context-chip')} .context-count-value`, '1');
+    assert.equal((await frames('chat/send')).length, 0);
+  }, 'knowledge=empty');
+
+  await test('work targets: Open Folder and a physical folder at the same path remain distinct', async () => {
+    const root = { kind: 'solution', path: 'C:\\Repo\\', fullPath: 'C:\\Repo\\' };
+    const physical = { kind: 'folder', path: 'C:\\Repo', fullPath: 'C:\\Repo' };
+    await emit('composer/prefill', { requestFiles: [root, physical], text: 'Review' });
+    const labels = await targets();
+    assert.match(labels[0], /Workspace/); assert.match(labels[1], /Folder/);
+    await click(`${id('send')}:enabled`);
+    assert.deepEqual((await frames('chat/send')).at(-1).requestFiles, [root, physical].map(wire));
+  });
+
+  await test('work targets: Korean scoped history retains overloads and the physical project path', async () => {
+    // The quick preview only shows the first six messages, so use a fresh conversation.
+    const original = await page.$eval('.partner-tab.active', el => el.dataset.sessionId);
+    await command('/new');
+    await page.waitForFunction(before => { const current = document.querySelector('.partner-tab.active')?.dataset.sessionId; return current && current !== before; }, {}, original);
+    await emit('composer/prefill', { requestFiles: [{ ...method, strict: true }, overload], text: '검토' });
+    await openScope();
+    await shown(id('request-files'), '요청 범위');
+    await shown(id('request-file-strict'), '엄격');
+    await shown(id('request-file-strict'), '기본');
+    await shown(id('request-file'), '42–68');
+    assert.equal(await page.$eval(id('request-file'), el => el.innerText.includes('Shop.csproj')), false, 'non-colliding row must not append project name');
+    assert.equal(await page.$eval(`${id('request-file')} .context-scope-kind`, el => el.getAttribute('title')), '심벌');
+    await click(`${id('send')}:enabled`);
+    await shown(id('user-request-files'), '심벌');
+    await click(id('session-quick')); await click(`.session-list li.current ${id('session-row-menu')}:enabled`);
+    await click(id('session-preview')); await click(id('history-request-files-toggle'));
+    await shown(id('history-request-files'), method.range.label);
+    await shown(id('history-request-files'), overload.range.label);
+    await shown(id('history-request-files'), method.projectPath);
+    await shown(id('history-request-files'), '[엄격]');
+  }, 'locale=ko-KR');
+  await test('work targets: an explicit write preset supersedes review without discarding the draft', async () => {
+    await emit('composer/prefill', { requestFiles: [method], text: 'Review', readOnly: true });
+    await openScope();
+    await emit('composer/prefill', { requestFiles: [linked], text: '테스트 작성', readOnly: false });
+    await page.waitForFunction(() => document.querySelector('[data-testid="composer-input"]').value.endsWith('테스트 작성'));
+    assert.equal((await frames('chat/send')).length, 0);
+    await click(`${id('send')}:enabled`);
+    const [sent] = await frames('chat/send');
+    assert.deepEqual([sent.text, sent.requestFiles, sent.readOnly], ['Review\n\n테스트 작성', [wire(linked)], undefined]);
+  });
+
+  await test('work targets: ordinary edits, scope and recipient changes keep review read-only', async () => {
+    await emit('composer/prefill', { requestFiles: [method], text: 'Review', readOnly: true });
+    await openScope();
+    await page.focus(input); await page.keyboard.press('End'); await page.keyboard.type(' carefully');
+    await click(id('editor-context'));
+    await expectNoScope();
+    await emit('composer/prefill', { requestFiles: [overload] });
+    await openScope();
+    await emit('composer/prefill', { target: { kind: 'agent', id: 'tester' } });
+    await visible(`${id('send-target-chip')}.highlighted`);
+    await click(`${id('send')}:enabled`);
+    const [sent] = await frames('chat/send');
+    assert.deepEqual([sent.text, sent.requestFiles, sent.agent, sent.readOnly],
+      ['Review carefully', [wire(overload)], 'tester', true]);
+  });
+
+  for (const policy of [{}, { readOnly: null }]) {
+    await test(`work targets: appended question clears review when policy is ${policy.readOnly}`, async () => {
+      await emit('composer/prefill', { requestFiles: [method], text: 'Review', readOnly: true });
+      await openScope();
+      await emit('composer/prefill', { requestFiles: [overload], text: 'Also check errors', ...policy });
+      await page.waitForFunction(() => document.querySelector('[data-testid="composer-input"]').value.endsWith('Also check errors'));
+      await click(`${id('send')}:enabled`);
+      const [sent] = await frames('chat/send');
+      assert.deepEqual([sent.text, sent.requestFiles, sent.readOnly], ['Review\n\nAlso check errors', [wire(overload)], undefined]);
+    });
+  }
+
+  await test('work targets: basket recounts when only the review policy changes', async () => {
+    await emit('composer/prefill', { text: 'Review', readOnly: true });
+    await page.waitForFunction(() => document.querySelector('[data-testid="composer-input"]').value === 'Review');
+    await click(id('context-chip'));
+    await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'workspace/countDraftTokens' && m.payload.readOnly === true));
+    await emit('composer/prefill', { text: '', readOnly: false });
+    await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'workspace/countDraftTokens' && !('readOnly' in m.payload)));
+    await page.keyboard.press('Escape');
+    await click(`${id('send')}:enabled`);
+    const [sent] = await frames('chat/send');
+    assert.deepEqual([sent.text, sent.readOnly], ['Review', undefined]);
+  });
+
+  await test('work targets: clearing review text normally or at IME commit keeps only the scope', async () => {
+    const ime = await page.createCDPSession();
+    for (const compose of [false, true]) {
+      await emit('composer/prefill', { requestFiles: [linked], text: '설명', readOnly: true });
+      await openScope(); await selectDraft();
+      if (compose) {
+        await ime.send('Input.imeSetComposition', { text: 'ㅎ', selectionStart: 1, selectionEnd: 1 });
+        await ime.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
+      } else await page.keyboard.press('Backspace');
+      assert.equal(await draft(), '');
+      await page.keyboard.sendCharacter('고쳐 줘');
+      await click(`${id('send')}:enabled`);
+      const sent = (await frames('chat/send')).at(-1);
+      assert.deepEqual([sent.text, sent.requestFiles, sent.readOnly], ['고쳐 줘', [wire(linked)], undefined]);
+      await expectNoScope();
+    }
+    await ime.detach();
+  });
+
+  await test('work targets: confirmed questions are isolated and mixed references wait for the IME', async () => {
+    const attachment = { path: 'Tests.cs', fullPath: 'C:\\repo\\Tests.cs' };
+    const first = { path: 'src/주문.cs', startLine: 3, endLine: 4, text: '계산("𐐷");\r\nreturn 1;' };
+    const second = { ...first, text: '계산("𐐷");\nreturn 2;' };
+    await emit('composer/prefill', { requestFiles: [method, linked], target: { kind: 'agent', id: 'architect' }, send: true, text: 'Draft:', readOnly: true });
+    await visible(`${id('send-target-chip')}.highlighted`);
+    await emit('composer/prefill', { files: [attachment], codeReferences: [first, { ...second, text: 'x'.repeat(100001) }] });
+    await page.waitForFunction(() => document.querySelector('[data-testid="composer-notice"]').textContent === 'Invalid target or reference');
+    assert.equal(await draft(), 'Draft:');
+    assert.equal(await page.$eval(`${id('context-chip')} .context-count-value`, el => +el.textContent), 2);
+    await emit('composer/prefill', { files: [{ path: sharedFile.path, fullPath: sharedFile.fullPath }] });
+    await page.waitForFunction(() => document.querySelector('[data-testid="context-chip"] .context-count-value').textContent === '3');
+    await openScope();
+    const cdp = await page.createCDPSession();
+    await page.focus(input); await page.keyboard.press('End');
+    await cdp.send('Input.imeSetComposition', { text: 'ㅎ', selectionStart: 1, selectionEnd: 1 });
+    await visible(`${id('request-file-remove')}:disabled`);
+    await visible(`${id('request-file-strict')}:disabled`);
+    await visible(`${id('request-files-clear')}:disabled`);
+    await emit('composer/prefill', { requestFiles: [overload], text: 'Only this overload', send: true });
+    await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
+    const [question] = await frames('chat/send');
+    assert.deepEqual([question.text, question.requestFiles, question.attachments, question.agent, question.includeEditorContext, question.readOnly],
+      ['Only this overload', [wire(overload)], undefined, undefined, false, undefined]);
+    await emit('composer/prefill', { files: [attachment], codeReferences: [first, second], send: true, text: 'Do not auto-send' });
+    await cdp.send('Input.imeSetComposition', { text: '한', selectionStart: 1, selectionEnd: 1 });
+    assert.equal(await draft(), 'Draft:한');
+    await cdp.send('Input.insertText', { text: '한' }); await cdp.detach();
+    await page.waitForFunction(() => document.querySelectorAll('.composer-reference-highlight').length === 2);
+    assert.equal((await frames('chat/send')).length, 1);
+    await click(`${id('send')}:enabled`);
+    const message = (await frames('chat/send')).at(-1);
+    assert.equal(message.agent, 'architect');
+    assert.equal(message.readOnly, true);
+    assert.deepEqual(message.requestFiles, [wire(method), wire(linked)]);
+    assert.deepEqual(message.attachments, [{ path: sharedFile.fullPath }, { path: attachment.fullPath }]);
+    assert.match(message.text, /^Draft:한<pomp_code_reference>/);
+    assert.deepEqual([...message.text.matchAll(/<pomp_code_reference>([^<]*)<\/pomp_code_reference>/gu)].map(m => JSON.parse(m[1])), [first, second]);
+  }, 'knowledge=empty');
+
+  await test('work targets: cancel a recipient choice and restore the original tab draft', async () => {
+    await emit('composer/prefill', { requestFiles: [method], text: 'Keep this', target: { kind: 'team', id: 'feature-dev' } });
+    await visible(`${id('send-target-chip')}.highlighted`);
+    const original = await targets();
+    const choose = { requestFiles: [linked], pickTarget: true, send: true };
+    await emit('composer/prefill', choose);
+    await visible(id('send-target-popover')); await page.keyboard.press('Escape');
+    await page.waitForSelector(id('send-target-popover'), { hidden: true });
+    assert.deepEqual(await targets(), original); assert.equal(await draft(), 'Keep this');
+    await emit('composer/prefill', choose);
+    await click(`${id('send-target-popover')} [role="option"][title="tester"]`);
+    await openScope();
+    await page.waitForFunction(path => document.querySelector('[data-testid="request-file"]')?.getAttribute('aria-description')?.includes(path), {}, linked.projectPath);
+    assert.equal((await frames('chat/send')).length, 0);
+    await command('/agent architect', true);
+    await visible(`${id('partner-tab-agent:architect')}.active`);
+    await expectNoScope();
+    await click(`${id('partner-tab-agent:pomp')} [role="tab"]`); await visible(`${id('partner-tab-agent:pomp')}.active`);
+    await visible(`${id('send-target-chip')}.highlighted`);
+    await command('Deliver to tester');
+    const request = (await frames('chat/send')).at(-1);
+    assert.equal(request.agent, 'tester');
+    assert.deepEqual(request.requestFiles, [wire(linked)]);
+  });
+  await test('work targets: history distinguishes identical text, and rewind restores the exact scope', async () => {
+    const strictOverload = { ...overload, strict: true };
+    for (const target of [method, linked, strictOverload]) {
+      await emit('composer/prefill', { requestFiles: [target], text: 'Same question' });
+      await openScope(); await click(`${id('send')}:enabled`);
+      await expectNoScope();
+    }
+    await openBasket();
+    await page.focus(input);
+    for (const [key, expected] of [['ArrowUp', overload.range.label], ['ArrowUp', linked.projectPath], ['ArrowUp', method.projectPath], ['ArrowDown', linked.projectPath]]) {
+      await page.keyboard.press(key);
+      await page.waitForFunction(expected => document.querySelector('[data-testid="request-file"]')?.getAttribute('aria-description')?.includes(expected), {}, expected);
+      assert.equal(await page.$eval(id('request-file-strict'), el => el.getAttribute('aria-pressed')), String(expected === overload.range.label));
+    }
+    await page.keyboard.press('ArrowDown'); await page.keyboard.press('ArrowDown');
+    await expectNoScope();
+    await page.waitForFunction(() => document.querySelectorAll('.msg.user [data-testid="bubble-rewind"]:enabled').length >= 3 && !document.querySelector('[data-testid="stop"]'));
+    await (await page.$$(`.msg.user ${id('bubble-rewind')}`)).at(-1).click();
+    assert.ok((await targets())[0].includes(overload.range.label));
+    assert.equal(await draft(), 'Same question');
+    await click(`${id('send')}:enabled`);
+    assert.deepEqual((await frames('chat/send')).at(-1).requestFiles, [wire(strictOverload)]);
+  }, 'speed=30');
+
+  await test('work targets: removing a rewound range does not turn active editor context back on', async () => {
+    await emit('composer/prefill', { requestFiles: [selection], text: 'Rewind me' });
+    await openScope(); await click(`${id('send')}:enabled`);
+    await expectNoScope();
+    await click(id('editor-context'));
+    await visible(`${id('editor-context')}[aria-pressed=true]`);
+    await page.waitForFunction(() => !document.querySelector('[data-testid="stop"]') &&
+      [...document.querySelectorAll('.msg.user [data-testid="bubble-rewind"]')].at(-1)?.disabled === false);
+    await (await page.$$(`.msg.user ${id('bubble-rewind')}`)).at(-1).click();
+    await openScope();
+    assert.equal(await draft(), 'Rewind me');
+    await click(id('request-file-remove'));
+    await expectNoScope();
+    assert.equal(await page.$eval(id('editor-context'), el => el.getAttribute('aria-pressed')), 'false');
+    await click(`${id('send')}:enabled`);
+    assert.equal((await frames('chat/send')).at(-1).includeEditorContext, false);
+  }, 'speed=30');
+
+  await test('work targets: queue edits, steering and scoped rejection recovery', async () => {
+    await command('Start a turn');
+    await visible(id('stop'));
+    await emit('composer/prefill', { requestFiles: [{ ...method, strict: true }, selection], text: 'Queue scope' });
+    await openScope(); await click(`${id('send')}:enabled`);
+    await click(id('queue-toggle'));
+    await click('[data-testid^="queue-edit-"]');
+    await click(id('queue-editor-request-files-toggle'));
+    await shown(id('queue-editor-request-files'), method.range.label);
+    await shown(id('queue-editor-request-files'), '[Strict]');
+    await page.focus(id('queue-edit-input')); await page.keyboard.press('Home'); await page.keyboard.type('/');
+    assert.equal(await page.$eval(id('queue-edit-save'), el => el.disabled), true);
+    await page.keyboard.press('Backspace'); await page.keyboard.press('End'); await page.keyboard.type(' edited');
+    await click(`${id('queue-edit-save')}:enabled`); await page.waitForSelector(id('queue-editor'), { hidden: true });
+    await click('[data-testid^="queue-steer-"]:enabled');
+    await shown('.msg.user', 'Queue scope edited');
+    await click(id('user-request-files-toggle'));
+    await shown(id('user-request-files'), method.range.label);
+    await shown(id('user-request-files'), 'count');
+    await shown(id('user-request-files'), '[Strict]');
+    await page.evaluate(() => {
+      const bridge = window.chrome.webview, deliver = bridge.postMessage.bind(bridge);
+      bridge.postMessage = frame => {
+        if (frame.type === 'chat/steer') window.rejected = frame.payload;
+        else deliver(frame);
+      };
+    });
+    const strictOverload = { ...overload, strict: true };
+    await emit('composer/prefill', { requestFiles: [strictOverload], text: '/steer Pending revision' });
+    await openScope(); await click(`${id('send')}:enabled`);
+    const pending = await page.evaluate(() => window.rejected);
+    assert.deepEqual(pending.requestFiles, [wire(strictOverload)]);
+    await emit('composer/prefill', { requestFiles: [method], text: 'New draft' });
+    await openScope();
+    await emit('error', { code: 'queue_rejected', clientMessageId: pending.clientMessageId, message: 'Range moved' });
+    if (await page.$(`${id('queue-toggle')}[aria-expanded="false"]`)) await click(id('queue-toggle'));
+    await visible(`${id('queue-recover')}:disabled`);
+    await shown(id('queue-awaiting'), 'Pending revision');
+    assert.equal(await draft(), 'New draft');
+    const scope = await targets();
+    assert.equal(scope.length, 1);
+    assert.ok(scope[0].includes(method.range.label));
+    await click(`${id('send')}:enabled`);
+    const posted = (await frames('chat/send')).at(-1);
+    assert.deepEqual([posted.text, posted.requestFiles], ['New draft', [wire(method)]]);
+    await click(`${id('queue-recover')}:enabled`);
+    assert.ok((await targets())[0].includes(overload.range.label));
+    assert.equal(await draft(), 'Pending revision');
+    await visible(`${id('request-file-strict')}[aria-pressed="true"]`);
+  }, 'speed=0.2');
+
+  await test('work targets: a late validation refusal is consumed once by its own tab', async () => {
+    await command('/agent architect', true);
+    const tab = name => id(`partner-tab-agent:${name}`);
+    const activate = async name => {
+      await click(`${tab(name)} [role="tab"]`);
+      await visible(`${tab(name)}.active`); await visible(`${input}:enabled`);
+    };
+    await visible(`${tab('architect')}.active`); await activate('pomp');
+    await page.evaluate(() => {
+      const bridge = window.chrome.webview, post = bridge.postMessage.bind(bridge);
+      window.pending = [];
+      bridge.postMessage = frame => frame.type === 'chat/send' ? window.pending.push(frame.payload) : post(frame);
+    });
+    await emit('composer/prefill', { requestFiles: [linked], text: 'Review the linked method', readOnly: true, target: { kind: 'agent', id: 'tester' } });
+    await openScope(); await click(`${id('send')}:enabled`);
+    const refusal = async index => {
+      const sent = await page.evaluate(i => window.pending[i], index);
+      assert.deepEqual([sent.agent, sent.readOnly, sent.requestFiles], ['tester', true, [wire(linked)]]);
+      return { code: 'queue_rejected', clientMessageId: sent.clientMessageId, message: 'Target no longer available', retryable: false };
+    };
+    const first = await refusal(0);
+    await activate('architect');
+    await fill('Unrelated draft');
+    await emit('error', first);
+    await activate('pomp');
+    await openScope();
+    assert.equal(await draft(), 'Review the linked method');
+    await click(`${id('send')}:enabled`);
+    const second = await refusal(1);
+    await activate('architect');
+    assert.equal(await draft(), 'Unrelated draft');
+    await expectNoScope();
+    assert.equal(await page.$(id('queue-awaiting')), null);
+    await activate('pomp');
+    await emit('chat/replayBegin', { truncated: false });
+    await emit('error', first); await emit('error', second); await emit('error', second);
+    await emit('chat/replayEnd', {});
+    await openScope();
+    assert.equal(await draft(), 'Review the linked method');
+    assert.equal(await page.$(id('queue-toggle')), null);
+    assert.equal(await page.evaluate(() => window.pending.length), 2);
+    await click(id('request-file-remove'));
+    await click(`${id('send')}:enabled`);
+    const unscoped = await page.evaluate(() => window.pending[2]);
+    assert.deepEqual([unscoped.agent, unscoped.requestFiles, unscoped.readOnly], ['tester', undefined, true]);
+  });
+
+  await test('work targets: queued and replayed banner retries require the original editor entry', async () => {
+    const sessionId = await page.$eval('.partner-tab.active', el => el.dataset.sessionId);
+    await page.evaluate(() => {
+      const bridge = window.chrome.webview, post = bridge.postMessage.bind(bridge);
+      window.requests = [];
+      bridge.postMessage = frame => ['chat/send', 'chat/steer', 'chat/messageAction'].includes(frame.type) ? window.requests.push(frame) : post(frame);
+    });
+    const request = async index => (await page.waitForFunction(i => window.requests[i], {}, index)).jsonValue();
+    await emit('chat/turnStarted', { promptId: 'busy', text: 'Running' });
+    await visible(id('stop'));
+    await emit('composer/prefill', { requestFiles: [selection], text: '/steer Review only', readOnly: true });
+    await openScope(); await click(`${id('send')}:enabled`);
+    const readOnly = await request(0);
+    assert.deepEqual([readOnly.type, readOnly.payload.text, readOnly.payload.readOnly, readOnly.payload.requestFiles],
+      ['chat/send', 'Review only', true, [wire(selection)]]);
+    await emit('chat/queued', { clientMessageId: readOnly.payload.clientMessageId, itemId: 'review' });
+    await page.waitForSelector(id('queue-toggle'), { hidden: true });
+    const editorSnapshot = '<vs_context>\nactive_path: (untitled)\ncaret: line 2, column 1\nCaptured editor excerpt\n</vs_context>';
+    await emit('composer/prefill', { text: 'Explain here', readOnly: true, editorSnapshot, send: true });
+    const queued = await request(1);
+    assert.deepEqual([queued.type, queued.payload.editorSnapshot], ['chat/send', editorSnapshot]);
+    await emit('chat/queued', { clientMessageId: queued.payload.clientMessageId, itemId: 'q' });
+    await emit('chat/turnEnd', { promptId: 'busy', status: 'completed' });
+    const fail = async (promptId, context) => {
+      await emit('chat/turnStarted', { promptId, clientMessageId: `queue-${promptId}`, text: 'Explain here', readOnly: true, ...context });
+      await emit('chat/turnEnd', { promptId, status: 'error', error: { code: 'provider_error', message: 'Provider unavailable', retryable: true } });
+    };
+    const retry = async (promptId, index) => {
+      const entryId = `entry-${promptId}`;
+      await emit('chat/messageTarget', { sessionId, role: 'user', bubbleId: promptId, entryId, retryEntryId: entryId, canRetry: true });
+      await visible(`.msg.user ${id('bubble-retry')}:enabled`);
+      await click(`${id('retry')}:enabled`);
+      const frame = await request(index);
+      assert.equal(frame.type, 'chat/messageAction');
+      assert.deepEqual(frame.payload, { requestId: frame.payload.requestId, action: 'retry', sessionId, role: 'user', bubbleId: promptId, entryId });
+      await emit('chat/messageActionResult', { requestId: frame.payload.requestId, ok: true });
+    };
+    await fail('queued', { hasEditorContext: true });
+    await click(`${id('retry')}:enabled`);
+    await shown('.notice.warning', 'Invalid target or reference');
+    assert.equal(await page.evaluate(() => window.requests.length), 2);
+    await retry('queued', 2);
+    await emit('chat/replayBegin', { truncated: false });
+    await fail('restored', { editorContext: { path: 'Original.cs', caretLine: 2 } });
+    await emit('chat/replayEnd', {});
+    await retry('restored', 3);
+    assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes('Captured editor excerpt')), false);
+  });
+
+  await test('work targets: retry preserves strict and default modes', async () => {
+    const requestFiles = [wire({ ...method, strict: true }), wire(selection)];
+    await emit('chat/turnStarted', { promptId: 'scoped', text: 'Review scope', requestFiles });
+    await emit('chat/turnEnd', { promptId: 'scoped', status: 'error', error: { code: 'provider_error', message: 'Provider unavailable', retryable: true } });
+    await click(`${id('retry')}:enabled`);
+    const [retried] = await frames('chat/send');
+    assert.deepEqual(retried.requestFiles, requestFiles);
+  });
   assert.deepEqual(errors, []);
 } finally {
   try { await browser?.close(); } finally { await server.close(); await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }); }

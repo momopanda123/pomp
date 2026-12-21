@@ -1,10 +1,15 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Threading;
 using Pomp.Adapters;
 using Pomp.Features;
+using Pomp.Hosting;
+using Pomp.Tools;
+using Pomp.Ui;
+using Pomp.VisualStudio.Commands;
 using Pomp.Diagnostics;
 using Pomp.VisualStudio.Editor;
 using Task = System.Threading.Tasks.Task;
@@ -12,13 +17,15 @@ using Task = System.Threading.Tasks.Task;
 namespace Pomp.VisualStudio.Adapters
 {
     /// <summary>Single access point to all Visual Studio adapters (design: adapter factory).</summary>
-    internal sealed class VsAdapterFactory : IVsAdapterFactory, ICodeIndexAdapters, ICodeReviewAdapters, IEditorCaptionAdapters, IProjectEventAdapters, IIsolatedExecutionAdapters, IInstalledSkillAdapters, IDisposable
+    internal sealed class VsAdapterFactory : IVsAdapterFactory, ICodeIndexAdapters, ICodeReviewAdapters, IEditorCaptionAdapters, IProjectEventAdapters, IIsolatedExecutionAdapters, IInstalledSkillAdapters, IWorkspaceSymbolSearch, IWorkSymbolResolver, IDisposable
     {
+        private readonly VsAdapterContext context;
         private readonly SolutionAdapter solution;
         private readonly ProjectEventSource projectEvents;
 
         private VsAdapterFactory(VsAdapterContext context)
         {
+            this.context = context;
             projectEvents = new ProjectEventSource(context);
             InstalledSkills = new InstalledSkillSource(context);
             Editor = new EditorAdapter(context);
@@ -43,6 +50,38 @@ namespace Pomp.VisualStudio.Adapters
         public IIsolatedProcessRunner IsolatedRunner { get; } = new Pomp.VisualStudio.Isolation.AppContainerRunner();
 
         public ICodeWorkspaceSource CodeSource { get; }
+
+        public async Task<IReadOnlyList<WorkRange>?> ResolveSymbolsAsync(string root, IReadOnlyList<ComposerPrefillFile> targets, string text, CancellationToken token)
+        {
+            await context.Jtf.SwitchToMainThreadAsync(token);
+            if (!context.IsCurrentWorkspaceRoot(root)) return null;
+            return await ScopeDeclarations.ResolveSymbolsAsync(root, targets, text, context.ComponentModel, context.Jtf, token).ConfigureAwait(false);
+        }
+
+        public async Task<List<WorkspaceFileEntry>?> FindSymbolsAsync(string root, string query, int limit, Func<Task> populateIndex, CancellationToken token)
+        {
+            await context.Jtf.SwitchToMainThreadAsync(token);
+            if (!context.IsCurrentWorkspaceRoot(root)) throw new OperationCanceledException();
+            var matches = await ScopeExplorer.SymbolsAsync(context.Dte, context.ComponentModel, context.Jtf, query, populateIndex, token);
+            if (matches == null) return null;
+            await TaskScheduler.Default;
+            var guard = new PathGuard(root);
+            var entries = new List<WorkspaceFileEntry>();
+            foreach (var item in matches)
+            {
+                token.ThrowIfCancellationRequested();
+                if (item.Target.Range is not WorkRange range || !guard.TryResolve(item.Target.FullPath, out var path, out _)) continue;
+                var name = item.NameRange ?? range;
+                entries.Add(new WorkspaceFileEntry
+                {
+                    FullPath = path, Path = guard.ToDisplayPath(path), Kind = "symbol",
+                    Symbol = range.Label, Line = name.StartLine + 1, Column = name.StartColumn + 1,
+                    ProjectPath = item.Target.ProjectPath,
+                });
+                if (entries.Count == limit) break;
+            }
+            return entries;
+        }
 
         public ICodeReviewSource CodeReview { get; }
 

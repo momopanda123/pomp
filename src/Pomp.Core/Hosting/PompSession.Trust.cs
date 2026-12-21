@@ -17,6 +17,14 @@ namespace Pomp.Hosting
         private readonly SemaphoreSlim _trustCommands = new SemaphoreSlim(1, 1);
         private string _launchTrustRoot = string.Empty;
 
+        private void RequireWorkspaceTrust(string root)
+        {
+            var trust = _workspaceTrust.Evaluate(root, _settings.LoadDiscoveredOmpExtensions);
+            if (!trust.Required || trust.Trusted) return;
+            PublishTrust(trust);
+            throw new InvalidOperationException(PompLanguage.Pick("작업 영역을 먼저 신뢰해 주세요.", "Trust the workspace first."));
+        }
+
         private void PublishTrust(WorkspaceTrustStatePayload state, string? requestId = null)
         {
             if (state.Required && !state.Trusted)

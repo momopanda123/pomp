@@ -22,13 +22,15 @@ namespace Pomp.Hosting
         private readonly IVsAdapterFactory _adapters;
         private readonly IPompLogger _logger;
         private readonly Func<EditorContextLimits> _limits;
+        private readonly Action<string?>? _requireRead;
 
         /// <param name="limits">Read at each build, so applied options take effect with the next message.</param>
-        public EditorContextBuilder(IVsAdapterFactory adapters, IPompLogger logger, Func<EditorContextLimits> limits)
+        public EditorContextBuilder(IVsAdapterFactory adapters, IPompLogger logger, Func<EditorContextLimits> limits, Action<string?>? requireRead = null)
         {
             _adapters = adapters;
             _logger = logger;
             _limits = limits;
+            _requireRead = requireRead;
         }
 
         /// <summary>Returns the context block and its editor reference, or null when Visual Studio has nothing to report.</summary>
@@ -60,6 +62,18 @@ namespace Pomp.Hosting
             if (cancellationToken.IsCancellationRequested)
             {
                 return null;
+            }
+
+            // Generic editor context is optional. Omit it as a unit if access is denied,
+            // including any selection or diagnostics that were already on the editor snapshot.
+            if (_requireRead != null)
+            {
+                try { _requireRead(string.IsNullOrEmpty(document?.Path) ? null : document!.Path); }
+                catch (InvalidOperationException ex)
+                {
+                    _logger.Debug("Editor context omitted: " + ex.Message);
+                    return null;
+                }
             }
 
             BufferSnapshot? snapshot = null;
@@ -156,7 +170,10 @@ namespace Pomp.Hosting
 
         private static void AppendDocument(StringBuilder text, ActiveDocumentInfo document, BufferSnapshot? snapshot, EditorContextLimits limits)
         {
-            text.Append("active_file: ").Append(document.Path);
+            // Preserve the old annotated header for ordinary names. A bracketed filename
+            // needs a literal field so it can never be reinterpreted as language metadata.
+            var literal = document.Path?.EndsWith("]", StringComparison.Ordinal) == true && document.Path.Contains(" [");
+            text.Append(literal ? "active_path: " : "active_file: ").Append(document.Path);
             var details = new List<string>();
             if (!string.IsNullOrEmpty(document.Language))
             {
@@ -168,7 +185,7 @@ namespace Pomp.Hosting
                 details.Add("unsaved changes (the editor buffer differs from disk)");
             }
 
-            if (details.Count > 0)
+            if (!literal && details.Count > 0)
             {
                 text.Append(" [").Append(string.Join(", ", details)).Append(']');
             }
@@ -195,10 +212,13 @@ namespace Pomp.Hosting
                     .Append('\n');
             }
 
-            if (!string.IsNullOrEmpty(document.SelectedText) && limits.SelectedChars > 0)
+            if (literal && details.Count > 0) text.Append("file_info: ").Append(string.Join(", ", details)).Append('\n');
+
+            var selected = document.SelectedText;
+            if (!string.IsNullOrEmpty(selected) && limits.SelectedChars > 0)
             {
                 text.Append("selected_text:\n```\n")
-                    .Append(Neutralize(TextUtil.Truncate(document.SelectedText, limits.SelectedChars)))
+                    .Append(Neutralize(TextUtil.Truncate(selected, SafeCutLength(selected!, limits.SelectedChars))))
                     .Append("\n```\n");
             }
 
@@ -206,6 +226,13 @@ namespace Pomp.Hosting
             {
                 AppendWindow(text, document, snapshot.Text, caretLine, limits);
             }
+        }
+
+        private static int SafeCutLength(string text, int limit)
+        {
+            if (text.Length <= limit) return text.Length;
+            return limit > 0 && (char.IsSurrogatePair(text, limit - 1) || text[limit - 1] == '\r' && text[limit] == '\n')
+                ? limit - 1 : limit;
         }
 
         private static void AppendWindow(StringBuilder text, ActiveDocumentInfo document, string content, int caretLine, EditorContextLimits limits)
@@ -229,7 +256,11 @@ namespace Pomp.Hosting
             var budget = limits.WindowChars;
             foreach (var line in lines)
             {
-                var shown = line.Value.Length > limits.LineChars ? line.Value.Substring(0, limits.LineChars) + "..." : line.Value;
+                var shown = line.Value;
+                if (shown.Length > limits.LineChars)
+                {
+                    shown = shown.Substring(0, SafeCutLength(shown, limits.LineChars)) + "...";
+                }
                 var row = line.Key + ": " + Neutralize(shown) + "\n";
                 if (budget - row.Length < 0)
                 {
@@ -272,7 +303,8 @@ namespace Pomp.Hosting
                     text.Append(": ");
                 }
 
-                text.Append(Neutralize(TextUtil.Truncate(OneLine(error.Description), MaxErrorMessageChars)));
+                var description = OneLine(error.Description);
+                text.Append(Neutralize(TextUtil.Truncate(description, SafeCutLength(description, MaxErrorMessageChars))));
                 if (!string.IsNullOrEmpty(error.Project))
                 {
                     text.Append(" [").Append(error.Project).Append(']');
@@ -306,19 +338,6 @@ namespace Pomp.Hosting
 
             return file;
         }
-    }
-
-    /// <summary>The injected text and visible reference gathered from one editor snapshot.</summary>
-    internal sealed class EditorContextResult
-    {
-        public EditorContextResult(string text, ChatEditorContext? editorContext)
-        {
-            Text = text;
-            EditorContext = editorContext;
-        }
-
-        public string Text { get; }
-        public ChatEditorContext? EditorContext { get; }
     }
 
     internal static class TextLines

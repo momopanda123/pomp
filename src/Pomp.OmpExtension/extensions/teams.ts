@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { antigravitySelector, directPath, resolveRole, type RoleInfo } from '../lib/agent-roles.ts';
 import { createTeamRound, type TeamRound } from '../lib/team-round.ts';
+import { isReadOnlyRequest, registerReviewDispatch } from './permissions.ts';
 import { isPompHost, pick, readVsState } from '../lib/vs-state.ts';
 
 // Teams (docs/architecture.md §8.2): /pomp-team and membersOnly.
@@ -50,7 +51,8 @@ const ID_REGEX = /^[a-z0-9-]{2,40}$/;
 const INSTANCE_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const MAX_TEAM_BYTES = 32 * 1024;
 const STRUCTURED_AGENT_MENTION = /@\[agent:([a-z0-9-]{2,40})\]/gi;
-const STRIPPED_TAG_BLOCKS = /<(pomp_file_reference|pomp_code_reference|vs_context|pomp_knowledge|pomp_request_files)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const STRIPPED_TAG_BLOCKS = /<(pomp_file_reference|pomp_code_reference|vs_context|pomp_knowledge|pomp_request_files|team_knowledge|pomp_read_only)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const ATTACHED_PATHS = /^\s*Attached workspace references, highest priority first\. [^\r\n]*\r?\n(?:- [^\r\n]+(?:\r?\n|$))+/u;
 const KOREAN_PARTICLE_STARTS = new Set(['은', '는', '이', '가', '을', '를', '에', '한', '께', '야', '아', '님', '와', '과', '도', '만', '로', '으']);
 
 function isAsciiMentionChar(code: number): boolean {
@@ -91,7 +93,7 @@ export function resolveActiveTeamMembers(
 ): string[] {
   if (!mentionOnlyMembers?.length) return [...members];
   const mentionOnly = new Set(mentionOnlyMembers.map((m) => m.toLowerCase()));
-  const cleaned = userMessage ? userMessage.replace(STRIPPED_TAG_BLOCKS, ' ') : '';
+  const cleaned = userMessage ? userMessage.replace(STRIPPED_TAG_BLOCKS, ' ').replace(ATTACHED_PATHS, '') : '';
   const mentioned = new Set<string>();
   for (const match of cleaned.matchAll(STRUCTURED_AGENT_MENTION)) {
     if (match[1]) mentioned.add(match[1].toLowerCase());
@@ -217,6 +219,7 @@ export default function teams(pi: ExtensionAPI): void {
     activeIsolation = null;
     activeRound = undefined;
     activeAcp = undefined;
+    registerReviewDispatch([]);
   };
   // The restrictions last for the user's whole turn: a run that settles only to continue (a member's result is awaited, a todo
   // reminder, a retry, a compaction) keeps them.
@@ -406,11 +409,12 @@ export default function teams(pi: ExtensionAPI): void {
 
       // `--continue` whose entries were all dropped (malformed, non-members) is an ordinary new run. Isolated members cannot be
       // continued (omp keeps no live copy), so an isolation team always starts new ones.
-      const continuing = !isolated && continuation !== null && continuingMembers.size > 0;
+      const readOnly = isReadOnlyRequest(userMessage);
+      const continuing = !readOnly && !isolated && continuation !== null && continuingMembers.size > 0;
       const guidance = mode === 'pipeline' ? 'Complete your stage using the preceding member’s actual handoff when supplied.'
         : mode === 'parallel' ? 'Give your independent answer; coordinate directly where your work overlaps.'
           : 'Discuss substantive proposals with your teammates. Report your own conclusion and any disagreement.';
-      const worktree = sharedIsolation
+      const worktree = readOnly ? 'Read only. Return findings; do not make changes or execute commands.' : sharedIsolation
         ? 'All stages work in the same isolated copy, not the original checkout. Read, modify, and test the accumulated file changes from earlier stages as needed for your role. Only the final change set is offered for approval.'
         : isolated ? 'Your changes stay in your isolated work tree for review.'
           : mode === 'pipeline' ? 'Work in the shared checkout with the changes left by previous stages.'
@@ -470,6 +474,7 @@ export default function teams(pi: ExtensionAPI): void {
           const calls = round.next(...args);
           // [] means a successful terminal stop to the SDK. Never use it for a failed stage.
           if (pipelineFailure) throw new Error(pipelineFailure);
+          if (readOnly) registerReviewDispatch(calls);
           return calls;
         },
         ready: (workspaceSupported?: boolean) => { ready = !sharedIsolation || workspaceSupported === true; } });

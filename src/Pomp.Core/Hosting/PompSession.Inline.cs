@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -18,6 +19,10 @@ namespace Pomp.Hosting
     public sealed partial class PompSession : IInlineAssistant
     {
         private const string InlineResultPrefix = "pomp-inline-result:";
+        private const string InlineEditTool = "apply_inline_edit";
+        // 42,000 UTF-16 units of edit input plus metadata, even if every character is a JSON \uXXXX escape.
+        private const int MaxEditArgument = 350000;
+        private const int MaxInlineArgument = 100000;
         private readonly SemaphoreSlim inlineSlot = new SemaphoreSlim(1, 1);
         // One in-flight editor request per engine, independent of its chat turn and approval table.
         // Both fields are protected by _stateLock. A switch away and back still invalidates old work.
@@ -25,17 +30,22 @@ namespace Pomp.Hosting
         private long _inlineSessionRevision;
         private int _explicitEditorRequests;
 
-        public async Task<string> CompleteInlineAsync(InlineRequest request, CancellationToken cancellationToken)
+        public async Task<string> CompleteInlineAsync(InlineRequest request, InlineSource source, CancellationToken cancellationToken)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
-            var mode = request.IsCaption ? "caption" : request.IsEdit ? "edit" : "complete";
+            if (source == null) throw new ArgumentNullException(nameof(source));
+            if (request.IsEdit && (request.Selection.Length > 24000 || request.Instruction.Length > 2000))
+                throw new InlineErrorException("input-too-large", InlineError("input-too-large"));
+            var mode = request.IsEdit ? "edit" : request.IsCaption ? "caption" : "complete";
             // The engine side gives up first (completion: the option, default 10 s; caption 12 s; edit 45 s); the host waits a little longer for its answer.
             var completionSeconds = Math.Max(InlineCompletionLimits.MinSeconds, Math.Min(InlineCompletionLimits.MaxSeconds,
                 (_settings as IInlineModelSettings)?.InlineCompletionTimeoutSeconds ?? InlineCompletionLimits.DefaultSeconds));
             var wait = TimeSpan.FromSeconds(mode == "edit" ? 50 : mode == "caption" ? 16 : completionSeconds + 4);
             var spec = EditorModelSetting.EngineSpec((_settings as IInlineModelSettings)?.InlineModel);
             // A superseded completion releases its slot and only cancels its own provider request, never a chat turn.
-            var inference = SendInlineAsync(mode, request, spec, wait, waitForSlot: true, cancellationToken, engineTimeoutMs: mode == "complete" ? completionSeconds * 1000 : (int?)null);
+            var inference = SendInlineAsync(mode, request, spec, wait, waitForSlot: true, cancellationToken, expectedSession: source.SessionId,
+                engineTimeoutMs: mode == "complete" ? completionSeconds * 1000 : (int?)null,
+                beforeSend: token => RequireInlineSourceAsync(source, mode != "caption", token));
             try { return (await inference.WithCancellation(cancellationToken).ConfigureAwait(false))?.Text ?? string.Empty; }
             catch (OperationCanceledException) { inference.Observe(); throw; }
         }
@@ -100,7 +110,7 @@ namespace Pomp.Hosting
             }
 
             var id = Guid.NewGuid().ToString("N");
-            var authorization = knowledge ? new InlineAuthorization(ownerSession!) : null;
+            var authorization = beforeSend == null ? null : new InlineAuthorization(ownerSession!);
             var ticket = new InlineTicket(id, origin) { Authorization = authorization };
             var started = System.Diagnostics.Stopwatch.StartNew();
             try
@@ -108,7 +118,7 @@ namespace Pomp.Hosting
                 admission.Token.ThrowIfCancellationRequested();
                 CheckInlineAdmission(idleOnly, alreadyAdmitted: true);
                 await RequireEngineCommandsAsync(origin, admission.Token, "pomp-permissions", "pomp-inline").ConfigureAwait(false);
-                // Load knowledge only after both the slot and engine command checks.
+                // Revalidate the live editor (or load knowledge) only after the slot and engine command checks.
                 if (beforeSend != null) await beforeSend(admission.Token).ConfigureAwait(false);
                 admission.Token.ThrowIfCancellationRequested();
                 CheckInlineAdmission(idleOnly, alreadyAdmitted: true);
@@ -144,13 +154,16 @@ namespace Pomp.Hosting
                 }
                 var command = InlineCommand(payload);
                 // The extension bounds the base64 argument too (JSON escaping can exceed the character bound).
-                if (knowledge && ((string)command["message"]!).Length > "/pomp-inline ".Length + 100000)
-                    throw new KnowledgeBatchInputException("large");
+                if (((string)command["message"]!).Length > "/pomp-inline ".Length + (mode == "edit" ? MaxEditArgument : MaxInlineArgument))
+                {
+                    if (knowledge) throw new KnowledgeBatchInputException("large");
+                    throw new InlineErrorException("input-too-large", InlineError("input-too-large"));
+                }
                 admission.Token.ThrowIfCancellationRequested();
                 // In the pinned RPC engine a registered extension command is admitted BEFORE streaming
                 // or queue handling (AgentSession.#dispatchPrompt). Never send a streamingBehavior:
                 // source is only for the extension's tool-free model call, never a steer or follow-up.
-                var cancelable = knowledge || mode is "complete" or "rule-select" or "knowledge-select";
+                var cancelable = authorization != null || mode is "complete" or "rule-select" or "knowledge-select";
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancelable ? admission.Token : epoch);
                 async Task SendAsync(JObject frame, CancellationToken token)
                 {
@@ -181,10 +194,10 @@ namespace Pomp.Hosting
                 }
 
                 InlineReply result;
-                var cancelOnExit = knowledge;
+                var cancelOnExit = authorization != null;
                 try
                 {
-                    await SendAsync(command, knowledge ? admission.Token : epoch).ConfigureAwait(false);
+                    await SendAsync(command, authorization != null ? admission.Token : epoch).ConfigureAwait(false);
                     deadline.CancelAfter(resultTimeout);
                     using var expire = deadline.Token.Register(() => ticket.Completion.TrySetCanceled());
                     if (authorization != null)
@@ -199,7 +212,8 @@ namespace Pomp.Hosting
                     result = await ticket.Completion.Task.ConfigureAwait(false);
                     cancelOnExit = false;
                 }
-                catch (Exception ex) when (!knowledge && cancelable && !epoch.IsCancellationRequested && ex is OperationCanceledException or TimeoutException)
+                catch (Exception ex) when (!knowledge && cancelable && !epoch.IsCancellationRequested &&
+                    (ex is TimeoutException || ex is OperationCanceledException && deadline.IsCancellationRequested))
                 {
                     cancelOnExit = true;
                     if (cancellationToken.IsCancellationRequested) throw new OperationCanceledException(cancellationToken);
@@ -237,35 +251,59 @@ namespace Pomp.Hosting
             ["message"] = "/pomp-inline " + Convert.ToBase64String(Encoding.UTF8.GetBytes(payload.ToString(Formatting.None)))
         };
 
-        /// <summary>One explicit decision for the editor's frozen selection replacements, even in automatic approval modes.</summary>
-        public async Task<bool> RequestInlineEditAsync(string root, string path, string preview, CancellationToken cancellationToken)
+        // Before sending source to the engine, at its provider handoff, and on both sides of manual approval.
+        // The callback verifies the exact open buffer, not a disk copy or the editor that happens to have focus now.
+        private async Task RequireInlineSourceAsync(InlineSource source, bool write, CancellationToken token)
         {
-            const string tool = "apply_inline_edit";
-            var guard = new PathGuard(root);
-            var args = new JObject { ["path"] = path };
+            var root = source.Root;
+            var path = source.Path;
+            var current = await AdapterGuard.RunAsync(_environment.GetWorkspaceRootAsync, _options.AdapterTimeout, _logger,
+                "inline workspace", token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            lock (_stateLock)
+                if (_sessionSwitchUncertain || WorkspaceSwitchBlock() != null || string.IsNullOrEmpty(source.SessionId) ||
+                    source.SessionId != _info.SessionId || string.IsNullOrWhiteSpace(root) ||
+                    !WorkPathComparer.Equals(NormalizePath(root), NormalizePath(current)) ||
+                    !WorkPathComparer.Equals(NormalizePath(root), NormalizePath(_workingDirectory)))
+                    throw new OperationCanceledException();
+
+            await Task.Run(() =>
+            {
+                var full = ResolveEditorPath(root, path);
+                var file = new FileInfo(full);
+                if (!file.Exists) throw new InvalidOperationException(StaleRange);
+                if (write && file.IsReadOnly)
+                    throw new InvalidOperationException(PompLanguage.Pick("읽기 전용 파일이에요.", "The file is read-only."));
+                RequireWorkspaceTrust(root);
+                var args = new JObject { ["path"] = full };
+                var roots = ToolRoots();
+                var block = ProjectExecutionPolicy.CheckTool(root, HostToolNames.ReadBuffer, args, roots);
+                if (write) block ??= ApprovalBlock(PermissionKind.FileWrite) ?? ProjectExecutionPolicy.CheckTool(root, InlineEditTool, args, roots);
+                if (block != null) throw new InvalidOperationException(block);
+            }, token).ConfigureAwait(false);
+            await source.CheckEditor(token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+        }
+
+        /// <summary>One explicit decision for the editor's frozen selection replacements, even in automatic approval modes.</summary>
+        public async Task<bool> RequestInlineEditAsync(InlineSource source, string preview, CancellationToken cancellationToken)
+        {
             CancellationToken epoch;
             long revision;
             lock (_stateLock) { epoch = _epoch.Token; revision = _inlineSessionRevision; }
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, epoch);
             async Task CheckAsync()
             {
-                var current = await _environment.GetWorkspaceRootAsync(linked.Token).ConfigureAwait(false);
-                linked.Token.ThrowIfCancellationRequested();
+                await RequireInlineSourceAsync(source, true, linked.Token).ConfigureAwait(false);
                 lock (_stateLock)
-                    if (_sessionSwitchUncertain || revision != _inlineSessionRevision ||
-                        !string.Equals(root, current, StringComparison.OrdinalIgnoreCase) ||
-                        !string.Equals(root, _workingDirectory, StringComparison.OrdinalIgnoreCase))
+                    if (revision != _inlineSessionRevision || epoch != _epoch.Token)
                         throw new OperationCanceledException();
-                guard.Resolve(path);
-                var block = ApprovalBlock(PermissionKind.FileWrite);
-                if (block != null) throw new InvalidOperationException(block);
-                ProjectExecutionPolicy.RequireTool(root, tool, args);
             }
 
             await CheckAsync().ConfigureAwait(false);
             var answer = await _gate.RequestAsync(new PermissionRequest
             {
-                Kind = PermissionKind.FileWrite, Source = PermissionSource.HostTool, ToolName = tool, Target = path,
+                Kind = PermissionKind.FileWrite, Source = PermissionSource.HostTool, ToolName = InlineEditTool, Target = source.Path,
                 Title = PompLanguage.Pick("편집기에 수정을 적용할까요?", "Apply the inline edit?"),
                 Message = PompLanguage.Pick("편집기에서 한 번에 실행 취소할 수 있어요. 파일은 저장하지 않아요.", "One undoable editor edit. The file will not be saved."),
                 Diff = preview, CanRemember = false, RequiresUserDecision = true,
@@ -280,7 +318,8 @@ namespace Pomp.Hosting
             if (HandleTokenCountNotification(message, origin) || HandleLocalModelsNotification(message, origin)) return true;
             if (message == null || !message.StartsWith(InlineResultPrefix, StringComparison.Ordinal)) return false;
             // Also consume late results: they must not leak code into the chat transcript.
-            if (message.Length > 200000) return true;
+            // A 40,000-unit result may expand to six JSON bytes per unit before base64.
+            if (message.Length > MaxEditArgument) return true;
             try
             {
                 var payload = JObject.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(message.Substring(InlineResultPrefix.Length))));

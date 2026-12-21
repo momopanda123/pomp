@@ -94,6 +94,7 @@ namespace Pomp.Hosting
             _sessionSwitchUncertain = true;
             _info = CloneInfo(_info);
             _info.Mode = null;
+            TrackNativeModeLocked(null);
             _offerPersistent = false;
             _modeRevision++;
             _info.RecoveryStatus = "restoring"; _info.RecoveryMessage = null;

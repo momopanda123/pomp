@@ -970,7 +970,7 @@ namespace Pomp.Features
 
         private static readonly Regex StructuredAgentMentionRegex = new Regex(@"@\[agent:([a-z0-9-]{2,40})\]", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex StrippedTagBlocksRegex = new Regex(
-            @"<(pomp_file_reference|pomp_code_reference|vs_context|pomp_knowledge|pomp_request_files)\b[^>]*>[\s\S]*?</\1>",
+            @"<(pomp_file_reference|pomp_code_reference|vs_context|pomp_knowledge|pomp_request_files|team_knowledge|pomp_read_only)\b[^>]*>[\s\S]*?</\1>",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static List<string> ParseMentionOnlyMembers(JToken? token, IReadOnlyList<string> members)

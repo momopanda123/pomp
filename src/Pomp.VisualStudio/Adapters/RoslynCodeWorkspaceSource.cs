@@ -24,10 +24,35 @@ namespace Pomp.VisualStudio.Adapters
         private string cachedRoot = string.Empty;
         private long cacheCharacters;
         private Workspace? observedWorkspace;
+        private volatile Published? published;
+
+        // Mention completion may read an already-built snapshot but must not trigger a
+        // solution walk. A solution version alone does not identify document edits.
+        private sealed class Published
+        {
+            internal Published(string root, Solution solution, CodeIndexSnapshot snapshot)
+            {
+                Root = root;
+                Solution = new WeakReference<Solution>(solution);
+                Snapshot = snapshot;
+            }
+            internal string Root { get; }
+            internal WeakReference<Solution> Solution { get; }
+            internal CodeIndexSnapshot Snapshot { get; }
+        }
+
+        internal CodeIndexSnapshot? TrySnapshot(string root, Solution solution)
+        {
+            var item = published;
+            return item != null && string.Equals(root, item.Root, StringComparison.OrdinalIgnoreCase)
+                && item.Solution.TryGetTarget(out var captured) && ReferenceEquals(solution, captured)
+                ? item.Snapshot : null;
+        }
+
         private bool disposed;
         public event EventHandler? Changed;
         private void OnWorkspaceChanged(object? sender, WorkspaceChangeEventArgs args) => Changed?.Invoke(this, EventArgs.Empty);
-        public void Dispose() { disposed = true; if (observedWorkspace != null) observedWorkspace.WorkspaceChanged -= OnWorkspaceChanged; observedWorkspace = null; }
+        public void Dispose() { disposed = true; published = null; if (observedWorkspace != null) observedWorkspace.WorkspaceChanged -= OnWorkspaceChanged; observedWorkspace = null; }
         private sealed class Cached
         {
             public string Path = string.Empty;
@@ -83,7 +108,9 @@ namespace Pomp.VisualStudio.Adapters
                 if (skipped > 0) notices.Add(skipped + " generated, linked, oversized, outside-root or unsupported documents were skipped.");
                 notices.Add("Loaded Roslyn source only; non-Roslyn/unloaded files and generated output are excluded. Very long lines/large declarations may be partially covered by bounded windows. Cached semantic symbols or syntax labels plus BM25; search does not request compilation/source generators. Embedding retrieval, when enabled, is applied separately by the search service.");
                 var fingerprint = ContentHash.Compute(root + "\n" + string.Join("\n", all.Select(c => c.Path + "|" + c.Hash + "|" + c.StartLine + "|" + c.EndLine + "|" + c.Symbol)));
-                return new CodeIndexSnapshot(fingerprint, all, notices.Distinct());
+                var snapshot = new CodeIndexSnapshot(fingerprint, all, notices.Distinct());
+                if (!disposed) published = new Published(root, solution, snapshot);
+                return snapshot;
             }
             finally { operation.Release(); }
         }

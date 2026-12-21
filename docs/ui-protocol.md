@@ -111,9 +111,9 @@ Payload: `{ chord }`, for example `"F5"`, `"Ctrl+F5"`, `"Ctrl+Shift+B"`, `"Ctrl+
 - The VS host reads the clipboard on its UI thread: the file drop list, else the `PNG` format or the bitmap.
 - The originating page receives `ui/pasteFilesResult { requestId, sessionId, files: [{ path, fullPath }], error? }`. Each result belongs to its own inline slot, even if the user keeps typing or changes tabs. A cancelled slot ignores a late result.
 - An image is saved as a unique PNG under `<root>/.pomp/local/clipboard/`. On send, inline files occur at their original positions as `<pomp_file_reference>` JSON records in the prompt. Only files explicitly added to the basket are sent in the separate attachment list.
-- A file chosen from the `@` list is the same chip in the input and is in the basket while a chip of it is in the text. It is sent as its `@path` token (`@"path with spaces"`, `@path#L<line>` for a symbol), which the engine reads itself, not as a `<pomp_file_reference>` record.
+- An `@` file or symbol uses a `<pomp_file_reference>` record at its input position. The record preserves the file, original token and, when supplied, owning project, symbol and one-based line and column. It is not a work target. Manually typed `@path` text is still ordinary text.
 - An agent or team chosen from that list stays in the message text as `@[agent:developer]` or `@[team:feature-dev]`. The kind and roster ID distinguish identically named roles, teams and files. Mentions never set or clear the one-message recipient.
-- A message copied from the chat (its copy button or **Copy message**) puts only readable text on the clipboard. The page remembers that message: pasting exactly that text into the chat input inserts the message as it was sent, with its file chips and code snapshots, and adds its attached files and whole-file requests. Any other clipboard text is pasted as text.
+- **Copy message** puts readable text and an identity for the remembered message on the clipboard. The page restores references, ordered attachments and targets only when both the identity and the text match. Copying identical plain text elsewhere never brings back metadata.
 - Folders and missing files are left out.
 
 #### `ui/dropFiles`
@@ -291,13 +291,13 @@ Host text the page shows says what happened, the current state or a reason.
 
 | type | payload | notes |
 |---|---|---|
-| `host/hello` | `{ version, vsVersion?, locale?, includeEditorContextByDefault, composerPredictions, wordCompletion, showTurnBenchmarks, autoExpandThinking?, showRemainingQuota?, approvalMode, questionsEnabled, shortcuts }` | First message after `ui/ready`. See "host/hello" below. |
+| `host/hello` | `{ version, vsVersion?, locale?, includeEditorContextByDefault, workTargets?, composerPredictions, wordCompletion, showTurnBenchmarks, autoExpandThinking?, showRemainingQuota?, approvalMode, questionsEnabled, shortcuts }` | First message after `ui/ready`. See "host/hello" below. |
 | `host/editorFollow` | `{ live, bookmarks, requestId?, error? }` | Editor follow capability and applied settings. See "Host-internal messages". |
 | `bridge/state` | `{ state, message?, attempt?, nextRetryMs?, reason? }` | Engine connection state. See "bridge/state" below. |
 | `workspace/trustState` | `{ requestId?, root, required, trusted, fingerprint, files: [{ path, kind, detail? }], truncated?, error? }` | Workspace engine configuration needing trust. See "Workspace trust". |
 | `theme/changed` | `{ kind: "dark"\|"light", colors: { [cssVar]: value }, fontFamily?, fontSizePx? }` | Apply every `colors` entry. |
 | `session/info` | `{ model?, thinkingLevel?, sessionId?, sessionName?, contextUsage?, isStreaming, workingDirectory?, fastMode? }` | Session state for the composer. See "session/info" below. |
-| `chat/turnStarted` | `{ promptId, clientMessageId?, timestamp?, text?, attachments?, requestFiles?, editorContext?, team?, agent?, agentInstance?, main? }` | The host took a user message as a prompt. Time is Unix milliseconds, not when the page replayed it. |
+| `chat/turnStarted` | `{ promptId, clientMessageId?, timestamp?, text?, attachments?, requestFiles?, editorContext?, hasEditorContext?, readOnly?, team?, agent?, agentInstance?, main? }` | The host took a user message as a prompt. Time is Unix milliseconds, not when the page replayed it. |
 | `chat/steered` | `{ steerId, clientMessageId?, text, attachments?, requestFiles?, editorContext? }` | A message steered into the running agent. See "Steering" below. |
 | `chat/subagentAccepted` | `{ messageId, clientMessageId?, text, agentInstance, attachments?, requestFiles?, editorContext? }` | Existing subagent RPC acknowledged a direct message. It is acceptance, not that child's completion or a main turn. |
 | `chat/steerWithdrawn` | `{ steerIds }` | Stop took these steered messages back before the agent read them; their bubbles show 전달 안 됨 / Not delivered. See "Steering" below. |
@@ -307,7 +307,7 @@ Host text the page shows says what happened, the current state or a reason.
 | `chat/assistantEnd` | `{ messageId, stopReason?, errorMessage?, outputTokens?, generationDurationMs? }` | Finalize one bubble. Throughput is its reported output tokens divided by model-call seconds, excluding later tools, approval waits and other calls. |
 | `chat/toolStart` | `{ toolCallId, toolName, args?, isHostTool }` | Collapsible tool card inside the current turn. |
 | `chat/messageTarget` | `{ sessionId, role, bubbleId, promptId?, entryId?, retryEntryId?, canRetry? }` | Binds a live/replayed bubble to its active turn or persisted entry on the current branch. Bubbles with the same `retryEntryId` share one retry action; each keeps its own fork point. Identical text does not identify a target. |
-| `chat/messageActionResult` | `{ requestId, ok, error?, rewindText? }` | Reply to `chat/messageAction {requestId, sessionId, role, bubbleId, action, promptId?, entryId?}`. `cancel` targets the active run; `rewind` branches before the associated user entry without resubmitting it and returns that entry's user text as `rewindText` for the composer; `retry` branches before the associated user entry and resubmits its original payload; `fork` includes the selected entry. `{requestId, sessionId, action: "continue", promptId}` appends a follow-up only for the latest stopped turn on the current branch, without resending the original prompt or draining a paused queue. |
+| `chat/messageActionResult` | `{ requestId, ok, error?, rewindText?, rewindRequestFiles?, rewindAttachments?, rewindReadOnly? }` | Reply to `chat/messageAction {requestId, sessionId, role, bubbleId, action, promptId?, entryId?}`. `cancel` targets the active run. `rewind` branches before the user entry without resending it. The page restores its text, targets, attachments and read-only flag into an empty draft and sets `includeEditorContext` to `false` if it restores targets. `retry` branches before the entry and resubmits its original payload; `fork` includes the selected entry. `{requestId, sessionId, action: "continue", promptId}` appends a follow-up only for the latest stopped turn on the current branch, without resending the original prompt or draining a paused queue. |
 | `chat/olderHistory` | `{ sessionId, cursor, remaining }` | A long restored conversation showed only its newest items; `cursor` older items remain. Sent after the initial slice. Scrolling near the top asks for them with `chat/loadOlder`. |
 | `chat/olderLoaded` | `{ requestId, sessionId, ok, stale?, before?, nextCursor?, remaining?, frames? }` | Reply to `chat/loadOlder`. `frames` are the restored transcript messages of the page, inserted above the current items with the scroll position kept; `nextCursor` is the next `before` (0 = nothing left). `stale` means the restored history no longer belongs to the shown session. |
 | `chat/toolUpdate` | `{ toolCallId, text }` | Progress text; replace, not append. |
@@ -323,7 +323,7 @@ Host text the page shows says what happened, the current state or a reason.
 | `session/fastResult` | `{ requestId?, ok, error?, enabled, active }` | Exactly one answer per `session/fast`. |
 | `session/modeResult` | `{ requestId, ok, error? }` | Correlated acknowledgement for `session/mode`. |
 | `knowledge/draft` | `{ root, path, startLine, endLine, text }` | The editor's POMP ▸ Add to Knowledge. See "Knowledge". |
-| `composer/prefill` | `{ sessionId?, text?, codeReference?, inlinePaths?, files?: [{ path, fullPath }], requestFiles?: [{ path, fullPath, kind? }], includeEditorContext, send, target?, pickTarget? }` | Input from the editor or Solution Explorer's POMP menu. See "composer/prefill" below. |
+| `composer/prefill` | `{ sessionId?, text?, codeReference?, codeReferences?, referenceOrder?, inlinePaths?, files?, requestFiles?, includeEditorContext, editorSnapshot?, readOnly?, send, target?, pickTarget? }` | Input from the editor or Solution Explorer's POMP menu. See "composer/prefill" below. |
 | `work/open` | `{ view }` | Open that view of the work tab. See "work/open" below. |
 | `engine/info` | `{ source: "bundled"\|"settings"\|"installed", version?, verified, expectedVersion?, path? }` | Which omp runs. See "Engine version" below. |
 | `session/newResult` | `{ requestId?, status: "completed"\|"failed"\|"cancelled", message?, replaySessionId? }` | Exactly one answer per `session/new`. See "session/newResult" below. |
@@ -568,11 +568,15 @@ It comes from the code editor or Solution Explorer's POMP menu: ask, explain, re
 |---|---|
 | `sessionId` | originating chat, not the recipient; optional when opening the first chat before the engine has assigned an ID |
 | `text` | text for the input |
-| `codeReference` | `{ path, startLine, endLine, text }`: snapshot of the live editor selection (or current line), with inclusive one-based line numbers |
+| `codeReference` | `{ path, projectPath?, startLine, endLine, text }`: snapshot of the live editor selection (or current line), with inclusive one-based line numbers |
+| `codeReferences` | ordered snapshots in the same format, inserted together; may accompany reference `files` |
+| `referenceOrder` | mixed picker selection only: each `c` takes the next snapshot, each `f` the next file. Every item must occur exactly once. Files are inline references mirrored in the basket, not duplicate attachments. |
 | `inlinePaths` | absolute paths from Solution Explorer inserted as inline path chips at the saved draft selection, not request targets or basket files |
-| `files: [{ path, fullPath }]` | files for the context basket |
-| `requestFiles: [{ path, fullPath, kind? }]` | replace request targets, distinct from reference attachments; display path, absolute path and optional `solution`, `project` or `folder` kind |
+| `files: [{ path, fullPath, projectPath? }]` | files for the context basket; `projectPath` is only valid with `referenceOrder` |
+| `requestFiles: [{ path, fullPath, kind?, projectPath?, range? }]` | ordered work targets: display path, absolute path, kind, optional owning project and exact range (see `chat/send`) |
 | `includeEditorContext` | turn the editor context on |
+| `editorSnapshot` | optional bounded `<vs_context>` block captured from an untitled editor or a caret without an addressable target; requires `includeEditorContext`, excludes `requestFiles` and slash commands |
+| `readOnly` | `true` for explain, review or impact analysis without file changes or commands. Appending a new instruction (Ask → `Shift+Enter`, fix or write tests) clears the previous restriction unless `readOnly: true` is explicit. Without new text, omission preserves the draft's policy. |
 | `send` | send once, right away |
 | `target` | `{ kind: "agent"\|"team", id }`, sent by "to agent or team" |
 | `pickTarget` | open the send-target picker |
@@ -583,16 +587,17 @@ It comes from the code editor or Solution Explorer's POMP menu: ask, explain, re
   The send-target picker opens in the same conversation.
 - The page shows the chat and adds `files` to the context basket.
 - It turns the editor context on when asked.
-- It puts `text` into an empty input. An unsent draft is kept and the text appended, never sent.
-- `codeReference` inserts at the current conversation's saved textarea selection, without changing the clipboard, selecting another recipient or sending. A reference accepts a path of up to 4096 UTF-16 code units and up to 100,000 UTF-16 code units of source text.
+- For a draft prefill, the page appends `text` and any accompanying references (normalized internally as `insertions`) in one edit at the end of the draft. It never replaces the active selection, including in a rich draft.
+- Standalone `codeReference` or `codeReferences` insert at the current conversation's saved selection, without changing the clipboard, selecting another recipient or sending. A reference accepts a path of up to 4096 UTF-16 code units and up to 100,000 UTF-16 code units of source text.
 - The editor's copy command instead places the exact selection in `CF_UNICODETEXT` and the same reference (base64 UTF-8 JSON, `data-pomp-code-ref`) in `CF_HTML`. The composer treats it as a reference only when the metadata matches the visible plain text, allowing for newline normalization. Ordinary paste is unchanged.
 - The draft shows a compact filename and range. On send, each surviving reference becomes `<pomp_code_reference>{…}</pomp_code_reference>` at its original position; the JSON carries the path, lines and captured text, and escapes `<`. No file is reopened. Editing through a label converts it to ordinary text.
 - `send` sends the editor's text once, right away, if the chat can take a message. It does not commit or replace an IME composition in the chat draft. If the request cannot be sent, its text is staged after composition ends; it is not automatically retried.
 - A page that was not ready gets it once, at the end of its `ui/ready` snapshot, if within a minute.
 - Text is bounded to 4000 characters. Reference paths are at most 1024 characters, target paths 4096; there is no file-count truncation. Oversized prefill payloads are refused.
-- A nonempty `requestFiles` disables editor selection context. A confirmed **Ask in chat** from Solution Explorer sends only its question and captured scope, keeping the current draft, its targets and its recipient. If unavailable, the question and scope are staged instead. A request combining explicit targets with editor context or a recipient choice is draft-only.
+- A nonempty `requestFiles` disables editor selection context. **Ask in chat** sends only the question, captured scope and references explicitly added in that dialog. The existing draft, its targets, attachments and recipient stay separate. If unavailable, the question is staged instead. A request combining explicit targets with editor context or a recipient choice is draft-only.
 - **Move to chat input** and Solution Explorer presets replace the draft's targets and append their `text` without sending. `pickTarget` opens the recipient picker with the scope applied.
 - Scope is conversation-local. Ordinary reference additions do not clear it; an explicit editor-context request does.
+- Prefilled sends follow the same `workTargets` and `editorSnapshot` checks as [`chat/send`](#chatsend).
 
 ### work/open
 
@@ -704,8 +709,8 @@ A host-level error not tied to a turn. It is sent when:
 | `chat/loadOlder` | `{ requestId, sessionId, before }` | Load the restored items older than index `before`: about 80 items, starting at a turn, trimmed to stay under 512 KB. |
 | `btw/ask` | `{ requestId, question, recordId? }` | Ask a side question about this conversation. See "Side questions (/btw)". |
 | `btw/cancel` | `{ recordId? }` | Cancel the running side question. |
-| `workspace/countDraftTokens` | `{ requestId, root, sessionId, modelId, provider, text, attachments?: [{ path }], requestFiles?: [{ path, kind? }] }` | Count the draft, reference/target metadata and knowledge with the local tokenizer. |
-| `workspace/countBasketTokens` | `{ requestId, root, sessionId?, includeEditorContext, attachments?: [{ path }], requestFiles?: [{ path, kind? }] }` | Estimate what the next message adds beyond its text. |
+| `workspace/countDraftTokens` | `{ requestId, root, sessionId, modelId, provider, text, attachments?: [{ path }], requestFiles?: RequestFile[], readOnly?: boolean }` | Count the draft, reference/target metadata and knowledge with the local tokenizer. |
+| `workspace/countBasketTokens` | `{ requestId, root, sessionId?, includeEditorContext, editorSnapshot?, readOnly?: boolean, attachments?: [{ path }], requestFiles?: RequestFile[] }` | Estimate what the next message adds beyond its text. |
 | `workspace/findFiles` | `{ requestId, query, limit? }` | Files for the `@` mention list. |
 | `workspace/pickFiles` | `{ requestId }` | Show a multi-select file dialog. |
 | `chat/stop` | `{}` | Abort the running turn (design: cancel). |
@@ -746,7 +751,7 @@ A host-level error not tied to a turn. It is sent when:
 Payload:
 
 ```
-{ clientMessageId, text, includeEditorContext, attachments?: [{ path }], requestFiles?: [{ path, kind? }],
+{ clientMessageId, text, includeEditorContext, editorSnapshot?, readOnly?, attachments?: [{ path }], requestFiles?: [{ path, kind?, projectPath?, range? }],
   team?: string, agent?: string, agentInstance?: string, main?: true }
 ```
 
@@ -763,9 +768,19 @@ Payload:
 **Request targets**
 
 - Each `requestFiles` path is absolute. A missing `kind` means the whole physical file, even if it is a project or solution descriptor. `solution` and `project` use the saved descriptor to identify logical membership, not the containing directory. `folder` targets a physical directory. The host validates the paths and refuses oversized prompts rather than truncating targets.
+- `symbol` and `range` require `range: { startLine, startColumn, endLine, endColumn, label, fingerprint? }`; other kinds cannot have a range. Lines and UTF-16 columns are zero-based and the end is exclusive. `projectPath` is an absolute project descriptor and distinguishes linked files. `label` is a single-line display name, not source text.
+- The host checks the exact interval in the workspace buffer (or disk when closed). `fingerprint` is the lowercase SHA-256 of its UTF-8 bytes, preserving line endings. A changed, missing or invalid interval must be reselected.
+- If `host/hello.workTargets !== true`, the page refuses sends with `requestFiles` carrying `range` or `projectPath`, `readOnly: true` or an `editorSnapshot`. It never drops these constraints to send to an older host.
+- At capture, `composer/prefill`, `workspace/countBasketTokens` and send, `RequireEditorRead` checks workspace trust and project permissions for `editorSnapshot`. For a named document it also validates the absolute path with `PathGuard`; an untitled buffer requires editor-context permission.
+- A frozen `<vs_context>` uses `active_path` for a literal path. Legacy `active_file` display headers may include language and dirty-state metadata. `hasEditorContext` distinguishes a frozen context from no context even when there is no link to display.
+- A read-only request cannot use a running child, execute an engine slash command or override a running turn through steering. A team round receives a new assignment. If `chat/relayResult.rejectedClientMessageId` is present, that send was refused before submission. A failed response without confirmed rejection is not permission to retry automatically.
+- A `solution` path ending in a separator represents VS Open Folder membership, not a recursive `folder` target. Keep that separator on the wire.
+- A declaration can carry `range.symbolId` (opaque 64-character lowercase hex), `symbolKind`, and the optional navigation triple `nameLine`, `nameColumn`, `nameLength` (zero-based UTF-16, inside the interval). The host rebinds an identified symbol only if the owner, declaration and source fingerprint still match. Use the confirmed range in subsequent history and retries.
+- Queued sends retain the original editor context, not a later active document. Inline path chips are independent of both the basket and `requestFiles`. Admission errors use `queue_rejected` with the client message ID; `draft_rejected` in a turn end means no prompt was submitted. Restore the rejected input without overwriting another draft. Do not automatically resend on an unconfirmed transport outcome.
+- For oversized live lines, `read_buffer` accepts a single one-based `startLine` and zero-based UTF-16 `startColumn`; continue at `nextColumn`. Partial rows are not edit anchors.
 - Scope replaces active-selection context. The model is asked to read whole-file targets, and to inspect relevant members of broader targets as needed. `read_buffer` is preferred when available; disk-only recipients must disclose that unsaved changes are excluded.
 - This is task intent, not a sandbox or permission grant. Reference attachments are context, not extra targets.
-- Targets survive queue edit/reorder/dispatch, steering, direct delivery, cross-tab relay, history restoration and retry. Transcript metadata, relay records and run history carry `requestFiles: [{ path, kind? }]`.
+- Targets survive queue edit/reorder/dispatch, steering, direct delivery, cross-tab relay, history restoration and retry. Transcript metadata, relay records and run history preserve the same ordered `requestFiles` shape.
 - Engine slash-command sends with request targets are rejected; correlated rejection restores the draft and scope.
 
 **Targets**
@@ -785,7 +800,7 @@ Payload:
 #### `workspace/countDraftTokens`
 
 - The open context basket requests one total automatically on selection or attachment changes. It passes an empty draft so the displayed total covers only the selected context; old replies are ignored.
-- The host counts one text: the attachment list as a send writes it, the draft, and the conversation's knowledge block
+- The host counts one text: the work targets, attachment list, draft, read-only instruction (when `readOnly: true`) and the conversation's knowledge block
   (ticked defaults and picks, as the extension's `<pomp_knowledge>` block renders it).
 - The host asks a hidden POMP extension command, which counts with the engine's local tokenizer for the current model; no provider request is made.
 - Over 128,000 characters, or while a reply runs, the host answers with a characters-based estimate.
@@ -802,8 +817,8 @@ Payload:
 
 #### `workspace/countBasketTokens`
 
-- It covers what the next message adds beyond its text: the editor context and reference/target metadata. File contents are not pre-attached or counted.
-- The editor context is gathered exactly as a send would, when it is on.
+- It covers the editor context, reference/target metadata and any read-only instruction. File contents are not pre-attached or counted.
+- With editor context on, the host uses `editorSnapshot` if supplied rather than reading the current editor.
 - The result is a characters-based estimate: ASCII counts four per token, other characters one each.
 - It is not the model's tokenizer.
 - Answered by `workspace/basketTokens` `{ requestId, ok, tokens, editorContext, attachments, error? }`.
@@ -1241,8 +1256,7 @@ between turns, the message starts a new child turn. Codex children use the same 
 
 **Rerun**
 
-- Rerun uses the recorded typed text and exact target.
-- It uses no editor context and no attachments.
+- Rerun uses the original recipient, text, references, request targets and read-only setting. It never samples a later active editor. If an original editor snapshot is no longer available in memory, reselect it or retry from the original conversation.
 - It sends immediately when idle.
 - It enters the host queue when busy or when retained items exist.
 - An empty queue's stale pause does not delay an idle rerun.
@@ -1261,10 +1275,10 @@ between turns, the message starts a new child turn. Codex children use the same 
 **What is stored**
 
 - Team, agent and direct-message turns are recorded.
-- Retained: typed text (at most 4,000 characters), target metadata, timestamps/status.
+- Retained: submitted text including explicit code and path references, attached paths, work targets, recipient, read-only setting, presence of editor context and timestamps/status.
 - Retained: allowlisted metrics for jobs started during the turn.
 - Job progress/end updates those metrics.
-- Not stored: composed prompts, editor context, attachment paths, tool payloads, file contents.
+- The run-history file does not store composed prompts, automatically captured editor excerpts, tool payloads or contents of attached files.
 
 **Storage**
 

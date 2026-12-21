@@ -2,7 +2,8 @@
 # 1. node tests/inline-editor-model.mjs
 # 2. Add http://127.0.0.1:43127/v1 as a local model, select editor-fixture as the inline model,
 #    enable POMP automatic completions, disable other AI completion extensions and automatic captions.
-# 3. With that instance the only running DTE of its version:
+# 3. Open a saved disposable solution in its own directory below %TEMP%, and start POMP there.
+#    With that instance the only running DTE of its version:
 #    powershell -STA -File tests/inline-editor.ps1 -ProgId VisualStudio.DTE.17.0 -TitleFragment MyDisposableSolution
 # This opens a disposable C++ document, sends real keyboard input and checks the VS text model and model traffic.
 param([Parameter(Mandatory)][string]$ProgId, [Parameter(Mandatory)][string]$TitleFragment, [int]$Port = 43127, [switch]$InspectLayout)
@@ -26,7 +27,12 @@ function Await($message, [scriptblock]$test) {
     $time = [Diagnostics.Stopwatch]::StartNew()
     while (!(& $test)) { if ($time.Elapsed.TotalSeconds -gt 5) { throw $message }; Start-Sleep -Milliseconds 60 }
 }
-$path = Join-Path ([IO.Path]::GetTempPath()) ("pomp-inline-" + [guid]::NewGuid() + '.cpp')
+$solution = $dte.Solution.FullName
+if (!$solution -or ![IO.File]::Exists($solution)) { throw 'Open a saved disposable solution under %TEMP% first.' }
+$workspace = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($solution))
+$temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
+if (!$workspace.StartsWith($temp, [StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing to write outside a disposable %TEMP% workspace.' }
+$path = Join-Path $workspace ("pomp-inline-" + [guid]::NewGuid() + '.cpp')
 $head = "// POMP_INLINE_EDITOR_TEST`r`n// BEFORE "
 $rest = "`r`n// NEXT_SOURCE();`r`n"
 $tail = ' AFTER' + $rest

@@ -24,6 +24,8 @@ namespace Pomp.Hosting
         {
             var policy = ModePolicy;
             var mode = change?.Mode ?? from?.Mode ?? "normal";
+            var workers = mode == "ultra" ? UltraWorkersOrDefault(change?.UltraWorkers ?? from?.UltraWorkers,
+                change?.UltraWorker ?? from?.UltraWorker, change?.UltraThinking ?? from?.UltraThinking, policy.MaxUltraWorkers) : null;
             var minutes = from?.DurationMinutes ?? (int?)change?.MaxMinutes ?? policy.MaxMinutes;
             return new PompModePayload
             {
@@ -31,7 +33,8 @@ namespace Pomp.Hosting
                 Confirm = policy.Confirm, MaxMinutes = policy.MaxMinutes, TokenLimit = from?.TokenLimit ?? policy.TokenLimit,
                 DurationMinutes = mode == "persistent" ? minutes : null,
                 PersistentThinking = change?.PersistentThinking ?? from?.PersistentThinking,
-                UltraWorker = change?.UltraWorker ?? from?.UltraWorker, UltraThinking = change?.UltraThinking ?? from?.UltraThinking,
+                UltraWorkers = workers, UltraWorker = workers?[0].Worker, UltraThinking = workers?[0].Thinking,
+                MaxUltraWorkers = policy.MaxUltraWorkers,
                 Phase = phase, StartedAt = start, Tokens = tokens, Effort = effort, SentMode = start == null ? null : mode,
                 Deadline = mode == "persistent" ? start + minutes * 60000L : null,
             };
@@ -50,7 +53,9 @@ namespace Pomp.Hosting
             try
             {
                 RequireAcpWorkspace(ConversationRoot);
-                if (request.Mode == "ultra" && _partner.Kind != "team") ResolveAcpWorker(request.UltraWorker, request.UltraThinking, client);
+                if (request.Mode == "ultra" && _partner.Kind != "team")
+                    foreach (var entry in request.UltraWorkers!)
+                        ResolveAcpWorker(entry.Worker, entry.Thinking, client);
                 if (request.Mode != "persistent" && request.MaxMinutes != null) throw new ArgumentException(ModeChangedMessage);
                 if (request.Mode == "persistent")
                 {

@@ -11,6 +11,12 @@ const TIMEOUT_MS: Record<string, number> = { complete: 10000, caption: 12000, ed
 /** Bounds of the completion limit the host sends (VS option "자동완성 제한 시간(초)", 2–60 s). */
 const COMPLETE_TIMEOUT_RANGE = { min: 2000, max: 60000 } as const;
 
+// Match PompSession.Inline: base64 can take eight bytes per UTF-16 unit after JSON escaping.
+// Only edits need the larger envelope; knowledge batching retains its original encoded limit.
+const MAX_EDIT_ARGUMENT = 350000;
+const MAX_INLINE_ARGUMENT = 100000;
+const FIELD_LIMITS = { prefix: 12000, selection: 24000, suffix: 4000, instruction: 2000, language: 100 } as const;
+
 /**
  * Output tokens a reasoning model may spend on thinking that cannot be switched off. The output limit counts reasoning, and
  * some models (Muse Spark) have no "off": omp sends their lowest effort, which still thinks for a few hundred tokens.
@@ -66,7 +72,7 @@ export default function inlineAssistant(pi: ExtensionAPI): void {
     handler: async (args, ctx) => {
       let request: { id: string; mode: string; prefix: string; selection: string; suffix: string; instruction: string; language: string; model?: string; thinkingLevel?: string; specs?: Record<string, string>; sessionId?: string; timeoutMs?: number; localServerSyncPending?: boolean; serverHash?: string; challenge?: string; permit?: string };
       try {
-        if (args.length > 100000) return;
+        if (args.length > MAX_EDIT_ARGUMENT) return;
         request = JSON.parse(Buffer.from(args.trim(), "base64").toString("utf8"));
         if (!request || typeof request.id !== "string" || !/^[a-f0-9]{32}$/.test(request.id)) return;
         if (request.mode === "cancel" || request.mode === "continue") {
@@ -78,20 +84,25 @@ export default function inlineAssistant(pi: ExtensionAPI): void {
           return;
         }
         if (!["edit", "complete", "caption", "knowledge-batch", "rule-select", "knowledge-select", "prompt", "resolve"].includes(request.mode)) return;
-        for (const key of ["prefix", "selection", "suffix", "instruction", "language"] as const)
-          if (typeof request[key] !== "string" || request[key].length > 24000) return;
       } catch { return; }
       const dataText = (value: string): string => JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
       const batch = request.mode === "knowledge-batch";
-      if (batch && (typeof request.permit !== "string" || !/^[a-f0-9]{32}$/.test(request.permit))) return;
+      const editing = request.mode === "edit";
+      const gated = batch || request.permit !== undefined;
+      if (gated && (typeof request.permit !== "string" || !/^[a-f0-9]{32}$/.test(request.permit))) return;
       const notify = (result: object): void => ctx.ui.notify(
         "pomp-inline-result:" + Buffer.from(JSON.stringify({ id: request.id, ...result })).toString("base64"), "info");
       const respond = (result: { text?: string; error?: string; model?: { provider: string; id: string; name?: string }; models?: Record<string, { provider: string; id: string; name?: string } | null> }): void =>
-        notify(batch ? { sessionId: request.sessionId, permit: request.permit, ...result } : result);
+        notify(gated ? { sessionId: request.sessionId, permit: request.permit, ...result } : result);
       const currentSession = () => typeof request.sessionId === "string" && request.sessionId.length > 0 &&
         request.sessionId.length <= 128 && ctx.sessionManager.getSessionId() === request.sessionId;
       if (!currentSession() || ctx.agent?.kind === "sub") {
         respond({ error: "conversation-changed" }); return;
+      }
+      if (!editing && args.length > MAX_INLINE_ARGUMENT) { respond({ error: "input-too-large" }); return; }
+      for (const key of ["prefix", "selection", "suffix", "instruction", "language"] as const) {
+        if (typeof request[key] !== "string") { respond({ error: "invalid-result" }); return; }
+        if (request[key].length > FIELD_LIMITS[key]) { respond({ error: "input-too-large" }); return; }
       }
       if (request.model !== undefined && (typeof request.model !== "string" || request.model.length > 512)) { respond({ error: "invalid-model" }); return; }
       // "resolve" only says which model(s) the current choices mean now (shown in POMP); it calls no model.
@@ -146,7 +157,7 @@ export default function inlineAssistant(pi: ExtensionAPI): void {
       const abort = new AbortController();
       const ruleSelect = request.mode === "rule-select";
       const selecting = ruleSelect || request.mode === "knowledge-select";
-      const call: PendingInline = { controller: abort, cancelId: batch || request.mode === "complete" || selecting ? request.id : undefined, sessionId: request.sessionId };
+      const call: PendingInline = { controller: abort, cancelId: gated || request.mode === "complete" || selecting ? request.id : undefined, sessionId: request.sessionId };
       pending = call;
       // A completion uses the host's option when it sends one (whole milliseconds, within the option's bounds).
       const limit = request.mode === "complete" && Number.isInteger(request.timeoutMs)
@@ -159,7 +170,6 @@ export default function inlineAssistant(pi: ExtensionAPI): void {
         const apiKey = await ctx.modelRegistry.getApiKey(model);
         if (!currentSession() || abort.signal.aborted) throw new Error("cancelled");
         if (!sameTarget(model)) { respond({ error: "model-unavailable" }); return; }
-        const editing = request.mode === "edit";
         const caption = request.mode === "caption";
         const prompt = request.mode === "prompt";
         // Completions, captions and both selection stages are utility calls: reasoning off.
@@ -228,8 +238,8 @@ ${dataText(request.selection)}
             maxTokens = Math.min(maxTokens, remaining);
           }
         }
-        if (batch) {
-          // Never disclose notes on the initial command. Only this live call can consume the
+        if (gated) {
+          // Never disclose editor text or notes on the initial command. Only this live call can consume the
           // host's answer, and a timeout, cancellation or switch also releases the waiter.
           const challenge = randomBytes(16).toString("hex");
           const { promise, resolve } = Promise.withResolvers<void>();
@@ -244,12 +254,12 @@ ${dataText(request.selection)}
           await promise;
           if (pending !== call || !currentSession() || abort.signal.aborted) throw new Error("cancelled");
           // A registry refresh may replace the model rather than mutating the object used for credentials.
-          if (!sameTarget(editorModel(ctx, spec)) || !sameTarget(model)) {
+          if (!sameTarget(editorModel(ctx, spec?.trim())) || !sameTarget(model)) {
             respond({ error: "model-unavailable" }); return;
           }
         }
         // Do not pass the registry's mutable routing fields into the provider's async transport.
-        const target = batch || route ? { ...model, provider: used.provider, id: used.id, baseUrl, api } : model;
+        const target = gated || route ? { ...model, provider: used.provider, id: used.id, baseUrl, api } : model;
         const result = await completeSimple(target, input, { apiKey, maxTokens, signal: abort.signal, ...(effort ? { reasoning: effort } : { disableReasoning: true }), ...(disableQwen ? { onPayload: disableQwenReasoningPayload } : {}), hideThinkingSummary: true });
         // A failed or aborted request comes back as a message, not as an exception.
         if (!currentSession() || abort.signal.aborted) throw new Error("cancelled");
@@ -267,6 +277,7 @@ ${dataText(request.selection)}
           return;
         }
         if (result.stopReason === "error" || result.stopReason === "aborted") throw new Error(result.errorMessage || result.stopReason);
+        if (editing && result.stopReason !== "stop") { respond({ error: result.stopReason === "length" ? "input-too-large" : "invalid-result" }); return; }
         if (batch && (result.stopReason !== "stop" || result.provider !== used.provider || result.model !== used.id))
           throw new Error("invalid-result");
         let text = result.content.filter((part): part is { type: "text"; text: string } => part.type === "text").map(part => part.text).join("");

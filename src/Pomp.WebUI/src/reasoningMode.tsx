@@ -1,18 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type RefObject } from 'react';
-import { isAcpChat, persistentLabel, ultraHint, type ModeControls, type PersistentPicker } from './modeContext';
+import { isAcpChat, MAX_ULTRA_WORKERS, persistentLabel, ultraHint, workerSettings, type ModeControls, type PersistentPicker } from './modeContext';
 import { PersistentThinkingPicker } from './components/ModelPickers';
 import { UltraWorkerPicker } from './components/UltraWorkerPicker';
 import { Icon } from './components/Icon';
 import { formatCount, newId } from './format';
 import { useT, type Translate } from './i18n';
-import { send, type PersistentThinking, type Role, type SessionMode, type SetupModel } from './protocol';
+import { send, type PersistentThinking, type Role, type SessionMode, type SetupModel, type UltraWorkerEntry } from './protocol';
 import { fixedLevels, isAcpRole, reservedModel, thinkingLabel } from './setup';
 import { useSetupCommands } from './setupCommands';
 import type { Action, AppState } from './state';
 import { plainControls } from './components/RevealControls';
 
 type Mode = SessionMode['mode'];
-type WorkerSettings = Pick<SessionMode, 'ultraWorker' | 'ultraThinking'>;
+type WorkerSettings = Pick<SessionMode, 'ultraWorkers' | 'ultraWorker' | 'ultraThinking'>;
 interface Change extends WorkerSettings {
   scope: string;
   mode: Mode;
@@ -43,9 +43,21 @@ function needsRearm(info: SessionMode) {
 function matches(info: SessionMode, target: WorkerSettings & Pick<SessionMode, 'mode' | 'persistentThinking'>) {
   if (info.mode !== target.mode) return false;
   if (target.mode === 'persistent') return info.persistentThinking === target.persistentThinking;
-  return target.mode !== 'ultra' || (info.ultraWorker === target.ultraWorker && info.ultraThinking === target.ultraThinking);
+  if (target.mode !== 'ultra') return true;
+  const current = info.ultraWorkers;
+  return !!current && current.length === target.ultraWorkers?.length && target.ultraWorkers.every(
+    ({ worker, thinking }, index) => current[index].worker === worker && current[index].thinking === thinking);
 }
 
+function normalizeMode(info?: SessionMode): SessionMode | undefined {
+  if (!info) return;
+  const maxWorkers = Math.max(1, info.maxUltraWorkers ?? MAX_ULTRA_WORKERS);
+  let workers = info.ultraWorkers;
+  if (!workers?.length) workers = [{ worker: info.ultraWorker, thinking: info.ultraThinking }];
+  else if (workers.length > maxWorkers) workers = workers.slice(0, maxWorkers);
+  else if (info.ultraWorker === workers[0].worker && info.ultraThinking === workers[0].thinking) return info;
+  return { ...info, ...workerSettings(workers) };
+}
 
 function persistentChoices(levels: string[] | undefined, managed: boolean): PersistentThinking[] {
   const fixed = levels ? fixedLevels.filter(level => levels.includes(level)) : [];
@@ -55,13 +67,13 @@ function persistentChoices(levels: string[] | undefined, managed: boolean): Pers
 }
 
 // Native auto and role routes resolve at delegation time.
-function offeredLevels(model: string | undefined, models?: SetupModel[]): string[] | undefined {
-  if (!model) return fixedLevels;
-  if (!models) return undefined;
+function offeredLevels(model: string | undefined, models?: SetupModel[]) {
+  if (!model) return { levels: fixedLevels };
   const slash = model.indexOf('/');
   const provider = model.slice(0, slash), id = model.slice(slash + 1);
-  const levels = models.find(model => model.provider === provider && model.id === id)?.thinkingLevels;
-  return levels ? fixedLevels.filter(level => levels.includes(level)) : [];
+  const match = models?.find(item => item.provider === provider && item.id === id);
+  const levels = models && fixedLevels.filter(level => match?.thinkingLevels?.includes(level));
+  return { levels, missingAcp: !match && isAcpRole(model) };
 }
 
 function wireSummary(t: Translate, info: SessionMode, persistentThinking?: PersistentThinking) {
@@ -70,8 +82,8 @@ function wireSummary(t: Translate, info: SessionMode, persistentThinking?: Persi
   const managed = ultra ? info.ultraManaged : info.mode === 'persistent' && info.persistentManaged;
   const selected = [t('mode.requested', { mode: t(`mode.${info.mode}`) }), managed && t('mode.managed'),
     info.mode === 'persistent' && persistentLabel(t, persistentThinking),
-    ultra && ultraHint(t, info.ultraManaged, info.ultraWorker),
-    ultra && t('mode.workerThinking', { level: thinkingLabel(t, info.ultraThinking ?? 'auto') })].filter(Boolean).join(' · ');
+    ultra && ultraHint(t, info),
+    ultra && info.ultraWorkers && t('mode.workerThinking', { level: info.ultraWorkers.map(row => thinkingLabel(t, row.thinking ?? 'auto')).join(', ') })].filter(Boolean).join(' · ');
   if ((managed || ultra) && !info.sentMode) return selected;
   return [selected, t('mode.wire', { mode: info.sentMode || unknown }),
     t('mode.effort', { effort: info.effort || unknown }),
@@ -128,22 +140,26 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
   locked: RefObject<boolean>, otherRequest: () => boolean) {
   const session = state.session;
   const acp = isAcpChat(session, state.setup?.currentModel);
-  const info = session?.mode;
+  const info = useMemo(() => normalizeMode(session?.mode), [session?.mode]);
   const scope = useMemo(() => JSON.stringify([session?.workingDirectory, session?.sessionId, session?.model?.provider, session?.model?.id]),
     [session?.workingDirectory, session?.sessionId, session?.model?.provider, session?.model?.id]);
   const [change, setChange] = useState<Change>();
-  const workerButton = useRef<HTMLButtonElement>(null);
   const selected = change ?? info;
-  const worker = selected?.mode === 'ultra' ? selected.ultraWorker : undefined;
-  const agent = worker?.startsWith('agent:') ? role(worker.slice(6)) : undefined;
-  const workerModel = worker?.startsWith('model:') ? worker.slice(6) : isAcpRole(agent?.model) ? agent?.model : undefined;
-  const inheritAcp = acp && (!worker || (!!agent && !agent.model));
+  const workers = selected?.mode === 'ultra' ? selected.ultraWorkers : undefined;
   const setupModel = state.setup?.currentModel;
   const sameModel = !setupModel || !session?.model ||
     (session.model.provider === setupModel.provider && session.model.id === setupModel.id);
   const chatLevels = sameModel ? state.setup?.thinkingLevels : undefined;
-  const levels = useMemo(() => inheritAcp ? fixedLevels.filter(level => chatLevels?.includes(level))
-    : offeredLevels(workerModel, state.setup?.models), [inheritAcp, chatLevels, workerModel, state.setup?.models]);
+  const catalog = state.setup?.models;
+  const rows = useMemo(() => workers?.map(({ worker, thinking }) => {
+    const agent = worker?.startsWith('agent:') ? role(worker.slice(6)) : undefined;
+    const model = worker?.startsWith('model:') ? worker.slice(6) : isAcpRole(agent?.model) ? agent?.model : undefined;
+    const inheritAcp = acp && (!worker || (!!agent && !agent.model));
+    const { levels, missingAcp } = inheritAcp
+      ? { levels: fixedLevels.filter(level => chatLevels?.includes(level)), missingAcp: false }
+      : offeredLevels(model, catalog);
+    return { levels, missingAcp, resetThinking: !!thinking && !levels?.some(level => level === thinking) };
+  }) ?? [], [workers, role, acp, chatLevels, catalog]);
   const chatThinking = session?.thinkingLevel || (sameModel && state.setup?.currentThinking);
   const managed = !!info?.persistentManaged;
   const choices = useMemo(() => persistentChoices(chatLevels, managed), [chatLevels, managed]);
@@ -152,7 +168,8 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
   const models = feedback('models');
   const requestModels = useCallback(() => postSetup('models', requestId => ({ requestId, action: 'listModels' })), [postSetup]);
   // A restored session or /ultra model can select a direct worker before the picker has ever been opened.
-  const loadingLevels = !levels && !models.done && !models.error && !state.setup?.modelsError;
+  const loadingLevels = !models.done && !models.error && !state.setup?.modelsError && rows.some(row => !row.levels);
+  const waitingForLevels = loadingLevels && rows.some(row => !row.levels && (row.resetThinking || row.missingAcp));
   useEffect(() => {
     if (loadingLevels && !models.pending && !change?.requestId) requestModels();
   }, [loadingLevels, models.pending, change?.requestId, requestModels]);
@@ -166,6 +183,7 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
       ...(next.mode === 'persistent' ? { maxMinutes: Number(next.minutes) } : {}),
       ...(next.mode === 'persistent' && next.persistentThinking ? { persistentThinking: next.persistentThinking } : {}),
       ...(next.restoreMode ? { restoreMode: next.restoreMode } : {}),
+      ...(next.ultraWorkers ? { ultraWorkers: next.ultraWorkers } : {}),
       ...(next.ultraWorker ? { ultraWorker: next.ultraWorker } : {}),
       ...(next.ultraThinking ? { ultraThinking: next.ultraThinking } : {}) })) {
       finish(); notice(t('error.hostUnavailable'), 'error'); return;
@@ -203,7 +221,7 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
     const stats = Object.values(progress(t, info, Date.now())).filter(Boolean).join(' · ');
     const duration = info.durationMinutes && t('mode.selectedDuration', { count: info.durationMinutes });
     notice([wireSummary(t, info, info.persistentThinking ?? inherited), duration, stats, needsRearm(info) && t('mode.rearm'), info.warning, modeDetails(t, info),
-      explainUltra && `${t('mode.ultra')} · ${ultraHint(t, info.ultraManaged, info.ultraWorker)}`, explainUltra && t('mode.ultraInfo'),
+      explainUltra && `${t('mode.ultra')} · ${ultraHint(t, info)}`, explainUltra && t('mode.ultraInfo'),
       ultraStatus && t('mode.syntax')].filter(Boolean).join('\n'), 'info');
   };
   const unsupported = (mode: Mode) => notice(mode === 'ultra'
@@ -213,10 +231,10 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
     if (!info || (mode === 'persistent' && !info.persistentAvailable) || (mode === 'ultra' && !info.ultraAvailable)) {
       unsupported(mode); return;
     }
-    const next = { scope, mode, ...options, persistentThinking: mode === 'persistent' ? info.persistentThinking : undefined };
+    const settings = mode === 'ultra' && !options.ultraWorkers ? workerSettings(info.ultraWorkers ?? [{}]) : options;
+    const next = { scope, mode, ...settings, persistentThinking: mode === 'persistent' ? info.persistentThinking : undefined };
     if (matches(info, next)) { done?.(); return; }
-    start({ ...next, restoreWorker: options.restoreMode === 'ultra'
-      ? { ultraWorker: info.ultraWorker, ultraThinking: info.ultraThinking } : undefined,
+    start({ ...next, restoreWorker: options.restoreMode === 'ultra' && info.ultraWorkers ? workerSettings(info.ultraWorkers) : undefined,
       command: done ? { draft: state.composer, done } : undefined });
   };
   const command: ModeControls['command'] = (name, args, done) => {
@@ -226,22 +244,25 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
       if (!(name === 'persistent' ? info?.persistentAvailable : info?.ultraAvailable)) unsupported(name);
       done(); return;
     }
-    const ultraThinking = info?.mode === 'ultra' ? info.ultraThinking : undefined;
     if (!verb || verb === 'on' || verb === 'off') {
       const off = verb === 'off' || (!verb && info?.mode === name);
       const mode = off ? (info?.mode === name ? 'normal' : info?.mode ?? name) : name;
-      choose(mode, done, mode === 'ultra' && info?.mode === 'ultra' ? { ultraWorker: info.ultraWorker, ultraThinking } : {}); return;
+      choose(mode, done); return;
     }
     if (name === 'ultra') {
-      if (verb === 'auto') { choose(name, done, { ultraThinking }); return; }
+      const selectFirst = (worker?: string) => {
+        const current = info?.ultraWorkers ?? [{}];
+        choose(name, done, workerSettings(current.with(0, { worker, thinking: current[0].thinking })));
+      };
+      if (verb === 'auto') { selectFirst(); return; }
       const selector = /^(?:agent[ \t]+([\w.-]+)|model[ \t]+([^/\s]+\/[^/\s]\S*))$/iu.exec(args);
       if (!selector) { notice(t('mode.syntax')); return; }
       const route = selector[1] ? role(selector[1])?.model : selector[2];
       if (route && reservedModel.test(route) && !isAcpRole(route)) { notice(t('setup.acp.unavailable')); return; }
       const ultraWorker = selector[1] ? `agent:${selector[1]}` : `model:${selector[2]}`;
-      choose(name, done, { ultraWorker, ultraThinking }); return;
+      selectFirst(ultraWorker); return;
     }
-    if (args.startsWith('/') || state.selectedTarget) { notice(t('mode.task')); return; }
+    if (args.startsWith('/') || state.composer.selectedTarget) { notice(t('mode.task')); return; }
     if (disabled || otherRequest()) { notice(info ? t('mode.idle') : t('mode.unsupported', { mode: t('mode.persistent') })); return; }
     if (needsRearm(info)) { notice(t('mode.rearm')); return; }
     const restoreMode = info.mode === 'persistent' ? undefined : info.mode;
@@ -265,20 +286,19 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
       (change.mode === 'persistent' && !!change.requestId && (active(info) || needsRearm(info))) ||
       !!draft && (state.composer.text !== draft.text ||
         state.composer.attachments !== draft.attachments || state.composer.requestFiles !== draft.requestFiles ||
-        state.composer.references !== draft.references || state.composer.composing || (!!change.restoreMode && !!state.selectedTarget));
+        state.composer.references !== draft.references || state.composer.composing || (!!change.restoreMode && !!state.composer.selectedTarget));
     if (!change.requestId) {
       if (interrupted || active(info)) { finish(); notice(t('mode.changed')); }
       else if (change.mode === 'ultra' && !info.ultraAvailable) { finish(); unsupported('ultra'); }
       else if (change.mode === 'ultra') {
-        if (isAcpRole(workerModel)) {
-          if (loadingLevels) return;
-          if (!state.setup?.models?.some(item => `${item.provider}/${item.id}` === workerModel)) {
-            finish(); notice(t('setup.acp.unavailable')); return;
-          }
-        }
-        if (change.ultraThinking && loadingLevels) return;
-        const next = change.ultraThinking && !levels?.includes(change.ultraThinking)
-          ? { ...change, ultraThinking: undefined } : change;
+        if (waitingForLevels) return;
+        if (rows.some(row => row.missingAcp)) { finish(); notice(t('setup.acp.unavailable')); return; }
+        const maxWorkers = Math.max(1, info.maxUltraWorkers ?? MAX_ULTRA_WORKERS);
+        const trimmed = workers && workers.length > maxWorkers ? workers.slice(0, maxWorkers) : workers;
+        const resetNeeded = !!trimmed && rows.slice(0, trimmed.length).some(row => row.resetThinking);
+        const next = trimmed && (trimmed !== workers || resetNeeded)
+          ? { ...change, ...workerSettings(trimmed.map((entry, i) => rows[i].resetThinking ? { worker: entry.worker } : entry)) }
+          : change;
         if (change.immediate) post(next);
         else if (next !== change) setChange(next);
       }
@@ -335,19 +355,19 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
     else finish();
   };
   const controls: ModeControls = { info, persistent, pending: !!change, pendingMode: change?.mode, cancel: change && !changing ? cancel : undefined,
-    disabled, command, change: mode => {
-      if (mode === 'ultra' && info?.mode === 'ultra') workerButton.current?.click();
-      else choose(mode);
-    } };
-  const picker = selected?.mode === 'ultra' && <UltraWorkerPicker key={scope} button={workerButton}
-    setup={state.setup} models={models} requestModels={requestModels} worker={worker}
-    thinking={selected.ultraThinking} levels={levels}
-    disabled={!info?.ultraAvailable || (change ? !!changing : disabled)}
-    onChoose={(ultraWorker, ultraThinking) => {
-      if (change) setChange({ ...change, ultraWorker, ultraThinking });
-      else choose('ultra', undefined, { ultraWorker, ultraThinking });
-    }} />;
-  const invalid = change?.mode === 'ultra' ? (!!change.ultraThinking || isAcpRole(workerModel)) && loadingLevels
+    disabled, command, change: choose };
+  const maxWorkers = Math.max(1, info?.maxUltraWorkers ?? MAX_ULTRA_WORKERS);
+  const changeWorkers = (entries: UltraWorkerEntry[]) => {
+    const settings = workerSettings(entries.slice(0, maxWorkers));
+    if (change) setChange({ ...change, ...settings });
+    else choose('ultra', undefined, settings);
+  };
+  const picker = workers && <div className="mode-workers" key={scope}>
+    {rows.map(({ levels }, index) => <UltraWorkerPicker key={index} workers={workers} index={index} maxWorkers={maxWorkers} levels={levels}
+      setup={state.setup} models={models} requestModels={requestModels} onChange={changeWorkers}
+      disabled={!info?.ultraAvailable || (change ? !!changing : disabled)} />)}
+  </div>;
+  const invalid = change?.mode === 'ultra' ? waitingForLevels
     : change?.mode === 'persistent' && !!info && !validMinutes(change.minutes ?? '', info.maxMinutes);
   const unchanged = info && (change?.mode === 'ultra' ? matches(info, change)
     : change?.mode === 'persistent' && matches(info, change) && info.durationMinutes === Number(change.minutes));

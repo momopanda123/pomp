@@ -1,9 +1,10 @@
 import { encodeCodeReference, type CodeReference } from './codeReferences';
-import { encodeInlineFile, mentionText, splitUserReferences, validInlineFile, type InlineFile, type PartnerMention } from './inlineFileReferences';
+import { encodeInlineFile, mentionSelectionToken, mentionText, splitUserReferences, validInlineFile, type InlineFile, type PartnerMention } from './inlineFileReferences';
+import type { WorkspaceFile } from './protocol';
 
 export interface SelectionRange { start: number; end: number }
-// `mention`: a file chosen from the `@` list. It is the same chip, but it is sent as that `@` token, which the engine reads itself.
-type ReferenceSpan = SelectionRange & ({ reference: CodeReference } | { file: InlineFile; mention?: string } | { partner: PartnerMention } |
+// Only an @ selection has a mention token and a matching basket row, including after restoration.
+type ReferenceSpan = SelectionRange & ({ reference: CodeReference } | { file: WorkspaceFile; mention?: string } | { partner: PartnerMention } |
   { pasteId: string; original: ReferenceDraft; files?: readonly InlineFile[] });
 export interface ReferenceDraft { text: string; references?: readonly ReferenceSpan[] }
 /** `fragment`: text with its own references, inserted as it is (a message copied from the chat). */
@@ -18,6 +19,27 @@ function label(ref: CodeReference): string {
 // Draft offsets are UTF-16 offsets. One object replacement character is one editable atom;
 // its span metadata, never the character or display name, determines what is sent.
 const ATOM = '\uFFFC';
+
+/** A combined picker selection is one insertion. File mentions mirror the basket, while
+ * snapshots keep their exact captured text. No separate sorting on send or recovery. */
+export function mixedReferenceDraft(order: string, files: WorkspaceFile[], code: CodeReference[]): ReferenceDraft | undefined {
+  if (!files.length || !code.length || order.length !== files.length + code.length) return;
+  let text = '', f = 0, c = 0;
+  const references: ReferenceSpan[] = [];
+  for (const kind of order) {
+    const start = text.length;
+    if (kind === 'f' && f < files.length) {
+      const file = files[f++]!;
+      text += ATOM;
+      references.push({ start, end: text.length, file, mention: mentionSelectionToken(file) });
+    } else if (kind === 'c' && c < code.length) {
+      const reference = code[c++]!;
+      text += label(reference);
+      references.push({ start, end: text.length, reference });
+    } else return;
+  }
+  return { text, references };
+}
 
 /** Both the native insert button and clipboard paste use exactly the visible absolute paths. */
 export function pathReferences(paths: string[]): PendingReference | undefined {
@@ -106,7 +128,7 @@ export function insertReferences(draft: ReferenceDraft, range: SelectionRange, r
 }
 
 /** Every selection in the @ list replaces only its query with one editable atom. */
-export function insertMention(draft: ReferenceDraft, range: SelectionRange, chip: { file: InlineFile; mention: string } | { partner: PartnerMention }): ReferenceDraft {
+export function insertMention(draft: ReferenceDraft, range: SelectionRange, chip: { file: WorkspaceFile; mention: string } | { partner: PartnerMention }): ReferenceDraft {
   const after = draft.text.startsWith(' ', range.end) ? '' : ' ';
   const text = draft.text.slice(0, range.start) + ATOM + after + draft.text.slice(range.end);
   return replace(draft, text, range.start, range.end, [{ start: range.start, end: range.start + 1, ...chip }]);
@@ -133,7 +155,7 @@ export function expandReferenceDraft(draft: ReferenceDraft): string {
   let end = 0;
   for (const span of draft.references) {
     parts.push(draft.text.slice(end, span.start), 'partner' in span ? mentionText(span.partner)
-      : 'file' in span ? span.mention ?? encodeInlineFile(span.file) : 'reference' in span ? encodeCodeReference(span.reference) : '');
+      : 'file' in span ? encodeInlineFile(span.file, span.mention) : 'reference' in span ? encodeCodeReference(span.reference) : '');
     end = span.end;
   }
   parts.push(draft.text.slice(end));
@@ -152,7 +174,12 @@ export function restoreReferenceDraft(wire: string, preceding?: ReferenceDraft):
       references.push({ start, end: text.length, reference: part });
     } else {
       text += ATOM;
-      references.push({ start, end: text.length, ...('kind' in part ? { partner: part } : { file: part }) });
+      if ('kind' in part) references.push({ start, end: text.length, partner: part });
+      else if (part.mention) {
+        const { mention, ...file }: WorkspaceFile & { mention?: string } = part;
+        if (file.line !== undefined) file.kind = 'symbol';
+        references.push({ start, end: text.length, file, mention });
+      } else references.push({ start, end: text.length, file: part });
     }
   }
   return { text, references: references.length ? references : undefined };

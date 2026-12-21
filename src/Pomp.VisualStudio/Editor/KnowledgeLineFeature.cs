@@ -42,11 +42,13 @@ namespace Pomp.VisualStudio.Editor
         private const int MaxChars = 500000;
 
         /// <summary>The lines a knowledge piece is made from: the selected lines of the view, or its caret line when nothing is selected (see <see cref="KnowledgeLineSpans.Read"/>).</summary>
-        internal static KnowledgeDraft ReadLines(ITextView view, string fullPath)
+        internal static Func<KnowledgeDraft> CaptureLines(ITextView view, string fullPath)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            var selection = view.Selection.IsEmpty ? (SnapshotSpan?)null : view.Selection.StreamSelectionSpan.SnapshotSpan;
-            return KnowledgeLineSpans.Read(view.TextSnapshot, view.Caret.Position.BufferPosition, selection, fullPath, MaxChars);
+            if (!ContinuousSelection.TryGet(view, out var selection)) throw new InvalidOperationException(ContinuousSelection.Required);
+            var snapshot = view.TextSnapshot;
+            var caret = view.Caret.Position.BufferPosition;
+            return () => KnowledgeLineSpans.Read(snapshot, caret, selection, fullPath, MaxChars);
         }
 
         private sealed class ViewController

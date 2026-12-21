@@ -35,7 +35,7 @@ namespace Pomp.Hosting
             {
                 var draft = args["text"]?.Type == JTokenType.String ? (string?)args["text"] : null;
                 var session = (string?)args["sessionId"]; var model = (string?)args["modelId"]; var provider = (string?)args["provider"];
-                if (draft == null || draft.Length > 128000 || string.IsNullOrEmpty(session) || session!.Length > 256 || string.IsNullOrEmpty(model) || model!.Length > 512 || string.IsNullOrEmpty(provider) || provider!.Length > 512) throw new ArgumentException(PompLanguage.Pick("모델, 세션 또는 초안 텍스트가 올바르지 않아요.", "The model, session or draft text is invalid."));
+                if (draft == null || draft.Length > MaxPromptFrameBytes || string.IsNullOrEmpty(session) || session!.Length > 256 || string.IsNullOrEmpty(model) || model!.Length > 512 || string.IsNullOrEmpty(provider) || provider!.Length > 512) throw new ArgumentException(PompLanguage.Pick("모델, 세션 또는 초안 텍스트가 올바르지 않아요.", "The model, session or draft text is invalid."));
                 var paths = (args["attachments"] as JArray ?? new JArray()).OfType<JObject>().Select(item => item.GetString("path") ?? string.Empty)
                     .Where(path => path.Length > 0 && path.Length <= 4096 && !path.Any(char.IsControl)).ToList();
                 var scope = args["requestFiles"] == null ? "" : PromptDisplay.RequestPrefixArgument(args["requestFiles"], CanReadBuffer());
@@ -51,7 +51,7 @@ namespace Pomp.Hosting
                 lock (_stateLock) if (!CurrentLocked()) throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었거나 확인되지 않았어요.", "Conversation changed or is unconfirmed."));
                 var root = await _environment.GetWorkspaceRootAsync(request.Token).ConfigureAwait(false);
                 if (!string.Equals(root, (string?)args["root"], StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "Workspace changed."));
-                var text = BasketText(draft, paths, root, session!, scope);
+                var text = BasketText(draft, paths, root, session!, scope, args.GetBool("readOnly") == true);
                 // Read before the state lock: the hub's lock is never taken inside it (the page's ready handler nests them the other way).
                 var asking = _ui.PendingRequestCount > 0;
                 bool localEstimate;
@@ -117,12 +117,14 @@ namespace Pomp.Hosting
         }
 
         /// <summary>The draft, the attachment list and the conversation's knowledge block, each as the model receives it.</summary>
-        private string BasketText(string draft, IReadOnlyList<string> paths, string root, string session, string scope)
+        private string BasketText(string draft, IReadOnlyList<string> paths, string root, string session, string scope, bool readOnly)
         {
             var parts = new List<string>();
             if (scope.Length > 0) parts.Add(scope);
             if (paths.Count > 0) parts.Add(PromptDisplay.AttachmentsHeader(CanReadBuffer()) + "\n" + string.Join("\n", paths.Select(path => "- " + path)));
-            if (draft.Length > 0) parts.Add(draft);
+            if (draft.Length > 0 || readOnly && parts.Count == 0) parts.Add(draft);
+            // The trailer supplies its own separator, even when the basket has no draft text.
+            if (readOnly) parts[parts.Count - 1] = PromptDisplay.ReadOnlyRequest(parts[parts.Count - 1]);
             try
             {
                 var store = new KnowledgeStore(_environment.DataDirectory, root, _options.UserHome);

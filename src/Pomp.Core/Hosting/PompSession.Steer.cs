@@ -36,10 +36,15 @@ namespace Pomp.Hosting
         /// <summary>Goes to this conversation itself, with message text rather than an engine slash command.</summary>
         private static bool CanSteer(ChatSendPayload send)
         {
-            if (!string.IsNullOrWhiteSpace(send.Team) || !string.IsNullOrWhiteSpace(send.Agent) || !string.IsNullOrWhiteSpace(send.AgentInstance)) return false;
+            if (send.ReadOnly || !string.IsNullOrWhiteSpace(send.Team) || !string.IsNullOrWhiteSpace(send.Agent) || !string.IsNullOrWhiteSpace(send.AgentInstance)) return false;
             var text = SteerText(send.Text);
             return !text.StartsWith("/", StringComparison.Ordinal) && (text.Length > 0 || send.Attachments?.Count > 0 || send.RequestFiles?.Count > 0);
         }
+
+        // A queued partner or relay needs its own dispatch. Even a local team relay has no Team on
+        // Send: its recipient lives on the queue item and steering would bypass team routing entirely.
+        private static bool CanSteerQueued(QueuedChat item) =>
+            item.Relay == null && (item.Partner == null || item.Partner.Kind == "main") && CanSteer(item.Send);
 
         private bool IsSteerableLocked(long generation) =>
             generation == _chatStopGeneration && (_turns.Count > 0 || _info.IsStreaming) && ChatBridgeState == BridgeState.Running && !_sessionSwitchUncertain;
@@ -47,16 +52,34 @@ namespace Pomp.Hosting
         /// <summary>chat/steer: to the running agent; otherwise use ordinary send/queue handling.</summary>
         private async Task HandleChatSteerAsync(ChatSendPayload send, long generation)
         {
-            if (send.RequestFiles?.Count > 0)
+            send.Text = SteerText(send.Text);
+            if (HasWorkInput(send))
             {
-                try { ValidateQueuedSend(send); }
+                try
+                {
+                    string? owner;
+                    lock (_stateLock) owner = _info.SessionId;
+                    await ValidateScopedSendAsync(send, _disposeCts.Token, capture: true, steering: true).ConfigureAwait(false);
+                    lock (_stateLock)
+                        if (owner != _info.SessionId || generation != _chatStopGeneration) throw StaleBubble();
+                }
                 catch (Exception ex)
                 {
                     _ui.Post(UiMessageTypes.Error, new UiErrorInfo { Code = "queue_rejected", ClientMessageId = send.ClientMessageId, Message = ex.Message, Retryable = false }, UiDelivery.State);
                     return;
                 }
             }
-            if (CanSteer(send) && await SteerAsync(send, generation).ConfigureAwait(false) != SteerOutcome.NotRunning) return;
+            if (CanSteer(send))
+            {
+                var outcome = await SteerAsync(send, generation).ConfigureAwait(false);
+                if (outcome == SteerOutcome.Sent) return;
+                if (outcome == SteerOutcome.Failed)
+                {
+                    _ui.Post(UiMessageTypes.Error, new UiErrorInfo { Code = "queue_rejected", ClientMessageId = send.ClientMessageId,
+                        Message = PompLanguage.Pick("메시지를 전달하지 못했어요.", "The message was not delivered."), Retryable = false }, UiDelivery.State);
+                    return;
+                }
+            }
             await HandleChatSendAsync(send, generation).ConfigureAwait(false);
         }
 
@@ -64,6 +87,7 @@ namespace Pomp.Hosting
         private async Task SteerQueuedAsync(string requestId, string? id)
         {
             QueuedChat item;
+            ChatSendPayload send;
             long generation;
             string? session;
             try
@@ -71,58 +95,62 @@ namespace Pomp.Hosting
                 lock (_stateLock)
                 {
                     item = _chatQueue.FirstOrDefault(q => q.Id == id) ?? throw new ArgumentException(PompLanguage.Pick("대기열 항목을 찾을 수 없어요.", "Queue item was not found."));
-                    if (!CanSteer(item.Send)) throw new InvalidOperationException(PompLanguage.Pick("대상을 고른 메시지나 명령은 지금 보낼 수 없어요.", "A message with a chosen recipient or a command cannot be sent now."));
-                    // A remote message's access and budget hold for its own turn: steered into the running turn it would run without them.
                     if (item.Relay?.RunAccess != null) throw new InvalidOperationException(RunLimitedSteerRefusal);
+                    if (!CanSteerQueued(item)) throw new InvalidOperationException(PompLanguage.Pick("대상을 고른 메시지나 명령은 지금 보낼 수 없어요.", "A message with a chosen recipient or a command cannot be sent now."));
                     if (_queueSession != _info.SessionId) throw new InvalidOperationException(PompLanguage.Pick("이 대기열은 다른 대화의 항목이에요.", "This queue belongs to another conversation."));
-                    item.Send.Text = SteerText(item.Send.Text);
+                    send = CopySend(item.Send);
+                    send.Text = SteerText(send.Text);
                     generation = _chatStopGeneration;
                     session = _queueSession;
-                    _chatQueue.Remove(item);
-                    // Out of the queue but not in a turn yet: its sender must not read that as "removed".
-                    if (item.Relay != null) item.Relay.State = RelayState.Admitting;
                 }
+                await ValidateScopedSendAsync(send, _disposeCts.Token, capture: false, steering: true).ConfigureAwait(false);
+                lock (_stateLock)
+                    if (session != _info.SessionId || generation != _chatStopGeneration || !_chatQueue.Remove(item)) throw StaleBubble();
             }
             catch (Exception ex) { Reply(UiMessageTypes.ChatQueueReply, requestId, ex.Message); return; }
 
             PublishChatQueue();
             Reply(UiMessageTypes.ChatQueueReply, requestId, null);
-            var send = CopySend(item.Send);
-            send.ClientMessageId = (item.Send.ClientMessageId?.StartsWith(HookMessagePrefix, StringComparison.Ordinal) == true ? HookMessagePrefix : "queue-") + Guid.NewGuid().ToString("N");
+            send.ClientMessageId = (send.ClientMessageId?.StartsWith(HookMessagePrefix, StringComparison.Ordinal) == true ? HookMessagePrefix : "queue-") + Guid.NewGuid().ToString("N");
             switch (await SteerAsync(send, generation).ConfigureAwait(false))
             {
-                case SteerOutcome.Sent:
-                    // The running turn took it: that turn's end is its end.
-                    if (item.Relay != null) AttachRelayToRunningTurn(item.Relay);
-                    break;
                 case SteerOutcome.NotRunning:
                     // Nothing to steer. While background work still holds the engine the item waits again, first in line.
-                    await HandleChatSendAsync(send, generation, expectedSession: session, bypassQueue: true, capturedPartner: item.Partner, queueFirstWhenBusy: true, relay: item.Relay).ConfigureAwait(false);
-                    if (item.Relay != null) SettleRelayAdmission(item.Relay);
+                    await HandleChatSendAsync(send, generation, expectedSession: session, bypassQueue: true, capturedPartner: item.Partner, queueFirstWhenBusy: true).ConfigureAwait(false);
                     break;
                 case SteerOutcome.Failed:
                     // Not delivered: the item goes back to the front of the queue (unless the conversation changed meanwhile).
                     lock (_stateLock)
                     {
                         if (_chatQueue.Count == 0) _queueSession = session;
-                        if (_queueSession == session)
-                        {
-                            _chatQueue.Insert(0, item);
-                            if (item.Relay != null) item.Relay.State = RelayState.Queued;
-                        }
+                        if (_queueSession == session) _chatQueue.Insert(0, item);
                     }
 
                     PublishChatQueue();
-                    if (item.Relay != null) SettleRelayAdmission(item.Relay);
                     break;
             }
+        }
+
+        private async Task<EditorContextResult?> DeliveryEditorContextAsync(ChatSendPayload send, CancellationToken token)
+        {
+            if (!send.IncludeEditorContext || send.RequestFiles?.Count > 0) return null;
+            if (send.CapturedEditorContext != null) return send.CapturedEditorContext;
+            try
+            {
+                var contextTask = _contextBuilder.BuildAsync(token);
+                contextTask.Observe();
+                send.CapturedEditorContext = await contextTask.WithCancellation(token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException)) { _logger.Warn("Could not build the editor context: " + ex.Message); }
+            if (send.CapturedEditorContext == null) send.IncludeEditorContext = false;
+            return send.CapturedEditorContext;
         }
 
         /// <summary>
         /// Send to the existing child session, not as a request for the main model to relay. RPC acknowledges
         /// admission to that child; its subsequent run is independent of (and may outlive) the main turn.
         /// </summary>
-        private async Task<bool> HandleDirectSubagentSendAsync(ChatSendPayload send, long generation, CancellationToken requestToken, string? expectedSession)
+        private async Task<bool> HandleDirectSubagentSendAsync(ChatSendPayload send, long generation, CancellationToken requestToken, string? expectedSession, QueuedChat? queued)
         {
             var promptId = "subagent-" + Interlocked.Increment(ref _promptCounter).ToString(System.Globalization.CultureInfo.InvariantCulture);
             var text = send.Text ?? string.Empty;
@@ -130,6 +158,7 @@ namespace Pomp.Hosting
                 .Where(a => !string.IsNullOrWhiteSpace(a?.Path)).Select(a => a.Path).ToList();
             EditorContextResult? editorContext = null;
 
+            var submitted = false;
             var status = "error";
             UiErrorInfo? failure = null;
             try
@@ -141,6 +170,7 @@ namespace Pomp.Hosting
                 RefuseRelayCommand(text, send.ExpectedCommand);
                 CancellationToken epoch;
                 OmpConnection? connection;
+                AgentRunHistory? history;
                 string? session;
                 lock (_stateLock)
                 {
@@ -151,19 +181,10 @@ namespace Pomp.Hosting
                         throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed."));
                     epoch = _epoch.Token;
                     connection = _epochConnection;
+                    history = _runHistory;
                 }
                 using var sending = CancellationTokenSource.CreateLinkedTokenSource(requestToken, _disposeCts.Token, epoch);
-                // Captured context is displayed only after the child accepts the message.
-                if (send.IncludeEditorContext && !(send.RequestFiles?.Count > 0))
-                {
-                    try
-                    {
-                        var contextTask = _contextBuilder.BuildAsync(sending.Token);
-                        contextTask.Observe();
-                        editorContext = await contextTask.WithCancellation(sending.Token).ConfigureAwait(false);
-                    }
-                    catch (Exception ex) when (!(ex is OperationCanceledException)) { _logger.Warn("Could not build the editor context: " + ex.Message); }
-                }
+                editorContext = await DeliveryEditorContextAsync(send, sending.Token).ConfigureAwait(false);
 
                 var message = await ComposeMessageAsync(editorContext?.Text, text, attachments, sending.Token, send.RequestFiles, childSession: true).ConfigureAwait(false);
                 ValidateAgentInstance(send.AgentInstance!);
@@ -176,10 +197,23 @@ namespace Pomp.Hosting
                         || !ReferenceEquals(connection, _epochConnection) || _bridge.State != BridgeState.Running)
                         throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed."));
                 }
+                submitted = true;
                 var response = await connection!.SendCommandAsync(command, _options.PromptTimeout, sending.Token).ConfigureAwait(false);
                 if (!response.Success)
+                {
+                    submitted = false;
                     throw new InvalidOperationException(response.Error ?? PompLanguage.Pick("에이전트가 메시지를 거부했어요.", "The agent refused the message."));
+                }
                 status = "completed";
+                if (history != null)
+                {
+                    try
+                    {
+                        history.RecordAcceptedDirect(session!, promptId, send);
+                        if (ReferenceEquals(history, RunHistory())) PublishRunHistory();
+                    }
+                    catch (Exception ex) { _logger.Warn("Direct delivery history could not be saved: " + ex.Message); }
+                }
                 _ui.Post(UiMessageTypes.ChatSubagentAccepted, new ChatSubagentAcceptedPayload
                 {
                     MessageId = promptId, ClientMessageId = send.ClientMessageId, Text = text,
@@ -203,7 +237,20 @@ namespace Pomp.Hosting
             catch (Exception ex)
             {
                 _logger.Warn("Direct subagent message failed: " + ex.Message);
-                failure = new UiErrorInfo { Code = "subagent_rejected", Message = ex.Message, Retryable = false };
+                if (!submitted && queued != null)
+                {
+                    lock (_stateLock)
+                    {
+                        if (generation == _chatStopGeneration && _queueSession == expectedSession && expectedSession == _info.SessionId)
+                        {
+                            _chatQueue.Insert(0, queued);
+                            _queuePaused = true;
+                            _queueReason = ex.Message;
+                        }
+                    }
+                    PublishChatQueue();
+                }
+                failure = new UiErrorInfo { Code = !submitted && queued == null ? "draft_rejected" : "subagent_rejected", Message = ex.Message, Retryable = false };
                 return false;
             }
             finally
@@ -214,6 +261,7 @@ namespace Pomp.Hosting
                     {
                         PromptId = promptId, ClientMessageId = send.ClientMessageId, Text = text,
                         AgentInstance = send.AgentInstance, EditorContext = editorContext?.EditorContext,
+                        HasEditorContext = editorContext != null, ReadOnly = send.ReadOnly,
                         Attachments = attachments.Count == 0 ? null : attachments.Select(path => new ChatAttachment { Path = path }).ToList(),
                         RequestFiles = PromptDisplay.CopyRequestFiles(send.RequestFiles),
                     });
@@ -236,7 +284,11 @@ namespace Pomp.Hosting
             CancellationToken epoch;
             lock (_stateLock)
             {
-                if (!IsSteerableLocked(generation)) return SteerOutcome.NotRunning;
+                // Team rounds consume a fixed assignment, not the main agent's steering
+                // inbox. Keep the message in the normal team route with its own scope and
+                // permissions. A request entering/leaving a read-only turn needs that too.
+                if (!IsSteerableLocked(generation) || (_partner.Kind == "team" && send.Main != true) ||
+                    _turns.Values.Any(turn => turn.Team != null || turn.ReadOnly)) return SteerOutcome.NotRunning;
                 epoch = _epoch.Token;
                 connection = _epochConnection;
             }
@@ -244,18 +296,8 @@ namespace Pomp.Hosting
             using var sending = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token, epoch);
             try
             {
-                ValidateQueuedSend(send);
-                EditorContextResult? editorContext = null;
-                if (send.IncludeEditorContext && !(send.RequestFiles?.Count > 0))
-                {
-                    try
-                    {
-                        var contextTask = _contextBuilder.BuildAsync(sending.Token);
-                        contextTask.Observe();
-                        editorContext = await contextTask.WithCancellation(sending.Token).ConfigureAwait(false);
-                    }
-                    catch (Exception ex) when (!(ex is OperationCanceledException)) { _logger.Warn("Could not build the editor context: " + ex.Message); }
-                }
+                if (!HasWorkInput(send)) ValidateQueuedSend(send);
+                var editorContext = await DeliveryEditorContextAsync(send, sending.Token).ConfigureAwait(false);
 
                 var message = await ComposeMessageAsync(editorContext?.Text, text, attachments, sending.Token, send.RequestFiles).ConfigureAwait(false);
                 var command = OmpCommands.Steer(message);
@@ -272,6 +314,7 @@ namespace Pomp.Hosting
                 {
                     if (!IsSteerableLocked(generation) || !ReferenceEquals(connection, _epochConnection)) return SteerOutcome.NotRunning;
                     owner = _turns.Count == 1 ? _turns.Values.First() : null;
+                    if (owner?.ReadOnly == true || owner?.Team != null) return SteerOutcome.NotRunning;
                     session = _info.SessionId;
                     if (owner != null) (owner.SubmittedSteers ??= new Dictionary<string, string>(StringComparer.Ordinal))[steerId] = message;
                 }

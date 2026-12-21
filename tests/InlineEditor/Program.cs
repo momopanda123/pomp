@@ -1,13 +1,23 @@
 // Windows: dotnet run --project tests/InlineEditor/InlineEditor.csproj. No VS, window or model needed.
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Operations;
+using Microsoft.CodeAnalysis.Text;
 using Microsoft.VisualStudio.Text;
+using Pomp.Hosting;
+using Pomp.Tools;
+using Pomp.Ui;
+using Pomp.VisualStudio.Commands;
 using Pomp.VisualStudio.Editor;
 
 internal static class Program
@@ -24,6 +34,17 @@ internal static class Program
     [STAThread]
     private static void Main()
     {
+        ShortcutBindingChecks.Run();
+        InlinePreviewCases.Run();
+        NativeAnchorChecks.Run();
+        NativeProviderChecks.Run();
+        MenuCapabilityChecks.Run();
+        DeclarationIdentities();
+        ScannerIdentifiers();
+        DeclarationProviders();
+        ScopeSelections();
+        ExplorerSelections();
+        OutlineSelections();
         var requests = new List<CancellationToken>();
         InlineCompletionInput input = null!;
         input = new InlineCompletionInput(Dispatcher.CurrentDispatcher, () => requests.Add(input.BeginRequest()), debounceMs: 200);
@@ -140,5 +161,286 @@ internal static class Program
             "Offscreen caption must clamp MaxWidth to 0 so overlay is skipped while Quick Info remains available");
 
         Console.WriteLine("PASS: one-shot debounce, stale request cancellation, partial/remainder insertion, offscreen multiline layout, and overlay-only code caption placement.");
+    }
+
+    private static void DeclarationIdentities()
+    {
+        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        string[] Resolve(string body)
+        {
+            var tree = CSharpSyntaxTree.ParseText("class C { void Run(bool yes) { " + body + " } }");
+            var compilation = CSharpCompilation.Create("Test", new[] { tree }, new[] { core });
+            var model = compilation.GetSemanticModel(tree);
+            var ids = new ScopeDeclarations.SymbolIds();
+            var result = new List<string>();
+            foreach (var node in tree.GetRoot().DescendantNodes())
+            {
+                ISymbol? symbol = node switch
+                {
+                    VariableDeclaratorSyntax variable when variable.Identifier.Text == "value" => model.GetDeclaredSymbol(variable),
+                    LocalFunctionStatementSyntax function => model.GetDeclaredSymbol(function),
+                    LambdaExpressionSyntax lambda => ((IAnonymousFunctionOperation)model.GetOperation(lambda)!).Symbol,
+                    _ => null
+                };
+                if (symbol != null) result.Add(ids.Get(symbol, CancellationToken.None));
+            }
+            return result.ToArray();
+        }
+
+        const string block = "{ int value = 1; int Get() => value; System.Func<int> read = () => value; }";
+        var twins = Resolve(block + block);
+        Check(twins.Length == 6 && twins.Distinct().Count() == 6, "Sibling blocks merged identical locals, local functions or lambdas");
+        Check(twins.SequenceEqual(Resolve("yes = !yes; " + block + block)), "Moving unchanged sibling declarations broke their identities");
+        Check(!twins.Intersect(Resolve(block)).Any(), "A deleted indistinguishable sibling rebound to the sole survivor");
+        var left = "if (yes) " + block;
+        var right = "if (!yes) " + block;
+        var branches = Resolve(left + right);
+        var survivor = Resolve(right);
+        Check(branches.Skip(3).SequenceEqual(survivor) && !branches.Take(3).Intersect(survivor).Any(),
+            "A conditional branch lost its own declarations or acquired its deleted sibling's identities");
+    }
+
+    private static void ScannerIdentifiers()
+    {
+        static void Names(string path, string source, params string[] names)
+        {
+            var declarations = SourceDeclarations.Find(path, source)!;
+            Check(declarations.Count == names.Length, "Incorrect scanner declaration count: " + path);
+            for (int i = 0; i < names.Length; i++)
+            {
+                var entry = declarations[i];
+                Check(entry.NameStart >= entry.Start && entry.NameStart + entry.NameLength <= entry.Start + entry.HeaderLength &&
+                    source.Substring(entry.NameStart, entry.NameLength) == names[i], "Missing or incorrect Peek/search identifier: " + path);
+            }
+        }
+        Names("entry.py", "# \U00020000\r\nclass Service:\r\n    async def 만들기(self):\r\n        return 1", "Service", "만들기");
+        Names("entry.ts", "export function\ncreate<T>(input: T) { return input; }", "create");
+        Names("entry.cpp", "template<class T>\nT convert(T value) { return value; }", "convert");
+        Names("entry.cs", "class Item { public Item Copy() => new Item(); public int Count { get; } }", "Item", "Copy", "Count");
+        var source = "class Order { public Order /* Order */ Order() { return null; } }";
+        var method = SourceDeclarations.Find("entry.java", source)!.Last();
+        Check(method.NameStart == source.LastIndexOf("Order", StringComparison.Ordinal) && method.NameLength == 5,
+            "The scanner guessed the declaration name from its return type or comment");
+    }
+
+    private static void DeclarationProviders()
+    {
+        const string code = "class A { void Hidden() {} }\nclass B {\n  [Attr] void Tagged() {}\n  void Plain() {}\n\n}";
+        var source = SourceText.From(code);
+        var scan = SourceDeclarations.Find("B.cs", code)!;
+        var tagged = scan.Single(d => d.Name.Contains("Tagged"));
+        var start = code.IndexOf("[Attr]", StringComparison.Ordinal);
+        var tags = new[] { new SourceDeclaration(false, 3, start, tagged.Start + tagged.Length - start, "IDE member") };
+        var entries = new List<ScopeDeclarations.Entry>();
+        ScopeDeclarations.Supplement(entries, false, tags, scan, source, code, null, CancellationToken.None);
+        Check(entries.Count == 0, "A successful empty provider was supplemented by inferred declarations");
+        foreach (var type in scan.Where(d => d.IsType))
+            entries.Add(new ScopeDeclarations.Entry(new TextSpan(type.Start, type.Length), type.Name, "Type") { Incomplete = type.Name == "class B" });
+        ScopeDeclarations.Supplement(entries, false, tags, scan, source, code, null, CancellationToken.None);
+        Check(entries.Count == 4 && !entries.Any(e => e.Label.Contains("Hidden")), "A failed child collection leaked into an authoritative empty sibling");
+        var member = ScopeDeclarations.Innermost(source, entries, tagged.Start, membersOnly: true);
+        Check(member is { Range: true, Structure: true } && member.Span.Start == start && source.ToString(member.Name) == "Tagged",
+            "A scanner replaced an IDE range, promoted a fold to a symbol, or lost its independently verified name");
+        var plain = ScopeDeclarations.Innermost(source, entries, code.IndexOf("Plain", StringComparison.Ordinal), membersOnly: true);
+        Check(plain is { Range: false, Estimated: true } && source.ToString(plain.Name) == "Plain", "Untagged member lost its identifier or declaration");
+        Check(ScopeDeclarations.Innermost(source, entries, code.IndexOf("class B", StringComparison.Ordinal), membersOnly: true) == null &&
+            ScopeDeclarations.Innermost(source, entries, code.Length - 2, membersOnly: true) == null, "Automatic selection expanded to the enclosing type");
+        const string nested = "def outer():\n    def inner():\n        pass";
+        entries.Clear();
+        ScopeDeclarations.Supplement(entries, true, new[] { new SourceDeclaration(false, 1, 0, nested.Length, "outer") },
+            SourceDeclarations.Find("nested.py", nested), SourceText.From(nested), nested, null, CancellationToken.None);
+        Check(entries.Count == 2 && nested.Substring(entries[1].Name.Start, entries[1].Name.Length) == "inner",
+            "A shared dedent hid the last nested declaration behind its enclosing fold");
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        try { ScopeDeclarations.Supplement(entries, true, tags, scan, source, code, null, stop.Token); }
+        catch (OperationCanceledException) { return; }
+        throw new Exception("Canceled discovery continued into supplemental analysis");
+    }
+
+    private static void ExplorerSelections()
+    {
+        var root = System.IO.Directory.CreateDirectory(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "pomp-scope-" + Guid.NewGuid().ToString("N")));
+        try
+        {
+            var project = System.IO.Path.Combine(root.FullName, "App.csproj");
+            var file = System.IO.Path.Combine(root.FullName, "App.cs");
+            System.IO.File.WriteAllText(project, "<Project />");
+            System.IO.File.WriteAllText(file, "class App {}");
+            var targets = FileCommandSelection.Collect(new[] { (project, "project"), (project, (string?)null), (root.FullName, "folder"), (file, null), (file.ToUpperInvariant(), null) },
+                entry => ((string, string?))entry);
+            Check(targets.Count == 4 && targets[0].Kind == "project" && targets[1].Kind == null &&
+                targets[2].Kind == "folder" && targets[3].FullPath == file, "Explorer merged a project node with a physical descriptor or dropped ordered mixed targets");
+            var workspace = root.FullName + System.IO.Path.DirectorySeparatorChar;
+            var roots = FileCommandSelection.Collect(new[] { (workspace, "solution"), (workspace, "folder"), (workspace, "solution") },
+                entry => ((string, string?))entry);
+            Check(roots.Count == 2 && roots[0].Kind == "solution" && roots[0].FullPath == workspace &&
+                roots[1].Kind == "folder" && roots[1].FullPath == root.FullName &&
+                FileCommandSelection.Create(workspace, "solution", project) is { ProjectPath: null },
+                "An Open Folder workspace was dropped, merged with its physical folder, or attributed to a project");
+            var linkedProject = System.IO.Path.Combine(root.FullName, "Linked.csproj");
+            System.IO.File.WriteAllText(linkedProject, "<Project />");
+            var a = ScopeItem.From(FileCommandSelection.Create(file, null, project)!);
+            var b = ScopeItem.From(FileCommandSelection.Create(file, null, linkedProject)!);
+            Check(a.Key != b.Key && a.Target.ProjectPath == project && b.Target.ProjectPath == linkedProject,
+                "A linked file cannot be independently selected in its two projects");
+            Check(FileCommandSelection.Create("virtual", "folder") == null && FileCommandSelection.Create("C:virtual", null) == null,
+                "A relative moniker was interpreted as a physical target");
+            Check(FileCommandSelection.ResolveOrigin(FileCommandOrigin.SolutionExplorerMenu, false, true) == FileCommandOrigin.SolutionExplorerMenu &&
+                FileCommandSelection.ResolveOrigin(FileCommandOrigin.ActiveWindow, false, false) == FileCommandOrigin.None,
+                "A command in a tool window was routed to the last editor");
+        }
+        finally { root.Delete(recursive: true); }
+        Console.WriteLine("PASS: mixed Explorer targets, descriptor identity, virtual paths and stale focus.");
+    }
+
+    private static ScopeTree OutlineSelections()
+    {
+        static ScopeItem Method(string label, int line, string body) => new ScopeItem(new ComposerPrefillFile
+        {
+            FullPath = @"C:\app\Order.cs", Kind = "symbol", Range = new WorkRange
+            {
+                StartLine = line, EndLine = line + 2, EndColumn = 1, Label = label, Fingerprint = WorkRange.Hash(body),
+            },
+        }, label, "Method");
+        var parent = new ScopeItem(new ComposerPrefillFile { FullPath = @"C:\app\Order.cs" }, "Order", "Class");
+        var save = Method("Save(Order order)", 21, "Save(order);");
+        save.IsCurrent = true;
+        var other = Method("Save(int id)", 13, "Save(id);");
+        var read = Method("Load()", 4, "Open();");
+        parent.Children.AddRange(new[] { read, other, save });
+        var root = new[] { parent };
+        var tree = new ScopeTree(() => { }, _ => { }, _ => { }, (_, __) => { });
+        tree.Display(root, "Save", "Method", false, false);
+        tree.SelectResults();
+        Check(tree.CheckCount == 2 && tree.CheckedItems[0] == other && tree.CheckedItems[1] == save, "Select all included the filtered parent, hidden sibling or wrong overload");
+        tree.Display(root, "", null, false, false);
+        var size = new Size(270, 150);
+        using var presentation = new System.Windows.Interop.HwndSource(new System.Windows.Interop.HwndSourceParameters("POMP outline", 270, 150)
+            { WindowStyle = unchecked((int)0x80000000) });
+        presentation.RootVisual = tree;
+        tree.ApplyTemplate();
+        tree.Measure(size);
+        tree.Arrange(new Rect(size));
+        tree.UpdateLayout();
+        LetDispatcherSettle();
+        var top = (TreeViewItem)tree.ItemContainerGenerator.ContainerFromIndex(0);
+        Check(top != null, "The root outline row was not realized");
+        var row = (TreeViewItem)top!.ItemContainerGenerator.ContainerFromIndex(1);
+        Check(row != null && row.ActualHeight > 0 && System.Windows.Automation.AutomationProperties.GetName(row).Contains(other.Label),
+            "The filtered outline did not restore a real, accessible child row");
+        var check = FindCheck(row!);
+        check.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent, check));
+        Check(tree.CheckCount == 1 && tree.CheckedItems[0] == save, "Unchecking a single overload changed the other selection");
+        parent.Children[2] = Method(save.Label, 21, "Gone(order);");
+        tree.Reconcile(root);
+        Check(tree.CheckCount == 0, "A changed declaration inherited the old check at the same coordinates");
+        parent.Children[2] = save;
+        tree.Reset(new[] { other, save });
+        tree.Display(root, "", null, true, false);
+        tree.UpdateLayout();
+        presentation.RootVisual = null;
+
+        var folder = ScopeItem.From(new ComposerPrefillFile { FullPath = @"C:\app", Kind = "folder" });
+        var initial = new[] { folder, save, parent, other, save };
+        tree.Reset(initial);
+        tree.Display(new[] { parent }, "", null, false, true, filtered: true);
+        Check(tree.CheckCount == 4 && tree.ResultCount == 4, "A pending search reset checks or inserted the hidden folder into filtered results");
+        tree.Reconcile(new[] { folder }, preserveMissing: true);
+        tree.Display(new[] { folder }, "", null, false, true);
+        Check(tree.ResultCount == 4 && tree.CheckedItems[0] == folder && tree.CheckedItems[1] == save &&
+            tree.CheckedItems[2] == parent && tree.CheckedItems[3] == other, "Reopening a partial solution lost or reordered explicit mixed targets");
+        tree.ClearChecks();
+        tree.SelectResults();
+        Check(tree.CheckCount == 4 && tree.IsChecked(other) && tree.IsChecked(save), "Missing symbols could not be selected again individually");
+
+        const string owner = @"C:\app\App.csproj";
+        save.Target.ProjectPath = other.Target.ProjectPath = owner;
+        save.Target.Range!.SymbolId = WorkRange.Hash("M:Order.Save(Order)");
+        other.Target.Range!.SymbolId = WorkRange.Hash("M:Order.Save(System.Int32)");
+        var linked = Method(save.Label, 21, "Save(order);");
+        linked.Target.ProjectPath = @"C:\app\Other.csproj";
+        linked.Target.Range!.SymbolId = save.Target.Range.SymbolId;
+        var word = ScopeItem.From(new ComposerPrefillFile { FullPath = @"C:\app\Use.cs", Kind = "range",
+            Range = new WorkRange { StartLine = 1, EndLine = 1, EndColumn = 4, Label = "Save" } });
+        var origin = word.Resolved(ScopeItem.SymbolKey(owner.ToUpperInvariant(), save.Target.Range.SymbolId), new ScopeCapabilities(false, true, true, false, false));
+        tree.Reset();
+        tree.Display(new[] { save, other, linked }, "", null, false, true, exclude: new HashSet<string> { origin.RelationKey });
+        tree.SelectResults();
+        Check(tree.CheckCount == 2 && !tree.IsChecked(save) && tree.IsChecked(other) && tree.IsChecked(linked),
+            "A call cycle returned to its word origin or suppressed a different overload or linked owner");
+        Check(origin.SemanticRelations!.Value.Supports(ScopeRelation.Callers) && !origin.SemanticRelations.Value.Supports(ScopeRelation.Bases) &&
+            word.SemanticRelations == null, "Resolving a use site exposed type relations or changed another lookup's source");
+        var parameter = ScopeCapabilities.FromKind("roslyn.Parameter");
+        var type = ScopeCapabilities.FromKind("roslyn.Class");
+        Check(!parameter.Supports(ScopeRelation.Callers) && !parameter.Supports(ScopeRelation.Callees) &&
+            parameter.Supports(ScopeRelation.References) && !type.Supports(ScopeRelation.Callers) && type.Supports(ScopeRelation.Derived),
+            "Restored parameter or class exposed unsupported related-code commands");
+        var scanned = ScopeItem.From(new ComposerPrefillFile { FullPath = @"C:\app\entry.py", Kind = "symbol",
+            Range = new WorkRange { StartLine = 1, EndLine = 3, EndColumn = 12, SymbolKind = "scanner.Member",
+                NameLine = 1, NameColumn = 4, NameLength = 6, Label = "create" } });
+        Check(scanned.IsEstimated && scanned.NameRange is { StartLine: 1, StartColumn: 4, EndLine: 1, EndColumn: 10 },
+            "Reopening an estimated declaration lost its warning or navigation position");
+        Console.WriteLine("PASS: real WPF outline, filtered multiselect, accessible rows, uncheck and stale declaration refresh.");
+        return tree;
+
+        static CheckBox FindCheck(DependencyObject parent)
+        {
+            var pending = new Queue<DependencyObject>();
+            pending.Enqueue(parent);
+            while (pending.Count > 0)
+            {
+                var node = pending.Dequeue();
+                if (node is CheckBox box) return box;
+                for (int i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++) pending.Enqueue(VisualTreeHelper.GetChild(node, i));
+            }
+            throw new Exception("No checkable control in the declaration row");
+        }
+    }
+
+    private static void ScopeSelections()
+    {
+        static ComposerPrefillFile Part(string project, int start, int end) => new ComposerPrefillFile
+        {
+            FullPath = @"C:\app\Order.cs", ProjectPath = project, Kind = "symbol",
+            Range = new WorkRange { StartLine = start, StartColumn = 4, EndLine = end, EndColumn = 0, Label = "Save(Order)" },
+        };
+        const string pairs = "한\U00020000\r\n글";
+        Check(!ScopeSpan.SplitsPair(pairs[0], pairs[1]) && ScopeSpan.SplitsPair(pairs[1], pairs[2]) &&
+            !ScopeSpan.SplitsPair(pairs[2], pairs[3]) && ScopeSpan.SplitsPair(pairs[3], pairs[4]) &&
+            !ScopeSpan.SplitsPair(pairs[4], pairs[5]), "Edit and context edges may split neither a supplementary character nor CRLF");
+        const string app = @"C:\app\App.csproj";
+        var first = Part(app, 1, 3);
+        var overload = Part(app, 4, 8);
+        var linked = Part(@"C:\app\Other.csproj", 1, 3);
+        var current = ScopeItem.From(first);
+        current.Children.Add(ScopeItem.From(overload));
+        var parts = new ScopeItem(first, "Order") { AllDeclarations = new[] { first, overload } };
+        var alone = ScopeSpan.Expand(new[] { current });
+        Check(alone.Count == 1 && alone[0] == first, "Choosing the current declaration included its children or other parts");
+        var multiple = ScopeSpan.Expand(new[] { ScopeItem.From(linked), current, parts, ScopeItem.From(Part(app.ToUpperInvariant(), 1, 3)) });
+        Check(multiple.Count == 3 && multiple[0] == linked && multiple[1] == first && multiple[2] == overload,
+            "Choosing all parts lost a linked project, duplicated a part or reordered the targets");
+        var file = new ComposerPrefillFile { FullPath = @"C:\app\Tests.cs", ProjectPath = app };
+        var batch = ScopeSpan.Expand(new[] { current, ScopeItem.From(file), parts }, detached: true);
+        var code = new CodeReference { Text = "Save(x)" };
+        var selection = new ComposerPrefillPayload
+        {
+            Files = new List<ComposerPrefillFile> { file },
+            CodeReferences = new List<CodeReference> { code, new CodeReference { Text = "Save(y)" } },
+            ReferenceOrder = ScopeSpan.ReferenceOrder(batch),
+        };
+        var justFile = new ComposerPrefillPayload { Files = new List<ComposerPrefillFile> { file } };
+        var justCode = new ComposerPrefillPayload { CodeReferences = new List<CodeReference> { code } };
+        var combined = ScopeSpan.CombineReferences(ScopeSpan.CombineReferences(justFile, justCode), selection);
+        Check(combined.ReferenceOrder == "fccfc" && combined.CodeReferences!.Select(snapshot => snapshot.Text).SequenceEqual(new[] { "Save(x)", "Save(x)", "Save(y)" })
+            && combined.Files!.Count == 2 && justFile.Files.Count == 1 && justCode.CodeReferences.Count == 1,
+            "Combining picker visits or expanding partial declarations changed reference order or the original question.");
+        PompLanguage.Choice = PompUiLanguage.Korean;
+        Check(ScopeSpan.Describe(new[] { current }).EndsWith("2–3행"), "A selection ending at column zero highlights an extra line");
+        PompLanguage.Choice = PompUiLanguage.English;
+        Check(ScopeSpan.Describe(new[] { current, parts }).Contains("1 more"), "The prompt hid a multi-target selection");
+        PompLanguage.Choice = PompUiLanguage.Auto;
+        Console.WriteLine("PASS: partial declarations, overloads, linked projects, deduplication and exclusive line boundaries.");
     }
 }

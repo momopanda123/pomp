@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 
 namespace Pomp.Tools
@@ -19,6 +20,11 @@ namespace Pomp.Tools
         public int Start { get; }
         /// <summary>Through the body's closing brace or <c>end</c> keyword, the terminating ';', the last line of an indented body, or the end of the statement.</summary>
         public int Length { get; }
+        /// <summary>Exact signature extent for scanner declarations, before display truncation. Zero for structure tags.</summary>
+        public int HeaderLength { get; internal set; }
+        /// <summary>Exact identifier in the original text. A zero length means the scanner did not identify a name.</summary>
+        public int NameStart { get; internal set; }
+        public int NameLength { get; internal set; }
         /// <summary>The signature as written, whitespace collapsed, at most 120 characters.</summary>
         public string Name { get; }
     }
@@ -34,9 +40,13 @@ namespace Pomp.Tools
     {
         private const int MaxNameCharacters = 120;
 
+        /// <summary>Whether the path alone identifies a scanner. Extensionless scripts may also be recognized from their shebang.</summary>
+        public static bool SupportsPath(string path) => SymbolOutline.SupportsDeclarations(path);
+
         /// <summary>Declarations in source order; null when the file type is not scanned this way (Visual Basic, other extensions).</summary>
         public static IReadOnlyList<SourceDeclaration>? Find(string path, string text)
         {
+            if (!SupportsPath(path) && (Path.HasExtension(path) || !text.StartsWith("#!", System.StringComparison.Ordinal))) return null;
             var lines = new List<string>();
             var starts = new List<int>();
             var lineStart = 0;
@@ -62,7 +72,17 @@ namespace Pomp.Tools
                 if (declaration.TrimEnd) while (end > start && char.IsWhiteSpace(text[end - 1])) end--;
                 var head = starts[declaration.HeadLine - 1] + declaration.HeadColumn;
                 if (end <= start || head < start || head > end) continue;
-                result.Add(new SourceDeclaration(declaration.IsType, declaration.Line, start, end - start, Name(text, start, head)));
+                var item = new SourceDeclaration(declaration.IsType, declaration.Line, start, end - start, Name(text, start, head)) { HeaderLength = head - start };
+                if (declaration.NameLength > 0)
+                {
+                    var offset = starts[declaration.NameLine - 1] + declaration.NameColumn;
+                    if (offset >= start && offset + declaration.NameLength <= head)
+                    {
+                        item.NameStart = offset;
+                        item.NameLength = declaration.NameLength;
+                    }
+                }
+                result.Add(item);
             }
 
             return result;

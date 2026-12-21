@@ -192,10 +192,17 @@ namespace Pomp.Hosting
         private const string ReadOnlyRemote = "This message came from a messenger with read-only access: tools that change files or run commands are refused. Report what you found instead.";
 
         /// <summary>Only runs following the chat's permission mode (or asking for every approval) can change files or execute commands.</summary>
-        private string? AutomationApprovalBlock()
+        private string? AutomationApprovalBlock(bool teamDispatch = false)
         {
             lock (_stateLock)
-                return AutomationLimitsLocked() is { Access: not ("mode" or RemoteAccess.Ask) } run ? run.Relay != null ? ReadOnlyRemote : ReadOnlyRun : null;
+            {
+                if (AutomationLimitsLocked() is { Access: not ("mode" or RemoteAccess.Ask) } run)
+                    return run.Relay != null ? ReadOnlyRemote : ReadOnlyRun;
+                foreach (var turn in _turns.Values)
+                    if (turn.ReadOnly && !(teamDispatch && turn.Team != null))
+                        return "This explanation or review is read-only. Report findings without changing files or running commands.";
+                return null;
+            }
         }
 
         /// <summary>After each finished assistant message: a run past its token budget stops.</summary>

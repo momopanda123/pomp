@@ -1,7 +1,8 @@
-import { referenceBasename, validInlineFile, type InlineFile, type PartnerMention } from '../inlineFileReferences';
+import { mentionHints, referenceName, referenceTitle, validInlineFile, type InlineFile, type MentionHints, type PartnerMention } from '../inlineFileReferences';
 import { localeFromHost, makeTranslate } from '../i18n';
 import { editTextareaDraft, resolveFilePaste, type ReferenceDraft, type SelectionRange } from '../referenceDraft';
 import { plainControls } from './RevealControls';
+import { rememberCopiedDraft } from '../copiedMessage';
 
 type Span = NonNullable<ReferenceDraft['references']>[number];
 type Attachment = Exclude<Span, { reference: unknown }>;
@@ -108,7 +109,9 @@ class EditorText {
 }
 
 function sameAttachment(a: Attachment, b: Attachment): boolean {
-  return 'file' in a ? 'file' in b && a.file.path === b.file.path && a.file.fullPath === b.file.fullPath && a.mention === b.mention
+  return 'file' in a ? 'file' in b && a.mention === b.mention && (a.file === b.file ||
+    a.file.path === b.file.path && a.file.fullPath === b.file.fullPath && a.file.projectPath === b.file.projectPath &&
+    a.file.symbol === b.file.symbol && a.file.column === b.file.column && a.file.line === b.file.line && a.file.kind === b.file.kind)
     : 'partner' in a ? 'partner' in b && a.partner.kind === b.partner.kind && a.partner.id === b.partner.id
     : 'pasteId' in b && a.pasteId === b.pasteId;
 }
@@ -136,6 +139,7 @@ export class AttachmentInputElement extends BrowserElement {
   private restoreOnFocus = false;
   private composing = false;
   private renderedSpans?: ReferenceDraft['references'];
+  private hints?: MentionHints;
   private insertingFragment = false;
   private moveOrHistory = false;
   private cancelDrag?: () => void;
@@ -413,7 +417,9 @@ export class AttachmentInputElement extends BrowserElement {
       chunks.push(value.slice(at, i), span && 'partner' in span ? `@${span.partner.id}` : span && 'file' in span ? span.mention ?? span.file.path : ''); at = i + 1;
     }
     chunks.push(value.slice(at, end));
-    event.preventDefault(); event.clipboardData.setData('text/plain', chunks.join(''));
+    const plain = chunks.join('');
+    event.preventDefault(); event.clipboardData.setData('text/plain', plain);
+    rememberCopiedDraft(event.clipboardData, plain, { text: value, references: this.renderedSpans }, start, end);
     if (event.type === 'cut' && !this.disabled && !this.readOnly) {
       // A drag ending on a label can expose an interior DOM endpoint. Delete the same
       // whole atoms we put on the clipboard, not a portion of a noneditable label.
@@ -481,12 +487,10 @@ export class AttachmentInputElement extends BrowserElement {
       node.replaceChildren(label, remove);
       return node;
     }
-    // A symbol chosen from the `@` list names its line (`@path#L12`): the chip says so too.
-    const line = 'file' in span ? /#L(\d+)$/u.exec(span.mention ?? '')?.[1] : undefined;
-    const name = 'file' in span ? plainControls(referenceBasename(span.file.path)) + (line ? `:${line}` : '') : t('composer.filesLoading');
-    node.title = 'file' in span ? plainControls(span.file.fullPath) : name;
+    const name = 'file' in span ? plainControls(this.hints?.get(span.file)?.name ?? referenceName(span.file)) : t('composer.filesLoading');
+    node.title = 'file' in span ? plainControls(referenceTitle(span.file)) : name;
     const label = doc.createElement('span'); label.className = 'editor-context-name'; label.textContent = name;
-    remove.setAttribute('aria-label', t('composer.removeFile', { name }));
+    remove.setAttribute('aria-label', t('composer.removeFile', { name: node.title }));
     node.replaceChildren(icon(doc, /\.(?:avif|bmp|gif|heic|ico|jpe?g|png|svg|tiff?|webp)$/iu.test(name)), label, remove);
     return node;
   }
@@ -556,6 +560,11 @@ export class AttachmentInputElement extends BrowserElement {
       spans = spans.map(s => ({ ...s, start: position(s.start), end: position(s.end) }));
     }
     const desired = spans.filter(isAttachment);
+    const previousHints = this.hints, previous = this.renderedSpans;
+    if (!previous || previous.length !== spans.length || previous !== spans && spans.some((span, i) => {
+      const old = previous[i]!;
+      return 'mention' in span ? !('mention' in old) || span.file !== old.file : 'mention' in old;
+    })) this.hints = mentionHints(desired, span => 'mention' in span ? span.file : undefined);
     if (this.renderedSpans?.some(s => 'pasteId' in s)) {
       for (const { element } of this.index.chips) {
         const old = this.attachments.get(element.dataset.attachmentKey!);
@@ -576,6 +585,7 @@ export class AttachmentInputElement extends BrowserElement {
     this.renderedSpans = spans;
     const { chips } = this.index;
     if (this.value !== text || desired.length !== chips.length || desired.some((s, i) => s.start !== chips[i]!.start)) {
+      // Preserve the native range for caret-based inserts. Composer moves it after a committed editor append.
       const start = this.selectionStart, end = this.selectionEnd, direction = this.selectionDirection;
       this.replaceChildren(this.fragment(text, desired)); this.cachedText = undefined;
       this.setSelectionRange(start, end, direction);
@@ -585,7 +595,7 @@ export class AttachmentInputElement extends BrowserElement {
       for (let i = 0; i < chips.length; i++) {
         const node = chips[i]!.element, s = desired[i]!, key = node.dataset.attachmentKey!;
         const old = this.attachments.get(key);
-        if (old && sameAttachment(old, s)) {
+        if (old && sameAttachment(old, s) && !('file' in old && 'file' in s && previousHints?.get(old.file)?.name !== this.hints?.get(s.file)?.name)) {
           if (!('pasteId' in old && old.files !== undefined && 'pasteId' in s && s.files === undefined)) this.attachments.set(key, s);
           continue;
         }

@@ -7,7 +7,7 @@ import { isPompHost, matchDirtyScopes, offeredHostTools, pick, scopeVariants, to
 import { readBounded } from '../lib/project-rules.ts';
 import { validatePolicyRelativePath } from '../lib/policy-path.ts';
 import { EDIT_PLAN_TOOL, mutationTargets } from '../lib/tool-targets.ts';
-import { PLAN_HOST_TOOLS } from './plan-guard.ts';
+import { PLAN_HOST_TOOLS, readOnlyToolAllowed } from './plan-guard.ts';
 interface Rule { tool: string; effect: 'allow' | 'deny'; paths?: string[]; commands?: string[] }
 interface Policy { version: 1; default: 'deny'; requireSandbox?: boolean; requireReviewedEdits?: boolean; rules: Rule[] }
 export interface PolicyDecision { configured: boolean; allowed: boolean; reason: string; fingerprint?: string }
@@ -255,6 +255,21 @@ function audit(tool:string,decision:PolicyDecision,pi:ExtensionAPI):void {
  // Use the host's existing logger/retention instead of making an unbounded source/command transcript.
  try{pi.logger?.info?.('pomp-permission-audit',{time:new Date().toISOString(),tool:tool.slice(0,100),allowed:decision.allowed,policy:decision.fingerprint??'invalid',reason:decision.reason});}catch{/* Logging failure must never disable a denial. */}
 }
+// The engine loads extension entry points separately. Share only the active turn
+// and one-use router grants inside this conversation's engine, not in its prompt.
+const reviewKey = Symbol.for('pomp.reviewTurn');
+type ReviewTurn = { active: boolean; dispatches: Map<string, string> };
+const review: ReviewTurn = (globalThis as typeof globalThis & { [reviewKey]?: ReviewTurn })[reviewKey]
+ ??= { active: false, dispatches: new Map<string, string>() };
+const { dispatches } = review;
+export function isReadOnlyRequest(text: string): boolean {
+ return text.includes('\n\n<pomp_read_only>Read only. Do not edit files or execute commands.</pomp_read_only>');
+}
+export function registerReviewDispatch(calls: readonly { id: string; name: string }[]): void {
+ dispatches.clear();
+ for (const call of calls) dispatches.set(call.id, call.name);
+}
+
 export default function projectPermissions(pi:ExtensionAPI):void {
  if(!isPompHost())return;
  // Private ACP workers are main agents. The host pins their exact copy as
@@ -263,7 +278,29 @@ export default function projectPermissions(pi:ExtensionAPI):void {
  const hostRoot=process.env.POMP_SOLUTION_ROOT;
  const policyRoot=native?process.env.POMP_NATIVE_POLICY_ROOT:hostRoot;
  if(native&&(!hostRoot||!policyRoot))throw new Error('Missing POMP worker workspace.');
+ let localReview = false;
+ pi.on('before_agent_start',(event,ctx)=>{
+  if (isReadOnlyRequest(event.prompt)) {
+   localReview = true;
+   if (ctx.agent?.kind !== 'sub') review.active = true;
+  }
+ });
+ function end(sub: boolean): void {
+  localReview = false;
+  if (!sub) { review.active = false; dispatches.clear(); }
+ }
+ pi.on('agent_end',(event,ctx)=>{
+  if (!('willContinue' in event) || event.willContinue !== true) end(ctx.agent?.kind === 'sub');
+ });
+ for (const name of ['session_switch','session_shutdown'] as const)
+  pi.on(name,(_event,ctx)=>end(ctx.agent?.kind === 'sub'));
  pi.on('tool_call',(event,ctx)=>{
+  if (localReview || review.active) {
+   const dispatch = ctx.agent?.kind === 'main' && dispatches.get(event.toolCallId) === event.toolName;
+   if (dispatch) dispatches.delete(event.toolCallId);
+   else if (!readOnlyToolAllowed(event.toolName, event.input) || event.toolName === 'request_goal_run')
+    return {block:true,reason:'Read-only request. Explain or review without making changes, running commands or delegating work.'};
+  }
   // The POMP plan card only asks the user; it has no project access. The subsequent edit still goes through every rule.
   if(event.toolName===EDIT_PLAN_TOOL)return;
   if(event.toolName==='reject')return;

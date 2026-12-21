@@ -1,5 +1,5 @@
 import { parseSentCaseFeedback, sentCaseFeedbackSummary } from '../caseFeedbackMessage';
-import { omitClippedFile, referenceBasename, splitUserReferences } from '../inlineFileReferences';
+import { mentionHints, omitClippedFile, referenceName, referenceTitle, splitUserReferences } from '../inlineFileReferences';
 import { EditorContextChip } from './EditorContextChip';
 import { useT } from '../i18n';
 import { plainControls, revealControls } from './RevealControls';
@@ -9,12 +9,15 @@ import './caseFeedback.css';
 
 /** `typed`: the user's own words, where an agent or team name is shown as one only after `@` (ChatText). */
 export function UserReferenceText({ text, reveal = false, singleLine = false, typed = false }: { text: string; reveal?: boolean; singleLine?: boolean; typed?: boolean }) {
-  return <>{splitUserReferences(text).map((part, i) => {
+  const parts = splitUserReferences(text);
+  const hints = mentionHints(parts, part => typeof part !== 'string' && 'mention' in part ? part : undefined);
+  return <>{parts.map((part, i) => {
     if (typeof part === 'string') return <ChatText key={i} text={singleLine ? part.replace(/\s+/gu, ' ') : part} reveal={reveal} typed={typed} />;
     if ('startLine' in part) return <EditorContextChip key={i} context={part} />;
     if ('kind' in part) return <span key={i} data-testid="inline-mention-chip" className="partner-mention-label inline-mention-chip" title={`@${part.id}`}><PartnerMentionLabel partner={part} /></span>;
-    return <span key={i} className="editor-context-chip" data-testid="inline-file-chip" role="note" title={plainControls(part.fullPath)} aria-label={plainControls(part.fullPath)}>
-      <Icon name="file" size={12} /><span className="editor-context-name">{revealControls(referenceBasename(part.path))}</span>
+    const location = plainControls(referenceTitle(part));
+    return <span key={i} className="editor-context-chip" data-testid="inline-file-chip" role="note" title={location} aria-label={location}>
+      <Icon name="file" size={12} /><span className="editor-context-name">{revealControls(hints?.get(part)?.name ?? referenceName(part))}</span>
     </span>;
   })}</>;
 }

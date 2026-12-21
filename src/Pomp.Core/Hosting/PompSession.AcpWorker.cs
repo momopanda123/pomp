@@ -42,6 +42,7 @@ namespace Pomp.Hosting
             {
                 if (!Current()) throw new OperationCanceledException(stop);
                 RequireAcpWorkspace(root);
+                RefuseInReviewOnlyWorkspace();
             }
 
             RequireCurrent();
@@ -67,7 +68,7 @@ namespace Pomp.Hosting
                 toolPolicy: () => rolePolicy,
                 readOnlyRun: () => AutomationApprovalBlock() != null,
                 disabledTools: AcpDisabledToolsSnapshot);
-            await client.OpenAsync(runRoot, null, false, mcp, stop, extraMcpServers: workRoot != null || rolePolicy.IsReadOnly ? null : AcpExternalMcpServers).ConfigureAwait(false);
+            await client.OpenAsync(runRoot, null, false, mcp, stop, extraMcpServers: workRoot != null || rolePolicy.IsReadOnly || AutomationApprovalBlock() != null ? null : AcpExternalMcpServers).ConfigureAwait(false);
             if (AcpCatalog.IsOrchestratorPreset(modelId)) modelId = "default";
             if (modelId == "default" && AcpCatalog.IsOrchestratorPreset(client.Model.Id))
                 modelId = client.Models.OfType<JObject>().Select(m => m.GetString("id")).FirstOrDefault(id => !string.IsNullOrEmpty(id) && id != "default") ?? "default";

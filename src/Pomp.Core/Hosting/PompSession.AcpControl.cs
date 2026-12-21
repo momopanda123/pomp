@@ -105,7 +105,7 @@ namespace Pomp.Hosting
                     if (run.Team == null || !run.Gate.Permitted) return HostToolResult.Error(run.Team == null ? "No team selected." : AcpEditGate.Reason);
                     return HostToolResult.Text(await AcpTeamReportsAsync(run, token).ConfigureAwait(false));
                 default:
-                    if (run.Mode.Mode != "ultra" || run.Worker == null) return HostToolResult.Error("Delegation requires an Ultra agent conversation.");
+                    if (run.Mode.Mode != "ultra" || run.Workers == null) return HostToolResult.Error("Delegation requires an Ultra agent conversation.");
                     if (!run.Gate.Permitted) return HostToolResult.Error(AcpEditGate.Reason);
                     return await AcpTaskControlAsync(run, call, token).ConfigureAwait(false);
             }
@@ -256,7 +256,9 @@ namespace Pomp.Hosting
             {
                 if (mode.Mode == "ultra")
                 {
-                    if (run != null) run.Worker = ResolveAcpWorker(mode.UltraWorker, mode.UltraThinking, client);
+                    if (run != null)
+                        run.Workers = UltraWorkersOrDefault(mode.UltraWorkers, mode.UltraWorker, mode.UltraThinking)
+                            .Select(entry => ResolveAcpWorker(entry.Worker, entry.Thinking, client)).ToArray();
                     controls.Append("Ultra: split independent substantive work across POMP workers using delegate_task({tasks:[\"assignment 1\",\"assignment 2\"]}). Give each a complete scope with no shared edits. Use task_status({taskId:...}) to collect every report before answering; task_cancel({taskId:...}) cancels a job. Do not use your own subagents. Verify results yourself. Do trivial or inseparable tasks directly.");
                 }
                 return AcpRolePrompt(role, "", controls.ToString(), brief, listed);
@@ -264,7 +266,7 @@ namespace Pomp.Hosting
             IReadOnlyList<string> activeMembers = team!.Members;
             if (run != null)
             {
-                activeMembers = AgentRoster.ResolveActiveTeamMembers(team, run.Turn.SubmittedText, roles!);
+                activeMembers = AgentRoster.ResolveActiveTeamMembers(team, PromptDisplay.UserText(run.Turn.SubmittedText), roles!);
                 if (activeMembers.Count == 0)
                 {
                     var tags = string.Join(", ", team.Members.Select(m => "@" + m));

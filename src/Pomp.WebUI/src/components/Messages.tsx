@@ -1,7 +1,7 @@
 import { memo, useContext, useRef, useState, type ReactNode } from 'react';
 import { useAutoExpandThinking } from '../hooks';
 import { parseSentCaseFeedback, sentCaseFeedbackText } from '../caseFeedbackMessage';
-import { rememberCopiedMessage } from '../copiedMessage';
+import { copyMessage } from '../copiedMessage';
 import { splitUserReferences } from '../inlineFileReferences';
 import { clip, copyText } from '../format';
 import { useT, type MessageKey } from '../i18n';
@@ -118,20 +118,19 @@ export const UserMessage = memo(function UserMessage({ item, teamChat, hasRelayR
   const teamMatch = teamBriefMatch(item.text);
   // What "Copy message" puts on the clipboard: readable text. Pasted into the message input it comes back as the message itself, with
   // its chips and attached files (copiedMessage).
-  const copyBody = (): string => {
+  const copyBody = (): Promise<boolean> => {
     const readable = (text: string): string => {
       const feedback = parseSentCaseFeedback(text);
       return feedback ? sentCaseFeedbackText(feedback, t) : splitUserReferences(text).map(part => typeof part === 'string'
-        ? part : 'kind' in part ? `@${part.id}` : 'startLine' in part ? `${part.path}:${part.startLine}–${part.endLine}\n${part.text}` : part.fullPath).join('');
+        ? part : 'kind' in part ? `@${part.id}` : 'startLine' in part ? `${part.path}:${part.startLine}–${part.endLine}\n${part.text}` : part.mention ?? part.fullPath).join('');
     };
     // A routing brief is the host's text, not the user's: "Copy message" copies what the user wrote around it (everything when that is nothing).
     const own = teamMatch ? [item.text.slice(0, teamMatch.index), item.text.slice(teamMatch.index + teamMatch[0].length)].map(part => part.trim()).filter(Boolean) : [item.text];
-    const plain = own.map(readable).join('\n\n') || readable(item.text);
-    const text = own.join('\n\n'), attachments = item.attachments ?? [], requestFiles = item.requestFiles ?? [];
-    // Only the user's own draft is remembered (not a brief alone, not the host's wording of case comments), and only when the text leaves something out.
-    rememberCopiedMessage(own.length > 0 && !own.some(part => parseSentCaseFeedback(part)) && (attachments.length > 0 || requestFiles.length > 0 || text !== plain)
-      ? { plain, text, attachments, requestFiles } : undefined);
-    return plain;
+    const text = own.join('\n\n'), attachments = item.basket ?? item.attachments ?? [], requestFiles = item.requestFiles ?? [];
+    const plain = own.map(readable).join('\n\n') || readable(item.text) || attachments.map(file => file.fullPath).join('\n');
+    // Never restore host routing briefs, recipients, or the generated wording of case comments.
+    return copyMessage(plain, own.length > 0 && !own.some(part => parseSentCaseFeedback(part)) && (attachments.length > 0 || requestFiles.length > 0 || item.readOnly || text !== plain)
+      ? { text, attachments, requestFiles, readOnly: item.readOnly } : undefined);
   };
   const messageMenu = (): ContextMenuItem[] => {
     const root = bubbleRef.current;
@@ -139,7 +138,7 @@ export const UserMessage = memo(function UserMessage({ item, teamChat, hasRelayR
     const items: ContextMenuItem[] = [];
     const selected = selectedTextIn(root);
     if (selected !== undefined) items.push({ id: 'copy-selection', label: t('menu.copySelection'), testId: 'context-menu-copy-selection', onSelect: () => { void copyText(selected).then(ok => { if (!ok) reportStatus(t('msg.copyFailed')); }); } });
-    items.push({ id: 'copy-message', label: t('menu.copyMessage'), testId: 'context-menu-copy-message', onSelect: () => { void copyText(copyBody()).then(ok => { if (!ok) reportStatus(t('msg.copyFailed')); }); } });
+    items.push({ id: 'copy-message', label: t('menu.copyMessage'), testId: 'context-menu-copy-message', onSelect: () => { void copyBody().then(ok => { if (!ok) reportStatus(t('msg.copyFailed')); }); } });
     return items;
   };
   // Attachment chips keep their own menu (copy path); the bubble menu covers the message text.
@@ -159,7 +158,7 @@ export const UserMessage = memo(function UserMessage({ item, teamChat, hasRelayR
     <RelayHeader target={item.target} status={item.relay.status} showOpen={!hasRelayResult} />
     {item.relay.detail && <div className="relay-status-detail">{revealControls(item.relay.detail)}</div>}
   </>;
-  const footer = <BubbleFooter item={item} copyBody={copyBody} />;
+  const footer = <BubbleFooter item={item} onCopy={copyBody} />;
 
   // Check for IRC message: [IRC `a` → `b`]\n\n<body>
   const ircMatch = !teamChat && /^\[IRC `([^`\r\n]+)` → `([^`\r\n]+)`\]\r?\n\r?\n([\s\S]*)$/.exec(item.text.trim());

@@ -1,9 +1,9 @@
-import { validCodeReference } from './codeReferences';
+import { encodeCodeReference, validCodeReference } from './codeReferences';
 import { finishChatUsage, receiveChatUsage, requestChatUsage, type ChatUsage } from './chatUsage';
-import { editReferenceDraft, editTextareaDraft, pathReferences, restoreReferenceDraft, type PendingReference, type ReferenceDraft, type SelectionRange } from './referenceDraft';
-import { addAttachments, applyReferenceEdit, dismissMention, emptyComposer, fileFromAttachment, fileIdentity, receiveFiles, requestFileFromPayload, requestFileIdentity, restoreRequestFiles, selectMention, updateMention, withoutMentions, type ComposerState } from './composerState';
-import { isRequestKind, normalizeHostMessage, type DraftRequestFile } from './protocol';
-import { validInlineFile, type PartnerMention } from './inlineFileReferences';
+import { editReferenceDraft, editTextareaDraft, expandReferenceDraft, insertReferences, mixedReferenceDraft, pathReferences, restoreReferenceDraft, type PendingReference, type ReferenceDraft, type SelectionRange } from './referenceDraft';
+import { addAttachments, applyReferenceEdit, dismissMention, emptyComposer, fileFromAttachment, fileIdentity, hasDraftInput, receiveFiles, requestFileFromPayload, requestFileIdentity, selectMention, updateMention, withoutMentions, type ComposerState } from './composerState';
+import { normalizeHostMessage, requestFilePayload, validEditorSnapshot, validRequestFile, type DraftRequestFile } from './protocol';
+import { validInlineFile, validMentionFile, type PartnerMention } from './inlineFileReferences';
 import { localeFromHost, makeTranslate, type Locale } from './i18n';
 import { sameRoot } from './knowledge';
 import { dialogTitle, permissionTitle } from './requestTitle';
@@ -57,8 +57,14 @@ export interface UserItem {
   timestamp?: number;
   /** Page-selected or host-replayed destination badge. */
   target?: SendTarget;
+  /** Only a send from this page can restore its original draft, including during a tab replay. */
+  originTab?: string;
   attachments?: WorkspaceFile[];
+  basket?: ComposerState['attachments'];
   requestFiles?: DraftRequestFile[];
+  readOnly?: boolean;
+  editorSnapshot?: string;
+  hasEditorContext?: boolean;
   /** Editor snapshot the host prepended to the composed prompt. */
   editorContext?: TurnStartedPayload['editorContext'];
   /** Set once the host reported `chat/turnStarted` for this message. */
@@ -135,10 +141,8 @@ export interface TurnErrorItem {
   clientMessageId?: string;
   /** Text of that user message: what "Retry" resends. Absent when it cannot be resolved (Retry is then disabled). */
   retryText?: string;
-  retryAttachments?: WorkspaceFile[];
-  retryRequestFiles?: DraftRequestFile[];
-  /** The failed message's destination; undefined means this conversation, never the current draft target. */
-  retryTarget?: SendTarget;
+  /** Look up the same bubble at click time: its stored entry id can arrive after the error. */
+  retryUserKey?: string;
 }
 
 export interface AbortedItem {
@@ -245,7 +249,7 @@ export interface AppState {
   /** Which omp engine runs (`engine/info`); null until the host has started one. */
   engine: EngineInfo | null;
   /** Editor requests in arrival order, delivered only to the selected conversation's confirmed draft. */
-  editorPrefills: ComposerPrefill[];
+  editorPrefills: EditorPrefill[];
   /** The latest `knowledge/draft` (lines of a file on their way into a new knowledge, bounded); `seq` makes every request count. */
   knowledgeDraft: { payload: KnowledgeDraft; seq: number } | null;
   /** A workspace can require new approval while its existing engine is still running. */
@@ -261,7 +265,9 @@ export interface AppState {
   /** The open conversation that owns the current input and context basket. */
   composerTab: string;
   /** Drafts of other open conversations in this workspace (page memory only). */
-  drafts: Record<string, ComposerState>;
+  drafts: Record<string, ComposerState & { failedSends?: UserItem[] }>;
+  /** Page-only originals awaiting a definitive outcome, including temporarily detached tabs. */
+  admissions: ReadonlyMap<string, UserItem>;
   /** Locally handed-off sends not yet matched to turnStarted; survives transcript replay independently of phase. */
   pendingSends: UserItem[];
   /** Deliberate busy sends stay outside the transcript until the host starts them. */
@@ -335,8 +341,6 @@ export interface AppState {
   editorFollow: EditorFollowState | null;
   /** Latest workspace/basketTokens (what the next message adds: editor context, attachment list; an estimate). */
   basketTokens: BasketTokens | null;
-  /** Chosen destination for the next message (cleared only after successful delivery). */
-  selectedTarget?: SendTarget;
   /** The chat tabs (host `conversation/tabsState`); kept across a conversation change, which the host follows with a new one. */
   tabs: TabsState | null;
   queue: QueueState;
@@ -359,6 +363,7 @@ export const initialState: AppState = {
   composer: emptyComposer,
   composerTab: '',
   drafts: {},
+  admissions: new Map(),
   pendingSends: [],
   pendingQueued: [],
   replaying: false,
@@ -389,7 +394,6 @@ export const initialState: AppState = {
   permissionModeReply: null,
   editorFollow: null,
   basketTokens: null,
-  selectedTarget: undefined,
   tabs: null,
   queue: { items: [], paused: false },
   agentHistory: { entries: [], truncated: false },
@@ -409,7 +413,7 @@ export type Action =
   | { type: 'messageActionAborted'; requestId: string }
   | { type: 'olderHistoryRequested'; requestId: string; sessionId: string }
   | { type: 'olderHistoryFailed'; requestId: string }
-  | { type: 'userSend'; id: string; at?: number; text: string; attachments?: WorkspaceFile[]; requestFiles?: DraftRequestFile[]; clearDraft?: boolean; target?: SendTarget; preserveDraftTarget?: boolean; queued?: boolean }
+  | { type: 'userSend'; id: string; at?: number; text: string; attachments?: WorkspaceFile[]; requestFiles?: DraftRequestFile[]; editorSnapshot?: string; readOnly?: boolean; clearDraft?: boolean; target?: SendTarget; preserveDraftTarget?: boolean; queued?: boolean }
   | { type: 'queueSendUnconfirmed'; id: string }
   | { type: 'recoverQueueSend'; id: string }
   | { type: 'composerEdit' | 'composerInput'; text: string; caret: number; selectionEnd: number; previous?: SelectionRange; richDraft?: ReferenceDraft }
@@ -426,7 +430,8 @@ export type Action =
   | { type: 'pickerRequested'; requestId: string }
   | { type: 'workspaceFailed'; requestId: string; message: string }
   | { type: 'attachmentsAdd'; files: WorkspaceFile[] }
-  | { type: 'requestFilesSet'; files: DraftRequestFile[] }
+  | { type: 'attachmentsSet'; files: ComposerState['attachments'] }
+  | { type: 'requestFilesSet'; files: DraftRequestFile[]; readOnly?: boolean }
   | { type: 'attachmentReorder'; fullPath: string; beforePath?: string }
   | { type: 'attachmentRemove'; fullPath: string }
   | { type: 'dialogDraft'; requestId: string; text: string }
@@ -435,7 +440,8 @@ export type Action =
   | { type: 'chooseTab'; requestId: string; target: string }
   | { type: 'abandonTab'; requestId: string }
   | { type: 'editTabDraft'; sessionId: string; text: string; caret: number; previous?: SelectionRange; richDraft?: ReferenceDraft }
-  | { type: 'consumeEditorPrefill'; payload: ComposerPrefill; sent: boolean; target?: SendTarget }
+  | { type: 'consumeEditorPrefill'; payload: EditorPrefill; sent: boolean; target?: SendTarget }
+  | { type: 'confirmRecipientPrefill'; payload: EditorPrefill; target?: SendTarget }
   /** A notice created by the page itself (nothing reached the host). */
   | { type: 'localNotice'; level: Level; message: string }
   | { type: 'chatUsageRequested'; id: string; sessionId: string }
@@ -570,17 +576,55 @@ function withItem(state: AppState, build: (key: string) => TranscriptItem, items
   return { ...state, items: [...items, build(`n:${state.seq}`)], seq: state.seq + 1 };
 }
 
-function recoverInput(draft: ComposerState, item: UserItem): ComposerState {
-  const next = restoreRequestFiles(addAttachments(draft, item.attachments ?? []), item.requestFiles);
-  return draft.composing ? { ...next, pendingRecovery: [...(draft.pendingRecovery ?? []), item.text] }
-    : applyReferenceEdit(next, restoreReferenceDraft(item.text, draft));
+function recoverInput(draft: ComposerState, item: Pick<UserItem, 'text' | 'attachments' | 'basket' | 'requestFiles' | 'target' | 'editorSnapshot' | 'readOnly'>): ComposerState {
+  return applyReferenceEdit({ ...draft, attachments: item.basket ?? item.attachments ?? [], requestFiles: item.requestFiles,
+    selectedTarget: item.target, editorSnapshot: item.editorSnapshot, readOnly: item.readOnly }, restoreReferenceDraft(item.text));
+}
+
+function settleSend(state: AppState, id?: string): AppState {
+  if (!id || !state.admissions.has(id)) return state;
+  const admissions = new Map(state.admissions);
+  admissions.delete(id);
+  return { ...state, admissions };
+}
+
+/** Never combine two submissions, even for the same recipient. The queue's existing recovery
+ * action keeps a refusal separate from newer input, pending references and IME composition. */
+function recoverSend(state: AppState, item: UserItem, failure?: UiErrorInfo): AppState {
+  state = settleSend(state, item.clientMessageId);
+  const tab = item.originTab;
+  if (tab && tab !== state.composerTab) {
+    const saved = state.drafts[tab];
+    const draft = saved ?? emptyComposer;
+    const restored = failure && hasDraftInput(draft)
+      ? { ...draft, failedSends: [...(saved?.failedSends ?? []), { ...item, failed: failure }] }
+      : recoverInput(draft, item);
+    return { ...state, drafts: { ...state.drafts, [tab]: restored } };
+  }
+  const pendingQueued = state.pendingQueued.filter(entry => entry.clientMessageId !== item.clientMessageId);
+  if (failure && hasDraftInput(state.composer)) {
+    pendingQueued.push({ ...item, failed: failure });
+    return { ...state, pendingQueued };
+  }
+  const composer = recoverInput(state.composer, item);
+  return { ...state, pendingQueued, composer,
+    ...(composer.editorSnapshot ? { includeEditorContext: true, contextChosen: true }
+      : composer.requestFiles?.length ? { includeEditorContext: false, contextChosen: true } : {}) };
+}
+
+function rejectSend(state: AppState, item: UserItem, failure: UiErrorInfo): AppState {
+  if (item.originTab && item.originTab !== state.composerTab) return recoverSend(state, item, failure);
+  const pendingSends = state.pendingSends.filter(entry => entry.clientMessageId !== item.clientMessageId);
+  const active = item.promptId !== undefined && item.promptId === state.activePromptId;
+  return recoverSend({ ...state, pendingSends,
+    items: state.items.filter(entry => entry.kind !== 'user' || entry.clientMessageId !== item.clientMessageId),
+    activePromptId: active ? undefined : state.activePromptId,
+    phase: active || state.phase === 'sending' ? pendingSends.length ? 'sending' : 'idle' : state.phase,
+    sendError: failure.message }, item, failure);
 }
 
 function releaseInput(draft: ComposerState): ComposerState {
-  if (!draft.composing) return draft;
-  let next: ComposerState = { ...draft, composing: false, pendingRecovery: undefined };
-  for (const text of draft.pendingRecovery ?? []) next = applyReferenceEdit(next, restoreReferenceDraft(text, next));
-  return next;
+  return draft.composing ? applyReferenceEdit(draft, draft, false) : draft;
 }
 
 /** The input of chat tab `key`: the draft on screen stays with its own tab, `key`'s comes back (empty the first time). */
@@ -589,11 +633,17 @@ function draftFor(state: AppState, key: string): AppState {
   if (key === state.composerTab) return state;
   const drafts = { ...state.drafts };
   const leaving: ComposerState = { ...releaseInput(state.composer), mention: null, pickerRequestId: undefined };
-  if (leaving.text || leaving.attachments.length > 0 || leaving.requestFiles?.length || leaving.pendingReferences?.length) drafts[state.composerTab] = leaving;
+  const failedSends = state.pendingQueued.filter(item => item.failed);
+  if (failedSends.length) drafts[state.composerTab] = { ...leaving, failedSends };
+  else if (hasDraftInput(leaving)) drafts[state.composerTab] = leaving;
   else delete drafts[state.composerTab];
-  const composer = drafts[key] ?? emptyComposer;
+  const saved = drafts[key];
+  const pendingQueued = saved?.failedSends ?? [];
+  const composer = saved?.failedSends ? { ...saved, failedSends: undefined } : saved ?? emptyComposer;
   delete drafts[key];
-  return { ...state, composer, composerTab: key, drafts, dictation: null, dictationReply: null };
+  return { ...state, composer, composerTab: key, drafts, pendingSends: [], pendingQueued, dictation: null, dictationReply: null,
+    ...(composer.editorSnapshot ? { includeEditorContext: true, contextChosen: true }
+      : composer.requestFiles?.length ? { includeEditorContext: false, contextChosen: true } : {}) };
 }
 
 /** Save by confirmed workspace/session (not partner or tab position). Reuse the reducer's immutable item array. */
@@ -622,7 +672,11 @@ function draftForTabs(state: AppState): AppState {
   }
   if (next.warmTabs) for (const id of next.warmTabs.keys()) if (!open.has(id))
     (prunedTabs ??= new Map(next.warmTabs)).delete(id);
-  return drafts === next.drafts && !prunedTabs ? next : { ...next, drafts, warmTabs: prunedTabs ?? next.warmTabs };
+  let admissions: Map<string, UserItem> | undefined;
+  for (const [id, item] of next.admissions) if (item.originTab && !open.has(item.originTab))
+    (admissions ??= new Map(next.admissions)).delete(id);
+  return drafts === next.drafts && !prunedTabs && !admissions ? next
+    : { ...next, drafts, warmTabs: prunedTabs ?? next.warmTabs, admissions: admissions ?? next.admissions };
 }
 
 
@@ -658,8 +712,8 @@ function updateTabDraft(state: AppState, id: string, edit: (draft: ComposerState
   return composer === draft ? state : live ? { ...state, composer } : { ...state, drafts: { ...state.drafts, [id]: composer } };
 }
 
-function queueReference(state: AppState, id: string, reference: PendingReference): AppState {
-  return updateTabDraft(state, id, draft => ({ ...draft, pendingReferences: [...(draft.pendingReferences ?? []), reference] }));
+function queueReferences(state: AppState, id: string, references: readonly PendingReference[]): AppState {
+  return updateTabDraft(state, id, draft => ({ ...draft, pendingReferences: draft.pendingReferences?.concat(references) ?? references }));
 }
 
 function confirmedDraftSession(state: AppState): string | undefined {
@@ -700,7 +754,8 @@ function clearedForNewSession(state: AppState, fresh: boolean): AppState {
     relayApprovals: [],
     firstQuestionTitle: undefined,
     pendingSends: [],
-    pendingQueued: [],
+    // Session info may arrive before or after this result. draftFor transfers failures with their tab.
+    pendingQueued: state.pendingQueued.filter(item => item.failed),
     sendError: undefined,
     replaying: false,
     replayTruncated: false,
@@ -708,7 +763,6 @@ function clearedForNewSession(state: AppState, fresh: boolean): AppState {
     olderPrependSeq: 0,
     phase: 'idle',
     activePromptId: undefined,
-    selectedTarget: undefined,
     dictation: null,
     dictationReply: null,
     permissions: [],
@@ -849,14 +903,14 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
       return { ...state, items: replaceAt(state.items, index, { ...item, actionTarget: target }) };
     }
     case 'chat/messageActionResult': {
-      const { requestId, ok, error, rewindText } = msg.payload;
+      const { requestId, ok, error, rewindText, rewindRequestFiles, rewindAttachments, rewindReadOnly } = msg.payload;
       if (!requestId || requestId !== state.pendingMessageAction) return state;
-      const composer = ok && rewindText && !state.composer.text
-        ? (state.composer.composing
-          ? { ...state.composer, pendingRecovery: [...(state.composer.pendingRecovery ?? []), rewindText] }
-          : applyReferenceEdit(state.composer, restoreReferenceDraft(rewindText, state.composer)))
+      const composer = ok && rewindText != null && !hasDraftInput(state.composer)
+        ? recoverInput(state.composer, { text: rewindText, requestFiles: rewindRequestFiles?.map(requestFileFromPayload),
+          readOnly: rewindReadOnly || undefined, attachments: rewindAttachments?.map(file => fileFromAttachment(file.path)) })
         : state.composer;
-      const next = { ...state, pendingMessageAction: undefined, composer };
+      const next = { ...state, pendingMessageAction: undefined, composer,
+        ...(composer !== state.composer && composer.requestFiles?.length ? { includeEditorContext: false, contextChosen: true } : {}) };
       return ok ? next : withItem(next, key => ({ kind: 'notice', key, level: 'error', message: error || makeTranslate(state.locale)('bubble.failed') }));
     }
     case 'chat/queueState': return { ...state, queue: msg.payload };
@@ -873,6 +927,8 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
     case 'agents/historyReply': return { ...state, conversationReplies: [...state.conversationReplies.filter(reply => reply.requestId !== msg.payload.requestId), msg.payload].slice(-40) };
     case 'chat/queued': {
       const id = msg.payload.clientMessageId;
+      if (state.replaying && !state.admissions.has(id)) return state;
+      state = settleSend(state, id);
       const pendingSends = state.pendingSends.filter(item => item.clientMessageId !== id);
       return { ...state, pendingSends, pendingQueued: state.pendingQueued.filter(item => item.clientMessageId !== id), items: state.items.filter(item => item.kind !== 'user' || item.clientMessageId !== id), phase: state.phase === 'sending' && !pendingSends.length ? 'idle' : state.phase };
     }
@@ -917,10 +973,10 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
     case 'composer/prefill': {
       const source = msg.payload?.sessionId;
       if (source != null && (typeof source !== 'string' || !source.trim())) return state;
-      const payload = boundedPrefill(msg.payload);
-      if (!payload) return state;
       const confirmed = editorSession(state);
       if (source && confirmed && source !== confirmed) return state;
+      const payload = boundedPrefill(msg.payload);
+      if (!payload) return confirmed ? { ...state, composer: { ...state.composer, fileError: makeTranslate(state.locale)('composer.invalidPrefill') } } : state;
       const intended = state.tabActivation ? state.tabActivation.desired : state.warmReplaySessionId;
       const sessionId = source ?? intended ?? confirmed;
       return { ...state, editorPrefills: [...state.editorPrefills, { ...payload, sessionId }] };
@@ -1005,7 +1061,7 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
       const before = state.session?.sessionId;
       const workspaceChanged = state.session?.workingDirectory !== undefined && session.workingDirectory !== undefined
         && !sameRoot(state.session.workingDirectory, session.workingDirectory);
-      if (workspaceChanged) state = { ...clearedForNewSession(state, false), composer: emptyComposer, composerTab: '', drafts: {}, warmTabs: undefined, warmReplaySessionId: undefined, chatUsage: undefined,
+      if (workspaceChanged) state = { ...clearedForNewSession(state, false), composer: emptyComposer, composerTab: '', drafts: {}, admissions: new Map(), pendingQueued: [], warmTabs: undefined, warmReplaySessionId: undefined, chatUsage: undefined,
         tabs: state.tabs && sameRoot(state.tabs.root, session.workingDirectory) ? state.tabs : null,
         trustRequired: undefined,
         queue: { items: [], paused: false }, agentHistory: { entries: [], truncated: false }, conversationReplies: [],
@@ -1018,7 +1074,7 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
         relayApprovals: before === session.sessionId ? state.relayApprovals : [],
         firstQuestionTitle: before === session.sessionId ? state.firstQuestionTitle : undefined,
         olderHistory: before === session.sessionId ? state.olderHistory : null,
-        selectedTarget: restarted ? undefined : state.selectedTarget, sendError: restarted ? undefined : state.sendError, btw: restarted ? null : state.btw,
+        sendError: restarted ? undefined : state.sendError, btw: restarted ? null : state.btw,
         dictation: restarted ? null : state.dictation, dictationReply: restarted ? null : state.dictationReply };
       if ((before !== session.sessionId || workspaceChanged) && session.sessionId) next = draftForTabs(draftFor(next, session.sessionId));
       // omp continues in another session (restart, `/new`): mark the boundary, what is above is not part of its context.
@@ -1118,7 +1174,7 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
     }
 
     case 'chat/turnStarted': {
-      const { clientMessageId, promptId, text, attachments, requestFiles, editorContext, team, agent, agentInstance, main } = msg.payload;
+      const { clientMessageId, promptId, text, attachments, requestFiles, editorContext, hasEditorContext, readOnly, team, agent, agentInstance, main } = msg.payload;
       // A restored one with no agent/team/instance went to the conversation itself.
       const target: SendTarget | undefined = team ? { kind: 'team', id: team } : agent ? { kind: 'agent', id: agent } : agentInstance ? { kind: 'instance', id: agentInstance } : main ? { kind: 'main', id: '' } : undefined;
       if (!promptId) return state;
@@ -1126,14 +1182,18 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
       const index = findLastIndex(state.items, (it) => it.kind === 'user' && (clientMessageId ? it.clientMessageId === clientMessageId : it.promptId === promptId));
       const item = state.items[index];
       if (item?.kind === 'user') {
-        // Normal live flow: retain the optimistic bubble exactly, including its page-recorded destination.
-        next = { ...next, items: replaceAt(next.items, index, { ...item, timestamp: msg.payload.timestamp ?? item.timestamp, target: item.target ?? target, editorContext, promptId, failed: undefined }) };
+        // The host may have re-resolved a moved symbol or confirmed the actual destination.
+        next = { ...next, items: replaceAt(next.items, index, { ...item, timestamp: msg.payload.timestamp ?? item.timestamp,
+          target: target ?? item.target, requestFiles: requestFiles?.map(requestFileFromPayload) ?? item.requestFiles,
+          readOnly: readOnly || item.readOnly, hasEditorContext, editorContext, promptId, failed: undefined }) };
       } else {
-        const pending = [...state.pendingSends, ...state.pendingQueued].find((entry) => entry.clientMessageId === clientMessageId);
-        if (pending) next = { ...next, items: [...next.items, { ...pending, timestamp: msg.payload.timestamp ?? pending.timestamp, editorContext, promptId, failed: undefined }] };
+        const pending = clientMessageId ? state.admissions.get(clientMessageId) : undefined;
+        if (pending) next = { ...next, items: [...next.items, { ...pending, timestamp: msg.payload.timestamp ?? pending.timestamp,
+          target: target ?? pending.target, requestFiles: requestFiles?.map(requestFileFromPayload) ?? pending.requestFiles,
+          readOnly: readOnly || pending.readOnly, hasEditorContext, editorContext, promptId, failed: undefined }] };
         else if (typeof text === 'string' || attachments?.length) {
           next = withItem(next, (key) => ({
-            kind: 'user', key, clientMessageId: clientMessageId ?? promptId, promptId, text: text ?? '', target, editorContext,
+            kind: 'user', key, clientMessageId: clientMessageId ?? promptId, promptId, text: text ?? '', target, editorContext, hasEditorContext, readOnly,
             timestamp: msg.payload.timestamp,
             attachments: attachments?.filter((entry) => typeof entry?.path === 'string').map((entry) => fileFromAttachment(entry.path)),
             requestFiles: requestFiles?.map(requestFileFromPayload),
@@ -1156,13 +1216,13 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
       if (!messageId || !agentInstance || state.items.some(item => item.kind === 'user' && item.promptId === messageId)) return state;
       const target: SendTarget = { kind: 'instance', id: agentInstance };
       const index = findLastIndex(state.items, item => item.kind === 'user' && item.clientMessageId === clientMessageId);
-      const pending = [...state.pendingSends, ...state.pendingQueued].find(item => item.clientMessageId === clientMessageId);
-      const accepted: UserItem = index >= 0 && state.items[index]?.kind === 'user'
-        ? { ...state.items[index] as UserItem, timestamp: msg.payload.timestamp ?? (state.items[index] as UserItem).timestamp, promptId: messageId, target, editorContext, subagentAccepted: true, failed: undefined }
-        : { ...(pending ?? { kind: 'user', key: `u:${messageId}`, clientMessageId: clientMessageId ?? messageId, text, target,
-          attachments: attachments?.filter(entry => typeof entry?.path === 'string').map(entry => fileFromAttachment(entry.path)),
-          requestFiles: requestFiles?.map(requestFileFromPayload) }),
-          timestamp: msg.payload.timestamp ?? pending?.timestamp, promptId: messageId, target, editorContext, subagentAccepted: true, failed: undefined };
+      const pending = clientMessageId ? state.admissions.get(clientMessageId) : undefined;
+      state = settleSend(state, clientMessageId);
+      const base: UserItem = index >= 0 ? state.items[index] as UserItem : pending ?? {
+        kind: 'user', key: `u:${messageId}`, clientMessageId: clientMessageId ?? messageId, text,
+        attachments: attachments?.filter(entry => typeof entry?.path === 'string').map(entry => fileFromAttachment(entry.path)) };
+      const accepted: UserItem = { ...base, timestamp: msg.payload.timestamp ?? base.timestamp, promptId: messageId, target, editorContext,
+        requestFiles: requestFiles?.map(requestFileFromPayload) ?? base.requestFiles, subagentAccepted: true, failed: undefined };
       const pendingSends = state.pendingSends.filter(item => item.clientMessageId !== clientMessageId);
       const pendingQueued = state.pendingQueued.filter(item => item.clientMessageId !== clientMessageId);
       return { ...state, items: index >= 0 ? replaceAt(state.items, index, accepted) : [...state.items, accepted],
@@ -1187,13 +1247,14 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
       // Each delivery once: a repeated entry (a replay after a restore) changes nothing.
       if (typeof relayId !== 'string' || !relayId || typeof text !== 'string' || !status || !target || state.items.some(item => item.kind === 'user' && item.relay?.id === relayId)) return state;
       const index = clientMessageId ? findLastIndex(state.items, item => item.kind === 'user' && item.clientMessageId === clientMessageId && item.promptId === undefined) : -1;
-      const pending = clientMessageId ? [...state.pendingSends, ...state.pendingQueued].find(item => item.clientMessageId === clientMessageId) : undefined;
+      const pending = clientMessageId ? state.admissions.get(clientMessageId) : undefined;
       const base: UserItem = index >= 0 ? state.items[index] as UserItem : pending ?? { kind: 'user', key: `u:${relayId}`, clientMessageId: clientMessageId ?? relayId, text,
-        attachments: attachments?.filter(entry => typeof entry?.path === 'string').map(entry => fileFromAttachment(entry.path)),
-        requestFiles: requestFiles?.map(requestFileFromPayload) };
+        attachments: attachments?.filter(entry => typeof entry?.path === 'string').map(entry => fileFromAttachment(entry.path)) };
       // Its own id as promptId: never dimmed as pending and never matched by a turn's end. This conversation started no turn for it.
       const relay = { id: relayId, status, detail: relayDetail(status, detail), sessionId: typeof sessionId === 'string' && sessionId ? sessionId : undefined };
-      const sent: UserItem = { ...base, timestamp: msg.payload.timestamp ?? base.timestamp, promptId: relayId, target, failed: undefined, relay };
+      const sent: UserItem = { ...base, timestamp: msg.payload.timestamp ?? base.timestamp, promptId: relayId, target,
+        requestFiles: requestFiles?.map(requestFileFromPayload) ?? base.requestFiles, readOnly: msg.payload.readOnly || base.readOnly,
+        hasEditorContext: msg.payload.hasEditorContext, failed: undefined, relay };
       const pendingSends = state.pendingSends.filter(item => item.clientMessageId !== clientMessageId);
       const pendingQueued = state.pendingQueued.filter(item => item.clientMessageId !== clientMessageId);
       return { ...state, items: index >= 0 ? replaceAt(state.items, index, sent) : [...state.items, sent], pendingSends, pendingQueued,
@@ -1220,6 +1281,15 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
       const session = typeof sessionId === 'string' && sessionId ? sessionId : undefined;
       const index = findLastIndex(state.items, item => item.kind === 'user' && item.relay?.id === relayId);
       const bubble = index >= 0 ? state.items[index] as UserItem : undefined;
+      const refused = status === 'failed' && msg.payload.rejectedClientMessageId
+        ? state.admissions.get(msg.payload.rejectedClientMessageId) : undefined;
+      // A restored relay record has its relay id in place of the transient sender id.
+      if (refused && (!bubble || bubble.clientMessageId === relayId || bubble.clientMessageId === refused.clientMessageId)) {
+        const failure = { code: 'draft_rejected', message: error || makeTranslate(state.locale)('composer.sendFailed'), retryable: false };
+        if (!bubble || refused.originTab !== state.composerTab) return rejectSend(state, refused, failure);
+        state = recoverSend({ ...state, sendError: failure.message },
+          { ...refused, requestFiles: bubble.requestFiles ?? refused.requestFiles }, failure);
+      } else state = settleSend(state, bubble?.clientMessageId);
       const relay = bubble?.relay && { id: relayId, status, sessionId: session ?? bubble.relay.sessionId };
       const next = bubble && relay ? { ...state, items: replaceAt(state.items, index, { ...bubble, relay }), relayApprovals: updateRelayApprovals(state.relayApprovals, relay) } : state;
       // One entry per delivery, where the outcome arrived.
@@ -1233,10 +1303,11 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
       if (typeof steerId !== 'string' || !steerId || typeof text !== 'string' || state.items.some(item => item.kind === 'user' && item.promptId === steerId)) return state;
       // Its own id as promptId: never matched by the running turn's end, never dimmed as pending.
       // A tracked `/steer` (see App.steerMessage) is confirmed by this bubble.
-      const pending = [...state.pendingQueued, ...state.pendingSends].find(item => item.clientMessageId === clientMessageId);
+      const pending = clientMessageId ? state.admissions.get(clientMessageId) : undefined;
+      state = settleSend(state, clientMessageId);
       const steered = clientMessageId ? { ...state, pendingQueued: state.pendingQueued.filter(item => item.clientMessageId !== clientMessageId), pendingSends: state.pendingSends.filter(item => item.clientMessageId !== clientMessageId) } : state;
       return withItem(steered, (key) => ({
-        kind: 'user', key, clientMessageId: clientMessageId ?? steerId, promptId: steerId, text, editorContext, steered: true,
+        kind: 'user', key, clientMessageId: clientMessageId ?? steerId, promptId: steerId, text, editorContext, steered: true, basket: pending?.basket,
         timestamp: msg.payload.timestamp ?? pending?.timestamp,
         attachments: attachments?.filter((entry) => typeof entry?.path === 'string').map((entry) => fileFromAttachment(entry.path)),
         requestFiles: requestFiles?.map(requestFileFromPayload) ?? pending?.requestFiles,
@@ -1350,6 +1421,15 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
       const { promptId, status, error, benchmark } = msg.payload;
       const owner = state.activePromptId;
       const own = findUserByPrompt(state.items, promptId);
+      const user = own >= 0 ? state.items[own] as UserItem : undefined;
+      const id = error?.clientMessageId ?? user?.clientMessageId;
+      const original = id ? state.admissions.get(id) : undefined;
+      if (original && status === 'error' && error?.code === 'draft_rejected') {
+        // Keep the resolved range, but not an inferred recipient (main or this tab's team).
+        const resolved = user?.clientMessageId === id ? user?.requestFiles : undefined;
+        return rejectSend(state, { ...original, promptId, requestFiles: resolved ?? original.requestFiles }, error);
+      }
+      state = settleSend(state, id);
       // The end of the running turn. Without an owner the ending turn counts as the running one when this page never saw it
       // start (reloaded mid-turn) or a turn is in progress from this page's view; only a late end for an already finished,
       // known message (idle page) does not.
@@ -1371,7 +1451,6 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
       if (status === 'error') {
         const info: UiErrorInfo = error ?? { code: 'error', message: '', retryable: false };
         // "Retry" resends the message of the turn that failed, not whatever the newest user message is.
-        const user = own >= 0 ? (state.items[own] as UserItem) : undefined;
         ended = withItem(
           ended,
           (key) => ({
@@ -1381,9 +1460,7 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
             promptId,
             clientMessageId: user?.clientMessageId,
             retryText: user?.text,
-            retryAttachments: user?.attachments,
-            retryRequestFiles: user?.requestFiles,
-            retryTarget: user?.target,
+            retryUserKey: user?.key,
           }),
           ended.items,
         );
@@ -1498,21 +1575,13 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
     case 'error': {
       const { code, message } = msg.payload;
       const text = code && code !== 'error' ? `${message} (${code})` : message;
-      if (code === 'queue_rejected' && !state.replaying) {
-        // A late rejection belongs only to the send the host names, never a newer conversation's pending input.
+      if (code === 'queue_rejected') {
+        // A replayed receipt can settle only its original page-local admission, and only once.
         const id = msg.payload.clientMessageId;
-        const rejected = id != null
-          ? state.pendingQueued.find(item => item.clientMessageId === id) ?? state.pendingSends.find(item => item.clientMessageId === id)
-            // A direct send whose tracking a dropped connection gave up is still the bubble the host names.
-            ?? state.items.find((item): item is UserItem => item.kind === 'user' && item.clientMessageId === id && item.promptId === undefined)
-          : state.pendingQueued.find(item => !item.failed) ?? state.pendingSends[0];
-        if (rejected) {
-          return { ...state, pendingQueued: state.pendingQueued.filter(item => item !== rejected), pendingSends: state.pendingSends.filter(item => item !== rejected),
-            items: state.items.filter(item => item.kind !== 'user' || item.clientMessageId !== rejected.clientMessageId),
-            composer: recoverInput(state.composer, rejected), selectedTarget: state.selectedTarget ?? rejected.target,
-            phase: state.phase === 'sending' ? 'idle' : state.phase, sendError: message };
-        }
-        return { ...state, sendError: message };
+        const rejected = id != null ? state.admissions.get(id)
+          : state.replaying ? undefined : state.pendingQueued.find(item => !item.failed) ?? state.pendingSends[0];
+        if (rejected) return rejectSend(state, rejected, msg.payload);
+        return state.replaying || id != null ? state : { ...state, sendError: message };
       }
       // An unrelated tool or replay error cannot abandon a correlated conversation change. Only a delivery failure means its
       // result may have been lost; otherwise wait for session/newResult or disconnection.
@@ -1551,15 +1620,40 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
   }
 }
 
-/** The editor menu's prefill as the page uses it: plain strings of bounded size, files with both paths. */
-function boundedPrefill(payload: ComposerPrefill): ComposerPrefill | undefined {
-  if (payload?.codeReference !== undefined) return validCodeReference(payload.codeReference) ? { codeReference: payload.codeReference } : undefined;
-  if (payload?.inlinePaths !== undefined) return { inlinePaths: payload.inlinePaths };
-  const text = typeof payload?.text === 'string' ? payload.text.slice(0, 4000) : undefined;
-  const files = Array.isArray(payload?.files)
-    ? payload.files.filter((file) => file && typeof file.path === 'string' && typeof file.fullPath === 'string' && file.fullPath.length > 0 && file.fullPath.length <= 1024 && file.path.length <= 1024)
-      .map((file) => ({ path: file.path, fullPath: file.fullPath }))
-    : undefined;
+export type EditorPrefill = Omit<ComposerPrefill, 'codeReference' | 'codeReferences' | 'referenceOrder'> & {
+  insertions?: readonly PendingReference[];
+};
+
+/** Reject malformed groups as a unit: dropping one item or clipping text could send a different request. */
+function boundedPrefill(payload: ComposerPrefill): EditorPrefill | undefined {
+  if (payload?.files != null && (!Array.isArray(payload.files) || !payload.files.every(file =>
+    validMentionFile(file) && file.fullPath.length <= 1024 && file.path.length <= 1024 && file.kind == null
+    && !('range' in file && file.range != null) && (file.projectPath == null || payload.referenceOrder != null)))) return undefined;
+  let files = payload?.files?.map(({ path, fullPath, projectPath }) => ({ path, fullPath, projectPath }));
+  const readOnly = typeof payload?.readOnly === 'boolean' ? payload.readOnly : undefined;
+  const order = payload?.referenceOrder;
+  if (order != null && (typeof order !== 'string' || !files?.length || !payload.codeReferences || payload.inlinePaths != null)) return;
+  let codeReferences: ComposerPrefill['codeReferences'];
+  let mixed: ReferenceDraft | undefined;
+  let insertions: readonly PendingReference[] | undefined;
+  if (payload?.codeReferences != null || payload?.codeReference != null) {
+    if (payload.codeReferences != null && payload.codeReference != null) return undefined;
+    const refs = payload.codeReferences ?? [payload.codeReference!];
+    if (!Array.isArray(refs) || !refs.length || !refs.every(validCodeReference)) return undefined;
+    codeReferences = refs.map(({ path, projectPath, startLine, endLine, text }) => ({ path, projectPath, startLine, endLine, text }));
+    if (order != null) {
+      mixed = mixedReferenceDraft(order, files!, codeReferences);
+      if (!mixed) return;
+      // The file chips themselves own the mirrored basket entries. Do not send
+      // the same paths a second time ahead of the interleaved references.
+      files = undefined;
+      insertions = [{ fragment: mixed }];
+    } else insertions = codeReferences;
+    // A reference insertion alone is never a send, even if a legacy page also supplied text.
+    if (payload.requestFiles == null && payload.editorSnapshot == null) return { files, insertions, readOnly };
+  }
+  if (payload?.inlinePaths != null) return { inlinePaths: payload.inlinePaths, readOnly };
+  const text = typeof payload?.text === 'string' ? payload.text : undefined;
   let requestFiles: DraftRequestFile[] | undefined;
   if (payload?.requestFiles != null) {
     // Never turn a malformed scoped draft into a different (possibly automatic) request.
@@ -1567,19 +1661,69 @@ function boundedPrefill(payload: ComposerPrefill): ComposerPrefill | undefined {
     const seen = new Set<string>();
     requestFiles = [];
     for (const file of payload.requestFiles) {
-      if (!file || typeof file.path !== 'string' || typeof file.fullPath !== 'string' || !file.fullPath ||
-          (file.kind != null && !isRequestKind(file.kind))) return undefined;
+      if (!validRequestFile(file, true)) return undefined;
       const key = requestFileIdentity(file);
       if (seen.has(key)) continue;
       seen.add(key);
-      requestFiles.push({ path: file.path || file.fullPath, fullPath: file.fullPath, ...(file.kind ? { kind: file.kind } : {}) });
+      requestFiles.push({ ...requestFilePayload(file), path: file.path || file.fullPath, fullPath: file.fullPath });
     }
   }
+  const appendRequestFiles = payload?.appendRequestFiles === true && !!requestFiles?.length;
+  const editorSnapshot = payload?.editorSnapshot ?? undefined;
+  if (editorSnapshot !== undefined && (requestFiles || !validEditorSnapshot(editorSnapshot))) return undefined;
   const rawTarget = payload?.target;
   const target = rawTarget && (rawTarget.kind === 'agent' || rawTarget.kind === 'team') && typeof rawTarget.id === 'string' && rawTarget.id.length > 0 && rawTarget.id.length <= 200
     ? { kind: rawTarget.kind, id: rawTarget.id } : undefined;
-  const send = payload?.send === true && (!requestFiles || (!!text?.trim() && !payload.includeEditorContext && !rawTarget && !payload.pickTarget));
-  return { text: text || undefined, files: files?.length ? files : undefined, requestFiles, includeEditorContext: payload?.includeEditorContext === true, send, target, ...(payload?.pickTarget === true && !target ? { pickTarget: true } : {}) };
+  if (rawTarget != null && !target) return undefined;
+  const send = payload?.send === true && !payload?.appendRequestFiles && !!text?.trim() && !rawTarget && !payload.pickTarget && !(requestFiles && payload.includeEditorContext);
+  // Freeze one wire message for both the initial send and any refusal, including
+  // an independent question while the existing draft is composing.
+  const message = send && codeReferences ? text! + (mixed ? expandReferenceDraft(mixed) : codeReferences.map(encodeCodeReference).join('')) : text;
+  return { text: message || undefined, files: files?.length ? files : undefined, requestFiles, ...(appendRequestFiles ? { appendRequestFiles: true } : {}), editorSnapshot, insertions: send ? undefined : insertions,
+    readOnly,
+    includeEditorContext: !!editorSnapshot || payload?.includeEditorContext === true, send, target, ...(payload?.pickTarget === true && !target ? { pickTarget: true } : {}) };
+}
+
+function isRequestDirectory(file: DraftRequestFile): boolean {
+  return file.kind === 'folder' || file.kind === 'solution' && (file.fullPath.endsWith('/') || file.fullPath.endsWith('\\'));
+}
+
+function requestPathKey(path: string): string {
+  return fileIdentity(path).replace(/\\+$/u, '');
+}
+
+function requestFilesConflict(a: DraftRequestFile, b: DraftRequestFile): boolean {
+  const aDir = isRequestDirectory(a), bDir = isRequestDirectory(b);
+  if (aDir === bDir) return false;
+  const dir = aDir ? a : b;
+  const file = aDir ? b : a;
+  const dirKey = requestPathKey(dir.fullPath);
+  return requestPathKey(file.fullPath) === dirKey || (file.projectPath != null && requestPathKey(file.projectPath) === dirKey);
+}
+
+function mergeRequestFiles(existing: DraftRequestFile[], incoming: readonly DraftRequestFile[]): DraftRequestFile[] {
+  let merged: DraftRequestFile[] | undefined;
+  const seen = new Set(existing.map(requestFileIdentity));
+  for (const file of incoming) {
+    const id = requestFileIdentity(file);
+    if (seen.has(id)) continue; // Keep the draft's mode, not the editor's default.
+    merged ??= existing.slice();
+    // Avoid mixing a file and a directory at the exact same normalized path (PromptDisplay.ValidateRequestFiles).
+    let replaced = false;
+    for (let i = merged.length - 1; i >= 0; i--) {
+      if (!requestFilesConflict(merged[i]!, file)) continue;
+      seen.delete(requestFileIdentity(merged[i]!));
+      if (!replaced) {
+        merged[i] = file;
+        replaced = true;
+      } else {
+        merged.splice(i, 1);
+      }
+    }
+    if (!replaced) merged.push(file);
+    seen.add(id);
+  }
+  return merged ?? existing;
 }
 
 /** The editor's knowledge draft as the page uses it: a workspace path, a line range and the text of those lines, kept verbatim so the anchor stays true; null when it is not usable. */
@@ -1596,19 +1740,23 @@ export function reducer(state: AppState, action: Action): AppState {
       return settleEditorSession(settleTabActivation(applyHostBatch(state, action.batch)));
 
     case 'userSend': {
-      const item: UserItem = { kind: 'user', key: `u:${action.id}`, clientMessageId: action.id, timestamp: action.at, text: action.text, target: action.target, attachments: action.attachments?.slice(), requestFiles: action.requestFiles?.slice() };
+      const item: UserItem = { kind: 'user', key: `u:${action.id}`, clientMessageId: action.id, timestamp: action.at, text: action.text, target: action.target,
+        originTab: state.composerTab, attachments: action.attachments, requestFiles: action.requestFiles, editorSnapshot: action.editorSnapshot,
+        basket: action.clearDraft && state.composer.attachments.some(file => file.inlineOnly) ? state.composer.attachments : undefined,
+        readOnly: action.readOnly };
       // A message sent from an idle page starts a new turn; one sent during a running turn (a race) must not downgrade it.
       const idle = state.phase === 'idle';
       return {
         ...state,
+        admissions: new Map(state.admissions).set(action.id, item),
         items: action.queued ? state.items : [...state.items, item],
         pendingSends: action.queued ? state.pendingSends : [...state.pendingSends, item],
         pendingQueued: action.queued ? [...state.pendingQueued, item] : state.pendingQueued,
         sendError: undefined,
-        composer: action.clearDraft ? { ...emptyComposer } : state.composer,
+        composer: action.clearDraft ? emptyComposer : action.preserveDraftTarget || !state.composer.selectedTarget
+          ? state.composer : { ...state.composer, selectedTarget: undefined },
         phase: idle && !action.queued ? 'sending' : state.phase,
         activePromptId: idle && !action.queued ? undefined : state.activePromptId,
-        selectedTarget: action.preserveDraftTarget ? state.selectedTarget : undefined,
       };
     }
 
@@ -1616,11 +1764,11 @@ export function reducer(state: AppState, action: Action): AppState {
       return { ...state, pendingQueued: state.pendingQueued.map(item => item.clientMessageId === action.id ? { ...item, failed: { code: 'queue_unconfirmed', message: makeTranslate(state.locale)('queue.unconfirmed'), retryable: false } } : item) };
     case 'recoverQueueSend': {
       const item = state.pendingQueued.find(entry => entry.clientMessageId === action.id);
-      if (!item?.failed) return state;
-      return { ...state, pendingQueued: state.pendingQueued.filter(entry => entry !== item), composer: recoverInput(state.composer, item), selectedTarget: state.selectedTarget ?? item.target };
+      if (!item?.failed || hasDraftInput(state.composer)) return state;
+      return recoverSend(state, item);
     }
     case 'selectTarget':
-      return { ...state, selectedTarget: action.target };
+      return { ...state, composer: { ...state.composer, selectedTarget: action.target } };
 
     case 'btwOpen':
       return { ...state, btw: { sessionId: action.sessionId, pending: action.pending } };
@@ -1643,7 +1791,7 @@ export function reducer(state: AppState, action: Action): AppState {
     }
 
     case 'queueDraftReference':
-      return queueReference(state, action.sessionId, action.reference);
+      return queueReferences(state, action.sessionId, [action.reference]);
     case 'applyDraftReferences':
       return updateTabDraft(state, action.sessionId, draft => draft !== action.previous ? draft :
         { ...applyReferenceEdit(draft, action.draft), pendingReferences: action.keepPending ? draft.pendingReferences : undefined, mention: null, dismissedMention: undefined });
@@ -1686,8 +1834,13 @@ export function reducer(state: AppState, action: Action): AppState {
     case 'attachmentsAdd':
       return { ...state, composer: addAttachments(state.composer, action.files) };
 
+    case 'attachmentsSet':
+      return { ...state, composer: { ...state.composer, attachments: action.files } };
+
     case 'requestFilesSet':
-      return { ...state, composer: { ...state.composer, requestFiles: action.files.length ? action.files : undefined },
+      return { ...state, composer: { ...state.composer, requestFiles: action.files.length ? action.files : undefined,
+        readOnly: (action.readOnly ?? state.composer.readOnly) || undefined,
+        editorSnapshot: action.files.length ? undefined : state.composer.editorSnapshot },
         ...(action.files.length ? { includeEditorContext: false, contextChosen: true } : {}) };
 
     case 'attachmentReorder': {
@@ -1744,30 +1897,50 @@ export function reducer(state: AppState, action: Action): AppState {
       return updateTabDraft(state, action.sessionId, draft => ({ ...applyReferenceEdit(draft, action.richDraft ?? editTextareaDraft(draft, action.text, action.caret, action.previous)), mention: null }));
     case 'abandonTab':
       return state.tabActivation?.requestId === action.requestId ? { ...state, tabActivation: undefined, editorPrefills: [] } : state;
+    case 'confirmRecipientPrefill':
     case 'consumeEditorPrefill': {
       const { payload } = action;
-      if (state.editorPrefills[0] !== payload) return state;
-      let next: AppState = { ...state, editorPrefills: state.editorPrefills.slice(1) };
+      const consume = action.type === 'consumeEditorPrefill';
+      if (consume && state.editorPrefills[0] !== payload) return state;
+      let next: AppState = consume ? { ...state, editorPrefills: state.editorPrefills.slice(1) } : { ...state };
+      if (consume && (action.sent || payload.pickTarget)) return next;
       if (!payload.sessionId || payload.sessionId !== editorSession(state)) return next;
-      if (payload.codeReference) return queueReference(next, payload.sessionId, payload.codeReference);
-      if (payload.inlinePaths) {
-        const reference = pathReferences(payload.inlinePaths);
-        return reference ? queueReference(next, payload.sessionId, reference) : next;
+      if (payload.send && payload.text) {
+        // Nothing was posted: keep this editor command separate just like a host refusal.
+        const id = `editor:${next.seq}`;
+        const message = makeTranslate(state.locale)('composer.sendFailed');
+        const item: UserItem = { kind: 'user', key: id, clientMessageId: id, text: payload.text, target: action.target,
+          requestFiles: payload.requestFiles, attachments: payload.files, editorSnapshot: payload.editorSnapshot, readOnly: payload.readOnly };
+        return recoverSend({ ...next, seq: next.seq + 1, sendError: message }, item, { code: 'draft_rejected', message, retryable: false });
       }
       if (payload.files?.length) next.composer = addAttachments(next.composer, payload.files);
-      if (payload.requestFiles?.length) {
-        if (action.sent) return next;
-        next = reducer(next, { type: 'requestFilesSet', files: payload.requestFiles });
-      } else {
-        if ((payload.includeEditorContext || payload.send) && next.composer.requestFiles) next.composer = { ...next.composer, requestFiles: undefined };
-        if (action.sent) return next;
-        if (payload.includeEditorContext && !next.includeEditorContext) { next.includeEditorContext = true; next.contextChosen = true; }
+      // A new instruction owns its policy. Scope/recipient-only commands keep the current one unless explicitly changed.
+      const readOnly = payload.readOnly === true ? true : undefined;
+      if ((payload.text || payload.readOnly != null) && next.composer.readOnly !== readOnly) next.composer = { ...next.composer, readOnly };
+      if (payload.inlinePaths) {
+        const reference = pathReferences(payload.inlinePaths);
+        return reference ? queueReferences(next, payload.sessionId, [reference]) : next;
       }
-      if (payload.target) next.selectedTarget = action.target;
-      if (!payload.text) return next;
-      const draft = next.composer.text;
-      const text = draft ? `${draft}${draft.endsWith('\n\n') ? '' : draft.endsWith('\n') ? '\n' : '\n\n'}${payload.text}` : payload.text;
-      return reducer(next, { type: 'composerEdit', text, caret: text.length, selectionEnd: text.length });
+      if (payload.requestFiles?.length) {
+        const files = payload.appendRequestFiles && next.composer.requestFiles?.length
+          ? mergeRequestFiles(next.composer.requestFiles, payload.requestFiles)
+          : payload.requestFiles;
+        next = reducer(next, { type: 'requestFilesSet', files });
+      }
+      else if (payload.includeEditorContext) {
+        next = reducer(next, { type: 'setIncludeEditorContext', value: true });
+        next.composer = { ...next.composer, editorSnapshot: payload.editorSnapshot };
+      }
+      if (payload.target || payload.pickTarget) next.composer = { ...next.composer, selectedTarget: action.target };
+      if (payload.text) {
+        const draft = next.composer.text;
+        const text = draft ? `${draft}${draft.endsWith('\n\n') ? '' : draft.endsWith('\n') ? '\n' : '\n\n'}${payload.text}` : payload.text;
+        // Append the instruction and its references atomically. Only standalone insertions use the DOM selection.
+        const appended = { text, references: next.composer.references };
+        const edit = payload.insertions ? insertReferences(appended, { start: text.length, end: text.length }, payload.insertions) : appended;
+        return reducer(next, { type: 'composerReplace', draft: edit, caret: edit.text.length });
+      }
+      return payload.insertions ? queueReferences(next, payload.sessionId, payload.insertions) : next;
     }
 
     case 'localNotice':
@@ -1798,6 +1971,8 @@ export function reducer(state: AppState, action: Action): AppState {
     }
 
     case 'setIncludeEditorContext':
-      return { ...state, includeEditorContext: action.value, contextChosen: true };
+      return { ...state, includeEditorContext: action.value, contextChosen: true,
+        composer: action.value && state.composer.requestFiles?.length ? { ...state.composer, requestFiles: undefined }
+          : !action.value && state.composer.editorSnapshot ? { ...state.composer, editorSnapshot: undefined } : state.composer };
   }
 }

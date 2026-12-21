@@ -136,6 +136,7 @@ namespace Pomp.Hosting
                 root = _workingDirectory;
             }
 
+            RefuseInReviewOnlyWorkspace();
             if (pipeline != null)
                 return await DispatchPipelineAcpWorkerAsync(pipeline, invocation, role, selector!, thinking, task!, token).ConfigureAwait(false);
 

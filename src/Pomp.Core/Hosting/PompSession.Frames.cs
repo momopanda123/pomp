@@ -823,7 +823,7 @@ namespace Pomp.Hosting
             }
         }
 
-        private void EndTurn(string promptId, string status, UiErrorInfo? error)
+        private void EndTurn(string promptId, string status, UiErrorInfo? error, bool rejected = false)
         {
             ChatTurnEndPayload end;
             Pomp.Features.AgentRunHistory? history; string? runId; string? team; bool fromHook; bool announced;
@@ -834,6 +834,29 @@ namespace Pomp.Hosting
                 if (!_turns.TryGetValue(promptId, out var turn))
                 {
                     return;
+                }
+
+                // The connection can end during preflight, even before turnStarted. Recover under
+                // the same lock as turn removal, and never infer refusal from an unanswered write.
+                if (status == "error" && (!turn.Submitted || rejected) && error != null)
+                {
+                    if (_turns.Count == 1 && !_info.IsStreaming) _chatEngineSettled = true;
+                    var code = error.Code;
+                    if (turn.Reserved is { } queued && _queueSession == _info.SessionId && turn.Generation == _chatStopGeneration)
+                    {
+                        _chatQueue.Insert(0, queued);
+                        code = "queue_rejected";
+                        if (queued.Relay is { } inbound)
+                        {
+                            turn.Relays.Remove(inbound);
+                            EndRelayRunLocked(inbound.Id);
+                            inbound.State = RelayState.Queued;
+                        }
+                    }
+                    else if (turn.RestoreDraft) code = "draft_rejected";
+                    else if (turn.Reserved == null)
+                        foreach (var relay in turn.Relays) relay.Refusal = error.Message;
+                    error = new UiErrorInfo { Code = code, Message = error.Message, Retryable = false, ClientMessageId = turn.ClientMessageId };
                 }
 
                 if (status == "completed" && turn.StopRequested && (turn.NativePipeline != null || turn.TeamPatch != null))
@@ -866,7 +889,12 @@ namespace Pomp.Hosting
                 team = turn.Team; fromHook = IsHookTurn(turn);
                 RememberHookTurnLocked(turn);
                 // Pause before releasing the state lock: an idle refresh must not dispatch behind a failed turn.
-                if (status != "completed") { _queuePaused = true; _queueReason = status == "aborted" ? PompLanguage.Pick("응답이 중지됐어요.", "Turn aborted.") : PompLanguage.Pick("응답에 오류가 발생했어요.", "Turn failed."); }
+                if (status != "completed")
+                {
+                    _queuePaused = true;
+                    _queueReason = status == "aborted" ? PompLanguage.Pick("응답이 중지됐어요.", "Turn aborted.") :
+                        error?.Code == "queue_rejected" ? error.Message : PompLanguage.Pick("응답에 오류가 발생했어요.", "Turn failed.");
+                }
                 history = turn.History; runId = turn.RunId;
                 if (turn.Relays.Count > 0) { relays = turn.Relays.ToList(); answer = team == null ? turn.FinalText : turn.TeamReplies?.ToString(); }
                 // With the turn's removal: a queued message that starts once the lock is released cannot take this one's tokens.
@@ -1130,6 +1158,7 @@ namespace Pomp.Hosting
                     return false;
                 }
                 previousMode = scopeChanged ? null : _info.Mode;
+                if (scopeChanged) TrackNativeModeLocked(null);
                 if (scopeChanged || confirmSession)
                 {
                     _modeRevision++;
@@ -1180,8 +1209,10 @@ namespace Pomp.Hosting
                     FastMode = fastMode,
                     Mode = currentMode ? ReadModeLocked(state.GetObject("pompMode"), previousMode?.DurationMinutes) : previousMode,
                 };
+                TrackNativeModeLocked(updated.Mode);
                 // A request parked before the first launch belongs to the first confirmed conversation, not a later idle "+" in this child.
-                if (confirmSession && _pendingPrefill != null && _pendingPrefill.SessionId == null) _pendingPrefill.SessionId = updated.SessionId;
+                if (confirmSession)
+                    foreach (var pending in _pendingPrefills) pending.Payload.SessionId ??= updated.SessionId;
                 if (_info.SessionId != updated.SessionId) InvalidateInlineSessionLocked();
                 planChanged = _info.SessionId != updated.SessionId || _info.SessionName != updated.SessionName ||
                     _info.PlanRevision != updated.PlanRevision || _info.IsStreaming != updated.IsStreaming ||
@@ -1352,6 +1383,7 @@ namespace Pomp.Hosting
             VsVersion = _environment.VsVersion,
             Locale = PompLanguage.Locale,
             IncludeEditorContextByDefault = _settings.IncludeEditorContextByDefault,
+            DefaultStrictWorkScope = (_settings as IWorkScopeSettings)?.DefaultStrictWorkScope == true,
             QuestionsEnabled = QuestionsEnabled,
             ComposerPredictions = _settings.ComposerPredictions,
             WordCompletion = _settings.WordCompletion,
@@ -1394,13 +1426,17 @@ namespace Pomp.Hosting
                         var policy = ModePolicy;
                         var wasDefault = _acpMode.DefaultPersistent;
                         var nextDuration = _acpMode.DurationMinutes is int d ? Math.Min(d, policy.MaxMinutes) : (int?)null;
+                        var nextWorkers = _acpMode.Mode == "ultra"
+                            ? UltraWorkersOrDefault(_acpMode.UltraWorkers, _acpMode.UltraWorker, _acpMode.UltraThinking, policy.MaxUltraWorkers)
+                            : null;
                         _acpMode = new PompModePayload
                         {
                             Mode = _acpMode.Mode, PersistentAvailable = _acpMode.PersistentAvailable, UltraAvailable = _acpMode.UltraAvailable,
                             PersistentManaged = _acpMode.PersistentManaged, UltraManaged = _acpMode.UltraManaged,
                             Confirm = policy.Confirm, MaxMinutes = policy.MaxMinutes, TokenLimit = policy.TokenLimit,
                             DurationMinutes = _acpMode.Mode == "persistent" ? nextDuration ?? policy.MaxMinutes : null,
-                            PersistentThinking = _acpMode.PersistentThinking, UltraWorker = _acpMode.UltraWorker, UltraThinking = _acpMode.UltraThinking,
+                            PersistentThinking = _acpMode.PersistentThinking, UltraWorker = nextWorkers?[0].Worker ?? _acpMode.UltraWorker, UltraThinking = nextWorkers?[0].Thinking ?? _acpMode.UltraThinking,
+                            UltraWorkers = nextWorkers, MaxUltraWorkers = policy.MaxUltraWorkers,
                             Phase = _acpMode.Phase, StartedAt = _acpMode.StartedAt, Deadline = _acpMode.Deadline, Tokens = _acpMode.Tokens,
                             Effort = _acpMode.Effort, SentMode = _acpMode.SentMode, DefaultPersistent = wasDefault && policy.DefaultPersistent,
                         };
@@ -1766,8 +1802,8 @@ namespace Pomp.Hosting
             }
         }
 
-        private string? ApprovalBlock(PermissionKind kind) =>
-            WorkspaceSwitchBlock() ?? Pomp.Features.ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, kind) ?? AutomationApprovalBlock();
+        private string? ApprovalBlock(PermissionKind kind, bool teamDispatch = false) =>
+            WorkspaceSwitchBlock() ?? Pomp.Features.ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, kind) ?? AutomationApprovalBlock(teamDispatch);
 
         /// <summary>omp's tool-approval prompt: ask the gate (which may answer from its rules) and reply Approve/Deny.</summary>
         private async Task HandleApprovalAsync(ExtensionUiRequestFrame request, PermissionRequest permission, Pomp.Bridge.OmpConnection? origin)
@@ -1779,9 +1815,12 @@ namespace Pomp.Hosting
                 try
                 {
                     var computerEnabled = permission.ToolName == "computer" && HasComputerConsent(origin);
-                    var block = ApprovalBlock(permission.Kind);
+                    // The engine allows only calls produced by the active team router for
+                    // read-only work. Dispatch still goes through project and user approval.
+                    var teamDispatch = permission.ToolName == "task" && permission.Tasks?.Count > 0;
+                    var block = ApprovalBlock(permission.Kind, teamDispatch);
                     response = block == null ? await _gate.RequestForSessionAsync(permission, cts.Token, computerEnabled).ConfigureAwait(false) : PermissionResponse.DeniedBySystem(block);
-                    block = ApprovalBlock(permission.Kind);
+                    block = ApprovalBlock(permission.Kind, teamDispatch);
                     if (response.IsAllowed && block != null) response = PermissionResponse.DeniedBySystem(block);
                     if (response.IsAllowed && computerEnabled && !HasComputerConsent(origin))
                         response = PermissionResponse.DeniedBySystem("Screen control is no longer enabled for this conversation.");
@@ -1989,9 +2028,14 @@ namespace Pomp.Hosting
             public OmpConnection? Connection { get; set; }
 
             public string? ClientMessageId { get; }
+            public bool Submitted { get; set; }
+            public bool RestoreDraft { get; set; }
+            public long Generation { get; set; }
+            public QueuedChat? Reserved { get; set; }
             public string? SubmittedText { get; set; }
             public Dictionary<string, string>? SubmittedSteers { get; set; }
             public bool ScopedAbort { get; set; }
+            public bool ReadOnly { get; set; }
             public bool Acp { get; set; }
             /// <summary>POMP sent omp an abort while this turn was open (Stop, a message's cancel, a plan's stop).</summary>
             public bool StopRequested { get; set; }

@@ -21,16 +21,34 @@ namespace Pomp.Hosting
         // ACP message ids are optional and can repeat between tool rounds, loads and processes. Only
         // ids minted for this projection may address its messages. The journal id identifies an exchange,
         // not a bubble: a user fork must not copy its answer, nor an early answer a subsequent one.
+        // In a native conversation the complete ACP exchange (including steers) is one base64 relay
+        // record. Leave room for metadata and bounded previews; never admit a scope that must be cut.
+        private const int AcpJournalBytes = MaxPromptFrameBytes * 3 / 4 - 2048;
+
+        private void CheckAcpJournalBudget(int bytes, bool steering)
+        {
+            int reserved;
+            lock (_stateLock) reserved = steering ? _acpRecording?.ScopeBytes ?? 0 : 0;
+            if (bytes > AcpJournalBytes - 64 * 1024 - reserved)
+                throw new InvalidOperationException(PompLanguage.Pick("요청 범위가 너무 커서 전달 기록에 저장할 수 없어요.",
+                    "The request scope is too large to preserve in relay history."));
+        }
+
         private sealed class AcpExchange
         {
             internal string Id = Guid.NewGuid().ToString("N");
             internal string Status = "completed";
-            internal string? Model, Thinking, Agent;
+            internal string? Model, Thinking;
+            internal ConversationPartnerPayload? Target;
+            internal string? Team => Target?.Kind == "team" ? Target.Id : null;
             internal readonly List<AcpBubble> Messages = new List<AcpBubble>();
+            internal int ScopeBytes;
 
             internal AcpBubble Add(string role, string text, long? timestamp, string? bubble = null, bool complete = true)
             {
                 var item = new AcpBubble(this, role, text, timestamp, bubble, complete);
+                if (role == "user" && PromptDisplay.HasScope(text))
+                    ScopeBytes += Encoding.UTF8.GetByteCount(JsonConvert.ToString(text));
                 Messages.Add(item);
                 return item;
             }
@@ -58,7 +76,7 @@ namespace Pomp.Hosting
             internal string Text;
             internal StringBuilder? Buffer;
             internal ChatAssistantEndPayload? End;
-            internal bool CanRetry => Request is { Complete: true } && !string.IsNullOrWhiteSpace(Request.Text);
+            internal bool CanRetry => Exchange.Target != null && Request is { Complete: true } && !string.IsNullOrWhiteSpace(Request.Text);
             internal string Display => Role == "user" ? PromptDisplay.UserText(Text) : Text;
         }
 
@@ -88,7 +106,7 @@ namespace Pomp.Hosting
                 if (!IsAcp) SetBubbleScopeLocked(_epochConnection!, _info.SessionId);
                 if (_acpContext.Session == _info.SessionId && _acpContext.Client == null) _acpContext.Client = client.SessionId;
                 _acpRecordingClient = client;
-                _acpRecording = new AcpExchange { Model = client.Model.Id, Thinking = client.Thinking, Agent = _partner.Id };
+                _acpRecording = new AcpExchange { Model = client.Model.Id, Thinking = client.Thinking, Target = CopyPartner(_partner) };
                 _acpRecording.Add("user", body, timestamp, turn.PromptId);
             }
         }
@@ -102,7 +120,7 @@ namespace Pomp.Hosting
 
         // session/load delivers the wire prompt, including any POMP role brief and first-turn history.
         // Strip just those envelopes; retry must retain the editor snapshot and exact request scope.
-        private string RecordAcpUser(AcpClient client, string id, string text, long? timestamp, bool complete)
+        private ChatTurnStartedPayload RecordAcpUser(AcpClient client, string id, string text, long? timestamp, bool complete)
         {
             ShowPendingAcpPrefix(client);
             const string roleEnd = "<!-- /pomp-agent -->\n\n";
@@ -111,16 +129,31 @@ namespace Pomp.Hosting
                 var end = text.IndexOf(roleEnd, StringComparison.Ordinal);
                 if (end >= 0) text = text.Substring(end + roleEnd.Length);
             }
+            AcpBubble user;
+            string root;
             lock (_stateLock)
             {
                 if (!ReferenceEquals(_acpClient, client)) throw StaleBubble();
                 if (_acpContext.Text is string prefix && text.StartsWith(prefix, StringComparison.Ordinal)) text = text.Substring(prefix.Length);
                 _acpContext = (_info.SessionId, client.SessionId, null);
                 _acpRecordingClient = client;
-                _acpRecording = new AcpExchange { Model = client.Model.Id, Thinking = client.Thinking, Agent = _partner.Id };
-                var user = _acpRecording.Add("user", text, timestamp, id, complete);
-                return user.Display;
+                _acpRecording = new AcpExchange { Model = client.Model.Id, Thinking = client.Thinking, Target = CopyPartner(_partner) };
+                user = _acpRecording.Add("user", text, timestamp, id, complete);
+                root = _workingDirectory;
             }
+            return AcpReplayTurn(user, root);
+        }
+
+        private static ChatTurnStartedPayload AcpReplayTurn(AcpBubble user, string root)
+        {
+            var team = user.Exchange.Team;
+            return new ChatTurnStartedPayload
+            {
+                PromptId = user.BubbleId, Timestamp = user.Timestamp, Text = user.Display, Team = team, Main = team == null ? true : null,
+                EditorContext = PromptDisplay.EditorContext(user.Text, root), RequestFiles = PromptDisplay.RequestFiles(user.Text),
+                HasEditorContext = PromptDisplay.HasEditorContext(user.Text), ReadOnly = PromptDisplay.IsReadOnlyRequest(user.Text),
+                Attachments = PromptDisplay.ReferenceAttachments(user.Text),
+            };
         }
 
         private void RecordAcpAssistant(AcpClient client, string id, long? timestamp, string text)
@@ -198,7 +231,7 @@ namespace Pomp.Hosting
             var record = new JObject
             {
                 ["kind"] = "acp", ["relayId"] = exchange.Id,
-                ["target"] = exchange.Agent != null ? new JObject { ["kind"] = "agent", ["id"] = exchange.Agent } : new JObject { ["kind"] = "main" },
+                ["target"] = exchange.Target == null ? null : PompJson.ToJObject(exchange.Target),
                 ["text"] = TextUtil.Truncate(first.Display, RestoredTextLimit), ["answer"] = answer,
                 ["status"] = count == exchange.Messages.Count ? exchange.Status : "completed", ["model"] = exchange.Model,
                 ["thinking"] = exchange.Thinking, ["parts"] = parts,
@@ -210,11 +243,14 @@ namespace Pomp.Hosting
             if (parts.Count > 4 || parts.Any(p => ((string?)p["text"])?.Length > RestoredTextLimit))
             {
                 var bytes = Encoding.UTF8.GetByteCount(record.ToString(Formatting.None));
-                if (bytes > MaxPromptFrameBytes * 3 / 4 - 2048)
+                if (bytes > AcpJournalBytes)
                 {
-                    var limit = Math.Min(RestoredTextLimit, 70000 / parts.Count);
+                    record["answer"] = answer == null ? null : TextUtil.Truncate(answer, 2000);
+                    record["text"] = TextUtil.Truncate(first.Display, 2000);
+                    var limit = Math.Min(RestoredTextLimit, (exchange.ScopeBytes == 0 ? 70000 : 4000) / parts.Count);
                     foreach (var part in parts.OfType<JObject>())
-                        if (part.GetString("text") is string text && text.Length > limit)
+                        if (part.GetString("text") is string text && text.Length > limit &&
+                            (part.GetString("role") != "user" || !PromptDisplay.HasScope(text)))
                         {
                             part["text"] = TextUtil.Truncate(part.GetString("role") == "user" ? PromptDisplay.UserText(text) : text, limit);
                             part["incomplete"] = true;
@@ -225,12 +261,16 @@ namespace Pomp.Hosting
             return record;
         }
 
-        private static AcpExchange ReadAcpExchange(JObject record)
+        private AcpExchange ReadAcpExchange(JObject record)
         {
+            var target = RelayRecordTarget(record);
+            // Earlier ACP journals wrote every named partner as "agent", including the tab's own team.
+            lock (_stateLock)
+                if (target?.Kind == "agent" && _partner.Kind == "team" && _partner.Id == target.Id) target.Kind = "team";
             var exchange = new AcpExchange
             {
                 Id = record.GetString("relayId")!, Model = record.GetString("model"), Thinking = record.GetString("thinking"),
-                Agent = record.GetObject("target").GetString("id"),
+                Target = target,
                 Status = record.GetString("status") is "aborted" or "error" ? record.GetString("status")! : "completed",
             };
             foreach (var (role, text, part) in ChatMessageBranch.AcpMessages(record))
@@ -264,8 +304,9 @@ namespace Pomp.Hosting
             var request = item.Role == "user" ? item.Text : null;
             return new RestoredDisplayItem
             {
-                Turn = turn, Role = item.Role, Text = TextUtil.Truncate(item.Display, RestoredTextLimit), Id = item.BubbleId,
-                Timestamp = item.Timestamp, EditorContext = PromptDisplay.EditorContext(request, root),
+                Turn = turn, Role = item.Role, Text = request == null ? TextUtil.Truncate(item.Display, RestoredTextLimit) : item.Display, Id = item.BubbleId,
+                Timestamp = item.Timestamp, EditorContext = PromptDisplay.EditorContext(request, root), Team = item.Exchange.Team,
+                HasEditorContext = PromptDisplay.HasEditorContext(request), ReadOnly = PromptDisplay.IsReadOnlyRequest(request),
                 RequestFiles = PromptDisplay.RequestFiles(request), Attachments = PromptDisplay.ReferenceAttachments(request),
                 AssistantEnd = request != null ? null : item.End ?? new ChatAssistantEndPayload { MessageId = item.BubbleId },
                 EntryId = item.EntryId, RetryEntryId = item.Request?.EntryId, CanRetry = item.CanRetry, Acp = item,

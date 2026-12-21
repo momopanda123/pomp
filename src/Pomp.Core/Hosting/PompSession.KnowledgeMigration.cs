@@ -80,17 +80,9 @@ namespace Pomp.Hosting
                 throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "The workspace changed."));
             lock (_stateLock)
                 if (_managedWorkspace && _recoveryRoot != root) throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "The workspace changed."));
-            RequireKnowledgeTrust(root);
+            RequireWorkspaceTrust(root);
             if (KnowledgeRoot != root) InitializeKnowledge(root);
             return root;
-        }
-
-        private void RequireKnowledgeTrust(string root)
-        {
-            var trust = _workspaceTrust.Evaluate(root, _settings.LoadDiscoveredOmpExtensions);
-            if (!trust.Required || trust.Trusted) return;
-            PublishTrust(trust);
-            throw new InvalidOperationException(PompLanguage.Pick("작업 영역을 먼저 신뢰해 주세요.", "Trust the workspace first."));
         }
 
         private void RestoreKnowledgeSelection(string root)
@@ -157,7 +149,7 @@ namespace Pomp.Hosting
                 {
                     if (KnowledgeRoot != root || WorkspaceSwitchBlock() != null || _disposeCts.IsCancellationRequested)
                         throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "The workspace changed."));
-                    RequireKnowledgeTrust(root);
+                    RequireWorkspaceTrust(root);
                     if (model.HasValue) CheckSession();
                 }
 

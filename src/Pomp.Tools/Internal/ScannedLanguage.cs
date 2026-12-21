@@ -172,6 +172,8 @@ namespace Pomp.Tools
             ["Jenkinsfile"] = Groovy,
         };
 
+        internal static bool SupportsPath(string path) => ByExtension.ContainsKey(Path.GetExtension(path)) || ByFileName.ContainsKey(Path.GetFileName(path));
+
         /// <summary>The language of a file by its extension, its name, or (without an extension) its <c>#!</c> line; null when not scanned this way.</summary>
         public static ScannedLanguage? For(string path, IReadOnlyList<string> lines)
         {
@@ -198,7 +200,7 @@ namespace Pomp.Tools
             l.Rules = new[]
             {
                 l.Rule(@"\G(?<s>class)\s+(?<n>\w+)", isType: true),
-                l.Rule(@"\G(?<s>(?:async\s+)?def)\s+\w+", isType: false),
+                l.Rule(@"\G(?<s>(?:async\s+)?def)\s+(?<n>\w+)", isType: false),
             };
             return l;
         }
@@ -214,7 +216,7 @@ namespace Pomp.Tools
             l.Rules = new[]
             {
                 l.Rule(@"\G(?<s>(?<k>class|module)\s+(?!<<)(?<n>[\w:]+))", isType: true),
-                l.Rule(@"\G(?<s>(?:(?:private|public|protected|module_function)\s+)?(?<k>def))\s+\S", isType: false),
+                l.Rule(@"\G(?<s>(?:(?:private|public|protected|module_function)\s+)?(?<k>def))\s+(?:[\w:]+\.)?(?<n>[^\s(;]+)", isType: false),
             };
             return l;
         }
@@ -271,8 +273,8 @@ namespace Pomp.Tools
             l.Rules = new[]
             {
                 l.Rule(@"\G" + Annotation + @"(?<s>(?:(?:" + KotlinModifiers + @")\s+)*(?:fun\s+interface|class|interface|object)\b(?:\s+(?<n>\w+))?)", isType: true),
-                l.Rule(@"\G" + Annotation + @"(?<s>(?:(?:" + KotlinModifiers + @")\s+)*fun)\b", isType: false),
-                l.Rule(@"\G" + Annotation + @"(?<s>(?:(?:public|private|protected|internal)\s+)?constructor)(?=\s*\()", isType: false, scope: RuleScope.InsideType),
+                l.Rule(@"\G" + Annotation + @"(?<s>(?:(?:" + KotlinModifiers + @")\s+)*fun)\b(?:\s+(?:" + Generic + @"\s*)?(?:\w+\.)*(?<n>\w+)(?=\s*\())?", isType: false),
+                l.Rule(@"\G" + Annotation + @"(?<s>(?:(?:public|private|protected|internal)\s+)?(?<n>constructor))(?=\s*\()", isType: false, scope: RuleScope.InsideType),
             };
             return l;
         }
@@ -341,7 +343,7 @@ namespace Pomp.Tools
             l.Rules = new[]
             {
                 l.Rule(@"\G" + Annotation + @"(?<s>(?:(?:" + SwiftModifiers + @")\s+)*(?:class|struct|enum|protocol|extension|actor)\s+(?!(?:func|var|let|subscript|init)\b)(?<n>\w+))", isType: true),
-                l.Rule(@"\G" + Annotation + @"(?<s>(?:(?:" + SwiftModifiers + @")\s+)*(?:func\b|init\b[?!]?|deinit\b|subscript\b))", isType: false),
+                l.Rule(@"\G" + Annotation + @"(?<s>(?:(?:" + SwiftModifiers + @")\s+)*(?:func\b(?:\s+(?<n>\w+))?|(?<n>init|deinit|subscript)\b[?!]?))", isType: false),
             };
             return l;
         }
@@ -360,7 +362,7 @@ namespace Pomp.Tools
             l.Rules = new[]
             {
                 l.Rule(@"\G" + Annotation + @"(?<s>(?:(?:" + ScalaModifiers + @")\s+)*(?:class|trait|object|enum)\s+(?<n>\w+))", isType: true),
-                l.Rule(@"\G" + Annotation + @"(?<s>(?:(?:" + ScalaModifiers + @")\s+)*def\s+[^\s(\[:=]+)", isType: false),
+                l.Rule(@"\G" + Annotation + @"(?<s>(?:(?:" + ScalaModifiers + @")\s+)*def\s+(?<n>[^\s(\[:=]+))", isType: false),
             };
             return l;
         }
@@ -377,7 +379,7 @@ namespace Pomp.Tools
             l.Rules = new[]
             {
                 l.Rule(@"\G" + Annotation + @"(?<s>(?:(?:abstract|base|final|interface|sealed|mixin)\s+)*(?:class|mixin|enum|extension(?:\s+type)?)\b(?:\s+(?<n>\w+))?)", isType: true),
-                l.Rule(@"\G" + Annotation + @"(?<s>(?:(?:static|external)\s+)*(?:" + NotKeyword + type + @")?(?:get|set)\s+\w+)", isType: false, scope: RuleScope.OutsideFunction),
+                l.Rule(@"\G" + Annotation + @"(?<s>(?:(?:static|external)\s+)*(?:" + NotKeyword + type + @")?(?:get|set)\s+(?<n>\w+))", isType: false, scope: RuleScope.OutsideFunction),
                 l.Rule(TypedFunction("static|external"), isType: false, scope: RuleScope.OutsideFunction),
                 l.Rule(@"\G" + Annotation + @"(?<s>(?:(?:const|factory|external)\s+)*(?<n>\w+)(?:\.\w+)?)(?=\s*\()", isType: false, scope: RuleScope.InsideType, constructor: true),
             };
@@ -394,7 +396,7 @@ namespace Pomp.Tools
             l.Rules = new[]
             {
                 l.Rule(@"\G(?<s>@(?:interface|implementation|protocol)\s+(?<n>\w+))", isType: true, body: RuleBody.AtEnd),
-                l.Rule(@"\G(?<s>[-+]\s*\((?:[^()]|\([^()]*\))*\)\s*\w+)", isType: false, scope: RuleScope.InsideType),
+                l.Rule(@"\G(?<s>[-+]\s*\((?:[^()]|\([^()]*\))*\)\s*(?<n>\w+))", isType: false, scope: RuleScope.InsideType),
                 l.Rule(@"\G(?<s>typedef\s+NS_(?:ENUM|OPTIONS|CLOSED_ENUM|ERROR_ENUM))(?=\s*\()", isType: true, bodiless: false),
                 l.Rule(TypedFunction("static|inline|extern|const|unsigned|signed|long|short|struct|enum|union|volatile|register|NS_INLINE|FOUNDATION_EXPORT|FOUNDATION_EXTERN|UIKIT_EXTERN"), isType: false, scope: RuleScope.OutsideFunction),
                 l.Rule(@"\G(?<s>(?:typedef\s+)?(?:struct|enum|union)\b(?:\s+(?<n>\w+))?)", isType: true, scope: RuleScope.OutsideFunction, bodiless: false),
@@ -451,8 +453,8 @@ namespace Pomp.Tools
                 l.Rule(@"\G" + attributes + @"(?<s>(?:type|module)\s+" + access + @"(?:rec\s+)?(?<n>\w+))", isType: true, bodiless: false),
                 l.Rule(@"\G" + attributes + @"(?<s>and\s+" + access + @"(?<n>[A-Z]\w*))(?=\s*(?:<[^=]*>\s*)?(?:\([^=]*\)\s*)?(?:=|$))", isType: true, bodiless: false),
                 l.Rule(@"\G" + attributes + @"(?<s>(?:let|and)(?:\s+(?:rec|inline|private|internal|public))*\s+(?!(?:mutable|rec|inline|private|internal|public)\b)(?<n>[\w']+)(?![\w']))(?=\s*(?:<[^=]*>\s*)?[(\w'])", isType: false, bodiless: false),
-                l.Rule(@"\G" + attributes + @"(?<s>(?:(?:static|private|internal|public|inline)\s+)*(?:member|override|default)\b(?:\s+(?:val|inline|private|internal|public))*\s+[\w'.]+)", isType: false, bodiless: false),
-                l.Rule(@"\G" + attributes + @"(?<s>new)(?=\s*\()", isType: false, scope: RuleScope.InsideType, bodiless: false),
+                l.Rule(@"\G" + attributes + @"(?<s>(?:(?:static|private|internal|public|inline)\s+)*(?:member|override|default)\b(?:\s+(?:val|inline|private|internal|public))*\s+(?:[\w']+\.)*(?<n>[\w']+))", isType: false, bodiless: false),
+                l.Rule(@"\G" + attributes + @"(?<s>(?<n>new))(?=\s*\()", isType: false, scope: RuleScope.InsideType, bodiless: false),
             };
             return l;
         }
@@ -467,7 +469,7 @@ namespace Pomp.Tools
             };
             l.Rules = new[]
             {
-                l.Rule(@"\G(?<s>(?:CREATE|ALTER)\b(?:\s+OR\s+(?:REPLACE|ALTER))?(?:\s+(?:TEMP|TEMPORARY|MATERIALIZED|SECURE|EDITIONABLE|NONEDITIONABLE|ALGORITHM\s*=\s*\w+|DEFINER\s*=\s*\S+|SQL\s+SECURITY\s+\w+))*\s+(?<k>PROCEDURE|PROC|FUNCTION|VIEW|TRIGGER)\b)", isType: false),
+                l.Rule(@"\G(?<s>(?:CREATE|ALTER)\b(?:\s+OR\s+(?:REPLACE|ALTER))?(?:\s+(?:TEMP|TEMPORARY|MATERIALIZED|SECURE|EDITIONABLE|NONEDITIONABLE|ALGORITHM\s*=\s*\w+|DEFINER\s*=\s*\S+|SQL\s+SECURITY\s+\w+))*\s+(?<k>PROCEDURE|PROC|FUNCTION|VIEW|TRIGGER)\b)(?:\s+(?:[\w$#]+\.)*(?<n>[\w$#]+))?", isType: false),
             };
             return l;
         }

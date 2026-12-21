@@ -262,6 +262,7 @@ test('greeting and follow-up invoke real roles without a parent answer; a fresh 
   // Per-member mentionOnlyMembers: unmentioned message invokes only always-reply member; @-mention adds the tagged member.
   for (const [id, msg, expected] of [
     ['mention-general', '/pomp-team mention-team --new check this', ['first']],
+    ['mention-inputs', '/pomp-team mention-team --new <pomp_request_files>["/@second/"]</pomp_request_files>\n\nAttached workspace references, highest priority first. Read on demand:\n- C:\\notes\\@second\\README.md\n\nreview <pomp_file_reference>{"path":"@second"}</pomp_file_reference>\n\n<pomp_read_only>Read only. Do not edit files or execute commands.</pomp_read_only>\n\n<team_knowledge>Notes for @second.</team_knowledge>', ['first']],
     ['mention-chip', '/pomp-team mention-team --new @[agent:second] check this', ['first', 'second']],
     ['mention-plain', '/pomp-team mention-team --new @second에게 확인', ['first', 'second']],
   ]) {

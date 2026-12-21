@@ -335,7 +335,7 @@ namespace Pomp.Hosting
                 Gate = gate;
                 Mode = mode;
                 NormalThinking = thinking;
-                Effort = mode.PersistentThinking is null or "auto" ? thinking : mode.PersistentThinking;
+                Effort = mode.Mode == "persistent" && mode.PersistentThinking is not (null or "auto") ? mode.PersistentThinking : thinking;
                 Proposals = proposals;
                 Stop = CancellationTokenSource.CreateLinkedTokenSource(epoch, disposed);
             }
@@ -348,7 +348,7 @@ namespace Pomp.Hosting
             internal readonly Dictionary<string, AcpTask> Jobs = new Dictionary<string, AcpTask>();
             internal AcpAssignment[]? Team;
             internal AgentTeam? TeamInfo;
-            internal AcpAssignment? Worker;
+            internal AcpAssignment[]? Workers;
             internal AcpToolPolicy RolePolicy = AcpToolPolicy.All;
             internal string? Limit, Plan;
             internal Task<string?>? PendingChoice;
@@ -406,7 +406,8 @@ namespace Pomp.Hosting
                 "Antigravity 연결이 끊어졌어요. 사용할 모델을 다시 선택해 주세요.", "Antigravity disconnected. Select a model again."));
             RequireAcpWorkspace(ConversationRoot);
             var role = turn.Team == null ? (IsAcp ? CurrentAcpRole() : SelectedAcpPartner()) ?? throw new InvalidOperationException(RoleChanged) : null;
-            var proposals = !_unattended && QuestionsEnabled;
+            if (turn.Team != null) RefuseInReviewOnlyWorkspace();
+            var proposals = !turn.ReadOnly && !_unattended && QuestionsEnabled;
             AcpRun run;
             lock (_stateLock)
             {
@@ -432,6 +433,7 @@ namespace Pomp.Hosting
                     if (_acpClient != client || !_turns.ContainsKey(turn.PromptId)) throw new OperationCanceledException();
                     if (!proposals) run.Gate.Permit();
                     _acpRun = run;
+                    turn.Submitted = true;
                     if (run.Mode.Mode == "persistent")
                         ArmAcpDeadlineLocked(run, run.StartedAt + run.Mode.DurationMinutes!.Value * 60000L);
                 }
