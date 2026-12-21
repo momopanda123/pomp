@@ -5,10 +5,12 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.VisualStudio;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Threading;
 using Microsoft.VisualStudio.Text;
 using Microsoft.VisualStudio.Text.Operations;
+using Microsoft.VisualStudio.TextManager.Interop;
 using Pomp.Diagnostics;
 using Pomp.Adapters;
 using Task = System.Threading.Tasks.Task;
@@ -102,23 +104,22 @@ namespace Pomp.VisualStudio.Adapters
                     return WorkspaceChanged();
                 }
 
+                // Check even open documents, off the UI thread (a UNC path can block for the SMB timeout).
+                await TaskScheduler.Default;
+                cancellationToken.ThrowIfCancellationRequested();
+                var file = new FileInfo(fullPath);
+                var exists = file.Exists;
+                if (exists && file.IsReadOnly)
+                    return new BufferEditResult { Error = "The file is read-only; nothing was changed: " + fullPath };
+
+                await context.Jtf.SwitchToMainThreadAsync(cancellationToken);
+                if (!IsApprovedWorkspace(request)) return WorkspaceChanged();
                 var buffer = DocumentTable.TryGetTextBuffer(context, fullPath);
                 if (buffer == null)
                 {
-                    // The file-system check must not run on the UI thread (a UNC path can block for the SMB timeout).
-                    await TaskScheduler.Default;
-                    var exists = File.Exists(fullPath);
-                    await context.Jtf.SwitchToMainThreadAsync(cancellationToken);
-
                     if (!exists)
                     {
                         return new BufferEditResult { Error = "The file does not exist: " + fullPath };
-                    }
-
-                    // Never open a document for an edit approved under a workspace that is no longer the current one.
-                    if (!IsApprovedWorkspace(request))
-                    {
-                        return WorkspaceChanged();
                     }
 
                     // Load the edit buffer without navigating; only Live may follow a successfully applied change.
@@ -287,6 +288,15 @@ namespace Pomp.VisualStudio.Adapters
                 return WorkspaceChanged();
             }
 
+            var native = context.EditorAdapters.GetBufferAdapter(buffer);
+            if (native != null)
+            {
+                if (ErrorHandler.Failed(native.GetStateFlags(out uint flags)))
+                    return new BufferEditResult { Error = "Cannot verify the editor's read-only state; nothing was changed." };
+                if ((flags & (uint)(BUFFERSTATEFLAGS.BSF_USER_READONLY | BUFFERSTATEFLAGS.BSF_FILESYS_READONLY)) != 0)
+                    return new BufferEditResult { Error = "The editor buffer is read-only; nothing was changed." };
+            }
+
             var snapshot = buffer.CurrentSnapshot;
             var currentText = snapshot.GetText();
             var currentHash = TextContent.ComputeHash(currentText);
@@ -308,8 +318,7 @@ namespace Pomp.VisualStudio.Adapters
                     : UnexpectedResult(currentHash);
             }
 
-            // CheckEditAccess is a thread-ownership check (ITextBuffer.TakeThreadOwnership), not a read-only test: read-only
-            // documents and regions are reported by ITextEdit.Replace / HasFailedChanges below.
+            // CheckEditAccess checks thread ownership. Replace / HasFailedChanges still enforce read-only regions.
             if (!buffer.CheckEditAccess())
             {
                 return new BufferEditResult { Error = "The buffer cannot be edited from this thread (another thread owns it).", NewContentHash = currentHash };

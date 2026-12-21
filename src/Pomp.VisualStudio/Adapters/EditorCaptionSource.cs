@@ -14,10 +14,8 @@ using Task = System.Threading.Tasks.Task;
 namespace Pomp.VisualStudio.Adapters
 {
     /// <summary>
-    /// Caption targets of an editor file in the workspace folder: Roslyn's syntax tree where the file is a Roslyn document (C#, VB), otherwise
-    /// the lexical declaration scanners (<see cref="SourceDeclarations"/>: C/C++, TypeScript/JavaScript, C# outside Roslyn, Python, Java,
-    /// Kotlin, Go, Rust, PHP, Ruby, Swift, Scala, Dart, Lua, PowerShell, shell, F#, SQL, R, Objective-C, Perl, Groovy), otherwise the type and
-    /// member blocks of the editor's own block structure (<see cref="EditorStructureDeclarations"/>). Files outside the folder have none.
+    /// Captions use the active Roslyn document or the editor's own type and member tags, supplemented by lexical declarations.
+    /// Unlike an explicit picker request, a background refresh never forces a compilation or loads a project code model.
     /// </summary>
     internal sealed class EditorCaptionSource : IEditorCaptionLocationSource
     {
@@ -36,14 +34,16 @@ namespace Pomp.VisualStudio.Adapters
         {
             await context.Jtf.SwitchToMainThreadAsync(token);
             var workspace = context.ComponentModel.GetService<VisualStudioWorkspace>();
-            var solution = workspace?.CurrentSolution;
             await TaskScheduler.Default;
             if (!new PathGuard(root).TryResolve(path, out var file, out _) || exactText.Length > 500000) return new EditorCaptionSnapshot(true, Array.Empty<EditorCaptionTarget>());
-            var document = solution?.GetDocumentIdsWithFilePath(file).Select(id => solution.GetDocument(id)).FirstOrDefault(d => d?.SupportsSyntaxTree == true);
-            if (document == null)
+            var document = workspace == null ? null : ScopeDeclarations.RoslynDocument(workspace, file, null);
+            if (document?.SupportsSyntaxTree != true)
             {
-                var declarations = SourceDeclarations.Find(file, exactText) ?? await StructureAsync(file, exactText, token);
-                return declarations == null ? new EditorCaptionSnapshot(false, Array.Empty<EditorCaptionTarget>()) : Lexical(declarations, firstLine, lastLine, position);
+                var structure = await StructureAsync(file, exactText, token).ConfigureAwait(false);
+                if (structure == null) return new EditorCaptionSnapshot(false, Array.Empty<EditorCaptionTarget>());
+                await TaskScheduler.Default;
+                var declarations = EditorStructureDeclarations.Supplement(structure, file, exactText, token);
+                return Lexical(declarations, firstLine, lastLine, position);
             }
             var text = await document.GetTextAsync(token).ConfigureAwait(false);
             if (!string.Equals(text.ToString(), exactText, StringComparison.Ordinal)) return new EditorCaptionSnapshot(false, Array.Empty<EditorCaptionTarget>());
@@ -86,7 +86,7 @@ namespace Pomp.VisualStudio.Adapters
             if (buffer == null) return Array.Empty<SourceDeclaration>();
             var snapshot = buffer.CurrentSnapshot;
             if (snapshot.Length != exactText.Length || !string.Equals(snapshot.GetText(), exactText, StringComparison.Ordinal)) return null;
-            return EditorStructureDeclarations.Find(context.ComponentModel.GetService<IBufferTagAggregatorFactoryService>(), snapshot);
+            return EditorStructureDeclarations.Find(context.ComponentModel.GetService<IBufferTagAggregatorFactoryService>(), snapshot, token);
         }
 
         /// <summary>

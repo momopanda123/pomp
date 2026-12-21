@@ -68,6 +68,13 @@
 
   <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
   <Import Project="..\Pomp.VisualStudio\Pomp.Vsix.Common.targets" />
+  <Target Name="PompRemoveCrashingLegacyAnalyzers" BeforeTargets="CoreCompile">
+    <ItemGroup>
+      <Analyzer Remove="@(Analyzer)"
+          Condition="'%(Analyzer.Filename)' == 'Microsoft.CodeAnalysis.CSharp.Analyzers'
+                  Or '%(Analyzer.Filename)' == 'Microsoft.VisualStudio.SDK.Analyzers'" />
+    </ItemGroup>
+  </Target>
   <!-- Roslyn and EnvDTE90a reference these IDE assemblies directly. Use the same type identities instead of embedding them. -->
   <Target Name="PompAlignInterop" BeforeTargets="CoreCompile">
     <ItemGroup>

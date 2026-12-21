@@ -77,7 +77,7 @@ test('POMP registered chat commands act on this RPC session, its available tools
  await file(config,'tools:\n  commands: false\n  approval:\n'+tools.map(name=>'    '+name+': allow\n').join(''));
  Object.assign(env,{OMP_SKIP_SETUP:'1',PI_AUTO_QA:'0',PI_AUTO_QA_PUSH:'0',PI_AI_CODEX_CLIENT_VERSION:'0.1.0',POMP_HOST:'1',POMP_LANGUAGE:'en',POMP_VS_VERSION:'FixtureVS',POMP_PRE_EDIT_MODE:'warn',POMP_HOST_TOOLS:[...tools,'report_review_findings'].join(','),POMP_LOCAL_MODELS:JSON.stringify([{id:'local-proof',name:'Test',address}]),HTTP_PROXY:'http://127.0.0.1:1',HTTPS_PROXY:'http://127.0.0.1:1',ALL_PROXY:'http://127.0.0.1:1',NO_PROXY:'127.0.0.1,localhost'});
  const ext=resolve('src/Pomp.OmpExtension/extensions');
- const child=spawn(process.env.POMP_TEST_ENGINE??resolve('artifacts/engines/omp',version,'omp.exe'),['--mode','rpc-ui','--offline','--cwd',cwd,'--config',config,'--no-session','--no-extensions','--no-skills','--no-rules','--no-context-files',...['local-models','resources','pre-edit','plan-guard','pomp-context','role-memory','commands'].flatMap(n=>['-e',join(ext,n+'.ts')]),'--model','local-proof/small'],{cwd,env,windowsHide:true});
+ const child=spawn(process.env.POMP_TEST_ENGINE??resolve('artifacts/engines/omp',version,'omp.exe'),['--mode','rpc-ui','--offline','--cwd',cwd,'--config',config,'--no-session','--no-extensions','--no-skills','--no-rules','--no-context-files',...['local-models','resources','permissions','pre-edit','plan-guard','pomp-context','role-memory','commands'].flatMap(n=>['-e',join(ext,n+'.ts')]),'--model','local-proof/small'],{cwd,env,windowsHide:true});
  const closed=once(child,'close');t.after(async()=>{child.stdin.end();const timer=setTimeout(()=>child.kill(),1500);try{await closed;}finally{clearTimeout(timer);server.closeAllConnections();await new Promise(done=>server.close(done));await rm(root,{recursive:true,force:true,maxRetries:4});}});
  const frames=[],events=new EventEmitter();let serial=0,stderr='',ended=false,confirm=true;
  const send=f=>child.stdin.write(JSON.stringify(f)+'\n');
@@ -146,4 +146,11 @@ test('POMP registered chat commands act on this RPC session, its available tools
    const {todoPhases}=await rpc('get_state');assert.equal(todoPhases[0]?.name,'Inspection');assert.equal(todoPhases[0]?.tasks[0]?.content,'Read note.cs before editing');
   }
  }
+ const start=frames.length;
+ plannedCall=['write',{path:'review-only.txt',content:'Must never reach disk'}];
+ send({type:'prompt',id:'scope-review',message:'Review this method\n\n<pomp_read_only>Read only. Do not edit files or execute commands.</pomp_read_only>'});
+ await waitFor(f=>f.type==='prompt_result'&&f.id==='scope-review'&&f.status==='completed',start);
+ assert.equal(plannedCall,undefined);
+ assert.match(JSON.stringify(frames.slice(start)),/Read-only request\./);
+ await assert.rejects(readFile(join(cwd,'review-only.txt')),{code:'ENOENT'});
 });

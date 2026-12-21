@@ -51,6 +51,9 @@ export interface HostHelloPayload {
   /** UI culture, e.g. "ko-KR". */
   locale?: string;
   includeEditorContextByDefault: boolean;
+  /** Older hosts can silently ignore a linked file's project ownership. */
+  workTargets?: boolean;
+  defaultStrictWorkScope?: boolean;
   composerPredictions: boolean;
   /** Word completion in the chat input (Tools > Options > Pomp > Chat); absent on an older host (= on). */
   wordCompletion?: boolean;
@@ -649,6 +652,11 @@ export interface SessionInfoPayload {
 
 export type PersistentThinking = 'auto' | 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
+export interface UltraWorkerEntry {
+  worker?: string;
+  thinking?: string;
+}
+
 export interface SessionMode {
   mode: 'normal' | 'persistent' | 'ultra';
   persistentAvailable: boolean;
@@ -662,6 +670,10 @@ export interface SessionMode {
   ultraWorker?: string;
   /** Omitted to use each worker's ordinary effort selection. */
   ultraThinking?: string;
+  /** Ordered Ultra workers. The legacy fields mirror the first entry. */
+  ultraWorkers?: UltraWorkerEntry[];
+  /** VS option: maximum Ultra subagents to configure and run concurrently. */
+  maxUltraWorkers?: number;
   defaultPersistent?: boolean;
   confirm?: boolean;
   /** VS option: default and ceiling for a Persistent selection. */
@@ -689,17 +701,67 @@ export interface FastMode {
   active: boolean;
 }
 
-/** An absolute request path on the wire. No kind means the file itself, even when it is a project or solution descriptor. */
-export interface RequestFile { path: string; kind?: 'solution' | 'project' | 'folder' }
-/** In the composer, `path` is the display name and `fullPath` is the wire path. */
-export interface DraftRequestFile extends RequestFile { fullPath: string }
-
-export function isRequestKind(kind: unknown): kind is NonNullable<RequestFile['kind']> {
-  return kind === 'solution' || kind === 'project' || kind === 'folder';
+/** Zero-based UTF-16 coordinates, exclusive end. A work target never carries document contents. */
+export interface WorkRange {
+  startLine: number; startColumn: number;
+  endLine: number; endColumn: number;
+  label: string; fingerprint?: string;
+  symbolId?: string; symbolKind?: string;
+  nameLine?: number; nameColumn?: number; nameLength?: number;
 }
 
-export function requestFilePayload({ fullPath, kind }: DraftRequestFile): RequestFile {
-  return kind ? { path: fullPath, kind } : { path: fullPath };
+/** No kind means the physical file, even for a project/solution descriptor. */
+export type RequestFile = { path: string; projectPath?: string; strict?: boolean } & (
+  | { kind?: 'solution' | 'project' | 'folder'; range?: never }
+  | { kind: 'range' | 'symbol'; range: WorkRange }
+);
+/** In the composer, `path` is the display name and `fullPath` is the wire path. */
+export type DraftRequestFile = RequestFile & { fullPath: string };
+
+export function validRequestPath(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 4096 && /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$)|\/(?!\/))/iu.test(value)
+    && !/[\p{Cc}\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u.test(value);
+}
+
+function coordinate(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 2_147_483_647;
+}
+
+/** Validate a target as a unit. Dropping a bad range, kind or project can change what will be edited. */
+export function validRequestFile(value: unknown, draft = false): value is RequestFile {
+  const file = protocolRecord(value);
+  if (typeof file.path !== 'string' || !validRequestPath(draft ? file.fullPath : file.path)
+    || (file.strict != null && typeof file.strict !== 'boolean')
+    || (file.projectPath != null && !validRequestPath(file.projectPath))) return false;
+  if (file.kind !== 'range' && file.kind !== 'symbol') {
+    return file.range == null && (file.kind == null || file.kind === 'solution' || file.kind === 'project' || file.kind === 'folder');
+  }
+  const { startLine, startColumn, endLine, endColumn, label, fingerprint, symbolId, symbolKind, nameLine, nameColumn, nameLength } = protocolRecord(file.range);
+  return coordinate(startLine) && coordinate(startColumn) && coordinate(endLine) && coordinate(endColumn)
+    && (endLine > startLine || endLine === startLine && endColumn > startColumn)
+    && typeof label === 'string' && !!label.trim() && label.length <= 512 && !/[\p{Cc}\u2028\u2029]/u.test(label)
+    && (symbolId === undefined || file.kind === 'symbol' && typeof symbolId === 'string' && /^[0-9a-f]{64}$/u.test(symbolId))
+    && (symbolKind === undefined || typeof symbolKind === 'string' && !!symbolKind.trim() && symbolKind.length <= 128 && !/[\p{Cc}\u2028\u2029]/u.test(symbolKind))
+    && (nameLine === undefined && nameColumn === undefined && nameLength === undefined ||
+      coordinate(nameLine) && coordinate(nameColumn) && coordinate(nameLength) && nameLength > 0 && coordinate(nameColumn + nameLength)
+      && (nameLine > startLine || nameLine === startLine && nameColumn >= startColumn)
+      && (nameLine < endLine || nameLine === endLine && nameColumn + nameLength <= endColumn))
+    && (fingerprint == null || typeof fingerprint === 'string' && /^[0-9a-f]{64}$/u.test(fingerprint));
+}
+
+export function requestFilePayload({ fullPath, kind, projectPath, range, strict }: DraftRequestFile): RequestFile {
+  const file = { path: fullPath, ...(projectPath ? { projectPath } : {}), ...(strict ? { strict: true } : {}) };
+  if (kind !== 'range' && kind !== 'symbol') return kind ? { ...file, kind } : file;
+  const { startLine, startColumn, endLine, endColumn, label, fingerprint, symbolId, symbolKind, nameLine, nameColumn, nameLength } = range;
+  return { ...file, kind, range: { startLine, startColumn, endLine, endColumn, label, ...(fingerprint ? { fingerprint } : {}),
+    ...(symbolId ? { symbolId } : {}), ...(symbolKind ? { symbolKind } : {}), ...(nameLine !== undefined ? { nameLine, nameColumn, nameLength } : {}) } };
+}
+
+export function validEditorSnapshot(value: unknown): value is string {
+  const open = '<vs_context>\n', close = '\n</vs_context>';
+  return typeof value === 'string' && value.length > open.length + close.length && value.length <= 200_000
+    && value.startsWith(open) && value.endsWith(close)
+    && !/<\s*\/?\s*vs_context/iu.test(value.slice(open.length, -close.length));
 }
 
 /**
@@ -707,17 +769,26 @@ export function requestFilePayload({ fullPath, kind }: DraftRequestFile): Reques
  * A request to send is a separate message, leaving any typed draft alone. If the chat cannot accept it, the text stays in that draft.
  */
 export interface ComposerPrefill {
+  /** New instructions default to writable. Without text, omission keeps the draft's policy. */
+  readOnly?: boolean;
   /** Origin conversation at editor invocation, not a one-message recipient. Older hosts may omit it. */
   sessionId?: string;
   text?: string;
   /** Editor snapshot inserted at the active draft's selection, never sent automatically. */
   codeReference?: CodeReference;
+  /** One atomic insertion, in selection order. Never a replacement for the draft's work targets. */
+  codeReferences?: CodeReference[];
+  /** Mixed selection: consume the next file ('f') or code snapshot ('c') in the given order. */
+  referenceOrder?: string;
   /** Solution Explorer references inserted at the caret, not task scope or basket attachments. */
   inlinePaths?: string[];
   files?: WorkspaceFile[];
   /** Explicit targets for a confirmed Explorer question or the draft, distinct from reference attachments. */
   requestFiles?: DraftRequestFile[];
+  /** When true, appends `requestFiles` to the draft's current work targets instead of replacing them. */
+  appendRequestFiles?: boolean;
   includeEditorContext?: boolean;
+  editorSnapshot?: string;
   send?: boolean;
   /** Selects a one-message recipient in the originating chat (the editor menu's "to agent or team"). */
   target?: { kind: 'agent' | 'team'; id: string };
@@ -748,6 +819,8 @@ export interface SessionFastResult {
 }
 
 export interface TurnStartedPayload {
+  readOnly?: boolean;
+  hasEditorContext?: boolean;
   promptId: string;
   timestamp?: number;
   clientMessageId?: string;
@@ -802,6 +875,8 @@ export interface SubagentAcceptedPayload {
 export type RelayStatus = 'sending' | 'delivered' | 'working' | 'waiting' | 'approval' | 'done' | 'failed' | 'stopped' | 'unknown';
 /** A message the user sent to another agent or team: it runs in that partner's own conversation tab, never in this conversation. */
 export interface RelaySentPayload {
+  hasEditorContext?: boolean;
+  readOnly?: boolean;
   relayId: string;
   timestamp?: number;
   clientMessageId?: string;
@@ -821,6 +896,7 @@ interface RelayApprovalRoute { sourceSessionId: string; sessionId: string; relay
 export type RelayApprovalAction = { action: 'inspect' } | { action: 'respond'; decision: PermissionDecision; note?: string };
 /** How the message ended there: the outcome and that turn's final answer only. */
 export interface RelayResultPayload {
+  rejectedClientMessageId?: string;
   relayId: string;
   target: RelaySentPayload['target'];
   status: 'done' | 'failed' | 'stopped';
@@ -838,7 +914,11 @@ export interface BtwTurn { question: string; answer: string; status: BtwStatus; 
 export interface BtwRecord extends BtwTurn { id: string; leafId: string | null; followUps?: BtwTurn[] }
 
 export interface WorkspaceFile {
-  kind?: string; symbol?: string; line?: number;
+  kind?: string; symbol?: string;
+  /** One-based line and UTF-16 column of the selected declaration. */
+  line?: number; column?: number;
+  /** Reference context only; never an additional path to attach. */
+  projectPath?: string;
   /** Workspace-relative display path, or the full path for a file outside the workspace. */
   path: string;
   fullPath: string;
@@ -1141,15 +1221,8 @@ function normalizeHistoryMessages(value: unknown): SessionHistoryMessage[] {
     const row = protocolRecord(item);
     if ((row.role !== 'user' && row.role !== 'assistant') || typeof row.text !== 'string') continue;
     const message: SessionHistoryMessage = { role: row.role, text: row.text.slice(0, 16_000) };
-    if (Array.isArray(row.requestFiles)) {
-      const files: RequestFile[] = [];
-      for (const value of row.requestFiles) {
-        const { path, kind } = protocolRecord(value);
-        if (typeof path !== 'string' || !path) continue;
-        if (kind == null) files.push({ path });
-        else if (isRequestKind(kind)) files.push({ path, kind });
-      }
-      if (files.length) message.requestFiles = files;
+    if (Array.isArray(row.requestFiles) && row.requestFiles.length && row.requestFiles.every(file => validRequestFile(file))) {
+      message.requestFiles = row.requestFiles;
     }
     if (typeof row.truncated === 'boolean') message.truncated = row.truncated;
     if (row.text.length > 16_000) message.truncated = true;
@@ -1564,7 +1637,7 @@ export interface HostToUi extends ConversationHostToUi, ToolsHostToUi, RemoteHos
   'chat/turnStarted': TurnStartedPayload;
   'chat/teamMessage': { id: string; teamId: string; from: string; to: string; text: string; fromRole?: string; toRole?: string; messageKind?: 'result'; timestamp?: number };
   'chat/messageTarget': MessageTarget;
-  'chat/messageActionResult': { requestId: string; ok: boolean; error?: string; rewindText?: string };
+  'chat/messageActionResult': { requestId: string; ok: boolean; error?: string; rewindText?: string; rewindReadOnly?: boolean; rewindRequestFiles?: RequestFile[]; rewindAttachments?: { path: string }[] };
   'chat/assistantStart': AssistantStartPayload;
   'chat/assistantDelta': AssistantDeltaPayload;
   'chat/assistantNarration': AssistantNarrationPayload;
@@ -1651,12 +1724,14 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost, RemoteUiT
   'dictation/set': DictationSetCommand;
   'chat/send': {
     clientMessageId: string;
+    readOnly?: boolean;
     /** Return to the previous mode after a one-shot /persistent task. */
     restoreMode?: 'normal' | 'ultra';
     sessionId?: string;
     text: string;
     expectedCommand?: string;
     includeEditorContext: boolean;
+    editorSnapshot?: string;
     attachments?: { path: string }[];
     requestFiles?: RequestFile[];
     team?: string;
@@ -1685,10 +1760,10 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost, RemoteUiT
     workflow?: Pick<SavedWorkflow, 'name' | 'tasks'>;
   };
   /** The basket's token count: the draft, the attachment list as a send writes it and the conversation's knowledge; answered by `workspace/tokenCount`. */
-  'workspace/countDraftTokens': { requestId: string; root: string; sessionId: string; modelId: string; provider: string; text: string; attachments?: { path: string }[]; requestFiles?: RequestFile[] };
+  'workspace/countDraftTokens': { requestId: string; root: string; sessionId: string; modelId: string; provider: string; text: string; attachments?: { path: string }[]; requestFiles?: RequestFile[]; readOnly?: boolean };
   'workspace/findFiles': { requestId: string; query: string; limit?: number };
   /** What the next message adds beyond its text (the editor context when on, the attachment list); answered by `workspace/basketTokens`. */
-  'workspace/countBasketTokens': { requestId: string; root: string; sessionId?: string; includeEditorContext: boolean; attachments?: { path: string }[]; requestFiles?: RequestFile[] };
+  'workspace/countBasketTokens': { requestId: string; root: string; sessionId?: string; includeEditorContext: boolean; editorSnapshot?: string; readOnly?: boolean; attachments?: { path: string }[]; requestFiles?: RequestFile[] };
   /** Host-chrome: move the focus from the page to the editor (the VS host handles it; never reaches the session). */
   'ui/toggleFocus': Record<string, never>;
   /** Host-chrome: a Visual Studio key the page does not use (F5, Ctrl+Shift+B); the VS host runs the command bound to it (never reaches the session). */
@@ -1723,7 +1798,7 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost, RemoteUiT
   'workspace/trust': { requestId: string; action: 'refresh' | 'trust' | 'open'; root?: string; fingerprint?: string; path?: string };
   /** Turn omp's fast mode on or off; `requestId` comes back in `session/fastResult`. */
   'session/fast': { requestId: string; enabled: boolean };
-  'session/mode': { requestId: string; mode: SessionMode['mode']; sessionId?: string; restoreMode?: 'normal' | 'ultra'; ultraWorker?: string; ultraThinking?: string; maxMinutes?: number; persistentThinking?: PersistentThinking };
+  'session/mode': { requestId: string; mode: SessionMode['mode']; sessionId?: string; restoreMode?: 'normal' | 'ultra'; ultraWorker?: string; ultraThinking?: string; ultraWorkers?: UltraWorkerEntry[]; maxMinutes?: number; persistentThinking?: PersistentThinking };
   'bridge/restart': Empty;
   'log/open': Empty;
   'settings/open': Empty;

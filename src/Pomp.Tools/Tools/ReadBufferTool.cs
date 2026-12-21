@@ -39,7 +39,8 @@ namespace Pomp.Tools
                     "Returns at most " + MaxLines + " lines per call; when more remain, the row before the [contentHash] footer says which startLine continues. " +
                     "For large files use outline=true to get a bounded symbol summary with line numbers and nesting instead of source rows, then read only the needed ranges. " +
                     "An outline keeps the TAG but does not mark any source lines as shown; read the complete anchor/range before editing. " +
-                    "Do not combine outline=true with startLine or endLine. " +
+                    "For an oversized line, set startLine and startColumn (zero-based UTF-16 offset). This returns a read-only slice of that line; continue at nextColumn. " +
+                    "Do not combine outline=true with line or column options. " +
                     "Use it to check the live content of an open file. For ordinary edits to saved files use disk tools and their own anchors, not this TAG. " +
                     "Never overwrite unsaved buffer changes on disk. " +
                     "Paths outside the workspace root are rejected.",
@@ -47,6 +48,7 @@ namespace Pomp.Tools
                     .String("path", "File path, absolute or relative to the workspace root (forward or back slashes).", required: true, minLength: 1)
                     .Integer("startLine", "First line to return (1-based).", 1, null, 1)
                     .Integer("endLine", "Last line to return (inclusive). Default: end of file, capped at " + MaxLines + " lines per call.", 1)
+                    .Integer("startColumn", "Read one line from this zero-based UTF-16 column; requires startLine. Not an edit anchor.", 0)
                     .Boolean("outline", "Return a bounded symbol outline instead of source lines (no lines become eligible as edit anchors). Cannot be combined with startLine/endLine.", false)
                     .Build(),
                 LoadMode = EssentialLoadMode,
@@ -55,10 +57,13 @@ namespace Pomp.Tools
 
         protected override async Task<HostToolResult> ExecuteCoreAsync(HostToolInvocation invocation, CancellationToken cancellationToken)
         {
-            var args = new ToolArguments(invocation.Arguments, "path", "startLine", "endLine", "outline");
+            var args = new ToolArguments(invocation.Arguments, "path", "startLine", "endLine", "startColumn", "outline");
             var path = args.RequiredString("path");
             var startLine = args.OptionalInt("startLine", 1, int.MaxValue);
             var endLine = args.OptionalInt("endLine", 1, int.MaxValue);
+            var column = args.OptionalInt("startColumn", 0, int.MaxValue);
+            if (column.HasValue && (!startLine.HasValue || endLine.HasValue && endLine != startLine))
+                args.AddProblem("'startColumn' requires a single 'startLine'");
             var outline = args.OptionalBool("outline") ?? false;
             if (outline && (startLine.HasValue || endLine.HasValue))
             {
@@ -135,6 +140,34 @@ namespace Pomp.Tools
             var end = 0;
             var limited = false;
 
+            if (column is int offset)
+            {
+                if (start > total) return Fail("startLine is past the end of the file.");
+                var line = view.Lines[start - 1];
+                if (offset > line.Length || offset > 0 && offset < line.Length && char.IsSurrogatePair(line, offset - 1))
+                    return Fail("startColumn is not a valid UTF-16 boundary on this line.");
+                var next = offset + Math.Min(line.Length - offset, MaxCharacters);
+                if (next < line.Length && next > 0 && char.IsSurrogatePair(line, next - 1)) next--;
+                builder.Append("\n[line ").Append(start).Append(", UTF-16 columns ").Append(offset).Append("..").Append(next)
+                    .Append(" exclusive, read only]\n").Append(line, offset, next - offset);
+                var slice = new JObject
+                {
+                    ["path"] = display, ["tag"] = view.Tag, ["totalLines"] = total,
+                    ["startLine"] = start, ["endLine"] = start, ["startColumn"] = offset, ["endColumn"] = next,
+                    ["truncated"] = next < line.Length, ["unsaved"] = view.IsDirty, ["contentHash"] = view.ContentHash,
+                };
+                if (next < line.Length)
+                {
+                    slice["nextColumn"] = next;
+                    builder.Append("\n[continue with startLine=").Append(start).Append(", startColumn=").Append(next).Append(']');
+                }
+                // Invalidate stale versions, but never grant an edit anchor for a partial row.
+                Context.Snapshots.Record(fullPath, view.ContentHash, view.Lines, 1, 0);
+                AppendEditorState(builder, snapshot);
+                builder.Append("\n[contentHash: ").Append(view.ContentHash).Append(']');
+                return HostToolResult.Text(builder.ToString(), slice);
+            }
+
             if (total == 0)
             {
                 builder.Append("\n[empty file]");
@@ -172,7 +205,9 @@ namespace Pomp.Tools
             {
                 if (end < start)
                 {
-                    builder.Append("\n[no complete line fits the output limit; this oversized line cannot be targeted by line-anchored editing]");
+                    var next = HashlineFormat.PrefixLength(view.Lines[start - 1], MaxCharacters);
+                    builder.Append("\n[no complete line fits the output limit; continue with startLine=").Append(start)
+                        .Append(", startColumn=").Append(next).Append("; this line cannot be targeted by line-anchored editing]");
                 }
                 else if (limited)
                 {

@@ -334,12 +334,14 @@ internal static class Program
         public void Dispose() => replies.Dispose();
     }
 
-    private static void Main()
+    private static void Main(string[] args)
     {
         var root = Path.Combine(Path.GetTempPath(), "pomp-roster-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
         {
+            WorkTargetChecks.Run(root);
+            if (args.Length == 1 && args[0] == "--work-targets") return;
             var roster = new AgentRoster(Path.Combine(root, "workspace"), Path.Combine(root, "user"), Path.Combine(root, "settings", "teams"));
             Directory.CreateDirectory(roster.WorkspaceRoot!);
             Directory.CreateDirectory(roster.UserRolesDirectory);

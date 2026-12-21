@@ -443,7 +443,14 @@ namespace Pomp.Hosting
                 if (paths.Count > 0)
                     reply.Attachments = EstimateTokens(PromptDisplay.AttachmentsHeader(CanReadBuffer()) + "\n" + string.Join("\n", paths.Select(path => "- " + path)) + "\n\n");
                 var scope = args["requestFiles"] == null ? "" : PromptDisplay.RequestPrefixArgument(args["requestFiles"], CanReadBuffer());
-                if (scope.Length > 0) reply.Attachments += EstimateTokens(scope + "\n\n");
+                if (args.GetString("editorSnapshot") is string block)
+                {
+                    if (scope.Length > 0 || args.GetBool("includeEditorContext") != true || !ValidEditorSnapshot(block))
+                        throw new InvalidOperationException(StaleRange);
+                    RequireEditorSnapshotRead(block, root);
+                    reply.EditorContext = EstimateTokens(block + "\n\n");
+                }
+                else if (scope.Length > 0) reply.Attachments += EstimateTokens(scope + "\n\n");
                 else if (args.GetBool("includeEditorContext") == true && ChatBridgeState == BridgeState.Running)
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(epoch, _disposeCts.Token);
@@ -455,6 +462,7 @@ namespace Pomp.Hosting
                     var context = await contextTask.WithCancellation(timeout.Token).ConfigureAwait(false);
                     if (!string.IsNullOrEmpty(context?.Text)) reply.EditorContext = EstimateTokens(context!.Text + "\n\n");
                 }
+                if (args.GetBool("readOnly") == true) reply.Attachments += EstimateTokens(PromptDisplay.ReadOnlyRequest(""));
                 reply.Tokens = reply.Attachments + reply.EditorContext;
                 reply.Ok = true;
             }

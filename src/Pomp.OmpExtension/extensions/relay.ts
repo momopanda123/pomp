@@ -21,6 +21,25 @@ const RESULT_CHARS = 8000;
 /** A relay command shares the host's RPC prompt budget (1 MiB less transport headroom). */
 const MAX_ENCODED_RECORD = 1024 * 1024 - 2048;
 
+interface RequestTarget {
+	path: string;
+	kind?: "solution" | "project" | "folder" | "symbol" | "range";
+	projectPath?: string;
+	range?: {
+		startLine: number;
+		startColumn: number;
+		endLine: number;
+		endColumn: number;
+		label: string;
+		fingerprint?: string;
+		symbolId?: string;
+		symbolKind?: string;
+		nameLine?: number;
+		nameColumn?: number;
+		nameLength?: number;
+	};
+}
+
 export interface RelayRecord {
 	kind: "sent" | "result" | "acp";
 	answer?: string | null;
@@ -28,7 +47,7 @@ export interface RelayRecord {
 	target: { kind: "main"; id?: null } | { kind: "agent" | "team"; id: string };
 	text?: string | null;
 	attachments?: string[] | null;
-	requestFiles?: { path: string; kind?: "solution" | "project" | "folder" }[] | null;
+	requestFiles?: RequestTarget[] | null;
 	status?: "done" | "failed" | "stopped" | "completed" | "error" | "aborted";
 	error?: string | null;
 	truncated?: boolean | null;
@@ -39,17 +58,44 @@ export interface RelayRecord {
 const NAME = /^[a-z0-9-]{1,128}$/i;
 const ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
+const unsafeText = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u;
+const targetFields: Record<keyof RequestTarget, true> = { path: true, kind: true, projectPath: true, range: true };
+const rangeFields: Record<keyof NonNullable<RequestTarget["range"]>, true> = {
+	startLine: true, startColumn: true, endLine: true, endColumn: true, label: true, fingerprint: true,
+	symbolId: true, symbolKind: true, nameLine: true, nameColumn: true, nameLength: true,
+};
+
 /** History describes intent, not access. Do not stat targets here: they may have moved since dispatch. */
-function validRequestTarget(file: NonNullable<RelayRecord["requestFiles"]>[number]): boolean {
-	if (!file || typeof file.path !== "string" || !file.path || file.path.length > 4096) return false;
-	const { path, kind } = file;
-	if (/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u.test(path)) return false;
+function validTargetPath(path: string, kind: RequestTarget["kind"]): boolean {
+	if (typeof path !== "string" || !path || path.length > 4096 || unsafeText.test(path)) return false;
 	const windows = /^[a-z]:[\\/]/i.test(path) || /^[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$)/.test(path);
 	if (windows ? /[<>"|?*:]|[. ](?:[\\/]|$)/.test(path.slice(path[1] === ":" ? 2 : 0)) : !path.startsWith("/") || /\/\.{1,2}(?:\/|$)/.test(path)) return false;
 	if (kind === "folder") return true;
-	if (/[\\/]$/.test(path)) return false;
+	if (/[\\/]$/.test(path)) return kind === "solution";
 	const solution = /\.slnx?$/i.test(path);
-	return kind === undefined || (kind === "solution" && solution) || (kind === "project" && !solution);
+	return kind === undefined || kind === "range" || kind === "symbol" ||
+		(kind === "solution" && solution) || (kind === "project" && !solution);
+}
+
+function validRequestTarget(file: RequestTarget): boolean {
+	if (!file || Object.keys(file).some(key => !Object.hasOwn(targetFields, key)) || !validTargetPath(file.path, file.kind)) return false;
+	if (file.projectPath !== undefined && !validTargetPath(file.projectPath, "project")) return false;
+	const { range } = file;
+	if (file.kind !== "symbol" && file.kind !== "range") return range === undefined;
+	if (!range || Object.keys(range).some(key => !Object.hasOwn(rangeFields, key))) return false;
+	const { startLine, startColumn, endLine, endColumn, label, fingerprint, symbolId, symbolKind, nameLine, nameColumn, nameLength } = range;
+	if (symbolId !== undefined && (file.kind !== "symbol" || typeof symbolId !== "string" || !/^[0-9a-f]{64}$/.test(symbolId))) return false;
+	if (symbolKind !== undefined && (typeof symbolKind !== "string" || !symbolKind.trim() || symbolKind.length > 128 || unsafeText.test(symbolKind))) return false;
+	if (nameLine !== undefined || nameColumn !== undefined || nameLength !== undefined) {
+		if (nameLine === undefined || nameColumn === undefined || nameLength === undefined ||
+			![nameLine, nameColumn, nameLength].every(n => Number.isInteger(n) && n >= 0 && n <= 2147483647) ||
+			!nameLength || nameColumn + nameLength > 2147483647 || nameLine < startLine || nameLine > endLine ||
+			(nameLine === startLine && nameColumn < startColumn) || (nameLine === endLine && nameColumn + nameLength > endColumn)) return false;
+	}
+	return [startLine, startColumn, endLine, endColumn].every(n => Number.isInteger(n) && n >= 0 && n <= 2147483647) &&
+		(startLine < endLine || (startLine === endLine && startColumn < endColumn)) &&
+		typeof label === "string" && !!label.trim() && label.length <= 512 && !unsafeText.test(label) &&
+		(fingerprint === undefined || (typeof fingerprint === "string" && /^[0-9a-f]{64}$/.test(fingerprint)));
 }
 
 /** The record of a request for the conversation `currentSession`, or the reason it is not one (exported for tests). */

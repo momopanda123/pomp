@@ -13,7 +13,7 @@ using Pomp.Ui;
 
 namespace Pomp.Features
 {
-    /// <summary>Bounded run metadata. Only typed user text and allowlisted job metrics enter this file.</summary>
+    /// <summary>Bounded user requests and job metrics. Automatic editor excerpts never enter this file.</summary>
     internal sealed class AgentRunHistory
     {
         /// <summary>No count limit: the history keeps its newest entries (pinned ones last to go) while the file fits one UI message.</summary>
@@ -23,6 +23,7 @@ namespace Pomp.Features
         private static readonly object Gate = new object();
         private readonly string file;
         private readonly IPompLogger logger;
+        private readonly Dictionary<string, EditorContextResult> snapshots = new Dictionary<string, EditorContextResult>();
         public AgentRunHistory(string dataDirectory, string workspaceRoot, IPompLogger logger)
         {
             file = WorkspaceJsonFile.PathFor(dataDirectory, "agent-history", workspaceRoot);
@@ -43,12 +44,35 @@ namespace Pomp.Features
         {
             lock (Gate) return Read(forDisplay: true).Entries.Select(e => e.Target).ToList();
         }
-        public string Begin(string sessionId, AgentRunTargetPayload target, string text, string? promptId = null, IReadOnlyList<ChatAttachment>? requestFiles = null)
+        public string Begin(string sessionId, AgentRunTargetPayload target, string text, string? promptId = null,
+            IReadOnlyList<ChatAttachment>? requestFiles = null, IReadOnlyList<ChatAttachment>? attachments = null, bool readOnly = false,
+            EditorContextResult? editorContext = null) =>
+            Add(sessionId, target, text, promptId, requestFiles, attachments, readOnly, editorContext, completed: false);
+
+        // Admission is the terminal event for this delivery. The child's independent work does not end a parent turn.
+        internal void RecordAcceptedDirect(string sessionId, string promptId, ChatSendPayload send)
+        {
+            var id = send.AgentInstance!;
+            Add(sessionId, new AgentRunTargetPayload { Kind = "dm", Id = id, Title = id },
+                send.Text, promptId, send.RequestFiles, send.Attachments, send.ReadOnly, send.CapturedEditorContext, completed: true);
+        }
+
+        private string Add(string sessionId, AgentRunTargetPayload target, string text, string? promptId,
+            IReadOnlyList<ChatAttachment>? requestFiles, IReadOnlyList<ChatAttachment>? attachments, bool readOnly, EditorContextResult? editorContext, bool completed)
         {
             lock (Gate)
             {
                 var state = Read(); var id = Guid.NewGuid().ToString("N");
-                state.Entries.Insert(0, new AgentRunEntryPayload { Id = id, SessionId = Bound(sessionId, 256), PromptId = SafeId(promptId), Target = new AgentRunTargetPayload { Kind = target.Kind, Id = Bound(target.Id, 128), Title = Bound(target.Title, 40) }, Text = Bound(text, 4000), RequestFiles = PromptDisplay.CopyRequestFiles(requestFiles), StartedAt = DateTimeOffset.UtcNow.ToString("O") });
+                var now = DateTimeOffset.UtcNow.ToString("O");
+                // A rerun is a new send, not a preview. Never cut through an embedded code reference.
+                state.Entries.Insert(0, new AgentRunEntryPayload
+                {
+                    Id = id, SessionId = Bound(sessionId, 256), PromptId = SafeId(promptId),
+                    Target = new AgentRunTargetPayload { Kind = target.Kind, Id = Bound(target.Id, 128), Title = Bound(target.Title, 40) },
+                    Text = text, ReadOnly = readOnly, Attachments = PromptDisplay.CopyAttachments(attachments), RequestFiles = PromptDisplay.CopyRequestFiles(requestFiles),
+                    HasEditorContext = editorContext != null, CapturedEditorContext = editorContext,
+                    StartedAt = now, EndedAt = completed ? now : null, Status = completed ? "completed" : "running",
+                });
                 Save(state); return id;
             }
         }
@@ -116,7 +140,10 @@ namespace Pomp.Features
                     case "label":
                         if (command.Label != null && (command.Label.Length > 80 || command.Label.Any(char.IsControl))) throw new ArgumentException(PompLanguage.Pick("메모가 올바르지 않아요.", "The label is invalid."));
                         entry.Label = string.IsNullOrWhiteSpace(command.Label) ? null : command.Label!.Trim(); break;
-                    case "rerun": return entry;
+                    case "rerun":
+                        if (entry.HasEditorContext && entry.CapturedEditorContext == null)
+                            throw new InvalidOperationException(PompLanguage.Pick("원래 편집기 문맥을 다시 선택해 주세요.", "Select the original editor context again."));
+                        return entry;
                     default: throw new ArgumentException(PompLanguage.Pick("알 수 없는 실행 기록 명령이에요.", "Unknown run-history command."));
                 }
                 Save(state); return entry;
@@ -139,6 +166,16 @@ namespace Pomp.Features
                 state.Entries.RemoveAt(drop); state.Truncated = true; encoded = PompJson.Serialize(state);
             }
             ProjectData.CheckDirectPath(file); AtomicFile.WriteAllText(file, encoded);
+            // Mirror only retained entries, newest first. A cold start, another session
+            // or eviction must never turn this into a request about the current editor.
+            snapshots.Clear();
+            var remaining = MaxBytes / sizeof(char);
+            foreach (var entry in state.Entries)
+                if (entry.CapturedEditorContext is { } snapshot && snapshot.Text.Length <= remaining)
+                {
+                    snapshots.Add(entry.Id, snapshot);
+                    remaining -= snapshot.Text.Length;
+                }
         }
         private AgentsHistoryStatePayload Read(bool forDisplay = false)
         {
@@ -149,12 +186,17 @@ namespace Pomp.Features
                 if (raw == null) return new AgentsHistoryStatePayload();
                 if (raw["entries"] is not JArray || raw["truncated"]?.Type is not (null or JTokenType.Boolean))
                     throw new InvalidDataException("Invalid run history.");
+                foreach (var entry in raw["entries"]!.OfType<JObject>()) PromptDisplay.CheckRequestShape(entry["requestFiles"]);
                 var state = PompJson.ToObject<AgentsHistoryStatePayload>(raw) ?? throw new InvalidDataException("Invalid run history.");
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var e in state.Entries)
                 {
-                    if (e == null || !Guid.TryParseExact(e.Id, "N", out _) || !seen.Add(e.Id) || e.Target == null || !ValidTarget(e.Target) || e.Target.Title.Length > 40 || e.SessionId.Length > 256 || (e.PromptId != null && SafeId(e.PromptId) != e.PromptId) || e.Text.Length > 4000 || e.Label?.Length > 80 || !DateTimeOffset.TryParse(e.StartedAt, out _) || (e.EndedAt != null && !DateTimeOffset.TryParse(e.EndedAt, out _)) || (e.Status != "running" && e.Status != "completed" && e.Status != "error" && e.Status != "aborted") || e.Members == null) throw new InvalidDataException("Invalid run entry.");
+                    if (e == null || !Guid.TryParseExact(e.Id, "N", out _) || !seen.Add(e.Id) || e.Target == null || !ValidTarget(e.Target) || e.Target.Title.Length > 40 || e.SessionId.Length > 256 || (e.PromptId != null && SafeId(e.PromptId) != e.PromptId) || e.Text.Length > PompSession.MaxPromptFrameBytes || e.Label?.Length > 80 || !DateTimeOffset.TryParse(e.StartedAt, out _) || (e.EndedAt != null && !DateTimeOffset.TryParse(e.EndedAt, out _)) || (e.Status != "running" && e.Status != "completed" && e.Status != "error" && e.Status != "aborted") || e.Members == null) throw new InvalidDataException("Invalid run entry.");
+                    if (e.Attachments?.Any(a => a == null || a.Kind != null || a.Range != null || a.ProjectPath != null ||
+                        string.IsNullOrWhiteSpace(a.Path) || a.Path.Length > 4096 || a.Path.Any(char.IsControl)) == true)
+                        throw new InvalidDataException("Invalid run attachment.");
                     PromptDisplay.ValidateRequestFiles(e.RequestFiles, requireExisting: false);
+                    if (e.HasEditorContext && !forDisplay && snapshots.TryGetValue(e.Id, out var saved)) e.CapturedEditorContext = saved;
                     foreach (var m in e.Members) if (m == null || m.JobId.Length > 128 || m.Agent.Length > 120 || m.Status.Length > 40 || m.ToolCount < 0 || m.Tokens < 0 || (m.DurationMs < 0) || m.Result?.Length > 8000) throw new InvalidDataException("Invalid run member.");
                 }
                 return state;

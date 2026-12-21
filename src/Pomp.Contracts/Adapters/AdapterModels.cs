@@ -147,6 +147,9 @@ namespace Pomp.Adapters
         public int Depth { get; set; } = 3;
 
         public int MaxResults { get; set; } = 500;
+
+        /// <summary>When supplied, only visit projects with these full descriptor paths.</summary>
+        public ISet<string>? ProjectPaths { get; set; }
     }
 
     public sealed class SolutionNode
@@ -159,6 +162,9 @@ namespace Pomp.Adapters
         public string? Path { get; set; }
 
         public string? ProjectName { get; set; }
+
+        /// <summary>On the root, some descendants could not be read or exceeded a traversal limit.</summary>
+        public bool IsPartial { get; set; }
 
         public List<SolutionNode>? Children { get; set; }
     }

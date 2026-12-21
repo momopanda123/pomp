@@ -34,6 +34,8 @@ interface BasketInputs {
   workspaceKey?: string;
   sessionId?: string;
   includeEditorContext?: boolean;
+  editorSnapshot?: string;
+  readOnly?: boolean;
   attachmentPaths?: readonly string[];
   requestFiles?: RequestFile[];
   connected?: boolean;
@@ -46,18 +48,20 @@ interface BasketInputs {
  * The basket estimate for the bar: sends `workspace/countBasketTokens` when its inputs change (debounced) and keeps only the reply
  * to the latest request. A failed reply hides the basket segment.
  */
-function useBasketEstimate({ workspaceKey, sessionId, includeEditorContext, attachmentPaths, requestFiles, connected, measuredAt, reply }: BasketInputs): number {
+function useBasketEstimate({ workspaceKey, sessionId, includeEditorContext, editorSnapshot, readOnly, attachmentPaths, requestFiles, connected, measuredAt, reply }: BasketInputs): number {
   const latestId = useRef<string | null>(null);
   const refreshEstimate = useRef<(() => void) | null>(null);
   const [accepted, setAccepted] = useState<BasketTokens | null>(null);
   useEffect(() => {
     setAccepted(null);
-    if (!connected || (!includeEditorContext && !attachmentPaths?.length && !requestFiles?.length)) return;
+    if (!connected || (!includeEditorContext && !attachmentPaths?.length && !requestFiles?.length && !readOnly)) return;
     let timer: number;
     const request = () => {
       const requestId = newId();
       latestId.current = requestId;
       send('workspace/countBasketTokens', { requestId, root: workspaceKey ?? '', ...(sessionId ? { sessionId } : {}), includeEditorContext: includeEditorContext === true,
+        ...(includeEditorContext && editorSnapshot ? { editorSnapshot } : {}),
+        ...(readOnly ? { readOnly } : {}),
         attachments: attachmentPaths?.map((path) => ({ path })), ...(requestFiles?.length ? { requestFiles } : {}) });
     };
     const refresh = () => {
@@ -67,14 +71,14 @@ function useBasketEstimate({ workspaceKey, sessionId, includeEditorContext, atta
     refreshEstimate.current = refresh;
     refresh();
     // The selection or active document may have changed since the composer lost focus.
-    if (includeEditorContext) window.addEventListener('focus', refresh);
+    if (includeEditorContext && !editorSnapshot) window.addEventListener('focus', refresh);
     return () => {
       refreshEstimate.current = null;
       latestId.current = null;
       window.clearTimeout(timer);
       window.removeEventListener('focus', refresh);
     };
-  }, [connected, workspaceKey, sessionId, includeEditorContext, attachmentPaths, requestFiles]);
+  }, [connected, workspaceKey, sessionId, includeEditorContext, editorSnapshot, readOnly, attachmentPaths, requestFiles]);
   // A new usage measurement does not invalidate the same draft. Keep its estimate during the refresh.
   useEffect(() => { if (measuredAt) refreshEstimate.current?.(); }, [measuredAt]);
   useEffect(() => {
@@ -105,13 +109,13 @@ interface ContextMeterProps extends Omit<BasketInputs, 'measuredAt' | 'reply'> {
 }
 
 /** How full the model's context window is, from the engine's last state: a bar split by source and "42% · 84k / 200k". */
-function ContextMeterView({ session, acp, basketTokens, workspaceKey, sessionId, includeEditorContext, attachmentPaths, requestFiles, connected }: ContextMeterProps) {
+function ContextMeterView({ session, acp, basketTokens, workspaceKey, sessionId, includeEditorContext, editorSnapshot, readOnly, attachmentPaths, requestFiles, connected }: ContextMeterProps) {
   const t = useT();
   const current = !acp || session?.model?.provider === ACP_PROVIDER;
   const usage = current ? session?.contextUsage : undefined;
   const breakdown = usage?.breakdown;
   const measuredAt = acp && session?.isStreaming ? undefined : breakdown?.measuredAt ?? (acp ? session?.model?.id : undefined);
-  const basket = useBasketEstimate({ workspaceKey, sessionId, includeEditorContext, attachmentPaths, requestFiles, connected, measuredAt, reply: basketTokens });
+  const basket = useBasketEstimate({ workspaceKey, sessionId, includeEditorContext, editorSnapshot, readOnly, attachmentPaths, requestFiles, connected, measuredAt, reply: basketTokens });
   const contextWindow = usage?.contextWindow || breakdown?.contextWindow || (current && session?.model?.contextWindow) || 0;
   const tokens = breakdown ? breakdownTokens(breakdown) : undefined;
   const used = tokens ? CONTEXT_SEGMENT_KEYS.reduce((sum, key) => sum + tokens[key], 0) : 0;

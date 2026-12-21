@@ -24,6 +24,9 @@ namespace Pomp.VisualStudio.Options
 
     public enum QuotaGraphBasis { Used, Remaining }
 
+    /// <summary>Initial mode for newly added request-scope targets (default: allow reading related files; strict: restrict reads, searches and edits to the target).</summary>
+    public enum WorkScopeDefaultMode { Default, Strict }
+
     internal sealed class PompDisplayNameAttribute : DisplayNameAttribute
     {
         private readonly string korean, english;
@@ -82,7 +85,7 @@ namespace Pomp.VisualStudio.Options
     /// </summary>
     [Guid(PompGuids.OptionsPageGuidString)]
     [ComVisible(true)]
-    public class PompOptionsPage : DialogPage, IPompSettings, IDefaultAgentSettings, IModelContextSettings, IPompModeSettings, IBackgroundSessionSettings, IInlineModelSettings, IInlineModelSettingsWriter, IModelRoleSettings, IModelRoleSettingsWriter, IApprovalModeWriter, IUiShortcutSettings, IEditorShortcutSettings, ILocalEmbeddingSettings, IIsolatedExecutionSettings, IInteractiveTerminalSettings, IComputerUseSettings, IDictationSettings, IKnowledgeSettings, IEditorContextSettings
+    public class PompOptionsPage : DialogPage, IPompSettings, IDefaultAgentSettings, IModelContextSettings, IPompModeSettings, IBackgroundSessionSettings, IInlineModelSettings, IInlineModelSettingsWriter, IModelRoleSettings, IModelRoleSettingsWriter, IApprovalModeWriter, IUiShortcutSettings, IEditorShortcutSettings, ILocalEmbeddingSettings, IIsolatedExecutionSettings, IInteractiveTerminalSettings, IComputerUseSettings, IDictationSettings, IKnowledgeSettings, IEditorContextSettings, IWorkScopeSettings
     {
         static PompOptionsPage() => TypeDescriptor.AddProvider(new PompOptionsDescriptionProvider(TypeDescriptor.GetProvider(typeof(PompOptionsPage))), typeof(PompOptionsPage));
 
@@ -196,6 +199,11 @@ namespace Pomp.VisualStudio.Options
         [PompDisplayName("하위 에이전트에 Persistent 상속", "Allow subagents to inherit Persistent")]
         [PompDescription("다음 활성화부터 같은 모델을 사용하는 지원 대상 하위 에이전트에만 적용합니다. Ultra는 상속하지 않습니다. 사용량과 비용이 늘 수 있습니다.", "Applies on the next activation to supported subagents using the same model. Ultra is not inherited. May increase usage and cost.")]
         public bool InheritReasoningMode { get; set; }
+
+        [PompCategory("추론 모드", "Reasoning modes")]
+        [PompDisplayName("Ultra 최대 서브 에이전트 수", "Ultra max subagents")]
+        [PompDescription("Ultra 모드에서 추가·동시 실행할 수 있는 최대 서브 에이전트 수(1~16)입니다. 기본값은 4입니다.", "Maximum subagents to configure and run concurrently in Ultra mode (1–16). Defaults to 4.")]
+        public int MaxUltraWorkers { get; set; } = PompModePolicy.DefaultMaxUltraWorkers;
 
         [PompCategory("고급", "Advanced")]
         [PompDisplayName("추가 실행 인자", "Extra launch arguments")]
@@ -509,6 +517,14 @@ namespace Pomp.VisualStudio.Options
         [PompDescription("사용량 그래프에 사용한 양 또는 남은 양을 표시해요.", "Show used or remaining quota in usage graphs.")]
         [TypeConverter(typeof(QuotaGraphBasisConverter))]
         public QuotaGraphBasis UsageGraphBasis { get; set; } = QuotaGraphBasis.Used;
+
+        [PompCategory("채팅", "Chat")]
+        [PompDisplayName("요청 범위 기본 모드", "Default request scope mode")]
+        [PompDescription("요청 범위에 새 항목을 추가할 때의 초기 모드입니다. 기본은 관련 참조 읽기를 허용하고, 엄격은 지정 범위 안에서만 탐색·수정합니다.", "Initial mode for newly added request scope targets. Default allows reading related files; Strict restricts reading, searching and editing to the target.")]
+        [TypeConverter(typeof(WorkScopeDefaultModeConverter))]
+        public WorkScopeDefaultMode DefaultWorkScopeMode { get; set; } = WorkScopeDefaultMode.Default;
+
+        bool IWorkScopeSettings.DefaultStrictWorkScope => Applied.DefaultStrictWorkScope;
 
         [PompCategory("채팅", "Chat")]
         [PompDisplayName("편집기 문맥 기본 포함", "Include editor context by default")]
@@ -1093,6 +1109,28 @@ namespace Pomp.VisualStudio.Options
             }
         }
 
+        public sealed class WorkScopeDefaultModeConverter : EnumConverter
+        {
+            public WorkScopeDefaultModeConverter() : base(typeof(WorkScopeDefaultMode)) { }
+
+            public override object? ConvertTo(ITypeDescriptorContext? context, CultureInfo? culture, object? value, Type destinationType)
+            {
+                if (destinationType == typeof(string) && value is WorkScopeDefaultMode mode && culture != null && !culture.Equals(CultureInfo.InvariantCulture))
+                    return mode == WorkScopeDefaultMode.Strict ? PompLanguage.Pick("엄격", "Strict") : PompLanguage.Pick("기본", "Default");
+                return base.ConvertTo(context, culture, value, destinationType);
+            }
+
+            public override object? ConvertFrom(ITypeDescriptorContext? context, CultureInfo? culture, object value)
+            {
+                if (value is string text)
+                {
+                    if (text == "엄격") return WorkScopeDefaultMode.Strict;
+                    if (text == "기본") return WorkScopeDefaultMode.Default;
+                }
+                return base.ConvertFrom(context, culture, value);
+            }
+        }
+
         /// <summary>Shows the comparison layouts in the POMP language; the stored value stays the member name.</summary>
         public sealed class LiveCompareLayoutConverter : EnumConverter
         {
@@ -1324,7 +1362,7 @@ namespace Pomp.VisualStudio.Options
                 Model = NullIfBlank(page.Model);
                 ExtendedContext = page.ExtendedContext;
                 ModePolicy = new PompModePolicy(page.DefaultPersistent, page.PersistentMaxMinutes, page.ModeTokenLimit,
-                    page.ConfirmReasoningMode, page.InheritReasoningMode);
+                    page.ConfirmReasoningMode, page.InheritReasoningMode, page.MaxUltraWorkers);
                 BackgroundSessions = new BackgroundSessionPolicy(page.BackgroundSessionIdleSeconds, page.MaxBackgroundSessions);
                 ThinkingLevel = NullIfBlank(page.ThinkingLevel);
                 ExtraArguments = NullIfBlank(page.ExtraArguments);
@@ -1333,6 +1371,7 @@ namespace Pomp.VisualStudio.Options
                 BlockOmpNetworkTools = page.BlockOmpNetworkTools;
                 VerifyAfterEdits = page.VerifyAfterEdits;
                 Language = page.Language;
+                DefaultStrictWorkScope = page.DefaultWorkScopeMode == WorkScopeDefaultMode.Strict;
                 IncludeEditorContextByDefault = page.IncludeEditorContextByDefault;
                 EditorContextLimits = new EditorContextLimits(page.EditorContextLines, page.EditorContextLargeFileLines, page.EditorContextLargeFileThreshold,
                     page.EditorContextSelectedChars, page.EditorContextLineChars, page.EditorContextWindowChars, page.EditorContextErrors, page.EditorContextTimeoutSeconds);
@@ -1410,6 +1449,7 @@ namespace Pomp.VisualStudio.Options
                 BlockOmpNetworkTools = source.BlockOmpNetworkTools;
                 VerifyAfterEdits = source.VerifyAfterEdits;
                 Language = source.Language;
+                DefaultStrictWorkScope = source.DefaultStrictWorkScope;
                 IncludeEditorContextByDefault = source.IncludeEditorContextByDefault;
                 EditorContextLimits = source.EditorContextLimits;
                 ComposerPredictions = source.ComposerPredictions;
@@ -1498,6 +1538,8 @@ namespace Pomp.VisualStudio.Options
             public bool VerifyAfterEdits { get; }
 
             public PompUiLanguage Language { get; }
+
+            public bool DefaultStrictWorkScope { get; }
 
             public bool IncludeEditorContextByDefault { get; }
 

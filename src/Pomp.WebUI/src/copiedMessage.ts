@@ -1,26 +1,59 @@
 import type { DraftRequestFile, WorkspaceFile } from './protocol';
+import type { ReferenceDraft } from './referenceDraft';
+import { copyText, newId } from './format';
 
-/**
- * The user message last copied from the chat (its copy button, or "Copy message"). The clipboard carries only `plain`, the readable
- * text. The message input recognises a paste of exactly that text and puts back what the text cannot carry: file chips and code
- * snapshots (`text`, the message as it was sent) and the files that were attached to it.
- */
-export interface CopiedMessage {
-  plain: string;
+interface CopiedMessage {
   text: string;
   attachments: readonly WorkspaceFile[];
   requestFiles: readonly DraftRequestFile[];
+  readOnly?: boolean;
 }
 
-let copied: CopiedMessage | undefined;
+type CopiedDraft = { fragment: ReferenceDraft };
+const draftType = 'application/x-pomp-draft';
+let copied: ({ id: string; plain: string } & (CopiedMessage | CopiedDraft)) | undefined;
 const lf = (text: string): string => text.replace(/\r\n?/gu, '\n');
 
-/** `undefined` forgets it: the message copied now has nothing its text does not say. */
-export function rememberCopiedMessage(message: CopiedMessage | undefined): void {
-  copied = message;
+/** Use the same WebView clipboard format as a native draft selection. Only the readable text and a nonce leave the page. */
+export async function copyMessage(plain: string, message?: CopiedMessage): Promise<boolean> {
+  copied = undefined;
+  if (!message) return copyText(plain);
+  const id = newId();
+  let tagged = false;
+  const write = (event: ClipboardEvent) => {
+    if (!event.clipboardData) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    event.clipboardData.setData('text/plain', plain);
+    event.clipboardData.setData(draftType, id);
+    tagged = true;
+  };
+  document.addEventListener('copy', write, true);
+  try {
+    if (document.execCommand('copy') && tagged) {
+      copied = { id, plain, ...message };
+      return true;
+    }
+  } catch { /* A browser without synchronous copy can still copy plain text. */ }
+  finally { document.removeEventListener('copy', write, true); }
+  return copyText(plain);
 }
 
-/** The remembered message while `plain`, the clipboard's text, is still its copy (Windows may change the line ends). */
-export function copiedMessage(plain: string): CopiedMessage | undefined {
-  return copied && plain && lf(plain) === lf(copied.plain) ? copied : undefined;
+/** Keep the exact selected atoms locally. A matching display label alone must never resurrect a code snapshot. */
+export function rememberCopiedDraft(data: DataTransfer, plain: string, draft: ReferenceDraft, start: number, end: number): boolean {
+  copied = undefined;
+  const spans = draft.references?.filter(span => span.start >= start && span.end <= end);
+  if (!spans?.length || spans.some(span => 'pasteId' in span)) return false;
+  const id = newId();
+  data.setData(draftType, id);
+  copied = { id, plain, fragment: { text: draft.text.slice(start, end),
+    references: spans.map(span => ({ ...span, start: span.start - start, end: span.end - start })) } };
+  return true;
+}
+
+/** Windows can change line endings. The clipboard never supplies the actual chip identities. */
+export function copiedMessage(data: DataTransfer): CopiedMessage | CopiedDraft | undefined {
+  if (!copied || data.getData(draftType) !== copied.id) return;
+  const plain = data.getData('text/plain');
+  return plain && lf(plain) === lf(copied.plain) ? copied : undefined;
 }

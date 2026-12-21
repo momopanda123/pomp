@@ -118,6 +118,10 @@ namespace Pomp.Tools
             /// <summary>Where the signature ends: the body's opening brace, the terminating ';', or the '=>' / '='.</summary>
             public int HeadLine { get; }
             public int HeadColumn { get; }
+            public int NameLine { get; private set; }
+            public int NameColumn { get; private set; }
+            public int NameLength { get; private set; }
+            public void SetName(int line, int column, int length) { NameLine = line; NameColumn = column; NameLength = length; }
             /// <summary>0 while the end is unknown.</summary>
             public int EndLine { get; private set; }
             public int EndColumn { get; private set; }
@@ -125,6 +129,13 @@ namespace Pomp.Tools
             public bool TrimEnd { get; private set; }
             public void End(int line, int column, bool trim) { EndLine = line; EndColumn = column; TrimEnd = trim; }
         }
+
+        internal static bool SupportsDeclarations(string path) => GetLanguage(path) switch
+        {
+            Language.Unknown => ScannedLanguage.SupportsPath(path),
+            Language.VisualBasic => false,
+            _ => true,
+        };
 
         private enum Language { Unknown, CSharp, VisualBasic, JavaScript, Cpp }
         private enum ScopeKind { Body, Namespace, Type, Interface, Enum, Property, Linkage }
@@ -481,6 +492,7 @@ namespace Pomp.Tools
                 var first = FirstDeclarationToken();
                 if (first >= _candidate.Count) return null;
                 var kind = _candidate[first].Text;
+                var nameIndex = -1;
                 Scope? scope = null;
                 var emit = false;
                 var isType = false;
@@ -492,26 +504,33 @@ namespace Pomp.Tools
                 else if (kind == "class" || kind == "struct" || kind == "interface" || kind == "enum" ||
                          (_language == Language.CSharp && (kind == "record" || kind == "delegate")))
                 {
-                    var nameIndex = first + 1;
-                    if (kind == "record" && nameIndex < _candidate.Count && (_candidate[nameIndex].Text == "class" || _candidate[nameIndex].Text == "struct")) nameIndex++;
+                    nameIndex = first + 1;
+                    if ((kind == "record" || kind == "enum") && nameIndex < _candidate.Count && (_candidate[nameIndex].Text == "class" || _candidate[nameIndex].Text == "struct")) nameIndex++;
                     // delegate* is a function-pointer type, not a declaration.
                     emit = nameIndex < _candidate.Count && IsIdentifier(_candidate[nameIndex].Text) && terminator != "=" && terminator != "=>";
-                    if (kind == "delegate") emit = emit && IsCallable(first);
+                    if (kind == "delegate") emit = emit && (nameIndex = CallableName(first)) >= 0;
                     isType = true;
                     scope = kind == "delegate" ? new Scope(ScopeKind.Body) : new Scope(kind == "enum" ? ScopeKind.Enum : kind == "interface" ? ScopeKind.Interface : ScopeKind.Type,
                         nameIndex < _candidate.Count ? _candidate[nameIndex].Text : "");
                 }
                 else if (_language == Language.JavaScript && kind == "type")
                 {
-                    emit = terminator == "=" && first + 1 < _candidate.Count && IsIdentifier(_candidate[first + 1].Text);
+                    nameIndex = first + 1;
+                    emit = terminator == "=" && nameIndex < _candidate.Count && IsIdentifier(_candidate[nameIndex].Text);
                     isType = true;
                 }
                 else if (InsideType || _language == Language.JavaScript || _language == Language.Cpp)
                 {
                     // C# fields are intentionally absent, except events. Declarations with bodies, expression-bodied
                     // properties/indexers, and method prototypes are included; calls inside bodies are never candidates.
-                    emit = IsCallable(first) || (InsideType && Contains("event")) ||
+                    nameIndex = CallableName(first);
+                    emit = nameIndex >= 0 || (InsideType && Contains("event")) ||
                            (InsideType && (terminator == "{" || terminator == "=>") && IsProperty(first));
+                    if (emit && nameIndex < 0)
+                    {
+                        nameIndex = _candidate.FindIndex(t => t.Text == "this");
+                        if (nameIndex < 0) nameIndex = _candidate.Count - 1;
+                    }
                     if (terminator == "=" && !Contains("event")) emit = false;
                 }
 
@@ -527,6 +546,8 @@ namespace Pomp.Tools
                     if (_found != null && kind != "namespace" && !(isType && terminator == ";"))
                     {
                         var declaration = new LexicalDeclaration(isType, _candidate[0].Line, _candidate[0].Column, at.Line, at.Column);
+                        var identifier = _candidate[nameIndex];
+                        if (IsIdentifier(identifier.Text)) declaration.SetName(identifier.Line, identifier.Column, identifier.Text.Length);
                         _found.Add(declaration);
                         if (terminator == ";") declaration.End(at.Line, at.Column + 1, trim: false);
                         else if (terminator == "{") _declared = declaration;
@@ -559,9 +580,9 @@ namespace Pomp.Tools
                 return first;
             }
 
-            private bool IsCallable(int first)
+            private int CallableName(int first)
             {
-                if (_candidate[first].Text == "using" || _candidate[first].Text == "return" || _candidate[first].Text == "new") return false;
+                if (_candidate[first].Text == "using" || _candidate[first].Text == "return" || _candidate[first].Text == "new") return -1;
                 var paren = 0;
                 var bracket = 0;
                 for (var i = first; i < _candidate.Count; i++)
@@ -584,12 +605,13 @@ namespace Pomp.Tools
                                 }
                             }
 
-                            if (Contains("operator")) return true;
+                            var op = _candidate.FindIndex(t => t.Text == "operator");
+                            if (op >= 0) return op;
                             if (name >= first && IsIdentifier(_candidate[name].Text) && !IsControlWord(_candidate[name].Text))
                             {
                                 // Root C# top-level invocations are not declarations. TS/JS named functions and C++
                                 // prototypes require a return type / function keyword; class constructors need neither.
-                                if (InsideType || name > first || _candidate[first].Text == "function") return true;
+                                if (InsideType || name > first || _candidate[first].Text == "function") return name;
                             }
                         }
                         paren++;
@@ -597,7 +619,7 @@ namespace Pomp.Tools
                     else if (text == ")") paren--;
                 }
 
-                return false;
+                return -1;
             }
 
             private bool IsProperty(int first)

@@ -51,6 +51,9 @@ namespace Pomp.Tools
     {
         public static string Header(string displayPath, string tag) => "[" + displayPath + "#" + tag + "]";
 
+        internal static int PrefixLength(string line, int limit) =>
+            line.Length > limit && limit > 0 && char.IsSurrogatePair(line, limit - 1) ? limit - 1 : Math.Min(line.Length, limit);
+
         /// <summary>
         /// Appends a <c>\nN:TEXT</c> row for each line in [startLine, endLine] (1-based, inclusive), stopping before the
         /// row that would push the output over <paramref name="maxCharacters"/> (the first row is always written;
@@ -72,8 +75,9 @@ namespace Pomp.Tools
                 builder.Append('\n').Append(number).Append(':');
                 if (number == startLine && text.Length > maxCharacters)
                 {
-                    builder.Append(text, 0, maxCharacters)
-                        .Append(TextUtil.Ellipsis).Append("[line cut: ").Append(text.Length - maxCharacters).Append(" more characters; not eligible for line-anchored editing]");
+                    var shown = PrefixLength(text, maxCharacters);
+                    builder.Append(text, 0, shown)
+                        .Append(TextUtil.Ellipsis).Append("[line cut: ").Append(text.Length - shown).Append(" more characters; not eligible for line-anchored editing]");
                     break;
                 }
                 else

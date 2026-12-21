@@ -271,8 +271,15 @@ namespace Pomp.Hosting
 
         private ChatSendPayload? ReadChatInput(UiMessage message)
         {
-            try { return message.PayloadAs<ChatSendPayload>(); }
-            catch (Newtonsoft.Json.JsonException)
+            try
+            {
+                PromptDisplay.CheckRequestShape(message.Payload?["requestFiles"]);
+                var send = message.PayloadAs<ChatSendPayload>();
+                if (send?.Attachments?.Any(a => a == null || a.Kind != null || a.ProjectPath != null || a.Range != null) == true)
+                    throw new InvalidOperationException();
+                return send;
+            }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidOperationException)
             {
                 _ui.Post(UiMessageTypes.Error, new UiErrorInfo
                 {
@@ -286,6 +293,8 @@ namespace Pomp.Hosting
         /// <summary><paramref name="relay"/>: the message came from another conversation (<see cref="AcceptRelay"/>); its admission is reported to it.</summary>
         private void QueueChatInput(ChatSendPayload send, bool steer, InboundRelay? relay = null, string? selectedSession = null)
         {
+            // Start capture on receipt, before other commands or a busy turn can change the active document.
+            var capture = CaptureSendContextAsync(send, _disposeCts.Token);
             lock (_stateLock)
             {
                 var session = selectedSession ?? _info.SessionId;
@@ -298,6 +307,12 @@ namespace Pomp.Hosting
                 {
                     try
                     {
+                        try { await capture.ConfigureAwait(false); }
+                        catch (Exception ex)
+                        {
+                            RejectChatInput(send.ClientMessageId, ex.Message, relay);
+                            return;
+                        }
                         bool changed;
                         lock (_stateLock)
                             changed = session != _info.SessionId || !ReferenceEquals(connection, _epochConnection)
@@ -316,11 +331,15 @@ namespace Pomp.Hosting
             }
         }
 
-        private void RejectChangedConversation(string? clientMessageId, InboundRelay? relay = null)
+        private void RejectChangedConversation(string? clientMessageId, InboundRelay? relay, string? queuedItemId = null) =>
+            RejectChatInput(clientMessageId, PompLanguage.Pick("대화 또는 연결이 바뀌어 메시지를 보내지 않았어요.", "The conversation or connection changed; the message was not sent."), relay, queuedItemId);
+
+        // Before admission exactly one place owns the input: the existing queue, the sending tab or this page.
+        private void RejectChatInput(string? clientMessageId, string message, InboundRelay? relay, string? queuedItemId = null)
         {
-            var message = PompLanguage.Pick("대화 또는 연결이 바뀌어 메시지를 보내지 않았어요.", "The conversation or connection changed; the message was not sent.");
-            if (relay != null) relay.Refusal = message;
-            _ui.Post(UiMessageTypes.Error, new UiErrorInfo { Code = "queue_rejected", ClientMessageId = clientMessageId, Message = message, Retryable = false }, UiDelivery.State);
+            if (queuedItemId != null) PauseChatQueue(message);
+            else if (relay != null) relay.Refusal = message;
+            else _ui.Post(UiMessageTypes.Error, new UiErrorInfo { Code = "queue_rejected", ClientMessageId = clientMessageId, Message = message, Retryable = false }, UiDelivery.State);
         }
 
         /// <summary>workspace/findFiles → workspace/files (the @-mention list).</summary>
@@ -332,22 +351,37 @@ namespace Pomp.Hosting
             WorkspaceFilesPayload answer;
             try
             {
-                var root = await TryGetWorkspaceRootAsync().ConfigureAwait(false);
                 var query = (request.Query ?? string.Empty).Trim();
-                if (query.StartsWith("#", StringComparison.Ordinal))
+                var symbolQuery = query.StartsWith("#", StringComparison.Ordinal);
+                string? owner = null;
+                if (symbolQuery) lock (_stateLock) owner = _info.SessionId;
+                var root = await TryGetWorkspaceRootAsync().ConfigureAwait(false);
+                if (symbolQuery)
                 {
+                    var limit = Math.Max(1, Math.Min(20, request.Limit ?? 20));
                     if (query.Length < 2) answer = new WorkspaceFilesPayload { Error = PompLanguage.Pick("검색어가 비어 있어요.", "The query is empty.") };
-                    else if (!_registry.TryGet("search_codebase", out var codeSearch)) answer = new WorkspaceFilesPayload { Error = PompLanguage.Pick("실시간 코드 검색을 사용할 수 없어요.", "Live code search is unavailable.") };
                     else
                     {
-                        var limit = Math.Max(1, Math.Min(20, request.Limit ?? 20));
-                        var result = await codeSearch.ExecuteAsync(new Pomp.Tools.HostToolInvocation("mention-" + request.RequestId, "mention", "search_codebase", new JObject { ["query"] = query.Substring(1), ["limit"] = limit }), search.Token).ConfigureAwait(false);
-                        if (result.IsError) answer = new WorkspaceFilesPayload { Error = string.Join(" ", result.Content.Select(c => c.Text)) };
-                        else
+                        search.Token.ThrowIfCancellationRequested();
+                        lock (_stateLock) if (_sessionSwitchUncertain || owner != _info.SessionId) return;
+                        if (string.IsNullOrWhiteSpace(root)) throw new InvalidOperationException(StaleRange);
+                        var term = query.Substring(1);
+                        RequireSymbolSearch(root!, term, limit);
+                        Task<Pomp.Tools.HostToolResult> SearchCode()
                         {
-                            var hits = result.Details?["hits"] as JArray ?? new JArray();
-                            answer = new WorkspaceFilesPayload { Error = (string?)result.Details?["embeddingQueryNotice"], Files = hits.OfType<JObject>().Select(hit => new WorkspaceFileEntry { FullPath = (string?)hit["path"] ?? "", Path = root == null ? (string?)hit["path"] ?? "" : WorkspaceFileSearch.Relative(root, (string?)hit["path"] ?? ""), Kind = string.IsNullOrWhiteSpace((string?)hit["symbol"]) ? "code" : "symbol", Symbol = (string?)hit["symbol"], Line = (int?)hit["startLine"] }).ToList(), Truncated = hits.Count >= limit || (bool?)result.Details?["outputLimited"] == true };
+                            search.Token.ThrowIfCancellationRequested();
+                            lock (_stateLock) if (_sessionSwitchUncertain || owner != _info.SessionId) throw new OperationCanceledException();
+                            if (WorkspaceSwitchBlock() != null || !WorkPathComparer.Equals(root, ConversationRoot))
+                                throw new InvalidOperationException(StaleRange);
+                            if (!_registry.TryGet("search_codebase", out var codeSearch))
+                                return Task.FromResult(Pomp.Tools.HostToolResult.Error(PompLanguage.Pick("실시간 코드 검색을 사용할 수 없어요.", "Live code search is unavailable.")));
+                            var args = new JObject { ["query"] = term, ["limit"] = limit };
+                            return codeSearch.ExecuteAsync(new Pomp.Tools.HostToolInvocation("mention-" + request.RequestId, "mention", "search_codebase", args), search.Token);
                         }
+                        answer = await WorkspaceSymbolSearch.FindAsync(term.Length <= 2000 ? _adapters as IWorkspaceSymbolSearch : null,
+                            root!, term, limit, SearchCode, search.Token).ConfigureAwait(false);
+                        lock (_stateLock) if (_sessionSwitchUncertain || owner != _info.SessionId) return;
+                        if (WorkspaceSwitchBlock() != null) throw new OperationCanceledException();
                     }
                 }
                 else if (query.StartsWith("folder:", StringComparison.OrdinalIgnoreCase)) answer = await WorkspaceReferenceSearch.FindAsync(root, query.Substring(7), "folder", request.Limit ?? WorkspaceFileSearch.DefaultLimit, search.Token).ConfigureAwait(false);
@@ -355,6 +389,8 @@ namespace Pomp.Hosting
                 else answer = await WorkspaceFileSearch.FindAsync(_adapters, root, query, request.Limit ?? WorkspaceFileSearch.DefaultLimit, _logger, search.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (search.IsCancellationRequested) { return; }
+            catch (OperationCanceledException) { answer = new WorkspaceFilesPayload { Error = StaleRange }; }
+            catch (TimeoutException ex) { answer = new WorkspaceFilesPayload { Error = ex.Message }; }
             catch (Exception ex)
             {
                 _logger.Warn("The workspace search failed: " + ex.Message);
@@ -432,21 +468,25 @@ namespace Pomp.Hosting
         /// is not this conversation's: it goes to that partner's tab (<see cref="RelayOut"/>) before any queue or turn of this one.
         /// <paramref name="relay"/>: the message came from another conversation and its queue item and turn carry that.
         /// </summary>
-        private async Task<bool> HandleChatSendAsync(ChatSendPayload send, long generation, CancellationToken requestToken = default, string? expectedSession = null, bool bypassQueue = false, ConversationPartnerPayload? capturedPartner = null, string? queuedItemId = null, bool forceQueue = false, string? engineText = null, bool queueFirstWhenBusy = false, InboundRelay? relay = null, StoredPrompt? replay = null)
+        private async Task<bool> HandleChatSendAsync(ChatSendPayload send, long generation, CancellationToken requestToken = default, string? expectedSession = null, bool bypassQueue = false, ConversationPartnerPayload? capturedPartner = null, string? queuedItemId = null, bool forceQueue = false, string? engineText = null, bool queueFirstWhenBusy = false, InboundRelay? relay = null, StoredPrompt? replay = null, bool acceptQueued = false)
         {
             if (requestToken.IsCancellationRequested) return false;
-            if (send.RequestFiles?.Count > 0)
+            if (HasWorkInput(send))
             {
                 try
                 {
-                    ValidateQueuedSend(send);
                     if (engineText != null) throw new InvalidOperationException("Scoped requests cannot override an internal command.");
+                    string? owner;
+                    lock (_stateLock) owner = _info.SessionId;
+                    if (expectedSession != null && expectedSession != owner) throw StaleBubble();
+                    await ValidateScopedSendAsync(send, requestToken, capture: replay == null && queuedItemId == null && relay == null).ConfigureAwait(false);
+                    if (replay != null) replay.Text = PromptDisplay.RefreshRequestFiles(replay.Text, send.RequestFiles);
+                    lock (_stateLock)
+                        if (owner != _info.SessionId || generation != _chatStopGeneration) throw StaleBubble();
                 }
                 catch (Exception ex)
                 {
-                    if (queuedItemId != null) PauseChatQueue(ex.Message);
-                    if (relay != null) relay.Refusal = ex.Message;
-                    _ui.Post(UiMessageTypes.Error, new UiErrorInfo { Code = "queue_rejected", ClientMessageId = send.ClientMessageId, Message = ex.Message, Retryable = false }, UiDelivery.State);
+                    RejectChatInput(send.ClientMessageId, ex.Message, relay, queuedItemId);
                     return false;
                 }
             }
@@ -468,11 +508,12 @@ namespace Pomp.Hosting
                 conversationChanged = expectedSession != _info.SessionId || _oneShotRestore != send.RestoreMode;
             }
             var restoreMode = send.RestoreMode;
-            if (conversationChanged) { RejectChangedConversation(send.ClientMessageId, relay); return false; }
+            if (conversationChanged) { RejectChangedConversation(send.ClientMessageId, relay, queuedItemId); return false; }
             send = CopySend(send);
             if (relay == null && RelayTarget(send) is ConversationPartnerPayload foreign) return RelayOut(send, foreign, queuedItemId);
             if (!string.IsNullOrWhiteSpace(send.AgentInstance))
             {
+                QueuedChat? direct = null;
                 if (queuedItemId != null)
                 {
                     lock (_stateLock)
@@ -480,11 +521,12 @@ namespace Pomp.Hosting
                         var item = _chatQueue.FirstOrDefault(q => q.Id == queuedItemId);
                         if (item == null || _queuePaused || generation != _chatStopGeneration || _queueSession != _info.SessionId
                             || ChatRunBusyLocked() || _bridge.State != BridgeState.Running || _sessionSwitchUncertain) return false;
+                        direct = item;
                         _chatQueue.Remove(item);
                     }
                     PublishChatQueue();
                 }
-                var delivered = await HandleDirectSubagentSendAsync(send, generation, requestToken, expectedSession).ConfigureAwait(false);
+                var delivered = await HandleDirectSubagentSendAsync(send, generation, requestToken, expectedSession, direct).ConfigureAwait(false);
                 if (queuedItemId != null) ScheduleQueueDispatch();
                 return delivered;
             }
@@ -497,12 +539,12 @@ namespace Pomp.Hosting
             }
             catch (Exception ex)
             {
-                if (relay != null) relay.Refusal = ex.Message;
-                _ui.Post(UiMessageTypes.Error, new UiErrorInfo { Code = "queue_rejected", ClientMessageId = send.ClientMessageId, Message = ex.Message, Retryable = false }, UiDelivery.State); return false;
+                RejectChatInput(send.ClientMessageId, ex.Message, relay, queuedItemId);
+                return false;
             }
             if (queued != null)
             {
-                PublishQueuedChat(send, queued); ScheduleQueueDispatch(); return false;
+                PublishQueuedChat(send, queued); ScheduleQueueDispatch(); return acceptQueued;
             }
             Exception? partnerError = null;
             try { ResolvePartnerTarget(send, partner); }
@@ -522,7 +564,7 @@ namespace Pomp.Hosting
             lock (_stateLock)
                 conversationChanged = expectedSession != _info.SessionId || !ReferenceEquals(connection, _epochConnection)
                     || ((IsAcp || connection != null) && epoch.IsCancellationRequested);
-            if (conversationChanged) { RejectChangedConversation(send.ClientMessageId, relay); return false; }
+            if (conversationChanged) { RejectChangedConversation(send.ClientMessageId, relay, queuedItemId); return false; }
             using var sending = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token, epoch, requestToken);
             bool stopped;
             bool busy;
@@ -531,7 +573,9 @@ namespace Pomp.Hosting
             var targetId = (send.Team ?? send.Agent ?? send.AgentInstance ?? "").Trim();
             var turn = new TurnState(promptId, send.ClientMessageId)
             {
-                Connection = connection,
+                Connection = connection, ReadOnly = send.ReadOnly,
+                RestoreDraft = relay == null && queuedItemId == null && replay == null && engineText == null,
+                Generation = generation,
                 FeedbackTarget = new AgentRunTargetPayload { Kind = targetKind, Id = targetId, Title = targetKind == "main" ? "POMP" : targetId.Substring(0, Math.Min(40, targetId.Length)) },
             };
             try
@@ -542,6 +586,7 @@ namespace Pomp.Hosting
                     {
                         var item = _chatQueue.FirstOrDefault(q => q.Id == queuedItemId);
                         if (item == null || _queuePaused || generation != _chatStopGeneration || _queueSession != _info.SessionId || ChatRunBusyLocked() || ChatBridgeState != BridgeState.Running || _sessionSwitchUncertain) return false;
+                        turn.Reserved = item;
                         _chatQueue.Remove(item);
                     }
                     stopped = generation != _chatStopGeneration;
@@ -568,13 +613,13 @@ namespace Pomp.Hosting
             }
             catch (Exception ex)
             {
-                if (relay != null) relay.Refusal = ex.Message;
-                _ui.Post(UiMessageTypes.Error, new UiErrorInfo { Code = "queue_rejected", ClientMessageId = send.ClientMessageId, Message = ex.Message, Retryable = false }, UiDelivery.State); return false;
+                RejectChatInput(send.ClientMessageId, ex.Message, relay, queuedItemId);
+                return false;
             }
             if (queuedItemId != null) PublishChatQueue();
             if (busy)
             {
-                PublishQueuedChat(send, queued!); ScheduleQueueDispatch(); return false;
+                PublishQueuedChat(send, queued!); ScheduleQueueDispatch(); return acceptQueued;
             }
 
             if (stopped)
@@ -584,8 +629,8 @@ namespace Pomp.Hosting
 
             // Gather once, after admission and before announcing the turn, so the bubble names the exact editor snapshot sent.
             // This courtesy must not bypass the ordinary cancellation/epoch handling below or its start-before-end guarantee.
-            EditorContextResult? editorContext = null;
-            if (!stopped && !sending.IsCancellationRequested && send.IncludeEditorContext && !text.TrimStart().StartsWith("/", StringComparison.Ordinal))
+            var editorContext = send.CapturedEditorContext;
+            if (editorContext == null && !stopped && !sending.IsCancellationRequested && send.IncludeEditorContext && !text.TrimStart().StartsWith("/", StringComparison.Ordinal))
             {
                 try
                 {
@@ -608,6 +653,8 @@ namespace Pomp.Hosting
                 Attachments = attachments.Count == 0 ? null : attachments.Select(path => new ChatAttachment { Path = path }).ToList(),
                 RequestFiles = PromptDisplay.CopyRequestFiles(send.RequestFiles),
                 EditorContext = replay?.EditorContext ?? editorContext?.EditorContext,
+                HasEditorContext = editorContext != null || PromptDisplay.HasEditorContext(replay?.Text),
+                ReadOnly = send.ReadOnly,
                 Team = string.IsNullOrWhiteSpace(send.Team) ? null : send.Team!.Trim(),
                 Agent = string.IsNullOrWhiteSpace(send.Agent) ? null : send.Agent!.Trim(),
                 AgentInstance = string.IsNullOrWhiteSpace(send.AgentInstance) ? null : send.AgentInstance!.Trim(),
@@ -627,6 +674,7 @@ namespace Pomp.Hosting
             {
                 // The turn already ended (omp exited) between its registration and its announcement: report that, send nothing.
                 _ui.Post(UiMessageTypes.ChatTurnEnd, endedEarly);
+                if (endedEarly.Error?.Code == "queue_rejected") PublishChatQueue();
                 lock (_stateLock)
                 {
                     _sendingPrompt = null;
@@ -654,6 +702,7 @@ namespace Pomp.Hosting
                 // engineText: the host's own commands (a goal run) say exactly what the engine gets; the bubble keeps what the user typed.
                 if (send.Team != null && engineText == null && replay == null) send.ExpectedCommand ??= CurrentSlashAction(text);
                 var body = replay?.Text ?? engineText ?? await ComposeMessageAsync(editorContext?.Text, text, attachments, sending.Token, send.RequestFiles, expectedCommand: send.ExpectedCommand).ConfigureAwait(false);
+                if (send.ReadOnly && replay == null) body = PromptDisplay.ReadOnlyRequest(body);
                 sending.Token.ThrowIfCancellationRequested();
                 ValidateChatTarget(send);
                 // A queued turn may beat the idle notification that retries a deferred server edit.
@@ -678,6 +727,7 @@ namespace Pomp.Hosting
                     turn.SubmittedText = body;
                     BeginAcpExchange(turn, body, started.Timestamp);
                     await StartAcpPromptAsync(turn, body, epoch, sending.Token).ConfigureAwait(false);
+                    turn.Reserved = null;
                     lock (_stateLock) if (!epoch.IsCancellationRequested) _acpContext.Text = null;
                     return true;
                 }
@@ -698,16 +748,7 @@ namespace Pomp.Hosting
                 var size = Pomp.Transport.NdjsonWriter.Encode(probe).Length;
                 if (size > MaxPromptFrameBytes)
                 {
-                    EndTurn(
-                        promptId,
-                        "error",
-                        new UiErrorInfo
-                        {
-                            Code = "message_too_large",
-                            Message = PompLanguage.Pick("메시지가 너무 커요.", "The message is too large."),
-                            Retryable = false,
-                        });
-                    return false;
+                    throw new InvalidOperationException(PompLanguage.Pick("메시지가 너무 커요.", "The message is too large."));
                 }
 
                 lock (_stateLock)
@@ -717,20 +758,37 @@ namespace Pomp.Hosting
                 }
                 // What this conversation sent to other tabs meanwhile is kept in the engine's conversation before the next message.
                 if (connection != null) await FlushRelayRecordsAsync(connection, sending.Token).ConfigureAwait(false);
-                sending.Token.ThrowIfCancellationRequested();
+                await RequireEngineCommandsAsync(connection, sending.Token, "pomp-permissions").ConfigureAwait(false);
+                if (WorkspaceSwitchBlock() is string block) throw new InvalidOperationException(block);
+                lock (_stateLock)
+                    if (LocalServersSyncPending && _info.Model?.Provider?.StartsWith("local-", StringComparison.Ordinal) == true)
+                        throw new InvalidOperationException(PompLanguage.Pick("로컬 서버 변경 사항이 적용되지 않았어요. 계정에서 새로고침해 주세요.",
+                            "Local server changes have not been applied. Refresh in Accounts."));
                 BeginRun(turn, send, relay);
-                lock (_stateLock) turn.SubmittedText = body;
-                var response = await SendPromptCommandAsync(connection, probe, sending.Token).ConfigureAwait(false);
-                sending.Token.ThrowIfCancellationRequested();
+                var nativeMcp = TrackMcpCommand(message);
+                ResponseFrame response;
+                try
+                {
+                    // Only the prompt itself can run the user's request. Preflight RPCs cannot.
+                    lock (_stateLock)
+                    {
+                        sending.Token.ThrowIfCancellationRequested();
+                        if (!_turns.ContainsKey(promptId)) return false;
+                        turn.SubmittedText = body;
+                        turn.Submitted = true;
+                    }
+                    response = await connection!.SendCommandAsync(probe, _options.PromptTimeout, sending.Token).ConfigureAwait(false);
+                }
+                finally { FinishMcpCommand(nativeMcp); }
                 if (!response.Success)
                 {
-                    EndTurn(
-                        promptId,
-                        "error",
-                        new UiErrorInfo { Code = response.Code ?? "prompt_rejected", Message = response.Error ?? PompLanguage.Pick("메시지를 거부했어요.", "The message was rejected."), Retryable = false });
+                    EndTurn(promptId, "error", new UiErrorInfo { Code = response.Code ?? "prompt_rejected",
+                        Message = response.Error ?? PompLanguage.Pick("메시지를 거부했어요.", "The message was rejected."), Retryable = false }, rejected: true);
                     return false;
                 }
 
+                turn.Reserved = null;
+                sending.Token.ThrowIfCancellationRequested();
                 accepted = true;
                 // A prompt that finished locally (a slash command) never gets a prompt_result: the response is its completion.
                 if (response.Data.GetBool("agentInvoked") == false)
@@ -750,6 +808,11 @@ namespace Pomp.Hosting
                     "error",
                     new UiErrorInfo { Code = "connection_lost", Message = PompLanguage.Pick("메시지를 보내기 전에 연결이 끊겼어요.", "The connection was lost before the message was sent."), Retryable = true });
             }
+            catch (OperationCanceledException ex) when (!turn.Submitted && !sending.IsCancellationRequested)
+            {
+                // A preflight dependency cancelled its own work; the user did not stop the send.
+                EndTurn(promptId, "error", new UiErrorInfo { Code = "send_failed", Message = ex.Message });
+            }
             catch (OperationCanceledException)
             {
                 bool scopedAbort; lock (_stateLock) scopedAbort = turn.ScopedAbort;
@@ -757,9 +820,9 @@ namespace Pomp.Hosting
                 // so that it can stop this process without ever substituting the next active turn.
                 if (!scopedAbort) EndTurn(promptId, "aborted", null);
             }
-            catch (TimeoutException ex)
+            catch (TimeoutException ex) when (turn.Submitted)
             {
-                // The frame was written: omp may still accept it late, so a blind resend could run the message twice.
+                // The frame might have been written: a blind resend could run the message twice.
                 _logger.Warn("omp did not acknowledge the message: " + ex.Message);
                 EndTurn(
                     promptId,
@@ -784,27 +847,6 @@ namespace Pomp.Hosting
                 }
             }
             return accepted;
-        }
-
-        /// <summary>
-        /// Sends one prompt without a streaming behaviour: messages are never queued inside omp, because omp keeps queued
-        /// messages across <c>abort</c> (Stop would not remove them). If omp is unexpectedly busy it rejects the prompt, which ends
-        /// the turn with that error.
-        /// </summary>
-        private async Task<ResponseFrame> SendPromptCommandAsync(Pomp.Bridge.OmpConnection? connection, JObject command, CancellationToken cancellationToken)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            await RequireEngineCommandsAsync(connection, cancellationToken, "pomp-permissions").ConfigureAwait(false);
-            cancellationToken.ThrowIfCancellationRequested();
-            if (WorkspaceSwitchBlock() is string workspaceBlock) throw new InvalidOperationException(workspaceBlock);
-            lock (_stateLock)
-                if (LocalServersSyncPending && _info.Model?.Provider?.StartsWith("local-", StringComparison.Ordinal) == true)
-                    throw new InvalidOperationException(PompLanguage.Pick("로컬 서버 변경 사항이 적용되지 않았어요. 계정에서 새로고침해 주세요.",
-                        "Local server changes have not been applied. Refresh in Accounts."));
-            // Never look up the bridge's newest connection after composition; send only to this epoch's process.
-            var nativeMcp = TrackMcpCommand(command.GetString("message"));
-            try { return await connection!.SendCommandAsync(command, _options.PromptTimeout, cancellationToken).ConfigureAwait(false); }
-            finally { FinishMcpCommand(nativeMcp); }
         }
 
         internal static bool HasExtensionCommand(ResponseFrame response, string name)

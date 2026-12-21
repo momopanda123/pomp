@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
+using Pomp.AgentClients;
 using Pomp.Bridge;
 using Pomp.Diagnostics;
 using Pomp.Features;
@@ -18,17 +20,38 @@ namespace Pomp.Hosting
         private long _modeRevision;
         private bool _modeRequestPending;
         private int? _pendingDurationMinutes;
+        // omp echoes only the first worker. Keep the rest scoped to the active selection.
+        private List<UltraWorkerEntry>? _nativeUltraWorkers, _pendingUltraWorkers, _restoreUltraWorkers;
         private bool _offerPersistent;
         private string? _oneShotRestore;
         private (long Streaming, long Mode) SnapshotRevisionLocked => (_streamingRevision, _modeRevision);
         private PompModePolicy ModePolicy => (_settings as IPompModeSettings)?.ModePolicy ?? PompModePolicy.Default;
 
-        private PompModePayload? ReadModeLocked(JObject? data, int? durationMinutes)
+        private static List<UltraWorkerEntry> UltraWorkersOrDefault(List<UltraWorkerEntry>? workers, string? worker, string? thinking, int maxCount = PompModePolicy.MaxUltraWorkersLimit)
+        {
+            if (workers is not { Count: > 0 })
+                return new List<UltraWorkerEntry>(1) { new UltraWorkerEntry { Worker = worker, Thinking = thinking } };
+            var limit = Math.Max(PompModePolicy.MinMaxUltraWorkers, maxCount);
+            return workers.Count <= limit ? workers : workers.GetRange(0, limit);
+        }
+
+        private void TrackNativeModeLocked(PompModePayload? mode)
+        {
+            _nativeUltraWorkers = mode?.UltraWorkers;
+            if (mode?.Mode != "persistent") _restoreUltraWorkers = null;
+            if (mode == null) _pendingUltraWorkers = null;
+        }
+
+        private PompModePayload? ReadModeLocked(JObject? data, int? durationMinutes, List<UltraWorkerEntry>? requested = null)
         {
             if (data == null || data.GetString("mode") is not string mode || mode is not ("normal" or "persistent" or "ultra") ||
                 data.GetBool("persistentAvailable") is not bool persistent || data.GetBool("ultraAvailable") is not bool ultra) return null;
             var policy = ModePolicy;
             var phase = data.GetString("phase");
+            var worker = data.GetString("ultraWorker");
+            var thinking = data.GetString("ultraThinking");
+            bool Matches(List<UltraWorkerEntry>? entries) => entries != null && entries[0].Worker == worker && entries[0].Thinking == thinking;
+            var workers = Matches(requested) ? requested : _nativeUltraWorkers ?? _restoreUltraWorkers;
             if (mode != "normal" || phase is not (null or "ready")) _offerPersistent = false;
             return new PompModePayload
             {
@@ -36,8 +59,9 @@ namespace Pomp.Hosting
                 PersistentManaged = persistent && data.GetBool("persistentManaged") == true,
                 PersistentThinking = mode == "persistent" ? data.GetString("persistentThinking") : null,
                 UltraManaged = ultra && data.GetBool("ultraManaged") == true,
-                UltraWorker = data.GetString("ultraWorker"),
-                UltraThinking = data.GetString("ultraThinking"),
+                UltraWorker = worker, UltraThinking = thinking,
+                UltraWorkers = mode == "ultra" ? UltraWorkersOrDefault(Matches(workers) ? workers : null, worker, thinking, policy.MaxUltraWorkers) : null,
+                MaxUltraWorkers = policy.MaxUltraWorkers,
                 Phase = phase is "ready" or "requesting" or "running" or "resting" or "completed" or "cancelled" or "expired" or "error" or "limited" ? phase : null,
                 StartedAt = data.GetLong("startedAt"), Deadline = data.GetLong("deadline"), Tokens = data.GetLong("tokens"),
                 SentMode = data.GetString("sentMode"), SentTier = data.GetString("sentTier"), ResponseTier = data.GetString("responseTier"),
@@ -62,6 +86,7 @@ namespace Pomp.Hosting
         private SessionInfoPayload SetModeLocked(PompModePayload? mode)
         {
             _modeRevision++;
+            TrackNativeModeLocked(mode);
             var updated = CloneInfo(_info);
             updated.Mode = mode;
             _info = updated;
@@ -96,7 +121,7 @@ namespace Pomp.Hosting
                 previous = _info.Mode;
                 // set_pomp_mode publishes the new selection before its reply. The engine echoes the
                 // live deadline, but not the selected budget, in mode events and get_state.
-                var mode = ReadModeLocked(frame.Json.GetObject("pompMode"), _pendingDurationMinutes ?? previous.DurationMinutes);
+                var mode = ReadModeLocked(frame.Json.GetObject("pompMode"), _pendingDurationMinutes ?? previous.DurationMinutes, _pendingUltraWorkers);
                 if (mode == null) return;
                 updated = SetModeLocked(mode);
             }
@@ -109,6 +134,25 @@ namespace Pomp.Hosting
         private static string ModeBusyMessage => PompLanguage.Pick("현재 대화의 작업이 끝난 뒤 다시 시도하세요.", "Wait until the current conversation is idle.");
         private static string ModeChangedMessage => PompLanguage.Pick("대화나 모델이 바뀌었어요. 다시 시도하세요.", "The conversation or model changed. Try again.");
 
+        private static bool NormalizeUltraWorkers(SessionModePayload request, bool acp, int maxUltraWorkers)
+        {
+            if (request.Mode != "ultra")
+                return request.UltraWorkers == null && request.UltraWorker == null && request.UltraThinking == null;
+            var workers = request.UltraWorkers;
+            if (workers != null && (workers.Count == 0 || workers.Count > maxUltraWorkers)) return false;
+            workers = UltraWorkersOrDefault(workers, request.UltraWorker, request.UltraThinking, maxUltraWorkers);
+            foreach (var entry in workers)
+                if (entry == null || entry.Worker?.Length is 0 or > 512 ||
+                    (entry.Thinking is string level && !ValidThinkingLevel(level, acp))) return false;
+            request.UltraWorkers = workers;
+            request.UltraWorker = workers[0].Worker;
+            request.UltraThinking = workers[0].Thinking;
+            return true;
+        }
+
+        private static bool ValidThinkingLevel(string value, bool acp) =>
+            ProviderSetup.IsExplicitThinkingLevel(value) || (acp && value is "none" or "extra");
+
         private void QueueModeChange(SessionModePayload request)
         {
             var result = new SessionModeResultPayload { RequestId = request.RequestId };
@@ -117,11 +161,9 @@ namespace Pomp.Hosting
                 var connection = _epochConnection;
                 var acp = IsAcp || AcpSelected;
                 var mode = acp ? _acpMode : _info.Mode;
-                bool ValidLevel(string value) => ProviderSetup.IsExplicitThinkingLevel(value) || (acp && value is "none" or "extra");
                 if (string.IsNullOrWhiteSpace(request.RequestId) || request.Mode is not ("normal" or "persistent" or "ultra") ||
-                    (request.PersistentThinking is string level && (request.Mode != "persistent" || (level != "auto" && !ValidLevel(level)))) ||
-                    (request.UltraWorker != null && (request.Mode != "ultra" || request.UltraWorker.Length is 0 or > 512)) ||
-                    (request.UltraThinking != null && (request.Mode != "ultra" || !ValidLevel(request.UltraThinking))))
+                    (request.PersistentThinking is string level && (request.Mode != "persistent" || (level != "auto" && !ValidThinkingLevel(level, acp)))) ||
+                    !NormalizeUltraWorkers(request, acp, ModePolicy.MaxUltraWorkers))
                     result.Error = PompLanguage.Pick("잘못된 추론 모드 요청이에요.", "Invalid reasoning mode request.");
                 else if (acp ? _acpClient == null : connection == null || connection.IsClosed || _bridge.State != BridgeState.Running)
                     result.Error = PompLanguage.Pick("POMP가 연결되지 않았어요.", "POMP is not connected.");
@@ -158,7 +200,9 @@ namespace Pomp.Hosting
         {
             // Read policy at dispatch, not when the user opened the editor or the command was queued.
             var mode = request.Mode;
-            if (request.UltraWorker != null) ValidateAcpWorkerSelection(request.UltraWorker);
+            if (request.UltraWorkers != null)
+                foreach (var entry in request.UltraWorkers)
+                    if (entry.Worker != null) ValidateAcpWorkerSelection(entry.Worker);
             var policy = ModePolicy;
             var minutes = policy.MaxMinutes;
             if (request.MaxMinutes is JToken maxMinutes)
@@ -175,6 +219,7 @@ namespace Pomp.Hosting
                 original = _info;
                 _offerPersistent = false;
                 if (mode == "persistent") _pendingDurationMinutes = minutes;
+                if (_modeRequestPending) _pendingUltraWorkers = request.UltraWorkers;
             }
             var command = new JObject
             {
@@ -195,7 +240,7 @@ namespace Pomp.Hosting
                 if (epoch.IsCancellationRequested || !ReferenceEquals(connection, _epochConnection) || _sessionSwitchUncertain ||
                     _info.SessionId != original.SessionId || _info.Model?.Provider != original.Model?.Provider || _info.Model?.Id != original.Model?.Id)
                     throw new InvalidOperationException(ModeChangedMessage);
-                var confirmed = ReadModeLocked(response.Data as JObject, minutes);
+                var confirmed = ReadModeLocked(response.Data as JObject, minutes, request.UltraWorkers);
                 if (confirmed?.Mode != mode || confirmed.PersistentThinking != request.PersistentThinking ||
                     (mode == "ultra" && (confirmed.UltraWorker != request.UltraWorker || confirmed.UltraThinking != request.UltraThinking)) ||
                     (revision != _modeRevision && (_info.Mode?.Mode != mode || _info.Mode.PersistentThinking != confirmed.PersistentThinking ||
@@ -203,6 +248,7 @@ namespace Pomp.Hosting
                     throw new InvalidOperationException(PompLanguage.Pick("요청한 모드를 확인하지 못했어요.", "The engine did not confirm the requested mode."));
                 updated = revision == _modeRevision ? SetModeLocked(confirmed) : _info;
                 _oneShotRestore = request.RestoreMode;
+                _restoreUltraWorkers = request.RestoreMode == "ultra" ? original.Mode?.UltraWorkers : null;
             }
             PostSessionInfo(updated);
         }
@@ -224,6 +270,7 @@ namespace Pomp.Hosting
                 {
                     _modeRequestPending = false;
                     _pendingDurationMinutes = null;
+                    _pendingUltraWorkers = null;
                 }
             }
             if (_disposeCts.IsCancellationRequested) return;
@@ -270,9 +317,20 @@ namespace Pomp.Hosting
                 epoch = _epoch.Token;
                 revision = _modeRevision;
                 if (_oneShotRestore == null || connection == null || epoch.IsCancellationRequested || _info.Mode?.Mode != "persistent") return;
-                restore = new SessionModePayload { Mode = _oneShotRestore, UltraWorker = _info.Mode.UltraWorker, UltraThinking = _info.Mode.UltraThinking };
+                var maxUltraWorkers = ModePolicy.MaxUltraWorkers;
+                restore = new SessionModePayload
+                {
+                    Mode = _oneShotRestore, UltraWorker = _info.Mode.UltraWorker, UltraThinking = _info.Mode.UltraThinking,
+                    UltraWorkers = _oneShotRestore == "ultra"
+                        ? UltraWorkersOrDefault(_restoreUltraWorkers, _info.Mode.UltraWorker, _info.Mode.UltraThinking, maxUltraWorkers)
+                        : null,
+                };
             }
-            try { await SetModeAsync(restore, connection, revision, epoch).ConfigureAwait(false); }
+            try
+            {
+                if (!NormalizeUltraWorkers(restore, acp: false, ModePolicy.MaxUltraWorkers)) throw new InvalidOperationException(ModeChangedMessage);
+                await SetModeAsync(restore, connection, revision, epoch).ConfigureAwait(false);
+            }
             catch (OperationCanceledException) when (epoch.IsCancellationRequested) { }
             catch (Exception ex) { PostNotice("error", PompLanguage.Pick("이전 모드를 복원하지 못했어요: ", "Could not restore the previous mode: ") + ex.Message); }
             RequestInfoRefresh();

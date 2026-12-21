@@ -169,12 +169,13 @@ namespace Pomp.Hosting
             }
             catch (OperationCanceledException)
             {
-                ForwardRelay(delivery, new RelayUpdate { RelayId = relay.Id, Status = "failed", Error = PompLanguage.Pick("작업 영역이 바뀌었어요.", "The workspace changed.") });
+                ForwardRelay(delivery, new RelayUpdate { RelayId = relay.Id, Status = "failed", RejectedClientMessageId = relay.SourceClientMessageId,
+                    Error = PompLanguage.Pick("작업 영역이 바뀌었어요.", "The workspace changed.") });
             }
             catch (Exception ex)
             {
                 _logger.Warn("A message could not be delivered to another conversation tab: " + ex.Message);
-                ForwardRelay(delivery, new RelayUpdate { RelayId = relay.Id, Status = "failed", Error = ex.Message });
+                ForwardRelay(delivery, new RelayUpdate { RelayId = relay.Id, Status = "failed", RejectedClientMessageId = relay.SourceClientMessageId, Error = ex.Message });
             }
         }
 

@@ -320,6 +320,12 @@ namespace Pomp.Ui
 
         public bool IncludeEditorContextByDefault { get; set; } = true;
 
+        /// <summary>Understands ordered, project-qualified and exact-range request targets.</summary>
+        public bool WorkTargets => true;
+
+        /// <summary>Initial strict mode for newly added request-scope targets from POMP options (default false).</summary>
+        public bool DefaultStrictWorkScope { get; set; }
+
         public bool ComposerPredictions { get; set; }
 
         /// <summary>Word completion in the chat input (Tools > Options > Pomp > Chat); absent from an older host = on.</summary>
@@ -653,6 +659,12 @@ namespace Pomp.Ui
         public PompModePayload? Mode { get; set; }
     }
 
+    public sealed class UltraWorkerEntry
+    {
+        public string? Worker { get; set; }
+        public string? Thinking { get; set; }
+    }
+
     public sealed class PompModePayload
     {
         public string Mode { get; set; } = "normal";
@@ -664,6 +676,8 @@ namespace Pomp.Ui
         public bool UltraManaged { get; set; }
         public string? UltraWorker { get; set; }
         public string? UltraThinking { get; set; }
+        public List<UltraWorkerEntry>? UltraWorkers { get; set; }
+        public int MaxUltraWorkers { get; set; } = Pomp.Hosting.PompModePolicy.DefaultMaxUltraWorkers;
         public string? Phase { get; set; }
         public long? StartedAt { get; set; }
         public long? Deadline { get; set; }
@@ -728,6 +742,13 @@ namespace Pomp.Ui
 
         public List<ChatAttachment>? Attachments { get; set; }
         public List<ChatAttachment>? RequestFiles { get; set; }
+
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public bool ReadOnly { get; set; }
+
+        /// <summary>Also true for a context with no file reference (solution and diagnostics only).</summary>
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public bool HasEditorContext { get; set; }
 
         /// <summary>The editor reference actually composed for this turn; omitted when no active file context was included.</summary>
         public ChatEditorContext? EditorContext { get; set; }
@@ -794,6 +815,8 @@ namespace Pomp.Ui
     /// </summary>
     public sealed class ChatRelaySentPayload
     {
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public bool HasEditorContext { get; set; }
         /// <summary>Unique id of this delivery (never a turn's prompt id); the status and the result name it.</summary>
         public string RelayId { get; set; } = string.Empty;
         public long? Timestamp { get; set; }
@@ -802,6 +825,8 @@ namespace Pomp.Ui
         public string Text { get; set; } = string.Empty;
         public List<ChatAttachment>? Attachments { get; set; }
         public List<ChatAttachment>? RequestFiles { get; set; }
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public bool ReadOnly { get; set; }
         /// <summary>The recipient: an agent (role name) or a team (id).</summary>
         public ConversationPartnerPayload Target { get; set; } = new ConversationPartnerPayload();
         /// <summary>"sending", "delivered", "working", "waiting", "approval", "done", "failed", "stopped", or "unknown" (a restored one whose outcome was never recorded).</summary>
@@ -827,6 +852,8 @@ namespace Pomp.Ui
     /// <summary>How a relayed message ended in the recipient's tab; <see cref="Text"/> is that turn's final answer only (bounded).</summary>
     public sealed class ChatRelayResultPayload
     {
+        /// <summary>Only a definite admission refusal may restore the sender's original draft.</summary>
+        public string? RejectedClientMessageId { get; set; }
         public string RelayId { get; set; } = string.Empty;
         public ConversationPartnerPayload Target { get; set; } = new ConversationPartnerPayload();
         /// <summary>"done", "failed" or "stopped".</summary>
@@ -1086,9 +1113,35 @@ namespace Pomp.Ui
     {
         public string Path { get; set; } = string.Empty;
 
-        /// <summary>In requestFiles only: solution, project or folder. Omitted for a literal whole file, even a descriptor.</summary>
+        /// <summary>In requestFiles only: solution, project, folder, symbol or range. Omitted for a literal whole file.</summary>
         [JsonProperty(NullValueHandling = NullValueHandling.Ignore, Required = Required.DisallowNull)]
         public string? Kind { get; set; }
+
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore, Required = Required.DisallowNull)]
+        public string? ProjectPath { get; set; }
+
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore, Required = Required.DisallowNull)]
+        public WorkRange? Range { get; set; }
+
+        /// <summary>When true, restricts reading, searching and modifications strictly to this target; omitted/false allows reading related files.</summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public bool? Strict { get; set; }
+
+        // Json.NET: once the prefill default has been resolved, false and omitted are equivalent.
+        public bool ShouldSerializeStrict() => Strict == true;
+    }
+
+    /// <summary>Immutable editor text and its display reference, captured together before queueing.</summary>
+    public sealed class EditorContextResult
+    {
+        public EditorContextResult(string text, ChatEditorContext? editorContext)
+        {
+            Text = text;
+            EditorContext = editorContext;
+        }
+
+        public string Text { get; }
+        public ChatEditorContext? EditorContext { get; }
     }
 
     public sealed class ChatSendPayload
@@ -1097,6 +1150,10 @@ namespace Pomp.Ui
         public string ClientMessageId { get; set; } = string.Empty;
 
         public string Text { get; set; } = string.Empty;
+
+        /// <summary>Explain and review run under a per-request read-only policy, also on retry.</summary>
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public bool ReadOnly { get; set; }
 
         /// <summary>The registered command this submission selected. Refuse if it changes or disappears before dispatch.</summary>
         public string? ExpectedCommand { get; set; }
@@ -1107,8 +1164,14 @@ namespace Pomp.Ui
         /// <summary>Prepend the active editor/solution/error-list summary (design: addAdditionalContext).</summary>
         public bool IncludeEditorContext { get; set; } = true;
 
+        /// <summary>Editor command's frozen context, validated and consumed at host admission.</summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public string? EditorSnapshot { get; set; }
+
+        [JsonIgnore] public EditorContextResult? CapturedEditorContext { get; set; }
+
         public List<ChatAttachment>? Attachments { get; set; }
-        /// <summary>Explicit request targets, distinct from reference attachments. Native OMP only.</summary>
+        /// <summary>Explicit request targets, distinct from reference attachments.</summary>
         public List<ChatAttachment>? RequestFiles { get; set; }
 
         /// <summary>
@@ -1155,7 +1218,11 @@ namespace Pomp.Ui
     {
         public string? Kind { get; set; }
         public string? Symbol { get; set; }
+        /// <summary>One-based declaration location; the optional UTF-16 column distinguishes names on the same line.</summary>
         public int? Line { get; set; }
+        public int? Column { get; set; }
+        /// <summary>Owning project of the matched declaration. Not an attachment or a work target.</summary>
+        public string? ProjectPath { get; set; }
         /// <summary>Workspace-relative with forward slashes when inside the workspace, otherwise the full path.</summary>
         public string Path { get; set; } = string.Empty;
 
@@ -1396,8 +1463,20 @@ namespace Pomp.Ui
         /// <summary>Text to send independently or append to the draft. Never sends the user's existing draft text.</summary>
         public string? Text { get; set; }
 
+        /// <summary>True for a review, false for an explicit edit request, absent for an ordinary draft addition.</summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public bool? ReadOnly { get; set; }
+
         /// <summary>Insert this editor snapshot at the active draft selection without sending or changing conversations.</summary>
         public CodeReference? CodeReference { get; set; }
+
+        /// <summary>Insert all selected snapshots at the draft caret as separate references, in order.</summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public List<CodeReference>? CodeReferences { get; set; }
+
+        /// <summary>Interleaved selection only: each 'f' consumes the next file, each 'c' the next snapshot.</summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public string? ReferenceOrder { get; set; }
 
         /// <summary>Solution Explorer paths to insert at the draft caret as references, not task targets.</summary>
         public string[]? InlinePaths { get; set; }
@@ -1408,8 +1487,15 @@ namespace Pomp.Ui
         /// <summary>Task targets for an explicit question, or the draft's new scope. These are not reference attachments.</summary>
         public System.Collections.Generic.List<ComposerPrefillFile>? RequestFiles { get; set; }
 
+        /// <summary>When true, appends <see cref="RequestFiles"/> to the draft's current work targets instead of replacing them.</summary>
+        public bool AppendRequestFiles { get; set; }
+
         /// <summary>Turns "include editor context" on (the selection or the code around the caret goes with the message).</summary>
         public bool IncludeEditorContext { get; set; }
+
+        /// <summary>Bounded context for a pathless selection or a cursor outside a member.</summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public string? EditorSnapshot { get; set; }
 
         /// <summary>Send at once when the chat can take a message; otherwise the text stays in the input.</summary>
         public bool Send { get; set; }
@@ -1428,6 +1514,9 @@ namespace Pomp.Ui
         public const int MaxTextLength = 100000;
 
         public string Path { get; set; } = string.Empty;
+
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public string? ProjectPath { get; set; }
         public int StartLine { get; set; }
         public int EndLine { get; set; }
         public string Text { get; set; } = string.Empty;
@@ -1437,6 +1526,11 @@ namespace Pomp.Ui
             if (string.IsNullOrWhiteSpace(Path) || Path.Length > MaxPathLength || StartLine < 1 || EndLine < StartLine
                 || string.IsNullOrEmpty(Text) || Text.Length > MaxTextLength) return false;
             foreach (var ch in Path) if (char.IsControl(ch)) return false;
+            if (ProjectPath != null)
+            {
+                if (string.IsNullOrWhiteSpace(ProjectPath) || ProjectPath.Length > MaxPathLength) return false;
+                foreach (var ch in ProjectPath) if (char.IsControl(ch)) return false;
+            }
             return true;
         }
     }
@@ -1447,9 +1541,19 @@ namespace Pomp.Ui
 
         public string FullPath { get; set; } = string.Empty;
 
-        /// <summary>In requestFiles only: solution, project or folder. Omitted for a literal whole file.</summary>
+        /// <summary>In requestFiles only: solution, project, folder, symbol or range. Omitted for a literal whole file.</summary>
         [JsonProperty(NullValueHandling = NullValueHandling.Ignore, Required = Required.DisallowNull)]
         public string? Kind { get; set; }
+
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore, Required = Required.DisallowNull)]
+        public string? ProjectPath { get; set; }
+
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore, Required = Required.DisallowNull)]
+        public WorkRange? Range { get; set; }
+
+        /// <summary>When true, restricts reading, searching and modifications strictly to this target; omitted/false allows reading related files.</summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public bool? Strict { get; set; }
     }
 
     /// <summary>A send target of <see cref="ComposerPrefillPayload"/>: an agent role name or a team id.</summary>
@@ -1532,6 +1636,7 @@ namespace Pomp.Ui
         public string? PersistentThinking { get; set; }
         public string? UltraWorker { get; set; }
         public string? UltraThinking { get; set; }
+        public List<UltraWorkerEntry>? UltraWorkers { get; set; }
         public string? RestoreMode { get; set; }
         public string? SessionId { get; set; }
     }
@@ -2031,11 +2136,18 @@ namespace Pomp.Ui
 
     public sealed class AgentRunEntryPayload
     {
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public bool HasEditorContext { get; set; }
+        [JsonIgnore]
+        public EditorContextResult? CapturedEditorContext { get; set; }
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public bool ReadOnly { get; set; }
         public string Id { get; set; } = string.Empty;
         public string SessionId { get; set; } = string.Empty;
         public string? PromptId { get; set; }
         public AgentRunTargetPayload Target { get; set; } = new AgentRunTargetPayload();
         public string Text { get; set; } = string.Empty;
+        public List<ChatAttachment>? Attachments { get; set; }
         public List<ChatAttachment>? RequestFiles { get; set; }
         public string StartedAt { get; set; } = string.Empty;
         public string? EndedAt { get; set; }

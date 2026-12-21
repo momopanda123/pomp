@@ -290,31 +290,63 @@ namespace Pomp.VisualStudio.Adapters
             var caret = ToDocumentPoint(view, documentBuffer, view.Caret.Position.BufferPosition);
             info.Caret = ToPosition(caret ?? new SnapshotPoint(snapshot, 0));
 
-            if (view.Selection.IsEmpty)
+            var broker = view.GetMultiSelectionBroker();
+            if (view.Selection.IsEmpty && !broker.HasMultipleSelections && !broker.IsBoxSelection) return;
+
+            var spans = new List<Span>();
+            if (broker.IsBoxSelection || view.Selection.Mode == TextSelectionMode.Box)
             {
-                return;
+                foreach (var row in view.Selection.SelectedSpans) Add(row);
             }
-
-            var selection = view.Selection.StreamSelectionSpan.SnapshotSpan;
-            var start = ToDocumentPoint(view, documentBuffer, selection.Start);
-            var end = ToDocumentPoint(view, documentBuffer, selection.End);
-            if (start == null || end == null)
+            else
             {
-                return;
+                foreach (var selection in broker.AllSelections) Add(selection.Extent.SnapshotSpan);
             }
+            if (spans.Count == 0) return;
 
-            info.SelectionStart = ToPosition(start.Value);
-            info.SelectionEnd = ToPosition(end.Value);
+            // Projections may repeat or reorder document spans. Only the coordinates describe
+            // the outer bounds; the text must never include a gap between selections.
+            var selected = new NormalizedSnapshotSpanCollection(snapshot, spans);
+            info.SelectionStart = ToPosition(selected[0].Start);
+            info.SelectionEnd = ToPosition(selected[selected.Count - 1].End);
+            info.SelectedText = SelectionText(selected);
 
-            if (start.Value.Snapshot == end.Value.Snapshot)
+            void Add(SnapshotSpan span)
             {
-                var from = Math.Min(start.Value.Position, end.Value.Position);
-                var length = Math.Abs(end.Value.Position - start.Value.Position);
-                var take = Math.Min(length, MaxSelectedTextChars);
-                var text = start.Value.Snapshot.GetText(from, take);
-                info.SelectedText = length > take ? text + "... [truncated " + (length - take) + " chars]" : text;
+                if (span.IsEmpty) return;
+                if (span.Snapshot == snapshot) spans.Add(span.Span);
+                else
+                    foreach (var mapped in view.BufferGraph.MapDownToSnapshot(span, SpanTrackingMode.EdgeExclusive, snapshot))
+                        if (!mapped.IsEmpty) spans.Add(mapped.Span);
             }
         }
+
+        private static string SelectionText(NormalizedSnapshotSpanCollection spans)
+        {
+            var first = spans[0];
+            if (spans.Count == 1 && first.Length <= MaxSelectedTextChars) return first.GetText();
+
+            // Read at most one extra code unit to check the cut, even for a very large selection.
+            var length = spans.Count - 1;
+            foreach (var span in spans) length += span.Length;
+            var text = new char[Math.Min(length, MaxSelectedTextChars + 1)];
+            var written = 0;
+            foreach (var span in spans)
+            {
+                if (written == text.Length) break;
+                if (written != 0) text[written++] = '\n';
+                var take = Math.Min(span.Length, text.Length - written);
+                span.Snapshot.CopyTo(span.Start.Position, text, written, take);
+                written += take;
+            }
+            if (length <= MaxSelectedTextChars) return new string(text);
+            var limit = SelectionLimit(text[MaxSelectedTextChars - 1], text[MaxSelectedTextChars]);
+            return new string(text, 0, limit) + "... [truncated " + (length - limit) + " chars]";
+        }
+
+        private static int SelectionLimit(char last, char next) =>
+            (char.IsHighSurrogate(last) && char.IsLowSurrogate(next)) || (last == '\r' && next == '\n')
+                ? MaxSelectedTextChars - 1 : MaxSelectedTextChars;
 
         private static SnapshotPoint? ToDocumentPoint(IWpfTextView view, ITextBuffer documentBuffer, SnapshotPoint viewPoint)
         {
@@ -401,7 +433,10 @@ namespace Pomp.VisualStudio.Adapters
                 {
                     info.SelectionStart = ToPosition(textDocument, selection.TopPoint);
                     info.SelectionEnd = ToPosition(textDocument, selection.BottomPoint);
-                    info.SelectedText = TextContent.Truncate(selection.Text, MaxSelectedTextChars);
+                    var text = selection.Text;
+                    info.SelectedText = text != null && text.Length > MaxSelectedTextChars
+                        ? TextContent.Truncate(text, SelectionLimit(text[MaxSelectedTextChars - 1], text[MaxSelectedTextChars]))
+                        : text;
                 }
             }
             catch (System.Runtime.InteropServices.COMException)

@@ -14,6 +14,7 @@ using Microsoft.VisualStudio.Threading;
 using Microsoft.VisualStudio.Shell.Interop;
 using Pomp.Diagnostics;
 using Pomp.Adapters;
+using Pomp.Tools;
 using Pomp.VisualStudio.Interop;
 using Task = System.Threading.Tasks.Task;
 
@@ -25,7 +26,11 @@ namespace Pomp.VisualStudio.Adapters
     /// </summary>
     internal sealed partial class SolutionAdapter : ISolutionAdapter, IProjectFilePreparationAdapter, IDisposable
     {
-        internal static readonly Guid SolutionFolderTypeGuid = new Guid("66A26720-8FB5-11D2-AA7E-00C04F688DDE");
+        private static readonly Guid SolutionFolderTypeGuid = new Guid("66A26720-8FB5-11D2-AA7E-00C04F688DDE");
+        private static readonly Guid SolutionFolderProjectGuid = new Guid("2150E333-8FDC-42A3-9474-1A3956D46DE8");
+
+        // Automation kind and solution project type identify the same logical container.
+        internal static bool IsSolutionFolderType(Guid? type) => type == SolutionFolderTypeGuid || type == SolutionFolderProjectGuid;
 
         private const int MaxVisitedNodes = 50000;
 
@@ -145,30 +150,32 @@ namespace Pomp.VisualStudio.Adapters
             var root = new SolutionNode
             {
                 Name = location.Name,
-                Kind = location.IsFolderWorkspace ? "folder" : "solution",
-                Path = location.SolutionFile ?? location.RootDirectory,
+                Kind = "solution",
+                Path = location.SolutionFile ?? WorkspaceMoniker(location.RootDirectory),
                 Children = new List<SolutionNode>(),
             };
 
-            var visited = 0;
+            var walk = new TreeWalk(root);
             if (location.IsFolderWorkspace)
             {
-                // "Open folder" workspaces have no project hierarchy; walk the directory instead.
+                // The root identifies the workspace, not a physical folder selection.
                 await TaskScheduler.Default;
-                AddDirectoryChildren(location.RootDirectory, root, depth, ref visited, cancellationToken);
+                AddDirectoryChildren(location.RootDirectory, root, depth, walk, cancellationToken);
             }
             else
             {
-                BuildSolutionTree(root, depth, ref visited, cancellationToken);
+                await BuildSolutionTreeAsync(walk, depth, query.ProjectPaths, cancellationToken);
+                await TaskScheduler.Default;
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             if (matcher != null)
             {
                 Prune(root, matcher);
             }
 
             var remaining = Math.Max(1, query.MaxResults);
-            Limit(root, ref remaining);
+            if (Limit(root, ref remaining)) root.IsPartial = true;
             return new[] { root };
         }
 
@@ -543,7 +550,91 @@ namespace Pomp.VisualStudio.Adapters
 
         // ---- solution enumeration --------------------------------------------------------------------
 
-        private List<ProjectEntry> EnumerateProjects(CancellationToken cancellationToken)
+        internal static string WorkspaceMoniker(string directory) =>
+            directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+
+        internal static bool IsExcluded(IVsHierarchy hierarchy, uint item)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            return IsExcluded(hierarchy, item, null, null);
+        }
+
+        private static bool IsExcluded(IVsHierarchy hierarchy, uint item, string? path, TreeWalk? walk)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            var value = HierarchyHelper.GetProperty(hierarchy, item, __VSHPROPID.VSHPROPID_IsNonMemberItem);
+            if (value is bool excluded) return excluded;
+            if (value is int flag) return flag != 0;
+            // Some project systems expose only document priority, not the optional hierarchy property.
+            if (path == null || walk == null || hierarchy is not IVsProject project) return false;
+            var priority = walk.Priority ??= new VSDOCUMENTPRIORITY[1];
+            return ErrorHandler.Succeeded(project.IsDocumentInProject(path, out var found, priority, out var id))
+                && found != 0 && id == item && priority[0] == VSDOCUMENTPRIORITY.DP_NonMember;
+        }
+
+        // Show All Files can provide a real ProjectItem and ContainingProject even for an excluded path.
+        internal static bool IsExcluded(EnvDTE.ProjectItem item, string path)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            var owner = item.ContainingProject;
+            if (owner == null || Package.GetGlobalService(typeof(SVsSolution)) is not IVsSolution solution
+                || ErrorHandler.Failed(solution.GetProjectOfUniqueName(owner.UniqueName, out var hierarchy)) || hierarchy == null)
+                return false;
+            if (hierarchy is IVsProject project)
+            {
+                var priority = new VSDOCUMENTPRIORITY[1];
+                if (ErrorHandler.Succeeded(project.IsDocumentInProject(path, out var found, priority, out var id)) && found != 0)
+                    return priority[0] == VSDOCUMENTPRIORITY.DP_NonMember || IsExcluded(hierarchy, id);
+            }
+            // A folder need not be a document. Resolve its actual node rather than guessing from its path.
+            return ErrorHandler.Succeeded(hierarchy.ParseCanonicalName(path, out var folder))
+                && folder != VSConstants.VSITEMID_NIL && IsExcluded(hierarchy, folder);
+        }
+
+        internal static bool IsFileItem(string kind) =>
+            string.Equals(kind, EnvDTE.Constants.vsProjectItemKindPhysicalFile, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(kind, EnvDTE.Constants.vsProjectItemKindSolutionItems, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(kind, EnvDTE.Constants.vsProjectItemKindMisc, StringComparison.OrdinalIgnoreCase);
+
+        internal static string? ItemPath(EnvDTE.ProjectItem node)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            try
+            {
+                if (node.FileCount > 0 && node.FileNames[1] is { Length: > 0 } path) return path;
+            }
+            catch (Exception ex) when (HierarchyUnavailable(ex)) { }
+            // Some physical folders expose FullPath but not FileNames.
+            try { return node.Properties?.Item("FullPath")?.Value as string; }
+            catch (Exception ex) when (HierarchyUnavailable(ex)) { return null; }
+        }
+
+        internal static bool IsReferenceItem(EnvDTE.ProjectItem node)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            try
+            {
+                if (node.Properties?.Item("ItemType")?.Value is string type &&
+                    type.EndsWith("Reference", StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            catch (Exception ex) when (HierarchyUnavailable(ex)) { }
+            try { return node.Object is VSLangProj.Reference or VSLangProj.References; }
+            catch (Exception ex) when (HierarchyUnavailable(ex)) { return false; }
+        }
+
+        private sealed class TreeWalk
+        {
+            internal TreeWalk(SolutionNode root) { Root = root; }
+            internal SolutionNode Root { get; }
+            internal int Visited;
+            internal VSDOCUMENTPRIORITY[]? Priority;
+        }
+
+        private static bool HierarchyUnavailable(Exception ex) => ex is COMException or InvalidComObjectException
+            or InvalidCastException or NotSupportedException or NotImplementedException or ArgumentException or InvalidOperationException
+            or UnauthorizedAccessException or IOException;
+
+        private List<ProjectEntry> EnumerateProjects(CancellationToken cancellationToken, SolutionNode? root = null)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
 
@@ -552,40 +643,49 @@ namespace Pomp.VisualStudio.Adapters
             if (ErrorHandler.Failed(context.Solution.GetProjectEnum((uint)__VSENUMPROJFLAGS.EPF_LOADEDINSOLUTION, ref none, out var enumeration))
                 || enumeration == null)
             {
+                if (root != null) root.IsPartial = true;
                 return entries;
             }
 
             var buffer = new IVsHierarchy[1];
-            while (enumeration.Next(1, buffer, out var fetched) == VSConstants.S_OK && fetched == 1)
+            int hr;
+            while ((hr = enumeration.Next(1, buffer, out var fetched)) == VSConstants.S_OK && fetched == 1)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-
-                var hierarchy = buffer[0];
-                if (hierarchy == null)
+                try
                 {
-                    continue;
-                }
+                    var hierarchy = buffer[0];
+                    var name = hierarchy == null ? null : HierarchyHelper.GetString(hierarchy, VSConstants.VSITEMID_ROOT, __VSHPROPID.VSHPROPID_Name);
+                    if (hierarchy == null || string.IsNullOrEmpty(name))
+                    {
+                        if (root != null) root.IsPartial = true;
+                        continue;
+                    }
 
-                var name = HierarchyHelper.GetString(hierarchy, VSConstants.VSITEMID_ROOT, __VSHPROPID.VSHPROPID_Name);
-                if (string.IsNullOrEmpty(name))
+                    var typeGuid = HierarchyHelper.GetGuid(hierarchy, VSConstants.VSITEMID_ROOT, __VSHPROPID.VSHPROPID_TypeGuid);
+                    var isFolder = IsSolutionFolderType(typeGuid);
+                    var path = isFolder ? null : HierarchyHelper.GetMkDocument(hierarchy, VSConstants.VSITEMID_ROOT);
+                    entries.Add(new ProjectEntry(hierarchy, name!, path, isFolder ? "Solution Folder" : DescribeKind(path, typeGuid), isFolder));
+                }
+                catch (Exception ex) when (root != null && HierarchyUnavailable(ex))
                 {
-                    continue;
+                    root!.IsPartial = true;
+                    context.LogUnexpected("Reading a solution project", ex);
                 }
-
-                var typeGuid = HierarchyHelper.GetGuid(hierarchy, VSConstants.VSITEMID_ROOT, __VSHPROPID.VSHPROPID_TypeGuid);
-                var isFolder = typeGuid == SolutionFolderTypeGuid;
-                var path = isFolder ? null : HierarchyHelper.GetMkDocument(hierarchy, VSConstants.VSITEMID_ROOT);
-                entries.Add(new ProjectEntry(hierarchy, name!, path, isFolder ? "Solution Folder" : DescribeKind(path, typeGuid), isFolder));
             }
+            if (root != null && ErrorHandler.Failed(hr)) root.IsPartial = true;
 
             return entries;
         }
 
-        private void BuildSolutionTree(SolutionNode root, int depth, ref int visited, CancellationToken cancellationToken)
+        private async Task BuildSolutionTreeAsync(TreeWalk walk, int depth, ISet<string>? projectPaths, CancellationToken cancellationToken)
         {
-            ThreadHelper.ThrowIfNotOnUIThread();
+            await context.Jtf.SwitchToMainThreadAsync(cancellationToken);
 
-            var entries = EnumerateProjects(cancellationToken);
+            var root = walk.Root;
+            var entries = EnumerateProjects(cancellationToken, root);
+            if (projectPaths != null)
+                entries.RemoveAll(entry => !entry.IsSolutionFolder && (entry.Path == null || !projectPaths.Contains(entry.Path)));
             var nodes = new Dictionary<IVsHierarchy, SolutionNode>(ReferenceComparer<IVsHierarchy>.Instance);
 
             foreach (var entry in entries)
@@ -604,7 +704,13 @@ namespace Pomp.VisualStudio.Adapters
             foreach (var entry in entries)
             {
                 var node = nodes[entry.Hierarchy];
-                var parent = HierarchyHelper.GetProperty(entry.Hierarchy, VSConstants.VSITEMID_ROOT, __VSHPROPID.VSHPROPID_ParentHierarchy) as IVsHierarchy;
+                IVsHierarchy? parent = null;
+                try { parent = HierarchyHelper.GetProperty(entry.Hierarchy, VSConstants.VSITEMID_ROOT, __VSHPROPID.VSHPROPID_ParentHierarchy) as IVsHierarchy; }
+                catch (Exception ex) when (HierarchyUnavailable(ex))
+                {
+                    root.IsPartial = true;
+                    context.LogUnexpected("Reading a parent hierarchy", ex);
+                }
                 if (parent != null && nodes.TryGetValue(parent, out var parentNode))
                 {
                     parentNode.Children!.Add(node);
@@ -616,13 +722,28 @@ namespace Pomp.VisualStudio.Adapters
             }
 
             // Project contents, honoring the depth below the solution node (1 = projects only).
-            foreach (var entry in entries.Where(e => !e.IsSolutionFolder))
+            foreach (var entry in entries)
             {
-                var levelOfProject = NestingLevel(entry.Hierarchy, nodes);
-                var remainingDepth = depth - levelOfProject;
-                if (remainingDepth > 0)
+                cancellationToken.ThrowIfCancellationRequested();
+                if (entry.IsSolutionFolder && projectPaths != null) continue;
+                if (walk.Visited >= MaxVisitedNodes) { root.IsPartial = true; break; }
+                try
                 {
-                    AddItems(entry, VSConstants.VSITEMID_ROOT, nodes[entry.Hierarchy], remainingDepth, ref visited, cancellationToken);
+                    var remainingDepth = depth - NestingLevel(entry.Hierarchy, nodes);
+                    if (remainingDepth <= 0) { root.IsPartial = true; continue; }
+                    var node = nodes[entry.Hierarchy];
+                    // Solution folders own loose files as well as projects. The latter were already
+                    // linked above, and must never be reported again as physical project files.
+                    if (entry.IsSolutionFolder && HierarchyHelper.GetProperty(entry.Hierarchy, VSConstants.VSITEMID_ROOT,
+                        __VSHPROPID.VSHPROPID_ExtObject) is EnvDTE.Project folder && folder.ProjectItems is { } members)
+                        await AddSolutionItemsAsync(members, node, remainingDepth, walk, cancellationToken);
+                    else
+                        await AddItemsAsync(entry, VSConstants.VSITEMID_ROOT, node, remainingDepth, walk, cancellationToken);
+                }
+                catch (Exception ex) when (HierarchyUnavailable(ex))
+                {
+                    root.IsPartial = true;
+                    context.LogUnexpected("Reading project items", ex);
                 }
             }
 
@@ -675,57 +796,120 @@ namespace Pomp.VisualStudio.Adapters
             }
         }
 
-        private void AddItems(ProjectEntry project, uint parentItemId, SolutionNode parentNode, int depthLeft, ref int visited, CancellationToken cancellationToken)
+        private async Task AddSolutionItemsAsync(EnvDTE.ProjectItems members, SolutionNode parent, int depthLeft,
+            TreeWalk walk, CancellationToken token)
         {
-            ThreadHelper.ThrowIfNotOnUIThread();
-            var hierarchy = project.Hierarchy;
-
-            if (depthLeft <= 0)
+            await context.Jtf.SwitchToMainThreadAsync(token);
+            foreach (EnvDTE.ProjectItem member in members)
             {
-                return;
-            }
-
-            for (var item = HierarchyHelper.GetItemId(hierarchy, parentItemId, __VSHPROPID.VSHPROPID_FirstVisibleChild);
-                 item != VSConstants.VSITEMID_NIL;
-                 item = HierarchyHelper.GetItemId(hierarchy, item, __VSHPROPID.VSHPROPID_NextVisibleSibling))
-            {
-                if (++visited > MaxVisitedNodes)
+                token.ThrowIfCancellationRequested();
+                if (depthLeft <= 0 || ++walk.Visited > MaxVisitedNodes) { walk.Root.IsPartial = true; return; }
+                if ((walk.Visited & 0x7F) == 0)
                 {
+                    await TaskScheduler.Default;
+                    await context.Jtf.SwitchToMainThreadAsync(token);
+                }
+                try
+                {
+                    var kind = member.Kind;
+                    var group = string.Equals(kind, EnvDTE.Constants.vsProjectItemKindVirtualFolder, StringComparison.OrdinalIgnoreCase);
+                    var folder = group || string.Equals(kind, EnvDTE.Constants.vsProjectItemKindPhysicalFolder, StringComparison.OrdinalIgnoreCase);
+                    if (folder ? IsReferenceItem(member) : !IsFileItem(kind)) continue;
+                    var path = group ? null : ItemPath(member);
+                    if (!group && !VsAdapterContext.IsFilePath(path)) { walk.Root.IsPartial = true; continue; }
+
+                    var node = new SolutionNode { Kind = folder ? "folder" : "file", Name = member.Name, Path = path };
+                    if (!group) parent.Children!.Add(node);
+                    if (member.ProjectItems is { } children)
+                    {
+                        node.Children = new List<SolutionNode>();
+                        await AddSolutionItemsAsync(children, node, depthLeft - 1, walk, token);
+                        if (group && node.Children.Count > 0) parent.Children!.Add(node);
+                    }
+                }
+                catch (Exception ex) when (HierarchyUnavailable(ex))
+                {
+                    walk.Root.IsPartial = true;
+                    context.LogUnexpected("Reading a solution item", ex);
+                }
+            }
+        }
+
+        private async Task AddItemsAsync(ProjectEntry project, uint parentItemId, SolutionNode parentNode, int depthLeft,
+            TreeWalk walk, CancellationToken cancellationToken)
+        {
+            await context.Jtf.SwitchToMainThreadAsync(cancellationToken);
+            var hierarchy = project.Hierarchy;
+            // Dependent files can be present only in the logical chain even if the visible
+            // chain also has children. Use the matching sibling property for the whole chain.
+            var logical = parentNode.Kind == "file" || parentNode.Path == null;
+            var first = HierarchyHelper.GetItemId(hierarchy, parentItemId,
+                logical ? __VSHPROPID.VSHPROPID_FirstChild : __VSHPROPID.VSHPROPID_FirstVisibleChild);
+            if (first == VSConstants.VSITEMID_NIL)
+            {
+                logical = !logical;
+                first = HierarchyHelper.GetItemId(hierarchy, parentItemId,
+                    logical ? __VSHPROPID.VSHPROPID_FirstChild : __VSHPROPID.VSHPROPID_FirstVisibleChild);
+            }
+            var next = logical ? __VSHPROPID.VSHPROPID_NextSibling : __VSHPROPID.VSHPROPID_NextVisibleSibling;
+            for (var item = first; item != VSConstants.VSITEMID_NIL; item = HierarchyHelper.GetItemId(hierarchy, item, next))
+            {
+                if (depthLeft <= 0 || ++walk.Visited > MaxVisitedNodes)
+                {
+                    walk.Root.IsPartial = true;
                     return;
                 }
-
-                if ((visited & 0xFF) == 0)
+                if ((walk.Visited & 0x7F) == 0)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
+                    await TaskScheduler.Default;
+                    await context.Jtf.SwitchToMainThreadAsync(cancellationToken);
                 }
-
-                var type = HierarchyHelper.GetGuid(hierarchy, item, __VSHPROPID.VSHPROPID_TypeGuid);
-                // VC++ groups physical files under logical filters such as Source Files and Header Files.
-                var filter = project.Kind == "C++" && type == VSConstants.GUID_ItemType_VirtualFolder;
-                var kind = type == VSConstants.GUID_ItemType_PhysicalFile ? "file"
-                    : type == VSConstants.GUID_ItemType_PhysicalFolder || filter ? "folder" : null;
-                if (kind == null)
+                cancellationToken.ThrowIfCancellationRequested();
+                try
                 {
-                    continue;
+                    var type = HierarchyHelper.GetGuid(hierarchy, item, __VSHPROPID.VSHPROPID_TypeGuid);
+                    // A virtual group has no filesystem identity in any project system. Only keep
+                    // groups with actual members, not reference nodes and their dependency trees.
+                    var group = type == VSConstants.GUID_ItemType_VirtualFolder;
+                    var kind = type == VSConstants.GUID_ItemType_PhysicalFile ? "file"
+                        : type == VSConstants.GUID_ItemType_PhysicalFolder || group ? "folder" : null;
+                    if (kind == null) continue;
+                    if (kind == "folder" || project.IsSolutionFolder)
+                    {
+                        var automation = HierarchyHelper.GetProperty(hierarchy, item, __VSHPROPID.VSHPROPID_ExtObject);
+                        if (automation is VSLangProj.Reference or VSLangProj.References or EnvDTE.Project ||
+                            automation is EnvDTE.ProjectItem member && IsReferenceItem(member)) continue;
+                    }
+                    var path = group ? null : HierarchyHelper.GetMkDocument(hierarchy, item);
+                    if (!group && !VsAdapterContext.IsFilePath(path)
+                        && ErrorHandler.Succeeded(hierarchy.GetCanonicalName(item, out var canonical))
+                        && VsAdapterContext.IsFilePath(canonical)) path = canonical;
+                    if (IsExcluded(hierarchy, item, kind == "file" ? path : null, walk)) continue;
+                    if (!group && !VsAdapterContext.IsFilePath(path)) { walk.Root.IsPartial = true; continue; }
+                    var name = HierarchyHelper.GetString(hierarchy, item, __VSHPROPID.VSHPROPID_Name);
+                    if (string.IsNullOrEmpty(name))
+                    {
+                        walk.Root.IsPartial = true;
+                        continue;
+                    }
+
+                    var node = new SolutionNode
+                    {
+                        Name = name!,
+                        Kind = kind,
+                        Path = path,
+                        ProjectName = project.IsSolutionFolder ? null : project.Name,
+                        Children = new List<SolutionNode>(),
+                    };
+                    if (!group) parentNode.Children!.Add(node);
+                    await AddItemsAsync(project, item, node, depthLeft - 1, walk, cancellationToken);
+                    if (group && node.Children.Count > 0) parentNode.Children!.Add(node);
                 }
-
-                var name = HierarchyHelper.GetString(hierarchy, item, __VSHPROPID.VSHPROPID_Name);
-                if (string.IsNullOrEmpty(name))
+                catch (Exception ex) when (HierarchyUnavailable(ex))
                 {
-                    continue;
+                    walk.Root.IsPartial = true;
+                    context.LogUnexpected("Reading a project item", ex);
                 }
-
-                var node = new SolutionNode
-                {
-                    Name = name!,
-                    Kind = kind,
-                    Path = filter ? null : HierarchyHelper.GetMkDocument(hierarchy, item),
-                    ProjectName = project.Name,
-                    Children = new List<SolutionNode>(),
-                };
-
-                parentNode.Children!.Add(node);
-                AddItems(project, item, node, depthLeft - 1, ref visited, cancellationToken);
             }
         }
 
@@ -769,34 +953,52 @@ namespace Pomp.VisualStudio.Adapters
             ".git", ".vs", ".idea", "node_modules", "bin", "obj", ".agents", ".agent",
         };
 
-        private static void AddDirectoryChildren(string directory, SolutionNode parent, int depthLeft, ref int visited, CancellationToken cancellationToken)
+        internal static SolutionNode QueryPhysicalFolders(PathGuard guard, ISet<string> folders, int depth, CancellationToken token)
         {
-            if (depthLeft <= 0)
+            var root = new SolutionNode { Kind = "solution", Children = new List<SolutionNode>() };
+            var walk = new TreeWalk(root);
+            foreach (var folder in folders)
             {
-                return;
+                token.ThrowIfCancellationRequested();
+                if (walk.Visited >= MaxVisitedNodes) { root.IsPartial = true; break; }
+                if (!guard.TryResolve(folder, out var path, out _)) { root.IsPartial = true; continue; }
+                var node = new SolutionNode { Name = Path.GetFileName(path), Kind = "folder", Path = path, Children = new List<SolutionNode>() };
+                root.Children.Add(node);
+                AddDirectoryChildren(path, node, depth, walk, token, guard, folders);
             }
+            return root;
+        }
 
-            IEnumerable<string> entries;
+        private static void AddDirectoryChildren(string directory, SolutionNode parent, int depthLeft, TreeWalk walk,
+            CancellationToken cancellationToken, PathGuard? guard = null, ISet<string>? selectedFolders = null)
+        {
+            var entries = new List<(string Path, bool Directory)>();
             try
             {
-                entries = Directory.EnumerateFileSystemEntries(directory).OrderBy(e => e, StringComparer.OrdinalIgnoreCase).ToList();
+                foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (depthLeft <= 0 || ++walk.Visited > MaxVisitedNodes)
+                    {
+                        walk.Root.IsPartial = true;
+                        break;
+                    }
+                    // Each explicitly selected nested folder has its own branch and traversal budget is shared.
+                    if (selectedFolders?.Contains(entry) == true) continue;
+                    if (guard != null && !guard.TryResolve(entry, out _, out _)) { walk.Root.IsPartial = true; continue; }
+                    entries.Add((entry, Directory.Exists(entry)));
+                }
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException)
             {
-                return;
+                walk.Root.IsPartial = true;
             }
-
-            foreach (var entry in entries.Where(e => Directory.Exists(e)).Concat(entries.Where(e => !Directory.Exists(e))))
+            entries.Sort((a, b) => a.Directory != b.Directory ? b.Directory.CompareTo(a.Directory)
+                : StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path));
+            foreach (var (entry, isDirectory) in entries)
             {
-                if (++visited > MaxVisitedNodes)
-                {
-                    return;
-                }
-
                 cancellationToken.ThrowIfCancellationRequested();
-
                 var name = Path.GetFileName(entry);
-                var isDirectory = Directory.Exists(entry);
                 // .pomp/local is POMP's own data (conversations, work trees), not part of the project.
                 if (isDirectory && (IgnoredDirectoryNames.Contains(name) || (string.Equals(name, "local", StringComparison.OrdinalIgnoreCase) && string.Equals(Path.GetFileName(directory), ".pomp", StringComparison.OrdinalIgnoreCase))))
                 {
@@ -814,10 +1016,10 @@ namespace Pomp.VisualStudio.Adapters
 
                 // Show the link itself, but never walk through junctions/symlinks. They may
                 // escape the workspace or form a cycle even when the requested depth is bounded.
-                if (isDirectory && WorkspaceDirectoryPolicy.CanTraverse(entry))
-                {
-                    AddDirectoryChildren(entry, node, depthLeft - 1, ref visited, cancellationToken);
-                }
+                if (!isDirectory) continue;
+                if (walk.Visited >= MaxVisitedNodes || !WorkspaceDirectoryPolicy.CanTraverse(entry))
+                    walk.Root.IsPartial = true;
+                else AddDirectoryChildren(entry, node, depthLeft - 1, walk, cancellationToken, guard, selectedFolders);
             }
         }
 
@@ -843,27 +1045,22 @@ namespace Pomp.VisualStudio.Adapters
         }
 
         /// <summary>Keeps at most <paramref name="remaining"/> nodes below the root (pre-order); the root itself is free.</summary>
-        private static void Limit(SolutionNode node, ref int remaining)
+        private static bool Limit(SolutionNode node, ref int remaining)
         {
-            if (node.Children == null)
-            {
-                return;
-            }
-
-            var kept = new List<SolutionNode>();
-            foreach (var child in node.Children)
+            if (node.Children == null) return false;
+            var truncated = false;
+            for (var i = 0; i < node.Children.Count; i++)
             {
                 if (remaining <= 0)
                 {
-                    break;
+                    node.Children.RemoveRange(i, node.Children.Count - i);
+                    return true;
                 }
 
                 remaining--;
-                kept.Add(child);
-                Limit(child, ref remaining);
+                if (Limit(node.Children[i], ref remaining)) truncated = true;
             }
-
-            node.Children = kept;
+            return truncated;
         }
 
         // ---- properties ------------------------------------------------------------------------------

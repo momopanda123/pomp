@@ -198,21 +198,17 @@ namespace Pomp.Tools
             builder.Append('(').Append(lineCount).Append(lineCount == 1 ? " line, " : " lines, ").Append(normalized.Length).Append(" characters)");
 
             var shown = normalized;
-            var lines = shown.Split(new[] { '\n', '\u0085', '\u2028', '\u2029' });
-            if (lines.Length > MaxSelectionLines)
+            if (lineCount > MaxSelectionLines)
             {
+                var lines = shown.Split(new[] { '\n', '\u0085', '\u2028', '\u2029' });
                 shown = string.Join("\n", lines, 0, MaxSelectionLines);
             }
 
-            if (shown.Length > MaxSelectionCharacters)
+            var length = TextUtil.SafeCutLength(shown, MaxSelectionCharacters);
+            builder.Append("\n```\n").Append(shown, 0, length);
+            if (length < normalized.Length)
             {
-                shown = shown.Substring(0, MaxSelectionCharacters);
-            }
-
-            builder.Append("\n```\n").Append(shown);
-            if (shown.Length < normalized.Length)
-            {
-                builder.Append('\n').Append(TextUtil.Ellipsis).Append("[selection truncated: ").Append(normalized.Length - shown.Length).Append(" more characters not shown]");
+                builder.Append('\n').Append(TextUtil.Ellipsis).Append("[selection truncated: ").Append(normalized.Length - length).Append(" more characters not shown]");
             }
 
             builder.Append("\n```");

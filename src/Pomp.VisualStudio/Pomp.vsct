@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <CommandTable xmlns="http://schemas.microsoft.com/VisualStudio/2005-10-18/CommandTable" xmlns:xs="http://www.w3.org/2001/XMLSchema">
   <!--
-    Menus, commands and key bindings of pomp. Shared by the VS 2019 and VS 2022 VSIX projects (compiled by each).
+    Menus and commands shared by the VS 2017, VS 2019 and VS 2022 VSIX projects (compiled by each).
     Command IDs must match Pomp.VisualStudio.PompCommandIds.
     Menu texts follow the POMP language option at run time (TextChanges; PompCommands sets them in BeforeQueryStatus). The texts below
     are what VS shows before the package has loaded.
@@ -21,6 +21,17 @@
         <Parent guid="guidPompCmdSet" id="PompExplorerContextGroup" />
         <CommandFlag>DynamicVisibility</CommandFlag>
         <Strings><ButtonText>POMP</ButtonText><CommandName>POMP</CommandName></Strings>
+      </Menu>
+
+      <Menu guid="guidPompCmdSet" id="PompChatMenu" priority="0x0100" type="Menu">
+        <Parent guid="guidPompCmdSet" id="PompEditorChatGroup" />
+        <CommandFlag>TextChanges</CommandFlag>
+        <Strings><ButtonText>Chat</ButtonText><CommandName>Pomp.ChatMenu</CommandName></Strings>
+      </Menu>
+      <Menu guid="guidPompCmdSet" id="PompFeaturesMenu" priority="0x0100" type="Menu">
+        <Parent guid="guidPompCmdSet" id="PompEditorToggleGroup" />
+        <CommandFlag>TextChanges</CommandFlag>
+        <Strings><ButtonText>Editor Features</ButtonText><CommandName>Pomp.FeaturesMenu</CommandName></Strings>
       </Menu>
 
       <!-- POMP > To Agent or Team: one entry per agent role and team of the workspace (dynamic items, PompCommands); the text follows the language option. -->
@@ -48,9 +59,6 @@
       <Group guid="guidPompCmdSet" id="PompEditorContextGroup" priority="0x0100">
         <Parent guid="guidSHLMainMenu" id="IDM_VS_CTXT_CODEWIN" />
       </Group>
-      <Group guid="guidPompCmdSet" id="PompEditorCodeGroup" priority="0x0100">
-        <Parent guid="guidPompCmdSet" id="PompEditorMenu" />
-      </Group>
       <Group guid="guidPompCmdSet" id="PompEditorFileContextGroup" priority="0x0200">
         <Parent guid="guidPompCmdSet" id="PompEditorMenu" />
       </Group>
@@ -60,6 +68,12 @@
       <Group guid="guidPompCmdSet" id="PompEditorToggleGroup" priority="0x0400">
         <Parent guid="guidPompCmdSet" id="PompEditorMenu" />
       </Group>
+      <Group guid="guidPompCmdSet" id="PompChatItemsGroup" priority="0x0100">
+        <Parent guid="guidPompCmdSet" id="PompChatMenu" />
+      </Group>
+      <Group guid="guidPompCmdSet" id="PompFeaturesItemsGroup" priority="0x0100">
+        <Parent guid="guidPompCmdSet" id="PompFeaturesMenu" />
+      </Group>
       <Group guid="guidPompCmdSet" id="PompEditorTargetGroup" priority="0x0250">
         <Parent guid="guidPompCmdSet" id="PompEditorMenu" />
       </Group>
@@ -68,9 +82,6 @@
       </Group>
       <Group guid="guidPompCmdSet" id="PompExplorerContextGroup" priority="0x0100">
         <Parent guid="guidSHLMainMenu" id="IDM_VS_CTXT_ITEMNODE" />
-      </Group>
-      <Group guid="guidPompCmdSet" id="PompExplorerActionsGroup" priority="0x0100">
-        <Parent guid="guidPompCmdSet" id="PompExplorerMenu" />
       </Group>
       <Group guid="guidPompCmdSet" id="PompExplorerFileGroup" priority="0x0200">
         <Parent guid="guidPompCmdSet" id="PompExplorerMenu" />
@@ -98,7 +109,7 @@
       </Button>
 
       <Button guid="guidPompCmdSet" id="cmdidOpenPomp" priority="0x0100" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompEditorChatGroup" />
+        <Parent guid="guidPompCmdSet" id="PompChatItemsGroup" />
         <Icon guid="guidPompImages" id="pompIcon" />
         <CommandFlag>IconIsMoniker</CommandFlag>
         <CommandFlag>TextChanges</CommandFlag>
@@ -111,7 +122,7 @@
       </Button>
 
       <Button guid="guidPompCmdSet" id="cmdidNewSession" priority="0x0110" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompEditorChatGroup" />
+        <Parent guid="guidPompCmdSet" id="PompChatItemsGroup" />
         <CommandFlag>TextChanges</CommandFlag>
         <Strings>
           <ButtonText>New Conversation</ButtonText>
@@ -149,44 +160,12 @@
         <Strings><ButtonText>Insert Code Reference into POMP Input</ButtonText><CommandName>Pomp.InsertCodeReference</CommandName><CanonicalName>Pomp.InsertCodeReference</CanonicalName><LocCanonicalName>Pomp.InsertCodeReference</LocCanonicalName></Strings>
       </Button>
 
-      <Button guid="guidPompCmdSet" id="cmdidExplainCode" priority="0x0100" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompEditorCodeGroup" />
-        <CommandFlag>TextChanges</CommandFlag>
-        <Strings><ButtonText>Explain This Code</ButtonText><CommandName>Pomp.ExplainCode</CommandName><CanonicalName>Pomp.ExplainCode</CanonicalName><LocCanonicalName>Pomp.ExplainCode</LocCanonicalName></Strings>
-      </Button>
-
-      <Button guid="guidPompCmdSet" id="cmdidReviewCode" priority="0x0110" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompEditorCodeGroup" />
-        <CommandFlag>TextChanges</CommandFlag>
-        <Strings><ButtonText>Review This Code</ButtonText><CommandName>Pomp.ReviewCode</CommandName><CanonicalName>Pomp.ReviewCode</CanonicalName><LocCanonicalName>Pomp.ReviewCode</LocCanonicalName></Strings>
-      </Button>
-
-      <Button guid="guidPompCmdSet" id="cmdidFixCode" priority="0x0120" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompEditorCodeGroup" />
-        <CommandFlag>TextChanges</CommandFlag>
-        <Strings><ButtonText>Fix This Code</ButtonText><CommandName>Pomp.FixCode</CommandName><CanonicalName>Pomp.FixCode</CanonicalName><LocCanonicalName>Pomp.FixCode</LocCanonicalName></Strings>
-      </Button>
-
-      <Button guid="guidPompCmdSet" id="cmdidWriteTests" priority="0x0130" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompEditorCodeGroup" />
-        <CommandFlag>TextChanges</CommandFlag>
-        <Strings><ButtonText>Write Tests</ButtonText><CommandName>Pomp.WriteTests</CommandName><CanonicalName>Pomp.WriteTests</CanonicalName><LocCanonicalName>Pomp.WriteTests</LocCanonicalName></Strings>
-      </Button>
-
-      <!-- The configurable canonical command chooses the active editor or Explorer. Menu commands retain their explicit origin. -->
+      <!-- The keyboard command chooses the active editor or Explorer. -->
       <Button guid="guidPompCmdSet" id="cmdidRequestFiles" priority="0x0100" type="Button">
         <CommandFlag>TextChanges</CommandFlag>
         <Strings>
           <ButtonText>Set Request Scope</ButtonText>
           <CommandName>Pomp.RequestFiles</CommandName><CanonicalName>Pomp.RequestFiles</CanonicalName><LocCanonicalName>Pomp.RequestFiles</LocCanonicalName>
-        </Strings>
-      </Button>
-      <Button guid="guidPompCmdSet" id="cmdidRequestEditorFiles" priority="0x0050" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompEditorFileContextGroup" />
-        <CommandFlag>TextChanges</CommandFlag>
-        <Strings>
-          <ButtonText>Request Whole Files</ButtonText>
-          <CommandName>Pomp.RequestEditorFiles</CommandName><CanonicalName>Pomp.RequestEditorFiles</CanonicalName><LocCanonicalName>Pomp.RequestEditorFiles</LocCanonicalName>
         </Strings>
       </Button>
       <Button guid="guidPompCmdSet" id="cmdidAskExplorer" priority="0x0100" type="Button">
@@ -218,43 +197,23 @@
         <Parent guid="guidPompCmdSet" id="PompExplorerFileGroup" />
         <CommandFlag>TextChanges</CommandFlag>
         <CommandFlag>DynamicVisibility</CommandFlag>
-        <Strings><ButtonText>Add to Context Basket</ButtonText><CommandName>Pomp.AddExplorerFilesToContext</CommandName><CanonicalName>Pomp.AddExplorerFilesToContext</CanonicalName><LocCanonicalName>Pomp.AddExplorerFilesToContext</LocCanonicalName></Strings>
-      </Button>
-      <Button guid="guidPompCmdSet" id="cmdidExplainExplorerSelection" priority="0x0100" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompExplorerActionsGroup" />
-        <CommandFlag>TextChanges</CommandFlag>
-        <Strings><ButtonText>Explain This Code</ButtonText><CommandName>Pomp.ExplainExplorerSelection</CommandName><CanonicalName>Pomp.ExplainExplorerSelection</CanonicalName><LocCanonicalName>Pomp.ExplainExplorerSelection</LocCanonicalName></Strings>
-      </Button>
-      <Button guid="guidPompCmdSet" id="cmdidReviewExplorerSelection" priority="0x0110" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompExplorerActionsGroup" />
-        <CommandFlag>TextChanges</CommandFlag>
-        <Strings><ButtonText>Review This Code</ButtonText><CommandName>Pomp.ReviewExplorerSelection</CommandName><CanonicalName>Pomp.ReviewExplorerSelection</CanonicalName><LocCanonicalName>Pomp.ReviewExplorerSelection</LocCanonicalName></Strings>
-      </Button>
-      <Button guid="guidPompCmdSet" id="cmdidFixExplorerSelection" priority="0x0120" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompExplorerActionsGroup" />
-        <CommandFlag>TextChanges</CommandFlag>
-        <Strings><ButtonText>Fix This Code</ButtonText><CommandName>Pomp.FixExplorerSelection</CommandName><CanonicalName>Pomp.FixExplorerSelection</CanonicalName><LocCanonicalName>Pomp.FixExplorerSelection</LocCanonicalName></Strings>
-      </Button>
-      <Button guid="guidPompCmdSet" id="cmdidWriteExplorerTests" priority="0x0130" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompExplorerActionsGroup" />
-        <CommandFlag>TextChanges</CommandFlag>
-        <Strings><ButtonText>Write Tests</ButtonText><CommandName>Pomp.WriteExplorerTests</CommandName><CanonicalName>Pomp.WriteExplorerTests</CanonicalName><LocCanonicalName>Pomp.WriteExplorerTests</LocCanonicalName></Strings>
+        <Strings><ButtonText>Add to Context</ButtonText><CommandName>Pomp.AddExplorerFilesToContext</CommandName><CanonicalName>Pomp.AddExplorerFilesToContext</CanonicalName><LocCanonicalName>Pomp.AddExplorerFilesToContext</LocCanonicalName></Strings>
       </Button>
 
       <Button guid="guidPompCmdSet" id="cmdidAddFileToContext" priority="0x0100" type="Button">
         <Parent guid="guidPompCmdSet" id="PompEditorFileContextGroup" />
         <CommandFlag>TextChanges</CommandFlag>
-        <Strings><ButtonText>Add to Context Basket</ButtonText><CommandName>Pomp.AddFileToContext</CommandName><CanonicalName>Pomp.AddFileToContext</CanonicalName><LocCanonicalName>Pomp.AddFileToContext</LocCanonicalName></Strings>
+        <Strings><ButtonText>Add to Context</ButtonText><CommandName>Pomp.AddFileToContext</CommandName><CanonicalName>Pomp.AddFileToContext</CanonicalName><LocCanonicalName>Pomp.AddFileToContext</LocCanonicalName></Strings>
       </Button>
 
       <Button guid="guidPompCmdSet" id="cmdidToggleInlineCompletions" priority="0x0100" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompEditorToggleGroup" />
+        <Parent guid="guidPompCmdSet" id="PompFeaturesItemsGroup" />
         <CommandFlag>TextChanges</CommandFlag>
         <Strings><ButtonText>Inline Completions</ButtonText><CommandName>Pomp.ToggleInlineCompletions</CommandName><CanonicalName>Pomp.ToggleInlineCompletions</CanonicalName><LocCanonicalName>Pomp.ToggleInlineCompletions</LocCanonicalName></Strings>
       </Button>
 
       <Button guid="guidPompCmdSet" id="cmdidToggleCodeCaptions" priority="0x0110" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompEditorToggleGroup" />
+        <Parent guid="guidPompCmdSet" id="PompFeaturesItemsGroup" />
         <CommandFlag>TextChanges</CommandFlag>
         <Strings><ButtonText>Code Captions</ButtonText><CommandName>Pomp.ToggleCodeCaptions</CommandName><CanonicalName>Pomp.ToggleCodeCaptions</CanonicalName><LocCanonicalName>Pomp.ToggleCodeCaptions</LocCanonicalName></Strings>
       </Button>
@@ -273,20 +232,20 @@
 
       <!-- Shows or hides the Live change display (never clears traces): a fixed name with a check mark while shown. -->
       <Button guid="guidPompCmdSet" id="cmdidToggleLiveChanges" priority="0x0150" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompEditorToggleGroup" />
+        <Parent guid="guidPompCmdSet" id="PompFeaturesItemsGroup" />
         <CommandFlag>TextChanges</CommandFlag>
         <Strings><ButtonText>Show Changes</ButtonText><CommandName>Pomp.ToggleLiveChanges</CommandName><CanonicalName>Pomp.ToggleLiveChanges</CanonicalName><LocCanonicalName>Pomp.ToggleLiveChanges</LocCanonicalName></Strings>
       </Button>
 
       <!-- Drops the current conversation's Live change marks in every file; the code is not touched. -->
       <Button guid="guidPompCmdSet" id="cmdidClearLiveChanges" priority="0x0155" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompEditorToggleGroup" />
+        <Parent guid="guidPompCmdSet" id="PompFeaturesItemsGroup" />
         <CommandFlag>TextChanges</CommandFlag>
         <Strings><ButtonText>Clear Changes</ButtonText><CommandName>Pomp.ClearLiveChanges</CommandName><CanonicalName>Pomp.ClearLiveChanges</CanonicalName><LocCanonicalName>Pomp.ClearLiveChanges</LocCanonicalName></Strings>
       </Button>
 
       <Button guid="guidPompCmdSet" id="cmdidCleanupPompBookmarks" priority="0x0160" type="Button">
-        <Parent guid="guidPompCmdSet" id="PompEditorToggleGroup" />
+        <Parent guid="guidPompCmdSet" id="PompFeaturesItemsGroup" />
         <CommandFlag>TextChanges</CommandFlag>
         <Strings><ButtonText>Clean Up POMP Bookmarks</ButtonText><CommandName>Pomp.CleanupPompBookmarks</CommandName><CanonicalName>Pomp.CleanupPompBookmarks</CanonicalName><LocCanonicalName>Pomp.CleanupPompBookmarks</LocCanonicalName></Strings>
       </Button>
@@ -300,7 +259,7 @@
         <Strings><ButtonText>(none)</ButtonText><CommandName>Pomp.SendToTarget</CommandName><CanonicalName>Pomp.SendToTarget</CanonicalName><LocCanonicalName>Pomp.SendToTarget</LocCanonicalName></Strings>
       </Button>
 
-      <!-- POMP > Add to Knowledge, right after Add to Context Basket: the selected lines go to the chat window's knowledge form, where the knowledge is picked or named. -->
+      <!-- Add the selected lines to the chat window's knowledge form. -->
       <Button guid="guidPompCmdSet" id="cmdidKnowledgeTag" priority="0x0200" type="Button">
         <Parent guid="guidPompCmdSet" id="PompEditorFileContextGroup" />
         <CommandFlag>TextChanges</CommandFlag>
@@ -326,6 +285,21 @@
       <Parent guid="guidSHLMainMenu" id="IDM_VS_CTXT_FOLDERNODE" />
     </CommandPlacement>
     <CommandPlacement guid="guidPompCmdSet" id="PompExplorerContextGroup" priority="0x0100">
+      <Parent guid="guidSHLMainMenu" id="IDM_VS_CTXT_SOLNFOLDER" />
+    </CommandPlacement>
+    <CommandPlacement guid="guidPompCmdSet" id="PompExplorerContextGroup" priority="0x0100">
+      <Parent guid="guidSHLMainMenu" id="IDM_VS_CTXT_REFERENCEROOT" />
+    </CommandPlacement>
+    <CommandPlacement guid="guidPompCmdSet" id="PompExplorerContextGroup" priority="0x0100">
+      <Parent guid="guidSHLMainMenu" id="IDM_VS_CTXT_REFERENCE" />
+    </CommandPlacement>
+    <CommandPlacement guid="guidPompCmdSet" id="PompExplorerContextGroup" priority="0x0100">
+      <Parent guid="guidCpsShellMainMenu" id="IDM_VS_CTXT_PROJECTREFERENCE" />
+    </CommandPlacement>
+    <CommandPlacement guid="guidPompCmdSet" id="PompExplorerContextGroup" priority="0x0100">
+      <Parent guid="guidCpsShellMainMenu" id="IDM_VS_CTXT_PACKAGEREFERENCE" />
+    </CommandPlacement>
+    <CommandPlacement guid="guidPompCmdSet" id="PompExplorerContextGroup" priority="0x0100">
       <Parent guid="guidSHLMainMenu" id="IDM_VS_CTXT_XPROJ_SLNPROJ" />
     </CommandPlacement>
     <CommandPlacement guid="guidPompCmdSet" id="PompExplorerContextGroup" priority="0x0100">
@@ -339,6 +313,12 @@
     </CommandPlacement>
     <CommandPlacement guid="guidPompCmdSet" id="PompExplorerContextGroup" priority="0x0100">
       <Parent guid="guidSHLMainMenu" id="IDM_VS_CTXT_XPROJ_MULTIITEM" />
+    </CommandPlacement>
+    <CommandPlacement guid="guidPompCmdSet" id="PompExplorerContextGroup" priority="0x0100">
+      <Parent guid="guidSHLMainMenu" id="IDM_VS_CTXT_XPROJ_MULTIFOLDER" />
+    </CommandPlacement>
+    <CommandPlacement guid="guidPompCmdSet" id="PompExplorerContextGroup" priority="0x0100">
+      <Parent guid="guidSHLMainMenu" id="IDM_VS_CTXT_XPROJ_MULTIPROJFLDR" />
     </CommandPlacement>
   </CommandPlacements>
 
@@ -355,12 +335,18 @@
   <Symbols>
     <GuidSymbol name="guidPompPackage" value="{02f7219a-95d5-4512-bade-dc77eb05f090}" />
 
+    <!-- CPS DependenciesContextMenuProvider uses ShellMainMenu and REFERENCEROOT,
+         but its package and project leaf IDs are not in vsshlids.h. -->
+    <GuidSymbol name="guidCpsShellMainMenu" value="{D309F791-903F-11D0-9EFC-00A0C911004F}">
+      <IDSymbol name="IDM_VS_CTXT_PACKAGEREFERENCE" value="0x04A3" />
+      <IDSymbol name="IDM_VS_CTXT_PROJECTREFERENCE" value="0x04A7" />
+    </GuidSymbol>
+
     <!-- The "Text Editor" key binding scope (Tools > Options > Keyboard). -->
     <GuidSymbol name="guidTextEditorScope" value="{8B382828-6202-11d1-8870-0000F87579D2}" />
 
     <GuidSymbol name="guidPompCmdSet" value="{c5eb69b1-9b4c-4566-b74f-30adaf961614}">
       <IDSymbol name="PompEditorContextGroup" value="0x1030" />
-      <IDSymbol name="PompEditorCodeGroup" value="0x1031" />
       <IDSymbol name="PompEditorToggleGroup" value="0x1032" />
       <IDSymbol name="PompEditorChatGroup" value="0x1033" />
       <IDSymbol name="PompEditorFileContextGroup" value="0x1034" />
@@ -368,25 +354,24 @@
       <IDSymbol name="PompEditorTargetItemsGroup" value="0x1036" />
       <IDSymbol name="PompExplorerContextGroup" value="0x1037" />
       <IDSymbol name="PompExplorerFileGroup" value="0x1038" />
-      <IDSymbol name="PompExplorerActionsGroup" value="0x1039" />
       <IDSymbol name="PompExplorerTargetGroup" value="0x103A" />
       <IDSymbol name="PompExplorerTargetItemsGroup" value="0x103B" />
+      <IDSymbol name="PompChatItemsGroup" value="0x1040" />
+      <IDSymbol name="PompFeaturesItemsGroup" value="0x1041" />
       <IDSymbol name="PompEditorMenu" value="0x1101" />
       <IDSymbol name="PompEditorTargetMenu" value="0x1102" />
       <IDSymbol name="PompExplorerMenu" value="0x1103" />
       <IDSymbol name="PompExplorerTargetMenu" value="0x1104" />
+      <IDSymbol name="PompChatMenu" value="0x1107" />
+      <IDSymbol name="PompFeaturesMenu" value="0x1108" />
       <IDSymbol name="cmdidShowChatView" value="0x0100" />
       <IDSymbol name="cmdidOpenPomp" value="0x0101" />
       <IDSymbol name="cmdidNewSession" value="0x0102" />
       <IDSymbol name="cmdidToggleFocus" value="0x0103" />
       <IDSymbol name="cmdidInlineEdit" value="0x0104" />
-      <IDSymbol name="cmdidExplainCode" value="0x0105" />
-      <IDSymbol name="cmdidReviewCode" value="0x0106" />
       <IDSymbol name="cmdidAddFileToContext" value="0x0108" />
       <IDSymbol name="cmdidToggleInlineCompletions" value="0x0109" />
       <IDSymbol name="cmdidToggleCodeCaptions" value="0x010A" />
-      <IDSymbol name="cmdidFixCode" value="0x010B" />
-      <IDSymbol name="cmdidWriteTests" value="0x010C" />
       <IDSymbol name="cmdidKnowledgeTag" value="0x010E" />
       <IDSymbol name="cmdidToggleLiveFollow" value="0x0110" />
       <IDSymbol name="cmdidToggleLiveBookmarks" value="0x0111" />
@@ -394,14 +379,9 @@
       <IDSymbol name="cmdidCleanupPompBookmarks" value="0x0113" />
       <IDSymbol name="cmdidClearLiveChanges" value="0x0114" />
       <IDSymbol name="cmdidRequestFiles" value="0x0115" />
-      <IDSymbol name="cmdidRequestEditorFiles" value="0x0116" />
       <IDSymbol name="cmdidAddExplorerFilesToContext" value="0x0118" />
       <IDSymbol name="cmdidCopyCodeReference" value="0x0119" />
       <IDSymbol name="cmdidInsertCodeReference" value="0x011A" />
-      <IDSymbol name="cmdidExplainExplorerSelection" value="0x011B" />
-      <IDSymbol name="cmdidReviewExplorerSelection" value="0x011C" />
-      <IDSymbol name="cmdidFixExplorerSelection" value="0x011D" />
-      <IDSymbol name="cmdidWriteExplorerTests" value="0x011E" />
       <IDSymbol name="cmdidAskExplorer" value="0x011F" />
       <IDSymbol name="cmdidCopyExplorerPaths" value="0x0120" />
       <IDSymbol name="cmdidInsertExplorerPaths" value="0x0121" />

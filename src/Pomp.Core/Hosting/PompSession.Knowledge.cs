@@ -618,8 +618,14 @@ namespace Pomp.Hosting
             static string PathHint(string path, int length) => path.Length <= length ? path : "…" + path.Substring(path.Length - length + 1);
             if (targets != null)
                 foreach (var target in targets.Take(10))
+                {
                     sb.Append("\nTarget ").Append(target.Kind ?? "file").Append(": ").Append(PathHint(target.Path, 250));
-            if (!string.IsNullOrWhiteSpace(editorPath))
+                    if (target.Range is WorkRange range)
+                        sb.Append(" [").Append(range.StartLine).Append(':').Append(range.StartColumn)
+                            .Append('-').Append(range.EndLine).Append(':').Append(range.EndColumn).Append("] ").Append(range.Label);
+                    if (target.ProjectPath != null) sb.Append(" (project: ").Append(PathHint(target.ProjectPath, 160)).Append(')');
+                }
+            if (!(targets?.Count > 0) && !string.IsNullOrWhiteSpace(editorPath))
                 sb.Append("\nActive file: ").Append(PathHint(editorPath!.Trim(), 300));
             if (attachments != null && attachments.Count > 0)
             {

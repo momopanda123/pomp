@@ -426,7 +426,7 @@ namespace Pomp.Hosting
                 ?? ProjectExecutionPolicy.CheckHostPermission(_workingDirectory, kind)
                 ?? (kind == Pomp.Permissions.PermissionKind.None ? null : AutomationApprovalBlock());
             _dispatcher.OwnerContext = () => EditorSessionContext;
-            _contextBuilder = new EditorContextBuilder(adapters, _logger, CurrentEditorContextLimits);
+            _contextBuilder = new EditorContextBuilder(adapters, _logger, CurrentEditorContextLimits, path => RequireEditorRead(path));
             _vsState = new VsStateWriter(adapters, _logger, _options.AdapterTimeout);
 
             if (adapters is IProjectEventAdapters events)

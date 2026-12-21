@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { roleTitle } from '../bundledDescriptions';
 import type { ConversationPartner } from '../conversationProtocol';
 import { useT } from '../i18n';
@@ -45,11 +45,10 @@ function useLiveWorkers(workspaceKey?: string, sessionId?: string) {
 
 interface RecipientScope {
   workspaceKey?: string; sessionId?: string; partner?: ConversationPartner;
-  selectedTarget?: SendTarget; onSelectTarget: (target?: SendTarget) => void;
-  newSessionPending: boolean; text: string;
+  selectedTarget?: SendTarget;
 }
 
-export function useRecipients({ workspaceKey, sessionId, partner, selectedTarget, onSelectTarget, newSessionPending, text }: RecipientScope) {
+export function useRecipients({ workspaceKey, sessionId, partner, selectedTarget }: RecipientScope) {
   const t = useT();
   const roster = useRoster();
   const workers = useLiveWorkers(workspaceKey, sessionId);
@@ -91,8 +90,12 @@ export function useRecipients({ workspaceKey, sessionId, partner, selectedTarget
     return teams.concat(agents);
   }, [catalog, roster, workers, partner?.kind, partner?.id, t]);
 
-  const index = useMemo(() => selectedTarget ? choices.findIndex(item => item.target.kind === selectedTarget.kind && item.target.id === selectedTarget.id) : -1,
-    [choices, selectedTarget]);
+  const index = useMemo(() => {
+    if (!selectedTarget) return -1;
+    const team = selectedTarget.kind === 'team' ? selectedTarget.id.toLowerCase() : undefined;
+    return choices.findIndex(({ target }) => target.kind === selectedTarget.kind &&
+      (team === undefined ? target.id === selectedTarget.id : target.id.toLowerCase() === team));
+  }, [choices, selectedTarget]);
   const selected = choices[index];
   const stepTarget = useCallback((step: number) => {
     // -1 (or past the end) continues this conversation.
@@ -100,26 +103,7 @@ export function useRecipients({ workspaceKey, sessionId, partner, selectedTarget
     return choices[next]?.target;
   }, [choices, index]);
 
-  const remembered = useRef<Recipient>(undefined);
-  useLayoutEffect(() => { if (selected) remembered.current = selected; }, [selected]);
-  const [targetLost, setTargetLost] = useState<string | null>(null);
-  const lostAtText = useRef('');
-  useEffect(() => { if (targetLost !== null && text !== lostAtText.current) setTargetLost(null); }, [text]);
-  useEffect(() => { if (selected) setTargetLost(null); }, [selectedTarget]);
-  useEffect(() => { setTargetLost(null); }, [sessionId]);
-  useEffect(() => {
-    const target = selectedTarget;
-    if (!target || selected || newSessionPending || !roster.source || !partner) return;
-    onSelectTarget(undefined);
-    // A recipient excluded because it is already the current conversation was not lost.
-    if (!relayTarget(target, partner)) return;
-    if (partner?.kind === 'agent' && partner.id && target.kind === 'instance' && workers.some(job => job.id === target.id && job.agent === partner.id)) return;
-    const last = remembered.current;
-    const name = last?.key === targetKey(target) ? last.name : target.kind === 'team'
-      ? roster.source?.teams.find(team => team.id === target.id)?.title || target.id
-      : target.kind === 'agent' ? roleTitle(roster.source?.roles.find(role => role.name === target.id), t, target.id) : `#${target.id.slice(-8)}`;
-    lostAtText.current = text;
-    setTargetLost(t('composer.targetLost', { name }));
-  }, [selectedTarget, selected, onSelectTarget, newSessionPending, roster, partner, workers, t, text]);
-  return { mentions: catalog.mentions, resolve: catalog.resolve, choices, selected, stepTarget, targetLost, clearTargetLost: () => setTargetLost(null) };
+  // A deleted recipient (or a roster still loading) must never turn into delivery to this tab.
+  const targetLost = selectedTarget && !selected ? t('composer.targetLost', { name: selectedTarget.id }) : null;
+  return { mentions: catalog.mentions, resolve: catalog.resolve, choices, selected, stepTarget, targetLost };
 }

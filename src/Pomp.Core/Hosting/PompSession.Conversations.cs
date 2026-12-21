@@ -169,7 +169,14 @@ namespace Pomp.Hosting
         }
         private static ConversationPartnerPayload CopyPartner(ConversationPartnerPayload value) => new ConversationPartnerPayload { Kind = value.Kind, Id = value.Id };
         private static string? Target(string? value) => string.IsNullOrWhiteSpace(value) ? null : value!.Trim();
-        private static ChatSendPayload CopySend(ChatSendPayload value) => new ChatSendPayload { ClientMessageId = value.ClientMessageId, Text = value.Text ?? "", ExpectedCommand = value.ExpectedCommand, IncludeEditorContext = !(value.RequestFiles?.Count > 0) && value.IncludeEditorContext, Team = Target(value.Team), Agent = Target(value.Agent), AgentInstance = Target(value.AgentInstance), Main = value.Main == true ? true : null, Attachments = value.Attachments?.Where(a => a != null).Select(a => new ChatAttachment { Path = a.Path }).ToList(), RequestFiles = PromptDisplay.CopyRequestFiles(value.RequestFiles) };
+        private static ChatSendPayload CopySend(ChatSendPayload value) => new ChatSendPayload
+        {
+            ClientMessageId = value.ClientMessageId, Text = value.Text ?? "", ExpectedCommand = value.ExpectedCommand, ReadOnly = value.ReadOnly,
+            IncludeEditorContext = !(value.RequestFiles?.Count > 0) && value.IncludeEditorContext,
+            CapturedEditorContext = value.CapturedEditorContext,
+            Team = Target(value.Team), Agent = Target(value.Agent), AgentInstance = Target(value.AgentInstance), Main = value.Main == true ? true : null,
+            Attachments = PromptDisplay.CopyAttachments(value.Attachments), RequestFiles = PromptDisplay.CopyRequestFiles(value.RequestFiles),
+        };
         private ConversationPartnerPayload ValidatePartner(ConversationPartnerPayload value)
         {
             if (value.Kind == "main") return new ConversationPartnerPayload();
@@ -378,9 +385,27 @@ namespace Pomp.Hosting
         }
         private ChatQueueStatePayload QueueView()
         {
-            lock (_stateLock) return new ChatQueueStatePayload { SessionId = _chatQueue.Count == 0 ? null : _queueSession, Paused = _queuePaused, Reason = _queueReason, Items = _chatQueue.Select(q => new ChatQueueItemPayload { Id = q.Id, Text = q.Send.Text, IncludeEditorContext = q.Send.IncludeEditorContext, Attachments = CopySend(q.Send).Attachments, RequestFiles = PromptDisplay.CopyRequestFiles(q.Send.RequestFiles), Team = q.Send.Team ?? (q.Partner?.Kind == "team" ? q.Partner.Id : null), Agent = q.Send.Agent ?? (q.Partner?.Kind == "agent" ? q.Partner.Id : null), AgentInstance = q.Send.AgentInstance, CreatedAt = q.CreatedAt, CanSteer = CanSteer(q.Send) && q.Relay?.RunAccess == null }).ToList() };
+            lock (_stateLock) return new ChatQueueStatePayload
+            {
+                SessionId = _chatQueue.Count == 0 ? null : _queueSession, Paused = _queuePaused, Reason = _queueReason,
+                Items = _chatQueue.Select(q => new ChatQueueItemPayload
+                {
+                    Id = q.Id, Text = q.Send.Text, IncludeEditorContext = q.Send.IncludeEditorContext,
+                    Attachments = PromptDisplay.CopyAttachments(q.Send.Attachments), RequestFiles = PromptDisplay.CopyRequestFiles(q.Send.RequestFiles),
+                    Team = q.Send.Team ?? (q.Partner?.Kind == "team" ? q.Partner.Id : null),
+                    Agent = q.Send.Agent ?? (q.Partner?.Kind == "agent" ? q.Partner.Id : null),
+                    AgentInstance = q.Send.AgentInstance, CreatedAt = q.CreatedAt, CanSteer = CanSteerQueued(q),
+                }).ToList(),
+            };
         }
-        private int QueueBytes() => System.Text.Encoding.UTF8.GetByteCount(Pomp.Json.PompJson.Serialize(QueueView()));
+        private int QueueBytes()
+        {
+            // The UI gets only the context choice. Count the private snapshots retained by the host too.
+            var bytes = System.Text.Encoding.UTF8.GetByteCount(Pomp.Json.PompJson.Serialize(QueueView()));
+            foreach (var item in _chatQueue)
+                if (item.Send.CapturedEditorContext is { } snapshot) bytes += System.Text.Encoding.UTF8.GetByteCount(snapshot.Text);
+            return bytes;
+        }
         private void PublishChatQueue()
         {
             _ui.Post(UiMessageTypes.ChatQueueState, QueueView(), UiDelivery.State);
@@ -392,10 +417,12 @@ namespace Pomp.Hosting
             lock (_stateLock) { if (onlyIfItems && _chatQueue.Count == 0) return; _queuePaused = true; _queueReason = reason; }
             PublishChatQueue();
         }
-        private static void ValidateQueuedSend(ChatSendPayload send)
+        private static int ValidateQueuedSend(ChatSendPayload send)
         {
             var scope = PromptDisplay.ValidateRequestFiles(send.RequestFiles);
-            if (scope.Length > 0 && (send.ExpectedCommand != null || (send.Text ?? "").TrimStart().StartsWith("/", StringComparison.Ordinal)))
+            if (send.ReadOnly && !string.IsNullOrWhiteSpace(send.AgentInstance))
+                throw new InvalidOperationException(PompLanguage.Pick("대상 또는 참고 자료가 올바르지 않아요. 다시 선택해 주세요.", "Invalid target or reference. Select it again."));
+            if ((scope.Length > 0 || send.CapturedEditorContext != null || send.ReadOnly) && (send.ExpectedCommand != null || (send.Text ?? "").TrimStart().StartsWith("/", StringComparison.Ordinal)))
                 throw new InvalidOperationException(PompLanguage.Pick("대상을 지정한 요청은 슬래시 명령과 함께 사용할 수 없어요. 일반 요청으로 보내 주세요.", "Scoped requests cannot be combined with slash commands. Send a plain-language request instead."));
             if (string.IsNullOrWhiteSpace(send.Text) && (send.Attachments == null || send.Attachments.Count == 0) && !(send.RequestFiles?.Count > 0)) throw new ArgumentException(PompLanguage.Pick("메시지가 비어 있어요.", "Message is empty."));
             if (send.Attachments?.Any(a => a.Path == null || a.Path.Length > 4096 || a.Path.Any(char.IsControl)) == true) throw new ArgumentException(PompLanguage.Pick("첨부 파일 경로가 올바르지 않아요.", "An attachment path is invalid."));
@@ -403,10 +430,16 @@ namespace Pomp.Hosting
             // longer of the two (PromptDisplay.AttachmentsHeader), so it bounds either.
             var paths = send.Attachments?.Select(a => "- " + a.Path).ToList() ?? new List<string>();
             var message = paths.Count == 0 ? send.Text : PromptDisplay.AttachmentsHeader(true) + "\n" + string.Join("\n", paths) + "\n\n" + send.Text;
-            if (scope.Length > 0) message = scope + "\n\n" + message;
+            var prefix = scope.Length > 0 ? scope : send.CapturedEditorContext?.Text;
+            if (!string.IsNullOrEmpty(prefix)) message = prefix + "\n\n" + message;
+            if (send.ReadOnly) message = PromptDisplay.ReadOnlyRequest(message ?? string.Empty);
             var probe = new JObject { ["type"] = "prompt", ["id"] = "prompt-queue", ["message"] = message };
-            if (Pomp.Transport.NdjsonWriter.Encode(probe).Length > MaxPromptFrameBytes) throw new ArgumentException(PompLanguage.Pick("메시지가 너무 커요.", "Message is too large."));
-            if (new[] { send.Team, send.Agent, send.AgentInstance }.Count(t => !string.IsNullOrWhiteSpace(t)) > 1) throw new ArgumentException(PompLanguage.Pick("보낼 대상이 너무 많아요.", "Too many targets."));
+            var bytes = Pomp.Transport.NdjsonWriter.Encode(probe).Length;
+            if (bytes > MaxPromptFrameBytes) throw new ArgumentException(PompLanguage.Pick("메시지가 너무 커요.", "Message is too large."));
+            var recipients = (send.Main == true ? 1 : 0) + (string.IsNullOrWhiteSpace(send.Team) ? 0 : 1)
+                + (string.IsNullOrWhiteSpace(send.Agent) ? 0 : 1) + (string.IsNullOrWhiteSpace(send.AgentInstance) ? 0 : 1);
+            if (recipients > 1) throw new ArgumentException(PompLanguage.Pick("보낼 대상이 너무 많아요.", "Too many targets."));
+            return bytes;
         }
         // Called under the send decision's state lock; Stop must not race a first-item pause reset.
         private QueuedChat EnqueueChatLocked(ChatSendPayload send, ConversationPartnerPayload? partner, long generation, bool allowResume = true, InboundRelay? relay = null)
@@ -428,7 +461,8 @@ namespace Pomp.Hosting
         }
         private void PublishQueuedChat(ChatSendPayload send, QueuedChat item)
         {
-            _ui.Post(UiMessageTypes.ChatQueued, new ChatQueuedPayload { ClientMessageId = send.ClientMessageId, ItemId = item.Id }, UiDelivery.State);
+            // A detached tab also needs the acknowledgement to retire its page-local copy on resume.
+            _ui.Post(UiMessageTypes.ChatQueued, new ChatQueuedPayload { ClientMessageId = send.ClientMessageId, ItemId = item.Id });
             PublishChatQueue();
         }
         private Task HandleQueueAsync(JObject args)
@@ -541,15 +575,23 @@ namespace Pomp.Hosting
                         ?? throw new InvalidOperationException(PompLanguage.Pick("대화 상대를 찾을 수 없어요.", "Conversation partner was not found."))
                         : new ConversationPartnerPayload { Kind = entry.Target.Kind, Id = entry.Target.Id };
                     var send = new ChatSendPayload { ClientMessageId = "history-" + Guid.NewGuid().ToString("N"), Text = entry.Text,
-                        RequestFiles = PromptDisplay.CopyRequestFiles(entry.RequestFiles), IncludeEditorContext = false,
+                        Attachments = PromptDisplay.CopyAttachments(entry.Attachments),
+                        RequestFiles = PromptDisplay.CopyRequestFiles(entry.RequestFiles), ReadOnly = entry.ReadOnly,
+                        IncludeEditorContext = entry.HasEditorContext, CapturedEditorContext = entry.CapturedEditorContext,
                         Team = target.Kind == "team" ? target.Id : null, Agent = target.Kind == "agent" ? target.Id : null,
                         AgentInstance = target.Kind == "dm" ? target.Id : null };
-                    long generation; QueuedChat? queued;
-                    // A run for another agent or team goes to that partner's tab again; it never waits in this conversation's queue.
-                    var relayed = RelayTarget(CopySend(send)) != null;
-                    lock (_stateLock) { generation = _chatStopGeneration; queued = !relayed && send.AgentInstance == null && (ChatRunBusyLocked() || _chatQueue.Count > 0) ? EnqueueChatLocked(send, null, generation) : null; }
-                    if (queued != null) { PublishQueuedChat(send, queued); ScheduleQueueDispatch(); }
-                    else if (!await HandleChatSendAsync(send, generation).ConfigureAwait(false)) throw new InvalidOperationException(PompLanguage.Pick("실행 기록을 다시 보내지 못했어요.", "Run history could not be sent again."));
+                    if (send.RequestFiles?.Any(file => file.Range is { Fingerprint: null }) == true)
+                        throw new InvalidOperationException(PompLanguage.Pick("코드 범위를 다시 선택해 주세요.", "Select the code range again."));
+                    long generation; string? session;
+                    lock (_stateLock)
+                    {
+                        generation = _chatStopGeneration;
+                        session = _info.SessionId;
+                        // Child identifiers are scoped to the conversation, not unique across tabs.
+                        if (target.Kind == "dm" && entry.SessionId != session) throw StaleBubble();
+                    }
+                    if (!await HandleChatSendAsync(send, generation, expectedSession: session, acceptQueued: true).ConfigureAwait(false))
+                        throw new InvalidOperationException(PompLanguage.Pick("실행 기록을 다시 보내지 못했어요.", "Run history could not be sent again."));
                 }
                 PublishRunHistory(); Reply(UiMessageTypes.AgentsHistoryReply, requestId, null);
             }
@@ -564,11 +606,11 @@ namespace Pomp.Hosting
                     if (_relayRuns.Count >= 64) _relayRuns.Clear();
                     _relayRuns[turn.PromptId] = relay;
                 }
-            var kind = send.Team != null ? "team" : send.Agent != null ? "agent" : send.AgentInstance != null ? "dm" : null;
+            var kind = send.Team != null ? "team" : send.Agent != null ? "agent" : null;
             if (kind == null) { lock (_stateLock) _peerDispatch = null; return; }
-            var id = send.Team ?? send.Agent ?? send.AgentInstance!;
+            var id = send.Team ?? send.Agent!;
             var roster = GetAgentRoster(); var team = kind == "team" ? roster.ListTeams().FirstOrDefault(t => string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase) && !t.Shadowed && string.IsNullOrEmpty(t.Error)) : null;
-            var title = kind == "team" ? team?.Title : kind == "agent" ? roster.ListRoles().FirstOrDefault(r => r.Name == id && !r.Shadowed)?.Title : (_backgroundAgents.View()["jobs"] as JArray)?.OfType<JObject>().FirstOrDefault(j => (string?)j["id"] == id)?["agent"]?.ToString();
+            var title = kind == "team" ? team?.Title : roster.ListRoles().FirstOrDefault(r => r.Name == id && !r.Shadowed)?.Title;
             var history = RunHistory();
             string session;
             lock (_stateLock)
@@ -580,7 +622,8 @@ namespace Pomp.Hosting
             if (history == null || relay != null) return;
             try
             {
-                var runId = history.Begin(session, new AgentRunTargetPayload { Kind = kind, Id = id, Title = title ?? id }, send.Text, turn.PromptId, send.RequestFiles);
+                var runId = history.Begin(session, new AgentRunTargetPayload { Kind = kind, Id = id, Title = title ?? id }, send.Text,
+                    turn.PromptId, send.RequestFiles, send.Attachments, send.ReadOnly, send.CapturedEditorContext);
                 bool active;
                 lock (_stateLock) { turn.History = history; turn.RunId = runId; active = _turns.ContainsKey(turn.PromptId); }
                 if (!active) history.End(runId, "error");

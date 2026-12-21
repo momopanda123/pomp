@@ -36,8 +36,8 @@ namespace Pomp.Tools
                 Description =
                     "List the open Visual Studio solution as an indented tree of projects, folders and files, with paths relative to the workspace root. " +
                     "Use it to discover project names and file locations (for read_buffer, build_solution, ...). " +
-                    "Project lines are `project Name (kind, frameworks) path`; folder lines show the folder path followed by `/`; " +
-                    "a file line shows just the file name when the file sits directly in the folder or project directory printed above it, otherwise its full relative path. " +
+                    "Project lines are `project Name (kind, frameworks) path`; physical folder paths end with `/`; `group Name` is a logical group, not a path. " +
+                    "A file line shows just the file name when the file sits directly in the folder or project directory printed above it, otherwise its full relative path. " +
                     "`pattern` narrows the tree to matching items (case-insensitive substring, or glob with * and ?).",
                 Parameters = new SchemaBuilder()
                     .String("pattern", "Case-insensitive substring or glob (* and ?) matched against item names and paths. Default: everything.")
@@ -223,8 +223,8 @@ namespace Pomp.Tools
                     return path == "." ? string.Empty : path;
                 }
 
-                state.Builder.Append(name).Append('/');
-                return parentDir == null ? null : Combine(parentDir, name);
+                state.Builder.Append("group ").Append(name);
+                return null;
             }
 
             if (IsKind(node, "file"))

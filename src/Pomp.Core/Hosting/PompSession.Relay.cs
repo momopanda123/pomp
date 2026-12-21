@@ -46,6 +46,8 @@ namespace Pomp.Hosting
         /// <summary>An event rule sent it: its turn must not forward again.</summary>
         public bool FromHook { get; set; }
         public string SourceSession { get; set; } = "";
+        /// <summary>Page correlation at the sender, distinct from the recipient's synthetic message id.</summary>
+        public string? SourceClientMessageId { get; set; }
         public string Root { get; set; } = "";
         /// <summary>The run-history entry the sending conversation made for it (a remote message: the hub's delivery id).</summary>
         public string? RunId { get; set; }
@@ -68,6 +70,7 @@ namespace Pomp.Hosting
         public string? Text { get; set; }
         public bool Truncated { get; set; }
         public string? Error { get; set; }
+        public string? RejectedClientMessageId { get; set; }
         /// <summary>The recipient's conversation, once the message reached it.</summary>
         public string? SessionId { get; set; }
         public string? RunId { get; set; }
@@ -119,9 +122,11 @@ namespace Pomp.Hosting
             public InboundRelay(PartnerRelay relay)
             {
                 Id = relay.Id; SourceSession = relay.SourceSession; RunId = relay.RunId; RunAccess = relay.RunAccess; RunBudget = relay.RunBudget;
+                SourceClientMessageId = relay.SourceClientMessageId;
             }
             public string Id { get; }
             public string SourceSession { get; }
+            public string? SourceClientMessageId { get; }
             public string? RunId { get; }
             public string? RunAccess { get; }
             public long? RunBudget { get; }
@@ -247,13 +252,6 @@ namespace Pomp.Hosting
         /// </summary>
         private bool RelayOut(ChatSendPayload send, ConversationPartnerPayload target, string? queuedItemId)
         {
-            if (queuedItemId != null)
-            {
-                // An item of this conversation's queue: it leaves the queue here, whether or not it can be delivered.
-                lock (_stateLock) _chatQueue.RemoveAll(item => item.Id == queuedItemId);
-                PublishChatQueue();
-            }
-
             string session, root; IPartnerRelayHost host;
             var relayId = "relay-" + Guid.NewGuid().ToString("N");
             var text = send.Text ?? "";
@@ -276,26 +274,39 @@ namespace Pomp.Hosting
                 record = new JObject
                 {
                     ["kind"] = "sent", ["relayId"] = relayId, ["target"] = new JObject { ["kind"] = target.Kind, ["id"] = target.Id },
-                    ["text"] = text.Length > RestoredTextLimit ? text.Substring(0, RestoredTextLimit) : text,
-                    ["attachments"] = attachments.Count == 0 ? null : new JArray(attachments.Take(50).ToArray<object>()),
+                    ["text"] = text,
+                    ["attachments"] = attachments.Count == 0 ? null : new JArray(attachments),
                     ["requestFiles"] = PromptDisplay.RequestFilesJson(send.RequestFiles),
+                    ["readOnly"] = send.ReadOnly,
+                    ["hasEditorContext"] = send.CapturedEditorContext != null,
                     ["at"] = DateTimeOffset.UtcNow.ToString("O"),
                 };
-                if (send.RequestFiles?.Count > 0 && Pomp.Transport.NdjsonWriter.Encode(RelayRecordCommand(session, record, new string('0', 32))).Length > MaxPromptFrameBytes)
+                if (Pomp.Transport.NdjsonWriter.Encode(RelayRecordCommand(session, record, new string('0', 32))).Length > MaxPromptFrameBytes)
                     throw new InvalidOperationException(PompLanguage.Pick("요청 범위가 너무 커서 전달 기록에 저장할 수 없어요.", "The request scope is too large to preserve in relay history."));
             }
             catch (Exception ex)
             {
+                if (queuedItemId != null) PauseChatQueue(ex.Message);
                 _ui.Post(UiMessageTypes.Error, new UiErrorInfo { Code = "queue_rejected", ClientMessageId = send.ClientMessageId, Message = ex.Message, Retryable = false }, UiDelivery.State);
                 return false;
             }
 
+            // A relay record is larger than a plain prompt. Keep the item until both budgets and the recipient pass.
+            if (queuedItemId != null)
+            {
+                lock (_stateLock)
+                {
+                    if (_queuePaused || session != _queueSession || _chatQueue.RemoveAll(item => item.Id == queuedItemId) == 0) return false;
+                }
+                PublishChatQueue();
+            }
             var fromHook = send.ClientMessageId?.StartsWith(HookMessagePrefix, StringComparison.Ordinal) == true;
             // One run-history entry per relayed message, made here: its status follows the delivery, and a rerun sends it again.
             string? runId = null;
             try
             {
-                runId = RunHistory()?.Begin(session, new AgentRunTargetPayload { Kind = target.Kind, Id = target.Id ?? "", Title = RelayTargetTitle(target) }, text, relayId, send.RequestFiles);
+                runId = RunHistory()?.Begin(session, new AgentRunTargetPayload { Kind = target.Kind, Id = target.Id ?? "", Title = RelayTargetTitle(target) },
+                    text, relayId, send.RequestFiles, send.Attachments, send.ReadOnly, send.CapturedEditorContext);
                 if (runId != null) PublishRunHistory();
             }
             catch (Exception ex) { _logger.Warn("Run history could not be started: " + ex.Message); }
@@ -306,15 +317,18 @@ namespace Pomp.Hosting
                 Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 Attachments = attachments.Count == 0 ? null : attachments.Select(path => new ChatAttachment { Path = path }).ToList(),
                 RequestFiles = PromptDisplay.CopyRequestFiles(send.RequestFiles),
-                Target = CopyPartner(target), Status = "sending",
+                Target = CopyPartner(target), Status = "sending", ReadOnly = send.ReadOnly,
+                HasEditorContext = send.CapturedEditorContext != null,
             });
             AddRelayRecord(session, record);
             host.Deliver(this, new PartnerRelay
             {
                 Id = relayId, Target = CopyPartner(target), FromHook = fromHook, SourceSession = session, Root = root, RunId = runId,
+                SourceClientMessageId = send.ClientMessageId,
                 Send = new ChatSendPayload
                 {
                     ClientMessageId = (fromHook ? HookMessagePrefix : "") + relayId, Text = send.Text ?? "", IncludeEditorContext = send.IncludeEditorContext,
+                    CapturedEditorContext = send.CapturedEditorContext, ReadOnly = send.ReadOnly,
                     Attachments = attachments.Count == 0 ? null : attachments.Select(path => new ChatAttachment { Path = path }).ToList(),
                     RequestFiles = PromptDisplay.CopyRequestFiles(send.RequestFiles),
                 },
@@ -356,6 +370,7 @@ namespace Pomp.Hosting
             {
                 RelayId = update.RelayId, Target = CopyPartner(update.Target), Status = update.Status, Text = text,
                 Truncated = update.Truncated ? true : (bool?)null, Error = update.Error ?? update.Detail, SessionId = update.SessionId,
+                RejectedClientMessageId = update.RejectedClientMessageId,
             });
             AddRelayRecord(sourceSession, new JObject
             {
@@ -543,13 +558,14 @@ namespace Pomp.Hosting
             try { requestFiles = PromptDisplay.RequestFilesArgument(details!["requestFiles"], requireExisting: false); }
             catch (InvalidOperationException) { return null; }
             var files = (details!["attachments"] as JArray)?.Where(item => item.Type == JTokenType.String).Select(item => (string)item!)
-                .Where(path => path.Length > 0 && path.Length <= 4096 && !path.Any(char.IsControl)).Take(50).Select(path => new ChatAttachment { Path = path }).ToList();
+                .Where(path => path.Length > 0 && path.Length <= 4096 && !path.Any(char.IsControl)).Select(path => new ChatAttachment { Path = path }).ToList();
             return new ChatRelaySentPayload
             {
-                RelayId = id, Text = text.Length > RestoredTextLimit ? text.Substring(0, RestoredTextLimit) : text, Target = target,
+                RelayId = id, Text = text, Target = target,
                 Timestamp = DateTimeOffset.TryParse((string?)details!["at"], out var at) ? at.ToUnixTimeMilliseconds() : (long?)null,
                 Attachments = files == null || files.Count == 0 ? null : files, Status = "unknown",
-                RequestFiles = requestFiles,
+                RequestFiles = requestFiles, ReadOnly = details.GetBool("readOnly") == true,
+                HasEditorContext = details.GetBool("hasEditorContext") == true,
             };
         }
 
@@ -652,9 +668,15 @@ namespace Pomp.Hosting
         internal void AcceptRelay(PartnerRelay relay)
         {
             var inbound = new InboundRelay(relay);
-            lock (_stateLock) _inboundRelays[relay.Id] = inbound;
+            string session;
+            lock (_stateLock)
+            {
+                if (relay.Target.Kind != _partner.Kind || relay.Target.Id != _partner.Id) throw StaleBubble();
+                session = _info.SessionId ?? throw StaleBubble();
+                _inboundRelays[relay.Id] = inbound;
+            }
             _goalRunner?.Stop(PompLanguage.Pick("채팅을 직접 입력해서 목표 실행을 중지했어요.", "Goal execution stopped by manual chat input."));
-            QueueChatInput(relay.Send, steer: false, inbound);
+            QueueChatInput(relay.Send, steer: false, inbound, selectedSession: session);
         }
 
         /// <summary>After the message went through admission: one that was neither queued nor started was not taken.</summary>
@@ -665,19 +687,6 @@ namespace Pomp.Hosting
             if (refused)
                 FinishInboundRelay(relay, "failed", relay.Refusal ?? PompLanguage.Pick("받는 대화가 메시지를 받지 못했어요.", "That conversation did not take the message."), null);
             else PublishInboundRelays();
-        }
-
-        /// <summary>The queue's "send now" gave the message to the running agent: it ends with that turn (or at once, when none is left).</summary>
-        private void AttachRelayToRunningTurn(InboundRelay relay)
-        {
-            bool attached;
-            lock (_stateLock)
-            {
-                var turn = _turns.Values.FirstOrDefault();
-                attached = turn != null;
-                if (turn != null) { turn.Relays.Add(relay); relay.State = RelayState.Running; }
-            }
-            if (attached) PublishInboundRelays(); else FinishInboundRelay(relay, "done", null, null);
         }
 
         private void FinishInboundRelay(InboundRelay relay, string status, string? error, string? text)
@@ -693,6 +702,8 @@ namespace Pomp.Hosting
             RelayChanged?.Invoke(this, new RelayChangedEventArgs(new RelayUpdate
             {
                 RelayId = relay.Id, Status = status, Error = status == "done" ? null : error, SessionId = session,
+                RejectedClientMessageId = status == "failed" && (relay.State == RelayState.Admitting || relay.Refusal != null)
+                    ? relay.SourceClientMessageId : null,
                 Text = string.IsNullOrWhiteSpace(text) ? null : truncated ? text!.Substring(0, RelayTextLimit) : text, Truncated = truncated,
             }));
         }

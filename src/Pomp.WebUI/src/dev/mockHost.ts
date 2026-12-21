@@ -2757,7 +2757,10 @@ export function installMockHost(): void {
         startTurn({ ...(originalInputs.get(user) ?? { text: user.text, requestFiles: user.requestFiles, includeEditorContext: false }),
           clientMessageId: nextId('retry') }, opts.scenario, true);
       }
-      post('chat/messageActionResult', { requestId: command.requestId, ok: true, ...(rewind ? { rewindText: messages[userIndex]!.text } : {}) });
+      const original = rewind ? messages[userIndex] : undefined;
+      post('chat/messageActionResult', { requestId: command.requestId, ok: true, ...(original ? {
+        rewindText: original.text, rewindRequestFiles: original.requestFiles, rewindAttachments: originalInputs.get(original)?.attachments,
+      } : {}) });
       return;
     }
     post('chat/messageActionResult', { requestId: command.requestId, ok: true });
@@ -2966,7 +2969,7 @@ export function installMockHost(): void {
   let questionsEnabled = true;
   let editorFollow: HostToUi['host/editorFollow'] = { live: false, bookmarks: false };
   const postHello = (): void => {
-    post('host/hello', { version: '0.3.0-mock', vsVersion: '17.12 (mock)', locale: opts.locale, includeEditorContextByDefault: true, composerPredictions: new URLSearchParams(window.location.search).get('composerPredictions') === '1', wordCompletion: new URLSearchParams(window.location.search).get('wordCompletion') !== '0', autoExpandThinking: new URLSearchParams(window.location.search).get('autoExpandThinking') === '1', approvalMode, questionsEnabled, shortcuts: { ...DEFAULT_SHORTCUTS } });
+    post('host/hello', { version: '0.3.0-mock', vsVersion: '17.12 (mock)', locale: opts.locale, includeEditorContextByDefault: true, workTargets: true, composerPredictions: new URLSearchParams(window.location.search).get('composerPredictions') === '1', wordCompletion: new URLSearchParams(window.location.search).get('wordCompletion') !== '0', autoExpandThinking: new URLSearchParams(window.location.search).get('autoExpandThinking') === '1', approvalMode, questionsEnabled, shortcuts: { ...DEFAULT_SHORTCUTS } });
   };
 
   const sent: unknown[] = [];
@@ -3180,6 +3183,7 @@ export function installMockHost(): void {
           if (cmd.mode === 'ultra') {
             mode.ultraWorker = cmd.ultraWorker;
             mode.ultraThinking = cmd.ultraThinking;
+            mode.ultraWorkers = cmd.ultraWorkers;
           } else if (cmd.mode === 'persistent') {
             mode.persistentThinking = cmd.persistentThinking;
             mode.durationMinutes = cmd.maxMinutes;

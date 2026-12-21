@@ -37,6 +37,9 @@ export interface QueueState { sessionId?: string | null; items: QueueItem[]; pau
 export interface HistoryFilter { kind?: 'main' | 'team' | 'agent' | 'dm'; id?: string; status?: string; includePinned: boolean }
 export interface AgentHistoryMember { agent: string; jobId: string; status: string; toolCount: number; tokens: number | null; durationMs: number | null; result?: string | null }
 export interface AgentHistoryEntry {
+  attachments?: { path: string }[];
+  hasEditorContext?: boolean;
+  readOnly?: boolean;
   id: string; sessionId: string; promptId?: string; target: { kind: 'main' | 'team' | 'agent' | 'dm'; id: string; title: string };
   text: string; startedAt: string; endedAt?: string; status: string; pinned: boolean; label?: string; members: AgentHistoryMember[];
   requestFiles?: RequestFile[];

@@ -207,9 +207,15 @@ namespace Pomp.Hosting
             var requestId = args.GetString("requestId");
             var action = args.GetString("action"); var session = args.GetString("sessionId");
             var role = args.GetString("role"); var bubble = args.GetString("bubbleId"); var prompt = args.GetString("promptId");
-            void Reply(string? error, string? rewindText = null) => _ui.Post(UiMessageTypes.ChatMessageActionResult,
-                rewindText != null ? (object)new { requestId, ok = error == null, error, rewindText } : new { requestId, ok = error == null, error },
-                UiDelivery.State);
+            void Reply(string? error, string? rewind = null) => _ui.Post(UiMessageTypes.ChatMessageActionResult,
+                new
+                {
+                    requestId, ok = error == null, error,
+                    rewindText = rewind == null ? null : PromptDisplay.UserText(rewind),
+                    rewindReadOnly = PromptDisplay.IsReadOnlyRequest(rewind),
+                    rewindRequestFiles = PromptDisplay.RequestFiles(rewind),
+                    rewindAttachments = PromptDisplay.ReferenceAttachments(rewind),
+                }, UiDelivery.State);
             try
             {
                 OmpConnection? connection; AcpClient? client; CancellationToken epoch; string root; string? model;
@@ -310,6 +316,38 @@ namespace Pomp.Hosting
             public List<ChatAttachment>? RequestFiles;
             public ChatEditorContext? EditorContext;
             public AcpClient? Acp;
+            public string? Team;
+
+            public ChatSendPayload RetrySend() => new ChatSendPayload
+            {
+                Text = PromptDisplay.UserText(Text, keepRoutingBrief: Acp == null),
+                ReadOnly = PromptDisplay.IsReadOnlyRequest(Text),
+                Attachments = PromptDisplay.ReferenceAttachments(Text), RequestFiles = RequestFiles,
+                CapturedEditorContext = PromptDisplay.StoredContext(Text, EditorContext),
+                IncludeEditorContext = PromptDisplay.HasEditorContext(Text), Team = Team, Main = Team == null ? true : null,
+            };
+        }
+
+        private async Task<StoredPrompt> PrepareReplayAsync(string raw, string root, CancellationToken epoch, AcpExchange? exchange = null)
+        {
+            // A native team tab can also contain main-only turns. Only the extension's saved team
+            // envelope dispatches again; ACP strips its role brief and keeps the recipient separately.
+            var team = exchange == null ? PromptDisplay.RequestTeam(raw) : exchange.Team;
+            lock (_stateLock)
+            {
+                if (exchange != null && (exchange.Target?.Kind != _partner.Kind || exchange.Target?.Id != _partner.Id)) throw StaleBubble();
+                if (team != null && (_partner.Kind != "team" || _partner.Id != team)) throw StaleBubble();
+            }
+            if (exchange == null && team != null) raw = PromptDisplay.TeamRequestBody(raw, team) ?? throw StaleBubble();
+            var files = PromptDisplay.RequestFiles(raw, retry: true);
+            var editor = PromptDisplay.EditorContext(raw, null);
+            if (PromptDisplay.HasEditorContext(raw)) RequireEditorRead(editor?.Path == "(untitled)" ? null : editor?.Path);
+            await ValidateWorkRangesAsync(files, epoch).ConfigureAwait(false);
+            return new StoredPrompt
+            {
+                Text = PromptDisplay.RefreshRequestFiles(raw, files), RequestFiles = files,
+                EditorContext = PromptDisplay.EditorContext(raw, root), Team = team,
+            };
         }
 
         private void CheckMessageActionIdle(Func<bool> currentLocked)
@@ -353,16 +391,15 @@ namespace Pomp.Hosting
                     if (!ChatMessageBranch.CanRetry(target)) throw new InvalidOperationException(PompLanguage.Pick("이 요청을 원래 형식 그대로 다시 보낼 수 없어요.", "This request cannot be safely resubmitted in its original form."));
                     var message = target.GetObject("message")!;
                     var raw = ChatMessageBranch.RequestText(message)!;
-                    replay = new StoredPrompt { Text = raw, Images = ChatMessageBranch.Images(message), RequestFiles = PromptDisplay.RequestFiles(raw, retry: true), EditorContext = PromptDisplay.EditorContext(raw, root) };
-                    var probe = OmpCommands.Prompt(raw); probe["id"] = "prompt-9223372036854775807";
+                    replay = await PrepareReplayAsync(raw, root, epoch).ConfigureAwait(false);
+                    replay.Images = ChatMessageBranch.Images(message);
+                    var probe = OmpCommands.Prompt(replay.Text); probe["id"] = "prompt-9223372036854775807";
                     if (replay.Images != null) probe["images"] = replay.Images;
                     if (Pomp.Transport.NdjsonWriter.Encode(probe).Length > MaxPromptFrameBytes) throw new InvalidOperationException(PompLanguage.Pick("원본 요청이 너무 커서 재시도할 수 없어요.", "The original request exceeds the prompt size limit."));
                 }
                 else
                 {
-                    var raw = ChatMessageBranch.RequestText(target.GetObject("message"));
-                    var plain = PromptDisplay.UserText(raw);
-                    if (!string.IsNullOrEmpty(plain)) rewindText = plain;
+                    rewindText = ChatMessageBranch.RequestText(target.GetObject("message"));
                 }
             }
             var before = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), epoch).ConfigureAwait(false);
@@ -412,10 +449,7 @@ namespace Pomp.Hosting
                 if (replay != null)
                 {
                     long generation; lock (_stateLock) { if (next != _info.SessionId || !ReferenceEquals(connection, _epochConnection)) throw StaleBubble(); generation = _chatStopGeneration; }
-                    var team = partner.Kind == "team" && partner.Id != null;
-                    var send = new ChatSendPayload { Text = PromptDisplay.UserText(replay.Text, keepRoutingBrief: !team), Attachments = PromptDisplay.ReferenceAttachments(replay.Text), RequestFiles = replay.RequestFiles, IncludeEditorContext = false, Main = !team };
-                    if (team) replay.Text = PromptDisplay.TeamRequestBody(replay.Text, partner.Id!) ?? replay.Text;
-                    if (!await HandleChatSendAsync(send, generation, epoch, next, bypassQueue: true, replay: replay).ConfigureAwait(false)) throw new InvalidOperationException(PompLanguage.Pick("원래 요청을 보내지 못했어요.", "The original request was not sent."));
+                    if (!await HandleChatSendAsync(replay.RetrySend(), generation, epoch, next, bypassQueue: true, replay: replay).ConfigureAwait(false)) throw new InvalidOperationException(PompLanguage.Pick("원래 요청을 보내지 못했어요.", "The original request was not sent."));
                 }
                 return rewindText;
             }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import { roleTitle } from './bundledDescriptions';
 import { engineAbortText } from './engineAbortText';
-import { emptyComposer } from './composerState';
+import { emptyComposer, hasDraftInput, requestScopeError } from './composerState';
 import { withChatUsage } from './chatUsage';
 import { USAGE_REPLY_TIMEOUT_MS } from './usage';
 import { Composer, type AppCommand } from './components/Composer';
@@ -346,16 +346,32 @@ export function App() {
       && !state.session?.hasPendingAsyncWork && !state.pendingQueued.some(item => !item.failed) && !state.queue.items.length
       && !goal.card && !attention.terminal && (!roster || roster.sessionId === sessionId),
     modeLocked, () => !!pendingSwitch.current || sending.current || !!queueSubmitting.current);
-  const sendMessage = useCallback((text: string, attachments: WorkspaceFile[] = [], clearDraft = false, target?: SendTarget | null | 'local', preserveDraftTarget = false, includeEditorContext?: boolean, requestFiles: DraftRequestFile[] = [], editorOwner?: string, restoreMode?: 'normal' | 'ultra'): SendResult => {
+  const refuseScope = (files: DraftRequestFile[]): boolean => {
+    const reason = requestScopeError(files, latest.current.hello?.workTargets);
+    if (!reason) return false;
+    dispatch({ type: 'localNotice', level: 'warning', message: makeTranslate(latest.current.locale)(reason) });
+    return true;
+  };
+  const sendMessage = useCallback((text: string, attachments: WorkspaceFile[] = [], clearDraft = false, target?: SendTarget | null | 'local', preserveDraftTarget = false, includeEditorContext?: boolean, requestFiles: DraftRequestFile[] = [], editorOwner?: string, restoreMode?: 'normal' | 'ultra', snapshot?: string, readOnly?: boolean): SendResult => {
     const current = latest.current;
     if (modeLocked.current) return { ok: false, reason: 'busy' };
-    if (requestFiles.length && !text.trim()) return { ok: false, reason: 'notified' };
+    if (requestFiles.length && (!text.trim() || refuseScope(requestFiles))) return { ok: false, reason: 'notified' };
     // Check the actual outgoing text, not just the outer command: /agent, /team and /steer unwrap their message first.
-    if (requestFiles.length && text.trimStart().startsWith('/')) {
+    const editorSnapshot = requestFiles.length ? undefined : snapshot ?? (clearDraft ? current.composer.editorSnapshot : undefined);
+    readOnly ??= clearDraft ? current.composer.readOnly : undefined;
+    if (current.hello?.workTargets !== true && (readOnly || editorSnapshot)) {
+      dispatch({ type: 'localNotice', level: 'warning', message: makeTranslate(current.locale)('composer.unsupportedScope') });
+      return { ok: false, reason: 'notified' };
+    }
+    if ((requestFiles.length || editorSnapshot || readOnly) && text.trimStart().startsWith('/')) {
       dispatch({ type: 'localNotice', level: 'warning', message: makeTranslate(current.locale)('composer.filesCommand') });
       return { ok: false, reason: 'notified' };
     }
-    const destination = target === undefined ? current.selectedTarget : target === 'local' ? undefined : target ?? undefined;
+    const destination = target === undefined ? current.composer.selectedTarget : target === 'local' ? undefined : target ?? undefined;
+    if (readOnly && destination?.kind === 'instance') {
+      dispatch({ type: 'localNotice', level: 'warning', message: makeTranslate(current.locale)('composer.invalidPrefill') });
+      return { ok: false, reason: 'notified' };
+    }
     const expectedCommand = isAcpSession(current.session) ? undefined : expectedEngineCommand(text, current.commands.commands);
     if (expectedCommand && destination) {
       dispatch({ type: 'localNotice', level: 'warning', message: makeTranslate(current.locale)('slash.remoteTarget') });
@@ -367,7 +383,9 @@ export function App() {
     if (current.session?.recoveryStatus === 'restoring' || current.session?.recoveryStatus === 'failed') return { ok: false, reason: 'busy' };
     if (editorOwner !== undefined && editorOwner !== editorSession(current)) return { ok: false, reason: 'busy' };
     const id = newId();
-    const message = { clientMessageId: id, sessionId: current.session?.sessionId, text, ...(expectedCommand ? { expectedCommand } : {}), includeEditorContext: !requestFiles.length && (includeEditorContext ?? current.includeEditorContext),
+    const message = { clientMessageId: id, sessionId: current.session?.sessionId, text, ...(expectedCommand ? { expectedCommand } : {}), includeEditorContext: !requestFiles.length && (!!editorSnapshot || (includeEditorContext ?? current.includeEditorContext)),
+      ...(editorSnapshot ? { editorSnapshot } : {}),
+      ...(readOnly ? { readOnly: true } : {}),
       ...(restoreMode ? { restoreMode } : {}),
       ...(requestFiles.length ? { requestFiles: requestFiles.map(requestFilePayload) } : {}),
       ...(attachments.length > 0 ? { attachments: attachments.map(file => ({ path: file.fullPath })) } : {}), ...(target === 'local' ? { main: true as const } : targetPayload(destination)) };
@@ -375,11 +393,12 @@ export function App() {
     if (rejection) return { ok: false, ...rejection };
     if (queued) queueSubmitting.current = id; else sending.current = true;
     if (!send('chat/send', message)) { sending.current = false; queueSubmitting.current = undefined; return { ok: false, reason: 'hostUnavailable' }; }
-    dispatch({ type: 'userSend', id, at: Date.now(), text, attachments, requestFiles, clearDraft, target: destination, preserveDraftTarget, queued });
-    rememberPrompt(current.session?.workingDirectory ?? '', text, message.requestFiles); // every sent prompt, also one an editor command composed
+    dispatch({ type: 'userSend', id, at: Date.now(), text, attachments, requestFiles, clearDraft, target: destination, preserveDraftTarget, queued, editorSnapshot, readOnly: message.readOnly });
+    // Never persist untitled code in workspace-wide localStorage or recall a question without its captured context.
+    if (!editorSnapshot) rememberPrompt(current.session?.workingDirectory ?? '', text, message.requestFiles, clearDraft ? current.composer.attachments : attachments, message.readOnly);
     return { ok: true };
   }, []);
-  useEffect(() => { if (!busy) sending.current = false; }, [busy]);
+  useEffect(() => { if (!busy) sending.current = false; }, [busy, state.pendingSends]);
   useEffect(() => {
     if (queueSubmitting.current && !state.pendingQueued.some(item => item.clientMessageId === queueSubmitting.current && !item.failed)) queueSubmitting.current = undefined;
   }, [state.pendingQueued]);
@@ -393,19 +412,21 @@ export function App() {
    */
   const steerMessage = useCallback((text: string, attachments: WorkspaceFile[] = [], requestFiles: DraftRequestFile[] = []): SendResult => {
     const current = latest.current;
-    if (requestFiles.length && !text.trim()) return { ok: false, reason: 'notified' };
-    // An explicitly chosen one-message recipient must never be redirected to the working agent in this tab.
-    if (current.selectedTarget || text.trimStart().startsWith('/') || !(current.phase === 'running' || current.session?.isStreaming === true)) return sendMessage(text, attachments, true, undefined, false, undefined, requestFiles);
+    if (requestFiles.length && (!text.trim() || refuseScope(requestFiles))) return { ok: false, reason: 'notified' };
+    // The working agent cannot inherit a new recipient or a more restrictive policy mid-turn.
+    if (current.composer.readOnly || current.composer.selectedTarget || text.trimStart().startsWith('/') || !(current.phase === 'running' || current.session?.isStreaming === true)) return sendMessage(text, attachments, true, undefined, false, undefined, requestFiles);
     if (current.bridge.state !== 'running') return { ok: false, reason: 'hostUnavailable' };
     if (pendingSwitch.current || current.warmReplaySessionId || current.replaying || current.pendingNewSession !== undefined || current.session?.recoveryStatus === 'restoring' || current.session?.recoveryStatus === 'failed') return { ok: false, reason: 'busy' };
-    const message = { clientMessageId: newId(), sessionId: current.session?.sessionId, text, includeEditorContext: !requestFiles.length && current.includeEditorContext,
+    const editorSnapshot = requestFiles.length ? undefined : current.composer.editorSnapshot;
+    const message = { clientMessageId: newId(), sessionId: current.session?.sessionId, text, includeEditorContext: !requestFiles.length && (!!editorSnapshot || current.includeEditorContext),
+      ...(editorSnapshot ? { editorSnapshot } : {}),
       ...(requestFiles.length ? { requestFiles: requestFiles.map(requestFilePayload) } : {}),
       ...(attachments.length > 0 ? { attachments: attachments.map(file => ({ path: file.fullPath })) } : {}) };
     const rejection = promptRejection(text, { type: 'chat/send', payload: message }, attachments.map(file => file.fullPath));
     if (rejection) return { ok: false, ...rejection };
     if (!send('chat/steer', message)) return { ok: false, reason: 'hostUnavailable' };
-    dispatch({ type: 'userSend', id: message.clientMessageId, at: Date.now(), text, attachments, requestFiles, clearDraft: true, queued: true, preserveDraftTarget: true });
-    rememberPrompt(current.session?.workingDirectory ?? '', text, message.requestFiles);
+    dispatch({ type: 'userSend', id: message.clientMessageId, at: Date.now(), text, attachments, requestFiles, clearDraft: true, queued: true, preserveDraftTarget: true, editorSnapshot });
+    if (!editorSnapshot) rememberPrompt(current.session?.workingDirectory ?? '', text, message.requestFiles, current.composer.attachments);
     return { ok: true };
   }, [sendMessage]);
   /** Whether the side panel's topic has an answer on its way (or a question omp has not taken yet). */
@@ -433,11 +454,6 @@ export function App() {
     return true;
   };
   const closeBtw = (): void => { if (pendingSwitch.current) return; cancelBtw(); dispatch({ type: 'btwClose' }); window.requestAnimationFrame(() => inputRef.current?.focus()); };
-  const retryTurn = useCallback((item: TurnErrorItem) => {
-    if (item.retryText === undefined) return;
-    const result = sendMessage(item.retryText, item.retryAttachments, false, item.retryTarget?.kind === 'main' ? 'local' : item.retryTarget ?? null, true, undefined, item.retryRequestFiles);
-    if (!result.ok && result.reason !== 'busy') dispatch({ type: 'localNotice', level: 'error', message: makeTranslate(latest.current.locale)('error.hostUnavailable') });
-  }, [sendMessage]);
 
   const respondPermission = useCallback((requestId: string, decision: PermissionDecision, note?: string): SendResult => {
     if (pendingSwitch.current) return { ok: false, reason: 'busy' };
@@ -584,6 +600,22 @@ export function App() {
       }
     } };
   }, [actionSession, sessionBlocked]);
+  const retryTurn = useCallback((item: TurnErrorItem) => {
+    const current = latest.current;
+    const user = current.items.find(entry => entry.key === item.retryUserKey);
+    if (user?.kind !== 'user' || item.retryText === undefined || user.promptId !== item.promptId || (user.originTab && user.originTab !== current.composerTab)) return;
+    if ((user.hasEditorContext || user.editorContext) && !user.editorSnapshot) {
+      // Queued and restored bubbles expose a label, not the captured editor text. Only the
+      // host's entry-bound retry can reproduce it; never capture the currently active editor.
+      const target = user.actionTarget;
+      if (target && canActOnBubble(bubbleActions, target, 'retry')) bubbleActions.run(target, 'retry');
+      else dispatch({ type: 'localNotice', level: 'warning', message: makeTranslate(current.locale)('composer.invalidPrefill') });
+      return;
+    }
+    const result = sendMessage(user.text, user.attachments, false, user.target?.kind === 'main' ? 'local' : user.target ?? null,
+      true, !!user.editorSnapshot, user.requestFiles, undefined, undefined, user.editorSnapshot, user.readOnly);
+    if (!result.ok && result.reason !== 'busy' && result.reason !== 'notified') dispatch({ type: 'localNotice', level: 'error', message: makeTranslate(current.locale)('error.hostUnavailable') });
+  }, [bubbleActions, sendMessage]);
   const openList = () => { if (!preview) { setTab('chat'); setListOpen(true); history.command('refresh'); } };
   const closeList = () => { setListOpen(false); window.requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('[data-testid="session-quick"]')?.focus()); };
   const openWork = (view?: WorkView) => { if (view) setWorkView(view); setTab('work'); };
@@ -728,17 +760,17 @@ export function App() {
         {!preview && !acp && state.btw && <BtwPanel panel={state.btw} name={partnerName ?? 'POMP'} connected={conversationReady && !newSessionPending} onAsk={askBtw} onClose={closeBtw} />}
         {!preview && modes.panel}
         {!preview && <LiveAgentProgress disabled={!conversationReady || newSessionPending || state.replaying} sessionId={sessionId} promptId={state.activePromptId} items={state.items} />}
-        {!preview && <ChatQueue state={state.queue} replies={state.conversationReplies} sessionId={sessionId} disabled={!conversationReady || newSessionPending || modal} pendingSends={state.pendingQueued} onRecover={item => { dispatch({ type: 'recoverQueueSend', id: item.clientMessageId }); inputRef.current?.focus(); }} />}
+        {!preview && <ChatQueue state={state.queue} replies={state.conversationReplies} sessionId={sessionId} disabled={!conversationReady || newSessionPending || modal} pendingSends={state.pendingQueued} recoverDisabled={hasDraftInput(state.composer)} onRecover={item => { dispatch({ type: 'recoverQueueSend', id: item.clientMessageId }); inputRef.current?.focus(); }} />}
         <Composer locale={state.locale} workspaceKey={workspaceKey} sessionId={sessionId} model={state.session?.model} session={state.session} setup={state.setup} setupReplies={state.setupReplies} onManageAccounts={() => changeTab('accounts')} inputRef={inputRef} connected={conversationReady && !preview && (!roster || !!scopedTabs && roster.tabs.some(row => row.sessionId === sessionId))} busy={busy}
           active={activeTab === 'chat' && !preview} switchingDraft={switchingDraft} composerTab={state.composerTab}
           queueBlocked={state.phase === 'sending' || state.pendingQueued.some(item => !item.failed)} requestPending={modal || state.replaying || activeTab !== 'chat' || preview} newSessionPending={newSessionPending} draft={state.composer} dispatch={dispatch} includeEditorContext={state.includeEditorContext} onIncludeEditorContextChange={value => dispatch({ type: 'setIncludeEditorContext', value })} onSend={sendMessage} onSteer={steerMessage} onStop={() => { if (!pendingSwitch.current && sessionId) send('chat/stop', { sessionId }); }}
           questionsEnabled={state.hello?.questionsEnabled}
           commands={state.commands.commands} commandsHidden={acp ? undefined : state.commands.hidden} onCommand={handleCommand} skillsOff={goal.skillsOff} prefill={prefill} insertSkill={insertSkill} insertText={insertText} basketRequest={basketRequest} basketTokens={state.basketTokens} shortcuts={shortcuts}
-          composerPredictions={!acp && state.hello?.composerPredictions === true} wordCompletion={state.hello?.wordCompletion !== false} transcript={state.items} approvalMode={state.hello?.approvalMode} permissionModeReply={state.permissionModeReply} editorFollow={state.editorFollow} computer={state.computer} computerReply={state.computerReply} dictation={state.dictation} dictationReply={state.dictationReply} selectedTarget={state.selectedTarget} onSelectTarget={selectTarget} partner={scopedTabs?.partner} onOpenPartner={openPartner} />
+          composerPredictions={!acp && state.hello?.composerPredictions === true} wordCompletion={state.hello?.wordCompletion !== false} transcript={state.items} approvalMode={state.hello?.approvalMode} permissionModeReply={state.permissionModeReply} editorFollow={state.editorFollow} computer={state.computer} computerReply={state.computerReply} dictation={state.dictation} dictationReply={state.dictationReply} workTargets={state.hello?.workTargets} onSelectTarget={selectTarget} partner={scopedTabs?.partner} onOpenPartner={openPartner} />
       </section>
       <section id="page-work" className="tab-page work-page" role="tabpanel" aria-labelledby="tab-work" hidden={activeTab !== 'work'} inert={activeTab !== 'work' || preview || undefined}>
         <WorkTab locale={state.locale} plans={titledPlans} workspaceKey={workspaceKey} sessionId={sessionId} connected={conversationReady} busy={busy} newSessionPending={newSessionPending} inert={activeTab !== 'work' || preview} attention={attention} requestedView={workView} onViewChange={setWorkView} onSolve={text => {
-          const result = sendMessage(text, [], false, undefined, true, false); if (result.ok) setTab('chat');
+          const result = sendMessage(text, [], false, null, true, false); if (result.ok) setTab('chat');
           return result;
         }} onOpenConversation={openConversation} />
       </section>

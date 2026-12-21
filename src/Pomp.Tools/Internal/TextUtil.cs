@@ -101,6 +101,15 @@ namespace Pomp.Tools
             return Truncate(builder.ToString(), maxLength);
         }
 
+        /// <summary>Bounds a UTF-16 prefix without splitting a surrogate pair or CRLF.</summary>
+        public static int SafeCutLength(string text, int maxLength)
+        {
+            if (maxLength <= 0) return 0;
+            if (text.Length <= maxLength) return text.Length;
+            return char.IsSurrogatePair(text, maxLength - 1) || text[maxLength - 1] == '\r' && text[maxLength] == '\n'
+                ? maxLength - 1 : maxLength;
+        }
+
         /// <summary>Cuts <paramref name="text"/> to <paramref name="maxLength"/> characters and appends an ellipsis.</summary>
         public static string Truncate(string text, int maxLength)
         {
@@ -109,7 +118,7 @@ namespace Pomp.Tools
                 return text;
             }
 
-            return text.Substring(0, Math.Max(0, maxLength)) + Ellipsis;
+            return text.Substring(0, SafeCutLength(text, maxLength)) + Ellipsis;
         }
     }
 }

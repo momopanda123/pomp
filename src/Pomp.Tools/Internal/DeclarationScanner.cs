@@ -93,7 +93,8 @@ namespace Pomp.Tools
                     if (rule.Scope == RuleScope.InsideType && (enclosing == null || !enclosing.IsType)) continue;
                     var match = rule.Pattern.Match(_lines[line], column);
                     if (!match.Success) continue;
-                    var name = match.Groups["n"].Value;
+                    var identifier = match.Groups["n"];
+                    var name = identifier.Value;
                     if (rule.Constructor && (enclosing == null || !string.Equals(name, enclosing.Name, _language.IgnoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))) continue;
                     var start = _mask.LineStarts[line] + match.Groups["s"].Index;
                     if (!Resolve(rule, match, line, start, out var head, out var end) || end <= start) continue;
@@ -101,6 +102,7 @@ namespace Pomp.Tools
                     var found = new Found(start, end, rule.IsType, name);
                     _enclosing.Add(found);
                     var declaration = new SymbolOutline.LexicalDeclaration(rule.IsType, line + 1, start - _mask.LineStarts[line], _mask.LineOf(head) + 1, head - _mask.LineStarts[_mask.LineOf(head)]);
+                    if (identifier.Success) declaration.SetName(line + 1, identifier.Index, identifier.Length);
                     var endLine = _mask.LineOf(end);
                     declaration.End(endLine + 1, end - _mask.LineStarts[endLine], trim: false);
                     _found.Add(declaration);

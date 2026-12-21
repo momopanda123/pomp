@@ -451,7 +451,7 @@ namespace Pomp.Hosting
             var team = ResolveTeam(send.Team!, roles);
             ValidateAcpTeam(team, roles);
             RefuseInReviewOnlyWorkspace();
-            var activeMembers = AgentRoster.ResolveActiveTeamMembers(team, !string.IsNullOrWhiteSpace(send.Text) ? send.Text : body, roles);
+            var activeMembers = AgentRoster.ResolveActiveTeamMembers(team, send.Text, roles);
             if (activeMembers.Count == 0)
             {
                 var tags = string.Join(", ", team.Members.Select(m => "@" + m));
@@ -459,7 +459,7 @@ namespace Pomp.Hosting
                     $"응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. ({tags})",
                     $"No team members matched. Tag a member with @ to ask them. ({tags})"));
             }
-            var continuation = TeamContinuation(team);
+            var continuation = send.ReadOnly ? " --new" : TeamContinuation(team);
             var command = "pomp-team";
             if (team.Isolation && team.Mode == "pipeline")
             {

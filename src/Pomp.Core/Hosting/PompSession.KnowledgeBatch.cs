@@ -95,7 +95,7 @@ namespace Pomp.Hosting
             if (string.IsNullOrWhiteSpace(current)) current = Path.Combine(_environment.DataDirectory, "workspace");
             if (!string.Equals(NormalizePath(current), NormalizePath(root), StringComparison.OrdinalIgnoreCase) ||
                 KnowledgeRoot != root || WorkspaceSwitchBlock() != null || !Directory.Exists(root)) throw new OperationCanceledException();
-            RequireKnowledgeTrust(root);
+            RequireWorkspaceTrust(root);
         }
 
         private readonly record struct KnowledgeBatchSession(string? Id, CancellationToken Epoch, long Revision);

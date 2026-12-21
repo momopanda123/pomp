@@ -519,14 +519,27 @@ try {
   await click(id('mode-cancel')); await info({ ...managedUltra, mode: 'persistent', durationMinutes: 35 }, claude);
   await shown(edit, '시간 제한 35분'); await fit(timeline, 190); await fit(timeline, 360, 'persistent-idle-ko');
   await info(managedUltra, claude); await wait(`${toggle}[aria-pressed="false"]`);
+  const checkUltraSingleRow = async width => {
+    await fit(pending, width);
+    const rects = await page.evaluate(() => ['ultra-worker', 'ultra-thinking', 'mode-confirm', 'mode-cancel'].map(id => {
+      const el = document.querySelector(`[data-testid="${id}"]`);
+      const { top, bottom, left, right } = el.getBoundingClientRect();
+      return { id, top, bottom, left, right };
+    }));
+    const [w, th, ok, cancelBtn] = rects;
+    assert.ok(Math.abs(ok.top - w.top) <= 1 && Math.abs(cancelBtn.top - w.top) <= 1 && Math.abs(th.top - w.top) <= 1,
+      `Ultra controls must stay on one row at ${width}px: ${JSON.stringify(rects)}`);
+    assert.ok(w.right <= th.left + 1 && th.right <= ok.left + 1 && ok.right <= cancelBtn.left + 1 && cancelBtn.right <= width,
+      `Ultra controls must not overlap or overflow at ${width}px: ${JSON.stringify(rects)}`);
+  };
   await command('/ultra on'); await shown(pending, '서브모델: 자동'); await shown(thinking, '추론: 자동'); await noCost();
-  await fit(pending, 777, 'ultra-confirm-ko'); await fit(pending, 190); await fit(pending, 360);
+  await fit(pending, 777, 'ultra-confirm-ko'); await checkUltraSingleRow(777); await checkUltraSingleRow(360); await checkUltraSingleRow(300); await checkUltraSingleRow(190);
   await click(thinking); await shown(thinkingList, '매우 높음');
   await page.screenshot({ path: path.join(shots, 'ultra-thinking-picker-ko.png') });
-  await click(id('ultra-thinking-high')); await shown(thinking, '추론: 높음'); await fit(pending, 360, 'ultra-thinking-ko');
+  await click(id('ultra-thinking-high')); await shown(thinking, '추론: 높음'); await fit(pending, 360, 'ultra-thinking-ko'); await checkUltraSingleRow(360);
   await click(worker); await wait(id('ultra-worker-agent')); await wait(id('ultra-worker-model'));
   await page.screenshot({ path: path.join(shots, 'ultra-worker-ko.png') });
-  await click(id('ultra-worker-model')); await fit(pending, 420); await click(id('mode-cancel'));
+  await click(id('ultra-worker-model')); await checkUltraSingleRow(420); await checkUltraSingleRow(360); await checkUltraSingleRow(300); await click(id('mode-cancel'));
   await page.setViewport({ width: 640, height: 650 });
   await info({ ...managedUltra, mode: 'persistent', phase: 'running', startedAt: Date.now() - 32000,
     deadline: Date.now() + 86368000, tokens: 182202 }, { ...claude, isStreaming: true });

@@ -1,6 +1,6 @@
 import { createContext } from 'react';
 import type { Translate } from './i18n';
-import type { ModelInfo, PersistentThinking, SessionInfoPayload, SessionMode } from './protocol';
+import type { ModelInfo, PersistentThinking, SessionInfoPayload, SessionMode, UltraWorkerEntry } from './protocol';
 import { ACP_PROVIDER, isAcpSession, thinkingLabel } from './setup';
 
 /** Chat controls follow the selected model, even when a native conversation still owns the tab. */
@@ -35,6 +35,15 @@ export interface ModeControls {
 }
 export const ModeContext = createContext<ModeControls | null>(null);
 
-export function ultraHint(t: Translate, managed?: boolean, worker?: string) {
-  return t(managed ? 'mode.ultraManagedHint' : 'mode.ultraHint', { worker: worker ?? t('mode.ultraAuto') });
+export const MAX_ULTRA_WORKERS = 4;
+
+export function workerSettings(ultraWorkers: UltraWorkerEntry[]) {
+  const { worker, thinking } = ultraWorkers[0];
+  return { ultraWorkers, ultraWorker: worker, ultraThinking: thinking };
+}
+
+export function ultraHint(t: Translate, info: SessionMode) {
+  const auto = t('mode.ultraAuto');
+  const worker = info.ultraWorkers?.map(entry => entry.worker ?? auto).join(', ') || info.ultraWorker || auto;
+  return t(info.ultraManaged ? 'mode.ultraManagedHint' : 'mode.ultraHint', { worker });
 }

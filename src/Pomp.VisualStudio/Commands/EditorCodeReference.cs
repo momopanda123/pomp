@@ -11,23 +11,41 @@ using Newtonsoft.Json;
 using Pomp.Hosting;
 using Pomp.Json;
 using Pomp.Ui;
+using Pomp.VisualStudio.Editor;
 
 namespace Pomp.VisualStudio.Commands
 {
     internal static class EditorCodeReference
     {
-        internal static CodeReference Capture(IWpfTextView view, string path)
+        // QueryStatus only inspects snapshot coordinates. Recheck on invocation before copying any text.
+        internal static bool CanCapture(ITextView view)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            if (view.GetMultiSelectionBroker().HasMultipleSelections || view.Selection.Mode == TextSelectionMode.Box && !view.Selection.IsEmpty)
-                throw new InvalidOperationException(PompLanguage.Pick("코드 참조로 사용할 연속된 영역 하나를 선택하세요.", "Select one continuous range for the code reference."));
+            return CheckSpan(view, out _) == null;
+        }
 
-            var span = view.Selection.IsEmpty ? view.Caret.Position.BufferPosition.GetContainingLine().Extent : view.Selection.StreamSelectionSpan.SnapshotSpan;
+        private static string? CheckSpan(ITextView view, out SnapshotSpan span)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            span = default;
+            if (!ContinuousSelection.TryGet(view, out var selection)) return ContinuousSelection.Required;
+            span = selection ?? view.Caret.Position.BufferPosition.GetContainingLine().Extent;
             if (span.IsEmpty)
-                throw new InvalidOperationException(PompLanguage.Pick("참조할 텍스트가 없어요. 코드를 선택하거나 텍스트가 있는 줄로 이동하세요.", "There is no text to reference. Select code or move to a nonempty line."));
+                return PompLanguage.Pick("참조할 텍스트가 없어요. 코드를 선택하거나 텍스트가 있는 줄로 이동하세요.", "There is no text to reference. Select code or move to a nonempty line.");
             if (span.Length > CodeReference.MaxTextLength)
-                throw new InvalidOperationException(PompLanguage.Pick("선택 영역이 너무 커요. 100,000자 이내의 코드를 선택하세요.", "The selection is too large. Select at most 100,000 UTF-16 code units."));
+                return PompLanguage.Pick("선택 영역이 너무 커요. 100,000자 이내의 코드를 선택하세요.", "The selection is too large. Select at most 100,000 UTF-16 code units.");
+            return null;
+        }
 
+        internal static SnapshotSpan CaptureSpan(IWpfTextView view)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (CheckSpan(view, out var span) is { } error) throw new InvalidOperationException(error);
+            return span;
+        }
+
+        internal static CodeReference Capture(SnapshotSpan span, string path)
+        {
             // StreamSelectionSpan orders the endpoints even for a backwards drag. End is exclusive, so a selected
             // line break belongs to its preceding line, not to the unselected line beginning at End.
             return new CodeReference

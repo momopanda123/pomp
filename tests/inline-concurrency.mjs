@@ -38,6 +38,7 @@ test('registered editor inference completes during streaming and an unanswered n
       return;
     }
     if (req.method !== 'POST' || req.url !== '/v1/chat/completions') { res.writeHead(404).end(); return; }
+    req.setEncoding('utf8'); // Chunks can end in the middle of a multibyte code point.
     let body = ''; for await (const chunk of req) body += chunk;
     const data = JSON.parse(body); requests.push(data);
     const editor = body.includes(marker);
@@ -76,7 +77,13 @@ test('registered editor inference completes during streaming and an unanswered n
   });
   const events = new EventEmitter(); const frames = []; let stderr = ''; let ended = false;
   child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-2048); });
-  createInterface({ input: child.stdout }).on('line', line => { frames.push(JSON.parse(line)); events.emit('frame'); });
+  const inlinePrefix = 'pomp-inline-result:';
+  createInterface({ input: child.stdout }).on('line', line => {
+    const frame = JSON.parse(line);
+    if (frame.method === 'notify' && frame.message?.startsWith(inlinePrefix))
+      frame.reply = JSON.parse(Buffer.from(frame.message.slice(inlinePrefix.length), 'base64'));
+    frames.push(frame); events.emit('frame');
+  });
   child.on('close', () => { ended = true; events.emit('frame'); });
   async function waitFor(predicate, from = 0) {
     const signal = AbortSignal.timeout(25000);
@@ -99,6 +106,43 @@ test('registered editor inference completes during streaming and an unanswered n
   const { commands } = await command('get_available_commands');
   assert.ok(commands.some(item => item.name === 'pomp-inline' && item.source === 'extension'));
   const { sessionId } = await command('get_state');
+  const nonce = () => randomUUID().replaceAll('-', '');
+  const inline = request => command('prompt', { message: '/pomp-inline ' + Buffer.from(JSON.stringify(request)).toString('base64') });
+  // Same limits as the editor, well over 100k base64 characters but exactly 24,000 UTF-16
+  // selection units. A prefix or suffix may be clipped by VS, never the requested replacement.
+  const edit = {
+    id: nonce(), permit: nonce(), sessionId, mode: 'edit', model: '@chat', instruction: 'EDIT_PAYLOAD', language: 'C#',
+    prefix: '앞'.repeat(12000), selection: '한글\u{20000}'.repeat(6000), suffix: '뒤'.repeat(4000),
+  };
+  const before = requests.length;
+  for (const invalid of [
+    { ...edit, id: nonce(), selection: edit.selection + 'x' },
+    { ...edit, id: nonce(), mode: 'knowledge-batch' },
+  ]) {
+    await inline(invalid);
+    const { reply } = await waitFor(frame => frame.reply?.id === invalid.id);
+    assert.equal(reply.error, 'input-too-large');
+    assert.equal(reply.permit, invalid.permit);
+  }
+  const abandoned = { ...edit, id: nonce(), permit: nonce(), instruction: 'CANCELLED_EDIT' };
+  await inline(abandoned);
+  const stale = await waitFor(frame => frame.reply?.id === abandoned.id);
+  assert.match(stale.reply.challenge, /^[a-f0-9]{32}$/);
+  await inline({ id: abandoned.id, sessionId, mode: 'cancel' });
+  await inline({ id: abandoned.id, sessionId, mode: 'continue', challenge: stale.reply.challenge, permit: abandoned.permit });
+  await inline(edit);
+  const { reply: ready } = await waitFor(frame => frame.reply?.id === edit.id);
+  assert.match(ready.challenge, /^[a-f0-9]{32}$/);
+  assert.equal(ready.permit, undefined);
+  assert.equal(requests.length, before, 'The model received source before the editor was revalidated');
+  await inline({ id: edit.id, sessionId, mode: 'continue', challenge: ready.challenge, permit: edit.permit });
+  const { reply: edited } = await waitFor(frame => frame.reply?.id === edit.id && !frame.reply.challenge);
+  assert.equal(edited.text, 'Done.');
+  assert.equal(edited.permit, edit.permit);
+  assert.equal(requests.length, before + 1);
+  const received = JSON.stringify(requests.at(-1).messages);
+  for (const text of [edit.instruction, edit.prefix, edit.selection, edit.suffix]) assert.ok(received.includes(text));
+  assert.equal(requests.at(-1).tools?.length ?? 0, 0);
   const main = send('prompt', { message: turn });
   await waitFor(f => f.type === 'message_update' && f.assistantMessageEvent?.delta?.includes('Chat started.'));
   async function caption() {
@@ -106,8 +150,7 @@ test('registered editor inference completes during streaming and an unanswered n
     const data = Buffer.from(JSON.stringify({ id, sessionId, mode: 'caption', model: '@chat', instruction: 'Summarize.', selection: marker, language: 'C#', prefix: '', suffix: '' })).toString('base64');
     const from = frames.length;
     const local = send('prompt', { message: '/pomp-inline ' + data });
-    const f = await waitFor(f => f.type === 'extension_ui_request' && f.method === 'notify' && f.message.startsWith('pomp-inline-result:'), from);
-    const reply = JSON.parse(Buffer.from(f.message.slice('pomp-inline-result:'.length), 'base64').toString());
+    const { reply } = await waitFor(f => f.reply?.id === id, from);
     assert.equal(reply.id, id); assert.equal(reply.text, 'Editor reply.', JSON.stringify(reply));
     const result = await waitFor(f => f.type === 'prompt_result' && f.id === local, from);
     assert.equal(result.agentInvoked, false); assert.equal(result.status, 'completed');
@@ -115,8 +158,7 @@ test('registered editor inference completes during streaming and an unanswered n
     assert.ok(!frames.some(f => f.type === 'prompt_result' && f.id === main));
   }
   // An editor cancellation closes only the held provider stream. No generic chat abort, no need to wait out the model timeout.
-  const completionId = randomUUID().replaceAll('-', '');
-  const inline = request => command('prompt', { message: '/pomp-inline ' + Buffer.from(JSON.stringify(request)).toString('base64') });
+  const completionId = nonce();
   const started = once(network, 'started', { signal: AbortSignal.timeout(10000) });
   await inline({ id: completionId, sessionId, mode: 'complete', model: '@chat', prefix: 'HOLD_INLINE_COMPLETION', suffix: '', instruction: '', language: 'C++', selection: '', timeoutMs: 60000 });
   await started;
@@ -133,6 +175,7 @@ test('registered editor inference completes during streaming and an unanswered n
   await assert.rejects(access(join(cwd, 'must-not-exist.txt')), { code: 'ENOENT' });
   const history = JSON.stringify(await command('get_messages'));
   assert.ok(history.includes(turn)); assert.ok(!history.includes(marker) && !history.includes('/pomp-inline') && !history.includes('Editor reply.'));
+  assert.doesNotMatch(history, /EDIT_PAYLOAD|CANCELLED_EDIT|한글/);
   const helpers = requests.filter(call => JSON.stringify(call.messages).includes(marker));
   assert.equal(helpers.length, 2);
   for (const call of helpers) {

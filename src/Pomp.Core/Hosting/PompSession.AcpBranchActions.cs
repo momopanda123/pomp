@@ -23,7 +23,7 @@ namespace Pomp.Hosting
         private static int KeepAcpMessages(AcpBubble target, string action) => action == "fork"
             ? target.Index + 1 : target.Request?.Index ?? throw StaleBubble();
 
-        private static (JObject Target, JObject Command, bool Exclude, JObject? Partial) AcpJournalCut(ChatMessageBranch branch, AcpBubble target, string action)
+        private (JObject Target, JObject Command, bool Exclude, JObject? Partial) AcpJournalCut(ChatMessageBranch branch, AcpBubble target, string action)
         {
             static bool Matches(AcpBubble? saved, AcpBubble? live) => saved != null && live != null && saved.Role == live.Role &&
                 saved.Index == live.Index && (saved.Text == live.Text || (!saved.Complete && saved.OriginalHash != null && saved.OriginalHash == ContentHash.Compute(live.Text)));
@@ -33,7 +33,8 @@ namespace Pomp.Hosting
                 if (ChatMessageBranch.AcpRecord(row) is JObject record && record.GetString("relayId") == target.Exchange.Id)
                 {
                     var saved = ReadAcpExchange(record);
-                    if (target.Index >= saved.Messages.Count || !Matches(saved.Messages[target.Index], target) ||
+                    if (saved.Target?.Kind != target.Exchange.Target?.Kind || saved.Target?.Id != target.Exchange.Target?.Id ||
+                        target.Index >= saved.Messages.Count || !Matches(saved.Messages[target.Index], target) ||
                         !Matches(saved.Messages[target.Index].Request, target.Request)) throw StaleBubble();
                     var count = KeepAcpMessages(target, action);
                     var whole = count == saved.Messages.Count;
@@ -89,13 +90,10 @@ namespace Pomp.Hosting
                 "Select a non-Antigravity chat model before retrying this native request."));
             if (action == "retry" && target?.CanRetry != true) throw new InvalidOperationException(PompLanguage.Pick(
                 "원래 요청을 그대로 다시 보낼 수 없어요.", "The original request cannot be safely resubmitted."));
-            StoredPrompt? retry = null;
-            if (action == "retry")
-            {
-                var raw = target!.Request!.Text;
-                retry = new StoredPrompt { Text = raw, RequestFiles = PromptDisplay.RequestFiles(raw, retry: true), EditorContext = PromptDisplay.EditorContext(raw, root) };
-            }
-            var rewind = action == "rewind" ? target?.Request?.Display : null;
+            var retry = action == "retry"
+                ? await PrepareReplayAsync(target!.Request!.Text, root, epoch, target.Exchange).ConfigureAwait(false)
+                : null;
+            var rewind = action == "rewind" ? target?.Request?.Text : null;
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(epoch, _disposeCts.Token);
             await _acpStart.WaitAsync(lifetime.Token).ConfigureAwait(false);
             AcpClient? client = null;
@@ -206,12 +204,7 @@ namespace Pomp.Hosting
                 if (retry != null)
                 {
                     retry.Acp = client;
-                    var send = new ChatSendPayload
-                    {
-                        Text = target!.Request!.Display, Attachments = PromptDisplay.ReferenceAttachments(retry.Text),
-                        RequestFiles = retry.RequestFiles, IncludeEditorContext = false, Main = true,
-                    };
-                    if (!await HandleChatSendAsync(send, generation, epoch, next, bypassQueue: true, replay: retry).ConfigureAwait(false))
+                    if (!await HandleChatSendAsync(retry.RetrySend(), generation, epoch, next, bypassQueue: true, replay: retry).ConfigureAwait(false))
                         throw new InvalidOperationException(PompLanguage.Pick("분기는 열었지만 원래 요청은 보내지 못했어요.", "The branch was opened but the original request was not sent."));
                 }
                 return rewind;

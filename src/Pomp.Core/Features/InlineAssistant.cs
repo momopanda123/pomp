@@ -107,8 +107,25 @@ namespace Pomp.Features
         }
     }
 
+    /// <summary>Host-only identity of the editor snapshot. Never serialized into the model input.</summary>
+    public sealed class InlineSource
+    {
+        public InlineSource(string root, string path, string sessionId, Func<CancellationToken, Task> checkEditor)
+        {
+            Root = root;
+            Path = path;
+            SessionId = sessionId;
+            CheckEditor = checkEditor ?? throw new ArgumentNullException(nameof(checkEditor));
+        }
+
+        public string Root { get; }
+        public string Path { get; }
+        public string SessionId { get; }
+        internal Func<CancellationToken, Task> CheckEditor { get; }
+    }
+
     public interface IInlineAssistant
     {
-        Task<string> CompleteInlineAsync(InlineRequest request, CancellationToken cancellationToken);
+        Task<string> CompleteInlineAsync(InlineRequest request, InlineSource source, CancellationToken cancellationToken);
     }
 }

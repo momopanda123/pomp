@@ -130,16 +130,20 @@ namespace Pomp.Hosting
     {
         public const int DefaultMaxDurationMinutes = 24 * 60;
         public const int MaxDurationMinutes = 30 * 24 * 60;
+        public const int DefaultMaxUltraWorkers = 4;
+        public const int MinMaxUltraWorkers = 1;
+        public const int MaxUltraWorkersLimit = 16;
         public static readonly PompModePolicy Default = new PompModePolicy();
 
         public PompModePolicy(bool defaultPersistent = false, int maxMinutes = DefaultMaxDurationMinutes, int tokenLimit = 0,
-            bool confirm = true, bool inherit = false)
+            bool confirm = true, bool inherit = false, int maxUltraWorkers = DefaultMaxUltraWorkers)
         {
             DefaultPersistent = defaultPersistent;
             MaxMinutes = Math.Max(1, Math.Min(MaxDurationMinutes, maxMinutes));
             TokenLimit = Math.Max(0, tokenLimit);
             Confirm = confirm;
             Inherit = inherit;
+            MaxUltraWorkers = Math.Max(MinMaxUltraWorkers, Math.Min(MaxUltraWorkersLimit, maxUltraWorkers));
         }
 
         public bool DefaultPersistent { get; }
@@ -147,6 +151,7 @@ namespace Pomp.Hosting
         public int TokenLimit { get; }
         public bool Confirm { get; }
         public bool Inherit { get; }
+        public int MaxUltraWorkers { get; }
     }
 
     /// <summary>Settings that carry the chat page's keyboard shortcuts (Tools > Options > Pomp > Shortcuts); a host without them gets the defaults.</summary>
@@ -154,6 +159,12 @@ namespace Pomp.Hosting
     {
         /// <summary>Normalized: every chord valid or replaced by its default.</summary>
         UiShortcutsPayload Shortcuts { get; }
+    }
+
+    /// <summary>Default strictness for newly added request-scope targets (Tools &gt; Options &gt; Pomp &gt; General); defaults to false (allow related reads).</summary>
+    public interface IWorkScopeSettings
+    {
+        bool DefaultStrictWorkScope { get; }
     }
 
     /// <summary>Settings that size the editor context a message carries (Tools > Options > Pomp > Chat); a host without them gets <see cref="EditorContextLimits.Default"/>.</summary>

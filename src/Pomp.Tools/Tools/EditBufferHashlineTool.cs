@@ -91,6 +91,7 @@ namespace Pomp.Tools
                     throw new ToolException("'" + display + "' is a directory, not a text file.");
                 }
 
+                RequireWritable(path, display);
                 if (!Context.Snapshots.TryGetUnambiguous(path, section.Tag, out var entry))
                 {
                     throw new ToolException("Unknown, evicted or ambiguous TAG '" + section.Tag + "' for '" + display + "'. Use read_buffer to read the file again.");
@@ -254,6 +255,13 @@ namespace Pomp.Tools
             return guard;
         }
 
+        private static void RequireWritable(string path, string display)
+        {
+            var file = new FileInfo(path);
+            if (file.Exists && file.IsReadOnly)
+                throw new ToolException("'" + display + "' is read-only; the editor buffer cannot be changed.");
+        }
+
         private static void ValidatePath(PathGuard guard, HashlineFilePlan file)
         {
             if (!guard.TryResolve(file.Path, out var path, out var error))
@@ -265,6 +273,8 @@ namespace Pomp.Tools
             {
                 throw new ToolException("The target path changed after preparation.");
             }
+
+            RequireWritable(path, file.DisplayPath);
         }
 
         private bool RecordApplied(HashlineFilePlan file, BufferEditResult result, JObject outcome)

@@ -55,15 +55,18 @@ export function planBlockReason(toolName: string): string {
 	return `Plan-only turn: \`${toolName}\` is not available. Read and search to understand the task, write the plan with the todo tool, then end your reply with a short summary of open questions. Editing files, running commands and starting agents wait until the user has the plan.`;
 }
 
+export function readOnlyToolAllowed(toolName: string, input: unknown, env: Env = process.env): boolean {
+	if (PLAN_ENGINE_TOOLS.has(toolName)) return true;
+	if (toolName === "lsp") {
+		const action = input && typeof input === "object" && "action" in input ? input.action : undefined;
+		return typeof action === "string" && LSP_READ_ACTIONS.has(action);
+	}
+	return PLAN_HOST_TOOLS.has(toolName) && offeredHostTools(env).has(toolName);
+}
+
 /** The reason a tool call is refused during a plan-only turn, or undefined when it may run (always undefined outside one). */
 export function planGuardDecision(toolName: string, input: unknown, env: Env = process.env, now: number = Date.now()): string | undefined {
-	if (!planOnlyActive(now)) return undefined;
-	if (PLAN_ENGINE_TOOLS.has(toolName) || toolName === PLAN_TOOL) return undefined;
-	if (toolName === "lsp") {
-		const action = input && typeof input === "object" && "action" in input ? (input as { action?: unknown }).action : undefined;
-		return typeof action === "string" && LSP_READ_ACTIONS.has(action) ? undefined : planBlockReason(toolName);
-	}
-	if (PLAN_HOST_TOOLS.has(toolName) && offeredHostTools(env).has(toolName)) return undefined;
+	if (!planOnlyActive(now) || toolName === PLAN_TOOL || readOnlyToolAllowed(toolName, input, env)) return undefined;
 	return planBlockReason(toolName);
 }
 

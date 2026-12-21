@@ -548,11 +548,8 @@ namespace Pomp.Hosting
                 _contextRevision = 0;
                 _contextTokens = EstimateTokens(text);
                 ReplayedBrief |= text.StartsWith("<!-- pomp-agent:", StringComparison.Ordinal);
-                var display = _owner.RecordAcpUser(_client, _historyTurn, text, _userTimestamp, !_incompleteUser && text.Length != 0);
-                _owner._ui.Post(UiMessageTypes.ChatTurnStarted, new ChatTurnStartedPayload
-                {
-                    PromptId = _historyTurn, Timestamp = _userTimestamp, Text = display, Main = true,
-                });
+                var started = _owner.RecordAcpUser(_client, _historyTurn, text, _userTimestamp, !_incompleteUser && text.Length != 0);
+                _owner._ui.Post(UiMessageTypes.ChatTurnStarted, started);
                 _userTimestamp = null;
                 _incompleteUser = false;
             }

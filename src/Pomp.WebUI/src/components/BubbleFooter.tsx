@@ -27,7 +27,7 @@ export const BubbleActionsContext = createContext<(Scope & {
   run: (target: MessageTarget, action: BubbleAction) => void;
 }) | null>(null);
 
-export function BubbleFooter({ item, copyBody }: { item: UserItem | AssistantItem | TeamMessageItem | RelayResultItem; copyBody?: () => string }) {
+export function BubbleFooter({ item, onCopy }: { item: UserItem | AssistantItem | TeamMessageItem | RelayResultItem; onCopy?: () => Promise<boolean> }) {
   const actions = useContext(BubbleActionsContext);
   const t = useT();
   const target = item.kind === 'assistant' || item.kind === 'user' ? item.actionTarget : undefined;
@@ -42,8 +42,8 @@ export function BubbleFooter({ item, copyBody }: { item: UserItem | AssistantIte
     <div className="bubble-footer">
       {item.kind !== 'relayResult' && <BubbleMeta item={item} />}
       <div className="bubble-actions" role="group" aria-label={t('bubble.actions')} data-find-skip>
-        <button type="button" title={copyLabel} aria-label={copyLabel} data-testid="bubble-copy" disabled={!item.text}
-          onClick={async () => { if (await copyText(copyBody ? copyBody() : item.text ?? '')) setCopied(true); else reportStatus(t('msg.copyFailed')); }}>
+        <button type="button" title={copyLabel} aria-label={copyLabel} data-testid="bubble-copy" disabled={!item.text && !(item.kind === 'user' && item.attachments?.length)}
+          onClick={async () => { if (await (onCopy ? onCopy() : copyText(item.text ?? ''))) setCopied(true); else reportStatus(t('msg.copyFailed')); }}>
           <Icon name={copied ? 'check' : 'copy'} size={12} />
         </button>
         {actions && target?.entryId && controls.map(({ action, icon, label }) => {

@@ -112,12 +112,6 @@
 .attachment-summary > .context-count { display: inline-flex; align-items: center; gap: 2px; height: 20px; padding: 0 4px; color: var(--pomp-fg); border-color: var(--pomp-focus-border); font-variant-numeric: tabular-nums; }
 .attachment-summary > .context-count[aria-expanded='true'] { background: var(--pomp-active-bg); }
 .attachment-summary-list { margin-top: 4px; border: 1px solid var(--pomp-border); border-radius: var(--pomp-radius); }
-.request-files { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px; min-width: 0; padding: 4px 0; font-size: 11px; }
-.request-files > strong { font-weight: 500; }
-.request-file-list { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; max-height: 86px; overflow: auto; }
-.request-file { display: inline-flex; align-items: center; gap: 2px; min-width: 0; max-width: 100%; border: 1px solid var(--pomp-border); border-radius: var(--pomp-radius); padding-left: 4px; }
-.request-file > span { min-width: 0; overflow-wrap: anywhere; }
-.request-file > button { flex: none; align-self: flex-start; }
 
 /* ---- Messages ----------------------------------------------------------------------------- */
 
@@ -798,6 +792,7 @@
 .context-basket .view-section-header { min-height: 0; padding: 3px 8px; cursor: pointer; user-select: none; }
 .context-basket .view-section-header:has(.view-section-toggle:focus-visible) { outline: 1px solid var(--pomp-focus-border); outline-offset: -1px; }
 .context-basket .view-section-toggle::after { content: ''; position: absolute; inset: 0; }
+.context-basket .view-section-actions { position: relative; }
 .context-basket .view-section-toggle:focus-visible { outline: none; }
 .context-basket .view-section-status { padding: 0 5px; }
 .perm-remember-scope { overflow-wrap: anywhere; }
@@ -805,6 +800,45 @@
 .context-file-handle { cursor: grab; }
 .context-file-path { display: flex; min-width: 0; }
 .context-file-path > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.context-scope-kind { display: inline-flex; align-items: center; justify-content: center; padding-right: 0; }
+.context-scope-item { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.context-scope-primary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.context-scope-secondary { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .92em; font-variant-numeric: tabular-nums; }
+.scope-mode-toggle {
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--pomp-border);
+  border-radius: 4px;
+  font-size: .88em;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+@media (forced-colors: none) {
+  .scope-mode-toggle {
+    --pomp-toggle-bg: color-mix(in srgb, var(--pomp-accent) 18%, transparent);
+    --pomp-toggle-hover-bg: color-mix(in srgb, var(--pomp-accent) 28%, transparent);
+    --pomp-toggle-fg: color-mix(in srgb, var(--pomp-accent) 35%, var(--pomp-fg));
+    border-color: color-mix(in srgb, var(--pomp-accent) 72%, var(--pomp-border));
+  }
+  .scope-mode-toggle:enabled:hover {
+    border-color: var(--pomp-accent);
+    --pomp-toggle-fg: var(--pomp-fg);
+  }
+  .scope-mode-toggle.strict {
+    --pomp-toggle-bg: color-mix(in srgb, var(--pomp-warning) 22%, transparent);
+    --pomp-toggle-hover-bg: color-mix(in srgb, var(--pomp-warning) 34%, transparent);
+    --pomp-toggle-fg: color-mix(in srgb, var(--pomp-warning) 48%, var(--pomp-fg));
+    border-color: var(--pomp-warning);
+    font-weight: 600;
+  }
+  .scope-mode-toggle.strict:enabled:hover {
+    border-color: var(--pomp-warning);
+    --pomp-toggle-fg: color-mix(in srgb, var(--pomp-warning) 30%, var(--pomp-fg));
+  }
+}
+.scope-mode-toggle:focus-visible { outline: 1px solid var(--pomp-focus-border); outline-offset: 1px; }
+.scope-mode-toggle:disabled { opacity: .45; cursor: default; }
 .session-delete-confirm.confirm-popover { position: static; width: auto; max-width: 100%; margin-top: 6px; }
 
 .terminal-panel { border-bottom: 1px solid var(--pomp-border); padding: 8px 12px; }
