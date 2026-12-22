@@ -7,8 +7,8 @@ runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+)
 
 | Component | Version | What it does |
 |---|---|---|
-| POMP | 0.7.7 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
-| omp | 19.8.6 | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT), including GPT-6.3 Astra for Codex accounts that offer it |
+| POMP | 0.7.8 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
+| omp | 19.8.8 | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT), including GPT-6.3 Astra for Codex accounts that offer it |
 
 ![POMP intro](docs/media/pomp-intro.gif)
 
@@ -221,7 +221,7 @@ Every key, including the chat window's, is set in Tools > Options > Pomp > Gener
 commercial use. See [`LICENSE.txt`](LICENSE.txt). Marketplace publisher ID: **`momopanda123`**.
 
 POMP's conversation and agent engine **omp** is built from the **MIT-licensed** source of
-[oh-my-pi](https://github.com/can1357/oh-my-pi) with POMP's [local patch](engines/omp/pomp-v19.8.6.patch).
+[oh-my-pi](https://github.com/can1357/oh-my-pi) with POMP's [local patch](engines/omp/pomp-v19.8.8.patch).
 POMP's PolyForm license does not change the upstream code's MIT rights; the patch POMP wrote follows this repository's license. The VSIX's
 `omp/THIRD-PARTY-NOTICES.txt` carries the licenses of omp itself and its bundled open-source components (MIT and others).
 Other bundled open-source components keep their own licenses as well (see the bundled components' `LICENSE.txt` and

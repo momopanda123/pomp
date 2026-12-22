@@ -1,22 +1,22 @@
 <#
 .SYNOPSIS
-    Build POMP's patched Windows x64 omp engine from the upstream v19.8.6 tag.
+    Build POMP's patched Windows x64 omp engine from the upstream v19.8.8 tag.
 .DESCRIPTION
     Requires Git, Bun >= 1.4.4, Rust/Cargo (MSVC x64), and Visual Studio C++ tools
     (including the CMake/Ninja components used by upstream's native build).
     Clones the exact pinned commit into a fresh ignored work directory, applies
-    engines/omp/pomp-v19.8.6.patch, installs from the pinned Bun lockfile,
+    engines/omp/pomp-v19.8.8.patch, installs from the pinned Bun lockfile,
     and builds the Windows native addon and release-style Windows x64 executable.
     Only after a successful build copies the executable and the tag's verified
     notices (the text `omp --license` prints: the OMP license, then the CLI's
     and the native addon's THIRD-PARTY-NOTICES.txt) as THIRD-PARTY-NOTICES.txt
-    to artifacts/engines/omp/19.8.6/ by default, and rewrites
+    to artifacts/engines/omp/19.8.8/ by default, and rewrites
     src/Pomp.Core/Features/OmpProviderCatalog.g.cs (the sign-in entries POMP cannot
     ask the engine about) from the compiled rules the executable was built from.
     Prints the SHA-256 and size to pin in engines/omp/engine.props before VSIX
     packaging. No binary hash is assumed before the first successful build.
 .PARAMETER OutputPath
-    Destination for omp.exe; defaults to artifacts/engines/omp/19.8.6/omp.exe.
+    Destination for omp.exe; defaults to artifacts/engines/omp/19.8.8/omp.exe.
     Notices always go beside the executable (VSIX packaging expects the default
     directory, even when build/build.ps1 -OmpExe uses another executable path).
 .PARAMETER BunPath
@@ -39,8 +39,8 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
-$version = '19.8.6'
-$commit = 'd2bc257862d32a378efb5d776714949235aa3153'
+$version = '19.8.8'
+$commit = '70577af35713198c959a130d1bc7b650e6d0d3ad'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $engineDir = Join-Path $repo 'engines\omp'
 $patch = Join-Path $engineDir "pomp-v$version.patch"
