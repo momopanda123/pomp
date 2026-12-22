@@ -6,11 +6,11 @@
     PompOmpNoticesSha256 pins the notices build/build-omp.ps1 composes from the tag (the text of omp's license option).
   -->
   <PropertyGroup>
-    <PompOmpVersion>19.8.6</PompOmpVersion>
+    <PompOmpVersion>19.8.8</PompOmpVersion>
     <PompOmpAsset>omp.exe</PompOmpAsset>
-    <PompOmpSource>oh-my-pi@d2bc257862d32a378efb5d776714949235aa3153 + engines/omp/pomp-v19.8.6.patch</PompOmpSource>
-    <PompOmpSha256>5bea8ab0fb13e436d2c7436538fff4cef02e9d00d6dedb3c1ea503d585efb31b</PompOmpSha256>
-    <PompOmpSize>336630272</PompOmpSize>
+    <PompOmpSource>oh-my-pi@70577af35713198c959a130d1bc7b650e6d0d3ad + engines/omp/pomp-v19.8.8.patch</PompOmpSource>
+    <PompOmpSha256>dd61703c434a12d3bd8a4c9e154968665d1aa8e1b67f2474f3200eae7c1a0134</PompOmpSha256>
+    <PompOmpSize>386915840</PompOmpSize>
     <PompOmpNoticesSha256>4a2f7a46dc964fa1b1d3ff7c1d911399150d18a441bb8f9b5856eb02594da8eb</PompOmpNoticesSha256>
   </PropertyGroup>
 </Project>
