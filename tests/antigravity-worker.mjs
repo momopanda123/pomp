@@ -26,8 +26,9 @@ test('ACP roles, mixed teams and Ultra workers run through native task/wait in o
   await writeFile(join(project,'teams','mixed.json'), JSON.stringify({id:'mixed',title:'Mixed',mode:'parallel',membersOnly:true,members:['research','native']}));
   const frames = [], events = new EventEmitter();
   let scenario, next = 0, turns = 0, serial = 0, error = '', closed = false;
+  const workerRequests = new Map();
   const server = createServer(async (req,res) => {
-    if (req.url === '/v1/models') return res.end(JSON.stringify({data:[{id:'local-test',context_length:128000,max_output_tokens:4096}]}));
+    if (req.url === '/v1/models') return res.end(JSON.stringify({data:['local-test','worker-a','worker-b'].map(id=>({id,context_length:128000,max_output_tokens:4096}))}));
     if (req.method !== 'POST' || req.url !== '/v1/chat/completions') return res.writeHead(404).end();
     let raw = ''; for await (const chunk of req) raw += chunk;
     const {tools,messages,model} = JSON.parse(raw);
@@ -37,6 +38,11 @@ test('ACP roles, mixed teams and Ultra workers run through native task/wait in o
     const end = why => { send({},why); res.end('data: [DONE]\n\n'); };
     const plain = content => { send({role:'assistant',content}); end('stop'); };
     const call = (name,args) => { send({role:'assistant',tool_calls:[{index:0,id:'call'+ ++serial,type:'function',function:{name,arguments:JSON.stringify(args)}}]}); end('tool_calls'); };
+    if (scenario==='rotate' && system.includes('SESSION_ROLE_native')) {
+      const name = /Inspect (One|Two|Three) files/.exec(JSON.stringify(messages.filter(m=>m.role==='user')))?.[1];
+      if (name) workerRequests.set(name,model);
+      return plain('Worker '+name);
+    }
     if (system.includes('SESSION_ROLE_native')) return plain('Native member report');
     const names = tools?.map(tool=>tool.function?.name) ?? [];
     if (scenario==='pomp' && names.length && messages.some(m=>m.role==='user' && JSON.stringify(m.content).includes('Inspect Check files')))
@@ -46,6 +52,8 @@ test('ACP roles, mixed teams and Ultra workers run through native task/wait in o
     const task = (name,agent) => ({name,agent,task:`Inspect ${name} files`,solutionSpace:'Report the affected file.'});
     if (turns++ === 0) {
       const tasks = scenario === 'parallel' ? [task('Alpha'),task('Beta','developer')] :
+        scenario === 'rotate' ? [task('One','native'),task('Two','native'),task('Three','native')] :
+        scenario === 'different' ? [task('Alpha'),task('Beta','developer')] :
         scenario === 'removed' ? [task('Explicit','pomp'),task('Implicit')] :
         scenario === 'pomp' || scenario === 'override' ? [task('Check','pomp')] :
         [task('Review',scenario==='role' || scenario==='selected' ? 'research' : undefined)];
@@ -96,11 +104,16 @@ test('ACP roles, mixed teams and Ultra workers run through native task/wait in o
     const calls = ()=>group('host_tool_call').filter(f=>f.toolName==='pomp_acp_worker');
     const ended = ()=>group('prompt_result').some(f=>f.id===id);
     send({type:'prompt',id,message:name==='mixed' ? '/pomp-team mixed --new Review the files' : `Use delegated tasks for ${name}`});
-    await until(()=>calls().length>=expected || ended());
+    if (expected) await until(()=>calls().length>=expected || ended());
     assert.equal(calls().length,expected,trace());
     assert.equal(new Set(calls().map(c=>c.arguments.workerId)).size,expected);
     for (const {arguments:a} of calls()) {
-      assert.equal(a.sessionId,initial.sessionId); assert.equal(a.model,'antigravity-acp/'+model);
+      assert.equal(a.sessionId,initial.sessionId);
+      if (name==='different') {
+        const first = a.task.includes('Inspect Alpha files');
+        assert.equal(a.model,first ? 'antigravity-acp/flash' : 'antigravity-acp/pro');
+        assert.equal(a.thinking,first ? 'low' : 'high');
+      } else assert.equal(a.model,'antigravity-acp/'+model);
       assert.ok(a.task?.trim()); assert.ok(a.workerId);
       if (name==='role' || name==='mixed' || name==='selected') assert.equal(a.agent,'research');
       if (name==='override') assert.equal(a.agent,'pomp');
@@ -142,6 +155,12 @@ test('ACP roles, mixed teams and Ultra workers run through native task/wait in o
   await run('selected','flash','agent:research');
   await run('parallel','pro','model:antigravity-acp/pro',2);
   await run('cancel','pro','model:antigravity-acp/pro');
+  await rpc('set_pomp_mode',{mode:'ultra',ultraWorkers:[{worker:'model:local-proof/worker-a'},{worker:'model:local-proof/worker-b'}]});
+  await run('rotate',undefined,undefined,0);
+  assert.deepEqual(Object.fromEntries(workerRequests),{One:'worker-a',Two:'worker-b',Three:'worker-a'},trace());
+  await rpc('set_pomp_mode',{mode:'ultra',ultraWorkers:[{worker:'model:antigravity-acp/flash',thinking:'low'},{worker:'model:antigravity-acp/pro',thinking:'high'}]});
+  await run('different',undefined,undefined,2);
+  await rpc('set_pomp_mode',{mode:'normal'});
   // Keep the original task menu alive while deleting both an explicit role and the implicit default.
   await run('pomp',undefined,undefined,0);
   const switches = join(env.USERPROFILE,'.omp','agent','agents','.disabled');

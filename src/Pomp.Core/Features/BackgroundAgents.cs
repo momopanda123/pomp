@@ -266,7 +266,7 @@ namespace Pomp.Features
                 if (connected) archivedSession = session;
                 connected = false; subscribed = false; controlVersion = 0; pendingEnded.Clear();
                 generation.Cancel(); generation.Dispose(); generation = new CancellationTokenSource();
-                status = "archived"; message = PompLanguage.Pick("연결이 끊겼어요.", "Disconnected.");
+                status = "archived"; message = PompLanguage.Pick("연결 끊김", "Disconnected");
             }
             ResetNativeStatus();
             Publish();
@@ -439,8 +439,17 @@ namespace Pomp.Features
                     || args["state"] != null && (string?)args["state"] != status)
                     throw HistoryChanged();
                 var target = (string?)args["id"];
+                HashSet<string>? selection = null;
+                if (clear && args["ids"] is { } requested)
+                {
+                    if (args["state"] == null || args["sessionId"]?.Type != JTokenType.String || args["root"]?.Type != JTokenType.String)
+                        throw HistoryChanged();
+                    selection = HistorySelection.Read(requested);
+                    if (selection == null || selection.Count == 0) throw HistoryChanged();
+                }
                 ids = new HashSet<string>(StringComparer.Ordinal);
-                if (clear)
+                // Only the original unfiltered clear includes jobs omitted from the published list.
+                if (clear && selection == null)
                 {
                     foreach (var job in endedJobs) ids.Add((string)job["id"]!);
                     if (omittedFinished != null) ids.UnionWith(omittedFinished);
@@ -449,7 +458,7 @@ namespace Pomp.Features
                 {
                     var id = (string)job["id"]!;
                     if (!archived && !Finished((string?)job["status"])) ids.Remove(id);
-                    else if (clear || target == id) ids.Add(id);
+                    else if (clear ? selection == null || selection.Contains(id) : target == id) ids.Add(id);
                 }
                 if (!clear && ids.Count == 0)
                     throw new InvalidOperationException(PompLanguage.Pick("삭제할 수 없는 작업이에요.", "This task cannot be deleted."));
@@ -628,7 +637,7 @@ namespace Pomp.Features
                 {
                     linked.Token.ThrowIfCancellationRequested();
                     jobs = projected; omittedFinished = omitted; removed = deleted; status = "live";
-                    message = dropped > 0 ? PompLanguage.Pick(dropped + "개 작업은 목록이 너무 커서 표시하지 않아요.", dropped + " tasks are not shown: the list is too large.") : "";
+                    message = dropped > 0 ? PompLanguage.Pick("작업 " + dropped + "건 생략", "Tasks omitted: " + dropped) : "";
                 }
                 ReportJobs(currentSession, projected.OfType<JObject>(), allowNew);
                 if ((changed || notice != null) && environment is IBackgroundTaskNotifications notifications)

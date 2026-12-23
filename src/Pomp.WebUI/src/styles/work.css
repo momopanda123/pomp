@@ -66,6 +66,9 @@ button.view-section-toggle { display: flex; align-items: center; gap: 6px; width
 .problems-toolbar, .problems-solve, .problem-heading, .problem-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .problems-toolbar > label:first-child { display: flex; flex-direction: column; gap: 3px; }
 .problems-select-all { display: flex; align-items: center; gap: 4px; }
+.problem-agent-picker { padding: 0 10px 10px; min-width: 0; }
+.problem-agent-picker .role-model-label { min-width: 0; max-width: 100%; white-space: nowrap; }
+.problem-agent-picker .role-model-summary { flex-basis: auto; }
 .problems-list { list-style: none; margin: 8px 0; padding: 0; }
 .problems-list > li { padding: 8px 0; border-top: 1px solid var(--pomp-border); }
 .problems-list p { margin: 6px 0; white-space: pre-wrap; }

@@ -349,6 +349,7 @@ namespace Pomp.Features
             internal string? SourceHash { get; set; }
             public Dictionary<string, string> Titles { get; } = new Dictionary<string, string>(StringComparer.Ordinal);
             public HashSet<string> Hidden { get; } = new HashSet<string>(StringComparer.Ordinal);
+            public Dictionary<string, DateTime> ActivityUtc { get; } = new Dictionary<string, DateTime>(StringComparer.Ordinal);
         }
 
         private string AcpMetaFile(string root) => ProjectData.File(string.IsNullOrWhiteSpace(root) ? Path.Combine(dataDirectory, "workspace") : root, "acp-sessions.json");
@@ -368,6 +369,29 @@ namespace Pomp.Features
             {
                 logger.Warn("Could not restore ACP session metadata: " + ex.Message);
                 return new AcpMeta();
+            }
+        }
+
+        // Older clients replay undated messages. Seed those once from the pre-load listing;
+        // after that, only a timestamp from a chat bubble can advance the saved time.
+        internal void RememberAcpActivity(string root, string sessionId, DateTime? messageUtc, DateTime? fallbackUtc)
+        {
+            if ((messageUtc ?? fallbackUtc) is not DateTime time) return;
+            try
+            {
+                lock (Gate)
+                {
+                    var file = AcpMetaFile(root);
+                    var meta = LoadAcpMeta(file, forWrite: true);
+                    if (meta.Hidden.Contains(sessionId) || (meta.ActivityUtc.TryGetValue(sessionId, out var previous) &&
+                        (!messageUtc.HasValue || previous >= time))) return;
+                    meta.ActivityUtc[sessionId] = time;
+                    WriteAcpMeta(file, meta);
+                }
+            }
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
+            {
+                logger.Warn("Could not remember ACP conversation activity: " + ex.Message);
             }
         }
 
@@ -395,6 +419,7 @@ namespace Pomp.Features
                 var meta = LoadAcpMeta(file, forWrite: true);
                 meta.Hidden.Add(sessionId);
                 meta.Titles.Remove(sessionId);
+                meta.ActivityUtc.Remove(sessionId);
                 WriteAcpMeta(file, meta);
             }
         }
@@ -417,6 +442,10 @@ namespace Pomp.Features
             foreach (var item in hidden)
                 if (item is not JValue { Value: string id } || !ValidId(id) || !meta.Hidden.Add(id) || meta.Titles.ContainsKey(id))
                     throw new InvalidDataException("Invalid hidden ACP session.");
+            if (obj["activityUtc"] is JObject activity)
+                foreach (var p in activity.Properties())
+                    if (ValidId(p.Name) && RecentSessionStore.TimestampUtc(p.Value) is DateTime stamp)
+                        meta.ActivityUtc[p.Name] = stamp;
             return meta;
         }
 
@@ -429,7 +458,16 @@ namespace Pomp.Features
                 ["titles"] = titles,
                 ["hidden"] = new JArray(meta.Hidden.OrderBy(x => x, StringComparer.Ordinal)),
             };
-            LocalStoreJson.Write(file, obj.ToString(Formatting.None), MaxBytes, meta.SourceHash);
+            if (meta.ActivityUtc.Count != 0)
+            {
+                var activity = new JObject();
+                foreach (var pair in meta.ActivityUtc) activity[pair.Key] = new DateTimeOffset(pair.Value).ToUnixTimeMilliseconds();
+                obj["activityUtc"] = activity;
+            }
+            var text = obj.ToString(Formatting.None);
+            // Cached times may never crowd a title or a hidden session out of the bounded store.
+            if (Encoding.UTF8.GetByteCount(text) > MaxBytes && obj.Remove("activityUtc")) text = obj.ToString(Formatting.None);
+            LocalStoreJson.Write(file, text, MaxBytes, meta.SourceHash);
         }
     }
 }

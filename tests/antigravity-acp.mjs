@@ -50,9 +50,10 @@ try {
     await permission(mode);
     await visible(`${id('computer-toggle')}:enabled[aria-pressed="false"]`);
     await visible(`${id('persistent-toggle')}[aria-disabled="false"][aria-pressed="false"]`);
+    await visible(`${id('ultra-toggle')}[aria-disabled="false"][aria-pressed="false"]`);
     await visible(`${id('questions-switch')}:enabled[aria-checked="true"]`);
     await visible(`${id('fast-toggle')}[aria-disabled="true"][aria-pressed="false"]`);
-    for (const [name, title] of [['persistent-toggle', 'Enable Persistent'], ['questions-switch', 'Q&A'], ['fast-toggle', 'Antigravity ACP does not support Fast mode.']]) {
+    for (const [name, title] of [['persistent-toggle', 'Enable Persistent'], ['ultra-toggle', 'Enable Ultra'], ['questions-switch', 'Q&A'], ['fast-toggle', 'Antigravity ACP does not support Fast mode.']]) {
       assert.equal(await page.$eval(id(name), el => el.title || el.ariaDescription), title);
     }
     await click('fast-toggle');
@@ -103,7 +104,8 @@ try {
     assert.doesNotMatch(await page.$eval(id('model-popover'), el => el.textContent), /Orchestrator/);
     await page.keyboard.press('Escape');
     await click('thinking-chip');
-    await visible(id('mode-ultra'));
+    await visible(id('thinking-popover'));
+    assert.equal(await page.$(id('mode-ultra')), null);
     assert.equal(await page.$('.acp-pair'), null);
     assert.equal(await page.$(id('acp-planner-model')), null);
     assert.equal(await page.$(id('acp-executor-model')), null);
@@ -145,17 +147,18 @@ try {
     await page.keyboard.type('7');
     await click('mode-confirm', ':enabled');
     await shown(id('persistent-edit'), 'Time limit: 7 min');
-    const shots = path.join(root, 'artifacts/screenshots');
-    await mkdir(shots, { recursive: true });
-    await page.screenshot({ path: path.join(shots, 'acp-persistent.png') });
+    const shots = process.env.POMP_SCREENSHOT_DIR;
+    if (shots) {
+      await mkdir(shots, { recursive: true });
+      await page.screenshot({ path: path.join(shots, 'acp-persistent.png') });
+    }
     await visible(`${id('persistent-toggle')}[aria-pressed="true"][aria-disabled="false"]`);
     assert.equal(await page.$eval(id('composer-input'), el => el.value), 'keep my draft');
     await command('/persistent status');
     await shown('.notice.info', 'Selected: Persistent · POMP-managed · Auto');
     await command('/persistent off');
     await visible(`${id('persistent-toggle')}[aria-pressed="false"][aria-disabled="false"]`);
-    await click('thinking-chip');
-    await click('mode-ultra');
+    await click('ultra-toggle');
     await click('ultra-worker');
     await visible(id('ultra-worker-picker') + option('implementer'));
     await click('ultra-worker-picker', option(flash));
@@ -197,10 +200,18 @@ try {
     assert.equal((await thinkingChanges()).length, priorChanges, 'worker and Persistent efforts do not change the chat effort');
     await click('thinking-chip');
     await click('thinking-popover', option(nextLevel));
-    await page.waitForSelector(id('mode-timeline'), { hidden: true });
     await shown(`${id('thinking-chip')}:not([aria-busy])`, nextLevel === 'low' ? 'Low' : 'High');
     assert.deepEqual((await thinkingChanges()).slice(priorChanges).map(p => p.level), [nextLevel]);
+    assert.equal((await requests()).length, before + ordered.length);
+    await visible(`${id('ultra-toggle')}[aria-pressed="true"][aria-disabled="false"]`);
+    await shown(id('mode-timeline'), pro); await shown(id('mode-timeline'), 'Thinking: High');
+    await click('model-chip', ':enabled'); await click('model-popover', option(flash)); await model('Gemini Flash');
+    assert.ok(await page.$(`${id('ultra-toggle')}[aria-pressed="true"]`));
+    await shown(id('mode-timeline'), pro); await shown(id('mode-timeline'), 'Thinking: High');
+    await click('ultra-toggle'); await page.waitForSelector(id('mode-timeline'), { hidden: true });
     assert.equal((await frames('session/mode')).at(-1).mode, 'normal');
+    await click('ultra-toggle'); await shown(id('mode-pending'), pro); await shown(id('mode-pending'), 'Thinking: High');
+    await click('mode-cancel');
     assert.deepEqual(await frames('session/fast'), []);
     assert.deepEqual(await frames('conversation/tab'), []);
     assert.deepEqual(await frames('session/new'), []);
@@ -247,6 +258,17 @@ try {
   await click('tab-chat');
   await model('Claude Sonnet');
   await sameConversation('native draft');
+  // In-place selection must not clear the worker or change the tab's draft, even before its first prompt.
+  await command(`/ultra model ${flash}`);
+  await click('mode-confirm', ':enabled'); await shown(id('mode-timeline'), flash);
+  await fill('native draft');
+  await click('model-chip'); await click('model-popover', option(pro)); await model('Gemini Pro');
+  assert.ok(await page.$(id('mode-timeline')), 'Ultra must survive native → ACP');
+  await shown(id('mode-timeline'), flash); await sameConversation('native draft');
+  await click('model-chip'); await click('model-popover', option(native)); await model('Claude Sonnet');
+  assert.ok(await page.$(id('mode-timeline')), 'Ultra must survive ACP → native');
+  await shown(id('mode-timeline'), flash); await sameConversation('native draft');
+  await click('ultra-toggle'); await page.waitForSelector(id('mode-timeline'), { hidden: true });
   const nativeLayout = await layout();
   await click('permission-mode-chip'); await click('permission-mode-write'); await permission('write');
   await click('partner-chip');
@@ -273,7 +295,7 @@ try {
   await click('thinking-chip');
   assert.equal(await page.$(id('acp-worker-hint')), null);
   assert.deepEqual(await page.$$eval(`${id('thinking-popover')} [role="option"]`, rows => rows.map(el => el.title || el.ariaDescription)),
-    ['low', 'high', 'Submodel: Auto · Keep current effort']);
+    ['low', 'high']);
   await click('thinking-popover', option('low'));
   await visible(`${id('thinking-chip')}:not([aria-busy])`);
   await fill('draft from agy');
@@ -352,10 +374,8 @@ try {
     assert.deepEqual([reply.sessionId, reply.mode, reply.ultraWorker, reply.ultraThinking], [owner, 'ultra', selector, level]);
     await model('Claude Sonnet');
   };
-  await click('thinking-chip');
-  await click('mode-ultra');
-  await click('ultra-worker');
-  await click('ultra-worker-picker', option(flash));
+  await click('ultra-toggle');
+  await shown(id('mode-pending'), flash);
   await applyWorker(`model:${flash}`, 'low');
   await sameConversation('draft from agy');
   await click('ultra-worker');
@@ -371,7 +391,7 @@ try {
   }
   const setup = await frames('setup/command');
   assert.deepEqual(setup.filter(p => p.action === 'login').map(p => p.provider), [provider]);
-  assert.deepEqual(setup.filter(p => p.action === 'setModel').map(p => `${p.provider}/${p.modelId}`), [flash, native, pro, native]);
+  assert.deepEqual(setup.filter(p => p.action === 'setModel').map(p => `${p.provider}/${p.modelId}`), [pro, native, flash, native, pro, native]);
   assert.equal(setup.some(p => p.action === 'setOrchestrator'), false);
   assert.deepEqual(setup.filter(p => p.action === 'setThinking').map(p => p.level), ['low']);
   assert.ok(!setup.some(p => ['loginConsole', 'answerPrompt', 'logout'].includes(p.action)));
@@ -380,6 +400,8 @@ try {
   assert.deepEqual(await frames('chat/send'), []);
   await click('model-chip'); await click('model-popover', option(pro));
   await model('Gemini Pro');
+  await visible(`${id('ultra-toggle')}[aria-pressed="true"]`);
+  await shown(id('mode-timeline'), 'implementer (agent)'); await shown(id('mode-timeline'), 'Thinking: High');
   await exerciseModes(owner);
   await sameConversation('');
 
@@ -425,8 +447,9 @@ try {
     ['persistent-thinking-auto', 'persistent-thinking-high']);
   await page.keyboard.press('Escape');
   await click('mode-cancel');
-  await click('thinking-chip');
-  await click('mode-ultra');
+  await click('ultra-toggle');
+  await shown(id('mode-pending'), pro);
+  await click('ultra-worker'); await click('ultra-worker-auto');
   await click('ultra-thinking');
   assert.deepEqual(await page.$$eval(`${id('ultra-thinking-picker')} [role="option"]`, rows => rows.map(el => el.dataset.testid)),
     ['ultra-thinking-auto', 'ultra-thinking-high']);

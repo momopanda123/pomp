@@ -8,6 +8,7 @@ using Pomp.Bridge;
 using Pomp.Diagnostics;
 using Pomp.Features;
 using Pomp.Internal;
+using Pomp.Protocol;
 using Pomp.Ui;
 
 namespace Pomp.Hosting
@@ -92,14 +93,16 @@ namespace Pomp.Hosting
             try
             {
                 string session, root; (string? Owner, string? Id, string? Model, ContextUsagePayload? Usage) resume; CancellationToken epoch;
+                long revision;
+                PompModePayload selection;
                 lock (_stateLock)
                 {
                     if (IsAcp || _unattended || _epochConnection == null || string.IsNullOrEmpty(_info.SessionId))
                         throw new ProviderSetupException(AcpLocalOnly);
                     if (ModeBusyLocked() || _modeRequestPending) throw new ProviderSetupException(ModeBusyMessage);
-                    if (_info.Mode is { Mode: "ultra" or "persistent" }) throw new ProviderSetupException(PompLanguage.Pick(
-                        "일반 모드에서 채팅 모델을 변경하거나 Ultra의 작업 모델로 ACP를 선택하세요.",
-                        "Switch to Normal to change chat models, or select ACP as the Ultra worker."));
+                    if (_info.Mode?.Mode == "persistent") throw new ProviderSetupException(PompLanguage.Pick("Persistent 사용 중", "Persistent active"));
+                    revision = _modeRevision;
+                    selection = AcpModeForModel(AcpSelected ? _acpMode : _info.Mode);
                     session = _info.SessionId!; root = _workingDirectory; epoch = _epoch.Token;
                     resume = _acpResume.Owner == session ? _acpResume : default;
                 }
@@ -119,14 +122,15 @@ namespace Pomp.Hosting
                     await ConfigureAcpModelAsync(client, null, modelId, lifetime.Token).ConfigureAwait(false);
                     var resumed = resume.Id != null && client.SessionId == resume.Id;
                     if (resumed) client.ResumeContext(resume.Model, resume.Usage);
-                    var meter = new AcpMeter(client, mcp, PreviewAcpBrief(client, session, AcpMode()), replayed: false, resumed: resumed && resume.Usage != null);
+                    ValidateAcpUltraWorkers(client, selection.UltraWorkers);
+                    var meter = new AcpMeter(client, mcp, PreviewAcpBrief(client, session, selection), replayed: false, resumed: resumed && resume.Usage != null);
                     lifetime.Token.ThrowIfCancellationRequested();
                     await RevokeComputerForAcpAsync().ConfigureAwait(false);
                     lock (_stateLock)
                     {
                         lifetime.Token.ThrowIfCancellationRequested();
                         if (session != _info.SessionId || _acpClient != null || ModeBusyLocked() || _modeRequestPending ||
-                            _info.Mode is { Mode: "ultra" or "persistent" }) throw new ProviderSetupException(ModeChangedMessage);
+                            revision != _modeRevision || _info.Mode?.Mode == "persistent") throw new ProviderSetupException(ModeChangedMessage);
                         if (!resumed && _bubbleSession == session && ReferenceEquals(_bubbleConnection, _epochConnection))
                         {
                             // Preserve a not-yet-sent fork prefix, or reconstruct this tab's prior ACP
@@ -137,7 +141,7 @@ namespace Pomp.Hosting
                         }
                         _acpBoundSession = session;
                         _acpResume = default;
-                        ResetAcpModeLocked(client);
+                        ResetAcpModeLocked(client, selection);
                         _acpClient = client;
                         _acpProjection = projection;
                         _acpMcp = mcp;
@@ -178,11 +182,64 @@ namespace Pomp.Hosting
             PublishComputerState();
         }
 
-        private void DeselectAcp()
+        private async Task<bool> DeselectAcpAsync(string provider, string model)
         {
+            OmpConnection connection;
+            CancellationToken epoch;
+            (long Streaming, long Mode) snapshot;
+            PompModePayload? selection;
+            string? session;
             lock (_stateLock)
             {
-                if (!AcpSelected) return;
+                if (!AcpSelected) return false;
+                if (ModeBusyLocked() || _modeRequestPending) throw new ProviderSetupException(ModeBusyMessage);
+                connection = _epochConnection ?? throw new ProviderSetupException(ModeChangedMessage);
+                epoch = _epoch.Token;
+                snapshot = SnapshotRevisionLocked;
+                session = _info.SessionId;
+                selection = _acpMode;
+            }
+
+            bool CurrentLocked() => !epoch.IsCancellationRequested && ReferenceEquals(connection, _epochConnection) &&
+                AcpSelected && session == _info.SessionId && selection == _acpMode;
+            void CheckTargetLocked()
+            {
+                if (!CurrentLocked() || _info.Model is not { } native || native.Provider != provider || native.Id != model)
+                    throw new ProviderSetupException(ModeChangedMessage);
+                if (ModeBusyLocked() || _modeRequestPending) throw new ProviderSetupException(ModeBusyMessage);
+            }
+
+            // Bind SetModeAsync to the confirmed new model, not the previous native snapshot.
+            var response = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(15), epoch).ConfigureAwait(false);
+            if (!response.Success || response.Data is not JObject state || state.GetString("sessionId") != session ||
+                state.GetObject("model") is not JObject target || target.GetString("provider") != provider || target.GetString("id") != model ||
+                !ApplyState(state, snapshot, currentLocked: CurrentLocked)) throw new ProviderSetupException(ModeChangedMessage);
+
+            long revision;
+            bool clearUltra;
+            lock (_stateLock)
+            {
+                CheckTargetLocked();
+                revision = _modeRevision;
+                clearUltra = _info.Mode?.Mode == "ultra" && selection?.Mode != "ultra";
+            }
+
+            // set_model preserves the native engine's previous Ultra selection. Keep the ACP
+            // recipient in place until the engine confirms the current rows (or their removal).
+            if (selection?.Mode == "ultra" || clearUltra)
+            {
+                var request = new SessionModePayload
+                {
+                    SessionId = session, Mode = clearUltra ? "normal" : "ultra",
+                    UltraWorkers = selection?.UltraWorkers, UltraWorker = selection?.UltraWorker, UltraThinking = selection?.UltraThinking,
+                };
+                if (!NormalizeUltraWorkers(request, acp: false, ModePolicy.MaxUltraWorkers)) throw new ProviderSetupException(ModeChangedMessage);
+                await SetModeAsync(request, connection, revision, epoch).ConfigureAwait(false);
+            }
+
+            lock (_stateLock)
+            {
+                CheckTargetLocked();
                 if (_acpClient is { CanResume: true } client)
                     _acpResume = (_acpBoundSession, client.SessionId, client.Model.Id, _acpDisplayUsage);
             }
@@ -190,6 +247,7 @@ namespace Pomp.Hosting
             SessionInfoPayload info;
             lock (_stateLock) info = _info = CloneInfo(_info);
             PostSessionInfo(info);
+            return true;
         }
 
         internal void DisconnectAcp()

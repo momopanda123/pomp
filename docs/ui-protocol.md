@@ -429,7 +429,7 @@ Payload:
 | `isStreaming` | a turn is streaming |
 | `workingDirectory` | working directory |
 | `fastMode` | `{ available, enabled, active }` |
-| `mode?` | `{ mode, persistentAvailable, persistentManaged?, persistentThinking?, ultraAvailable, ultraManaged?, ultraWorker?, ultraThinking?, phase?, startedAt?, deadline?, tokens?, sentMode?, sentTier?, responseTier?, effort?, warning?, confirm, defaultPersistent, maxMinutes, durationMinutes?, tokenLimit }` |
+| `mode?` | `{ mode, persistentAvailable, persistentManaged?, persistentThinking?, ultraAvailable, ultraManaged?, ultraWorkers?, ultraWorker?, ultraThinking?, maxUltraWorkers, phase?, startedAt?, deadline?, tokens?, sentMode?, sentTier?, responseTier?, effort?, warning?, confirm, defaultPersistent, maxMinutes, durationMinutes?, tokenLimit }` |
 
 It feeds the composer: the context meter, the model / effort chips and the fast toggle.
 
@@ -471,8 +471,10 @@ When the host measures a native conversation:
 
 - `session/mode` is an idle-only selection, not a prompt. Wait for both the correlated success and matching `session/info` before submitting a temporary task. `restoreMode` on the selection and corresponding `chat/send` identifies the prior mode to restore after that task.
 - `mode` is the selection (`normal`, `persistent`, `ultra`); `sentMode` and `sentTier` describe the last outgoing request. A missing tier after dispatch means it was omitted, not `default`. `responseTier` is the raw recognized server echo when present, never a claimed performance improvement.
-- `persistentThinking` selects `auto` or a fixed level supported by the current model, only for Persistent. `auto` uses native adaptive Persistent where available, otherwise omp's per-turn selection. A fixed level uses the model's ordinary reasoning controls with POMP clock tools and limits (`persistentManaged`). Omitting the selector retains the native or ordinary model default. The selection is independent of the last request's `effort`; without a wire observer, `sentMode` and tier evidence are absent.
-- Ultra uses the model to divide work and POMP to launch `task` workers. `ultraManaged` means ordinary provider reasoning instead of a dedicated Ultra effort. `ultraWorker` selects `agent:role-name` or `model:provider/model-id` for this conversation and model; omit it for automatic selection. `ultraThinking` selects an independent worker level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); omission keeps normal worker defaults. Temporary Persistent tasks retain both settings for restoration. `effort` still describes the parent request.
+- `persistentThinking` selects `auto` or a fixed level supported by the current model, only for Persistent. `auto` uses native adaptive Persistent where available, otherwise omp's per-turn selection. On ACP, `auto` prefers the CLI's automatic level, otherwise selects an advertised level from the scope of the user's request when the previous level can be restored. A fixed level uses the model's ordinary reasoning controls with POMP clock tools and limits (`persistentManaged`). Omitting the selector retains the native or ordinary model default. The selection is independent of the last request's `effort`; without a wire observer, `sentMode` and tier evidence are absent.
+- Ultra is independent of the ordinary reasoning selector. It stays selected when switching between supported main models in the same conversation, including ACP. `ultraManaged` means ordinary provider reasoning instead of a dedicated Ultra effort. `effort` describes the parent request.
+- `ultraWorkers` lists `{worker?, thinking?}` rows in assignment order. Tasks cycle through the rows within a turn. `agent:role-name` selects a role; `model:provider/model-id` pins the actual worker model without changing role permissions. Omitted fields mean automatic assignment or default worker reasoning. `ultraWorker` and `ultraThinking` mirror the first row. Temporary Persistent tasks preserve the full list for restoration.
+- `maxUltraWorkers` is the host's limit on both configured rows and concurrent Ultra workers (1–16, default 4). It is not a user-supplied `session/mode` field. A non-current ACP model's empty `thinkingLevels` means its options are unknown; keep saved overrides when editing other rows.
 - `startedAt` and `deadline` are UTC epoch milliseconds. `expired` and `limited` do not schedule another turn.
 
 **Session change**
@@ -718,7 +720,7 @@ A host-level error not tied to a turn. It is sent when:
 | `permission/respond` | `{ requestId, decision: "allow"\|"allowForSession"\|"alwaysAllow"\|"deny", note? }` | Answer one approval request. |
 | `dialog/respond` | `{ requestId, value?, confirmed?, cancelled?, data? }` | Answer one dialog. |
 | `session/fast` | `{ requestId, enabled }` | Toggle omp fast mode. |
-| `session/mode` | `{ requestId, sessionId, mode, restoreMode?, persistentThinking?, ultraWorker?, ultraThinking?, maxMinutes? }` | Select normal, persistent or ultra for this conversation. Only ultra accepts a worker or worker level. Only persistent accepts `persistentThinking` and whole minutes up to `maxMinutes`. The session echoes the selection and chosen limit (`durationMinutes`). |
+| `session/mode` | `{ requestId, sessionId, mode, restoreMode?, persistentThinking?, ultraWorkers?, ultraWorker?, ultraThinking?, maxMinutes? }` | Select normal, persistent or ultra for this conversation. Only ultra accepts workers or worker levels. Only persistent accepts `persistentThinking` and whole minutes up to `maxMinutes`. The session echoes the selection and chosen limit (`durationMinutes`). |
 | `ui/composerIme` | `{ action: "sample" \| "hangul" \| "latin" \| "resume" }` | Local WebView host only. Preserve Korean IME mode across external focus loss on the same composer. Never includes preedit or draft text. |
 | `session/new` | `{ requestId }` | Start a fresh omp session. |
 | `bridge/restart` | `{}` | Restart the omp process after `failed`. |
@@ -1133,7 +1135,8 @@ Each open chat tab owns a separate omp process and conversation: the Default cha
 - `steer` (the item's 지금 보내기 / Send now button) takes the item out of the queue and steers it into the running agent, see "Steering".
   With nothing running it is sent at once as an ordinary message, also from a paused queue.
   When there is nothing to steer but the engine has not settled (only background work is still running), the item stays in the queue as its first item.
-  `canSteer` is false for an item with a chosen recipient (team, agent or running member) or a slash command; the host refuses `steer` for it.
+  The tab's own agent shown in `agent` does not prevent steering in the same conversation.
+  `canSteer` is false for another recipient, team dispatch, relayed or read-only input, and engine slash commands; the host refuses `steer` for these items.
   When the steer fails, the item goes back to the front of the queue.
 
 **Scope and dispatch**
@@ -1243,7 +1246,7 @@ between turns, the message starts a new child turn. Codex children use the same 
 
 ```
 { requestId, action: "refresh"|"delete"|"clear"|"pin"|"unpin"|"label"|"rerun",
-  id?, label?, filter?: { kind?, id?, status?, includePinned? } }
+  id?, label?, filter?: { kind?, id?, status?, includePinned? }, root?, sessionId?, ids?: string[] }
 ```
 
 **Actions**
@@ -1251,7 +1254,7 @@ between turns, the message starts a new child turn. Codex children use the same 
 - `refresh` republishes state and replies ok.
 - `label` is at most 80 characters, without control characters.
 - `clear` applies all supplied filters.
-- `clear` retains pinned entries unless `includePinned: true`.
+- History sends `clear` with a nonempty `ids` snapshot and the current `root` and `sessionId`. It removes only selected, finished, unpinned requests. Without `ids`, `clear` retains pinned entries unless `includePinned: true`.
 - An explicit `delete` can remove a pinned entry.
 
 **Rerun**
@@ -2216,7 +2219,7 @@ Word completion has no messages of its own: the page completes words locally whi
 ```
 session/historyState: { requestId?, error?, root,
   current?: { sessionId, name? },
-  entries: [{ id, sessionId?, title, name?, modifiedUtc?, visitedUtc?, messageCount?, current?, partner? }],
+  entries: [{ id, sessionId?, title, name?, activityUtc?, modifiedUtc?, visitedUtc?, messageCount?, current?, partner? }],
   messages?, nextCursor?, totalMessages?, sessionId?,
   preview?: { id, messages: [{ role, text, truncated? }], truncated } }
 ```
@@ -2224,6 +2227,7 @@ session/historyState: { requestId?, error?, root,
 **`entries`**
 
 - They are this workspace's omp sessions, newest first.
+- History orders conversations by `activityUtc` (last message, not last visit). For older hosts it uses `modifiedUtc`, never `visitedUtc`.
 - There is no count limit.
 - Rows that would take the message past the UI hub's size are left out and counted in `hidden`.
 - They include the sessions POMP has seen.
@@ -3139,7 +3143,7 @@ Payload:
 
 #### `advisors/command` and `advisors/reply`
 
-Command payload: `{ requestId, action, scope?, document?, baseHash?, path?, name?, on? }`.
+Command payload: `{ requestId, action, scope?, document?, baseHash?, path?, name?, on?, sessionId?, ids?: string[] }`.
 
 Reply payload: `{ requestId, ok, error?, scope?, path?, exists?, hash?, document?, warnings?, applied?, active?, history?, truncated?, notes? }`.
 
@@ -3151,6 +3155,7 @@ Reply payload: `{ requestId, ok, error?, scope?, path?, exists?, hash?, document
 | `disable` | Turns advisors off; remains for the whole conversation. |
 | `status` | Asks for `advisors/state`. |
 | `history` | Returns advisor notes and transcript. |
+| `clearNotes` | Requires the displayed `sessionId` and selected `ids` (note `historyId` values). Returns remaining notes. The transcript and advisor settings are unchanged. |
 | `open` | Opens one file in VS. |
 | `select` | Turns one advisor on or off in this conversation. |
 | `openHistory` | Exports an advisor transcript and opens it. |
@@ -3196,7 +3201,7 @@ Reply payload: `{ requestId, ok, error?, scope?, path?, exists?, hash?, document
 **`history { name? }`**
 
 - `notes`: every note the advisors gave in this conversation, oldest first.
-- Note shape: `[{ advisor, severity?: "nit"|"concern"|"blocker", note, at? }]`.
+- Note shape: `[{ historyId, advisor, severity?: "nit"|"concern"|"blocker", note, at? }]`.
 - Notes are read from the session's "advisor" custom messages.
 - No count limit: the newest notes that fit 160 KiB are sent, 8,000 characters each.
 - `history`: the engine's compact advisor transcript.
@@ -3235,13 +3240,13 @@ Payload: `{ notes: [{ advisor, severity?, note }] }`.
 | `agentHooks/command` | UI → host | Lists, saves, deletes rules, sets `autoForward` or runs a rule now. |
 | `agentHooks/state` | host → UI | Rules, forward state, log, the workspace's automation runs and the next scheduled runs. |
 
-- `agentHooks/command` payload: `{ requestId, root, sessionId, action, id?, revision?, rule?, workflow?, enabled? }`.
+- `agentHooks/command` payload: `{ requestId, root, sessionId, action, id?, revision?, rule?, workflow?, enabled?, ids?: string[], eventIds?: string[] }`.
 - `action` is `"refresh"|"save"|"delete"|"autoForward"|"runNow"|"clearRuns"|"saveWorkflow"|"deleteWorkflow"|"runWorkflow"`.
 - `saveWorkflow` takes `workflow: { name, tasks: string[] }`. Updating, deleting and running a saved workflow require its `id` and current `revision`. A workflow referenced by any rule cannot be deleted.
 - `runWorkflow` starts a separate conversation with the saved tasks as its initial plan. Saving alone never starts a run.
 - `runNow` takes `id` and `revision`. It runs a `notify`, `prompt` or `workflow` rule once, whether or not it is enabled, without `autoForward`. A `forward` rule or a stale revision is refused in `error`.
-- `clearRuns` empties this conversation's `log` and removes the finished rows of the workspace's `runs` (rows of runs still going stay). The page sends `workspace/hooks` `{ action: "clear" }` with it, which empties the hook runtime's `history`.
-- `agentHooks/state` payload: `{ requestId, root, sessionId, autoForward, forwards, maxForwards, log: [{ at, rule, event, source, outcome }], rules, workflows?: [{ id, revision, name, tasks: string[] }], runs?, schedules?, error? }`.
+- `clearRuns` requires both `ids` (finished workspace runs) and `eventIds` (rule firings in this conversation). An empty array selects nothing. `workspace/hooks` `{ action: "clear", root, sessionId, ids }` separately removes selected finished hook entries by their `history[].id`.
+- `agentHooks/state` payload: `{ requestId, root, sessionId, autoForward, forwards, maxForwards, log: [{ id, at, rule, event, source, outcome }], rules, workflows?: [{ id, revision, name, tasks: string[] }], runs?, schedules?, error? }`.
 - `runs`: the workspace's automation run history, newest first, at most 100: `[{ id, ruleId, rule, trigger: "schedule"|"catchup"|"manual"|"event", status, at, scheduledFor?, endedAt?, detail?, sessionId?, access?, tokens? }]`. It is kept in `.pomp/local/automation-runs.json`, the same for every conversation and window.
 - `status` is `"starting"|"delivered"|"waiting"|"working"|"approval"|"done"|"failed"|"stopped"|"skipped"|"notified"`. `detail` holds the run's note (the missed slots of a catch-up) and its outcome (the start of the final answer, the error, the reason it was skipped or stopped).
 - `access` is the run's access (`prompt` and `workflow` runs). `tokens` is the model tokens the run used, when known.
@@ -3420,7 +3425,7 @@ Payload: `{ action: "refresh"|"apply"|"discard"|"openPatch", requestId, root?, i
 
 ### Deleting task history
 
-- `workspace/background { action: "delete" | "clear", requestId, root, sessionId, state, id? }` uses the displayed snapshot's scope. `delete` requires the job ID. `clear` applies across pages and filters.
+- `workspace/background { action: "delete" | "clear", requestId, root, sessionId, state, id?, ids? }` uses the displayed snapshot's scope. `delete` requires the job ID. History sends `clear` with the selected job `ids`, captured before confirmation and restricted to the active filters. Omitting `ids` clears all eligible jobs.
 - In a `live` snapshot, only completed, failed, aborted, cancelled, error or stopped jobs can be deleted. A disconnected `archived` snapshot contains only records; its last known states do not imply live jobs.
 - The reply is `workspace/backgroundState` with the matching `controlRequestId`, `controlPending: false`, updated jobs and an error in `controlMessage` if refused. Neither action stops a member, deletes chat messages or removes a role.
 

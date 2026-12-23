@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
-using System.Threading;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Pomp.Diagnostics;
@@ -25,6 +24,9 @@ namespace Pomp.Features.RemoteChannels
 
     internal sealed class RemoteActivityEntry
     {
+        public RemoteActivityEntry(string? id = null) => Id = id ?? Guid.NewGuid().ToString("N");
+
+        public string Id { get; }
         public DateTimeOffset At { get; set; }
         public string Connector { get; set; } = "";
         /// <summary>info, warn or error.</summary>
@@ -37,6 +39,7 @@ namespace Pomp.Features.RemoteChannels
 
         public JObject ToJson() => new JObject
         {
+            ["id"] = Id,
             ["at"] = RemoteJson.Date(At),
             ["connector"] = Connector,
             ["level"] = Level,
@@ -46,10 +49,13 @@ namespace Pomp.Features.RemoteChannels
             ["text"] = Text,
         };
 
-        public static RemoteActivityEntry? FromJson(JObject? json)
+        public static string? ReadId(JObject? json) =>
+            json?["id"] is JValue { Value: string id } && !string.IsNullOrWhiteSpace(id) ? id : null;
+
+        public static RemoteActivityEntry? FromJson(JObject json, string? id)
         {
-            if (json == null || !(RemoteJson.ParseDate(RemoteJson.Str(json, "at")) is DateTimeOffset at)) return null;
-            return new RemoteActivityEntry
+            if (!(RemoteJson.ParseDate(RemoteJson.Str(json, "at")) is DateTimeOffset at)) return null;
+            return new RemoteActivityEntry(id)
             {
                 At = at,
                 Connector = RemoteJson.Str(json, "connector") ?? "",
@@ -98,16 +104,18 @@ namespace Pomp.Features.RemoteChannels
             lock (_gate)
             {
                 EnsureLoaded();
+                _loaded = true; // Keep this live entry even if the initial disk read failed.
                 _latest.AddFirst(entry);
                 while (_latest.Count > MemoryLimit) _latest.RemoveLast();
                 try
                 {
-                    Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-                    Append(entry.ToJson().ToString(Formatting.None) + "\n");
+                    using var fileLock = LockFile();
+                    File.AppendAllText(_path, entry.ToJson().ToString(Formatting.None) + "\n", new UTF8Encoding(false));
                     if (++_appended >= 50)
                     {
                         _appended = 0;
-                        Trim();
+                        var lines = ReadLines();
+                        if (lines.Count > FileLimit) WriteLines(lines.Skip(lines.Count - FileLimit));
                     }
                 }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
@@ -127,20 +135,46 @@ namespace Pomp.Features.RemoteChannels
             }
         }
 
-        public void Clear()
+        public void Clear(JToken? ids = null)
         {
             lock (_gate)
             {
+                // The Messenger tab omits ids. Explicit null, malformed and empty selections never mean "all".
+                if (ids != null)
+                {
+                    if (ids is not JArray selected || selected.Count == 0 ||
+                        selected.Any(id => id.Type != JTokenType.String || string.IsNullOrWhiteSpace((string?)id))) return;
+                    var targets = new HashSet<string>(selected.Select(id => (string)id!), StringComparer.Ordinal);
+                    targets.IntersectWith(_latest.Select(entry => entry.Id));
+                    if (targets.Count == 0) return;
+                    RemoveSelected(targets);
+                    return;
+                }
+                using var fileLock = LockFile();
+                File.Delete(_path);
                 _latest.Clear();
                 _loaded = true;
-                try
+            }
+        }
+
+        private void RemoveSelected(HashSet<string> targets)
+        {
+            using (LockFile())
+            {
+                if (File.Exists(_path))
                 {
-                    if (File.Exists(_path)) File.Delete(_path);
+                    // Read the full current file, not this window's snapshot: it can omit both ends.
+                    var lines = ReadLines();
+                    if (lines.RemoveAll(line => RemoteActivityEntry.ReadId(ParseLine(line)) is string id && targets.Contains(id)) > 0)
+                        WriteLines(lines);
                 }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
-                {
-                    _logger.Debug("Remote channels: activity not cleared (" + ex.GetType().Name + ").");
-                }
+            }
+            // Keep the snapshot intact if replacing the file failed.
+            for (var node = _latest.First; node != null;)
+            {
+                var next = node.Next;
+                if (targets.Contains(node.Value.Id)) _latest.Remove(node);
+                node = next;
             }
         }
 
@@ -151,18 +185,36 @@ namespace Pomp.Features.RemoteChannels
             if (!File.Exists(_path)) return;
             try
             {
+                using var fileLock = LockFile();
                 var lines = ReadLines();
-                foreach (var line in lines.Skip(Math.Max(0, lines.Count - MemoryLimit)))
+                var changed = lines.Count > FileLimit;
+                if (changed) lines.RemoveRange(0, lines.Count - FileLimit);
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                for (var i = 0; i < lines.Count; i++)
                 {
-                    RemoteActivityEntry? entry = null;
-                    try { entry = RemoteActivityEntry.FromJson(RemoteJson.Parse(line)); }
-                    catch (JsonException) { }
-                    if (entry != null) _latest.AddFirst(entry);
+                    var json = ParseLine(lines[i]);
+                    if (json == null) continue;
+                    var id = RemoteActivityEntry.ReadId(json);
+                    if (id != null && !seen.Add(id)) id = null;
+                    if (i < lines.Count - MemoryLimit) continue;
+                    var entry = RemoteActivityEntry.FromJson(json, id);
+                    if (entry == null) continue;
+                    // Give even identical legacy lines distinct IDs before another window can read them.
+                    if (id == null)
+                    {
+                        json["id"] = entry.Id;
+                        lines[i] = json.ToString(Formatting.None);
+                        changed = true;
+                    }
+                    _latest.AddFirst(entry);
                 }
-                if (lines.Count > FileLimit) Trim();
+                if (changed) WriteLines(lines);
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
             {
+                // A failed migration must not expose IDs that another window cannot resolve.
+                _latest.Clear();
+                _loaded = false;
                 _logger.Debug("Remote channels: activity not read (" + ex.GetType().Name + ").");
             }
         }
@@ -170,27 +222,16 @@ namespace Pomp.Features.RemoteChannels
         private List<string> ReadLines() =>
             File.ReadAllLines(_path, Encoding.UTF8).Where(line => line.Trim().Length > 0).ToList();
 
-        private void Append(string line)
+        private static JObject? ParseLine(string line)
         {
-            for (var attempt = 0; ; attempt++)
-            {
-                try
-                {
-                    File.AppendAllText(_path, line, new UTF8Encoding(false));
-                    return;
-                }
-                catch (IOException) when (attempt < 4)
-                {
-                    Thread.Sleep(20 * (attempt + 1)); // Another window appends right now.
-                }
-            }
+            try { return RemoteJson.Parse(line); }
+            catch (JsonException) { return null; }
         }
 
-        private void Trim()
-        {
-            var lines = ReadLines();
-            if (lines.Count <= FileLimit) return;
-            AtomicFile.WriteAllText(_path, string.Join("\n", lines.Skip(lines.Count - FileLimit)) + "\n");
-        }
+        // All windows must serialize appends with read/replace, including migration and retention.
+        private IDisposable LockFile() => RemoteFileLock.Acquire(_path + ".lock", TimeSpan.FromSeconds(3));
+
+        private void WriteLines(IEnumerable<string> lines) =>
+            AtomicFile.WriteAllText(_path, string.Join("\n", lines) + "\n");
     }
 }

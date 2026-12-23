@@ -24,7 +24,7 @@ export const DELEGATION_GUIDANCE = [
 
 const ULTRA_GUIDANCE = `${DELEGATION_GUIDANCE}
 - Ultra: automatically delegate useful independent work with the real \`task\` tool, without waiting for the user to propose a split. Follow user restrictions, team assignments, plan-only and edit approval rules first. Do not delegate trivial, tightly coupled or forbidden work.
-- Use only roles advertised by \`task\`: prefer \`scout\` for locating unfamiliar code, \`developer\` for disjoint implementation areas and \`reviewer\` for independent review. Honor their actual permissions and overrides. Use one parallel tasks batch where supported, otherwise issue separate calls together.
+- Use only roles advertised by \`task\` and respect their permissions. Use one parallel tasks batch where supported, otherwise issue separate calls together.
 - Keep the critical path yourself. Continue useful local work while agents run, then use \`wait\` for outstanding results. Never claim an agent ran on a refusal or treat a launch as a completed result.`;
 
 export default function delegation(pi: ExtensionAPI): void {
@@ -50,10 +50,13 @@ export default function delegation(pi: ExtensionAPI): void {
 		const enabled = !teamRound && ultra && matchesMode(ultra, ctx) && active.has("wait");
 		const worker = enabled ? ultra?.ultraWorker : undefined;
 		let guidance = enabled ? ULTRA_GUIDANCE : DELEGATION_GUIDANCE;
-		if (worker?.startsWith("agent:")) {
-			guidance += `\n- The user requires agent "${worker.slice(6)}" for every delegated task. Set that agent explicitly instead of the role suggestions above. Omit per-call model overrides. Keep work outside its permissions with the parent.`;
+		if (enabled && ultra?.ultraWorkers && ultra.ultraWorkers.length > 1) {
+			const routes = ultra.ultraWorkers.map(entry => entry.worker ?? "auto");
+			guidance += `\n- POMP assigns Ultra workers in order, cycling through ${JSON.stringify(routes)}. Omit per-call model overrides. For agent slots use the specified role. Model slots keep the chosen role's permissions but use the selected model. For Antigravity ACP choose an unrestricted role and wait for its report.`;
+		} else if (worker?.startsWith("agent:")) {
+			guidance += `\n- The user requires agent "${worker.slice(6)}" for every delegated task. Set that agent explicitly. Omit per-call model overrides. Keep work outside its permissions with the parent.`;
 		} else if (worker?.startsWith("model:antigravity-acp/")) {
-			guidance += `\n- POMP routes every task to the user-selected Antigravity ACP model ${worker.slice(6)}. Choose suitable roles and omit per-call model overrides. Each task is a complete, independent CLI job. Use \`wait\` for its report; workers cannot receive follow-up messages.`;
+			guidance += `\n- POMP routes every task to the user-selected Antigravity ACP model ${worker.slice(6)}. Choose an unrestricted role instead of a restricted scout or reviewer. Omit per-call model overrides. Each task is a complete, independent CLI job. Use \`wait\` for its report; workers cannot receive follow-up messages.`;
 		} else if (worker?.startsWith("model:")) {
 			guidance += `\n- POMP routes every task to the user-selected model ${worker.slice(6)}. Choose suitable roles but omit the per-call model. Do not substitute other models.`;
 		}

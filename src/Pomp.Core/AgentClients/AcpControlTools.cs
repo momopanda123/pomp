@@ -10,6 +10,7 @@ namespace Pomp.AgentClients
         internal const int Parallelism = 4;
         internal const int TaskChars = 16000;
         internal const string Computer = "computer";
+        internal const string Todo = "todo";
 
         // agy discovers tools when it binds the session, not each time the user switches modes.
         // The host checks the owning turn and mode again for every invocation.
@@ -17,6 +18,21 @@ namespace Pomp.AgentClients
         {
             Tool("choose_edit_plan", "When POMP edit proposals are ON, present 1-4 concrete alternative plans before changes. Supply a short title and up to six lines of detail per plan. Wait for the human's selection. Call alone. If it reports the user is still deciding, call choose_edit_plan again without ending the turn.",
                 "plans", Strings(4, 1200)),
+            new HostToolDefinition
+            {
+                Name = Todo,
+                Description = "POMP Work > Workflow. view: current conversation's live tasks (optional zero-based page). start/done: pass revision, phase and task from view. Only mark verified in-progress work done; the next pending task starts automatically. list: saved workspace workflow names, or read one template by workflowId. Listing never runs anything.",
+                Parameters = new JObject
+                {
+                    ["type"] = "object", ["additionalProperties"] = false, ["required"] = new JArray("op"),
+                    ["properties"] = new JObject
+                    {
+                        ["op"] = new JObject { ["type"] = "string", ["enum"] = new JArray("view", "start", "done", "list") },
+                        ["revision"] = Id(), ["workflowId"] = Id(),
+                        ["page"] = Index(), ["phase"] = Index(), ["task"] = Index(),
+                    },
+                },
+            },
             Tool("current_time", "In Persistent, check UTC time and the remaining time for this request."),
             Tool("sleep", "In Persistent, pause only when necessary for an external change. Wakes on steering, stop or deadline.",
                 "duration_ms", new JObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 43200000 }),
@@ -44,6 +60,7 @@ namespace Pomp.AgentClients
             },
         };
 
+        private static JObject Index() => new JObject { ["type"] = "integer", ["minimum"] = 0 };
         private static JObject Id() => new JObject { ["type"] = "string", ["maxLength"] = 64 };
         private static JObject Strings(int max, int chars) => new JObject
         {

@@ -444,7 +444,7 @@ namespace Pomp.Hosting
                     loaded = await ReadMessageBranchAsync(connection, epoch).ConfigureAwait(false);
                     if (!loaded.HasCut(branch, target, includeTarget: false, appended: partialRecord)) throw StaleBubble();
                 }
-                await RestoreTranscriptAsync(connection, epoch, loaded, keepAcp).ConfigureAwait(false);
+                await RestoreTranscriptAsync(connection, epoch, loaded, keepAcp, beginReplayImmediately: true).ConfigureAwait(false);
                 if (partner.Kind != "main") await ApplyConversationPartnerAsync(next!, assigned: true, requireSuccess: true).ConfigureAwait(false);
                 if (replay != null)
                 {

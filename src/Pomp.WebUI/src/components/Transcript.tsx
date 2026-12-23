@@ -1,6 +1,6 @@
 import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type WheelEvent as ReactWheelEvent } from 'react';
 import { useT } from '../i18n';
-import type { TranscriptItem, TurnErrorItem } from '../state';
+import type { OlderHistoryState, TranscriptItem, TurnErrorItem } from '../state';
 import { Icon } from './Icon';
 import {
   AbortedNote,
@@ -112,10 +112,9 @@ interface TranscriptProps {
   replaying: boolean;
   replayRevision: number;
   replayTruncated: boolean;
-  hasOlderHistory?: boolean;
-  loadingOlderHistory?: boolean;
+  olderHistory: OlderHistoryState | null;
   olderPrependSeq?: number;
-  onLoadOlder?: () => void;
+  onLoadOlder?: () => boolean;
   showTurnBenchmarks?: boolean;
   /** The composer could take a message right now (connected, idle, no new session pending). */
   canRetry: boolean;
@@ -128,11 +127,76 @@ interface TranscriptProps {
   findEnabled?: boolean;
   /** The page's shortcuts: a chord that is Ctrl+F stays with its own command. */
   shortcuts?: PageShortcuts;
+  /** Scroll to a specific turn/record after opening its conversation, loading older pages if needed. */
+  jumpTarget?: TranscriptJumpTarget | null;
+  onJumpConsumed?: (seq: number) => void;
+}
+
+export interface TranscriptJumpRequest {
+  sessionId: string;
+  promptId?: string;
+  text?: string;
+  advisor?: string;
+  timestamp?: number;
+}
+
+export interface TranscriptJumpTarget extends TranscriptJumpRequest {
+  seq: number;
+}
+
+const stripRoutingBriefs = (text: string) => text.replace(/<!--\s*pomp-(team|agent|dm):[^\s>]+\s*-->[\s\S]*?<!--\s*\/pomp-\1\s*-->/g, ' ');
+const normalizeJumpText = (text: string) => stripRoutingBriefs(text).trim().replace(/\s+/g, ' ');
+
+function findJumpItemKey(items: readonly TranscriptItem[], target: TranscriptJumpRequest, hasOlder: boolean): string | undefined {
+  if (target.promptId) {
+    const byPrompt = items.find(item => item.kind === 'user' && item.promptId === target.promptId);
+    if (byPrompt) return byPrompt.key;
+    if (hasOlder && (!target.text || target.promptId.startsWith('restored-'))) return undefined;
+  }
+  const at = Number.isFinite(target.timestamp) ? target.timestamp : undefined;
+  // Without a time, the exact text must be unique across the whole conversation.
+  if (hasOlder && at === undefined) return undefined;
+  const needle = normalizeJumpText(target.text ?? '');
+  const timeOnly = !needle && !target.advisor;
+  if (timeOnly && at === undefined) return undefined;
+
+  let best: string | undefined;
+  let distance = Infinity;
+  let oldest = Infinity;
+  let tied = false;
+  function consider(key: string, timestamp?: number) {
+    const diff = at !== undefined && timestamp !== undefined && Number.isFinite(timestamp) ? Math.abs(timestamp - at) : Infinity;
+    if (timeOnly && diff > 5 * 60 * 1000) return;
+    if (!best || diff < distance) {
+      best = key;
+      distance = diff;
+      tied = false;
+    } else if (diff === distance && key !== best) tied = true;
+  }
+  for (const item of items) {
+    if (item.kind === 'user') {
+      if (item.timestamp !== undefined && Number.isFinite(item.timestamp)) oldest = Math.min(oldest, item.timestamp);
+      // Cold restores replace live IDs. Only a regenerated ID can stand in for one still being sought.
+      if (hasOlder && target.promptId && !item.promptId?.startsWith('restored-')) continue;
+      // A substring or an unrelated nearby message isn't evidence of a match (especially for short replies).
+      if (!target.advisor && (!needle || normalizeJumpText(item.text) === needle)) consider(item.key, item.timestamp);
+    } else if (item.kind === 'advisor' && (target.advisor || timeOnly)) {
+      for (const note of item.notes) {
+        if (target.advisor && note.advisor !== target.advisor) continue;
+        if (needle && normalizeJumpText(note.note) !== needle) continue;
+        consider(item.key, note.at ? Date.parse(note.at) : undefined);
+      }
+    }
+  }
+  // The next page can contain a closer occurrence of the same request. Stop once that is impossible.
+  if (hasOlder && at !== undefined && distance > 0 && oldest > at - distance) return undefined;
+  return tied ? undefined : best;
 }
 
 /** Scrollable message list. Follows the newest content until the user scrolls up; scrolling back down resumes it. */
-export const Transcript = memo(function Transcript({ items: history, busy, pendingAsyncWork, replaying, replayRevision, replayTruncated, hasOlderHistory = false, loadingOlderHistory = false, olderPrependSeq = 0, onLoadOlder, showTurnBenchmarks = true, canRetry, onRetry, onContinue, request, root, sessionId, teamId, controlsEnabled, preview, findEnabled = true, shortcuts }: TranscriptProps) {
+export const Transcript = memo(function Transcript({ items: history, busy, pendingAsyncWork, replaying, replayRevision, replayTruncated, olderHistory, olderPrependSeq = 0, onLoadOlder, showTurnBenchmarks = true, canRetry, onRetry, onContinue, request, root, sessionId, teamId, controlsEnabled, preview, findEnabled = true, shortcuts, jumpTarget, onJumpConsumed }: TranscriptProps) {
   const t = useT();
+  const loadingOlderHistory = olderHistory?.loading === true;
   // The session assistant operates the team; it is not a speaker. Project before preview, Find and
   // rendering so a hidden parent turn cannot leave a blank bubble, search target or benchmark.
   const items = useMemo(() => {
@@ -191,15 +255,39 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
   const [away, setAway] = useState(false);
   const replayRef = useRef(replaying);
   replayRef.current = replaying;
-  const olderStateRef = useRef({ hasOlderHistory, loadingOlderHistory, preview: !!preview, onLoadOlder });
-  olderStateRef.current = { hasOlderHistory, loadingOlderHistory, preview: !!preview, onLoadOlder };
-  const scrollAnchor = useRef<{ key?: string; offsetTop: number; scrollHeight: number; scrollTop: number; wasFollowing: boolean } | null>(null);
+  const pageRequest = useRef<{ source: OlderHistoryState; failed: boolean } | null>(null);
+  const jumpStateRef = useRef<{ seq: number; settled: boolean } | null>(null);
+  const jumpSeq = !preview && jumpTarget?.sessionId === sessionId ? jumpTarget?.seq : undefined;
+  const jumpPending = jumpSeq !== undefined && (jumpStateRef.current?.seq !== jumpSeq || !jumpStateRef.current.settled);
+  const [jumpHighlight, setJumpHighlight] = useState<{ seq: number; key: string } | null>(null);
+  useLayoutEffect(() => {
+    if (jumpStateRef.current?.seq === jumpSeq) return;
+    jumpStateRef.current = jumpSeq === undefined ? null : { seq: jumpSeq, settled: false };
+    if (jumpSeq !== undefined) {
+      setJumpHighlight(null);
+      if (pageRequest.current?.failed) pageRequest.current = null;
+    }
+  }, [jumpSeq]);
+  const consumeJump = useCallback(() => {
+    const state = jumpStateRef.current;
+    if (!state || state.settled) return;
+    state.settled = true;
+    onJumpConsumed?.(state.seq);
+  }, [onJumpConsumed]);
+  const interruptJump = useCallback(() => {
+    if (pageRequest.current?.failed) pageRequest.current = null;
+    if (!jumpStateRef.current || jumpStateRef.current.settled) return;
+    follow.current = false;
+    consumeJump();
+  }, [consumeJump]);
+  const scrollAnchor = useRef<{ key?: string; offsetTop: number; scrollHeight: number; scrollTop: number } | null>(null);
   const lastPrependSeq = useRef(olderPrependSeq);
 
   const onFindNavigate = useCallback(() => {
+    interruptJump();
     lastUserScrollUpAt.current = performance.now();
     follow.current = false;
-  }, []);
+  }, [interruptJump]);
   const finder = useTranscriptFind({ wrap: wrapRef, scroller: scrollRef, content: contentRef, items, t, enabled: findEnabled, sessionId, reserved: shortcuts ? Object.values(shortcuts).map(chord => formatChord(chord)) : [], onNavigate: onFindNavigate });
 
   useEffect(() => {
@@ -214,7 +302,7 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
 
   const captureAnchor = useCallback((el: HTMLDivElement) => {
     const scrollerTop = el.getBoundingClientRect().top;
-    const wrappers = contentRef.current?.querySelectorAll<HTMLElement>('[data-find-key]');
+    const wrappers = !follow.current && contentRef.current?.querySelectorAll<HTMLElement>('[data-find-key]');
     let key: string | undefined;
     let offsetTop = 0;
     if (wrappers) {
@@ -230,17 +318,31 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
         }
       }
     }
-    scrollAnchor.current = { key, offsetTop, scrollHeight: el.scrollHeight, scrollTop: el.scrollTop, wasFollowing: follow.current };
+    scrollAnchor.current = { key, offsetTop, scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
   }, []);
 
-  const maybeLoadOlder = useCallback((el: HTMLDivElement) => {
-    const { hasOlderHistory: hasOlder, loadingOlderHistory: loadingOlder, preview: isPreview, onLoadOlder: load } = olderStateRef.current;
-    if (!hasOlder || loadingOlder || isPreview || !load || replayRef.current || el.clientHeight === 0) return;
-    if (el.scrollTop <= TOP_LOAD_THRESHOLD && (!follow.current || el.scrollHeight <= el.clientHeight + 4)) {
+  // A reply replaces olderHistory even when React batches away the loading paint. Only a smaller
+  // cursor means progress (including a page with no visible rows); don't retry failures on repaint.
+  useLayoutEffect(() => {
+    const page = pageRequest.current;
+    if (!olderHistory || replaying) pageRequest.current = null;
+    else if (olderHistory.loading) pageRequest.current = { source: olderHistory, failed: false };
+    else if (page && olderHistory.cursor < page.source.cursor) pageRequest.current = null;
+    else if (page && olderHistory !== page.source) page.failed = true;
+  }, [olderHistory, replaying]);
+
+  const maybeLoadOlder = useCallback((el: HTMLDivElement, forJump = false) => {
+    if (!olderHistory || olderHistory.loading || preview || !onLoadOlder || replayRef.current || el.clientHeight === 0) return;
+    const pending = jumpStateRef.current && !jumpStateRef.current.settled;
+    if (forJump !== !!pending) return;
+    if (!forJump && (el.scrollTop > TOP_LOAD_THRESHOLD || (follow.current && el.scrollHeight > el.clientHeight + 4))) return;
+    if (!pageRequest.current) {
       captureAnchor(el);
-      load();
+      pageRequest.current = { source: olderHistory, failed: false };
+      if (!onLoadOlder()) pageRequest.current.failed = true;
     }
-  }, [captureAnchor]);
+    if (forJump && pageRequest.current.failed) consumeJump();
+  }, [olderHistory, preview, onLoadOlder, captureAnchor, consumeJump]);
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
@@ -255,11 +357,13 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
   const onWheel = useCallback((event: ReactWheelEvent<HTMLDivElement>) => {
     const el = scrollRef.current;
     if (event.deltaY < 0 && (!el || !hasScrollableUpAncestor(event.target, el))) {
+      interruptJump();
       lastUserScrollUpAt.current = performance.now();
     } else if (event.deltaY > 0) {
+      interruptJump();
       lastUserScrollUpAt.current = -Infinity;
     }
-  }, []);
+  }, [interruptJump]);
 
   const onPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     const el = scrollRef.current;
@@ -268,19 +372,24 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
     const rect = el.getBoundingClientRect();
     const onScrollbar = event.clientX >= rect.left + el.clientWidth || event.clientX < rect.left + el.clientLeft;
     if (onScrollbar || event.button === 1) {
+      interruptJump();
       lastUserScrollUpAt.current = performance.now();
     }
-  }, []);
+  }, [interruptJump]);
 
   const onTouchMove = useCallback(() => {
+    interruptJump();
     lastUserScrollUpAt.current = performance.now();
-  }, []);
+  }, [interruptJump]);
 
   const onScrollerKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'PageUp' || event.key === 'ArrowUp' || event.key === 'Home' || (event.key === ' ' && event.shiftKey)) {
+      interruptJump();
       lastUserScrollUpAt.current = performance.now();
+    } else if (event.key === 'PageDown' || event.key === 'ArrowDown' || event.key === 'End' || event.key === ' ') {
+      interruptJump();
     }
-  }, []);
+  }, [interruptJump]);
 
   const onScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -319,26 +428,16 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
     const el = scrollRef.current;
     const anchor = scrollAnchor.current;
     if (!el || !anchor) return;
-    if (anchor.wasFollowing && follow.current) {
+    // A scroll back to the tail while the page was in flight supersedes the captured anchor.
+    if (follow.current) {
       scrollToBottom();
       return;
     }
-    follow.current = false;
-    let restored = false;
-    if (anchor.key && contentRef.current) {
-      const wrappers = contentRef.current.querySelectorAll<HTMLElement>('[data-find-key]');
-      for (const wrapper of wrappers) {
-        if (wrapper.dataset.findKey !== anchor.key) continue;
-        const child = wrapper.firstElementChild as HTMLElement | null;
-        if (child) {
-          const diff = child.getBoundingClientRect().top - (el.getBoundingClientRect().top + anchor.offsetTop);
-          if (Math.abs(diff) > 0.5) el.scrollTop += diff;
-          restored = true;
-        }
-        break;
-      }
-    }
-    if (!restored) {
+    const child = anchor.key && contentRef.current?.querySelector<HTMLElement>(`[data-find-key="${CSS.escape(anchor.key)}"] > *`);
+    if (child) {
+      const diff = child.getBoundingClientRect().top - (el.getBoundingClientRect().top + anchor.offsetTop);
+      if (Math.abs(diff) > 0.5) el.scrollTop += diff;
+    } else {
       const delta = el.scrollHeight - anchor.scrollHeight;
       if (delta > 0) el.scrollTop = anchor.scrollTop + delta;
     }
@@ -349,16 +448,17 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
   }, [olderPrependSeq, scrollToBottom]);
 
   useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || !hasOlderHistory || loadingOlderHistory || replaying || preview) return;
-    maybeLoadOlder(el);
-  }, [hasOlderHistory, loadingOlderHistory, replaying, preview, paintedItems.length, maybeLoadOlder]);
+    if (!jumpHighlight) return;
+    const timer = window.setTimeout(() => setJumpHighlight(null), 1800);
+    return () => window.clearTimeout(timer);
+  }, [jumpHighlight]);
 
   const jumpToLatest = useCallback(() => {
+    consumeJump();
     lastUserScrollUpAt.current = -Infinity;
     follow.current = true;
     scrollToBottom();
-  }, [scrollToBottom]);
+  }, [scrollToBottom, consumeJump]);
 
   // Content growth (streaming text, expanding a card) and viewport changes (composer resize, tab reveal) keep the tail in view.
   useLayoutEffect(() => {
@@ -372,7 +472,7 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
         return;
       }
       const wasHidden = lastClientHeight.current === 0;
-      if (follow.current) {
+      if (follow.current && !(jumpStateRef.current && !jumpStateRef.current.settled)) {
         scrollToBottom();
       } else if (wasHidden) {
         const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
@@ -396,6 +496,7 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el || replaying || el.clientHeight === 0) return;
+    if (jumpPending) return;
     if (follow.current) {
       scrollToBottom();
     } else if (lastClientHeight.current === 0) {
@@ -406,12 +507,14 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
       lastClientHeight.current = el.clientHeight;
       setAway(el.scrollHeight - el.scrollTop - el.clientHeight >= BOTTOM_SLACK);
     }
-  }, [paintedItems, busy, request, loadingOlderHistory, replaying, findEnabled, scrollToBottom]);
+  }, [paintedItems, busy, request, loadingOlderHistory, replaying, findEnabled, jumpPending, scrollToBottom]);
 
   // Sending a new user message always jumps to the bottom, even when another item arrives in the same batch.
+  // Restored turns arriving from RestoreTranscriptAsync never yank a history jump back to the bottom.
   const latestUserKey = useMemo(() => {
     for (let i = items.length - 1; i >= 0; i--) {
-      if (items[i]!.kind === 'user') return items[i]!.key;
+      const item = items[i]!;
+      if (item.kind === 'user') return item.promptId?.startsWith('restored-') || item.relay ? undefined : item.key;
     }
     return undefined;
   }, [items]);
@@ -419,18 +522,56 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
   useLayoutEffect(() => {
     const prev = prevUserKey.current;
     prevUserKey.current = latestUserKey;
-    if (latestUserKey === undefined || latestUserKey === prev || replaying) return;
+    if (latestUserKey === undefined || latestUserKey === prev || replaying || jumpPending) return;
     lastUserScrollUpAt.current = -Infinity;
     follow.current = true;
     scrollToBottom();
-  }, [latestUserKey, replaying, scrollToBottom]);
+  }, [latestUserKey, replaying, jumpPending, scrollToBottom]);
 
+  const lastReplayRev = useRef(0);
   useLayoutEffect(() => {
-    if (replaying || replayRevision === 0) return;
+    if (replaying || replayRevision === 0 || replayRevision === lastReplayRev.current) return;
+    lastReplayRev.current = replayRevision;
+    if (jumpPending) return;
     lastUserScrollUpAt.current = -Infinity;
     follow.current = true;
     scrollToBottom();
-  }, [replaying, replayRevision, scrollToBottom]);
+  }, [replaying, replayRevision, jumpPending, scrollToBottom]);
+
+  // Center the requested history record in the restored transcript so earlier turns scroll up and later turns scroll down.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const content = contentRef.current;
+    const state = jumpStateRef.current;
+    if (!jumpPending || !jumpTarget || !state || state.settled || !el || !content || replaying || loadingOlderHistory) return;
+    const hasOlder = !!olderHistory && !!onLoadOlder;
+    const matchedKey = findJumpItemKey(paintedItems, jumpTarget, hasOlder);
+    const box = matchedKey && content.querySelector<HTMLElement>(`[data-find-key="${CSS.escape(matchedKey)}"] > *`);
+    if (!matchedKey || !box) {
+      // App supplies the target only after the selected conversation's replay. Never guess readiness by elapsed time.
+      if (!hasOlder) consumeJump();
+      return;
+    }
+    const rect = box.getBoundingClientRect();
+    const top = rect.top - el.getBoundingClientRect().top + el.scrollTop - Math.max(0, (el.clientHeight - rect.height) / 2);
+    // The first turn of this slice may still need the preceding page to fit above the center line.
+    if (top < 0 && hasOlder && !pageRequest.current?.failed) return;
+    follow.current = false;
+    el.scrollTop = top;
+    lastTop.current = el.scrollTop;
+    lastScrollHeight.current = el.scrollHeight;
+    lastClientHeight.current = el.clientHeight;
+    setAway(el.scrollHeight - el.scrollTop - el.clientHeight >= BOTTOM_SLACK);
+    captureAnchor(el);
+    setJumpHighlight({ seq: state.seq, key: matchedKey });
+    consumeJump();
+  }, [jumpPending, jumpTarget, paintedItems, replaying, olderHistory, loadingOlderHistory, onLoadOlder, consumeJump, captureAnchor]);
+
+  // Request another page only after the current one has been laid out and checked for a match.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) maybeLoadOlder(el, jumpPending);
+  }, [jumpPending, jumpSeq, replaying, paintedItems.length, maybeLoadOlder]);
 
   const streaming = items.some((it) => (it.kind === 'assistant' && !it.done) || (it.kind === 'tool' && it.state === 'running'));
   const lastTurnItem = items.findLast(it => it.kind === 'aborted' || it.kind === 'user' || it.kind === 'assistant' || it.kind === 'turnError' || it.kind === 'sessionReset');
@@ -449,7 +590,7 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
           {replayTruncated && <div className="notice warning" role="status" data-testid="replay-truncated"><Icon name="warning" size={13} /><span>{t('msg.replayTruncated')}</span></div>}
           <ChatNames.Provider value={names}>
           {paintedItems.map((item) => (
-            <div key={item.key} className={FIND_ITEM} data-find-key={item.key}>
+            <div key={item.key} className={jumpHighlight?.key === item.key ? `${FIND_ITEM} jump-highlight` : FIND_ITEM} data-find-key={item.key}>
               <ItemView item={item} teamId={teamId} canRetry={canRetry} onRetry={onRetry} onContinue={item.kind === 'aborted' && item === lastTurnItem ? onContinue : undefined}
                 hasRelayResult={item.kind === 'user' && !!item.relay && relayResults.has(item.relay.id)}
                 root={root} sessionId={sessionId} controlsEnabled={controlsEnabled} />

@@ -40,18 +40,19 @@ namespace Pomp.Hosting
                 var epoch = CurrentEpochToken();
 
                 // Only an exact copy of the plan the page showed may be replaced: the model could have updated it since.
-                var state = await ReadPlanStateAsync(connection, epoch, session).ConfigureAwait(false);
+                var state = await ReadEditablePlanAsync(connection, epoch, session).ConfigureAwait(false);
                 JArray engine;
                 try { engine = PlanJson(ReadPlan(state["todoPhases"] ?? new JArray(), userEdit: false)); }
                 catch (ArgumentException) { throw new InvalidOperationException(PompLanguage.Pick("현재 계획에 화면에서 그대로 편집할 수 없는 항목이 있어요.", "The current plan has entries this editor cannot keep intact.")); }
                 if (!JToken.DeepEquals(engine, PlanJson(seen)))
                 {
                     // The page edited a plan it no longer has: publish the engine's plan now, so the next edit starts from it.
-                    RequestInfoRefresh();
+                    if (connection != null) RequestInfoRefresh();
                     throw new InvalidOperationException(PompLanguage.Pick("그 사이 계획이 바뀌었어요.", "The plan changed meanwhile."));
                 }
 
-                await SetPlanAsync(session, connection, epoch, PlanJson(phases)).ConfigureAwait(false);
+                await SetPlanAsync(session, connection, epoch, PlanJson(phases), PlanRevisionOf(engine)).ConfigureAwait(false);
+                if (connection == null) { PostPlanResult(requestId, null, reply); return; }
                 _logger.Info("Agent plan edited by the user: " + phases.Count + " phase(s), " + phases.Sum(phase => phase.Tasks.Count) + " task(s).");
                 await RefreshAfterPlanSetAsync(connection, epoch).ConfigureAwait(false);
                 await TellModelAboutPlanEditAsync(connection, epoch, session, "replaced the whole plan (" + phases.Count + " phase(s), " + phases.Sum(phase => phase.Tasks.Count) + " task(s))").ConfigureAwait(false);
@@ -87,14 +88,14 @@ namespace Pomp.Hosting
                 var connection = RequirePlanEditable(session, whileWorking: true);
                 var epoch = CurrentEpochToken();
 
-                var state = await ReadPlanStateAsync(connection, epoch, session, idle: false).ConfigureAwait(false);
+                var state = await ReadEditablePlanAsync(connection, epoch, session, idle: false).ConfigureAwait(false);
                 working |= PlanStateWorking(state);
                 var engine = state["todoPhases"] as JArray ?? new JArray();
                 var seen = args.GetString("revision");
                 if (PlanRevisionOf(engine) != (string.IsNullOrEmpty(seen) ? null : seen))
                 {
                     // The page asked with a plan it no longer has: publish the engine's plan now, so the plan it reads again can be edited.
-                    RequestInfoRefresh();
+                    if (connection != null) RequestInfoRefresh();
                     throw new InvalidOperationException(PompLanguage.Pick("그 사이 계획이 바뀌었어요.", "The plan changed meanwhile."));
                 }
                 List<AgentPlanPhasePayload> phases;
@@ -105,13 +106,14 @@ namespace Pomp.Hosting
                 var change = edit.Describe(phases);
                 edit.Apply(phases);
                 // The model may update its plan at any moment while it works: the plan is read once more just before it is replaced.
-                if (working && PlanRevisionOf((await ReadPlanStateAsync(connection, epoch, session, idle: false).ConfigureAwait(false))["todoPhases"]) != PlanRevisionOf(engine))
+                if (working && connection != null && PlanRevisionOf((await ReadPlanStateAsync(connection, epoch, session, idle: false).ConfigureAwait(false))["todoPhases"]) != PlanRevisionOf(engine))
                 {
                     RequestInfoRefresh();
                     throw new InvalidOperationException(PompLanguage.Pick("그 사이 계획이 바뀌었어요.", "The plan changed meanwhile."));
                 }
 
-                await SetPlanAsync(session, connection, epoch, PlanJson(phases), whileWorking: working).ConfigureAwait(false);
+                await SetPlanAsync(session, connection, epoch, PlanJson(phases), PlanRevisionOf(engine), whileWorking: working).ConfigureAwait(false);
+                if (connection == null) { PostPlanResult(requestId, null, reply); return; }
                 _logger.Info("Agent plan edited by the user" + (working ? " while the agent works" : "") + ": " + edit.Op + ", " + phases.Count + " phase(s), " + phases.Sum(phase => phase.Tasks.Count) + " task(s).");
                 await RefreshAfterPlanSetAsync(connection, epoch).ConfigureAwait(false);
                 await TellModelAboutPlanEditAsync(connection, epoch, session, change).ConfigureAwait(false);
@@ -169,16 +171,74 @@ namespace Pomp.Hosting
 
         private static bool PlanStateWorking(JObject state) => state.GetBool("isStreaming") == true || state.GetBool("hasPendingAsyncWork") == true || state.GetBool("isSettled") == false;
 
+        // Standalone ACP has no get_state/set_todos. An ACP model selected in a native tab
+        // still uses that tab's engine, so switching models never forks the workflow.
+        private Task<JObject> ReadEditablePlanAsync(OmpConnection? connection, CancellationToken epoch, string session, bool idle = true)
+        {
+            if (connection != null) return ReadPlanStateAsync(connection, epoch, session, idle);
+            epoch.ThrowIfCancellationRequested();
+            lock (_stateLock)
+            {
+                if (!IsAcp || session != _info.SessionId || _sessionSwitchUncertain) throw new InvalidOperationException(ModeChangedMessage);
+                return Task.FromResult(new JObject
+                {
+                    ["todoPhases"] = _enginePlan?.Raw.DeepClone() ?? new JArray(),
+                    ["messageCount"] = _acpTranscript.Count + (_acpRecording == null ? 0 : 1),
+                    ["isStreaming"] = _info.IsStreaming || _turns.Count != 0,
+                });
+            }
+        }
+
+        private void ApplyAcpPlanLocked(SessionInfoPayload info, List<AgentPlanPhasePayload> phases, JArray raw)
+        {
+            var snapshot = _enginePlan = PlanSnapshot.Of(raw, _enginePlan);
+            info.PlanRevision = snapshot.Revision;
+            info.PlanTaskCount = snapshot.TaskCount;
+            info.PlanOpenCount = snapshot.OpenCount;
+            info.PlanTruncated = phases.Count > MaxPlanPhases || snapshot.TaskCount > MaxPlanTasks;
+            if (info.PlanTruncated)
+            {
+                var remaining = MaxPlanTasks;
+                phases = phases.Take(MaxPlanPhases).TakeWhile(_ => remaining > 0).Select(phase =>
+                {
+                    var tasks = phase.Tasks.Take(remaining).ToList();
+                    remaining -= tasks.Count;
+                    return new AgentPlanPhasePayload { Name = phase.Name, Tasks = tasks };
+                }).ToList();
+            }
+            info.TodoPhases = phases;
+        }
+
         /// <summary>set_todos with <paramref name="plan"/>, only while the plan is still editable through <paramref name="connection"/>.</summary>
-        private async Task SetPlanAsync(string session, OmpConnection connection, CancellationToken epoch, JArray plan, bool whileWorking = false)
+        private async Task SetPlanAsync(string session, OmpConnection? connection, CancellationToken epoch, JArray plan, string? expectedRevision,
+            bool whileWorking = false, bool modelEdit = false)
         {
             // The engine's RPC transport asks for one inbound command within about 1 MiB: a bigger plan is not sent at all.
             var command = OmpCommands.SetTodos(plan);
             if (Pomp.Transport.NdjsonWriter.Encode(command).Length > MaxPromptFrameBytes) throw new InvalidOperationException(PompLanguage.Pick("계획이 너무 커서 저장할 수 없어요.", "The plan is too large to save."));
             RequirePlanEditable(session, connection, whileWorking);
-            var response = await connection.SendCommandAsync(command, TimeSpan.FromSeconds(10), epoch).ConfigureAwait(false);
-            if (!response.Success) throw new InvalidOperationException(PompLanguage.Pick("계획 변경이 적용되지 않았어요: ", "The plan change was not applied: ") + TextUtil.Truncate(response.Error ?? "", 300));
-            _goalRunner.Stop(PompLanguage.Pick("워크플로를 직접 수정해 자동 목표 실행을 중지했어요.", "A manual change to the workflow stopped automatic goal execution."));
+            if (connection == null)
+            {
+                var phases = ReadPlan(plan, userEdit: false, capped: false);
+                SessionInfoPayload info;
+                lock (_stateLock)
+                {
+                    epoch.ThrowIfCancellationRequested();
+                    if (!IsAcp || _acpProjection == null || _sessionSwitchUncertain || session != _info.SessionId || _enginePlan?.Revision != expectedRevision)
+                        throw new InvalidOperationException(PompLanguage.Pick("그 사이 계획이 바뀌었어요.", "The plan changed meanwhile."));
+                    info = _info = CloneInfo(_info);
+                    ApplyAcpPlanLocked(info, phases, plan);
+                    _acpProjection.ManagedPlan = true;
+                }
+                PostSessionInfo(info);
+                NotifyConversationChanged();
+            }
+            else
+            {
+                var response = await connection.SendCommandAsync(command, TimeSpan.FromSeconds(10), epoch).ConfigureAwait(false);
+                if (!response.Success) throw new InvalidOperationException(PompLanguage.Pick("계획 변경이 적용되지 않았어요: ", "The plan change was not applied: ") + TextUtil.Truncate(response.Error ?? "", 300));
+            }
+            if (!modelEdit) _goalRunner.Stop(PompLanguage.Pick("워크플로를 직접 수정해 자동 목표 실행을 중지했어요.", "A manual change to the workflow stopped automatic goal execution."));
         }
 
         /// <summary>Reads the state after a set_todos (the plan the engine now holds) and applies it.</summary>
@@ -192,11 +252,11 @@ namespace Pomp.Hosting
         }
 
         /// <summary>The current connection when the plan may be edited now; otherwise why not.</summary>
-        private OmpConnection RequirePlanEditable(string session, OmpConnection? expected = null, bool whileWorking = false)
+        private OmpConnection? RequirePlanEditable(string session, OmpConnection? expected = null, bool whileWorking = false)
         {
             var reason = PlanEditBlock(session, expected, out var connection, whileWorking);
             if (reason != null) throw new InvalidOperationException(reason);
-            return connection!;
+            return connection;
         }
 
         /// <summary>
@@ -213,13 +273,14 @@ namespace Pomp.Hosting
             {
                 if (string.IsNullOrEmpty(session) || session != _info.SessionId || _sessionSwitchUncertain || _recoveryStatus != "ready")
                     return PompLanguage.Pick("대화가 바뀌었거나 복원 중이에요.", "The conversation changed or is recovering.");
-                if (_bridge.State != BridgeState.Running || _epochConnection == null || (expected != null && !ReferenceEquals(expected, _epochConnection)))
+                if (ChatBridgeState != BridgeState.Running || (!IsAcp && _epochConnection == null) ||
+                    ((IsAcp || AcpSelected) && _acpClient == null) || (expected != null && !ReferenceEquals(expected, _epochConnection)))
                     return PompLanguage.Pick("POMP가 연결되지 않았어요.", "POMP is not connected.");
                 if (!whileWorking && (_turns.Count > 0 || _info.IsStreaming || _info.HasPendingAsyncWork))
                     return PompLanguage.Pick("에이전트가 작업 중이에요.", "The agent is working.");
                 if (!whileWorking && _chatQueue.Count > 0 && !_queuePaused)
                     return PompLanguage.Pick("대기열의 메시지가 곧 실행돼요.", "Queued messages are about to run.");
-                connection = _epochConnection;
+                connection = IsAcp ? null : _epochConnection;
                 return null;
             }
         }

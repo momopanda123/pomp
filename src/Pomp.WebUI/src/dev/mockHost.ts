@@ -1803,8 +1803,8 @@ export function installMockHost(): void {
   ];
   const mockWorkflows: SavedWorkflow[] = [];
   let mockHookAutoForward = true;
-  const mockHookLog = [
-    { at: '2026-10-05T00:00:00Z', rule: '실패 알림', event: 'agent.failed', source: 'agent architect', outcome: 'notified' },
+  let mockHookLog = [
+    { id: 'event-1', at: '2026-10-05T00:00:00Z', rule: '실패 알림', event: 'agent.failed', source: 'agent architect', outcome: 'notified' },
   ];
   const mockRuns: AutomationRun[] = [
     { id: 'run-4', ruleId: 'hook-2', rule: '팀 완료 전달', trigger: 'event', status: 'approval', at: minutesAgo(20), sessionId: 'mock-run-event' },
@@ -1834,10 +1834,11 @@ export function installMockHost(): void {
       return;
     }
     if (action === 'clearRuns') {
-      // Like the host: this conversation's firings and every finished run go; runs still going stay.
-      mockHookLog.splice(0);
+      if (!Array.isArray(payload.ids) || !Array.isArray(payload.eventIds)) return fail('잘못된 기록 선택');
+      const runs = new Set(payload.ids), events = new Set(payload.eventIds);
+      if (events.size) mockHookLog = mockHookLog.filter(event => !events.has(event.id));
       for (let index = mockRuns.length - 1; index >= 0; index--)
-        if (!['starting', 'delivered', 'waiting', 'working', 'approval'].includes(mockRuns[index]!.status)) mockRuns.splice(index, 1);
+        if (runs.has(mockRuns[index]!.id) && !['starting', 'delivered', 'waiting', 'working', 'approval'].includes(mockRuns[index]!.status)) mockRuns.splice(index, 1);
       postHooks(requestId);
       return;
     }
@@ -1858,11 +1859,12 @@ export function installMockHost(): void {
     }
     if (action === 'runNow' || action === 'runWorkflow') {
       const workflow = action === 'runWorkflow' && mockWorkflows.find(item => item.id === id);
-      const row = workflow ? { id: `workflow:${workflow.id}`, name: workflow.name, revision: workflow.revision, action: 'workflow' }
+      const row = workflow ? { id: `workflow:${workflow.id}`, workflowId: workflow.id, name: workflow.name, revision: workflow.revision, action: 'workflow' }
         : action === 'runNow' ? mockHooks.find(item => item.id === id) : undefined;
       if (!row || row.revision !== revision) { fail('규칙이 바뀌었거나 지워졌어요. 새로 고친 뒤 다시 시도해 주세요.'); return; }
       if (row.action === 'forward') { fail('채팅 전달 규칙은 지금 실행할 수 없어요.'); return; }
       const run: AutomationRun = { id: `run-now-${++mockRunSeq}`, ruleId: row.id, rule: row.name, trigger: 'manual', status: row.action === 'notify' ? 'notified' : 'starting', at: new Date().toISOString(),
+        ...(row.action === 'workflow' ? { workflowId: row.workflowId } : {}),
         ...(row.action === 'notify' ? { endedAt: new Date().toISOString() } : { sessionId: `mock-run-now-${mockRunSeq}` }) };
       mockRuns.unshift(run);
       postHooks(requestId);
@@ -2018,8 +2020,9 @@ export function installMockHost(): void {
     if (command.action !== 'delete' && command.action !== 'clear') return;
     const snapshot = background();
     const scoped = command.root === snapshot.root && command.sessionId === snapshot.sessionId && command.state === snapshot.state;
+    const selected = new Set(command.action === 'delete' ? [command.id] : command.ids);
     const jobs = scoped && !backgroundError ? snapshot.jobs.filter(job =>
-      (command.action === 'delete' && command.id !== job.id) || !canDeleteBackgroundJob(snapshot.state, job)) : snapshot.jobs;
+      !selected.has(job.id) || !canDeleteBackgroundJob(snapshot.state, job)) : snapshot.jobs;
     const failed = jobs.length === snapshot.jobs.length;
     const reply = { ...snapshot, jobs, controlRequestId: command.requestId, controlPending: false,
       controlMessage: failed ? (opts.locale.startsWith('ko') ? '작업기록을 삭제하지 못했어요.' : 'Could not delete task records.') : '' };
@@ -2489,7 +2492,7 @@ export function installMockHost(): void {
             return;
           }
           modelsError = undefined;
-          models = chatModels();
+          models = chatModels().map(item => ({ ...item, thinkingLevels: modelLevels(item) }));
           postSetup(requestId);
         });
         break;
@@ -2531,7 +2534,7 @@ export function installMockHost(): void {
         }
         if (model.provider !== ACP_PROVIDER) nativeSelection = { model, thinkingLevel };
         model = { provider: chosen.provider, id: chosen.id, name: chosen.name };
-        modes.delete(sessionId);
+        if (modes.get(sessionId)?.mode !== 'ultra') modes.delete(sessionId);
         ensureModelAndLevel();
         // The host answers first (still with the previous session values for a moment); session/info follows.
         postSetup(requestId);
@@ -2940,7 +2943,7 @@ export function installMockHost(): void {
   const postProblems = () => post('workspace/problemsState', { root: MOCK_ROOT, items: problemItems, truncated: false, updatedUtc: new Date().toISOString() });
   // This conversation's hook runtime (workspace/hooksState): the listening switch and the run history of the hook scripts.
   let projectHooksEnabled = true;
-  const projectHookRuns = [{ name: 'format-on-save', event: 'onFileSave', path: 'src/Program.cs', status: 'completed', createdUtc: '2026-10-11T05:02:00Z' }, { name: 'verify-build', event: 'onBuild', path: '', status: 'failed', createdUtc: '2026-10-11T04:47:00Z', error: 'exit code 1' }];
+  let projectHookRuns = [{ id: 'hook-run-1', name: 'format-on-save', event: 'onFileSave', path: 'src/Program.cs', status: 'exited', createdUtc: '2026-10-11T05:02:00Z' }, { id: 'hook-run-2', name: 'verify-build', event: 'onBuild', path: '', status: 'failed', createdUtc: '2026-10-11T04:47:00Z', error: 'exit code 1' }];
   const postProjectHooks = () => post('workspace/hooksState', { root: MOCK_ROOT, sessionId, enabled: projectHooksEnabled, running: false, attempts: 2, skipped: 0, message: '', history: projectHookRuns });
   let interactive: HostToUi['workspace/interactiveState'] = { root: MOCK_ROOT, sessionId, enabled: new URLSearchParams(window.location.search).get('interactive') === '1', supported: new URLSearchParams(window.location.search).get('interactiveSupported') === '1', connected: true, state: 'empty' };
   const postInteractive = (requestId?: string) => {
@@ -3051,7 +3054,8 @@ export function installMockHost(): void {
     postMessage(message: unknown): void {
       sent.push(message);
       const { type, payload } = (message ?? {}) as { type?: string; payload?: Record<string, unknown> };
-      if (type && (work.handle(type, payload) || mockTools({ type, payload }) || conversations.handle(type, payload))) return;
+      if (type && !(type === 'workspace/problems' && payload?.action === 'solve') &&
+        (work.handle(type, payload) || mockTools({ type, payload }) || conversations.handle(type, payload))) return;
       switch (type) {
         case 'ui/ready':
           onReady();
@@ -3078,11 +3082,28 @@ export function installMockHost(): void {
         case 'workspace/hooks': {
           const command = payload as unknown as UiToHost['workspace/hooks'];
           if (command.action === 'enable') projectHooksEnabled = command.enabled === true;
-          if (command.action === 'clear') projectHookRuns.splice(0);
+          if (command.action === 'clear' && command.root === MOCK_ROOT && command.sessionId === sessionId)
+            projectHookRuns = projectHookRuns.filter(row => !command.ids?.includes(row.id));
           postProjectHooks(); break;
         }
         case 'workspace/problems': {
           const command = payload as unknown as UiToHost['workspace/problems'];
+          if (command.action === 'solve') {
+            const chosen = chatModels().find(item => item.provider === command.provider && item.id === command.modelId);
+            if (!chosen || command.root !== MOCK_ROOT || command.sessionId !== sessionId || !resolveRoles(mockRoles).has(command.agent) ||
+                command.thinkingLevel && !modelLevels(chosen).includes(command.thinkingLevel)) {
+              post('workspace/problemsReply', { requestId: command.requestId, ok: false, error: opts.locale.startsWith('ko') ? '에이전트 요청에 실패했어요.' : 'The agent request failed.' });
+              break;
+            }
+            const id = nextId(chosen.provider === ACP_PROVIDER ? 'acp:problem' : 'mock-problem');
+            const partner = { kind: 'agent' as const, id: command.agent };
+            sessions.unshift({ id, sessionId: id, partner, title: command.text.split('\n')[0], modifiedUtc: new Date().toISOString(), messageCount: 1 });
+            selections.set(id, { model: chosen, thinkingLevel: command.thinkingLevel ?? modelLevels(chosen)[0] ?? 'off' });
+            transcripts.set(id, [{ role: 'user', text: command.text, truncated: false }]);
+            conversations.tabs.add(id, partner);
+            post('workspace/problemsReply', { requestId: command.requestId, ok: true, sessionId: id });
+            break;
+          }
           const item = problemItems.find(item => item.id === command.id);
           const ok = command.action === 'refresh' || !!item && (command.action === 'open' || item.source === 'agent');
           if (ok && command.action === 'dismiss') problemItems = problemItems.filter(item => item.id !== command.id);

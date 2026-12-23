@@ -183,6 +183,9 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
   assert.deepEqual(initial.pompMode,{mode:'normal',phase:'ready',persistentAvailable:true,ultraAvailable:true});
   for (const options of [{maxMinutes:0},{maxMinutes:43201},{tokenLimit:-1},{restoreMode:'ultra'}]) await select('persistent',options,false);
   for (const mode of ['normal','ultra']) await select(mode,{persistentThinking:'high'},false);
+  for (const maxUltraWorkers of [0,17,1.5,null,'2']) await select('ultra',{maxUltraWorkers},false);
+  await select('ultra',{maxUltraWorkers:1,ultraWorkers:[{},{}]},false);
+  await select('persistent',{maxUltraWorkers:2},false);
   for (const persistentThinking of ['inherit','extreme','',null,42]) await select('persistent',{persistentThinking},false);
   assert.deepEqual(await state(),initial.pompMode);
   await rpc('set_thinking_level',{level:'medium'}); await rpc('set_fast_mode',{enabled:true});
@@ -190,7 +193,8 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
   assert.equal(fast.sentTier,'priority'); assert.equal(fast.responseTier,'default'); assert.equal(fast.tokens,12);
   await rpc('set_fast_mode',{enabled:false}); const off = await turn('off');
   assert.equal(calls.at(-1).service_tier,undefined); assert.equal(off.sentTier,undefined); assert.equal(off.responseTier,undefined);
-  await select('ultra'); await rpc('set_thinking_level',{level:'low'},false);
+  await select('ultra'); await rpc('set_thinking_level',{level:'low'});
+  assert.equal((await rpc('get_state')).configuredThinkingLevel,'low');
   const ultra = await turn('ultra'); const req = calls.at(-1);
   assert.equal(ultra.sentMode,'ultra'); assert.equal(ultra.effort,'max'); assert.equal(req.reasoning.effort,'max');
   assert.equal(ultra.delegated,false); assert.match(JSON.stringify(req),/Ultra: automatically delegate/);
@@ -235,7 +239,17 @@ test('Astra Fast, Ultra and Persistent; managed Ultra and Persistent on Terra, C
   await select('ultra',{ultraWorker:worker,ultraThinking:'high'});
   const normal = await select('normal');
   assert.equal(normal.ultraWorker,undefined); assert.equal(normal.ultraThinking,undefined);
-  assert.equal((await rpc('get_state')).thinkingLevel,'medium');
+  assert.equal((await rpc('get_state')).thinkingLevel,'low');
+  const workers = [{ worker: direct, thinking: 'medium' }, { worker, thinking: 'low' }];
+  await select('ultra',{maxUltraWorkers:16,ultraWorkers:workers});
+  await select('ultra',{ultraWorkers:[workers[0],{worker:'model:openai/not-available'}]},false);
+  await rpc('set_model',{provider:'openai',modelId:terraModel.id});
+  assert.deepEqual((await state()).ultraWorkers,workers);
+  assert.equal((await state()).mode,'ultra');
+  await rpc('set_model',{provider:'openai',modelId:model});
+  assert.deepEqual((await state()).ultraWorkers,workers);
+  await select('normal');
+  await rpc('set_thinking_level',{level:'medium'});
   const clockNames = ['current_time','sleep'];
   await rpc('set_fast_mode',{enabled:true});
   const fixed = await select('persistent',{persistentThinking:'high',restoreMode:'normal',maxMinutes:1});

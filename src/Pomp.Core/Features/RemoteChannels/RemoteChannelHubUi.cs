@@ -324,7 +324,7 @@ namespace Pomp.Features.RemoteChannels
                     return CommandResult.Ok();
                 }
                 case "clearActivity":
-                    _activity.Clear();
+                    _activity.Clear(p["ids"]);
                     return CommandResult.Ok();
                 default:
                     return CommandResult.Fail(RemoteChannelTexts.UnknownAction);

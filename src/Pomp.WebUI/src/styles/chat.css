@@ -919,6 +919,12 @@
   padding-top: 6px;
 }
 
+.jump-highlight > * {
+  border-radius: var(--pomp-radius);
+  box-shadow: inset 3px 0 0 var(--pomp-accent);
+  background: color-mix(in srgb, var(--pomp-accent) 10%, transparent);
+}
+
 .advisor-note-meta {
   display: flex;
   flex-wrap: wrap;

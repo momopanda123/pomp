@@ -33,6 +33,8 @@ namespace Pomp.Hosting
             private long _lastContextPost;
             internal AcpMeter? Meter;
             internal bool ReplayedBrief;
+            // Once POMP edits the workflow, the CLI's unversioned scratch plan is not its owner.
+            internal bool ManagedPlan;
             private bool _incompleteUser;
             private readonly Dictionary<string, Tool> _tools = new Dictionary<string, Tool>(StringComparer.Ordinal);
             private string? _anonymous, _historyTurn, _userId, _replyId;
@@ -78,7 +80,11 @@ namespace Pomp.Hosting
                         else if (block.GetString("type") == "resource") tokens += EstimateTokens(block.GetObject("resource").GetString("text"));
                     }
                     _client.EstimateContext(_contextRevision, tokens);
-                    lock (_owner._stateLock) Meter!.SetBrief(brief, submitted: true);
+                    lock (_owner._stateLock)
+                    {
+                        if (_owner._enginePlan?.OpenCount == 0) ManagedPlan = false;
+                        Meter!.SetBrief(brief, submitted: true);
+                    }
                     _owner.PublishAcpUsage(_client);
                     _lastContextPost = 0;
                     _started = Stopwatch.GetTimestamp();
@@ -182,14 +188,15 @@ namespace Pomp.Hosting
                         case "plan":
                             if (update["entries"] is JArray plan) ChangeInfo(info =>
                             {
-                                var tasks = plan.OfType<JObject>().Take(200).Select(e => new AgentPlanTaskPayload
+                                if (ManagedPlan) return;
+                                var tasks = plan.OfType<JObject>().Select(e => new AgentPlanTaskPayload
                                 {
-                                    Content = LimitPlanText(e.GetString("content") ?? "", 2000), Status = e.GetString("status") ?? "pending",
+                                    Content = LimitPlanText(OneLine(e.GetString("content") ?? "").Replace('\t', ' '), MaxPlanContentChars),
+                                    Status = e.GetString("status") is string status && PlanStatuses.Contains(status) ? status : "pending",
                                 }).ToList();
-                                info.TodoPhases = new List<AgentPlanPhasePayload>();
-                                if (tasks.Count > 0) info.TodoPhases.Add(new AgentPlanPhasePayload { Name = "Antigravity", Tasks = tasks });
-                                info.PlanTaskCount = plan.Count; info.PlanTruncated = plan.Count > tasks.Count;
-                                info.PlanOpenCount = plan.OfType<JObject>().Count(e => e.GetString("status") != "completed");
+                                var phases = new List<AgentPlanPhasePayload>();
+                                if (tasks.Count > 0) phases.Add(new AgentPlanPhasePayload { Name = "Antigravity", Tasks = tasks });
+                                _owner.ApplyAcpPlanLocked(info, phases, PlanJson(phases));
                             });
                             return;
                         case "notice":

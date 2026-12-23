@@ -1,7 +1,7 @@
 const ko = {
   'problems.title': '코드 점검', 'problems.all': '전체', 'problems.error': '오류', 'problems.warning': '경고', 'problems.agent': '에이전트',
   'problems.filter': '문제 필터', 'problems.selectAll': '모두 선택', 'problems.select': '문제 선택',
-  'problems.open': '코드 열기', 'problems.dismiss': '삭제', 'problems.solve': '에이전트에게 해결 요청',
+  'problems.open': '코드 열기', 'problems.dismiss': '삭제', 'problems.start': '진행',
   'problems.location': '위치', 'problems.project': '프로젝트', 'problems.evidence': '근거 코드', 'problems.codeColumn': '코드', 'problems.agentColumn': '에이전트', 'problems.sourceColumn': '코드 · 에이전트',
   'problems.selected': '선택 {count}개', 'problems.characters': '{count}자', 'problems.truncated': '목록 제한',
   'problems.request': '다음 문제를 해결해 주세요.',
@@ -229,7 +229,6 @@ const ko = {
   'automation.summary.hourly': '매시간 {minute}분', 'automation.summary.daily': '매일 {time}', 'automation.summary.weekdays': '평일 {time}',
   'automation.summary.weekly': '매주 {day} {time}', 'automation.summary.once': '{date} {time} 한 번',
   'automation.next': '다음 실행 · {when}', 'automation.noNext': '예정 없음', 'automation.manualBadge': '직접 실행', 'automation.runNow': '지금 실행', 'automation.open': '열기',
-  'automation.clearRuns': '기록 지우기', 'automation.clearRunsQuestion': '실행 기록을 지울까요? 진행 중인 실행은 남아요.', 'automation.clearRunsConfirm': '지우기',
   'automation.trigger.schedule': '일정', 'automation.trigger.catchup': '보충 실행', 'automation.trigger.manual': '지금 실행', 'automation.trigger.event': '이벤트',
   'automation.status.starting': '시작 중', 'automation.status.delivered': '전달됨', 'automation.status.waiting': '대기 중', 'automation.status.working': '작업 중',
   'automation.status.approval': '승인 대기', 'automation.status.done': '완료', 'automation.status.failed': '실패', 'automation.status.stopped': '중지됨',
@@ -268,7 +267,7 @@ const ko = {
 const en: Record<keyof typeof ko, string> = {
   'problems.title': 'Code check', 'problems.all': 'All', 'problems.error': 'Error', 'problems.warning': 'Warning', 'problems.agent': 'Agent',
   'problems.filter': 'Problem filter', 'problems.selectAll': 'Select all', 'problems.select': 'Select problem',
-  'problems.open': 'Open code', 'problems.dismiss': 'Delete', 'problems.solve': 'Ask the agent to fix',
+  'problems.open': 'Open code', 'problems.dismiss': 'Delete', 'problems.start': 'Start',
   'problems.location': 'Location', 'problems.project': 'Project', 'problems.evidence': 'Evidence', 'problems.codeColumn': 'Code', 'problems.agentColumn': 'Agent', 'problems.sourceColumn': 'Code · Agent',
   'problems.selected': '{count} selected', 'problems.characters': '{count} characters', 'problems.truncated': 'List limit',
   'problems.request': 'Fix the following problems.',
@@ -496,7 +495,6 @@ const en: Record<keyof typeof ko, string> = {
   'automation.summary.hourly': 'Hourly at :{minute}', 'automation.summary.daily': 'Daily {time}', 'automation.summary.weekdays': 'Weekdays {time}',
   'automation.summary.weekly': 'Every {day} {time}', 'automation.summary.once': 'Once on {date} {time}',
   'automation.next': 'Next run · {when}', 'automation.noNext': 'None planned', 'automation.manualBadge': 'Manual', 'automation.runNow': 'Run now', 'automation.open': 'Open',
-  'automation.clearRuns': 'Clear history', 'automation.clearRunsQuestion': 'Clear the run history? Runs that are still going stay.', 'automation.clearRunsConfirm': 'Clear',
   'automation.trigger.schedule': 'Schedule', 'automation.trigger.catchup': 'Catch-up', 'automation.trigger.manual': 'Run now', 'automation.trigger.event': 'Event',
   'automation.status.starting': 'Starting', 'automation.status.delivered': 'Delivered', 'automation.status.waiting': 'Waiting', 'automation.status.working': 'Working',
   'automation.status.approval': 'Needs approval', 'automation.status.done': 'Done', 'automation.status.failed': 'Failed', 'automation.status.stopped': 'Stopped',

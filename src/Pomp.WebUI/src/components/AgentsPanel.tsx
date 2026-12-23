@@ -22,18 +22,17 @@ import { useRoster } from '../teamsCache';
 import { AgentDialog } from './AgentDialog';
 import { AdvisorsPanel } from './AdvisorsPanel';
 import { Avatar, RolesCard, TeamsCard } from './AgentsTables';
-import { RunningCard, useObservedAgents } from './AgentsRunning';
+import { useHistorySources } from './HistoryPanel';
 import { AvatarEditor } from './AvatarEditor';
 import { SharedInstructionsEditor } from './MainRoleEditor';
 import { Actions, Badge, Cell, DataTable, IconButton, PAGE_SIZE, Pager, Row, SearchBox, Switch, byName, matches, usePaged, type BadgeTone } from './ui';
-import { advisorCount, useAdvisorsController } from '../advisors';
+import { advisorCount } from '../advisors';
 
-export const agentsViews = ['roles', 'teams', 'advisors', 'running'] as const;
+export const agentsViews = ['roles', 'teams', 'advisors'] as const;
 const emptyTaskCounts = new Map<string, number>();
 const acpViews: readonly typeof agentsViews[number][] = ['roles', 'teams'];
 export type AgentsView = typeof agentsViews[number] | 'history' | 'runs' | 'hooks';
-/** Ids older builds used: `history` opens Roles, `runs` opens Tasks; `hooks` (Automation moved to the Work tab) opens Roles. */
-export function normalizeAgentsView(view: AgentsView): typeof agentsViews[number] { return view === 'history' || view === 'hooks' ? 'roles' : view === 'runs' ? 'running' : view; }
+export function normalizeAgentsView(view: AgentsView): typeof agentsViews[number] { return view === 'teams' || view === 'advisors' ? view : 'roles'; }
 import { RoleModelPicker } from './RoleModelPicker';
 import { Icon } from './Icon';
 import { revealControls } from './RevealControls';
@@ -115,13 +114,9 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
   const { unseenAgentRoles, unseenAgentRunning } = useTabBadgeState();
   const acp = isAcpSession({ sessionId });
   const views = acp ? acpViews : agentsViews;
-  const advisors = useAdvisorsController({ root: workspaceKey, sessionId, connected: connected && !acp });
-  const observed = useObservedAgents(sessionId, connected && !acp);
-  const [taskRole, setTaskRole] = useState<string>();
-  useEffect(() => setTaskRole(undefined), [sessionId, workspaceKey]);
-  // The Tasks chip counts only live assignments, but history alone also keeps the view available.
+  const { observed, advisors, openHistory } = useHistorySources();
   const { source: agents, listedRoles: listed } = useRoster();
-  const counts = { roles: listed.length, teams: agents?.teams.length ?? 0, advisors: advisorCount(advisors.state), running: observed.active.length + observed.recent.length };
+  const counts = { roles: listed.length, teams: agents?.teams.length ?? 0, advisors: advisorCount(advisors.state) };
   const [chosen, chooseView] = useViewChoice({ views, requested: normalizeAgentsView(requestedView), active: !inert, scope: (workspaceKey ?? '') + ':' + (sessionId ?? ''), count: item => counts[item], onChange: onViewChange });
   const view = views.includes(chosen) ? chosen : 'roles';
   const { post: postSetup, feedback: setupFeedback } = cmd;
@@ -142,9 +137,6 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
     if (connected && !inert && (view === 'roles' || view === 'teams') && (previous.view !== view || !previous.connected))
       send('agents/command', { requestId: newId(), action: 'refresh' });
   }, [view, connected, inert]);
-  useEffect(() => {
-    if (connected && !inert && view === 'running') send('workspace/background', { action: 'refresh' });
-  }, [view, connected, inert, sessionId]);
 
   // Editor states
   const [editingRole, setEditingRole] = useState<{ isNew: boolean; role: Partial<Role> & { scope: RoleScope } } | null>(null);
@@ -267,11 +259,15 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
     <div className="agents-panel" data-testid="agents-panel" inert={inert || undefined} onClickCapture={event => {
       if (event.target instanceof Element && !event.target.closest('.agents-dialog')) dialogOpenerRef.current = event.target.closest<HTMLElement>('button');
     }}>
-      <ViewChips prefix="agents" label={t('tab.agents')} views={views.map(id => {
-        const subUnseen = id === 'roles' ? unseenAgentRoles : id === 'running' ? unseenAgentRunning : 0;
-        return { id, label: t(`agents.view.${id}`), badge: id === 'running' ? observed.active.length : counts[id], ...(view !== id && subUnseen > 0 ? { unseen: subUnseen } : {}) };
-      })} active={view}
-        onChange={id => { setTaskRole(undefined); chooseView(id); }} inert={inert} />
+      <div className="work-nav agents-nav">
+        <ViewChips prefix="agents" label={t('tab.agents')} views={views.map(id => ({
+          id, label: t(`agents.view.${id}`), badge: counts[id], unseen: id === 'roles' && view !== id ? unseenAgentRoles : 0,
+        }))} active={view} onChange={chooseView} inert={inert} />
+        {!acp && <button className="work-chip" type="button" data-testid="agents-tab-running" disabled={inert} onClick={() => openHistory('tasks')}>
+          <Icon name="history" size={12} />{t('agents.view.running')}<span className="tab-badge">{observed.active.length}</span>
+          {unseenAgentRunning > 0 && <span className="work-chip-unseen" data-testid="agents-tab-running-unseen">{unseenAgentRunning}</span>}
+        </button>}
+      </div>
       <div className="agents-scroll">
       {actionError && (
         <div className="agents-banner error" role="alert" data-testid="agents-action-error">
@@ -297,7 +293,7 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
 
       <section id="agents-roles" role="tabpanel" aria-labelledby="agents-tab-roles" className="agents-section" data-testid="agents-roles-section" hidden={view !== 'roles'}>
         <RolesCard models={setup?.models} modelRoles={setup?.modelRoles} catalogReady={catalogReady} connected={connected} inert={inert} busy={busy}
-          taskCounts={acp ? emptyTaskCounts : observed.counts} onShowTasks={name => { setTaskRole(name); chooseView('running'); }}
+          taskCounts={acp ? emptyTaskCounts : observed.counts} onShowTasks={name => openHistory('tasks', name)}
           dialogOpen={editingRole !== null || avatarRole !== null || editingInstructions || openPending} openPending={openPending}
           onEditInstructions={() => setEditingInstructions(true)}
           onNew={() => setEditingRole({ isNew: true, role: { scope: 'project', tools: 'all', instructions: '' } })}
@@ -331,11 +327,6 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
       </section>
 
       {!acp && <section id="agents-advisors" role="tabpanel" aria-labelledby="agents-tab-advisors" hidden={view !== 'advisors'}><AdvisorsPanel controller={advisors} setup={setup} setupReplies={setupReplies} connected={connected} selected={view === 'advisors'} inert={inert} root={workspaceKey} sessionId={sessionId} /></section>}
-
-      {!acp && <section id="agents-running" role="tabpanel" aria-labelledby="agents-tab-running" className="agents-section" data-testid="agents-running-section" hidden={view !== 'running'}>
-        {view === 'running' && !inert && <RunningCard key={JSON.stringify([workspaceKey, sessionId, observed.state?.root, observed.state?.sessionId, observed.state?.state])}
-          observed={observed} sessionId={sessionId} role={taskRole} onClearRole={() => setTaskRole(undefined)} />}
-      </section>}
 
       {editingInstructions && <SharedInstructionsEditor returnFocus={dialogOpenerRef.current} disabled={!connected || inert} replies={replies} onClose={() => setEditingInstructions(false)} />}
 

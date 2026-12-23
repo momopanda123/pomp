@@ -76,7 +76,7 @@ namespace Pomp.Hosting
                 if (NeedsOwnEngine) return;
                 handled = true;
                 if (history == null) await HandleNewInTabAsync(requestId).ConfigureAwait(false);
-                else await HandleRecentSessionsAsync(history, expectedId: historyId).ConfigureAwait(false);
+                else await HandleRecentSessionsAsync(history, expectedId: historyId, deferPublish: true).ConfigureAwait(false);
             }
             Task change;
             lock (_stateLock)
@@ -316,13 +316,26 @@ namespace Pomp.Hosting
             try
             {
                 ConversationPartnerPayload? fallback;
-                lock (_stateLock) fallback = _managedWorkspace && _partner.Kind != "main" ? _partner : null;
+                string? slot;
+                bool replaceSlot;
+                lock (_stateLock)
+                {
+                    fallback = _managedWorkspace && _partner.Kind != "main" ? _partner : null;
+                    slot = ConversationSlot;
+                    replaceSlot = _managedWorkspace;
+                }
                 value = string.IsNullOrEmpty(sessionId) ? new ConversationPartnerPayload()
                     : _hiddenBackground ? _tabs.ObserveBackground(root, sessionId!, assign ?? fallback)
-                    : _tabs.Observe(root, sessionId!, assign, ConversationSlot, fallback);
+                    : _tabs.Observe(root, sessionId!, assign, slot, fallback, replaceSlot: replaceSlot);
             }
             catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex)) { _logger.Warn("Chat tabs could not be saved: " + ex.Message); value = assign ?? new ConversationPartnerPayload(); }
-            lock (_stateLock) { _partnerSession = sessionId; _partner = value; _teamInstances.Clear(); _unavailableTeams.Clear(); _peerDispatch = null; _partnerMessage = null; }
+            bool explicitModel;
+            lock (_stateLock)
+            {
+                explicitModel = _explicitInitialModel && assign != null;
+                if (explicitModel) _explicitInitialModel = false;
+                _partnerSession = sessionId; _partner = value; _teamInstances.Clear(); _unavailableTeams.Clear(); _peerDispatch = null; _partnerMessage = null;
+            }
             PauseChatQueue(PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed."), onlyIfItems: !hadSession);
             PublishTabs();
             // What this conversation sent to other tabs: its records go to the engine, and outcomes that arrived meanwhile are shown.
@@ -330,7 +343,7 @@ namespace Pomp.Hosting
             PullRelayBacklog();
             // A branched agent/team is applied before its retry, not later on the chat command queue.
             lock (_stateLock)
-                if (!IsAcp && !string.IsNullOrEmpty(sessionId) && !(_bubbleTransition && assign != null))
+                if (!IsAcp && !explicitModel && !string.IsNullOrEmpty(sessionId) && !(_bubbleTransition && assign != null))
                     _commands.Enqueue(() => ApplyConversationPartnerAsync(sessionId!, assign != null));
         }
         private ConversationPartnerPayload? DefaultPartner(ChatSendPayload send)
@@ -568,6 +581,18 @@ namespace Pomp.Hosting
                 var command = Pomp.Json.PompJson.ToObject<AgentsHistoryCommandPayload>(args) ?? throw new ArgumentException(PompLanguage.Pick("기록 명령 형식이 올바르지 않아요.", "The history command is invalid."));
                 var history = RunHistory() ?? throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 연결되지 않았어요.", "No workspace is connected."));
                 if (command.Action == "refresh") { PublishRunHistory(); Reply(UiMessageTypes.AgentsHistoryReply, requestId, null); return; }
+                if (command.Action == "clear" && command.Ids != null)
+                {
+                    if (args["ids"] is not JArray ids || ids.Any(id => id.Type != JTokenType.String)
+                        || args["root"]?.Type != JTokenType.String || args["sessionId"]?.Type != JTokenType.String)
+                        throw new ArgumentException(PompLanguage.Pick("기록 명령 형식이 올바르지 않아요.", "The history command is invalid."));
+                    // The request list spans the workspace. The session identifies the view, not each selected row.
+                    lock (_stateLock)
+                        if (WorkspaceSwitchBlock() != null || _sessionSwitchUncertain || _pendingSessionChange != null
+                            || history != _runHistory || _workingDirectory != _runHistoryRoot || !WorkPathComparer.Equals(command.Root, _workingDirectory)
+                            || string.IsNullOrEmpty(command.SessionId) || command.SessionId != _info.SessionId)
+                            throw new InvalidOperationException(PompLanguage.Pick("작업 영역 또는 대화가 바뀌었어요.", "The workspace or conversation changed."));
+                }
                 var entry = history.Command(command);
                 if (command.Action == "rerun")
                 {
@@ -595,7 +620,11 @@ namespace Pomp.Hosting
                 }
                 PublishRunHistory(); Reply(UiMessageTypes.AgentsHistoryReply, requestId, null);
             }
-            catch (Exception ex) { Reply(UiMessageTypes.AgentsHistoryReply, requestId, ex.Message); }
+            catch (Exception ex)
+            {
+                if (args["ids"] != null) PublishRunHistory();
+                Reply(UiMessageTypes.AgentsHistoryReply, requestId, ex.Message);
+            }
         }
         private void BeginRun(TurnState turn, ChatSendPayload send, InboundRelay? relay = null)
         {

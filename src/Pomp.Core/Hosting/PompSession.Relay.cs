@@ -357,6 +357,11 @@ namespace Pomp.Hosting
         {
             if (!update.Terminal)
             {
+                if (update.RunId != null && !string.IsNullOrEmpty(update.SessionId))
+                {
+                    try { if (RunHistory()?.SetTargetSession(update.RunId, update.SessionId) == true) PublishRunHistory(); }
+                    catch (Exception ex) { _logger.Warn("Run history could not be saved: " + ex.Message); }
+                }
                 _ui.Post(UiMessageTypes.ChatRelayStatus, new ChatRelayStatusPayload { RelayId = update.RelayId, Status = update.Status,
                     Detail = update.Detail, SessionId = update.SessionId, ApprovalId = update.ApprovalId }, UiDelivery.Transcript, () =>
                 {
@@ -380,7 +385,7 @@ namespace Pomp.Hosting
             });
             if (update.RunId != null)
             {
-                try { RunHistory()?.End(update.RunId, update.Status == "done" ? "completed" : update.Status == "stopped" ? "aborted" : "error"); PublishRunHistory(); }
+                try { RunHistory()?.End(update.RunId, update.Status == "done" ? "completed" : update.Status == "stopped" ? "aborted" : "error", update.SessionId); PublishRunHistory(); }
                 catch (Exception ex) { _logger.Warn("Run history could not be saved: " + ex.Message); }
             }
             // The run ended in another tab, but the event rules of the conversation that asked for it see its end, as they did when the

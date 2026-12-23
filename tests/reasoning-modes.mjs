@@ -26,7 +26,11 @@ try {
     const model = { provider: 'openai-codex', id: 'gpt-6.3-astra' };
     let currentModel = model, thinkingLevels = ['medium', 'high', 'max'];
     let models;
-    const setup = requestId => emit('setup/state', { requestId, login: { state: 'idle' }, keys: [], apiKeyProviders: [], providers: [{ id: currentModel.provider, name: 'Fixture', authenticated: true, available: true }], currentModel, thinkingLevels, models });
+    const setup = requestId => emit('setup/state', { requestId, login: { state: 'idle' }, keys: [], apiKeyProviders: [], providers: [{ id: currentModel.provider, name: 'Fixture', authenticated: true, available: true }], currentModel, thinkingLevels,
+      // AcpConfiguration advertises efforts for the current model only.
+      models: currentModel.provider === 'antigravity-acp' ? ['alpha', 'beta'].map(id => ({
+        provider: currentModel.provider, id, thinkingLevels: id === currentModel.id ? thinkingLevels : [],
+      })) : models });
     const info = (mode, extra, levels) => {
       const next = extra?.model ?? model;
       if (levels || currentModel.provider !== next.provider || currentModel.id !== next.id) {
@@ -47,7 +51,7 @@ try {
         emit('conversation/tabsState', { root, sessionId, partner: { kind: 'agent', id: 'pomp' }, plans: [], tabs: [{ sessionId, partner: { kind: 'agent', id: 'pomp' } }] });
         info({ persistentAvailable: false, ultraAvailable: false }); setup();
       }, 0);
-      if (type === 'setup/command' && payload.action === 'listThinking') setTimeout(() => setup(payload.requestId), 0);
+      if (type === 'setup/command' && ['listThinking', 'setThinking'].includes(payload.action)) setTimeout(() => setup(payload.requestId), 0);
       if (type === 'setup/command' && payload.action === 'listModels') {
         models = [{ ...model, thinkingLevels: [] },
           { provider: 'openrouter', id: 'Org/Model-1', name: 'Worker One', thinkingLevels: ['off', 'low', 'high'] }];
@@ -56,6 +60,7 @@ try {
       if (type === 'agents/command' && payload.action === 'refresh') setTimeout(() => emit('agents/state', { root, teams: [], diagnostics: [], roles: [
         { scope: 'bundled', name: 'developer', title: 'Developer', shadowed: true },
         { scope: 'project', name: 'developer', title: 'My developer', model: 'openrouter/Org/Model-1' },
+        { scope: 'project', name: 'research', title: 'Alpha worker', model: 'antigravity-acp/alpha' },
         { scope: 'user', name: 'unavailable', title: 'Broken role', error: 'Unusable' },
       ] }), 0);
     };
@@ -64,6 +69,9 @@ try {
   });
   const url = `http://127.0.0.1:${server.httpServer.address().port}/`;
   const id = name => `[data-testid="${name}"]`, input = id('composer-input'), toggle = id('persistent-toggle'), pending = id('mode-pending');
+  const ultra = id('ultra-toggle');
+  const level = name => `${id('thinking-popover')} ${id('picker-option')}:not([aria-disabled]):is([title="${name}"],[aria-description="${name}"])`;
+  const setThinking = async () => (await frames('setup/command')).filter(m => m.action === 'setThinking').map(m => m.level);
   const wait = selector => page.waitForSelector(selector, { visible: true });
   const click = async selector => (await wait(selector)).click();
   const shown = (selector, text) => page.waitForFunction((s, t) => [...document.querySelectorAll(s)].some(el => el.innerText.includes(t)), {}, selector, text);
@@ -108,6 +116,76 @@ try {
   };
   await page.goto(url);
   await page.waitForSelector(`${toggle}[aria-disabled="true"]`, { visible: true, timeout: 30000 });
+  // Four short labels leave room for the model, not a gap beside Thinking.
+  await page.setViewport({ width: 540, height: 650 });
+  await info({ maxUltraWorkers: 4 }); await click(`${ultra}[aria-disabled="false"]`);
+  for (let i = 1; i < 4; i++) await click(`${id('ultra-worker-add')}:enabled`);
+  await wait(id('ultra-worker-3'));
+  const layout = await page.$eval(pending, panel => {
+    const rect = name => panel.querySelector(`[data-testid="${name}"]`).getBoundingClientRect();
+    const model = rect('ultra-worker-3'), effort = rect('ultra-thinking-3');
+    const apply = rect('mode-confirm'), cancel = rect('mode-cancel');
+    return {
+      modelFillsRow: model.width > effort.width && effort.left - model.right <= 5 && apply.left - effort.right <= 10,
+      actionsAtBottom: [apply, cancel].every(b => Math.abs(b.bottom - effort.bottom) <= 1),
+    };
+  });
+  const checkPopup = async (trigger, list, limit) => {
+    await click(id(trigger)); await wait(id(list));
+    const bounds = await page.evaluate((trigger, list) => {
+      const button = document.querySelector(trigger).getBoundingClientRect();
+      const menu = document.querySelector(list).getBoundingClientRect();
+      return { width: menu.width, above: menu.bottom <= button.top && button.top - menu.bottom < 8,
+        anchored: menu.left <= button.left + 1 && menu.right >= button.left && menu.left >= 0 && menu.right <= innerWidth };
+    }, id(trigger), id(list));
+    await page.keyboard.press('Escape'); await page.waitForSelector(id(list), { hidden: true });
+    return bounds.above && bounds.anchored && bounds.width <= limit;
+  };
+  layout.compactModels = await checkPopup('ultra-worker-3', 'ultra-worker-picker', 300);
+  layout.compactThinking = await checkPopup('ultra-thinking-3', 'ultra-thinking-picker', 160);
+  assert.deepEqual(layout, { modelFillsRow: true, actionsAtBottom: true, compactModels: true, compactThinking: true });
+  await page.setViewport({ width: 190, height: 650 });
+  assert.ok(await checkPopup('ultra-worker-1', 'ultra-worker-picker', 190));
+  assert.ok(await checkPopup('ultra-thinking-1', 'ultra-thinking-picker', 160));
+  await click(id('mode-cancel'));
+  await page.setViewport({ width: 640, height: 800 });
+  // A host-restored selection survives a normal snapshot and a main-model change, but belongs only to this tab.
+  const saved = [{ worker: 'agent:developer', thinking: 'high' }, { worker: 'model:openrouter/Org/Model-1', thinking: 'low' }];
+  const nativeUltra = { mode: 'ultra', ultraWorkers: saved };
+  await info(nativeUltra); await wait(id('ultra-worker-1'));
+  await click(id('thinking-chip')); await wait(level('high'));
+  const togglePressed = !!await page.$(`${ultra}[aria-pressed="true"]`);
+  const ultraOption = !!await page.$(id('mode-ultra'));
+  await click(level('high'));
+  assert.deepEqual({ togglePressed, ultraOption, levels: await setThinking(), modes: await frames('session/mode') },
+    { togglePressed: true, ultraOption: false, levels: ['high'], modes: [] });
+  await info(nativeUltra, { thinkingLevel: 'high' }); await wait(`${ultra}[aria-disabled="false"]`);
+  await command('/ultra off'); await complete('normal');
+  const switchTab = async sessionId => {
+    await page.evaluate(sessionId => {
+      const partner = { kind: 'agent', id: 'pomp' };
+      window.fixture.emit('conversation/tabsState', { root: 'C:\\mode-fixture', sessionId, partner, plans: [],
+        tabs: ['chat', 'other'].map(sessionId => ({ sessionId, partner })) });
+      window.fixture.info({ confirm: false }, { sessionId, model: { provider: 'anthropic', id: 'claude-sonnet-4-6' } });
+    }, sessionId);
+    await wait(`${toggle}[aria-disabled="false"]`);
+  };
+  await switchTab('other'); await command('/ultra on'); await shown(pending, 'Changing mode');
+  const other = (await frames('session/mode')).at(-1);
+  assert.equal(other.sessionId, 'other'); assert.deepEqual(other.ultraWorkers, [{}]);
+  await info({ mode: 'ultra' }, { sessionId: 'other', model: { provider: 'anthropic', id: 'claude-sonnet-4-6' } });
+  await answer(other.requestId); await page.waitForSelector(pending, { hidden: true });
+  await switchTab('chat'); await command('/ultra on');
+  const restored = await sentMode('ultra');
+  assert.deepEqual(restored.ultraWorkers, saved);
+  assert.equal(restored.ultraWorker, saved[0].worker); assert.equal(restored.ultraThinking, saved[0].thinking);
+
+  await page.goto(url);
+  await wait(`${toggle}[aria-disabled="true"]`);
+  assert.ok(await page.$(`${ultra}[aria-disabled="true"][aria-pressed="false"]`));
+  await page.click(id('mention'), { button: 'right' }); await click(id('composer-control-ultra'));
+  await page.waitForSelector(ultra, { hidden: true }); await wait(toggle);
+  await page.click(id('mention'), { button: 'right' }); await click(id('composer-control-ultra')); await wait(ultra);
   await click(id('thinking-chip')); await wait(id('thinking-popover')); assert.equal(await page.$(id('mode-ultra')), null); await page.keyboard.press('Escape');
   await command('/ultra on'); await shown('.notice.warning', 'Ultra is unavailable');
   await shown('.notice.warning', 'task and wait');
@@ -138,36 +216,29 @@ try {
   await enterMinutes('12'); await wait(`${id('mode-confirm')}:enabled`);
   await click(id('mode-cancel')); await page.waitForSelector(pending, { hidden: true });
   assert.deepEqual(await frames('session/mode'), []); await noChatChanges();
-  await info({}, undefined, ['medium', 'high', 'max']);
-
-  const ultraLast = async () => {
-    await wait(id('mode-ultra'));
-    assert.equal(await page.$$eval(`${id('thinking-popover')} [role="option"]`, rows => rows.at(-1).dataset.testid), 'mode-ultra');
-  };
-  await click(id('thinking-chip')); await ultraLast(); await shown(id('mode-ultra'), 'Native max effort');
-  await shown(id('mode-ultra'), 'Submodel: Auto');
-  await click(id('mode-ultra')); await shown(pending, 'Submodel: Auto'); await shown(thinking, 'Thinking: Auto'); await noCost();
+  await info({}, undefined, ['medium', 'high', 'max', 'ultra', 'persistent']);
+  await click(id('thinking-chip')); await wait(level('medium'));
+  assert.deepEqual(await page.$$eval(`${id('thinking-popover')} [role="option"]:not([aria-disabled])`,
+    rows => rows.map(row => row.title || row.ariaDescription)), ['medium', 'high', 'max']);
+  await click(`${ultra}[aria-disabled="false"]`);
+  await wait(`${ultra}[aria-pressed="true"][aria-disabled="false"]`); await wait(`${toggle}[aria-disabled="true"]`);
+  assert.equal(await page.$(id('thinking-popover')), null);
+  await click(ultra); await page.waitForSelector(pending, { hidden: true }); await wait(`${ultra}[aria-pressed="false"]`);
+  await click(ultra); await shown(pending, 'Submodel: Auto'); await shown(thinking, 'Thinking: Auto'); await noCost();
   assert.deepEqual(await frames('session/mode'), []);
-  await click(id('mode-confirm')); await complete('ultra');
-  await shown(id('thinking-chip'), 'Ultra'); await click(id('thinking-chip'));
-  // No separate way back: each offered level leaves Ultra for normal reasoning at that level.
-  const level = name => `${id('thinking-popover')} ${id('picker-option')}:not([aria-disabled]):is([title="${name}"],[aria-description="${name}"])`;
-  const setThinking = () => page.evaluate(() => window.fixture.sent.filter(m => m.type === 'setup/command' && m.payload.action === 'setThinking').map(m => m.payload.level));
-  assert.equal(await page.$(id('mode-normal')), null);
-  assert.equal(await page.$$(`${id('thinking-popover')} ${id('picker-option')}:not([aria-disabled])`).then(rows => rows.length), 3);
-  await click(id('mode-ultra')); await wait(id('ultra-worker-picker-search'));
+  await click(id('mode-confirm')); await wait(`${ultra}[aria-pressed="true"][aria-disabled="true"]`);
+  await complete('ultra');
+  await wait(`${ultra}[aria-pressed="true"][aria-disabled="false"]`); await wait(`${id('model-chip')}:enabled`);
+  await shown(id('thinking-chip'), 'Medium');
+  await click(id('ultra-worker')); await wait(id('ultra-worker-picker-search'));
   await page.keyboard.press('Escape'); await page.waitForSelector(id('ultra-worker-picker'), { hidden: true });
-  assert.equal((await frames('session/mode')).length, 1);
-  // The level normal reasoning comes back with: only the mode changes.
-  await click(id('thinking-chip')); await click(level('medium')); await complete('normal');
-  assert.equal(await page.$eval(id('thinking-chip'), el => (el.title || el.ariaDescription).includes('medium')), true);
-  assert.deepEqual(await setThinking(), []);
-  // Another level: normal reasoning first, then that level.
-  await command('/ultra on'); await click(id('mode-confirm')); await complete('ultra');
+  // The native override on the wire is independent of the main model's ordinary thinking level.
+  await click(id('thinking-chip')); await click(level('medium')); assert.deepEqual(await setThinking(), []);
   await click(id('thinking-chip')); await click(level('max'));
-  assert.deepEqual(await setThinking(), []); await complete('normal');
-  await page.waitForFunction(() => window.fixture.sent.filter(m => m.type === 'setup/command' && m.payload.action === 'setThinking').at(-1)?.payload.level === 'max');
-  await info({}, { thinkingLevel: 'max' }); await shown(id('thinking-chip'), 'Max'); await info({}); await shown(id('thinking-chip'), 'Medium');
+  assert.deepEqual(await setThinking(), ['max']); assert.equal((await frames('session/mode')).length, 1);
+  await info({ mode: 'ultra' }, { thinkingLevel: 'max' });
+  await shown(`${id('thinking-chip')}:not([aria-busy])`, 'Max'); await wait(`${ultra}[aria-pressed="true"]`);
+  await click(ultra); await complete('normal'); await shown(id('thinking-chip'), 'Medium');
   await command('/ultra on'); await click(id('mode-confirm')); const fail = await sentMode('ultra'); await answer(fail.requestId, 'Rejected by engine');
   await shown('.notice.error', 'Rejected by engine'); assert.equal(await page.$eval(input, el => el.value), '/ultra on');
   await command('/persistent on'); await wait(minutes);
@@ -240,8 +311,9 @@ try {
   assert.equal(await page.$eval(input, el => el.value), 'unsent draft');
   assert.deepEqual((await frames('session/mode')).map(m => m.maxMinutes), [90, 45]); assert.deepEqual(await frames('chat/send'), []);
   await command('/persistent status'); await shown('.notice.info', 'Time limit: 45 min');
-  await click(id('thinking-chip')); await ultraLast();
+  await click(id('thinking-chip')); await wait(choice('high'));
   assert.equal(await page.$(`${id('thinking-popover')} ${id('picker-option')}`), null);
+  assert.equal(await page.$(id('mode-ultra')), null);
   await click(choice('high'));
   const effort = await sentMode('persistent');
   assert.equal(effort.maxMinutes, 45); assert.equal(effort.persistentThinking, 'high');
@@ -327,17 +399,15 @@ try {
   const managedUltra = { persistentManaged: true, ultraManaged: true };
   const fixed = { ...claude, thinkingLevel: 'off' };
   await info(managedUltra, fixed, ['off']); await wait(`${toggle}[aria-disabled="false"]`);
-  await click(id('thinking-chip')); await ultraLast(); await shown(id('mode-ultra'), 'Keep current effort');
-  await shown(id('mode-ultra'), 'Submodel: Auto');
-  await click(id('mode-ultra')); await shown(pending, 'Submodel: Auto'); await shown(thinking, 'Thinking: Auto'); await noCost();
+  await click(ultra); await shown(pending, 'Submodel: Auto'); await shown(thinking, 'Thinking: Auto'); await noCost();
   assert.doesNotMatch(await page.$eval(pending, el => el.innerText), /POMP runs|The model decides|Keep current effort/);
   await click(id('mode-confirm'));
   const automatic = await sentMode('ultra'); assert.ok(!('ultraWorker' in automatic || 'ultraThinking' in automatic));
   const enabled = { ...managedUltra, mode: 'ultra' };
   await info(enabled, fixed); await answer(automatic.requestId); await page.waitForSelector(pending, { hidden: true });
-  await shown(id('thinking-chip'), 'Ultra · Off'); await shown(timeline, 'Submodel: Auto');
+  await shown(id('thinking-chip'), 'Off'); await wait(`${ultra}[aria-pressed="true"]`); await shown(timeline, 'Submodel: Auto');
   assert.doesNotMatch(await page.$eval(timeline, el => el.innerText), /Sent mode:|Sent tier:/);
-  await click(id('thinking-chip')); await ultraLast(); await wait(`${id('thinking-popover')} ${id('picker-option')}:not([aria-disabled])`);
+  await click(id('thinking-chip')); await wait(id('picker-fixed')); await wait(level('off'));
   assert.equal(await page.$(id('mode-normal')), null); await page.keyboard.press('Escape');
   assert.equal((await frames('setup/command')).some(m => m.action === 'setThinking'), false);
 
@@ -361,16 +431,14 @@ try {
   assert.equal((await frames('session/mode')).length, 2);
   await info({ ...agentLow, phase: 'running' }, { ...fixed, isStreaming: true }); await wait(`${toggle}[aria-disabled="true"]`);
   await shown(`${thinking}:disabled`, 'Thinking: Low');
+  await wait(`${ultra}[aria-disabled="true"][aria-pressed="true"]`);
   await command('/ultra auto'); await shown('.notice.warning', 'Wait for the current work'); assert.equal((await frames('session/mode')).length, 2);
   await info(agentLow, claude, ['medium', 'high']); await wait(`${toggle}[aria-disabled="false"]`);
-  await click(id('thinking-chip')); await ultraLast(); await shown(id('mode-ultra'), 'agent:developer');
-  // In a managed Ultra too, a level leaves Ultra: normal reasoning, then that level.
-  await click(`${id('thinking-popover')} ${id('picker-option')}:not([aria-disabled]):is([title="high"],[aria-description="high"])`);
-  const leave = await sentMode('normal');
-  await info({ ...managedUltra }, claude); await answer(leave.requestId); await page.waitForSelector(pending, { hidden: true });
-  await page.waitForFunction(() => window.fixture.sent.filter(m => m.type === 'setup/command').at(-1)?.payload.level === 'high');
+  await click(id('thinking-chip')); await click(level('high'));
+  assert.deepEqual(await setThinking(), ['high']); assert.equal((await frames('session/mode')).length, 2);
   const high = { ...claude, thinkingLevel: 'high' };
-  await info(agentLow, high); await shown(id('thinking-chip'), 'Ultra · High'); await shown(thinking, 'Thinking: Low');
+  await info(agentLow, high); await shown(id('thinking-chip'), 'High'); await shown(thinking, 'Thinking: Low');
+  await wait(`${ultra}[aria-pressed="true"][aria-disabled="false"]`);
   const route = 'openrouter/Org/Model-1';
   await command(`/ultra model ${route}`); await shown(pending, route); await click(`${id('mode-confirm')}:enabled`);
   const submodel = await sentMode('ultra'); assert.equal(submodel.ultraWorker, `model:${route}`); assert.equal(submodel.ultraThinking, 'low');
@@ -395,14 +463,14 @@ try {
   await page.waitForSelector(pending, { hidden: true }); await shown(timeline, 'Submodel: Auto');
   await command('/ultra off'); const disable = await sentMode('normal'); assert.ok(!('ultraWorker' in disable || 'ultraThinking' in disable));
   await info(managedUltra, { ...claude, thinkingLevel: '' }, []); await answer(disable.requestId);
-  await page.waitForSelector(pending, { hidden: true }); await click(id('thinking-chip')); await ultraLast();
-  assert.equal(await page.$$eval(`${id('thinking-popover')} [role="option"]`, rows => rows.length), 1);
+  await page.waitForSelector(pending, { hidden: true }); await click(id('thinking-chip')); await wait(id('picker-fixed'));
+  assert.equal(await page.$(`${id('thinking-popover')} [role="option"]`), null);
   await page.keyboard.press('Escape'); assert.deepEqual(await frames('chat/send'), []);
   // A picker choice is scoped to this conversation and does not switch the chat model or rewrite an existing message.
   await page.goto(url); await wait(toggle); await info(managedUltra, fixed, ['off']);
   await fill('unfinished draft');
   const worker = id('ultra-worker'), search = id('ultra-worker-picker-search');
-  await click(id('thinking-chip')); await click(id('mode-ultra')); await pickThinking('xhigh');
+  await click(ultra); await pickThinking('xhigh');
   await shown(thinking, 'Thinking: Extra high'); await shown(worker, 'Submodel: Auto'); await click(worker);
   await shown(id('ultra-worker-picker'), 'My developer');
   await shown(id('ultra-worker-picker'), 'Registered agents'); await shown(id('ultra-worker-picker'), 'Direct model');
@@ -444,7 +512,7 @@ try {
   await pickThinking('auto'); const clearThinking = await sentMode('ultra');
   assert.ok(!('ultraWorker' in clearThinking || 'ultraThinking' in clearThinking));
   await answer(clearThinking.requestId); await info(enabled, fixed); await shown(`${timeline} ${thinking}`, 'Thinking: Auto');
-  await shown(id('thinking-chip'), 'Ultra · Off');
+  await shown(id('thinking-chip'), 'Off'); await wait(`${ultra}[aria-pressed="true"]`);
   assert.equal(await page.$eval(input, el => el.value), 'unfinished draft');
   assert.ok(!(await frames('setup/command')).some(m => ['setModel', 'setThinking', 'setEditorModel'].includes(m.action)));
   assert.deepEqual(await frames('chat/send'), []);
@@ -467,13 +535,59 @@ try {
   assert.ok((await frames('setup/command')).some(m => m.action === 'listModels'));
   await answer(noEffort.requestId); await info({ ...enabled, ultraWorker: noEffort.ultraWorker }, fixed);
   await shown(`${timeline} ${thinking}:disabled`, 'Thinking: Auto');
+
+  // Picker Auto edits one row. The slash command releases every pin without flattening the efforts.
+  const mixed = [{ worker: 'agent:developer', thinking: 'low' }, { worker: `model:${route}`, thinking: 'high' }];
+  await info({ ...enabled, ultraWorkers: mixed }, fixed); await shown(id('ultra-thinking-1'), 'High');
+  await click(worker); await click(id('ultra-worker-auto'));
+  await shown(`${pending} ${worker}`, 'Auto'); await shown(`${pending} ${id('ultra-worker-1')}`, route);
+  await click(id('mode-cancel')); await shown(`${timeline} ${worker}`, 'developer (agent)');
+  await command('/ultra auto'); await click(`${id('mode-confirm')}:enabled`);
+  const allAuto = await sentMode('ultra');
+  assert.deepEqual(allAuto.ultraWorkers, [{ thinking: 'low' }, { thinking: 'high' }]);
+  assert.ok(!('ultraWorker' in allAuto)); assert.equal(allAuto.ultraThinking, 'low');
+
+  await page.goto(url); await wait(toggle);
+  const alpha = { model: { provider: 'antigravity-acp', id: 'alpha' }, thinkingLevel: 'high' };
+  const beta = { model: { provider: 'antigravity-acp', id: 'beta' } };
+  const pinned = [{ worker: 'model:antigravity-acp/alpha', thinking: 'high' }, { worker: 'agent:research', thinking: 'low' }];
+  const alphaMode = { ...enabled, ultraWorkers: pinned };
+  await info(alphaMode, alpha, ['low', 'high']);
+  await click(worker); await shown(id('ultra-worker-picker'), 'Alpha worker'); await page.keyboard.press('Escape');
+  await page.waitForSelector(search, { hidden: true });
+  await info(alphaMode, beta, ['medium']); await shown(id('thinking-chip'), 'Medium');
+  await click(thinking); await wait(id('ultra-thinking-auto'));
+  assert.deepEqual(await page.$$eval(`${thinkingList} [role="option"]`, items => items.map(item => item.dataset.testid)),
+    ['ultra-thinking-auto'], 'unknown ACP capabilities do not offer new effort choices');
+  await page.keyboard.press('Escape'); await page.waitForSelector(thinkingList, { hidden: true });
+  await command('/ultra agent research');
+  await shown(`${pending} ${thinking}:disabled`, 'Auto'); await shown(`${pending} ${id('ultra-thinking-1')}`, 'Low');
+  await click(id('mode-cancel')); await shown(`${timeline} ${thinking}`, 'High');
+  await click(`${id('ultra-worker-add')}:enabled`); await click(`${id('mode-confirm')}:enabled`);
+  const added = await sentMode('ultra');
+  assert.deepEqual(added.ultraWorkers, [...pinned, {}]);
+  assert.equal(added.ultraWorker, pinned[0].worker); assert.equal(added.ultraThinking, 'high');
+  await info({ ...alphaMode, ultraWorkers: added.ultraWorkers }, beta); await answer(added.requestId);
+  await wait(`${timeline} ${id('ultra-worker-2')}`);
+  await click(ultra); const acpOff = await sentMode('normal');
+  await info({ ...managedUltra, confirm: false }, beta); await answer(acpOff.requestId);
+  await page.waitForSelector(pending, { hidden: true }); await command('/ultra on');
+  const acpOn = await sentMode('ultra');
+  assert.deepEqual(acpOn.ultraWorkers, [...pinned, {}]);
+  await info({ ...alphaMode, ultraWorkers: acpOn.ultraWorkers, confirm: false }, beta); await answer(acpOn.requestId);
+  await wait(`${timeline} ${worker}:enabled`);
+  await command('/ultra model antigravity-acp/beta');
+  const toBeta = await sentMode('ultra');
+  assert.deepEqual(toBeta.ultraWorkers, [{ worker: 'model:antigravity-acp/beta' }, pinned[1], {}]);
+  assert.ok(!('ultraThinking' in toBeta));
+  await noChatChanges();
   await page.goto(url); await wait(toggle);
   await info(live, { isStreaming: true }); await shown(timeline, 'Resting');
   await command('/steer check the edge cases'); assert.equal((await frames('chat/steer')).at(-1).text, 'check the edge cases');
   assert.deepEqual(await frames('chat/send'), []);
   await page.goto(`${url}?locale=ko-KR`); await wait(toggle);
-  const shots = path.join(root, 'artifacts/screenshots');
-  await mkdir(shots, { recursive: true });
+  const shots = process.env.POMP_SCREENSHOT_DIR;
+  if (shots) await mkdir(shots, { recursive: true });
   const fit = async (selector, width, name) => {
     await page.setViewport({ width, height: 650 });
     const strip = await wait(selector);
@@ -486,23 +600,23 @@ try {
     const timelineHeight = width < 300 && layout.editable ? 58 : 30;
     assert.ok(layout.height <= (selector === timeline ? timelineHeight : width >= 640 ? 40 : 105), JSON.stringify(layout));
     assert.doesNotMatch(layout.text, /선택:|추가 지시|중지 버튼|관리해요|실행해요|토큰 사용량과 비용|task와 wait/);
-    if (name) await strip.screenshot({ path: path.join(shots, `${name}.png`) });
+    if (shots && name) await strip.screenshot({ path: path.join(shots, `${name}.png`) });
   };
   await info({ ...managedUltra, maxMinutes: 1440 }, claude);
   const checkToggles = async width => {
     await page.setViewport({ width, height: 650 });
-    const group = await page.evaluate(() => ['persistent-toggle', 'fast-toggle', 'questions-switch'].map(id => {
+    const group = await page.evaluate(() => ['persistent-toggle', 'ultra-toggle', 'fast-toggle', 'questions-switch'].map(id => {
       const button = document.querySelector(`[data-testid="${id}"]`);
       const { left, right, top, width, height } = button.getBoundingClientRect();
       return { left, right, top, width, height, text: button.innerText, title: button.title, label: button.getAttribute('aria-label') };
     }));
-    const [persistent, fast, questions] = group;
+    const [persistent, ultra, fast, questions] = group;
     assert.equal(questions.text, '');
     assert.ok(questions.title);
     assert.equal(questions.label, questions.title);
-    assert.ok(questions.right <= width && persistent.left > 0 && fast.left >= persistent.right && questions.left >= fast.right, JSON.stringify(group));
+    assert.ok(questions.right <= width && persistent.left > 0 && ultra.left >= persistent.right && fast.left >= ultra.right && questions.left >= fast.right, JSON.stringify(group));
     assert.ok(group.every(b => b.top === fast.top && b.height === fast.height && b.width === fast.width && b.width > 0), JSON.stringify(group));
-    assert.ok(Math.abs((questions.left - fast.right) - (fast.left - persistent.right)) < 1, JSON.stringify(group));
+    assert.ok(group.slice(1).every((b, i) => Math.abs((questions.left - fast.right) - (b.left - group[i].right)) < 1), JSON.stringify(group));
   };
   for (const width of [190, 300, 360, 640]) await checkToggles(width);
   await click(`${toggle}[aria-disabled="false"]`);
@@ -511,7 +625,7 @@ try {
   await fit(pending, 640, 'persistent-confirm-ko'); await enterMinutes('35');
   await fit(pending, 360, 'persistent-edit-ko');
   await shown(strategy, '보통'); await click(strategy); await shown(strategies, '자동'); await shown(strategies, '높음');
-  await page.screenshot({ path: path.join(shots, 'persistent-thinking-picker-ko.png') });
+  if (shots) await page.screenshot({ path: path.join(shots, 'persistent-thinking-picker-ko.png') });
   await click(choice('high')); await shown(strategy, '높음');
   await fit(pending, 190, 'persistent-compact-ko');
   assert.ok(await page.$eval(`${strategy} span`, el => el.scrollWidth <= el.clientWidth), 'fixed level remains visible at 190px');
@@ -519,7 +633,7 @@ try {
   await click(id('mode-cancel')); await info({ ...managedUltra, mode: 'persistent', durationMinutes: 35 }, claude);
   await shown(edit, '시간 제한 35분'); await fit(timeline, 190); await fit(timeline, 360, 'persistent-idle-ko');
   await info(managedUltra, claude); await wait(`${toggle}[aria-pressed="false"]`);
-  const checkUltraSingleRow = async width => {
+  const checkUltraLayout = async width => {
     await fit(pending, width);
     const rects = await page.evaluate(() => ['ultra-worker', 'ultra-thinking', 'mode-confirm', 'mode-cancel'].map(id => {
       const el = document.querySelector(`[data-testid="${id}"]`);
@@ -527,19 +641,22 @@ try {
       return { id, top, bottom, left, right };
     }));
     const [w, th, ok, cancelBtn] = rects;
-    assert.ok(Math.abs(ok.top - w.top) <= 1 && Math.abs(cancelBtn.top - w.top) <= 1 && Math.abs(th.top - w.top) <= 1,
-      `Ultra controls must stay on one row at ${width}px: ${JSON.stringify(rects)}`);
-    assert.ok(w.right <= th.left + 1 && th.right <= ok.left + 1 && ok.right <= cancelBtn.left + 1 && cancelBtn.right <= width,
+    assert.ok(Math.abs(ok.top - cancelBtn.top) <= 1 && Math.abs(th.top - w.top) <= 1 &&
+      w.right <= th.left + 1 && ok.right <= cancelBtn.left + 1 && cancelBtn.right <= width && th.right <= width,
       `Ultra controls must not overlap or overflow at ${width}px: ${JSON.stringify(rects)}`);
+    if (width < 300) assert.ok(ok.top >= w.bottom && cancelBtn.top >= th.bottom, `Actions wrap below both worker controls: ${JSON.stringify(rects)}`);
+    else assert.ok(Math.abs(ok.top - w.top) <= 1 && th.right <= ok.left + 1,
+      `Ultra controls must stay on one row at ${width}px: ${JSON.stringify(rects)}`);
   };
+  await page.setViewport({ width: 777, height: 650 });
   await command('/ultra on'); await shown(pending, '서브모델: 자동'); await shown(thinking, '추론: 자동'); await noCost();
-  await fit(pending, 777, 'ultra-confirm-ko'); await checkUltraSingleRow(777); await checkUltraSingleRow(360); await checkUltraSingleRow(300); await checkUltraSingleRow(190);
+  await fit(pending, 777, 'ultra-confirm-ko'); await checkUltraLayout(777); await checkUltraLayout(360); await checkUltraLayout(300); await checkUltraLayout(190);
   await click(thinking); await shown(thinkingList, '매우 높음');
-  await page.screenshot({ path: path.join(shots, 'ultra-thinking-picker-ko.png') });
-  await click(id('ultra-thinking-high')); await shown(thinking, '추론: 높음'); await fit(pending, 360, 'ultra-thinking-ko'); await checkUltraSingleRow(360);
+  if (shots) await page.screenshot({ path: path.join(shots, 'ultra-thinking-picker-ko.png') });
+  await click(id('ultra-thinking-high')); await shown(thinking, '높음'); await fit(pending, 360, 'ultra-thinking-ko'); await checkUltraLayout(360);
   await click(worker); await wait(id('ultra-worker-agent')); await wait(id('ultra-worker-model'));
-  await page.screenshot({ path: path.join(shots, 'ultra-worker-ko.png') });
-  await click(id('ultra-worker-model')); await checkUltraSingleRow(420); await checkUltraSingleRow(360); await checkUltraSingleRow(300); await click(id('mode-cancel'));
+  if (shots) await page.screenshot({ path: path.join(shots, 'ultra-worker-ko.png') });
+  await click(id('ultra-worker-model')); await checkUltraLayout(420); await checkUltraLayout(360); await checkUltraLayout(300); await click(id('mode-cancel'));
   await page.setViewport({ width: 640, height: 650 });
   await info({ ...managedUltra, mode: 'persistent', phase: 'running', startedAt: Date.now() - 32000,
     deadline: Date.now() + 86368000, tokens: 182202 }, { ...claude, isStreaming: true });
@@ -550,7 +667,8 @@ try {
   await shown(timeline, '실행 중'); await shown(timeline, '182,202 토큰'); await fit(timeline, 360, 'ultra-run-ko');
   assert.doesNotMatch(await page.$eval(timeline, el => el.innerText), /위임/, 'the Ultra status shows no delegation wording');
   await info({ ...byModel, phase: 'completed' }, claude); await shown(timeline, '완료'); await fit(timeline, 190, 'ultra-compact-ko');
-  await shown(worker, '서브모델:'); await shown(thinking, '추론: 자동');
+  await shown(worker, route); await shown(thinking, '자동');
+  assert.equal(await page.$eval(worker, el => el.ariaLabel), `서브모델: ${route}`);
   assert.ok(await page.$eval(`${thinking} span`, el => el.scrollWidth <= el.clientWidth), 'worker thinking remains visible at 190px');
   assert.ok(await page.$eval(`${worker} span`, el => el.clientWidth >= 70), 'submodel label remains visible at 190px');
   await click(`${worker}:enabled`); await wait(search); await shown(id('ultra-worker-picker'), '등록 에이전트');

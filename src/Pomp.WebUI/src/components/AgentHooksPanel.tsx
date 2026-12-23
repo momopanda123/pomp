@@ -1,7 +1,7 @@
 import { roleTitle } from '../bundledDescriptions';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useRoster } from '../teamsCache';
-import type { AgentHookRule, AutomationAccess, AutomationRun, AutomationSchedule, SavedWorkflow } from '../protocol';
+import type { AgentHookRule, AgentHooksState, AutomationAccess, AutomationRun, AutomationSchedule, SavedWorkflow, UiToHost } from '../protocol';
 import { useT, type Translate } from '../i18n';
 import { useHostCommand } from '../useHostCommand';
 import { useRefreshOnShow } from '../useRefreshOnShow';
@@ -99,10 +99,16 @@ export function scheduleSummary(value: string | undefined, locale: string, t: Tr
   }
 }
 
-export interface RuleFire { at: string; rule: string; event: string; source: string; outcome: string }
+type RuleFire = AgentHooksState['log'][number];
+export interface AgentHookRules {
+  workflows: SavedWorkflow[]; rules: AgentHookRule[]; log: RuleFire[]; runs: AutomationRun[]; schedules: AutomationSchedule[];
+  autoForward: boolean; forwards: number; maxForwards: number; pending: boolean; loaded: boolean;
+  workflowError: string; error: string;
+  run: (request: Omit<UiToHost['agentHooks/command'], 'requestId' | 'root' | 'sessionId'>, success?: () => void) => boolean;
+}
 
 /** Workflows and their rules come from the same snapshot and share a single in-flight command. */
-export function useAgentHookRules({ workspaceKey, sessionId, connected, inert }: { workspaceKey: string; sessionId?: string; connected: boolean; inert: boolean }) {
+export function useAgentHookRules({ workspaceKey, sessionId, connected, inert }: { workspaceKey: string; sessionId?: string; connected: boolean; inert: boolean }): AgentHookRules {
   const [workflows, setWorkflows] = useState<SavedWorkflow[]>([]);
   const [workflowCommand, setWorkflowCommand] = useState(false);
   const [rules, setRules] = useState<AgentHookRule[]>([]);
@@ -125,20 +131,13 @@ export function useAgentHookRules({ workspaceKey, sessionId, connected, inert }:
     // Error replies keep the form text (revision conflict, invalid combination); success closes the form the reply answers.
     if (!payload.error) answered?.tag?.();
   });
-  const run = (request: Parameters<typeof post>[0], success?: () => void) => {
+  const run: AgentHookRules['run'] = (request, success) => {
     setWorkflowCommand(request.action === 'saveWorkflow' || request.action === 'deleteWorkflow' || request.action === 'runWorkflow');
     return post(request, success);
   };
   // The auto-forward switch is per conversation: a new session starts switched off.
   useEffect(() => { setWorkflows([]); setRules([]); setLog([]); setRuns([]); setSchedules([]); setAutoForward(false); setForwards(0); setLoaded(false); }, [workspaceKey, sessionId]);
-  useRefreshOnShow(connected && !inert && !!workspaceKey && !!sessionId, () => { void run({ action: 'refresh' }); });
-  // Another conversation or workspace while shown: the host does not push its rules, so they are read again.
-  const scopeKey = `${workspaceKey ?? ''}|${sessionId ?? ''}`; const lastScope = useRef(scopeKey);
-  useEffect(() => {
-    if (lastScope.current === scopeKey) return;
-    lastScope.current = scopeKey;
-    if (connected && !inert && workspaceKey && sessionId) void run({ action: 'refresh' });
-  }, [scopeKey]);
+  useRefreshOnShow(connected && !inert && !!workspaceKey && !!sessionId, () => { void run({ action: 'refresh' }); }, `${workspaceKey}|${sessionId}`);
   return { workflows, rules, log, runs, schedules, autoForward, forwards, maxForwards, pending, run, loaded,
     workflowError: workflowCommand || !loaded ? error : '', error: workflowCommand ? '' : error };
 }

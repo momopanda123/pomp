@@ -1,5 +1,5 @@
 import { AttachmentSummary } from './AttachmentSummary';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { copyText } from '../format';
 import { reportStatus } from '../statusBar';
 import { UserTextPreview } from './SentCaseFeedback';
@@ -53,6 +53,7 @@ export function SessionHistory({ readOnly, locale, sessionId, sessionTitle, curr
   // A filter in use keeps its field, so a list that shrinks to ten or fewer while filtered can still be cleared.
   const tabEntries = history.state.entries.filter(entry => (entry.partner?.kind ?? 'main') === partner.kind && (partner.kind === 'main' || entry.partner?.id === partner.id));
   const entryBySessionId = new Map(tabEntries.filter(e => e.sessionId).map(e => [e.sessionId!, e] as const));
+  const switchPending = history.busyFor('switch');
   const bgPriority = (item: BackgroundSession) => item.waiting ? 0 : item.isRunning ? 1 : item.completedUnseen ? 2 : 3;
   const bgState = (item: BackgroundSession): 'waiting' | 'running' | 'done' | 'idle' =>
     item.waiting ? 'waiting' : item.isRunning ? 'running' : item.completedUnseen ? 'done' : 'idle';
@@ -61,25 +62,6 @@ export function SessionHistory({ readOnly, locale, sessionId, sessionTitle, curr
     .slice()
     .sort((a, b) => bgPriority(a) - bgPriority(b));
   const searchable = tabEntries.length + partnerBg.length > 10 || query !== '';
-  const panel = useRef<HTMLDivElement>(null);
-  const opening = useRef(true);
-  useEffect(() => { if (menu) panel.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:enabled')?.focus(); }, [menu]);
-  useEffect(() => {
-    const root = panel.current;
-    if (!root || (!opening.current && document.activeElement !== root && document.activeElement !== document.body)) return;
-    opening.current = false;
-    // Refresh and preview briefly disable the row buttons. Keep Escape available until the request finishes.
-    const button = opener.current;
-    if (button?.isConnected && button.disabled) { root.focus({ preventScroll: true }); return; }
-    const target = button?.isConnected ? button : root.querySelector<HTMLElement>('[data-testid="session-search"]')
-      ?? root.querySelector<HTMLElement>('li.current .session-row-open:enabled') ?? root.querySelector<HTMLElement>('.session-list button:enabled')
-      ?? root.querySelector<HTMLElement>('.sessions-toolbar button:enabled');
-    (target ?? root).focus();
-  }, [searchable, history.pending]);
-  useEffect(() => { setDeleting(undefined); setRenaming(undefined); setMenu(undefined); setPreviewId(undefined); }, [sessionId, history.state.root]);
-  // The confirmation sits under the list: in a long or scrolled list it would open out of sight, and the delete would seem to do nothing.
-  useEffect(() => { if (deleting) deleteAnchor.current?.scrollIntoView?.({ block: 'nearest' }); }, [deleting]);
-  useEffect(() => { if (renaming) renameAnchor.current?.scrollIntoView?.({ block: 'nearest' }); }, [renaming]);
   const lowerQuery = query.toLocaleLowerCase();
   const visibleBg = partnerBg.filter(bg => {
     const matched = entryBySessionId.get(bg.sessionId);
@@ -89,6 +71,42 @@ export function SessionHistory({ readOnly, locale, sessionId, sessionTitle, curr
   const entries = tabEntries.filter(entry => !(entry.sessionId && bgIds.has(entry.sessionId))
     && `${entry.title ?? ''} ${entry.name ?? ''} ${entry.sessionId ?? ''}`.toLocaleLowerCase().includes(lowerQuery));
   const paged = usePaged(entries, query);
+  const pageScope = `${sessionId ?? ''}\0${partner.kind}\0${partner.id ?? ''}\0${query}`;
+  const userPagedScope = useRef<string | undefined>(undefined);
+  const isUserPaged = userPagedScope.current === pageScope;
+  const activeIndex = query ? -1 : entries.findIndex(entry => (sessionId !== undefined ? entry.sessionId === sessionId : entry.current === true));
+  const targetPage = activeIndex >= 0 ? Math.floor(activeIndex / paged.size) : -1;
+  const awaitingCurrentPage = !isUserPaged && targetPage >= 0 && targetPage !== paged.page;
+  useLayoutEffect(() => {
+    if (!awaitingCurrentPage) return;
+    paged.setPage(targetPage);
+  }, [awaitingCurrentPage, targetPage, paged.setPage]);
+  const pagedControl = { ...paged, setPage: (next: number) => { userPagedScope.current = pageScope; paged.setPage(next); } };
+  const panel = useRef<HTMLDivElement>(null);
+  const opening = useRef(true);
+  useEffect(() => { if (menu) panel.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:enabled')?.focus(); }, [menu]);
+  useEffect(() => {
+    const root = panel.current;
+    if (!root || awaitingCurrentPage || (!opening.current && document.activeElement !== root && document.activeElement !== document.body)) return;
+    opening.current = false;
+    // Refresh and preview briefly disable the row buttons. Keep Escape available until the request finishes.
+    const button = opener.current;
+    if (button?.isConnected && button.disabled) { root.focus({ preventScroll: true }); return; }
+    const search = root.querySelector<HTMLElement>('[data-testid="session-search"]');
+    const currentRow = root.querySelector<HTMLElement>('li.current');
+    const target = button?.isConnected ? button : search
+      ?? root.querySelector<HTMLElement>('li.current .session-row-open:enabled') ?? root.querySelector<HTMLElement>('.session-list button:enabled')
+      ?? root.querySelector<HTMLElement>('.sessions-toolbar button:enabled');
+    (target ?? root).focus({ preventScroll: !!search && target === search && !!currentRow });
+  }, [searchable, history.pending, awaitingCurrentPage]);
+  useEffect(() => {
+    if (isUserPaged || targetPage < 0 || awaitingCurrentPage) return;
+    panel.current?.querySelector<HTMLElement>('li.current')?.scrollIntoView?.({ block: 'nearest' });
+  }, [isUserPaged, targetPage, awaitingCurrentPage, paged.page, paged.size, history.pending, sessionId]);
+  useEffect(() => { setDeleting(undefined); setRenaming(undefined); setMenu(undefined); setPreviewId(undefined); }, [sessionId, history.state.root]);
+  // The confirmation sits under the list: in a long or scrolled list it would open out of sight, and the delete would seem to do nothing.
+  useEffect(() => { if (deleting) deleteAnchor.current?.scrollIntoView?.({ block: 'nearest' }); }, [deleting]);
+  useEffect(() => { if (renaming) renameAnchor.current?.scrollIntoView?.({ block: 'nearest' }); }, [renaming]);
   const date = (value?: string) => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString(locale) : '';
   return <div ref={panel} className="sessions-panel" data-testid="sessions-panel" tabIndex={-1} onKeyDown={event => {
     if (event.nativeEvent.isComposing || event.keyCode === 229 || event.key !== 'Escape') return;
@@ -136,7 +154,7 @@ export function SessionHistory({ readOnly, locale, sessionId, sessionTitle, curr
       const preview = previewId === entry.id && history.state.preview?.id === entry.id ? history.state.preview : undefined;
       return <li key={entry.id} className={current ? 'current' : ''} data-testid={`session-row-${entry.id}`} aria-busy={history.pendingId === entry.id || undefined}>
         <div className="session-row-main">
-          <button className="session-row-open" type="button" data-testid="session-open" disabled={history.pending || (!current && switchDisabled)} onClick={() => { if (current || history.command('switch', entry.id)) onClose(); }}>
+          <button className="session-row-open" type="button" data-testid="session-open" disabled={switchPending || (!current && switchDisabled)} onClick={() => { if (current || history.command('switch', entry.id)) onClose(); }}>
             <strong className="session-title">{current && <Icon name="check" size={12} />}{revealControls(title)}</strong>
             <span className="session-meta">{date(entry.modifiedUtc || entry.visitedUtc)}{entry.messageCount !== undefined && <> · {t('session.messages', { count: entry.messageCount })}</>}</span>
           </button>
@@ -198,7 +216,7 @@ export function SessionHistory({ readOnly, locale, sessionId, sessionTitle, curr
         </section>}
       </li>;
     })}</ol>
-    <Pager paged={paged} testId="session-pager" />
+    <Pager paged={pagedControl} testId="session-pager" />
     {(history.state.hidden ?? 0) > 0 && <p className="hint" role="status" data-testid="session-hidden">{t('session.hidden', { count: history.state.hidden! })}</p>}
 
     {deleting && <div ref={deleteAnchor} className="session-delete-anchor">

@@ -39,7 +39,7 @@ namespace Pomp.Hosting
             _acpAgent = partner?.Kind == "agent" ? partner.Id : null;
             // Select a backend once. A role edited under a live tab must never reroute the user's next message.
             IsAcp = direct || IsAcpId(id);
-            if (!IsAcp && _acpAgent != null && id == null) IsAcp = UsesAcpRole(root, _options, _acpAgent);
+            if (!_explicitInitialModel && !IsAcp && _acpAgent != null && id == null) IsAcp = UsesAcpRole(root, _options, _acpAgent);
             if (!IsAcp) return;
             _acpInitialModel = model;
         }
@@ -152,10 +152,11 @@ namespace Pomp.Hosting
                 var id = AcpPrefix + client.SessionId;
                 if (string.IsNullOrWhiteSpace(client.SessionId) || id.Length > 256 || id.Any(char.IsControl) || (savedId != null && savedId != id))
                     throw new InvalidOperationException(PompLanguage.Pick("Antigravity 대화 ID가 올바르지 않아요.", "Invalid Antigravity session ID."));
-                await ConfigureAcpModelAsync(client, role, _acpInitialModel, lifetime.Token).ConfigureAwait(false);
+                await ConfigureAcpModelAsync(client, _explicitInitialModel ? null : role, _acpInitialModel, lifetime.Token).ConfigureAwait(false);
                 _acpInitialModel = null;
                 ShowPendingAcpPrefix(client);
                 projection.EndReplay();
+                if (savedId != null) RememberAcpActivity(client, root, id);
                 var meter = new AcpMeter(client, mcp, PreviewAcpBrief(client, id, AcpMode()), projection.ReplayedBrief, resumed: false);
                 var savedTitle = _tabs.GetAcpTitle(root, id);
                 lock (_stateLock)
@@ -240,7 +241,8 @@ namespace Pomp.Hosting
                 client = _acpClient; _acpClient = null;
                 mcp = _acpMcp; _acpMcp = null;
                 run = _acpRun; _acpRun = null;
-                ResetAcpModeLocked(null);
+                // A lost CLI stays selected until the user chooses a new recipient.
+                ResetAcpModeLocked(null, AcpSelected ? AcpModeForModel(_acpMode) : null);
                 _acpProjection = null;
                 _acpHistory = null;
             }
@@ -286,7 +288,7 @@ namespace Pomp.Hosting
                 if (_acpRun == null && _acpModeModel != model.Id)
                 {
                     changedMode = _acpMode?.Mode != "normal";
-                    ResetAcpModeLocked(client);
+                    ResetAcpModeLocked(client, AcpModeForModel(_acpMode));
                 }
                 var thinking = _acpRun?.NormalThinking ?? client.Thinking;
                 var usage = _acpProjection.Meter.Usage(state);
@@ -335,7 +337,6 @@ namespace Pomp.Hosting
                 Gate = gate;
                 Mode = mode;
                 NormalThinking = thinking;
-                Effort = mode.Mode == "persistent" && mode.PersistentThinking is not (null or "auto") ? mode.PersistentThinking : thinking;
                 Proposals = proposals;
                 Stop = CancellationTokenSource.CreateLinkedTokenSource(epoch, disposed);
             }
@@ -343,7 +344,8 @@ namespace Pomp.Hosting
             internal (AcpDesktopGrant Grant, DesktopSnapshot Screen)? Desktop;
             internal readonly PompModePayload Mode;
             internal readonly bool Proposals;
-            internal readonly string? NormalThinking, Effort;
+            internal readonly string? NormalThinking;
+            internal string? Effort;
             internal readonly long StartedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             internal readonly Dictionary<string, AcpTask> Jobs = new Dictionary<string, AcpTask>();
             internal AcpAssignment[]? Team;
@@ -424,6 +426,8 @@ namespace Pomp.Hosting
             JArray content;
             try
             {
+                // Resolve once before publishing the run. A steer shares this effort and the same restoration.
+                run.Effort = AcpEffort(run.Mode, run.NormalThinking, client.ThinkingLevels, body);
                 var header = AcpMainPrompt(client, role, turn.Team, _info.SessionId!, run.Mode, proposals, run.Brief, run);
                 run.Brief.Total = EstimateTokens(header);
                 content = AcpContent(header + AcpBranchPrompt(client, body));
@@ -498,7 +502,12 @@ namespace Pomp.Hosting
                 if (!steer)
                 {
                     if (run.Effort != null && run.Effort != run.NormalThinking)
-                        await client.SetThinkingAsync(run.Effort, run.Stop.Token).ConfigureAwait(false);
+                    {
+                        run.Stop.Token.ThrowIfCancellationRequested();
+                        // Stop must not discard an in-flight config reply: the CLI may already have applied it.
+                        await client.SetThinkingAsync(run.Effort, CurrentEpochToken()).ConfigureAwait(false);
+                        run.Stop.Token.ThrowIfCancellationRequested();
+                    }
                     if (run.Team != null && !run.Proposals)
                     {
                         var reports = await AcpTeamReportsAsync(run, run.Stop.Token).ConfigureAwait(false);
@@ -577,8 +586,33 @@ namespace Pomp.Hosting
                 if (!ReferenceEquals(_acpClient, client) && (_acpClient != null || !AcpSelected || !_turns.ContainsKey(run.Turn.PromptId))) return;
             var status = aborted ? "aborted" : run.Failure == null ? "completed" : "error";
             SaveAcpExchange(run.Turn, status);
+            if (IsAcp) RememberAcpActivity(client, ConversationRoot, AcpPrefix + client.SessionId);
             SetStreaming(false);
             EndTurn(run.Turn.PromptId, status, aborted ? null : run.Failure);
+        }
+
+        private void RememberAcpActivity(AcpClient client, string root, string id)
+        {
+            DateTime? latest = null;
+            DateTime? fallback;
+            lock (_stateLock)
+            {
+                if (!ReferenceEquals(client, _acpClient) || _info.SessionId != id) return;
+                for (var i = _acpTranscript.Count - 1; i >= 0 && latest == null; i--)
+                {
+                    var messages = _acpTranscript[i].Messages;
+                    for (var j = messages.Count - 1; j >= 0; j--)
+                        if (messages[j].Timestamp is long ms && ms > 0 && ms <= DateTimeOffset.MaxValue.ToUnixTimeMilliseconds())
+                        {
+                            latest = DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime;
+                            break;
+                        }
+                }
+                var before = client.BeforeLoadUtc;
+                if (before.LastMessage is DateTime listed && (!latest.HasValue || listed > latest)) latest = listed;
+                fallback = (_acpTranscript.Count == 0 ? before.Created : null) ?? before.Updated;
+            }
+            _tabs.RememberAcpActivity(root, id, latest, fallback);
         }
 
         internal string ResolveAcpHistory(JObject args)
@@ -657,11 +691,15 @@ namespace Pomp.Hosting
                     if (id.Length <= AcpPrefix.Length || id.Length > 256 || id.Any(char.IsControl)) continue;
                     if (meta.Hidden.Contains(id) && id != active) continue;
                     var displayName = meta.Titles.TryGetValue(id, out var custom) ? custom : item.GetString("title");
-                    entries.Add(new JObject
+                    var entry = new JObject
                     {
                         ["id"] = id, ["sessionId"] = id, ["name"] = displayName, ["modifiedUtc"] = item["updatedAt"], ["current"] = id == active,
                         ["partner"] = partners.TryGetValue(id, out var p) && p.Kind != "main" ? PompJson.ToJObject(p) : null,
-                    });
+                    };
+                    var activity = RecentSessionStore.TimestampUtc(item["lastMessageAt"]);
+                    if (meta.ActivityUtc.TryGetValue(id, out var saved) && (!activity.HasValue || saved > activity)) activity = saved;
+                    if (activity.HasValue) entry["activityUtc"] = activity.Value.ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+                    entries.Add(entry);
                 }
                 var hidden = StateBudget.Fit(entries, StateBudget.Bytes(new UiMessage(UiMessageTypes.SessionHistoryState, answer)) + 2048);
                 if (hidden > 0) answer["hidden"] = hidden;

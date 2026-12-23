@@ -23,7 +23,8 @@ namespace Pomp.Hosting
                     {
                         SessionId = _info.SessionId!, Title = _info.SessionName ?? "", Partner = CopyPartner(_partner),
                         Ready = Volatile.Read(ref _disposed) == 0 && Volatile.Read(ref _workspaceSwitching) == 0 &&
-                            _bridge.State == BridgeState.Running && _recoveryStatus == "ready" && !_sessionSwitchUncertain,
+                            ChatBridgeState == BridgeState.Running && _recoveryStatus == "ready" && !_sessionSwitchUncertain &&
+                            (!(IsAcp || AcpSelected) || _acpClient != null),
                         IsStreaming = _info.IsStreaming || _turns.Count > 0, HasPendingAsyncWork = _info.HasPendingAsyncWork,
                         PlanTaskCount = _info.PlanTaskCount, PlanOpenCount = _info.PlanOpenCount, PlanRevision = _info.PlanRevision,
                     };
@@ -101,7 +102,13 @@ namespace Pomp.Hosting
             }
             string text;
             if (action == "continue")
-                text = PompLanguage.Pick("현재 워크플로를 확인하고 미완료 단계부터 이어서 진행해 주세요. 기존 변경과 검증 결과를 먼저 확인하고, 완료하지 않은 작업을 완료했다고 보고하지 마세요.", "Review the current workflow and continue from the unfinished step. Check existing changes and verification evidence first; do not report unverified work as complete.");
+                text = PompLanguage.Pick(
+                    "먼저 todo 도구의 view로 이 대화의 워크플로를 확인하세요. 진행 중인 항목을 이어서 처리하고, 없다면 첫 대기 항목을 start로 시작하세요. " +
+                    "현재 항목의 실행이나 검증에 필요한 경우에만 파일을 조회하거나 Git·셸 명령을 사용하세요. " +
+                    "결과를 검증한 뒤에만 done으로 완료하고, 이번 응답에서 남은 항목도 순서대로 반복하세요. 막히면 완료로 표시하지 말고 이유를 알려 주세요.",
+                    "First use todo view to read this conversation's workflow. Resume the in-progress task or use start on the first pending task. " +
+                    "Inspect files or use Git or shell commands only when needed to perform or verify the current task. " +
+                    "Mark it done only after verifying the result, then repeat for the remaining tasks in order in this turn. If blocked, leave the task open and report why.");
             else if (action == "run")
             {
                 var task = args.GetString("task");

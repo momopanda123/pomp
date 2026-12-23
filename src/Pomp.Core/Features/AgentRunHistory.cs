@@ -18,14 +18,19 @@ namespace Pomp.Features
     {
         /// <summary>No count limit: the history keeps its newest entries (pinned ones last to go) while the file fits one UI message.</summary>
         internal const int MaxBytes = StateBudget.Limit;
-        /// <summary>What a stored file may be when read (older builds wrote up to 2 MiB); the next save trims it to <see cref="MaxBytes"/>.</summary>
+        /// <summary>Older builds wrote up to 2 MiB. A targeted clear must not trim their hidden entries to the view budget.</summary>
         private const int MaxFileBytes = 2 * 1024 * 1024;
         private static readonly object Gate = new object();
+        private readonly string dataDirectory;
+        private readonly string workspaceRoot;
         private readonly string file;
         private readonly IPompLogger logger;
         private readonly Dictionary<string, EditorContextResult> snapshots = new Dictionary<string, EditorContextResult>();
+        private readonly Dictionary<string, string?> resolvedRelayTargets = new Dictionary<string, string?>(StringComparer.Ordinal);
         public AgentRunHistory(string dataDirectory, string workspaceRoot, IPompLogger logger)
         {
+            this.dataDirectory = dataDirectory;
+            this.workspaceRoot = workspaceRoot;
             file = WorkspaceJsonFile.PathFor(dataDirectory, "agent-history", workspaceRoot);
             this.logger = logger;
         }
@@ -34,6 +39,7 @@ namespace Pomp.Features
             lock (Gate)
             {
                 var state = Read(forDisplay: true);
+                ResolveLegacyRelayTargets(state);
                 // The envelope has a lower delivery budget than the on-disk file. Never fault chat delivery for a large history.
                 while (state.Entries.Count > 0 && Encoding.UTF8.GetByteCount(PompJson.Serialize(state)) > 1800 * 1024) { var drop = state.Entries.FindLastIndex(e => !e.Pinned); state.Entries.RemoveAt(drop < 0 ? state.Entries.Count - 1 : drop); state.Truncated = true; }
                 return state;
@@ -76,12 +82,27 @@ namespace Pomp.Features
                 Save(state); return id;
             }
         }
-        public void End(string id, string status)
+        public bool SetTargetSession(string id, string? targetSessionId)
+        {
+            var target = SafeSessionId(targetSessionId);
+            if (target == null) return false;
+            lock (Gate)
+            {
+                var state = Read(); var entry = state.Entries.FirstOrDefault(e => e.Id == id);
+                if (entry == null || entry.TargetSessionId == target) return false;
+                entry.TargetSessionId = target;
+                Save(state);
+                return true;
+            }
+        }
+        public void End(string id, string status, string? targetSessionId = null)
         {
             lock (Gate)
             {
                 var state = Read(); var entry = state.Entries.FirstOrDefault(e => e.Id == id); if (entry == null) return;
-                entry.Status = status; entry.EndedAt = DateTimeOffset.UtcNow.ToString("O"); Save(state);
+                entry.Status = status; entry.EndedAt = DateTimeOffset.UtcNow.ToString("O");
+                if (SafeSessionId(targetSessionId) is string target) entry.TargetSessionId = target;
+                Save(state);
             }
         }
         public bool Observe(string sessionId, string? runId, JObject job, bool newlyStarted)
@@ -124,13 +145,25 @@ namespace Pomp.Features
         {
             lock (Gate)
             {
-                var state = Read(); var entry = state.Entries.FirstOrDefault(e => e.Id == command.Id);
+                var state = Read();
                 if (command.Action == "clear")
                 {
                     var f = command.Filter;
-                    state.Entries.RemoveAll(e => (!e.Pinned || f?.IncludePinned == true) && (f?.Kind == null || f.Kind == e.Target.Kind) && TargetMatches(f?.Id, e.Target) && (f?.Status == null || f.Status == e.Status));
-                    Save(state); return new AgentRunEntryPayload();
+                    HashSet<string>? selection = null;
+                    if (command.Ids is { } ids)
+                    {
+                        if (ids.Count == 0 || ids.Any(id => !Guid.TryParseExact(id, "N", out _)))
+                            throw new ArgumentException(PompLanguage.Pick("기록 명령 형식이 올바르지 않아요.", "The history command is invalid."));
+                        selection = new HashSet<string>(ids, StringComparer.Ordinal);
+                    }
+                    var removed = state.Entries.RemoveAll(e =>
+                        (selection == null ? !e.Pinned || f?.IncludePinned == true
+                            : !e.Pinned && e.Status is ("completed" or "error" or "aborted") && selection.Contains(e.Id))
+                        && (f?.Kind == null || f.Kind == e.Target.Kind) && TargetMatches(f?.Id, e.Target) && (f?.Status == null || f.Status == e.Status));
+                    if (removed > 0) Save(state, preserveUnselected: selection != null);
+                    return new AgentRunEntryPayload();
                 }
+                var entry = state.Entries.FirstOrDefault(e => e.Id == command.Id);
                 if (entry == null) throw new InvalidOperationException(PompLanguage.Pick("실행 기록을 찾을 수 없어요.", "Run history entry was not found."));
                 switch (command.Action)
                 {
@@ -157,10 +190,12 @@ namespace Pomp.Features
                 if (state.Entries.RemoveAll(entry => entry.SessionId == sessionId) > 0) Save(state);
             }
         }
-        private void Save(AgentsHistoryStatePayload state)
+        private void Save(AgentsHistoryStatePayload state, bool preserveUnselected = false)
         {
             var encoded = PompJson.Serialize(state);
-            while (Encoding.UTF8.GetByteCount(encoded) > MaxBytes && state.Entries.Count > 0)
+            if (preserveUnselected && Encoding.UTF8.GetByteCount(encoded) > MaxFileBytes)
+                throw new InvalidDataException(PompLanguage.Pick("실행 기록이 너무 커요.", "Run history is too large."));
+            while (!preserveUnselected && Encoding.UTF8.GetByteCount(encoded) > MaxBytes && state.Entries.Count > 0)
             {
                 var drop = state.Entries.FindLastIndex(e => !e.Pinned); if (drop < 0) drop = state.Entries.Count - 1;
                 state.Entries.RemoveAt(drop); state.Truncated = true; encoded = PompJson.Serialize(state);
@@ -191,7 +226,7 @@ namespace Pomp.Features
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var e in state.Entries)
                 {
-                    if (e == null || !Guid.TryParseExact(e.Id, "N", out _) || !seen.Add(e.Id) || e.Target == null || !ValidTarget(e.Target) || e.Target.Title.Length > 40 || e.SessionId.Length > 256 || (e.PromptId != null && SafeId(e.PromptId) != e.PromptId) || e.Text.Length > PompSession.MaxPromptFrameBytes || e.Label?.Length > 80 || !DateTimeOffset.TryParse(e.StartedAt, out _) || (e.EndedAt != null && !DateTimeOffset.TryParse(e.EndedAt, out _)) || (e.Status != "running" && e.Status != "completed" && e.Status != "error" && e.Status != "aborted") || e.Members == null) throw new InvalidDataException("Invalid run entry.");
+                    if (e == null || !Guid.TryParseExact(e.Id, "N", out _) || !seen.Add(e.Id) || e.Target == null || !ValidTarget(e.Target) || e.Target.Title.Length > 40 || e.SessionId.Length > 256 || (e.TargetSessionId != null && (e.TargetSessionId.Length > 256 || e.TargetSessionId.Any(char.IsControl))) || (e.PromptId != null && SafeId(e.PromptId) != e.PromptId) || e.Text.Length > PompSession.MaxPromptFrameBytes || e.Label?.Length > 80 || !DateTimeOffset.TryParse(e.StartedAt, out _) || (e.EndedAt != null && !DateTimeOffset.TryParse(e.EndedAt, out _)) || (e.Status != "running" && e.Status != "completed" && e.Status != "error" && e.Status != "aborted") || e.Members == null) throw new InvalidDataException("Invalid run entry.");
                     if (e.Attachments?.Any(a => a == null || a.Kind != null || a.Range != null || a.ProjectPath != null ||
                         string.IsNullOrWhiteSpace(a.Path) || a.Path.Length > 4096 || a.Path.Any(char.IsControl)) == true)
                         throw new InvalidDataException("Invalid run attachment.");
@@ -208,10 +243,87 @@ namespace Pomp.Features
                 throw new InvalidOperationException("Could not read agent run history.", ex);
             }
         }
+        private void ResolveLegacyRelayTargets(AgentsHistoryStatePayload state)
+        {
+            Dictionary<string, List<AgentRunEntryPayload>>? pending = null;
+            foreach (var entry in state.Entries)
+            {
+                if (!string.IsNullOrEmpty(entry.TargetSessionId) || string.IsNullOrEmpty(entry.SessionId)
+                    || entry.PromptId == null || !entry.PromptId.StartsWith("relay-", StringComparison.Ordinal)) continue;
+                var cacheKey = entry.SessionId + "\n" + entry.PromptId;
+                if (resolvedRelayTargets.TryGetValue(cacheKey, out var cached))
+                {
+                    if (!string.IsNullOrEmpty(cached)) entry.TargetSessionId = cached;
+                    continue;
+                }
+                pending ??= new Dictionary<string, List<AgentRunEntryPayload>>(StringComparer.Ordinal);
+                if (!pending.TryGetValue(entry.SessionId, out var list))
+                {
+                    if (pending.Count >= 12) continue;
+                    pending[entry.SessionId] = list = new List<AgentRunEntryPayload>();
+                }
+                list.Add(entry);
+            }
+            if (pending == null) return;
+            var store = new RecentSessionStore(dataDirectory, workspaceRoot);
+            foreach (var pair in pending)
+            {
+                var targets = ReadRelayResultSessions(store, pair.Key);
+                foreach (var entry in pair.Value)
+                {
+                    var cacheKey = pair.Key + "\n" + entry.PromptId;
+                    if (targets.TryGetValue(entry.PromptId!, out var targetSession))
+                    {
+                        entry.TargetSessionId = targetSession;
+                        resolvedRelayTargets[cacheKey] = targetSession;
+                    }
+                    else if (entry.Status != "running")
+                    {
+                        resolvedRelayTargets[cacheKey] = null;
+                    }
+                }
+            }
+        }
+        private Dictionary<string, string> ReadRelayResultSessions(RecentSessionStore store, string sourceSessionId)
+        {
+            var found = new Dictionary<string, string>(StringComparer.Ordinal);
+            try
+            {
+                var path = store.FindConversationFile(sourceSessionId);
+                if (string.IsNullOrEmpty(path)) return found;
+                ProjectData.CheckDirectPath(path!);
+                var info = new FileInfo(path!);
+                if (!info.Exists || info.Length > 32 * 1024 * 1024) return found;
+                using var stream = new FileStream(path!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream, Encoding.UTF8);
+                string? line;
+                var lines = 0;
+                while ((line = reader.ReadLine()) != null && lines++ < 50000)
+                {
+                    if (line.IndexOf("\"pomp-relay\"", StringComparison.Ordinal) < 0 || line.IndexOf("\"result\"", StringComparison.Ordinal) < 0) continue;
+                    try
+                    {
+                        var obj = JObject.Parse(line);
+                        if ((string?)obj["type"] != "custom_message" || (string?)obj["customType"] != "pomp-relay") continue;
+                        if (obj["details"] is not JObject details || (string?)details["kind"] != "result") continue;
+                        var relayId = SafeId((string?)details["relayId"]);
+                        var targetSession = SafeSessionId((string?)details["sessionId"]);
+                        if (relayId != null && targetSession != null) found[relayId] = targetSession;
+                    }
+                    catch (JsonException) { }
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException)
+            {
+                logger.Debug("Could not resolve legacy relay target sessions for " + sourceSessionId + ": " + ex.Message);
+            }
+            return found;
+        }
         private static bool ValidTarget(AgentRunTargetPayload target) => target.Kind == "main"
             ? target.Id == ""
             : (target.Kind == "agent" || target.Kind == "team" || target.Kind == "dm") && target.Id.Length > 0 && target.Id.Length <= 128;
         private static string? SafeId(string? value) => string.IsNullOrWhiteSpace(value) || value!.Length > 128 || value.Any(char.IsControl) ? null : value;
+        private static string? SafeSessionId(string? value) => string.IsNullOrWhiteSpace(value) || value!.Length > 256 || value.Any(char.IsControl) ? null : value;
         private static string Bound(string value, int cap) => value.Length > cap ? value.Substring(0, cap) : value;
         private static long? OptionalMetric(JToken? token, long? fallback) => long.TryParse(token?.ToString(), out var value) && value >= 0 ? Math.Max(value, fallback ?? 0) : fallback;
         private static long Metric(JToken? token, long fallback) => long.TryParse(token?.ToString(), out var value) && value >= 0 ? value : fallback;

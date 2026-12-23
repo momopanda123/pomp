@@ -338,22 +338,43 @@ export function advisorSection(text: string, name: string, running: string[]): s
   return text.slice(parts[index].body, index + 1 < parts.length ? parts[index + 1].start : text.length).replace(/^\n+|\n+$/g, '');
 }
 
-/** The advisors' notes in this conversation, oldest first: the engine keeps each delivery as an "advisor" custom message. */
-export function advisorNotes(entries: unknown): { advisor: string; severity?: string; note: string; at?: string }[] {
-  const notes: { advisor: string; severity?: string; note: string; at?: string }[] = [];
-  for (const entry of Array.isArray(entries) ? entries : []) {
+const CLEARED_NOTES = 'pomp:advisor-notes-cleared';
+interface HistoryNote { historyId: string; advisor: string; severity?: string; note: string; at?: string }
+
+/** Walk backwards so later deletion markers apply before the notice budget, without reading older deliveries unnecessarily. */
+export function advisorNotes(entries: unknown, sessionId: string, name?: string): HistoryNote[] {
+  if (!Array.isArray(entries)) throw new Error('unsupported');
+  const notes: HistoryNote[] = [];
+  const deleted = new Set<string>();
+  let bytes = 2;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry?.type === 'custom' && entry.customType === CLEARED_NOTES && strings(entry.data)) {
+      for (const id of entry.data) deleted.add(id);
+      continue;
+    }
     if (entry?.type !== 'custom_message' || entry.customType !== 'advisor' || !Array.isArray(entry.details?.notes)) continue;
     const time = typeof entry.timestamp === 'string' || typeof entry.timestamp === 'number' ? new Date(entry.timestamp) : undefined;
     const at = time && Number.isFinite(time.getTime()) ? time.toISOString() : undefined;
-    for (const row of entry.details.notes) {
+    // An immutable delivery may itself contain identical notes. Only those twins need an occurrence number.
+    const occurrences = new Map<string, number>();
+    for (let j = entry.details.notes.length - 1; j >= 0; j--) {
+      const row = entry.details.notes[j];
       if (typeof row?.note !== 'string' || !row.note.trim()) continue;
-      notes.push({ advisor: typeof row.advisor === 'string' ? row.advisor.slice(0, 200) : '', ...(typeof row.severity === 'string' ? { severity: row.severity.slice(0, 32) } : {}), note: row.note.slice(0, 8000), ...(at ? { at } : {}) });
+      const advisor = typeof row.advisor === 'string' ? row.advisor.slice(0, 200) : '';
+      if (name !== undefined && advisor !== name) continue;
+      const key = JSON.stringify([row.advisor, row.severity, row.note]);
+      const occurrence = occurrences.get(key) ?? 0;
+      occurrences.set(key, occurrence + 1);
+      const historyId = createHash('sha256').update(JSON.stringify([sessionId, entry.id, at, occurrence])).update(key).digest('hex').slice(0, 24);
+      if (deleted.has(historyId)) continue;
+      const note = { historyId, advisor, ...(typeof row.severity === 'string' ? { severity: row.severity.slice(0, 32) } : {}), note: row.note.slice(0, 8000), ...(at ? { at } : {}) };
+      bytes += Buffer.byteLength(JSON.stringify(note)) + (notes.length ? 1 : 0);
+      if (bytes > NOTES_BYTES) return notes.reverse();
+      notes.push(note);
     }
   }
-  // No count limit: the newest notes that fit the notice.
-  let kept = notes;
-  while (kept.length && Buffer.byteLength(JSON.stringify(kept)) > NOTES_BYTES) kept = kept.slice(Math.ceil(kept.length / 4));
-  return kept;
+  return notes.reverse();
 }
 
 /** The newest part of a transcript that fits the result notice, cut at a line start. */
@@ -374,6 +395,7 @@ interface AdvisorCommand {
   expires: number;
   scope?: string;
   name?: string;
+  ids?: string[];
   enabled?: boolean;
   choices?: unknown;
   document?: unknown;
@@ -391,6 +413,22 @@ export async function execute(command: AdvisorCommand, engine: Engine, ctx: Exte
       || ctx.agent?.kind === 'sub' || (ctx.agent?.id && ctx.agent.id !== engine.mainId)) throw new Error('stale-session');
   };
   check();
+  if (command.action === 'clearNotes') {
+    const { name, sessionId, ids } = command;
+    if (name !== undefined && (typeof name !== 'string' || !name.trim() || name.length > 200)) throw new Error('invalid-command');
+    if (!Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length) throw new Error('invalid-command');
+    const manager = engine.session.sessionManager;
+    if (typeof manager.appendCustomEntry !== 'function' || typeof manager.flush !== 'function') throw new Error('unsupported');
+    const notes = advisorNotes(manager.getEntries(), sessionId, name);
+    const visible = new Set(notes.map(note => note.historyId));
+    if (visible.size !== notes.length || !ids.every(id => visible.has(id))) throw new Error('invalid-command');
+    check();
+    // Native custom entries persist alongside the conversation, never as transcript/model messages.
+    manager.appendCustomEntry(CLEARED_NOTES, ids);
+    await manager.flush();
+    check();
+    return { ok: true, notes: advisorNotes(manager.getEntries(), sessionId, name) };
+  }
   if (!['load', 'save', 'enable', 'disable', 'status', 'history', 'apply'].includes(command.action)) throw new Error('invalid-action');
   if (command.action === 'apply' && typeof command.enabled !== 'boolean') throw new Error('invalid-command');
   const result: Record<string, unknown> = { ok: true };
@@ -451,13 +489,12 @@ export async function execute(command: AdvisorCommand, engine: Engine, ctx: Exte
   else if (command.action === 'enable' || command.action === 'apply') apply(true);
   if (command.action === 'history') {
     // The compact transcript /advisor dump prints; null while no advisor runs in this conversation.
-    if (typeof engine.session.formatAdvisorHistoryAsText !== 'function') throw new Error('unsupported');
-    const text = engine.session.formatAdvisorHistoryAsText({ compact: true });
-    // One advisor's part when the page asks for that advisor.
-    const running = session.getAdvisorStatusOverview().advisors.filter(row => row.status === 'running').map(row => row.name);
-    const part = typeof text === 'string' && typeof command.name === 'string' ? advisorSection(text, command.name, running) : text;
+    if (typeof session.formatAdvisorHistoryAsText !== 'function') throw new Error('unsupported');
+    const text = session.formatAdvisorHistoryAsText({ compact: true });
+    const part = typeof text === 'string' && typeof command.name === 'string'
+      ? advisorSection(text, command.name, session.getAdvisorStatusOverview().advisors.filter(row => row.status === 'running').map(row => row.name)) : text;
     Object.assign(result, typeof part === 'string' ? historyTail(part) : { history: null, truncated: false });
-    result.notes = advisorNotes(engine.session.sessionManager?.getEntries?.());
+    result.notes = advisorNotes(session.sessionManager.getEntries(), command.sessionId, command.name);
   }
   result.state = status(engine, merged);
   return result;

@@ -7,10 +7,10 @@ import { plainControls } from './RevealControls';
 import { useKnowledgeUpdate } from './tools/KnowledgeUpdateDialog';
 import type { TabBadges } from '../tabBadges';
 
-export type ShellTab = 'chat' | 'work' | 'agents' | 'tools' | 'remote' | 'accounts';
+export type ShellTab = 'chat' | 'work' | 'agents' | 'tools' | 'remote' | 'history' | 'accounts';
 const tabs: { id: ShellTab; icon: IconName }[] = [
   { id: 'chat', icon: 'chat' }, { id: 'work', icon: 'work' }, { id: 'agents', icon: 'users' }, { id: 'tools', icon: 'tool' }, { id: 'remote', icon: 'remote' },
-  { id: 'accounts', icon: 'user' },
+  { id: 'history', icon: 'history' }, { id: 'accounts', icon: 'user' },
 ];
 
 /** Accounts and Remote can provide a model; trusted knowledge storage does not require one. */

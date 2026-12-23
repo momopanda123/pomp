@@ -20,8 +20,6 @@ namespace Pomp.Hosting
         private long _modeRevision;
         private bool _modeRequestPending;
         private int? _pendingDurationMinutes;
-        // omp echoes only the first worker. Keep the rest scoped to the active selection.
-        private List<UltraWorkerEntry>? _nativeUltraWorkers, _pendingUltraWorkers, _restoreUltraWorkers;
         private bool _offerPersistent;
         private string? _oneShotRestore;
         private (long Streaming, long Mode) SnapshotRevisionLocked => (_streamingRevision, _modeRevision);
@@ -35,14 +33,15 @@ namespace Pomp.Hosting
             return workers.Count <= limit ? workers : workers.GetRange(0, limit);
         }
 
-        private void TrackNativeModeLocked(PompModePayload? mode)
+        private static bool SameWorkers(List<UltraWorkerEntry>? expected, List<UltraWorkerEntry>? actual)
         {
-            _nativeUltraWorkers = mode?.UltraWorkers;
-            if (mode?.Mode != "persistent") _restoreUltraWorkers = null;
-            if (mode == null) _pendingUltraWorkers = null;
+            if (expected == null || actual == null || expected.Count != actual.Count) return false;
+            for (var i = 0; i < expected.Count; i++)
+                if (expected[i].Worker != actual[i].Worker || expected[i].Thinking != actual[i].Thinking) return false;
+            return true;
         }
 
-        private PompModePayload? ReadModeLocked(JObject? data, int? durationMinutes, List<UltraWorkerEntry>? requested = null)
+        private PompModePayload? ReadModeLocked(JObject? data, int? durationMinutes)
         {
             if (data == null || data.GetString("mode") is not string mode || mode is not ("normal" or "persistent" or "ultra") ||
                 data.GetBool("persistentAvailable") is not bool persistent || data.GetBool("ultraAvailable") is not bool ultra) return null;
@@ -50,8 +49,20 @@ namespace Pomp.Hosting
             var phase = data.GetString("phase");
             var worker = data.GetString("ultraWorker");
             var thinking = data.GetString("ultraThinking");
-            bool Matches(List<UltraWorkerEntry>? entries) => entries != null && entries[0].Worker == worker && entries[0].Thinking == thinking;
-            var workers = Matches(requested) ? requested : _nativeUltraWorkers ?? _restoreUltraWorkers;
+            List<UltraWorkerEntry>? workers = null;
+            if (data["ultraWorkers"] is { } rows)
+            {
+                if (rows is not JArray items || items.Count is 0 or > PompModePolicy.MaxUltraWorkersLimit) return null;
+                workers = new List<UltraWorkerEntry>(items.Count);
+                foreach (var item in items)
+                {
+                    if (item is not JObject row) return null;
+                    workers.Add(new UltraWorkerEntry { Worker = row.GetString("worker"), Thinking = row.GetString("thinking") });
+                }
+                worker = workers[0].Worker;
+                thinking = workers[0].Thinking;
+            }
+            else if (mode == "ultra") workers = UltraWorkersOrDefault(null, worker, thinking);
             if (mode != "normal" || phase is not (null or "ready")) _offerPersistent = false;
             return new PompModePayload
             {
@@ -59,8 +70,7 @@ namespace Pomp.Hosting
                 PersistentManaged = persistent && data.GetBool("persistentManaged") == true,
                 PersistentThinking = mode == "persistent" ? data.GetString("persistentThinking") : null,
                 UltraManaged = ultra && data.GetBool("ultraManaged") == true,
-                UltraWorker = worker, UltraThinking = thinking,
-                UltraWorkers = mode == "ultra" ? UltraWorkersOrDefault(Matches(workers) ? workers : null, worker, thinking, policy.MaxUltraWorkers) : null,
+                UltraWorker = worker, UltraThinking = thinking, UltraWorkers = workers,
                 MaxUltraWorkers = policy.MaxUltraWorkers,
                 Phase = phase is "ready" or "requesting" or "running" or "resting" or "completed" or "cancelled" or "expired" or "error" or "limited" ? phase : null,
                 StartedAt = data.GetLong("startedAt"), Deadline = data.GetLong("deadline"), Tokens = data.GetLong("tokens"),
@@ -86,7 +96,6 @@ namespace Pomp.Hosting
         private SessionInfoPayload SetModeLocked(PompModePayload? mode)
         {
             _modeRevision++;
-            TrackNativeModeLocked(mode);
             var updated = CloneInfo(_info);
             updated.Mode = mode;
             _info = updated;
@@ -121,7 +130,7 @@ namespace Pomp.Hosting
                 previous = _info.Mode;
                 // set_pomp_mode publishes the new selection before its reply. The engine echoes the
                 // live deadline, but not the selected budget, in mode events and get_state.
-                var mode = ReadModeLocked(frame.Json.GetObject("pompMode"), _pendingDurationMinutes ?? previous.DurationMinutes, _pendingUltraWorkers);
+                var mode = ReadModeLocked(frame.Json.GetObject("pompMode"), _pendingDurationMinutes ?? previous.DurationMinutes);
                 if (mode == null) return;
                 updated = SetModeLocked(mode);
             }
@@ -143,7 +152,7 @@ namespace Pomp.Hosting
             workers = UltraWorkersOrDefault(workers, request.UltraWorker, request.UltraThinking, maxUltraWorkers);
             foreach (var entry in workers)
                 if (entry == null || entry.Worker?.Length is 0 or > 512 ||
-                    (entry.Thinking is string level && !ValidThinkingLevel(level, acp))) return false;
+                    (entry.Thinking is string level && !ValidThinkingLevel(level, acp || entry.Worker != null))) return false;
             request.UltraWorkers = workers;
             request.UltraWorker = workers[0].Worker;
             request.UltraThinking = workers[0].Thinking;
@@ -219,17 +228,18 @@ namespace Pomp.Hosting
                 original = _info;
                 _offerPersistent = false;
                 if (mode == "persistent") _pendingDurationMinutes = minutes;
-                if (_modeRequestPending) _pendingUltraWorkers = request.UltraWorkers;
             }
             var command = new JObject
             {
                 ["type"] = "set_pomp_mode", ["mode"] = mode, ["maxMinutes"] = minutes,
                 ["tokenLimit"] = policy.TokenLimit, ["inherit"] = policy.Inherit,
             };
+            if (mode == "ultra") command["maxUltraWorkers"] = policy.MaxUltraWorkers;
             if (request.RestoreMode != null) command["restoreMode"] = request.RestoreMode;
             if (request.PersistentThinking != null) command["persistentThinking"] = request.PersistentThinking;
             if (request.UltraWorker != null) command["ultraWorker"] = request.UltraWorker;
             if (request.UltraThinking != null) command["ultraThinking"] = request.UltraThinking;
+            if (request.UltraWorkers != null) command["ultraWorkers"] = JArray.FromObject(request.UltraWorkers, PompJson.Serializer);
             var response = await connection.SendCommandAsync(command, TimeSpan.FromSeconds(10), epoch).ConfigureAwait(false);
             if (!response.Success)
                 throw new InvalidOperationException(string.IsNullOrWhiteSpace(response.Error)
@@ -240,15 +250,14 @@ namespace Pomp.Hosting
                 if (epoch.IsCancellationRequested || !ReferenceEquals(connection, _epochConnection) || _sessionSwitchUncertain ||
                     _info.SessionId != original.SessionId || _info.Model?.Provider != original.Model?.Provider || _info.Model?.Id != original.Model?.Id)
                     throw new InvalidOperationException(ModeChangedMessage);
-                var confirmed = ReadModeLocked(response.Data as JObject, minutes, request.UltraWorkers);
+                var confirmed = ReadModeLocked(response.Data as JObject, minutes);
                 if (confirmed?.Mode != mode || confirmed.PersistentThinking != request.PersistentThinking ||
-                    (mode == "ultra" && (confirmed.UltraWorker != request.UltraWorker || confirmed.UltraThinking != request.UltraThinking)) ||
+                    (mode == "ultra" && !SameWorkers(request.UltraWorkers, confirmed.UltraWorkers)) ||
                     (revision != _modeRevision && (_info.Mode?.Mode != mode || _info.Mode.PersistentThinking != confirmed.PersistentThinking ||
-                        _info.Mode.UltraWorker != confirmed.UltraWorker || _info.Mode.UltraThinking != confirmed.UltraThinking)))
+                        (mode == "ultra" && !SameWorkers(confirmed.UltraWorkers, _info.Mode.UltraWorkers)))))
                     throw new InvalidOperationException(PompLanguage.Pick("요청한 모드를 확인하지 못했어요.", "The engine did not confirm the requested mode."));
                 updated = revision == _modeRevision ? SetModeLocked(confirmed) : _info;
                 _oneShotRestore = request.RestoreMode;
-                _restoreUltraWorkers = request.RestoreMode == "ultra" ? original.Mode?.UltraWorkers : null;
             }
             PostSessionInfo(updated);
         }
@@ -270,7 +279,6 @@ namespace Pomp.Hosting
                 {
                     _modeRequestPending = false;
                     _pendingDurationMinutes = null;
-                    _pendingUltraWorkers = null;
                 }
             }
             if (_disposeCts.IsCancellationRequested) return;
@@ -322,7 +330,7 @@ namespace Pomp.Hosting
                 {
                     Mode = _oneShotRestore, UltraWorker = _info.Mode.UltraWorker, UltraThinking = _info.Mode.UltraThinking,
                     UltraWorkers = _oneShotRestore == "ultra"
-                        ? UltraWorkersOrDefault(_restoreUltraWorkers, _info.Mode.UltraWorker, _info.Mode.UltraThinking, maxUltraWorkers)
+                        ? UltraWorkersOrDefault(_info.Mode.UltraWorkers, _info.Mode.UltraWorker, _info.Mode.UltraThinking, maxUltraWorkers)
                         : null,
                 };
             }

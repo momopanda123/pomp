@@ -7,6 +7,23 @@ using Newtonsoft.Json.Linq;
 
 namespace Pomp.Features
 {
+    // A history selection is a snapshot, never a wildcard. An empty array selects nothing.
+    internal static class HistorySelection
+    {
+        internal static HashSet<string>? Read(JToken? value)
+        {
+            if (value is not JArray list) return null;
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in list)
+            {
+                if (item is not JValue { Value: string id } || string.IsNullOrWhiteSpace(id) || id.Length > 256 || id.Any(char.IsControl))
+                    return null;
+                ids.Add(id);
+            }
+            return ids;
+        }
+    }
+
     /// <summary>
     /// The workspace's automation run history (<c>.pomp/local/automation-runs.json</c>, newest first): every scheduled, catch-up, manual and
     /// event run, with where it stands and the conversation it runs in. Shared by every conversation and window of the workspace.
@@ -21,7 +38,7 @@ namespace Pomp.Features
         private static readonly WorkspaceJsonFile.Shape Shape = new WorkspaceJsonFile.Shape
         {
             Folder = "automation-runs", Rows = "runs", MaxBytes = 512 * 1024, MaxRows = MaxRuns,
-            Fields = new HashSet<string>(StringComparer.Ordinal) { "id", "ruleId", "rule", "trigger", "status", "at", "scheduledFor", "endedAt", "detail", "sessionId", "access", "tokens" },
+            Fields = new HashSet<string>(StringComparer.Ordinal) { "id", "ruleId", "rule", "workflowId", "trigger", "status", "at", "scheduledFor", "endedAt", "detail", "sessionId", "access", "tokens" },
             CheckRow = CheckRow,
             Busy = ("다른 창에서 자동화 실행 기록을 쓰고 있어요.", "Another window is writing the automation run history."),
             Full = ("자동화 실행 기록 파일이 가득 찼어요.", "The automation run history file is full."),
@@ -65,12 +82,17 @@ namespace Pomp.Features
         /// <summary>Runs still going: clearing the history keeps them, so their rows can still follow them.</summary>
         internal static readonly string[] Active = { "starting", "delivered", "waiting", "working", "approval" };
 
-        /// <summary>The page's "clear history": every finished row goes; returns how many.</summary>
-        internal int ClearFinished() => store.Mutate(rows =>
+        internal int ClearFinished(ISet<string> ids) => store.Mutate(rows =>
         {
             var removed = 0;
             for (var i = rows.Count - 1; i >= 0; i--)
-                if (!Active.Contains((string?)rows[i]["status"] ?? "")) { rows.RemoveAt(i); removed++; }
+            {
+                var row = rows[i];
+                if (!ids.Contains((string)row["id"]!) || (string?)row["access"] == "review" ||
+                    (string?)row["status"] is not ("done" or "failed" or "notified" or "skipped" or "stopped")) continue;
+                rows.RemoveAt(i);
+                removed++;
+            }
             return removed;
         });
 
@@ -96,7 +118,7 @@ namespace Pomp.Features
         {
             foreach (var field in new[] { "ruleId", "rule", "trigger", "status", "at" })
                 if (row[field]?.Type != JTokenType.String) throw new InvalidDataException("Invalid run entry.");
-            foreach (var field in new[] { "scheduledFor", "endedAt", "detail", "sessionId", "access" })
+            foreach (var field in new[] { "workflowId", "scheduledFor", "endedAt", "detail", "sessionId", "access" })
                 if (row[field] != null && row[field]!.Type != JTokenType.String) throw new InvalidDataException("Invalid run entry.");
             if (row["tokens"] != null && (row["tokens"]!.Type != JTokenType.Integer || (long)row["tokens"]! < 0)) throw new InvalidDataException("Invalid run entry.");
             var status = (string)row["status"]!;

@@ -63,11 +63,12 @@ export function PartnerPicker({ tabs, replies, sessionId, sessionTitles, disable
   const focusAfter = useRef<'tab' | 'input' | undefined>(undefined);
   const { post, pending: closing, error } = useConversationCommands(replies, sessionId);
   const scoped = tabs && sessionId && tabs.sessionId === sessionId ? tabs : null;
-  const { source, roles, runnableTeams: teams, role, runnableTeam } = useRoster();
-  const partnerLabel = ({ kind, id }: Partner) => kind === 'agent' ? roleTitle(role(id), t, id) : runnableTeam(id)?.title || id;
-  // The host owns session identity, including restored history. Never invent a tab for an empty workspace.
-  const listed = tabs?.tabs.filter((tab): tab is Tab => named(tab.partner) && (!source || tab.isRunning || tab.waiting ||
-    (tab.partner.kind === 'agent' ? !!role(tab.partner.id) || !!source.rolesHidden : !!runnableTeam(tab.partner.id) || !!source.teamsHidden))) ?? [];
+  const { source, roles, runnableTeams: teams, role, team } = useRoster();
+  const partnerLabel = ({ kind, id }: Partner) => kind === 'agent' ? roleTitle(role(id), t, id) : team(id)?.title || id;
+  const createRole = !!source && !roles.length && !teams.length;
+  // The host owns session identity and closes retired tabs on roster changes (`RefreshPartnersAsync`),
+  // while explicitly reopened historical tabs stay visible and closable as long as any usable agent or team exists.
+  const listed = tabs?.tabs.filter((tab): tab is Tab => named(tab.partner) && (!createRole || !!tab.isRunning || !!tab.waiting)) ?? [];
   const activeKey = sessionId ?? tabs?.sessionId ?? '';
   const current = listed.find(tab => tab.sessionId === activeKey);
   const currentPartner = current && partnerKey(current.partner);
@@ -120,7 +121,6 @@ export function PartnerPicker({ tabs, replies, sessionId, sessionTitles, disable
     if (pendingTab === tab.sessionId) pendingName ??= display;
     return display;
   });
-  const createRole = !!source && !roles.length && !teams.length;
   const addLabel = createRole ? t('agents.newRole') : t('partner.add');
 
   useEffect(() => { if (locked || createRole) setOpen(false); }, [locked, createRole]);

@@ -101,13 +101,9 @@
 /* A user message sent to the agent while it worked (/steer, the queue's "send now"). */
 .message-steered-badge { display: flex; align-items: center; gap: 4px; min-width: 0; margin-bottom: 4px; font-size: .78rem; font-weight: 600; color: var(--pomp-muted-fg); }
 .message-steered-badge .icon { flex: none; }
-.agents-nav { position: sticky; z-index: 2; top: -8px; display: flex; flex: none; flex-wrap: wrap; gap: 4px; margin: -8px -8px 0; padding: 7px 8px; background: var(--pomp-bg); border-bottom: 1px solid var(--pomp-border); }
 /* Same full-width description strip as Work and Tools: cancel the panel padding and the gap below the chips. */
 .agents-panel > .tools-description { margin: -12px -8px 0; }
 .agent-history { min-width: 0; display: flex; flex-direction: column; gap: 7px; }
-.history-filters { display: flex; flex-wrap: wrap; gap: 6px; }
-.history-filters label { display: flex; flex-direction: column; flex: 1 1 100px; min-width: 0; gap: 3px; }
-.history-filters input, .history-filters select { min-width: 0; width: 100%; }
 .history-pinned { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .history-list > li { display: flex; flex-direction: column; gap: 5px; min-width: 0; padding: 7px; margin-bottom: 7px; border: 1px solid var(--pomp-border); border-radius: var(--pomp-radius); background: var(--pomp-panel-bg); }
 .history-prompt, .history-label { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -119,7 +115,6 @@
 }
 @media (max-width: 299px) {
   .agents-dialog .role-options-row > .form-field { flex-basis: 100%; }
-  .history-filters label { flex-basis: 100%; }
 }
 /* A message sent to another agent or team runs in that partner's tab: the bubble follows its status, and one card brings back the answer. */
 .relay-header { display: flex; align-items: center; gap: 6px; min-width: 0; }

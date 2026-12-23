@@ -1445,6 +1445,14 @@ namespace Pomp.Ui
         public string RequestId { get; set; } = string.Empty;
         public string Action { get; set; } = string.Empty;
         public string? Id { get; set; }
+        /// <summary>solve: the requesting workspace and conversation, and the new agent tab's first turn.</summary>
+        public string? Root { get; set; }
+        public string? SessionId { get; set; }
+        public string? Agent { get; set; }
+        public string? Provider { get; set; }
+        public string? ModelId { get; set; }
+        public string? ThinkingLevel { get; set; }
+        public string? Text { get; set; }
     }
 
     public sealed class ProblemsReplyPayload
@@ -1452,6 +1460,8 @@ namespace Pomp.Ui
         public string RequestId { get; set; } = string.Empty;
         public bool Ok { get; set; }
         public string? Error { get; set; }
+        /// <summary>Only for a successful solve: the tab which accepted the request.</summary>
+        public string? SessionId { get; set; }
     }
 
     /// <summary>Host → UI <c>composer/prefill</c>: what the editor's POMP menu puts into the chat input.</summary>
@@ -2144,6 +2154,8 @@ namespace Pomp.Ui
         public bool ReadOnly { get; set; }
         public string Id { get; set; } = string.Empty;
         public string SessionId { get; set; } = string.Empty;
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public string? TargetSessionId { get; set; }
         public string? PromptId { get; set; }
         public AgentRunTargetPayload Target { get; set; } = new AgentRunTargetPayload();
         public string Text { get; set; } = string.Empty;
@@ -2175,6 +2187,10 @@ namespace Pomp.Ui
     {
         public string RequestId { get; set; } = string.Empty;
         public string Action { get; set; } = string.Empty;
+        public string? Root { get; set; }
+        public string? SessionId { get; set; }
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore, Required = Required.DisallowNull)]
+        public List<string>? Ids { get; set; }
         public string? Id { get; set; }
         public string? Label { get; set; }
         public AgentRunHistoryFilterPayload? Filter { get; set; }

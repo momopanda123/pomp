@@ -305,6 +305,14 @@ namespace Pomp.Hosting
                 RoutePlanCommand(message);
                 return;
             }
+            if (message.Type == UiMessageTypes.ProblemsCommand && message.Payload.GetString("action") == "solve")
+            {
+                var page = (IUiChannel)sender!;
+                CancellationToken epoch;
+                lock (_gate) epoch = _workspaceEpoch.Token;
+                _tabCommands.Enqueue(() => SolveProblemsAsync(page, owner, message.Payload!, epoch));
+                return;
+            }
             if (message.Type == UiMessageTypes.ConversationTab)
             {
                 _tabCommands.Enqueue(() => HandleTabAsync(message.Payload ?? new JObject()));
@@ -529,11 +537,11 @@ namespace Pomp.Hosting
                         return;
                     }
                     var acpLive = Find(root, selected);
-                    var entry = _tabs.Read(root).Conversations.FirstOrDefault(e => e.SessionId == selected);
+                    var savedAcp = _tabs.Read(root);
+                    var entry = savedAcp.Conversations.FirstOrDefault(e => e.SessionId == selected);
                     var historyPartner = entry?.Partner ?? (acpLive != null ? BackgroundPartner(acpLive) : null) ?? RequireDefaultPartner(root);
                     var currentPartner = _tabs.Get(root, sourceId);
                     if (currentPartner.Kind == "main") currentPartner = RequireDefaultPartner(root);
-                    var samePartner = SamePartner(currentPartner, historyPartner);
                     if (acpLive != null && acpLive.IsHiddenBackground)
                     {
                         await ActivateHiddenBackgroundAsync(root, acpLive, historyPartner, current, currentPartner, requestId).ConfigureAwait(false);
@@ -542,21 +550,20 @@ namespace Pomp.Hosting
                     {
                         await ActivateAsync(root, selected, historyPartner, requestId, existing: acpLive, slot: entry.Slot, openTab: true).ConfigureAwait(false);
                     }
-                    else if (samePartner)
-                    {
-                        var replaceIdle = !current.IsConversationChangeBusy;
-                        if (!replaceIdle) EnsureBackgroundCapacity(root);
-                        await ActivateAsync(root, selected, historyPartner, requestId,
-                            existing: acpLive,
-                            slot: current.ConversationSlot,
-                            replaceSlot: true,
-                            closeSessionId: replaceIdle ? sourceId : null,
-                            demoteToBackground: replaceIdle ? null : current,
-                            demotePartner: replaceIdle ? null : currentPartner).ConfigureAwait(false);
-                    }
                     else
                     {
-                        await ActivateAsync(root, selected, historyPartner, requestId, existing: acpLive, slot: null, replaceSlot: true).ConfigureAwait(false);
+                        var ownerId = ResolveHistoryOwnerId(savedAcp, historyPartner, entry?.Slot, current, currentPartner, sourceId);
+                        var owner = ownerId == null ? null : (ownerId == sourceId ? current : Find(root, ownerId));
+                        var ownerBusy = owner != null && owner.IsConversationChangeBusy;
+                        if (ownerBusy) EnsureBackgroundCapacity(root);
+                        await ActivateAsync(root, selected, historyPartner, requestId,
+                            existing: acpLive,
+                            slot: owner?.ConversationSlot,
+                            replaceSlot: true,
+                            closeSessionId: ownerBusy ? null : owner?.ConversationId,
+                            disposeReplaced: !ownerBusy && owner != null && !ReferenceEquals(owner, current) ? owner : null,
+                            demoteToBackground: ownerBusy ? owner : null,
+                            demotePartner: ownerBusy ? historyPartner : null).ConfigureAwait(false);
                     }
                     await ActiveSession.PublishAcpHistoryAsync(new JObject { ["requestId"] = requestId }).ConfigureAwait(false);
                     return;
@@ -617,12 +624,9 @@ namespace Pomp.Hosting
                     return;
                 }
 
-                var samePartnerSwitch = SamePartner(currentPartnerRow, partner);
                 if (live == null && row?.Open != true)
                 {
-                    var ownerId = samePartnerSwitch ? sourceId
-                        : row?.Slot != null ? saved.Conversations.FirstOrDefault(e => e.Open && e.Slot == row.Slot)?.SessionId
-                        : _tabs.OpenSession(root, partner);
+                    var ownerId = ResolveHistoryOwnerId(saved, partner, row?.Slot, current, currentPartnerRow, sourceId);
                     var owner = ownerId == null ? null : (ownerId == sourceId ? current : Find(root, ownerId));
                     if (owner != null)
                     {
@@ -658,6 +662,19 @@ namespace Pomp.Hosting
             catch (Exception ex) { error = ex.Message; Reply(UiMessageTypes.SessionNewResult, requestId, error); }
             if (current.IsAcp) await current.PublishAcpHistoryAsync(new JObject { ["requestId"] = requestId }, error).ConfigureAwait(false);
             else await ActiveSession.PublishManagedHistoryAsync(root, requestId, error).ConfigureAwait(false);
+        }
+
+        private static string? ResolveHistoryOwnerId(ConversationTabStore.Snapshot saved, ConversationPartnerPayload partner,
+            string? rowSlot, PompSession current, ConversationPartnerPayload currentPartner, string? sourceId)
+        {
+            if (SamePartner(currentPartner, partner) && (current.ConversationSlot == null || current.ConversationSlot == rowSlot))
+                return sourceId;
+            if (rowSlot != null)
+            {
+                var sameSlot = saved.Conversations.FirstOrDefault(e => e.Open && e.Slot == rowSlot && SamePartner(e.Partner, partner))?.SessionId;
+                if (sameSlot != null) return sameSlot;
+            }
+            return saved.Conversations.FirstOrDefault(e => e.Open && e.Slot == null && SamePartner(e.Partner, partner))?.SessionId;
         }
 
         private async Task ActivateHiddenBackgroundAsync(string root, PompSession live, ConversationPartnerPayload livePartner,
@@ -1116,7 +1133,7 @@ namespace Pomp.Hosting
         /// <param name="unattended">An automation run's new tab: its engine starts without Q&amp;A (<see cref="PompSession.PrepareUnattended"/>).</param>
         private async Task<(PompSession Session, bool Created)> OpenChildAsync(string root, string? id, ConversationPartnerPayload? partner,
             PompSession? existing, CancellationToken epoch, string? slot = null, string? file = null, bool unattended = false,
-            bool acp = false, string? modelId = null, bool allowAcp = true)
+            bool acp = false, string? modelId = null, bool allowAcp = true, bool explicitModel = false)
         {
             var destination = existing ?? (id == null ? null : Find(root, id));
             epoch.ThrowIfCancellationRequested();
@@ -1139,7 +1156,7 @@ namespace Pomp.Hosting
             lock (_gate) destination = CreateChild();
             try
             {
-                destination.InitializeConversation(root, id, file, partner, slot, acp, modelId);
+                destination.InitializeConversation(root, id, file, partner, slot, acp, modelId, explicitModel);
                 if (!allowAcp && destination.IsAcp) throw new InvalidOperationException(PompSession.AcpLocalOnly);
                 if (unattended) destination.PrepareUnattended();
                 HandOrigin(destination, root);

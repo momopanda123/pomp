@@ -34,7 +34,7 @@ namespace Pomp.AgentClients
             HostToolNames.GetEditorContext, HostToolNames.ReadBuffer, HostToolNames.QuerySolution,
             HostToolNames.GetMsBuildProperties, HostToolNames.ReadErrorList, HostToolNames.ReadOutputWindow,
             HostToolNames.ListBreakpoints, HostToolNames.GetDebugState, HostToolNames.ListBookmarks,
-            "search_codebase", "build_codebase_context",
+            "search_codebase", "build_codebase_context", AcpControlTools.Todo,
         };
 
         internal static bool ReadOnly(string name) => Array.IndexOf(ReadTools, name) >= 0;

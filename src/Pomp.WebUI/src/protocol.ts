@@ -576,7 +576,7 @@ export interface AgentHookRule {
 export type AutomationAccess = 'readOnly' | 'mode';
 /** One row of the workspace's automation run history (newest first, at most 100). */
 export interface AutomationRun {
-  id: string; ruleId: string; rule: string;
+  id: string; ruleId: string; rule: string; workflowId?: string;
   trigger: 'schedule' | 'catchup' | 'manual' | 'event';
   status: 'starting' | 'delivered' | 'waiting' | 'working' | 'approval' | 'done' | 'failed' | 'stopped' | 'skipped' | 'notified';
   at: string; scheduledFor?: string; endedAt?: string;
@@ -592,7 +592,7 @@ export interface AutomationRun {
 export interface AutomationSchedule { id: string; next?: string }
 export interface AgentHooksState {
   requestId?: string | null; root: string; sessionId?: string | null; autoForward: boolean; forwards: number; maxForwards: number;
-  log: { at: string; rule: string; event: string; source: string; outcome: string }[]; rules: AgentHookRule[]; error?: string;
+  log: { id: string; at: string; rule: string; event: string; source: string; outcome: string }[]; rules: AgentHookRule[]; error?: string;
   runs?: AutomationRun[]; schedules?: AutomationSchedule[]; workflows?: SavedWorkflow[];
 }
 /** Supported statuses: pending, in_progress, completed, abandoned. */
@@ -1118,6 +1118,8 @@ export interface SessionEntry {
   sessionId?: string;
   title: string;
   name?: string;
+  /** Last conversation activity, independent of opening or updating the file. */
+  activityUtc?: string;
   modifiedUtc?: string;
   visitedUtc?: string;
   messageCount?: number;
@@ -1261,6 +1263,7 @@ export function normalizeSessionHistory(payload: unknown): SessionHistoryState {
       if (!id || seen.has(id)) continue;
       seen.add(id);
       const name = protocolText(row.name, 120);
+      const activityUtc = protocolId(row.activityUtc, 64);
       const modifiedUtc = protocolId(row.modifiedUtc, 64);
       const visitedUtc = protocolId(row.visitedUtc, 64);
       const entrySessionId = protocolId(row.sessionId);
@@ -1271,6 +1274,7 @@ export function normalizeSessionHistory(payload: unknown): SessionHistoryState {
       const messageCount = protocolCount(row.messageCount);
       if (entrySessionId !== undefined) entry.sessionId = entrySessionId;
       if (name !== undefined) entry.name = name;
+      if (activityUtc !== undefined) entry.activityUtc = activityUtc;
       if (modifiedUtc !== undefined) entry.modifiedUtc = modifiedUtc;
       if (visitedUtc !== undefined) entry.visitedUtc = visitedUtc;
       if (messageCount !== undefined) entry.messageCount = messageCount;
@@ -1493,7 +1497,8 @@ export interface AdvisorsCommand {
   requestId: string;
   /** select: turns advisor `name` on or off (`on`) in this conversation only; history: the notes (and `name`'s transcript);
    *  openHistory: `name`'s transcript in an editor tab. */
-  action: 'load' | 'save' | 'enable' | 'disable' | 'status' | 'history' | 'open' | 'select' | 'openHistory';
+  action: 'load' | 'save' | 'enable' | 'disable' | 'status' | 'history' | 'open' | 'select' | 'openHistory' | 'clearNotes';
+  sessionId?: string; ids?: string[];
   scope?: AdvisorScope;
   name?: string;
   on?: boolean;
@@ -1511,7 +1516,7 @@ export interface AdvisorsReplyPayload {
   notes?: AdvisorNote[];
 }
 /** A note an advisor gave the chat agent; `severity` is the engine's "nit", "concern" or "blocker". */
-export interface AdvisorNote { advisor: string; severity?: string; note: string; at?: string }
+export interface AdvisorNote { advisor: string; severity?: string; note: string; at?: string; historyId?: string }
 export interface AdvisorsStatePayload {
   supported: boolean; sessionId?: string; enabled: boolean; status: AdvisorStatus;
   /** contextTokens, contextWindow and cost (US dollars): the figures the engine's advisor status reports. */
@@ -1577,7 +1582,7 @@ export interface DictationReplyPayload {
   ok: boolean;
   error?: string | null;
 }
-export interface ProjectHookState { root: string; sessionId: string; enabled: boolean; running: boolean; attempts: number; skipped: number; message: string; history: { name: string; event: string; path: string; status: string; createdUtc: string; jobId?: string; error?: string }[] }
+export interface ProjectHookState { root: string; sessionId: string; enabled: boolean; running: boolean; attempts: number; skipped: number; message: string; history: { id: string; name: string; event: string; path: string; status: string; createdUtc: string; jobId?: string; error?: string }[] }
 export interface InteractiveTerminalState {
   root: string; sessionId: string; enabled: boolean; supported: boolean; connected: boolean; uncertain?: boolean; warning?: string; requestId?: string;
   state: string; terminalId?: string; generation?: string; shell?: string; command?: string; output?: string;
@@ -1615,7 +1620,7 @@ export interface HostToUi extends ConversationHostToUi, ToolsHostToUi, RemoteHos
   'workspace/terminalState': TerminalState;
   'workspace/terminalTrace': { requestId: string; id: string; root?: string; state?: string; truncated?: boolean; error?: string; frames: { atMs: number; text: string }[] };
   'workspace/problemsState': WorkspaceProblemsState;
-  'workspace/problemsReply': { requestId: string; ok: boolean; error?: string };
+  'workspace/problemsReply': { requestId: string; ok: boolean; error?: string; sessionId?: string };
   'workspace/codeReviewState': CodeReviewState;
   'host/hello': HostHelloPayload;
   'host/editorFollow': EditorFollowState;
@@ -1701,18 +1706,20 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost, RemoteUiT
   'composer/predict': { requestId: string; sessionId: string; text: string };
   'feedback/image': { requestId: string; root: string; sessionId: string; proposalId: string; caseId: string };
   'feedback/command': { action: 'refresh' | 'open' | 'draft' | 'submit' | 'delete'; requestId: string; root: string; sessionId?: string; proposalId?: string; revision?: number; draftRevision?: number; selections?: CaseFeedbackSelection[] };
+  /** solve: scope the request to the source conversation; the reply identifies the newly created agent tab. */
+  'workspace/problems': { requestId: string; action: 'refresh' | 'open' | 'dismiss'; id?: string }
+    | { requestId: string; action: 'solve'; root: string; sessionId: string; text: string; agent: string; provider: string; modelId: string; thinkingLevel?: string };
   /** deleteRun: remove one previous run (runId) from the history; never the run being shown as latest. */
-  'workspace/problems': { requestId: string; action: 'refresh' | 'open' | 'dismiss'; id?: string };
   'workspace/codeReview': { action: 'refresh' | 'scan' | 'cancel' | 'auto' | 'open' | 'acknowledge' | 'openRun' | 'deleteRun'; reviewId?: string; findingId?: string; runId?: string; enabled?: boolean; value?: boolean };
   /** start: the user confirmed a bounded goal run; cancel: it was declined. `fromRequest`: the `workspace/goalRequest` the card came from. */
   'workspace/goal': { requestId: string; action: 'start' | 'cancel'; root?: string; sessionId?: string; text?: string; tokenBudget?: number; fromRequest?: string };
   'workspace/interactive': { action: 'status' | 'start' | 'input' | 'resize' | 'stop'; requestId?: string; root?: string; sessionId?: string; terminalId?: string; generation?: string; command?: string; data?: string; cols?: number; rows?: number; timeoutSeconds?: number };
   /** clear: drop finished jobs from the list; cancelAll: cancel every unfinished job. */
   'workspace/terminal': { action: 'refresh' | 'pause' | 'resume' | 'select' | 'cancel' | 'trace' | 'clear' | 'cancelAll'; id?: string; requestId?: string };
-  'workspace/hooks': { action: 'refresh' | 'enable' | 'cancel' | 'clear'; root?: string; sessionId?: string; enabled?: boolean };
+  'workspace/hooks': { action: 'refresh' | 'enable' | 'cancel' | 'clear'; root?: string; sessionId?: string; enabled?: boolean; ids?: string[] };
   /** Open a workspace .svg/.html file in the script-free preview document tab (docs/ui-protocol.md, preview). Errors arrive as a chat notice. */
   'preview/open': { path: string };
-  'workspace/background': { action: 'refresh' | 'pause' | 'resume' | 'cancel' | 'stop' | 'delete' | 'clear'; requestId?: string; root?: string; sessionId?: string; state?: 'live' | 'archived'; id?: string; generation?: string };
+  'workspace/background': { action: 'refresh' | 'pause' | 'resume' | 'cancel' | 'stop' | 'delete' | 'clear'; requestId?: string; root?: string; sessionId?: string; state?: 'live' | 'archived'; id?: string; ids?: string[]; generation?: string };
   'session/history': SessionHistoryCommand;
   'workspace/isolation': { action: 'refresh' | 'apply' | 'discard' | 'openPatch'; requestId: string; root?: string; id?: string };
   'ui/ready': Empty;
@@ -1757,6 +1764,7 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost, RemoteUiT
     requestId: string; root: string; sessionId: string;
     action: 'refresh' | 'save' | 'delete' | 'autoForward' | 'runNow' | 'clearRuns' | 'saveWorkflow' | 'deleteWorkflow' | 'runWorkflow';
     id?: string; revision?: number; rule?: Omit<AgentHookRule, 'id' | 'revision'>; enabled?: boolean;
+    ids?: string[]; eventIds?: string[];
     workflow?: Pick<SavedWorkflow, 'name' | 'tasks'>;
   };
   /** The basket's token count: the draft, the attachment list as a send writes it and the conversation's knowledge; answered by `workspace/tokenCount`. */
@@ -1948,12 +1956,19 @@ export function normalizeHostMessage(data: unknown): HostMessage | null {
   } as HostMessage;
 }
 
+// WebView2 delivers the same event to every subscriber. Decode large session lists only once per delivery.
+const decodedEvents = new WeakMap<object, HostMessage | null>();
+
 /** Subscribes to host messages; returns the unsubscribe function. Unknown message types are dropped. */
 export function onMessage(handler: (message: HostMessage) => void): () => void {
   const webview = window.chrome?.webview;
   if (!webview) return () => {};
   const listener = (event: { data: unknown }): void => {
-    const message = normalizeHostMessage(event.data);
+    let message = decodedEvents.get(event);
+    if (message === undefined) {
+      message = normalizeHostMessage(event.data);
+      decodedEvents.set(event, message);
+    }
     if (message) handler(message);
   };
   webview.addEventListener('message', listener);

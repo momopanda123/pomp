@@ -21,10 +21,11 @@ export function BackgroundRunControls({ state, job, sessionId, disabled }: { sta
     state={state} job={job} controlled={controlled} disabled={disabled} />;
 }
 
-/** Mount in a component keyed by the snapshot's scope. A refresh or another control's reply must not unlock this request. */
+/** Reset controls on an archive/session change without remounting the entire history log. */
 export function useBackgroundControl(state: BackgroundAgentState | undefined) {
   const root = state?.root, sessionId = state?.sessionId;
   const t = useT(); const request = useRef<string | null>(null); const [pending, setPending] = useState(false); const [error, setError] = useState('');
+  useEffect(() => { request.current = null; setPending(false); setError(''); }, [root, sessionId, state?.state]);
   useEffect(() => onMessage(message => {
     if (message.type !== 'workspace/backgroundState' || message.payload.sessionId !== sessionId || message.payload.root !== root) return;
     if (request.current && message.payload.controlRequestId === request.current && !message.payload.controlPending) { request.current = null; setPending(false); }
@@ -35,7 +36,7 @@ export function useBackgroundControl(state: BackgroundAgentState | undefined) {
     return () => window.clearTimeout(timer);
   }, [pending, t]);
   const blocked = !state || pending || !!state.controlPending;
-  const run = (command: Pick<UiToHost['workspace/background'], 'action' | 'id' | 'generation' | 'state'>) => {
+  const run = (command: Pick<UiToHost['workspace/background'], 'action' | 'id' | 'ids' | 'generation' | 'state'>) => {
     if (blocked || request.current) return;
     const requestId = newId(); request.current = requestId; setPending(true); setError('');
     if (!send('workspace/background', { ...command, requestId, root, sessionId })) { request.current = null; setPending(false); setError(t('error.hostUnavailable')); }

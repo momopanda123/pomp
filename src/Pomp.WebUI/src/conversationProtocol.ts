@@ -40,7 +40,7 @@ export interface AgentHistoryEntry {
   attachments?: { path: string }[];
   hasEditorContext?: boolean;
   readOnly?: boolean;
-  id: string; sessionId: string; promptId?: string; target: { kind: 'main' | 'team' | 'agent' | 'dm'; id: string; title: string };
+  id: string; sessionId: string; targetSessionId?: string; promptId?: string; target: { kind: 'main' | 'team' | 'agent' | 'dm'; id: string; title: string };
   text: string; startedAt: string; endedAt?: string; status: string; pinned: boolean; label?: string; members: AgentHistoryMember[];
   requestFiles?: RequestFile[];
 }
@@ -59,5 +59,6 @@ export interface ConversationUiToHost {
   'conversation/tab': { requestId: string; action: 'open' | 'activate' | 'close' | 'stop' | 'reorder'; partner?: ConversationPartner; sessionId?: string; targetSessionId?: string; after?: boolean; switching?: boolean };
   /** steer: the item leaves the queue and goes to the running agent now (with nothing running it is sent normally). */
   'chat/queue': { requestId: string; action: 'edit' | 'remove' | 'move' | 'clear' | 'pause' | 'resume' | 'steer'; id?: string; text?: string; index?: number };
-  'agents/history': { requestId: string; action: 'refresh' | 'delete' | 'clear' | 'pin' | 'unpin' | 'label' | 'rerun'; id?: string; label?: string; filter?: HistoryFilter };
+  /** With ids, clear only selected finished, unpinned records in the workspace; root and sessionId bind the requesting view. */
+  'agents/history': { requestId: string; action: 'refresh' | 'delete' | 'clear' | 'pin' | 'unpin' | 'label' | 'rerun'; id?: string; label?: string; filter?: HistoryFilter; ids?: string[]; root?: string; sessionId?: string };
 }

@@ -84,7 +84,7 @@ namespace Pomp.Hosting
         }
 
         private async Task HandleRecentSessionsAsync(JObject args, Func<string, string, bool>? ownedElsewhere = null, string? expectedId = null,
-            Func<string, string, string, CancellationToken, Task<bool>>? renameElsewhere = null)
+            Func<string, string, string, CancellationToken, Task<bool>>? renameElsewhere = null, bool deferPublish = false)
         {
             if (IsAcp) { await PublishAcpHistoryAsync(args).ConfigureAwait(false); return; }
             var requestId = args.GetString("requestId"); var action = args.GetString("action") ?? "refresh"; var switched = false; var engineSettled = false; string? pageSession = null;
@@ -145,7 +145,7 @@ namespace Pomp.Hosting
                         throw new OperationCanceledException(token.Token);
                     _gate.ResetSession(); ClearRestoredHistory(); _ui.ClearTranscript();
                     _ui.Post(UiMessageTypes.SessionNewResult, new SessionNewResultPayload { Status = "completed" });
-                    try { await RestoreTranscriptAsync(connection, token.Token).ConfigureAwait(false); }
+                    try { await RestoreTranscriptAsync(connection, token.Token, beginReplayImmediately: true).ConfigureAwait(false); }
                     catch (Exception ex) when (!(ex is OperationCanceledException)) { _logger.Warn("Could not restore the reconciled session's transcript: " + ex.Message); }
                 }
                 if (action != "preview" && engineWorkspaceMatches && _bridge.State == BridgeState.Running && connection != null)
@@ -211,7 +211,7 @@ namespace Pomp.Hosting
                     lock (_stateLock) _recordedSession = "";
                     switched = true; _gate.ResetSession(); EndAllTurns("aborted", null); ClearRestoredHistory(); _ui.ClearTranscript();
                     _ui.Post(UiMessageTypes.SessionNewResult, new SessionNewResultPayload { RequestId = requestId, Status = "completed" });
-                    try { await RestoreTranscriptAsync(connection, token.Token).ConfigureAwait(false); }
+                    try { await RestoreTranscriptAsync(connection, token.Token, beginReplayImmediately: true).ConfigureAwait(false); }
                     catch (Exception ex) when (!(ex is OperationCanceledException)) { _logger.Warn("Could not restore the switched session's transcript: " + ex.Message); }
                 }
                 if (action == "delete")
@@ -259,7 +259,7 @@ namespace Pomp.Hosting
                     ApplyState(currentState, revision, currentLocked: () => ReferenceEquals(connection, _epochConnection));
                     PostNotice("info", CompactedNotice((response.Data as JObject)?.GetLong("tokensBefore"), currentState.GetObject("contextUsage")?.GetLong("tokens")));
                 }
-                if (action == "switch" || action == "messages")
+                if ((action == "switch" && !deferPublish) || action == "messages")
                 {
                     var cursor = args.GetString("cursor");
                     if (cursor != null && cursor.Length > 2048) throw new ArgumentException(PompLanguage.Pick("기록 커서가 올바르지 않아요.", "The history cursor is invalid."));
@@ -297,6 +297,7 @@ namespace Pomp.Hosting
             }
             catch (Exception ex)
             {
+                if (deferPublish && !switched) throw;
                 if (action == "delete")
                 {
                     answer["error"] = ex is SessionDeletionException ? ex.Message : PompLanguage.Pick("대화를 삭제하지 못했어요.", "Could not delete the conversation.");
@@ -309,6 +310,7 @@ namespace Pomp.Hosting
                 if (action == "rename" && string.IsNullOrEmpty(args.GetString("id"))) PostNotice("warning", PompLanguage.Pick("대화 이름을 바꾸지 못했어요: ", "The conversation could not be renamed: ") + ex.Message);
                 if (action == "switch" && !switched) _ui.Post(UiMessageTypes.SessionNewResult, new SessionNewResultPayload { RequestId = requestId, Status = "failed", Message = ex.Message });
             }
+            if (deferPublish) return;
             // File enumeration/parsing (and reference writes) must not hold the chat/Stop command queue hostage.
             PublishRecentSessionsAsync(store, answer, action == "preview" ? args.GetString("id") ?? "" : null).Forget(_logger, "session history listing");
         }

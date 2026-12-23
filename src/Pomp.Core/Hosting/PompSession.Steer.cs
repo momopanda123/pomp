@@ -41,10 +41,16 @@ namespace Pomp.Hosting
             return !text.StartsWith("/", StringComparison.Ordinal) && (text.Length > 0 || send.Attachments?.Count > 0 || send.RequestFiles?.Count > 0);
         }
 
-        // A queued partner or relay needs its own dispatch. Even a local team relay has no Team on
-        // Send: its recipient lives on the queue item and steering would bypass team routing entirely.
-        private static bool CanSteerQueued(QueuedChat item) =>
-            item.Relay == null && (item.Partner == null || item.Partner.Kind == "main") && CanSteer(item.Send);
+        // Called under _stateLock for both the button and the command. DefaultPartner captures the
+        // tab's own agent even for an untargeted send. Teams and relays require separate dispatch.
+        private bool CanSteerQueued(QueuedChat item)
+        {
+            if (item.Relay != null || !CanSteer(item.Send)) return false;
+            var partner = item.Partner;
+            if (partner == null || partner.Kind == "main") return true;
+            return partner.Kind == "agent" && _partner.Kind == "agent" && !string.IsNullOrEmpty(partner.Id) && partner.Id == _partner.Id
+                && !string.IsNullOrEmpty(_queueSession) && _queueSession == _info.SessionId && _queueSession == _partnerSession;
+        }
 
         private bool IsSteerableLocked(long generation) =>
             generation == _chatStopGeneration && (_turns.Count > 0 || _info.IsStreaming) && ChatBridgeState == BridgeState.Running && !_sessionSwitchUncertain;
