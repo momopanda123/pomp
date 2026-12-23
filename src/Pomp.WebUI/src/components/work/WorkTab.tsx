@@ -5,11 +5,12 @@ import { useT } from '../../i18n';
 import { ConversationPlans } from './ConversationPlans';
 import type { ConversationPlan } from '../../conversationProtocol';
 import { AgentRulesView } from '../AgentRulesView';
-import { useAgentHookRules } from '../AgentHooksPanel';
+import { useHistorySources } from '../HistoryPanel';
 import { SavedWorkflows, type WorkflowDraft } from './SavedWorkflows';
 import { newId } from '../../format';
 import { ProblemsPanel } from '../CodeReviewPanel';
-import type { SendResult } from '../../limits';
+import type { SetupState } from '../../setup';
+import type { SetupCommands } from '../../setupCommands';
 import { InteractiveTerminalPanel } from '../InteractiveTerminalPanel';
 import { IsolationResultsPanel } from '../IsolationResultsPanel';
 import { ViewChips } from '../tools/ViewChips';
@@ -22,15 +23,16 @@ export interface WorkTabProps {
   locale: string; plans: ConversationPlan[]; workspaceKey: string; sessionId?: string;
   connected: boolean; busy: boolean; newSessionPending?: boolean; inert?: boolean; attention: WorkAttention;
   requestedView?: WorkView; onViewChange?: (view: WorkView) => void;
-  onSolve: (text: string) => SendResult;
+  setup: SetupState | null; cmd: SetupCommands;
+  onOpenProblemAgent: (sessionId: string) => void;
   onOpenConversation: (sessionId: string) => void;
 }
 
 export function WorkTab({ locale, plans, workspaceKey, sessionId, connected, busy, newSessionPending = false, inert = false,
-  attention, requestedView = 'progress', onViewChange, onSolve, onOpenConversation }: WorkTabProps) {
+  attention, requestedView = 'progress', onViewChange, setup, cmd, onOpenProblemAgent, onOpenConversation }: WorkTabProps) {
   useWorkScope(workspaceKey, sessionId);
   const { interactive } = useWorkSnapshot();
-  const rules = useAgentHookRules({ workspaceKey, sessionId, connected: connected && !newSessionPending, inert });
+  const { rules, runtime } = useHistorySources();
   const [automationCount, setAutomationCount] = useState<number | undefined>(undefined);
   // A conversation workflow handed to the workflow list's editor (작업 저장); the list takes it once.
   const [workflowDraft, setWorkflowDraft] = useState<WorkflowDraft>();
@@ -57,9 +59,10 @@ export function WorkTab({ locale, plans, workspaceKey, sessionId, connected, bus
             draft={workflowDraft} onDraftTaken={() => setWorkflowDraft(undefined)} />
           {terminal && <InteractiveTerminalPanel key={`terminal:${sessionId ?? ''}`} layout="page" locale={locale} connected={connected && !newSessionPending} inert={inactive(item) || !connected || newSessionPending} />}
         </div>}
-        {item === 'codeReview' && <ProblemsPanel layout="page" locale={locale} connected={connected} inert={!connected || inactive(item) || newSessionPending} onSolve={onSolve} />}
-        {item === 'automation' && <AgentRulesView rules={rules} onCount={setAutomationCount} locale={locale} workspaceKey={workspaceKey} sessionId={sessionId} connected={connected} busy={busy} newSessionPending={newSessionPending}
-          inert={inert} selected={view === 'automation'} onOpenConversation={onOpenConversation} />}
+        {item === 'codeReview' && <ProblemsPanel layout="page" locale={locale} connected={connected} inert={!connected || inactive(item) || newSessionPending}
+          sessionId={sessionId} setup={setup} cmd={cmd} onOpenProblemAgent={onOpenProblemAgent} />}
+        {item === 'automation' && <AgentRulesView rules={rules} runtime={runtime} onCount={setAutomationCount} locale={locale} workspaceKey={workspaceKey} sessionId={sessionId} connected={connected} busy={busy} newSessionPending={newSessionPending}
+          inert={inert} selected={view === 'automation'} />}
       </section>)}
     </div>
   </div>;

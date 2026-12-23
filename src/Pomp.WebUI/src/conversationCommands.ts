@@ -8,24 +8,27 @@ type CommandType = 'conversation/tab' | 'chat/queue' | 'agents/history';
 export function useConversationCommands(replies: CommandReply[], scope = '') {
   const t = useT();
   const request = useRef<string | null>(null);
+  const onDone = useRef<(() => void) | undefined>(undefined);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
-  useEffect(() => { request.current = null; setPending(false); setError(''); }, [scope]);
+  useEffect(() => { request.current = null; onDone.current = undefined; setPending(false); setError(''); }, [scope]);
   useEffect(() => {
     const reply = replies.find(item => item.requestId === request.current);
     if (!reply) return;
-    request.current = null; setPending(false); setError(reply.ok ? '' : reply.error || t('conversation.failed'));
+    const callback = onDone.current;
+    request.current = null; onDone.current = undefined; setPending(false); setError(reply.ok ? '' : reply.error || t('conversation.failed'));
+    if (reply.ok) callback?.();
   }, [replies, t]);
   useEffect(() => {
     if (!pending) return;
-    const timer = window.setTimeout(() => { request.current = null; setPending(false); setError(t('setup.noReply')); }, 15000);
+    const timer = window.setTimeout(() => { request.current = null; onDone.current = undefined; setPending(false); setError(t('setup.noReply')); }, 15000);
     return () => window.clearTimeout(timer);
   }, [pending, t]);
-  const post = <K extends CommandType>(type: K, payload: Omit<UiToHost[K], 'requestId'>): boolean => {
+  const post = <K extends CommandType>(type: K, payload: Omit<UiToHost[K], 'requestId'>, onSuccess?: () => void): boolean => {
     if (request.current) return false;
-    const requestId = newId(); request.current = requestId; setPending(true); setError('');
+    const requestId = newId(); request.current = requestId; onDone.current = onSuccess; setPending(true); setError('');
     if (send(type, { ...payload, requestId } as UiToHost[K])) return true;
-    request.current = null; setPending(false); setError(t('error.hostUnavailable')); return false;
+    request.current = null; onDone.current = undefined; setPending(false); setError(t('error.hostUnavailable')); return false;
   };
   return { post, pending, error };
 }

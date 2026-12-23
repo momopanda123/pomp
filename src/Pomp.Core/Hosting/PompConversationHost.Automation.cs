@@ -125,9 +125,9 @@ namespace Pomp.Hosting
             catch (Exception ex) { _logger.Warn("The automation run history could not be read: " + ex.Message); return new JArray(); }
         }
 
-        void IAutomationHost.ClearRuns(string root)
+        void IAutomationHost.ClearRuns(string root, ISet<string> ids)
         {
-            new AutomationRunStore(_environment.DataDirectory, root).ClearFinished();
+            new AutomationRunStore(_environment.DataDirectory, root).ClearFinished(ids);
         }
 
         bool IAutomationHost.HoldsIdeEvents(string root)
@@ -216,6 +216,7 @@ namespace Pomp.Hosting
         {
             var at = AutomationScheduleState.Stamp(AutomationClock());
             var run = new JObject { ["id"] = Guid.NewGuid().ToString("N"), ["ruleId"] = rule.Id, ["rule"] = rule.Name, ["trigger"] = trigger, ["status"] = status, ["at"] = at };
+            if (rule.Action == "workflow") run["workflowId"] = rule.WorkflowId;
             if (slot is DateTimeOffset scheduled) run["scheduledFor"] = AutomationScheduleState.Stamp(scheduled);
             if (status is "skipped" or "notified") run["endedAt"] = at;
             if (detail != null) run["detail"] = detail;

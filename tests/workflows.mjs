@@ -172,6 +172,32 @@ try {
   assert.equal(many.length, 50); assert.equal(many[0], '작업 1 테스트 보강'); assert.equal(many[49], '작업 50 테스트 보강');
   await click('workflow-save'); await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'agentHooks/command' && m.payload.action === 'saveWorkflow'));
   assert.equal((await commands('saveWorkflow')).at(-1).workflow.tasks.length, 50);
+  // A fresh wheel gesture at either scroll edge belongs to the panel, not the workflow pager.
+  await page.waitForSelector(id('workflow-editor'), { hidden: true });
+  await page.evaluate(() => {
+    const { root, sessionId } = window.pompMockHost.sent.findLast(m => m.type === 'agentHooks/command').payload;
+    window.pompMockHost.emit({ type: 'agentHooks/state', payload: {
+      root, sessionId, requestId: null, log: [], rules: [], autoForward: false, forwards: 0, maxForwards: 10,
+      workflows: Array.from({ length: 50 }, (_, i) => ({ id: `w${i}`, name: `Workflow ${i}`, tasks: ['Check'], revision: 1 })),
+    } });
+  });
+  const wheelAtEdge = async deltaY => {
+    const start = await page.$eval('#work-progress', (panel, down) => {
+      panel.scrollTop = down ? panel.scrollHeight : 0;
+      return performance.now();
+    }, deltaY > 0);
+    await page.waitForFunction(start => performance.now() - start > 240, {}, start);
+    const before = await text('workflow-pager');
+    const uncanceled = await page.$eval(id('workflow-table'), (table, deltaY) =>
+      table.dispatchEvent(new WheelEvent('wheel', { deltaY, bubbles: true, cancelable: true })), deltaY);
+    assert.ok(uncanceled, 'Workflow wheel must leave native scrolling enabled');
+    assert.equal(await text('workflow-pager'), before);
+  };
+  await visible(`${id('workflow-pager-next')}:enabled`);
+  await wheelAtEdge(140);
+  await click('workflow-pager-next'); await visible(`${id('workflow-pager-prev')}:enabled`);
+  await wheelAtEdge(-140);
+  await click('workflow-pager-prev'); await visible(id('workflow-row-w0'));
   assert.deepEqual(errors, []);
   console.log('PASS: workflow task order, narrow editor, validation, isolated run, disabled rule link, rename, schedule, run now, unlink and deletion; saving a conversation workflow (plan order, abandoned left out, edit before save, free name, open editor kept, 50-task cut).');
 } finally {

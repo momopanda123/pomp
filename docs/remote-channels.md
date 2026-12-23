@@ -545,7 +545,7 @@ VS에서 그 탭에 직접 입력하면 VS 사용자가 이어받고, 그 실행
     "pairing": { "code": "ABCD-EFGH", "expiresAt": "…" },   // 페어링 중이 아니면 null. 코드는 페어링을 누른 창에만 있고 다른 창에는 null
     "capabilities": { "buttons": true, "edit": true, "threads": true, "attachments": true, "approvals": false, "maxMessageLength": 4096, "markup": "html" }
   }],
-  "activity": [{ "at": "…", "connector": "c-a1b2c3d4", "level": "info", "kind": "message", "user": "홍길동", "room": "DM", "text": "…" }]
+  "activity": [{ "id": "…", "at": "…", "connector": "c-a1b2c3d4", "level": "info", "kind": "message", "user": "홍길동", "room": "DM", "text": "…" }]
 }
 ```
 
@@ -587,7 +587,7 @@ VS에서 그 탭에 직접 입력하면 VS 사용자가 이어받고, 그 실행
 | `setRoutes` | `id`, `routes`(전체 목록, `id`가 없으면 새로 만든다) |
 | `takeLease` | `id` |
 | `test` | `id`. 연결 테스트. 이 창이 연결을 쓰는 중이면 지금 상태를, 다른 창이 리스를 가졌으면 그 창을 알린다. 그 밖에는 임시 어댑터로 설정만 확인하고(`IRemoteChannelTester`: 메시지를 받지 않음) 결과를 `message`나 `error`로 답한다. |
-| `clearActivity` | 없음 |
+| `clearActivity` | 기록 탭은 `ids` 배열에 지정한 활동만 삭제한다. 메신저에서 `ids`를 생략하면 전체 활동을 지운다. |
 
 ## 11. 저장 위치
 

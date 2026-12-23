@@ -47,7 +47,7 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
         internal Task<JObject> ReplyTask => reply.Task;
         public Task PostAsync(Pomp.Ui.UiMessage message, CancellationToken cancellationToken = default)
         {
-            if (message.Type is Pomp.Ui.UiMessageTypes.RulesReply or Pomp.Ui.UiMessageTypes.KnowledgeState
+            if (message.Type is Pomp.Ui.UiMessageTypes.RulesReply or Pomp.Ui.UiMessageTypes.KnowledgeState or Pomp.Ui.UiMessageTypes.AgentHooksState
                 or Pomp.Ui.UiMessageTypes.WorkspaceBasketTokens or "workspace/tokenCount" &&
                 message.Payload is JObject obj && (string?)obj["requestId"] == reqId)
                 reply.TrySetResult(obj);
@@ -57,6 +57,13 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
 
     internal JObject RulesCommand(PompSession session, string action, JObject? fields = null) =>
         Request(session, "HandleRulesAsync", action, fields);
+
+    internal JObject AgentHooksState(PompSession session, JObject? selection = null)
+    {
+        var fields = new JObject { ["root"] = root, ["sessionId"] = session.ConversationId ?? "" };
+        if (selection != null) fields.Merge(selection);
+        return Request(session, "HandleAgentHooksAsync", selection == null ? "refresh" : "clearRuns", fields);
+    }
 
     internal JObject KnowledgeCommand(PompSession session, string action, JObject fields) =>
         Request(session, "HandleKnowledgeAsync", action, fields);

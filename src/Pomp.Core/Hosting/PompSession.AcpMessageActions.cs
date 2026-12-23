@@ -89,6 +89,7 @@ namespace Pomp.Hosting
 
         private void ClearAcpActionsLocked()
         {
+            if (IsAcp) _enginePlan = null;
             _acpRecording = null;
             _acpRecordingClient = null;
             _acpTargets.Clear();

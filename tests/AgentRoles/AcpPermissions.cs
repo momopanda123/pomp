@@ -54,7 +54,8 @@ internal sealed class AcpPermissions : IPermissionGate
         JObject.FromObject(new { toolCall = new { name, args }, artifactDirectoryPath }).ToString(Newtonsoft.Json.Formatting.None);
 
     // The shared listener must still accept the VS bridge, but not a hook credential used as an MCP key.
-    private static void VerifyBridge(AcpMcpServer server, bool useHookKey, Action<Func<string?, JObject>>? exercise = null)
+    internal delegate JObject BridgeRequest(string? tool, JObject? arguments = null);
+    internal static void VerifyBridge(AcpMcpServer server, bool useHookKey, Action<BridgeRequest>? exercise = null)
     {
         var descriptor = server.Descriptor;
         var start = new ProcessStartInfo((string)descriptor["command"]!, string.Join(" ", descriptor["args"]!.Values<string>()))
@@ -74,10 +75,10 @@ internal sealed class AcpPermissions : IPermissionGate
             else if ((string?)JObject.Parse(response.Result).SelectToken("result.serverInfo.name") != "pomp-vs")
                 throw new InvalidOperationException("The VS MCP bridge was not initialized.");
             var id = 1;
-            JObject Request(string? tool)
+            JObject Request(string? tool, JObject? arguments)
             {
                 var frame = new JObject { ["jsonrpc"] = "2.0", ["id"] = ++id, ["method"] = tool == null ? "tools/list" : "tools/call" };
-                if (tool != null) frame["params"] = new JObject { ["name"] = tool, ["arguments"] = new JObject() };
+                if (tool != null) frame["params"] = new JObject { ["name"] = tool, ["arguments"] = arguments ?? new JObject() };
                 process.StandardInput.WriteLine(frame.ToString(Newtonsoft.Json.Formatting.None));
                 var line = process.StandardOutput.ReadLineAsync();
                 if (!line.Wait(5000) || line.Result == null) throw new TimeoutException("No MCP reply for " + tool);

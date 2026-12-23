@@ -1,5 +1,6 @@
 import { createContext, createElement, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ShellTab } from './components/TabBar';
+import type { HistoryView } from './components/HistoryPanel';
 import { knowledgeBadgeKeys, sameRoot } from './knowledge';
 import { useKnowledge } from './knowledgeState';
 import type { AgentsStatePayload } from './protocol';
@@ -113,8 +114,8 @@ function remoteMessengerKeys(remote: RemoteState | null): string[] {
 export interface TabBadgeOptions {
   root?: string;
   workVisible?: boolean;
+  historyView?: HistoryView;
   agentsRolesVisible?: boolean;
-  agentsRunningVisible?: boolean;
   skillsVisible?: boolean;
   mcpVisible?: boolean;
   knowledgeVisible?: boolean;
@@ -138,7 +139,8 @@ export function useTabBadges(
   const root = options.root ?? '';
   const workVisible = options.workVisible ?? tab === 'work';
   const agentsRolesVisible = options.agentsRolesVisible ?? false;
-  const agentsRunningVisible = options.agentsRunningVisible ?? false;
+  const { historyView } = options;
+  const agentsRunningVisible = historyView === 'all' || historyView === 'tasks';
   const skillsVisible = options.skillsVisible ?? false;
   const mcpVisible = options.mcpVisible ?? false;
   const knowledgeVisible = options.knowledgeVisible ?? false;
@@ -221,14 +223,30 @@ export function useTabBadges(
     const pruned = pruneSeen(seen, keys);
     if (pruned !== seen) setSeen(() => pruned);
   };
-  useEffect(() => syncSeen(workVisible, true, workKeys, workSeen, setWorkSeen), [workVisible, workKeys, workSeen]);
+  useEffect(() => {
+    // A category never acknowledges unrelated failures in Work, Agents or Remote.
+    if (historyView === 'all' || historyView === 'automation' || historyView === 'workflow') {
+      const workflows = new Set(work.automationRuns.filter(run => run.workflowId || run.ruleId?.startsWith('workflow:')).map(run => `automation:${run.id}:${run.status}`));
+      const shown = workKeys.filter(key => key.startsWith('hook:') ? historyView !== 'workflow'
+        : key.startsWith('automation:') && (historyView === 'all' || workflows.has(key) === (historyView === 'workflow')));
+      syncSeen(true, true, shown, workSeen, setWorkSeen);
+    } else syncSeen(workVisible, true, workKeys, workSeen, setWorkSeen);
+  }, [workVisible, historyView, work.automationRuns, workKeys, workSeen]);
   useEffect(() => syncSeen(agentsRolesVisible, options.agents != null, roleKeys, agentRolesSeen, setAgentRolesSeen), [agentsRolesVisible, options.agents, roleKeys, agentRolesSeen]);
-  useEffect(() => syncSeen(agentsRunningVisible, work.background?.state === 'live', bgFailureKeys, agentRunningSeen, setAgentRunningSeen), [agentsRunningVisible, work.background?.state, bgFailureKeys, agentRunningSeen]);
+  useEffect(() => {
+    if ((historyView === 'agent' || historyView === 'team') && work.background?.state === 'live') {
+      const shown = work.background.jobs.filter(job => !!job.team === (historyView === 'team') && FAILED_BG_STATUS.has(job.status.toLowerCase()));
+      syncSeen(true, true, shown.map(job => `bg:${job.id}:${job.status}`), agentRunningSeen, setAgentRunningSeen);
+    } else syncSeen(agentsRunningVisible, work.background?.state === 'live', bgFailureKeys, agentRunningSeen, setAgentRunningSeen);
+  }, [agentsRunningVisible, historyView, work.background, bgFailureKeys, agentRunningSeen]);
   useEffect(() => syncSeen(skillsVisible, true, toolsSubKeys.skills, skillsSeen, setSkillsSeen), [skillsVisible, toolsSubKeys.skills, skillsSeen]);
   useEffect(() => syncSeen(mcpVisible, true, toolsSubKeys.mcp, mcpSeen, setMcpSeen), [mcpVisible, toolsSubKeys.mcp, mcpSeen]);
   useEffect(() => syncSeen(knowledgeVisible, knowledge.ready, knowledgeKeys, knowledgeSeen, setKnowledgeSeen), [knowledgeVisible, knowledge.ready, knowledgeKeys, knowledgeSeen]);
   useEffect(() => syncSeen(rulesVisible, true, toolsSubKeys.rules, rulesSeen, setRulesSeen), [rulesVisible, toolsSubKeys.rules, rulesSeen]);
-  useEffect(() => syncSeen(remoteVisible, options.remote != null, remoteKeys, remoteSeen, setRemoteSeen), [remoteVisible, options.remote, remoteKeys, remoteSeen]);
+  useEffect(() => {
+    const activity = historyView === 'all' || historyView === 'remote';
+    syncSeen(remoteVisible || activity, options.remote != null, activity ? remoteKeys.filter(key => key.startsWith('remote-activity:')) : remoteKeys, remoteSeen, setRemoteSeen);
+  }, [remoteVisible, historyView, options.remote, remoteKeys, remoteSeen]);
 
   const unseenWork = useMemo(() => countUnseen(workKeys, workSeen), [workKeys, workSeen]);
   const unseenAgentRoles = useMemo(() => countUnseen(roleKeys, agentRolesSeen), [roleKeys, agentRolesSeen]);

@@ -1,4 +1,4 @@
-// Real React tab header red badges across all 6 tabs (Chat, Work, Agents, Tools, Remote, Accounts) in disposable Edge.
+// Real React shell navigation and tab badges in disposable Edge.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -82,8 +82,8 @@ try {
   await click('tab-tools');
   await visible(`${id('tab-tools')}[aria-selected="true"]`);
   await click('tools-tab-conversation');
-  // Re-emit after Tools tab's refresh-on-show settles with mockHost's clean state.
-  await new Promise(r => setTimeout(r, 150));
+  // Wait for each clean snapshot before injecting diagnostics for this tab navigation.
+  await gone('tools-tab-skills-unseen'); await gone('tools-tab-mcp-unseen'); await gone('tools-tab-rules-unseen');
   await page.evaluate(() => {
     window.pompMockHost.emit({ type: 'skills/state', payload: { skills: [], diagnostics: ['Invalid SKILL.md'] } });
     window.pompMockHost.emit({ type: 'mcp/state', payload: { servers: [{ name: 'bad-mcp', scope: 'project', type: 'stdio', command: 'missing', enabled: true, error: 'ENOENT' }], restartRequired: true } });
@@ -272,7 +272,7 @@ try {
     });
   });
   await badgeIs('remote-badge', 3); // conn error + takeoverPending + error activity
-  await shot('tab-badges-6tabs-320');
+  await shot('tab-badges-320');
   await click('tab-remote');
   await gone('remote-badge');
   // Switch to Remote > Share, emit a new remote error, and verify Messenger chip shows unseen badge until visited.
@@ -315,7 +315,53 @@ try {
   await visible(id('accounts-attention'));
 
   assert.deepEqual(errors, []);
-  console.log('PASS: all 6 tab badges (Chat, Work, Agents, Tools, Remote, Accounts), sub-tab unseen pills, status transitions, and clear-on-view.');
+  await load('background=ok', 460);
+  await click('tab-remote');
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'tab-history', 'Right from Remote opens History before Accounts');
+  await visible('#page-history ' + id('history-log'));
+  await page.waitForFunction(() => {
+    const rows = document.querySelector('[data-testid="history-log"]')?.textContent;
+    return rows?.includes('verify-build') && rows.includes('실패 알림');
+  }, { timeout: 8000 });
+  assert.match(await text('history-log'), /아침 코드 점검/);
+  await page.evaluate(() => window.pompMockHost.emit({ type: 'workspace/terminalState', payload: {
+    paused: false, jobs: [{ id: 'term-error', origin: { sessionId: 'mock-session' }, root: 'C:\\repo\\Pomp', command: 'dotnet test',
+      state: 'exited', background: true, output: '', truncated: false, exitCode: 1 }],
+  } }));
+  await badgeIs('work-badge', 1); // History has seen the automation and hook failures, not this terminal failure.
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'tab-accounts');
+  await page.keyboard.press('ArrowLeft');
+  await click('history-tab-team'); await visible('#page-history ' + id('running-row-job-mock-1'));
+  await click('tab-work'); await click('work-tab-automation'); await click('automation-open-history');
+  await visible('#page-history ' + id('history-clear'));
+  await click('history-clear'); await visible(id('history-confirm'));
+  await click('history-tab-agent'); await gone('history-confirm');
+  await click('history-tab-automation'); await gone('history-confirm');
+  assert.match(await text('history-log'), /아침 코드 점검/);
+  for (const width of [250, 306, 390, 440, 450, 540]) {
+    await page.setViewport({ width, height: 760 });
+    assert.ok(await page.$eval('.shell-tabs', bar => [...bar.children].every(tab =>
+      tab.scrollWidth <= tab.clientWidth && tab.getBoundingClientRect().right <= bar.getBoundingClientRect().right + 1)), `tab overflow at ${width}px`);
+  }
+  assert.deepEqual(errors, []);
+  await click('history-tab-team'); await visible(id('running-row-job-mock-1'));
+  await page.evaluate(() => window.pompMockHost.emit({ type: 'session/info', payload: {
+    sessionId: 'acp:history', workingDirectory: 'C:\\repo\\Pomp', isStreaming: false,
+  } }));
+  await gone('running-row-job-mock-1');
+  await click('history-tab-automation');
+  // session/info changes the page only. The mock engine still replies for mock-session.
+  await page.evaluate(() => window.pompMockHost.emit({ type: 'agentHooks/state', payload: {
+    root: 'C:\\repo\\Pomp', sessionId: 'acp:history', autoForward: false, forwards: 0, maxForwards: 10, log: [], rules: [],
+    runs: window.pompMockHost.automation.runs,
+  } }));
+  await visible('#page-history ' + id('history-log'));
+  assert.match(await text('history-log'), /아침 코드 점검/);
+  assert.doesNotMatch(await text('history-log'), /verify-build/);
+  assert.deepEqual(errors, []);
+  console.log('PASS: shell badges, status transitions, keyboard navigation, History views, ACP scope, confirmation isolation and narrow tab layout.');
 } finally {
   if (browser) await browser.close();
   await server.close();

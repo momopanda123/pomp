@@ -1158,7 +1158,6 @@ namespace Pomp.Hosting
                     return false;
                 }
                 previousMode = scopeChanged ? null : _info.Mode;
-                if (scopeChanged) TrackNativeModeLocked(null);
                 if (scopeChanged || confirmSession)
                 {
                     _modeRevision++;
@@ -1209,7 +1208,6 @@ namespace Pomp.Hosting
                     FastMode = fastMode,
                     Mode = currentMode ? ReadModeLocked(state.GetObject("pompMode"), previousMode?.DurationMinutes) : previousMode,
                 };
-                TrackNativeModeLocked(updated.Mode);
                 // A request parked before the first launch belongs to the first confirmed conversation, not a later idle "+" in this child.
                 if (confirmSession)
                     foreach (var pending in _pendingPrefills) pending.Payload.SessionId ??= updated.SessionId;

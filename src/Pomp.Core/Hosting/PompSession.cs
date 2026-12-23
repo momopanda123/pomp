@@ -239,8 +239,9 @@ namespace Pomp.Hosting
             Func<string, string, string, CancellationToken, Task<bool>>? renameElsewhere = null) =>
             _commands.Enqueue(() => HandleRecentSessionsAsync(args, ownedElsewhere, renameElsewhere: renameElsewhere));
         internal void InitializeConversation(string root, string? id, string? file, ConversationPartnerPayload? partner, string? slot = null,
-            bool acp = false, string? modelId = null)
+            bool acp = false, string? modelId = null, bool explicitModel = false)
         {
+            _explicitInitialModel = explicitModel;
             ConfigureAcp(root, id, partner, acp, modelId);
             lock (_stateLock)
             {
@@ -254,6 +255,8 @@ namespace Pomp.Hosting
                 _managedInitialTranscriptReady = id == null;
             }
         }
+        // An explicit first-turn choice owns backend selection and applies the partner before the selected model.
+        private bool _explicitInitialModel;
         private string? _managedInitialSession;
         private bool _managedInitialTranscriptReady = true;
         // The conversation host checked this root's origin before its first store read; the engine start reports what it found.
@@ -405,7 +408,7 @@ namespace Pomp.Hosting
                 ConnectAcp = ConnectAcpAsync,
                 DisconnectAcp = () => (AcpLogoutRequested ?? DisconnectAcp)(),
                 SelectAcpModel = SelectAcpModelAsync,
-                NativeModelSelected = DeselectAcp,
+                NativeModelSelected = DeselectAcpAsync,
             };
             _interactiveTerminal = new InteractiveTerminal((command, token) => _bridge.SendCommandAsync(command, TimeSpan.FromSeconds(10), token), environment, _ui, _gate,
                 () => (settings as IInteractiveTerminalSettings)?.EnableInteractiveTerminal == true,

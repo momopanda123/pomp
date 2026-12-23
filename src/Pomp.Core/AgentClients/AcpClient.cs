@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using Pomp.Bridge;
 using Pomp.Diagnostics;
+using Pomp.Features;
 using Pomp.Hosting;
 using Pomp.Internal;
 using Pomp.Tools;
@@ -42,6 +43,7 @@ namespace Pomp.AgentClients
         internal string? AppendedInstructions => _sessionMeta.GetObject("antigravity").GetObject("systemPrompt").GetString("append");
         // An empty session/new need not appear in session/list after the CLI exits.
         internal bool CanResume { get; private set; }
+        internal (DateTime? Created, DateTime? Updated, DateTime? LastMessage) BeforeLoadUtc { get; private set; }
         private bool _disposed;
         private Turn? _turn;
 
@@ -344,7 +346,13 @@ namespace Pomp.AgentClients
                     try { normalized = new PathGuard(cwd).Root; }
                     catch (ArgumentException) { continue; }
                     if (!string.Equals(_root, normalized, Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) continue;
-                    if (findId != null) return;
+                    if (findId != null)
+                    {
+                        // session/load and model configuration can themselves advance updatedAt.
+                        BeforeLoadUtc = (RecentSessionStore.TimestampUtc(row["createdAt"]), RecentSessionStore.TimestampUtc(row["updatedAt"]),
+                            RecentSessionStore.TimestampUtc(row["lastMessageAt"]));
+                        return;
+                    }
                     sessions!.Add(row);
                 }
                 cursor = page.GetString("nextCursor");

@@ -1,13 +1,12 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { useT } from '../../i18n';
 import type { SavedWorkflow } from '../../protocol';
-import type { useAgentHookRules } from '../AgentHooksPanel';
+import type { AgentHookRules } from '../AgentHooksPanel';
 import { Icon } from '../Icon';
 import { revealControls } from '../RevealControls';
 import { SectionRefresh, ViewSection } from '../ViewSection';
 import { Actions, Cell, DataTable, Field, Form, FormActions, IconButton, Pager, Row, SearchBox, Toolbar, byName, matches, refocus, usePaged } from '../ui';
 
-type Rules = ReturnType<typeof useAgentHookRules>;
 const MAX_TASKS = 50;
 const MAX_WORKFLOWS = 50;
 const MAX_NAME = 80;
@@ -21,7 +20,7 @@ export interface WorkflowDraft { key: string; name: string; tasks: string[] }
 interface Initial { name: string; tasks: string[]; trimmed: boolean }
 
 function WorkflowEditor({ original, initial, rules, disabled, close }: {
-  original?: SavedWorkflow; initial?: Initial; rules: Rules; disabled: boolean; close: (saved: boolean) => void;
+  original?: SavedWorkflow; initial?: Initial; rules: AgentHookRules; disabled: boolean; close: (saved: boolean) => void;
 }) {
   const t = useT();
   const prefix = useId();
@@ -91,7 +90,7 @@ function WorkflowEditor({ original, initial, rules, disabled, close }: {
 }
 
 export function SavedWorkflows({ rules, disabled, onOpenConversation, draft, onDraftTaken }: {
-  rules: Rules; disabled: boolean; onOpenConversation: (sessionId: string) => void;
+  rules: AgentHookRules; disabled: boolean; onOpenConversation: (sessionId: string) => void;
   draft?: WorkflowDraft; onDraftTaken?: () => void;
 }) {
   const t = useT();
@@ -160,7 +159,7 @@ export function SavedWorkflows({ rules, disabled, onOpenConversation, draft, onD
           </Row>;
         })}
       </DataTable>
-      <Pager paged={page} testId="workflow-pager" />
+      <Pager paged={page} testId="workflow-pager" wheelPaging={false} />
       {deleting && <div className="ui-card-foot automation-confirm" role="group" onKeyDown={event => {
         if (event.key === 'Escape' && !rules.pending) { event.stopPropagation(); cancelDelete(); }
       }}>

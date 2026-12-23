@@ -24,6 +24,7 @@ interface Change extends WorkerSettings {
   persistentThinking?: PersistentThinking;
   restoreMode?: 'normal' | 'ultra';
   restoreWorker?: WorkerSettings;
+  initialWorkers?: UltraWorkerEntry[];
   command?: { draft: AppState['composer']; done: () => boolean };
 }
 
@@ -49,13 +50,14 @@ function matches(info: SessionMode, target: WorkerSettings & Pick<SessionMode, '
     ({ worker, thinking }, index) => current[index].worker === worker && current[index].thinking === thinking);
 }
 
-function normalizeMode(info?: SessionMode): SessionMode | undefined {
+function normalizeMode(info?: SessionMode, remembered?: UltraWorkerEntry[]): SessionMode | undefined {
   if (!info) return;
   const maxWorkers = Math.max(1, info.maxUltraWorkers ?? MAX_ULTRA_WORKERS);
   let workers = info.ultraWorkers;
+  if (!workers?.length && info.mode !== 'ultra') workers = remembered;
   if (!workers?.length) workers = [{ worker: info.ultraWorker, thinking: info.ultraThinking }];
   else if (workers.length > maxWorkers) workers = workers.slice(0, maxWorkers);
-  else if (info.ultraWorker === workers[0].worker && info.ultraThinking === workers[0].thinking) return info;
+  else if (workers === info.ultraWorkers && info.ultraWorker === workers[0].worker && info.ultraThinking === workers[0].thinking) return info;
   return { ...info, ...workerSettings(workers) };
 }
 
@@ -67,13 +69,16 @@ function persistentChoices(levels: string[] | undefined, managed: boolean): Pers
 }
 
 // Native auto and role routes resolve at delegation time.
-function offeredLevels(model: string | undefined, models?: SetupModel[]) {
+function offeredLevels(model: string | undefined, models?: SetupModel[], current?: SetupModel) {
   if (!model) return { levels: fixedLevels };
   const slash = model.indexOf('/');
   const provider = model.slice(0, slash), id = model.slice(slash + 1);
   const match = models?.find(item => item.provider === provider && item.id === id);
   const levels = models && fixedLevels.filter(level => match?.thinkingLevels?.includes(level));
-  return { levels, missingAcp: !match && isAcpRole(model) };
+  // ACP only reports efforts for its current model. An empty list on another model is not a refusal.
+  const acp = isAcpRole(model);
+  const unknownAcp = acp && !!match && !match.thinkingLevels?.length && (provider !== current?.provider || id !== current?.id);
+  return { levels, missingAcp: !match && acp, unknownAcp };
 }
 
 function wireSummary(t: Translate, info: SessionMode, persistentThinking?: PersistentThinking) {
@@ -140,7 +145,21 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
   locked: RefObject<boolean>, otherRequest: () => boolean) {
   const session = state.session;
   const acp = isAcpChat(session, state.setup?.currentModel);
-  const info = useMemo(() => normalizeMode(session?.mode), [session?.mode]);
+  // Normal snapshots omit workers. Remember only host-confirmed Ultra rows, never a pending picker edit.
+  const sessionId = session?.sessionId;
+  const workerHistory = useMemo(() => new Map<string, UltraWorkerEntry[]>(), [session?.workingDirectory]);
+  const info = useMemo(() => normalizeMode(session?.mode, sessionId ? workerHistory.get(sessionId) : undefined),
+    [session?.mode, sessionId, workerHistory]);
+  useLayoutEffect(() => {
+    if (sessionId && info?.mode === 'ultra' && info.ultraWorkers) workerHistory.set(sessionId, info.ultraWorkers);
+  }, [info, sessionId, workerHistory]);
+  useEffect(() => {
+    const tabs = state.tabs;
+    if (!tabs || tabs.sessionId !== sessionId) return;
+    for (const id of workerHistory.keys()) {
+      if (id !== sessionId && !tabs.tabs.some(tab => tab.sessionId === id)) workerHistory.delete(id);
+    }
+  }, [state.tabs, sessionId, workerHistory]);
   const scope = useMemo(() => JSON.stringify([session?.workingDirectory, session?.sessionId, session?.model?.provider, session?.model?.id]),
     [session?.workingDirectory, session?.sessionId, session?.model?.provider, session?.model?.id]);
   const [change, setChange] = useState<Change>();
@@ -151,15 +170,20 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
     (session.model.provider === setupModel.provider && session.model.id === setupModel.id);
   const chatLevels = sameModel ? state.setup?.thinkingLevels : undefined;
   const catalog = state.setup?.models;
-  const rows = useMemo(() => workers?.map(({ worker, thinking }) => {
+  const currentModel = setupModel ?? session?.model;
+  const initialWorkers = change?.initialWorkers;
+  const rows = useMemo(() => workers?.map(entry => {
+    const { worker, thinking } = entry;
     const agent = worker?.startsWith('agent:') ? role(worker.slice(6)) : undefined;
     const model = worker?.startsWith('model:') ? worker.slice(6) : isAcpRole(agent?.model) ? agent?.model : undefined;
     const inheritAcp = acp && (!worker || (!!agent && !agent.model));
-    const { levels, missingAcp } = inheritAcp
-      ? { levels: fixedLevels.filter(level => chatLevels?.includes(level)), missingAcp: false }
-      : offeredLevels(model, catalog);
-    return { levels, missingAcp, resetThinking: !!thinking && !levels?.some(level => level === thinking) };
-  }) ?? [], [workers, role, acp, chatLevels, catalog]);
+    const { levels, missingAcp, unknownAcp } = inheritAcp
+      ? { levels: fixedLevels.filter(level => chatLevels?.includes(level)), missingAcp: false, unknownAcp: false }
+      : offeredLevels(model, catalog, currentModel);
+    // Picker edits replace just the changed entry. Retain saved overrides even if a removal shifted the row.
+    const keepSaved = unknownAcp && initialWorkers?.includes(entry);
+    return { levels, missingAcp, resetThinking: !!thinking && !keepSaved && !levels?.some(level => level === thinking) };
+  }) ?? [], [workers, role, acp, chatLevels, catalog, currentModel, initialWorkers]);
   const chatThinking = session?.thinkingLevel || (sameModel && state.setup?.currentThinking);
   const managed = !!info?.persistentManaged;
   const choices = useMemo(() => persistentChoices(chatLevels, managed), [chatLevels, managed]);
@@ -200,7 +224,7 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
     locked.current = true;
     if (next.mode === 'ultra') {
       // Even without confirmation, reconcile an inherited level against the selected model before posting.
-      setChange({ ...next, immediate: info.confirm === false });
+      setChange({ ...next, immediate: info.confirm === false, initialWorkers: info.ultraWorkers });
       return;
     }
     if (next.mode === 'persistent') {
@@ -250,17 +274,19 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
       choose(mode, done); return;
     }
     if (name === 'ultra') {
-      const selectFirst = (worker?: string) => {
-        const current = info?.ultraWorkers ?? [{}];
-        choose(name, done, workerSettings(current.with(0, { worker, thinking: current[0].thinking })));
-      };
-      if (verb === 'auto') { selectFirst(); return; }
+      const current = info?.ultraWorkers ?? [{}];
+      if (verb === 'auto') {
+        choose(name, done, workerSettings(current.map(entry => entry.worker ? { thinking: entry.thinking } : entry)));
+        return;
+      }
       const selector = /^(?:agent[ \t]+([\w.-]+)|model[ \t]+([^/\s]+\/[^/\s]\S*))$/iu.exec(args);
       if (!selector) { notice(t('mode.syntax')); return; }
       const route = selector[1] ? role(selector[1])?.model : selector[2];
       if (route && reservedModel.test(route) && !isAcpRole(route)) { notice(t('setup.acp.unavailable')); return; }
       const ultraWorker = selector[1] ? `agent:${selector[1]}` : `model:${selector[2]}`;
-      selectFirst(ultraWorker); return;
+      choose(name, done, workerSettings(current[0].worker === ultraWorker ? current
+        : current.with(0, { worker: ultraWorker, thinking: current[0].thinking })));
+      return;
     }
     if (args.startsWith('/') || state.composer.selectedTarget) { notice(t('mode.task')); return; }
     if (disabled || otherRequest()) { notice(info ? t('mode.idle') : t('mode.unsupported', { mode: t('mode.persistent') })); return; }

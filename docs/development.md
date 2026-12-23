@@ -45,10 +45,16 @@ POMP를 빌드하고 디버깅하고 수정하는 사람을 위한 문서다. �
 | 인터넷 연결 | 첫 빌드에서 고정된 소스와 잠긴 종속성을 가져올 때 필요하다 |
 | Git, Bun 1.4.4+, Rust/Cargo (MSVC x64), Visual Studio C++ 빌드 도구 | 패치한 omp 엔진을 로컬에서 처음 빌드할 때 필요하다 |
 
-첫 빌드는 `build/build-omp.ps1`로 고정된 omp 19.8.8 소스에 `engines/omp/pomp-v19.8.8.patch`를 적용한다.
-빌드된 실행 파일은 `artifacts\engines\omp\19.8.8\`에 캐시하며 `engines/omp/engine.props`의 크기·SHA-256과
+첫 빌드는 `build/build-omp.ps1`로 고정된 omp 19.8.10 소스에 `engines/omp/pomp-v19.8.10.patch`를 적용한다.
+빌드된 실행 파일은 `artifacts\engines\omp\19.8.10\`에 캐시하며 `engines/omp/engine.props`의 크기·SHA-256과
 맞아야 패키지에 넣는다. 공식 릴리스 바이너리는 이 패치가 없으므로 대체할 수 없다. 오프라인에서는 같은
 패치 빌드의 로컬 사본을 `-OmpExe`로 지정한다.
+
+### Visual Studio Marketplace 게시
+
+- Marketplace Publisher Portal에서 `momopanda123`의 Trusted Publishing 정책에 GitHub 저장소 `momopanda123/pomp`와 워크플로 `.github/workflows/publish-marketplace.yml`을 등록한다. GitHub의 `marketplace` 환경은 승인자와 실행 브랜치를 제한할 수 있다. 장기 PAT는 필요 없다.
+- Gitea와 GitHub 릴리스를 공개한 뒤 GitHub Actions에서 **Publish Visual Studio Marketplace**를 수동 실행하고 공개된 태그(`v0.7.9` 이상)를 입력한다. 이미 수동 게시한 `0.7.8` 이하는 이 워크플로에서 처리하지 않는다.
+- GitHub 릴리스의 VSIX를 다시 빌드하지 않는다. 업로드 전에 파일 크기·SHA-256·VSIX ID·버전을 확인한다. 해당 버전이 이미 보이는 항목은 덮어쓰지 않으며, 더 새 버전이 공개된 항목이 있으면 중단한다. 일부 업로드가 실패하면 Publisher Portal에서 검증 대기 중인 항목을 확인한 다음 같은 태그로 재실행한다. CLI 업로드 성공과 Marketplace 검증 완료는 별개다.
 
 ### 권장
 
@@ -86,7 +92,7 @@ POMP를 빌드하고 디버깅하고 수정하는 사람을 위한 문서다. �
 
 ### omp 엔진과 로그인
 
-POMP 릴리스마다 시험한 omp 버전 하나가 VSIX에 들어 있다. 위치는 `<확장 폴더>\omp\omp.exe`이고, 현재는 19.8.8에 POMP 패치를 적용한 빌드다.
+POMP 릴리스마다 시험한 omp 버전 하나가 VSIX에 들어 있다. 위치는 `<확장 폴더>\omp\omp.exe`이고, 현재는 19.8.10에 POMP 패치를 적용한 빌드다.
 
 - 시작할 때 크기와 SHA-256으로 그 파일이 맞는지 확인한다.
 - omp 업데이트는 POMP 업데이트로만 들어온다.

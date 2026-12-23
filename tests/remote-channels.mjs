@@ -65,14 +65,16 @@ try {
         inboundUrl: 'http://127.0.0.1:47700/pomp/c-wh000003' },
     ];
     let activity = empty ? [] : [
-      { at: '2026-12-14T09:10:00Z', connector: 'c-tg000001', level: 'info', kind: 'message', user: '홍길동', room: 'DM', text: '빌드 상태 알려 줘' },
-      { at: '2026-12-14T09:20:00Z', connector: 'c-wh000003', level: 'error', kind: 'state', user: null, room: null, text: '포트가 사용 중이에요.' },
+      { id: 'act-message', at: '2026-12-14T09:10:00Z', connector: 'c-tg000001', level: 'info', kind: 'message', user: '홍길동', room: 'DM', text: '빌드 상태 알려 줘' },
+      { id: 'act-state', at: '2026-12-14T09:20:00Z', connector: 'c-wh000003', level: 'error', kind: 'state', user: null, room: null, text: '포트가 사용 중이에요.' },
     ];
     const snapshot = () => structuredClone({ window: 'Proof', workspace: rootPath, types, connectors, activity,
       targets: [{ kind: 'agent', id: 'debugger', title: 'Debugger' }, { kind: 'team', id: 'dev', title: '개발팀' }] });
     const reply = (requestId, extra = {}) => {
       const deliver = () => emit('remote/state', { ...snapshot(), requestId, ok: !extra.error, error: null, message: null, createdId: null, ...extra });
-      if (window.proof.hold) held.push(deliver); else setTimeout(deliver, 0);
+      if (window.proof.hold) held.push(deliver);
+      else if (extra.error) deliver(); // A synchronous failure must settle the pending control too.
+      else setTimeout(deliver, 0);
     };
     const handle = command => {
       const c = connectors.find(item => item.id === command.id);
@@ -93,7 +95,11 @@ try {
           c.routes = command.routes.map((route, index) => ({ ...route, id: route.id ?? `r-new-${index}` })); return reply(command.requestId);
         case 'takeLease': c.lease = { ...c.lease, takeoverPending: true }; return reply(command.requestId);
         case 'test': return reply(command.requestId, c.state === 'error' ? { error: '포트 47700을 열 수 없어요.' } : { message: '@pomp_bot 연결을 확인했어요.' });
-        case 'clearActivity': activity = []; return reply(command.requestId);
+        case 'clearActivity':
+          if (!('ids' in command)) activity = [];
+          else if (Array.isArray(command.ids) && command.ids.every(id => typeof id === 'string' && id.trim()))
+            activity = activity.filter(row => !command.ids.includes(row.id));
+          return reply(command.requestId);
         default: return reply(command.requestId);
       }
     };

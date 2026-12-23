@@ -93,7 +93,8 @@ namespace Pomp.Features
         internal Func<CancellationToken, Task>? ConnectAcp { get; set; }
         internal Action? DisconnectAcp { get; set; }
         internal Func<string, CancellationToken, Task>? SelectAcpModel { get; set; }
-        internal Action? NativeModelSelected { get; set; }
+        // Returns true when an ACP handoff already obtained the resulting native session state.
+        internal Func<string, string, Task<bool>>? NativeModelSelected { get; set; }
         internal Func<bool>? HasNativeEngine { get; set; }
         internal Func<bool>? LocalServersPending { get; set; }
         internal Action? AcpConfigurationChanged { get; set; }
@@ -1030,9 +1031,9 @@ namespace Pomp.Features
             if (!NativeRunning) throw new ProviderSetupException(SetupText.Get("연결되어 있지 않습니다.", "Not connected."));
             var response = await _send(OmpCommands.SetModel(provider!, id!), _token).ConfigureAwait(false);
             if (!response.Success) throw new ProviderSetupException(SetupText.Get("그 모델을 선택하지 못했습니다.", "That model could not be selected."));
-            NativeModelSelected?.Invoke();
-            // The levels a model offers depend on the model: read them again (best effort; session/info follows on its own).
+            // The engine has changed even if the ACP handoff cannot be confirmed.
             lock (_lock) _thinkingLevels = null;
+            var refreshed = NativeModelSelected is { } selected && await selected(provider!, id!).ConfigureAwait(false);
             try
             {
                 var levels = await FetchThinkingLevelsAsync().ConfigureAwait(false);
@@ -1040,7 +1041,7 @@ namespace Pomp.Features
             }
             catch (Exception) { /* The page can ask with listThinking. */ }
 
-            _refreshInfo();
+            if (!refreshed) _refreshInfo();
         }
 
         // ---- thinking level ---------------------------------------------------------------------------------------------
@@ -1229,7 +1230,7 @@ namespace Pomp.Features
         private static bool IsReservedModel(JObject? model) =>
             model != null && (AcpCatalog.IsReserved(Text(model, "provider")) || AcpCatalog.IsReserved(Text(model, "id")));
 
-        private static bool ValidNativeModelPart(string? text) =>
+        internal static bool ValidNativeModelPart(string? text) =>
             !string.IsNullOrWhiteSpace(text) && text!.Length <= 200 && !text.Any(char.IsControl) && !AcpCatalog.IsReserved(text);
         private static string? Text(JObject value, string field) => value[field]?.Type == JTokenType.String ? (string?)value[field] : null;
 

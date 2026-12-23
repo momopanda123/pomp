@@ -69,7 +69,7 @@
 .composer-bar .pickers-composer { min-width: 0; margin: 0; position: static; }
 .composer-bar .picker-row { flex-wrap: nowrap; gap: var(--bar-gap); }
 .composer-bar .picker-model { anchor-name: --model-picker; flex: 1 1 auto; min-width: 36px; }
-.composer-bar .picker-thinking { anchor-name: --thinking-picker; flex: 1 0 auto; max-width: calc(100% - 86px); }
+.composer-bar .picker-thinking { anchor-name: --thinking-picker; flex: 1 0 auto; max-width: calc(100% - 36px - 3 * var(--bar-toggle-width) - 4 * var(--bar-gap)); }
 .composer-bar .chip { width: 100%; min-height: var(--pomp-bar-height); padding: 1px 4px; gap: 2px; font-size: .85em; justify-content: center; }
 .composer-bar .chip-caret { display: none; }
 .basket-anchor { display: flex; }
@@ -97,6 +97,7 @@
 .composer[data-hide~='model'] .picker-model > .chip,
 .composer[data-hide~='thinking'] .picker-thinking > .chip,
 .composer[data-hide~='persistent'] .persistent-toggle,
+.composer[data-hide~='ultra'] .ultra-toggle,
 .composer[data-hide~='fast'] .fast-toggle,
 .composer[data-hide~='quota'] .quota-meter { display: none; }
 .composer[data-hide~='model'] .picker-model,
@@ -166,7 +167,7 @@
 .meter-muted.error { color: var(--pomp-error); }
 .meter .icon-btn.meter-refresh { flex: none; width: 18px; height: 18px; }
 .meter-refresh .spinner { width: 9px; height: 9px; }
-.composer-bar :is(.persistent-toggle, .fast-toggle, .questions-toggle) { flex: none; width: var(--bar-toggle-width); height: var(--pomp-bar-height); }
+.composer-bar :is(.persistent-toggle, .ultra-toggle, .fast-toggle, .questions-toggle) { flex: none; width: var(--bar-toggle-width); height: var(--pomp-bar-height); }
 .mode-timeline, .mode-pending { position: relative; display: flex; flex: none; align-items: center; gap: 4px 10px; min-width: 0; margin: 2px 8px; font-size: .9em; font-variant-numeric: tabular-nums; }
 .mode-timeline { container-type: inline-size; column-gap: clamp(4px, 10vw - 16px, 10px); white-space: nowrap; min-height: var(--pomp-bar-height); color: var(--pomp-muted-fg); }
 .mode-timeline strong { flex: none; color: var(--pomp-fg); }
@@ -180,11 +181,14 @@
   .mode-worker-label { display: none; }
   .mode-worker > .btn.small { padding-inline: 3px; gap: 2px; }
 }
-.mode-worker { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--pomp-fg); anchor-name: --worker-row; anchor-scope: --worker-row; }
-.mode-worker .picker-pop.up { position-anchor: --worker-row; bottom: calc(anchor(top, 100%) + 4px); }
+.mode-worker { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--pomp-fg); anchor-scope: --worker-picker; }
+.mode-worker > button[aria-expanded="true"] { anchor-name: --worker-picker; }
+.mode-worker .picker-pop.up { position-anchor: --worker-picker; --picker-width: 280px; }
+.mode-worker > .mode-thinking[aria-expanded="true"] ~ .picker-pop.up { --picker-width: 10em; }
 .mode-worker-ops { display: flex; flex: none; gap: 2px; }
 .mode-worker-ops .btn { width: 20px; height: 20px; min-height: 0; padding: 0; line-height: 1; }
 .mode-worker > button { min-width: 0; max-width: 100%; white-space: nowrap; gap: 3px; }
+.mode-worker > button:not(.mode-thinking) { flex: 1 1 0; justify-content: space-between; }
 .mode-worker > .mode-thinking { flex: none; max-width: 44%; }
 .mode-timeline:has(.mode-workers) { flex-wrap: wrap; }
 .mode-timeline .mode-workers { flex: 1 1 16em; }
@@ -207,11 +211,11 @@
 @container (max-width: 19em) { .mode-timeline > span:nth-child(n+3) { display: none; } }
 @media (max-width: 299px) {
   /* Never collapse the submodel or time limit to an unlabeled icon. */
+  .mode-timeline { margin-inline: 6px; }
   .mode-timeline:has(.mode-duration-edit) { flex-wrap: wrap; }
   .mode-timeline .mode-workers { flex-basis: 100%; }
   .mode-worker { gap: 2px; }
   .mode-worker-ops .btn { width: 18px; height: 18px; }
-  .mode-worker > button:not(.mode-thinking) { flex: 1 1 auto; }
   .mode-worker .picker-option { flex-wrap: wrap; row-gap: 1px; }
   .mode-worker .picker-hint { margin-left: 18px; max-width: calc(100% - 18px); }
   .mode-worker .picker-label { flex: 1 1 calc(100% - 18px); }
@@ -222,13 +226,15 @@
 .mode-pending:has(.mode-workers) { column-gap: clamp(4px, 4vw - 6px, 8px); }
 .mode-pending:has(.mode-workers) > strong { flex: none; white-space: nowrap; }
 .mode-pending > .mode-workers { flex: 1 1 0; }
+.mode-pending > .mode-workers + .mode-actions { align-self: flex-end; }
 @media (max-width: 359px) {
   .mode-pending:has(.mode-workers) { padding-inline: 4px; column-gap: 3px; }
   .mode-pending:has(.mode-workers) .btn.small { padding-inline: 4px; gap: 2px; }
   .mode-pending:has(.mode-workers) > .mode-actions { gap: 2px; }
 }
 @media (max-width: 299px) {
-  .mode-pending > .mode-workers { order: 1; flex-basis: 100%; }
+  .mode-pending > .mode-workers { flex-basis: 120px; }
+  .mode-pending > .mode-workers + .mode-actions { flex-basis: 100%; justify-content: flex-end; }
 }
 .fast-toggle.failed { box-shadow: inset 0 0 0 2px var(--pomp-error); }
 :is(.fast-toggle, .questions-toggle) .spinner { width: 10px; height: 10px; }
@@ -249,9 +255,7 @@
   .context-row { flex-wrap: wrap; }
   /* Wrap the pickers and the Q&A switch together. */
   .composer .composer-bar .pickers-composer { flex-basis: calc(100% - var(--bar-toggle-width) - var(--bar-gap)); }
-  .composer-bar .picker-model { min-width: 40px; }
-  .composer-bar .picker-thinking { max-width: calc(100% - 90px); }
-  .composer-bar .picker-thinking[data-persistent] .icon { display: none; }
+  .composer-bar .picker-thinking .icon { display: none; }
   /* The row's group name says "context": the meter drops its own name so that the token total stays readable. */
   .context-row { gap: 4px; }
   .context-row .meter-name { display: none; }
@@ -268,12 +272,14 @@
   .context-tools .icon-btn { width: 18px; height: 18px; }
   .context-count { padding: 1px 3px; }
 }
-/* Six tabs: below the width that holds every name (wider for the longer English names), only the open tab keeps its name; the
-   others keep their icon, with the name in the tooltip and the accessible name. Below 300 px no tab shows a name (above). */
-@media (max-width: 399px) {
-  .shell-tab:not([aria-selected='true']) .tab-label { display: none; }
+/* Tighten the gutters before switching to the selected tab's name and icons for its neighbours. */
+@media (min-width: 360px) and (max-width: 579px) {
+  .shell-tab { padding: 0 4px; gap: 3px; }
 }
 @media (max-width: 449px) {
+  .shell-tab:not([aria-selected='true']) .tab-label { display: none; }
+}
+@media (max-width: 509px) {
   html:lang(en) .shell-tab:not([aria-selected='true']) .tab-label { display: none; }
 }
 .shell-menu-info { margin-top: 3px; padding: 5px 8px 3px; border-top: 1px solid var(--pomp-border); color: var(--pomp-muted-fg); font-size: .92em; overflow-wrap: anywhere; cursor: default; }

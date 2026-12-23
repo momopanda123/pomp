@@ -74,15 +74,14 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
   const tryQueue = (input: UiToHost['chat/send']) => { if (!options.busy() && !queue.items.length) return false; enqueue(route(input), canSteer(input)); return true; };
   const pause = (reason: string) => { if (!queue.items.length) return; queue.paused = true; queue.reason = reason; publishQueue(); };
   /** Select an open conversation; same-partner switches keep one visible tab (previous busy work moves to hidden background). */
-  const changedSession = (assign?: ConversationPartner, sibling = false) => {
+  const changedSession = (assign?: ConversationPartner, _sibling = false) => {
     const id = options.sessionId();
     if (assign) partners.set(id, assign);
     const partner = partners.get(id) ?? partners.get(queueOwner) ?? initial;
     partners.set(id, partner);
     if (!open.includes(id)) {
-      const previousTab = open.indexOf(queueOwner);
-      if (previousTab >= 0 && same(partners.get(queueOwner), partner)) open[previousTab] = id;
-      else if (!sibling) open.push(id);
+      const existingPartnerTab = open.findIndex(tabId => same(partners.get(tabId), partner));
+      if (existingPartnerTab >= 0) open[existingPartnerTab] = id;
       else open.push(id);
     }
     if (queueOwner !== id) {
@@ -97,6 +96,7 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
     publish: publishTabs,
     current: () => partners.get(options.sessionId()),
     seed: (id: string, partner: ConversationPartner) => { if (partner.kind !== 'main') partners.set(id, partner); },
+    add: (id: string, partner: ConversationPartner) => { partners.set(id, partner); open.push(id); publishTabs(); },
     /** The tab of a partner, opened in the background when it has none (the current tab stays). */
     ensure: (partner: ConversationPartner): string => {
       let id = open.find(other => same(partners.get(other), partner));
@@ -162,8 +162,17 @@ export function createMockConversations(post: <K extends HostMessageType>(type: 
       post('chat/queueReply', { requestId: p.requestId, ok: !error, error }); publishQueue(); if (!error && p.action === 'resume') drain(); return true;
     }
     if (type === 'agents/history') {
-      const p = payload as unknown as UiToHost['agents/history']; const entry = history.find(item => item.id === p.id); let error: string | undefined;
-      if (p.action === 'clear') history = history.filter(item => !matches(item, p.filter));
+      const p = payload as unknown as UiToHost['agents/history']; const entry = p.id && history.find(item => item.id === p.id); let error: string | undefined;
+      if (p.action === 'clear' && 'ids' in p) {
+        if (!p.sessionId || p.sessionId !== options.sessionId() || p.root !== options.root) error = 'The workspace or conversation changed.';
+        else if (!Array.isArray(p.ids) || !p.ids.length || p.ids.some(id => typeof id !== 'string' || !id.trim() || id.length > 256 || /\p{Cc}/u.test(id))) error = 'The history command is invalid.';
+        else {
+          const selected = new Set(p.ids);
+          history = history.filter(item => !selected.has(item.id) || item.pinned
+            || (item.status !== 'completed' && item.status !== 'error' && item.status !== 'aborted') || !matches(item, p.filter));
+        }
+      }
+      else if (p.action === 'clear') history = history.filter(item => !matches(item, p.filter));
       else if (p.action !== 'refresh' && !entry) error = 'Run record no longer exists.';
       else if (entry && p.action === 'delete') history = history.filter(item => item !== entry);
       else if (entry && (p.action === 'pin' || p.action === 'unpin')) entry.pinned = p.action === 'pin';

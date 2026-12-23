@@ -55,7 +55,7 @@ internal static class KnowledgeGuardChecks
 
     // From the repository root, set POMP_TEST_ENGINE to the bundled omp.exe. Use the
     // production launch arguments with a disposable profile and no model requests.
-    private static void VerifyEngineStartup(string engine, string sandbox)
+    internal static void VerifyEngineStartup(string engine, string sandbox, Action<OmpConnection>? exercise = null)
     {
         var workspace = Directory.CreateDirectory(Path.Combine(sandbox, "engine-workspace")).FullName;
         var profile = Directory.CreateDirectory(Path.Combine(sandbox, "engine-profile")).FullName;
@@ -100,6 +100,7 @@ internal static class KnowledgeGuardChecks
                 PompSession.HasExtensionCommand(commands, "pomp-inline"))
                 throw new InvalidOperationException("Unexpected engine modules with optional extensions off: " + (commands.Error ?? commands.Data?.ToString()));
             Console.WriteLine("PASS: bundled RPC engine registered question and permission guards without the optional package.");
+            exercise?.Invoke(connection);
         }
         finally { connection.StopGracefullyAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult(); }
     }

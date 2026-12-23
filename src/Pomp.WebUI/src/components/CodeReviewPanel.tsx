@@ -4,7 +4,9 @@ import { useT, type Translate } from '../i18n';
 import { useRoster } from '../teamsCache';
 import { Avatar, DestinationAvatar } from './AgentsTables';
 import { newId } from '../format';
-import type { SendResult } from '../limits';
+import type { SetupState } from '../setup';
+import type { SetupCommands } from '../setupCommands';
+import { ProblemAgentPicker } from './work/ProblemAgentPicker';
 import { buildProblemsRequest, MAX_PROBLEMS, MAX_PROBLEM_CHARS, problemPath } from '../problems';
 import { onMessage, send, type UiToHost } from '../protocol';
 import { useWorkState } from '../work/store';
@@ -34,9 +36,10 @@ function ProblemDetails({ item, root, t }: { item: WorkspaceProblem; root: strin
   </div>;
 }
 
-/** Agent findings and live IDE diagnostics share one selection and one ordinary chat send. */
-export function ProblemsPanel({ locale, inert, connected = true, onSolve }: {
-  locale: string; inert: boolean; connected?: boolean; layout?: WorkLayout; onSolve: (text: string) => SendResult;
+/** Agent findings and live IDE diagnostics share one selection for a new agent conversation. */
+export function ProblemsPanel({ locale, inert, connected = true, sessionId, setup, cmd, onOpenProblemAgent }: {
+  locale: string; inert: boolean; connected?: boolean; layout?: WorkLayout; sessionId?: string;
+  setup: SetupState | null; cmd: SetupCommands; onOpenProblemAgent: (sessionId: string) => void;
 }) {
   const state = useWorkState('problems'); const t = useT();
   const { roles, role, runnableTeam } = useRoster();
@@ -77,7 +80,7 @@ export function ProblemsPanel({ locale, inert, connected = true, onSolve }: {
     });
     return () => { off(); window.clearTimeout(request.current?.timer); request.current = undefined; };
   }, []);
-  const command = (action: UiToHost['workspace/problems']['action'], id?: string) => {
+  const command = (action: Exclude<UiToHost['workspace/problems']['action'], 'solve'>, id?: string) => {
     if (!connected || inert || request.current) return;
     const requestId = newId();
     const timer = window.setTimeout(() => {
@@ -102,12 +105,17 @@ export function ProblemsPanel({ locale, inert, connected = true, onSolve }: {
   const checked = visible.filter(item => selected.has(item.id)).length;
   useEffect(() => { if (selectAll.current) selectAll.current.indeterminate = checked > 0 && checked < visible.length; }, [checked, visible.length]);
   const chosen = state.items.filter(item => selected.has(item.id)); const text = buildProblemsRequest(locale, state.root, chosen);
-  const blocked = !connected || inert || !!pending;
+  const [solving, setSolving] = useState<string>();
+  const solveButton = useRef<HTMLButtonElement>(null);
+  const unavailable = !connected || inert || !!pending;
   const tooMany = chosen.length > MAX_PROBLEMS; const tooLong = text.length > MAX_PROBLEM_CHARS;
-  const solveDisabled = blocked || !chosen.length || tooMany || tooLong;
+  const solveDisabled = unavailable || !chosen.length || !sessionId || !state.root || tooMany || tooLong;
+  const choosing = !solveDisabled && solving === text;
+  const blocked = unavailable || choosing;
+  useEffect(() => { if (!choosing) setSolving(undefined); }, [choosing]);
   const toggle = (id: string, on: boolean) => setSelected(before => { const next = new Set(before); if (on) next.add(id); else next.delete(id); return next; });
   return <ViewSection sectionKey="work-problems" className="ui-page-section" headingLevel="h2" title={t('problems.title')} status={<span data-testid="problems-count">{state.items.length}</span>} bodyClassName="ui-flush" inert={inert || undefined}
-    actions={<SectionRefresh onClick={() => command('refresh')} disabled={!connected || inert || !!pending} testId="problems-refresh" />}>
+    actions={<SectionRefresh onClick={() => command('refresh')} disabled={blocked} testId="problems-refresh" />}>
     <Toolbar>
       <Segmented<Filter> label={t('problems.filter')} testId="problems-filter" value={filter} onChange={setFilter} options={[
         { id: 'all', label: t('problems.all'), badge: count('all'), testId: 'problems-filter-all' },
@@ -146,13 +154,16 @@ export function ProblemsPanel({ locale, inert, connected = true, onSolve }: {
     <div className="ui-card-foot problems-solve">
       <span className="ui-grow ui-muted" data-testid="problems-selected">{t('problems.selected', { count: chosen.length })}
         {(tooMany || tooLong) && <span className="ui-err"> · {tooMany ? `${chosen.length} / ${MAX_PROBLEMS}` : t('problems.characters', { count: text.length })}</span>}</span>
-      <button type="button" className="btn primary" data-testid="problems-solve" disabled={solveDisabled} onClick={() => {
-        if (solveDisabled) return;
-        const result = onSolve(text);
-        if (result.ok) { setSelected(new Set()); setError(''); }
-        else setError(t(result.reason === 'busy' ? 'tools.pending' : result.reason === 'hostUnavailable' ? 'tools.hostUnavailable' : 'tools.failed'));
-      }}><Icon name="send" size={13} />{t('problems.solve')}</button>
+      <button ref={solveButton} type="button" className="btn primary" data-testid="problems-solve" disabled={solveDisabled || choosing} aria-expanded={choosing} onClick={() => {
+        setError(''); setSolving(text);
+        send('agents/command', { requestId: newId(), action: 'refresh' });
+        if (!cmd.feedback('models').pending && (!setup?.models || setup.modelsError || setup.localServers.length))
+          cmd.post('models', requestId => ({ requestId, action: 'listModels' }));
+      }}><Icon name="users" size={13} />{t('problems.agent')}</button>
     </div>
+    {choosing && sessionId && <ProblemAgentPicker root={state.root} sessionId={sessionId} text={text} setup={setup} cmd={cmd}
+      onCancel={() => { setSolving(undefined); requestAnimationFrame(() => solveButton.current?.focus()); }}
+      onStarted={id => { setSolving(undefined); setSelected(new Set()); onOpenProblemAgent(id); }} />}
     {state.truncated && <p className="ui-note ui-muted" role="status">{t('problems.truncated')}</p>}
     {error && <p className="ui-note" role="alert">{revealControls(error)}</p>}
   </ViewSection>;

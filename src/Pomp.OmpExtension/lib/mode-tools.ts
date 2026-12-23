@@ -7,6 +7,7 @@ export interface PompMode {
  model: string;
  clock?: 'server' | 'codex' | 'pomp';
  ultraWorker?: string;
+ ultraWorkers?: { worker?: string; thinking?: string }[];
  deadline?: number;
  inherit?: boolean;
 }

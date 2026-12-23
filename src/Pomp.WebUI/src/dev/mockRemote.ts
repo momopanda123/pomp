@@ -1,3 +1,4 @@
+import { newId } from '../format';
 import type { HostMessageType, HostToUi } from '../protocol';
 import type { RemoteActivity, RemoteCapabilities, RemoteCommand, RemoteConnector, RemoteField, RemoteState, RemoteType } from '../remoteChannels';
 
@@ -71,12 +72,12 @@ export function createMockRemote(post: <K extends HostMessageType>(type: K, payl
       state: 'error', detail: '포트 47700을 이미 다른 프로그램이 쓰고 있어요.' },
   ];
   let activity: RemoteActivity[] = [
-    { at: minutesAgo(3), connector: 'c-tg000001', level: 'info', kind: 'message', user: '홍길동', room: 'DM', text: '빌드가 왜 실패했는지 봐 줘' },
-    { at: minutesAgo(8), connector: 'c-tg000001', level: 'info', kind: 'command', user: '홍길동', room: 'DM', text: '/status' },
-    { at: minutesAgo(20), connector: 'c-wh000003', level: 'error', kind: 'state', user: null, room: null, text: '포트 47700을 이미 다른 프로그램이 쓰고 있어요.' },
-    { at: minutesAgo(65), connector: 'c-tg000001', level: 'warn', kind: 'denied', user: 'unknown_user', room: 'DM', text: '페어링되지 않은 사용자' },
+    { id: newId(), at: minutesAgo(3), connector: 'c-tg000001', level: 'info', kind: 'message', user: '홍길동', room: 'DM', text: '빌드가 왜 실패했는지 봐 줘' },
+    { id: newId(), at: minutesAgo(8), connector: 'c-tg000001', level: 'info', kind: 'command', user: '홍길동', room: 'DM', text: '/status' },
+    { id: newId(), at: minutesAgo(20), connector: 'c-wh000003', level: 'error', kind: 'state', user: null, room: null, text: '포트 47700을 이미 다른 프로그램이 쓰고 있어요.' },
+    { id: newId(), at: minutesAgo(65), connector: 'c-tg000001', level: 'warn', kind: 'denied', user: 'unknown_user', room: 'DM', text: '페어링되지 않은 사용자' },
   ];
-  const log = (connector: string, kind: string, text: string, level = 'info') => { activity = [{ at: new Date().toISOString(), connector, level, kind, user: null, room: null, text }, ...activity].slice(0, 100); };
+  const log = (connector: string, kind: string, text: string, level = 'info') => { activity = [{ id: newId(), at: new Date().toISOString(), connector, level, kind, user: null, room: null, text }, ...activity].slice(0, 100); };
   const state = (): RemoteState => ({ window: options.window, workspace: options.root, types, connectors: structuredClone(connectors),
     targets: [{ kind: 'agent', id: 'architect', title: '설계자' }, { kind: 'agent', id: 'reviewer-strict', title: '꼼꼼한 리뷰어' }, { kind: 'team', id: 'feature-dev', title: '기능 개발팀' }],
     activity: structuredClone(activity) });
@@ -144,7 +145,14 @@ export function createMockRemote(post: <K extends HostMessageType>(type: K, payl
       case 'test':
         publish(c.state === 'error' ? { requestId, error: c.detail ?? '연결하지 못했어요.' } : { requestId, message: `${c.identity ?? c.name} 연결을 확인했어요.` });
         return;
-      case 'clearActivity': activity = []; break;
+      case 'clearActivity': {
+        if (!('ids' in command)) activity = [];
+        else if (Array.isArray(command.ids) && command.ids.length && command.ids.every(id => typeof id === 'string' && id.trim())) {
+          const ids = new Set(command.ids);
+          activity = activity.filter(row => !row.id || !ids.has(row.id));
+        }
+        break;
+      }
     }
     publish({ requestId });
   }

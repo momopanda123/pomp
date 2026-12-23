@@ -49,8 +49,7 @@
 /* A role links to its assignments. Tasks in both the monitor and chat keep the full row width for their title. */
 .agents-task-count { flex: none; cursor: pointer; border: 0; }
 .agents-task-count:hover, .agents-task-count:focus-visible { outline: 1px solid var(--pomp-focus-border); outline-offset: -1px; }
-.agents-task-group { margin: 0; padding: 4px 10px; font-size: .92em; font-weight: 600; border-bottom: 1px solid var(--pomp-border); background: color-mix(in srgb, var(--pomp-fg) 3%, transparent); }
-.agents-task-group > span { color: var(--pomp-muted-fg); font-weight: normal; }
+.agents-nav > .work-nav { display: contents; }
 .btn.agents-task-filter { min-width: 0; max-width: 100%; }
 .agents-task-filter > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agents-task-filter > .icon { flex: none; }
@@ -497,7 +496,8 @@
 .composer-bar .send-target-anchor .picker-pop.up { position-anchor: --send-target; }
 .composer-bar .picker-thinking .picker-pop.up { position-anchor: --thinking-picker; }
 .composer-bar .picker-model .picker-pop.up { position-anchor: --model-picker; --picker-width: 280px; }
-.composer-bar :is(.send-target-anchor, .picker-model, .picker-thinking) .picker-pop.up {
+.composer-bar :is(.send-target-anchor, .picker-model, .picker-thinking) .picker-pop.up,
+.mode-worker .picker-pop.up {
   --picker-list-width: min(var(--picker-width, 240px), calc(100% - 16px));
   left: clamp(8px, anchor(left, 8px), calc(100% - var(--picker-list-width) - 8px));
   right: auto;

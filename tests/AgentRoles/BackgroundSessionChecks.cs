@@ -3,6 +3,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Newtonsoft.Json.Linq;
 using Pomp.Bridge;
 using Pomp.Diagnostics;
 using Pomp.Features;
@@ -77,6 +81,46 @@ internal static class BackgroundSessionChecks
         var afterReplace = tabs.Read(ws).Conversations.Where(c => c.Open).ToArray();
         Check(afterReplace.Select(c => c.SessionId).SequenceEqual(new[] { "s-pomp-oldslot", "s-arch-1" }) && afterReplace[0].Slot == null,
             "Observe(replaceSlot: true) must swap into the agent's single visible tab without duplicating tabs.");
+
+        // 2b. PompSession.ConversationObserved on a primary managed tab (ConversationSlot == null) must clear a legacy slot
+        //     when switching to an older slotted conversation, never leaving two open tabs for the same agent.
+        var obsWs = Directory.CreateDirectory(Path.Combine(root, "obs-slot-ws")).FullName;
+        var obsData = Directory.CreateDirectory(Path.Combine(root, "obs-slot-data")).FullName;
+        var obsProfile = new OfflineKnowledgeHost(obsWs, obsData);
+        var obsTabs = new ConversationTabStore(obsData, NullPompLogger.Instance);
+        var dev = new ConversationPartnerPayload { Kind = "agent", Id = "developer" };
+        obsTabs.Observe(obsWs, "s-dev-1", dev);
+        obsTabs.Observe(obsWs, "s-pomp-live", pomp);
+        obsTabs.Observe(obsWs, "s-pomp-legacy", pomp, slot: Guid.NewGuid().ToString("N"));
+        obsTabs.Close(obsWs, "s-pomp-legacy");
+        using (var obsHost = new PompConversationHost(new PolicySettings(), obsProfile, obsProfile, NullPompLogger.Instance, () => new CustomToolRegistry()))
+        {
+            var child = (PompSession)typeof(PompConversationHost).GetMethod("CreateChild", Private)!.Invoke(obsHost, null)!;
+            typeof(PompSession).GetField("_workingDirectory", Private)!.SetValue(child, obsWs);
+            typeof(PompSession).GetField("_partner", Private)!.SetValue(child, pomp);
+            typeof(PompSession).GetField("_partnerSession", Private)!.SetValue(child, "s-pomp-live");
+            typeof(PompSession).GetMethod("ConversationObserved", Private)!.Invoke(child, new object?[] { "s-pomp-legacy" });
+        }
+        var obsOpen = obsTabs.Read(obsWs).Conversations.Where(c => c.Open).ToArray();
+        Check(obsOpen.Select(c => c.SessionId).SequenceEqual(new[] { "s-dev-1", "s-pomp-legacy" }) && obsOpen[1].Slot == null,
+            "ConversationObserved on a primary tab must replace the agent's single tab in place without creating POMP (2). Open: "
+            + string.Join(", ", obsOpen.Select(c => $"{c.SessionId}({c.Partner.Id},slot={c.Slot ?? "null"})")));
+
+        // 2c. ResolveHistoryOwnerId falls back to the partner's open primary tab when opening a legacy-slotted session from another agent's tab,
+        //     and does not hijack an unrelated dedicated slot tab.
+        var resolveOwner = typeof(PompConversationHost).GetMethod("ResolveHistoryOwnerId", BindingFlags.NonPublic | BindingFlags.Static)!;
+        using (var resolveHost = new PompConversationHost(new PolicySettings(), obsProfile, obsProfile, NullPompLogger.Instance, () => new CustomToolRegistry()))
+        {
+            var devChild = (PompSession)typeof(PompConversationHost).GetMethod("CreateChild", Private)!.Invoke(resolveHost, null)!;
+            var snap = obsTabs.Read(obsWs);
+            var crossPartnerOwner = (string?)resolveOwner.Invoke(null, new object?[] { snap, pomp, "dead-legacy-slot", devChild, dev, "s-dev-1" });
+            Check(crossPartnerOwner == "s-pomp-legacy", "Cross-partner open of a legacy-slotted session must resolve to the partner's open primary tab, got: " + crossPartnerOwner);
+
+            var autoChild = (PompSession)typeof(PompConversationHost).GetMethod("CreateChild", Private)!.Invoke(resolveHost, null)!;
+            autoChild.SetConversationSlot("dedicated-auto-slot");
+            var fromDedicatedSlot = (string?)resolveOwner.Invoke(null, new object?[] { snap, pomp, null, autoChild, pomp, "s-pomp-auto" });
+            Check(fromDedicatedSlot == "s-pomp-legacy", "Opening a primary conversation from a dedicated slot must target the primary tab, not overwrite the dedicated slot.");
+        }
 
         // 3. UiHub.FirstPromptTitle extracts single-line trimmed title capped at 120 chars.
         var hub = new UiHub(NullPompLogger.Instance);
@@ -175,6 +219,105 @@ internal static class BackgroundSessionChecks
         closePartner.Invoke(host, new object[] { hostWs, pomp });
         Check(host.SnapshotBackgroundSessions().Count == 0, "Closing the partner's primary tab must clear its background sessions and unseen markers.");
 
-        Console.WriteLine("PASS: background session policy clamping, single-tab swap, unseen completion persistence across idle auto-reap, cap eviction, manual stop, and partner close.");
+        // 5. AgentRunHistory records TargetSessionId for relayed runs and resolves legacy relay-* entries from sender session journals.
+        var relayWs = Directory.CreateDirectory(Path.Combine(root, "relay-history-ws")).FullName;
+        var relayData = Directory.CreateDirectory(Path.Combine(root, "relay-history-data")).FullName;
+        var runHistory = new AgentRunHistory(relayData, relayWs, NullPompLogger.Instance);
+        var newRunId = runHistory.Begin("s-pomp-src", new AgentRunTargetPayload { Kind = "agent", Id = "developer", Title = "Developer" },
+            "테스트", promptId: "relay-new-1");
+        Check(runHistory.SetTargetSession(newRunId, "s-dev-target"), "SetTargetSession must persist the target channel session ID.");
+        Check(!runHistory.SetTargetSession(newRunId, "s-dev-target"), "Duplicate SetTargetSession must be a no-op.");
+        runHistory.End(newRunId, "completed", "s-dev-target");
+        var freshHistory = new AgentRunHistory(relayData, relayWs, NullPompLogger.Instance);
+        var savedEntry = freshHistory.View().Entries.Single(e => e.Id == newRunId);
+        Check(savedEntry.SessionId == "s-pomp-src" && savedEntry.TargetSessionId == "s-dev-target",
+            $"Expected SessionId=s-pomp-src and TargetSessionId=s-dev-target, got {savedEntry.SessionId} / {savedEntry.TargetSessionId}");
+
+        // Legacy relay-* entry without TargetSessionId resolves from sender session's pomp-relay result record (read-only).
+        var legacyRunId = freshHistory.Begin("s-pomp-legacy-src", new AgentRunTargetPayload { Kind = "team", Id = "t1", Title = "t1" },
+            "팀 승인 확인", promptId: "relay-legacy-99");
+        freshHistory.End(legacyRunId, "completed");
+        var sessionsDir = Directory.CreateDirectory(Path.Combine(relayWs, ".pomp", "local", "sessions")).FullName;
+        var journalPath = Path.Combine(sessionsDir, "2026-12-08T00-00-00-000Z_s-pomp-legacy-src.jsonl");
+        var journalLines = new[]
+        {
+            new JObject { ["type"] = "session", ["id"] = "s-pomp-legacy-src", ["cwd"] = relayWs }.ToString(Newtonsoft.Json.Formatting.None),
+            new JObject
+            {
+                ["type"] = "custom_message",
+                ["customType"] = "pomp-relay",
+                ["details"] = new JObject
+                {
+                    ["kind"] = "result",
+                    ["relayId"] = "relay-legacy-99",
+                    ["target"] = new JObject { ["kind"] = "team", ["id"] = "t1" },
+                    ["status"] = "done",
+                    ["sessionId"] = "s-team-t1-target",
+                },
+            }.ToString(Newtonsoft.Json.Formatting.None),
+        };
+        File.WriteAllLines(journalPath, journalLines, new UTF8Encoding(false));
+        var legacyView = new AgentRunHistory(relayData, relayWs, NullPompLogger.Instance).View();
+        var resolvedLegacy = legacyView.Entries.Single(e => e.Id == legacyRunId);
+        Check(resolvedLegacy.TargetSessionId == "s-team-t1-target",
+            "Legacy relay-* entry must resolve TargetSessionId from sender journal pomp-relay result, got: " + (resolvedLegacy.TargetSessionId ?? "null"));
+
+        // 6. UiHub state-delivered ChatReplayBegin/ChatReplayEnd wrap live transcript restores without polluting _transcript or detached replays.
+        var liveHub = new UiHub(NullPompLogger.Instance);
+        var liveReceived = new List<string>();
+        var liveChannel = new RecordingUiChannel(liveReceived);
+        liveHub.Attach(liveChannel);
+        liveChannel.RaiseReady();
+        liveHub.Post(UiMessageTypes.ChatReplayBegin, new ChatReplayBeginPayload { Truncated = false }, UiDelivery.State);
+        liveHub.Post(UiMessageTypes.ChatTurnStarted, new ChatTurnStartedPayload { PromptId = "restored-1", Text = "hello" });
+        liveHub.Post(UiMessageTypes.ChatTurnEnd, new ChatTurnEndPayload { PromptId = "restored-1", Status = "completed" });
+        liveHub.Post(UiMessageTypes.ChatReplayEnd, new JObject(), UiDelivery.State);
+        WaitForCount(liveReceived, 4);
+        Check(liveHub.TranscriptCount == 2, "State-delivered replay markers must NOT be stored in UiHub._transcript (count=" + liveHub.TranscriptCount + ").");
+        Check(liveReceived.SequenceEqual(new[] { UiMessageTypes.ChatReplayBegin, UiMessageTypes.ChatTurnStarted, UiMessageTypes.ChatTurnEnd, UiMessageTypes.ChatReplayEnd }),
+            "Live ready channel must receive atomic ChatReplayBegin -> frames -> ChatReplayEnd, got: " + string.Join(", ", liveReceived));
+
+        var detachedHub = new UiHub(NullPompLogger.Instance);
+        detachedHub.Post(UiMessageTypes.ChatReplayBegin, new ChatReplayBeginPayload { Truncated = false }, UiDelivery.State);
+        detachedHub.Post(UiMessageTypes.ChatTurnStarted, new ChatTurnStartedPayload { PromptId = "restored-1", Text = "hello" });
+        detachedHub.Post(UiMessageTypes.ChatTurnEnd, new ChatTurnEndPayload { PromptId = "restored-1", Status = "completed" });
+        detachedHub.Post(UiMessageTypes.ChatReplayEnd, new JObject(), UiDelivery.State);
+        var detachedReceived = new List<string>();
+        var detachedChannel = new RecordingUiChannel(detachedReceived);
+        detachedHub.Attach(detachedChannel);
+        detachedChannel.RaiseReady();
+        WaitForCount(detachedReceived, 4);
+        Check(detachedReceived.Count(t => t == UiMessageTypes.ChatReplayBegin) == 1 && detachedReceived.Count(t => t == UiMessageTypes.ChatReplayEnd) == 1,
+            "Detached UiHub replay on UiReady must emit exactly one ChatReplayBegin/ChatReplayEnd pair, got: " + string.Join(", ", detachedReceived));
+
+        Console.WriteLine("PASS: background session policy clamping, single-tab swap, unseen completion persistence across idle auto-reap, cap eviction, manual stop, partner close, relay target-session resolution, and atomic transcript replay markers.");
+    }
+
+    private static void WaitForCount(List<string> list, int expected)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(3);
+        while (DateTime.UtcNow < deadline)
+        {
+            lock (list) if (list.Count >= expected) return;
+            Thread.Sleep(10);
+        }
+    }
+
+    private sealed class RecordingUiChannel : IUiChannel
+    {
+        private readonly List<string> types;
+        public RecordingUiChannel(List<string> types) => this.types = types;
+        public bool IsReady { get; private set; }
+        public event EventHandler<UiMessage>? MessageReceived;
+        public void RaiseReady()
+        {
+            IsReady = true;
+            MessageReceived?.Invoke(this, new UiMessage(UiMessageTypes.UiReady, new JObject()));
+        }
+        public Task PostAsync(UiMessage message, CancellationToken cancellationToken = default)
+        {
+            lock (types) types.Add(message.Type);
+            return Task.CompletedTask;
+        }
     }
 }

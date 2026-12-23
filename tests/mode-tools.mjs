@@ -210,11 +210,11 @@ test('managed and native Ultra route parallel workers, report actual starts and 
  const roles = ['scout','developer','reviewer'];
  const developerModel = 'gpt-5.6-terra';
  await writeFile(overlay, 'tools:\n  commands: false\nmcp:\n  shared: false\nbrowser:\n  enabled: false\nproviders:\n  openaiResponsesWebsockets: false\ntask:\n  enableEffort: true\n  maxEffort: high\n  agentModelOverrides:\n    developer: openai/'+developerModel+'\n');
- let serial = 0, native = false, deny, dispatched, waits, failure, stderr = '', prefix, workerEffort;
+ let serial = 0, native = false, deny, dispatched, waits, failure, stderr = '', prefix, workerEffort, limit;
  const events = new EventEmitter(), frames = [], workers = new Set(), pending = [];
  const release = () => {
-  // No child can finish until all three have reached the endpoint and the parent has asked to wait.
-  if (workers.size === roles.length && waits) pending.splice(0).forEach(done => done());
+  // Force the first wave to fill the limit before any worker can finish. Queued jobs must then drain.
+  if (workers.size >= limit && waits) pending.splice(0).forEach(done => done());
  };
  const server = createServer(async (req,res) => {
   try {
@@ -257,9 +257,11 @@ test('managed and native Ultra route parallel workers, report actual starts and 
    assert.match(sys,/Ultra: automatically delegate/);
    if (native) assert.equal(body.reasoning.effort,'max');
    assert.ok(names.includes('task') && names.includes('wait'));
-   if (!dispatched) {
-    dispatched = true;
-    return send('task',{context:'Three independent checks. No changes.',tasks:roles.map(job => ({
+   if (dispatched < roles.length) {
+    // With a cap, overlap separate task calls as well as workers inside the second batch.
+    const batch = roles.slice(dispatched, !dispatched && limit < roles.length ? 1 : roles.length);
+    dispatched += batch.length;
+    return send('task',{context:'Three independent checks. No changes.',tasks:batch.map(job => ({
      agent:native ? 'developer' : job, task:prefix+job+' — report your result only.', solutionSpace:'one known check',
      ...(native ? {effort:workerEffort === 'low' ? 'hi' : 'lo'} : {}),
     }))});
@@ -340,10 +342,10 @@ test('managed and native Ultra route parallel workers, report actual starts and 
  await rpc('set_pomp_mode',{mode:'ultra',ultraWorker:'model:local-proof/worker',ultraThinking:'high'},false);
  assert.equal((await rpc('get_state')).pompMode.mode,'normal');
  // An explicit worker level wins over the parent's task hint, but never over the operator's ceiling.
- for (const {ultraWorker,ultraThinking,expected} of [
+ for (const {ultraWorker,ultraThinking,expected,maxUltraWorkers} of [
   {ultraWorker:'model:local-proof/worker'},
-  {ultraWorker:'agent:developer',ultraThinking:'low',expected:'low'},
-  {ultraWorker:`model:openai/${developerModel}`,ultraThinking:'medium',expected:'medium'},
+  {ultraWorker:'agent:developer',ultraThinking:'low',expected:'low',maxUltraWorkers:1},
+  {ultraWorker:`model:openai/${developerModel}`,ultraThinking:'medium',expected:'medium',maxUltraWorkers:2},
   {ultraThinking:'xhigh',expected:'high'},
  ]) {
   if (expected && !native) {
@@ -351,19 +353,20 @@ test('managed and native Ultra route parallel workers, report actual starts and 
    await rpc('set_model',{provider:'openai',modelId:codex.id});
    const switched = await rpc('get_state');
    assert.equal(switched.model.baseUrl,address);
-   assert.equal(switched.pompMode.mode,'normal');
-   assert.equal(switched.pompMode.ultraWorker,undefined);
+   assert.equal(switched.pompMode.mode,'ultra');
+   assert.equal(switched.pompMode.ultraWorker,'model:local-proof/worker');
   }
   workerEffort = expected;
   prefix = `${ultraThinking ?? 'local'}-work-`;
-  const selected = await rpc('set_pomp_mode',{mode:'ultra',ultraWorker,ultraThinking});
+  limit = maxUltraWorkers ?? roles.length;
+  const selected = await rpc('set_pomp_mode',{mode:'ultra',ultraWorker,ultraThinking,maxUltraWorkers});
   assert.equal(selected.ultraAvailable,true);
   assert.equal(selected.ultraManaged,native ? undefined : true);
   assert.equal(selected.ultraWorker,ultraWorker);
   assert.equal(selected.ultraThinking,ultraThinking);
   for (deny of !native || ultraWorker === 'agent:developer' ? [false,true] : [false]) {
    const start = frames.length;
-   dispatched = false; waits = 0; workers.clear();
+   dispatched = 0; waits = 0; workers.clear();
    const id = prefix+(deny ? 'deny' : 'allow');
    send({id,type:'prompt',message:'Examine the three independent modules.'});
    await until(f => f.type === 'session_settled',start);
@@ -377,6 +380,15 @@ test('managed and native Ultra route parallel workers, report actual starts and 
    assert.ok(!beforeApproval.some(delegated));
    assert.equal(observed.some(delegated),!deny);
    const launched = observed.filter(f => f.type === 'subagent_lifecycle' && f.payload.status === 'started');
+   const active = new Set();
+   let peak = 0;
+   for (const f of observed) {
+    if (f.type !== 'subagent_lifecycle') continue;
+    if (f.payload.status === 'started') active.add(f.payload.id);
+    else active.delete(f.payload.id);
+    peak = Math.max(peak,active.size);
+   }
+   assert.equal(peak,deny ? 0 : limit,`${prefix}peak concurrent workers across task calls`);
    assert.deepEqual(launched.map(f => f.payload.agent).sort(),deny ? [] : roles.map(role => native ? 'developer' : role).sort());
    const result = (await rpc('get_state')).pompMode;
    assert.equal(result.phase,'completed');

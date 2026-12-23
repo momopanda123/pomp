@@ -17,7 +17,7 @@ namespace Pomp.Features
         public const string CommandMessage="workspace/hooks", StateMessage="workspace/hooksState";
         private readonly IProjectEventSource source;private readonly IPompHostEnvironment environment;private readonly IPermissionGate permissions;private readonly TerminalJobs terminal;private readonly UiHub ui;private readonly Func<bool> agentBusy;
         private readonly object gate=new object();private readonly CancellationTokenSource lifetime=new CancellationTokenSource();private CancellationTokenSource? active;
-        /// <summary>The run history keeps its newest rows while they fit this many bytes: no count limit (the page pages it).</summary>
+        /// <summary>Newest first, bounded by the state message budget.</summary>
         private const int MaxHistoryBytes=256*1024;
         private void TrimHistory(){long total=0;var keep=0;foreach(var row in history){total+=System.Text.Encoding.UTF8.GetByteCount(row.ToString(Newtonsoft.Json.Formatting.None))+1;if(total>MaxHistoryBytes)break;keep++;}if(keep<history.Count)history.RemoveRange(keep,history.Count-keep);}
         private readonly List<JObject> history=new List<JObject>();private string root="",session="",message="";private bool enabled=true,disposed;private int running,attempts,skipped;private DateTimeOffset lastFinished;
@@ -42,8 +42,19 @@ namespace Pomp.Features
                     else{enabled=(bool)args["enabled"]!;message="";if(!enabled)cancel=active;}
                 }
                 else if((string?)args["action"]=="cancel"){if((string?)args["root"]==root&&(string?)args["sessionId"]==session){cancel=active;message=PompLanguage.Pick("훅 취소 요청됨", "Hook cancellation requested");}else message=PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed.");}
-                // The page's "clear history": the finished hook runs go (a running hook is not in the history yet).
-                else if((string?)args["action"]=="clear"){if((string?)args["root"]==root&&(string?)args["sessionId"]==session){history.Clear();message="";}else message=PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed.");}
+                else if ((string?)args["action"] == "clear")
+                {
+                    if ((string?)args["root"] != root || (string?)args["sessionId"] != session)
+                        message = PompLanguage.Pick("대화 변경", "Conversation changed");
+                    else if (HistorySelection.Read(args["ids"]) is not { } ids)
+                        message = PompLanguage.Pick("잘못된 기록 선택", "Invalid history selection");
+                    else
+                    {
+                        history.RemoveAll(row => ids.Contains((string)row["id"]!) && (string?)row["status"] is
+                            "denied" or "exited" or "failed" or "cancelled" or "timedOut" or "blocked or failed" or "result unavailable" or "cancellation requested");
+                        message = "";
+                    }
+                }
             }
             try{cancel?.Cancel();}catch(ObjectDisposedException){} Publish();
         }
@@ -82,7 +93,7 @@ namespace Pomp.Features
                 {
                     if(agentBusy()||terminal.HasUnfinishedWork||ui.PendingRequestCount>0){lock(gate)skipped++;return;}
                     hadCandidates=true; token.ThrowIfCancellationRequested();lock(gate){if(!enabled||session!=expectedSession||attempts>=20)return;attempts++;}
-                    var row=new JObject{["name"]=hook.Name,["event"]=value.Name,["path"]=value.Path.Length>1024?value.Path.Substring(0,1024):value.Path,["status"]="awaiting approval",["createdUtc"]=DateTimeOffset.UtcNow.ToString("O")};
+                    var row=new JObject{["id"]=Guid.NewGuid().ToString("N"),["name"]=hook.Name,["event"]=value.Name,["path"]=value.Path.Length>1024?value.Path.Substring(0,1024):value.Path,["status"]="awaiting approval",["createdUtc"]=DateTimeOffset.UtcNow.ToString("O")};
                     lock(gate){history.Insert(0,row);TrimHistory();}Publish();
                     try
                     {

@@ -94,8 +94,8 @@ namespace Pomp.Features
         private static JArray Notes(JToken? value)
         {
             var notes = new JArray();
-            if (value == null || value.Type == JTokenType.Null) return notes;
             if (value is not JArray rows) throw new InvalidOperationException("invalid-result");
+            var ids = new HashSet<string>(StringComparer.Ordinal);
             foreach (var row in rows)
             {
                 if (row is not JObject note) throw new InvalidOperationException("invalid-result");
@@ -106,13 +106,17 @@ namespace Pomp.Features
                     if (field.Type != JTokenType.String || ((string)field!).Length > max) throw new InvalidOperationException("invalid-result");
                     return (string)field!;
                 }
-                var clean = new JObject { ["advisor"] = Field("advisor", 200, true), ["note"] = Field("note", 8000, true) };
+                if (!AddHistoryId(ids, note["historyId"])) throw new InvalidOperationException("invalid-result");
+                var clean = new JObject { ["historyId"] = (string)note["historyId"]!, ["advisor"] = Field("advisor", 200, true), ["note"] = Field("note", 8000, true) };
                 if (Field("severity", 32, false) is string severity) clean["severity"] = severity;
                 if (Field("at", 40, false) is string at) clean["at"] = at;
                 notes.Add(clean);
             }
             return notes;
         }
+
+        private static bool AddHistoryId(HashSet<string> ids, JToken? value) =>
+            value is JValue { Value: string id } && id.Length == 24 && id.All(Uri.IsHexDigit) && ids.Add(id);
 
         /// <summary>Writes one advisor's transcript under the exports folder and opens it in the editor (the newest ten such files are kept).</summary>
         private async Task OpenHistoryAsync(string name, string text, CancellationToken token)
@@ -179,6 +183,8 @@ namespace Pomp.Features
             {
                 var command = ValidateCommand(args);
                 var context = capture() ?? throw new InvalidOperationException("unsupported");
+                // The transport stamps the live session ID, so reject a stale UI selection before dispatch.
+                if (command["sessionId"] != null && (string?)command["sessionId"] != context.SessionId) throw new InvalidOperationException("stale-session");
                 context.Expires = DateTimeOffset.UtcNow.Add(Deadline).ToUnixTimeMilliseconds();
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token, context.Token);
                 linked.CancelAfter(Deadline);
@@ -250,7 +256,7 @@ namespace Pomp.Features
                             if (before != null && result["saved"]?.Type == JTokenType.Boolean && (bool?)result["saved"] == true && string.Equals(path, savedPath, StringComparison.OrdinalIgnoreCase))
                                 trust.KeepAfterOwnWrite(before, Path.GetFileName(path));
                         }
-                        if ((string?)command["action"] == "history")
+                        if (action == "history" || action == "clearNotes")
                         {
                             // The transcript is shown to the user as data; only its size and type are checked here.
                             if (result["history"] is JToken history && history.Type != JTokenType.Null && (history.Type != JTokenType.String || ((string)history!).Length > MaxHistoryChars)
@@ -331,14 +337,26 @@ namespace Pomp.Features
         internal static JObject ValidateCommand(JObject args)
         {
             var action = Text(args, "action", 16, false);
-            if (!new[] { "load", "save", "enable", "disable", "status", "history", "open", "select", "openHistory" }.Contains(action)) throw new ArgumentException("invalid-action");
+            if (!new[] { "load", "save", "enable", "disable", "status", "history", "clearNotes", "open", "select", "openHistory" }.Contains(action)) throw new ArgumentException("invalid-action");
             var result = new JObject { ["action"] = action };
             if (action == "open") { result["path"] = Text(args, "path", 32768, false); return result; }
-            if (action == "select" || action == "history" || action == "openHistory")
+            if (action == "select" || action == "history" || action == "clearNotes" || action == "openHistory")
             {
                 var name = Text(args, "name", 200, false)?.Trim();
                 if (!string.IsNullOrEmpty(name)) result["name"] = name;
-                else if (action != "history") throw new ArgumentException("invalid-name");
+                else if (action == "select" || action == "openHistory" || args["name"] != null) throw new ArgumentException("invalid-name");
+                if (action == "clearNotes" || action == "history" && args["sessionId"] != null)
+                {
+                    var session = Text(args, "sessionId", 128, false);
+                    if (string.IsNullOrWhiteSpace(session)) throw new ArgumentException("stale-session");
+                    result["sessionId"] = session;
+                }
+                if (action == "clearNotes")
+                {
+                    var ids = new HashSet<string>(StringComparer.Ordinal);
+                    if (args["ids"] is not JArray rows || rows.Count == 0 || rows.Any(row => !AddHistoryId(ids, row))) throw new ArgumentException("invalid-command");
+                    result["ids"] = rows.DeepClone();
+                }
                 if (action == "select") { if (args["on"]?.Type != JTokenType.Boolean) throw new ArgumentException("invalid-document"); result["on"] = args["on"]!.DeepClone(); }
                 return result;
             }

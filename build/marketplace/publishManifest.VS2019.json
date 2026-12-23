@@ -2,7 +2,7 @@
   "$schema": "http://json.schemastore.org/vsix-publish",
   "categories": [ "coding", "debugging" ],
   "identity": {
-    "internalName": "pomp-vs2019"
+    "internalName": "pomp2019"
   },
   "overview": "overview.md",
   "priceCategory": "free",

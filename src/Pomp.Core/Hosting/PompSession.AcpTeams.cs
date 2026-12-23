@@ -127,12 +127,18 @@ namespace Pomp.Hosting
                 teamId = owner.Team;
                 sessionId = _info.SessionId!;
                 var ultra = teamId == null && _info.Mode?.Mode == "ultra" ? _info.Mode : null;
-                if (assigned?.Model != selector && ultra?.UltraWorker != "model:" + selector)
-                    return HostToolResult.Error(RoleChanged);
-                thinking = ultra?.UltraThinking;
-                if (args.GetString("thinking") is string requested && requested != thinking)
-                    return HostToolResult.Error(ModeChangedMessage);
-                thinking ??= assigned?.ThinkingLevel;
+                thinking = args.GetString("thinking");
+                if (ultra?.UltraWorkers is { } workers)
+                {
+                    // Match the whole selection: the same model can occur at two different efforts.
+                    var model = "model:" + selector;
+                    var name = "agent:" + agent;
+                    if (!workers.Any(row => row.Thinking == thinking && (row.Worker == model ||
+                        (assigned?.Model == selector && (row.Worker == null || row.Worker == name)))))
+                        return HostToolResult.Error(ModeChangedMessage);
+                }
+                else if (assigned?.Model != selector || thinking != null) return HostToolResult.Error(RoleChanged);
+                if (assigned != null && assigned.Model == selector) thinking ??= assigned.ThinkingLevel;
                 root = _workingDirectory;
             }
 

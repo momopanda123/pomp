@@ -52,7 +52,7 @@ namespace Pomp.Hosting
         /// Rebuild chat from the active branch without executing tools or resubmitting prompts.
         /// Long conversations show the most recent turns immediately and keep all earlier turns available on scroll-up.
         /// </summary>
-        private async Task RestoreTranscriptAsync(OmpConnection connection, CancellationToken token, ChatMessageBranch? branch = null, bool keepAcp = false)
+        private async Task RestoreTranscriptAsync(OmpConnection connection, CancellationToken token, ChatMessageBranch? branch = null, bool keepAcp = false, bool beginReplayImmediately = false)
         {
             string root; string? sessionId, teamId;
             lock (_stateLock)
@@ -67,7 +67,22 @@ namespace Pomp.Hosting
                     if (!ReferenceEquals(connection, _epochConnection) || root != _workingDirectory || sessionId != _info.SessionId)
                         throw new OperationCanceledException(token);
             }
+            var replayBegan = false;
+            void BeginReplay()
+            {
+                if (replayBegan) return;
+                replayBegan = true;
+                // State delivery wraps a live ready page atomically without polluting _transcript or detached startup replays.
+                _ui.Post(UiMessageTypes.ChatReplayBegin, new ChatReplayBeginPayload { Truncated = false }, UiDelivery.State, () =>
+                {
+                    lock (_stateLock) return !token.IsCancellationRequested && ReferenceEquals(connection, _epochConnection)
+                        && root == _workingDirectory && sessionId == _info.SessionId;
+                });
+            }
+            try
+            {
             CheckCurrent();
+            if (beginReplayImmediately) BeginReplay();
             IEnumerable<JObject> messages;
             try
             {
@@ -273,6 +288,7 @@ namespace Pomp.Hosting
                 }
             }
 
+            BeginReplay();
             EmitRestoredSlice(allItems, startIndex, allItems.Count, sessionId, (type, payload, teamCheck) =>
             {
                 CheckCurrent();
@@ -302,6 +318,18 @@ namespace Pomp.Hosting
             CheckCurrent();
             PostUnsavedRelay(sessionId, relaySent, relayResults.Keys);
             PublishRestoredRelayStates();
+            }
+            finally
+            {
+                if (replayBegan)
+                {
+                    _ui.Post(UiMessageTypes.ChatReplayEnd, new JObject(), UiDelivery.State, () =>
+                    {
+                        lock (_stateLock) return ReferenceEquals(connection, _epochConnection)
+                            && root == _workingDirectory && sessionId == _info.SessionId;
+                    });
+                }
+            }
         }
 
         private List<RestoredDisplayItem> MaterializeRestoredItems(

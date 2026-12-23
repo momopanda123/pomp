@@ -4,9 +4,15 @@ using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
+using Pomp.AgentClients;
+using Pomp.Bridge;
+using Pomp.Diagnostics;
+using Pomp.Protocol;
+using Pomp.Tools;
 using Pomp.Features;
 using Pomp.Hosting;
 using Pomp.Ui;
@@ -196,6 +202,141 @@ internal static class Program
         Console.WriteLine("PASS: saved workflows, isolation, revisions, rule safety, scheduling, and ordered plan initialization.");
     }
 
+    private static void WorkflowRunHistory(string parent)
+    {
+        var root = Directory.CreateDirectory(Path.Combine(parent, "workflow-history")).FullName;
+        var profile = new OfflineKnowledgeHost(root, Path.Combine(parent, "history-data"));
+        using var host = new PompConversationHost(new KnowledgeGuardChecks.Approver(), profile, profile, NullPompLogger.Instance, () => new CustomToolRegistry());
+        typeof(PompSession).GetField("_workingDirectory", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(host.ActiveSession, root);
+        host.AutomationClock = () => new DateTimeOffset(2026, 1, 1, 8, 0, 0, TimeSpan.Zero);
+        var hooks = new AgentHookStore(profile.DataDirectory, root);
+        var workflow = hooks.SaveWorkflow(Workflow("Review", "inspect"), null, null);
+        var linked = hooks.Save(new AgentHookStore.Rule { Name = "On completion", Enabled = true, Event = "agent.completed",
+            Action = "workflow", WorkflowId = workflow, TargetKind = "main", RunsPerHour = 1 }, null, -1);
+        var rule = hooks.List().Single();
+        var history = new AutomationRunStore(profile.DataDirectory, root);
+        var legacy = Guid.NewGuid().ToString("N");
+        history.Add(new JObject { ["id"] = legacy, ["ruleId"] = linked, ["rule"] = rule.Name, ["trigger"] = "event",
+            ["status"] = "done", ["at"] = "2025-12-31T08:00:00Z" });
+
+        // No workspace started: delivery fails before any engine opens, updating both runs in place.
+        var automation = (IAutomationHost)host;
+        automation.StartRun(root, rule, "event", null);
+        automation.StartRun(root, rule, "event", null); // Hourly limit.
+        automation.StartRun(root, hooks.DirectWorkflowRun(workflow, 1), "manual", null);
+        automation.StartRun(root, new AgentHookStore.Rule { Id = Guid.NewGuid().ToString("N"), Name = "Reminder", Event = "manual" }, "manual", null);
+        Check(SpinWait.SpinUntil(() => history.View().Count(r => (string?)r["status"] == "failed") == 2, 5000),
+            "Offline runs did not reach their terminal state.");
+        hooks.Delete(linked, 1);
+        hooks.DeleteWorkflow(workflow, 1);
+        var state = profile.AgentHooksState(host.ActiveSession);
+        Check(state["error"] == null && !state["rules"]!.Any() && !state["workflows"]!.Any(), "Refresh after deletion failed: " + state);
+        var runs = (JArray)state["runs"]!;
+        Check((string?)runs.Single(r => (string?)r["ruleId"] == linked && (string?)r["status"] == "failed")["workflowId"] == workflow,
+            "The linked run lost its workflow after a status update and deletion.");
+        Check((string?)runs.Single(r => (string?)r["status"] == "skipped")["workflowId"] == workflow, "Skipped workflow lost its origin.");
+        Check((string?)runs.Single(r => (string?)r["ruleId"] == "workflow:" + workflow)["workflowId"] == workflow, "Manual workflow lost its origin.");
+        Check(runs.Single(r => (string?)r["status"] == "notified")["workflowId"] == null, "A notification was marked as a workflow.");
+        Check(runs.Single(r => (string?)r["id"] == legacy)["workflowId"] == null, "Legacy history acquired an invented workflow id.");
+
+        var active = (JObject)runs[0].DeepClone();
+        active["id"] = Guid.NewGuid().ToString("N");
+        active["status"] = "working";
+        history.Add(active);
+        var remove = (string)runs.Single(r => (string?)r["status"] == "skipped")["id"]!;
+        var selected = new JObject { ["ids"] = new JArray(remove, active["id"]!), ["eventIds"] = new JArray() };
+        var cleared = profile.AgentHooksState(host.ActiveSession, selected);
+        var kept = (JArray)cleared["runs"]!;
+        Check(cleared["error"] == null && !kept.Any(r => (string?)r["id"] == remove)
+            && kept.Any(r => (string?)r["id"] == (string?)active["id"]) && kept.Any(r => (string?)r["id"] == legacy)
+            && kept.Count == runs.Count, "Deleting one workflow must retain active, newer and unselected runs.");
+        selected["ids"] = JValue.CreateNull();
+        Check(profile.AgentHooksState(host.ActiveSession, selected)["error"] != null && JToken.DeepEquals(history.View(), kept),
+            "A malformed selection must not degrade into a full clear.");
+        runs[0]["workflowId"] = 42;
+        File.WriteAllText(WorkspaceJsonFile.PathFor(profile.DataDirectory, "automation-runs", root), new JObject { ["runs"] = runs }.ToString());
+        Refuses(() => history.View(), "A non-string workflow id was accepted.");
+        Console.WriteLine("PASS: workflow run history keeps its origin after deletion, including skipped runs and legacy history.");
+    }
+
+    private static void BackgroundHistory(string parent)
+    {
+        var root = Directory.CreateDirectory(Path.Combine(parent, "background-history")).FullName;
+        var profile = new OfflineKnowledgeHost(root, Path.Combine(parent, "background-data"));
+        using var hub = new UiHub(NullPompLogger.Instance);
+        JObject Job(string id, string status) => new JObject { ["id"] = id, ["status"] = status };
+        var rows = new JArray(Job("done", "completed"), Job("running", "running"), Job("unknown", "other"), Job("hidden", "aborted"));
+        using var agents = new BackgroundAgents((_, __) => Task.FromResult(new ResponseFrame
+        {
+            Success = true, Data = new JObject { ["subagents"] = rows, ["messages"] = new JArray() }
+        }), profile, hub);
+        agents.SetSession(root, "owner");
+        agents.Connect();
+        agents.RefreshAsync().GetAwaiter().GetResult();
+        void Clear(JToken ids, string state = "live", string owner = "owner") =>
+            agents.HandleAsync(new JObject { ["action"] = "clear", ["requestId"] = "clear", ["root"] = root,
+                ["sessionId"] = owner, ["state"] = state, ["ids"] = ids }).GetAwaiter().GetResult();
+        bool Remaining(params string[] ids) => agents.View()["jobs"]!.Select(job => (string)job["id"]!)
+            .OrderBy(id => id).SequenceEqual(ids.OrderBy(id => id));
+        var selection = new JArray("done", "running", "unknown");
+        rows.Add(Job("new", "failed"));
+        agents.RefreshAsync().GetAwaiter().GetResult();
+        Clear(selection, owner: "other");
+        Clear(selection, state: "archived");
+        foreach (var invalid in new JToken[] { JValue.CreateNull(), new JArray(), new JValue("done"), new JArray("done", 1), new JArray("done", " ") })
+            Clear(invalid);
+        Check(Remaining("done", "running", "unknown", "hidden", "new"), "Invalid job selection cleared history.");
+        Clear(selection);
+        agents.RefreshAsync().GetAwaiter().GetResult();
+        Check(Remaining("running", "unknown", "hidden", "new"), "Job clear lost live or unselected jobs, or restored a deleted job.");
+        agents.Disconnect();
+        Clear(new JArray("unknown"), "archived");
+        agents.RefreshAsync().GetAwaiter().GetResult();
+        Check(Remaining("running", "hidden", "new"), "Archived selection was not persisted independently.");
+        Console.WriteLine("PASS: live and archived background history clear only selected eligible jobs.");
+    }
+
+    private static void RequestHistory(string parent)
+    {
+        const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+        var root = Directory.CreateDirectory(Path.Combine(parent, "request-history")).FullName;
+        var profile = new OfflineKnowledgeHost(root, Path.Combine(parent, "request-data"));
+        using var channel = new TeamReplyChannel();
+        using var session = profile.Session(new PompSessionOptions { UserHome = parent, UserTeamsDirectory = Path.Combine(parent, "teams") });
+        typeof(PompSession).GetField("_workingDirectory", Hidden)!.SetValue(session, root);
+        typeof(PompSession).GetField("_info", Hidden)!.SetValue(session, new SessionInfoPayload { SessionId = "owner", WorkingDirectory = root });
+        typeof(PompSession).GetMethod("ConversationObserved", Hidden)!.Invoke(session, new object[] { "owner" });
+        session.AttachUi(channel);
+        var history = new AgentRunHistory(profile.DataDirectory, root, NullPompLogger.Instance);
+        string Add(string status, string owner = "owner")
+        {
+            var id = history.Begin(owner, new AgentRunTargetPayload { Kind = "agent", Id = "dev" }, "task");
+            if (status != "running") history.End(id, status);
+            return id;
+        }
+        var hidden = Add("error", "other"); var pinned = Add("completed"); var active = Add("running");
+        var selection = new JArray(Add("completed"), Add("error", "other"), Add("aborted"), pinned, active);
+        history.Command(new AgentsHistoryCommandPayload { Action = "pin", Id = pinned });
+        var newer = Add("completed");
+        bool Clear(JToken ids, string owner = "owner", string? workspace = null) =>
+            (bool?)channel.Command("clear", new JObject { ["root"] = workspace ?? root, ["sessionId"] = owner, ["ids"] = ids,
+                ["filter"] = new JObject { ["includePinned"] = true } }, UiMessageTypes.AgentsHistory)["ok"] == true;
+        Check(!Clear(selection, "stale") && !Clear(selection, workspace: parent), "Accepted a stale run history scope.");
+        foreach (var invalid in new JToken[] { JValue.CreateNull(), new JArray(), new JValue(hidden), new JArray(hidden, 1), new JArray(hidden, "") })
+            Check(!Clear(invalid), "Accepted an invalid request selection: " + invalid);
+        Check(Clear(selection), "Valid run history selection was refused.");
+        Check(history.View().Entries.Select(e => e.Id).SequenceEqual(new[] { newer, active, pinned, hidden }),
+            "Request clear lost a new, active, pinned or unselected request, or retained a selected finished one.");
+        // Older files can exceed the view budget. The hidden tail must survive a targeted clear.
+        var file = WorkspaceJsonFile.PathFor(profile.DataDirectory, "agent-history", root);
+        var legacy = history.View();
+        legacy.Entries[1].Text = legacy.Entries[2].Text = new string('x', 920 * 1024);
+        File.WriteAllText(file, Pomp.Json.PompJson.Serialize(legacy));
+        Check(Clear(new JArray(newer)) && JObject.Parse(File.ReadAllText(file))["entries"]!.Select(e => (string?)e["id"])
+            .SequenceEqual(new[] { active, pinned, hidden }), "Clearing a visible request evicted hidden history.");
+        Console.WriteLine("PASS: request history clear requires current scope and keeps pinned, active and unselected records.");
+    }
+
     private static void PersistentPolicyAndTeamMentions(string root)
     {
         // 1. Persistent mode policy: default 24h (1440 min), max 30*24h (43200 min).
@@ -317,21 +458,143 @@ internal static class Program
         public event EventHandler<UiMessage>? MessageReceived;
         public Task PostAsync(UiMessage message, CancellationToken cancellationToken = default)
         {
-            if (message.Type == UiMessageTypes.AgentsReply && message.Payload is JObject reply) replies.Add(reply, cancellationToken);
+            if (message.Type is UiMessageTypes.AgentsReply or UiMessageTypes.AgentsHistoryReply && message.Payload is JObject reply) replies.Add(reply, cancellationToken);
             return Task.CompletedTask;
         }
-        internal JObject Command(string action, JObject payload)
+        internal JObject Command(string action, JObject payload, string type = UiMessageTypes.AgentsCommand)
         {
             var id = Guid.NewGuid().ToString("N");
             payload["action"] = action;
             payload["requestId"] = id;
-            payload["scope"] = "project";
-            MessageReceived?.Invoke(this, new UiMessage(UiMessageTypes.AgentsCommand, payload));
+            if (type == UiMessageTypes.AgentsCommand) payload["scope"] = "project";
+            MessageReceived?.Invoke(this, new UiMessage(type, payload));
             if (!replies.TryTake(out var reply, TimeSpan.FromSeconds(5)) || (string?)reply["requestId"] != id)
                 throw new InvalidOperationException("No correlated team reply: " + action);
             return reply;
         }
         public void Dispose() => replies.Dispose();
+    }
+
+    private static void AcpWorkflow(string parent)
+    {
+        const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+        var root = Directory.CreateDirectory(Path.Combine(parent, "acp-work")).FullName;
+        var host = new OfflineKnowledgeHost(root, Path.Combine(parent, "acp-data"));
+        using var session = host.Session(new PompSessionOptions { UserHome = parent, UserTeamsDirectory = Path.Combine(parent, "teams") });
+        var type = typeof(PompSession);
+        void Set(string field, object? value) => type.GetField(field, Hidden)!.SetValue(session, value);
+        object Create(string name, params object[] args) => Activator.CreateInstance(type.GetNestedType(name, BindingFlags.NonPublic)!,
+            Hidden | BindingFlags.Public, null, args, null)!;
+        using var client = new AcpClient(new SystemOmpProcessLauncher(), NullPompLogger.Instance, null);
+        const string id = "acp:workflow";
+        host.Open(session, id);
+        type.GetProperty("IsAcp", Hidden)!.SetValue(session, true);
+        Set("_info", new SessionInfoPayload { SessionId = id, WorkingDirectory = root, RecoveryStatus = "ready" });
+        Set("_recoveryStatus", "ready");
+        Set("_sessionSwitchUncertain", false);
+        Set("_bridgeState", new BridgeStatePayload { State = BridgeState.Running });
+        Set("_acpClient", client);
+        var projection = Create("AcpProjection", session, client, false, false);
+        Set("_acpProjection", projection);
+        JObject Command(string kind, JObject fields)
+        {
+            fields["root"] = root; fields["sessionId"] = id; fields["requestId"] = Guid.NewGuid().ToString("N");
+            JObject? reply = null;
+            session.RunPlanCommandAsync(new UiMessage(kind, fields), message => reply = message.Payload).GetAwaiter().GetResult();
+            return reply ?? throw new InvalidOperationException("No workflow reply.");
+        }
+        JObject Page() => Command(UiMessageTypes.AgentPlanPage, new JObject());
+        void Report() => projection.GetType().GetMethod("Update", Hidden)!.Invoke(projection, new object[] {
+            new JObject { ["sessionUpdate"] = "plan", ["entries"] = new JArray(
+                new JObject { ["content"] = "inspect", ["status"] = "in_progress" },
+                new JObject { ["content"] = "skip", ["status"] = "abandoned" },
+                new JObject { ["content"] = "verify", ["status"] = "pending" }) }
+        });
+        Report();
+        var page = Page();
+        Check((int?)page["total"] == 3 && (bool?)page["editable"] == true && session.ConversationPlan is { Ready: true, PlanOpenCount: 2 }
+            && (string?)page["revision"] != null, "ACP plan did not reach the editable Work page: " + page);
+        var edit = new JObject { ["op"] = "updateTask", ["phase"] = 0, ["task"] = 2, ["content"] = "verify again", ["revision"] = page["revision"] };
+        Check((bool?)Command(UiMessageTypes.AgentPlanEdit, edit)["ok"] == true, "ACP edit refused.");
+        Check((bool?)Command(UiMessageTypes.AgentPlanEdit, edit)["ok"] == false, "Stale edit overwrote ACP work.");
+        Report();
+        Check((string?)Page().SelectToken("rows[2].content") == "verify again", "CLI scratch plan overwrote a user edit.");
+        using var mcp = (AcpMcpServer)type.GetMethod("AcpChatTools", Hidden)!.Invoke(session, new object[] { client, root })!;
+        var run = Create("AcpRun", Create("TurnState", "turn", "plan-1"), projection, mcp.EditGate!, new PompModePayload { Mode = "normal" },
+            "medium", false, CancellationToken.None, CancellationToken.None);
+        run.GetType().GetField("Prompting", Hidden)!.SetValue(run, true);
+        Set("_acpRun", run);
+        HostToolResult Todo(string op, JToken? revision = null, int task = 0)
+        {
+            var args = new JObject { ["op"] = op };
+            if (revision != null) { args["revision"] = revision; args["phase"] = 0; args["task"] = task; }
+            var call = new HostToolInvocation("host", "tool", "todo", args);
+            return ((Task<HostToolResult>)type.GetMethod("AcpControlAsync", Hidden)!.Invoke(session, new object[] { client, call, CancellationToken.None })!).GetAwaiter().GetResult();
+        }
+        try
+        {
+            AcpPermissions.VerifyBridge(mcp, false, request =>
+            {
+                Check(request(null)["result"]!["tools"]!.Any(tool => (string?)tool["name"] == "todo"), "No workflow tool on the ACP bridge.");
+                var view = request("todo", new JObject { ["op"] = "view" });
+                Check((string?)view.SelectToken("result.content[0].text") is string text && text.Contains("verify again"),
+                    "ACP could not read the edited workflow: " + view);
+            });
+            var revision = Page()["revision"]!;
+            Check(Todo("done", page["revision"]).IsError && Todo("done", revision, 2).IsError, "Stale or unstarted task marked complete.");
+            var done = Todo("done", revision);
+            Check(!done.IsError && done.Content.Single().Text!.Contains("verify again") && (string?)Page().SelectToken("rows[2].status") == "in_progress"
+                && session.ConversationPlan!.PlanOpenCount == 1, "Completing an ACP task did not advance past abandoned work.");
+            Check(!Todo("done", Page()["revision"], 2).IsError && session.ConversationPlan!.PlanOpenCount == 0 && (int?)Page()["completedCount"] == 2,
+                "ACP completion did not reach the Work page.");
+            var store = new AgentHookStore(host.DataDirectory, root);
+            store.SaveWorkflow(Workflow("Saved checks", "test"), null, null);
+            Check(Todo("list").Content.Single().Text!.Contains("Saved checks"), "Missing saved workflow.");
+            Check(session.ConversationPlan!.PlanOpenCount == 0, "Listing templates started a workflow.");
+            type.GetMethod("ClearAcpActionsLocked", Hidden)!.Invoke(session, null);
+            Check((int?)Page()["total"] == 0, "New standalone ACP session inherited the old workflow.");
+            session.BeginAutomationRun("readOnly", null);
+            session.InstallWorkflowAsync(id, Workflow("Checks", "build", "verify"), CancellationToken.None).GetAwaiter().GetResult();
+            Check((int?)Page()["total"] == 2 && (string?)Page().SelectToken("rows[0].status") == "pending", "Saved workflow was not installed intact.");
+            Refuses(() => session.InstallWorkflowAsync(id, Workflow("Other", "replace"), CancellationToken.None).GetAwaiter().GetResult(),
+                "Automation overwrote live work.");
+            Check(Todo("list").IsError && !Todo("start", Page()["revision"]).IsError, "Read-only automation must track only its own workflow.");
+            if (Environment.GetEnvironmentVariable("POMP_TEST_ENGINE") is string engine)
+            {
+                KnowledgeGuardChecks.VerifyEngineStartup(engine, Path.Combine(parent, "workflow-engine"), connection =>
+                {
+                    JObject State() => (JObject)connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(5), CancellationToken.None)
+                        .GetAwaiter().GetResult().Data!;
+                    var nativeId = (string)State()["sessionId"]!;
+                    var plan = PompSession.WorkflowPlan(new JObject { ["messageCount"] = 0 }, Workflow("Native", "first", "second"));
+                    Check(connection.SendCommandAsync(OmpCommands.SetTodos(plan), TimeSpan.FromSeconds(5), CancellationToken.None)
+                        .GetAwaiter().GetResult().Success, "Could not seed native workflow.");
+                    type.GetProperty("IsAcp", Hidden)!.SetValue(session, false);
+                    Set("_info", new SessionInfoPayload { SessionId = nativeId, WorkingDirectory = root, RecoveryStatus = "ready" });
+                    Set("_acpBoundSession", nativeId);
+                    Set("_acpDisplayModel", new ModelInfoPayload { Provider = "antigravity-acp", Id = "acp" });
+                    Set("_epochConnection", connection);
+                    var state = session.Bridge.GetType().GetField("_state", Hidden)!;
+                    state.SetValue(session.Bridge, BridgeState.Running);
+                    try
+                    {
+                        var live = JObject.Parse(Todo("view").Content.Single().Text!);
+                        Check((string?)live.SelectToken("next.content") == "first", "ACP did not read native work.");
+                        var started = Todo("start", live["revision"]);
+                        Check(!started.IsError, "ACP could not start a native task: " + started.Content.Single().Text);
+                        var advanced = Todo("done", JObject.Parse(started.Content.Single().Text!)["revision"]);
+                        var tasks = State().SelectToken("todoPhases[0].tasks")!;
+                        Check(!advanced.IsError && (string?)tasks[0]!["status"] == "completed" && (string?)tasks[1]!["status"] == "in_progress"
+                            && session.ConversationPlan!.PlanOpenCount == 1, "Native engine and ACP diverged: " + advanced.Content.Single().Text);
+                    }
+                    finally { Set("_epochConnection", null); state.SetValue(session.Bridge, BridgeState.Stopped); }
+                    Console.WriteLine("PASS: selected ACP model reads and advances the native conversation's live workflow.");
+                });
+            }
+        }
+        finally { Set("_acpRun", null); ((CancellationTokenSource)run.GetType().GetField("Stop", Hidden)!.GetValue(run)!).Dispose(); }
+        Check(Todo("view").IsError, "A detached turn retained workflow access.");
+        Console.WriteLine("PASS: ACP workflow projection, edits, status updates, next task, saved list and turn isolation.");
     }
 
     private static void Main(string[] args)
@@ -340,8 +603,31 @@ internal static class Program
         Directory.CreateDirectory(root);
         try
         {
+            if (args.Length == 1 && args[0] == "--background-sessions")
+            {
+                BackgroundSessionChecks.Run(root);
+                return;
+            }
+            if (args.Length == 1 && args[0] == "--history-open")
+            {
+                HistoryOpenChecks.Run(root);
+                return;
+            }
+            if (args.Length == 0 || args.Length == 1 && args[0] == "--problem-agent")
+            {
+                ProblemAgentChecks.Run(Path.Combine(root, "problem-agent"));
+                if (args.Length > 0) return;
+            }
+            if (args.Length == 0 || args[0] == "--background-history") { BackgroundHistory(root); if (args.Length > 0) return; }
+            if (args.Length == 0 || args[0] == "--request-history") { RequestHistory(root); if (args.Length > 0) return; }
+            if (args.Length == 1 && args[0] == "--acp-ultra") { AcpUltraChecks.Run(root); return; }
+            if (args.Length == 1 && args[0] == "--workflow-history") { WorkflowRunHistory(root); return; }
+            if (args.Length == 1 && args[0] == "--history-clear") { RemoteActivityChecks.Run(root); return; }
+            if (args.Length == 1 && args[0] == "--acp-workflow") { AcpWorkflow(root); SavedWorkflows(root); WorkflowRunHistory(root); return; }
             WorkTargetChecks.Run(root);
             if (args.Length == 1 && args[0] == "--work-targets") return;
+            AcpWorkflow(root);
+            AcpUltraChecks.Run(Path.Combine(root, "acp-ultra"));
             var roster = new AgentRoster(Path.Combine(root, "workspace"), Path.Combine(root, "user"), Path.Combine(root, "settings", "teams"));
             Directory.CreateDirectory(roster.WorkspaceRoot!);
             Directory.CreateDirectory(roster.UserRolesDirectory);
@@ -389,6 +675,8 @@ internal static class Program
             Check(!File.Exists(Path.Combine(roster.ProjectRolesDirectory!, "helper.md")) && roster.ListRoles().Single(r => r.Name == "helper").Hash == original.Hash, "A rejected write changed a file.");
             Console.WriteLine("PASS: unique roster; scoped and built-in overrides, restoration, malformed files, duplicate and stale edits.");
             SavedWorkflows(root);
+            WorkflowRunHistory(root);
+            RemoteActivityChecks.Run(root);
             PersistentPolicyAndTeamMentions(root);
             DisconnectAndOverlayChecks(root);
             KnowledgeAutoSelectionChecks(root);

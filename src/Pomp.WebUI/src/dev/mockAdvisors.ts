@@ -1,4 +1,5 @@
 import { advisorSlug, validAdvisorDocument } from '../advisors';
+import { newId } from '../format';
 import { BUNDLED_ADVISORS } from '../../../Pomp.OmpExtension/lib/bundled-advisors';
 import type { AdvisorDocument, AdvisorNote, AdvisorScope, AdvisorsCommand, HostMessageType, HostToUi } from '../protocol';
 
@@ -28,11 +29,21 @@ export function createMockAdvisors({ post, root, sessionId, model }: {
   // This conversation's own on/off per advisor (slug → on), over the files' enabled; and the notes advisors gave in it.
   const choices = new Map<string, boolean>();
   const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60000).toISOString();
-  const notes: AdvisorNote[] = mode === 'populated' ? [
+  const initialNotes: AdvisorNote[] = mode === 'populated' ? [
     { advisor: 'review', severity: 'concern', note: 'The new loop skips the last token when the input ends without a newline. Check `Parser.ReadAll` before relying on it.', at: minutesAgo(42) },
     { advisor: 'review', severity: 'nit', note: 'Rename `tmp` in `Parser.Next` to say what it holds.', at: minutesAgo(17) },
     { advisor: 'review', severity: 'blocker', note: 'The edit removes the null check on `input`; `Parse(null)` now throws a NullReferenceException.\n\n```csharp\nif (input == null) throw new ArgumentNullException(nameof(input));\n```', at: minutesAgo(3) },
   ] : [];
+  const sessions = new Map<string, AdvisorNote[]>();
+  const sessionNotes = () => {
+    const id = sessionId();
+    let notes = sessions.get(id);
+    if (!notes) {
+      notes = initialNotes.map(note => ({ ...note, historyId: newId() }));
+      sessions.set(id, notes);
+    }
+    return notes;
+  };
   const isOn = (entry: { name: string; enabled: boolean }) => choices.get(advisorSlug(entry.name)) ?? entry.enabled;
   // ?advisors=many fills both files with 60 advisors each (scale check of the two paged tables; there is no count limit).
   const many = (prefix: string): AdvisorDocument['advisors'] => mode === 'many' ? Array.from({ length: 60 }, (_, index) => ({ name: `${prefix}-${index + 1}`, enabled: index % 7 !== 6, reviewMode: 'turn' as const })) : [];
@@ -72,7 +83,22 @@ export function createMockAdvisors({ post, root, sessionId, model }: {
       documents[scope] = structuredClone(command.document); revision++;
       post('advisors/reply', { requestId, ok: true, scope, path: paths[scope], hash: hash(scope), applied: mode !== 'not-applied' }); snapshot(); return;
     }
-    if (action === 'history') { post('advisors/reply', { requestId, ok: true, history: enabled ? HISTORY : null, truncated: false, notes: structuredClone(notes) }); return; }
+    if (action === 'history' || action === 'clearNotes') {
+      const { name, ids } = command;
+      if ((action === 'clearNotes' || command.sessionId !== undefined) && (!command.sessionId || command.sessionId !== sessionId())
+        || name !== undefined && (typeof name !== 'string' || !name.trim() || name.length > 200)) return error('Invalid advisor history request.');
+      const notes = sessionNotes();
+      const selected = name === undefined ? notes : notes.filter(row => row.advisor === name);
+      if (action === 'clearNotes') {
+        if (!Array.isArray(ids) || !ids.length) return error('Invalid advisor history request.');
+        const removed = new Set(ids);
+        const retained = selected.filter(row => !removed.has(row.historyId!));
+        if (removed.size !== ids.length || selected.length - retained.length !== ids.length) return error('Invalid advisor history request.');
+        sessions.set(sessionId(), name === undefined ? retained : notes.filter(row => !removed.has(row.historyId!)));
+        return post('advisors/reply', { requestId, ok: true, notes: structuredClone(retained) });
+      }
+      return post('advisors/reply', { requestId, ok: true, history: enabled ? HISTORY : null, truncated: false, notes: structuredClone(selected) });
+    }
     if (action === 'openHistory') { if (enabled) post('advisors/reply', { requestId, ok: true }); else error('This advisor has no transcript.'); return; }
     if (action === 'select' && command.name) {
       const roster = effectiveRoster();
@@ -80,7 +106,7 @@ export function createMockAdvisors({ post, root, sessionId, model }: {
       if (command.on && !enabled) for (const other of roster) if (advisorSlug(other.name) !== advisorSlug(command.name)) choices.set(advisorSlug(other.name), false);
       enabled = roster.some(isOn);
       snapshot(); post('advisors/reply', { requestId, ok: true });
-      if (command.on) { const note: AdvisorNote = { advisor: command.name, severity: 'concern', note: `${command.name}: \`Parser.ReadAll\` drops the last token.`, at: new Date().toISOString() }; notes.push(note); post('chat/advisorNotes', { notes: [note] }); }
+      if (command.on) { const note: AdvisorNote = { historyId: newId(), advisor: command.name, severity: 'concern', note: `${command.name}: \`Parser.ReadAll\` drops the last token.`, at: new Date().toISOString() }; sessionNotes().push(note); post('chat/advisorNotes', { notes: [note] }); }
       return;
     }
     if (action === 'enable' || action === 'disable') { enabled = action === 'enable'; snapshot(); post('advisors/reply', { requestId, ok: true }); return; }

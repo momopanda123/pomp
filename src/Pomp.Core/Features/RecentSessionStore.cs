@@ -633,12 +633,18 @@ namespace Pomp.Features
                 try
                 {
                     using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    var bytes = new byte[(int)Math.Min(length, ReadBudget)]; var read = 0;
-                    while (read < bytes.Length) { var count = stream.Read(bytes, read, bytes.Length - read); if (count == 0) break; read += count; }
-                    var complete = read == length;
-                    var text = Encoding.UTF8.GetString(bytes, 0, read).TrimStart('﻿');
-                    if (!complete) { var end = text.LastIndexOf('\n'); text = end < 0 ? "" : text.Substring(0, end + 1); }
-                    metadata = ParseSession(text, complete, modified);
+                    var bytes = new byte[(int)Math.Min(length, ReadBudget)];
+                    ReadBytes(stream, bytes, 0, bytes.Length);
+                    var complete = bytes.Length == length;
+                    var prefix = complete ? bytes.Length : Array.LastIndexOf(bytes, (byte)'\n') + 1;
+                    var text = Encoding.UTF8.GetString(bytes, 0, prefix).TrimStart('﻿');
+                    metadata = ParseSession(text, complete, modified, out var activity, out var created);
+                    if (metadata != null)
+                    {
+                        if (!complete && TailActivity(stream, bytes, prefix, length) is DateTime tail && (!activity.HasValue || tail > activity))
+                            activity = tail;
+                        metadata["activityUtc"] = (activity ?? created ?? JournalCreationUtc(info)).ToString("O", CultureInfo.InvariantCulture);
+                    }
                 }
                 catch (JsonException) { }
                 lock (CacheLock)
@@ -653,12 +659,116 @@ namespace Pomp.Features
             catch (Exception ex) when (IsFileFailure(ex)) { return null; }
         }
 
+        private static void ReadBytes(Stream stream, byte[] bytes, int offset, int size)
+        {
+            while (size > 0)
+            {
+                var count = stream.Read(bytes, offset, size);
+                if (count == 0) throw new EndOfStreamException();
+                offset += count;
+                size -= count;
+            }
+        }
+
+        private static JObject ParseRow(string line)
+        {
+            using var json = new JsonTextReader(new StringReader(line)) { MaxDepth = 32, DateParseHandling = DateParseHandling.None };
+            var entry = JObject.Load(json);
+            if (json.Read()) throw new JsonReaderException("Unexpected trailing session data.");
+            return entry;
+        }
+
+        // A migration can replace the file, but not the original omp creation stamp in its name.
+        private static DateTime JournalCreationUtc(FileInfo info)
+        {
+            var name = info.Name;
+            return name.Length > 24 && name[24] == '_' &&
+                DateTime.TryParseExact(name.Substring(0, 24), "yyyy-MM-dd'T'HH-mm-ss-fff'Z'", CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var created) ? created : info.CreationTimeUtc;
+        }
+
+        internal static DateTime? TimestampUtc(JToken? value)
+        {
+            if (value is JValue { Value: long ms } && ms > 0 && ms <= DateTimeOffset.MaxValue.ToUnixTimeMilliseconds())
+                return DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime;
+            if (value is JValue { Value: string s } && s.Length is >= 19 and <= 40 && s[4] == '-' && s[7] == '-' &&
+                DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var stamp))
+                return stamp.UtcDateTime;
+            return null;
+        }
+
+        // A restored or branched exchange can be journalled well after its bubbles were shown.
+        private static DateTime? MessageActivity(JObject entry)
+        {
+            var type = entry.GetString("type");
+            var message = type == "message" ? entry.GetObject("message") : type == "custom_message" ? entry : null;
+            if (message == null) return null;
+            var role = message.GetString("role");
+            if (role is "user" or "assistant") return TimestampUtc(message["timestamp"]) ?? TimestampUtc(entry["timestamp"]);
+            if ((type != "custom_message" && role != "custom") || message.GetString("customType") != PompSession.RelayCustomType ||
+                message["details"] is not JObject details || details.GetString("relayId") == null ||
+                details.GetString("kind") is not ("sent" or "result" or "acp")) return null;
+            DateTime? latest = null;
+            if (details.GetString("kind") == "acp" && details["parts"] is JArray parts)
+                foreach (var part in parts.OfType<JObject>())
+                    if (part.GetString("role") is "user" or "assistant" && TimestampUtc(part["timestamp"]) is DateTime time &&
+                        (!latest.HasValue || time > latest)) latest = time;
+            return latest ?? TimestampUtc(details["at"]) ?? TimestampUtc(message["timestamp"]) ?? TimestampUtc(entry["timestamp"]);
+        }
+
+        // The title scan stops at 64 KiB. Walk complete lines backwards from EOF using the same buffer;
+        // widen only across a split record, and never scan more than the preview budget on a cache miss.
+        private static DateTime? TailActivity(Stream stream, byte[] bytes, int prefix, long length)
+        {
+            var floor = Math.Max(prefix, length - 1024 * 1024);
+            var end = length;
+            DateTime? latest = null;
+            for (var pos = length; pos > floor;)
+            {
+                var size = (int)Math.Min(pos - floor, bytes.Length);
+                stream.Position = pos -= size;
+                ReadBytes(stream, bytes, 0, size);
+                for (var i = size - 1; i >= 0 || (i == -1 && pos == prefix); i--)
+                {
+                    if (i >= 0 && bytes[i] != '\n') continue;
+                    var start = pos + i + 1;
+                    var count = (int)(end - start);
+                    end = start - 1;
+                    if (count <= 0) continue;
+                    var offset = i + 1;
+                    var row = bytes;
+                    if (offset + count > size)
+                    {
+                        row = new byte[count];
+                        var first = size - offset;
+                        Buffer.BlockCopy(bytes, offset, row, 0, first);
+                        ReadBytes(stream, row, first, count - first);
+                        offset = 0;
+                    }
+                    try
+                    {
+                        var line = Encoding.UTF8.GetString(row, offset, count);
+                        if (string.IsNullOrWhiteSpace(line)) continue;
+                        var entry = ParseRow(line);
+                        if (MessageActivity(entry) is not DateTime time) continue;
+                        if (!latest.HasValue || time > latest) latest = time;
+                        // Pending relays may be flushed out of order on reopen. Compare them
+                        // with the last ordinary chat message before stopping the scan.
+                        if (entry.GetObject("message").GetString("role") is "user" or "assistant") return latest;
+                    }
+                    catch (JsonException) { } // An interrupted append must not hide the preceding exchange.
+                }
+            }
+            return latest;
+        }
+
         /// <remarks>
         /// omp 18 session files start with a fixed-width title line rewritten in place (<c>{"type":"title","v":1,"title":…}</c>),
         /// then the <c>{"type":"session",…}</c> header; renames also append <c>{"type":"title_change","title":…}</c>.
         /// </remarks>
-        private static JObject? ParseSession(string text, bool complete, DateTime modified)
+        private static JObject? ParseSession(string text, bool complete, DateTime modified, out DateTime? activity, out DateTime? created)
         {
+            activity = created = null;
             JObject? result = null; var count = 0; string? slotTitle = null; string? headerName = null; string? changeName = null; var titleLineSeen = false;
             HashSet<string>? exchanges = null;
             using var lines = new StringReader(text);
@@ -666,10 +776,9 @@ namespace Pomp.Features
             while ((line = lines.ReadLine()) != null)
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
-                using var json = new JsonTextReader(new StringReader(line)) { MaxDepth = 32, DateParseHandling = DateParseHandling.None };
-                var entry = JObject.Load(json);
-                if (json.Read()) throw new JsonReaderException("Unexpected trailing session data.");
+                var entry = ParseRow(line);
                 var type = entry.GetString("type");
+                if (MessageActivity(entry) is DateTime time && (!activity.HasValue || time > activity)) activity = time;
                 if (result == null)
                 {
                     if (type == "title" && !titleLineSeen)
@@ -682,6 +791,7 @@ namespace Pomp.Features
                     var id = entry.GetString("id");
                     if (type != "session" || string.IsNullOrWhiteSpace(id) || id!.Length > 256 || id.Any(char.IsControl)) return null;
                     result = new JObject { ["sessionId"] = id, ["modifiedUtc"] = modified.ToString("O", CultureInfo.InvariantCulture) };
+                    created = TimestampUtc(entry["timestamp"]) ?? TimestampUtc(entry["createdAt"]);
                     if (!titleLineSeen) headerName = entry.GetString("title") ?? entry.GetString("name");
                 }
                 else if (type == "title_change" || type == "session_info") changeName = entry.GetString(type == "title_change" ? "title" : "name") ?? changeName;

@@ -27,8 +27,8 @@ namespace Pomp.Hosting
         /// <summary>The workspace's run history, newest first (empty when it cannot be read).</summary>
         JArray Runs(string root);
 
-        /// <summary>Clears the finished runs of the workspace's history (runs still going stay); throws when the history cannot be written.</summary>
-        void ClearRuns(string root);
+        /// <summary>Removes only the selected, finished runs. Throws when the history cannot be written.</summary>
+        void ClearRuns(string root, ISet<string> ids);
 
         /// <summary>Whether IDE saves and builds may not start rules now: a run that may change files is going, or ended a moment ago (its saves and builds).</summary>
         bool HoldsIdeEvents(string root);
@@ -91,9 +91,16 @@ namespace Pomp.Hosting
                 {
                     var connection = RequirePlanEditable(session);
                     using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, CurrentEpochToken());
-                    var before = await ReadPlanStateAsync(connection, linked.Token, session).ConfigureAwait(false);
+                    var before = await ReadEditablePlanAsync(connection, linked.Token, session).ConfigureAwait(false);
                     var plan = WorkflowPlan(before, workflow);
-                    await SetPlanAsync(session, connection, linked.Token, plan).ConfigureAwait(false);
+                    if (connection == null)
+                    {
+                        lock (_stateLock) if (AutomationLimitsLocked() == null) throw new InvalidOperationException(ModeChangedMessage);
+                        await SetPlanAsync(session, null, linked.Token, plan, null).ConfigureAwait(false);
+                        completion.TrySetResult(true);
+                        return;
+                    }
+                    await SetPlanAsync(session, connection, linked.Token, plan, null).ConfigureAwait(false);
                     (long Streaming, long Mode) revision; lock (_stateLock) revision = SnapshotRevisionLocked;
                     var after = await ReadPlanStateAsync(connection, linked.Token, session).ConfigureAwait(false);
                     if (!JToken.DeepEquals(plan, after["todoPhases"]) ||

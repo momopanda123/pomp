@@ -443,7 +443,7 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
 #### 버전 정의
 
 - `engines/omp/engine.props`가 버전, 패치 빌드 출처, 자산 이름, 크기, SHA-256과 고지 파일 SHA-256을 고정한다.
-- 현재 상위 omp **19.8.8**(커밋 `70577af35713198c959a130d1bc7b650e6d0d3ad`)에 `engines/omp/pomp-v19.8.8.patch`를
+- 현재 상위 omp **19.8.10**(커밋 `3d15822d37f008300c4512b7f279aa3894829b45`)에 `engines/omp/pomp-v19.8.10.patch`를
   적용하고 공급자 카탈로그를 다시 생성한 빌드다. 실행 파일의 크기와 SHA-256은 [`engine.props`](../engines/omp/engine.props)에서 확인한다.
 - 라이선스는 MIT(`engines/omp/LICENSE.upstream`).
 

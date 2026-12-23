@@ -782,7 +782,7 @@ internal static class MultiAccountChecks
         public void Dispose() => Kill();
     }
 
-    private sealed class CommandInputStream : Stream
+    internal sealed class CommandInputStream : Stream
     {
         private readonly Action<JObject> _onCommand;
         private readonly MemoryStream _buffer = new MemoryStream();
@@ -812,7 +812,7 @@ internal static class MultiAccountChecks
         }
     }
 
-    private sealed class DuplexPipeStream : Stream
+    internal sealed class DuplexPipeStream : Stream
     {
         private readonly BlockingCollection<byte[]> _chunks = new BlockingCollection<byte[]>();
         private byte[]? _current;

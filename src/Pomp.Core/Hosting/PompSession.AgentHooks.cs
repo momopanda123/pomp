@@ -29,7 +29,7 @@ namespace Pomp.Hosting
         private int _hookForwards;
         private readonly HashSet<string> _hookSeen = new HashSet<string>(StringComparer.Ordinal);
         private readonly List<JObject> _hookLog = new List<JObject>();
-        /// <summary>The run history keeps its newest rows while they fit this many bytes: no count limit (the page pages it).</summary>
+        /// <summary>Newest firings first, bounded by the state message budget.</summary>
         private const int MaxHookLogBytes = 256 * 1024;
         private static void TrimNewestFirst(List<JObject> rows, int maxBytes)
         {
@@ -192,7 +192,7 @@ namespace Pomp.Hosting
                 {
                     if ((_info.SessionId ?? "") != session) return;
                     foreach (var rule in matching)
-                        _hookLog.Insert(0, new JObject { ["at"] = firedAt.ToString("O"), ["rule"] = rule.Name, ["event"] = kind, ["source"] = "IDE", ["outcome"] = PompLanguage.Pick("건너뜀 · 자동화 실행 중", "Skipped · Automation running") });
+                        _hookLog.Insert(0, new JObject { ["id"] = Guid.NewGuid().ToString("N"), ["at"] = firedAt.ToString("O"), ["rule"] = rule.Name, ["event"] = kind, ["source"] = "IDE", ["outcome"] = PompLanguage.Pick("건너뜀 · 자동화 실행 중", "Skipped · Automation running") });
                     TrimNewestFirst(_hookLog, MaxHookLogBytes);
                 }
                 PublishAgentHooks();
@@ -228,7 +228,7 @@ namespace Pomp.Hosting
                 lock (_stateLock)
                 {
                     if ((_info.SessionId ?? "") != session) return; // Another conversation: its log starts empty.
-                    _hookLog.Insert(0, new JObject { ["at"] = DateTimeOffset.UtcNow.ToString("O"), ["rule"] = rule.Name, ["event"] = kind, ["source"] = "IDE", ["outcome"] = outcome });
+                    _hookLog.Insert(0, new JObject { ["id"] = Guid.NewGuid().ToString("N"), ["at"] = DateTimeOffset.UtcNow.ToString("O"), ["rule"] = rule.Name, ["event"] = kind, ["source"] = "IDE", ["outcome"] = outcome });
                     TrimNewestFirst(_hookLog, MaxHookLogBytes);
                 }
             }
@@ -362,10 +362,13 @@ namespace Pomp.Hosting
                     case "delete": store.Delete(id ?? "", revision); break;
                     case "clearRuns":
                     {
-                        // The page's "clear history": this conversation's rule firings and the workspace's finished runs.
-                        string workspace;
-                        lock (_stateLock) { _hookLog.Clear(); workspace = _workingDirectory; }
-                        AutomationHost?.ClearRuns(workspace);
+                        var runs = HistorySelection.Read(args["ids"]);
+                        var events = HistorySelection.Read(args["eventIds"]);
+                        if (runs == null || events == null)
+                            throw new ArgumentException(PompLanguage.Pick("잘못된 기록 선택", "Invalid history selection"));
+                        if (runs.Count != 0) AutomationHost?.ClearRuns(root, runs);
+                        if (events.Count != 0)
+                            lock (_stateLock) _hookLog.RemoveAll(row => events.Contains((string)row["id"]!));
                         break;
                     }
                     case "runWorkflow":
@@ -447,7 +450,7 @@ namespace Pomp.Hosting
                 lock (_stateLock)
                 {
                     if ((_info.SessionId ?? "") != session) return; // Another conversation: its log starts empty.
-                    _hookLog.Insert(0, new JObject { ["at"] = DateTimeOffset.UtcNow.ToString("O"), ["rule"] = rule.Name, ["event"] = kind, ["source"] = source, ["outcome"] = outcome });
+                    _hookLog.Insert(0, new JObject { ["id"] = Guid.NewGuid().ToString("N"), ["at"] = DateTimeOffset.UtcNow.ToString("O"), ["rule"] = rule.Name, ["event"] = kind, ["source"] = source, ["outcome"] = outcome });
                     TrimNewestFirst(_hookLog, MaxHookLogBytes);
                 }
             }

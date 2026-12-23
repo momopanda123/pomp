@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
@@ -40,12 +41,98 @@ namespace Pomp.Hosting
             };
         }
 
-        private void ResetAcpModeLocked(AcpClient? client)
+        // A different main model starts with a fresh run, not a new Ultra worker selection.
+        private PompModePayload AcpModeForModel(PompModePayload? previous) =>
+            AcpMode(from: previous?.Mode == "ultra" ? previous : null);
+
+        private void ResetAcpModeLocked(AcpClient? client, PompModePayload? selection = null)
         {
             if (_acpRestore != null) _oneShotRestore = null;
             _acpRestore = null;
             _acpModeModel = client?.Model.Id;
-            _acpMode = client == null ? null : AcpMode();
+            _acpMode = selection ?? (client == null ? null : AcpMode());
+        }
+
+        private void ValidateAcpUltraWorkers(AcpClient client, List<UltraWorkerEntry>? workers)
+        {
+            if (workers == null || _partner.Kind == "team") return;
+            foreach (var entry in workers) ResolveAcpWorker(entry.Worker, entry.Thinking, client);
+        }
+
+        private static void ValidateAcpFixedEffort(string level, string? current, JArray levels)
+        {
+            if (current == null || !levels.Values<string>().Contains(current) || !levels.Values<string>().Contains(level))
+                throw new InvalidOperationException(PompLanguage.Pick("지원하지 않는 추론 수준입니다.", "Unsupported thinking level."));
+        }
+
+        private static string? AcpEffort(PompModePayload mode, string? current, JArray levels, string body)
+        {
+            if (mode.Mode != "persistent" || mode.PersistentThinking is not string level) return current;
+            if (level != "auto")
+            {
+                // The provider can refresh its options between selection and dispatch.
+                ValidateAcpFixedEffort(level, current, levels);
+                return level;
+            }
+            if (current == null || levels.Count < 2 || !levels.Values<string>().Contains(current)) return current;
+            if (levels.Values<string>().Contains("auto")) return "auto";
+
+            // Never infer the order of opaque choices from their position in the provider's menu.
+            // Prefer ordinary low/medium/high over extremes, but still adapt on a sparse scale.
+            int lowest = int.MaxValue, highest = -1;
+            string? first = null, last = null, low = null, medium = null, high = null;
+            foreach (var choice in levels.Values<string>())
+            {
+                var rank = choice switch
+                {
+                    "off" or "none" => 0, "minimal" => 1, "low" => 2, "medium" => 3,
+                    "high" => 4, "xhigh" or "extra" => 5, "max" => 6, _ => -1,
+                };
+                if (rank < 0) continue;
+                if (rank < lowest) { lowest = rank; first = choice; }
+                if (rank > highest) { highest = rank; last = choice; }
+                if (choice == "low") low = choice;
+                if (choice == "medium") medium = choice;
+                if (choice == "high") high = choice;
+            }
+            if (lowest >= highest) return current;
+            var light = low != null && low != last ? low : first;
+            var heavy = high != null && high != first ? high : last;
+            return AcpRequestGrade(PromptDisplay.UserPreview(body)) switch
+            {
+                "high" => heavy,
+                "medium" => medium ?? light,
+                _ => light,
+            };
+        }
+
+        private static string AcpRequestGrade(string text)
+        {
+            // Slash commands keep their leading slash on the wire, so references follow rather than precede them.
+            if (text.StartsWith("/", StringComparison.Ordinal))
+            {
+                var suffix = text.IndexOf(PromptDisplay.AttachmentsHeader(false), StringComparison.Ordinal);
+                if (suffix < 0) suffix = text.IndexOf(PromptDisplay.AttachmentsHeader(true), StringComparison.Ordinal);
+                if (suffix >= 2 && text[suffix - 2] == '\n' && text[suffix - 1] == '\n') text = text.Substring(0, suffix - 2);
+            }
+
+            // Count substantive clauses rather than matching vocabulary or counting blank lines and punctuation.
+            var size = EstimateTokens(text);
+            if (size >= 48) return "high";
+            int clauses = 0, letters = 0;
+            for (var i = 0; i < text.Length; i++)
+            {
+                var c = text[i];
+                if (char.IsLetterOrDigit(c))
+                {
+                    if (++letters == 4) clauses++;
+                    if (clauses == 3) return "high";
+                }
+                else if (c is '\r' or '\n' or ';' or '。' or '；' ||
+                    ((c is '.' or '?' or '!' or ',') && i + 1 < text.Length && char.IsWhiteSpace(text[i + 1])))
+                    letters = 0;
+            }
+            return size >= 16 || clauses >= 2 ? "medium" : "low";
         }
 
         private Task ChangeAcpModeAsync(SessionModePayload request, SessionModeResultPayload result, AcpClient client, string model)
@@ -53,17 +140,14 @@ namespace Pomp.Hosting
             try
             {
                 RequireAcpWorkspace(ConversationRoot);
-                if (request.Mode == "ultra" && _partner.Kind != "team")
-                    foreach (var entry in request.UltraWorkers!)
-                        ResolveAcpWorker(entry.Worker, entry.Thinking, client);
+                ValidateAcpUltraWorkers(client, request.UltraWorkers);
                 if (request.Mode != "persistent" && request.MaxMinutes != null) throw new ArgumentException(ModeChangedMessage);
                 if (request.Mode == "persistent")
                 {
                     if (request.MaxMinutes is JToken limit && (PositiveInteger(limit) is not long n || n > ModePolicy.MaxMinutes))
                         throw new InvalidOperationException(PompLanguage.Pick($"시간 제한: 1~{ModePolicy.MaxMinutes}분", $"Time limit: 1–{ModePolicy.MaxMinutes} min"));
-                    if (request.PersistentThinking is { } level && level != "auto" &&
-                        (client.Thinking == null || !client.ThinkingLevels.Values<string>().Contains(level)))
-                        throw new InvalidOperationException(PompLanguage.Pick("지원하지 않는 추론 수준입니다.", "Unsupported thinking level."));
+                    if (request.PersistentThinking is { } level && level != "auto")
+                        ValidateAcpFixedEffort(level, client.Thinking, client.ThinkingLevels);
                 }
                 if (_goalRunner?.IsExecuting == true) throw new InvalidOperationException(ModeBusyMessage);
                 SessionInfoPayload info;

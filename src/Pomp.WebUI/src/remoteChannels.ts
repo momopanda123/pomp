@@ -44,7 +44,7 @@ export interface RemoteConnector {
   /** The webhook's local address the adapter posts to (`http://127.0.0.1:<port>/pomp/<id>`); null for other types. */
   inboundUrl: string | null;
 }
-export interface RemoteActivity { at: string; connector: string; level: string; kind: string; user: string | null; room: string | null; text: string }
+export interface RemoteActivity { id?: string; at: string; connector: string; level: string; kind: string; user: string | null; room: string | null; text: string }
 export interface RemoteState { window: string | null; workspace: string | null; types: RemoteType[]; targets: RemoteTargetOption[]; connectors: RemoteConnector[]; activity: RemoteActivity[] }
 /** `remote/state`: the whole state, plus the answer fields when it replies to a `remote/command`. */
 export interface RemoteStatePayload extends Partial<RemoteState> { requestId?: string | null; ok?: boolean; error?: string | null; message?: string | null; createdId?: string | null }
@@ -52,7 +52,8 @@ export interface RemoteStatePayload extends Partial<RemoteState> { requestId?: s
 /** The policy fields shared by `create` and `update`. */
 export interface RemotePolicy { workspace: string | null; access: RemoteAccess; sessionPolicy: RemoteSessionPolicy; defaultTarget: RemoteTargetRef; allowDirect: boolean; allowRooms: boolean; limits: RemoteLimits }
 export type RemoteCommandBody =
-  | { action: 'refresh' | 'clearActivity' }
+  | { action: 'refresh' }
+  | { action: 'clearActivity'; ids?: string[] }
   | ({ action: 'create'; type: string; name: string; values: Record<string, string>; secrets: Record<string, string> } & RemotePolicy)
   /** Only what changes; a secret set to a string is replaced, `null` clears it, a missing key stays. */
   | ({ action: 'update'; id: string; name?: string; values?: Record<string, string>; secrets?: Record<string, string | null> } & Partial<RemotePolicy>)
@@ -156,7 +157,8 @@ export function normalizeRemoteState(payload: unknown): RemoteState {
     connectors: list(p.connectors).map(connector).filter((c): c is RemoteConnector => c !== null),
     activity: list(p.activity).map(item => {
       const a = obj(item);
-      return { at: str(a.at), connector: str(a.connector), level: str(a.level, 'info'), kind: str(a.kind), user: strOrNull(a.user), room: strOrNull(a.room), text: str(a.text) };
+      const id = typeof a.id === 'string' && a.id.trim() ? a.id : undefined;
+      return { id, at: str(a.at), connector: str(a.connector), level: str(a.level, 'info'), kind: str(a.kind), user: strOrNull(a.user), room: strOrNull(a.room), text: str(a.text) };
     }),
   };
 }
@@ -316,13 +318,16 @@ export function useRemoteChannels(noReply: string, failed: string): RemoteChanne
   const run = useCallback((slot: string, command: RemoteCommandBody): string | null => {
     const requestId = newId();
     for (const [id, entry] of slots.current) if (entry.slot === slot) { window.clearTimeout(entry.timer); slots.current.delete(id); }
-    if (!send('remote/command', { ...command, requestId } as RemoteCommand)) {
-      setReplies(previous => ({ ...previous, [slot]: { requestId, pending: false, error: texts.current.failed } }));
-      return null;
-    }
+    // A host can deliver remote/state synchronously inside send.
     const timer = window.setTimeout(() => settle(requestId, { error: texts.current.noReply }), REMOTE_REPLY_TIMEOUT_MS);
     slots.current.set(requestId, { slot, timer });
     setReplies(previous => ({ ...previous, [slot]: { requestId, pending: true } }));
+    // JSON would drop an explicit undefined scope, turning it into the Messenger tab's full clear.
+    const invalidScope = command.action === 'clearActivity' && 'ids' in command && !Array.isArray(command.ids);
+    if (invalidScope || !send('remote/command', { ...command, requestId } as RemoteCommand)) {
+      settle(requestId, { error: texts.current.failed });
+      return null;
+    }
     return requestId;
   }, [settle]);
   const reply = useCallback((slot: string) => replies[slot], [replies]);

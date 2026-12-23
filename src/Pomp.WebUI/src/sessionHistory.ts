@@ -2,13 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { newId } from './format';
 import { makeTranslate, type Translate } from './i18n';
 import { sameRoot } from './knowledge';
-import { normalizeSessionHistory, onMessage, send, type SessionHistoryState, type UiToHost } from './protocol';
+import { onMessage, send, type SessionHistoryState, type UiToHost } from './protocol';
 import { omitClippedFile, referenceBasename, splitUserReferences } from './inlineFileReferences';
 
 type HistoryAction = UiToHost['session/history']['action'];
-interface Pending { action: HistoryAction; sessionId?: string; timer?: number; fromList?: boolean }
-/** Requests that only read: the host runs session requests one after another, so a rename or compaction may follow them. */
+interface Pending { action: HistoryAction; sessionId?: string; switchingTo?: string; timer?: number; fromList?: boolean }
 const READS: Partial<Record<HistoryAction, true>> = { refresh: true, preview: true, messages: true };
+const isRead = (request: Pending) => READS[request.action] || (request.action === 'switch' && request.timer !== undefined);
 /** The current conversation's own changes (also the /rename and /compact commands): their failures are told in the chat, the host's too. */
 const CHAT_ACTIONS: Partial<Record<HistoryAction, true>> = { rename: true, compact: true };
 
@@ -24,7 +24,7 @@ export function sessionLabel(t: Translate, id: string | undefined, title?: strin
 
 /**
  * One correlated store for the chat header and session page; previews never replace the list.
- * `pendingSwitch`: the id of the conversation change the page still waits for (a switch requested here ends with it).
+ * `pendingSwitch`: the navigation acknowledgement and its updated conversation list may arrive separately.
  */
 export function useSessionHistory(workspaceKey: string, sessionId: string | undefined, connected: boolean, locale: string,
   onSwitch: (requestId: string, root: string, id: string) => boolean, onChatNotice: (message: string) => void,
@@ -43,11 +43,21 @@ export function useSessionHistory(workspaceKey: string, sessionId: string | unde
     for (const request of requests.current.values()) window.clearTimeout(request.timer);
     requests.current.clear(); setPending(false); setPendingId(undefined); setState({ root: '', entries: [] }); setError('');
     const off = onMessage(message => {
-      if (message.type !== 'session/historyState' || currentScope.current !== workspaceKey) return;
-      const payload = normalizeSessionHistory(message.payload);
-      const id = payload.requestId;
-      if (!id || !requests.current.has(id)) return;
-      const request = requests.current.get(id)!;
+      if (currentScope.current !== workspaceKey || (message.type !== 'session/historyState' && message.type !== 'session/newResult')) return;
+      const id = message.payload.requestId;
+      const request = id && requests.current.get(id);
+      if (!id || !request) return;
+      if (message.type === 'session/newResult') {
+        if (request.action !== 'switch' || message.payload.status !== 'completed' || request.timer !== undefined) return;
+        // The host publishes the list after restoring chat. Only that read, not the switch itself, has a timeout.
+        request.timer = window.setTimeout(() => {
+          if (!requests.current.delete(id)) return;
+          refreshNeeded.current = true;
+          setPending(requests.current.size > 0);
+        }, 15000);
+        return;
+      }
+      const payload = message.payload;
       const action = request.action;
       window.clearTimeout(request.timer); requests.current.delete(id);
       setPending(requests.current.size > 0); setPendingId(undefined);
@@ -71,18 +81,19 @@ export function useSessionHistory(workspaceKey: string, sessionId: string | unde
     for (const request of requests.current.values()) window.clearTimeout(request.timer);
     requests.current.clear(); setPending(false); setPendingId(undefined);
   }, [connected]);
-  // A switch has no timer: it lasts as long as the page's conversation change. The host ends an abandoned one with `session/newResult`
-  // alone (no list reply), so once the page no longer waits for it the request is over here as well.
+  // An abandoned change may have no list reply. A completed switch still owns its correlated list.
   useEffect(() => {
     let ended = false;
-    for (const [id, request] of requests.current) if (request.action === 'switch' && id !== pendingSwitch) { requests.current.delete(id); ended = true; }
+    for (const [id, request] of requests.current) if (request.action === 'switch' && !isRead(request) && id !== pendingSwitch) { requests.current.delete(id); ended = true; }
     if (ended) { setPending(requests.current.size > 0); setPendingId(undefined); }
   }, [pendingSwitch, pending]);
 
   /** True while another request keeps `action` from starting now (a rename or compaction waits only for a request that changes something). */
   const busyFor = useCallback((action: HistoryAction): boolean => {
-    const pending = [...requests.current.values()];
-    return pending.length > 0 && !(CHAT_ACTIONS[action] && pending.every(request => READS[request.action]));
+    for (const request of requests.current.values()) {
+      if (!isRead(request) || !(CHAT_ACTIONS[action] || action === 'switch')) return true;
+    }
+    return false;
   }, []);
 
   const command = useCallback((action: HistoryAction, value?: string, selection?: { root: string; id?: string; sessionId: string }): boolean => {
@@ -96,8 +107,8 @@ export function useSessionHistory(workspaceKey: string, sessionId: string | unde
       !snapshot.current.entries.some(entry => entry.id === selection.id && entry.sessionId === selection.sessionId))) {
       fail(t('session.selectionChanged')); return false;
     }
-    if ((action === 'switch' || action === 'preview') && (!sameRoot(snapshot.current.root, currentScope.current) ||
-      !snapshot.current.entries.some(entry => entry.id === value))) {
+    const selected = action === 'switch' || action === 'preview' ? snapshot.current.entries.find(entry => entry.id === value) : undefined;
+    if ((action === 'switch' || action === 'preview') && (!sameRoot(snapshot.current.root, currentScope.current) || !selected)) {
       fail(t('session.selectionChanged')); return false;
     }
     if (action === 'delete' && (!selection?.sessionId || !sameRoot(selection.root, currentScope.current) || selection.root !== snapshot.current.root ||
@@ -118,24 +129,36 @@ export function useSessionHistory(workspaceKey: string, sessionId: string | unde
       if (!requests.current.delete(requestId)) return;
       setPending(requests.current.size > 0); setPendingId(undefined); fail(t('session.noReply'));
     }, action === 'delete' ? 60000 : action === 'compact' ? 360000 : action === 'messages' || action === 'rename' ? 30000 : 15000);
-    requests.current.set(requestId, { action, sessionId, timer, fromList });
+    requests.current.set(requestId, { action, sessionId, timer, fromList, switchingTo: action === 'switch' ? selected?.sessionId : undefined });
     setPending(true); setPendingId(action === 'delete' ? value : fromList ? selection!.id : undefined); setError('');
     const accepted = action === 'switch' ? onSwitch(requestId, root, value ?? '') : send('session/history', payload);
     if (!accepted) {
       window.clearTimeout(timer); requests.current.delete(requestId); setPending(requests.current.size > 0); setPendingId(undefined); fail(t('error.hostUnavailable')); return false;
+    }
+    if (action === 'switch') {
+      // Retire reads from the source even if its late list beats session/info.
+      for (const [id, request] of requests.current) if (id !== requestId && isRead(request)) {
+        window.clearTimeout(request.timer); requests.current.delete(id);
+      }
+      setPending(requests.current.size > 0);
     }
     return true;
   }, [connected, workspaceKey, onSwitch, onChatNotice, busyFor, sessionId, t]);
 
   const commandRef = useRef(command); commandRef.current = command;
   useEffect(() => {
-    refreshNeeded.current = true;
+    const listed = connected && !!sessionId && snapshot.current.current?.sessionId === sessionId && sameRoot(snapshot.current.root, workspaceKey);
+    refreshNeeded.current = !listed;
     for (const [id, request] of requests.current) {
-      if (request.sessionId === sessionId || request.action === 'switch' || request.action === 'delete') continue;
+      if (request.action === 'switch' && sessionId && request.switchingTo === sessionId) {
+        refreshNeeded.current = false;
+        continue;
+      }
+      if (request.sessionId === sessionId || request.action === 'delete') continue;
       window.clearTimeout(request.timer); requests.current.delete(id);
     }
     setPending(requests.current.size > 0);
-    setState(previous => ({ ...previous, current: undefined, preview: undefined, messages: undefined, nextCursor: undefined, totalMessages: undefined }));
+    setState(previous => ({ ...previous, current: listed ? previous.current : undefined, preview: undefined, messages: undefined, nextCursor: undefined, totalMessages: undefined }));
     setError('');
   }, [workspaceKey, sessionId, connected]);
   useEffect(() => {
