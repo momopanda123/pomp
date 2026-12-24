@@ -18,6 +18,7 @@ import {
 } from '../protocol';
 import { fixedLevels, isAcpRole, isAcpSession, reservedModel, type SetupReply, type SetupState } from '../setup';
 import { REPLY_TIMEOUT_MS, type SetupCommands } from '../setupCommands';
+import { sameName } from '../agentRoster';
 import { useRoster } from '../teamsCache';
 import { AgentDialog } from './AgentDialog';
 import { AdvisorsPanel } from './AdvisorsPanel';
@@ -35,7 +36,7 @@ export type AgentsView = typeof agentsViews[number] | 'history' | 'runs' | 'hook
 export function normalizeAgentsView(view: AgentsView): typeof agentsViews[number] { return view === 'teams' || view === 'advisors' ? view : 'roles'; }
 import { RoleModelPicker } from './RoleModelPicker';
 import { Icon } from './Icon';
-import { revealControls } from './RevealControls';
+import { plainControls, revealControls } from './RevealControls';
 import { ScopeChoice } from './tools/InPageDialog';
 import { ViewChips } from './tools/ViewChips';
 import { useTabBadgeState } from '../tabBadges';
@@ -313,8 +314,9 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
                 instructions: builtin ? '' : role.instructions ?? '',
                 model: role.model,
                 thinkingLevel: role.thinkingLevel,
-                tools: role.tools === 'custom' ? 'readOnly' : role.tools,
-                copiedCustomTools: role.tools === 'custom',
+                tools: role.tools === 'custom' && !role.toolsPreset ? 'readOnly' : role.tools,
+                toolsPreset: role.toolsPreset,
+                copiedCustomTools: role.tools === 'custom' && !role.toolsPreset,
                 copiedBuiltin: builtin,
               } as Partial<Role> & { scope: RoleScope },
             });
@@ -493,13 +495,18 @@ function RoleEditorDialog({
   const [nameEdited, setNameEdited] = useState(!editingRole.isNew || (editingRole.role as Partial<Role> & { nameLocked?: boolean }).nameLocked === true);
   // An edited built-in role: its name stays, and the host writes its file from the engine's definition.
   const builtinEdit = editingRole.isNew && (editingRole.role as Partial<Role> & { builtin?: boolean }).builtin === true;
-  const ownTools = editingRole.role.tools === 'custom' && !(editingRole.role as Partial<Role> & { copiedCustomTools?: boolean }).copiedCustomTools;
+  const ownTools = editingRole.role.tools === 'custom' && !editingRole.role.toolsPreset && !(editingRole.role as Partial<Role> & { copiedCustomTools?: boolean }).copiedCustomTools;
   const [job, setJob] = useState(editingRole.role.job || '');
   const [description, setDescription] = useState(editingRole.role.description || '');
   const [instructions, setInstructions] = useState(editingRole.role.instructions || '');
   const [model, setModel] = useState<string | undefined>(editingRole.role.model?.trim() ?? '');
   const [thinkingLevel, setThinkingLevel] = useState(editingRole.role.thinkingLevel || 'auto');
   const [tools, setTools] = useState<RoleTools>((editingRole.role as Partial<Role> & { copiedCustomTools?: boolean }).copiedCustomTools ? 'readOnly' : editingRole.role.tools || 'all');
+  // A preset takes the place of the other choices.
+  const [toolsPreset, setToolsPreset] = useState(editingRole.role.toolsPreset);
+  const { toolPresets } = useRoster();
+  const presetMissing = toolsPreset !== undefined && !toolPresets.some(preset => sameName(preset.name, toolsPreset));
+  const toolsBlocked = presetMissing || (toolsPreset === undefined && tools === 'custom' && !ownTools);
   const [error, setError] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -552,6 +559,7 @@ function RoleEditorDialog({
     setDescription(t(`agents.template.${tpl.key}.desc`));
     setInstructions(t(`agents.template.${tpl.key}.instr`));
     setTools(tpl.tools);
+    setToolsPreset(undefined);
   };
 
   // Existing files keep their identity, including when editing a hidden project file. New names are global across both scopes.
@@ -566,19 +574,20 @@ function RoleEditorDialog({
   const tooLong = (Object.keys(ROLE_LIMITS) as RoleTextField[]).find(field => lengths[field] > ROLE_LIMITS[field]);
   const acpModel = isAcpRole(model);
   const selectedModel = model && !model.startsWith('@') ? setup?.models?.find(item => `${item.provider}/${item.id}` === model) : undefined;
-  const knownLevels = acpModel ? (selectedModel?.thinkingLevels ?? []) : selectedModel?.thinkingLevels;
+  // An ACP model the host lists without levels has not been read yet, which is not a refusal. One it does not list supports none.
+  const knownLevels = acpModel && !selectedModel ? [] : selectedModel?.thinkingLevels;
   const levels = knownLevels !== undefined ? fixedLevels.filter(level => knownLevels.includes(level)) : fixedLevels;
   const effortMismatch = knownLevels !== undefined && thinkingLevel !== 'auto' && !levels.some(level => level === thinkingLevel);
   const unavailable = reservedModel.test(model ?? '') && !selectedModel;
   const modelBlocked = model === undefined || unavailable || effortMismatch;
-  const invalid = modelBlocked || !!nameError || !title.trim() || descriptionError || !!tooLong || (tools === 'custom' && !ownTools) || disabled;
+  const invalid = modelBlocked || !!nameError || !title.trim() || descriptionError || !!tooLong || toolsBlocked || disabled;
   // Save was pressed: from then on empty required fields say so (not while the role is being written).
   const [attempted, setAttempted] = useState(false);
   const empty = !title.trim() || nameError === 'slugRequired' || !description.trim();
   const shownNameError = nameError && (nameError !== 'slugRequired' || attempted) ? nameError : null;
   const shownDescriptionError = descriptionError && attempted;
   // Save stays pressable while only empty or too long fields stand in the way, so pressing it can name them.
-  const blocked = modelBlocked || (!!nameError && nameError !== 'slugRequired') || (tools === 'custom' && !ownTools) || disabled;
+  const blocked = modelBlocked || (!!nameError && nameError !== 'slugRequired') || toolsBlocked || disabled;
 
   const save = () => {
     if (empty) setAttempted(true);
@@ -596,7 +605,8 @@ function RoleEditorDialog({
       instructions: instructions.trim(),
       model: model || undefined,
       thinkingLevel: thinkingLevel === 'auto' ? undefined : thinkingLevel,
-      tools,
+      tools: toolsPreset === undefined ? tools : 'custom',
+      toolsPreset,
       scope: editingRole.isNew ? (scope === 'user' ? 'user' : 'project') : editingRole.role.scope,
       editable: true,
       hash: editingRole.role.hash,
@@ -747,7 +757,7 @@ function RoleEditorDialog({
               onChange={next => {
                 setModel(next);
                 const nextModel = next && !next.startsWith('@') ? setup?.models?.find(item => `${item.provider}/${item.id}` === next) : undefined;
-                const nextLevels = isAcpRole(next) ? (nextModel?.thinkingLevels ?? []) : nextModel?.thinkingLevels;
+                const nextLevels = isAcpRole(next) && !nextModel ? [] : nextModel?.thinkingLevels;
                 if (nextLevels !== undefined && thinkingLevel !== 'auto' && !nextLevels.includes(thinkingLevel)) setThinkingLevel('auto');
               }}
               disabled={disabled || saving}
@@ -773,14 +783,23 @@ function RoleEditorDialog({
               <label htmlFor="role-tools-select">{t('agents.toolsLabel')}</label>
               <select
                 id="role-tools-select"
-                value={tools}
-                onChange={(e) => setTools(e.target.value as RoleTools)}
-                disabled={tools === 'custom' && !ownTools}
+                value={toolsPreset === undefined ? tools : `preset:${toolsPreset.toLowerCase()}`}
+                aria-invalid={presetMissing}
+                // Keys pressed on an option belong to the open list: Escape closes it, not the dialog.
+                onKeyDown={e => { if (e.target !== e.currentTarget) e.stopPropagation(); }}
+                onChange={(e) => {
+                  const preset = e.target.value.startsWith('preset:') ? toolPresets.find(item => `preset:${item.name.toLowerCase()}` === e.target.value) : undefined;
+                  setToolsPreset(preset?.name);
+                  if (!preset) setTools(e.target.value as RoleTools);
+                }}
               >
                 <option value="all">{t('agents.tools.all')}</option>
                 <option value="readOnly">{t('agents.tools.readOnly')}</option>
-                {(ownTools || tools === 'custom') && <option value="custom">{t('agents.tools.custom')}</option>}
+                {ownTools && <option value="custom">{t('agents.tools.custom')}</option>}
+                {presetMissing && <option value={`preset:${toolsPreset.toLowerCase()}`} disabled>{plainControls(toolsPreset)}</option>}
+                {toolPresets.map(preset => <option key={preset.name} value={`preset:${preset.name.toLowerCase()}`}>{plainControls(preset.name)}</option>)}
               </select>
+              {presetMissing && <span className="field-error" role="alert" data-testid="role-preset-missing">{t('presets.missing')}</span>}
             </div>
           </div>
 

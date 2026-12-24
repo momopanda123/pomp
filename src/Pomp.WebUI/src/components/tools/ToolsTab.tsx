@@ -6,6 +6,7 @@ import { useTabBadgeState, type ToolsSubKeys } from '../../tabBadges';
 import { toolsTranslate } from '../../i18n/toolsStrings';
 import { toolsTabDomains, useToolsState } from '../../toolsState';
 import { normalizeToolsView, toolsViews, type ToolsView } from '../../toolsViews';
+import type { ConversationPartner } from '../../conversationProtocol';
 import type { KnowledgeDraft } from '../../protocol';
 import { ConversationTools } from './ConversationTools';
 import { KnowledgeView } from './KnowledgeView';
@@ -18,6 +19,8 @@ import './tools.css';
 export { normalizeToolsView, toolsViews, type ToolsView };
 export interface ToolsTabProps {
   locale: string; workspaceKey: string; sessionId?: string; connected: boolean; busy: boolean; active: boolean;
+  /** Whose conversation this is: the tool selection is this conversation's, every other view is shared by all agents. */
+  partner?: ConversationPartner; partnerName: string; acp?: boolean;
   newSessionPending?: boolean; inert?: boolean; requestedView?: ToolsView;
   onViewChange?: (view: ToolsView) => void; onUseSkill: (name: string) => void;
   /** The editor's "Add to Knowledge ▸ New" (knowledge/draft; each `seq` once): the Knowledge view opens its new-knowledge form with these lines. */
@@ -27,7 +30,7 @@ export interface ToolsTabProps {
   /** Reports unseen-eligible diagnostic/error keys for Skills, MCP, and Rules to the shell tab badges. */
   onSubKeysChange?: (keys: ToolsSubKeys) => void;
 }
-export function ToolsTab({ locale, workspaceKey, sessionId, connected, busy, active, newSessionPending = false, inert = false,
+export function ToolsTab({ locale, workspaceKey, sessionId, connected, busy, active, partner, partnerName, acp = false, newSessionPending = false, inert = false,
   requestedView, onViewChange, onUseSkill, knowledgeDraft, onInsertText, onSubKeysChange }: ToolsTabProps) {
   const knowledge = useKnowledge();
   const { unseenSkills, unseenMcp, unseenKnowledge, unseenRules } = useTabBadgeState();
@@ -66,10 +69,11 @@ export function ToolsTab({ locale, workspaceKey, sessionId, connected, busy, act
     <ViewChips prefix="tools" label={t('tools.nav')} active={view} onChange={change} inert={inert}
       views={toolsViews.map(id => {
         const subUnseen = id === 'skills' ? unseenSkills : id === 'mcp' ? unseenMcp : id === 'knowledge' ? unseenKnowledge : id === 'rules' ? unseenRules : 0;
-        return { id, label: t(`tools.${id}`), badge: counts[id], ...(view !== id && subUnseen > 0 ? { unseen: subUnseen } : {}) };
+        return { id, label: id === 'conversation' ? t('tools.agentTools', { name: partnerName }) : t(`tools.${id}`), badge: counts[id],
+          ...(view !== id && subUnseen > 0 ? { unseen: subUnseen } : {}) };
       })} />
     <div className="tools-view-stack" key={`${workspaceKey}:${sessionId ?? ''}`}>{toolsViews.map(item => <section key={item} id={`tools-${item}`} role="tabpanel" aria-labelledby={`tools-tab-${item}`} hidden={view !== item} inert={inert || view !== item || undefined} className="tools-view">
-      {item === 'conversation' && <ConversationTools controller={controller} locale={locale} disabled={disabled} busy={busy} />}
+      {item === 'conversation' && <ConversationTools controller={controller} locale={locale} disabled={disabled} busy={busy} partner={partner} acp={acp} />}
       {item === 'skills' && <SkillsView controller={controller} locale={locale} disabled={disabled} busy={busy} onUseSkill={onUseSkill} />}
       {item === 'mcp' && <McpView controller={controller} locale={locale} disabled={disabled} busy={busy} />}
       {item === 'knowledge' && <KnowledgeView key={knowledge.ready ? 'ready' : 'waiting'} locale={locale} workspaceKey={workspaceKey} active={active && !inert && view === item}

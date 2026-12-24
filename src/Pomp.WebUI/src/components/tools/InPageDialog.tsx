@@ -8,10 +8,16 @@ import { Field, FormActions, Segmented } from '../ui';
 // Where the cursor belongs when a dialog opens: text inputs and textareas, not checkboxes or buttons.
 const TEXT_FIELD = 'textarea:not(:disabled), input:not(:disabled):is(:not([type]), [type="text"], [type="search"], [type="url"], [type="email"], [type="tel"], [type="number"], [type="password"])';
 
+function focusFirst(panel: HTMLElement | null) {
+  const first = (selector: string) => panel?.querySelector<HTMLElement>(selector) ?? undefined;
+  const target = first('[data-autofocus]:not(:disabled)') ?? first(TEXT_FIELD) ?? first('select:not(:disabled)') ?? first('input:not(:disabled), button:not(:disabled)');
+  target?.focus({ preventScroll: true });
+}
+
 /**
  * Inline editing/confirmation, never a browser dialog. Esc and dismissal return focus to the opener.
  * First focus: an explicit `[data-autofocus]` element (a confirmation dialog marks its Cancel button), else the first text field,
- * else a select, else any other enabled control. When the opener is gone (a deleted row), focus goes to the section's
+ * else a select, else any other enabled control. When the opener is gone (a deleted row) or disabled (nothing left to save), focus goes to the section's
  * `[data-tools-dialog-fallback]` control; `fallback` names which one when the section has several (`data-tools-dialog-fallback="<name>"`).
  */
 export function InPageDialog({ title, children, onClose, pending, testId, fallback: group }: {
@@ -21,12 +27,12 @@ export function InPageDialog({ title, children, onClose, pending, testId, fallba
   useEffect(() => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const fallback = (panel.current?.closest('.view-section') ?? panel.current?.closest('.tools-scroll-body'))?.querySelector<HTMLElement>(group ? `[data-tools-dialog-fallback="${group}"]` : '[data-tools-dialog-fallback]');
-    const first = (selector: string) => panel.current?.querySelector<HTMLElement>(selector) ?? undefined;
-    const target = first('[data-autofocus]:not(:disabled)') ?? first(TEXT_FIELD) ?? first('select:not(:disabled)') ?? first('input:not(:disabled), button:not(:disabled)');
-    target?.focus({ preventScroll: true });
+    focusFirst(panel.current);
     panel.current?.scrollIntoView({ block: 'nearest' });
-    return () => { if (opener?.isConnected) opener.focus(); else if (fallback?.isConnected) fallback.focus(); };
+    return () => { if (opener?.isConnected && !opener.matches(':disabled')) opener.focus(); else if (fallback?.isConnected) fallback.focus(); };
   }, []);
+  // The pressed button is disabled during its request and loses the focus. After a refusal the keyboard must still reach the dialog.
+  useEffect(() => { if (!pending && document.activeElement === document.body) focusFirst(panel.current); }, [pending]);
   return <div ref={panel} className="tools-editor" role="dialog" aria-label={title} data-testid={testId} onKeyDown={event => {
     if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.preventDefault(); event.stopPropagation(); if (!pending) onClose(); }
   }}><h3>{title}</h3>{children}</div>;

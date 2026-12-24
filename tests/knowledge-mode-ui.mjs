@@ -757,6 +757,71 @@ try {
   const updatedSelection = await knowledgeReply('select');
   assert.deepEqual(updatedSelection.selected, [...snapshot.selected, add]);
 
+  // Two quick ticks, the first refused: the second is still applied, without the refused one.
+  await openKnowledge('ko', 'dark', 460);
+  await click('tab-chat');
+  await click('context-chip');
+  await visible(id('basket-knowledge'));
+  const ticks = await page.evaluate(() => {
+    const { webview } = window.chrome;
+    const post = webview.postMessage;
+    window.sentSelections = [];
+    webview.postMessage = function (message) {
+      if (message.type !== 'knowledge/command' || message.payload.action !== 'select') return post.call(this, message);
+      window.sentSelections.push(message.payload.ids);
+      if (window.sentSelections.length > 1) return post.call(this, message);
+      setTimeout(() => window.pompMockHost.emit({ type: 'knowledge/state', payload: { root: message.payload.root, requestId: message.payload.requestId, error: 'Refused here' } }), 100);
+    };
+    const boxes = [...document.querySelectorAll('[data-testid="basket-knowledge"] input:not(:checked)')].slice(0, 2);
+    for (const box of boxes) box.click();
+    return boxes.map(box => box.dataset.testid.slice('basket-knowledge-'.length));
+  });
+  assert.equal(ticks.length, 2);
+  await visible(`${id(`basket-knowledge-${ticks[1]}`)}:checked`);
+  await visible(id('basket-knowledge-error'));
+  const [refusedIds, appliedIds] = await page.evaluate(() => window.sentSelections);
+  assert.ok(refusedIds.includes(ticks[0]) && appliedIds.includes(ticks[1]) && !appliedIds.includes(ticks[0]), JSON.stringify([refusedIds, appliedIds]));
+  assert.equal(await page.$(`${id(`basket-knowledge-${ticks[0]}`)}:checked`), null);
+
+  // The basket always shows both groups. A rule is ticked until this conversation leaves it out; a disabled rule is not listed.
+  const basketGroups = () => page.$$eval('.context-basket .view-section', sections => sections.map(section =>
+    [section.dataset.sectionKey, section.querySelector('.view-section-status').innerText.trim()]));
+  await openKnowledge('ko', 'dark', 460, 'knowledge=empty&rules=empty');
+  await click('tab-chat');
+  await click('context-chip');
+  await visible(id('basket-rules-section'));
+  assert.deepEqual((await basketGroups()).slice(-2), [['context-knowledge', '0'], ['context-rules', '0']]);
+  await shot('basket-empty');
+  await openKnowledge('ko', 'dark', 460);
+  await click('tab-chat');
+  await click('context-chip');
+  await visible(`${id('basket-rule-project:csharp-style')}:checked`);
+  assert.equal(await page.$(id('basket-rule-project:legacy-rule')), null);
+  assert.deepEqual((await basketGroups()).at(-1), ['context-rules', '2']);
+  await click('basket-rule-project:csharp-style');
+  await visible(`${id('basket-rule-project:csharp-style')}:enabled:not(:checked)`);
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.testid), 'basket-rule-project:csharp-style', 'A tick must keep the keyboard focus');
+  assert.deepEqual((await frames('selectRule')).map(({ id, on }) => ({ id, on })), [{ id: 'project:csharp-style', on: false }]);
+  assert.deepEqual((await basketGroups()).at(-1), ['context-rules', '1']);
+  await shot('basket-rules');
+  // A refusal is shown in the conversation it was given in, not in the next one.
+  await page.evaluate(() => {
+    const { webview } = window.chrome;
+    const post = webview.postMessage;
+    webview.postMessage = function (message) {
+      if (message.type !== 'knowledge/command' || message.payload.action !== 'selectRule') return post.call(this, message);
+      webview.postMessage = post;
+      setTimeout(() => window.pompMockHost.emit({ type: 'knowledge/state', payload: { root: message.payload.root, requestId: message.payload.requestId, error: 'Refused here' } }));
+    };
+  });
+  await click('basket-rule-project:csharp-style');
+  await visible(id('basket-rules-error'));
+  await click('new-session');
+  await gone('basket-rules-error');
+  await click('context-chip');
+  await visible(`${id('basket-rule-project:csharp-style')}:enabled`);
+  assert.equal(await page.$(id('basket-rules-error')), null);
+
   // Save a partial role checklist and then clear a team checkbox. Never unassign a hidden row or include a proposal.
   await openKnowledge('en', 'light', 720);
   await observeKnowledge();

@@ -474,7 +474,7 @@ When the host measures a native conversation:
 - `persistentThinking` selects `auto` or a fixed level supported by the current model, only for Persistent. `auto` uses native adaptive Persistent where available, otherwise omp's per-turn selection. On ACP, `auto` prefers the CLI's automatic level, otherwise selects an advertised level from the scope of the user's request when the previous level can be restored. A fixed level uses the model's ordinary reasoning controls with POMP clock tools and limits (`persistentManaged`). Omitting the selector retains the native or ordinary model default. The selection is independent of the last request's `effort`; without a wire observer, `sentMode` and tier evidence are absent.
 - Ultra is independent of the ordinary reasoning selector. It stays selected when switching between supported main models in the same conversation, including ACP. `ultraManaged` means ordinary provider reasoning instead of a dedicated Ultra effort. `effort` describes the parent request.
 - `ultraWorkers` lists `{worker?, thinking?}` rows in assignment order. Tasks cycle through the rows within a turn. `agent:role-name` selects a role; `model:provider/model-id` pins the actual worker model without changing role permissions. Omitted fields mean automatic assignment or default worker reasoning. `ultraWorker` and `ultraThinking` mirror the first row. Temporary Persistent tasks preserve the full list for restoration.
-- `maxUltraWorkers` is the host's limit on both configured rows and concurrent Ultra workers (1–16, default 4). It is not a user-supplied `session/mode` field. A non-current ACP model's empty `thinkingLevels` means its options are unknown; keep saved overrides when editing other rows.
+- `maxUltraWorkers` is the host's limit on both configured rows and concurrent Ultra workers (1–16, default 4). It is not a user-supplied `session/mode` field. The host reads every ACP model's levels on a background CLI session. Until then, or if the CLI refuses that model, `thinkingLevels` is absent for it: its options are unknown, so keep saved overrides when editing other rows.
 - `startedAt` and `deadline` are UTC epoch milliseconds. `expired` and `limited` do not schedule another turn.
 
 **Session change**
@@ -1297,9 +1297,8 @@ between turns, the message starts a new child turn. Codex children use the same 
 
 **Tools tab layout**
 
-- The Tools tab has the sub-screens **대화 설정 · 스킬 · MCP · 지식 · 규칙**.
-  These are conversation settings, skills, MCP, knowledge and rules.
-- Conversation settings hold the tools to use and the screen-input control.
+- The Tools tab has the sub-screens **<agent> 도구 · 스킬 · MCP · 지식 · 규칙**.
+  The first holds the tools of the current conversation and names its agent. All agents share the others.
 - A skill row's **채팅에서 사용** action puts the command into the chat input. It does not send it.
 - Each instruction rule has an enable switch in the rules list. Its matching conditions are independent of its enabled state. Project execution policy is enforced independently of these settings.
 - MCP is ordered **MCP 서버 → 추가할 수 있는 서버**.
@@ -1330,7 +1329,7 @@ between turns, the message starts a new child turn. Codex children use the same 
 | type | payload | meaning |
 | --- | --- | --- |
 | `tools/state` | see below | Registered tools of the main conversation and their selection. |
-| `tools/command` | `{ requestId, action, active? }` | Refresh, set or reset the active tool selection. |
+| `tools/command` | `{ requestId, action, active?, name?, expectedHash? }` | Refresh, set or reset the active tool selection; save or delete a tool preset. |
 | `tools/reply` | `{ requestId, ok, error? }` | Result of one `tools/command`. |
 
 #### `tools/state`
@@ -1338,18 +1337,27 @@ between turns, the message starts a new child turn. Codex children use the same 
 ```
 { sessionId?,
   tools: [{ name, group: "planning"|"files"|"edit"|"exec"|"web"|"agents"|"host"|"mcp"|"autoresearch"|"other",
-            server?, description?, active, defaultActive }],
+            server?, description?, active, defaultActive, startupActive? }],
   pending, available, message? }
 ```
 
 - The first group, `planning`, opens expanded with `goal` first. `autoresearch` groups the benchmark tools separately. Grouping does not change activation.
+- `startupActive` is sent when it differs from `defaultActive`: whether the tool is on without the role's restriction. The built-in default preset selects these tools.
 - MCP tools are grouped by server. Unclassified tools appear under `other`.
 - Descriptions are bounded to 200 characters.
 
 #### `tools/command`
 
-- `action` is `"refresh"`, `"set"` or `"reset"`. `active` is a `string[]`.
+- `action` is `"refresh"`, `"set"`, `"reset"`, `"savePreset"` or `"deletePreset"`. `active` is a `string[]`.
 - `set` replaces the visible selection.
+- `savePreset` stores `active` as the preset `name`. It does not change the conversation's selection.
+  - `expectedHash` names the preset it replaces. Without it the name must be free, ignoring case.
+  - The names of the built-in presets (`기본`, `읽기 도구`, `Default`, `Read tools`) are refused. Those two are a role's `tools` values `all` and `readOnly`.
+  - Tools of the stored preset that this conversation does not list stay in it.
+  - Every user role and every role of the open project that uses the preset gets the new `tools` line. If one of them cannot be rewritten, nothing is changed. If a file is in use, the preset is saved, the reply names the role, and the role follows at the next engine start.
+  - Roles of other projects follow when an engine starts there.
+- `deletePreset` needs `name` and `expectedHash`. Roles that used the preset keep their tools. It is refused when a role that uses the preset has a file POMP cannot rewrite.
+- Both are refused in an Antigravity conversation. Both republish `agents/state`, which carries the presets.
 
 **Engine side: `/pomp-tools`**
 
@@ -1419,7 +1427,7 @@ between turns, the message starts a new child turn. Codex children use the same 
 
 ```
 { skills: [{ name, description, source: "project"|"user"|"omp"|"installed"|"pomp",
-             file?, hash?, invocable, note?, unreadable?, enabled?, catalogId?,
+             scope?: "project"|"user", file?, hash?, invocable, note?, unreadable?, enabled?, catalogId?,
              catalogUpdate?, defaultEnabled?, category? }],
   diagnostics: string[] }
 ```
@@ -1427,6 +1435,7 @@ between turns, the message starts a new child turn. Codex children use the same 
 - At most 100 project rows and 100 user rows are listed.
 - Other rows are capped separately, so they never push project or user rows out.
 - At most 20 bounded diagnostics are sent.
+- `scope` is on `omp` rows only. The host finds it by name in omp's own skill folders and omits it for a skill from anywhere else.
 - `invocable` means the live engine advertises `/skill:<name>`.
 - `pomp` rows are the skills built into POMP. See "Skill switches, MCP headers and the POMP catalog".
 - `pomp` rows are read-only and are listed even before the engine reports them.
@@ -1577,7 +1586,7 @@ Writing:
   scope?, name?, description?, mode?, body?, content?, expectedHash?, moveRoot?, forKnowledge? }
 ```
 
-- Names are 2–40 lowercase letters, digits and hyphens.
+- Names of new rules match `^[a-z0-9가-힣-]{2,40}$`.
 - `create` writes JSON-quoted frontmatter.
 - Its description is at most 500 single-line characters.
 - `mode` accepts `disabled`, `pinned` or `auto`. `create` and `import` default to `auto`; `update` preserves the existing mode if omitted.
@@ -1596,7 +1605,7 @@ The file stays the source of truth. "Open in VS" is a secondary action.
 
 **Common rules**
 
-- New names match `^[a-z0-9-]{2,40}$`.
+- New names match `^[a-z0-9-]{2,40}$`; a rule's name can also have Hangul syllables (`가-힣`).
 - An existing file the list shows keeps its own name and stays editable and deletable.
 - Create never overwrites. It writes a sibling temporary file and moves it.
 - Update and delete name the hash the page last saw.
@@ -2394,7 +2403,7 @@ UsageReport = { provider, account?, org?, accountId?, credentialId?, credentialI
 | `login.prompt` | The sign-in waits for this input. |
 | `apiKeyProviders` | The only providers a key can be saved for: POMP's own nine, then every API-key sign-in entry of the bundled omp that a key alone connects, with the variable omp reads its key from. |
 | `keys` | Saved keys; the key itself never leaves the host. |
-| `models[].thinkingLevels` | Explicit levels offered by that worker model. Empty for models without controllable effort. |
+| `models[].thinkingLevels` | Explicit levels offered by that worker model. Empty for models without controllable effort; absent when unknown. |
 | `thinkingLevels` | `get_available_thinking_levels` for the current model. |
 | `currentThinking` | The session's thinking level. |
 | `localServers` | Saved model servers, never the key. `api`: the format requests to it go out in (`openai-completions`, `openai-responses` or `anthropic-messages`). `shared`: saved by connecting to another PC's model sharing (a pinned certificate). `status`: live reachability in the running engine (`"online"`, `"offline"`, or `"restartRequired"` for a server added/changed after launch); absent before probed. `statusDetail`: short localized reason when `"offline"`. |
@@ -2859,11 +2868,13 @@ Item fields: `{ id, source: "agent"|"compiler", severity: "error"|"warning", cod
 | `error` | The file cannot be used, e.g. no frontmatter, no description, too large. Such a role is not a team member. |
 | `note` | The role works in omp, but POMP lists it read-only. |
 | `tools` | `all`, `readOnly` or `custom`. |
+| `toolsPreset` | The name of the preset its tool list comes from, when this user has that preset. |
 
 - `note` cases: multi-line YAML values, block lists, model lists that a rewrite would corrupt.
 - `tools: all` means there is no `tools` key.
 - `tools: readOnly` means exactly read, find, grep, glob, lsp, yield.
 - `tools: custom` means anything else, including `tools: []`.
+- `toolPresets: [{ name, tools, hash }]` next to `roles` lists the presets of `~/.pomp/tool-presets.json`.
 - There is no rename. A role's name is its file name; a team's id is its file name.
 - Teams carry `isolation` (boolean, default false).
   With it, a sequential team uses one isolated copy per run; other modes use one copy per member.
@@ -2908,6 +2919,7 @@ The UI sends `agents/command` to manage roles and teams. Each is answered by `ag
 - A new file for `builtin` starts from the engine's definition of that role.
 - Frontmatter the form does not write, such as `output` and `spawns`, is kept.
 - `tools: "custom"` keeps the role's tool list. This also applies when editing any existing file.
+- `toolsPreset` takes the tools of that preset instead of `tools`. An unknown preset is refused. Without it the link is dropped, except that `tools: "custom"` keeps a link to a preset this user does not have.
 - The file replaces the bundled role for the engine. Deleting it brings the bundled role back.
 - Bundled names are allowed as role names. Only `main` and `sub` are reserved.
 
@@ -2965,7 +2977,7 @@ Each knowledge item is a single Markdown file with a name, a color and one edita
 
 #### `knowledge/state`
 
-Payload: `{ requestId?, root, sessionId?, selected: string[], items: KnowledgeItem[], hidden?: number, autoContext?: { total: number, enabled: number, included: number, estimatedTokens: number }, migration?, summaryPlanId?, summaryJob?, created?, error? }`.
+Payload: `{ requestId?, root, sessionId?, selected: string[], rules?: { id, name, selected }[], items: KnowledgeItem[], hidden?: number, autoContext?: { total: number, enabled: number, included: number, estimatedTokens: number }, migration?, summaryPlanId?, summaryJob?, created?, error? }`.
 
 - `migration`: `{ planId?, project?: number, user?: number, blocked: ("project" | "user")[], share?, needsModel?, categories?: { id: string, count: number }[], progress?: { completed: number, total: number, failed: number, skipped: number, current?: string }, localPending?, running?, deferred?, error? }`. Only counts, category IDs, progress and readiness are exposed before consent, never previous-generation names, text, summaries or paths. `share` means previously local material will become shareable. `needsModel: false` indicates deterministic-only updates requiring no AI model. While `running` is true (or `summaryJob.status === "running"`), progress renders inside the locked startup update dialog (no separate chat-top banner) and the dialog cannot be dismissed. A blocked scope cannot receive new items or a scope move.
 - `summaryPlanId`: opaque confirmation token for all eligible current knowledge, including hidden rows. Capture it when opening the full update dialog, not on submit. A changed target requires a new confirmation.
@@ -2979,7 +2991,8 @@ Payload: `{ requestId?, root, sessionId?, selected: string[], items: KnowledgeIt
 - `estimatedTokens` is `ceil(UTF-8 byte length / 4)` for the one rendered `<pomp_knowledge>` block, including its headings, separators and wrapper; no included items means no block and zero tokens. It is an estimate, not a model tokenizer or billing result.
 - This summary covers the host's entire list, even when some items are omitted from the payload. Tools › Knowledge shows it unchanged across search and pagination; if absent, it shows no estimate.
 - `selected` lists the knowledge ids selected for the current conversation: every pinned knowledge it did not untick, then what it explicitly picked, then helper-model auto-selected knowledge (session-retained or active for the current turn).
-- `select` stores explicit picks (`ids`), exclusions (`excluded`) and session-retained auto selections (`autoIds`) in `.pomp/local/knowledge-sessions.json`. Unticking an auto-selected item excludes it for the conversation. Unknown or deferred IDs are retained. Per-turn choices are never persisted.
+- `select` stores explicit picks (`ids`), exclusions (`excluded`) and session-retained auto selections (`autoIds`) in `.pomp/local/knowledge-sessions.json`. Unticking an auto-selected item excludes it for the conversation. Unknown or deferred IDs are retained. Per-turn choices are never persisted. A rewind, retry or branch starts with a copy of the source conversation's current choice.
+- `rules` lists the enabled rules (pinned or automatic, a project rule in place of the user's rule of the same name). `id` is `project:<name>` or `user:<name>`. `selected: false` means this conversation leaves the rule out. `selectRule` keeps that in `.pomp/local/rule-sessions.json`; a retry or branch continues it.
 - Unasked pushes have no `requestId`.
 
 `KnowledgeItem`:
@@ -2992,7 +3005,7 @@ Payload: `{ requestId?, root, sessionId?, selected: string[], items: KnowledgeIt
   proposals: [{ id, text, anchor?: { path, startLine, endLine, status } }] }
 ```
 
-- An item with pending proposals but no saved body is a candidate. The page shows only its proposals.
+- An item with pending proposals but no saved body is a candidate. The page lists it with its proposals, without mode, order, edit or delete controls.
 
 #### `knowledge/draft`
 
@@ -3034,6 +3047,7 @@ Payload: `{ requestId, root, action }` plus the action's fields.
 | `rejectProposal` | `id`, `revision`, `expectedHash`, `proposalId` | Remove only the proposal, deleting an empty candidate after its last proposal. |
 | `assign` | `kind: "role"\|"team"`, `name`, `ids`, `visibleIds` | Change only the role or team assignments covered by the edit. |
 | `select` | `ids` | Sets the selection of the current conversation. |
+| `selectRule` | `id`, `on` | `on: false` leaves an enabled rule out of the current conversation, `on: true` takes it back in. The rule file and its mode do not change. |
 
 - `create`: an existing name (case-insensitive) is an error, even if the item was omitted by the message-size limit.
 - `update`: renaming onto another existing name is an error.
@@ -3082,9 +3096,9 @@ These are not instructions that change tool permissions, approvals or host polic
   - Limit: 20 items / 24,000 characters.
 - **Selected knowledge of the conversation** (ticked defaults first)
   - Limit: 20 items / 24,000 characters.
-  - Written to `POMP_STATE_DIR/session-knowledge.json` as `{ root, sessionId, items: [{ title, body }] }`.
+  - Written to `POMP_STATE_DIR/session-knowledge.json` as `{ root, sessionId, items: [{ title, body }], rules?, excludedRules? }`.
   - The omp extension appends it to the main session's system prompt as `<pomp_knowledge>` when root and session match.
-  - A resumed conversation keeps its choice. A new one starts with the defaults ticked.
+  - A resumed conversation keeps its choice, and a branched one takes over its source's. A new one starts with the defaults ticked.
 - **Knowledge assigned to a team**
   - Limit: newest 10 / 12,000 characters.
   - Sent as a `<team_knowledge>` block appended to the messages the user sends to that team.

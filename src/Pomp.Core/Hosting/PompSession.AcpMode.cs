@@ -83,11 +83,7 @@ namespace Pomp.Hosting
             string? first = null, last = null, low = null, medium = null, high = null;
             foreach (var choice in levels.Values<string>())
             {
-                var rank = choice switch
-                {
-                    "off" or "none" => 0, "minimal" => 1, "low" => 2, "medium" => 3,
-                    "high" => 4, "xhigh" or "extra" => 5, "max" => 6, _ => -1,
-                };
+                var rank = AcpEffortRank(choice);
                 if (rank < 0) continue;
                 if (rank < lowest) { lowest = rank; first = choice; }
                 if (rank > highest) { highest = rank; last = choice; }
@@ -104,6 +100,28 @@ namespace Pomp.Hosting
                 "medium" => medium ?? light,
                 _ => light,
             };
+        }
+
+        private static int AcpEffortRank(string? level) => level?.ToLowerInvariant() switch
+        {
+            "off" or "none" => 0, "minimal" => 1, "low" => 2, "medium" => 3,
+            "high" => 4, "xhigh" or "extra" => 5, "max" => 6, _ => -1,
+        };
+
+        /// <summary>The level itself, else the closest supported one below it, else the lowest above it. Null keeps the model's own default.</summary>
+        internal static string? FitAcpEffort(string level, JArray levels)
+        {
+            var wanted = AcpEffortRank(level);
+            string? below = null, above = null;
+            foreach (var choice in levels.Values<string>())
+            {
+                if (string.Equals(choice, level, StringComparison.OrdinalIgnoreCase)) return choice;
+                var rank = AcpEffortRank(choice);
+                if (wanted < 0 || rank < 0) continue;
+                if (rank <= wanted) { if (below == null || rank > AcpEffortRank(below)) below = choice; }
+                else if (above == null || rank < AcpEffortRank(above)) above = choice;
+            }
+            return below ?? above;
         }
 
         private static string AcpRequestGrade(string text)

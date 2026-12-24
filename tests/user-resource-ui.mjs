@@ -134,6 +134,26 @@ try {
     assert.equal(await page.$(id(`skill-toggle-${name}`)), null);
     await fill('skills-search', 'copy from user'); await visible(scoped(`skill-toggle-${name}`, 'user')); await shown(`skill-row-${name}`, 'all scopes');
   });
+  await test('every skill shows its scope and only the user\'s own are custom', 'skills', async () => {
+    const row = (name, source, scope) => ({ name, source, ...(scope ? { scope } : {}), description: '', invocable: true });
+    await emit('skills/state', { diagnostics: [], skills: [row('in-project', 'project'), row('everywhere', 'user'), row('shipped', 'pomp'), row('extension', 'installed'),
+      row('omp-project', 'omp', 'project'), row('omp-user', 'omp', 'user'), row('omp-unknown', 'omp'), row('omp-invalid', 'omp', 'elsewhere')] });
+    await visible(id('skill-row-omp-unknown'));
+    const kinds = selector => page.$$eval(`${id('skills-table')} [data-kind="skill"]`, (rows, selector) => Object.fromEntries(rows.map(row =>
+      [row.dataset.testid.slice('skill-row-'.length), [...row.querySelectorAll(selector)].filter(el => el.getClientRects().length).map(el => el.textContent)])), selector);
+    const expected = { 'in-project': ['프로젝트', '커스텀'], everywhere: ['전역', '커스텀'], shipped: ['전역'], extension: ['전역'],
+      'omp-project': ['프로젝트'], 'omp-user': ['전역'], 'omp-unknown': [], 'omp-invalid': [] };
+    assert.deepEqual(await kinds('.tools-kinds .ui-badge'), expected);
+    const viewport = page.viewport();
+    try {
+      // A narrow pane drops the column and keeps the same badges next to the name.
+      await page.setViewport({ width: 320, height: 800 });
+      await page.waitForFunction(() => document.querySelector('.inline-kind .ui-badge')?.getClientRects().length);
+      assert.deepEqual(await kinds('.inline-kind .ui-badge'), expected);
+      assert.deepEqual((await kinds('.tools-kinds .ui-badge'))['in-project'], []);
+      assert.ok(await page.$eval(id('skills-view'), el => el.scrollWidth <= el.clientWidth + 1));
+    } finally { await page.setViewport(viewport); }
+  }, 'ko');
   await test('CodeGraph stays opt-in and prefills the bundled skill command', 'skills', async () => {
     await fill('skills-search', 'codegraph');
     await shown('skill-row-codegraph', '호출·변경 영향 분석');
@@ -417,6 +437,106 @@ try {
     await click('tool-fetch'); await shown('tool-count-web', '1/1');
     await click('tool-expand-web'); await visible(`${id('tool-group-web')}:enabled`); await gone('tool-fetch');
   });
+  await test('tool presets: saved from the conversation, chosen by a role, changed with its agents named, deleted', 'conversation', async () => {
+    const chips = await page.$$eval('[data-testid="tools-tab"] .work-nav > *', nodes => nodes.map(node => node.childNodes[0].textContent));
+    assert.deepEqual(chips, ['POMP 도구', '스킬', 'MCP', '지식', '규칙']);
+    // Two presets are built in: this conversation starts with the default one, and neither can be deleted.
+    const names = selector => page.$eval(selector, el => [...el.options].map(option => option.textContent));
+    assert.deepEqual(await names(id('tools-preset')), ['기본', '읽기 도구']); assert.equal(await value('tools-preset'), 'all'); await gone('tools-preset-delete');
+    await page.select(id('tools-preset'), 'readOnly'); await gone('tools-preset-delete');
+    assert.deepEqual(await page.$$eval('[data-testid^="tool-count-"]', nodes => nodes.map(node => node.textContent).filter(text => !text.startsWith('0/'))), ['5/5']);
+    await page.select(id('tools-preset'), 'all'); await shown('tools-change-count', '0');
+    const choices = () => names('#role-tools-select');
+    await click('tab-agents'); await click('agents-tab-roles'); await click('role-edit-implementer'); await visible('#role-tools-select');
+    assert.deepEqual(await choices(), ['기본', '읽기 도구']);
+    await page.keyboard.press('Escape'); await gone('role-editor'); await click('tab-tools'); await click('tools-tab-conversation');
+
+    // Nothing differs from the chosen preset yet, so there is nothing to save. A new preset takes the tools as they are switched now.
+    const saveButton = id('tools-preset-save');
+    assert.deepEqual(await page.$$eval('.conv-preset-actions > button', nodes => nodes.map(node => node.textContent)), ['저장', '새 프리셋']); await visible(`${saveButton}:disabled`);
+    await click('tool-group-web'); await visible(`${saveButton}:enabled`); await click('tools-preset-new');
+    assert.equal(await page.$eval(id('tools-preset-form'), el => el.querySelectorAll('label').length), 0); await click('tools-preset-confirm');
+    await shown('tools-preset-error', '이름'); assert.deepEqual(await frames('tools', 'savePreset'), []);
+    await fill('tools-preset-name', '코드 검토용'); await click('tools-preset-confirm'); await gone('tools-preset-form');
+    const created = await last('tools', 'savePreset');
+    assert.equal(created.expectedHash, undefined);
+    assert.ok(created.active.includes('read') && !created.active.includes('web_search'));
+    assert.equal(await value('tools-preset'), 'preset:코드 검토용'); await visible(`${saveButton}:disabled`);
+    await click('tools-preset-new'); await fill('tools-preset-name', '코드 검토용'); await click('tools-preset-confirm');
+    await shown('tools-preset-error', '이미'); await page.keyboard.press('Escape'); await gone('tools-preset-form'); await gone('tools-preset-error');
+    // Saving a preset neither applies nor drops the selection of this conversation; choosing it restores its tools.
+    await shown('tools-change-count', '2'); assert.deepEqual(await frames('tools', 'set'), []);
+    await click('tool-group-web'); await shown('tools-change-count', '0');
+    await page.select(id('tools-preset'), 'all'); await page.select(id('tools-preset'), 'preset:코드 검토용'); await shown('tools-change-count', '2');
+    // An open dialog keeps the tools it is about as they are.
+    await click('tools-preset-new'); await visible(id('tools-preset-form'));
+    for (const control of ['tool-fetch', 'tools-reset', 'tools-apply']) await visible(`${id(control)}:disabled`);
+    await page.keyboard.press('Escape'); await gone('tools-preset-form'); await visible(`${id('tools-apply')}:enabled`);
+    // Going back to the agent's own tools leaves the chosen preset too: the next save must not write them into it.
+    await click('tools-reset'); await shown('tools-change-count', '0'); await page.waitForFunction(selector => document.querySelector(selector).value === 'all', {}, id('tools-preset'));
+    await visible(`${saveButton}:disabled`); await page.select(id('tools-preset'), 'preset:코드 검토용'); await shown('tools-change-count', '2');
+    // Save puts later changes into the chosen preset, at once while no agent uses it. A built-in one stays: its changes become a new preset.
+    await click('tool-fetch'); await click('tools-preset-save'); await visible(`${saveButton}:disabled`); await gone('tools-preset-form');
+    const changed = await last('tools', 'savePreset');
+    assert.equal(changed.name, '코드 검토용'); assert.ok(changed.expectedHash && changed.active.includes('fetch') && !changed.active.includes('web_search'));
+    await page.select(id('tools-preset'), 'all'); await click('tool-fetch'); await click('tools-preset-save');
+    assert.equal(await page.$eval(`${id('tools-preset-form')} h3`, el => el.textContent), '새 프리셋'); await page.keyboard.press('Escape'); await gone('tools-preset-form');
+    await page.select(id('tools-preset'), 'preset:코드 검토용'); await shown('tools-change-count', '1');
+
+    // Every role can take it: one of all projects like one of this project.
+    await click('tab-agents'); await click('agents-tab-roles'); await click('role-edit-reviewer-strict'); await visible('#role-tools-select');
+    assert.deepEqual(await choices(), ['기본', '읽기 도구', '코드 검토용']); assert.equal(await page.$eval('#role-tools-select', el => el.value), 'readOnly');
+    await page.keyboard.press('Escape'); await gone('role-editor');
+    await click('role-edit-implementer'); await visible('#role-tools-select');
+    // A long list scrolls inside its picker, and Escape closes the picker, not the form.
+    await page.$eval('#role-tools-select', el => { for (let i = 0; i < 30; i++) el.add(new Option(`긴 목록 ${i}`, `extra-${i}`)); });
+    await page.click('#role-tools-select');
+    const picker = await page.$eval('#role-tools-select', async el => { await new Promise(done => setTimeout(done, 300)); const first = el.options[0].getBoundingClientRect(), last = el.options[el.options.length - 1].getBoundingClientRect();
+      return { open: el.matches(':open'), content: last.bottom - first.top, height: parseFloat(getComputedStyle(el, '::picker(select)').height) }; });
+    assert.ok(picker.open && picker.height <= 180 && picker.content > picker.height * 2, JSON.stringify(picker));
+    await page.keyboard.press('Escape'); await visible(id('role-editor')); assert.equal(await page.$eval('#role-tools-select', el => el.matches(':open')), false);
+    await page.$eval('#role-tools-select', el => { for (const option of [...el.options]) if (option.value.startsWith('extra-')) option.remove(); });
+    await page.select('#role-tools-select', 'preset:코드 검토용'); await click('role-save-btn'); await gone('role-editor');
+    const { role } = await last('agents', 'saveRole');
+    assert.equal(role.toolsPreset, '코드 검토용'); assert.equal(role.tools, 'custom'); await shown('role-tools-implementer', '코드 검토용');
+    // A copy for all projects keeps it.
+    await click('role-copy-implementer'); await click('role-scope-user'); await visible(`${id('role-save-btn')}:enabled`);
+    assert.equal(await page.$eval('#role-tools-select', el => el.value), 'preset:코드 검토용');
+    await page.keyboard.press('Escape'); await gone('role-editor');
+    await click('role-edit-implementer'); await page.select('#role-tools-select', 'readOnly'); await click('role-save-btn'); await gone('role-editor');
+    assert.equal((await last('agents', 'saveRole')).role.toolsPreset, undefined); await shown('role-tools-implementer', '읽기 도구');
+    await page.evaluate(() => window.chrome.webview.addEventListener('message', ({ data }) => { if (data.type === 'agents/state') window.lastAgents = data.payload; }));
+    await click('role-edit-implementer'); await page.select('#role-tools-select', 'preset:코드 검토용'); await click('role-save-btn'); await gone('role-editor');
+
+    // Its agents are named before a change reaches them.
+    await click('tab-tools'); await click('tools-tab-conversation'); await click('tool-fetch'); const saves = (await frames('tools', 'savePreset')).length;
+    await click('tools-preset-save'); await shown('tools-preset-users', '구현자'); assert.equal((await frames('tools', 'savePreset')).length, saves);
+    // The last agent leaves the preset while the dialog is open: no sentence without names.
+    const linked = await page.evaluate(() => window.lastAgents);
+    await emit('agents/state', { ...linked, roles: linked.roles.map(({ toolsPreset, ...role }) => role) });
+    await gone('tools-preset-users'); await visible(`${id('tools-preset-confirm')}:enabled`);
+    await emit('agents/state', linked); await shown('tools-preset-users', '구현자');
+    await click('tools-preset-confirm'); await gone('tools-preset-form');
+    // Nothing is left to save, so the focus does not go back to the disabled button.
+    await page.waitForFunction(selector => document.activeElement === document.querySelector(selector), {}, id('tools-preset-new'));
+    const spread = await last('tools', 'savePreset'); assert.ok(spread.expectedHash && spread.expectedHash !== changed.expectedHash && !spread.active.includes('fetch'));
+
+    const original = page.viewport();
+    try {
+      for (const width of [450, 300, 190]) {
+        await page.setViewport({ width, height: 650 });
+        assert.ok(await page.$eval('[data-testid="tools-tab"]', el => [...el.querySelectorAll('.work-nav > *, .conv-preset > *, .conv-preset-actions > *')].every(node => node.getBoundingClientRect().right <= innerWidth)), `overflow at ${width}`);
+      }
+    } finally { await page.setViewport(original); }
+    // A refused deletion says why and keeps the preset.
+    const saved = await page.evaluate(() => window.lastAgents);
+    await emit('agents/state', { ...saved, toolPresets: saved.toolPresets.map(preset => ({ ...preset, hash: 'stale' })) });
+    await click('tools-preset-delete'); await click('tools-preset-delete-yes'); await shown('tools-preset-error', 'changed');
+    await page.keyboard.press('Escape'); await gone('tools-preset-delete-confirm'); await gone('tools-preset-error');
+    await emit('agents/state', saved); assert.deepEqual(await names(id('tools-preset')), ['기본', '읽기 도구', '코드 검토용']);
+    await click('tools-preset-delete'); await shown('tools-preset-delete-users', '구현자'); await click('tools-preset-delete-yes'); await gone('tools-preset-delete-confirm');
+    assert.ok((await last('tools', 'deletePreset')).expectedHash); assert.deepEqual(await names(id('tools-preset')), ['기본', '읽기 도구']);
+  }, 'ko');
   await test('conversation group search exposes all four AutoResearch tools and the Git risk', 'conversation', async () => {
     const list = id('tool-list-autoresearch');
     for (const query of ['자동 연구', 'AutoResearch']) {

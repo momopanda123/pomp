@@ -138,6 +138,7 @@ internal static class KnowledgeMigrationChecks
         NamedDocumentTool(root);
         HandleRulesAndFileOpenChecks(root);
         OrderedTurnContext(root);
+        RulesLeftOut(root);
         Console.WriteLine("PASS: unified startup updates (knowledge markdown renewal, transitional v3, api keys, skill switches, project roles, workspace files, sessions, title slots, chat tabs), backup, isolation, rules handler, file/anchor open, and progress.");
     }
 
@@ -1211,6 +1212,77 @@ internal static class KnowledgeMigrationChecks
         Send("only-knowledge", _ => bothIds);
         Check(requests.Count == 1 && requests[0].Contains("Reference only.") && AcpPrompt(session).Contains("Pinned guidance."),
             "Pinned or disabled rules caused an unnecessary selector call.");
+    }
+
+    private static void RulesLeftOut(string parent)
+    {
+        var f = new Files(parent, "rules-left-out");
+        var host = new OfflineKnowledgeHost(f.Root, f.Data);
+        using var session = host.Session(new PompSessionOptions { UserHome = f.Home, UserTeamsDirectory = Path.Combine(f.Home, "teams") });
+        var rules = new RuleCatalog(f.Root, f.Home);
+        rules.Create("project", "style", "", "pinned", "Project style.");
+        rules.Create("user", "style", "", "pinned", "Hidden user style.");
+        rules.Create("user", "말투-규칙", "", "pinned", "User tone.");
+        rules.Create("project", "topic", "", "auto", "Only for one topic.");
+        rules.Create("project", "off", "", "disabled", "Disabled rule.");
+        var one = Path.Combine(host.Open(session, "one"), PompSession.SessionKnowledgeFileName);
+        JObject Command(string action, JObject? fields = null) => host.KnowledgeCommand(session, action, fields ?? new JObject());
+        JObject Select(string id, bool on) => Command("selectRule", new JObject { ["id"] = id, ["on"] = on });
+        string Shown(JObject view) => string.Join(" ", view["rules"]!.Select(r => (string)r["id"]! + ((bool)r["selected"]! ? "+" : "-")));
+        string[] Excluded(string file) => JObject.Parse(File.ReadAllText(file))["excludedRules"]?.Select(r => (string)r!).ToArray() ?? Array.Empty<string>();
+
+        var view = Command("refresh");
+        Check(Shown(view) == "project:style+ project:topic+ user:말투-규칙+" && !view.ToString().Contains("Project style."),
+            "The basket must list every enabled rule once, ticked: " + Shown(view));
+        view = Select("project:style", false);
+        Check(view["error"] == null && Shown(view) == "project:style- project:topic+ user:말투-규칙+" && Excluded(one).SequenceEqual(new[] { "project:style" }),
+            "An unticked rule was not left out: " + view);
+        var prompt = AcpPrompt(session);
+        Check(prompt.Contains("User tone.") && !prompt.Contains("Project style.") && !prompt.Contains("Hidden user style."),
+            "A rule left out reached the model, or the user's rule of the same name took its place.");
+
+        var asked = 0;
+        void Turn(string request)
+        {
+            asked = 0;
+            OfflineKnowledgeHost.PrepareTurn(session, request, "One topic");
+            session.SelectTurnContextAsync(f.Root, "one", request, (_, _) => { asked++; return Task.FromResult<string?>("{\"selected\":[\"rule:0\"]}"); }, default).GetAwaiter().GetResult();
+        }
+        Turn("with-topic");
+        Check(asked == 1 && AcpPrompt(session).Contains("Only for one topic."), "An automatic rule was not offered.");
+        Check(Select("project:topic", false)["error"] == null && !AcpPrompt(session).Contains("Only for one topic."), "A rule left out stayed for the running turn.");
+        Turn("without-topic");
+        Check(asked == 0 && !AcpPrompt(session).Contains("Only for one topic."), "A rule left out was still offered to the helper model.");
+
+        // Another conversation has every rule; coming back restores the choice, also in a new host.
+        var two = Path.Combine(host.Open(session, "two"), PompSession.SessionKnowledgeFileName);
+        Check(Shown(Command("refresh")) == "project:style+ project:topic+ user:말투-규칙+" && Excluded(two).Length == 0, "A rule was left out of another conversation.");
+        using (var later = host.Session(new PompSessionOptions { UserHome = f.Home, UserTeamsDirectory = Path.Combine(f.Home, "teams") }))
+        {
+            host.Open(later, "one");
+            Check(Shown(host.KnowledgeCommand(later, "refresh", new JObject())) == "project:style- project:topic- user:말투-규칙+" && Excluded(one).Length == 2,
+                "A reopened conversation took back its rules.");
+        }
+
+        host.Open(session, "one");
+        Check(Select("project:missing", false)["error"] != null && Select("project:off", false)["error"] != null, "A missing or disabled rule was left out.");
+        Check(Shown(Select("PROJECT:Style", true)) == "project:style+ project:topic- user:말투-규칙+" && AcpPrompt(session).Contains("Project style."), "A rule did not come back.");
+        Select("project:topic", true);
+        var stored = Path.Combine(f.Local, "rule-sessions.json");
+        Check(Excluded(one).Length == 0 && !JObject.Parse(File.ReadAllText(stored))["selections"]!.Any(), "A conversation without exclusions kept a row.");
+        var store = new RuleSelection(f.Data, f.Root);
+        store.Set("one", "project:style", false);
+        store.Copy("one", "branch");
+        store.Remove("one");
+        Check(store.Get("branch").Contains("project:style") && store.Get("one").Count == 0, "A branch lost the choice, or a deleted conversation kept it.");
+
+        // A broken file never drops rules, and is never overwritten.
+        File.WriteAllText(stored, "{broken");
+        host.Open(session, "two");
+        host.Open(session, "branch");
+        var broken = Select("user:말투-규칙", false);
+        Check(broken["error"] != null && Shown(broken) == "project:style+ project:topic+ user:말투-규칙+" && File.ReadAllText(stored) == "{broken",
+            "An unreadable rule selection dropped a rule or was reset: " + broken);
     }
 
     private static void HandleRulesAndFileOpenChecks(string parent)

@@ -290,7 +290,7 @@ namespace Pomp.Hosting
             bool guarded, bool blockNetwork, IReadOnlyDictionary<string, string> modelRoles, bool trackEdits)
         {
             var data = Path.GetFullPath(_environment.DataDirectory);
-            var launch = new OmpLaunchOptions { ExecutablePath = engine, WorkingDirectory = Path.Combine(data, "workspace") };
+            var launch = new OmpLaunchOptions { ExecutablePath = engine, WorkingDirectory = Path.Combine(data, "workspace"), HandshakeTimeout = _options.EngineStartTimeout };
             Directory.CreateDirectory(launch.WorkingDirectory); // Keep repository .env out of the provider process.
             Directory.CreateDirectory(directory);
             var profile = OmpProfile();

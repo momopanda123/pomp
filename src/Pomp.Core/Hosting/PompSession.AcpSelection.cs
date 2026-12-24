@@ -82,9 +82,10 @@ namespace Pomp.Hosting
             using var client = new AcpClient(_options.AcpLauncher ?? _processLauncher, _logger, _options.AntigravityCliLocator);
             using var mcp = new AcpMcpServer(_registry, _dispatcher, _logger, _ => false, () => new CancellationToken(true));
             await client.OpenAsync(root, null, true, mcp, token).ConfigureAwait(false);
+            var models = await client.ReadAllThinkingLevelsAsync(token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             if (ConversationRoot != root || WorkspaceSwitchBlock() != null) throw new ProviderSetupException(ModeChangedMessage);
-            _options.AcpCatalog.Update(client.Models);
+            _options.AcpCatalog.Update(models);
         }
 
         private async Task SelectAcpModelAsync(string modelId, CancellationToken token)
@@ -268,23 +269,30 @@ namespace Pomp.Hosting
             }
         }
 
-        internal async Task VerifyRestoredAcpCatalogAsync(CancellationToken token)
+        /// <summary>Checks a restored sign-in and reads each model's efforts, on a separate CLI session: a chat cannot switch models to ask.</summary>
+        private void VerifyAcpCatalog()
         {
-            if (!_options.AcpCatalog.ClaimStartupVerification(out var generation)) return;
+            if (_options.AcpCatalog.ClaimVerification(out var generation))
+                Task.Run(() => VerifyAcpCatalogAsync(generation, _disposeCts.Token)).Forget(_logger, "verify Antigravity ACP models");
+        }
+
+        private async Task VerifyAcpCatalogAsync(int generation, CancellationToken token)
+        {
             try
             {
                 var workspace = System.IO.Directory.CreateDirectory(System.IO.Path.Combine(System.IO.Path.GetFullPath(_environment.DataDirectory), "workspace")).FullName;
                 using var client = new AcpClient(_options.AcpLauncher ?? _processLauncher, _logger, _options.AntigravityCliLocator);
                 using var mcp = new AcpMcpServer(_registry, _dispatcher, _logger, _ => false, () => new CancellationToken(true));
                 await client.OpenAsync(workspace, null, allowLogin: false, mcp, token).ConfigureAwait(false);
-                _options.AcpCatalog.UpdateIfGeneration(client.Models, generation);
+                _options.AcpCatalog.UpdateIfGeneration(await client.ReadAllThinkingLevelsAsync(token).ConfigureAwait(false), generation);
             }
             catch (AcpRpcException ex) when (ex.Code == -32000)
             {
                 _logger.Info("Saved Antigravity ACP sign-in is no longer active; clearing cached state.");
                 _options.AcpCatalog.ForgetIfGeneration(generation);
             }
-            catch (OperationCanceledException) { }
+            // This tab was closed first. Another tab may ask.
+            catch (OperationCanceledException) { _options.AcpCatalog.ReleaseVerification(); }
             catch (Exception ex)
             {
                 _logger.Debug("Could not verify saved Antigravity ACP sign-in: " + ex.GetType().Name);

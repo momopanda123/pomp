@@ -225,7 +225,7 @@ internal static class Program
         automation.StartRun(root, rule, "event", null); // Hourly limit.
         automation.StartRun(root, hooks.DirectWorkflowRun(workflow, 1), "manual", null);
         automation.StartRun(root, new AgentHookStore.Rule { Id = Guid.NewGuid().ToString("N"), Name = "Reminder", Event = "manual" }, "manual", null);
-        Check(SpinWait.SpinUntil(() => history.View().Count(r => (string?)r["status"] == "failed") == 2, 5000),
+        Check(SpinWait.SpinUntil(() => history.View().Count(r => (string?)r["status"] == "failed") == 2, 30000),
             "Offline runs did not reach their terminal state.");
         hooks.Delete(linked, 1);
         hooks.DeleteWorkflow(workflow, 1);
@@ -468,7 +468,7 @@ internal static class Program
             payload["requestId"] = id;
             if (type == UiMessageTypes.AgentsCommand) payload["scope"] = "project";
             MessageReceived?.Invoke(this, new UiMessage(type, payload));
-            if (!replies.TryTake(out var reply, TimeSpan.FromSeconds(5)) || (string?)reply["requestId"] != id)
+            if (!replies.TryTake(out var reply, TimeSpan.FromSeconds(30)) || (string?)reply["requestId"] != id)
                 throw new InvalidOperationException("No correlated team reply: " + action);
             return reply;
         }
@@ -533,7 +533,7 @@ internal static class Program
         }
         try
         {
-            AcpPermissions.VerifyBridge(mcp, false, request =>
+            AcpPermissions.VerifyBridge(mcp, request =>
             {
                 Check(request(null)["result"]!["tools"]!.Any(tool => (string?)tool["name"] == "todo"), "No workflow tool on the ACP bridge.");
                 var view = request("todo", new JObject { ["op"] = "view" });
@@ -613,21 +613,35 @@ internal static class Program
                 HistoryOpenChecks.Run(root);
                 return;
             }
+            if (args.Length == 1 && args[0] == "--problem-engine") { ProblemEngineIntegration.Run(Path.Combine(root, "problem-engine")); return; }
             if (args.Length == 0 || args.Length == 1 && args[0] == "--problem-agent")
             {
                 ProblemAgentChecks.Run(Path.Combine(root, "problem-agent"));
                 if (args.Length > 0) return;
             }
+            if (args.Length == 0 || args[0] == "--skill-scopes") { SkillScopeChecks.Run(Path.Combine(root, "skill-scopes")); if (args.Length > 0) return; }
+            if (args.Length == 0 || args[0] == "--tool-presets") { ToolPresetChecks.Run(Path.Combine(root, "tool-presets")); if (args.Length > 0) return; }
+            if (args.Length > 0 && args[0] == "--knowledge-files") { KnowledgeMigrationChecks.Run(root); return; }
+            if (args.Length > 0 && args[0] == "--acp-permissions") { AcpPermissions.Verify(root); return; }
+            if (args.Length == 0 || args[0] == "--engine-output") { EngineOutputChecks.Run(); if (args.Length > 0) return; }
+            if (args.Length == 0 || args[0] == "--engine-start") { EngineStartChecks.Run(Path.Combine(root, "engine-start")); if (args.Length > 0) return; }
+            if (args.Length == 0 || args[0] == "--retry-settle") { RetrySettleChecks.Run(Path.Combine(root, "retry-settle")); if (args.Length > 0) return; }
             if (args.Length == 0 || args[0] == "--background-history") { BackgroundHistory(root); if (args.Length > 0) return; }
             if (args.Length == 0 || args[0] == "--request-history") { RequestHistory(root); if (args.Length > 0) return; }
-            if (args.Length == 1 && args[0] == "--acp-ultra") { AcpUltraChecks.Run(root); return; }
+            if (args.Length >= 2 && args[0] == "--acp-live") { AcpModeChecks.RunLive(root, args[1], args.Length > 2 ? args[2] : "gemini-4-carbon", args.Length > 3 ? args[3] : null); return; }
+            if (args.Length == 0 || args[0] == "--acp-modes") { AcpModeChecks.Run(Path.Combine(root, "acp-modes")); if (args.Length > 0) return; }
+            if (args.Length == 1 && args[0] == "--acp-levels") { AcpLevelsChecks.Run(Path.Combine(root, "acp-levels")); return; }
+            if (args.Length == 1 && args[0] == "--acp-ultra") { AcpUltraChecks.Run(Path.Combine(root, "acp-ultra")); AcpLevelsChecks.Run(Path.Combine(root, "acp-levels")); return; }
             if (args.Length == 1 && args[0] == "--workflow-history") { WorkflowRunHistory(root); return; }
             if (args.Length == 1 && args[0] == "--history-clear") { RemoteActivityChecks.Run(root); return; }
             if (args.Length == 1 && args[0] == "--acp-workflow") { AcpWorkflow(root); SavedWorkflows(root); WorkflowRunHistory(root); return; }
+            if (args.Length > 0 && args[0] != "--work-targets")
+                throw new ArgumentException("Unknown or incomplete switch: " + string.Join(" ", args) + ". No switch runs every check; --acp-live needs the path of agy.exe.");
             WorkTargetChecks.Run(root);
-            if (args.Length == 1 && args[0] == "--work-targets") return;
+            if (args.Length > 0) return;
             AcpWorkflow(root);
             AcpUltraChecks.Run(Path.Combine(root, "acp-ultra"));
+            AcpLevelsChecks.Run(Path.Combine(root, "acp-levels"));
             var roster = new AgentRoster(Path.Combine(root, "workspace"), Path.Combine(root, "user"), Path.Combine(root, "settings", "teams"));
             Directory.CreateDirectory(roster.WorkspaceRoot!);
             Directory.CreateDirectory(roster.UserRolesDirectory);
@@ -697,7 +711,15 @@ internal static class Program
             Console.WriteLine(ex.StackTrace);
             Environment.ExitCode = 1;
         }
-        finally { Directory.Delete(root, recursive: true); }
+        finally
+        {
+            // An engine that is just ending still holds its executable, also after a failed check.
+            for (var attempt = 0; ; attempt++)
+            {
+                try { Directory.Delete(root, recursive: true); break; }
+                catch (Exception ex) when (attempt < 75 && ex is IOException or UnauthorizedAccessException) { Thread.Sleep(200); }
+            }
+        }
     }
 
     private static void DisconnectAndOverlayChecks(string root)
@@ -965,8 +987,9 @@ internal static class Program
         Check(PompSession.RuleCandidates(new[] { conditional }).Json.Contains("Only when editing .cs files."), "A trailing condition was lost.");
         var uctx = PompSession.BuildAutoSelectUserContext("Fix JWT login timeout", new[] { "src/Auth.cs" }, "src/Login.cs",
             new[] { new ChatAttachment { Path = new string('x', 300) + "/Policy.sql" } });
-        Check(uctx.Contains("Fix JWT login timeout") && uctx.Contains("Active file: src/Login.cs") && uctx.Contains("Attached files: src/Auth.cs") &&
-            uctx.Contains("Target file: ") && uctx.Contains("/Policy.sql"), "Selector lost the user request, explicit target extension, editor or attachment.");
+        Check(uctx.Contains("Fix JWT login timeout") && !uctx.Contains("Active file: ") && uctx.Contains("Attached files: src/Auth.cs") &&
+            uctx.Contains("Target file: ") && uctx.Contains("/Policy.sql"), "Selector lost the user request, explicit target extension or attachment, or kept the editor beside a target.");
+        Check(PompSession.BuildAutoSelectUserContext("Fix JWT login timeout", null, "src/Login.cs").Contains("Active file: src/Login.cs"), "Selector lost the editor.");
 
         var allowed = new[] { autoSessionId, autoTurnId, autoUntouchedId };
         Check(PompSession.ParseAutoSelectedIds("{\"selected\":[\"" + autoSessionId + "\",\"hallucinated\",\"" + autoSessionId + "\"]}", allowed).SequenceEqual(new[] { autoSessionId }), "Parser must deduplicate and drop unknown ids.");

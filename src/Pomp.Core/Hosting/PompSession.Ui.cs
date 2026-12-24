@@ -867,7 +867,8 @@ namespace Pomp.Hosting
             ResponseFrame response;
             try
             {
-                response = await connection.SendCommandAsync(new JObject { ["type"] = OmpCommandTypes.GetAvailableCommands }, TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+                // A late answer comes from an engine that is still starting or busy, not from one without the component.
+                response = await connection.SendCommandAsync(new JObject { ["type"] = OmpCommandTypes.GetAvailableCommands }, _options.Bridge.DefaultCommandTimeout, token).ConfigureAwait(false);
             }
             catch (TimeoutException ex) { throw new InvalidOperationException(Missing(), ex); }
             foreach (var name in required)

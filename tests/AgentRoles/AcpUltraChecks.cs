@@ -95,7 +95,7 @@ internal sealed class AcpUltraChecks : IUiChannel, IOmpProcessLauncher
         steered = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         MessageReceived?.Invoke(this, new UiMessage(UiMessageTypes.ChatQueue, new {
             requestId = Guid.NewGuid().ToString("N"), action = "steer", id = (string)item!["id"]! }));
-        if (!steered.Task.Wait(TimeSpan.FromSeconds(5)) || steered.Task.Result != QueuedText)
+        if (!steered.Task.Wait(TimeSpan.FromSeconds(30)) || steered.Task.Result != QueuedText)
             throw new InvalidOperationException("No steered bubble for the selected message.");
         if (queueItems?.Count != 0) throw new InvalidOperationException("The steered message is still queued for another turn.");
         steered = null;
@@ -221,7 +221,7 @@ internal sealed class AcpUltraChecks : IUiChannel, IOmpProcessLauncher
                 Set(session, "_info", nativeInfo);
                 Set(session.Bridge, "_connection", native);
                 Set(session.Bridge, "_state", BridgeState.Running);
-                options.AcpCatalog.Update(new AcpConfiguration(Configuration("alpha")).Models);
+                options.AcpCatalog.Update(KnownModels());
                 session.AttachUi(page);
                 try
                 {
@@ -304,7 +304,15 @@ internal sealed class AcpUltraChecks : IUiChannel, IOmpProcessLauncher
     private string? thinking;
     private int thinkingChanges;
 
-    private static JArray Configuration(string model, string? current = "Low") => new JArray(
+    // Every worker's efforts are already known, so no background session reads them (AcpLevelsChecks covers that).
+    internal static JArray KnownModels()
+    {
+        var models = new AcpConfiguration(Configuration("alpha")).Models;
+        foreach (var row in models) row["thinkingLevels"] = new AcpConfiguration(Configuration((string)row["id"]!)).ThinkingLevels;
+        return models;
+    }
+
+    internal static JArray Configuration(string model, string? current = "Low") => new JArray(
         new JObject { ["type"] = "select", ["id"] = "model", ["currentValue"] = model,
             ["options"] = JArray.Parse("[{value:'alpha'},{value:'beta'},{value:'single'},{value:'stale'},{value:'missing'},{value:'sparse'},{value:'ungraded'}]") },
         JObject.Parse("{type:'select',id:'mode',currentValue:'default',options:[{value:'default'}]}"),

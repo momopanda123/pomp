@@ -29,8 +29,9 @@ namespace Pomp.VisualStudio.Adapters
         private static readonly Guid SolutionFolderTypeGuid = new Guid("66A26720-8FB5-11D2-AA7E-00C04F688DDE");
         private static readonly Guid SolutionFolderProjectGuid = new Guid("2150E333-8FDC-42A3-9474-1A3956D46DE8");
 
-        // Automation kind and solution project type identify the same logical container.
-        internal static bool IsSolutionFolderType(Guid? type) => type == SolutionFolderTypeGuid || type == SolutionFolderProjectGuid;
+        // Automation kind, solution project type and the type its own hierarchy reports (a virtual folder) identify the same logical container.
+        internal static bool IsSolutionFolderType(Guid? type) =>
+            type == SolutionFolderTypeGuid || type == SolutionFolderProjectGuid || type == VSConstants.GUID_ItemType_VirtualFolder;
 
         private const int MaxVisitedNodes = 50000;
 

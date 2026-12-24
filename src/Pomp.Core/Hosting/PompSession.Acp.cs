@@ -308,7 +308,11 @@ namespace Pomp.Hosting
                     _acpDisplayUsage = usage;
                 }
             }
-            if (configurationChanged) _options.AcpCatalog.Update(client.Models);
+            if (configurationChanged)
+            {
+                _options.AcpCatalog.Update(client.Models);
+                VerifyAcpCatalog();
+            }
             if (changedMode) RefreshAcpBrief();
             PostSessionInfo(info);
         }

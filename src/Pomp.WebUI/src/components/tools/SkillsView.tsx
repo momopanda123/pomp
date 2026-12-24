@@ -5,14 +5,15 @@ import type { SkillInfo } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';
 import { Icon } from '../Icon';
 import { SectionRefresh, ViewSection } from '../ViewSection';
-import { Badge, DataTable, IconButton, Pager, SearchBox, Segmented, Switch, Toolbar, usePaged, type BadgeTone } from '../ui';
-import { categoryLabel, skillOn, skillRows, writableSkill, type SkillFilter } from './extensionRows';
+import { Badge, DataTable, IconButton, Pager, SearchBox, Segmented, Switch, Toolbar, usePaged } from '../ui';
+import { categoryLabel, skillOn, skillRows, skillScope, writableSkill, type SkillFilter } from './extensionRows';
 import { useSkillManager, type SkillManager } from './SkillManage';
 
-/** The kind badge of a skill: where its file lives (POMP's own skills have none). */
-export function skillKind(t: ToolsTranslate, skill: SkillInfo): { label: string; tone: BadgeTone } | null {
-  return skill.source === 'project' ? { label: t('skills.kind.project'), tone: 'accent' } : skill.source === 'user' ? { label: t('skills.kind.user'), tone: 'neutral' }
-    : skill.source === 'omp' ? { label: t('skills.kind.omp'), tone: 'neutral' } : skill.source === 'installed' ? { label: t('ext.installed'), tone: 'neutral' } : null;
+/** The kind of a skill is its scope; "custom" marks the ones the user added, which can be edited and deleted here. */
+function SkillKind({ skill, t }: { skill: SkillInfo; t: ToolsTranslate }) {
+  const scope = skillScope(skill);
+  return <>{scope && <Badge tone={scope === 'project' ? 'accent' : 'neutral'}>{t(`skills.kind.${scope}`)}</Badge>}
+    {writableSkill(skill) && <Badge tone="info">{t('skills.custom')}</Badge>}</>;
 }
 
 /**
@@ -96,18 +97,18 @@ export function SkillsView({ controller, locale, disabled, busy, onUseSkill }: {
 /** One skill: switch, name with its description (and any host note), kind, actions. The row takes focus after it was created. */
 function SkillRow({ skill, manager, t, controls, shared }: { skill: SkillInfo; manager: SkillManager; t: ToolsTranslate; controls: boolean; shared: boolean }) {
   const { locked } = manager;
-  const on = skillOn(skill); const kind = skillKind(t, skill); const writable = writableSkill(skill); const describe = skillDescription(skill, t);
+  const on = skillOn(skill); const writable = writableSkill(skill); const describe = skillDescription(skill, t);
   const note = skill.note || (skill.unreadable ? t('tools.unreadable') : on && !skill.invocable ? t('skills.notInvocable') : '');
   return <div className="ui-tr" role="row" tabIndex={-1} data-testid={`skill-row-${skill.name}`} data-kind="skill" data-scope={skill.source} data-on={on}>
     <span role="cell" className="ui-cell">{controls && <Switch checked={on} showLabel={false} label={t(shared ? 'skills.toggleShared' : 'skills.toggle', { name: skill.name })} disabled={locked} testId={`skill-toggle-${skill.name}`} onChange={() => manager.toggle(skill)} />}</span>
     <span role="cell" className="ui-cell">
-      <span className="tools-name-line"><strong>{skill.name}</strong>{kind && <span className="inline-kind"><Badge tone={kind.tone}>{kind.label}</Badge></span>}
+      <span className="tools-name-line"><strong>{skill.name}</strong><span className="inline-kind"><SkillKind skill={skill} t={t} /></span>
         {skill.catalogUpdate && <Badge tone="warn" testId={`skill-update-${skill.name}`}>{t('ext.update')}</Badge>}</span>
       {describe && <span className="ui-sub" title={describe}>{describe}</span>}
       {controls && shared && <span className="ui-sub">{t('skills.toggleShared', { name: skill.name })}</span>}
       {note && <span className="ui-sub ui-warn" title={note}>{note}</span>}
     </span>
-    <span role="cell" className="ui-cell narrow-hide">{kind && <Badge tone={kind.tone}>{kind.label}</Badge>}</span>
+    <span role="cell" className="ui-cell narrow-hide"><span className="tools-kinds"><SkillKind skill={skill} t={t} /></span></span>
     <span role="cell" className="ui-cell ui-actions">
       {!skill.unreadable && <IconButton icon="send" label={t('skills.useInChat')} disabled={locked || !skill.invocable || !on} testId={`skill-manage-use-${skill.name}`} onClick={() => manager.use(skill)} />}
       {writable && !skill.unreadable && <IconButton icon="edit" label={t('skills.edit')} disabled={locked} testId={`skills-edit-${skill.source}-${skill.name}`} onClick={() => manager.edit(skill)} />}

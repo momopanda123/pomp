@@ -114,6 +114,7 @@ namespace Pomp.Hosting
             if (role == null) return HostToolResult.Error(RoleChanged);
             var assigned = AcpRole(role);
             string root; string? thinking; string? teamId; string sessionId;
+            var exactThinking = false;
             NativePipeline? pipeline;
             lock (_stateLock)
             {
@@ -136,6 +137,7 @@ namespace Pomp.Hosting
                     if (!workers.Any(row => row.Thinking == thinking && (row.Worker == model ||
                         (assigned?.Model == selector && (row.Worker == null || row.Worker == name)))))
                         return HostToolResult.Error(ModeChangedMessage);
+                    exactThinking = thinking != null && workers.Any(row => row.Thinking == thinking && row.Worker == model);
                 }
                 else if (assigned?.Model != selector || thinking != null) return HostToolResult.Error(RoleChanged);
                 if (assigned != null && assigned.Model == selector) thinking ??= assigned.ThinkingLevel;
@@ -168,7 +170,7 @@ namespace Pomp.Hosting
                 return HostToolResult.Text(result);
             }
             var plainResult = await RunAcpWorkerAsync(root, role, selector!.Substring(AcpRolePrefix.Length), thinking, task!,
-                progress => invocation.Progress?.Report(progress), token, blockSubagents: blockSubagents).ConfigureAwait(false);
+                progress => invocation.Progress?.Report(progress), token, blockSubagents: blockSubagents, exactThinking: exactThinking).ConfigureAwait(false);
             return HostToolResult.Text(plainResult);
         }
     }

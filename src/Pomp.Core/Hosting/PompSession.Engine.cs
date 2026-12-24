@@ -83,7 +83,7 @@ namespace Pomp.Hosting
             try
             {
                 Directory.CreateDirectory(launch.WorkingDirectory);
-                var output = await OmpUsageRunner.RunAsync(_processLauncher, launch, TimeSpan.FromSeconds(15), 64 * 1024, _logger, _disposeCts.Token).ConfigureAwait(false);
+                var output = await OmpUsageRunner.RunAsync(_processLauncher, launch, _options.EngineStartTimeout, 64 * 1024, _logger, _disposeCts.Token).ConfigureAwait(false);
                 version = BundledEngine.ParseVersionOutput(output);
             }
             catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)

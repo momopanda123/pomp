@@ -137,6 +137,13 @@ test('POMP registered chat commands act on this RPC session, its available tools
   }else if(command==='skill'){
    assert.doesNotMatch(JSON.stringify(latestMessages),/Turn-specific topic text|Reference note for review/);
    assert.match(JSON.stringify(latestMessages),/Check C#\./);
+   const sessionId=(await rpc('get_state')).sessionId;
+   await file(join(env.POMP_STATE_DIR,'session-knowledge.json'),JSON.stringify({root:cwd,sessionId,items:[],excludedRules:['project:Plain']}));
+  }else if(command==='command'){
+   // The conversation left one rule out: neither the model nor /rules sees it.
+   assert.match(JSON.stringify(latestMessages),/Check TS\./);assert.doesNotMatch(JSON.stringify(latestMessages),/Check C#\./);
+   assert.doesNotMatch(await notice('rules',/typescript \(pinned\)/),/plain/);
+   await rm(join(env.POMP_STATE_DIR,'session-knowledge.json'));
   }
   if(call)assert.deepEqual(batch.find(f=>f.type==='host_tool_call'&&f.toolName===call[0])?.arguments,call[1],line);
   const message=originPosts.slice(index).find(x=>re.test(x));assert.ok(message,`${line}: ${batch.filter(f=>f.method==='notify').map(f=>f.message)}; ${originPosts.slice(index).map(x=>x?.slice(0,140))}`);if(not)assert.doesNotMatch(message,not);

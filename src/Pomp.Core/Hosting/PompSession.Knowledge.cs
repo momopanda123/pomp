@@ -32,6 +32,8 @@ namespace Pomp.Hosting
         /// <summary>Transient per-turn auto-selected knowledge ids for the current conversation (turn retention only).</summary>
         private string[] _knowledgeTurnAuto = Array.Empty<string>();
         private (string File, string Hash)[] _ruleTurnAuto = Array.Empty<(string, string)>();
+        /// <summary>The rules the current conversation leaves out; replaced as a whole, never changed in place.</summary>
+        private HashSet<string> _rulesLeftOut = RuleSelection.None;
         private string? _knowledgeTurnPrompt;
         private bool _knowledgeSelectedKnown;
         private KnowledgeDraftPayload? _pendingKnowledgeDraft;
@@ -52,14 +54,16 @@ namespace Pomp.Hosting
         private JObject KnowledgeView(string? requestId, string? error = null)
         {
             var root = KnowledgeRoot;
-            string session; KnowledgeSelection.Choice choice; string[] turnAuto;
-            lock (_knowledgeLock) { session = _knowledgeSession; choice = _knowledgeChoice; turnAuto = _knowledgeTurnAuto; }
+            string session; KnowledgeSelection.Choice choice; string[] turnAuto; HashSet<string> rulesLeftOut;
+            lock (_knowledgeLock) { session = _knowledgeSession; choice = _knowledgeChoice; turnAuto = _knowledgeTurnAuto; rulesLeftOut = _rulesLeftOut; }
             var view = new JObject { ["requestId"] = requestId, ["root"] = root, ["sessionId"] = session.Length == 0 ? null : session,
                 ["selected"] = new JArray(), ["items"] = new JArray() };
             try
             {
                 if (root.Length != 0)
                 {
+                    view["rules"] = new JArray(new RuleCatalog(root, _options.UserHome).PromptRules().Select(rule => new JObject
+                        { ["id"] = rule.Id, ["name"] = rule.Name, ["selected"] = !rulesLeftOut.Contains(rule.Id) }));
                     var plan = Migration(root).Inspect();
                     if (_options.KnowledgeUpdates.State(root, plan) is JObject migration) view["migration"] = migration;
                     if (KnowledgeBatchState(root) is JObject job) view["summaryJob"] = job;
@@ -255,6 +259,9 @@ namespace Pomp.Hosting
                     case "assign": store.Assign(args.GetString("kind") ?? "", args.GetString("name") ?? "",
                         ReadIdList(args["ids"]), ReadIdList(args["visibleIds"]), args["expectedHashes"] as JObject ?? new JObject()); break;
                     case "select": SelectKnowledge(ReadIdList(args["ids"])); break;
+                    case "selectRule":
+                        SelectRule(root, id, args.GetBool("on") ?? throw new ArgumentException(PompLanguage.Pick("규칙을 다시 선택해 주세요.", "Select the rule again.")));
+                        break;
                     case "open":
                     {
                         var file = store.FileOf(id);
@@ -290,6 +297,7 @@ namespace Pomp.Hosting
                 if (changedId != null || action == "assign") AfterKnowledgeMutation();
                 else if (action == "move") { PublishKnowledgeChanged(); OnKnowledgeStoreMutated(); }
                 else if (action is "select" or "refresh") { WriteKnowledgeContext(); PublishKnowledgeChanged(); }
+                else if (action == "selectRule") WriteKnowledgeContext();
             }
             catch (Exception ex) { error = ex.Message; }
             var reply = KnowledgeView(requestId, error);
@@ -505,6 +513,47 @@ namespace Pomp.Hosting
             }
         }
 
+        /// <summary>The basket's checkbox of one rule: off leaves it out of this conversation only.</summary>
+        private void SelectRule(string root, string id, bool on)
+        {
+            if (!on && !new RuleCatalog(root, _options.UserHome).PromptRules().Any(rule => RuleSelection.Names.Equals(rule.Id, id)))
+                throw new InvalidOperationException(PompLanguage.Pick("규칙이 바뀌었거나 지워졌어요.", "The rule changed or was deleted."));
+            lock (_knowledgeLock)
+            {
+                if (_knowledgeSession.Length == 0)
+                    throw new InvalidOperationException(PompLanguage.Pick("대화가 아직 준비되지 않았어요.", "The conversation is not ready yet."));
+                _rulesLeftOut = new RuleSelection(_environment.DataDirectory, root).Set(_knowledgeSession, id, on);
+            }
+        }
+
+        /// <summary>The rules a conversation leaves out (memory while it is current, the store otherwise). An unreadable store leaves none out.</summary>
+        private HashSet<string> RulesLeftOutFor(string session)
+        {
+            lock (_knowledgeLock)
+                if (_knowledgeSelectedKnown && _knowledgeSession == session) return _rulesLeftOut;
+            var root = KnowledgeRoot;
+            return root.Length == 0 ? RuleSelection.None : ReadRulesLeftOut(root, session);
+        }
+
+        private HashSet<string> ReadRulesLeftOut(string root, string session)
+        {
+            try { return new RuleSelection(_environment.DataDirectory, root).Get(session); }
+            catch (Exception ex)
+            {
+                _logger.Warn("Rule selection unavailable: " + ex.Message);
+                return RuleSelection.None;
+            }
+        }
+
+        /// <summary>A rewind, retry or branch goes on in a new conversation, with the knowledge and rules ticked in its source now.</summary>
+        private void CopyBasketChoices(string root, string from, string to)
+        {
+            try { new KnowledgeSelection(_environment.DataDirectory, root).Copy(from, to); }
+            catch (Exception ex) { _logger.Warn("Knowledge selection was not copied: " + ex.Message); }
+            try { new RuleSelection(_environment.DataDirectory, root).Copy(from, to); }
+            catch (Exception ex) { _logger.Warn("Rule selection was not copied: " + ex.Message); }
+        }
+
         /// <summary>Restoring a session is a read, not an instruction to prune or rewrite its selections.</summary>
         private void KnowledgeSessionObserved(string? sessionId)
         {
@@ -515,6 +564,7 @@ namespace Pomp.Hosting
                 _knowledgeTurnPrompt = null;
                 _knowledgeTurnAuto = Array.Empty<string>();
                 _ruleTurnAuto = Array.Empty<(string, string)>();
+                _rulesLeftOut = RuleSelection.None;
                 _knowledgeChoice = KnowledgeSelection.Choice.Unavailable;
                 _knowledgeSelectedKnown = false;
             }
@@ -734,7 +784,7 @@ namespace Pomp.Hosting
             try
             {
                 // Pinned rules apply independently of either helper. Only conditional rules need a decision.
-                var automatic = new RuleCatalog(root, _options.UserHome).AutoCandidates();
+                var automatic = new RuleCatalog(root, _options.UserHome).AutoCandidates(RulesLeftOutFor(session));
                 if (automatic.Count != 0)
                 {
                     var catalog = RuleCandidates(automatic);
@@ -1024,7 +1074,7 @@ namespace Pomp.Hosting
             public HostToolDefinition Definition { get; } = new HostToolDefinition
             {
                 Name = "propose_knowledge", Label = "Propose knowledge for user review", LoadMode = "discoverable",
-                Description = "Suggest one reusable fact, convention or code reference. 'tag' names a new or existing knowledge file. 'text' is appended to the document only when the user accepts it. Never include secrets, credentials or unverified claims.",
+                Description = "Suggest one reusable fact, convention or code reference that the user did not ask you to save. When the user asks to add or change knowledge, use manage_knowledge instead, never this tool. 'tag' names a new or existing knowledge file. 'text' is appended to the document only when the user accepts it. Never include secrets, credentials or unverified claims.",
                 Parameters = JObject.Parse("{\"type\":\"object\",\"properties\":{\"tag\":{\"type\":\"string\",\"maxLength\":40},\"text\":{\"type\":\"string\",\"maxLength\":8000}},\"required\":[\"tag\",\"text\"],\"additionalProperties\":false}"),
             };
             public PermissionKind ResolvePermission(HostToolInvocation invocation) => PermissionKind.None;

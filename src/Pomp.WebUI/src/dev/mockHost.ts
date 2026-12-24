@@ -83,6 +83,7 @@ import type {
   SetupStatePayload,
   SetupUsagePayload,
   Team,
+  ToolPreset,
   UiToHost,
   UsageReport,
   WorkspaceFile,
@@ -653,8 +654,27 @@ export function installMockHost(): void {
   let sessionName = currentEntry.name;
   let tokens = 12_840;
   let streaming = false;
+  const mockPresets: ToolPreset[] = [];
+  let presetRevision = 0;
   const mockTools = createMockToolsHandler(message => post(message.type, message.payload as never), {
     root: MOCK_ROOT, sessionId, busy: () => streaming, knowledgeMatches: (target): boolean => knowledge.matches(target),
+    preset: (command, known): string | undefined => {
+      const { name } = command;
+      if (!name) return 'Unknown preset.';
+      const key = name.toLowerCase();
+      const index = mockPresets.findIndex(item => item.name.toLowerCase() === key); const stored = mockPresets[index];
+      if (stored && !command.expectedHash) return opts.locale.startsWith('ko') ? '같은 이름의 프리셋이 이미 있어요.' : 'A preset with this name already exists.';
+      if (stored?.hash !== command.expectedHash || (!stored && command.action === 'deletePreset')) return 'The preset changed. Review it again.';
+      if (command.action === 'deletePreset') {
+        mockPresets.splice(index, 1);
+        for (const role of mockRoles) if (role.toolsPreset?.toLowerCase() === key) role.toolsPreset = undefined;
+      } else {
+        const kept = stored?.tools.filter(tool => !known.includes(tool)) ?? [];
+        mockPresets.splice(stored ? index : mockPresets.length, stored ? 1 : 0, { name, tools: [...command.active ?? [], ...kept].sort(), hash: `preset-${++presetRevision}` });
+      }
+      postAgents();
+      return undefined;
+    },
   });
   const untitled = (partner: { id?: string }) => partner.id || (opts.locale.startsWith('ko') ? '새 대화' : 'New conversation');
   const bgIdleMs = Math.max(0, Number(new URLSearchParams(window.location.search).get('bgIdleMs') ?? '60000') || 0);
@@ -1766,13 +1786,13 @@ export function installMockHost(): void {
     }
     for (const team of mockTeams) team.shadowed = team.scope === 'user' && mockTeams.some(other => other.scope === 'project' && other.id.toLowerCase() === team.id.toLowerCase());
     // Copies, as the real host sends fresh JSON: the page keeps memos keyed by the arrays.
-    post('agents/state', { root: MOCK_ROOT, roles: [...roles.values()], teams: mockTeams.map(team => ({ ...team })), diagnostics: [],
+    post('agents/state', { root: MOCK_ROOT, roles: [...roles.values()], teams: mockTeams.map(team => ({ ...team })), toolPresets: mockPresets.map(preset => ({ ...preset })), diagnostics: [],
       main: { avatar: mockMain.avatar, scope: mainScope(), restartRequired: mockMain.restartRequired } });
   };
 
   // ---- Knowledge (in-memory only; nothing here is persisted beyond the page) ----
   const knowledge = createMockKnowledge({ post, root: MOCK_ROOT, sessionId: () => sessionId,
-    ruleMatches: mockTools.ruleMatches,
+    ruleMatches: mockTools.ruleMatches, enabledRules: mockTools.enabledRules,
     serverFor: provider => localServers.find(server => server.id === provider),
     available: (provider, modelId) => bridgeRunning && !restartRecommended && !isAcp() && isKnowledgeModel(provider, modelId)
       && availableModels().some(item => item.provider === provider && item.id === modelId) });

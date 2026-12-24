@@ -22,6 +22,8 @@ namespace Pomp.Hosting
             internal AgentRole? Role;
             internal string Model = "";
             internal string? Thinking;
+            /// <summary>The user chose this level for this model. Any other level is fitted to what the worker's model supports.</summary>
+            internal bool ExactThinking;
             internal string Name => Role?.Name ?? Model;
         }
 
@@ -48,6 +50,7 @@ namespace Pomp.Hosting
                 }
                 else throw new ArgumentException(ModeChangedMessage);
             }
+            var exact = thinking != null && selector?.StartsWith("model:", StringComparison.Ordinal) == true;
             var inherit = model is null or "" or "inherit";
             if (inherit) model = AcpRolePrefix + client.Model.Id;
             if (AgentRoster.IsAntigravitySelector(model))
@@ -57,10 +60,10 @@ namespace Pomp.Hosting
                 if (id != client.Model.Id && id != "default" && !client.Models.OfType<JObject>().Any(m => m.GetString("id") == id))
                     throw new InvalidOperationException(ModeChangedMessage);
                 if (inherit) thinking ??= client.Thinking;
-                if (thinking != null && id == client.Model.Id && !client.ThinkingLevels.Values<string>().Contains(thinking, StringComparer.OrdinalIgnoreCase))
+                if (exact && id == client.Model.Id && !client.ThinkingLevels.Values<string>().Contains(thinking, StringComparer.OrdinalIgnoreCase))
                     throw new InvalidOperationException(PompLanguage.Pick("지원하지 않는 워커 추론 수준입니다.", "Unsupported worker thinking level."));
             }
-            return new AcpAssignment { Model = model!, Role = role, Thinking = thinking };
+            return new AcpAssignment { Model = model!, Role = role, Thinking = thinking, ExactThinking = exact };
         }
 
         private sealed class AcpTask
@@ -119,10 +122,12 @@ namespace Pomp.Hosting
             return first == result ? await result.ConfigureAwait(false) : HostToolResult.Text("Still running. Call task_status again to collect the report.");
         }
 
-        private static async Task DrainAcpTasksAsync(AcpRun run)
+        private async Task DrainAcpTasksAsync(AcpRun run)
         {
             // Admission is closed before draining; no job or authority carries into the next prompt.
-            foreach (var job in run.Jobs.Values)
+            AcpTask[] jobs;
+            lock (_stateLock) jobs = run.Jobs.Values.ToArray();
+            foreach (var job in jobs)
             {
                 await job.Completion.Task.ConfigureAwait(false);
                 job.Stop.Dispose();
@@ -162,7 +167,7 @@ namespace Pomp.Hosting
                 using var worktree = isolated && pipelineRoot == null ? await AcpWorktree.CreateAsync(root, stop).ConfigureAwait(false) : null;
                 var workRoot = pipelineRoot ?? worktree?.WorkingDirectory;
                 output = AgentRoster.IsAcpWorkerModel(worker.Model)
-                    ? await RunAcpWorkerAsync(root, worker.Role, worker.Model.Substring(AcpRolePrefix.Length), worker.Thinking, body, Progress, stop, blockSubagents: blockSubagents, workRoot: workRoot).ConfigureAwait(false)
+                    ? await RunAcpWorkerAsync(root, worker.Role, worker.Model.Substring(AcpRolePrefix.Length), worker.Thinking, body, Progress, stop, blockSubagents: blockSubagents, workRoot: workRoot, exactThinking: worker.ExactThinking).ConfigureAwait(false)
                     : await RunNativeAcpWorkerAsync(root, worker.Role, worker.Model, worker.Thinking, body, Progress, stop, workRoot: workRoot).ConfigureAwait(false);
                 if (worktree != null)
                 {

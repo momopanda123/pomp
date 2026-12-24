@@ -70,7 +70,7 @@ namespace Pomp.AgentClients
         // The registry is bound to the live Visual Studio solution, not the CLI's cwd.
         // Even read_buffer and search_codebase would give an isolated member the wrong files.
         internal bool AllowsHost(string host) => !IsolatedWorker && (!IsolatedCoordinator || ReadOnly(host) ||
-            host is "choose_edit_plan" or "current_time" or "sleep" or "task_status" or "run_team");
+            AcpControlTools.OnlyWaits(host) || host is "task_status" or "run_team");
 
         internal string? CheckPolicy(string name, string? host, JObject call)
         {
@@ -163,7 +163,7 @@ namespace Pomp.AgentClients
 
             // POMP dispatches these through its own gates. Do not ask twice, and never use an edit
             // proposal to grant desktop access. Delegation, unlike a VS tool, starts work directly.
-            if (host != null && (ReadOnly(host) || host is "choose_edit_plan" or "current_time" or "sleep" or AcpControlTools.Computer))
+            if (host != null && (ReadOnly(host) || AcpControlTools.OnlyWaits(host) || host == AcpControlTools.Computer))
                 return Automatic;
             if (host == "task_status" && IsolatedCoordinator) return Automatic;
             if (!Permitted) return PlanRequired;
@@ -302,7 +302,11 @@ namespace Pomp.AgentClients
                 {
                     ["PreToolUse"] = new JArray(new JObject
                     {
-                        ["matcher"] = "*", ["hooks"] = new JArray(new JObject { ["type"] = "command", ["command"] = HookCommand(port) }),
+                        ["matcher"] = "*", ["hooks"] = new JArray(new JObject
+                        {
+                            // agy lets a tool run when its hook takes too long. PowerShell alone can need more than the default 30 s on a busy PC.
+                            ["type"] = "command", ["command"] = HookCommand(port), ["timeout"] = 300,
+                        }),
                     }),
                 },
             };

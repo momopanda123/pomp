@@ -820,7 +820,9 @@ internal static class MultiAccountChecks
 
         public void WriteData(byte[] bytes)
         {
-            if (!_chunks.IsAddingCompleted) _chunks.Add(bytes);
+            // A delayed reply may meet the end of the process: there is nobody left to read it.
+            try { _chunks.Add(bytes); }
+            catch (InvalidOperationException) { }
         }
 
         public void Complete() => _chunks.CompleteAdding();

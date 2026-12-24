@@ -11,6 +11,14 @@ namespace Pomp.AgentClients
         internal const int TaskChars = 16000;
         internal const string Computer = "computer";
         internal const string Todo = "todo";
+        internal const string WaitForCall = "wait_for_call";
+
+        /// <summary>Controls that change nothing themselves: no plan, approval or role grant applies. What they wait for was admitted on its own.</summary>
+        internal static bool OnlyWaits(string? name) => name is "choose_edit_plan" or "current_time" or "sleep" or WaitForCall;
+
+        // Answered by the MCP endpoint itself, for workers as well as the chat.
+        internal static readonly HostToolDefinition WaitForCallDefinition = Tool(WaitForCall,
+            "Keep waiting for a pomp-vs tool call that is still running and receive its result. Only when a tool answered with a callId. Never repeat the original call.", "callId", Id());
 
         // agy discovers tools when it binds the session, not each time the user switches modes.
         // The host checks the owning turn and mode again for every invocation.

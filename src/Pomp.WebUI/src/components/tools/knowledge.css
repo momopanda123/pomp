@@ -35,7 +35,12 @@
   .knowledge-create > span { display: none; }
   .knowledge-stat { margin-inline-start: 3px; padding-inline-start: 3px; }
 }
-.knowledge-name { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+/* A pending proposal sits under its knowledge: the text spans the name and mode columns, accept and reject stay in the actions column. */
+.knowledge-view .ui-tr.knowledge-proposal { padding-top: 0; }
+/* The pager shares spare height between the items, not their proposals. */
+.knowledge-view .ui-table[style*='--ui-row-extra'] .ui-tr.knowledge-proposal { min-height: 32px; padding: 0 0 3px; }
+.knowledge-view .knowledge-proposal > .ui-cell-wrap { padding-left: 12px; }
+.knowledge-view .ui-table:not(.ui-table-narrow) .knowledge-proposal > .ui-cell-wrap { grid-column: 2 / span 2; }
 .knowledge-anchor-inline { font-size: 11px; }
 .knowledge-view .ui-form p { margin: 0; }
 .knowledge-view .knowledge-anchor { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; min-width: 0; margin: 0; color: var(--pomp-muted-fg); font-size: 12px; white-space: nowrap; }

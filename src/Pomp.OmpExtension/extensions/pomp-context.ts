@@ -127,9 +127,9 @@ export function solutionText(state: VsState, previous: SolutionDetails | undefin
 	return `Visual Studio solution changed: now ${state.solutionPath}${root}${was}. Earlier paths and solution query results may be stale.`;
 }
 
-/** What a typed /rules shows: current rule names and file diagnostics, never the instructions. */
-export function rulesText(state: VsState | undefined, cwd: string): string {
-	const selected = scanRules(state?.solutionRoot ?? cwd);
+/** What a typed /rules shows: the rule names this conversation uses and file diagnostics, never the instructions. */
+export function rulesText(state: VsState | undefined, cwd: string, sessionId?: string): string {
+	const selected = scanRules(state?.solutionRoot ?? cwd, undefined, sessionId);
 	const lines = selected.enabled.map(({ file, mode }) =>
 		`- ${path.parse(file).name} (${mode === "pinned" ? pick("고정", "pinned") : pick("자동", "auto")})`);
 	const head = lines.length > 0 ? pick(`켜진 규칙 ${lines.length}개:`, `Enabled rules (${lines.length}):`) : pick("켜진 규칙이 없어요.", "No rules enabled.");
@@ -195,7 +195,7 @@ export default function pompContext(pi: ExtensionAPI): void {
 
 	pi.registerCommand("pomp-rules", {
 		description: "Show current project and user rules and their diagnostics",
-		handler: async (args, ctx) => { if (acceptsNoArguments("rules", args, ctx)) ctx.ui.notify(rulesText(readVsState(), ctx.cwd), "info"); },
+		handler: async (args, ctx) => { if (acceptsNoArguments("rules", args, ctx)) ctx.ui.notify(rulesText(readVsState(), ctx.cwd, ctx.sessionManager?.getSessionId?.()), "info"); },
 	});
 
 	pi.registerCommand("pomp-context", {

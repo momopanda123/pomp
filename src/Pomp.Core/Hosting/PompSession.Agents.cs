@@ -562,7 +562,7 @@ namespace Pomp.Hosting
                         launch.Environment["POMP_HOST"] = "1";
                         BundledEngine.UseOwnNatives(launch, _environment.DataDirectory);
                         foreach (var argument in new[] { "agents", "unpack", "--dir", folder, "--force" }) launch.Arguments.Add(argument);
-                        try { await OmpUsageRunner.RunAsync(_processLauncher, launch, TimeSpan.FromSeconds(30), 64 * 1024, _logger, _disposeCts.Token).ConfigureAwait(false); }
+                        try { await OmpUsageRunner.RunAsync(_processLauncher, launch, _options.EngineStartTimeout, 64 * 1024, _logger, _disposeCts.Token).ConfigureAwait(false); }
                         catch (ProviderSetupException ex)
                         {
                             _logger.Warn("omp agents unpack failed: " + ex.Message);

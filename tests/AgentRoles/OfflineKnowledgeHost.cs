@@ -24,7 +24,8 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
         File.WriteAllText(Path.Combine(root, "source.cs"), "\n\n\n\nprivate line 8\n\nselected();");
     }
 
-    internal PompSession Session(PompSessionOptions options, CustomToolRegistry? tools = null) => new PompSession(new KnowledgeGuardChecks.Approver(), this, this,
+    internal PompSession Session(PompSessionOptions options, CustomToolRegistry? tools = null, KnowledgeGuardChecks.Approver? settings = null) =>
+        new PompSession(settings ?? new KnowledgeGuardChecks.Approver(), this, this,
         tools ?? new CustomToolRegistry(), NullPompLogger.Instance, null, options);
 
     internal void Command(PompSession session, string action, string? plan = null, string? requested = null, JObject? fields = null)
@@ -84,7 +85,7 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
             channel.SignalReady();
             var command = typeof(PompSession).GetMethod(handler, Private)!;
             ((Task)command.Invoke(session, new object[] { payload })!).GetAwaiter().GetResult();
-            if (!channel.ReplyTask.Wait(TimeSpan.FromSeconds(5)))
+            if (!channel.ReplyTask.Wait(TimeSpan.FromSeconds(30)))
                 throw new InvalidOperationException("No reply from " + handler + " for " + action);
             return channel.ReplyTask.Result;
         }

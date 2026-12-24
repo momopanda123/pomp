@@ -136,7 +136,8 @@
 .tools-scroll-body .ui-cell .ui-sub.ui-warn { color: color-mix(in srgb, var(--pomp-warning) 75%, var(--pomp-fg)); }
 .tools-scroll-body .ui-cell .ui-sub.ui-err { color: var(--pomp-error); }
 .tools-editor > :last-child:not(.ui-form) { margin-bottom: 10px; }
-.tools-tab .inline-kind { display: none; }
+.tools-kinds { display: flex; align-items: center; gap: 4px; }
+.tools-tab .inline-kind { display: none; gap: 4px; }
 /* Narrow panes drop the kind/scope/version columns; the badge moves next to the name. */
 @container (max-width: 379px) {
   .tools-tab .tools-narrow .ui-table:not(.ui-table-narrow) { grid-template-columns: 2px var(--ui-cols-narrow) 0px; }

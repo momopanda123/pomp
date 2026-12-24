@@ -138,6 +138,7 @@ namespace Pomp.Hosting
                 {
                     next = id;
                     records = SaveAcpPrefix(root, next, target!, action);
+                    CopyBasketChoices(root, source, next);
                 }
                 else
                 {

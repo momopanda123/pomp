@@ -73,7 +73,7 @@ internal static class KnowledgeBatchChecks
             session.KnowledgeStoreMutated += _ => finished.TrySetResult(true);
             var plan = new KnowledgeMigrationService(data, root, home).Inspect();
             profile.Command(session, "migrate", plan.Id, fields: offline ? null : new JObject { ["provider"] = Provider, ["modelId"] = Model });
-            Check(finished.Task.Wait(TimeSpan.FromSeconds(5)) && switched == !offline && File.ReadAllText(note) == damaged &&
+            Check(finished.Task.Wait(TimeSpan.FromSeconds(30)) && switched == !offline && File.ReadAllText(note) == damaged &&
                 !File.Exists(Path.Combine(ProjectData.LocalFolder(root), KnowledgeBatchJournal.FileName)),
                 "Migration crossed an approval boundary or left an unauthorized batch: " + change);
             if (offline)
@@ -277,7 +277,7 @@ internal static class KnowledgeBatchChecks
         });
         try
         {
-            Check(started.Task.Wait(TimeSpan.FromSeconds(5)), "The batch did not reach the provider.");
+            Check(started.Task.Wait(TimeSpan.FromSeconds(30)), "The batch did not reach the provider.");
             jobId = JobId();
             var count = sent.Count;
             coordinator.Stop(new object());

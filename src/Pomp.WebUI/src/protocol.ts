@@ -505,12 +505,16 @@ export interface KnowledgeSummaryJob {
   fileSteps?: number;
   large?: number; current?: string; error?: string;
 }
+/** An enabled rule and whether the current conversation uses it. */
+export interface ConversationRule { id: string; name: string; selected: boolean }
 /** The full knowledge list of a workspace and the conversation's selection; the answer to every `knowledge/command`. */
 export interface KnowledgeState {
   requestId?: string | null; root: string; sessionId?: string | null;
   created?: MoveTarget;
   /** Ids of the knowledge selected for the current conversation. */
   selected: string[];
+  /** The rules that are pinned or automatic in Tools › Rules. */
+  rules?: ConversationRule[];
   /** Global auto-inclusion across both scopes, before basket overrides and independent of the items that fit in this message. */
   autoContext?: { total: number; enabled: number; included: number; estimatedTokens: number };
   hidden?: number;
@@ -544,6 +548,7 @@ export type KnowledgeCommand =
   ))
   | { action: 'assign'; kind: 'role' | 'team'; name: string; visibleIds: string[]; ids: string[]; expectedHashes: Record<string, string> }
   | { action: 'select'; ids: string[] }
+  | { action: 'selectRule'; id: string; on: boolean }
   | { action: 'open'; id: string }
   | { action: 'openAnchor'; path: string; line: number };
 /** An ordered, reusable workspace workflow. Each run gets its own conversation plan and task statuses. */
@@ -1338,6 +1343,8 @@ export function canDeleteBackgroundJob(state: string, job: BackgroundAgentJob): 
 
 export type RoleScope = 'project' | 'user' | 'bundled' | 'extension';
 export type RoleTools = 'all' | 'readOnly' | 'custom';
+/** A named tool selection any role can use. `hash` is of the tool list, named by a save or delete of the preset. */
+export interface ToolPreset { name: string; tools: string[]; hash: string }
 
 export interface Role {
   otherScopes?: Role[];
@@ -1349,6 +1356,8 @@ export interface Role {
   model?: string;
   thinkingLevel?: string;
   tools: RoleTools;
+  /** The preset its tool list comes from. saveRole with it takes that preset's tools. */
+  toolsPreset?: string;
   scope: RoleScope;
   file?: string;
   hash?: string;
@@ -1400,6 +1409,7 @@ export interface AgentsStatePayload {
   root: string;
   roles: Role[];
   teams: Team[];
+  toolPresets?: ToolPreset[];
   diagnostics: string[];
   /** Roles and teams the host left out of the message (too large to send them all). */
   rolesHidden?: number;

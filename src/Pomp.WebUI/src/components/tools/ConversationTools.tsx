@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import type { ConversationPartner } from '../../conversationProtocol';
 import { useT } from '../../i18n';
 import type { ToolsTranslate } from '../../i18n/toolsStrings';
 import { toolDescription } from '../../toolDescriptions';
@@ -7,6 +8,7 @@ import type { ToolsController } from '../../toolsState';
 import { Icon } from '../Icon';
 import { ViewSection } from '../ViewSection';
 import { Cell, DataTable, IconButton, Row, SearchBox, Switch, Toolbar } from '../ui';
+import { ToolPresets, type PresetDialog } from './ToolPresets';
 import './conversation.css';
 
 // Put the goal controls first and show the experiment loop in execution order.
@@ -88,13 +90,17 @@ function ToolGroup({ group, matches, selected, disabled, onChange }: {
     </div>
   </div>;
 }
-export function ConversationTools({ controller, locale, disabled, busy }: {
-  controller: ToolsController; locale: string; disabled: boolean; busy: boolean;
+export function ConversationTools({ controller, locale, disabled, busy, partner, acp }: {
+  controller: ToolsController; locale: string; disabled: boolean; busy: boolean; partner?: ConversationPartner; acp: boolean;
 }) {
   const { tools } = controller; const t = useT();
   const selected = controller.selectedTools;
   const changes = tools.tools.filter(tool => selected.has(tool.name) !== tool.active).length;
   const locked = disabled || busy || tools.pending || !tools.available || controller.pending('tools');
+  const [preset, setPreset] = useState<string>();
+  const [presetDialog, setPresetDialog] = useState<PresetDialog>();
+  // What a preset dialog is about to save stays as it was when the dialog opened.
+  const frozen = locked || !!presetDialog;
   const ordered = useMemo(() => groupedTools(tools.tools, locale, t), [tools.tools, locale, t]);
   const [query, setQuery] = useState('');
   const search = useRef<HTMLInputElement>(null);
@@ -113,8 +119,14 @@ export function ConversationTools({ controller, locale, disabled, busy }: {
   }
   const active = tools.tools.filter(tool => tool.active).length;
   function toggle(names: string[], checked: boolean) {
-    if (locked) return;
+    if (frozen) return;
     controller.toggleTools(names, checked);
+  }
+  async function reset() {
+    if (frozen || !resettable) return;
+    const reply = await controller.command('tools', { action: 'reset' });
+    // The tools are the agent's own again: a preset chosen before must not take them over with the next save.
+    if (reply.ok) setPreset(undefined);
   }
   return <div className="tools-scroll-body tools-list-panel" ref={list}>
     <ViewSection sectionKey="tools-selection" className="tools-section conv-tools" title={t('tools.title')} bodyClassName="ui-flush"
@@ -127,21 +139,22 @@ export function ConversationTools({ controller, locale, disabled, busy }: {
         {query && <IconButton icon="x" label={t('tools.clearSearch')} testId="tools-search-clear" onClick={() => { filter(''); search.current?.focus(); }} />}
       </Toolbar>
       <div className="ui-page-content">
+        {!acp && <ToolPresets controller={controller} partner={partner} locked={locked} choice={preset} onChoice={setPreset} dialog={presetDialog} onDialog={setPresetDialog} />}
         {busy && <p className="ui-note ui-muted" role="status">{t('tools.busy')}</p>}
         {!tools.available && <p className="ui-note ui-muted" role="status">{t('tools.unavailable')}</p>}
         {tools.message && <p className="ui-note ui-muted" role="status">{tools.message}</p>}
         <DataTable columns="minmax(0, 1fr) 48px 40px" label={t('tools.title')} testId="tools-table" empty={!tools.tools.length && !matches} emptyRows={3}
           head={[t('perm.tool'), t('ui.on'), '']}>
           {ordered.map((group, index) => <ToolGroup key={group.id} group={group} matches={matches?.[index]}
-            selected={selected} disabled={locked} onChange={toggle} />)}
+            selected={selected} disabled={frozen} onChange={toggle} />)}
         </DataTable>
         {matches && !matches.some(rows => rows.length) && <p className="ui-note ui-muted" role="status" data-testid="tools-search-empty">{t('tools.noMatch')}</p>}
-        {controller.errors('tools').map((error, index) => <p className="ui-note" role="alert" key={index}>{error}</p>)}
+        {(['refresh', 'set', 'reset'] as const).map(action => { const { error } = controller.feedback('tools', action); return error && <p className="ui-note" role="alert" key={action}>{error}</p>; })}
       </div>
       <div className="ui-card-foot conv-foot" data-testid="tools-action-bar">
         <span className="ui-grow ui-muted" data-testid="tools-change-count" role="status" aria-live="polite">{t('tools.changes', { count: changes })}</span>
-        <button type="button" className="btn small subtle" data-testid="tools-reset" disabled={locked || !resettable} onClick={() => { if (!locked && resettable) void controller.command('tools', { action: 'reset' }); }}>{t('tools.defaults')}</button>
-        <button type="button" className="btn small primary" data-testid="tools-apply" disabled={locked || changes === 0} onClick={() => { if (!locked && changes) void controller.command('tools', { action: 'set', active: [...selected].sort() }); }}>{t('tools.apply')}</button>
+        <button type="button" className="btn small subtle" data-testid="tools-reset" disabled={frozen || !resettable} onClick={() => { void reset(); }}>{t('tools.defaults')}</button>
+        <button type="button" className="btn small primary" data-testid="tools-apply" disabled={frozen || changes === 0} onClick={() => { if (!frozen && changes) void controller.command('tools', { action: 'set', active: [...selected].sort() }); }}>{t('tools.apply')}</button>
       </div>
     </ViewSection>
   </div>;

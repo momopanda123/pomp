@@ -36,6 +36,12 @@ namespace Pomp.Hosting
 
         public TimeSpan PromptTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
+        /// <summary>
+        /// How long an engine may take to get ready. After 30 s it is often alive and still starting: the first start after an install or update
+        /// waits while the virus scanner checks the new files, and a busy PC is slow. Ending it then only makes the next attempt start over.
+        /// </summary>
+        public TimeSpan EngineStartTimeout { get; set; } = TimeSpan.FromSeconds(90);
+
         /// <summary>After a successful abort, how long an idle omp may take to report the stopped turns before the host ends them.</summary>
         public TimeSpan StopSettleDelay { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -60,8 +66,8 @@ namespace Pomp.Hosting
         /// <summary>How long the auth helper omp (RPC sign-in) lives without a command in flight; a running sign-in is never idle.</summary>
         public TimeSpan AuthHelperIdleTimeout { get; set; } = TimeSpan.FromMinutes(2);
 
-        /// <summary>How long the auth helper may take to start (until omp's ready frame).</summary>
-        public TimeSpan AuthHelperStartTimeout { get; set; } = TimeSpan.FromSeconds(30);
+        /// <summary>How long the auth helper may take to start (until omp's ready frame): the same engine, see <see cref="EngineStartTimeout"/>.</summary>
+        public TimeSpan AuthHelperStartTimeout { get; set; } = TimeSpan.FromSeconds(90);
 
         /// <summary>Time limit of <c>get_login_providers</c> on the auth helper.</summary>
         public TimeSpan AuthHelperProvidersTimeout { get; set; } = TimeSpan.FromSeconds(30);
@@ -500,8 +506,7 @@ namespace Pomp.Hosting
                 await StartAcpAsync(restart: false, cancellationToken).ConfigureAwait(false);
                 return;
             }
-            if (_options.AcpCatalog.Connected)
-                VerifyRestoredAcpCatalogAsync(_disposeCts.Token).Forget(_logger, "verify Antigravity ACP sign-in");
+            VerifyAcpCatalog();
             switch (_bridge.State)
             {
                 case BridgeState.Running:
@@ -781,7 +786,7 @@ namespace Pomp.Hosting
             // folder so a repository's .env can never set provider endpoints, proxies or keys for the engine.
             var launchDirectory = Path.Combine(dataDirectory, "workspace");
             Directory.CreateDirectory(launchDirectory);
-            var launch = new OmpLaunchOptions { ExecutablePath = resolution.Path!, WorkingDirectory = launchDirectory };
+            var launch = new OmpLaunchOptions { ExecutablePath = resolution.Path!, WorkingDirectory = launchDirectory, HandshakeTimeout = _options.EngineStartTimeout };
             BundledEngine.UseOwnNatives(launch, dataDirectory);
             var launchModel = LaunchModel() ?? string.Empty;
             var launchThinking = _settings.ThinkingLevel ?? string.Empty;

@@ -15,8 +15,9 @@ using Pomp.Tools;
 
 internal static class KnowledgeGuardChecks
 {
-    internal sealed class Approver : IPompSettings, IPermissionPrompt
+    internal sealed class Approver : IPompSettings, IPompModeSettings, IPermissionPrompt
     {
+        public PompModePolicy ModePolicy { get; set; } = PompModePolicy.Default;
         private readonly HashSet<string> allowed = new HashSet<string>();
         public OmpApprovalMode ApprovalMode { get; set; }
         public PermissionDecision Answer { get; set; } = PermissionDecision.Allow;
@@ -66,7 +67,7 @@ internal static class KnowledgeGuardChecks
         var modules = OmpExtensionArguments.ChatPolicies(package, settings.LoadOmpExtensions, questions: true);
         var arguments = OmpLaunchArguments.Build(workspace, overlay, settings.LoadDiscoveredOmpExtensions, modules, "openai/gpt-5.5", null,
             new[] { "--offline", "--no-session", "--no-prewalk", "--no-skills", "--no-rules", "--no-context-files", "--api-key", OmpAuthHelper.PlaceholderApiKey });
-        var launch = new OmpLaunchOptions { ExecutablePath = Path.GetFullPath(engine), WorkingDirectory = profile };
+        var launch = new OmpLaunchOptions { ExecutablePath = Path.GetFullPath(engine), WorkingDirectory = profile, HandshakeTimeout = new PompSessionOptions().EngineStartTimeout };
         foreach (var arg in arguments) launch.Arguments.Add(arg);
         var env = launch.Environment;
         var inherit = new HashSet<string>(new[] { "PATH", "SystemRoot", "ComSpec", "PATHEXT", "TEMP", "TMP" }, StringComparer.OrdinalIgnoreCase);
@@ -94,7 +95,7 @@ internal static class KnowledgeGuardChecks
         {
             connection.HandshakeAsync(Array.Empty<HostToolDefinition>(), launch.HandshakeTimeout, CancellationToken.None).GetAwaiter().GetResult();
             var commands = connection.SendCommandAsync(new JObject { ["type"] = OmpCommandTypes.GetAvailableCommands },
-                TimeSpan.FromSeconds(10), CancellationToken.None).GetAwaiter().GetResult();
+                new OmpBridgeOptions().DefaultCommandTimeout, CancellationToken.None).GetAwaiter().GetResult();
             if (!PompSession.HasExtensionCommand(commands, "pomp-permissions") ||
                 !PompSession.HasExtensionCommand(commands, ChatQuestionPreference.Capability) ||
                 PompSession.HasExtensionCommand(commands, "pomp-inline"))

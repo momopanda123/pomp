@@ -25,6 +25,11 @@ namespace Pomp.Features
         public string Tools { get; set; } = "all"; // 'all' | 'readOnly' | 'custom'
         [Newtonsoft.Json.JsonIgnore]
         internal IReadOnlyList<string>? CustomToolNames { get; set; }
+        /// <summary>The name of the preset its tool list comes from; saving that preset rewrites the list. Null for any other choice.</summary>
+        public string? ToolsPreset { get; set; }
+        /// <summary>The preset id in the file, also when this user has no such preset.</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        internal string? ToolsPresetId { get; set; }
         public string Scope { get; set; } = "project"; // 'project' | 'user' | 'bundled' | 'extension'
         public string? File { get; set; }
         public string? Hash { get; set; }
@@ -75,6 +80,7 @@ namespace Pomp.Features
         public string? Root { get; set; }
         public List<AgentRole> Roles { get; set; } = new List<AgentRole>();
         public List<AgentTeam> Teams { get; set; } = new List<AgentTeam>();
+        public List<ToolPreset> ToolPresets { get; set; } = new List<ToolPreset>();
         public List<string> Diagnostics { get; set; } = new List<string>();
 
         /// <summary>Roles and teams left out because the message would pass the UI hub's size (no count limit; null when none were).</summary>
@@ -439,11 +445,19 @@ namespace Pomp.Features
                     diagnostics.Add(PompLanguage.Pick($"역할 '{r.Name}' 오류: {r.Error}", $"Role '{r.Name}' error: {r.Error}"));
                 r.Avatar = AgentAvatars.Summary((r.Scope == "project" ? projectAvatars : userAvatars)[r.Name] as JObject);
             }
+            var presets = new List<ToolPreset>();
+            try { presets = Presets.List(); }
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
+            {
+                diagnostics.Add(PompLanguage.Pick("도구 프리셋을 읽을 수 없어요: ", "Could not load tool presets: ") + ToolPresetStore.FileName);
+            }
+            void NamePreset(AgentRole role) => role.ToolsPreset = role.ToolsPresetId == null ? null : presets.Find(preset => preset.Id == role.ToolsPresetId)?.Name;
             foreach (var role in roles)
             {
                 Describe(role);
+                NamePreset(role);
                 if (role.OtherScopes != null)
-                    foreach (var file in role.OtherScopes) Describe(file);
+                    foreach (var file in role.OtherScopes) { Describe(file); NamePreset(file); }
             }
             foreach (var t in teams)
             {
@@ -462,11 +476,12 @@ namespace Pomp.Features
                 Root = _workspaceRoot,
                 Roles = roles.ToList(),
                 Teams = teams.ToList(),
+                ToolPresets = presets,
                 Diagnostics = diagnostics,
                 Main = new MainRoleState { Avatar = AgentAvatars.Summary(userAvatars[MainRoleState.Name] as JObject), Scope = MainInstructions().Effective()?.Scope },
             };
             // No count limit: every role and team is sent while the message fits the UI hub (StateBudget); the rest are counted, never silently dropped.
-            AgentsStatePayload Without(bool roles, bool teams) => new AgentsStatePayload { Root = state.Root, Roles = roles ? state.Roles : new List<AgentRole>(), Teams = teams ? state.Teams : new List<AgentTeam>(), Diagnostics = state.Diagnostics, Main = state.Main };
+            AgentsStatePayload Without(bool roles, bool teams) => new AgentsStatePayload { Root = state.Root, Roles = roles ? state.Roles : new List<AgentRole>(), Teams = teams ? state.Teams : new List<AgentTeam>(), ToolPresets = state.ToolPresets, Diagnostics = state.Diagnostics, Main = state.Main };
             var rolesLeft = StateBudget.Fit(state.Roles, StateBudget.Bytes(new UiMessage(UiMessageTypes.AgentsState, Without(false, true))) + 2048);
             var teamsLeft = StateBudget.Fit(state.Teams, StateBudget.Bytes(new UiMessage(UiMessageTypes.AgentsState, Without(true, false))) + 2048);
             if (rolesLeft > 0) state.RolesHidden = rolesLeft;
@@ -490,6 +505,7 @@ namespace Pomp.Features
 
             bool edit = !string.IsNullOrEmpty(expectedHash);
             string? baseText = null;
+            string? presetId = null;
             if (edit)
             {
                 if (!File.Exists(targetFile))
@@ -500,10 +516,20 @@ namespace Pomp.Features
                 if (!current.Editable)
                     throw new InvalidOperationException(current.Note ?? current.Error ?? PompLanguage.Pick("이 역할 파일은 POMP에서 고칠 수 없어요.", "POMP cannot edit this role file."));
                 baseText = File.ReadAllText(targetFile, Encoding.UTF8);
+                // The form shows a link it cannot name (another user's preset, an unreadable file) as the role's own list: keeping that list keeps the link.
+                if (fields.Tools == "custom" && !KnownPreset(current.ToolsPresetId)) presetId = current.ToolsPresetId;
             }
             else if (IsBundledRoleName(name)) baseText = builtinDefinition;
 
-            string content = BuildRoleMarkdown(baseText, name, fields.Title, fields.Job, fields.Description, fields.Model, fields.ThinkingLevel, fields.Tools, fields.CustomToolsArray, fields.Instructions);
+            if (fields.ToolsPreset != null)
+            {
+                var preset = Presets.Find(fields.ToolsPreset)
+                    ?? throw new InvalidOperationException(PompLanguage.Pick("도구 프리셋을 찾을 수 없어요. 다시 고르세요.", "The tool preset was not found. Choose again."));
+                presetId = preset.Id;
+                fields.Tools = "custom";
+                fields.CustomToolsArray = new JArray(preset.Tools);
+            }
+            string content = BuildRoleMarkdown(baseText, name, fields.Title, fields.Job, fields.Description, fields.Model, fields.ThinkingLevel, fields.Tools, fields.CustomToolsArray, presetId, fields.Instructions);
             var byteCount = Encoding.UTF8.GetByteCount(content);
             if (byteCount > MaxFileSizeRoleBytes)
             {
@@ -534,6 +560,150 @@ namespace Pomp.Features
             if (dir == ProjectRolesDirectory) RefreshEngineAgents();
 
             return ParseRoleFile(targetFile, scope, _workspaceRoot);
+        }
+
+        private ToolPresetStore Presets => new ToolPresetStore(_userHome);
+
+        private bool KnownPreset(string? id)
+        {
+            try { return id != null && Presets.List().Any(preset => preset.Id == id); }
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex)) { return false; }
+        }
+
+        /// <summary>
+        /// Saves a preset and gives its tools to every role that uses it (those of other projects follow when they are opened, <see cref="FollowPresets"/>).
+        /// <paramref name="known"/> are the tools the caller could choose from: a tool the stored preset has beyond them (another project's MCP
+        /// server, say) stays in it.
+        /// </summary>
+        internal void SaveToolPreset(string? name, IEnumerable<string> tools, ICollection<string> known, string? expectedHash)
+        {
+            var store = Presets;
+            var preset = ToolPresetStore.CheckName(name);
+            ToolPresetStore.RefuseBuiltin(preset);
+            lock (ToolResourceFiles.Gate)
+            {
+                var presets = store.List();
+                var index = ToolPresetStore.Expected(presets, preset, expectedHash);
+                var list = tools.Concat(index < 0 ? Enumerable.Empty<string>() : presets[index].Tools.Where(tool => !known.Contains(tool)))
+                    .Distinct(StringComparer.Ordinal).OrderBy(tool => tool, StringComparer.Ordinal).ToList();
+                if (list.Count == 0 || !list.All(ToolPresetStore.IsToolName))
+                    throw new InvalidOperationException(PompLanguage.Pick("도구를 하나 이상 켜세요.", "Turn on at least one tool."));
+                var changes = index < 0 ? null : PresetRoleChanges(presets[index].Id, list);
+                store.Save(preset, list, expectedHash);
+                if (changes != null && WriteRoleChanges(changes) is { Count: > 0 } failed)
+                    throw new InvalidOperationException(PompLanguage.Pick($"프리셋은 저장했지만 역할 파일을 고치지 못했어요: {string.Join(", ", failed)}. 엔진을 다시 시작하면 반영돼요.",
+                        $"The preset was saved, but these role files could not be updated: {string.Join(", ", failed)}. They follow when the engine restarts."));
+            }
+        }
+
+        /// <summary>Removes a preset. The roles that use it keep their tools and only lose the link.</summary>
+        internal void DeleteToolPreset(string? name, string? expectedHash)
+        {
+            var store = Presets;
+            var preset = ToolPresetStore.CheckName(name);
+            lock (ToolResourceFiles.Gate)
+            {
+                var presets = store.List();
+                var changes = PresetRoleChanges(presets[ToolPresetStore.Expected(presets, preset, expectedHash ?? string.Empty)].Id, null);
+                // The preset first: a refused delete keeps every link, while a link left in a role file that is in use names nothing and does nothing.
+                store.Delete(preset, expectedHash);
+                WriteRoleChanges(changes);
+            }
+        }
+
+        /// <summary>The role files of one folder that link to a preset.</summary>
+        private IEnumerable<(string File, AgentRole Role)> LinkedRoles(string scope)
+        {
+            var dir = GetRoleDirectory(scope, forWrite: false);
+            if (!Directory.Exists(dir)) yield break;
+            ProjectData.CheckDirectPath(dir);
+            foreach (var file in Directory.EnumerateFiles(dir, "*.md").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            {
+                ProjectData.CheckDirectPath(file);
+                var role = ParseRoleFile(file, scope, _workspaceRoot);
+                if (role.ToolsPresetId != null) yield return (file, role);
+            }
+        }
+
+        /// <summary>The linked role files of the user and of the open project.</summary>
+        private IEnumerable<(string File, AgentRole Role)> LinkedRoles() =>
+            _workspaceRoot == null ? LinkedRoles("user") : LinkedRoles("user").Concat(LinkedRoles("project"));
+
+        /// <summary>The new text of every role file that uses the preset. Refuses before anything is written when one of them cannot be rewritten.</summary>
+        private List<(string File, AgentRole Role, byte[] Bytes)> PresetRoleChanges(string presetId, IReadOnlyList<string>? tools)
+        {
+            var changes = new List<(string, AgentRole, byte[])>();
+            foreach (var (file, role) in LinkedRoles())
+            {
+                if (role.ToolsPresetId != presetId) continue;
+                var bytes = role.Editable ? Encoding.UTF8.GetBytes(RelinkTools(Encoding.UTF8.GetString(File.ReadAllBytes(file)), tools)) : null;
+                if (bytes == null || bytes.Length > MaxFileSizeRoleBytes)
+                    throw new InvalidOperationException(PompLanguage.Pick($"'{role.Title}' 역할 파일을 고칠 수 없어 프리셋을 바꾸지 않았어요.", $"The role file of '{role.Title}' cannot be rewritten, so the preset was not changed."));
+                changes.Add((file, role, bytes));
+            }
+            return changes;
+        }
+
+        /// <summary>
+        /// A preset may have changed while another project was open or while a role file was in use: the roles take its tools before the engine
+        /// reads them.
+        /// </summary>
+        private void FollowPresets()
+        {
+            try
+            {
+                lock (ToolResourceFiles.Gate)
+                {
+                    var presets = Presets.List();
+                    if (presets.Count == 0) return;
+                    foreach (var (file, role) in LinkedRoles().ToList())
+                    {
+                        var preset = presets.Find(item => item.Id == role.ToolsPresetId);
+                        if (preset == null || !role.Editable) continue;
+                        var text = Encoding.UTF8.GetString(File.ReadAllBytes(file));
+                        var followed = RelinkTools(text, preset.Tools);
+                        if (followed == text) continue;
+                        try { ToolResourceFiles.Replace(file, Encoding.UTF8.GetBytes(followed), role.Hash, MaxFileSizeRoleBytes); }
+                        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException) { } // Still in use. The other roles follow.
+                    }
+                }
+            }
+            // The roles keep the tools they have; the next start tries again.
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex) || ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException) { }
+        }
+
+        /// <summary>Returns the titles of the roles whose file could not be written.</summary>
+        private List<string> WriteRoleChanges(List<(string File, AgentRole Role, byte[] Bytes)> changes)
+        {
+            var failed = new List<string>();
+            foreach (var (file, role, bytes) in changes)
+            {
+                try { ToolResourceFiles.Replace(file, bytes, role.Hash, MaxFileSizeRoleBytes); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException) { failed.Add(role.Title); }
+            }
+            if (changes.Count > failed.Count) RefreshEngineAgents();
+            return failed;
+        }
+
+        /// <summary>Rewrites only the tool lines of an editable role file (<see cref="UnsupportedFrontmatter"/>: each is one line); null tools drop the link.</summary>
+        private static string RelinkTools(string text, IReadOnlyList<string>? tools)
+        {
+            var lines = text.Split('\n').ToList();
+            for (var index = 1; index < lines.Count && !lines[index].StartsWith("---", StringComparison.Ordinal); index++)
+            {
+                var line = lines[index];
+                var colon = line.IndexOf(':');
+                if (colon <= 0 || IsContinuation(line)) continue;
+                var key = line.Substring(0, colon).Trim();
+                var end = line.EndsWith("\r", StringComparison.Ordinal) ? "\r" : string.Empty;
+                if (tools == null)
+                {
+                    if (string.Equals(key, ToolsPresetKey, StringComparison.OrdinalIgnoreCase)) lines.RemoveAt(index--);
+                }
+                else if (string.Equals(key, "tools", StringComparison.OrdinalIgnoreCase))
+                    lines[index] = "tools: " + new JArray(tools).ToString(Formatting.None) + end;
+            }
+            return string.Join("\n", lines);
         }
 
         internal void RequireActiveBuiltin(string name)
@@ -683,6 +853,7 @@ namespace Pomp.Features
         internal string? SyncEngineAgents()
         {
             if (_workspaceRoot == null || ProjectRolesDirectory == null) return null;
+            FollowPresets();
             var plugin = ProjectData.Folder(_workspaceRoot, "engine-plugin");
             var agents = Path.Combine(plugin, "agents");
             ProjectData.CheckDirectPath(plugin);
@@ -811,6 +982,7 @@ namespace Pomp.Features
             public string? ThinkingLevel { get; set; }
             public string Tools { get; set; } = "all";
             public JArray? CustomToolsArray { get; set; }
+            public string? ToolsPreset { get; set; }
         }
 
         /// <summary>Validated team fields without touching the file system (docs/architecture.md §8.13 shares SaveTeam's rules).</summary>
@@ -882,7 +1054,8 @@ namespace Pomp.Features
                 Model = model,
                 ThinkingLevel = thinkingLevel,
                 Tools = tools,
-                CustomToolsArray = customToolsArray
+                CustomToolsArray = customToolsArray,
+                ToolsPreset = roleObj["toolsPreset"] is JValue { Value: string preset } ? ToolPresetStore.CheckName(preset) : null
             };
         }
 
@@ -1356,8 +1529,10 @@ namespace Pomp.Features
 
             string toolsMapped = "all";
             IReadOnlyList<string>? customToolNames = null;
+            string? toolsPresetId = null;
             if (parsedKeys.TryGetValue("tools", out var toolsRaw))
             {
+                if (parsedKeys.TryGetValue(ToolsPresetKey, out var linked) && linked.Length > 0) toolsPresetId = linked;
                 var toolsList = ParseToolsList(toolsRaw);
                 if (toolsList.Count == 0)
                 {
@@ -1406,6 +1581,7 @@ namespace Pomp.Features
                 ThinkingLevel = thinkingLevel,
                 Tools = toolsMapped,
                 CustomToolNames = customToolNames,
+                ToolsPresetId = toolsPresetId,
                 Scope = scope,
                 File = FormatDisplayPath(filePath, workspaceRoot),
                 Hash = hash,
@@ -1650,6 +1826,7 @@ namespace Pomp.Features
             string? thinkingLevel,
             string tools,
             JArray? customToolsArray,
+            string? toolsPresetId,
             string instructions)
         {
             var unknownLines = new List<string>();
@@ -1708,6 +1885,7 @@ namespace Pomp.Features
                 sb.AppendLine("tools: " + new JArray(baseTools.ToArray<object>()).ToString(Formatting.None));
             }
             // If tools == 'all', omit tools line
+            if (toolsPresetId != null) sb.AppendLine(ToolsPresetKey + ": " + JsonConvert.ToString(toolsPresetId));
 
             foreach (var unk in unknownLines)
             {
@@ -1723,6 +1901,9 @@ namespace Pomp.Features
             return sb.ToString();
         }
 
+        /// <summary>The id of the preset the role's <c>tools</c> line was written from; the engine reads only that line.</summary>
+        private const string ToolsPresetKey = "pomp-tools-preset";
+
         private static bool IsKnownPompKey(string key)
         {
             return string.Equals(key, "name", StringComparison.OrdinalIgnoreCase) ||
@@ -1733,6 +1914,7 @@ namespace Pomp.Features
                    string.Equals(key, "thinking-level", StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(key, "thinkingLevel", StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(key, "thinking", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(key, ToolsPresetKey, StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(key, "tools", StringComparison.OrdinalIgnoreCase);
         }
 

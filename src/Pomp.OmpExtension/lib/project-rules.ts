@@ -78,28 +78,38 @@ function pathKey(file: string): string {
  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
-/** A selection identifies exact on-disk bytes, never instructions or paths to open. */
-function sessionSelections(root: string, sessionId: string, stateDir: string): Map<string, string> | null {
+interface SessionRules {
+ /** Automatic rules chosen for this turn: file key → hash of the exact on-disk bytes. Never instructions or paths to open. */
+ selected: Map<string, string>;
+ /** Rules the conversation leaves out, as lower-case `project:name` or `user:name`. */
+ excluded: Set<string>;
+}
+/** What the host wrote for this conversation. Each list stands alone: a bad one counts as empty. */
+function sessionRules(root: string, sessionId: string, stateDir: string): SessionRules {
+ const result: SessionRules = { selected: new Map(), excluded: new Set() };
  try {
   const base = path.resolve(stateDir);
   const bytes = readBytes(base, path.join(base, "session-knowledge.json"), MAX_SESSION_BYTES);
   const snapshot = JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, ""));
   if (typeof snapshot?.root !== "string" || !path.isAbsolute(snapshot.root) || pathKey(snapshot.root) !== pathKey(root)
-   || snapshot.sessionId !== sessionId
-   || !Array.isArray(snapshot.rules) || snapshot.rules.length > MAX_RULES) return null;
+   || snapshot.sessionId !== sessionId) return result;
+  if (Array.isArray(snapshot.excludedRules)) {
+   for (const rule of snapshot.excludedRules) if (typeof rule === "string") result.excluded.add(rule.toLowerCase());
+  }
+  if (!Array.isArray(snapshot.rules) || snapshot.rules.length > MAX_RULES) return result;
   const selected = new Map<string, string>();
   for (const item of snapshot.rules) {
    if (typeof item?.file !== "string" || !path.isAbsolute(item.file)
-    || typeof item.hash !== "string" || !/^[0-9a-f]{64}$/.test(item.hash)) return null;
+    || typeof item.hash !== "string" || !/^[0-9a-f]{64}$/.test(item.hash)) return result;
    const key = pathKey(item.file);
-   if (selected.has(key)) return null;
+   if (selected.has(key)) return result;
    selected.set(key, item.hash);
   }
-  return selected;
+  result.selected = selected;
  } catch {
   // Snapshot may be unavailable or malformed. Pinned rules remain independent of it.
-  return null;
  }
+ return result;
 }
 
 function hasMarker(file: string): boolean {
@@ -120,7 +130,7 @@ export function scanRules(workspace: string, globalRoot = path.join(os.homedir()
  const pinned: ProjectRule[] = [];
  const automatic: ProjectRule[] = [];
  const projectDir = path.join(root, ".pomp", "rules");
- let selections: Map<string, string> | null | undefined;
+ const session = sessionId && stateDir?.trim() ? sessionRules(root, sessionId, stateDir) : undefined;
  let inspected = 0;
  for (const [base, dir] of [[root, projectDir], [user, path.join(user, "rules")]]) {
   try {
@@ -141,13 +151,13 @@ export function scanRules(workspace: string, globalRoot = path.join(os.homedir()
      const mode = stat && hasMarker(marker + ".auto") ? "auto" : "pinned";
      const bytes = readBytes(base, file, MAX_FILE_BYTES);
      const rule = parseRule(bytes.toString("utf8"), file);
-     seen.add(id);
+     seen.add(id); // Also when left out: the user's rule of the same name does not take its place.
+     if (session?.excluded.has(`${dir === projectDir ? "project" : "user"}:${path.parse(name).name.toLowerCase()}`)) continue;
      enabled.push({ file, mode });
      if (mode === "pinned") {
       pinned.push(rule);
-     } else if (typeof sessionId === "string" && sessionId && stateDir?.trim()) {
-      if (selections === undefined) selections = sessionSelections(root, sessionId, stateDir);
-      const expected = selections?.get(pathKey(file));
+     } else {
+      const expected = session?.selected.get(pathKey(file));
       if (expected && createHash("sha256").update(bytes).digest("hex") === expected) automatic.push(rule);
      }
     } catch (error) { diagnostics.push(file + ": " + String(error)); }

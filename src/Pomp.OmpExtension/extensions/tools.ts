@@ -37,7 +37,8 @@ export default function tools(pi: ExtensionAPI): void {
  };
  const snapshot = (ctx: any, id: string, error?: string): void => {
   const all = supported() ? pi.getAllTools().filter(t => !hidden(t.name) && names([t.name]).length === 1).sort((a,b) => a.name.localeCompare(b.name)).map(t => ({ name: t.name, description: String(t.description ?? '').replace(/[\x00-\x1f\x7f]/g,' ').slice(0,200), source: t.sourceInfo?.source })) : [];
-  ctx.ui.notify('pomp-tools-result:' + Buffer.from(JSON.stringify({ id, sessionId: ctx.sessionManager?.getSessionId(), all, active: supported() ? names(pi.getActiveTools().filter(n => !hidden(n) && !forced.has(n))) : [], defaults: supported() ? conversationDefaults(ctx.sessionManager?.getSessionId()) : [], available: supported(), ...(error ? { error } : {}) })).toString('base64'), 'info');
+  // `startup`: the tools without a role's restriction, what the built-in default preset selects.
+  ctx.ui.notify('pomp-tools-result:' + Buffer.from(JSON.stringify({ id, sessionId: ctx.sessionManager?.getSessionId(), all, active: supported() ? names(pi.getActiveTools().filter(n => !hidden(n) && !forced.has(n))) : [], defaults: supported() ? conversationDefaults(ctx.sessionManager?.getSessionId()) : [], startup: defaults ?? [], available: supported(), ...(error ? { error } : {}) })).toString('base64'), 'info');
  };
  const start: any = async (_event: unknown,ctx: any) => {
   if (ctx.agent?.kind === 'sub' || !supported()) return;

@@ -1,9 +1,13 @@
-import type { AgentsStatePayload, Role, Team } from './protocol';
+import type { AgentsStatePayload, Role, Team, ToolPreset } from './protocol';
 import type { MessageKey } from './i18n';
 import { isAcpRole, reservedModel } from './setup';
 
 const roleRank = { user: 0, project: 1, extension: 2, bundled: 3 };
 const reserved = (name: string) => name === 'main' || name === 'sub';
+/** What the built-in read-only preset selects (the host's ReadOnlyToolSet, a role's `tools: 'readOnly'`). */
+export const READ_ONLY_TOOLS: readonly string[] = ['read', 'find', 'grep', 'glob', 'lsp', 'yield'];
+/** Preset names ignore case, like the host's. */
+export const sameName = (first?: string, second?: string) => first !== undefined && first.toLowerCase() === second?.toLowerCase();
 
 /** Usable beats broken, then explicit winner beats inferred scope. */
 export function resolveRoles(files: readonly Role[], includeBroken = false) {
@@ -96,9 +100,13 @@ export function createRoster(source: AgentsStatePayload | null, _acpChat = false
     return { team, shadowed, runnable, acpProblem };
   });
 
+  const roleFiles = scopedFiles(files, listed);
   return {
     source, roles, teams, runnableTeams, teamRows, memberError, acpRoleProblem, acpTeamProblem,
-    listedRoles, files: scopedFiles(files, listed),
+    listedRoles, files: roleFiles,
+    toolPresets: source?.toolPresets ?? [],
+    /** The role files a change of the preset rewrites. */
+    presetRoles: (preset: ToolPreset) => [...roleFiles.user.values(), ...roleFiles.project.values()].filter(role => sameName(role.toolsPreset, preset.name)),
     role: (name?: string) => name === undefined ? undefined : byName.get(name),
     team: (id: string) => byId.get(id.toLowerCase()),
     // Chat tabs carry the exact id of a runnable definition, not a case-insensitive file reference.

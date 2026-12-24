@@ -299,6 +299,22 @@ test('pinned rules take the five slots before auto; a body over budget does not 
   assert.deepEqual(names(), ['user', 'A', 'b', 'c', 'd']);
 });
 
+test('a rule left out of the conversation frees its slot, and no rule of the same name takes its place', async t => {
+  const { project, user, load, audit, select } = await ruleFixture(t);
+  for (const name of ['A', 'b', 'c', 'd', 'e', '말투']) await writeFile(join(project, name + '.mdc'), name);
+  await writeFile(join(user, 'a.mdc'), 'User a.');
+  const names = () => load().rules.map(rule => basename(rule.file, '.mdc'));
+  assert.deepEqual(names(), ['A', 'b', 'c', 'd', 'e']);
+  await select(undefined, { excludedRules: ['project:a', 'user:b', 7] });
+  assert.deepEqual(names(), ['b', 'c', 'd', 'e', '말투']);
+  // A bad automatic choice does not bring the rule back; another conversation has all of them.
+  await select([{ hash: 'bad' }], { excludedRules: ['project:a'] });
+  assert.deepEqual(names(), ['b', 'c', 'd', 'e', '말투']);
+  await select([], { sessionId: 'other', excludedRules: ['project:a'] });
+  assert.deepEqual(names(), ['A', 'b', 'c', 'd', 'e']);
+  assert.equal(audit().activeRules, 5);
+});
+
 test('linked switch folders and non-file switches never promote a rule to pinned', async t => {
   const { workspace, project, user, load, audit } = await ruleFixture(t);
   await writeFile(join(project, 'bad.mdc'), 'Invalid switch.');

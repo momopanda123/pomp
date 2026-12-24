@@ -200,7 +200,19 @@ try {
   await click('role-model-direct');
   await click('role-model-direct-picker');
   await page.waitForSelector(directList, { visible: true });
-  await page.evaluate(() => window.pompMockHost.emit({ type: 'setup/state', payload: {
+  // A changed account list makes the page ask for usage and models again. The mock would answer with its own accounts, so these answer instead.
+  const showSetup = state => page.evaluate(state => {
+    const bridge = window.chrome.webview;
+    window.pompSetup ??= { post: bridge.postMessage };
+    window.pompSetup.state = state;
+    const answer = requestId => window.pompMockHost.emit({ type: 'setup/state', payload: { ...window.pompSetup.state, requestId } });
+    bridge.postMessage = function (message) {
+      if (message.type !== 'setup/command') return window.pompSetup.post.call(this, message);
+      window.setTimeout(() => answer(message.payload.requestId), 0);
+    };
+    answer();
+  }, state);
+  const accounts = {
     login: { state: 'idle' },
     providers: [
       { id: 'openai-codex', name: 'OpenAI', authenticated: true, available: true },
@@ -210,14 +222,16 @@ try {
       { id: 'antigravity-acp', name: 'Antigravity ACP', authenticated: false, available: true },
     ],
     keys: [{ provider: 'openrouter', envVar: 'OPENROUTER_API_KEY', savedUtc: '2026-01-01T00:00:00Z' }],
-    localServers: [{ id: 'local-qwen4', name: 'Qwen4 Local', address: 'http://127.0.0.1:8080/v1', api: 'openai-completions', hasKey: false, savedUtc: '2026-01-01T00:00:00Z' }],
     apiKeyProviders: [{ id: 'openai' }, { id: 'openrouter' }],
     models: [
       { provider: 'openai-codex', id: 'luna' }, { provider: 'openai', id: 'luna' }, { provider: 'openai-codex-device', id: 'luna' },
       { provider: 'openrouter', id: 'vendor/Model-A' }, { provider: 'google', id: 'gemini' }, { provider: 'antigravity-acp', id: 'gemini-pro' },
-      { provider: 'local-qwen4', id: 'qwen4-35b-a3b', name: 'qwen4-35b-a3b', thinkingLevels: ['off', 'low', 'high', 'xhigh'] },
     ],
-  } }));
+  };
+  await showSetup({ ...accounts,
+    localServers: [{ id: 'local-qwen4', name: 'Qwen4 Local', address: 'http://127.0.0.1:8080/v1', api: 'openai-completions', hasKey: false, savedUtc: '2026-01-01T00:00:00Z' }],
+    models: [...accounts.models, { provider: 'local-qwen4', id: 'qwen4-35b-a3b', name: 'qwen4-35b-a3b', thinkingLevels: ['off', 'low', 'high', 'xhigh'] }],
+  });
   await page.waitForSelector(`${directList} [role="option"][title="local-qwen4/qwen4-35b-a3b"]`, { visible: true });
   const options = await page.$$eval(`${directList} [role="option"]`, rows => rows.map(row => row.title || row.ariaDescription).sort());
   assert.deepEqual(options, ['google/gemini', 'local-qwen4/qwen4-35b-a3b', 'openai-codex/luna', 'openrouter/vendor/Model-A']);
@@ -228,25 +242,23 @@ try {
   await page.keyboard.press('Enter');
   assert.deepEqual(await page.$$eval('#role-thinking-select option', opts => opts.map(o => o.value)), ['auto', 'off', 'low', 'high', 'xhigh']);
   assert.equal(await page.$eval('#role-thinking-select', el => el.value), 'auto');
+  // An ACP model whose efforts the host has not read yet offers them all; once they are known, only those.
+  const acpLevels = async thinkingLevels => {
+    await showSetup({ ...accounts, providers: accounts.providers.map(item => item.id === 'antigravity-acp' ? { ...item, authenticated: true } : item),
+      models: [...accounts.models.filter(item => item.provider !== 'antigravity-acp'), { provider: 'antigravity-acp', id: 'gemini-pro', name: 'Gemini Pro', ...(thinkingLevels && { thinkingLevels }) }] });
+  };
+  await acpLevels();
   await click('role-model-direct-picker');
-  // Re-emit synthetic state once the localServers-triggered mock listModels finishes so the open popover keeps the synthetic catalog.
-  await page.waitForFunction(() => !document.querySelector('[data-testid="role-model-direct-popover"] .picker-status'));
-  await page.evaluate(() => window.pompMockHost.emit({ type: 'setup/state', payload: {
-    login: { state: 'idle' },
-    providers: [
-      { id: 'openai-codex', name: 'OpenAI', authenticated: true, available: true },
-      { id: 'openai', name: 'OpenAI', authenticated: false, available: true },
-      { id: 'openai-codex-device', name: 'OpenAI', authenticated: false, available: true },
-      { id: 'google', name: 'Google', kind: 'apiKey', authenticated: true, available: true },
-      { id: 'antigravity-acp', name: 'Antigravity ACP', authenticated: false, available: true },
-    ],
-    keys: [{ provider: 'openrouter', envVar: 'OPENROUTER_API_KEY', savedUtc: '2026-01-01T00:00:00Z' }],
-    apiKeyProviders: [{ id: 'openai' }, { id: 'openrouter' }],
-    models: [
-      { provider: 'openai-codex', id: 'luna' }, { provider: 'openai', id: 'luna' }, { provider: 'openai-codex-device', id: 'luna' },
-      { provider: 'openrouter', id: 'vendor/Model-A' }, { provider: 'google', id: 'gemini' }, { provider: 'antigravity-acp', id: 'gemini-pro' },
-    ],
-  } }));
+  await page.waitForSelector(`${directList} [role="option"][title="antigravity-acp/gemini-pro"]`, { visible: true });
+  await page.type(id('role-model-direct-popover-search'), 'gemini pro');
+  await page.keyboard.press('Enter');
+  await page.select('#role-thinking-select', 'xhigh');
+  assert.equal(await page.$eval(id('role-save-btn'), el => el.disabled), false, 'an effort of an ACP model that is not read yet must not block saving');
+  await acpLevels(['low', 'high']);
+  await page.waitForFunction(selector => document.querySelector(selector).disabled, {}, id('role-save-btn'));
+  await page.select('#role-thinking-select', 'high');
+  await click('role-model-direct-picker');
+  await showSetup(accounts);
   await page.waitForSelector(`${directList} [role="option"][title="openrouter/vendor/Model-A"]`, { visible: true });
   await page.type(id('role-model-direct-popover-search'), 'vendor');
   await page.keyboard.press('Enter');
@@ -257,6 +269,7 @@ try {
   await click('role-edit-implementer');
   assert.equal(await page.$eval(id('role-model-picker'), el => el.textContent.trim()), '직접 선택');
   assert.ok((await page.$eval(id('role-model-direct-picker'), el => el.textContent)).includes('vendor/Model-A'));
+  await page.evaluate(() => { window.chrome.webview.postMessage = window.pompSetup.post; });
   await page.keyboard.press('Escape');
   await page.waitForSelector(id('role-editor'), { hidden: true });
 
@@ -460,6 +473,14 @@ try {
   await page.waitForSelector(id('local-name'), { visible: true });
   await page.type(id('local-name'), 'Local Test');
   await page.type(id('local-address'), 'http://127.0.0.1:8080/v1');
+  await click('key-save');
+  await page.waitForSelector(id('key-form'), { hidden: true });
+  await page.waitForFunction(() => document.querySelector('.setup-body').innerText.includes('Local Test'));
+  assert.equal(await page.$(id('shell-more-badge')), null, 'an own local server applies without a restart');
+  await click('key-toggle');
+  await click('key-provider-openrouter');
+  await page.waitForSelector(id('key-input'), { visible: true });
+  await page.type(id('key-input'), 'sk-test-restart-badge-1234567890');
   const scrolledDown = await page.evaluate(() => {
     const body = document.querySelector('.setup-body');
     body.scrollTop = body.scrollHeight;

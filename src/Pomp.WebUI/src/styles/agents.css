@@ -189,6 +189,17 @@
 .agents-dialog .form-field textarea { padding: 6px 8px; line-height: 1.45; resize: vertical; min-height: 56px; }
 .agents-dialog .form-field :is(input:not([type='search']), select, textarea):focus { outline: 0; border-color: var(--pomp-focus-border); }
 .agents-dialog .form-field :is(input, select, textarea):disabled { opacity: .6; }
+/* A long preset list scrolls inside its picker. A WebView2 without base-select shows its own list, which scrolls as well. */
+@supports (appearance: base-select) {
+  .agents-dialog #role-tools-select, #role-tools-select::picker(select) { appearance: base-select; }
+  .agents-dialog #role-tools-select { display: flex; align-items: center; }
+  #role-tools-select::picker(select) { box-sizing: border-box; max-height: 180px; overflow-y: auto; margin: 2px 0; padding: 2px;
+    border: 1px solid var(--pomp-input-border); border-radius: var(--pomp-radius); background: var(--pomp-input-bg); color: var(--pomp-input-fg); }
+  #role-tools-select option { display: block; min-height: 0; padding: 4px 8px; border-radius: var(--pomp-radius-sm, 3px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #role-tools-select option::checkmark { display: none; }
+  #role-tools-select option:checked { font-weight: 600; }
+  #role-tools-select option:is(:hover, :focus):not(:disabled) { outline: 0; background: var(--pomp-hover-bg); }
+}
 .agents-dialog .form-row {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));

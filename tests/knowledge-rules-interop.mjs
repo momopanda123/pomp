@@ -119,6 +119,52 @@ try {
   assert.match(initial.body, /^Prefer small modules\.\nKeep public interfaces narrow\.\n\n`src\/Pomp.Core\/Features\/KnowledgeStore.cs` lines 40–43:\n```\npublic sealed class KnowledgeStore/);
   assert.ok(!initial.body.includes(proposal.text));
   await visible(id(`knowledge-candidate-${proposal.id}`));
+  // Proposals are part of the one knowledge list: a proposed knowledge is a row without mode, order or edit controls.
+  const sections = () => page.$$eval(`${id('knowledge-view')} .view-section`, els => els.length);
+  const listRows = () => page.$$eval(`${id('knowledge-list')} .knowledge-group`, els => els.map(el => el.dataset.testid));
+  const proposed = await page.evaluate(() => window.lastKnowledge.items.find(item => item.candidate));
+  const proposedRow = `knowledge-row-${proposed.id}`;
+  assert.equal(await sections(), 1);
+  assert.equal((await listRows())[0], proposedRow);
+  assert.match(await page.$eval(id(proposedRow), el => el.innerText), /제안[\s\S]*The list endpoint pages by cursor/);
+  assert.equal(await page.$(`${id(proposedRow)} :is(select, [draggable="true"], [data-testid^="knowledge-edit-"], [data-testid^="knowledge-delete-"])`), null);
+  assert.deepEqual(await page.$$eval('[data-testid^="knowledge-proposed-"]', els => els.map(el => el.dataset.testid)), [`knowledge-proposed-${proposed.id}`, `knowledge-proposed-${firstId}`]);
+  assert.equal((await listRows()).length, 4);
+  // Alt+Up on the first saved knowledge must not try to pass the proposed one.
+  await page.focus(`[data-knowledge-handle="${firstId}"]`);
+  await page.keyboard.down('Alt'); await page.keyboard.press('ArrowUp'); await page.keyboard.up('Alt');
+  assert.deepEqual(await sentOf('knowledge/command', 'move'), []);
+  // Dragging over a proposal row points below the knowledge it belongs to, without a gap in the marker.
+  const nextId = (await listRows())[2].slice('knowledge-row-'.length);
+  assert.equal(await page.evaluate(async (source, over) => {
+    const dataTransfer = new DataTransfer();
+    const fire = (el, type) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer }));
+    const handle = document.querySelector(`[data-knowledge-handle="${source}"]`);
+    fire(handle, 'dragstart'); fire(document.querySelector(over), 'dragover');
+    await new Promise(done => setTimeout(done, 100));
+    const side = document.querySelector(over).closest('.knowledge-group').dataset.dropSide;
+    fire(handle, 'dragend');
+    return side;
+  }, nextId, id(`knowledge-candidate-${proposal.id}`)), 'after');
+  assert.equal(await page.$eval(`${id(`knowledge-candidate-${proposal.id}`)} > [role="cell"]`, el => el.ariaColSpan), '2');
+  // A page takes as many knowledge as fit with their proposals.
+  await page.evaluate(() => {
+    const { items, ...state } = window.lastKnowledge;
+    const item = items.find(entry => !entry.candidate);
+    window.pompMockHost.emit({ type: 'knowledge/state', payload: { ...state, requestId: undefined, items: Array.from({ length: 60 }, (_, index) =>
+      ({ ...item, id: `many-${index}`, name: `Many ${index}`, proposals: [{ id: `many-proposal-${index}`, text: 'One more line.' }] })) } });
+  });
+  await visible(id('knowledge-pager'));
+  await new Promise(done => setTimeout(done, 500));
+  const fit = await page.$eval(id('knowledge-pager'), pager => {
+    let host = pager.parentElement;
+    while (host.parentElement && !['auto', 'scroll'].includes(getComputedStyle(host).overflowY)) host = host.parentElement;
+    return { content: host.scrollHeight, height: host.clientHeight, items: document.querySelectorAll('.knowledge-group').length };
+  });
+  assert.ok(fit.items >= 4 && fit.items < 60 && fit.content <= fit.height + 1, JSON.stringify(fit));
+  await click('knowledge-refresh');
+  await visible(id(`knowledge-candidate-${proposal.id}`));
+  await shot('knowledge-proposals-ko-dark');
   const replaceText = async (key, value) => {
     await (await visible(`${id(key)}:enabled`)).focus();
     await page.keyboard.down('Control');
@@ -226,8 +272,17 @@ try {
   assert.deepEqual([accepted.proposalId, accepted.expectedHash], [proposal.id, saved.rowHash]);
   const pending = await page.evaluate(() => window.lastKnowledge.items.find(item => item.candidate));
   await click(`knowledge-reject-${pending.proposals[0].id}`);
-  await gone('knowledge-candidates');
-  assert.equal((await sentOf('knowledge/command', 'rejectProposal')).at(-1).proposalId, pending.proposals[0].id);
+  await gone(proposedRow);
+  assert.equal((await listRows()).length, 3);
+  // A new proposal adds one row to the same list, never a section.
+  await page.evaluate(() => window.pompMockHost.knowledge.propose('Cache rules', 'Use a bounded cache.'));
+  await visible('[data-testid^="knowledge-proposed-"]');
+  assert.equal(await sections(), 1);
+  assert.equal((await listRows()).length, 4);
+  const added = await page.evaluate(() => window.lastKnowledge.items.find(item => item.candidate));
+  await click(`knowledge-reject-${added.proposals[0].id}`);
+  await gone(`knowledge-row-${added.id}`);
+  assert.deepEqual((await sentOf('knowledge/command', 'rejectProposal')).map(cmd => cmd.proposalId), [pending.proposals[0].id, added.proposals[0].id]);
   assert.equal(await page.evaluate(id => window.lastKnowledge.items.some(item => item.id === id), pending.id), false);
 
   // 3. Knowledge -> Rule (MOVE): the rule contains the full document.
@@ -393,8 +448,15 @@ try {
   await visible(id('rules-editor'));
   assert.deepEqual(await formControls('rules-editor'), ['rules-name', 'rules-mode', 'rules-description', 'rules-body']);
   assert.equal(await fieldValue('rules-mode'), 'auto');
-  await page.type(id('rules-name'), 'body-guidance');
+  // A name the file system rule rejects is reported as a name problem and is not sent.
+  const createsBefore = (await sentOf('rules/command', 'create')).length;
+  await page.type(id('rules-name'), '언어 규칙');
   await replaceText('rules-body', guidance);
+  await click('rules-save');
+  await visible(id('rules-validation'));
+  assert.match(await page.$eval(id('rules-validation'), el => el.innerText), /^이름/);
+  assert.equal((await sentOf('rules/command', 'create')).length, createsBefore);
+  await replaceText('rules-name', 'body-guidance');
   await shot('rules-new-ko-dark');
   await click('rules-save');
   await gone('rules-editor');
@@ -444,7 +506,7 @@ try {
   // Old targeting fields do not become controls. Custom YAML must survive import, mode changes and raw edits.
   const legacy = '---\ndescription: "Old rule"\nalwaysApply: false\nglobs: ["**/*.ts"]\n---\nKeep the old guidance.';
   const custom = legacy.replace('globs:', 'custom:\n  level: 3\nglobs:');
-  for (const [name, content] of [['aa-legacy', legacy], ['aa-custom', custom]]) {
+  for (const [name, content] of [['aa-legacy', legacy], ['aa-사용자-규칙', custom]]) {
     await click('rules-import');
     await visible(id('rules-content'));
     assert.equal(await fieldValue('rules-mode'), 'auto');
@@ -470,7 +532,7 @@ try {
       const update = await lastRuleCommand('update');
       assert.equal(update.content, `${custom}\nKeep this line.`);
       assert.ok(!('mode' in update));
-      await click('rules-edit-project-aa-custom');
+      await click('rules-edit-project-aa-사용자-규칙');
       await visible(id('rules-edit-content'));
       assert.equal(await fieldValue('rules-edit-content'), update.content);
       assert.equal(await fieldValue('rules-edit-mode'), 'disabled');

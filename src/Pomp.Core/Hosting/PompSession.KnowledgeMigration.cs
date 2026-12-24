@@ -99,6 +99,7 @@ namespace Pomp.Hosting
                     _knowledgeChoice = KnowledgeSelection.Choice.Unavailable;
                     _logger.Warn("Knowledge selection unavailable: " + ex.GetType().Name);
                 }
+                _rulesLeftOut = ReadRulesLeftOut(root, _knowledgeSession);
                 _knowledgeSelectedKnown = true;
             }
         }

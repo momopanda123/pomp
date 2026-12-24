@@ -75,11 +75,11 @@ namespace Pomp.Hosting
                 if (AcpToolPolicy.PermissionHostTool(call, trackedName) is { Host: var host })
                 {
                     if (host == AcpControlTools.Computer) return AcpDesktopEnabled(client) ? gate : null;
-                    return gate.Permitted || AcpEditGate.ReadOnly(host) || host is "choose_edit_plan" or "current_time" or "sleep" ? gate : null;
+                    return gate.Permitted || AcpEditGate.ReadOnly(host) || AcpControlTools.OnlyWaits(host) ? gate : null;
                 }
                 var callName = call.GetString("name") is string rawName ? AcpToolPolicy.NormalizeToolName(rawName) : null;
                 return gate.Permitted || call.GetString("kind") is "read" or "search" or "think" or "fetch" ||
-                    callName is "choose_edit_plan" or "current_time" or "sleep" or "read_file" ||
+                    callName == "read_file" || AcpControlTools.OnlyWaits(callName) ||
                     AcpToolPolicy.IsChooseEditPlanPermission(call, trackedName) ? gate : null;
             }
         }
@@ -294,9 +294,9 @@ namespace Pomp.Hosting
             return text.ToString();
         }
 
-        private string AcpRules(string? session)
+        private string AcpRules(string session, bool automatic = true)
         {
-            try { return RuleFiles().BuildPromptRules(session == null ? null : RuleChoicesFor(session)).Replace("<!-- /pomp-agent -->", ""); }
+            try { return RuleFiles().BuildPromptRules(automatic ? RuleChoicesFor(session) : null, RulesLeftOutFor(session)).Replace("<!-- /pomp-agent -->", ""); }
             catch { return string.Empty; }
         }
 

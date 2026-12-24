@@ -55,8 +55,8 @@ export function Row({ children, selected = false, testId, className = '', onDoub
 }) {
   return <div className={`ui-tr${selected ? ' ui-tr-selected' : ''} ${className}`} role="row" data-testid={testId} onDoubleClick={onDoubleClick} onDragOver={onDragOver} onDrop={onDrop}>{children}</div>;
 }
-export function Cell({ children, className = '', title, wrap = false }: { children?: ReactNode; className?: string; title?: string; wrap?: boolean }) {
-  return <span role="cell" className={`ui-cell${wrap ? ' ui-cell-wrap' : ''} ${className}`} title={title}>{children}</span>;
+export function Cell({ children, className = '', title, wrap = false, colSpan }: { children?: ReactNode; className?: string; title?: string; wrap?: boolean; colSpan?: number }) {
+  return <span role="cell" className={`ui-cell${wrap ? ' ui-cell-wrap' : ''} ${className}`} title={title} aria-colspan={colSpan}>{children}</span>;
 }
 /** After an inline question closes without acting, puts the focus back on the button that asked it (found by its test id), so a keyboard user
  * stays where they were. */
@@ -148,7 +148,8 @@ function findAssociatedList(pager: HTMLElement): { list: HTMLElement; rows: HTML
     const tables = root.matches('[role="table"]') ? [root] : Array.from(root.querySelectorAll<HTMLElement>('[role="table"]'));
     const table = tables[tables.length - 1];
     if (table) {
-      const rows = Array.from(table.querySelectorAll<HTMLElement>('.ui-tr:not(.ui-th)'));
+      // The rows of a `data-pager-item` group (an item and what hangs under it) are one item.
+      const rows = [...new Set(Array.from(table.querySelectorAll<HTMLElement>('.ui-tr:not(.ui-th)'), row => row.closest<HTMLElement>('[data-pager-item]') ?? row))];
       return { list: table, rows };
     }
     const lists = root.matches('[role="list"], ol.session-list') ? [root] : Array.from(root.querySelectorAll<HTMLElement>('[role="list"], ol.session-list'));

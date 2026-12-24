@@ -25,11 +25,12 @@ try {
     const root = 'C:\\mode-fixture', sessionId = 'chat';
     const model = { provider: 'openai-codex', id: 'gpt-6.3-astra' };
     let currentModel = model, thinkingLevels = ['medium', 'high', 'max'];
-    let models;
+    let models, acpLevels = {};
+    const learn = levels => { acpLevels = levels; setup(); };
     const setup = requestId => emit('setup/state', { requestId, login: { state: 'idle' }, keys: [], apiKeyProviders: [], providers: [{ id: currentModel.provider, name: 'Fixture', authenticated: true, available: true }], currentModel, thinkingLevels,
-      // AcpConfiguration advertises efforts for the current model only.
+      // The host leaves the list out until its background session has read that model's efforts.
       models: currentModel.provider === 'antigravity-acp' ? ['alpha', 'beta'].map(id => ({
-        provider: currentModel.provider, id, thinkingLevels: id === currentModel.id ? thinkingLevels : [],
+        provider: currentModel.provider, id, thinkingLevels: id === currentModel.id ? thinkingLevels : acpLevels[id],
       })) : models });
     const info = (mode, extra, levels) => {
       const next = extra?.model ?? model;
@@ -65,7 +66,7 @@ try {
       ] }), 0);
     };
     (window.chrome ??= {}).webview = bridge;
-    window.fixture = { sent, emit, info };
+    window.fixture = { sent, emit, info, learn };
   });
   const url = `http://127.0.0.1:${server.httpServer.address().port}/`;
   const id = name => `[data-testid="${name}"]`, input = id('composer-input'), toggle = id('persistent-toggle'), pending = id('mode-pending');
@@ -580,6 +581,15 @@ try {
   const toBeta = await sentMode('ultra');
   assert.deepEqual(toBeta.ultraWorkers, [{ worker: 'model:antigravity-acp/beta' }, pinned[1], {}]);
   assert.ok(!('ultraThinking' in toBeta));
+  await info({ ...alphaMode, ultraWorkers: toBeta.ultraWorkers }, beta); await answer(toBeta.requestId);
+  await page.waitForSelector(pending, { hidden: true }); await info(alphaMode, beta);
+  await page.evaluate(() => window.fixture.learn({ alpha: ['low', 'high'] }));
+  await click(`${timeline} ${thinking}:enabled`); await wait(id('ultra-thinking-low'));
+  assert.deepEqual(await page.$$eval(`${thinkingList} [role="option"]`, items => items.map(item => item.dataset.testid)),
+    ['ultra-thinking-auto', 'ultra-thinking-low', 'ultra-thinking-high'], 'a worker on another ACP model offers its own efforts');
+  await click(id('ultra-thinking-low')); await click(`${id('mode-confirm')}:enabled`);
+  const otherAcp = await sentMode('ultra');
+  assert.deepEqual(otherAcp.ultraWorkers, [{ worker: pinned[0].worker, thinking: 'low' }, pinned[1]]);
   await noChatChanges();
   await page.goto(url); await wait(toggle);
   await info(live, { isStreaming: true }); await shown(timeline, 'Resting');

@@ -83,7 +83,50 @@ namespace Pomp.Features
                 }
             return text.ToString();
         }
-        internal SkillsStatePayload View(JArray commands, IEnumerable<SkillInfoPayload>? installed = null, IReadOnlyList<PompCatalog.BuiltinSkill>? builtins = null, ISet<string>? switchedOff = null, ISet<string>? configDisabled = null, bool forAcp = false)
+        /// <summary>
+        /// The scope of the skills in omp's own folders, by name. The engine's command catalog carries no paths, so the folders it reads are looked up here:
+        /// <c>.omp/skills</c> of the workspace and its parents up to the repository (closest first), then the agent folder. A skill from anywhere else has no entry.
+        /// </summary>
+        private Dictionary<string, string> OmpScopes(string? agentDirectory)
+        {
+            var scopes = new Dictionary<string, string>(StringComparer.Ordinal);
+            void Add(string folder, string scope)
+            {
+                string[] entries;
+                try { entries = Directory.Exists(folder) ? Directory.GetDirectories(folder) : Array.Empty<string>(); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { return; }
+                foreach (var entry in entries)
+                {
+                    try
+                    {
+                        var file = Path.Combine(entry, "SKILL.md");
+                        if (!File.Exists(file)) continue;
+                        var probe = ToolResourceFiles.Examine(file, MaxBytes);
+                        var name = !probe.Unreadable && TrySkillIdentity(probe.Text, out var declared, out _) ? declared : Path.GetFileName(entry);
+                        if (!scopes.ContainsKey(name)) scopes.Add(name, scope);
+                    }
+                    // An unreadable entry only leaves its row without a scope.
+                    catch (Exception ex) when (ex is IOException || ex is ArgumentException || ex is UnauthorizedAccessException || ex is InvalidOperationException) { }
+                }
+            }
+
+            var stop = home.TrimEnd(Path.DirectorySeparatorChar);
+            for (var folder = new DirectoryInfo(root); folder != null; folder = folder.Parent)
+            {
+                // The home folder's .omp is the user's configuration, never a project.
+                if (string.Equals(folder.FullName.TrimEnd(Path.DirectorySeparatorChar), stop, PathComparison)) break;
+                Add(Path.Combine(folder.FullName, ".omp", "skills"), "project");
+                var git = Path.Combine(folder.FullName, ".git");
+                if (Directory.Exists(git) || File.Exists(git)) break;
+            }
+            if (agentDirectory != null)
+            {
+                Add(Path.Combine(agentDirectory, "skills"), "user");
+                Add(Path.Combine(agentDirectory, "managed-skills"), "user");
+            }
+            return scopes;
+        }
+        internal SkillsStatePayload View(JArray commands, IEnumerable<SkillInfoPayload>? installed = null, IReadOnlyList<PompCatalog.BuiltinSkill>? builtins = null, ISet<string>? switchedOff = null, ISet<string>? configDisabled = null, bool forAcp = false, string? ompAgentDirectory = null)
         {
             lock (ToolResourceFiles.Gate)
             {
@@ -172,6 +215,12 @@ namespace Pomp.Features
                 {
                     if (!EngineName.IsMatch(name) || engine.ContainsKey(name) || others.Any(s => s.Name == name) || result.Skills.Any(s => s.Name == name)) continue;
                     others.Add(new SkillInfoPayload { Name = name, Source = "omp", Invocable = false, Enabled = false });
+                }
+                if (others.Any(s => s.Source == "omp"))
+                {
+                    var scopes = OmpScopes(ompAgentDirectory);
+                    foreach (var row in others)
+                        if (row.Source == "omp" && scopes.TryGetValue(row.Name, out var scope)) row.Scope = scope;
                 }
                 // The user's own files come first, so a list too large for one message drops the engine's and the packages' rows before any of them.
                 others = others.OrderBy(s => s.Name, StringComparer.Ordinal).ThenBy(s => s.Source, StringComparer.Ordinal).ToList();

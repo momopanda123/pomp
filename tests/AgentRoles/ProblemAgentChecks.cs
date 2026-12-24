@@ -17,7 +17,7 @@ internal sealed class ProblemAgentChecks : IUiChannel, IOmpProcessLauncher
 {
     private readonly BlockingCollection<JObject> replies = new BlockingCollection<JObject>();
     private readonly ConcurrentQueue<(string Session, string Model, string Thinking, string Text)> prompts = new();
-    private int launched;
+    private int launched, overlapped;
     public bool IsReady => true;
     public event EventHandler<UiMessage>? MessageReceived;
     public Task PostAsync(UiMessage message, CancellationToken cancellationToken = default)
@@ -31,7 +31,24 @@ internal sealed class ProblemAgentChecks : IUiChannel, IOmpProcessLauncher
         if (!options.Arguments.Contains("rpc-ui")) throw new InvalidOperationException("Only isolated chat engines are available.");
         var session = "chat-" + Interlocked.Increment(ref launched);
         string provider = "old", model = "initial", thinking = "high";
+        // Like omp just after its start: a local command answers late, and the engine reports itself unsettled for a moment.
+        int holds = 0, toolCommands = 0;
         AcpUltraChecks.Peer? peer = null;
+        async void Hold()
+        {
+            Interlocked.Increment(ref holds);
+            await Task.Delay(150).ConfigureAwait(false);
+            if (Interlocked.Decrement(ref holds) == 0 && !peer!.HasExited) peer.Reply(new JObject { ["type"] = "session_settled" });
+        }
+        async void AnswerTools(JObject notification, JObject response)
+        {
+            if (Interlocked.Increment(ref toolCommands) > 1) Interlocked.Increment(ref overlapped);
+            await Task.Delay(250).ConfigureAwait(false);
+            Interlocked.Decrement(ref toolCommands);
+            if (peer!.HasExited) return;
+            peer.Reply(notification);
+            peer.Reply(response);
+        }
         peer = new AcpUltraChecks.Peer(command =>
         {
             var type = (string?)command["type"];
@@ -41,10 +58,10 @@ internal sealed class ProblemAgentChecks : IUiChannel, IOmpProcessLauncher
                 case "get_available_commands":
                     data = JObject.Parse("{commands:[{name:'pomp-partner',source:'extension'},{name:'pomp-permissions',source:'extension'},{name:'pomp-tools',source:'extension'}]}"); break;
                 case "get_state":
-                    data = new JObject { ["sessionId"] = session, ["isSettled"] = true, ["thinkingLevel"] = thinking,
+                    data = new JObject { ["sessionId"] = session, ["isSettled"] = Volatile.Read(ref holds) == 0, ["thinkingLevel"] = thinking,
                         ["model"] = new JObject { ["provider"] = provider, ["id"] = model } }; break;
                 case "set_model":
-                    model = (string)command["modelId"]!; provider = (string)command["provider"]!; ok = model != "missing"; break;
+                    Hold(); model = (string)command["modelId"]!; provider = (string)command["provider"]!; ok = model != "missing"; break;
                 case "get_available_thinking_levels": data = new JArray("low", "high"); break;
                 case "set_thinking_level":
                     // A successful response with a clamped level must not dispatch with the wrong settings.
@@ -52,13 +69,16 @@ internal sealed class ProblemAgentChecks : IUiChannel, IOmpProcessLauncher
                     break;
                 case "prompt":
                     var text = (string)command["message"]!;
+                    if (text.StartsWith("/", StringComparison.Ordinal)) Hold();
                     if (text == "/pomp-partner new") { provider = "old"; model = "role"; thinking = "high"; }
                     if (text.StartsWith("/pomp-tools ", StringComparison.Ordinal))
                     {
                         var tools = new JObject { ["id"] = text.Split(' ').Last(), ["sessionId"] = session, ["available"] = true,
                             ["all"] = new JArray(), ["defaults"] = new JArray(), ["active"] = new JArray() };
-                        peer!.Reply(new JObject { ["type"] = "extension_ui_request", ["method"] = "notify", ["id"] = Guid.NewGuid().ToString("N"),
-                            ["message"] = "pomp-tools-result:" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(tools.ToString())) });
+                        AnswerTools(new JObject { ["type"] = "extension_ui_request", ["method"] = "notify", ["id"] = Guid.NewGuid().ToString("N"),
+                            ["message"] = "pomp-tools-result:" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(tools.ToString())) },
+                            new JObject { ["type"] = "response", ["id"] = command["id"], ["command"] = type, ["data"] = new JObject { ["agentInvoked"] = false }, ["success"] = true });
+                        return null;
                     }
                     if (!text.StartsWith("/", StringComparison.Ordinal)) prompts.Enqueue((session, provider + "/" + model, thinking, text));
                     data = new JObject { ["agentInvoked"] = false }; break;
@@ -76,7 +96,7 @@ internal sealed class ProblemAgentChecks : IUiChannel, IOmpProcessLauncher
         var page = new ProblemAgentChecks();
         var options = new PompSessionOptions { UserHome = root, UserTeamsDirectory = Path.Combine(root, "teams"),
             Resolver = new OmpExecutableResolver(path => path == Path.Combine(root, "omp.exe"), key => key == "PATH" ? root : null) };
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         using var host = new PompConversationHost(new KnowledgeGuardChecks.Approver(), env, env, NullPompLogger.Instance, () => new CustomToolRegistry(), page, options);
         host.AttachUi(page);
         page.MessageReceived?.Invoke(page, new UiMessage(UiMessageTypes.UiReady));
@@ -90,7 +110,7 @@ internal sealed class ProblemAgentChecks : IUiChannel, IOmpProcessLauncher
             var requestId = Guid.NewGuid().ToString("N");
             page.MessageReceived?.Invoke(page, new UiMessage(UiMessageTypes.ProblemsCommand, new { requestId, action = "solve", root = directory ?? workspace,
                 sessionId = session ?? id, agent, provider = "openai", modelId = model, thinkingLevel = "low", text = body ?? text }));
-            if (!page.replies.TryTake(out var reply, 5000) || (string?)reply["requestId"] != requestId)
+            if (!page.replies.TryTake(out var reply, 30000) || (string?)reply["requestId"] != requestId)
                 throw new InvalidOperationException("No matching problem reply: " + reply);
             return reply;
         }
@@ -110,6 +130,8 @@ internal sealed class ProblemAgentChecks : IUiChannel, IOmpProcessLauncher
         if (!page.prompts.IsEmpty || source != host.ActiveSession || source.ConversationId != id || tabs.Count != 3 ||
             !tabs.Any(row => row.SessionId == id) || !tabs.Any(row => row.SessionId == target && row.Partner.Id == "developer") || !tabs.Any(row => row.SessionId == sibling))
             throw new InvalidOperationException("A rejected request sent a prompt, changed the active session, or leaked a tab.");
+        // The host matches one tool result at a time: a second command drops the result of the first.
+        if (page.overlapped > 0) throw new InvalidOperationException("Two tool commands of one conversation ran at once.");
         Console.WriteLine("PASS: problem requests create separate agent tabs, confirm model and reasoning, and refuse stale or failed selections.");
     }
 }

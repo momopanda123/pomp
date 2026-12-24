@@ -1674,12 +1674,17 @@ namespace Pomp.Ui
         public string? Description { get; set; }
         public bool Active { get; set; }
         public bool DefaultActive { get; set; }
+        /// <summary>On without a role's restriction (the built-in default preset); null when it is the same as <see cref="DefaultActive"/>.</summary>
+        public bool? StartupActive { get; set; }
     }
     public sealed class ToolsCommandPayload
     {
         public string RequestId { get; set; } = string.Empty;
         public string Action { get; set; } = string.Empty;
         public List<string>? Active { get; set; }
+        /// <summary><c>savePreset</c> (with <see cref="Active"/>) and <c>deletePreset</c>: which preset, and the hash of the one that was shown.</summary>
+        public string? Name { get; set; }
+        public string? ExpectedHash { get; set; }
     }
     public sealed class SkillsStatePayload
     {
@@ -1691,6 +1696,9 @@ namespace Pomp.Ui
         public string Name { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
         public string Source { get; set; } = "omp";
+
+        /// <summary><c>omp</c> rows only: <c>project</c> or <c>user</c>, by the omp folder the skill is in. Absent when it is in neither, and on every other row (the source tells).</summary>
+        public string? Scope { get; set; }
         public string? File { get; set; }
         public string? Hash { get; set; }
         public bool Invocable { get; set; }

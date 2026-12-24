@@ -72,8 +72,8 @@ function containsParagraph(body: string, text: string): boolean {
 }
 
 type Server = Pick<SetupLocalServer, 'address' | 'api'>;
-export function createMockKnowledge({ post, root, sessionId, available, serverFor, ruleMatches }: {
-  ruleMatches: (target: MoveTarget) => boolean;
+export function createMockKnowledge({ post, root, sessionId, available, serverFor, ruleMatches, enabledRules }: {
+  ruleMatches: (target: MoveTarget) => boolean; enabledRules: () => { id: string; name: string }[];
   post: Post; root: string; sessionId: () => string; available: (provider: string, modelId: string) => boolean;
   serverFor: (provider: string) => Server | undefined;
 }) {
@@ -89,6 +89,7 @@ export function createMockKnowledge({ post, root, sessionId, available, serverFo
   const blocked = (scope: KnowledgeScope) => migration?.blocked.includes(scope) === true;
   const visibleOrder = () => migration ? displayOrder.filter(item => !blocked(item.scope)) : displayOrder;
   const selections = new Map<string, { picked: string[]; excluded: string[] }>();
+  const rulesLeftOut = new Map<string, Set<string>>();
   let batchDelayMs = 900;
   let failNextBatchItem: string | undefined;
 
@@ -119,7 +120,8 @@ export function createMockKnowledge({ post, root, sessionId, available, serverFo
   const state = (requestId?: string, error?: string): KnowledgeState => {
     const items = visibleOrder().map(view);
     const { defaults, selected } = selection();
-    return { ...(requestId ? { requestId } : {}), root, sessionId: sessionId(), selected: [...selected], autoContext: { total: items.filter(item => !item.candidate).length, ...autoContext(defaults) },
+    return { ...(requestId ? { requestId } : {}), root, sessionId: sessionId(), selected: [...selected],
+      rules: params.get('rules') === 'empty' ? [] : enabledRules().map(rule => ({ ...rule, selected: !rulesLeftOut.get(sessionId())?.has(rule.id) })), autoContext: { total: items.filter(item => !item.candidate).length, ...autoContext(defaults) },
       items, summaryPlanId: summaryPlanId(), ...(error ? { error } : {}),
       ...(migration ? { migration: { ...migration } } : {}), ...(summaryJob ? { summaryJob: { ...summaryJob } } : {}) };
   };
@@ -458,6 +460,12 @@ export function createMockKnowledge({ post, root, sessionId, available, serverFo
           else if (ids.has(item.id)) picked.push(item.id);
         }
         selections.set(sessionId(), { picked, excluded });
+        reply(requestId); return;
+      }
+      case 'selectRule': {
+        const leftOut = rulesLeftOut.get(sessionId()) ?? new Set<string>();
+        if (payload.on) leftOut.delete(payload.id); else leftOut.add(payload.id);
+        rulesLeftOut.set(sessionId(), leftOut);
         reply(requestId); return;
       }
       case 'open': {

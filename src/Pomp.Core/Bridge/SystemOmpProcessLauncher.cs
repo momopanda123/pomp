@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using Pomp.Diagnostics;
 
 namespace Pomp.Bridge
@@ -156,6 +157,8 @@ namespace Pomp.Bridge
             private readonly Process _process;
             private readonly WindowsJobObject? _job;
             private readonly IPompLogger _logger;
+            private OutputPipe? _output;
+            private OutputPipe? _errors;
             private int _disposed;
             private int _killed;
             private bool _jobAssigned;
@@ -172,9 +175,9 @@ namespace Pomp.Bridge
 
             public Stream StandardInput => _process.StandardInput.BaseStream;
 
-            public Stream StandardOutput => _process.StandardOutput.BaseStream;
+            public Stream StandardOutput => _output ?? throw new InvalidOperationException("The process was not started.");
 
-            public Stream StandardError => _process.StandardError.BaseStream;
+            public Stream StandardError => _errors ?? throw new InvalidOperationException("The process was not started.");
 
             public bool HasExited
             {
@@ -208,10 +211,12 @@ namespace Pomp.Bridge
 
             public event EventHandler? Exited;
 
-            /// <summary>Called right after <see cref="Process.Start()"/>: records the id and ties the process to the job.</summary>
+            /// <summary>Called right after <see cref="Process.Start()"/>: records the id, takes the output pipes and ties the process to the job.</summary>
             public void OnStarted()
             {
                 Id = _process.Id;
+                _output = new OutputPipe(_process.StandardOutput.BaseStream, "omp stdout " + Id);
+                _errors = new OutputPipe(_process.StandardError.BaseStream, "omp stderr " + Id);
                 if (_job != null)
                 {
                     _jobAssigned = _job.TryAssign(_process, out var error);
@@ -294,6 +299,8 @@ namespace Pomp.Bridge
                     // Best effort.
                 }
 
+                _output?.Dispose();
+                _errors?.Dispose();
                 try
                 {
                     _process.Dispose();
@@ -334,6 +341,167 @@ namespace Pomp.Bridge
                 {
                     _logger.Warn("Exited handler failed: " + ex.Message);
                 }
+            }
+        }
+
+        /// <summary>
+        /// The host's end of a child's stdout or stderr, for one reader. <see cref="Process"/> opens these pipes without overlapped I/O:
+        /// a pending <c>ReadAsync</c> on them holds a thread-pool thread until the child writes again. Two per running engine use up the
+        /// pool after a few conversations, and everything else in the host then waits until .NET adds threads, for seconds while the CPU
+        /// is busy. Here a background thread of the pipe's own does that waiting.
+        /// </summary>
+        private sealed class OutputPipe : Stream
+        {
+            private readonly Stream _pipe;
+            private readonly string _name;
+            private readonly object _gate = new object();
+            private TaskCompletionSource<int>? _pending;
+            private byte[] _buffer = Array.Empty<byte>();
+            private int _offset;
+            private int _count;
+            private bool _pumping;
+            private bool _closed;
+
+            public OutputPipe(Stream pipe, string name)
+            {
+                _pipe = pipe;
+                _name = name;
+            }
+
+            public override bool CanRead => true;
+
+            public override bool CanSeek => false;
+
+            public override bool CanWrite => false;
+
+            public override long Length => throw new NotSupportedException();
+
+            public override long Position
+            {
+                get => throw new NotSupportedException();
+                set => throw new NotSupportedException();
+            }
+
+            /// <summary>As with the pipe itself, a read that waits already is not cancelled: it ends with the child.</summary>
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return Task.FromCanceled<int>(cancellationToken);
+                }
+
+                var pending = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+                lock (_gate)
+                {
+                    if (_closed)
+                    {
+                        throw new ObjectDisposedException(_name);
+                    }
+
+                    if (_pending != null)
+                    {
+                        throw new InvalidOperationException("Another read of " + _name + " is pending.");
+                    }
+
+                    _pending = pending;
+                    _buffer = buffer;
+                    _offset = offset;
+                    _count = count;
+                    if (_pumping)
+                    {
+                        Monitor.Pulse(_gate);
+                    }
+                    else
+                    {
+                        _pumping = true;
+                        new Thread(Pump) { IsBackground = true, Name = _name }.Start();
+                    }
+                }
+
+                return pending.Task;
+            }
+
+            public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
+
+            public override void Flush()
+            {
+            }
+
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+            public override void SetLength(long value) => throw new NotSupportedException();
+
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            protected override void Dispose(bool disposing)
+            {
+                lock (_gate)
+                {
+                    if (_closed)
+                    {
+                        return;
+                    }
+
+                    _closed = true;
+                    if (_pumping)
+                    {
+                        // The thread closes the pipe: at once, or when the read it waits in ends with the child.
+                        Monitor.Pulse(_gate);
+                        return;
+                    }
+                }
+
+                _pipe.Dispose();
+            }
+
+            private void Pump()
+            {
+                while (true)
+                {
+                    TaskCompletionSource<int> pending;
+                    lock (_gate)
+                    {
+                        while (_pending == null && !_closed)
+                        {
+                            Monitor.Wait(_gate);
+                        }
+
+                        if (_pending == null)
+                        {
+                            break;
+                        }
+
+                        pending = _pending;
+                    }
+
+                    var read = 0;
+                    Exception? error = null;
+                    try
+                    {
+                        read = _pipe.Read(_buffer, _offset, _count);
+                    }
+                    catch (Exception ex)
+                    {
+                        error = ex;
+                    }
+
+                    // Before the reader continues: it asks for the next bytes from there.
+                    lock (_gate)
+                    {
+                        _pending = null;
+                    }
+
+                    if (error == null)
+                    {
+                        pending.SetResult(read);
+                    }
+                    else
+                    {
+                        pending.SetException(error);
+                    }
+                }
+
+                _pipe.Dispose();
             }
         }
     }

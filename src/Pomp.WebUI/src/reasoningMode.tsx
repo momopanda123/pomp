@@ -69,15 +69,15 @@ function persistentChoices(levels: string[] | undefined, managed: boolean): Pers
 }
 
 // Native auto and role routes resolve at delegation time.
-function offeredLevels(model: string | undefined, models?: SetupModel[], current?: SetupModel) {
+function offeredLevels(model: string | undefined, models?: SetupModel[]) {
   if (!model) return { levels: fixedLevels };
   const slash = model.indexOf('/');
   const provider = model.slice(0, slash), id = model.slice(slash + 1);
   const match = models?.find(item => item.provider === provider && item.id === id);
   const levels = models && fixedLevels.filter(level => match?.thinkingLevels?.includes(level));
-  // ACP only reports efforts for its current model. An empty list on another model is not a refusal.
+  // The host reads each ACP model's efforts in the background. Until then the list is absent, which is not a refusal.
   const acp = isAcpRole(model);
-  const unknownAcp = acp && !!match && !match.thinkingLevels?.length && (provider !== current?.provider || id !== current?.id);
+  const unknownAcp = acp && !!match && !match.thinkingLevels;
   return { levels, missingAcp: !match && acp, unknownAcp };
 }
 
@@ -170,7 +170,6 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
     (session.model.provider === setupModel.provider && session.model.id === setupModel.id);
   const chatLevels = sameModel ? state.setup?.thinkingLevels : undefined;
   const catalog = state.setup?.models;
-  const currentModel = setupModel ?? session?.model;
   const initialWorkers = change?.initialWorkers;
   const rows = useMemo(() => workers?.map(entry => {
     const { worker, thinking } = entry;
@@ -179,11 +178,11 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
     const inheritAcp = acp && (!worker || (!!agent && !agent.model));
     const { levels, missingAcp, unknownAcp } = inheritAcp
       ? { levels: fixedLevels.filter(level => chatLevels?.includes(level)), missingAcp: false, unknownAcp: false }
-      : offeredLevels(model, catalog, currentModel);
+      : offeredLevels(model, catalog);
     // Picker edits replace just the changed entry. Retain saved overrides even if a removal shifted the row.
     const keepSaved = unknownAcp && initialWorkers?.includes(entry);
     return { levels, missingAcp, resetThinking: !!thinking && !keepSaved && !levels?.some(level => level === thinking) };
-  }) ?? [], [workers, role, acp, chatLevels, catalog, currentModel, initialWorkers]);
+  }) ?? [], [workers, role, acp, chatLevels, catalog, initialWorkers]);
   const chatThinking = session?.thinkingLevel || (sameModel && state.setup?.currentThinking);
   const managed = !!info?.persistentManaged;
   const choices = useMemo(() => persistentChoices(chatLevels, managed), [chatLevels, managed]);

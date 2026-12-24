@@ -15,7 +15,7 @@ namespace Pomp.Hosting
         // A delegation owns a fresh CLI session, its MCP capability and its approvals. It never borrows
         // the conversation's ACP connection, turn or model, even when several jobs run side by side.
         internal async Task<string> RunAcpWorkerAsync(string root, AgentRole? role, string modelId, string? thinking,
-            string body, Action<string>? progress, CancellationToken token, bool blockSubagents = false, string? workRoot = null)
+            string body, Action<string>? progress, CancellationToken token, bool blockSubagents = false, string? workRoot = null, bool exactThinking = false)
         {
             token.ThrowIfCancellationRequested();
 
@@ -46,8 +46,8 @@ namespace Pomp.Hosting
             }
 
             RequireCurrent();
-            // A delegated session uses pinned rules, not the main turn's automatic choices.
-            var workerRules = AcpRules(null);
+            // A delegated session uses the pinned rules this conversation keeps, not the main turn's automatic choices.
+            var workerRules = AcpRules(session!, automatic: false);
             var workerControls = workerRules.Length == 0 ? AcpNoDesktop : AcpNoDesktop + "\n" + workerRules;
             if (workRoot != null)
                 workerControls += "\nUse native file tools only in your isolated working directory. Visual Studio tools refer to the original solution and are unavailable.";
@@ -76,6 +76,12 @@ namespace Pomp.Hosting
                 await client.SetModelAsync(modelId, stop).ConfigureAwait(false);
             var level = thinking ?? (AgentRoster.IsAcpWorkerModel(role?.Model) ? role!.ThinkingLevel : null);
             var selectLevel = !string.IsNullOrEmpty(level) && level is not ("inherit" or "default" or "auto");
+            // A role or an automatic row does not know its model's efforts. Only an explicit choice must be applied as is.
+            if (selectLevel && !exactThinking)
+            {
+                level = FitAcpEffort(level!, client.ThinkingLevels);
+                selectLevel = level != null;
+            }
             if (selectLevel && !string.Equals(client.Thinking, level, StringComparison.OrdinalIgnoreCase))
                 await client.SetThinkingAsync(level!, stop).ConfigureAwait(false);
             if ((modelId != "default" && client.Model.Id != modelId) ||

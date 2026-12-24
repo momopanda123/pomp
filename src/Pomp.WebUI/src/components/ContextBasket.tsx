@@ -51,7 +51,7 @@ const RequestScope = memo(function RequestScope({ draftRequestFiles, dispatch, d
   </ViewSection>;
 });
 
-/** Work targets and attachments go with the next message; selected knowledge stays with the conversation. */
+/** Work targets and attachments go with the next message; the choice of knowledge and rules stays with the conversation. */
 export function ContextBasket({ files, draftRequestFiles, requestFiles, readOnly, dispatch, locale, workspaceKey, sessionId, model, connected, disabled, visible = false }: {
   visible?: boolean; files: WorkspaceFile[]; draftRequestFiles?: DraftRequestFile[]; requestFiles?: RequestFile[]; readOnly?: boolean;
   dispatch: Dispatch<Action>; locale: string; workspaceKey?: string; sessionId?: string; model?: ModelInfo; connected: boolean; disabled: boolean;
@@ -76,16 +76,27 @@ export function ContextBasket({ files, draftRequestFiles, requestFiles, readOnly
   const usable = usableKnowledge(knowledge.items);
   const picked = useMemo(() => new Set(knowledge.selected), [knowledge.selected]);
   const selectionVersion = useMemo(() => visible
-    ? JSON.stringify([knowledge.selected, knowledge.items.filter(item => picked.has(item.id)).map(item => [item.id, item.revision])]) : '',
-  [visible, knowledge.selected, knowledge.items, picked]);
-  const [knowledgeError, setKnowledgeError] = useState('');
+    ? JSON.stringify([knowledge.selected, knowledge.items.filter(item => picked.has(item.id)).map(item => [item.id, item.revision]), knowledge.rules]) : '',
+  [visible, knowledge.selected, knowledge.items, knowledge.rules, picked]);
+  // Each refusal belongs to the conversation it was given in: a switch also ends the requests of the one left.
+  const scope = `${workspaceKey ?? ''}\n${sessionId ?? ''}`;
+  const [failure, setFailure] = useState<{ scope: string; part: 'knowledge' | 'rules'; text: string }>();
+  const errorOf = (part: 'knowledge' | 'rules') => failure?.scope === scope && failure.part === part ? failure.text : '';
+  const knowledgeError = errorOf('knowledge'), ruleError = errorOf('rules');
   useRefreshOnShow(visible && connected, knowledge.refresh);
+  // The boxes stay enabled while a command waits, so the keyboard focus stays on them. A tick changes only its own item: one refused before it is not sent again.
   const toggleKnowledge = async (item: KnowledgeItem, checked: boolean) => {
-    const ids = knowledge.selected.filter(id => id !== item.id);
-    if (checked) ids.push(item.id);
-    setKnowledgeError('');
-    const reply = await knowledge.command({ action: 'select', ids });
-    if (!reply.ok) setKnowledgeError(reply.error || t('tools.failed'));
+    setFailure(undefined);
+    const reply = await knowledge.command(selected => {
+      const ids = selected.filter(id => id !== item.id);
+      return { action: 'select', ids: checked ? [...ids, item.id] : ids };
+    });
+    if (!reply.ok) setFailure({ scope, part: 'knowledge', text: reply.error || t('tools.failed') });
+  };
+  const toggleRule = async (id: string, on: boolean) => {
+    setFailure(undefined);
+    const reply = await knowledge.command({ action: 'selectRule', id, on });
+    if (!reply.ok) setFailure({ scope, part: 'rules', text: reply.error || t('tools.failed') });
   };
   const { menuProps, renderMenu: renderBasketMenu } = useContextMenu();
   const chipMenu = (file: WorkspaceFile): ContextMenuItem[] => {
@@ -130,11 +141,18 @@ export function ContextBasket({ files, draftRequestFiles, requestFiles, readOnly
       </div>
       <Pager paged={pagedFiles} testId="basket-file-pager" />
     </ViewSection>
-    {usable.length > 0 && <ViewSection sectionKey="context-knowledge" title={t('tools.knowledge')} status={usable.filter(item => picked.has(item.id)).length}>
-      <KnowledgeChecklist items={usable} checked={item => picked.has(item.id)} onToggle={(item, checked) => { void toggleKnowledge(item, checked); }}
-        disabled={disabled || !connected || knowledge.pending} testId="basket-knowledge" />
+    <ViewSection sectionKey="context-knowledge" title={t('tools.knowledge')} status={usable.filter(item => picked.has(item.id)).length} bodyClassName={usable.length ? '' : 'ui-flush'} data-testid="basket-knowledge-section">
+      {usable.length ? <KnowledgeChecklist items={usable} checked={item => picked.has(item.id)} onToggle={(item, checked) => { void toggleKnowledge(item, checked); }}
+        disabled={disabled || !connected} testId="basket-knowledge" /> : <DataTable columns="1fr" label={t('tools.knowledge')} empty emptyRows={1} />}
       {knowledgeError && <p className="ui-note" role="alert" data-testid="basket-knowledge-error">{revealControls(knowledgeError)}</p>}
-    </ViewSection>}
+    </ViewSection>
+    <ViewSection sectionKey="context-rules" title={t('tools.rules')} status={knowledge.rules.filter(rule => rule.selected).length} bodyClassName={knowledge.rules.length ? '' : 'ui-flush'} data-testid="basket-rules-section">
+      {knowledge.rules.length ? <ul className="knowledge-checklist" data-testid="basket-rules">{knowledge.rules.map(rule => <li key={rule.id}>
+        <label><input type="checkbox" data-testid={`basket-rule-${rule.id}`} checked={rule.selected} disabled={disabled || !connected || !sessionId}
+          onChange={event => { void toggleRule(rule.id, event.target.checked); }} /><span>{revealControls(rule.name)}</span></label>
+      </li>)}</ul> : <DataTable columns="1fr" label={t('tools.rules')} empty emptyRows={1} />}
+      {ruleError && <p className="ui-note" role="alert" data-testid="basket-rules-error">{revealControls(ruleError)}</p>}
+    </ViewSection>
     {renderBasketMenu()}
   </section>;
 }

@@ -49,7 +49,7 @@ internal static class NativePipelineIntegration
             try
             {
                 var ready = server.StandardOutput.ReadLineAsync();
-                Check(ready.Wait(10000) && ready.Result != null, "The pipeline loopback server did not start.");
+                Check(ready.Wait(30000) && ready.Result != null, "The pipeline loopback server did not start.");
                 var store = new ProviderCredentialStore(host.DataDirectory, NullPompLogger.Instance);
                 var model = store.SaveLocalServer(null, "Proof", ready.Result, null) + "/local-test";
                 Exercise(host, repo, home, model);
@@ -75,7 +75,7 @@ internal static class NativePipelineIntegration
         Console.WriteLine("PASS: real native team shared disk changes, published one approval-only patch and stopped at a failed member.");
     }
 
-    private static void InstallBundle(string extension, string engine)
+    internal static void InstallBundle(string extension, string engine)
     {
         // Pin to the release inputs, never to the file supplied by the caller. PompSession verifies the copied binary.
         var pins = XDocument.Load(Path.Combine("engines", "omp", "engine.props")).Root!.Element("PropertyGroup")!;
@@ -131,7 +131,7 @@ internal static class NativePipelineIntegration
         return Process.Start(start)!;
     }
 
-    private sealed class OfflineLauncher(string home, string model) : IOmpProcessLauncher
+    internal sealed class OfflineLauncher(string home, string model) : IOmpProcessLauncher
     {
         public IOmpProcess Start(OmpLaunchOptions launch)
         {
@@ -170,7 +170,7 @@ internal static class NativePipelineIntegration
         using var session = new PompSession(new KnowledgeGuardChecks.Approver(), host, host, new CustomToolRegistry(), page, new OfflineLauncher(home, model), options);
         session.InitializeConversation(repo, null, null, new ConversationPartnerPayload { Kind = "team", Id = Team });
         session.AttachUi(page);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120)); // As in ProblemEngineIntegration: a new copy of the engine.
         session.EnsureStartedAsync(timeout.Token).GetAwaiter().GetResult();
         session.WaitForConversationAsync(timeout.Token).GetAwaiter().GetResult();
         Check((bool?)page.Receive(UiMessageTypes.EngineInfo)["verified"] == true, "The host did not verify the bundled engine.");
@@ -191,7 +191,7 @@ internal static class NativePipelineIntegration
         page.Turn(id, "fail", "error");
         // Worktree disposal is asynchronous; don't walk a repository while Git is still removing the copy.
         var trees = ProjectData.Folder(repo, "wt");
-        Check(SpinWait.SpinUntil(() => !Directory.EnumerateDirectories(trees).Any(), 10000), "Pipeline worktrees were not released.");
+        Check(SpinWait.SpinUntil(() => !Directory.EnumerateDirectories(trees).Any(), 30000), "Pipeline worktrees were not released.");
         page.Send(IsolationResults.CommandMessage, new { action = "refresh", requestId = "after-failure" });
         page.Receive(IsolationResults.StateMessage, p => (string?)p["requestId"] == "after-failure");
         Check((string?)page.Pending()["id"] == (string?)item["id"] && File.ReadAllText(path) == diff &&

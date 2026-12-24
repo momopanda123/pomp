@@ -381,7 +381,7 @@ namespace Pomp.AgentClients
         internal string? CheckRoleAndToggles(string name, string? host, JObject call, bool readOnlyRun, ISet<string>? disabledTools)
         {
             var action = call.GetString("action");
-            if (host is "choose_edit_plan" or "current_time" or "sleep")
+            if (AcpControlTools.OnlyWaits(host))
                 return null;
 
             // 1. Read-only restriction (from role.Tools == "readOnly" or read-only remote/automation run).
@@ -492,7 +492,7 @@ namespace Pomp.AgentClients
             // File calls must pass the knowledge guard even without a project policy, before
             // the ACP hook can return auto_approve or force_ask for either endpoint.
             if (FileMutationKind(name) == null && !ProjectExecutionPolicy.Exists(root)) return null;
-            if (host is "choose_edit_plan" or "current_time" or "sleep") return null;
+            if (AcpControlTools.OnlyWaits(host)) return null;
 
             var policyArgs = new JObject();
             if (call.GetString("path") is string path && path.Length > 0) policyArgs["path"] = path;

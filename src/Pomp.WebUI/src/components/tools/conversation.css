@@ -2,6 +2,11 @@
 .conv-tools .ui-toolbar { flex-wrap: nowrap; }
 .conv-tools .ui-search input::-webkit-search-cancel-button { display: none; }
 .conv-tools .ui-toolbar .ui-icon-btn { height: var(--pomp-control-height); }
+.conv-preset { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px; }
+.conv-preset > label { flex: none; color: var(--pomp-muted-fg); }
+.tools-scroll-body .conv-preset > select { flex: 1 1 6em; width: auto; text-overflow: ellipsis; }
+/* The buttons move to the next line together when the row is too narrow for them. */
+.conv-preset-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .conv-tools .ui-table { border-top: 0; }
 /* The tools of a group sit in a nested row group, which has to be a subgrid too so its rows line up with the header. */
 .conv-tool-group > [role='rowgroup']:not([hidden]) { display: grid; grid-template-columns: subgrid; }
