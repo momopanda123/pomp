@@ -1488,7 +1488,7 @@ namespace Pomp.Ui
         [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
         public string? ReferenceOrder { get; set; }
 
-        /// <summary>Solution Explorer paths to insert at the draft caret as references, not task targets.</summary>
+        /// <summary>Solution Explorer paths to insert at the draft caret as references (chips, which the page also lists in the basket), not task targets.</summary>
         public string[]? InlinePaths { get; set; }
 
         /// <summary>Files added to the context basket (<c>{ path, fullPath }</c> like <c>workspace/files</c>).</summary>

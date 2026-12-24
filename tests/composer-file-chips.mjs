@@ -267,7 +267,7 @@ try {
     return (el?.title || el?.getAttribute('aria-description')) === title;
   }, {}, chip, a.fullPath);
   assert.equal(await value(), 'one\uFFFC two', 'the chip is where the file was dropped');
-  assert.equal(await basket(), 0, 'a path in the sentence is not an attachment');
+  assert.equal(await basket(), 1, 'a file dropped on the input is in the basket too');
   // Now the input is the rich editor: a second drop at its end, two files at once.
   const end = await page.$eval(input, el => { const box = el.getBoundingClientRect(); return { x: box.right - 6, y: box.bottom - 6 }; });
   assert.equal(await drop(end, [uri(b), uri(c)]), 'composer-input');
@@ -283,7 +283,7 @@ try {
   assert.deepEqual((await chips()).map(([title]) => title), [a.fullPath, b.fullPath, c.fullPath]);
   await dragFile(1, await face(2, 0.9));
   assert.deepEqual((await chips()).map(([title]) => title), [a.fullPath, c.fullPath, b.fullPath], 'adjacent chips from the same host result swap without a text change');
-  assert.equal(await basket(), 0);
+  assert.equal(await basket(), 3);
   assert.equal((await sent('ui/dropFiles')).length, 2, 'internal moves never request another attachment');
   await chord('Control', 'z'); await frames();
   assert.deepEqual((await chips()).map(([title]) => title), [a.fullPath, b.fullPath, c.fullPath]);
@@ -301,6 +301,25 @@ try {
   const basketOnly = (await sent('ui/dropFiles')).at(-1);
   assert.deepEqual([basketOnly.paths, basketOnly.requestId, basketOnly.sessionId], [[a.fullPath], undefined, undefined]);
   await chipCount(3);
+  // A drag of the OS as Solution Explorer makes it: nothing the page can read. Only the effects its source allows can be accepted
+  // (1 copy, 2 link, 16 move), with or without Shift, and the open basket takes it like the rest of the page.
+  await page.click('[data-testid="context-chip"]');
+  const osDrop = async (selector, dragOperationsMask, modifiers = 0) => {
+    const before = (await sent('ui/dropFiles')).length;
+    const at = await page.$eval(selector, el => { const box = el.getBoundingClientRect(); return { x: box.left + 30, y: box.top + box.height / 2 }; });
+    for (const type of ['dragEnter', 'dragOver', 'dragOver', 'drop']) await cdp.send('Input.dispatchDragEvent', { type, ...at, modifiers, data: { items: [], dragOperationsMask } });
+    await frames();
+    return (await sent('ui/dropFiles')).slice(before);
+  };
+  await page.waitForSelector('[data-testid="basket-file"]');
+  for (const [mask, shift] of [[19, 0], [19, 8], [1, 0], [2, 0], [18, 0], [18, 8]])
+    assert.deepEqual(await osDrop('[data-testid="basket-file"]', mask, shift), [{ projectItems: true }], `a drop on the basket, effects ${mask}, modifiers ${shift}`);
+  assert.deepEqual(await osDrop('[data-testid="basket-file"]', 16), [], 'a source that only moves would lose its file');
+  await page.click('[data-testid="context-chip"]');
+  const [linkDrop] = await osDrop(input, 2);
+  assert.deepEqual([linkDrop.projectItems, !!linkDrop.requestId], [true, true]);
+  await emit('ui/pasteFilesResult', { requestId: linkDrop.requestId, sessionId: linkDrop.sessionId, files: [] });
+  await chipCount(3);
 
   // 3. A message copied from the chat and pasted into the input comes back with its chips and its attached files.
   const attached = a; // The same file can have both roles.
@@ -309,12 +328,12 @@ try {
       symbolId: 'd'.repeat(64), symbolKind: 'roslyn.Constructor', nameLine: 4, nameColumn: 7, nameLength: 5 } };
   const linked = { ...declaration, projectPath: 'C:\\repo\\Linked.csproj' };
   await emit('composer/prefill', { sessionId: first.sessionId, files: [b, attached], requestFiles: [linked, declaration], readOnly: true, text: 'Review' });
-  await page.waitForFunction(() => Number(document.querySelector('[data-testid="context-chip"] .context-count-value')?.textContent) === 4);
+  await page.waitForFunction(() => Number(document.querySelector('[data-testid="context-chip"] .context-count-value')?.textContent) === 5);
   assert.equal(await page.$('[data-testid="request-files"]'), null);
   await page.click('[data-testid="send"]');
   await page.waitForSelector('.user-text-content [data-testid="inline-file-chip"]');
   const [original] = await sent('chat/send');
-  assert.deepEqual(original.attachments, [{ path: b.fullPath }, { path: attached.fullPath }]);
+  assert.deepEqual(original.attachments, [{ path: attached.fullPath }, { path: b.fullPath }], 'only the files also added by themselves are listed besides the text');
   assert.equal(original.readOnly, true);
   await page.waitForFunction(css => document.querySelector(css)?.value === '', {}, `textarea${input}`);
   await page.click('.msg.user [data-testid="bubble-copy"]');
@@ -337,7 +356,7 @@ try {
   await chipCount(3);
   assert.equal(await value(), 'one\uFFFC two\uFFFC\uFFFC\n\nReview', 'the pasted message has its chips, not their paths as text');
   assert.deepEqual((await chips()).map(([title]) => title), [a.fullPath, b.fullPath, c.fullPath]);
-  assert.equal(await basket(), 4);
+  assert.equal(await basket(), 5);
   await page.click('[data-testid="send"]');
   const again = await (await page.waitForFunction(() => { const all = window.pompMockHost.sent.filter(m => m.type === 'chat/send'); return all.length > 1 ? all[1].payload : null; })).jsonValue();
   assert.equal(again.text, original.text, 'the pasted copy is sent as the same message');
@@ -366,6 +385,18 @@ try {
   const [recalled] = await sent('chat/send');
   assert.deepEqual([recalled.text, recalled.attachments, recalled.requestFiles, recalled.readOnly],
     [original.text, original.attachments, original.requestFiles, true]);
+  // Prompts remembered before chips had basket rows hold only text: ↑ still steps through them and lists their files.
+  await page.evaluate(files => {
+    const key = Object.keys(localStorage).find(name => name.startsWith('pomp.promptHistory:'));
+    localStorage.setItem(key, JSON.stringify(files.map(file => `old <pomp_file_reference>${JSON.stringify(file)}</pomp_file_reference>`)));
+  }, [a, b]);
+  await page.reload(); await page.waitForSelector(`textarea${input}:enabled`);
+  await page.focus(input);
+  for (const [key, expected] of [['ArrowUp', b], ['ArrowUp', a], ['ArrowDown', b]]) {
+    await page.keyboard.press(key);
+    await page.waitForFunction((css, title) => { const el = document.querySelector(css); return (el?.title || el?.getAttribute('aria-description')) === title; }, {}, chip, expected.fullPath);
+    await frames(); assert.equal(await basket(), 1);
+  }
   // 4. Mentioning a different role in a message addressed to a team must not redirect delivery.
   await page.reload();
   await page.waitForSelector(`textarea${input}:enabled`);
@@ -415,7 +446,7 @@ try {
   assert.equal(prefix, `${korean}⟦주문.cs:L5-L7⟧`);
   const paths = ['C:\\repo\\첫째\\파일.cpp', 'C:\\repo\\둘째\\파일.cpp'];
   await emit('composer/prefill', { inlinePaths: paths }); await chipCount(2); await frames();
-  assert.equal(await basket(), 0);
+  assert.equal(await basket(), 2);
   const middle = await page.$eval(input, el => {
     const range = document.createRange();
     range.setStart(el.firstChild, 2); range.collapse(true);
@@ -442,20 +473,21 @@ try {
   await emit('composer/prefill', { files: [{ path: '파일.cpp', fullPath: paths[1] }] }); await frames();
   await chord('Shift', 'ArrowLeft');
   await chord('Control', 'x'); await chipCount(1);
-  assert.equal(await basket(), 1, 'cutting an inline path keeps a same-path attachment');
+  assert.equal(await basket(), 2, 'cutting an inline path keeps a same-path attachment');
   await chord('Control', 'v'); await chipCount(2);
   assert.deepEqual((await chips()).map(([title]) => title), paths);
-  assert.equal(await basket(), 1);
+  assert.equal(await basket(), 2);
   await page.click('[data-testid="context-chip"]');
-  await page.click('[data-testid="basket-file-remove"]');
+  await page.waitForSelector('[data-testid="basket-file-remove"]');
+  await (await page.$$('[data-testid="basket-file-remove"]'))[1].click(); await chipCount(1);
   await page.keyboard.press('Escape'); await frames();
-  assert.equal(await basket(), 0);
+  assert.equal(await basket(), 1, 'removing a file from the basket takes its chip along');
   await page.focus(input); await chord('Control', 'End');
   await cdp.send('Input.insertText', { text: '확인' });
   await page.click('[data-testid="send"]');
   await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
   const [result] = await sent('chat/send');
-  assert.deepEqual([...result.text.matchAll(/<pomp_file_reference>([^<]*)<\/pomp_file_reference>/gu)].map(m => JSON.parse(m[1]).fullPath), paths);
+  assert.deepEqual([...result.text.matchAll(/<pomp_file_reference>([^<]*)<\/pomp_file_reference>/gu)].map(m => JSON.parse(m[1]).fullPath), paths.slice(0, 1));
   assert.deepEqual(JSON.parse(result.text.match(/<pomp_code_reference>([^<]*)<\/pomp_code_reference>/u)[1]), code);
   assert.ok(result.text.startsWith(korean) && result.text.endsWith('확인'));
   assert.equal(result.attachments, undefined);

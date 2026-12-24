@@ -7,7 +7,7 @@ import { referenceTitle, validInlineFile } from '../inlineFileReferences';
 import { isFileDrag, sendDroppedFiles } from '../hooks';
 import { editReferenceDraft, editTextareaDraft, expandReferenceDraft, hasInlineChips, insertReferences, pathReferences, removeDraftRanges, resolveFilePaste, restoreReferenceDraft, type ReferenceDraft, type SelectionRange } from '../referenceDraft';
 import { useInputSelection } from '../useInputSelection';
-import { addAttachments, conflictingRanges, MENTION_LIMIT, requestFileFromPayload, requestScopeError, restoreRequestFiles, type ComposerState } from '../composerState';
+import { addAttachments, applyReferenceEdit, conflictingRanges, MENTION_LIMIT, requestFileFromPayload, requestScopeError, restoreRequestFiles, type ComposerState } from '../composerState';
 import { COMPOSER_CONTROLS, focusControlOrInput, setComposerControlHidden, showAllComposerControls, useHiddenComposerControls } from '../composerControls';
 import { clampComposerHeight, composerMaxHeight, COMPOSER_MIN_HEIGHT_PX, setComposerHeight, useComposerHeight } from '../composerHeight';
 import { applyDictation, startDictationAnchor, type DictationAnchor } from '../dictation';
@@ -624,8 +624,8 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       if (!send('ui/pasteFiles', { sessionId: shownTab, requestId })) releaseFiles(shownTab, requestId, t('error.hostUnavailable'));
     }
   };
-  // Files dropped on the input become chips where they were dropped, like a paste. Anywhere else on the page they only go into the
-  // basket (useFileDrops), which also takes this drop when the input cannot.
+  // Files dropped on the input become chips where they were dropped, like a paste, and are in the basket through them. Anywhere else on
+  // the page they only go into the basket (useFileDrops), which also takes this drop when the input cannot.
   const onDrop = (event: DragEvent<ComposerInputElement>): void => {
     const el = event.currentTarget;
     if (!isFileDrag(event.dataTransfer.types) || el.readOnly || switchingDraft || !shownTab || !connected) return;
@@ -1023,8 +1023,10 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       const restored = restoreReferenceDraft(typeof entry === 'string' ? entry : entry.text);
       const requestFiles = staged.requestFiles ?? saved?.requestFiles?.map(requestFileFromPayload);
       const readOnly = staged.readOnly || saved?.readOnly;
-      const attachments = !saved?.attachments?.length ? staged.attachments : !staged.attachments.length ? saved.attachments
+      const merged = !saved?.attachments?.length ? staged.attachments : !staged.attachments.length ? saved.attachments
         : addAttachments({ ...draft, attachments: staged.attachments }, saved.attachments).attachments;
+      // The rows of the prompt's own chips, as the reducer will have them (older history has none): stepping on compares this list.
+      const attachments = applyReferenceEdit({ ...draft, references: undefined, attachments: merged }, restored).attachments;
       const value = restored.text;
       recalled.current = index === null ? null : { index, draft: restored, tab: composerTab, context: { requestFiles, attachments, readOnly }, staged };
       if (requestFiles !== draft.requestFiles || readOnly !== draft.readOnly) dispatch({ type: 'requestFilesSet', files: requestFiles ?? [], readOnly: !!readOnly });

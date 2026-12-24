@@ -237,7 +237,7 @@ try {
   await page.keyboard.type('New instruction'); await page.click('[data-testid="send"]');
   await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
   assert.equal((await sendFrames())[0].payload.readOnly, undefined);
-  // Explorer references use the saved insertion point, not the currently open file, basket or request scope.
+  // Explorer references use the saved insertion point, not the currently open file or request scope.
   await page.reload();
   await page.waitForSelector(`textarea${input}:enabled`);
   await page.type(input, 'a|b'); await page.keyboard.press('Home'); await page.keyboard.press('ArrowRight');
@@ -258,22 +258,22 @@ try {
   assert.equal(await pastePaths(copied.join('\r\n')), false);
   await page.waitForFunction(() => document.querySelectorAll('[data-testid="draft-file-chip"]').length === 5);
   const count = () => page.$eval('[data-testid="context-chip"] .context-count-value', el => Number(el.textContent));
-  assert.equal(await count(), 0, 'explorer folders, project paths and clipboard paths are not counted as attachments');
+  assert.equal(await count(), 5, 'every path chip of the input is in the basket');
   const same = { path: 'a.cpp', fullPath: copied[0] };
   await page.evaluate(file => window.pompMockHost.emit({ type: 'composer/prefill', payload: { files: [file] } }), same);
-  await page.waitForFunction(() => document.querySelector('[data-testid="context-chip"] .context-count-value').textContent === '1');
   await page.click('[data-testid="context-chip"]');
-  assert.deepEqual(await page.$$eval('[data-testid="basket-file"] [data-attachment-menu]', els => els.map(el => el.textContent)), [same.path]);
-  await page.click('[data-testid="basket-file-remove"]');
-  await page.waitForFunction(() => document.querySelector('[data-testid="context-chip"] .context-count-value').textContent === '0');
-  assert.equal((await page.$$('[data-testid="draft-file-chip"]')).length, 5, 'removing a basket file leaves its path in the sentence');
+  await page.waitForFunction(path => [...document.querySelectorAll('[data-testid="basket-file"] [data-attachment-menu]')].some(el => el.textContent === path), {}, same.path);
+  assert.deepEqual(await page.$$eval('[data-testid="basket-file"] [data-attachment-menu]', els => els.map(el => el.textContent)), [...paths, same.path, copied[1]]);
+  await (await page.$$('[data-testid="basket-file-remove"]'))[3].click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="context-chip"] .context-count-value').textContent === '4');
+  assert.equal((await page.$$('[data-testid="draft-file-chip"]')).length, 4, 'removing a basket file removes its chip');
   await page.keyboard.press('Escape');
   assert.equal((await sendFrames()).length, 0);
   await page.click('[data-testid="send"]');
   await page.waitForFunction(() => window.pompMockHost.sent.some(m => m.type === 'chat/send'));
   const [{ payload: explorer }] = await sendFrames();
   assert.match(explorer.text, /^a<pomp_file_reference>.*<\/pomp_file_reference>not a path<pomp_file_reference>.*<\/pomp_file_reference>b$/u);
-  assert.deepEqual([...explorer.text.matchAll(/<pomp_file_reference>([^<]*)<\/pomp_file_reference>/gu)].map(m => JSON.parse(m[1]).fullPath), [...paths, ...copied]);
+  assert.deepEqual([...explorer.text.matchAll(/<pomp_file_reference>([^<]*)<\/pomp_file_reference>/gu)].map(m => JSON.parse(m[1]).fullPath), [...paths, copied[1]]);
   assert.equal(explorer.requestFiles?.length ?? 0, 0);
   assert.equal(explorer.attachments?.length ?? 0, 0);
   // A fresh conversation uses the real system paste shortcut and Chromium IME, not synthetic input events.

@@ -110,7 +110,7 @@ Payload: `{ chord }`, for example `"F5"`, `"Ctrl+F5"`, `"Ctrl+Shift+B"`, `"Ctrl+
 - The chat input reserves its selection and sends `{ requestId, sessionId }` for a paste of files or an image without plain text. A page cannot read their paths.
 - The VS host reads the clipboard on its UI thread: the file drop list, else the `PNG` format or the bitmap.
 - The originating page receives `ui/pasteFilesResult { requestId, sessionId, files: [{ path, fullPath }], error? }`. Each result belongs to its own inline slot, even if the user keeps typing or changes tabs. A cancelled slot ignores a late result.
-- An image is saved as a unique PNG under `<root>/.pomp/local/clipboard/`. On send, inline files occur at their original positions as `<pomp_file_reference>` JSON records in the prompt. Only files explicitly added to the basket are sent in the separate attachment list.
+- An image is saved as a unique PNG under `<root>/.pomp/local/clipboard/`. On send, inline files occur at their original positions as `<pomp_file_reference>` JSON records in the prompt. The basket lists every inline file too, but only files added to the basket by themselves are sent in the separate attachment list.
 - An `@` file or symbol uses a `<pomp_file_reference>` record at its input position. The record preserves the file, original token and, when supplied, owning project, symbol and one-based line and column. It is not a work target. Manually typed `@path` text is still ordinary text.
 - An agent or team chosen from that list stays in the message text as `@[agent:developer]` or `@[team:feature-dev]`. The kind and roster ID distinguish identically named roles, teams and files. Mentions never set or clear the one-message recipient.
 - **Copy message** puts readable text and an identity for the remembered message on the clipboard. The page restores references, ordered attachments and targets only when both the identity and the text match. Copying identical plain text elsewhere never brings back metadata.
@@ -126,6 +126,7 @@ Payload: `{ chord }`, for example `"F5"`, `"Ctrl+F5"`, `"Ctrl+Shift+B"`, `"Ctrl+
 - A `text/uri-list` drag (Solution Explorer in VS 2017) is sent as `ui/dropFiles { paths }` (at most 500). The paths come from its `file:` URIs or, because Chromium hides those from pages, from the absolute paths the drag carries as plain text lines; other lines are ignored.
 - A drag whose data the page cannot read at all (no types: Solution Explorer in later versions uses Visual Studio's own formats) is sent as `ui/dropFiles { projectItems: true }` with a plain `postMessage`.
   The host then adds Solution Explorer's selected files (the dragged items), only while Solution Explorer is the active window.
+- The page accepts a drag as a copy, or as a link when its source allows no copy; no modifier key is needed. A source that only allows a move is refused, since it would then remove its file.
 - The page cancels every file drop, so the WebView never navigates to a dropped file. Text dragged from the editor still drops into the chat input.
 
 #### `ui/status`
@@ -573,7 +574,7 @@ It comes from the code editor or Solution Explorer's POMP menu: ask, explain, re
 | `codeReference` | `{ path, projectPath?, startLine, endLine, text }`: snapshot of the live editor selection (or current line), with inclusive one-based line numbers |
 | `codeReferences` | ordered snapshots in the same format, inserted together; may accompany reference `files` |
 | `referenceOrder` | mixed picker selection only: each `c` takes the next snapshot, each `f` the next file. Every item must occur exactly once. Files are inline references mirrored in the basket, not duplicate attachments. |
-| `inlinePaths` | absolute paths from Solution Explorer inserted as inline path chips at the saved draft selection, not request targets or basket files |
+| `inlinePaths` | absolute paths from Solution Explorer inserted as inline path chips at the saved draft selection, not request targets; the page lists them in the basket like any chip |
 | `files: [{ path, fullPath, projectPath? }]` | files for the context basket; `projectPath` is only valid with `referenceOrder` |
 | `requestFiles: [{ path, fullPath, kind?, projectPath?, range? }]` | ordered work targets: display path, absolute path, kind, optional owning project and exact range (see `chat/send`) |
 | `includeEditorContext` | turn the editor context on |
@@ -778,7 +779,7 @@ Payload:
 - A read-only request cannot use a running child, execute an engine slash command or override a running turn through steering. A team round receives a new assignment. If `chat/relayResult.rejectedClientMessageId` is present, that send was refused before submission. A failed response without confirmed rejection is not permission to retry automatically.
 - A `solution` path ending in a separator represents VS Open Folder membership, not a recursive `folder` target. Keep that separator on the wire.
 - A declaration can carry `range.symbolId` (opaque 64-character lowercase hex), `symbolKind`, and the optional navigation triple `nameLine`, `nameColumn`, `nameLength` (zero-based UTF-16, inside the interval). The host rebinds an identified symbol only if the owner, declaration and source fingerprint still match. Use the confirmed range in subsequent history and retries.
-- Queued sends retain the original editor context, not a later active document. Inline path chips are independent of both the basket and `requestFiles`. Admission errors use `queue_rejected` with the client message ID; `draft_rejected` in a turn end means no prompt was submitted. Restore the rejected input without overwriting another draft. Do not automatically resend on an unconfirmed transport outcome.
+- Queued sends retain the original editor context, not a later active document. Inline path chips are independent of `requestFiles`; their basket rows are not sent as attachments. Admission errors use `queue_rejected` with the client message ID; `draft_rejected` in a turn end means no prompt was submitted. Restore the rejected input without overwriting another draft. Do not automatically resend on an unconfirmed transport outcome.
 - For oversized live lines, `read_buffer` accepts a single one-based `startLine` and zero-based UTF-16 `startColumn`; continue at `nextColumn`. Partial rows are not edit anchors.
 - Scope replaces active-selection context. The model is asked to read whole-file targets, and to inspect relevant members of broader targets as needed. `read_buffer` is preferred when available; disk-only recipients must disclose that unsaved changes are excluded.
 - This is task intent, not a sandbox or permission grant. Reference attachments are context, not extra targets.

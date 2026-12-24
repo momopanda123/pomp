@@ -785,7 +785,7 @@ export interface ComposerPrefill {
   codeReferences?: CodeReference[];
   /** Mixed selection: consume the next file ('f') or code snapshot ('c') in the given order. */
   referenceOrder?: string;
-  /** Solution Explorer references inserted at the caret, not task scope or basket attachments. */
+  /** Solution Explorer references inserted at the caret, not task scope. */
   inlinePaths?: string[];
   files?: WorkspaceFile[];
   /** Explicit targets for a confirmed Explorer question or the draft, distinct from reference attachments. */

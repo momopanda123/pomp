@@ -1,7 +1,7 @@
 import { encodeCodeReference, validCodeReference } from './codeReferences';
 import { finishChatUsage, receiveChatUsage, requestChatUsage, type ChatUsage } from './chatUsage';
 import { editReferenceDraft, editTextareaDraft, expandReferenceDraft, insertReferences, mixedReferenceDraft, pathReferences, restoreReferenceDraft, type PendingReference, type ReferenceDraft, type SelectionRange } from './referenceDraft';
-import { addAttachments, applyReferenceEdit, dismissMention, emptyComposer, fileFromAttachment, fileIdentity, hasDraftInput, receiveFiles, requestFileFromPayload, requestFileIdentity, selectMention, updateMention, withoutMentions, type ComposerState } from './composerState';
+import { addAttachments, applyReferenceEdit, dismissMention, emptyComposer, fileFromAttachment, fileIdentity, hasDraftInput, receiveFiles, requestFileFromPayload, requestFileIdentity, selectMention, updateMention, removeAttachment, type ComposerState } from './composerState';
 import { normalizeHostMessage, requestFilePayload, validEditorSnapshot, validRequestFile, type DraftRequestFile } from './protocol';
 import { validInlineFile, validMentionFile, type PartnerMention } from './inlineFileReferences';
 import { localeFromHost, makeTranslate, type Locale } from './i18n';
@@ -1856,8 +1856,7 @@ export function reducer(state: AppState, action: Action): AppState {
     }
 
     case 'attachmentRemove':
-      return { ...state, composer: withoutMentions({ ...state.composer, attachments: state.composer.attachments.filter((file) => fileIdentity(file.fullPath) !== fileIdentity(action.fullPath)) },
-        state.composer.attachments.filter((file) => fileIdentity(file.fullPath) === fileIdentity(action.fullPath))) };
+      return { ...state, composer: removeAttachment(state.composer, action.fullPath) };
 
     case 'dialogDraft':
       return { ...state, dialogs: state.dialogs.map((dialog) => dialog.requestId === action.requestId ? { ...dialog, draft: action.text } : dialog) };

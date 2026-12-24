@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type Dispatch, type DragEvent } from 'react';
 import { requestFileIdentity } from '../composerState';
 import { copyText, newId } from '../format';
+import { isFileDrag } from '../hooks';
 import type { DraftRequestFile, KnowledgeItem, WorkspaceFile, ModelInfo, RequestFile } from '../protocol';
 import type { Action } from '../state';
 import { describeRequestFiles } from './AttachmentSummary';
@@ -63,7 +64,9 @@ export function ContextBasket({ files, draftRequestFiles, requestFiles, readOnly
   const drag = useRef<{ nonce: string; path: string; signature: string; workspace?: string } | null>(null);
   const signature = useMemo(() => JSON.stringify(files.map(file => file.fullPath)), [files]);
   const dragType = 'application/x-pomp-context-order';
+  // These rows take only their own reordering; files dragged in from outside go on to the page (useFileDrops).
   const drop = (event: DragEvent, beforePath?: string) => {
+    if (isFileDrag(event.dataTransfer.types)) return;
     event.preventDefault(); event.stopPropagation();
     const source = drag.current; drag.current = null;
     if (disabled || !source || source.workspace !== workspaceKey || source.signature !== signature ||
@@ -124,7 +127,10 @@ export function ContextBasket({ files, draftRequestFiles, requestFiles, readOnly
     </header>
     {visible && <RequestScope draftRequestFiles={draftRequestFiles ?? []} dispatch={dispatch} disabled={disabled} />}
     <ViewSection sectionKey="context-files" title={t('composer.attachments')} status={files.length} bodyClassName="ui-flush">
-      <div onDragOver={event => { event.preventDefault(); event.dataTransfer.dropEffect = !disabled && drag.current ? 'move' : 'none'; }} onDrop={event => drop(event)}>
+      <div onDragOver={event => {
+        if (isFileDrag(event.dataTransfer.types)) return;
+        event.preventDefault(); event.dataTransfer.dropEffect = !disabled && drag.current ? 'move' : 'none';
+      }} onDrop={event => drop(event)}>
         <DataTable columns="auto auto minmax(0, 1fr) auto" label={t('composer.attachments')} testId="basket-files" empty={!files.length} emptyRows={1}>
           {pagedFiles.slice.map(file => <div className="ui-tr" role="row" key={file.fullPath} data-testid="basket-file" onDrop={event => drop(event, file.fullPath)}>
             <span role="cell" className="ui-cell ui-muted context-file-order">{files.indexOf(file) + 1}</span>

@@ -112,6 +112,16 @@ export function isFileDrag(types: readonly string[]): boolean {
 }
 
 /**
+ * Accepts a file drag that is over the page. The effect must be one the source allows, or the browser refuses the drop: Solution Explorer
+ * always allows a link, a copy only when the project does. A move is never accepted, since the source would then remove its file.
+ */
+export function acceptFileDrag(event: DragEvent): void {
+  const data = event.dataTransfer!;
+  event.preventDefault();
+  data.dropEffect = data.effectAllowed === 'link' || data.effectAllowed === 'linkMove' ? 'link' : 'copy';
+}
+
+/**
  * Sends the files of a drop to the host (`ui/dropFiles`); false when nothing was sent. Where the paths come from depends on the drag source:
  * - Explorer files: the host reads them from the message's additional objects (WebView2 Runtime 113+; an older runtime gets a notice).
  * - A `text/uri-list` drag (Solution Explorer in VS 2017): the page sends the paths, from the `file:` URIs or, as Chromium hides those from
@@ -138,7 +148,7 @@ export function sendDroppedFiles(data: DataTransfer, unsupported: () => string, 
 
 /**
  * Files dropped anywhere on the page go into the context basket (`sendDroppedFiles`); the message input takes its own drops first and
- * shows them as chips. The drop is always cancelled, which keeps the WebView from navigating to the file.
+ * shows them as chips too. The drop is always cancelled, which keeps the WebView from navigating to the file.
  * Plain text dragged from the editor still drops into the composer.
  */
 export function useFileDrops(unsupported: () => string, blocked: () => boolean): void {
@@ -146,8 +156,7 @@ export function useFileDrops(unsupported: () => string, blocked: () => boolean):
   useEffect(() => {
     const handled = (event: DragEvent): boolean => !!event.dataTransfer && isFileDrag(event.dataTransfer.types);
     const over = (event: DragEvent): void => {
-      if (!handled(event)) return;
-      event.preventDefault(); event.dataTransfer!.dropEffect = 'copy';
+      if (handled(event)) acceptFileDrag(event);
     };
     const drop = (event: DragEvent): void => {
       if (!handled(event)) return;
