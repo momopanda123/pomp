@@ -35,7 +35,7 @@ import { isAcpChat, ModeContext } from './modeContext';
 import { useReasoningMode } from './reasoningMode';
 import type { ConversationPartner, ConversationPlan } from './conversationProtocol';
 import { AutoExpandThinkingContext, RemainingQuotaContext, useEscapeToComposer, useFileDrops, useGlobalErrorLogging, useHostFocusRedirect, useHostPump } from './hooks';
-import { I18nContext, LocaleContext, makeTranslate } from './i18n';
+import { I18nContext, LocaleContext, makeTranslate, useLoadedLocale } from './i18n';
 import { dialogResponseRejection, MAX_BTW_CHARS, MAX_GOAL_CHARS, permissionResponseRejection, promptRejection, type SendResult } from './limits';
 import { requestFilePayload, send, WORKSPACE_TRUST_REQUIRED, type DraftRequestFile, type MessageAction, type MessageTarget, type PermissionDecision, type SendTarget, type WorkspaceFile } from './protocol';
 import { matchesShortcut, normalizeShortcuts, vsKeyChord } from './shortcuts';
@@ -100,7 +100,10 @@ function BadgedTabBar(props: Omit<ComponentProps<typeof TabBar>, 'badges'>) {
 }
 
 export function App() {
-  const [state, dispatch] = useReducer(reducer, initialState);
+  const [current, dispatch] = useReducer(reducer, initialState);
+  // A language switch shows once its texts are loaded.
+  const locale = useLoadedLocale(current.locale);
+  const state = useMemo(() => locale === current.locale ? current : { ...current, locale }, [current, locale]);
   const inputRef = useRef<ComposerInputElement>(null);
   const [tab, setTab] = useState<ShellTab | 'login'>('chat');
   const [workView, setWorkView] = useState<WorkView>('progress');
@@ -296,17 +299,14 @@ export function App() {
   }
   const pendingPartnerFocus = useRef<ConversationPartner | undefined>(undefined);
   const openPartner = useCallback((target: SendTarget, defer = true): SendResult => {
-    if (target.kind !== 'instance') {
-      const partner: ConversationPartner = target.kind === 'main' ? { kind: 'main' } : { kind: target.kind, id: target.id };
-      if (!defer && pendingSwitch.current) return { ok: false, reason: 'busy' };
-      const result: SendResult = openPartnerTab.current?.(partner, defer) ?? { ok: false, reason: 'busy' };
-      if (!result.ok) return result;
-      pendingPartnerFocus.current = partner;
-    }
-    // A running member of this conversation is a one-message target here.
-    else if (!pendingSwitch.current && !latest.current.warmReplaySessionId) dispatch({ type: 'selectTarget', target });
+    // A running subagent has no tab of its own.
+    if (target.kind === 'instance') return { ok: false, reason: 'notified' };
+    const partner: ConversationPartner = target.kind === 'main' ? { kind: 'main' } : { kind: target.kind, id: target.id };
+    if (!defer && pendingSwitch.current) return { ok: false, reason: 'busy' };
+    const result: SendResult = openPartnerTab.current?.(partner, defer) ?? { ok: false, reason: 'busy' };
+    if (!result.ok) return result;
+    pendingPartnerFocus.current = partner;
     setTab('chat'); setListOpen(false);
-    if (target.kind === 'instance') window.requestAnimationFrame(() => inputRef.current?.focus());
     return { ok: true };
   }, []);
   const latest = useRef(state); latest.current = state;
@@ -800,6 +800,7 @@ export function App() {
           {attention.hooks > 0 && <button className="activity-chip" type="button" data-testid="activity-hooks" onClick={() => openTools('hooks')}>{translate('work.view.automation')} {attention.hooks}</button>}
         </div>}
         {!preview && !acp && state.btw && <BtwPanel panel={state.btw} name={partnerName ?? 'POMP'} connected={conversationReady && !newSessionPending} onAsk={askBtw} onClose={closeBtw} />}
+        {!preview && modes.workerPanel}
         {!preview && modes.panel}
         {!preview && <LiveAgentProgress disabled={!conversationReady || newSessionPending || state.replaying} sessionId={sessionId} promptId={state.activePromptId} items={state.items} />}
         {!preview && <ChatQueue state={state.queue} replies={state.conversationReplies} sessionId={sessionId} disabled={!conversationReady || newSessionPending || modal} pendingSends={state.pendingQueued} recoverDisabled={hasDraftInput(state.composer)} onRecover={item => { dispatch({ type: 'recoverQueueSend', id: item.clientMessageId }); inputRef.current?.focus(); }} />}

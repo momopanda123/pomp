@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -71,7 +72,196 @@ namespace Pomp.Hosting
             internal readonly string Id = "pomp-" + Guid.NewGuid().ToString("N");
             internal readonly TaskCompletionSource<HostToolResult> Completion = new TaskCompletionSource<HostToolResult>(TaskCreationOptions.RunContinuationsAsynchronously);
             internal readonly CancellationTokenSource Stop;
-            internal AcpTask(CancellationToken owner) => Stop = CancellationTokenSource.CreateLinkedTokenSource(owner);
+            /// <summary>The Ultra worker row that runs this task; -1 for a team member.</summary>
+            internal readonly int WorkerIndex;
+            // Under _stateLock. CountedTokens is the part already added to the conversation's usage.
+            internal long? ReportedTokens;
+            internal long EstimatedTokens, CountedTokens;
+            internal long EffectiveTokens => ReportedTokens ?? EstimatedTokens;
+            internal AcpTask(CancellationToken owner, int workerIndex = -1)
+            {
+                Stop = CancellationTokenSource.CreateLinkedTokenSource(owner);
+                WorkerIndex = workerIndex;
+            }
+        }
+
+        /// <summary>The last non-empty line of streamed text, with its whitespace collapsed.</summary>
+        internal static string LatestLineSnippet(string text, int max = 140)
+        {
+            var end = text.Length;
+            while (end > 0 && char.IsWhiteSpace(text[end - 1])) end--;
+            var start = end;
+            while (start > 0 && text[start - 1] is not ('\r' or '\n')) start--;
+            var line = new StringBuilder();
+            var space = false;
+            for (var i = start; i < end && line.Length < max; i++)
+            {
+                if (char.IsWhiteSpace(text[i])) { space = line.Length > 0; continue; }
+                if (space) line.Append(' ');
+                space = false;
+                line.Append(text[i]);
+            }
+            if (line.Length > max) line.Length = max;
+            return line.ToString();
+        }
+
+        /// <summary>What a worker is doing, from an ACP tool kind or an omp tool name.</summary>
+        private static string WorkerToolLabel(string? kind) => kind switch
+        {
+            "read" => PompLanguage.Pick("파일 읽는 중", "Reading files"),
+            "edit" or "move" or "delete" or "write" or "ast_edit" => PompLanguage.Pick("파일 변경 중", "Changing files"),
+            "search" or "grep" or "glob" or "find" => PompLanguage.Pick("검색 중", "Searching"),
+            "execute" or "bash" => PompLanguage.Pick("명령 실행 중", "Running a command"),
+            _ => PompLanguage.Pick("도구 사용 중", "Using a tool"),
+        };
+
+        private static string WorkerToolProgress(string? kind, string? detail, JObject? args)
+        {
+            if (string.IsNullOrWhiteSpace(detail))
+                detail = args.GetString("path") ?? args.GetString("file_path") ?? args.GetString("command") ?? args.GetString("pattern") ?? args.GetString("query");
+            var label = WorkerToolLabel(kind);
+            return string.IsNullOrWhiteSpace(detail) ? label : LimitPlanText(label + ": " + OneLine(detail!), 160);
+        }
+
+        // One Ultra worker's own sub-chat. Its text never enters the main transcript or the coordinator's context.
+        // Text and tool calls arrive from the worker connection's reader, one at a time.
+        private sealed class AcpWorkerStream
+        {
+            private const int TailChars = 2048;
+            private readonly PompSession _owner;
+            private readonly AcpRun _run;
+            private readonly AcpTask _job;
+            private readonly string _session, _label;
+            private readonly CancellationToken _stop;
+            // Orders posts against the end, which a cancelled worker sends while its reader may still be busy.
+            private readonly object _sync = new object();
+            private readonly StringBuilder _tail = new StringBuilder();
+            private readonly Dictionary<string, long> _toolTicks = new Dictionary<string, long>(StringComparer.Ordinal);
+            private string? _tailMessage, _tailKind;
+            private long _units, _tokens, _postedTokens, _postedTick;
+            private bool _ended;
+
+            internal AcpWorkerStream(PompSession owner, AcpRun run, AcpTask job, string label, string session)
+            {
+                _owner = owner; _run = run; _job = job; _label = label; _session = session;
+                _stop = job.Stop.Token;
+            }
+
+            private UltraWorkerUpdatePayload Update(string kind) => new UltraWorkerUpdatePayload
+            {
+                SessionId = _session, PromptId = _run.Turn.PromptId, TaskId = _job.Id, WorkerIndex = _job.WorkerIndex, Kind = kind,
+            };
+
+            private void Post(string type, object payload, bool end = false)
+            {
+                lock (_sync)
+                {
+                    // A cancelled worker still has to end.
+                    if (_ended || (!end && _stop.IsCancellationRequested)) return;
+                    _ended = end;
+                    // Logged with the turn, so a page that reloads or returns to this tab gets the sub-chat back.
+                    _owner._ui.Post(type, payload, UiDelivery.Transcript);
+                }
+            }
+
+            internal void OnStart(string assignment)
+            {
+                var update = Update("start");
+                update.Status = "running";
+                update.WorkerLabel = _label;
+                update.Assignment = LimitPlanText(assignment, 8000);
+                update.ProgressText = LimitPlanText(OneLine(assignment), 160);
+                update.Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                Post(UiMessageTypes.UltraWorkerUpdate, update);
+            }
+
+            /// <summary>Streamed model text: counts its estimated tokens and posts it with a one-line progress snippet.</summary>
+            internal void OnText(string messageId, string deltaKind, string text)
+            {
+                if (text.Length == 0 || _stop.IsCancellationRequested) return;
+                // Same estimate as EstimateTokens, rounded once per task, not once per streamed fragment.
+                var previous = (_units + 3) / 4;
+                foreach (var c in text) _units += c < 128 ? 1 : 4;
+                var estimated = (_units + 3) / 4 - previous;
+                if (estimated > 0) OnTokens(estimatedDelta: estimated);
+
+                if (_tailMessage != messageId || _tailKind != deltaKind) { _tailMessage = messageId; _tailKind = deltaKind; _tail.Clear(); }
+                _tail.Append(text);
+                if (_tail.Length > 2 * TailChars) _tail.Remove(0, _tail.Length - TailChars);
+                var progress = LatestLineSnippet(_tail.ToString());
+                OnDelta(messageId, deltaKind, text, progress.Length == 0 ? null : progress, _tokens > 0 ? _tokens : (long?)null);
+            }
+
+            internal void OnDelta(string messageId, string deltaKind, string delta, string? progressText, long? tokens) =>
+                Post(UiMessageTypes.UltraWorkerDelta, new UltraWorkerDeltaPayload
+                {
+                    SessionId = _session, PromptId = _run.Turn.PromptId, TaskId = _job.Id, WorkerIndex = _job.WorkerIndex,
+                    MessageId = messageId, DeltaKind = deltaKind, Delta = delta, ProgressText = progressText, Tokens = tokens,
+                });
+
+            internal void OnToolStart(string toolCallId, string toolName, string? toolArgs, string progressText)
+            {
+                var update = Update("toolStart");
+                update.ToolCallId = toolCallId;
+                update.ToolName = toolName;
+                update.ToolArgs = toolArgs == null ? null : LimitPlanText(toolArgs, 1000);
+                update.ProgressText = progressText;
+                Post(UiMessageTypes.UltraWorkerUpdate, update);
+            }
+
+            internal void OnToolUpdate(string toolCallId, string text, string? progressText)
+            {
+                // Each update replaces the last and the end carries the result. A chatty command must not fill the page's queue.
+                var now = Stopwatch.GetTimestamp();
+                if (_toolTicks.TryGetValue(toolCallId, out var last) && now - last < Stopwatch.Frequency / 5) return;
+                _toolTicks[toolCallId] = now;
+                var update = Update("toolUpdate");
+                update.ToolCallId = toolCallId;
+                update.Text = LimitPlanText(text, 4000);
+                update.ProgressText = progressText;
+                Post(UiMessageTypes.UltraWorkerUpdate, update);
+            }
+
+            internal void OnToolEnd(string toolCallId, string toolName, string? text, bool isError, string? progressText)
+            {
+                _toolTicks.Remove(toolCallId);
+                var update = Update("toolEnd");
+                update.ToolCallId = toolCallId;
+                update.ToolName = toolName;
+                update.Text = string.IsNullOrEmpty(text) ? null : LimitPlanText(text!, 4000);
+                update.IsError = isError;
+                update.ProgressText = progressText;
+                Post(UiMessageTypes.UltraWorkerUpdate, update);
+            }
+
+            internal void OnTokens(long? reportedTotal = null, long reportedDelta = 0, long estimatedDelta = 0, bool forcePublish = false)
+            {
+                if (_stop.IsCancellationRequested) return;
+                // Outside _sync: reaching a budget here can cancel this worker.
+                _tokens = _owner.ObserveAcpWorkerTokens(_run, _job, reportedTotal, reportedDelta, estimatedDelta, forcePublish);
+                var now = Stopwatch.GetTimestamp();
+                if (_tokens == _postedTokens || !(forcePublish || reportedTotal.HasValue || reportedDelta > 0 ||
+                    now - _postedTick >= Stopwatch.Frequency / 2)) return;
+                _postedTokens = _tokens;
+                _postedTick = now;
+                var update = Update("status");
+                update.Status = "running";
+                update.Tokens = _tokens;
+                Post(UiMessageTypes.UltraWorkerUpdate, update);
+            }
+
+            internal void OnEnd(string status, string output)
+            {
+                var tokens = _owner.ObserveAcpWorkerTokens(_run, _job, forcePublish: true);
+                var update = Update("end");
+                update.Status = status;
+                update.WorkerLabel = _label;
+                update.Text = LimitPlanText(output, 16000);
+                update.ProgressText = LimitPlanText(OneLine(output), 160);
+                update.Tokens = tokens > 0 ? tokens : (long?)null;
+                update.Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                Post(UiMessageTypes.UltraWorkerUpdate, update, end: true);
+            }
         }
 
         private async Task<HostToolResult> AcpTaskControlAsync(AcpRun run, HostToolInvocation call, CancellationToken token)
@@ -97,13 +287,13 @@ namespace Pomp.Hosting
                     startOffset = run.Jobs.Count;
                     foreach (var task in tasks)
                     {
-                        var job = new AcpTask(run.Stop.Token);
+                        var job = new AcpTask(run.Stop.Token, (startOffset + jobs.Count) % workers.Length);
                         run.Jobs.Add(job.Id, job);
                         jobs.Add(job);
                     }
                 }
                 for (var index = 0; index < jobs.Count; index++)
-                    ExecuteAcpTaskAsync(run, jobs[index], workers[(startOffset + index) % workers.Length], (string)tasks[index]!).Forget(_logger, "ACP delegation");
+                    ExecuteAcpTaskAsync(run, jobs[index], workers[jobs[index].WorkerIndex], (string)tasks[index]!).Forget(_logger, "ACP delegation");
                 return HostToolResult.Text(new JObject { ["taskIds"] = new JArray(jobs.Select(j => j.Id)) }.ToString(Newtonsoft.Json.Formatting.None));
             }
 
@@ -142,6 +332,7 @@ namespace Pomp.Hosting
             var stop = job.Stop.Token;
             var session = _info.SessionId!;
             var entry = new JObject { ["id"] = job.Id, ["agent"] = worker.Name, ["promptId"] = run.Turn.PromptId, ["status"] = "running" };
+            var stream = job.WorkerIndex >= 0 ? new AcpWorkerStream(this, run, job, worker.Name, session) : null;
             HostToolResult result;
             string output;
             try
@@ -156,6 +347,7 @@ namespace Pomp.Hosting
                     Args = new JObject { ["agent"] = worker.Name, ["task"] = LimitPlanText(body, 1500), ["model"] = worker.Model },
                 });
                 ObserveRunJob(session, entry, true);
+                stream?.OnStart(body); // The task as written, before POMP's own instructions are added.
                 void Progress(string text)
                 {
                     if (!stop.IsCancellationRequested) _ui.Post(UiMessageTypes.ChatToolUpdate, new ChatToolUpdatePayload { ToolCallId = job.Id, Text = LimitPlanText(text, 1500) });
@@ -167,8 +359,8 @@ namespace Pomp.Hosting
                 using var worktree = isolated && pipelineRoot == null ? await AcpWorktree.CreateAsync(root, stop).ConfigureAwait(false) : null;
                 var workRoot = pipelineRoot ?? worktree?.WorkingDirectory;
                 output = AgentRoster.IsAcpWorkerModel(worker.Model)
-                    ? await RunAcpWorkerAsync(root, worker.Role, worker.Model.Substring(AcpRolePrefix.Length), worker.Thinking, body, Progress, stop, blockSubagents: blockSubagents, workRoot: workRoot, exactThinking: worker.ExactThinking).ConfigureAwait(false)
-                    : await RunNativeAcpWorkerAsync(root, worker.Role, worker.Model, worker.Thinking, body, Progress, stop, workRoot: workRoot).ConfigureAwait(false);
+                    ? await RunAcpWorkerAsync(root, worker.Role, worker.Model.Substring(AcpRolePrefix.Length), worker.Thinking, body, Progress, stop, blockSubagents: blockSubagents, workRoot: workRoot, exactThinking: worker.ExactThinking, stream: stream).ConfigureAwait(false)
+                    : await RunNativeAcpWorkerAsync(root, worker.Role, worker.Model, worker.Thinking, body, Progress, stop, workRoot: workRoot, stream: stream).ConfigureAwait(false);
                 if (worktree != null)
                 {
                     var patchPath = await worktree.CapturePatchAsync(job.Id, stop).ConfigureAwait(false);
@@ -190,7 +382,11 @@ namespace Pomp.Hosting
             try
             {
                 entry["result"] = LimitPlanText(output, 8000);
+                long tokens;
+                lock (_stateLock) tokens = job.EffectiveTokens;
+                if (tokens > 0) entry["progress"] = new JObject { ["tokens"] = tokens, ["durationMs"] = watch.ElapsedMilliseconds };
                 ObserveRunJob(session, entry, false);
+                stream?.OnEnd((string)entry["status"]!, output);
                 _ui.Post(UiMessageTypes.ChatToolEnd, new ChatToolEndPayload { ToolCallId = job.Id, ToolName = tool,
                     ResultText = LimitPlanText(output, 3000), DurationMs = watch.ElapsedMilliseconds, IsError = result.IsError });
             }

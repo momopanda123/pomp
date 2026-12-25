@@ -97,7 +97,7 @@ namespace Pomp.Features.RemoteChannels.Adapters.External
             {
                 workingDirectory = System.Environment.ExpandEnvironmentVariables(workingDirectory);
                 if (!Directory.Exists(workingDirectory))
-                    throw new RemoteChannelException(PompLanguage.Pick("작업 폴더가 없어요: " + workingDirectory, "The working folder does not exist: " + workingDirectory));
+                    throw new RemoteChannelException(PompLanguage.Pick("작업 폴더가 없어요: {0}", "The working folder does not exist: {0}", workingDirectory));
             }
             else if (Directory.Exists(Context.StateDirectory))
             {
@@ -107,8 +107,9 @@ namespace Pomp.Features.RemoteChannels.Adapters.External
             var pathOverride = Variables.LastOrDefault(pair => string.Equals(pair.Key, "PATH", StringComparison.OrdinalIgnoreCase)).Value;
             var executable = ResolveCommand(command, pathOverride ?? System.Environment.GetEnvironmentVariable("PATH"), workingDirectory)
                 ?? throw new RemoteChannelException(PompLanguage.Pick(
-                    "'" + command + "' 명령을 찾을 수 없어요. 전체 경로를 쓰거나 그 폴더를 PATH에 넣으세요.",
-                    "Could not find the command '" + command + "'. Use a full path or add its folder to PATH."));
+                    "'{0}' 명령을 찾을 수 없어요. 전체 경로를 쓰거나 그 폴더를 PATH에 넣으세요.",
+                    "Could not find the command '{0}'. Use a full path or add its folder to PATH.",
+                    command));
 
             var arguments = Lines(Context.Values.TryGetValue("args", out var args) ? args : null);
             string fileName;
@@ -284,7 +285,7 @@ namespace Pomp.Features.RemoteChannels.Adapters.External
             {
                 job?.Dispose();
                 process.Dispose();
-                throw new RemoteChannelException(PompLanguage.Pick("'" + command + "'을(를) 시작하지 못했어요: ", "Could not start '" + command + "': ") + peer.Clean(ex.Message, 200));
+                throw new RemoteChannelException(PompLanguage.Pick("'{0}'을(를) 시작하지 못했어요: ", "Could not start '{0}': ", command) + peer.Clean(ex.Message, 200));
             }
             var assigned = false;
             if (job != null)
@@ -410,7 +411,7 @@ namespace Pomp.Features.RemoteChannels.Adapters.External
                 if (_process.HasExited)
                 {
                     var code = _process.ExitCode;
-                    return PompLanguage.Pick("어댑터 프로세스가 끝났어요(종료 코드 " + code + ").", "The adapter process exited (exit code " + code + ").");
+                    return PompLanguage.Pick("어댑터 프로세스가 끝났어요(종료 코드 {0}).", "The adapter process exited (exit code {0}).", code);
                 }
             }
             catch (Exception ex) when (ex is InvalidOperationException || ex is Win32Exception)

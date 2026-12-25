@@ -101,8 +101,8 @@ namespace Pomp.Features
                         var tool=(IPreparedHostTool)terminal.RunTool();
                         using var prepared=await tool.PrepareAsync(new HostToolInvocation("hook-"+Guid.NewGuid().ToString("N"),"project-hook","run_terminal",new JObject{["command"]=command,["timeoutSeconds"]=hook.TimeoutSeconds}),token).ConfigureAwait(false);
                         if(!string.Equals(prepared.Permission.Target,workspace,StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException(PompLanguage.Pick("훅 승인 전에 작업 영역이 바뀌었어요.", "Workspace changed before hook approval."));
-                        prepared.Permission.Title=PompLanguage.Pick("프로젝트 훅 '"+hook.Name+"'을 실행할까요?", "Run project hook '"+hook.Name+"'?");
-                        prepared.Permission.Message=PompLanguage.Pick("트리거: "+value.Name+"\n훅: "+hook.File+"\n"+prepared.Permission.Message, "Trigger: "+value.Name+"\nHook: "+hook.File+"\n"+prepared.Permission.Message);
+                        prepared.Permission.Title=PompLanguage.Pick("프로젝트 훅 '{0}'을 실행할까요?", "Run project hook '{0}'?", hook.Name);
+                        prepared.Permission.Message=PompLanguage.Pick("트리거: {0}\n훅: {1}\n{2}", "Trigger: {0}\nHook: {1}\n{2}", value.Name, hook.File, prepared.Permission.Message);
                         var approval=await permissions.RequestAsync(prepared.Permission,token).ConfigureAwait(false);
                         if(!approval.IsAllowed){lock(gate)row["status"]="denied";continue;}
                         token.ThrowIfCancellationRequested();if(agentBusy()||terminal.HasUnfinishedWork)throw new InvalidOperationException(PompLanguage.Pick("훅 건너뜀 · 다른 작업 실행 중", "Hook skipped · Other work active"));
@@ -130,7 +130,7 @@ namespace Pomp.Features
                 }
             }
             catch(OperationCanceledException){}
-            catch(Exception ex){lock(gate)message=PompLanguage.Pick("훅 실행 실패 · "+(ex.Message.Length>2000?ex.Message.Substring(0,2000):ex.Message), "Hook failed · "+(ex.Message.Length>2000?ex.Message.Substring(0,2000):ex.Message));}
+            catch(Exception ex){lock(gate)message=PompLanguage.Pick("훅 실행 실패 · {0}", "Hook failed · {0}", (ex.Message.Length>2000?ex.Message.Substring(0,2000):ex.Message));}
             finally{lock(gate){if(ReferenceEquals(active,cancellation))active=null;if(hadCandidates)lastFinished=DateTimeOffset.UtcNow;Interlocked.Exchange(ref running,0);}Publish();}
         }
         public void Dispose(){lock(gate){if(disposed)return;disposed=true;enabled=false;}source.Occurred-=OnEvent;lifetime.Cancel();}

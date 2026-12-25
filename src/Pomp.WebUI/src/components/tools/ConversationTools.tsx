@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { ConversationPartner } from '../../conversationProtocol';
 import { useT } from '../../i18n';
-import type { ToolsTranslate } from '../../i18n/toolsStrings';
+import type { ToolsTranslate } from '../../toolsTranslate';
 import { toolDescription } from '../../toolDescriptions';
 import { TOOL_GROUPS, type ConversationTool } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';

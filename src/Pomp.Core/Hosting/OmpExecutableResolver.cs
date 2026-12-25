@@ -71,7 +71,7 @@ namespace Pomp.Hosting
                     return new OmpExecutableResolution(found, "settings", searched, null);
                 }
 
-                problem = PompLanguage.Pick("지정한 실행 파일 경로가 없어요: " + configured, "The configured executable path does not exist: " + configured);
+                problem = PompLanguage.Pick("지정한 실행 파일 경로가 없어요: {0}", "The configured executable path does not exist: {0}", configured);
             }
 
             if (!string.IsNullOrWhiteSpace(extensionDirectory))

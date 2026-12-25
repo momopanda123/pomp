@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useT } from '../i18n';
+import { useLocale, useT } from '../i18n';
 import type { BackgroundAgentState } from '../protocol';
 import { TaskTime } from './AgentsRunning';
 import { BackgroundRunControls, isRunningJob } from './BackgroundRunControls';
@@ -73,7 +73,7 @@ export function HistoryLog({ rows, category, label, truncated, restore, ...actio
 
 function LogRow({ row, index, rowOffset, state, sessionId, starts, live, pending, blocked, eligible, onDelete, openAction }:
   Omit<LogProps, 'rows' | 'category' | 'label' | 'truncated' | 'restore'> & { row: HistoryRow; index: number; rowOffset: (index: number) => number }) {
-  const t = useT(); const [expanded, setExpanded] = useState(false);
+  const t = useT(); const locale = useLocale(); const [expanded, setExpanded] = useState(false);
   const { job, request } = row;
   const at = Number.isFinite(row.at) ? new Date(row.at) : undefined;
   const running = live && !!job && isRunningJob(job);
@@ -82,7 +82,7 @@ function LogRow({ row, index, rowOffset, state, sessionId, starts, live, pending
   const open = openAction(row);
   return <li className="history-row" data-testid={job ? `running-row-${job.id}` : `history-row-${row.key}`}>
     <button type="button" className="history-summary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-      <time className="ui-mono ui-muted" dateTime={at?.toISOString()} title={at?.toLocaleString()}>
+      <time className="ui-mono ui-muted" dateTime={at?.toISOString()} title={at?.toLocaleString(locale)}>
         {at ? <>{at.toTimeString().slice(0, 8)}<span>{at.getFullYear()}-{String(at.getMonth() + 1).padStart(2, '0')}-{String(at.getDate()).padStart(2, '0')}</span></> : '—'}
       </time>
       <span className="history-body">

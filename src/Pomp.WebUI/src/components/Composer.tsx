@@ -312,13 +312,11 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   const permissionDisabled = settingsLocked || permissionPending !== null;
   const canSetQuestions = !settingsLocked && !!workspaceKey && !!sessionId && typeof questionsEnabled === 'boolean';
   const questions = useHostCommand('chat/questions', 'chat/questionsResult', { root: workspaceKey, sessionId }, canSetQuestions, () => {});
-  const { mentions, resolve: resolveRecipient, choices, selected: selectedDestination, stepTarget, targetLost } = useRecipients({
-    workspaceKey, sessionId, partner, selectedTarget,
-  });
+  const { mentions, resolve: resolveRecipient, choices, selected: selectedDestination, stepTarget, targetLost } = useRecipients({ partner, selectedTarget });
   const hasTargets = choices.length > 0 || !!selectedTarget;
   const targetLabel = selectedDestination?.name ?? selectedTarget?.id ?? t('composer.sendTarget');
-  // An agent or team runs the message in its own tab and only the result comes back; a running member of this conversation is steered here.
-  const targetTitle = selectedDestination ? t(selectedDestination.target.kind === 'instance' ? 'composer.targetPartnerTitle' : 'composer.targetRelayTitle', { name: selectedDestination.label }) : targetLost ?? t('composer.sendTarget');
+  // An agent or team runs the message in its own tab and only the result comes back.
+  const targetTitle = selectedDestination ? t('composer.targetRelayTitle', { name: selectedDestination.label }) : targetLost ?? t('composer.sendTarget');
   useEffect(() => {
     if (settingsLocked) { setTargetOpen(false); setBasketOpen(false); }
     else if (typeof targetOpen === 'object' && (targetOpen.sessionId !== sessionId || !hasTargets)) setTargetOpen(false);
@@ -881,7 +879,8 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   const computerNotice = useCallback((message: string) => dispatch({ type: 'localNotice', level: 'warning', message }), [dispatch]);
   const computerCommand = useRef<(() => boolean) | null>(null);
 
-  const submit = (): void => {
+  /** `steer`: a plain message goes to the working agent now, exactly as `/steer` sends it. Commands run as they always do. */
+  const submit = (steer = false): void => {
     if (!canSend || ime.current) return;
     if (editorSnapshot && text.startsWith('/')) { refuseCommand(t('composer.snapshotCommand')); return; }
     const wire = draft.references?.length ? expandReferenceDraft(draft) : text;
@@ -967,7 +966,8 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
         if (resolved === 'pomp-plan' && !command[2]?.trim()) { refuseCommand(t('plan.empty'), 'slash.args.plan'); return; }
       }
       const keepBasket = !standalone && command !== null && !slashTakesReferences(commandText, commands);
-      const result = onSend(wire, keepBasket ? [] : basketFiles, !keepBasket, undefined, false, undefined, draft.requestFiles, undefined, undefined, editorSnapshot);
+      const result = steer && !command ? onSteer(wire, basketFiles, draft.requestFiles)
+        : onSend(wire, keepBasket ? [] : basketFiles, !keepBasket, undefined, false, undefined, draft.requestFiles, undefined, undefined, editorSnapshot);
       if (!result.ok && command) { setFailure(null); commandFailed(result); }
       else setFailure(result.ok ? null : result);
       if (result.ok) { recalled.current = null; resetEditor.current = true; }
@@ -1050,7 +1050,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     return true;
   };
 
-  // With "Enter" the key sends (Shift+Enter breaks the line, Ctrl+Enter sends too); with "Ctrl+Enter" only that sends and Enter breaks the line.
+  // With "Enter" the key sends (Shift+Enter breaks the line, Ctrl+Enter steers); with "Ctrl+Enter" only that sends and Enter breaks the line.
   const isSendKey = (event: KeyboardEvent<ComposerInputElement>): boolean => event.key === 'Enter' && !event.shiftKey && (shortcuts.send !== 'Ctrl+Enter' || event.ctrlKey);
   const onKeyDown = (event: KeyboardEvent<ComposerInputElement>): void => {
     if (event.target instanceof Element && event.target.closest('button')) return; // Activating an attachment's remove button is not Send.
@@ -1131,7 +1131,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
     // request cards, so a press meant for those stopped replies by accident. The stop button stops a reply.
     if (!isSendKey(event)) return;
     event.preventDefault();
-    submit();
+    submit(shortcuts.send !== 'Ctrl+Enter' && event.ctrlKey && !event.altKey);
   };
 
   const pickFiles = (): void => {

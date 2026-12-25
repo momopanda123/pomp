@@ -539,7 +539,7 @@ namespace Pomp.VisualStudio.Commands
         {
             await services.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
             var cleared = services.EditorFollow.ClearChanges();
-            await SetStatusAsync(PompLanguage.Pick("POMP: 변경 내용 표시 " + cleared + "개를 지웠어요. 코드는 그대로예요.", "POMP: cleared " + cleared + " Live change mark(s); the code is unchanged."));
+            await SetStatusAsync(PompLanguage.Pick("POMP: 변경 내용 표시 {0}개를 지웠어요. 코드는 그대로예요.", "POMP: cleared {0} Live change mark(s); the code is unchanged.", cleared));
         }
 
         /// <summary>Removes POMP's bookmarks (the user's own are kept) and reports the count or the failure in the status bar.</summary>
@@ -550,12 +550,12 @@ namespace Pomp.VisualStudio.Commands
             try
             {
                 var removed = services.EditorFollow.CleanupPompBookmarks();
-                message = PompLanguage.Pick("POMP: 책갈피 " + removed + "개를 정리했어요.", "POMP: removed " + removed + " POMP bookmark(s).");
+                message = PompLanguage.Pick("POMP: 책갈피 {0}개를 정리했어요.", "POMP: removed {0} POMP bookmark(s).", removed);
             }
             catch (Exception ex)
             {
                 services.Logger.Error("Cleaning up POMP bookmarks failed.", ex);
-                message = PompLanguage.Pick("POMP: 책갈피 정리 실패 - " + ex.Message, "POMP: bookmark cleanup failed - " + ex.Message);
+                message = PompLanguage.Pick("POMP: 책갈피 정리 실패 - {0}", "POMP: bookmark cleanup failed - {0}", ex.Message);
             }
             await SetStatusAsync(message);
         }

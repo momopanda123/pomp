@@ -599,9 +599,7 @@ namespace Pomp.Features
                     _login = null;
                     _loginState["state"] = code == 0 ? "succeeded" : "failed";
                     _loginState["message"] = code == 0 ? SetupText.Get("로그인했습니다.", "Login completed.") : code.HasValue
-                        ? SetupText.Get(
-                            "로그인이 코드 " + code.Value.ToString(CultureInfo.InvariantCulture) + "(으)로 끝났습니다.",
-                            "Sign-in ended with code " + code.Value.ToString(CultureInfo.InvariantCulture) + ".")
+                        ? SetupText.Get("로그인이 코드 {0}(으)로 끝났습니다.", "Sign-in ended with code {0}.", code.Value.ToString(CultureInfo.InvariantCulture))
                         : SetupText.Get("로그인 창의 종료 상태를 알 수 없습니다.", "The login window's exit status is unknown.");
                 }
 

@@ -169,7 +169,7 @@ namespace Pomp.Features
                     status = "archived"; message = PompLanguage.Pick("이전 검토 스냅샷이에요.", "Previous review snapshot.");
                 }
             }
-            catch (Exception ex) { lock (gate) { status = "failed"; message = PompLanguage.Pick("검토 스냅샷을 복원하지 못했어요: " + ex.Message, "Could not restore review snapshot: " + ex.Message); } }
+            catch (Exception ex) { lock (gate) { status = "failed"; message = PompLanguage.Pick("검토 스냅샷을 복원하지 못했어요: {0}", "Could not restore review snapshot: {0}", ex.Message); } }
             finally { operation.Release(); }
         }
         private string SnapshotPath(string workspace) => ProjectData.File(workspace, "reviews.json");

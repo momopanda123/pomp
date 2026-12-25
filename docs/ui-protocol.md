@@ -339,6 +339,8 @@ Host text the page shows says what happened, the current state or a reason.
 | `btw/record` | `{ record: BtwRecord }` | A side question's full record at each lifecycle change. See "Side questions (/btw)". |
 | `btw/delta` | `{ recordId, delta }` | Answer text of the running side question. |
 | `btw/reply` | `{ requestId, ok, error?, record? }` | Exactly one answer per `btw/ask`. |
+| `ultra/workerUpdate` | `{ sessionId, promptId, taskId, workerIndex, kind, workerLabel?, status?, assignment?, progressText?, toolCallId?, toolName?, toolArgs?, text?, isError?, tokens?, timestamp? }` | Lifecycle, tool call, status and token updates for one Ultra worker sub-chat. See "Ultra worker sub-chats". |
+| `ultra/workerDelta` | `{ sessionId, promptId, taskId, workerIndex, messageId, deltaKind, delta, progressText?, tokens? }` | Streamed thinking or answer text of one Ultra worker sub-chat. |
 
 `kind` of a permission request: `fileWrite` `projectChange` `processExec` `debuggerControl` `breakpointChange`
 `bookmarkChange` `packageChange` `vcsWrite` `testRun` `other`.
@@ -350,12 +352,12 @@ shows that the answer was cut.
 
 - It is the first message after `ui/ready`.
 - It is sent again when:
-  - the language option changes the effective locale. The option is Tools > Options > Pomp > General > Chat > Language: Automatic / 한국어 / English;
+  - the language option changes the effective locale. The option is Tools > Options > Pomp > General > Chat > Language: Automatic or one of the 15 languages;
   - the approval mode changes;
   - the shortcuts change;
   - a Chat option it carries changes (`includeEditorContextByDefault`, `composerPredictions`, `wordCompletion`, `showTurnBenchmarks`, `autoExpandThinking`, `showRemainingQuota`).
 - Nothing else resets it. The page compares nothing; it applies what it gets.
-- `locale` is `ko-KR`/`en-US` for an explicit choice, else VS's UI culture.
+- `locale` is the language's culture (`ko-KR`, `en-US`, `ja-JP`, `zh-TW`, ...) for an explicit choice, else VS's UI culture. The page shows English for a culture it has no texts in.
 - `approvalMode` is the applied POMP approval policy: `alwaysAsk` \| `write` \| `yolo`.
   The composer's permission-mode chip shows it. `permission/mode` changes it.
 - `chat/questions {requestId, root, sessionId, enabled}` changes the interactive question policy. With it on, an edit approach must be selected through a chat `dialog/request` (`select`) before the agent can change files: the engine's `edit`, `write` to a file, `ast_edit`, `apply_patch` and mutating `lsp` actions, `resolve` (which applies a staged `ast_edit`), and the host's buffer and project-item edits. The list ends with a free-text row and a no-change row; the free-text row is followed by an `input` request, and the text entered there is the selected approach. Commands, builds, tests, delegation, screen control and other tools are not gated; the normal approvals apply. A tool approval, a clarification answer, or cancellation is not an edit choice. Neither state makes the agent ask about tool use: `approvalMode` and the enabled tools decide that. `chat/questionsResult {requestId, root, sessionId, enabled, ok, error?}` acknowledges the preference; `host/hello.questionsEnabled` publishes it. No engine restart or permission-mode change.
@@ -476,6 +478,7 @@ When the host measures a native conversation:
 - Ultra is independent of the ordinary reasoning selector. It stays selected when switching between supported main models in the same conversation, including ACP. `ultraManaged` means ordinary provider reasoning instead of a dedicated Ultra effort. `effort` describes the parent request.
 - `ultraWorkers` lists `{worker?, thinking?}` rows in assignment order. Tasks cycle through the rows within a turn. `agent:role-name` selects a role; `model:provider/model-id` pins the actual worker model without changing role permissions. Omitted fields mean automatic assignment or default worker reasoning. `ultraWorker` and `ultraThinking` mirror the first row. Temporary Persistent tasks preserve the full list for restoration.
 - `maxUltraWorkers` is the host's limit on both configured rows and concurrent Ultra workers (1–16, default 4). It is not a user-supplied `session/mode` field. The host reads every ACP model's levels on a background CLI session. Until then, or if the CLI refuses that model, `thinkingLevels` is absent for it: its options are unknown, so keep saved overrides when editing other rows.
+- In Ultra, `tokens` is the turn's total including its delegated workers. When the engine reports no count, the host uses the sum of the current turn's subagent job tokens instead. The two are never added together; do not add `ultra/worker*` or job tokens to a reported `tokens`.
 - `startedAt` and `deadline` are UTC epoch milliseconds. `expired` and `limited` do not schedule another turn.
 
 **Session change**
@@ -1217,6 +1220,37 @@ between turns, the message starts a new child turn. Codex children use the same 
 - `btw/cancel` cancels the running side question, only of topic `recordId` when given. The page sends it when the panel closes while
   an answer runs, and before a new `/btw` replaces a topic. It never affects the conversation's run.
 - A conversation change (new conversation, switch, tab) cancels the side question in omp; the page closes the panel.
+
+### Ultra worker sub-chats
+
+In Ultra mode each delegated task streams to a sub-chat of its own, opened from its worker's row in the composer. These streams never create or change main transcript bubbles.
+
+`sessionId`, `promptId` and `taskId` identify the task; `workerIndex` is the zero-based `ultraWorkers` row that runs it. One row can run several tasks in a turn.
+
+`ultra/workerUpdate` by `kind`:
+
+| kind | fields |
+|---|---|
+| `start` | `status: "running"`, `workerLabel` (role name or model), `assignment` (at most 8,000 characters), `progressText`, `timestamp` |
+| `status` | `status: "running"`, `tokens` |
+| `toolStart` | `toolCallId`, `toolName`, `toolArgs?` (text, at most 1,000 characters), `progressText` |
+| `toolUpdate` | `toolCallId`, `text` (at most 4,000 characters): the output so far; replace, not append. At most five a second per call |
+| `toolEnd` | `toolCallId`, `toolName`, `text?` (at most 4,000 characters), `isError` |
+| `end` | `status: "completed"\|"error"\|"cancelled"`, `workerLabel`, `text` (final answer or failure, at most 16,000 characters), `progressText`, `tokens?`, `timestamp` |
+
+- `ultra/workerDelta` appends `delta` to the `text` or `thinking` (`deltaKind`) of the worker's message `messageId`.
+- `progressText` is one line for the worker's row, at most 160 characters; when absent, the previous line stays.
+- `tokens` is the task's running total, not an increment: the reported count, or an estimate until one is reported. `timestamp` is Unix milliseconds.
+- A task begins with `start` and has exactly one `end`, also when it is cancelled. The page ignores messages for an unknown or ended task and for another session. It shows the `text` of a completed `end` only when no answer text was streamed.
+- The page keeps the last 32 tasks of the turn, 200 entries per task, 8,000 characters per tool output, and 40,000 characters each of text and thinking per message.
+- The host replays the streams of the active or latest turn on `ui/ready`, after that turn's `chat/turnStarted`.
+- The sub-chats stay readable after the turn ends. The page clears them on a new turn, `chat/replayBegin`, a session or workspace change, and when `session/info` leaves Ultra mode. When the engine connection is lost, running tasks become `cancelled`.
+
+**Native OMP fallback**
+
+- When a turn has no `ultra/worker*` stream, the page maps that turn's `workspace/backgroundState` jobs to the worker rows, in the order it first saw them.
+- An open sub-chat reads its job's transcript with `agents/command` (`action: "transcript"`, `subagentId`: the job id), and again every 1.5 seconds while the job runs.
+- If `mode.tokens` is absent, the page shows the sum of the workers' tokens.
 
 ### Agent run history
 
@@ -2727,7 +2761,7 @@ UsageReport = { provider, account?, org?, accountId?, credentialId?, credentialI
 **Composer**
 
 - `Esc` inside the tool window returns focus to the composer.
-- `Enter` sends and `Shift+Enter` inserts a newline (`host/hello.shortcuts.send` = `Enter`).
+- `Enter` sends, `Shift+Enter` inserts a newline and `Ctrl+Enter` steers like `/steer` (`host/hello.shortcuts.send` = `Enter`).
 - With `Ctrl+Enter`, only Ctrl+Enter sends and Enter inserts a newline.
 - While busy, the Send button becomes Stop. New chat and conversation navigation remain available, but a requested switch waits for the current reply to finish.
 - Busy means a turn of this page is open or `session/info.isStreaming`.

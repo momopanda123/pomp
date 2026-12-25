@@ -1006,12 +1006,7 @@ namespace Pomp.VisualStudio.Options
                     if (!Enum.IsDefined(typeof(PompUiLanguage), language)) language = PompUiLanguage.Auto;
                     // DialogPage persists through invariant conversion, not the friendly property-grid labels.
                     if (culture == null || culture.Equals(CultureInfo.InvariantCulture)) return language.ToString();
-                    return language switch
-                    {
-                        PompUiLanguage.Korean => PompLanguage.Pick("한국어", "Korean"),
-                        PompUiLanguage.English => PompLanguage.Pick("영어", "English"),
-                        _ => PompLanguage.Pick("자동", "Automatic"),
-                    };
+                    return language == PompUiLanguage.Auto ? PompLanguage.Pick("자동", "Automatic") : PompLanguage.All.First(info => info.Choice == language).NativeName;
                 }
 
                 return base.ConvertTo(context, culture, value, destinationType);
@@ -1023,10 +1018,14 @@ namespace Pomp.VisualStudio.Options
                 {
                     text = text.Trim();
                     if (string.Equals(text, nameof(PompUiLanguage.Auto), StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(text, "Automatic (Visual Studio language)", StringComparison.OrdinalIgnoreCase) || text == "자동" || text == "Automatic") return PompUiLanguage.Auto;
-                    if (string.Equals(text, nameof(PompUiLanguage.Korean), StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(text, "한국어 (Korean)", StringComparison.OrdinalIgnoreCase) || text == "한국어") return PompUiLanguage.Korean;
-                    if (string.Equals(text, nameof(PompUiLanguage.English), StringComparison.OrdinalIgnoreCase) || text == "영어") return PompUiLanguage.English;
+                        string.Equals(text, "Automatic (Visual Studio language)", StringComparison.OrdinalIgnoreCase) || PompLanguage.IsLabel(text, "자동", "Automatic")) return PompUiLanguage.Auto;
+                    // The names earlier versions showed: "한국어 (Korean)", "영어".
+                    if (text == "한국어 (Korean)") return PompUiLanguage.Korean;
+                    if (text == "영어") return PompUiLanguage.English;
+                    foreach (var info in PompLanguage.All)
+                    {
+                        if (text == info.NativeName || string.Equals(text, info.Choice.ToString(), StringComparison.OrdinalIgnoreCase)) return info.Choice;
+                    }
                     // A numeric value (an older store that kept the enum as a number) maps to its member.
                     if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number) && Enum.IsDefined(typeof(PompUiLanguage), number)) return (PompUiLanguage)number;
                 }
@@ -1035,7 +1034,7 @@ namespace Pomp.VisualStudio.Options
             }
 
             public override StandardValuesCollection GetStandardValues(ITypeDescriptorContext? context) =>
-                new StandardValuesCollection(new[] { PompUiLanguage.Auto, PompUiLanguage.Korean, PompUiLanguage.English });
+                new StandardValuesCollection(new[] { PompUiLanguage.Auto }.Concat(PompLanguage.All.Select(info => info.Choice)).ToArray());
         }
 
         /// <summary>Shows the approval modes with the chat chip's labels; the stored value stays the member name.</summary>
@@ -1074,7 +1073,7 @@ namespace Pomp.VisualStudio.Options
                     foreach (var entry in Labels)
                     {
                         if (string.Equals(text, entry.Mode.ToString(), StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(text, entry.English, StringComparison.OrdinalIgnoreCase) || text == entry.Korean) return entry.Mode;
+                            PompLanguage.IsLabel(text, entry.Korean, entry.English)) return entry.Mode;
                     }
 
                     if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number) && Enum.IsDefined(typeof(OmpApprovalMode), number)) return (OmpApprovalMode)number;
@@ -1102,8 +1101,8 @@ namespace Pomp.VisualStudio.Options
             {
                 if (value is string text)
                 {
-                    if (text == "잔여량") return QuotaGraphBasis.Remaining;
-                    if (text == "사용량") return QuotaGraphBasis.Used;
+                    if (PompLanguage.IsLabel(text, "잔여량", "Remaining")) return QuotaGraphBasis.Remaining;
+                    if (PompLanguage.IsLabel(text, "사용량", "Used")) return QuotaGraphBasis.Used;
                 }
                 return base.ConvertFrom(context, culture, value);
             }
@@ -1124,8 +1123,8 @@ namespace Pomp.VisualStudio.Options
             {
                 if (value is string text)
                 {
-                    if (text == "엄격") return WorkScopeDefaultMode.Strict;
-                    if (text == "기본") return WorkScopeDefaultMode.Default;
+                    if (PompLanguage.IsLabel(text, "엄격", "Strict")) return WorkScopeDefaultMode.Strict;
+                    if (PompLanguage.IsLabel(text, "기본", "Default")) return WorkScopeDefaultMode.Default;
                 }
                 return base.ConvertFrom(context, culture, value);
             }
@@ -1151,7 +1150,7 @@ namespace Pomp.VisualStudio.Options
                 if (value is string text)
                 {
                     text = text.Trim();
-                    if (text == "가로 (좌우로 나란히)" || string.Equals(text, "Side by side", StringComparison.OrdinalIgnoreCase) || string.Equals(text, "Horizontal", StringComparison.OrdinalIgnoreCase)) return LiveCompareLayout.Horizontal;
+                    if (PompLanguage.IsLabel(text, "가로 (좌우로 나란히)", "Side by side") || string.Equals(text, "Horizontal", StringComparison.OrdinalIgnoreCase)) return LiveCompareLayout.Horizontal;
                 }
                 return LiveCompareLayout.Vertical;
             }
@@ -1180,7 +1179,7 @@ namespace Pomp.VisualStudio.Options
                 if (value is string text)
                 {
                     text = text.Trim();
-                    if (text == "코드 왼쪽" || string.Equals(text, "Left of the code", StringComparison.OrdinalIgnoreCase) || string.Equals(text, "Left", StringComparison.OrdinalIgnoreCase)) return LiveChangeMarkPosition.Left;
+                    if (PompLanguage.IsLabel(text, "코드 왼쪽", "Left of the code") || string.Equals(text, "Left", StringComparison.OrdinalIgnoreCase)) return LiveChangeMarkPosition.Left;
                 }
                 return LiveChangeMarkPosition.Right;
             }
@@ -1220,7 +1219,7 @@ namespace Pomp.VisualStudio.Options
                     text = text.Trim();
                     foreach (var entry in Labels)
                         if (string.Equals(text, entry.Value.ToString(), StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(text, entry.English, StringComparison.OrdinalIgnoreCase) || text == entry.Korean) return entry.Value;
+                            || PompLanguage.IsLabel(text, entry.Korean, entry.English)) return entry.Value;
                 }
                 return LiveChangeRetention.LastRequest;
             }
@@ -1260,7 +1259,7 @@ namespace Pomp.VisualStudio.Options
                     text = text.Trim();
                     foreach (var entry in Labels)
                         if (string.Equals(text, entry.Value.ToString(), StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(text, entry.English, StringComparison.OrdinalIgnoreCase) || text == entry.Korean) return entry.Value;
+                            || PompLanguage.IsLabel(text, entry.Korean, entry.English)) return entry.Value;
                 }
                 return DictationModel.Balanced;
             }
@@ -1289,8 +1288,8 @@ namespace Pomp.VisualStudio.Options
                 if (value is string text)
                 {
                     text = text.Trim();
-                    if (text == "사용 안 함" || string.Equals(text, "Off", StringComparison.OrdinalIgnoreCase)) return ComputerUsePolicy.Off;
-                    if (text == "대화별" || string.Equals(text, "Per conversation", StringComparison.OrdinalIgnoreCase) || string.Equals(text, "PerConversation", StringComparison.OrdinalIgnoreCase)) return ComputerUsePolicy.PerConversation;
+                    if (PompLanguage.IsLabel(text, "사용 안 함", "Off")) return ComputerUsePolicy.Off;
+                    if (PompLanguage.IsLabel(text, "대화별", "Per conversation") || string.Equals(text, "PerConversation", StringComparison.OrdinalIgnoreCase)) return ComputerUsePolicy.PerConversation;
                 }
                 return base.ConvertFrom(context, culture, value);
             }

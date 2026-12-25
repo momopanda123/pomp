@@ -998,7 +998,7 @@ namespace Pomp.Features
             lock (_lock)
             {
                 _models = models;
-                _modelsError = omitted == 0 ? null : SetupText.Get($"목록 크기 제한으로 모델 {omitted}개를 표시하지 못했습니다.", $"{omitted} models did not fit in the list.");
+                _modelsError = omitted == 0 ? null : SetupText.Get("목록 크기 제한으로 모델 {0}개를 표시하지 못했습니다.", "{0} models did not fit in the list.", omitted);
             }
             return models;
         }
@@ -1271,6 +1271,8 @@ namespace Pomp.Features
     {
         public static string Get(string korean, string english) =>
             PompLanguage.Pick(korean, english);
+
+        public static string Get(string korean, string english, params object?[] values) => PompLanguage.Pick(korean, english, values);
     }
 
     /// <summary>Text that omp or a provider supplied and the setup page shows: bounded, without control or bidi/zero-width characters.</summary>

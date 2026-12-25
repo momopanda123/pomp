@@ -30,7 +30,7 @@ namespace Pomp.Hosting
         {
             if (role == null || !AgentRoster.IsAntigravitySelector(role.Model)) return null;
             if (!AgentRoster.IsAcpWorkerModel(role.Model))
-                throw new InvalidOperationException(PompLanguage.Pick($"'{role.Name}'의 모델을 Antigravity ACP 모델 하나로 다시 선택해 주세요.", $"Select a single Antigravity ACP model for '{role.Name}'."));
+                throw new InvalidOperationException(PompLanguage.Pick("'{0}'의 모델을 Antigravity ACP 모델 하나로 다시 선택해 주세요.", "Select a single Antigravity ACP model for '{0}'.", role.Name));
             return role;
         }
 

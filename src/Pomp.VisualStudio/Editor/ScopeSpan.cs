@@ -73,13 +73,13 @@ namespace Pomp.VisualStudio.Editor
                 var collision = items.Skip(1).FirstOrDefault(item => item.Label == first.Label);
                 var name = collision == null ? first.Label : DistinctLabel(first) + ", " + DistinctLabel(collision);
                 var more = items.Count - (collision == null ? 1 : 2);
-                return more == 0 ? name : name + PompLanguage.Pick($" 외 {more}개", $" and {more} more");
+                return more == 0 ? name : name + PompLanguage.Pick(" 외 {0}개", " and {0} more", more);
             }
             if (first.Target.Range is not WorkRange range) return first.Label;
             var start = range.StartLine + 1;
             var last = LastLine(range);
             var lines = start == last ? start.ToString() : $"{start}–{last}";
-            return Signature(first) + "   " + PompLanguage.Pick(lines + "행", "L" + lines);
+            return Signature(first) + "   " + PompLanguage.Pick("{0}행", "L{0}", lines);
         }
 
         private static string Signature(ScopeItem item) =>

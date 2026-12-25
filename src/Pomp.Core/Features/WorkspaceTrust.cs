@@ -458,7 +458,8 @@ namespace Pomp.Features
                 using var reader = new JsonTextReader(new StringReader(File.ReadAllText(file))) { MaxDepth = 64 };
                 var json = JObject.Load(reader, new JsonLoadSettings { CommentHandling = CommentHandling.Ignore });
                 var servers = json["mcpServers"] as JObject ?? json["servers"] as JObject ?? (json["mcp"] as JObject)?["servers"] as JObject ?? json["mcp"] as JObject;
-                return servers == null || servers.Count == 0 ? null : PompLanguage.Pick("MCP 서버 " + servers.Count + "개", servers.Count + " MCP server" + (servers.Count == 1 ? "" : "s"));
+                if (servers == null || servers.Count == 0) return null;
+                return servers.Count == 1 ? PompLanguage.Pick("MCP 서버 1개", "1 MCP server") : PompLanguage.Pick("MCP 서버 {0}개", "{0} MCP servers", servers.Count);
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException)
             {

@@ -272,7 +272,7 @@ namespace Pomp.Bridge
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
                     throw new OmpBridgeException(
-                        PompLanguage.Pick("연결을 시작하지 못했어요 (" + timeout.TotalSeconds.ToString("0.#") + "초 안에 응답이 없어요)", "The connection could not be started (" + timeout.TotalSeconds.ToString("0.#") + "s waiting for " + step + ")") + DescribeStderr());
+                        PompLanguage.Pick("연결을 시작하지 못했어요 ({0}초 안에 응답이 없어요)", "The connection could not be started ({0}s waiting for {1})", timeout.TotalSeconds.ToString("0.#"), step) + DescribeStderr());
                 }
             }
         }
@@ -352,7 +352,7 @@ namespace Pomp.Bridge
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
-                throw new TimeoutException(PompLanguage.Pick("'" + commandType + "'에 대한 응답이 " + timeout.TotalSeconds.ToString("0.#") + "초 안에 오지 않았어요.", "'" + commandType + "' was not answered within " + timeout.TotalSeconds.ToString("0.#") + "s."));
+                throw new TimeoutException(PompLanguage.Pick("'{0}'에 대한 응답이 {1}초 안에 오지 않았어요.", "'{0}' was not answered within {1}s.", commandType, timeout.TotalSeconds.ToString("0.#")));
             }
             finally
             {
@@ -504,7 +504,7 @@ namespace Pomp.Bridge
                     if (finished != write)
                     {
                         write.Observe();
-                        var message = PompLanguage.Pick("입력이 " + deadline.TotalSeconds.ToString("0.#") + "초 동안 읽히지 않았어요", "its input was not read for " + deadline.TotalSeconds.ToString("0.#") + "s");
+                        var message = PompLanguage.Pick("입력이 {0}초 동안 읽히지 않았어요", "its input was not read for {0}s", deadline.TotalSeconds.ToString("0.#"));
                         _logger.Error(message + "; stopping this omp process.");
                         Kill(message);
                         throw new OmpBridgeException(message + ".");

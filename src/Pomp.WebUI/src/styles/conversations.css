@@ -98,6 +98,27 @@
 .btw-input { display: flex; align-items: flex-end; gap: 4px; min-width: 0; padding: 4px 6px; border-top: 1px solid var(--pomp-border); }
 .btw-input textarea { flex: 1; min-width: 0; max-height: 6em; resize: none; font: inherit; }
 .btw-input .btn { flex: none; }
+/* An Ultra worker's live chat: the same panel, read-only, opened and closed by the worker's progress message. */
+.ultra-worker-panel .btw-head { flex-wrap: wrap; justify-content: flex-start; }
+.ultra-worker-panel .btw-head h4 { flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ultra-worker-panel .btw-head > :not(h4) { flex: none; }
+.ultra-worker-tokens { color: var(--pomp-muted-fg); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ultra-worker-panel .btw-head > .ultra-worker-tasks { display: flex; flex: 0 0 100%; flex-wrap: wrap; gap: 3px; }
+.ultra-worker-tasks .btn { min-height: 18px; padding: 0 6px; }
+.ultra-worker-tasks .btn[aria-pressed='true'] { border-color: var(--pomp-focus-border); background: var(--pomp-active-bg); }
+.ultra-worker-turns { display: flex; flex-direction: column; gap: 5px; }
+.ultra-worker-turns > * { flex: none; min-width: 0; max-width: 100%; }
+.ultra-worker-label { display: block; color: var(--pomp-muted-fg); font-size: .78rem; font-weight: 400; }
+.ultra-worker-live { display: flex; align-items: center; gap: 5px; }
+.ultra-worker-turns summary { cursor: pointer; color: var(--pomp-muted-fg); }
+.ultra-worker-thinking > div { padding: 3px 0 0 8px; border-left: 2px solid var(--pomp-border); color: var(--pomp-muted-fg); white-space: pre-wrap; }
+.ultra-worker-tool { border: 1px solid var(--pomp-border); border-radius: var(--pomp-radius); padding: 2px 6px; }
+.ultra-worker-tool > summary { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.ultra-worker-tool > summary > :is(.icon, .spinner, strong) { flex: none; }
+.ultra-worker-tool > summary > strong { max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--pomp-fg); }
+.ultra-worker-tool > summary > span:not(.spinner) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ultra-worker-tool.error > summary > .icon { color: var(--pomp-error); }
+.ultra-worker-tool pre { max-height: 14em; margin: 4px 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* A user message sent to the agent while it worked (/steer, the queue's "send now"). */
 .message-steered-badge { display: flex; align-items: center; gap: 4px; min-width: 0; margin-bottom: 4px; font-size: .78rem; font-weight: 600; color: var(--pomp-muted-fg); }
 .message-steered-badge .icon { flex: none; }

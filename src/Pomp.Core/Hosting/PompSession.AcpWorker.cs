@@ -14,8 +14,9 @@ namespace Pomp.Hosting
     {
         // A delegation owns a fresh CLI session, its MCP capability and its approvals. It never borrows
         // the conversation's ACP connection, turn or model, even when several jobs run side by side.
-        internal async Task<string> RunAcpWorkerAsync(string root, AgentRole? role, string modelId, string? thinking,
-            string body, Action<string>? progress, CancellationToken token, bool blockSubagents = false, string? workRoot = null, bool exactThinking = false)
+        private async Task<string> RunAcpWorkerAsync(string root, AgentRole? role, string modelId, string? thinking,
+            string body, Action<string>? progress, CancellationToken token, bool blockSubagents = false, string? workRoot = null, bool exactThinking = false,
+            AcpWorkerStream? stream = null)
         {
             token.ThrowIfCancellationRequested();
 
@@ -96,12 +97,13 @@ namespace Pomp.Hosting
             client.Permission = (args, request) => projection.RequestPermissionAsync(args, request, stop, Current, worker, mcp.EditGate!);
             client.Update += update =>
             {
-                if (Volatile.Read(ref prompting) && Current()) projection.WorkerUpdate(update, progress, stop);
+                if (Volatile.Read(ref prompting) && Current()) projection.WorkerUpdate(update, progress, stop, stream);
             };
             Volatile.Write(ref prompting, true);
             try
             {
                 var result = await client.PromptAsync(content, stop).ConfigureAwait(false);
+                if ((AcpUsage.TurnTokens(result) ?? AcpUsage.Output(result)) is long total) stream?.OnTokens(reportedTotal: total, forcePublish: true);
                 if (!Current()) throw new OperationCanceledException(stop);
                 var reason = result.GetString("stopReason");
                 if (reason == "cancelled") throw new OperationCanceledException(stop);

@@ -125,6 +125,10 @@ body {
   font-size: 1rem;
   line-height: 1.45;
 }
+/* Han characters have a shape of their own in each language: a Korean or other VS font must not draw them here. */
+html:lang(ja) body { font-family: 'Yu Gothic UI', Meiryo, var(--pomp-font-family); }
+html:lang(zh-Hans) body { font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', var(--pomp-font-family); }
+html:lang(zh-Hant) body { font-family: 'Microsoft JhengHei UI', 'Microsoft JhengHei', var(--pomp-font-family); }
 
 /* VS theme accents (e.g. active file tab background) can match the tool-window background.
    Use the platform's text selection pair so dragged selections stay clearly visible in every theme. */

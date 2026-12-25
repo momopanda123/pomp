@@ -106,7 +106,7 @@ namespace Pomp.Features
         }
 
         private static string Localized(string english, string korean) =>
-            korean.Length > 0 && PompLanguage.IsKorean ? korean : english;
+            PompLanguage.Pick(korean.Length > 0 ? korean : english, english);
 
         private static Entry Parse(JObject json)
         {

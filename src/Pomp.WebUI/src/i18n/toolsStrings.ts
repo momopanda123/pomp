@@ -357,8 +357,8 @@ const en: Record<keyof typeof ko, string> = {
   'knowledge.update': 'Update POMP', 'knowledge.confirmUpdate': 'Update', 'knowledge.updating': 'Updating', 'knowledge.later': 'Later',
   'knowledge.target': 'Target', 'knowledge.model': 'Model',
   'knowledge.noModel': 'No model available', 'knowledge.count': '{count}', 'knowledge.stop': 'Stop',
-  'update.localFirstNote': 'Update local settings first',
-  'update.apiKeysFirstNote': 'Update API keys first',
+  'update.localFirstNote': 'Local settings are updated first',
+  'update.apiKeysFirstNote': 'API keys are updated first',
   'update.cat.knowledgeProject': 'Project knowledge',
   'update.cat.knowledgeUser': 'Global knowledge',
   'update.cat.knowledgeLocal': 'Knowledge settings & order',
@@ -416,7 +416,7 @@ const en: Record<keyof typeof ko, string> = {
   'ext.search': 'Search', 'ext.empty': '',
   'ext.enable': 'Enable', 'ext.disable': 'Disable', 'ext.enabled': 'Enabled', 'ext.disabled': 'Disabled', 'ext.update': 'New version', 'ext.default': 'Default: {state}', 'ext.reset': 'Reset to default', 'ext.together': 'Also enabled: {names}',
   'ext.group.mine': 'My skills', 'ext.group.other': 'Other',
-    'ext.requires': 'Installs with: {titles}', 'ext.publisher': 'Publisher: {name}', 'ext.license': 'License: {name}',
+    'ext.requires': 'Also installs: {titles}', 'ext.publisher': 'Publisher: {name}', 'ext.license': 'License: {name}',
   'ext.installTitle': 'Enable {title}', 'ext.installScope': 'Scope', 'ext.installRun': 'Enable', 'ext.optional': 'Optional', 'ext.inputRequired': 'A required input is empty.',
   'ext.need.network': 'Network', 'ext.need.token': 'Token', 'ext.need.browser': 'Browser', 'ext.need.node': 'Node',
   'ext.cat.process': 'Process', 'ext.cat.planning': 'Planning', 'ext.cat.testing': 'Testing', 'ext.cat.debugging': 'Debugging', 'ext.cat.review': 'Review', 'ext.cat.architecture': 'Architecture', 'ext.cat.dotnet': '.NET',
@@ -542,9 +542,3 @@ const en: Record<keyof typeof ko, string> = {
 };
 export const toolsStrings = { ko, en };
 export type ToolsStringKey = keyof typeof ko;
-export type ToolsTranslate = (key: ToolsStringKey, params?: Record<string, string | number>) => string;
-/** Local fallback until both shared i18n dictionaries spread toolsStrings. */
-export function toolsTranslate(locale: string): ToolsTranslate {
-  const table = locale.toLowerCase().startsWith('ko') ? toolsStrings.ko : toolsStrings.en;
-  return (key, params) => table[key].replace(/\{(\w+)\}/g, (text, name: string) => params?.[name] === undefined ? text : String(params[name]));
-}

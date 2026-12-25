@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { skillDescription } from '../../bundledDescriptions';
-import { toolsTranslate, type ToolsTranslate } from '../../i18n/toolsStrings';
+import { toolsTranslate, type ToolsTranslate } from '../../toolsTranslate';
 import type { SkillInfo } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';
 import { Icon } from '../Icon';

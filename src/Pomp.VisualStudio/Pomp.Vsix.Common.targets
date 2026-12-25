@@ -92,7 +92,7 @@
     <!-- Shared Visual Studio source (no project file lives in ..\Pomp.VisualStudio). -->
     <Compile Include="..\Pomp.VisualStudio\**\*.cs" Exclude="..\Pomp.VisualStudio\**\obj\**;..\Pomp.VisualStudio\**\bin\**" Link="Shared\%(RecursiveDir)%(Filename)%(Extension)" />
     <EmbeddedResource Include="$(PompSharedDir)VSPackage.resx" LogicalName="$(RootNamespace).VSPackage.resources" />
-    <EmbeddedResource Include="$(PompSharedDir)VSPackage.ko.resx" LogicalName="$(RootNamespace).VSPackage.resources" />
+    <EmbeddedResource Include="$(PompSharedDir)VSPackage.*.resx" LogicalName="$(RootNamespace).VSPackage.resources" />
     <!-- The menu icon as a WPF component resource for Resources\Pomp.imagemanifest (pack URI /Pomp.VisualStudio;component/...). -->
     <EmbeddedResource Include="$(PompSharedDir)PompImages.resx" LogicalName="$(AssemblyName).g.resources" />
     <VSCTCompile Include="..\\Pomp.VisualStudio\\Pomp.vsct" Link="Shared\\Pomp.vsct">

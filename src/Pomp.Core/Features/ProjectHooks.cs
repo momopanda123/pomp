@@ -48,7 +48,10 @@ namespace Pomp.Features
                 var colon = line.IndexOf(':');
                 if (colon <= 0 || char.IsWhiteSpace(line[0])) throw new ArgumentException(PompLanguage.Pick("훅 필드가 올바르지 않아요.", "The hook field is invalid."));
                 var key = line.Substring(0,colon).Trim(); var raw = line.Substring(colon+1).Trim();
-                if (!new[]{"name","event","enabled","glob","timeoutSeconds","description"}.Contains(key) || values.ContainsKey(key)) throw new ArgumentException(PompLanguage.Pick("알 수 없거나 중복된 훅 필드예요: " + key, "Unknown or duplicate hook field: " + key));
+                if (!new[]{"name","event","enabled","glob","timeoutSeconds","description"}.Contains(key) || values.ContainsKey(key)) throw new ArgumentException(PompLanguage.Pick(
+                    "알 수 없거나 중복된 훅 필드예요: {0}",
+                    "Unknown or duplicate hook field: {0}",
+                    key));
                 string value;
                 if (raw.StartsWith("\"",StringComparison.Ordinal)) { var scalar = JToken.Parse(raw); if (scalar.Type != JTokenType.String) throw new ArgumentException(PompLanguage.Pick("훅 스칼라 값이 올바르지 않아요.", "Invalid hook scalar value.")); value = scalar.ToString(); }
                 else if (raw.StartsWith("'",StringComparison.Ordinal)) { if (raw.Length<2 || !Regex.IsMatch(raw,@"\A'(?:[^']|'')*'\z",RegexOptions.CultureInvariant,TimeSpan.FromMilliseconds(100))) throw new ArgumentException(PompLanguage.Pick("따옴표로 감싼 스칼라 값이 닫히지 않았어요.", "Unclosed quoted scalar.")); value=raw.Substring(1,raw.Length-2).Replace("''", "'"); }

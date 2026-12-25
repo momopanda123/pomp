@@ -281,9 +281,7 @@ namespace Pomp.Features
         private static string DescribeRunning(int running, int observed)
         {
             if (observed == 0) return string.Empty;
-            return PompLanguage.IsKorean
-                ? "POMP: 위임 작업 " + running + "건 실행 중 (전체 " + observed + "건)"
-                : "POMP: " + running + " delegated tasks running, " + observed + " total";
+            return PompLanguage.Pick("POMP: 위임 작업 {0}건 실행 중 (전체 {1}건)", "POMP: {0} delegated tasks running, {1} total", running, observed);
         }
         public void ObserveLifecycle(JObject payload)
         {
@@ -404,13 +402,13 @@ namespace Pomp.Features
                         if (job == null || !Stoppable((string?)job["status"])) throw new InvalidOperationException(PompLanguage.Pick("실행 중인 작업이 아니에요.", "This task is not running."));
                     }
                     else if (job?["control"] == null || (string?)job["control"]?["generation"] != identity) throw new InvalidOperationException(PompLanguage.Pick("작업 세대가 바뀌었어요.", "Task generation changed."));
-                    controlPending = true; controlMessage = stop ? PompLanguage.Pick("작업 중지 중 · " + id, "Stopping task · " + id) : PompLanguage.Pick(action + " 요청을 보내고 있어요", "Sending " + action);
+                    controlPending = true; controlMessage = stop ? PompLanguage.Pick("작업 중지 중 · {0}", "Stopping task · {0}", id) : PompLanguage.Pick("{0} 요청을 보내고 있어요", "Sending {0}", action);
                 }
                 Publish();
                 if (stop)
                 {
                     await StopMember!(id, linked.Token).ConfigureAwait(false);
-                    lock (gate) { linked.Token.ThrowIfCancellationRequested(); controlMessage = PompLanguage.Pick("작업 중지됨 · " + id, "Task stopped · " + id); }
+                    lock (gate) { linked.Token.ThrowIfCancellationRequested(); controlMessage = PompLanguage.Pick("작업 중지됨 · {0}", "Task stopped · {0}", id); }
                     return;
                 }
                 var response = await rpc(new JObject { ["type"] = "pomp_control_subagent", ["sessionId"] = currentSession, ["subagentId"] = id, ["generation"] = identity, ["action"] = action }, linked.Token).WithCancellation(linked.Token).ConfigureAwait(false);
@@ -625,9 +623,7 @@ namespace Pomp.Features
                     linked.Token.ThrowIfCancellationRequested();
                     var ended = notificationBaseline ? projected.OfType<JObject>().Where(job => Finished((string?)job["status"]) && jobs.Any(old => (string?)old["id"] == (string?)job["id"] && !Finished((string?)old["status"]))).ToArray() : Array.Empty<JObject>();
                     var endedCount = ended.Select(job => (string)job["id"]!).Concat(pendingEnded).Distinct(StringComparer.Ordinal).Count(); pendingEnded.Clear();
-                    if (endedCount > 0) notice = PompLanguage.IsKorean
-                        ? "POMP: 에이전트 작업 " + endedCount + "개가 끝났어요."
-                        : "POMP: " + endedCount + " agent task(s) ended.";
+                    if (endedCount > 0) notice = PompLanguage.Pick("POMP: 에이전트 작업 {0}개가 끝났어요.", "POMP: {0} agent task(s) ended.", endedCount);
                     var running = projected.Count(job => Stoppable((string?)job["status"]));
                     summary = DescribeRunning(running, projected.Count);
                     changed = summary != lastSummary; lastSummary = summary; notificationBaseline = true;
@@ -637,7 +633,7 @@ namespace Pomp.Features
                 {
                     linked.Token.ThrowIfCancellationRequested();
                     jobs = projected; omittedFinished = omitted; removed = deleted; status = "live";
-                    message = dropped > 0 ? PompLanguage.Pick("작업 " + dropped + "건 생략", "Tasks omitted: " + dropped) : "";
+                    message = dropped > 0 ? PompLanguage.Pick("작업 {0}건 생략", "Tasks omitted: {0}", dropped) : "";
                 }
                 ReportJobs(currentSession, projected.OfType<JObject>(), allowNew);
                 if ((changed || notice != null) && environment is IBackgroundTaskNotifications notifications)
@@ -650,7 +646,10 @@ namespace Pomp.Features
                     if (currentSession.Length > 0)
                         await Task.Run(() => Save(workspace, currentSession, projected, removed, linked.Token), linked.Token).ConfigureAwait(false);
                 }
-                catch (Exception ex) when (!(ex is OperationCanceledException)) { lock (gate) { if (!linked.IsCancellationRequested) message += PompLanguage.Pick(" · 메타데이터 저장 실패 · " + ex.Message, " · Metadata save failed · " + ex.Message); } }
+                catch (Exception ex) when (!(ex is OperationCanceledException)) { lock (gate) { if (!linked.IsCancellationRequested) message += PompLanguage.Pick(
+                    " · 메타데이터 저장 실패 · {0}",
+                    " · Metadata save failed · {0}",
+                    ex.Message); } }
             }
             catch (OperationCanceledException) { }
             catch (Exception ex) { lock (gate) { if (!linked.IsCancellationRequested) { status = "unavailable"; message = ex.Message; } } }

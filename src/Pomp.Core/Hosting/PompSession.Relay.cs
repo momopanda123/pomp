@@ -196,7 +196,7 @@ namespace Pomp.Hosting
                 var name = target.Id ?? "";
                 var role = GetAgentRoster().ListRoles().FirstOrDefault(r => string.Equals(r.Name, name, StringComparison.Ordinal) && !r.Shadowed && string.IsNullOrEmpty(r.Error));
                 if (role == null || !AgentRoster.IsValidName(name))
-                    throw new InvalidOperationException(PompLanguage.Pick($"에이전트 '{name}'을(를) 찾을 수 없어요.", $"Agent '{name}' was not found."));
+                    throw new InvalidOperationException(PompLanguage.Pick("에이전트 '{0}'을(를) 찾을 수 없어요.", "Agent '{0}' was not found.", name));
                 RefuseInReviewOnlyWorkspace();
                 return new ConversationPartnerPayload { Kind = "agent", Id = role.Name };
             }

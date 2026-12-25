@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { toolsTranslate } from '../../i18n/toolsStrings';
+import { toolsTranslate } from '../../toolsTranslate';
 import { KNOWLEDGE_BYTES, RULE_NAME, defaultKnowledgeColor, fileBaseName, stripFrontmatter } from '../../knowledge';
 import { useKnowledge } from '../../knowledgeState';
 import type { KnowledgeMode, KnowledgeScope } from '../../protocol';

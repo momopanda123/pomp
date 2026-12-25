@@ -210,8 +210,6 @@ namespace Pomp.Features.ModelShare
             return value;
         }
 
-        private static string FailedText(string name) => SetupText.Get(
-            "모델 공유용 " + name + " 토큰을 준비하지 못했습니다.",
-            "The " + name + " token for model sharing could not be prepared.");
+        private static string FailedText(string name) => SetupText.Get("모델 공유용 {0} 토큰을 준비하지 못했습니다.", "The {0} token for model sharing could not be prepared.", name);
     }
 }

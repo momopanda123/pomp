@@ -78,7 +78,7 @@ export default function partner(pi: ExtensionAPI): void {
       const fresh = args.trim() === 'new';
       const spec = role && fresh && role.model !== 'default' && !antigravitySelector(role.model) ? role.model : undefined;
       const target = spec?.split(',').map(item => item.trim()).filter(Boolean).map(item => ctx.models.resolve(item)).find(Boolean);
-      if (spec && !target) ctx.ui.notify(pick(`역할 모델(${spec})을 쓸 수 없어 지금 모델로 이어요.`, `The role's model (${spec}) is unavailable; the current model stays.`), 'warning');
+      if (spec && !target) ctx.ui.notify(pick("역할 모델({0})을 쓸 수 없어 지금 모델로 이어요.", "The role's model ({0}) is unavailable; the current model stays.", spec), 'warning');
       if (target && !same(current, target) && !await pi.setModel(target)) ctx.ui.notify(pick('역할 모델을 선택하지 못했어요.', "The role's model could not be selected."), 'warning');
       if (role && fresh && role.thinkingLevel) {
         try { pi.setThinkingLevel(role.thinkingLevel as ThinkingLevel); } catch { /* a level this model does not offer */ }

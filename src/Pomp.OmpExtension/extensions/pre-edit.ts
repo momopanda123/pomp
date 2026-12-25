@@ -136,18 +136,12 @@ export default function preEdit(pi: ExtensionAPI): void {
 			const state = readVsState();
 			const dirty = buildDirtyIndex(state, ctx.cwd).docs.map(doc => doc.display);
 			const mode = preEditMode();
-			const modeKo = mode === "block" ? "차단" : mode === "warn" ? "경고" : "꺼짐";
+			const modeText = mode === "block" ? pick("차단", "block") : mode === "warn" ? pick("경고", "warn") : pick("꺼짐", "off");
 			const open = state?.openDocuments.length ?? 0;
 			ctx.ui.notify(
 				(state
-					? pick(
-							`저장 안 한 변경 가드: ${modeKo}, 열린 문서 ${open}개, 저장 안 한 파일 ${dirty.length}개`,
-							`Unsaved-changes guard: ${mode}, ${open} open documents, ${dirty.length} unsaved files`,
-						)
-					: pick(
-							`저장 안 한 변경 가드: ${modeKo}, Visual Studio 상태를 읽지 못했어요.`,
-							`Unsaved-changes guard: ${mode}, the Visual Studio state could not be read.`,
-						)) + (dirty.length > 0 ? `\n${listFiles(dirty)}` : ""),
+					? pick("저장 안 한 변경 가드: {0}, 열린 문서 {1}개, 저장 안 한 파일 {2}개", "Unsaved-changes guard: {0}, {1} open documents, {2} unsaved files", modeText, open, dirty.length)
+					: pick("저장 안 한 변경 가드: {0}, Visual Studio 상태를 읽지 못했어요.", "Unsaved-changes guard: {0}, the Visual Studio state could not be read.", modeText)) + (dirty.length > 0 ? `\n${listFiles(dirty)}` : ""),
 				"info",
 			);
 		},

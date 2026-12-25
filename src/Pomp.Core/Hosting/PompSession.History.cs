@@ -50,8 +50,8 @@ namespace Pomp.Hosting
             {
                 var current = model.Provider + "/" + model.Id;
                 PostNotice("info", saved.Length > 0 && saved.Length <= 200
-                    ? PompLanguage.Pick($"저장된 모델 {saved}을(를) 쓸 수 없어 {current}(으)로 열었어요.", $"The saved model {saved} is unavailable; the conversation uses {current}.")
-                    : PompLanguage.Pick($"저장된 모델을 쓸 수 없어 {current}(으)로 열었어요.", $"The saved model is unavailable; the conversation uses {current}."));
+                    ? PompLanguage.Pick("저장된 모델 {0}을(를) 쓸 수 없어 {1}(으)로 열었어요.", "The saved model {0} is unavailable; the conversation uses {1}.", saved, current)
+                    : PompLanguage.Pick("저장된 모델을 쓸 수 없어 {0}(으)로 열었어요.", "The saved model is unavailable; the conversation uses {0}.", current));
             }
             return retry;
         }
@@ -353,8 +353,10 @@ namespace Pomp.Hosting
         /// <summary>The chat notice after a /compact: the context before and after when the engine reported both.</summary>
         private static string CompactedNotice(long? before, long? after) =>
             before is long from && after is long to && from > 0 && to >= 0
-                ? PompLanguage.Pick("컨텍스트를 압축했어요: " + from.ToString("N0", CultureInfo.InvariantCulture) + " → " + to.ToString("N0", CultureInfo.InvariantCulture) + " 토큰",
-                    "Context compacted: " + from.ToString("N0", CultureInfo.InvariantCulture) + " → " + to.ToString("N0", CultureInfo.InvariantCulture) + " tokens")
+                ? PompLanguage.Pick(
+                    "컨텍스트를 압축했어요: {0} → {1} 토큰",
+                    "Context compacted: {0} → {1} tokens",
+                    from.ToString("N0", CultureInfo.InvariantCulture), to.ToString("N0", CultureInfo.InvariantCulture))
                 : PompLanguage.Pick("컨텍스트를 압축했어요.", "Context compacted.");
 
         internal Task PublishManagedHistoryAsync(string root, string? requestId, string? error = null) =>

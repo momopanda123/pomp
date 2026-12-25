@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react';
-import type { ToolsTranslate } from '../../i18n/toolsStrings';
+import type { ToolsTranslate } from '../../toolsTranslate';
 import type { KnowledgeMode } from '../../protocol';
 import { measureBytes } from '../../resourceBytes';
 import type { ResourceScope, RuleMode } from '../../toolsProtocol';

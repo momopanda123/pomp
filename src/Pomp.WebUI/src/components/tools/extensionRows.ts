@@ -1,4 +1,4 @@
-import { toolsTranslate, type ToolsStringKey } from '../../i18n/toolsStrings';
+import { toolsTranslate, type ToolsStringKey } from '../../toolsTranslate';
 import type { ResourceScope, SkillInfo } from '../../toolsProtocol';
 
 /** The catalog's categories in display order; any other category comes after them in the order it first appears. */

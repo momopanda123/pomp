@@ -102,6 +102,12 @@ namespace Pomp.Ui
         /// <summary>Host → UI: answer text of the running side question (<see cref="BtwDeltaPayload"/>).</summary>
         public const string BtwDelta = "btw/delta";
 
+        /// <summary>Host → UI: a lifecycle, tool or token change of one Ultra worker (<see cref="UltraWorkerUpdatePayload"/>); replayed with its turn's transcript.</summary>
+        public const string UltraWorkerUpdate = "ultra/workerUpdate";
+
+        /// <summary>Host → UI: streamed answer or thinking text of one Ultra worker (<see cref="UltraWorkerDeltaPayload"/>); replayed with its turn's transcript.</summary>
+        public const string UltraWorkerDelta = "ultra/workerDelta";
+
         /// <summary>Host → UI answer to <see cref="BtwAsk"/> (<see cref="BtwReplyPayload"/>).</summary>
         public const string BtwReply = "btw/reply";
 
@@ -906,6 +912,49 @@ namespace Pomp.Ui
     {
         public string RecordId { get; set; } = string.Empty;
         public string Delta { get; set; } = string.Empty;
+    }
+
+    public sealed class UltraWorkerUpdatePayload
+    {
+        public string SessionId { get; set; } = string.Empty;
+        public string PromptId { get; set; } = string.Empty;
+        public string TaskId { get; set; } = string.Empty;
+
+        /// <summary>The row of the Ultra worker list that runs this task.</summary>
+        public int WorkerIndex { get; set; }
+
+        /// <summary>"start" | "status" | "toolStart" | "toolUpdate" | "toolEnd" | "end"</summary>
+        public string Kind { get; set; } = string.Empty;
+        public string? WorkerLabel { get; set; }
+
+        /// <summary>"running" | "completed" | "error" | "cancelled"</summary>
+        public string? Status { get; set; }
+        public string? Assignment { get; set; }
+        public string? ProgressText { get; set; }
+        public string? ToolCallId { get; set; }
+        public string? ToolName { get; set; }
+        public string? ToolArgs { get; set; }
+        public string? Text { get; set; }
+        public bool? IsError { get; set; }
+
+        /// <summary>The task's tokens so far: the reported count, or an estimate until one is reported.</summary>
+        public long? Tokens { get; set; }
+        public long? Timestamp { get; set; }
+    }
+
+    public sealed class UltraWorkerDeltaPayload
+    {
+        public string SessionId { get; set; } = string.Empty;
+        public string PromptId { get; set; } = string.Empty;
+        public string TaskId { get; set; } = string.Empty;
+        public int WorkerIndex { get; set; }
+        public string MessageId { get; set; } = string.Empty;
+
+        /// <summary>"text" | "thinking"</summary>
+        public string DeltaKind { get; set; } = "text";
+        public string Delta { get; set; } = string.Empty;
+        public string? ProgressText { get; set; }
+        public long? Tokens { get; set; }
     }
 
     public sealed class ChatAssistantStartPayload

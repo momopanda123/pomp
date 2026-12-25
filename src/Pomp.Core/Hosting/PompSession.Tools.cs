@@ -313,7 +313,10 @@ namespace Pomp.Hosting
                 var disabled = ConfigDisabledSkills(requireComplete: true);
                 foreach (var member in names)
                     if (disabled.Contains(member))
-                        throw new InvalidOperationException(PompLanguage.Pick($"스킬을 켜려면 omp 설정 파일(config.yml)의 disabledExtensions에서 'skill:{member}'을 지워 주세요.", $"To enable this skill, remove 'skill:{member}' from disabledExtensions in the omp settings file (config.yml)."));
+                        throw new InvalidOperationException(PompLanguage.Pick(
+                            "스킬을 켜려면 omp 설정 파일(config.yml)의 disabledExtensions에서 'skill:{0}'을 지워 주세요.",
+                            "To enable this skill, remove 'skill:{0}' from disabledExtensions in the omp settings file (config.yml).",
+                            member));
             }
             return enabled.HasValue ? SkillSwitches().SetMany(names, enabled.Value) : SkillSwitches().Reset(name);
         }

@@ -28,8 +28,8 @@ namespace Pomp.Features
     {
         internal const string FileName = "tool-presets.json";
         internal const int MaxNameLength = 40;
-        /// <summary>The built-in presets, <see cref="AgentRole.Tools"/> 'all' and 'readOnly', as the page names them in either language.</summary>
-        private static readonly string[] BuiltinNames = { "기본", "읽기 도구", "Default", "Read tools" };
+        /// <summary>The built-in presets, <see cref="AgentRole.Tools"/> 'all' and 'readOnly', as the page names them in Korean, English and the POMP language.</summary>
+        private static readonly (string Korean, string English)[] BuiltinNames = { ("기본", "Default"), ("읽기 도구", "Read tools") };
         private const int MaxBytes = 256 * 1024;
         private readonly string file;
 
@@ -39,7 +39,7 @@ namespace Pomp.Features
 
         internal static void RefuseBuiltin(string name)
         {
-            if (BuiltinNames.Any(builtin => SameName(builtin, name)))
+            if (BuiltinNames.Any(builtin => SameName(builtin.Korean, name) || SameName(builtin.English, name) || SameName(PompLanguage.Translate(builtin.English), name)))
                 throw new InvalidOperationException(PompLanguage.Pick("기본 제공 프리셋의 이름이에요.", "A built-in preset has this name."));
         }
 

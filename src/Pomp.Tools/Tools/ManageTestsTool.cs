@@ -73,7 +73,7 @@ namespace Pomp.Tools
 
             var message = scope +
                 "\n" + PompLanguage.Pick("필터: ", "Filter: ") + (filter == null ? PompLanguage.Pick("없음", "none") : DisplayText(filter, 24576)) +
-                "\n" + PompLanguage.Pick("제한 시간: " + timeout.ToString(CultureInfo.InvariantCulture) + "초", "Timeout: " + timeout.ToString(CultureInfo.InvariantCulture) + " seconds") +
+                "\n" + PompLanguage.Pick("제한 시간: {0}초", "Timeout: {0} seconds", timeout.ToString(CultureInfo.InvariantCulture)) +
                 "\n" + PompLanguage.Pick("테스트와 빌드 대상이 프로그램을 실행하고 파일을 쓸 수 있어요.", "Tests and build targets can run programs and write files.");
             return Task.FromResult<PermissionRequest?>(NewPermissionRequest(
                 PermissionKind.TestRun, PompLanguage.Pick("테스트를 실행할까요?", "Run tests?"), message, project ?? PompLanguage.Pick("모든 테스트 프로젝트", "all test projects")));

@@ -222,7 +222,7 @@ namespace Pomp.Hosting
                 budget = limit;
             }
             var text = budget.ToString("N0", CultureInfo.InvariantCulture);
-            StopAutomationRun(PompLanguage.Pick("토큰 한도(" + text + ")에 닿아 실행을 멈췄어요.", "Stopped: the token limit (" + text + ") was reached."));
+            StopAutomationRun(PompLanguage.Pick("토큰 한도({0})에 닿아 실행을 멈췄어요.", "Stopped: the token limit ({0}) was reached.", text));
         }
 
         /// <summary>The next planned run of each enabled schedule rule, for the page: none once it would fall after the rule's end date.</summary>

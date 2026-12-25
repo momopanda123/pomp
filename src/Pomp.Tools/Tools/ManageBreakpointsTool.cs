@@ -280,8 +280,8 @@ namespace Pomp.Tools
             if (parsed.HitCount.HasValue)
             {
                 var count = parsed.HitCount.Value.ToString(CultureInfo.InvariantCulture);
-                var value = parsed.HitCountMode == "greaterOrEqual" ? PompLanguage.Pick(count + " 이상", "at least " + count)
-                    : parsed.HitCountMode == "multiple" ? PompLanguage.Pick(count + "의 배수", "multiple of " + count)
+                var value = parsed.HitCountMode == "greaterOrEqual" ? PompLanguage.Pick("{0} 이상", "at least {0}", count)
+                    : parsed.HitCountMode == "multiple" ? PompLanguage.Pick("{0}의 배수", "multiple of {0}", count)
                     : count;
                 AppendLine(message, PompLanguage.Pick("적중 횟수: ", "Hit count: ") + value);
             }

@@ -106,21 +106,13 @@ namespace Pomp.Features.ModelShare
             switch (error)
             {
                 case SocketError.AddressAlreadyInUse:
-                    return SetupText.Get(
-                        endpoint + " 포트를 이미 다른 프로그램이 쓰고 있습니다. 다른 포트를 고르세요.",
-                        "Another program already uses " + endpoint + ". Choose another port.");
+                    return SetupText.Get("{0} 포트를 이미 다른 프로그램이 쓰고 있습니다. 다른 포트를 고르세요.", "Another program already uses {0}. Choose another port.", endpoint);
                 case SocketError.AddressNotAvailable:
-                    return SetupText.Get(
-                        "이 PC에 " + endpoint + " 주소가 없습니다. 주소를 다시 고르세요.",
-                        "This PC has no address " + endpoint + ". Choose the address again.");
+                    return SetupText.Get("이 PC에 {0} 주소가 없습니다. 주소를 다시 고르세요.", "This PC has no address {0}. Choose the address again.", endpoint);
                 case SocketError.AccessDenied:
-                    return SetupText.Get(
-                        endpoint + "에서 연결을 받을 권한이 없습니다. 다른 포트를 고르세요.",
-                        "Listening on " + endpoint + " is not allowed. Choose another port.");
+                    return SetupText.Get("{0}에서 연결을 받을 권한이 없습니다. 다른 포트를 고르세요.", "Listening on {0} is not allowed. Choose another port.", endpoint);
                 default:
-                    return SetupText.Get(
-                        endpoint + "에서 연결을 받을 수 없습니다.",
-                        "Connections cannot be accepted on " + endpoint + ".");
+                    return SetupText.Get("{0}에서 연결을 받을 수 없습니다.", "Connections cannot be accepted on {0}.", endpoint);
             }
         }
 
@@ -146,9 +138,7 @@ namespace Pomp.Features.ModelShare
                     }
 
                     _logger.Warn("The model share listener on " + _endpointText + " stopped: " + ex.GetType().Name);
-                    _fault(SetupText.Get(
-                        _endpointText + "에서 연결을 더 받을 수 없습니다.",
-                        "Connections are no longer accepted on " + _endpointText + "."));
+                    _fault(SetupText.Get("{0}에서 연결을 더 받을 수 없습니다.", "Connections are no longer accepted on {0}.", _endpointText));
                     return;
                 }
 

@@ -34,6 +34,7 @@
  *   knowledgeDraft = 1   the editor's "Add to Knowledge > New" arrives at the start (knowledge/draft), as window.pompMockHost.knowledge.draft() sends it later
  *
  * Whatever the scenario, typing a message in the composer starts a turn of the scenario's kind.
+ * In Ultra mode the first one or two configured workers also run a task each, streamed as ultra/worker* messages.
  *
  * Sign-in (login command) follows the provider: openai-codex opens a browser link and finishes by itself, anthropic asks for an
  * authorization code (answerPrompt; "wrong-code" is refused once), github-copilot shows a device code and terminal-sso needs
@@ -225,6 +226,24 @@ dotnet build Pomp.sln -c Release
 `;
 
 const SHORT_ANSWER = '요청하신 작업을 마쳤습니다. 변경한 내용은 위의 도구 호출 기록에서 확인할 수 있습니다.';
+
+/** What the Ultra workers of a turn do, one task per configured row. */
+const ULTRA_TASKS = [
+  {
+    assignment: 'src/Pomp.Sample/Program.cs의 빌드 오류 원인을 찾아 주세요.\n파일은 수정하지 말고 근거가 되는 줄 번호를 함께 보고해 주세요.',
+    thinking: '컴파일러가 가리킨 줄부터 확인한다. CS0103은 바로 앞줄의 구문 오류 때문에 따라 나온 것일 수 있다.',
+    tool: { name: 'read', args: { path: 'src/Pomp.Sample/Program.cs' }, progress: '파일 읽는 중: src/Pomp.Sample/Program.cs', tokens: 620,
+      output: '7:        private static int Main(string[] args)\n8:        {\n9:            var config = Load(args[0])\n10:            Console.WriteLine(config.Name);' },
+    answer: '### 원인\n\n- `Program.cs` 9번째 줄 끝에 **세미콜론이 없습니다** (CS1002).\n- CS0103은 이 구문 오류에서 이어진 오류라 따로 고칠 필요가 없습니다.\n\n파일은 수정하지 않았습니다.',
+  },
+  {
+    assignment: 'Load 메서드를 호출하는 곳을 모두 찾아 null 반환을 처리하는지 확인해 주세요.',
+    thinking: 'Load의 호출부를 검색한 다음 반환값을 바로 역참조하는 곳을 추린다. 테스트 코드도 범위에 넣어야 한다.',
+    tool: { name: 'grep', args: { pattern: 'Load\\(', path: 'src' }, progress: '검색 중: Load\\(', tokens: 410,
+      output: 'src/Pomp.Sample/Program.cs:9: var config = Load(args[0])\nsrc/Pomp.Sample/Program.cs:18: private static Config? Load(string path)' },
+    answer: '### 호출부 점검\n\n| 위치 | null 처리 |\n|---|---|\n| `Program.cs:9` | 없음 |\n\n`Load`는 파일이 없으면 `null`을 반환하므로 `config.Name`을 읽기 전에 확인해야 합니다. 다른 호출부는 없습니다.',
+  },
+];
 
 const DIFF = `--- a/src/Pomp.Sample/Program.cs
 +++ b/src/Pomp.Sample/Program.cs
@@ -522,7 +541,7 @@ function pick(): {
     speed: speed > 0 ? speed : 1,
     until: until !== null && Number.isFinite(Number(until)) ? Number(until) : Infinity,
     theme: q.get('theme') === 'light' ? 'light' : 'dark',
-    locale: q.get('locale') === 'en' ? 'en-US' : 'ko-KR',
+    locale: q.get('locale') === 'en' ? 'en-US' : q.get('locale') ?? 'ko-KR',
     autosend: q.get('autosend') !== '0',
     newSession: newSession === 'failed' || newSession === 'cancelled' ? newSession : 'completed',
     accounts: accounts === null ? undefined : accounts.split(',').map((id) => id.trim()).filter((id) => id && id !== 'none'),
@@ -911,6 +930,7 @@ export function installMockHost(): void {
     const cancels = [...run.cancels];
     run.cancels.clear();
     cancels.forEach((cancel) => cancel());
+    finishMode(run.entry.sessionId!, 'aborted');
   };
 
   // A sleep that rejects when the run is aborted (Stop / bridge crash).
@@ -1006,6 +1026,57 @@ export function installMockHost(): void {
     });
   };
 
+  /** The turn's Ultra workers. They take turns on one timer of the run, so stopping it ends them all at once. */
+  const runUltraWorkers = async (run: Run, mode: SessionMode): Promise<void> => {
+    const rows = mode.ultraWorkers?.length ? mode.ultraWorkers : [{ worker: mode.ultraWorker }];
+    const mainTokens = mode.tokens ?? 0;
+    const workers = ULTRA_TASKS.slice(0, rows.length).map((task, workerIndex) => {
+      const ids = { sessionId: run.entry.sessionId!, promptId: run.promptId, taskId: nextId('ultra-task'), workerIndex };
+      const label = rows[workerIndex]!.worker?.replace(/^(agent|model):/, '') ?? `${model.provider}/${model.id}`;
+      const usage = { tokens: 0 };
+      const update = (kind: HostToUi['ultra/workerUpdate']['kind'], extra: Partial<HostToUi['ultra/workerUpdate']>): void =>
+        run.post('ultra/workerUpdate', { ...ids, kind, ...extra });
+      const end = (status: 'completed' | 'cancelled', text: string): void =>
+        update('end', { workerLabel: label, status, text, progressText: text.replace(/\s+/g, ' ').slice(0, 160), tokens: usage.tokens || undefined, timestamp: Date.now() });
+      function* stream(messageId: string, deltaKind: 'text' | 'thinking', text: string): Generator<undefined, void> {
+        let shown = '';
+        for (const delta of chunks(text, 7 + workerIndex)) {
+          shown += delta;
+          usage.tokens += delta.length;
+          run.post('ultra/workerDelta', { ...ids, messageId, deltaKind, delta, tokens: usage.tokens,
+            progressText: shown.trimEnd().split('\n').at(-1)!.slice(0, 140) || undefined });
+          yield;
+        }
+      }
+      function* script(): Generator<undefined, void> {
+        update('start', { workerLabel: label, status: 'running', assignment: task.assignment, progressText: task.assignment.replace(/\s+/g, ' ').slice(0, 160), timestamp: Date.now() });
+        yield;
+        yield* stream(nextId('ultra-msg'), 'thinking', task.thinking);
+        const { tool } = task;
+        const toolCallId = nextId('ultra-tool');
+        update('toolStart', { toolCallId, toolName: tool.name, toolArgs: JSON.stringify(tool.args), progressText: tool.progress });
+        for (let ms = 0; ms < 450; ms += CHUNK_MS) yield;
+        usage.tokens += tool.tokens;
+        update('toolEnd', { toolCallId, toolName: tool.name, text: tool.output, isError: false, tokens: usage.tokens });
+        yield* stream(nextId('ultra-msg'), 'text', task.answer);
+        end('completed', task.answer);
+      }
+      return { usage, end, steps: script() };
+    });
+    const active = new Set(workers);
+    const cancel = (): void => active.forEach((worker) => worker.end('cancelled', '작업을 취소했습니다.'));
+    run.cancels.add(cancel);
+    for (let round = 1; active.size; round++) {
+      const before = active.size;
+      for (const worker of active) if (worker.steps.next().done) active.delete(worker);
+      mode.tokens = mainTokens + workers.reduce((sum, worker) => sum + worker.usage.tokens, 0);
+      // Like the host, the live count moves about twice a second. A conversation in the background keeps it for its return.
+      if (run.entry === currentEntry && (active.size < before || round % 20 === 0)) post('session/info', sessionInfo(true));
+      await runWait(run, CHUNK_MS);
+    }
+    run.cancels.delete(cancel);
+  };
+
   const bashApproval = (): PermissionRequestPayload => ({
     requestId: nextId('perm'),
     source: 'ompApproval',
@@ -1072,6 +1143,8 @@ export function installMockHost(): void {
       mode.startedAt = Date.now();
       mode.deadline = mode.startedAt + (mode.durationMinutes ?? mode.maxMinutes) * 60000;
     }
+    const ultra = mode?.mode === 'ultra' ? mode : undefined;
+    if (ultra) Object.assign(ultra, { phase: 'running', startedAt: Date.now(), tokens: 1_900 });
     tokens += 1_900;
     post('chat/turnStarted', { promptId, clientMessageId: input.clientMessageId, text: input.text, attachments: input.attachments, requestFiles: input.requestFiles, editorContext: input.includeEditorContext ? { path: 'src/Pomp.Sample/Program.cs', startLine: 20, endLine: 45, caretLine: 22 } : undefined, team: input.team, agent: input.agent, agentInstance: input.agentInstance, main: !input.team && !input.agent && !input.agentInstance ? true : undefined });
     const targetKind = input.team ? 'team' : input.agent ? 'agent' : undefined;
@@ -1095,6 +1168,7 @@ export function installMockHost(): void {
     await streamText(run, lead, 'thinking', THINKING);
     await streamText(run, lead, 'text', '먼저 현재 빌드 오류 목록을 확인해 보겠습니다.');
     post('chat/assistantEnd', { messageId: lead, stopReason: 'toolUse' });
+    if (ultra) await runUltraWorkers(run, ultra);
 
     if (kind === 'error') {
       await runWait(run, 400);
@@ -1265,6 +1339,7 @@ export function installMockHost(): void {
       await streamText(run, finalId, 'text', kind === 'permission' || kind === 'diff' || kind === 'dialog' || kind === 'form' ? SHORT_ANSWER : ANSWER);
     }
     post('chat/assistantEnd', { messageId: finalId, stopReason: 'stop', outputTokens: 899, generationDurationMs: 8_000 });
+    if (ultra) ultra.tokens = (ultra.tokens ?? 0) + 3_200;
     if (run.entry === currentEntry) tokens += 3_200;
     else contextTokens.set(run.entry.sessionId!, (contextTokens.get(run.entry.sessionId!) ?? 0) + 3_200);
     post('chat/turnEnd', { promptId, status: 'completed' });
@@ -1407,7 +1482,6 @@ export function installMockHost(): void {
     if (steers?.length) { post('chat/steerWithdrawn', { steerIds: steers }); runSteers.delete(run); }
     abortRun(run); // unwinds the script (and dismisses open questions), then close the turn like the real host
     runs.delete(run.entry.sessionId!); conversations.tabs.mark(run.entry.sessionId!, undefined);
-    finishMode(run.entry.sessionId!, 'aborted');
     post('chat/turnEnd', { promptId: run.promptId, status: 'aborted' });
     postSession(false);
     conversations.finish(run.promptId, 'aborted');
@@ -3339,7 +3413,7 @@ export function installMockHost(): void {
             postAgents();
           } else if (action === 'saveRole') {
             if (cmd.expectedHash === 'conflict-hash') {
-              post('agents/reply', { requestId, ok: false, error: '다른 곳에서 파일이 변경되었습니다 (해시 불일치).' });
+              post('agents/reply', { requestId, ok: false, conflict: true, error: '다른 곳에서 파일이 변경되었습니다 (해시 불일치).' });
             } else if (cmd.role) {
               const idx = mockRoles.findIndex((r) => r.name === cmd.role?.name && r.scope === cmd.scope);
               if (idx >= 0) {
@@ -3364,7 +3438,7 @@ export function installMockHost(): void {
             postAgents();
           } else if (action === 'saveTeam') {
             if (cmd.expectedHash === 'conflict-hash') {
-              post('agents/reply', { requestId, ok: false, error: '다른 곳에서 팀 파일이 변경되었습니다 (해시 불일치).' });
+              post('agents/reply', { requestId, ok: false, conflict: true, error: '다른 곳에서 팀 파일이 변경되었습니다 (해시 불일치).' });
             } else if (cmd.team) {
               const idx = mockTeams.findIndex((t) => t.id === cmd.team?.id && t.scope === cmd.scope);
               if (idx >= 0) {
@@ -3392,7 +3466,7 @@ export function installMockHost(): void {
             post('agents/reply', { requestId, ok: true, main: { scope: mainScope(), project: mainFile('project'), user: mainFile('user') } });
           } else if (action === 'saveMain') {
             const scope = cmd.scope === 'user' ? 'user' : 'project'; const current = mainFile(scope);
-            if ((current.hash ?? undefined) !== (cmd.expectedHash ?? undefined)) post('agents/reply', { requestId, ok: false, error: '파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).' });
+            if ((current.hash ?? undefined) !== (cmd.expectedHash ?? undefined)) post('agents/reply', { requestId, ok: false, conflict: true, error: '파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).' });
             else {
               mockMain.files[scope] = { text: (cmd.instructions ?? '').trim(), rev: mockMain.files[scope].rev + 1 }; mockMain.restartRequired = true;
               post('agents/reply', { requestId, ok: true }); postAgents();

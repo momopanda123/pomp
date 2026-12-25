@@ -267,11 +267,11 @@ namespace Pomp.Hosting
             if (normalized.StartsWith("HTTP_", StringComparison.Ordinal) && int.TryParse(normalized.Substring(5), NumberStyles.None, CultureInfo.InvariantCulture, out var httpStatus) && httpStatus >= 100 && httpStatus <= 599)
             {
                 if (httpStatus == 401 || httpStatus == 403)
-                    return PompLanguage.Pick($"인증 실패 (HTTP {httpStatus})", $"Authentication failed (HTTP {httpStatus})");
+                    return PompLanguage.Pick("인증 실패 (HTTP {0})", "Authentication failed (HTTP {0})", httpStatus);
                 if (httpStatus == 404)
                     return PompLanguage.Pick("모델 목록 경로 없음 (HTTP 404)", "Models endpoint not found (HTTP 404)");
                 if (httpStatus >= 500)
-                    return PompLanguage.Pick($"서버 오류 (HTTP {httpStatus})", $"Server error (HTTP {httpStatus})");
+                    return PompLanguage.Pick("서버 오류 (HTTP {0})", "Server error (HTTP {0})", httpStatus);
                 return $"HTTP {httpStatus}";
             }
             switch (normalized)
@@ -317,44 +317,30 @@ namespace Pomp.Hosting
             switch (normalized)
             {
                 case "ECONNREFUSED":
-                    return PompLanguage.Pick(
-                        label + " 서버에 연결할 수 없어요 (연결 거부됨). 서버가 실행 중인지 확인해 주세요.",
-                        "Cannot connect to " + label + " (connection refused). Check that the server is running.");
+                    return PompLanguage.Pick("{0} 서버에 연결할 수 없어요 (연결 거부됨). 서버가 실행 중인지 확인해 주세요.", "Cannot connect to {0} (connection refused). Check that the server is running.", label);
                 case "TIMEOUT":
                 case "ETIMEDOUT":
-                    return PompLanguage.Pick(
-                        label + " 서버에서 응답이 없어요 (연결 시간 초과).",
-                        "No response from " + label + " (connection timed out).");
+                    return PompLanguage.Pick("{0} 서버에서 응답이 없어요 (연결 시간 초과).", "No response from {0} (connection timed out).", label);
                 case "ENOTFOUND":
                 case "EAI_AGAIN":
-                    return PompLanguage.Pick(
-                        label + " 서버 주소를 찾을 수 없어요.",
-                        "Could not resolve host for " + label + ".");
+                    return PompLanguage.Pick("{0} 서버 주소를 찾을 수 없어요.", "Could not resolve host for {0}.", label);
                 case "EHOSTUNREACH":
                 case "ENETUNREACH":
                 case "EHOSTDOWN":
                 case "ENETDOWN":
-                    return PompLanguage.Pick(
-                        label + " 서버에 도달할 수 없어요 (네트워크 연결 끊김).",
-                        "Cannot reach " + label + " (network unreachable).");
+                    return PompLanguage.Pick("{0} 서버에 도달할 수 없어요 (네트워크 연결 끊김).", "Cannot reach {0} (network unreachable).", label);
                 case "ECONNRESET":
                 case "EPIPE":
-                    return PompLanguage.Pick(
-                        label + " 서버와의 연결이 끊겼어요.",
-                        "Connection to " + label + " was closed unexpectedly.");
+                    return PompLanguage.Pick("{0} 서버와의 연결이 끊겼어요.", "Connection to {0} was closed unexpectedly.", label);
                 case "SERVER_REMOVED":
-                    return PompLanguage.Pick(
-                        label + " 로컬 모델 서버가 삭제되었어요. 다른 모델을 선택해 주세요.",
-                        label + " local model server was removed. Select another model.");
+                    return PompLanguage.Pick("{0} 로컬 모델 서버가 삭제되었어요. 다른 모델을 선택해 주세요.", "{0} local model server was removed. Select another model.", label);
                 case "SERVER_CHANGED":
-                    return PompLanguage.Pick(
-                        label + " 로컬 모델 서버 설정이 바뀌었어요. 모델을 다시 선택해 주세요.",
-                        label + " local model server settings changed. Select a model again.");
+                    return PompLanguage.Pick("{0} 로컬 모델 서버 설정이 바뀌었어요. 모델을 다시 선택해 주세요.", "{0} local model server settings changed. Select a model again.", label);
                 default:
                     var reason = !string.IsNullOrWhiteSpace(code) ? code!.Trim() : CleanProviderErrorMessage(detail);
                     return string.IsNullOrWhiteSpace(reason)
-                        ? PompLanguage.Pick(label + " 서버에 연결할 수 없어요.", "Cannot connect to " + label + ".")
-                        : PompLanguage.Pick(label + " 서버에 연결할 수 없어요 (" + reason + ").", "Cannot connect to " + label + " (" + reason + ").");
+                        ? PompLanguage.Pick("{0} 서버에 연결할 수 없어요.", "Cannot connect to {0}.", label)
+                        : PompLanguage.Pick("{0} 서버에 연결할 수 없어요 ({1}).", "Cannot connect to {0} ({1}).", label, reason);
             }
         }
 

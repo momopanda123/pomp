@@ -390,7 +390,7 @@ namespace Pomp.Features.RemoteChannels.Adapters
                 throw new ChatApiException(L("파일이 20 MB보다 커서 받지 않았어요.", "The file is larger than 20 MB, so it was not downloaded."));
             var url = _apiBase + "/file/bot" + _token + "/" + path;
             var download = await ChatAdapterSupport.DownloadAsync(_fileHttp, () => new HttpRequestMessage(HttpMethod.Get, url), Platform, cancellationToken).ConfigureAwait(false);
-            return download.Body ?? throw new ChatApiException(L("Telegram에서 파일을 받지 못했어요(HTTP " + download.Status + ").", "Could not download the file from Telegram (HTTP " + download.Status + ")."), download.Status);
+            return download.Body ?? throw new ChatApiException(L("Telegram에서 파일을 받지 못했어요(HTTP {0}).", "Could not download the file from Telegram (HTTP {0}).", download.Status), download.Status);
         }
 
         // ---- sending ----

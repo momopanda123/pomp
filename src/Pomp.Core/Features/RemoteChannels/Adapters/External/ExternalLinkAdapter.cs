@@ -212,8 +212,9 @@ namespace Pomp.Features.RemoteChannels.Adapters.External
                     {
                         var seconds = ((int)HelloTimeout.TotalSeconds).ToString(CultureInfo.InvariantCulture);
                         throw new RemoteChannelException(PompLanguage.Pick(
-                            "외부 어댑터가 " + seconds + "초 안에 hello를 보내지 않았어요. 어댑터가 프로토콜 v1을 따르는지 확인하세요.",
-                            "The external adapter did not send hello within " + seconds + " seconds. Check that it speaks protocol v1."));
+                            "외부 어댑터가 {0}초 안에 hello를 보내지 않았어요. 어댑터가 프로토콜 v1을 따르는지 확인하세요.",
+                            "The external adapter did not send hello within {0} seconds. Check that it speaks protocol v1.",
+                            seconds));
                     }
                 }
                 var failure = await connection.Hello.Task.ConfigureAwait(false);
@@ -280,8 +281,9 @@ namespace Pomp.Features.RemoteChannels.Adapters.External
             if (protocol != null && protocol != ExternalPeer.ProtocolVersion)
             {
                 connection.Hello.TrySetResult(PompLanguage.Pick(
-                    "외부 어댑터가 지원하지 않는 프로토콜 버전(" + protocol.Value.ToString(CultureInfo.InvariantCulture) + ")을 써요. POMP는 v1을 씁니다.",
-                    "The external adapter speaks protocol " + protocol.Value.ToString(CultureInfo.InvariantCulture) + "; POMP speaks v1."));
+                    "외부 어댑터가 지원하지 않는 프로토콜 버전({0})을 써요. POMP는 v1을 씁니다.",
+                    "The external adapter speaks protocol {0}; POMP speaks v1.",
+                    protocol.Value.ToString(CultureInfo.InvariantCulture)));
                 return;
             }
             var capabilities = ExternalPeer.ReadCapabilities(hello["capabilities"]);
@@ -374,9 +376,7 @@ namespace Pomp.Features.RemoteChannels.Adapters.External
             catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
                 var seconds = ((int)RequestTimeout.TotalSeconds).ToString(CultureInfo.InvariantCulture);
-                var message = PompLanguage.Pick(
-                    "외부 어댑터가 " + seconds + "초 안에 답하지 않아 연결을 다시 열어요.",
-                    "The external adapter did not answer within " + seconds + " seconds; reconnecting.");
+                var message = PompLanguage.Pick("외부 어댑터가 {0}초 안에 답하지 않아 연결을 다시 열어요.", "The external adapter did not answer within {0} seconds; reconnecting.", seconds);
                 Abandon(connection, message);
                 throw new TimeoutException(message);
             }

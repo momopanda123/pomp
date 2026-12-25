@@ -214,7 +214,7 @@ namespace Pomp.Features.RemoteChannels.Adapters
         internal static string ParseServer(string value)
         {
             if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) || uri.Host.Length == 0)
-                throw new RemoteChannelFatalException(PompLanguage.IsKorean ? "Matrix 홈서버 주소가 올바르지 않아요(https://…)." : "The Matrix homeserver URL is not valid (https://…).");
+                throw new RemoteChannelFatalException(PompLanguage.Pick("Matrix 홈서버 주소가 올바르지 않아요(https://…).", "The Matrix homeserver URL is not valid (https://…)."));
             return uri.GetLeftPart(UriPartial.Path).TrimEnd('/');
         }
 
@@ -222,7 +222,7 @@ namespace Pomp.Features.RemoteChannels.Adapters
         {
             _base = ParseServer(_context.Value(HomeserverUrlKey));
             _token = _context.Value(AccessTokenKey);
-            if (_token.Length == 0) throw new RemoteChannelFatalException(PompLanguage.IsKorean ? "Matrix 액세스 토큰이 없어요." : "The Matrix access token is missing.");
+            if (_token.Length == 0) throw new RemoteChannelFatalException(PompLanguage.Pick("Matrix 액세스 토큰이 없어요.", "The Matrix access token is missing."));
             _join = JoinMode(_context.Value(AutoJoinKey, JoinDirect));
         }
 
@@ -701,7 +701,7 @@ namespace Pomp.Features.RemoteChannels.Adapters
                 if (_encryptedRooms.Count == 0) return null;
                 rooms = string.Join(", ", _encryptedRooms);
             }
-            return PompLanguage.IsKorean ? "암호화된 방의 메시지는 읽을 수 없어요: " + rooms : "Messages in encrypted rooms cannot be read: " + rooms;
+            return PompLanguage.Pick("암호화된 방의 메시지는 읽을 수 없어요: {0}", "Messages in encrypted rooms cannot be read: {0}", rooms);
         }
 
         private static string StripReplyFallback(string body)
@@ -883,11 +883,11 @@ namespace Pomp.Features.RemoteChannels.Adapters
         }
 
         private static string TokenRejected() =>
-            PompLanguage.IsKorean ? "Matrix 홈서버가 액세스 토큰을 거부했어요. 토큰을 확인하세요." : "The Matrix homeserver rejected the access token. Check the token.";
+            PompLanguage.Pick("Matrix 홈서버가 액세스 토큰을 거부했어요. 토큰을 확인하세요.", "The Matrix homeserver rejected the access token. Check the token.");
 
         private static string Failed(int status, string? detail)
         {
-            var text = (PompLanguage.IsKorean ? "Matrix 요청이 실패했어요" : "The Matrix request failed")
+            var text = (PompLanguage.Pick("Matrix 요청이 실패했어요", "The Matrix request failed"))
                 + " (HTTP " + status.ToString(CultureInfo.InvariantCulture) + ")";
             return string.IsNullOrWhiteSpace(detail) ? text + "." : text + ": " + detail;
         }

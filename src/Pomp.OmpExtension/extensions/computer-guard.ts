@@ -109,10 +109,7 @@ export default function computerGuard(pi: ExtensionAPI): void {
 				const enabled = active !== "unreadable" && (name === "computer" ? active.desktop : active.browser);
 				const policy = policies[name];
 				if ((tool === name || (tool === "eval" && enabled)) && typeof policy === "string" && policy.trim().toLowerCase() === "allow")
-					return { block: true, reason: pick(
-						`tools.approval.${name}: allow 설정이 동작별 승인을 건너뜁니다. 이 설정을 제거하거나 prompt로 변경해 주세요.`,
-						`tools.approval.${name}: allow bypasses per-action confirmation. Remove it or change it to prompt.`,
-					) };
+					return { block: true, reason: pick("tools.approval.{0}: allow 설정이 동작별 승인을 건너뜁니다. 이 설정을 제거하거나 prompt로 변경해 주세요.", "tools.approval.{0}: allow bypasses per-action confirmation. Remove it or change it to prompt.", name) };
 			}
 			return undefined;
 		} catch { return { block: true, reason: unauthorized() }; }

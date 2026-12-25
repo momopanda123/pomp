@@ -95,7 +95,7 @@ namespace Pomp.Features
                 lock (gate)
                 {
                     if (target != identity) return; vectors = result; state = "ready";
-                    message = PompLanguage.Pick("로컬 검색 준비됨 · 청크 " + result.Count + "개", "Local search ready · " + result.Count + " chunks") + persistWarning;
+                    message = PompLanguage.Pick("로컬 검색 준비됨 · 청크 {0}개", "Local search ready · {0} chunks", result.Count) + persistWarning;
                 }
             }
             catch (OperationCanceledException) { lock (gate) if (target == identity) { state = "cancelled"; message = PompLanguage.Pick("로컬 임베딩 작업을 취소했어요.", "Local embedding indexing was cancelled."); } }

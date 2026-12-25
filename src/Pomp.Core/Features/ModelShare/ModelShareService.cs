@@ -487,8 +487,9 @@ namespace Pomp.Features.ModelShare
                     var tail = process.Tail();
                     _logger.Warn("Model sharing: " + process.Name + " did not become ready in time." + (tail == null ? "" : " Output: " + tail));
                     throw new ProviderSetupException(SetupText.Get(
-                        process.Name + "이(가) " + timeout.TotalSeconds.ToString("0", CultureInfo.InvariantCulture) + "초 안에 준비되지 않았습니다.",
-                        process.Name + " was not ready within " + timeout.TotalSeconds.ToString("0", CultureInfo.InvariantCulture) + " s."));
+                        "{0}이(가) {1}초 안에 준비되지 않았습니다.",
+                        "{0} was not ready within {1} s.",
+                        process.Name, timeout.TotalSeconds.ToString("0", CultureInfo.InvariantCulture)));
                 }
 
                 await Task.Delay(250, token).ConfigureAwait(false);
@@ -523,9 +524,8 @@ namespace Pomp.Features.ModelShare
         {
             var code = process.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "?";
             var tail = process.Tail();
-            var korean = process.Name + "이(가) 종료되었습니다(코드 " + code + ").";
-            var english = process.Name + " exited (code " + code + ").";
-            return SetupText.Get(tail == null ? korean : korean + " " + tail, tail == null ? english : english + " " + tail);
+            var text = SetupText.Get("{0}이(가) 종료되었습니다(코드 {1}).", "{0} exited (code {1}).", process.Name, code);
+            return tail == null ? text : text + " " + tail;
         }
 
         private static int FreeLoopbackPort(int except)

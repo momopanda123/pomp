@@ -78,7 +78,7 @@ export function createMockAdvisors({ post, root, sessionId, model }: {
     if (mode === 'error' || mode === 'unsupported') { error('Advisor request failed.'); return; }
     if (action === 'load') { post('advisors/reply', { requestId, ok: true, scope, path: paths[scope], exists: exists(scope), hash: hash(scope), document: structuredClone(documents[scope]), warnings: mode === 'warnings' ? ['Invalid advisor entry.'] : [] }); return; }
     if (action === 'save') {
-      if (failConflict || command.baseHash !== hash(scope)) { failConflict = false; revision++; error('Advisor file conflict.'); return; }
+      if (failConflict || command.baseHash !== hash(scope)) { failConflict = false; revision++; post('advisors/reply', { requestId, ok: false, error: 'Advisor file conflict.', conflict: true }); return; }
       if (!command.document || !validAdvisorDocument(command.document)) { error('Invalid advisor settings.'); return; }
       documents[scope] = structuredClone(command.document); revision++;
       post('advisors/reply', { requestId, ok: true, scope, path: paths[scope], hash: hash(scope), applied: mode !== 'not-applied' }); snapshot(); return;

@@ -1,7 +1,7 @@
 import { isBuiltinRoleName, roleDescription, roleJob, roleTitle } from '../bundledDescriptions';
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { newId } from '../format';
-import { useT, type MessageKey } from '../i18n';
+import { useLocale, useT, type MessageKey } from '../i18n';
 import {
   send,
   type AgentsReplyPayload,
@@ -86,9 +86,9 @@ function showField(inputId: string): void {
 }
 /** Under a field: its text is longer than can be saved. Shown as soon as that is so, also for a text that was already too long when the editor opened. */
 function TooLong({ label, length, max, testId }: { label: string; length: number; max: number; testId: string }) {
-  const t = useT();
+  const t = useT(); const locale = useLocale();
   if (length <= max) return null;
-  return <span className="field-error" role="alert" data-testid={testId}>{t('agents.fieldTooLong', { field: label, max: max.toLocaleString(), count: length.toLocaleString() })}</span>;
+  return <span className="field-error" role="alert" data-testid={testId}>{t('agents.fieldTooLong', { field: label, max: max.toLocaleString(locale), count: length.toLocaleString(locale) })}</span>;
 }
 
 interface AgentsPanelProps {
@@ -184,7 +184,7 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
         setDeletePending(false);
         if (!rep.ok) {
           setActionError(rep.error || t('agents.deleteFailed'));
-          if (rep.error?.includes('해시') || rep.error?.toLowerCase().includes('hash') || rep.error?.toLowerCase().includes('conflict')) {
+          if (rep.conflict) {
             setConflictOccurred(true);
           }
         } else {
@@ -524,7 +524,7 @@ function RoleEditorDialog({
         onClose();
       } else {
         setError(rep.error || t('agents.saveFailed'));
-        if (rep.error?.includes('해시') || rep.error?.toLowerCase().includes('hash') || rep.error?.toLowerCase().includes('conflict')) {
+        if (rep.conflict) {
           setConflict(true);
         }
       }
@@ -901,7 +901,7 @@ function TeamEditorDialog({
         onClose();
       } else {
         setError(rep.error || t('agents.saveFailed'));
-        if (rep.error?.includes('해시') || rep.error?.toLowerCase().includes('hash') || rep.error?.toLowerCase().includes('conflict')) {
+        if (rep.conflict) {
           setConflict(true);
         }
       }

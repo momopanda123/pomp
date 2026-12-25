@@ -411,7 +411,7 @@ namespace Pomp.VisualStudio.Editor
                         ? Pomp.Hosting.PompLanguage.Pick("이 구간만 이 대화에서 처음 고치기 전으로 되돌려요. 저장하지 않고, 실행 취소로 되살릴 수 있어요.", "Revert only this range to before this conversation first changed it. Not saved; Undo restores it.")
                         : Pomp.Hosting.PompLanguage.Pick("이 구간을 직접 고쳐서 원복할 수 없어요.", "This range was edited independently and cannot be reverted.")
                 };
-                AutomationProperties.SetName(revert, Pomp.Hosting.PompLanguage.Pick("POMP " + kind + " 원복", "Revert POMP " + kind));
+                AutomationProperties.SetName(revert, Pomp.Hosting.PompLanguage.Pick("POMP {0} 원복", "Revert POMP {0}", kind));
                 ToolTipService.SetShowOnDisabled(revert, true);
                 revert.Click += (sender, args) => { ThreadHelper.ThrowIfNotOnUIThread(); popup.IsOpen = false; current.Revert(View.TextBuffer, entry); args.Handled = true; };
                 stack.Children.Add(revert);
@@ -459,7 +459,7 @@ namespace Pomp.VisualStudio.Editor
                 void Placeholder() { rows.Children.Add(Row(emptyText, changedForeground, changedBackground, italic: true)); placeholderDone = true; }
                 void Omitted()
                 {
-                    rows.Children.Add(Row(Pomp.Hosting.PompLanguage.Pick("… " + omitted + "줄 더 있음 (여기에는 앞부분만 보여요)", "… " + omitted + " more lines (only the first part is shown here)"),
+                    rows.Children.Add(Row(Pomp.Hosting.PompLanguage.Pick("… {0}줄 더 있음 (여기에는 앞부분만 보여요)", "… {0} more lines (only the first part is shown here)", omitted),
                         changedForeground, changedBackground, italic: true));
                     omitted = 0;
                 }

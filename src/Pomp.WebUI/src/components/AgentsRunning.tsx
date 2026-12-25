@@ -1,7 +1,7 @@
 import { useEffect, useMemo } from 'react';
 import { formatDuration } from '../format';
 import { useNow } from '../hooks';
-import { useT } from '../i18n';
+import { useLocale, useT } from '../i18n';
 import type { BackgroundAgentJob, BackgroundAgentState } from '../protocol';
 import { useWorkState } from '../work/store';
 import { isRunningJob } from './BackgroundRunControls';
@@ -44,11 +44,11 @@ export function useObservedAgents(sessionId: string | undefined, connected: bool
 }
 
 export function TaskTime({ job, live, start }: { job: BackgroundAgentJob; live: boolean; start?: number }) {
-  const t = useT(); const reported = job.progress?.durationMs; const update = job.lastUpdate;
+  const t = useT(); const locale = useLocale(); const reported = job.progress?.durationMs; const update = job.lastUpdate;
   const now = useNow(live && reported != null && update != null, 1000);
   const duration = reported == null || update == null ? reported : live ? reported + Math.max(0, now - update) : Math.max(reported, update - (start ?? update));
   const ended = !isRunningJob(job) && update ? new Date(update) : undefined;
   if (!ended && duration == null) return null;
-  const endedLabel = ended ? t('running.endedAt', { time: ended.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) }) : '';
-  return <span className="ui-muted" data-testid={`running-time-${job.id}`} title={ended?.toLocaleString()}>{[duration != null && formatDuration(duration), endedLabel].filter(Boolean).join(' · ')}</span>;
+  const endedLabel = ended ? t('running.endedAt', { time: ended.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) }) : '';
+  return <span className="ui-muted" data-testid={`running-time-${job.id}`} title={ended?.toLocaleString(locale)}>{[duration != null && formatDuration(duration), endedLabel].filter(Boolean).join(' · ')}</span>;
 }

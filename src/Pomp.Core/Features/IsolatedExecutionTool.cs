@@ -53,7 +53,10 @@ namespace Pomp.Features
                 this.owner = owner; this.request = request; this.root = root;
                 Permission = new PermissionRequest { Kind = PermissionKind.ProcessExec, Source = PermissionSource.HostTool, ToolName = "run_sandboxed_command", CanRemember = false,
                     Title = PompLanguage.Pick("이 실험적 AppContainer 명령을 실행할까요?", "Run this experimental AppContainer command?"), Target = root,
-                    Message = PompLanguage.Pick("입력 파일의 복사본으로 네트워크 없이 PowerShell을 실행해요.\n제한 시간: " + request.TimeoutSeconds + "초\n입력: " + string.Join(", ", request.Files.Select(f => f.Path)) + "\n명령:\n" + request.Command, "Runs PowerShell on copies of the input files without network access.\nTimeout: " + request.TimeoutSeconds + " s\nInputs: " + string.Join(", ", request.Files.Select(f => f.Path)) + "\nCommand:\n" + request.Command) };
+                    Message = PompLanguage.Pick(
+                        "입력 파일의 복사본으로 네트워크 없이 PowerShell을 실행해요.\n제한 시간: {0}초\n입력: {1}\n명령:\n{2}",
+                        "Runs PowerShell on copies of the input files without network access.\nTimeout: {0} s\nInputs: {1}\nCommand:\n{2}",
+                        request.TimeoutSeconds, string.Join(", ", request.Files.Select(f => f.Path)), request.Command) };
             }
             public PermissionRequest Permission { get; }
             public async Task<HostToolResult> ExecuteAsync(CancellationToken token)

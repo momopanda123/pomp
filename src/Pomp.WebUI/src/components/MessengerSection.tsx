@@ -377,7 +377,7 @@ function ConnectorDetail({ state, connector, remote, inert, tab, onTab, onClose,
 }
 
 function Overview({ connector, prefix, remote, inert }: { connector: RemoteConnector; prefix: string; remote: RemoteChannels; inert: boolean }) {
-  const t = useT();
+  const t = useT(); const locale = useLocale();
   const id = connector.id;
   const [asking, setAsking] = useState(false);
   const pair = remote.reply(`pair:${id}`); const test = remote.reply(`test:${id}`); const lease = remote.reply(`lease:${id}`); const del = remote.reply(`delete:${id}`);
@@ -404,7 +404,7 @@ function Overview({ connector, prefix, remote, inert }: { connector: RemoteConne
       </div>}
       {connector.usage && <div className="remote-summary-cell">
         <span className="remote-summary-label">{t('remote.m.usage')}</span>
-        <span className="remote-summary-val">{t('remote.m.usageText', { tokens: connector.usage.tokens.toLocaleString(), messages: connector.usage.messages })}</span>
+        <span className="remote-summary-val">{t('remote.m.usageText', { tokens: connector.usage.tokens.toLocaleString(locale), messages: connector.usage.messages })}</span>
       </div>}
     </div>
 
@@ -483,7 +483,7 @@ function PairingPanel({ connector, prefix, remote, inert }: { connector: RemoteC
 }
 
 function AllowList({ connector, remote, inert, kind }: { connector: RemoteConnector; remote: RemoteChannels; inert: boolean; kind: 'users' | 'rooms' }) {
-  const t = useT();
+  const t = useT(); const locale = useLocale();
   const items = kind === 'users' ? connector.users.map(user => ({ id: user.id, name: user.name, at: user.pairedAt })) : connector.rooms.map(room => ({ id: room.id, name: room.name, at: room.addedAt }));
   const title = t(kind === 'users' ? 'remote.m.users' : 'remote.m.rooms');
   return <div className="remote-allow-block" data-testid={`remote-${kind}`}>
@@ -499,7 +499,7 @@ function AllowList({ connector, remote, inert, kind }: { connector: RemoteConnec
           return <div key={item.id} role="listitem" className="remote-allow-row" data-testid={`remote-${kind}-${item.id}`}>
             <div className="remote-allow-info" title={plainControls(item.id)}>
               <strong className="remote-name">{revealControls(name)}</strong>
-              <span className="remote-allow-meta ui-mono">{plainControls(item.name ? item.id : '')}{item.at ? `${item.name ? ' · ' : ''}${new Date(item.at).toLocaleDateString()}` : ''}</span>
+              <span className="remote-allow-meta ui-mono">{plainControls(item.name ? item.id : '')}{item.at ? `${item.name ? ' · ' : ''}${new Date(item.at).toLocaleDateString(locale)}` : ''}</span>
               {answer?.error && <span className="ui-sub ui-err" role="alert">{revealControls(answer.error)}</span>}
             </div>
             <IconButton icon="trash" tone="danger" testId={`remote-remove-${kind}-${item.id}`} disabled={inert || answer?.pending}
@@ -594,13 +594,13 @@ function ActivitySection({ state, remote, inert }: { state: RemoteState; remote:
 const KINDS: Record<string, true> = { message: true, command: true, approval: true, pair: true, state: true, limit: true, stale: true, denied: true };
 
 function ActivityRow({ entry, name }: { entry: RemoteActivity; name: string }) {
-  const t = useT();
+  const t = useT(); const locale = useLocale();
   const at = new Date(entry.at);
   const kind = Object.hasOwn(KINDS, entry.kind) ? t(`remote.m.kind.${entry.kind as 'message'}`) : entry.kind;
   const who = [entry.user, entry.room].filter(Boolean).join(' · ');
   return <li className={`remote-activity-row level-${entry.level}`} data-testid="remote-activity-row">
-    <time className="remote-activity-time" dateTime={entry.at} title={Number.isNaN(at.getTime()) ? undefined : at.toLocaleString()}>
-      {Number.isNaN(at.getTime()) ? '' : at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>
+    <time className="remote-activity-time" dateTime={entry.at} title={Number.isNaN(at.getTime()) ? undefined : at.toLocaleString(locale)}>
+      {Number.isNaN(at.getTime()) ? '' : at.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })}</time>
     <Badge tone={entry.level === 'error' ? 'error' : entry.level === 'warn' ? 'warn' : 'neutral'}>{plainControls(kind)}</Badge>
     <span className="remote-activity-body">
       <span className="remote-activity-meta">{plainControls(who ? `${name} · ${who}` : name)}</span>

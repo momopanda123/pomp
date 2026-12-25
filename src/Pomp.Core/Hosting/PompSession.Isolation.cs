@@ -46,7 +46,7 @@ namespace Pomp.Hosting
                 async path =>
                 {
                     var opened = await AdapterGuard.TryRunAsync(token => adapters.Editor.OpenDocumentAsync(path, null, token), _options.AdapterTimeout, _logger, "open isolation patch", _disposeCts.Token).ConfigureAwait(false);
-                    if (!opened.Succeeded || !opened.Value) throw new InvalidOperationException(PompLanguage.Pick("편집기에서 패치를 열지 못했어요: " + path, "Could not open the patch in the editor: " + path));
+                    if (!opened.Succeeded || !opened.Value) throw new InvalidOperationException(PompLanguage.Pick("편집기에서 패치를 열지 못했어요: {0}", "Could not open the patch in the editor: {0}", path));
                 });
 
         /// <summary>The folder holding <c>.git</c> (a directory, or a file for worktrees and submodules) at or above <paramref name="start"/>.</summary>

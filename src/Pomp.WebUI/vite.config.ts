@@ -59,7 +59,7 @@ export default defineConfig({
           groups: [
             { name: 'diagram-runtime', test: /\?langium$/ },
             { name: 'react', test: /node_modules[\\/](?:react|react-dom|scheduler)[\\/]/ },
-            { name: 'translations', test: /[\\/]src[\\/]i18n\.ts$/ },
+            { name: 'translations', test: /[\\/]src[\\/](?:i18n|conversationI18n|i18n[\\/]\w+)\.ts$/ },
             { name: 'session', test: /[\\/]src[\\/]state\.ts$/ },
             { name: 'agents', test: /[\\/]components[\\/]AgentsPanel\.tsx$/ },
             { name: 'tools', test: /[\\/]components[\\/]tools[\\/]ToolsTab\.tsx$/ },

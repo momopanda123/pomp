@@ -64,8 +64,9 @@ namespace Pomp.Features
                             all.Observe();
                             if (cancellationToken.IsCancellationRequested) throw;
                             throw new ProviderSetupException(SetupText.Get(
-                                "사용량 조회가 시간 초과되었습니다 (" + timeout.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture) + "초).",
-                                "The usage lookup timed out (" + timeout.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture) + " s)."));
+                                "사용량 조회가 시간 초과되었습니다 ({0}초).",
+                                "The usage lookup timed out ({0} s).",
+                                timeout.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture)));
                         }
                     }
 
@@ -75,9 +76,7 @@ namespace Pomp.Features
                     if (code.HasValue && code.Value != 0)
                     {
                         logger.Debug("Usage CLI exited with code " + code.Value.ToString(CultureInfo.InvariantCulture));
-                        throw new ProviderSetupException(SetupText.Get(
-                            "사용량 조회가 코드 " + code.Value.ToString(CultureInfo.InvariantCulture) + "(으)로 끝났습니다.",
-                            "The usage lookup exited with code " + code.Value.ToString(CultureInfo.InvariantCulture) + "."));
+                        throw new ProviderSetupException(SetupText.Get("사용량 조회가 코드 {0}(으)로 끝났습니다.", "The usage lookup exited with code {0}.", code.Value.ToString(CultureInfo.InvariantCulture)));
                     }
 
                     return new UTF8Encoding(false).GetString(stdout.Result);

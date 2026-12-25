@@ -873,7 +873,7 @@ namespace Pomp.Hosting
             launch.Environment["POMP_VERIFY_GATE"] = _settings.VerifyAfterEdits ? "1" : "0";
 
             // Read by the extension's command output (VS status, guard), which shows in the chat in the POMP language.
-            launch.Environment["POMP_LANGUAGE"] = PompLanguage.IsKorean ? "ko" : "en";
+            launch.Environment["POMP_LANGUAGE"] = PompLanguage.Current.Code;
 
             // omp's own tool-issue reporting (the report_issue tool, sent to the engine vendor's collector) is for omp's development.
             // Left on, the model spends a tool call on such a report whenever a tool surprises it.
@@ -1062,7 +1062,7 @@ namespace Pomp.Hosting
                 if (string.IsNullOrWhiteSpace(model) || model == _refusedModel) return;
                 _refusedModel = model;
             }
-            PostNotice("warning", PompLanguage.Pick($"저장된 모델 {model!.Trim()}을(를) 찾을 수 없어 기본 모델로 시작해요.", $"The saved model {model!.Trim()} was not found; starting with the default model."));
+            PostNotice("warning", PompLanguage.Pick("저장된 모델 {0}을(를) 찾을 수 없어 기본 모델로 시작해요.", "The saved model {0} was not found; starting with the default model.", model!.Trim()));
             Task.Run(() => _bridge.StartAsync(CancellationToken.None)).Forget(_logger, "start without the saved model");
         }
 

@@ -63,8 +63,9 @@ namespace Pomp.Hosting
 
         private string? CurrentSlashAction(string text) { ResolveSlashCommand(text, null, out var action); return action; }
         private static InvalidOperationException UnavailableAction(string name) => new InvalidOperationException(PompLanguage.Pick(
-            "현재 대화에서 /" + name + " 명령을 사용할 수 없어요. 명령 목록과 스킬 설정을 확인해 주세요.",
-            "/" + name + " is not available in this conversation. Check the command list and skill settings."));
+            "현재 대화에서 /{0} 명령을 사용할 수 없어요. 명령 목록과 스킬 설정을 확인해 주세요.",
+            "/{0} is not available in this conversation. Check the command list and skill settings.",
+            name));
 
         private string ResolveSlashCommand(string text, string? expected, out string? action)
         {

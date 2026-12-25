@@ -8,6 +8,19 @@ const ko = {
   'ui.col.name': '이름', 'ui.col.scope': '범위', 'ui.col.status': '상태', 'ui.col.model': '모델', 'ui.col.time': '시각', 'ui.col.file': '파일',
   'ui.scope.project': '프로젝트', 'ui.scope.user': '전역',
   'ui.sub': '구독', 'ui.apiKey': 'API 키',
+  'basket.title': '컨텍스트 바구니',
+  'terminal.findings': '출력에서 찾은 오류·경고',
+  'terminal.truncated': '출력 일부 생략',
+  'playback.noReply': '녹화 응답을 받지 못했어요',
+  'playback.title': '캡처한 출력 재생',
+  'playback.capture': '출력 스냅샷 가져오기',
+  'playback.truncated': '기록 일부 생략',
+  'playback.pause': '재생 일시정지',
+  'playback.play': '출력 재생',
+  'playback.rewind': '처음으로',
+  'playback.speed': '출력 재생 속도',
+  'playback.position': '출력 녹화 위치',
+  'playback.empty': '(캡처한 출력 없음)',
 } as const;
 
 const en: Record<keyof typeof ko, string> = {
@@ -19,6 +32,19 @@ const en: Record<keyof typeof ko, string> = {
   'ui.col.name': 'Name', 'ui.col.scope': 'Scope', 'ui.col.status': 'Status', 'ui.col.model': 'Model', 'ui.col.time': 'Time', 'ui.col.file': 'File',
   'ui.scope.project': 'Project', 'ui.scope.user': 'Global',
   'ui.sub': 'Subscription', 'ui.apiKey': 'API key',
+  'basket.title': 'Context basket',
+  'terminal.findings': 'Errors and warnings in retained output',
+  'terminal.truncated': 'Output truncated',
+  'playback.noReply': 'No recording response received',
+  'playback.title': 'Replay captured output',
+  'playback.capture': 'Capture output snapshot',
+  'playback.truncated': 'Recording truncated',
+  'playback.pause': 'Pause playback',
+  'playback.play': 'Play output',
+  'playback.rewind': 'Rewind recording',
+  'playback.speed': 'Output playback speed',
+  'playback.position': 'Output recording position',
+  'playback.empty': '(no captured output)',
 };
 
 export const uiStrings = { ko, en };

@@ -70,6 +70,7 @@ namespace Pomp.Hosting
                                 _backgroundAgents.ObserveLifecycle(jobPayload); _isolationResults?.Observe(jobPayload, root, session);
                             }
                             else _backgroundAgents.ObserveProgress(jobPayload);
+                            RefreshNativeUltraTokens();
                         }
                         else _backgroundAgents.Schedule();
                         break;
@@ -556,9 +557,7 @@ namespace Pomp.Hosting
             if (delayMs.HasValue && delayMs.Value >= 1000 && !double.IsInfinity(delayMs.Value))
             {
                 var seconds = Math.Max(1, (int)Math.Round(delayMs.Value / 1000.0));
-                message.Append(PompLanguage.Pick(
-                    " · " + seconds.ToString(CultureInfo.InvariantCulture) + "초 후",
-                    " · in " + seconds.ToString(CultureInfo.InvariantCulture) + "s"));
+                message.Append(PompLanguage.Pick(" · {0}초 후", " · in {0}s", seconds.ToString(CultureInfo.InvariantCulture)));
             }
             if (!string.IsNullOrWhiteSpace(reason))
             {
@@ -868,7 +867,7 @@ namespace Pomp.Hosting
                     error = new UiErrorInfo
                     {
                         Code = "pipeline_incomplete",
-                        Message = PompLanguage.Pick($"순차 실행을 완료하지 못했어요. 미완료 단계: {member}", $"The pipeline did not finish. Incomplete stage: {member}"),
+                        Message = PompLanguage.Pick("순차 실행을 완료하지 못했어요. 미완료 단계: {0}", "The pipeline did not finish. Incomplete stage: {0}", member),
                     };
                 }
                 end = new ChatTurnEndPayload { PromptId = promptId, Status = status, Error = error };
@@ -1158,6 +1157,7 @@ namespace Pomp.Hosting
                     return false;
                 }
                 previousMode = scopeChanged ? null : _info.Mode;
+                if (scopeChanged) _nativeModeReportedTokens = false;
                 if (scopeChanged || confirmSession)
                 {
                     _modeRevision++;
@@ -1534,13 +1534,16 @@ namespace Pomp.Hosting
             var copied = origin.Change == WorkspaceOrigin.Change.Copied;
             _logger.Info("POMP data " + (copied ? "copied" : "moved") + " from " + from + "; paths were rewritten, conversations kept.");
             PostNotice("info", copied
-                ? PompLanguage.Pick(from + "에서 복사한 POMP 데이터의 대화와 기록 경로를 이 작업 영역으로 고쳐, 이전 대화를 그대로 이어 쓸 수 있어요.",
-                    "The POMP data copied from " + from + " now points at this workspace: its conversations and records carry on here.")
-                : PompLanguage.Pick("작업 영역이 " + from + "에서 옮겨져, POMP 대화와 기록의 경로를 새 위치로 고쳤어요.",
-                    "This workspace moved from " + from + "; POMP's conversations and records now point at the new location."));
+                ? PompLanguage.Pick(
+                    "{0}에서 복사한 POMP 데이터의 대화와 기록 경로를 이 작업 영역으로 고쳐, 이전 대화를 그대로 이어 쓸 수 있어요.",
+                    "The POMP data copied from {0} now points at this workspace: its conversations and records carry on here.",
+                    from)
+                : PompLanguage.Pick("작업 영역이 {0}에서 옮겨져, POMP 대화와 기록의 경로를 새 위치로 고쳤어요.", "This workspace moved from {0}; POMP's conversations and records now point at the new location.", from));
             if (origin.Quarantine != null && !origin.Recycled)
-                PostNotice("warning", PompLanguage.Pick("이전 위치의 격리 작업 사본을 휴지통으로 옮기지 못해 " + origin.Quarantine + "에 모아 두었어요. 필요 없으면 지워도 돼요.",
-                    "The isolation copies of the old location could not be recycled; they are gathered in " + origin.Quarantine + ". You can delete it."));
+                PostNotice("warning", PompLanguage.Pick(
+                    "이전 위치의 격리 작업 사본을 휴지통으로 옮기지 못해 {0}에 모아 두었어요. 필요 없으면 지워도 돼요.",
+                    "The isolation copies of the old location could not be recycled; they are gathered in {0}. You can delete it.",
+                    origin.Quarantine));
         }
 
         private static readonly System.Text.RegularExpressions.Regex TerminalEscape = new System.Text.RegularExpressions.Regex(
@@ -1591,13 +1594,10 @@ namespace Pomp.Hosting
                 + (string.IsNullOrEmpty(frameData.Event) ? string.Empty : " (" + frameData.Event + ")")
                 + " failed: " + (frameData.Error ?? "unknown error");
             _logger.Warn(message);
-            var pageMessage = PompLanguage.Pick(
-                "확장" + (string.IsNullOrEmpty(name) ? string.Empty : " '" + name + "'")
-                + (string.IsNullOrEmpty(frameData.Event) ? string.Empty : " (" + frameData.Event + ")")
-                + "에서 오류가 발생했어요: " + (frameData.Error ?? "알 수 없는 오류"),
-                "Extension" + (string.IsNullOrEmpty(name) ? string.Empty : " '" + name + "'")
-                + (string.IsNullOrEmpty(frameData.Event) ? string.Empty : " (" + frameData.Event + ")")
-                + " failed: " + (frameData.Error ?? "unknown error"));
+            var source = (string.IsNullOrEmpty(name) ? string.Empty : " '" + name + "'")
+                + (string.IsNullOrEmpty(frameData.Event) ? string.Empty : " (" + frameData.Event + ")");
+            var pageMessage = PompLanguage.Pick("확장{0}에서 오류가 발생했어요: {1}", "Extension{0} failed: {1}",
+                source, frameData.Error ?? PompLanguage.Pick("알 수 없는 오류", "unknown error"));
             PostNotice("warning", pageMessage);
         }
 

@@ -58,7 +58,6 @@ export function ContextBasket({ files, draftRequestFiles, requestFiles, readOnly
   dispatch: Dispatch<Action>; locale: string; workspaceKey?: string; sessionId?: string; model?: ModelInfo; connected: boolean; disabled: boolean;
 }) {
   const t = useT();
-  const ko = locale.toLowerCase().startsWith('ko');
   // The attached files, paged (a basket can hold thousands).
   const pagedFiles = usePaged(files, workspaceKey ?? '', 10);
   const drag = useRef<{ nonce: string; path: string; signature: string; workspace?: string } | null>(null);
@@ -122,7 +121,7 @@ export function ContextBasket({ files, draftRequestFiles, requestFiles, readOnly
   });
   return <section className="context-basket">
     <header className="context-basket-summary">
-      <h3>{ko ? '컨텍스트 바구니' : 'Context basket'}</h3>
+      <h3>{t('basket.title')}</h3>
       {visible && <DraftTokenCounter files={files} requestFiles={requestFiles} readOnly={readOnly} selectionVersion={selectionVersion} root={workspaceKey} sessionId={sessionId} model={model} connected={connected} locale={locale} />}
     </header>
     {visible && <RequestScope draftRequestFiles={draftRequestFiles ?? []} dispatch={dispatch} disabled={disabled} />}

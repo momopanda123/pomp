@@ -115,7 +115,7 @@ namespace Pomp.Features
             if (!ValidCertificatePem(certificatePem))
                 throw new ProviderSetupException(SetupText.Get("공유 PC의 인증서가 올바르지 않습니다.", "The sharing PC's certificate is invalid."));
             // The sharing PC's own name, shown only after sanitizing (one line, at most 40 characters).
-            var baseName = SetupSanitize.Line(sharingName, 40) ?? SetupText.Get("다른 PC", "Shared PC");
+            var baseName = SetupSanitize.Line(sharingName, 40) ?? SetupText.Get("다른 PC", "Other PC");
             lock (_lock)
             {
                 try

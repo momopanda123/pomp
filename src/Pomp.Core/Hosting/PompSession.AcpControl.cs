@@ -360,9 +360,7 @@ namespace Pomp.Hosting
                 if (activeMembers.Count == 0)
                 {
                     var tags = string.Join(", ", team.Members.Select(m => "@" + m));
-                    throw new InvalidOperationException(PompLanguage.Pick(
-                        $"응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. ({tags})",
-                        $"No team members matched. Tag a member with @ to ask them. ({tags})"));
+                    throw new InvalidOperationException(PompLanguage.Pick("응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. ({0})", "No team members matched. Tag a member with @ to ask them. ({0})", tags));
                 }
                 if (team.Isolation && FindGitRoot(ConversationRoot) == null)
                     throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 Git 저장소가 아니에요.", "The workspace is not a Git repository."));

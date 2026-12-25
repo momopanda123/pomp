@@ -58,7 +58,7 @@ namespace Pomp.Features
             Fields = RowFields, CheckRow = row => CheckCurrent(row, "user"),
             Busy = ("다른 창에서 PC 전체 지식을 쓰고 있어요.", "This PC's knowledge is busy in another window."),
             Full = ("PC 전체 지식 저장소가 가득 찼어요.", "This PC's knowledge store is full."),
-            Unreadable = ($"전역 지식 폴더(~/.pomp/{KnowledgeStorageLayout.FolderName})를 읽지 못했어요: ", $"Global knowledge folder (~/.pomp/{KnowledgeStorageLayout.FolderName}) could not be read: "),
+            Unreadable = ("전역 지식 폴더(~/.pomp/knowledge)를 읽지 못했어요: ", "Global knowledge folder (~/.pomp/knowledge) could not be read: "),
         };
 
         private readonly Slot store;
@@ -119,12 +119,14 @@ namespace Pomp.Features
         }
 
         internal static string DuplicateIdProblem => PompLanguage.Pick(
-            $"프로젝트와 전역 지식에 같은 ID가 있어요. 두 {KnowledgeStorageLayout.FolderName} 폴더의 중복 ID를 해결해 주세요.",
-            $"Project and global knowledge share an ID. Resolve the duplicate in the two {KnowledgeStorageLayout.FolderName} folders.");
+            "프로젝트와 전역 지식에 같은 ID가 있어요. 두 {0} 폴더의 중복 ID를 해결해 주세요.",
+            "Project and global knowledge share an ID. Resolve the duplicate in the two {0} folders.",
+            KnowledgeStorageLayout.FolderName);
 
         private static InvalidOperationException Unavailable() => new InvalidOperationException(PompLanguage.Pick(
-            $"사용할 수 없는 지식 파일(.pomp/{KnowledgeStorageLayout.FolderName})을 확인하거나 복구해 주세요.",
-            $"Check or restore the unavailable knowledge folder (.pomp/{KnowledgeStorageLayout.FolderName})."));
+            "사용할 수 없는 지식 파일(.pomp/{0})을 확인하거나 복구해 주세요.",
+            "Check or restore the unavailable knowledge folder (.pomp/{0}).",
+            KnowledgeStorageLayout.FolderName));
 
         // Null means unavailable, never a writable empty scope. Inspect reports the problem; ordinary reads
         // need neither the legacy body nor the details of a parser error to use the other scope.
@@ -526,7 +528,7 @@ namespace Pomp.Features
         {
             if (kind != "role" && kind != "team") throw new ArgumentException(PompLanguage.Pick("대상이 올바르지 않아요.", "The assign target is invalid."));
             if (name == null || !TeamNameRegex.IsMatch(name))
-                throw new ArgumentException(PompLanguage.Pick(kind == "role" ? "역할 이름이 올바르지 않아요." : "팀 ID가 올바르지 않아요.", kind == "role" ? "The role name is invalid." : "The team id is invalid."));
+                throw new ArgumentException(kind == "role" ? PompLanguage.Pick("역할 이름이 올바르지 않아요.", "The role name is invalid.") : PompLanguage.Pick("팀 ID가 올바르지 않아요.", "The team id is invalid."));
             var wanted = new HashSet<string>(ids ?? Enumerable.Empty<string>(), StringComparer.Ordinal);
             if (wanted.Any(i => i == null || !IdRegex.IsMatch(i))) throw new ArgumentException(PompLanguage.Pick("지식이 바뀌었거나 지워졌어요.", "The knowledge changed or was deleted."));
             var visible = new HashSet<string>(visibleIds, StringComparer.Ordinal);

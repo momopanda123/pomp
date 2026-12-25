@@ -3,7 +3,7 @@ import { useViewChoice } from '../../useViewChoice';
 import { useKnowledge } from '../../knowledgeState';
 import { sameRoot } from '../../knowledge';
 import { useTabBadgeState, type ToolsSubKeys } from '../../tabBadges';
-import { toolsTranslate } from '../../i18n/toolsStrings';
+import { toolsTranslate } from '../../toolsTranslate';
 import { toolsTabDomains, useToolsState } from '../../toolsState';
 import { normalizeToolsView, toolsViews, type ToolsView } from '../../toolsViews';
 import type { ConversationPartner } from '../../conversationProtocol';

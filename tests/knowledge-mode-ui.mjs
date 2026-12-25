@@ -388,7 +388,7 @@ try {
   await load('en', 'light', 320, 'knowledge=migrate&models=error');
   await visible(`${id(model)}:disabled`);
   await observeKnowledge();
-  assert.match(await text(dialog), /Update API keys first/);
+  assert.match(await text(dialog), /API keys are updated first/);
   await page.evaluate(() => window.pompMockHost.knowledge.setBatchDelay(120));
   await click(confirm);
   await visible(id('knowledge-update-progress'));

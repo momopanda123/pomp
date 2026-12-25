@@ -325,12 +325,10 @@ namespace Pomp.Features.RemoteChannels.Adapters.External
                 listener.Stop();
                 if (ex.SocketErrorCode == SocketError.AddressAlreadyInUse || ex.SocketErrorCode == SocketError.AccessDenied)
                 {
-                    throw new RemoteChannelException(PompLanguage.Pick(
-                        port + " 포트를 이미 다른 프로그램이 쓰고 있어요. 다른 포트를 고르세요.",
-                        "Port " + port + " is already in use by another program. Choose another port."));
+                    throw new RemoteChannelException(PompLanguage.Pick("{0} 포트를 이미 다른 프로그램이 쓰고 있어요. 다른 포트를 고르세요.", "Port {0} is already in use by another program. Choose another port.", port));
                 }
                 if (address.AddressFamily == AddressFamily.InterNetworkV6) throw;
-                throw new RemoteChannelException(PompLanguage.Pick(port + " 포트로 받지 못해요: ", "Cannot listen on port " + port + ": ") + ex.Message);
+                throw new RemoteChannelException(PompLanguage.Pick("{0} 포트로 받지 못해요: ", "Cannot listen on port {0}: ", port) + ex.Message);
             }
         }
 
@@ -380,7 +378,7 @@ namespace Pomp.Features.RemoteChannels.Adapters.External
             {
                 var status = (int)response.StatusCode;
                 if (status < 200 || status >= 300)
-                    throw new IOException(PompLanguage.Pick("보낼 주소가 HTTP " + status + "로 답했어요.", "The outbound URL answered HTTP " + status + "."));
+                    throw new IOException(PompLanguage.Pick("보낼 주소가 HTTP {0}로 답했어요.", "The outbound URL answered HTTP {0}.", status));
                 if (!readAnswer) return null;
                 byte[] bytes;
                 try

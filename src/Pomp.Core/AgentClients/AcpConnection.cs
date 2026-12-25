@@ -32,7 +32,7 @@ namespace Pomp.AgentClients
             -32002 => PompLanguage.Pick("이 작업 영역에서 Antigravity 세션을 찾을 수 없어요.", "The Antigravity session was not found in this workspace."),
             -32601 => PompLanguage.Pick("설치된 Antigravity CLI가 이 작업을 지원하지 않아요.", "The installed Antigravity CLI does not support this action."),
             -32602 => PompLanguage.Pick("Antigravity CLI가 요청한 값을 지원하지 않아요.", "Antigravity CLI does not support the requested value."),
-            _ => PompLanguage.Pick($"Antigravity ACP 요청에 실패했어요(코드 {code}). CLI 로그를 확인하세요.", $"Antigravity ACP request failed (code {code}). Check the CLI log."),
+            _ => PompLanguage.Pick("Antigravity ACP 요청에 실패했어요(코드 {0}). CLI 로그를 확인하세요.", "Antigravity ACP request failed (code {0}). Check the CLI log.", code),
         });
     }
 

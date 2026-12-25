@@ -1,9 +1,8 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import { roleTitle } from '../bundledDescriptions';
 import { newId } from '../format';
 import { useT } from '../i18n';
-import { MAX_ULTRA_WORKERS } from '../modeContext';
-import { send, type UltraWorkerEntry } from '../protocol';
+import { send, type UltraWorkerEntry, type UltraWorkerStatus } from '../protocol';
 import { isAcpRole, groupModelsWithServers, hostProviderName, localizedProviderName, thinkingLabel, type SetupState } from '../setup';
 import type { Feedback } from '../setupCommands';
 import { useRoster } from '../teamsCache';
@@ -13,20 +12,32 @@ import { PickerPopover, unavailableServerPickerItem } from './ModelPickers';
 import { plainControls, revealControls } from './RevealControls';
 import { matches } from './ui';
 
+/** What the row's worker is doing in the current turn; the message opens and closes its chat. */
+export interface WorkerProgress {
+  status: UltraWorkerStatus | 'waiting';
+  text: string;
+  /** Tasks the row got in this turn. */
+  count: number;
+  open: boolean;
+  /** Set to the button of the open chat, which takes the focus back when the chat closes. */
+  buttonRef: RefObject<HTMLButtonElement | null>;
+  onToggle: () => void;
+}
+
 interface WorkerProps {
   workers: UltraWorkerEntry[];
   index: number;
-  maxWorkers?: number;
   setup: SetupState | null;
   models: Feedback;
   requestModels: () => void;
   levels?: string[];
   disabled: boolean;
   onChange: (workers: UltraWorkerEntry[]) => void;
+  progress?: WorkerProgress;
 }
 
 /** Both controls edit only session/mode, never the chat model or its thinking level. */
-export function UltraWorkerPicker({ workers, index, maxWorkers = MAX_ULTRA_WORKERS, setup, models, requestModels, levels, disabled, onChange }: WorkerProps) {
+export function UltraWorkerPicker({ workers, index, setup, models, requestModels, levels, disabled, onChange, progress }: WorkerProps) {
   const t = useT();
   const button = useRef<HTMLButtonElement>(null);
   const { worker, thinking } = workers[index];
@@ -81,12 +92,11 @@ export function UltraWorkerPicker({ workers, index, maxWorkers = MAX_ULTRA_WORKE
   const level = thinkingLabel(t, thinking ?? 'auto');
   const thinkingTitle = t('mode.workerThinking', { level });
   const error = setup?.modelsError ?? models.error;
+  const progressText = progress && plainControls(progress.text);
   return <div className="mode-worker" ref={root} onBlur={event => {
     if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setOpen(undefined);
   }}>
     <div className="mode-worker-ops">
-      <button type="button" className="btn subtle" data-testid="ultra-worker-add" title={t('mode.workerAdd')} aria-label={t('mode.workerAdd')}
-        disabled={disabled || workers.length >= maxWorkers} onClick={() => onChange([...workers, {}])}>+</button>
       <button type="button" className="btn subtle" data-testid="ultra-worker-remove" title={t('mode.workerRemove')} aria-label={t('mode.workerRemove')}
         disabled={disabled || workers.length <= 1} onClick={() => onChange(workers.filter((_, i) => i !== index))}>−</button>
     </div>
@@ -103,6 +113,19 @@ export function UltraWorkerPicker({ workers, index, maxWorkers = MAX_ULTRA_WORKE
       onClick={() => open === 'thinking' ? close() : setOpen('thinking')}>
       <span><span className="mode-worker-label">{t('picker.thinkingShort')}: </span>{level}</span><Icon name="chevronDown" size={11} />
     </button>
+    {progress && <button ref={progress.open ? progress.buttonRef : undefined} type="button"
+      className={`btn subtle small mode-worker-progress status-${progress.status}${progress.open ? ' is-open' : ''}`}
+      data-testid={`ultra-worker-progress-${index}`} aria-expanded={progress.open}
+      title={`${t(progress.open ? 'mode.workerCollapse' : 'mode.workerOpen')} · ${progressText?.slice(0, 300)}`}
+      onClick={progress.onToggle} onKeyDown={event => {
+        if (event.key === 'Escape' && progress.open) { event.preventDefault(); event.stopPropagation(); progress.onToggle(); }
+      }}>
+      {progress.status === 'running' ? <span className="spinner" aria-hidden="true" />
+        : <Icon name={progress.status === 'completed' ? 'check' : progress.status === 'error' ? 'error' : 'dot'} size={11} />}
+      <span className="mode-worker-progress-text">{progressText}</span>
+      {progress.count > 1 && <span className="mode-worker-progress-count">×{progress.count}</span>}
+      <Icon name={progress.open ? 'chevronDown' : 'chevron'} size={11} />
+    </button>}
     {open === 'thinking' && !thinkingDisabled && <PickerPopover placement="up" anchorRef={thinkingButton} id={id}
       testId="ultra-thinking-picker" label={thinkingTitle} onEscape={close} items={items}
       onChoose={item => {

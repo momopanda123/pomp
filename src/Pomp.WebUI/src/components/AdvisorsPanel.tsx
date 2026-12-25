@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ADVISOR_TOOLS, advisorSlug, splitAdvisorModel, validAdvisorDocument, type AdvisorsController } from '../advisors';
-import { useT, type Translate } from '../i18n';
+import { useLocale, useT, type Translate } from '../i18n';
 import { onMessage, type AdvisorDocument, type AdvisorEntry, type AdvisorNote, type AdvisorScope, type AdvisorsReplyPayload, type AdvisorsStatePayload } from '../protocol';
 import { formatCount } from '../format';
 import { SeverityBadge } from './AdvisorNotes';
@@ -57,11 +57,11 @@ function presetTitle(name: string, t: Translate): string {
   }
 }
 /** When a note came: the time, with the date when it was not today. */
-function noteTime(at: string | undefined): { label: string; title: string } {
+function noteTime(at: string | undefined, locale: string): { label: string; title: string } {
   const time = at ? new Date(at) : undefined;
   if (!time || !Number.isFinite(time.getTime())) return { label: '', title: '' };
-  const clock = time.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-  return { label: time.toDateString() === new Date().toDateString() ? clock : `${time.toLocaleDateString(undefined, { month: 'numeric', day: 'numeric' })} ${clock}`, title: time.toLocaleString() };
+  const clock = time.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
+  return { label: time.toDateString() === new Date().toDateString() ? clock : `${time.toLocaleDateString(locale, { month: 'numeric', day: 'numeric' })} ${clock}`, title: time.toLocaleString(locale) };
 }
 type RunningAdvisor = AdvisorsStatePayload['advisors'][number];
 const known = (value: number | null | undefined): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -82,7 +82,7 @@ const statusTone = (status: string | undefined): BadgeTone => status === 'active
 export function AdvisorsPanel({ controller, setup, setupReplies, connected, selected, inert, root, sessionId }: {
   controller: AdvisorsController; setup: SetupState | null; setupReplies: SetupReply[]; connected: boolean; selected: boolean; inert: boolean; root?: string; sessionId?: string;
 }) {
-  const t = useT(); const { state, pending, generation, command } = controller;
+  const t = useT(); const locale = useLocale(); const { state, pending, generation, command } = controller;
   const setupCmd = useSetupCommands(setupReplies, t);
   const modelsPending = setupCmd.feedback('models').pending;
   const requestModels = useCallback(() => {
@@ -115,7 +115,7 @@ export function AdvisorsPanel({ controller, setup, setupReplies, connected, sele
   const canSave = !locked && !!document && !conflict;
   const replyError = (reply: AdvisorsReplyPayload) => {
     setError(reply.error || t('advisors.failed'));
-    if (/conflict|hash|해시|충돌/i.test(reply.error ?? '')) setConflict(true);
+    if (reply.conflict) setConflict(true);
   };
   const reload = useCallback(async () => {
     if (!connected || state?.supported !== true) return;
@@ -266,7 +266,7 @@ export function AdvisorsPanel({ controller, setup, setupReplies, connected, sele
         </Toolbar>
         <DataTable testId="advisors-notes" label={t('advisors.notesTitle')} columns="minmax(0, 1fr) auto" empty={!notesShown.length} emptyRows={2} head={[t('advisors.note'), t('advisors.time')]}>
           {notesPaged.slice.map(({ note, index }) => {
-            const shown = openNotes.has(index); const time = noteTime(note.at);
+            const shown = openNotes.has(index); const time = noteTime(note.at, locale);
             return <Row key={index} testId={`advisor-note-${index}`}>
               <Cell wrap><button type="button" className="advisor-note-toggle" aria-expanded={shown} data-testid={`advisor-note-toggle-${index}`} onClick={() => toggleNote(index)}>
                 <Icon name={shown ? 'chevronDown' : 'chevron'} size={12} /><SeverityBadge severity={note.severity} t={t} />{!shown && <span className="advisor-note-preview">{plainControls(note.note)}</span>}</button>

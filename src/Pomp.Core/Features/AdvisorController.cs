@@ -274,7 +274,7 @@ namespace Pomp.Features
             }
             catch (OperationCanceledException) { reply["error"] = ErrorMessage("expired"); }
             catch (TimeoutException) { reply["error"] = ErrorMessage("expired"); }
-            catch (Exception ex) { reply["error"] = ErrorMessage(ex is InvalidOperationException || ex is ArgumentException ? ex.Message : "advisor-failed"); }
+            catch (Exception ex) { reply["conflict"] = ex.Message == "conflict"; reply["error"] = ErrorMessage(ex is InvalidOperationException || ex is ArgumentException ? ex.Message : "advisor-failed"); }
             lock (gate) if (!disposed) ui.Post(UiMessageTypes.AdvisorsReply, reply, UiDelivery.State);
         }
         private bool Matches(AdvisorOperationContext context) => ReferenceEquals(identity, context.Identity) && sessionId == context.SessionId;

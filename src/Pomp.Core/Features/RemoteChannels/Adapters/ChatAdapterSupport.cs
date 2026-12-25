@@ -165,6 +165,8 @@ namespace Pomp.Features.RemoteChannels.Adapters
 
         public static string L(string korean, string english) => PompLanguage.Pick(korean, english);
 
+        public static string L(string korean, string english, params object?[] values) => PompLanguage.Pick(korean, english, values);
+
         /// <summary>Parses a JSON object keeping dates as the strings they are; null when the text is another JSON value.</summary>
         public static JObject? ParseObject(string text)
         {
@@ -195,12 +197,12 @@ namespace Pomp.Features.RemoteChannels.Adapters
                     }
                     catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                     {
-                        throw new ChatApiException(L(platform + " 응답이 너무 늦어요.", platform + " did not answer in time."));
+                        throw new ChatApiException(L("{0} 응답이 너무 늦어요.", "{0} did not answer in time.", platform));
                     }
                     catch (HttpRequestException)
                     {
                         // The inner exception may name the URL, which carries Telegram's token: it is dropped on purpose.
-                        throw new ChatApiException(L(platform + "에 연결하지 못했어요.", "Could not reach " + platform + "."));
+                        throw new ChatApiException(L("{0}에 연결하지 못했어요.", "Could not reach {0}.", platform));
                     }
                 }
 
@@ -238,11 +240,11 @@ namespace Pomp.Features.RemoteChannels.Adapters
                     }
                     catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                     {
-                        throw new ChatApiException(L(platform + " 응답이 너무 늦어요.", platform + " did not answer in time."));
+                        throw new ChatApiException(L("{0} 응답이 너무 늦어요.", "{0} did not answer in time.", platform));
                     }
                     catch (HttpRequestException)
                     {
-                        throw new ChatApiException(L(platform + "에 연결하지 못했어요.", "Could not reach " + platform + "."));
+                        throw new ChatApiException(L("{0}에 연결하지 못했어요.", "Could not reach {0}.", platform));
                     }
                 }
 
@@ -351,8 +353,10 @@ namespace Pomp.Features.RemoteChannels.Adapters
             try { create().Dispose(); }
             catch (PlatformNotSupportedException)
             {
-                throw new RemoteChannelFatalException(L(platform + " 연결에는 WebSocket이 필요한데 이 Windows에서는 쓸 수 없어요(Windows 8 이상 필요).",
-                    "Connecting to " + platform + " needs WebSockets, which this Windows does not support (Windows 8 or later is required)."));
+                throw new RemoteChannelFatalException(L(
+                    "{0} 연결에는 WebSocket이 필요한데 이 Windows에서는 쓸 수 없어요(Windows 8 이상 필요).",
+                    "Connecting to {0} needs WebSockets, which this Windows does not support (Windows 8 or later is required).",
+                    platform));
             }
         }
 

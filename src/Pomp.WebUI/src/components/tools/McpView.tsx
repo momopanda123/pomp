@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { toolsTranslate, type ToolsStringKey } from '../../i18n/toolsStrings';
+import { toolsTranslate, type ToolsStringKey } from '../../toolsTranslate';
 import type { CatalogEntry, ResourceScope } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';
 import { Icon } from '../Icon';

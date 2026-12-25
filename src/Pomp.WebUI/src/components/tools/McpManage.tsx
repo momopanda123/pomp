@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { toolsTranslate, type ToolsTranslate } from '../../i18n/toolsStrings';
+import { toolsTranslate, type ToolsTranslate } from '../../toolsTranslate';
 import { MASKED_ENV, type McpServer, type ResourceScope } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';
 import { Icon } from '../Icon';

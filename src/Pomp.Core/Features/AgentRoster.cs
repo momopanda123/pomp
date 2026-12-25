@@ -261,7 +261,7 @@ namespace Pomp.Features
         private string AvatarsFileFor(string scope) => scope == "project"
             ? ProjectAvatarsFile ?? throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 열려 있지 않아요.", "No workspace is open."))
             : scope == "user" || scope == "bundled" || scope == "extension" ? UserAvatarsFile
-            : throw new ArgumentException(PompLanguage.Pick($"알 수 없는 범위예요: '{scope}'", $"Unknown scope: '{scope}'"), nameof(scope));
+            : throw new ArgumentException(PompLanguage.Pick("알 수 없는 범위예요: '{0}'", "Unknown scope: '{0}'", scope), nameof(scope));
 
         /// <summary>Sets the picture of a role (shape, color, optional image), or with null gives it back its letter in a circle.</summary>
         public void SetAvatar(string scope, string name, JObject? avatar)
@@ -342,10 +342,31 @@ namespace Pomp.Features
             return results;
         }
 
+        private const string DefaultTeamId = "code-delivery";
+
+        /// <summary>The title and goal of the shipped team: its file (src/Pomp.OmpExtension/teams) holds the Korean ones.</summary>
+        private static readonly (string Korean, string English)[] DefaultTeamTexts =
+        {
+            ("개발·리뷰 팀", "Development & Review Team"),
+            ("요청한 변경을 구현한 뒤 실제 변경 내용을 검토한다.", "Implement the requested change, then review what actually changed.")
+        };
+
+        /// <summary>
+        /// A title or goal of the shipped team that the user has not reworded: in POMP's language to show, in Korean to store,
+        /// so that the file keeps following the language after another field was edited. Any other text is returned as it is.
+        /// </summary>
+        internal static string DefaultTeamText(string teamId, string text, bool store)
+        {
+            if (teamId != DefaultTeamId) return text;
+            foreach (var (korean, english) in DefaultTeamTexts)
+                if (PompLanguage.IsLabel(text, korean, english)) return store ? korean : PompLanguage.Pick(korean, english);
+            return text;
+        }
+
         /// <summary>Install the shipped team once as an ordinary user file, even for a profile that already has teams.</summary>
         internal void SeedDefaultTeam(string packageDirectory)
         {
-            const string fileName = "code-delivery.json";
+            const string fileName = DefaultTeamId + ".json";
             var source = Path.Combine(packageDirectory, "teams", fileName);
             if (!File.Exists(source)) return;
 
@@ -442,7 +463,7 @@ namespace Pomp.Features
             void Describe(AgentRole r)
             {
                 if (!string.IsNullOrEmpty(r.Error))
-                    diagnostics.Add(PompLanguage.Pick($"역할 '{r.Name}' 오류: {r.Error}", $"Role '{r.Name}' error: {r.Error}"));
+                    diagnostics.Add(PompLanguage.Pick("역할 '{0}' 오류: {1}", "Role '{0}' error: {1}", r.Name, r.Error));
                 r.Avatar = AgentAvatars.Summary((r.Scope == "project" ? projectAvatars : userAvatars)[r.Name] as JObject);
             }
             var presets = new List<ToolPreset>();
@@ -463,11 +484,11 @@ namespace Pomp.Features
             {
                 if (!string.IsNullOrEmpty(t.Error))
                 {
-                    diagnostics.Add(PompLanguage.Pick($"팀 '{t.Id}' 오류: {t.Error}", $"Team '{t.Id}' error: {t.Error}"));
+                    diagnostics.Add(PompLanguage.Pick("팀 '{0}' 오류: {1}", "Team '{0}' error: {1}", t.Id, t.Error));
                 }
                 else if (t.Missing.Count > 0)
                 {
-                    diagnostics.Add(PompLanguage.Pick($"팀 '{t.Id}'에 누락된 구성원이 있어요: {string.Join(", ", t.Missing)}", $"Team '{t.Id}' has missing members: {string.Join(", ", t.Missing)}"));
+                    diagnostics.Add(PompLanguage.Pick("팀 '{0}'에 누락된 구성원이 있어요: {1}", "Team '{0}' has missing members: {1}", t.Id, string.Join(", ", t.Missing)));
                 }
             }
 
@@ -509,10 +530,10 @@ namespace Pomp.Features
             if (edit)
             {
                 if (!File.Exists(targetFile))
-                    throw new InvalidOperationException(PompLanguage.Pick("새 파일에 expectedHash가 지정되었어요.", "expectedHash was given for a new file."));
+                    throw new FileConflictException(PompLanguage.Pick("새 파일에 expectedHash가 지정되었어요.", "expectedHash was given for a new file."));
                 var current = ParseRoleFile(targetFile, scope, _workspaceRoot);
                 if (current.Name != name || !string.Equals(current.Hash, expectedHash, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
+                    throw new FileConflictException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
                 if (!current.Editable)
                     throw new InvalidOperationException(current.Note ?? current.Error ?? PompLanguage.Pick("이 역할 파일은 POMP에서 고칠 수 없어요.", "POMP cannot edit this role file."));
                 baseText = File.ReadAllText(targetFile, Encoding.UTF8);
@@ -544,7 +565,7 @@ namespace Pomp.Features
                 lock (ToolResourceFiles.Gate)
                 {
                     if (File.Exists(targetFile) || RoleFiles().Any(r => string.Equals(r.Name, name, StringComparison.OrdinalIgnoreCase)))
-                        throw new InvalidOperationException(PompLanguage.Pick($"'{name}' 이름의 역할이 이미 있어요.", $"A role named '{name}' already exists."));
+                        throw new InvalidOperationException(PompLanguage.Pick("'{0}' 이름의 역할이 이미 있어요.", "A role named '{0}' already exists.", name));
                     if (IsBundledRoleName(name))
                     {
                         // A removed name is free for an explicit file, but a stale built-in edit must not restore it.
@@ -591,8 +612,10 @@ namespace Pomp.Features
                 var changes = index < 0 ? null : PresetRoleChanges(presets[index].Id, list);
                 store.Save(preset, list, expectedHash);
                 if (changes != null && WriteRoleChanges(changes) is { Count: > 0 } failed)
-                    throw new InvalidOperationException(PompLanguage.Pick($"프리셋은 저장했지만 역할 파일을 고치지 못했어요: {string.Join(", ", failed)}. 엔진을 다시 시작하면 반영돼요.",
-                        $"The preset was saved, but these role files could not be updated: {string.Join(", ", failed)}. They follow when the engine restarts."));
+                    throw new InvalidOperationException(PompLanguage.Pick(
+                        "프리셋은 저장했지만 역할 파일을 고치지 못했어요: {0}. 엔진을 다시 시작하면 반영돼요.",
+                        "The preset was saved, but these role files could not be updated: {0}. They follow when the engine restarts.",
+                        string.Join(", ", failed)));
             }
         }
 
@@ -638,7 +661,10 @@ namespace Pomp.Features
                 if (role.ToolsPresetId != presetId) continue;
                 var bytes = role.Editable ? Encoding.UTF8.GetBytes(RelinkTools(Encoding.UTF8.GetString(File.ReadAllBytes(file)), tools)) : null;
                 if (bytes == null || bytes.Length > MaxFileSizeRoleBytes)
-                    throw new InvalidOperationException(PompLanguage.Pick($"'{role.Title}' 역할 파일을 고칠 수 없어 프리셋을 바꾸지 않았어요.", $"The role file of '{role.Title}' cannot be rewritten, so the preset was not changed."));
+                    throw new InvalidOperationException(PompLanguage.Pick(
+                        "'{0}' 역할 파일을 고칠 수 없어 프리셋을 바꾸지 않았어요.",
+                        "The role file of '{0}' cannot be rewritten, so the preset was not changed.",
+                        role.Title));
                 changes.Add((file, role, bytes));
             }
             return changes;
@@ -721,7 +747,7 @@ namespace Pomp.Features
                 {
                     RequireActiveBuiltin(name);
                     if (!string.IsNullOrEmpty(expectedHash))
-                        throw new InvalidOperationException(PompLanguage.Pick("내장 역할에는 expectedHash를 지정할 수 없어요.", "A built-in role has no expectedHash."));
+                        throw new FileConflictException(PompLanguage.Pick("내장 역할에는 expectedHash를 지정할 수 없어요.", "A built-in role has no expectedHash."));
                     var directory = DisabledRolesDirectory;
                     var marker = DisabledRoleMarker(directory, name);
                     VerifyPathInsideScope(directory, marker);
@@ -743,13 +769,13 @@ namespace Pomp.Features
 
             if (string.IsNullOrEmpty(expectedHash))
             {
-                throw new InvalidOperationException(PompLanguage.Pick("expectedHash가 없어요.", "expectedHash is missing."));
+                throw new FileConflictException(PompLanguage.Pick("expectedHash가 없어요.", "expectedHash is missing."));
             }
 
             var currentHash = ComputeFileHash(targetFile);
             if (!string.Equals(currentHash, expectedHash, StringComparison.OrdinalIgnoreCase))
             {
-                throw new InvalidOperationException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
+                throw new FileConflictException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
             }
 
             File.Delete(targetFile);
@@ -775,28 +801,28 @@ namespace Pomp.Features
             {
                 if (string.IsNullOrEmpty(expectedHash))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick("expectedHash가 없어요.", "expectedHash is missing."));
+                    throw new FileConflictException(PompLanguage.Pick("expectedHash가 없어요.", "expectedHash is missing."));
                 }
                 var bytes = ToolResourceFiles.Read(targetFile, MaxFileSizeTeamBytes);
                 ParseSavedTeam(bytes, id);
                 if (!string.Equals(ComputeSha256(bytes), expectedHash, StringComparison.OrdinalIgnoreCase))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
+                    throw new FileConflictException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
                 }
             }
             else
             {
                 if (!string.IsNullOrEmpty(expectedHash))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick("새 파일에 expectedHash가 지정되었어요.", "expectedHash was given for a new file."));
+                    throw new FileConflictException(PompLanguage.Pick("새 파일에 expectedHash가 지정되었어요.", "expectedHash was given for a new file."));
                 }
             }
 
             var doc = new JObject
             {
                 ["id"] = id,
-                ["title"] = fields.Title,
-                ["goal"] = fields.Goal,
+                ["title"] = DefaultTeamText(id, fields.Title, store: true),
+                ["goal"] = DefaultTeamText(id, fields.Goal, store: true),
                 ["members"] = new JArray(fields.Members),
                 ["mode"] = fields.Mode,
                 ["instructions"] = fields.Instructions,
@@ -832,13 +858,13 @@ namespace Pomp.Features
 
             if (string.IsNullOrEmpty(expectedHash))
             {
-                throw new InvalidOperationException(PompLanguage.Pick("expectedHash가 없어요.", "expectedHash is missing."));
+                throw new FileConflictException(PompLanguage.Pick("expectedHash가 없어요.", "expectedHash is missing."));
             }
 
             var currentHash = ComputeFileHash(targetFile);
             if (!string.Equals(currentHash, expectedHash, StringComparison.OrdinalIgnoreCase))
             {
-                throw new InvalidOperationException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
+                throw new FileConflictException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
             }
 
             File.Delete(targetFile);
@@ -937,7 +963,7 @@ namespace Pomp.Features
                 }
                 return UserRolesDirectory;
             }
-            throw new ArgumentException(PompLanguage.Pick($"알 수 없는 범위예요: '{scope}'", $"Unknown scope: '{scope}'"), nameof(scope));
+            throw new ArgumentException(PompLanguage.Pick("알 수 없는 범위예요: '{0}'", "Unknown scope: '{0}'", scope), nameof(scope));
         }
 
         private string GetTeamDirectory(string scope, bool forWrite)
@@ -964,7 +990,7 @@ namespace Pomp.Features
                 }
                 return UserTeamsDirectory;
             }
-            throw new ArgumentException(PompLanguage.Pick($"알 수 없는 범위예요: '{scope}'", $"Unknown scope: '{scope}'"), nameof(scope));
+            throw new ArgumentException(PompLanguage.Pick("알 수 없는 범위예요: '{0}'", "Unknown scope: '{0}'", scope), nameof(scope));
         }
 
         /// <summary>The name shape omp agents and POMP roles share (bundled names included).</summary>
@@ -1102,11 +1128,11 @@ namespace Pomp.Features
                 memberName = memberName!.Trim();
                 if (!ValidNameRegex.IsMatch(memberName))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick($"구성원 이름 '{memberName}'이(가) 형식에 맞지 않아요.", $"Member name '{memberName}' is invalid."));
+                    throw new InvalidOperationException(PompLanguage.Pick("구성원 이름 '{0}'이(가) 형식에 맞지 않아요.", "Member name '{0}' is invalid.", memberName));
                 }
                 if (!seen.Add(memberName))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick($"팀 구성원에 중복된 이름 '{memberName}'이(가) 있어요.", $"Duplicate member name '{memberName}' in team."));
+                    throw new InvalidOperationException(PompLanguage.Pick("팀 구성원에 중복된 이름 '{0}'이(가) 있어요.", "Duplicate member name '{0}' in team.", memberName));
                 }
                 members.Add(memberName);
             }
@@ -1174,7 +1200,7 @@ namespace Pomp.Features
                 }
                 if (!canonical.TryGetValue(name!, out var resolved))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick($"@태그 응답 설정의 '{name}'은(는) 팀 구성원이 아니에요.", $"Mention-only member '{name}' is not in the team."));
+                    throw new InvalidOperationException(PompLanguage.Pick("@태그 응답 설정의 '{0}'은(는) 팀 구성원이 아니에요.", "Mention-only member '{0}' is not in the team.", name));
                 }
                 selected.Add(resolved);
             }
@@ -1339,7 +1365,7 @@ namespace Pomp.Features
             }
             if (ProhibitedRoleNames.Contains(name))
             {
-                throw new ArgumentException(PompLanguage.Pick($"'{name}'은(는) 예약된 이름이라 역할 이름으로 쓸 수 없어요.", $"'{name}' is a reserved name and cannot be used as a role name."), nameof(name));
+                throw new ArgumentException(PompLanguage.Pick("'{0}'은(는) 예약된 이름이라 역할 이름으로 쓸 수 없어요.", "'{0}' is a reserved name and cannot be used as a role name.", name), nameof(name));
             }
         }
 
@@ -1355,7 +1381,7 @@ namespace Pomp.Features
             }
             if (ProhibitedTeamIds.Contains(id))
             {
-                throw new ArgumentException(PompLanguage.Pick($"'{id}'은(는) 예약된 이름이라 팀 ID로 쓸 수 없어요.", $"'{id}' is a reserved ID and cannot be used as a team ID."), nameof(id));
+                throw new ArgumentException(PompLanguage.Pick("'{0}'은(는) 예약된 이름이라 팀 ID로 쓸 수 없어요.", "'{0}' is a reserved ID and cannot be used as a team ID.", id), nameof(id));
             }
         }
 
@@ -1407,7 +1433,7 @@ namespace Pomp.Features
                     Title = scope,
                     Scope = scope,
                     Editable = false,
-                    Error = PompLanguage.Pick("역할 디렉터리를 읽을 수 없어요: " + ex.Message, "Cannot read roles directory: " + ex.Message)
+                    Error = PompLanguage.Pick("역할 디렉터리를 읽을 수 없어요: {0}", "Cannot read roles directory: {0}", ex.Message)
                 });
             }
             return list;
@@ -1447,7 +1473,7 @@ namespace Pomp.Features
                     Id = scope,
                     Title = scope,
                     Scope = scope,
-                    Error = PompLanguage.Pick("팀 디렉터리를 읽을 수 없어요: " + ex.Message, "Cannot read teams directory: " + ex.Message)
+                    Error = PompLanguage.Pick("팀 디렉터리를 읽을 수 없어요: {0}", "Cannot read teams directory: {0}", ex.Message)
                 });
             }
             return list;
@@ -1662,8 +1688,8 @@ namespace Pomp.Features
             return new AgentTeam
             {
                 Id = fields.Id,
-                Title = fields.Title,
-                Goal = fields.Goal,
+                Title = DefaultTeamText(fields.Id, fields.Title, store: false),
+                Goal = DefaultTeamText(fields.Id, fields.Goal, store: false),
                 Members = fields.Members,
                 MentionOnlyMembers = fields.MentionOnlyMembers,
                 Mode = fields.Mode,

@@ -110,6 +110,8 @@ try {
   const sentChip = '.msg.user [data-testid="inline-file-chip"] .editor-context-name';
   await page.waitForSelector(sentChip);
   assert.deepEqual(await page.$$eval(sentChip, els => els.map(el => el.textContent)), ['Program.cs', 'Worker.cs:12']);
+  // The scripted reply soon asks for permission, and an open request locks Send. End it so a slow PC cannot reach that first.
+  await page.click('[data-testid="stop"]'); await page.waitForSelector('[data-testid="stop"]', { hidden: true });
   await page.focus(input); await page.keyboard.press('ArrowUp'); await chipCount(2);
   assert.equal(await value(), `look \uFFFC and \uFFFC ${literal}`);
   assert.deepEqual(await chips(), [[program.fullPath, 'Program.cs'], workerChip]);
@@ -335,6 +337,7 @@ try {
   const [original] = await sent('chat/send');
   assert.deepEqual(original.attachments, [{ path: attached.fullPath }, { path: b.fullPath }], 'only the files also added by themselves are listed besides the text');
   assert.equal(original.readOnly, true);
+  await page.click('[data-testid="stop"]'); await page.waitForSelector('[data-testid="stop"]', { hidden: true });
   await page.waitForFunction(css => document.querySelector(css)?.value === '', {}, `textarea${input}`);
   await page.click('.msg.user [data-testid="bubble-copy"]');
   await page.waitForFunction(() => navigator.clipboard.readText().then(text => text.startsWith('one')));

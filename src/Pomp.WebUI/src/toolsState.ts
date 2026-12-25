@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { newId } from './format';
 import { onMessage } from './protocol';
-import { toolsTranslate } from './i18n/toolsStrings';
+import { toolsTranslate } from './toolsTranslate';
 import { useRefreshOnShow } from './useRefreshOnShow';
 import { MASKED_ENV, TOOL_GROUPS, sendToolsCommand, type CatalogNeed, type CatalogStatePayload, type HooksStatePayload, type McpStatePayload, type RulesStatePayload, type SkillInfo, type SkillsStatePayload, type ToolsCommandFor, type ToolsDomain, type ToolsHostMessage, type ToolsReply, type ToolsStatePayload, type ToolsUiToHost } from './toolsProtocol';
 

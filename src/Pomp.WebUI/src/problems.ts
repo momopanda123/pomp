@@ -1,5 +1,5 @@
 import type { WorkspaceProblem, WorkspaceProblemsState } from './protocol';
-import { toolsTranslate } from './i18n/toolsStrings';
+import { toolsTranslate } from './toolsTranslate';
 
 export const MAX_PROBLEMS = 50;
 export const MAX_PROBLEM_CHARS = 12000;

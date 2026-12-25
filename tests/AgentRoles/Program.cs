@@ -622,6 +622,7 @@ internal static class Program
             if (args.Length == 0 || args[0] == "--skill-scopes") { SkillScopeChecks.Run(Path.Combine(root, "skill-scopes")); if (args.Length > 0) return; }
             if (args.Length == 0 || args[0] == "--tool-presets") { ToolPresetChecks.Run(Path.Combine(root, "tool-presets")); if (args.Length > 0) return; }
             if (args.Length > 0 && args[0] == "--knowledge-files") { KnowledgeMigrationChecks.Run(root); return; }
+            if (args.Length == 0 || args[0] == "--languages") { LanguageChecks.Verify(); if (args.Length > 0) return; }
             if (args.Length > 0 && args[0] == "--acp-permissions") { AcpPermissions.Verify(root); return; }
             if (args.Length == 0 || args[0] == "--engine-output") { EngineOutputChecks.Run(); if (args.Length > 0) return; }
             if (args.Length == 0 || args[0] == "--engine-start") { EngineStartChecks.Run(Path.Combine(root, "engine-start")); if (args.Length > 0) return; }

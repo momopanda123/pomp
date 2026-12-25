@@ -124,7 +124,7 @@ function acpRoleProblem(role: RoleInfo): string | undefined {
   if (process.env.POMP_ACP_WORKERS !== '1')
     return pick('로컬 POMP 엔진에서만 Antigravity 작업을 맡길 수 있어요.', 'Antigravity workers require a supported local POMP engine.');
   if (role.model.length > 200 || !/^antigravity-acp\/[^\s\x00-\x1f\x7f,:@*?[\]{}]+$/.test(role.model))
-    return pick(`'${role.name}'에 Antigravity ACP 모델 하나를 선택해 주세요.`, `Select a single Antigravity ACP model for '${role.name}'.`);
+    return pick("'{0}'에 Antigravity ACP 모델 하나를 선택해 주세요.", "Select a single Antigravity ACP model for '{0}'.", role.name);
 }
 
 const PEER_EXCHANGE = 'Use the user’s language. Reply as yourself to this user request, not as the group or its leader. For a greeting, answer briefly; do not invent work. For a substantive discussion, send your own finding or question to a relevant current teammate using team_message and their actual instance ID from IRC Peers. Respond to new findings, not acknowledgements. On agreement, repetition or a delivery limit, finish with your own result; do not restart anyone or work around a limit.';
@@ -387,7 +387,7 @@ export default function teams(pi: ExtensionAPI): void {
       if (activeMembers.length === 0) {
         const tags = team.members.map((m) => `@${m}`).join(', ');
         ctx.ui.notify(
-          pick(`응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. (${tags})`, `No team members matched. Tag a member with @ to ask them. (${tags})`),
+          pick("응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. ({0})", "No team members matched. Tag a member with @ to ask them. ({0})", tags),
           'warning',
         );
         return;
@@ -456,7 +456,7 @@ export default function teams(pi: ExtensionAPI): void {
         mode, isolated, workspaceId, hostIsolated: isolated && activeAcpMap.size ? new Set(activeAcpMap.keys()) : undefined,
         assignment, context, batch: !!props?.tasks, steps: !!item?.steps,
         warn: roles => {
-          const message = pick(`응답을 받지 못한 팀원: ${roles.join(', ')}`, `No member response received: ${roles.join(', ')}`);
+          const message = pick("응답을 받지 못한 팀원: {0}", "No member response received: {0}", roles.join(', '));
           if (mode === 'pipeline') pipelineFailure ??= message;
           else ctx.ui.notify(message, 'warning');
         } });

@@ -983,7 +983,7 @@ namespace Pomp.Features.RemoteChannels
         }
 
         private static string Label(ChannelConfigField field) =>
-            Pomp.Hosting.PompLanguage.IsKorean && !string.IsNullOrEmpty(field.LabelKo) ? field.LabelKo : (string.IsNullOrEmpty(field.Label) ? field.Key : field.Label);
+            string.IsNullOrEmpty(field.Label) ? field.Key : Pomp.Hosting.PompLanguage.Pick(string.IsNullOrEmpty(field.LabelKo) ? field.Label : field.LabelKo, field.Label);
 
         private void AddActivity(RemoteActivityEntry entry)
         {

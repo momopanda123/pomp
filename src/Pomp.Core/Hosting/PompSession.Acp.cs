@@ -361,6 +361,18 @@ namespace Pomp.Hosting
             internal bool Deciding, Declined, Prompting, TeamStarted, TeamSucceeded;
             internal long? Tokens;
             internal long Estimate;
+            internal long LastTokenPostTick;
+            // Both are read under _stateLock. Workers bill their own sessions, so the CLI's count never includes them.
+            internal long WorkerTokens => Jobs.Values.Sum(j => j.EffectiveTokens);
+            internal long? DisplayTokens
+            {
+                get
+                {
+                    var main = Tokens ?? (Estimate > 0 ? Estimate : (long?)null);
+                    var workers = WorkerTokens;
+                    return main == null && workers == 0 ? (long?)null : (main ?? 0) + workers;
+                }
+            }
             internal readonly AcpBrief Brief = new AcpBrief();
             internal Timer? Deadline;
             internal CancellationTokenSource? Sleep;

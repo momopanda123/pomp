@@ -249,8 +249,9 @@ namespace Pomp.Hosting
                 if (idle.Count < needed)
                 {
                     throw new InvalidOperationException(PompLanguage.Pick(
-                        $"동시 백그라운드 세션 상한({limit}개)에 도달했어요. 진행 중인 백그라운드 대화가 끝나거나 중단한 뒤 다시 시도해 주세요.",
-                        $"Background session limit ({limit}) reached. Wait for or stop an active background conversation before starting another."));
+                        "동시 백그라운드 세션 상한({0}개)에 도달했어요. 진행 중인 백그라운드 대화가 끝나거나 중단한 뒤 다시 시도해 주세요.",
+                        "Background session limit ({0}) reached. Wait for or stop an active background conversation before starting another.",
+                        limit));
                 }
                 evict = new List<PompSession>(needed);
                 for (var i = 0; i < needed; i++)

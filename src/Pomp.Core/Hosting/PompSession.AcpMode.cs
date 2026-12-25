@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
@@ -163,7 +164,7 @@ namespace Pomp.Hosting
                 if (request.Mode == "persistent")
                 {
                     if (request.MaxMinutes is JToken limit && (PositiveInteger(limit) is not long n || n > ModePolicy.MaxMinutes))
-                        throw new InvalidOperationException(PompLanguage.Pick($"시간 제한: 1~{ModePolicy.MaxMinutes}분", $"Time limit: 1–{ModePolicy.MaxMinutes} min"));
+                        throw new InvalidOperationException(PompLanguage.Pick("시간 제한: 1~{0}분", "Time limit: 1–{0} min", ModePolicy.MaxMinutes));
                     if (request.PersistentThinking is { } level && level != "auto")
                         ValidateAcpFixedEffort(level, client.Thinking, client.ThinkingLevels);
                 }
@@ -211,8 +212,9 @@ namespace Pomp.Hosting
             SessionInfoPayload info;
             lock (_stateLock)
             {
-                if (run != _acpRun) return;
-                _acpMode = AcpMode(from: run.Mode, phase: phase, start: run.StartedAt, tokens: run.Tokens, effort: run.Effort);
+                // A token update decided just before Stop must not overwrite the final phase.
+                if (run != _acpRun || (phase == "running" && run.Stop.IsCancellationRequested)) return;
+                _acpMode = AcpMode(from: run.Mode, phase: phase, start: run.StartedAt, tokens: run.DisplayTokens, effort: run.Effort);
                 info = _info = CloneInfo(_info);
             }
             PostSessionInfo(info);
@@ -232,7 +234,7 @@ namespace Pomp.Hosting
         {
             AcpRun? run;
             bool limited = false;
-            bool modeActive = false;
+            bool publish = false;
             long delta = 0;
             lock (_stateLock)
             {
@@ -244,11 +246,15 @@ namespace Pomp.Hosting
                 else return;
                 var nextTotal = Math.Max(run.Tokens ?? 0, run.Estimate);
                 delta = Math.Max(0, nextTotal - prevTotal);
-                modeActive = run.Mode.Mode != "normal";
-                if (modeActive)
+                if (run.Mode.Mode != "normal")
                 {
                     limited = run.Mode.Mode == "persistent" && run.Mode.TokenLimit > 0 && nextTotal >= run.Mode.TokenLimit;
                     if (limited && run.Tokens == null) run.Tokens = run.Estimate;
+                    // Not every CLI reports a running total, so estimates also move the live count, once a second.
+                    // They must not end a displayed rest.
+                    var now = Stopwatch.GetTimestamp();
+                    publish = !limited && (reported != null || (run.Sleep == null && now - run.LastTokenPostTick >= Stopwatch.Frequency));
+                    if (publish) run.LastTokenPostTick = now;
                 }
             }
             if (delta > 0)
@@ -257,7 +263,37 @@ namespace Pomp.Hosting
                 CheckAutomationBudget();
             }
             if (limited) LimitAcpRun(run, "limited");
-            else if (modeActive && reported != null) AcpPhase(run, "running");
+            else if (publish) AcpPhase(run, "running");
+        }
+
+        /// <summary>Adds what one delegated job used to its turn and to the conversation; returns the job's tokens so far.</summary>
+        private long ObserveAcpWorkerTokens(AcpRun run, AcpTask job, long? reportedTotal = null, long reportedDelta = 0,
+            long estimatedDelta = 0, bool forcePublish = false)
+        {
+            long tokens, delta;
+            bool publish;
+            lock (_stateLock)
+            {
+                if (_acpRun != run) return job.EffectiveTokens;
+                if (reportedTotal > 0) job.ReportedTokens = Math.Max(job.ReportedTokens ?? 0, reportedTotal.Value);
+                if (reportedDelta > 0) job.ReportedTokens = (job.ReportedTokens ?? 0) + reportedDelta;
+                if (estimatedDelta > 0) job.EstimatedTokens += estimatedDelta;
+                tokens = job.EffectiveTokens;
+                // The first report can be lower than the estimate already counted. Do not count that part again as it grows.
+                delta = Math.Max(0, tokens - job.CountedTokens);
+                job.CountedTokens += delta;
+                var now = Stopwatch.GetTimestamp();
+                publish = run.Mode.Mode != "normal" && !run.Stop.IsCancellationRequested && (forcePublish || reportedTotal.HasValue ||
+                    reportedDelta > 0 || (delta > 0 && now - run.LastTokenPostTick >= Stopwatch.Frequency));
+                if (publish) run.LastTokenPostTick = now;
+            }
+            if (delta > 0)
+            {
+                Interlocked.Add(ref _usageTokens, delta);
+                CheckAutomationBudget();
+            }
+            if (publish) AcpPhase(run, "running");
+            return tokens;
         }
 
         private async Task<HostToolResult> AcpClockAsync(AcpRun run, HostToolInvocation call, CancellationToken token)

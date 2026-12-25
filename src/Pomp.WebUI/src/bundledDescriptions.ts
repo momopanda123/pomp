@@ -1,5 +1,6 @@
 import type { Translate } from './i18n';
-import { toolsStrings, type ToolsTranslate, type ToolsStringKey } from './i18n/toolsStrings';
+import { toolsStrings } from './i18n/toolsStrings';
+import type {  ToolsTranslate, ToolsStringKey } from './toolsTranslate';
 import type { Role } from './protocol';
 import type { SkillInfo } from './toolsProtocol';
 

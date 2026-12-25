@@ -413,11 +413,15 @@ namespace Pomp.VisualStudio.Editor
             {
                 StopFollow();
                 if (ScrollIntoView(path, buffer, line))
-                    Status(Pomp.Hosting.PompLanguage.Pick("POMP Live: POMP가 고친 " + file + " " + (line + 1) + "번째 줄로 스크롤했어요. 채팅 입력은 그대로예요.",
-                        "POMP Live scrolled to line " + (line + 1) + " of " + file + ", which POMP edited. The chat keeps the keyboard."));
+                    Status(Pomp.Hosting.PompLanguage.Pick(
+                        "POMP Live: POMP가 고친 {0} {1}번째 줄로 스크롤했어요. 채팅 입력은 그대로예요.",
+                        "POMP Live scrolled to line {1} of {0}, which POMP edited. The chat keeps the keyboard.",
+                        file, line + 1));
                 else
-                    Status(Pomp.Hosting.PompLanguage.Pick("POMP Live: 채팅에 입력 중이라 POMP가 고친 " + file + " " + (line + 1) + "번째 줄로 이동하지 않았어요.",
-                        "POMP Live did not move to line " + (line + 1) + " of " + file + ", which POMP edited: the chat has the keyboard."));
+                    Status(Pomp.Hosting.PompLanguage.Pick(
+                        "POMP Live: 채팅에 입력 중이라 POMP가 고친 {0} {1}번째 줄로 이동하지 않았어요.",
+                        "POMP Live did not move to line {1} of {0}, which POMP edited: the chat has the keyboard.",
+                        file, line + 1));
                 return;
             }
             // Typing somewhere else (the terminal, another pane): wait for a pause, and give up rather than move windows in the middle of it.
@@ -425,8 +429,10 @@ namespace Pomp.VisualStudio.Editor
             {
                 if (++followWaits <= MaxFollowWaits) { follow.Start(); return; }
                 StopFollow();
-                Status(Pomp.Hosting.PompLanguage.Pick("POMP Live: 입력 중이라 POMP가 고친 " + file + " " + (line + 1) + "번째 줄로 이동하지 않았어요.",
-                    "POMP Live did not move to line " + (line + 1) + " of " + file + ", which POMP edited: you were typing."));
+                Status(Pomp.Hosting.PompLanguage.Pick(
+                    "POMP Live: 입력 중이라 POMP가 고친 {0} {1}번째 줄로 이동하지 않았어요.",
+                    "POMP Live did not move to line {1} of {0}, which POMP edited: you were typing.",
+                    file, line + 1));
                 return;
             }
             StopFollow();
@@ -455,8 +461,7 @@ namespace Pomp.VisualStudio.Editor
                     // A selection in the edited file is the user's: bring the edit into view but leave caret and selection alone.
                     if (!LiveEditFeature.HasSelection(buffer)) ErrorHandler.ThrowOnFailure(view.SetCaretPos(line, 0));
                     ErrorHandler.ThrowOnFailure(view.CenterLines(line, 1));
-                    Status(Pomp.Hosting.PompLanguage.Pick("POMP Live: " + file + " " + (line + 1) + "번째 줄을 POMP가 고쳐서 열었어요.",
-                        "POMP Live opened " + file + " because POMP edited line " + (line + 1) + "."));
+                    Status(Pomp.Hosting.PompLanguage.Pick("POMP Live: {0} {1}번째 줄을 POMP가 고쳐서 열었어요.", "POMP Live opened {0} because POMP edited line {1}.", file, line + 1));
                 }
                 catch (Exception ex) { context.LogUnexpected("Following a POMP edit", ex); Status(Pomp.Hosting.PompLanguage.Pick("POMP Live: 고친 파일을 열지 못했어요: ", "POMP Live could not show the edited file: ") + ex.Message); }
             }

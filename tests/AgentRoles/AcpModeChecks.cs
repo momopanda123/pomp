@@ -29,17 +29,20 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
     private readonly object gate = new object();
     private readonly List<UiMessage> messages = new List<UiMessage>();
     private readonly List<Cli> processes = new List<Cli>();
+    // Set: the page takes no further message until this completes.
+    private TaskCompletionSource<bool>? hold;
     public bool IsReady => true;
     public event EventHandler<UiMessage>? MessageReceived;
 
     public Task PostAsync(UiMessage message, CancellationToken cancellationToken = default)
     {
         lock (gate) { messages.Add(message); Monitor.PulseAll(gate); }
-        return Task.CompletedTask;
+        return hold?.Task ?? Task.CompletedTask;
     }
 
     public IOmpProcess Start(OmpLaunchOptions options)
     {
+        if (options.Arguments.Contains("rpc-ui")) return Engine();
         var cli = new Cli();
         lock (gate) processes.Add(cli);
         return cli.Process;
@@ -164,8 +167,22 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
         Mode("ultra");
         Check(Ask("ultra 2") == "alpha/Low [alpha/Low task 0] [alpha/Low task 1]", "Automatic workers must use the chat's model.");
         Mode("ultra", Workers("[{worker:'model:antigravity-acp/beta',thinking:'high'},{}]"));
-        var reply = Ask("ultra 3");
+        var from = Send("ultra 3");
+        var reply = Finish(from);
         Check(reply == "alpha/Low [beta/High task 0] [alpha/Low task 1] [beta/High task 2]", "Rows must be assigned in order: " + reply);
+        Check((string?)CurrentMode?["phase"] == "completed" && (long?)CurrentMode?["tokens"] == 38 + 3 * 17, "The turn's tokens must include its workers: " + CurrentMode);
+        WaitFor(from, UiMessageTypes.SessionInfo, m => (string?)m.SelectToken("mode.phase") == "running" && (long?)m.SelectToken("mode.tokens") >= 3 * 17, "live worker tokens");
+        for (var i = 0; i < 3; i++) Stream(from, "task " + i, i % 2, (i % 2 == 0 ? "beta/High" : "alpha/Low") + " task " + i, 17);
+        var workers = Reload(from);
+        Check(workers.Select(m => (string?)m["taskId"]).Distinct().Count() == 3, "A reload after the turn must replay all its workers.");
+        foreach (var task in workers.GroupBy(m => (string?)m["taskId"]))
+        {
+            var log = "Replayed worker:\n" + string.Join("\n", task.Select(m => m.ToString(Formatting.None)));
+            var thinking = task.Single(m => (string?)m["deltaKind"] == "thinking");
+            Check((string?)thinking["delta"] == "Reading first.\n  Then   compare. " && (string?)thinking["progressText"] == "Then compare.", "Deltas were not merged. " + log);
+            Check((string?)task.First()["kind"] == "start" && (string?)task.Last()["kind"] == "end" && (long?)task.Last()["tokens"] == 17, "Wrong order. " + log);
+            Check((string?)task.Single(m => (string?)m["deltaKind"] == "text")["delta"] == (string?)task.Last()["text"], "Wrong answer. " + log);
+        }
 
         // Nobody chose these levels for these models, so they follow what the model supports.
         var roster = new AgentRoster(workspace, options.UserHome, options.UserTeamsDirectory);
@@ -181,20 +198,295 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
         Check(!TryMode("ultra", Workers("[{worker:'model:antigravity-acp/alpha',thinking:'xhigh'}]")), "An unsupported explicit level was accepted.");
         Check(!TryMode("ultra", Workers("[{worker:'model:antigravity-acp/gone'}]")), "An unknown model was accepted.");
         Mode("ultra", Workers("[{worker:'model:antigravity-acp/beta',thinking:'medium'}]"));
-        var from = Send("ultra 1");
+        from = Send("ultra 1");
         reply = Finish(from);
         Check(!reply.Contains("beta/") && (bool?)WaitFor(from, UiMessageTypes.ChatToolEnd, m => (string?)m["toolName"] == "task", "task end")["isError"] == true,
             "An explicit level was silently replaced: " + reply);
+        Check((string?)Updates(from, "end").Single()["status"] == "error", "A refused worker's sub-chat must end with an error.");
 
         Mode("ultra");
         from = Send("ultra-hang");
         Cli? worker = null;
         Check(SpinWait.SpinUntil(() => { lock (gate) return (worker = processes.FirstOrDefault(cli => cli.Hanging)) != null; }, Patience), "The worker did not start its assignment.");
+        WaitFor(from, UiMessageTypes.UltraWorkerDelta, m => (string?)m["progressText"] == "Then compare.", "hanging worker's text");
+        workers = Reload(from);
+        Check(workers.Length == 2 && (string?)workers[0]["kind"] == "start" && (string?)workers[1]["delta"] == "Reading first.\n  Then   compare. ",
+            "A reload during the turn must replay the running worker: " + string.Join("\n", workers.Select(m => m.ToString(Formatting.None))));
+        from = Mark; // The replay repeated earlier turns' ends.
         Stop();
         Finish(from, "aborted");
         Check(worker!.Process.HasExited && (bool?)WaitFor(from, UiMessageTypes.ChatToolEnd, m => (string?)m["toolName"] == "task", "worker end")["isError"] == true,
             "Stop left a worker running.");
+        Check((string?)Updates(from, "end").Single()["status"] == "cancelled", "Stop must end the worker's sub-chat.");
         Check(Ask("next") == "alpha/Low next", "The turn after Stop did not run.");
+    }
+
+    private JObject[] Payloads(int from, string type) { lock (gate) return messages.Skip(from).Where(m => m.Type == type).Select(m => (JObject)m.Payload!).ToArray(); }
+    private JObject[] Updates(int from, string kind) => Payloads(from, UiMessageTypes.UltraWorkerUpdate).Where(m => (string?)m["kind"] == kind).ToArray();
+
+    // The page reloads: the worker frames replayed for the turn that was sent at the mark, all of them after its start.
+    private JObject[] Reload(int turn)
+    {
+        var prompt = (string?)WaitFor(turn, UiMessageTypes.ChatTurnStarted, _ => true, "turn start")["promptId"];
+        var from = Mark;
+        MessageReceived?.Invoke(this, new UiMessage(UiMessageTypes.UiReady, new JObject()));
+        WaitFor(from, UiMessageTypes.ChatReplayEnd, _ => true, "replay end");
+        List<UiMessage> log;
+        lock (gate) log = messages.Skip(from).SkipWhile(m => m.Type != UiMessageTypes.ChatReplayBegin).TakeWhile(m => m.Type != UiMessageTypes.ChatReplayEnd).ToList();
+        bool Owned(UiMessage m) => m.Type is UiMessageTypes.UltraWorkerUpdate or UiMessageTypes.UltraWorkerDelta && (string?)m.Payload!["promptId"] == prompt;
+        var start = log.FindIndex(m => m.Type == UiMessageTypes.ChatTurnStarted && (string?)m.Payload!["promptId"] == prompt);
+        Check(start > 0 && !log.Take(start).Any(Owned), "Worker frames must follow their turn's start: " + string.Join(", ", log.Select(m => m.Type)));
+        return log.Skip(start).Where(Owned).Select(m => (JObject)m.Payload!).ToArray();
+    }
+
+    // Two workers that stream at once for a long time, with a page that opens late and reads slowly.
+    private static void Journal()
+    {
+        using var hub = new UiHub(NullPompLogger.Instance);
+        void Delta(string task, string text, long tokens, string message = "m1") => hub.Post(UiMessageTypes.UltraWorkerDelta, new UltraWorkerDeltaPayload
+            { SessionId = "s", PromptId = "p", TaskId = task, MessageId = message, Delta = text, Tokens = tokens });
+        void Update(string task, string kind, string? tool = null, string? text = null, long? tokens = null, string? progress = null) =>
+            hub.Post(UiMessageTypes.UltraWorkerUpdate, new UltraWorkerUpdatePayload { SessionId = "s", PromptId = "p", TaskId = task, Kind = kind,
+                Status = kind is "start" or "status" ? "running" : null, ToolCallId = tool, Text = text, Tokens = tokens, ProgressText = progress });
+        hub.Post(UiMessageTypes.ChatTurnStarted, new ChatTurnStartedPayload { PromptId = "p", Text = "go" });
+        foreach (var task in new[] { "a", "b" }) Update(task, "start");
+        const int Rounds = 1000; // More frames than the log keeps, so an unfolded run would drop its own turn.
+        for (var i = 1; i <= Rounds; i++)
+            foreach (var task in new[] { "a", "b" })
+            {
+                Update(task, "status", tokens: i);
+                Delta(task, "x", i);
+            }
+        Update("a", "toolUpdate", "t1", "one", progress: "Reading");
+        Update("a", "toolUpdate", "t1", "one two", tokens: 1001);
+        Update("a", "toolUpdate", "t2", "other");
+        Update("a", "status", tokens: 1002);
+        Update("a", "status", tokens: 1003, progress: "Done");
+        Delta("a", "next", 1004, "m2");
+        Delta("b", "y", 1001);
+
+        var page = new AcpModeChecks { hold = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) };
+        hub.Attach(page);
+        // The replay is still queued: this text must reach the page once, not also inside the queued frame.
+        Delta("b", "!", 1002);
+        page.hold.SetResult(true);
+        page.WaitFor(0, UiMessageTypes.UltraWorkerDelta, m => ((string)m["delta"]!).EndsWith("!", StringComparison.Ordinal), "live text after the replay");
+        Check((bool?)page.WaitFor(0, UiMessageTypes.ChatReplayBegin, _ => true, "replay")["truncated"] != true, "Worker frames pushed their turn out of the log.");
+        JObject[] Of(string task) { lock (page.gate) return page.messages.Where(m => (string?)m.Payload?["taskId"] == task).Select(m => (JObject)m.Payload!).ToArray(); }
+        var a = Of("a");
+        var text = new string('x', Rounds);
+        Check(a.Length == 5 && (string?)a[1]["delta"] == text && (long?)a[1]["tokens"] == Rounds, "Interleaved text was not merged: " + a.Length);
+        Check((string?)a[2]["text"] == "one two" && (string?)a[2]["progressText"] == "Reading" && (long?)a[2]["tokens"] == 1001, "Tool updates: " + a[2]);
+        Check((string?)a[3]["toolCallId"] == "t2" && (string?)a[3]["text"] == "other" && (long?)a[3]["tokens"] == 1003 && (string?)a[3]["progressText"] == "Done", "Status updates: " + a[3]);
+        Check((string?)a[4]["messageId"] == "m2" && (string?)a[4]["delta"] == "next", "A new message must stay separate: " + a[4]);
+        Check(string.Concat(Of("b").Select(m => (string?)m["delta"])) == text + "y!", "Queued text was changed or repeated.");
+    }
+
+    // One worker's sub-chat: its own prompt, a thinking step with a tool call, then the answer as a separate message.
+    private void Stream(int from, string assignment, int index, string answer, long tokens)
+    {
+        var start = Updates(from, "start").Single(m => (string?)m["assignment"] == assignment);
+        var task = (string)start["taskId"]!;
+        var turn = (string?)WaitFor(from, UiMessageTypes.ChatTurnStarted, _ => true, "turn start")["promptId"];
+        JObject[] all;
+        lock (gate) all = messages.Skip(from).Where(m => m.Type is UiMessageTypes.UltraWorkerUpdate or UiMessageTypes.UltraWorkerDelta && (string?)m.Payload!["taskId"] == task)
+            .Select(m => (JObject)m.Payload!).ToArray();
+        var log = assignment + ":\n" + string.Join("\n", all.Select(m => m.ToString(Formatting.None)));
+        Check(all.All(m => (int?)m["workerIndex"] == index && (string?)m["sessionId"] == Session && (string?)m["promptId"] == turn), "Wrong owner. " + log);
+        Check(WaitFor(from, UiMessageTypes.ChatToolStart, m => (string?)m["toolCallId"] == task, "task card") != null &&
+            all[0] == start && (string?)start["status"] == "running" && !string.IsNullOrEmpty((string?)start["workerLabel"]), "Wrong start. " + log);
+        JObject One(string kind) => all.Single(m => (string?)m["kind"] == kind);
+        string Text(string kind) => string.Concat(all.Where(m => (string?)m["deltaKind"] == kind).Select(m => (string?)m["delta"]));
+        Check(Text("thinking") == "Reading first.\n  Then   compare. " && Text("text") == answer, "Wrong text. " + log);
+        var thinking = all.Last(m => (string?)m["deltaKind"] == "thinking");
+        var text = all.Last(m => (string?)m["deltaKind"] == "text");
+        Check((string?)thinking["progressText"] == "Then compare." && (long?)thinking["tokens"] > 0, "Wrong live progress. " + log);
+        Check((string?)thinking["messageId"] != (string?)text["messageId"], "Text after a tool call belongs to a new message. " + log);
+        var tool = One("toolStart");
+        var result = One("toolEnd");
+        Check((string?)tool["toolCallId"] == (string?)result["toolCallId"] && ((string)tool["toolArgs"]!).Contains("source.cs") && ((string)tool["progressText"]!).Contains("source.cs") &&
+            (string?)result["text"] is string output && output.Contains("file text") && (bool?)result["isError"] == false, "Wrong tool call. " + log);
+        var end = One("end");
+        Check(all.Last() == end && (string?)end["status"] == "completed" && (string?)end["text"] == answer && (long?)end["tokens"] == tokens, "Wrong end. " + log);
+    }
+
+    // omp itself, both as an ACP chat's private worker and as a native Ultra chat whose engine counts no Ultra tokens.
+    private readonly List<JObject> subagents = new List<JObject>();
+    // A native turn that stays open until the test ends it; set once the engine has sent everything else.
+    private Action<long>? engineProgress;
+    private volatile Action? engineFinish;
+    private JObject engineMode = JObject.Parse("{mode:'ultra',persistentAvailable:true,ultraAvailable:true,phase:'ready'}");
+
+    private IOmpProcess Engine()
+    {
+        AcpUltraChecks.Peer peer = null!;
+        void Emit(string json, JToken? id = null)
+        {
+            var frame = JObject.Parse(json);
+            if (id != null) frame["id"] = id.DeepClone();
+            if (!peer.HasExited) peer.Reply(frame);
+        }
+        void Work(JToken id)
+        {
+            Emit("{type:'agent_start'}");
+            Emit("{type:'message_start',messageId:'m1',message:{role:'assistant'}}");
+            Emit("{type:'message_update',messageId:'m1',assistantMessageEvent:{type:'thinking_delta',delta:'Reading first.\\n  Then '}}");
+            Emit("{type:'message_update',messageId:'m1',assistantMessageEvent:{type:'thinking_delta',delta:'  compare. '}}");
+            Emit("{type:'message_end',messageId:'m1',message:{role:'assistant',stopReason:'toolUse',content:[],usage:{input:10,output:5,cacheRead:900}}}");
+            Emit("{type:'tool_execution_start',toolCallId:'t1',toolName:'read',args:{path:'source.cs'}}");
+            Emit("{type:'tool_execution_update',toolCallId:'t1',toolName:'read',partialResult:{content:[{type:'text',text:'file'}]}}");
+            Emit("{type:'tool_execution_end',toolCallId:'t1',toolName:'read',result:{content:[{type:'text',text:'file text'}]}}");
+            Emit("{type:'message_start',message:{role:'assistant'}}");
+            // The first task streams its answer; the second sends it only with the finished message.
+            if (Interlocked.Increment(ref engineRuns) == 1) Emit("{type:'message_update',assistantMessageEvent:{type:'text_delta',delta:'Checked.'}}");
+            Emit("{type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'Checked.'}],usage:{input:20,output:5,cacheRead:900}}}");
+            Emit("{type:'prompt_result',agentInvoked:true,status:'completed',sessionSettled:true}", id);
+        }
+        void Mode(string phase, long started, long? tokens)
+        {
+            var mode = (JObject)engineMode.DeepClone();
+            mode["phase"] = phase; mode["startedAt"] = started; mode["tokens"] = tokens;
+            engineMode = mode;
+            peer.Reply(new JObject { ["type"] = "pomp_mode", ["sessionId"] = "native", ["pompMode"] = mode });
+        }
+        void Chat(JToken id, string text)
+        {
+            var counted = text == "counted" ? 100 : (long?)null;
+            var started = text switch { "counted" => 2000, "live" => 3000, "reported" => 4000, _ => 1000 };
+            var worker = "worker-" + text;
+            void Progress(long tokens)
+            {
+                lock (subagents)
+                {
+                    subagents.RemoveAll(job => (string?)job["id"] == worker);
+                    subagents.Add(new JObject { ["id"] = worker, ["agent"] = "task", ["status"] = "running", ["progress"] = new JObject { ["tokens"] = tokens } });
+                }
+                peer.Reply(new JObject { ["type"] = "subagent_progress", ["payload"] = new JObject { ["id"] = worker, ["progress"] = new JObject { ["tokens"] = tokens } } });
+            }
+            void End()
+            {
+                Emit("{type:'agent_end'}");
+                Emit("{type:'prompt_result',agentInvoked:true,status:'completed',sessionSettled:true}", id);
+                Emit("{type:'session_settled'}");
+                Mode("completed", started, counted);
+            }
+            Emit("{type:'agent_start'}");
+            Mode("running", started, text == "reported" ? 30 : (long?)null);
+            peer.Reply(new JObject { ["type"] = "subagent_lifecycle", ["payload"] = new JObject { ["id"] = worker, ["agent"] = "task", ["status"] = "started" } });
+            Progress(40);
+            if (text is "live" or "reported")
+            {
+                engineProgress = Progress;
+                engineFinish = End;
+                return;
+            }
+            Mode("running", started, counted);
+            End();
+        }
+        peer = new AcpUltraChecks.Peer(command =>
+        {
+            var type = (string?)command["type"];
+            JToken? data = null;
+            Action? then = null;
+            switch (type)
+            {
+                case "get_available_commands":
+                    data = new JObject { ["commands"] = new JArray(new[] { "pomp-permissions", "pomp-native-worker" }
+                        .Select(name => new JObject { ["name"] = name, ["source"] = "extension" })) };
+                    break;
+                case "get_state":
+                    data = new JObject { ["sessionId"] = "native", ["isSettled"] = true, ["pompMode"] = engineMode, ["model"] = JObject.Parse("{provider:'openai',id:'first'}") };
+                    break;
+                case "get_subagents": lock (subagents) data = new JObject { ["subagents"] = new JArray(subagents) }; break;
+                case "prompt":
+                    var text = (string)command["message"]!;
+                    var id = command["id"]!;
+                    const string guard = "/pomp-native-worker ";
+                    data = new JObject { ["agentInvoked"] = !text.StartsWith("/", StringComparison.Ordinal) };
+                    if (text.StartsWith(guard, StringComparison.Ordinal))
+                    {
+                        var worker = JObject.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(text.Substring(guard.Length))))["id"];
+                        then = () => Emit("{type:'extension_ui_request',method:'notify',id:'n',message:'pomp-native-worker:" + worker + "'}");
+                    }
+                    else if (text.StartsWith("POMP delegated task", StringComparison.Ordinal)) then = () => Work(id);
+                    else if (!text.StartsWith("/", StringComparison.Ordinal)) then = () => Chat(id, text);
+                    break;
+            }
+            peer.Reply(new JObject { ["type"] = "response", ["id"] = command["id"], ["command"] = type, ["data"] = data, ["success"] = true });
+            then?.Invoke();
+            return null;
+        });
+        peer.Reply(new JObject { ["type"] = "ready" });
+        return peer;
+    }
+
+    private int engineRuns;
+
+    private static void NativeWorkers(string root)
+    {
+        PompSession Open(string name, AcpModeChecks page, bool acp)
+        {
+            var workspace = Directory.CreateDirectory(Path.Combine(root, name)).FullName;
+            var env = new OfflineKnowledgeHost(workspace, Path.Combine(root, name + "-data"));
+            if (acp)
+            {
+                // A private worker starts only with POMP's own policy modules.
+                var extensions = Directory.CreateDirectory(Path.Combine(env.ExtensionDirectory, OmpExtensionArguments.PackageDirectoryName, "extensions")).FullName;
+                File.WriteAllText(Path.Combine(Path.GetDirectoryName(extensions)!, "package.json"), "{}");
+                foreach (var module in new[] { "permissions", "native-worker" }) File.WriteAllText(Path.Combine(extensions, module + ".ts"), "");
+            }
+            ChatQuestionPreference.Set(env.DataDirectory, false);
+            var options = new PompSessionOptions { UserHome = root, UserTeamsDirectory = Path.Combine(root, "teams"), AntigravityCliLocator = () => acp ? "offline" : null, AcpLauncher = page,
+                Resolver = new OmpExecutableResolver(path => path == Path.Combine(root, "omp.exe"), key => key == "PATH" ? root : null) };
+            options.AcpCatalog.Update(AcpUltraChecks.KnownModels());
+            var session = new PompSession(new KnowledgeGuardChecks.Approver(), env, env, new CustomToolRegistry(), NullPompLogger.Instance, page, options);
+            if (acp) session.InitializeConversation(workspace, null, null, new ConversationPartnerPayload { Kind = "agent", Id = "pomp" }, acp: true);
+            session.AttachUi(page);
+            session.EnsureStartedAsync(CancellationToken.None).GetAwaiter().GetResult();
+            if (!acp) session.WaitForConversationAsync(CancellationToken.None).GetAwaiter().GetResult();
+            return session;
+        }
+        var chat = new AcpModeChecks();
+        using (Open("acp", chat, acp: true))
+        {
+            chat.Mode("ultra", Workers("[{worker:'model:openai/first'}]"));
+            foreach (var form in new[] { "streamed", "finished" })
+            {
+                var from = chat.Send("ultra 1");
+                var reply = chat.Finish(from);
+                Check(reply == "alpha/Low [Checked.]", form + " native worker: " + reply);
+                chat.Stream(from, "task 0", 0, "Checked.", 40);
+                Check((long?)chat.CurrentMode?["tokens"] == 38 + 40, "The turn's tokens must include its native worker: " + chat.CurrentMode);
+            }
+        }
+        var native = new AcpModeChecks();
+        using (Open("native", native, acp: false))
+        {
+            foreach (var (text, tokens) in new[] { ("uncounted", 40L), ("counted", 100L) })
+            {
+                var from = native.Send(text);
+                native.WaitFor(from, UiMessageTypes.SessionInfo, m => (string?)m.SelectToken("mode.phase") == "running" && (long?)m.SelectToken("mode.tokens") == tokens, text + " running tokens");
+                native.Finish(from);
+                native.WaitFor(from, UiMessageTypes.SessionInfo, m => (string?)m.SelectToken("mode.phase") == "completed" && (long?)m.SelectToken("mode.tokens") == tokens, text + " final tokens");
+                Check(native.Payloads(from, UiMessageTypes.SessionInfo).All(m => ((long?)m.SelectToken("mode.tokens") ?? 0) <= tokens), text + ": worker tokens were counted twice.");
+            }
+            foreach (var (text, started, first, last) in new[] { ("live", 3000L, 40L, 70L), ("reported", 4000L, 30L, 30L) })
+            {
+                native.engineFinish = null;
+                var from = native.Send(text);
+                Check(SpinWait.SpinUntil(() => native.engineFinish != null, Patience), text + ": the engine did not start its turn.");
+                // The engine has sent one mode event so far and sends the next only when the turn ends.
+                native.WaitFor(from, UiMessageTypes.SessionInfo, m => (long?)m.SelectToken("mode.startedAt") == started && (long?)m.SelectToken("mode.tokens") == first, text + " first tokens");
+                native.engineProgress!(70);
+                native.WaitFor(from, UiMessageTypes.SessionInfo, m => (string?)m.SelectToken("mode.phase") == "running" &&
+                    (long?)m.SelectToken("mode.startedAt") == started && (long?)m.SelectToken("mode.tokens") == last, text + " live tokens");
+                native.engineFinish!();
+                native.Finish(from);
+                native.WaitFor(from, UiMessageTypes.SessionInfo, m => (string?)m.SelectToken("mode.phase") == "completed" && (long?)m.SelectToken("mode.startedAt") == started, text + " end");
+                Check(native.Payloads(from, UiMessageTypes.SessionInfo).Where(m => (long?)m.SelectToken("mode.startedAt") == started)
+                    .All(m => ((long?)m.SelectToken("mode.tokens") ?? 0) <= last) && (long?)native.CurrentMode?["tokens"] == last, text + ": wrong tokens: " + native.CurrentMode);
+            }
+        }
     }
 
     private void Proposals(string data)
@@ -257,6 +549,7 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
         Check(reply.Contains("(failed)"), "The coordinator did not receive the failure: " + reply);
         Cli.FailMembers = false;
         Check(Coordinate("team", "completed").Contains("first: alpha/Low"), mode + ": the next team run failed.");
+        Check(Payloads(0, UiMessageTypes.UltraWorkerUpdate).Length + Payloads(0, UiMessageTypes.UltraWorkerDelta).Length == 0, "Team members have no Ultra sub-chat.");
     }
 
     private static void Teams(string root)
@@ -402,6 +695,8 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
     internal static void Run(string root)
     {
         Levels();
+        Journal();
+        Console.WriteLine("PASS: Parallel workers' streams fold per task in the replay log and never push their turn out of it.");
         var workspace = Directory.CreateDirectory(Path.Combine(root, "work")).FullName;
         var data = Path.Combine(root, "data");
         var page = new AcpModeChecks();
@@ -419,6 +714,8 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
         Console.WriteLine("PASS: ACP Persistent applies its effort and limits, splits long waits, stops, expires and restores Ultra.");
         page.Ultra(workspace, options);
         Console.WriteLine("PASS: ACP Ultra runs parallel workers in order, fits inherited efforts, keeps explicit ones and stops with the turn.");
+        NativeWorkers(Path.Combine(root, "native"));
+        Console.WriteLine("PASS: Ultra workers on ACP and omp stream their own sub-chats and their tokens count once in the turn's total.");
         page.Proposals(data);
         Console.WriteLine("PASS: ACP Ultra workers wait for the user's edit plan.");
         Teams(root);
@@ -475,24 +772,36 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
             }
         }
 
-        private void Complete(string? text, string reason)
+        private void Update(JObject update) => Process.Reply(new JObject { ["jsonrpc"] = "2.0", ["method"] = "session/update",
+            ["params"] = new JObject { ["sessionId"] = "modes", ["update"] = update } });
+
+        private void Complete(string? text, string reason, long tokens = 38)
         {
             JToken? id;
             lock (gate) { id = prompt; prompt = null; }
             if (id == null) return;
-            if (text != null)
-                Process.Reply(new JObject { ["jsonrpc"] = "2.0", ["method"] = "session/update", ["params"] = new JObject { ["sessionId"] = "modes",
-                    ["update"] = new JObject { ["sessionUpdate"] = "agent_message_chunk", ["content"] = new JObject { ["type"] = "text", ["text"] = text } } } });
-            Process.Reply(Frame(id, new JObject { ["stopReason"] = reason, ["usage"] = new JObject { ["totalTokens"] = 38 } }));
+            if (text != null) Update(new JObject { ["sessionUpdate"] = "agent_message_chunk", ["content"] = new JObject { ["type"] = "text", ["text"] = text } });
+            Process.Reply(Frame(id, new JObject { ["stopReason"] = reason, ["usage"] = new JObject { ["totalTokens"] = tokens } }));
         }
 
         private void Answer(string used, string body, bool worker, string? reports)
         {
-            if (body == "hang") { Hanging = true; return; }
+            void Think()
+            {
+                Update(JObject.Parse("{sessionUpdate:'agent_thought_chunk',content:{type:'text',text:'Reading first.\\n  Then '}}"));
+                Update(JObject.Parse("{sessionUpdate:'agent_thought_chunk',content:{type:'text',text:'  compare. '}}"));
+            }
+            if (body == "hang") { Think(); Hanging = true; return; }
             if (worker || reports != null)
             {
-                if (worker) Thread.Sleep(MemberDelay);
-                Complete(used + " " + (reports ?? body), worker && FailMembers ? "refusal" : "end_turn");
+                if (worker)
+                {
+                    Thread.Sleep(MemberDelay);
+                    Think();
+                    Update(JObject.Parse("{sessionUpdate:'tool_call',toolCallId:'t1',kind:'read',title:'Read source.cs',status:'pending',rawInput:{path:'source.cs'}}"));
+                    Update(JObject.Parse("{sessionUpdate:'tool_call_update',toolCallId:'t1',status:'completed',content:[{type:'content',content:{type:'text',text:'file text'}}]}"));
+                }
+                Complete(used + " " + (reports ?? body), worker && FailMembers ? "refusal" : "end_turn", worker ? 17 : 38);
                 return;
             }
             string reply;

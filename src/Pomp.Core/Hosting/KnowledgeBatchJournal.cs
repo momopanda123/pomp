@@ -208,10 +208,10 @@ namespace Pomp.Hosting
             var reasons = new List<string>();
             if (error != null) reasons.Add(error);
             else if (Status == "paused") reasons.Add(PompLanguage.Pick("모델 연결과 계정을 확인한 뒤 다시 시도해 주세요.", "Check the model connection and account, then retry."));
-            if (changed != 0) reasons.Add(PompLanguage.Pick($"지식 변경 {changed}개", $"Knowledge changed: {changed}"));
-            if (failed != 0) reasons.Add(PompLanguage.Pick($"잘못된 응답 {failed}개", $"Invalid response: {failed}"));
-            if (large != 0) reasons.Add(PompLanguage.Pick($"입력 한도 초과 {large}개", $"Input too large: {large}"));
-            if (empty != 0 && reasons.Count > 0) reasons.Add(PompLanguage.Pick($"저장한 자료 없음 {empty}개", $"No saved sources: {empty}"));
+            if (changed != 0) reasons.Add(PompLanguage.Pick("지식 변경 {0}개", "Knowledge changed: {0}", changed));
+            if (failed != 0) reasons.Add(PompLanguage.Pick("잘못된 응답 {0}개", "Invalid response: {0}", failed));
+            if (large != 0) reasons.Add(PompLanguage.Pick("입력 한도 초과 {0}개", "Input too large: {0}", large));
+            if (empty != 0 && reasons.Count > 0) reasons.Add(PompLanguage.Pick("저장한 자료 없음 {0}개", "No saved sources: {0}", empty));
             if (reasons.Count != 0) state["error"] = string.Join(" · ", reasons);
             return state;
         }

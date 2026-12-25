@@ -76,7 +76,7 @@ export const APPROVAL_MODES: readonly ApprovalMode[] = ['alwaysAsk', 'write', 'y
 
 /**
  * Keyboard shortcuts of the page as chord strings ("Ctrl+Alt+T": optional Ctrl/Alt/Shift and one key; '' = none), see shortcuts.ts.
- * `send` is 'Enter' (Shift+Enter inserts a line break) or 'Ctrl+Enter' (Enter inserts a line break).
+ * `send` is 'Enter' (Shift+Enter inserts a line break, Ctrl+Enter steers) or 'Ctrl+Enter' (Enter inserts a line break).
  */
 export interface PageShortcuts {
   send: 'Enter' | 'Ctrl+Enter';
@@ -918,6 +918,43 @@ export interface BtwTurn { question: string; answer: string; status: BtwStatus; 
 /** A side-question topic: its first turn, then its follow-ups; the latest turn is the last follow-up, else the record itself. */
 export interface BtwRecord extends BtwTurn { id: string; leafId: string | null; followUps?: BtwTurn[] }
 
+// ---- Ultra workers: live streams of the submodels a turn delegates to ------------------------------
+
+export type UltraWorkerStatus = 'running' | 'completed' | 'error' | 'cancelled';
+
+export interface UltraWorkerUpdatePayload {
+  sessionId: string;
+  promptId: string;
+  taskId: string;
+  /** The `ultraWorkers` row that runs the task. */
+  workerIndex: number;
+  kind: 'start' | 'status' | 'toolStart' | 'toolUpdate' | 'toolEnd' | 'end';
+  workerLabel?: string;
+  status?: UltraWorkerStatus;
+  assignment?: string;
+  progressText?: string;
+  toolCallId?: string;
+  toolName?: string;
+  toolArgs?: string;
+  /** Tool output so far (toolUpdate, toolEnd), or the final answer or failure (end). */
+  text?: string;
+  isError?: boolean;
+  tokens?: number;
+  timestamp?: number;
+}
+
+export interface UltraWorkerDeltaPayload {
+  sessionId: string;
+  promptId: string;
+  taskId: string;
+  workerIndex: number;
+  messageId: string;
+  deltaKind: 'text' | 'thinking';
+  delta: string;
+  progressText?: string;
+  tokens?: number;
+}
+
 export interface WorkspaceFile {
   kind?: string; symbol?: string;
   /** One-based line and UTF-16 column of the selected declaration. */
@@ -1446,6 +1483,8 @@ export interface AgentsCommand {
   name?: string;
   expectedHash?: string;
   subagentId?: string;
+  /** transcript: refused when the conversation changed since the page asked. */
+  sessionId?: string;
   /** Team template text for previewTeamImport / importTeam. */
   text?: string;
   /** The preview's hash: importTeam is refused when the files changed since. */
@@ -1469,6 +1508,8 @@ export interface AgentsReplyPayload {
   requestId: string;
   ok: boolean;
   error?: string;
+  /** The file changed since it was read. */
+  conflict?: boolean;
   name?: string;
   transcript?: {
     agent: string;
@@ -1518,7 +1559,7 @@ export interface AdvisorsCommand {
   path?: string;
 }
 export interface AdvisorsReplyPayload {
-  requestId: string; ok: boolean; error?: string; scope?: AdvisorScope; path?: string; exists?: boolean; hash?: string;
+  requestId: string; ok: boolean; error?: string; /** The file changed since it was read. */ conflict?: boolean; scope?: AdvisorScope; path?: string; exists?: boolean; hash?: string;
   document?: AdvisorDocument; warnings?: string[]; applied?: boolean; active?: number;
   /** history: the compact transcript of this conversation's advisors (null while none runs), its newest part when truncated. */
   history?: string | null; truncated?: boolean;
@@ -1678,6 +1719,8 @@ export interface HostToUi extends ConversationHostToUi, ToolsHostToUi, RemoteHos
   'btw/record': { record: BtwRecord };
   'btw/delta': { recordId: string; delta: string };
   'btw/reply': { requestId: string; ok: boolean; error?: string; record?: BtwRecord };
+  'ultra/workerUpdate': UltraWorkerUpdatePayload;
+  'ultra/workerDelta': UltraWorkerDeltaPayload;
   'workspace/files': WorkspaceFilesPayload;
   'workspace/agentPlanResult': { requestId: string; ok: boolean; error?: string };
   'workspace/agentPlanPageResult': AgentPlanPage;
@@ -1925,6 +1968,8 @@ const HOST_TYPES: Record<HostMessageType, true> = {
   'btw/record': true,
   'btw/delta': true,
   'btw/reply': true,
+  'ultra/workerUpdate': true,
+  'ultra/workerDelta': true,
   'workspace/files': true,
   'workspace/agentPlanResult': true,
   'workspace/agentPlanPageResult': true,

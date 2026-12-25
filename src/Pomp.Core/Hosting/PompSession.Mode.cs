@@ -22,6 +22,8 @@ namespace Pomp.Hosting
         private int? _pendingDurationMinutes;
         private bool _offerPersistent;
         private string? _oneShotRestore;
+        // Under _stateLock: omp counted this Ultra run itself, so its workers' own counts must not replace that.
+        private bool _nativeModeReportedTokens;
         private (long Streaming, long Mode) SnapshotRevisionLocked => (_streamingRevision, _modeRevision);
         private PompModePolicy ModePolicy => (_settings as IPompModeSettings)?.ModePolicy ?? PompModePolicy.Default;
 
@@ -41,7 +43,65 @@ namespace Pomp.Hosting
             return true;
         }
 
-        private PompModePayload? ReadModeLocked(JObject? data, int? durationMinutes)
+        private long? UltraJobTokens(JObject? data) =>
+            data.GetString("mode") != "ultra" || data.GetLong("tokens") != null ? null : CurrentTurnJobTokens();
+
+        // An engine that reports no Ultra tokens still reports each worker's. Reads the background list under
+        // its own lock, so it must be called outside _stateLock.
+        private long? CurrentTurnJobTokens()
+        {
+            HashSet<string> prompts;
+            lock (_stateLock)
+            {
+                if (_turns.Count == 0) return null;
+                prompts = new HashSet<string>(_turns.Keys, StringComparer.Ordinal);
+            }
+            long total = 0;
+            if (_backgroundAgents.View()["jobs"] is JArray jobs)
+                foreach (var job in jobs)
+                    if (job.GetString("promptId") is string prompt && prompts.Contains(prompt) &&
+                        job.GetObject("progress").GetLong("tokens") is long tokens && tokens > 0) total += tokens;
+            return total > 0 ? total : null;
+        }
+
+        private bool AwaitsUltraJobTokensLocked() => !IsAcp && !AcpSelected && !_sessionSwitchUncertain && _recoveryStatus == "ready" &&
+            Volatile.Read(ref _workspaceSwitching) == 0 && _info.Mode is { Mode: "ultra" } && !_nativeModeReportedTokens && _turns.Count != 0;
+
+        // A long run can report only its workers' progress between two mode events. Called outside _stateLock.
+        private void RefreshNativeUltraTokens()
+        {
+            string? session;
+            long? startedAt;
+            lock (_stateLock)
+            {
+                if (!AwaitsUltraJobTokensLocked()) return;
+                session = _info.SessionId;
+                startedAt = _info.Mode!.StartedAt;
+            }
+            var jobTokens = CurrentTurnJobTokens();
+            if (jobTokens == null) return;
+            SessionInfoPayload updated;
+            lock (_stateLock)
+            {
+                // The count belongs to the run it was read for.
+                if (!AwaitsUltraJobTokensLocked() || _info.SessionId != session || _info.Mode is not { } current ||
+                    current.StartedAt != startedAt || jobTokens <= (current.Tokens ?? 0)) return;
+                var mode = PompJson.ToObject<PompModePayload>(PompJson.ToJObject(current))!;
+                mode.Tokens = jobTokens;
+                updated = SetModeLocked(mode);
+            }
+            PostSessionInfo(updated);
+        }
+
+        // get_state has no job list at hand and the turn can end before its last mode event: keep the same run's count.
+        private long? UltraTokensLocked(string mode, long? startedAt, long? jobTokens)
+        {
+            if (mode != "ultra") return null;
+            var previous = _info.Mode is { Mode: "ultra" } current && startedAt != null && current.StartedAt == startedAt ? current.Tokens : null;
+            return jobTokens == null || previous > jobTokens ? previous : jobTokens;
+        }
+
+        private PompModePayload? ReadModeLocked(JObject? data, int? durationMinutes, long? jobTokens = null)
         {
             if (data == null || data.GetString("mode") is not string mode || mode is not ("normal" or "persistent" or "ultra") ||
                 data.GetBool("persistentAvailable") is not bool persistent || data.GetBool("ultraAvailable") is not bool ultra) return null;
@@ -64,6 +124,10 @@ namespace Pomp.Hosting
             }
             else if (mode == "ultra") workers = UltraWorkersOrDefault(null, worker, thinking);
             if (mode != "normal" || phase is not (null or "ready")) _offerPersistent = false;
+            var startedAt = data.GetLong("startedAt");
+            var tokens = data.GetLong("tokens");
+            if (mode == "ultra" && tokens != null) _nativeModeReportedTokens = true;
+            else if (mode != "ultra" || startedAt == null || startedAt != _info.Mode?.StartedAt) _nativeModeReportedTokens = false;
             return new PompModePayload
             {
                 Mode = mode, PersistentAvailable = persistent, UltraAvailable = ultra,
@@ -73,7 +137,8 @@ namespace Pomp.Hosting
                 UltraWorker = worker, UltraThinking = thinking, UltraWorkers = workers,
                 MaxUltraWorkers = policy.MaxUltraWorkers,
                 Phase = phase is "ready" or "requesting" or "running" or "resting" or "completed" or "cancelled" or "expired" or "error" or "limited" ? phase : null,
-                StartedAt = data.GetLong("startedAt"), Deadline = data.GetLong("deadline"), Tokens = data.GetLong("tokens"),
+                StartedAt = startedAt, Deadline = data.GetLong("deadline"),
+                Tokens = tokens ?? UltraTokensLocked(mode, startedAt, _nativeModeReportedTokens ? null : jobTokens),
                 SentMode = data.GetString("sentMode"), SentTier = data.GetString("sentTier"), ResponseTier = data.GetString("responseTier"),
                 Effort = data.GetString("effort"),
                 Warning = data.GetString("warning") is string warning ? StripTerminalEscapes(warning) : null,
@@ -111,6 +176,7 @@ namespace Pomp.Hosting
                 if (origin != null && !ReferenceEquals(origin, _epochConnection)) return;
                 _offerPersistent = false;
                 _oneShotRestore = null;
+                _nativeModeReportedTokens = false;
                 if (_info.Mode == null) return;
                 updated = SetModeLocked(null);
             }
@@ -120,6 +186,8 @@ namespace Pomp.Hosting
         private void ObserveMode(OmpFrame frame)
         {
             var origin = _bridge.OriginOf(frame);
+            var data = frame.Json.GetObject("pompMode");
+            var jobTokens = UltraJobTokens(data);
             SessionInfoPayload updated;
             PompModePayload previous;
             lock (_stateLock)
@@ -130,7 +198,7 @@ namespace Pomp.Hosting
                 previous = _info.Mode;
                 // set_pomp_mode publishes the new selection before its reply. The engine echoes the
                 // live deadline, but not the selected budget, in mode events and get_state.
-                var mode = ReadModeLocked(frame.Json.GetObject("pompMode"), _pendingDurationMinutes ?? previous.DurationMinutes);
+                var mode = ReadModeLocked(data, _pendingDurationMinutes ?? previous.DurationMinutes, jobTokens);
                 if (mode == null) return;
                 updated = SetModeLocked(mode);
             }
@@ -217,7 +285,7 @@ namespace Pomp.Hosting
             if (request.MaxMinutes is JToken maxMinutes)
             {
                 if (mode != "persistent" || PositiveInteger(maxMinutes) is not long requested || requested > minutes)
-                    throw new InvalidOperationException(PompLanguage.Pick($"시간 제한: 1~{minutes}분", $"Time limit: 1–{minutes} min"));
+                    throw new InvalidOperationException(PompLanguage.Pick("시간 제한: 1~{0}분", "Time limit: 1–{0} min", minutes));
                 minutes = (int)requested;
             }
             SessionInfoPayload original;

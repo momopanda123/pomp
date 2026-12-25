@@ -146,7 +146,7 @@ namespace Pomp.Features
                 var scans = new[] { "project", "user" }.Select(which => (Scope: which, Scan: ScanScope(which, Diagnostic, directOnly: forAcp))).ToArray();
                 foreach (var (scope, scan) in scans)
                 {
-                    if (scan.Truncated) Diagnostic(PompLanguage.Pick(ToolResourceFiles.ScopeName(scope) + " 스킬 폴더 항목이 너무 많아요.", "The " + ToolResourceFiles.ScopeName(scope) + " skills folder has too many entries."));
+                    if (scan.Truncated) Diagnostic(PompLanguage.Pick("{0} 스킬 폴더 항목이 너무 많아요.", "The {0} skills folder has too many entries.", ToolResourceFiles.ScopeName(scope)));
                 }
 
                 foreach (var (scope, scan) in scans)
@@ -168,7 +168,10 @@ namespace Pomp.Features
 
                             var name = parsed.Name; var description = parsed.Description;
                             // Rows are addressed by scope and name: a second file declaring a name that is already taken could never be opened or deleted from the page.
-                            if (!named.Add(scope + "\n" + name)) { unlisted.Add(Unlisted(scope, folderName, found.File, probe.Hash, PompLanguage.Pick("같은 이름의 스킬이 이미 있어요: " + name + ".", "Another skill already has this name: " + name + "."))); continue; }
+                            if (!named.Add(scope + "\n" + name)) { unlisted.Add(Unlisted(scope, folderName, found.File, probe.Hash, PompLanguage.Pick(
+                                "같은 이름의 스킬이 이미 있어요: {0}.",
+                                "Another skill already has this name: {0}.",
+                                name))); continue; }
                             // ACP can read a local skill but cannot invoke an omp command or installed adapter.
                             // Resolve shadowing in discovery order, including manual-only skills.
                             var invocable = found.Depth == 1 && !folderName.StartsWith(".", StringComparison.Ordinal) && parsed.NativeEnabled
@@ -227,7 +230,7 @@ namespace Pomp.Features
                 result.Skills = result.Skills.OrderBy(s => s.Name, StringComparer.Ordinal).ThenBy(s => s.Source, StringComparer.Ordinal).Concat(others).ToList();
                 // No count limit: every row is sent while the message fits the UI hub (StateBudget); the rest are counted, never silently dropped.
                 var left = StateBudget.Fit(result.Skills, StateBudget.Bytes(new UiMessage(UiMessageTypes.SkillsState, new SkillsStatePayload { Diagnostics = result.Diagnostics })) + 2048);
-                if (left > 0) { result.Diagnostics.Insert(0, PompLanguage.Pick(left + "개 스킬은 목록이 너무 커서 표시하지 않아요.", left + " skills are not shown: the list is too large.")); if (result.Diagnostics.Count > 20) result.Diagnostics.RemoveRange(20, result.Diagnostics.Count - 20); }
+                if (left > 0) { result.Diagnostics.Insert(0, PompLanguage.Pick("{0}개 스킬은 목록이 너무 커서 표시하지 않아요.", "{0} skills are not shown: the list is too large.", left)); if (result.Diagnostics.Count > 20) result.Diagnostics.RemoveRange(20, result.Diagnostics.Count - 20); }
                 result.Skills = result.Skills.OrderBy(s => s.Name, StringComparer.Ordinal).ThenBy(s => s.Source, StringComparer.Ordinal).ToList();
                 return result;
                 // A row the page cannot edit is listed under its folder name; when that name is taken it gets its own path, which no declared name can equal.
@@ -478,11 +481,11 @@ namespace Pomp.Features
         private string RequireNewFolder(string scope, string name)
         {
             var target = ToolResourceFiles.ExistingFile(DirectoryFor(scope), name, "", InvalidFolder());
-            var duplicate = PompLanguage.Pick("이미 같은 이름의 스킬이나 폴더가 있어요: " + name + ".", "A skill or folder with this name already exists: " + name + ".");
+            var duplicate = PompLanguage.Pick("이미 같은 이름의 스킬이나 폴더가 있어요: {0}.", "A skill or folder with this name already exists: {0}.", name);
             if (Directory.Exists(target) || File.Exists(target)) throw new InvalidOperationException(duplicate);
             var scan = ScanScope(scope, _ => { });
             if (scan.Truncated)
-                throw new InvalidOperationException(PompLanguage.Pick(ToolResourceFiles.ScopeName(scope) + " 스킬 폴더 항목이 너무 많아요.", "The " + ToolResourceFiles.ScopeName(scope) + " skills folder has too many entries."));
+                throw new InvalidOperationException(PompLanguage.Pick("{0} 스킬 폴더 항목이 너무 많아요.", "The {0} skills folder has too many entries.", ToolResourceFiles.ScopeName(scope)));
             foreach (var found in scan.Files)
             {
                 // A skill may declare a different name than its directory. Never hide it or create an unreachable duplicate.

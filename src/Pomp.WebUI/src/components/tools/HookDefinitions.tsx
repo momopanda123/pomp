@@ -1,4 +1,4 @@
-import { toolsTranslate } from '../../i18n/toolsStrings';
+import { toolsTranslate } from '../../toolsTranslate';
 import { HOOK_BYTES, composeHook } from '../../resourceBytes';
 import type { HookDraft, HookEvent, HookInfo, ToolsReply } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';

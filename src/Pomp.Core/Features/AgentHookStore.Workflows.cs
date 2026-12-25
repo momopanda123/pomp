@@ -113,7 +113,10 @@ namespace Pomp.Features
             var row = FindWorkflow(rows, id, revision);
             var rule = rows.FirstOrDefault(r => (string?)r["workflowId"] == id);
             if (rule != null)
-                throw new InvalidOperationException(PompLanguage.Pick($"‘{rule["name"]}’ 규칙에서 사용 중인 워크플로예요. 규칙을 먼저 바꾸거나 삭제하세요.", $"The rule ‘{rule["name"]}’ uses this workflow. Change or delete the rule first."));
+                throw new InvalidOperationException(PompLanguage.Pick(
+                    "‘{0}’ 규칙에서 사용 중인 워크플로예요. 규칙을 먼저 바꾸거나 삭제하세요.",
+                    "The rule ‘{0}’ uses this workflow. Change or delete the rule first.",
+                    rule["name"]));
             row.Remove();
             return id;
         });

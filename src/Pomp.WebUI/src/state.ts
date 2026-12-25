@@ -4,7 +4,7 @@ import { editReferenceDraft, editTextareaDraft, expandReferenceDraft, insertRefe
 import { addAttachments, applyReferenceEdit, dismissMention, emptyComposer, fileFromAttachment, fileIdentity, hasDraftInput, receiveFiles, requestFileFromPayload, requestFileIdentity, selectMention, updateMention, removeAttachment, type ComposerState } from './composerState';
 import { normalizeHostMessage, requestFilePayload, validEditorSnapshot, validRequestFile, type DraftRequestFile } from './protocol';
 import { validInlineFile, validMentionFile, type PartnerMention } from './inlineFileReferences';
-import { localeFromHost, makeTranslate, type Locale } from './i18n';
+import { localeFromHost, makeTranslate, rememberedLocale, type Locale } from './i18n';
 import { sameRoot } from './knowledge';
 import { dialogTitle, permissionTitle } from './requestTitle';
 import { questionToolWaiting } from './questionExchange';
@@ -42,6 +42,9 @@ import type {
   TurnStartedPayload,
   TurnBenchmarkPayload,
   UiErrorInfo,
+  UltraWorkerDeltaPayload,
+  UltraWorkerStatus,
+  UltraWorkerUpdatePayload,
   WorkspaceFile,
 } from './protocol';
 
@@ -223,6 +226,27 @@ export interface BtwPanel {
   error?: string;
 }
 
+export type UltraWorkerEntryItem =
+  | { kind: 'assistant'; messageId: string; thinking: string; text: string }
+  | { kind: 'tool'; toolCallId: string; toolName: string; toolArgs?: string; output: string; state: 'running' | 'done' | 'error' }
+  | { kind: 'status'; text: string; isError?: boolean };
+
+/** One task an Ultra worker ran in the latest turn, streamed by the host. */
+export interface UltraWorkerRun {
+  sessionId: string;
+  promptId: string;
+  taskId: string;
+  workerIndex: number;
+  workerLabel: string;
+  status: UltraWorkerStatus;
+  assignment: string;
+  progressText: string;
+  tokens?: number;
+  startedAt: number;
+  endedAt?: number;
+  entries: UltraWorkerEntryItem[];
+}
+
 /**
  * Turn started from this UI. idle: none; sending: message posted, waiting for `chat/turnStarted`; running: turn in progress.
  * Agent runs that were not started by `chat/send` (omp waking up for a background job) are not turns; they show up through
@@ -348,10 +372,12 @@ export interface AppState {
   conversationReplies: CommandReply[];
   /** The open side-question panel; null when closed. */
   btw: BtwPanel | null;
+  /** Worker tasks of the latest Ultra turn in start order, bounded. */
+  ultraWorkerRuns: UltraWorkerRun[];
 }
 
 export const initialState: AppState = {
-  locale: 'ko',
+  locale: rememberedLocale(),
   hello: null,
   engine: null,
   editorPrefills: [],
@@ -399,6 +425,7 @@ export const initialState: AppState = {
   agentHistory: { entries: [], truncated: false },
   conversationReplies: [],
   btw: null,
+  ultraWorkerRuns: [],
 };
 
 /** A host message stamped with the local receive time (used for countdowns). */
@@ -488,6 +515,76 @@ export function btwTurns(record: BtwRecord | undefined): BtwTurn[] {
 export const isBusy = (state: AppState): boolean => state.replaying || state.pendingSends.length > 0 || state.phase !== 'idle' || state.session?.isStreaming === true;
 
 // ---- Helpers ---------------------------------------------------------------------------------
+
+const MAX_ULTRA_RUNS = 32;
+const MAX_ULTRA_ENTRIES = 200;
+const MAX_ULTRA_TOOL_CHARS = 8_000;
+const MAX_ULTRA_TEXT_CHARS = 40_000;
+
+/** A task that has ended takes no more changes, except a new start. */
+function withUltraRun(state: AppState, { sessionId, taskId }: { sessionId: string; taskId: string }, change: (run: UltraWorkerRun) => UltraWorkerRun): AppState {
+  if (state.session?.sessionId && sessionId !== state.session.sessionId) return state;
+  const index = state.ultraWorkerRuns.findIndex(run => run.taskId === taskId && run.sessionId === sessionId);
+  const run = state.ultraWorkerRuns[index];
+  return run?.status === 'running' ? { ...state, ultraWorkerRuns: state.ultraWorkerRuns.with(index, change(run)) } : state;
+}
+
+function putUltraEntry(entries: UltraWorkerEntryItem[], index: number, entry: UltraWorkerEntryItem): UltraWorkerEntryItem[] {
+  return index < 0 ? [...entries, entry].slice(-MAX_ULTRA_ENTRIES) : entries.with(index, entry);
+}
+
+/** No tool call outlives its worker. */
+function endUltraRun(run: UltraWorkerRun, status: UltraWorkerStatus, endedAt: number): UltraWorkerRun {
+  return { ...run, status, endedAt, entries: run.entries.map(entry => entry.kind === 'tool' && entry.state === 'running'
+    ? { ...entry, state: status === 'completed' ? 'done' : 'error' } : entry) };
+}
+
+function updateUltraWorker(state: AppState, payload: UltraWorkerUpdatePayload, at: number): AppState {
+  const { sessionId, promptId, taskId, workerIndex, kind, toolCallId } = payload;
+  if (kind === 'start') {
+    if (!taskId || (state.session?.sessionId && sessionId !== state.session.sessionId)) return state;
+    const run: UltraWorkerRun = { sessionId, promptId, taskId, workerIndex, workerLabel: payload.workerLabel ?? '', status: 'running',
+      assignment: payload.assignment ?? '', progressText: payload.progressText ?? '', tokens: payload.tokens ?? undefined,
+      startedAt: payload.timestamp ?? at, entries: [] };
+    const index = state.ultraWorkerRuns.findIndex(old => old.taskId === taskId);
+    return { ...state, ultraWorkerRuns: index < 0 ? [...state.ultraWorkerRuns, run].slice(-MAX_ULTRA_RUNS) : state.ultraWorkerRuns.with(index, run) };
+  }
+  return withUltraRun(state, payload, old => {
+    const run = { ...old, progressText: payload.progressText ?? old.progressText, tokens: payload.tokens ?? old.tokens };
+    const text = payload.text ?? '';
+    if (kind === 'end') {
+      const status = payload.status && payload.status !== 'running' ? payload.status : payload.isError ? 'error' : 'completed';
+      const ended = endUltraRun(run, status, payload.timestamp ?? at);
+      if (!text) return ended;
+      if (status !== 'completed') return { ...ended, entries: putUltraEntry(ended.entries, -1, { kind: 'status', text, isError: status === 'error' }) };
+      return ended.entries.some(entry => entry.kind === 'assistant' && entry.text) ? ended
+        : { ...ended, entries: putUltraEntry(ended.entries, -1, { kind: 'assistant', messageId: `${taskId}:result`, thinking: '', text: text.slice(0, MAX_ULTRA_TEXT_CHARS) }) };
+    }
+    if (kind === 'status' || !toolCallId) return run;
+    const index = run.entries.findLastIndex(entry => entry.kind === 'tool' && entry.toolCallId === toolCallId);
+    const found = run.entries[index];
+    const known = found?.kind === 'tool' ? found : undefined;
+    return { ...run, entries: putUltraEntry(run.entries, index, { kind: 'tool', toolCallId,
+      toolName: payload.toolName || known?.toolName || '', toolArgs: payload.toolArgs ?? known?.toolArgs,
+      // Like chat/toolUpdate, a text is the whole output so far, not a piece of it.
+      output: kind === 'toolStart' ? '' : payload.text != null ? text.slice(0, MAX_ULTRA_TOOL_CHARS) : known?.output ?? '',
+      state: kind !== 'toolEnd' ? 'running' : payload.isError ? 'error' : 'done' }) };
+  });
+}
+
+function appendUltraDelta(state: AppState, payload: UltraWorkerDeltaPayload): AppState {
+  const { messageId, delta } = payload;
+  return withUltraRun(state, payload, old => {
+    const run = { ...old, progressText: payload.progressText ?? old.progressText, tokens: payload.tokens ?? old.tokens };
+    if (!messageId || !delta) return run;
+    const index = run.entries.findLastIndex(entry => entry.kind === 'assistant' && entry.messageId === messageId);
+    const found = run.entries[index];
+    const entry = found?.kind === 'assistant' ? found : { kind: 'assistant' as const, messageId, thinking: '', text: '' };
+    const field = payload.deltaKind === 'thinking' ? 'thinking' : 'text';
+    const room = MAX_ULTRA_TEXT_CHARS - entry[field].length;
+    return room <= 0 ? run : { ...run, entries: putUltraEntry(run.entries, index, { ...entry, [field]: entry[field] + delta.slice(0, room) }) };
+  });
+}
 
 function replaceAt(items: TranscriptItem[], index: number, item: TranscriptItem): TranscriptItem[] {
   const next = items.slice();
@@ -752,6 +849,7 @@ function clearedForNewSession(state: AppState, fresh: boolean): AppState {
     composer: fresh && !state.tabs ? { ...state.composer, attachments: [], fileError: undefined } : state.composer,
     items: [],
     relayApprovals: [],
+    ultraWorkerRuns: [],
     firstQuestionTitle: undefined,
     pendingSends: [],
     // Session info may arrive before or after this result. draftFor transfers failures with their tab.
@@ -1032,6 +1130,7 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
         dictation: state.dictation ? { ...state.dictation, state: 'idle' } : null,
         dictationReply: null,
         session: state.session ? { ...state.session, isStreaming: false } : state.session,
+        ultraWorkerRuns: state.ultraWorkerRuns.map(run => run.status === 'running' ? endUltraRun(run, 'cancelled', at) : run),
         // A direct send still waiting for its turn: the bubble says so, and the host's correlated rejection can still restore it.
         items: finalizeInFlight(state.pendingSends.length === 0 ? state.items : state.items.map(item => item.kind === 'user' && item.promptId === undefined && !item.failed
           && state.pendingSends.some(entry => entry.clientMessageId === item.clientMessageId)
@@ -1075,6 +1174,7 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
         firstQuestionTitle: before === session.sessionId ? state.firstQuestionTitle : undefined,
         olderHistory: before === session.sessionId ? state.olderHistory : null,
         sendError: restarted ? undefined : state.sendError, btw: restarted ? null : state.btw,
+        ultraWorkerRuns: state.ultraWorkerRuns.length && (workspaceChanged || restarted || session.mode?.mode !== 'ultra') ? [] : state.ultraWorkerRuns,
         dictation: restarted ? null : state.dictation, dictationReply: restarted ? null : state.dictationReply };
       if ((before !== session.sessionId || workspaceChanged) && session.sessionId) next = draftForTabs(draftFor(next, session.sessionId));
       // omp continues in another session (restart, `/new`): mark the boundary, what is above is not part of its context.
@@ -1085,7 +1185,7 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
     }
 
     case 'chat/replayBegin':
-      return { ...state, items: [], relayApprovals: [], phase: 'idle', activePromptId: undefined, replaying: true, replayTruncated: msg.payload.truncated === true, olderHistory: null, olderPrependSeq: 0 };
+      return { ...state, items: [], relayApprovals: [], ultraWorkerRuns: [], phase: 'idle', activePromptId: undefined, replaying: true, replayTruncated: msg.payload.truncated === true, olderHistory: null, olderPrependSeq: 0 };
 
     case 'chat/olderHistory': {
       const { sessionId, cursor, remaining } = msg.payload;
@@ -1208,7 +1308,8 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
         const prompt = item?.kind === 'user' ? item.text : text;
         next.firstQuestionTitle = prompt?.trim().replace(/[\s\x00-\x1f\x7f]+/g, ' ').slice(0, 120) || undefined;
       }
-      return { ...next, pendingSends, phase: 'running', activePromptId: promptId };
+      // A repeated start of the running turn keeps its workers.
+      return { ...next, pendingSends, phase: 'running', activePromptId: promptId, ultraWorkerRuns: next.activePromptId === promptId ? next.ultraWorkerRuns : [] };
     }
 
     case 'chat/subagentAccepted': {
@@ -1355,6 +1456,9 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
         : { ...record, answer: record.answer + delta };
       return { ...state, btw: { ...panel, record: next } };
     }
+
+    case 'ultra/workerUpdate': return updateUltraWorker(state, msg.payload, at);
+    case 'ultra/workerDelta': return appendUltraDelta(state, msg.payload);
 
     case 'chat/assistantStart': return startAssistant(state, msg.payload);
     case 'chat/assistantNarration': return narrateAssistant(state, msg.payload);
@@ -1597,6 +1701,7 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
           activePromptId: undefined,
           pendingSends: [],
           items: finalizeInFlight(next.items),
+          ultraWorkerRuns: next.ultraWorkerRuns.map(run => run.status === 'running' ? endUltraRun(run, 'cancelled', at) : run),
           relayApprovals: [],
           permissions: [],
           dialogs: [],

@@ -115,13 +115,45 @@ try {
     if (mode !== 'persistent') assert.equal(persistentThinking, undefined);
     await info({ mode, persistentThinking }); await answer(requestId); await page.waitForSelector(pending, { hidden: true });
   };
+  // One + for the whole section, beside its title; every row starts with its own − on the same left edge.
+  const checkRows = async (panel, count, widths) => {
+    const { width: before, height } = page.viewport();
+    for (const width of widths) {
+      await page.setViewport({ width, height: 650 });
+      const rows = await page.$eval(panel, el => {
+        const rects = selector => [...el.querySelectorAll(selector)].map(node => node.getBoundingClientRect());
+        const [title] = rects('strong'), [add] = rects('[data-testid="ultra-worker-add"]'), remove = rects('[data-testid="ultra-worker-remove"]');
+        return {
+          adds: document.querySelectorAll('[data-testid="ultra-worker-add"]').length,
+          removes: document.querySelectorAll('[data-testid="ultra-worker-remove"]').length, rows: rects('.mode-worker').length,
+          beside: add.left >= title.right && add.left - title.right <= 10 && add.top < title.bottom && add.bottom > title.top,
+          aligned: remove.every((rect, i) => rect.left === remove[0].left && (!i || rect.top >= remove[i - 1].bottom)),
+          clear: rects('.mode-worker').every(row => row.left >= add.right || row.top >= add.bottom || row.bottom <= add.top),
+          inside: el.scrollWidth <= el.clientWidth && rects('button').every(rect => rect.left >= 0 && rect.right <= innerWidth),
+        };
+      });
+      assert.deepEqual(rows, { adds: 1, removes: count, rows: count, beside: true, aligned: true, clear: true, inside: true }, `${count} Ultra rows at ${width}px`);
+    }
+    await page.setViewport({ width: before, height });
+  };
+  const ultraWidths = [190, 300, 360, 420, 540, 640, 777];
+  // Applying rows that are already in effect closes the edit and sends nothing.
+  const applyUnchanged = async () => {
+    const count = (await frames('session/mode')).length;
+    await click(`${id('mode-confirm')}:enabled`); await page.waitForSelector(pending, { hidden: true });
+    assert.equal((await frames('session/mode')).length, count, 'an unchanged Ultra edit sends no request');
+  };
   await page.goto(url);
   await page.waitForSelector(`${toggle}[aria-disabled="true"]`, { visible: true, timeout: 30000 });
   // Four short labels leave room for the model, not a gap beside Thinking.
   await page.setViewport({ width: 540, height: 650 });
   await info({ maxUltraWorkers: 4 }); await click(`${ultra}[aria-disabled="false"]`);
-  for (let i = 1; i < 4; i++) await click(`${id('ultra-worker-add')}:enabled`);
-  await wait(id('ultra-worker-3'));
+  await checkRows(pending, 1, ultraWidths);
+  for (let i = 1; i < 4; i++) {
+    await click(`${id('ultra-worker-add')}:enabled`); await wait(id(`ultra-worker-${i}`));
+    await checkRows(pending, i + 1, ultraWidths);
+  }
+  await wait(`${id('ultra-worker-add')}:disabled`);
   const layout = await page.$eval(pending, panel => {
     const rect = name => panel.querySelector(`[data-testid="${name}"]`).getBoundingClientRect();
     const model = rect('ultra-worker-3'), effort = rect('ultra-thinking-3');
@@ -496,7 +528,17 @@ try {
   assert.equal(modelChoice.ultraWorker, `model:${route}`); assert.equal(modelChoice.ultraThinking, 'low');
   await info(modelLow, fixed); await answer(modelChoice.requestId); await shown(`${timeline} ${worker}`, route);
   await pickThinking('high'); await shown(pending, route); await wait(`${id('mode-confirm')}:enabled`);
-  await pickThinking('low'); await wait(`${id('mode-confirm')}:disabled`); await click(id('mode-cancel'));
+  await pickThinking('low'); await applyUnchanged(); await shown(`${timeline} ${thinking}`, 'Low'); await wait(`${id('send')}:enabled`);
+  const withAuto = { ...enabled, ultraWorkers: [{ worker: `model:${route}`, thinking: 'low' }, {}] };
+  await info(withAuto, fixed); await wait(id('ultra-worker-1'));
+  await click(`${id('ultra-worker-add')}:enabled`); await wait(`${pending} ${id('ultra-worker-2')}`); await wait(`${id('mode-confirm')}:enabled`);
+  for (const rows of [2, 1]) {
+    await page.$$eval(id('ultra-worker-remove'), buttons => buttons.at(-1).click());
+    await page.waitForSelector(id(`ultra-worker-${rows}`), { hidden: true }); await wait(`${id('mode-confirm')}:enabled`);
+  }
+  await wait(`${id('ultra-worker-remove')}:disabled`);
+  await click(`${id('ultra-worker-add')}:enabled`); await wait(`${pending} ${id('ultra-worker-1')}`); await applyUnchanged();
+  await wait(`${timeline} ${id('ultra-worker-1')}`);
   await info({ ...modelLow, phase: 'running' }, { ...fixed, isStreaming: true }); await wait(`${worker}:disabled`); await wait(`${thinking}:disabled`);
   await info({ ...modelLow, phase: 'completed', confirm: false }, fixed); await click(`${worker}:enabled`);
   await wait(search); await page.keyboard.press('Escape'); await page.waitForSelector(search, { hidden: true });
@@ -543,6 +585,16 @@ try {
   await click(worker); await click(id('ultra-worker-auto'));
   await shown(`${pending} ${worker}`, 'Auto'); await shown(`${pending} ${id('ultra-worker-1')}`, route);
   await click(id('mode-cancel')); await shown(`${timeline} ${worker}`, 'developer (agent)');
+  await command(`/ultra model ${route}`); await shown(`${pending} ${worker}`, route);
+  await click(worker); await click(id('ultra-worker-agent')); await shown(`${pending} ${worker}`, 'developer (agent)');
+  await applyUnchanged(); assert.equal(await page.$eval(input, el => el.value), '', 'the applied command leaves the composer');
+  for (const count of [1, 2, 3, 4]) {
+    await info({ ...enabled, ultraWorkers: [...mixed, {}, {}].slice(0, count) }, fixed);
+    await page.waitForFunction((selector, count) => document.querySelectorAll(selector).length === count, {}, id('ultra-worker-remove'), count);
+    await checkRows(timeline, count, ultraWidths);
+  }
+  await wait(`${id('ultra-worker-add')}:disabled`);
+  await info({ ...enabled, ultraWorkers: mixed }, fixed); await wait(`${id('ultra-worker-add')}:enabled`);
   await command('/ultra auto'); await click(`${id('mode-confirm')}:enabled`);
   const allAuto = await sentMode('ultra');
   assert.deepEqual(allAuto.ultraWorkers, [{ thinking: 'low' }, { thinking: 'high' }]);
@@ -684,6 +736,193 @@ try {
   await click(`${worker}:enabled`); await wait(search); await shown(id('ultra-worker-picker'), '등록 에이전트');
   await shown(id('ultra-worker-picker'), '모델 직접 선택'); await page.keyboard.press('Escape');
   await fit(timeline, 360, 'ultra-idle-ko');
+
+  // Ultra workers: the tokens stay visible, and each row's progress message opens its live chat.
+  await page.goto(url); await wait(toggle);
+  const emit = (type, payload) => page.evaluate((type, payload) => window.fixture.emit(type, payload), type, payload);
+  const run = { sessionId: 'chat', promptId: 'turn-1', taskId: 'task-1', workerIndex: 0 };
+  const update = (kind, extra) => emit('ultra/workerUpdate', { ...run, kind, ...extra });
+  const delta = (deltaKind, delta, extra) => emit('ultra/workerDelta', { ...run, messageId: 'm1', deltaKind, delta, ...extra });
+  const bar = index => id(`ultra-worker-progress-${index}`), chat = id('ultra-worker-panel'), collapse = id('ultra-worker-collapse');
+  const gone = selector => page.waitForSelector(selector, { hidden: true });
+  const text = selector => page.$eval(selector, el => el.textContent);
+  const turn = promptId => emit('chat/turnStarted', { promptId, clientMessageId: promptId, text: 'Split this work' });
+  const busyUltra = { ...enabled, ultraWorkers: mixed, phase: 'running', startedAt: Date.now() - 12000 };
+  const streaming = { ...fixed, isStreaming: true };
+  await info({ ...busyUltra, tokens: 1234 }, streaming); await turn('turn-1');
+  for (const width of [640, 400, 360, 300, 240, 190]) {
+    await page.setViewport({ width, height: 700 });
+    const tokens = await (await wait(`${timeline} .mode-tokens`)).evaluate(el => ({ text: el.innerText, right: el.getBoundingClientRect().right, cut: el.scrollWidth > el.clientWidth }));
+    assert.deepEqual({ text: tokens.text, inside: tokens.right <= width, cut: tokens.cut }, { text: '1,234 tokens', inside: true, cut: false }, `Ultra tokens at ${width}px`);
+  }
+  assert.equal(await page.$(bar(0)), null, 'no progress message before a worker starts');
+
+  const assignment = `Review the parser\n${'and every caller of it '.repeat(20)}end of assignment`;
+  await update('start', { workerLabel: 'developer', assignment, progressText: 'Starting' });
+  await shown(bar(0), 'Starting'); await shown(bar(1), 'Waiting');
+  await update('toolStart', { toolCallId: 'read-1', toolName: 'read', toolArgs: 'src/parser.ts', progressText: 'read src/parser.ts' });
+  await shown(bar(0), 'read src/parser.ts'); await wait(`${bar(0)} .spinner`);
+  // The pickers are locked while a turn runs; the progress message is not.
+  await wait(`${worker}:disabled`); await wait(`${bar(0)}:enabled`);
+  for (const width of [900, 640, 400, 360, 300, 260, 190]) {
+    await page.setViewport({ width, height: 700 });
+    const row = await page.evaluate((worker, thinking, bar, timeline) => {
+      const rect = selector => { const { left, right, top, bottom, width } = document.querySelector(selector).getBoundingClientRect(); return { left, right, top, bottom, width }; };
+      const line = document.querySelector(timeline);
+      return { model: rect(worker), thinking: rect(thinking), bar: rect(bar), row: rect(`${timeline} .mode-worker`), overflow: line.scrollWidth > line.clientWidth };
+    }, worker, thinking, bar(0), timeline);
+    const fits = !row.overflow && row.bar.right <= width && row.model.right <= row.thinking.left && row.thinking.right <= row.row.right + 1;
+    // The model leaves the message its share of the row, unless the message has a line of its own.
+    const shared = row.bar.top >= row.model.bottom || row.model.width < row.row.width * .6;
+    assert.ok(fits && shared && row.bar.width >= 40, `${width}px: ${JSON.stringify(row)}`);
+    if (width >= 300) assert.ok(row.bar.left >= row.thinking.right && Math.abs(row.bar.top - row.model.top) <= 1, `progress beside the pickers at ${width}px: ${JSON.stringify(row)}`);
+    else if (width <= 260) assert.ok(row.bar.top >= row.model.bottom && row.bar.width >= row.row.width - 1, `progress on its own line at ${width}px: ${JSON.stringify(row)}`);
+  }
+  await page.setViewport({ width: 400, height: 700 });
+  if (shots) await page.screenshot({ path: path.join(shots, 'ultra-progress.png') });
+
+  await click(bar(0)); await wait(chat); await wait(`${bar(0)}[aria-expanded="true"]`);
+  assert.ok((await text(chat)).includes('end of assignment'), 'the whole assignment is shown');
+  await shown(chat, 'Submodel #1 · developer'); await shown(id('ultra-worker-status'), 'Running');
+  await update('toolUpdate', { toolCallId: 'read-1', text: 'line 1' });
+  await update('toolUpdate', { toolCallId: 'read-1', text: 'line 1\nline 2' });
+  assert.equal(await text(`${id('ultra-worker-tool')} pre:last-child`), 'line 1\nline 2', 'an update replaces the output');
+  await update('toolEnd', { toolCallId: 'read-1', text: 'parser source', progressText: 'read done' });
+  await shown(bar(0), 'read done'); await gone(`${id('ultra-worker-tool')} .spinner`);
+  await update('toolStart', { toolCallId: 'grep-1', toolName: 'grep', toolArgs: 'parse(' });
+  await update('toolEnd', { toolCallId: 'grep-1', isError: true, text: 'no matches' }); await wait(`${id('ultra-worker-tool')}.error`);
+  await delta('thinking', 'Weighing ', { progressText: 'Thinking…' }); await delta('thinking', 'the options');
+  await shown(bar(0), 'Thinking…'); await wait(`${id('ultra-worker-thinking')}[open]`); await shown(chat, 'Weighing the options');
+  await delta('text', '**Found** ', { progressText: 'Writing' }); await delta('text', 'two bugs', { tokens: 321 });
+  await shown(`${chat} .btw-answer`, 'Found two bugs'); await shown(bar(0), 'Writing'); await shown(chat, '321 tokens');
+  assert.equal(await text(`${chat} .btw-answer strong`), 'Found', 'the answer is rendered as Markdown');
+  await shown(timeline, '1,234 tokens');
+  assert.deepEqual(await page.$$eval(`${chat} :is(.btw-question,${id('ultra-worker-tool')},${id('ultra-worker-thinking')},.btw-answer)`,
+    nodes => nodes.map(node => node.dataset.testid ?? node.className)),
+  ['btw-question', 'ultra-worker-tool', 'ultra-worker-tool', 'ultra-worker-thinking', 'btw-answer']);
+  if (shots) await page.screenshot({ path: path.join(shots, 'ultra-worker-chat.png') });
+
+  // The chat follows new text until the user scrolls up.
+  const scroller = `${chat} .ultra-worker-turns`;
+  const position = () => page.$eval(scroller, el => ({ top: el.scrollTop, rest: el.scrollHeight - el.scrollTop - el.clientHeight }));
+  const settled = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await delta('text', '\n\nmore'.repeat(60)); await settled();
+  const followed = await position(); assert.ok(followed.top > 0 && followed.rest < 2, JSON.stringify(followed));
+  await page.$eval(scroller, el => { el.scrollTop = 0; }); await settled();
+  await delta('text', '\n\nlast words'); await shown(chat, 'last words'); await settled();
+  assert.equal((await position()).top, 0, 'reading earlier text is not interrupted');
+
+  // Collapsing loses nothing, also what arrives meanwhile.
+  const before = await text(scroller);
+  await click(bar(0)); await gone(chat); await wait(`${bar(0)}[aria-expanded="false"]`);
+  await click(bar(0)); await wait(chat); assert.equal(await text(scroller), before);
+  await click(collapse); await gone(chat);
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset.testid), 'ultra-worker-progress-0', 'the focus returns to the message');
+  await delta('text', ' and a postscript');
+  await click(bar(0)); await shown(chat, 'and a postscript');
+  await page.focus(scroller); await page.keyboard.press('Escape'); await gone(chat);
+  assert.deepEqual(await frames('chat/stop'), [], 'Escape only collapses the chat');
+  await click(bar(0)); await wait(chat); await page.keyboard.press('Escape'); await gone(chat);
+
+  // Foreign and unknown tasks change nothing; an ended one takes no late text.
+  await update('status', { sessionId: 'other', progressText: 'Foreign' }); await update('status', { taskId: 'unknown', progressText: 'Unknown' });
+  await update('end', { status: 'completed', text: 'ignored: the answer was streamed', progressText: 'All done', tokens: 400 });
+  await shown(bar(0), 'All done'); await wait(`${bar(0)}.status-completed`); await delta('text', 'too late');
+  await click(bar(0)); await shown(id('ultra-worker-status'), 'Completed');
+  assert.doesNotMatch(await text(chat), /too late|ignored:/);
+  // A row's next task becomes the shown one; the earlier ones stay one click away.
+  await update('start', { taskId: 'task-3', workerIndex: 2, workerLabel: 'developer', assignment: 'Second task', progressText: 'Second' });
+  await shown(bar(0), 'Second'); await shown(bar(0), '×2'); await shown(chat, 'Second task');
+  await click(id('ultra-worker-task-0')); await shown(chat, 'last words'); await click(id('ultra-worker-task-1')); await shown(chat, 'Second task');
+  await update('toolStart', { taskId: 'task-3', workerIndex: 2, toolCallId: 'bash-1', toolName: 'bash' });
+  await update('end', { taskId: 'task-3', workerIndex: 2, status: 'error', text: 'Worker crashed', progressText: 'Failed' });
+  await wait(`${bar(0)}.status-error`); await shown(`${chat} .btw-status.error`, 'Worker crashed'); await wait(`${id('ultra-worker-tool')}.error`);
+  await update('start', { taskId: 'task-2', workerIndex: 1, workerLabel: 'Worker One', progressText: 'Quick' });
+  await update('end', { taskId: 'task-2', workerIndex: 1, status: 'completed', text: 'Only the final answer' });
+  await click(bar(1)); await shown(chat, 'Submodel #2 · Worker One'); await shown(`${chat} .btw-answer`, 'Only the final answer');
+
+  // Workers' tokens stand in only while the turn reports none. After the turn the chats still open.
+  await info(busyUltra, streaming); await shown(timeline, '400 tokens');
+  await info({ ...busyUltra, tokens: 0 }, streaming); await shown(timeline, '0 tokens'); await info({ ...busyUltra, tokens: 5000 }, streaming); await shown(timeline, '5,000 tokens');
+  await emit('chat/turnEnd', { promptId: 'turn-1', status: 'completed' });
+  await info({ ...busyUltra, phase: 'completed', tokens: 5000 }, fixed); await wait(`${worker}:enabled`);
+  await click(bar(0)); await shown(chat, 'Second task');
+  await click(worker); await wait(search); await page.keyboard.press('Escape'); await gone(search); await wait(chat);
+
+  // Editing hides the open chat, and removing its row closes it for good.
+  await click(bar(1)); await shown(chat, 'Submodel #2 · Worker One');
+  const applyRows = async count => {
+    await click(`${id('mode-confirm')}:enabled`);
+    const request = await sentMode('ultra'); assert.equal(request.ultraWorkers.length, count);
+    await info({ ...enabled, ultraWorkers: request.ultraWorkers }, fixed); await answer(request.requestId); await gone(pending);
+  };
+  await page.$$eval(id('ultra-worker-remove'), buttons => buttons.at(-1).click());
+  await wait(pending); await gone(chat); await applyRows(1);
+  assert.equal(await page.$(`${timeline} .mode-tokens`), null, 'Ultra Ready must not show previous turn worker tokens');
+  await click(`${id('ultra-worker-add')}:enabled`); await applyRows(2);
+  await wait(`${bar(1)}[aria-expanded="false"]`); assert.equal(await page.$(chat), null, 'a re-added row does not reopen the old chat');
+  assert.equal(await page.$(`${timeline} .mode-tokens`), null, 'Ultra Ready still has no token count after adding a row');
+
+  // The next turn starts empty. Losing the engine cancels what was running.
+  await turn('turn-2'); await gone(chat); await gone(bar(0));
+  await info(busyUltra, streaming); await update('start', { taskId: 'task-4', promptId: 'turn-2', progressText: 'Running again' });
+  await shown(bar(0), 'Running again'); await turn('turn-2'); await shown(bar(0), 'Running again');
+  await emit('error', { code: 'ui_delivery_failed', message: 'Messages were lost' }); await wait(`${bar(0)}.status-cancelled`);
+  await emit('session/newResult', { status: 'completed' }); await gone(bar(0));
+  await update('start', { taskId: 'task-5', promptId: 'turn-2', progressText: 'Running once more' }); await wait(`${bar(0)}.status-running`);
+  await emit('bridge/state', { state: 'stopped' }); await wait(`${bar(0)}.status-cancelled`);
+  await emit('bridge/state', { state: 'running' });
+  await info({ ...managedUltra }, fixed); await gone(chat); await gone(timeline);
+  await info({ ...enabled, ultraWorkers: mixed }, fixed); await wait(timeline); assert.equal(await page.$(bar(0)), null);
+
+  // Without streams, the engine's own jobs fill the rows in order and their chat is read from the engine.
+  await turn('turn-5'); await info(busyUltra, streaming);
+  const job = (n, status, extra) => ({ id: `job-${n}`, agent: 'developer', description: `Native ${n}`, status, promptId: 'turn-5', progress: { tokens: 100 * n, recentTools: ['grep'] }, ...extra });
+  const jobs = list => emit('workspace/backgroundState', { root: 'C:\\mode-fixture', sessionId: 'chat', state: 'live', message: '', jobs: list });
+  await jobs([job(0, 'completed', { promptId: 'turn-old' }), job(1, 'running'), job(2, 'running')]);
+  await shown(bar(0), 'grep · Native 1'); await shown(bar(1), 'grep · Native 2'); await shown(timeline, '300 tokens');
+  await click(bar(0)); await shown(chat, 'Loading submodel chat');
+  const requests = async () => (await frames('agents/command')).filter(m => m.action === 'transcript');
+  const reply = async (messages, extra) => {
+    const { requestId } = (await requests()).at(-1);
+    await emit('agents/reply', { requestId, ok: true, transcript: { agent: 'developer', truncated: false, messages }, ...extra });
+  };
+  // The dev server's StrictMode mounts the panel twice, so the count itself is not fixed.
+  const asked = async more => {
+    const count = (await requests()).length + more;
+    await page.waitForFunction(count => window.fixture.sent.filter(m => m.payload.action === 'transcript').length >= count, {}, count);
+  };
+  assert.deepEqual([...new Set((await requests()).map(m => `${m.sessionId}/${m.subagentId}`))], ['chat/job-1']);
+  const opening = [{ role: 'user', text: 'Full native assignment<system-reminder>hidden</system-reminder>' }, { role: 'assistant', text: 'Working on **it**' }];
+  await reply(opening); await shown(chat, 'Full native assignment'); await shown(chat, 'Working on it');
+  assert.doesNotMatch(await text(chat), /hidden/);
+  await asked(1); await reply([...opening, { role: 'toolresult', text: 'grep result' }]); await shown(chat, 'grep result');
+  // The engine moves a changed job to the end of its list; the row it belongs to stays. The last messages are read once more.
+  const running = (await requests()).length;
+  await jobs([job(2, 'running'), job(1, 'completed', { result: 'Result of job 1' })]);
+  await wait(`${bar(0)}.status-completed`); await shown(bar(0), 'Result of job 1'); await shown(bar(1), 'Native 2');
+  await page.waitForFunction(count => window.fixture.sent.filter(m => m.payload.action === 'transcript').length > count, {}, running);
+  await reply([...opening, { role: 'assistant', text: 'Native answer' }]); await shown(chat, 'Native answer');
+  const polls = (await requests()).length;
+  await new Promise(done => setTimeout(done, 1800)); assert.equal((await requests()).length, polls, 'an ended job is not polled');
+  await click(collapse); await gone(chat); await click(bar(0)); await shown(chat, 'Result of job 1');
+  await reply([], { ok: false, transcript: undefined, error: 'Messages are gone' }); await shown(chat, 'Messages are gone'); await shown(chat, 'Result of job 1');
+  // A job named after its assignment's first heading shows its agent, and an ended one what it found.
+  await emit('chat/turnEnd', { promptId: 'turn-5', status: 'completed' }); await turn('turn-6'); await gone(chat);
+  for (const [description, status, result, expected] of [
+    ['# Target', 'running', null, 'grep · developer'],
+    ['# Fix the parser', 'running', null, 'grep · Fix the parser'],
+    ['# Target\n- Review   the parser', 'running', null, 'grep · Review the parser'],
+    ['# Target', 'completed', '# Summary\n\n- Fixed   two bugs\nMore', 'Fixed two bugs'],
+    ['# Target', 'completed', '## Only a heading', 'Only a heading'],
+    ['# Target', 'completed', 'x'.repeat(200), 'x'.repeat(140)],
+    ['# Target', 'failed', 'Worker crashed', 'Worker crashed'],
+    ['# Fix the parser', 'failed', null, 'Fix the parser'],
+  ]) {
+    await jobs([job(1, status, { promptId: 'turn-6', description, result })]);
+    await page.waitForFunction((selector, expected) => document.querySelector(selector)?.textContent === expected, {},
+      `${bar(0)}.status-${status === 'failed' ? 'error' : status} .mode-worker-progress-text`, expected);
+  }
   assert.deepEqual(errors, []);
   console.log('PASS: reasoning mode capability, consent, Persistent fixed/variable effort, Ultra worker routing, status, telemetry, one-shot task, rollback and default policy.');
 } finally {

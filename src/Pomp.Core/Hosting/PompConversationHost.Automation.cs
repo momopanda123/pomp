@@ -93,7 +93,7 @@ namespace Pomp.Hosting
                 stale = _automationActive.Values.Where(run => run.Session != null && run.WaitingSince is DateTimeOffset since && now - since >= ApprovalWaitLimit).Select(run => run.Session!).ToList();
             var minutes = (int)ApprovalWaitLimit.TotalMinutes;
             foreach (var session in stale)
-                session.StopAutomationRun(PompLanguage.Pick("승인이나 답을 " + minutes + "분 동안 기다려 실행을 멈췄어요.", "Stopped: waited " + minutes + " minutes for an approval or an answer."));
+                session.StopAutomationRun(PompLanguage.Pick("승인이나 답을 {0}분 동안 기다려 실행을 멈췄어요.", "Stopped: waited {0} minutes for an approval or an answer.", minutes));
         }
 
         private void StartScheduled(string root, AutomationScheduleState.Due due)
@@ -113,7 +113,7 @@ namespace Pomp.Hosting
                 PublishAutomation();
                 return;
             }
-            var missed = due.Missed > 0 ? PompLanguage.Pick($"놓친 실행 {due.Missed + 1}회 중 마지막 1회만 실행했어요.", $"Ran the last of {due.Missed + 1} missed runs.") : null;
+            var missed = due.Missed > 0 ? PompLanguage.Pick("놓친 실행 {0}회 중 마지막 1회만 실행했어요.", "Ran the last of {0} missed runs.", due.Missed + 1) : null;
             Launch(root, due.Rule, trigger, due.Slot, missed, null);
         }
 
@@ -188,7 +188,7 @@ namespace Pomp.Hosting
             {
                 var started = rows.Count(row => (string?)row["trigger"] != "manual" && (string?)row["status"] is not ("skipped" or "notified")
                     && RunTime(row["at"]) is DateTimeOffset at && now - at < TimeSpan.FromHours(1));
-                if (started >= perHour) return PompLanguage.Pick("시간당 실행 한도(" + perHour + "회)에 닿아 건너뛰었어요.", "Skipped: the hourly limit (" + perHour + " runs) was reached.");
+                if (started >= perHour) return PompLanguage.Pick("시간당 실행 한도({0}회)에 닿아 건너뛰었어요.", "Skipped: the hourly limit ({0} runs) was reached.", perHour);
             }
             if (rule.TokensPerDay is long perDay)
             {
@@ -202,7 +202,7 @@ namespace Pomp.Hosting
                 if (used >= perDay)
                 {
                     var text = perDay.ToString("N0", CultureInfo.InvariantCulture);
-                    return PompLanguage.Pick("오늘 토큰 한도(" + text + ")를 다 써서 건너뛰었어요.", "Skipped: today's token limit (" + text + ") is used up.");
+                    return PompLanguage.Pick("오늘 토큰 한도({0})를 다 써서 건너뛰었어요.", "Skipped: today's token limit ({0}) is used up.", text);
                 }
                 budget = budget is long perRun ? Math.Min(perRun, perDay - used) : perDay - used;
             }
@@ -376,7 +376,7 @@ namespace Pomp.Hosting
                 }
             }
             var minutes = (int)ApprovalWaitLimit.TotalMinutes;
-            if (waiting != null) RunNotice(waiting, PompLanguage.Pick("승인이나 답을 기다려요. " + minutes + "분 안에 답이 없으면 멈춰요.", "Waiting for an approval or an answer; it stops after " + minutes + " minutes."), "warning");
+            if (waiting != null) RunNotice(waiting, PompLanguage.Pick("승인이나 답을 기다려요. {0}분 안에 답이 없으면 멈춰요.", "Waiting for an approval or an answer; it stops after {0} minutes.", minutes), "warning");
             PublishAutomation();
         }
 
@@ -425,11 +425,14 @@ namespace Pomp.Hosting
             });
             var switchedOff = status == "failed" && run != null && !run.Rule.StartsWith(AgentHookStore.DirectRunPrefix, StringComparison.Ordinal) && SwitchOffAfterFailures(root, run.Rule);
             if (switchedOff)
-                UpdateRun(root, runId, row => row["detail"] = (string?)row["detail"] + " · " + PompLanguage.Pick(FailuresBeforeSwitchOff + "번 연속 실패해서 규칙을 껐어요.", "The rule was switched off after " + FailuresBeforeSwitchOff + " failures in a row."));
+                UpdateRun(root, runId, row => row["detail"] = (string?)row["detail"] + " · " + PompLanguage.Pick(
+                    "{0}번 연속 실패해서 규칙을 껐어요.",
+                    "The rule was switched off after {0} failures in a row.",
+                    FailuresBeforeSwitchOff));
             if (run != null)
             {
                 var reason = Excerpt(outcome) is string text ? " " + text : "";
-                if (switchedOff) RunNotice(run.Name, PompLanguage.Pick(FailuresBeforeSwitchOff + "번 연속 실패해서 규칙을 껐어요.", "Switched off after " + FailuresBeforeSwitchOff + " failures in a row.") + reason, "warning");
+                if (switchedOff) RunNotice(run.Name, PompLanguage.Pick("{0}번 연속 실패해서 규칙을 껐어요.", "Switched off after {0} failures in a row.", FailuresBeforeSwitchOff) + reason, "warning");
                 else if (status == "failed") RunNotice(run.Name, PompLanguage.Pick("실패했어요.", "Failed.") + reason, "warning");
                 else if (status == "stopped") RunNotice(run.Name, PompLanguage.Pick("멈췄어요.", "Stopped.") + reason, "warning");
                 else if (run.Notify == "always") RunNotice(run.Name, PompLanguage.Pick("끝났어요.", "Finished.") + reason, "info");

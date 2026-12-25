@@ -64,7 +64,7 @@ namespace Pomp.Features
                 }
 
                 var left = StateBudget.Fit(result.Rules, StateBudget.Bytes(new UiMessage(UiMessageTypes.RulesState, new RulesStatePayload { Diagnostics = result.Diagnostics })) + 2048);
-                if (left > 0) { result.Diagnostics.Insert(0, PompLanguage.Pick(left + "개 규칙은 목록이 너무 커서 표시하지 않아요.", left + " rules are not shown: the list is too large.")); if (result.Diagnostics.Count > 20) result.Diagnostics.RemoveRange(20, result.Diagnostics.Count - 20); }
+                if (left > 0) { result.Diagnostics.Insert(0, PompLanguage.Pick("{0}개 규칙은 목록이 너무 커서 표시하지 않아요.", "{0} rules are not shown: the list is too large.", left)); if (result.Diagnostics.Count > 20) result.Diagnostics.RemoveRange(20, result.Diagnostics.Count - 20); }
                 return result;
                 void Diagnostic(string message) { if (result.Diagnostics.Count < 20) result.Diagnostics.Add(message.Substring(0, Math.Min(500, message.Length))); }
             }

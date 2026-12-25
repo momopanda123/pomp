@@ -364,7 +364,7 @@ namespace Pomp.Features.RemoteChannels.Adapters
                 4004 => L("Discord가 봇 토큰을 거부했어요(token rejected).", "Discord rejected the bot token (token rejected)."),
                 4014 => L("Discord가 요청한 intent를 허용하지 않았어요. Developer Portal의 Bot 페이지에서 Message Content Intent를 켜거나, 이 연결의 \"서버 메시지 읽기\"를 끄세요.",
                     "Discord did not allow the requested intents. Turn on Message Content Intent on the Bot page of the Developer Portal, or turn off \"Read server messages\" for this connection."),
-                4010 or 4011 or 4012 or 4013 => L("Discord가 연결을 거부했어요(" + code + ").", "Discord refused the connection (" + code + ")."),
+                4010 or 4011 or 4012 or 4013 => L("Discord가 연결을 거부했어요({0}).", "Discord refused the connection ({0}).", code),
                 _ => null,
             };
             if (fatal != null)
@@ -576,7 +576,7 @@ namespace Pomp.Features.RemoteChannels.Adapters
                     if (attachment.Value<long?>("size") > MaxDownloadBytes)
                         throw new ChatApiException(L("파일이 20 MB보다 커서 받지 않았어요.", "The file is larger than 20 MB, so it was not downloaded."));
                     var download = await ChatAdapterSupport.DownloadAsync(_http, () => new HttpRequestMessage(HttpMethod.Get, url), Platform, cancellationToken).ConfigureAwait(false);
-                    return download.Body ?? throw new ChatApiException(L("Discord에서 파일을 받지 못했어요(HTTP " + download.Status + ").", "Could not download the file from Discord (HTTP " + download.Status + ")."), download.Status);
+                    return download.Body ?? throw new ChatApiException(L("Discord에서 파일을 받지 못했어요(HTTP {0}).", "Could not download the file from Discord (HTTP {0}).", download.Status), download.Status);
                 },
             };
         }

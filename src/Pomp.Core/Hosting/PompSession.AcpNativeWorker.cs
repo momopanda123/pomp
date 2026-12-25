@@ -27,8 +27,8 @@ namespace Pomp.Hosting
             "POMP 작업자가 최종 답변을 완료하지 못했어요.", "The POMP worker did not complete a final answer.");
 
         // An ACP task never enters the tab's command queue or touches its engine, model or journal.
-        internal async Task<string> RunNativeAcpWorkerAsync(string root, AgentRole? role, string model, string? thinking,
-            string body, Action<string>? progress, CancellationToken token, string? workRoot = null)
+        private async Task<string> RunNativeAcpWorkerAsync(string root, AgentRole? role, string model, string? thinking,
+            string body, Action<string>? progress, CancellationToken token, string? workRoot = null, AcpWorkerStream? stream = null)
         {
             token.ThrowIfCancellationRequested();
             CancellationToken epoch;
@@ -106,6 +106,10 @@ namespace Pomp.Hosting
                 var admission = guarded ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
                 string? answer = null, selected = null;
                 var settling = false;
+                string? activeMessage = null;
+                var sawText = false;
+                var messages = 0;
+                string NextMessage() => "nw-" + (++messages).ToString(System.Globalization.CultureInfo.InvariantCulture);
                 var worker = role == null ? model : role.Name + " (" + model + ")";
                 OmpConnection connection = null!;
                 void Frame(OmpFrame frame)
@@ -130,6 +134,7 @@ namespace Pomp.Hosting
                         return;
                     }
                     if (!Volatile.Read(ref prompting)) return;
+                    var output = stream != null && Current() ? stream : null;
                     switch (frame.Type)
                     {
                         case OmpFrameTypes.AgentStart:
@@ -138,6 +143,39 @@ namespace Pomp.Hosting
                         case OmpFrameTypes.ToolExecutionStart:
                             answer = null;
                             if (progress != null && Current()) progress(PompLanguage.Pick("도구 사용 중", "Using a tool"));
+                            if (output != null && json.GetString("toolCallId") is { Length: > 0 } startedCall)
+                            {
+                                var name = json.GetString("toolName") ?? "";
+                                var args = json.GetObject("args") ?? json.GetObject("arguments");
+                                if (args != null) args = JsonExtensions.Compact(args, 1000);
+                                output.OnToolStart(startedCall, name, args?.ToString(Formatting.None), WorkerToolProgress(name, null, args));
+                            }
+                            break;
+                        case OmpFrameTypes.ToolExecutionUpdate:
+                            if (output != null && json.GetString("toolCallId") is { Length: > 0 } runningCall &&
+                                JsonExtensions.ExtractText(json["partialResult"]) is { Length: > 0 } partial)
+                                output.OnToolUpdate(runningCall, partial, null);
+                            break;
+                        case OmpFrameTypes.ToolExecutionEnd:
+                            if (output != null && json.GetString("toolCallId") is { Length: > 0 } endedCall)
+                                output.OnToolEnd(endedCall, json.GetString("toolName") ?? "", JsonExtensions.ExtractText(json["result"]),
+                                    json.GetBool("isError") ?? json.GetObject("result").GetBool("isError") ?? false, null);
+                            break;
+                        case OmpFrameTypes.MessageStart:
+                            if (json.GetObject("message").GetString("role") == "assistant")
+                            {
+                                activeMessage = json.GetString("messageId") ?? NextMessage();
+                                sawText = false;
+                            }
+                            break;
+                        case OmpFrameTypes.MessageUpdate:
+                            if (output != null && json.GetObject("assistantMessageEvent") is JObject change &&
+                                change.GetString("type") is "text_delta" or "thinking_delta" && change.GetString("delta") is { Length: > 0 } delta)
+                            {
+                                var thinkingDelta = change.GetString("type") == "thinking_delta";
+                                sawText |= !thinkingDelta;
+                                output.OnText(activeMessage ??= json.GetString("messageId") ?? NextMessage(), thinkingDelta ? "thinking" : "text", delta);
+                            }
                             break;
                         case OmpFrameTypes.ModelChanged:
                         case OmpFrameTypes.ConfigUpdate:
@@ -149,6 +187,14 @@ namespace Pomp.Hosting
                                 if (reply.GetString("provider") is string provider && reply.GetString("model") is string used && provider + "/" + used != selected)
                                     done.TrySetResult(null);
                                 answer = reply.GetString("stopReason") == "stop" ? MessageText(reply["content"]) : null;
+                                if (output != null)
+                                {
+                                    // Some providers send the text only with the finished message.
+                                    if (!sawText) output.OnText(activeMessage ?? json.GetString("messageId") ?? NextMessage(), "text", MessageText(reply["content"]));
+                                    if (MessageUsage.Tokens(reply["usage"]) is > 0 and var spent) output.OnTokens(reportedDelta: spent);
+                                }
+                                activeMessage = null;
+                                sawText = false;
                             }
                             break;
                         case OmpFrameTypes.PromptResult when json.GetString("id") == id:

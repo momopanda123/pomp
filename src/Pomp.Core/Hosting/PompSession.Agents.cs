@@ -350,7 +350,7 @@ namespace Pomp.Hosting
                     }
 
                     default:
-                        throw new InvalidOperationException(PompLanguage.Pick($"알 수 없는 에이전트 명령이에요: '{action}'", $"Unknown agents command action: '{action}'"));
+                        throw new InvalidOperationException(PompLanguage.Pick("알 수 없는 에이전트 명령이에요: '{0}'", "Unknown agents command action: '{0}'", action));
                 }
             }
             catch (Exception ex)
@@ -361,7 +361,8 @@ namespace Pomp.Hosting
                     {
                         ["requestId"] = requestId,
                         ["ok"] = false,
-                        ["error"] = ex.Message
+                        ["error"] = ex.Message,
+                        ["conflict"] = ex is FileConflictException
                     },
                     UiDelivery.State);
             }
@@ -455,9 +456,7 @@ namespace Pomp.Hosting
             if (activeMembers.Count == 0)
             {
                 var tags = string.Join(", ", team.Members.Select(m => "@" + m));
-                throw new InvalidOperationException(PompLanguage.Pick(
-                    $"응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. ({tags})",
-                    $"No team members matched. Tag a member with @ to ask them. ({tags})"));
+                throw new InvalidOperationException(PompLanguage.Pick("응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. ({0})", "No team members matched. Tag a member with @ to ask them. ({0})", tags));
             }
             var continuation = send.ReadOnly ? " --new" : TeamContinuation(team);
             var command = "pomp-team";
@@ -494,7 +493,7 @@ namespace Pomp.Hosting
             if (string.IsNullOrEmpty(currentRoot)) return;
             JObject? policy;
             try { policy = ProjectExecutionPolicy.Read(currentRoot!); }
-            catch (Exception ex) { throw new InvalidOperationException(PompLanguage.Pick("프로젝트 정책을 확인할 수 없어 실행하지 않았어요: " + ex.Message, "Cannot verify the project policy: " + ex.Message)); }
+            catch (Exception ex) { throw new InvalidOperationException(PompLanguage.Pick("프로젝트 정책을 확인할 수 없어 실행하지 않았어요: {0}", "Cannot verify the project policy: {0}", ex.Message)); }
             if ((bool?)policy?["requireReviewedEdits"] == true)
                 throw new InvalidOperationException(PompLanguage.Pick(".pomp/permissions.json의 requireReviewedEdits 설정으로 하위 에이전트와 팀 실행이 차단됐어요.", "The requireReviewedEdits setting in .pomp/permissions.json blocks subagents and teams."));
         }
@@ -506,22 +505,22 @@ namespace Pomp.Hosting
             var teamObj = GetAgentRoster().ListTeams(roles).FirstOrDefault(t => string.Equals(t.Id, teamId, StringComparison.OrdinalIgnoreCase) && !t.Shadowed);
             if (teamObj == null)
             {
-                throw new InvalidOperationException(PompLanguage.Pick($"팀 '{teamId}'을(를) 찾을 수 없어요.", $"Team '{teamId}' was not found."));
+                throw new InvalidOperationException(PompLanguage.Pick("팀 '{0}'을(를) 찾을 수 없어요.", "Team '{0}' was not found.", teamId));
             }
 
             if (!string.IsNullOrEmpty(teamObj.Error))
             {
-                throw new InvalidOperationException(PompLanguage.Pick($"팀 '{teamId}'에 오류가 있어요: {teamObj.Error}", $"Team '{teamId}' has an error: {teamObj.Error}"));
+                throw new InvalidOperationException(PompLanguage.Pick("팀 '{0}'에 오류가 있어요: {1}", "Team '{0}' has an error: {1}", teamId, teamObj.Error));
             }
 
             if (teamObj.Members.Count < 2)
             {
-                throw new InvalidOperationException(PompLanguage.Pick($"팀 '{teamId}'의 구성원 수가 올바르지 않아요.", $"The member count of team '{teamId}' is invalid."));
+                throw new InvalidOperationException(PompLanguage.Pick("팀 '{0}'의 구성원 수가 올바르지 않아요.", "The member count of team '{0}' is invalid.", teamId));
             }
 
             if (teamObj.Missing.Count > 0)
             {
-                throw new InvalidOperationException(PompLanguage.Pick($"팀 '{teamId}'의 일부 구성원을 찾을 수 없어요: {string.Join(", ", teamObj.Missing)}", $"Some members of team '{teamId}' are missing: {string.Join(", ", teamObj.Missing)}"));
+                throw new InvalidOperationException(PompLanguage.Pick("팀 '{0}'의 일부 구성원을 찾을 수 없어요: {1}", "Some members of team '{0}' are missing: {1}", teamId, string.Join(", ", teamObj.Missing)));
             }
 
             return teamObj;

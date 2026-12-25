@@ -112,6 +112,7 @@ runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+)
 | Accounts · models | Subscription sign-in, API keys or your own model server; pick a model per chat and agent and see usage. |
 | Remote tab | A PC without internet borrows the models of a signed-in PC on the same network, with a connection code; editing and builds stay in its own Visual Studio. |
 | Messenger remote control | Continue conversations from Telegram, Discord, Slack, Mattermost, Matrix or an in-house messenger, answer approvals there, and route each room to an agent or team. |
+| 15 languages | English, Korean, Japanese, Chinese (Simplified, Traditional), German, French, Spanish, Portuguese (Brazil), Italian, Russian, Polish, Czech, Turkish and Norwegian. Follows the Visual Studio language; an option changes it. |
 | `.pomp` folder | Project agents, rules, skills and policies travel with the repository; conversations stay in `.pomp\local\` (not committed). |
 
 ## Screenshots
@@ -157,7 +158,7 @@ Steps
    Once a provider is connected, the dot at the top right turns green.
 2. **Ask about code.** Select a method and press `Shift+Alt+E` (or right-click > **POMP > Explain This Code**). The answer appears
    in the Chat tab; the chip under your prompt shows the file and lines that were sent.
-3. **Chat.** `Enter` sends, `Shift+Enter` adds a line, `@` mentions files/folders/symbols, `/` lists commands
+3. **Chat.** `Enter` sends, `Ctrl+Enter` steers a running task, `Shift+Enter` adds a line, `@` mentions files/folders/symbols, `/` lists commands
    (`/new`, `/sessions`, `/model`, `/effort`, `/permissions`, `/compact`, `/help`). The chips under the input box choose the model, thinking
    level (brain icon), fast mode (lightning) and the permission mode. Messages sent while the agent is answering are queued. Optional
    composer predictions appear after typing pauses; Tab accepts and Esc dismisses.
