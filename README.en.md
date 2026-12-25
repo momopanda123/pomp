@@ -7,8 +7,8 @@ runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+)
 
 | Component | Version | What it does |
 |---|---|---|
-| POMP | 0.7.9 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
-| omp | 19.8.10 | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT), including GPT-6.3 Astra for Codex accounts that offer it |
+| POMP | 0.7.10 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
+| omp | 19.8.14 | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT), including GPT-6.3 Astra for Codex accounts that offer it |
 
 ![POMP intro](docs/media/pomp-intro.gif)
 
@@ -222,11 +222,14 @@ Every key, including the chat window's, is set in Tools > Options > Pomp > Gener
 commercial use. See [`LICENSE.txt`](LICENSE.txt). Marketplace publisher ID: **`momopanda123`**.
 
 POMP's conversation and agent engine **omp** is built from the **MIT-licensed** source of
-[oh-my-pi](https://github.com/can1357/oh-my-pi) with POMP's [local patch](engines/omp/pomp-v19.8.10.patch).
-POMP's PolyForm license does not change the upstream code's MIT rights; the patch POMP wrote follows this repository's license. The VSIX's
-`omp/THIRD-PARTY-NOTICES.txt` carries the licenses of omp itself and its bundled open-source components (MIT and others).
-Other bundled open-source components keep their own licenses as well (see the bundled components' `LICENSE.txt` and
-`THIRD-PARTY-NOTICES.txt` in the package).
+[oh-my-pi](https://github.com/can1357/oh-my-pi) with POMP's [local patch](engines/omp/pomp-v19.8.14.patch).
+POMP's PolyForm license does not restrict or replace your rights under the upstream MIT code or any open-source
+components bundled inside `omp.exe` (including MPL-2.0 components `axe-core` and `uluru`, and the Bun runtime (MIT)
+with statically linked WebKit/JavaScriptCore (LGPL-2.0/2.1) embedded by `bun build --compile`). The patch POMP wrote
+follows this repository's license, and you can rebuild `omp.exe` from this repository (`build/build-omp.ps1`) and run
+your own build via POMP's custom `omp` path option. See [`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt),
+[`engines/omp/NOTICE.txt`](engines/omp/NOTICE.txt), and the VSIX package's `omp/LICENSE.txt`, `omp/NOTICE.txt`,
+`omp/THIRD-PARTY-NOTICES.txt`, and `WebUI/THIRD-PARTY-NOTICES.txt` for full notices and source availability.
 
 Other companies' product and service names in these documents and in the product are trademarks of their owners. POMP is not
 affiliated with them and uses the names only to refer to what it works with.

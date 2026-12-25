@@ -118,6 +118,8 @@ for (const discovery of [false,true]) test(discovery ? 'shipped rpc-ui executes 
     ['/refresh',/^(?:Applied the held context changes\.|Nothing to apply; the model already has the current context\.)/],
     ['/force absent-fixture-tool',/Tool "absent-fixture-tool" is not currently active/], ['/force: absent-fixture-tool',/Tool "absent-fixture-tool" is not currently active/],
     ['/forget-approvals',/Remembered approvals forgotten/],
+    ['/text-tools',/Text tool calls for local-proof\/audit: off/], ['/dose',/does not take neuron doses/],
+    ['/goal',/Usage: \/goal <objective>/], ['/loop',/Loop mode enabled/], ['/loop',/Loop mode disabled/],
   ]) await t.test(line,()=>local(line,answer));
   assert.equal(rejectedShares,1,'the disposable receiver refused the only share attempt');
   // /fresh rotates the provider-side id, so the RPC input guard marks the otherwise successful
@@ -171,6 +173,9 @@ for (const discovery of [false,true]) test(discovery ? 'shipped rpc-ui executes 
   {const before=requests.length;const {start,id}=await rpc('prompt',{message:'/annotate "example text"'});await wait(start,f=>f.type==='prompt_result'&&f.id===id);
    assert.equal(requests.length,before);assert.ok(!frames.slice(start).some(f=>f.type==='extension_ui_request'&&['select','editor','input','form'].includes(f.method)));}
   assert.match(await modelInput('/ratchet isolated-flow'),/<ratchet-request>\s*isolated-flow\s*<\/ratchet-request>/);
+  // The interview kickoff reaches the model as a hidden message carrying the rough goal.
+  {const from=requests.length;const {id,start}=await rpc('prompt',{message:'/guided-goal fixture-objective'});await wait(start,f=>f.type==='prompt_result'&&f.id===id);
+   assert.match(JSON.stringify(requests.slice(from).at(-1)?.messages??[]),/<rough-goal>[^<]*fixture-objective[^<]*<\/rough-goal>/);}
   // Last: relocating the real native session changes its cwd (the VS host has its own workspace).
   await local('/move '+extra,/Moved to .*extra/);await local('/session info',/CWD: .*extra/);
   await local('/cd '+cwd,/Moved to .*workspace/);await local('/session info',/CWD: .*workspace/);

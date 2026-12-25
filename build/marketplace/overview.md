@@ -82,4 +82,4 @@ Tested on Visual Studio 2019 16.11 and Visual Studio 2026 18.10 experimental ins
 
 ## License
 
-POMP is source-available under the **PolyForm Noncommercial License 1.0.0** (free for personal and noncommercial use). Bundled open-source components (including [oh-my-pi](https://github.com/can1357/oh-my-pi), MIT) remain under their respective licenses—see `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt` in the [GitHub repository](https://github.com/momopanda123/pomp).
+POMP is source-available under the **PolyForm Noncommercial License 1.0.0** (free for personal and noncommercial use). Bundled open-source components (including [oh-my-pi](https://github.com/can1357/oh-my-pi) under MIT, MPL-2.0 components, and the Bun runtime with WebKit/JavaScriptCore under MIT and LGPL-2.0/2.1) remain under their respective licenses—see `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt` in the [GitHub repository](https://github.com/momopanda123/pomp) and in the installed package.

@@ -1,7 +1,7 @@
 # POMP의 omp 엔진
 
-VSIX에는 [oh-my-pi](https://github.com/can1357/oh-my-pi) **v19.8.10** 소스(커밋 `3d15822d37f008300c4512b7f279aa3894829b45`)에
-[`pomp-v19.8.10.patch`](pomp-v19.8.10.patch)를 적용해 빌드한 Windows x64 `omp.exe`가 들어간다. 기존 POMP 패치는 새 Win32 창을 여는
+VSIX에는 [oh-my-pi](https://github.com/can1357/oh-my-pi) **v19.8.14** 소스(커밋 `b5d5c0788df0edc83b960a1765eae2158de9b53e`)에
+[`pomp-v19.8.14.patch`](pomp-v19.8.14.patch)를 적용해 빌드한 Windows x64 `omp.exe`가 들어간다. 기존 POMP 패치는 새 Win32 창을 여는
 `takeover` 클릭과, 다른 앱이 앞에 있을 때의 첫 `takeover`·`raise` 창 활성화를 고친다(Windows는 마지막 입력을 보낸 프로세스에만
 포그라운드를 넘기므로, 활성화 직전 이동 거리 0인 마우스 입력 하나로 그 권한을 얻는다). 또 모델 공유용 auth gateway의 `/v1/models`
 행마다 그 모델의 노력 단계(`reasoning_efforts`)를 넣는다. 공유 PC가 실행 중에 찾은 모델은 연결한 PC의 카탈로그에 없어서, 이 목록이
@@ -13,7 +13,7 @@ VSIX에는 [oh-my-pi](https://github.com/can1357/oh-my-pi) **v19.8.10** 소스(�
 
 깨끗한 작업 트리에서 `build/build-omp.ps1`을 실행하려면 Git, Bun 1.4.4+, Rust/Cargo(MSVC x64), Visual Studio C++
 빌드 도구가 필요하다. 스크립트가 고정 커밋을 가져와 패치를 적용하고 네이티브 애드온과 실행 파일을 만든 뒤
-`artifacts/engines/omp/19.8.10/`에 보관한다. `build/build.ps1`도 캐시가 없거나 해시가 다르면 이 스크립트를 실행한다.
+`artifacts/engines/omp/19.8.14/`에 보관한다. `build/build.ps1`도 캐시가 없거나 해시가 다르면 이 스크립트를 실행한다.
 버전을 올릴 때는 소스 커밋·패치·빌드 스크립트·`engine.props`의 크기/해시/출처를 함께 갱신하고 실제 동작을 검증한다.
 
 18.21.0에서는 격리된 홈의 `--version`·`--smoke-test`와 내장 고지 일치를 확인했다. POMP 확장 명령 23개를 로드한
@@ -29,6 +29,20 @@ MCP 권한 우회 거부·오래된 편집 기준 보호·명령 취소 후 재�
 
 POMP는 엔진이 광고하는 경우에만 쓰는 선택 기능(`pompControlVersion`, `pomp_terminal` 등)을 지원하지만,
 이 패치는 해당 기능을 추가하지 않으므로 번들 엔진에서는 꺼져 있다.
+
+## 19.8.14로 올릴 때
+
+- [상위 변경 기록](https://github.com/can1357/oh-my-pi/compare/v19.8.10...v19.8.14)의 호환성 변경:
+  - 모델이 글(텍스트)로 쓴 도구 호출과 편집은 기본으로 실행하지 않는다(19.8.12). 처음 한 번 실행 여부를 묻는 선택 요청이 오고, POMP는 다른 엔진 선택 요청처럼 채팅 카드로 보여 준다. 5분 안에 답하지 않으면 거절로 처리된다. 한 번의 편집 호출은 한 저장소 안의 파일만 바꿀 수 있다.
+  - eval 도구 결과의 오류 필드가 `hasError`에서 `isError`로 바뀌었다(19.8.13). POMP는 이 필드를 읽지 않는다. `splitPathAndSel` 등의 가져오기 경로 변경도 POMP 확장과 무관하다.
+  - 엔진 명령에 `/text-tools`·`/dose`·`/goal`·`/guided-goal`·`/loop`가 생겼다. POMP 명령 목록에는 나오지 않고, `/goal`은 계속 POMP의 목표 카드를 연다.
+  - OpenAI API 키의 기본 모델이 GPT-6.1 Sol로 바뀌었다(19.8.14). POMP는 사용자가 고른 모델을 엔진에 넘긴다.
+- 패치 이식: 67개 파일은 그대로 적용됐고, 상위가 같은 줄을 고친 4개 파일 5곳은 손으로 합쳤다.
+  - Codex 요청: 계정이 제공하지 않는 서비스 등급을 뺀 다음, 상위가 새로 넣은 전송 내용 기록을 한다(기록이 실제로 보낸 요청과 같도록).
+  - Responses 요청: 상위가 나눈 요청 직전 처리(`capturePendingLiveRoot`)를 유지하고 POMP 고정 추론 적용을 그 앞에 둔다.
+  - 모델 카탈로그 지문: 상위의 새 계산 방식에 POMP의 GPT-6.3 Astra 보충 행을 포함한다. SDK 가져오기는 양쪽을 합쳤다.
+- 19.8.10과 비교해 RPC 로그인 공급자 106개는 순서와 내용이 같다. 생성된 공급자 카탈로그는 버전 표기만 바뀌었고, 고지 파일 해시도 같다.
+- 검증: 격리 프로필에서 `--version`(19.8.14)·`--smoke-test`를 통과했고 `--license` 출력이 고지 파일과 SHA-256이 같았다. 패치가 고친 상위 패키지 테스트(ai 826개, catalog 48개, coding-agent 모델 탐색 169개)를 통과했다. 모델 탐색 테스트는 실행마다 시간 제한에 걸리는 항목이 하나씩 바뀌어 나와, 단독 실행에서 모두 통과한 결과를 적었다. 컴퓨터 제어 테스트 중 Python 커널이 필요한 9개는 이 PC에 Python이 없어 실행하지 못했다. 로컬 모의 공급자로 실엔진 테스트 15개 파일을 실행해 12개가 통과했다. 새 엔진 명령을 반영한 `native-slash-commands.mjs`도 통과했다. 나머지 2개(`local-server-api.mjs`의 llama.cpp 추론 단계 기대값, `ultra-plan-quota.mjs`의 `hybrid-outage`)는 19.8.10 엔진에서도 같은 이유로 실패한다. 실계정 모델은 호출하지 않았다.
 
 ## 19.8.10으로 올릴 때
 

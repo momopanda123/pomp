@@ -119,10 +119,10 @@ index 802f6b8..124a034 100644
  		Ok(GetForegroundWindow() == target)
  	}
 diff --git a/packages/ai/src/auth-gateway/caller-options.ts b/packages/ai/src/auth-gateway/caller-options.ts
-index 36ec36a..d4b76fe 100644
+index 907aaef..afcffa3 100644
 --- a/packages/ai/src/auth-gateway/caller-options.ts
 +++ b/packages/ai/src/auth-gateway/caller-options.ts
-@@ -87,6 +87,7 @@ const OPTION_TIERS = {
+@@ -91,6 +91,7 @@ const OPTION_TIERS = {
  	cwd: "server",
  	providerOptions: "server",
  	providerSessionState: "server",
@@ -155,10 +155,10 @@ index 0218872..34fe876 100644
  		if (modelKind(model) !== "chat") row.kind = modelKind(model);
  		if (model.contextWindow != null) row.context_length = model.contextWindow;
 diff --git a/packages/ai/src/auth/usage.ts b/packages/ai/src/auth/usage.ts
-index 0029ef4..52362b2 100644
+index b3a3bd8..f9d5ee5 100644
 --- a/packages/ai/src/auth/usage.ts
 +++ b/packages/ai/src/auth/usage.ts
-@@ -1231,17 +1231,19 @@ export class UsageService implements UsageApi {
+@@ -1253,17 +1253,19 @@ export class UsageService implements UsageApi {
  			const lent = uncovered.length > 0 ? ((await this.#fetchRequestedReports(uncovered, options)) ?? []) : [];
  			const combined = lent.length > 0 ? [...(reports ?? []), ...lent] : reports;
  			const ownLocal = [
@@ -182,7 +182,7 @@ index 0029ef4..52362b2 100644
  			);
  			const localProviders = new Set<Provider>();
  			for (const provider of ownLocal) {
-@@ -1254,7 +1256,7 @@ export class UsageService implements UsageApi {
+@@ -1276,7 +1278,7 @@ export class UsageService implements UsageApi {
  			// A local provider probe covers its lent logins too.
  			const probed = new Set(localReports.map(report => report.provider));
  			const unprobed = (report: UsageReport) => !probed.has(report.provider);
@@ -210,10 +210,10 @@ index 0000000..3716a59
 +	timing(item: unknown): void;
 +}
 diff --git a/packages/ai/src/providers/openai-codex-responses.ts b/packages/ai/src/providers/openai-codex-responses.ts
-index 2e0898b..f9d3fba 100644
+index b7ccbe7..799f5a9 100644
 --- a/packages/ai/src/providers/openai-codex-responses.ts
 +++ b/packages/ai/src/providers/openai-codex-responses.ts
-@@ -1416,6 +1416,15 @@ function createCodexRequestContext(
+@@ -1422,6 +1422,15 @@ function createCodexRequestContext(
  	// constructed prefix body remains unmutated.
  	const transformedBody: RequestBody = { ...constructedBody };
  	const accountId = getCodexAccountId(apiKey);
@@ -229,7 +229,7 @@ index 2e0898b..f9d3fba 100644
  	applyCodexAccessPrograms(transformedBody, model, accountId, options?.codexAccessPrograms);
  	dropUnofferedServiceTier(transformedBody, model, accountId);
  	const baseUrl = model.baseUrl || CODEX_BASE_URL;
-@@ -1531,6 +1540,7 @@ function codexReasoningControls(
+@@ -1551,6 +1560,7 @@ function codexReasoningControls(
  	model: Model<"openai-codex-responses">,
  	options: OpenAICodexResponsesOptions | undefined,
  ): Pick<CodexRequestOptions, "reasoningEffort" | "reasoningOff"> {
@@ -237,7 +237,7 @@ index 2e0898b..f9d3fba 100644
  	if (options?.forceReasoningOff) return { reasoningOff: true };
  	if (!options?.disableReasoning) return { reasoningEffort: options?.reasoning };
  	if (model.reasoning && model.compat.reasoningDisableMode === "none-effort") return { reasoningOff: true };
-@@ -1577,12 +1587,14 @@ async function buildCodexRequestBody(
+@@ -1597,12 +1607,14 @@ async function buildCodexRequestBody(
  	// (#3117 — codex-rs sends none of these either.)
  	applyOpenAIServiceTier(params, options?.serviceTier, model);
  	const hasDeclaredTools = (context.tools?.length ?? 0) > 0;
@@ -254,7 +254,7 @@ index 2e0898b..f9d3fba 100644
  	}
  	// Native `additional_tools` items never land in `context.tools`, but they still
  	// reach the upstream. A caller constraint has to travel with them.
-@@ -1603,6 +1615,7 @@ async function buildCodexRequestBody(
+@@ -1623,6 +1635,7 @@ async function buildCodexRequestBody(
  	}
  	const codexOptions: CodexRequestOptions = {
  		...codexReasoningControls(model, options),
@@ -262,7 +262,7 @@ index 2e0898b..f9d3fba 100644
  		reasoningSummary: options?.reasoningSummary,
  		reasoningContext: options?.reasoningContext,
  		textVerbosity: options?.textVerbosity,
-@@ -1611,7 +1624,9 @@ async function buildCodexRequestBody(
+@@ -1631,7 +1644,9 @@ async function buildCodexRequestBody(
  	};
  
  	const body = await transformRequestBody(params, model, codexOptions, { developerMessages });
@@ -273,7 +273,7 @@ index 2e0898b..f9d3fba 100644
  	return body;
  }
  
-@@ -1944,7 +1959,12 @@ async function openCodexWebSocketTransport(
+@@ -1968,7 +1983,12 @@ async function openCodexWebSocketTransport(
  				chainedBody.previous_response_id ? chainedBody.input : undefined,
  				liveSteers.flatMap(steer => steer.items),
  			);
@@ -287,17 +287,17 @@ index 2e0898b..f9d3fba 100644
  				const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
  				if (notification) await notification;
  				recordCodexTurnRequestDiagnostics(websocketState, chainedBody, "websocket", canAppendBeforeRequest);
-@@ -2007,6 +2027,9 @@ async function openCodexWebSocketTransport(
+@@ -2031,6 +2051,9 @@ async function openCodexWebSocketTransport(
  		if (replacementWebsocketRequest !== undefined) {
  			websocketRequest = replacementWebsocketRequest as RequestBody;
  		}
 +		if (options?.pompRun && websocketRequest.service_tier !== chainedBody.service_tier) {
 +			dropUnofferedServiceTier(websocketRequest, model, requestContext.accountId);
 +		}
+ 		requestContext.recordSentLivePrefix?.(websocketRequest);
  		// The hook dropped the chain: the server no longer holds the chained
  		// prefix, so the frame must carry it. An untouched delta becomes the full
- 		// transcript; a rewritten one keeps the hook's edits after that prefix.
-@@ -2046,12 +2069,19 @@ async function openCodexWebSocketTransport(
+@@ -2071,12 +2094,19 @@ async function openCodexWebSocketTransport(
  			});
  		const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
  		if (notification) await notification;
@@ -319,7 +319,7 @@ index 2e0898b..f9d3fba 100644
  			releaseReservation,
  		);
  		return {
-@@ -2135,15 +2165,20 @@ async function openCodexSseTransport(
+@@ -2160,15 +2190,20 @@ async function openCodexSseTransport(
  					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
  					: undefined,
  				retry => notifyProviderRetry(options, model, retry),
@@ -337,10 +337,10 @@ index 2e0898b..f9d3fba 100644
 +	if (options?.pompRun && wireBody.service_tier !== initialTier) {
 +		dropUnofferedServiceTier(wireBody, model, requestContext.accountId);
 +	}
+ 	requestContext.recordSentLivePrefix?.(wireBody);
  	recordCodexTurnRequestDiagnostics(state, wireBody, "sse", canAppendBeforeRequest);
  	// SSE turns never chain, so later reads need only the per-turn knobs (summary
- 	// delivery, service tier); copying the whole transcript would be wasted work.
-@@ -2165,7 +2200,13 @@ function isJsonWhitespaceOnly(value: string): boolean {
+@@ -2191,7 +2226,13 @@ function isJsonWhitespaceOnly(value: string): boolean {
  	return true;
  }
  
@@ -355,7 +355,7 @@ index 2e0898b..f9d3fba 100644
  	if (item.type === "reasoning") {
  		return { type: "thinking", thinking: "" };
  	}
-@@ -2173,7 +2214,7 @@ function createOutputBlockForItem(item: CodexEventItem): CodexOutputBlock | null
+@@ -2199,7 +2240,7 @@ function createOutputBlockForItem(item: CodexEventItem): CodexOutputBlock | null
  		const phase = parseAssistantMessagePhase(item.phase);
  		return { type: "text", text: "", textSignature: encodeTextSignatureV1(item.id, phase) };
  	}
@@ -364,7 +364,7 @@ index 2e0898b..f9d3fba 100644
  	if (item.type === "computer_call") return computerCallStreamingBlock(item);
  	if (item.type === "video_metadata_call") return videoMetadataCallStreamingBlock(item);
  	if (item.type === "video_read_call") return videoReadCallStreamingBlock(item);
-@@ -2332,6 +2373,20 @@ class CodexStreamProcessor {
+@@ -2358,6 +2399,20 @@ class CodexStreamProcessor {
  		const eventType = typeof rawEvent.type === "string" ? rawEvent.type : "";
  		if (!eventType) return firstTokenTime;
  
@@ -385,7 +385,7 @@ index 2e0898b..f9d3fba 100644
  		if (eventType === "response.created") {
  			this.#startSteering(rawEvent);
  			return firstTokenTime;
-@@ -2342,7 +2397,7 @@ class CodexStreamProcessor {
+@@ -2368,7 +2423,7 @@ class CodexStreamProcessor {
  			if (!firstTokenTime) firstTokenTime = performance.now();
  			const item = rawEvent.item as CodexEventItem;
  			this.runtime.currentItem = item;
@@ -394,7 +394,7 @@ index 2e0898b..f9d3fba 100644
  			let contentIndex = -1;
  			if (this.runtime.currentBlock) {
  				output.content.push(this.runtime.currentBlock);
-@@ -2700,7 +2755,7 @@ class CodexStreamProcessor {
+@@ -2726,7 +2781,7 @@ class CodexStreamProcessor {
  			const toolCall: ToolCall = {
  				type: "toolCall",
  				id: encodeResponsesToolCallId(item.call_id, item.id),
@@ -403,7 +403,7 @@ index 2e0898b..f9d3fba 100644
  				// An empty terminal item falls back to what `.delta`/`.done` already delivered.
  				arguments: item.arguments
  					? parseToolCallArguments(item.arguments)
-@@ -2714,6 +2769,7 @@ class CodexStreamProcessor {
+@@ -2740,6 +2795,7 @@ class CodexStreamProcessor {
  				// Persist the authoritative final args on the stored block; the throttled
  				// delta parser may have left block.arguments stale (often `{}`).
  				block.arguments = toolCall.arguments;
@@ -411,7 +411,7 @@ index 2e0898b..f9d3fba 100644
  				if (item.namespace) block.namespace = item.namespace;
  				clearStreamingPartialJson(block);
  			}
-@@ -4368,6 +4424,7 @@ async function openCodexSseEventStream(
+@@ -4402,6 +4458,7 @@ async function openCodexSseEventStream(
  	fetchOverride?: FetchImpl,
  	onResponse?: (response: Response) => Promise<void>,
  	onRetry?: (retry: FetchRetry) => void,
@@ -419,7 +419,7 @@ index 2e0898b..f9d3fba 100644
  ): Promise<AsyncGenerator<Record<string, unknown>>> {
  	const headers = createCodexHeaders(
  		requestHeaders,
-@@ -4416,15 +4473,17 @@ async function openCodexSseEventStream(
+@@ -4450,15 +4507,17 @@ async function openCodexSseEventStream(
  			sentModelsEtagHeader: headers.has(X_MODELS_ETAG_HEADER),
  		});
  
@@ -438,7 +438,7 @@ index 2e0898b..f9d3fba 100644
  				// A retried non-2xx attempt leaves its guard armed for the retry-status
  				// body read; disarm it before arming the next attempt's guard.
  				clearPreResponseTimeout?.();
-@@ -4809,6 +4868,46 @@ type CodexToolPayload =
+@@ -4843,6 +4902,46 @@ type CodexToolPayload =
  			format: { type: "grammar"; syntax: "lark" | "regex"; definition: string };
  	  };
  
@@ -698,7 +698,7 @@ index 51aca8c..531fca9 100644
  	mode?: "pro" | null;
  	generate_summary?: "auto" | "concise" | "detailed" | null;
 diff --git a/packages/ai/src/providers/openai-responses.ts b/packages/ai/src/providers/openai-responses.ts
-index 8527e3b..e8c83ec 100644
+index e03de0a..5a45a2a 100644
 --- a/packages/ai/src/providers/openai-responses.ts
 +++ b/packages/ai/src/providers/openai-responses.ts
 @@ -24,6 +24,7 @@ import type {
@@ -709,7 +709,7 @@ index 8527e3b..e8c83ec 100644
  	normalizeSystemPrompts,
  	resolveCacheAffinitySessionId,
  	resolveCacheRetention,
-@@ -100,6 +101,7 @@ import type {
+@@ -102,6 +103,7 @@ import type {
  	ResponseInputContent,
  	ResponseInputText,
  	ResponseStreamEvent,
@@ -717,7 +717,7 @@ index 8527e3b..e8c83ec 100644
  } from "./openai-responses-wire";
  import { type StandardResponsesWebSocketLease, OpenAIResponsesTransportSessions } from "./openai-responses-session";
  import {
-@@ -111,6 +113,7 @@ import {
+@@ -113,6 +115,7 @@ import {
  	applyWireModelIdTransform,
  	buildResponsesDeltaInput,
  	buildResponsesInput,
@@ -725,7 +725,7 @@ index 8527e3b..e8c83ec 100644
  	clearOpenAIStrictToolsState,
  	createOpenAIStrictToolsState,
  	disableStrictToolsForScope,
-@@ -584,6 +587,7 @@ function isOpenAIResponsesStatefulEnabled(
+@@ -586,6 +589,7 @@ function isOpenAIResponsesStatefulEnabled(
  	options: OpenAIResponsesOptions | undefined,
  	model: Model<"openai-responses">,
  ): boolean {
@@ -733,7 +733,7 @@ index 8527e3b..e8c83ec 100644
  	// Chaining forces `store: true`, so a storing host whose storage is off
  	// must never chain — not even when the caller asks for it.
  	if (model.compat.storeResponses === true && !storesResponsesServerSide(model, options)) return false;
-@@ -604,6 +608,7 @@ function isOpenAIResponsesWebSocketChainEnabled(
+@@ -606,6 +610,7 @@ function isOpenAIResponsesWebSocketChainEnabled(
  	options: OpenAIResponsesOptions | undefined,
  	model: Model<"openai-responses">,
  ): boolean {
@@ -741,7 +741,7 @@ index 8527e3b..e8c83ec 100644
  	if (options?.statefulResponses !== undefined) return options.statefulResponses;
  	return $flag("PI_OPENAI_STATEFUL", model.compat.statefulResponses ?? true);
  }
-@@ -709,6 +714,116 @@ type OpenAIResponsesSamplingParams = ResponseCreateParamsStreaming & {
+@@ -711,6 +716,116 @@ type OpenAIResponsesSamplingParams = ResponseCreateParamsStreaming & {
  	cache_ttl?: "5m" | "1h";
  };
  
@@ -858,7 +858,7 @@ index 8527e3b..e8c83ec 100644
  function maybeAddOpenRouterAnthropicCacheControl(
  	params: OpenAIResponsesSamplingParams,
  	model: Model<"openai-responses">,
-@@ -805,6 +920,9 @@ const streamOpenAIResponsesOnce = (
+@@ -807,6 +922,9 @@ const streamOpenAIResponsesOnce = (
  		const { requestAbortController, requestSignal } = abortTracker;
  		const onSseEvent = options?.onSseEvent;
  		const rawSseObserver = openAIRawSseObserver(onSseEvent, model);
@@ -868,7 +868,7 @@ index 8527e3b..e8c83ec 100644
  
  		try {
  			// Keep transport and continuation state on the fork's session even when
-@@ -841,7 +959,8 @@ const streamOpenAIResponsesOnce = (
+@@ -843,7 +961,8 @@ const streamOpenAIResponsesOnce = (
  					? "websocket"
  					: "sse";
  			const idleTimeoutMs =
@@ -878,8 +878,8 @@ index 8527e3b..e8c83ec 100644
  			const firstEventTimeoutMs =
  				options?.streamFirstEventTimeoutMs ??
  				getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs, model.compat.streamFirstEventTimeoutMs);
-@@ -900,7 +1019,8 @@ const streamOpenAIResponsesOnce = (
- 			let pendingReasoningEffortFallback: { key: string; fallback: OpenAIReasoningEffortFallback } | undefined;
+@@ -902,7 +1021,8 @@ const streamOpenAIResponsesOnce = (
+ 				| undefined;
  			let activeReasoningEffortFallbackKey: string | undefined;
  			let activeRequestParams: OpenAIResponsesSamplingParams | undefined;
 -			const applyReasoningEffortFallbackForRequest = (requestParams: OpenAIResponsesSamplingParams): string => {
@@ -888,23 +888,23 @@ index 8527e3b..e8c83ec 100644
  				const fallbackKey = createOpenAIReasoningEffortFallbackKey(
  					"responses",
  					resolvedBaseUrl,
-@@ -912,7 +1032,6 @@ const streamOpenAIResponsesOnce = (
+@@ -914,7 +1034,6 @@ const streamOpenAIResponsesOnce = (
  				if (requestReasoningEffortFallback !== undefined) {
  					applyOpenAIReasoningEffortFallback(requestParams, requestReasoningEffortFallback);
  				}
 -				return fallbackKey;
  			};
  			let pendingLiveRoot: Readonly<Record<string, unknown>> | undefined;
- 			const applyPayloadReplacement = async (requestParams: OpenAIResponsesSamplingParams) => {
-@@ -920,6 +1039,7 @@ const streamOpenAIResponsesOnce = (
+ 			const capturePendingLiveRoot = (payload: OpenAIResponsesSamplingParams): void => {
+@@ -933,6 +1052,7 @@ const streamOpenAIResponsesOnce = (
  				const payload =
  					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
  				applyReasoningEffortFallbackForRequest(payload);
 +				if (fixedMode && options?.onPayload) applyRunReasoning(payload, run);
  				if (model.provider === "stencil") stripStencilBodySpeed(payload);
- 				pendingLiveRoot = undefined;
- 				if (recordsLiveRoot && transportScope && model.provider !== "stencil") {
-@@ -1067,6 +1187,7 @@ const streamOpenAIResponsesOnce = (
+ 				capturePendingLiveRoot(payload);
+ 				return payload;
+@@ -1066,6 +1186,7 @@ const streamOpenAIResponsesOnce = (
  							chain: isOpenAIResponsesWebSocketChainEnabled(options, model) && !lease.chainDisabled,
  							supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
  							onSseEvent: rawSseObserver,
@@ -912,7 +912,7 @@ index 8527e3b..e8c83ec 100644
  							onChainResult: accepted => lease.recordChainResult(accepted),
  							onSend: input => {
  								sentInput = input;
-@@ -1074,6 +1195,7 @@ const streamOpenAIResponsesOnce = (
+@@ -1073,6 +1194,7 @@ const streamOpenAIResponsesOnce = (
  						});
  					}
  					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);
@@ -920,7 +920,7 @@ index 8527e3b..e8c83ec 100644
  					const { events, response, requestId } = await postOpenAIStream<ResponseStreamEvent>({
  						url: requestUrl,
  						headers: headersWithTimeout,
-@@ -1137,7 +1259,7 @@ const streamOpenAIResponsesOnce = (
+@@ -1136,7 +1258,7 @@ const streamOpenAIResponsesOnce = (
  			let strictRetryAvailable = true;
  			let activeStrictToolsApplied = builtParams.strictToolsApplied;
  			let forceDisableStrictTools = false;
@@ -929,7 +929,7 @@ index 8527e3b..e8c83ec 100644
  			// The server refused a replayed encrypted reasoning blob (key rotation,
  			// another credential): resending fails the same way, so rebuild the full
  			// transcript once without any earlier blob. Text, tool calls and results stay.
-@@ -1197,7 +1319,7 @@ const streamOpenAIResponsesOnce = (
+@@ -1209,7 +1331,7 @@ const streamOpenAIResponsesOnce = (
  						} catch (error) {
  							const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
  							const reasoningEffortFallback =
@@ -938,7 +938,7 @@ index 8527e3b..e8c83ec 100644
  									? resolveOpenAIReasoningEffortFallback(error, capturedErrorResponse, activeRequestParams, {
  											explicitDisable:
  												options?.forceReasoningOff === true || options?.disableReasoning === true,
-@@ -1323,8 +1445,13 @@ const streamOpenAIResponsesOnce = (
+@@ -1338,8 +1460,13 @@ const streamOpenAIResponsesOnce = (
  					}
  				} catch (error) {
  					if (error instanceof OpenAIResponsesRequestRejection) {
@@ -952,7 +952,7 @@ index 8527e3b..e8c83ec 100644
  					throw error;
  				}
  				return openaiStream;
-@@ -1333,7 +1460,7 @@ const streamOpenAIResponsesOnce = (
+@@ -1348,7 +1475,7 @@ const streamOpenAIResponsesOnce = (
  			if (premiumRequestsTotal !== undefined) output.usage.premiumRequests = premiumRequestsTotal;
  			stream.push({ type: "start", partial: output });
  
@@ -961,7 +961,7 @@ index 8527e3b..e8c83ec 100644
  			let transientStreamRetryAttempt = 0;
  			while (true) {
  				let sawReplayUnsafeOutput = false;
-@@ -1365,12 +1492,23 @@ const streamOpenAIResponsesOnce = (
+@@ -1380,12 +1507,23 @@ const streamOpenAIResponsesOnce = (
  					onFirstToken: () => {
  						if (!firstTokenTime) firstTokenTime = performance.now();
  					},
@@ -989,7 +989,7 @@ index 8527e3b..e8c83ec 100644
  					toolNamesByWire: wireToolNames,
  					tools: context.tools,
  				});
-@@ -1466,7 +1604,7 @@ const streamOpenAIResponsesOnce = (
+@@ -1481,7 +1619,7 @@ const streamOpenAIResponsesOnce = (
  							// forces `store: true` on official OpenAI too, where a dropped run
  							// is not known to finish server-side and polling would only park
  							// a turn that used to fail fast.
@@ -998,7 +998,7 @@ index 8527e3b..e8c83ec 100644
  							partialContent: output.content,
  							failure: streamFailure,
  						})
-@@ -1550,7 +1688,11 @@ const streamOpenAIResponsesOnce = (
+@@ -1565,7 +1703,11 @@ const streamOpenAIResponsesOnce = (
  						}
  					}
  					const replaySafe =
@@ -1011,7 +1011,7 @@ index 8527e3b..e8c83ec 100644
  					// An in-stream refusal of replayed encrypted reasoning, before any output.
  					const encryptedReasoningRetry = replaySafe && (await prepareEncryptedReasoningRetry(streamFailure));
  					const canRetry =
-@@ -1609,6 +1751,19 @@ const streamOpenAIResponsesOnce = (
+@@ -1624,6 +1766,19 @@ const streamOpenAIResponsesOnce = (
  				}
  			}
  
@@ -1031,7 +1031,7 @@ index 8527e3b..e8c83ec 100644
  			const historyPayload = createOpenAIResponsesHistoryPayload(model.provider, nativeOutputItems);
  			// Persisted with the turn so later requests, even after a restart, omit the refused blobs.
  			if (attemptContext.dropEncryptedReasoning) {
-@@ -1773,7 +1928,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model,
+@@ -1786,7 +1941,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model,
  			options,
  			(attemptModel, attemptContextMessages, attemptOptions) =>
  				streamOpenAIResponsesOnce(attemptModel, attemptContextMessages, attemptOptions, attemptContext),
@@ -1040,7 +1040,7 @@ index 8527e3b..e8c83ec 100644
  		);
  		const grammar = replyCallGrammar(model, options?.textToolCalls);
  		return grammar
-@@ -1846,6 +2001,7 @@ function applyOpenAIResponsesPromptCachePolicy(
+@@ -1864,6 +2019,7 @@ function applyOpenAIResponsesPromptCachePolicy(
  	model: Model<"openai-responses">,
  	options: OpenAIResponsesOptions | undefined,
  	headItem: number,
@@ -1048,7 +1048,7 @@ index 8527e3b..e8c83ec 100644
  ): void {
  	const cacheRetention = resolveCacheRetention(options?.cacheRetention);
  	if (cacheRetention === "none") return;
-@@ -1867,8 +2023,16 @@ function applyOpenAIResponsesPromptCachePolicy(
+@@ -1885,8 +2041,16 @@ function applyOpenAIResponsesPromptCachePolicy(
  	}
  	const input = params.input;
  	if (promptCache?.breakpoint === "none" || !input) return;
@@ -1067,7 +1067,7 @@ index 8527e3b..e8c83ec 100644
  	// After the boundaries, which may close on the same item: the head's lifetime wins.
  	const head = input[headItem];
  	const breakpoint: OpenAIPromptCacheBreakpoint =
-@@ -1929,6 +2093,9 @@ export function buildParams(
+@@ -1947,6 +2111,9 @@ export function buildParams(
  		filterReasoningHistory: options?.filterReasoningHistory,
  		omitReasoningEffort: options?.omitReasoningEffort,
  	});
@@ -1077,7 +1077,7 @@ index 8527e3b..e8c83ec 100644
  	const strictResponsesPairing = policy.tools.strictResponsesPairing;
  	const shouldReplayNativeHistory = providerSessionState?.nativeHistoryReplayWarmed ?? true;
  	// Filtering native reasoning must not be undone by reconstruction when the
-@@ -1937,7 +2104,7 @@ export function buildParams(
+@@ -1955,7 +2122,7 @@ export function buildParams(
  	const canReconstructReasoningReplay =
  		!policy.reasoning.filterReasoningHistory || policy.reasoning.allowsSyntheticReasoningContentForToolCalls;
  	const toolNaming = responsesToolNaming(model);
@@ -1086,7 +1086,7 @@ index 8527e3b..e8c83ec 100644
  		model,
  		context,
  		strictResponsesPairing,
-@@ -1969,7 +2136,10 @@ export function buildParams(
+@@ -1987,7 +2154,10 @@ export function buildParams(
  			if (tools.some(tool => tool.native?.type === "video_read")) videoReadCarriers.push({ item, tools });
  			return item;
  		},
@@ -1098,7 +1098,7 @@ index 8527e3b..e8c83ec 100644
  	// `video_read` is declared only when the input holds video, which is known once it is built:
  	// a carried `video_read` must still reach the model then.
  	if (videoReadCarriers.length > 0 && hasResponsesVideoItems(messages)) {
-@@ -1986,10 +2156,12 @@ export function buildParams(
+@@ -2004,10 +2174,12 @@ export function buildParams(
  		if (policy.messages.systemRole === "developer" || model.compat.uncachedInstructions) {
  			// Use leading developer items for reasoning models that require them
  			// and for hosts where top-level instructions would miss the cache.
@@ -1115,7 +1115,7 @@ index 8527e3b..e8c83ec 100644
  		} else {
  			// All other endpoints (including third-party /v1/responses proxies) use
  			// the canonical top-level `instructions` field so that proxies that
-@@ -2123,7 +2295,7 @@ export function buildParams(
+@@ -2141,7 +2313,7 @@ export function buildParams(
  	if (model.reasoningMode && !options?.forceReasoningOff) {
  		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
  	}
@@ -1124,7 +1124,7 @@ index 8527e3b..e8c83ec 100644
  
  	if (model.compat.isVercelGatewayHost) {
  		applyVercelResponsesCacheControls(params, model.compat, cacheRetention);
-@@ -2132,10 +2304,17 @@ export function buildParams(
+@@ -2150,10 +2322,17 @@ export function buildParams(
  	}
  
  	applyOpenAIExtraBody(params, options?.extraBody);
@@ -1145,10 +1145,10 @@ index 8527e3b..e8c83ec 100644
  		const juice = getJuiceValue(effort);
  		messages.push({
 diff --git a/packages/ai/src/providers/openai-shared.ts b/packages/ai/src/providers/openai-shared.ts
-index 7a46595..76feae9 100644
+index dfbe662..4b65b86 100644
 --- a/packages/ai/src/providers/openai-shared.ts
 +++ b/packages/ai/src/providers/openai-shared.ts
-@@ -2367,6 +2367,8 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
+@@ -2370,6 +2370,8 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
  		 */
  		replay: boolean;
  		filterReasoning: boolean;
@@ -1157,7 +1157,7 @@ index 7a46595..76feae9 100644
  	};
  	includeThinkingSignatures?: boolean;
  	developerStringContent?: boolean;
-@@ -2591,7 +2593,8 @@ export function replaysNativeResponsesHistory(
+@@ -2594,7 +2596,8 @@ export function replaysNativeResponsesHistory(
  }
  
  export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInputOptions<TApi>): ResponseInput {
@@ -1167,7 +1167,7 @@ index 7a46595..76feae9 100644
  	const systemPrompts = options.systemRole ? normalizeSystemPrompts(options.context.systemPrompt) : [];
  	for (const systemPrompt of systemPrompts) {
  		messages.push({ role: options.systemRole as "system" | "developer", content: systemPrompt });
-@@ -2749,6 +2752,13 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
+@@ -2752,6 +2755,13 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
  						: content,
  			});
  		} else if (msg.role === "assistant") {
@@ -1181,7 +1181,7 @@ index 7a46595..76feae9 100644
  			const assistantMsg = msg as AssistantMessage;
  			// Providers replay stale native items even when the current request has
  			// disabled native replay (cold session state, filter policy). Consult
-@@ -2895,6 +2905,10 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
+@@ -2898,6 +2908,10 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
  	}
  	flushPendingToolResultMedia();
  
@@ -1192,7 +1192,7 @@ index 7a46595..76feae9 100644
  	// Repair orphan outputs/calls first: both can inject an assistant `message`
  	// (an `[Orphan … result]` note, a `[Computer call interrupted …]` note) in
  	// place of, or beside, a tool item — wedging it between another call's
-@@ -4084,7 +4098,9 @@ function getOpenAIResponsesTerminalEvent(event: ResponseStreamEvent): OpenAIResp
+@@ -4087,7 +4101,9 @@ function getOpenAIResponsesTerminalEvent(event: ResponseStreamEvent): OpenAIResp
  
  export interface ProcessResponsesStreamOptions {
  	onFirstToken?: () => void;
@@ -1203,7 +1203,7 @@ index 7a46595..76feae9 100644
  	/**
  	 * Called when a terminal `response.completed`, `response.incomplete`, or
  	 * `response.done` event is successfully processed. Only invoked on the
-@@ -4776,9 +4792,10 @@ export async function processResponsesStream<TApi extends Api>(
+@@ -4779,9 +4795,10 @@ export async function processResponsesStream<TApi extends Api>(
  				appendResponsesImageResult(output, stream, item.result);
  			}
  			// After the branches so the native history item carries any normalization above.
@@ -1215,7 +1215,7 @@ index 7a46595..76feae9 100644
  			const shouldPromoteIncompleteToolUse =
  				response?.status === "incomplete" &&
  				response.incomplete_details?.reason === "max_output_tokens" &&
-@@ -4817,6 +4834,13 @@ export async function processResponsesStream<TApi extends Api>(
+@@ -4820,6 +4837,13 @@ export async function processResponsesStream<TApi extends Api>(
  			if (response?.status === "failed" || response?.status === "cancelled") {
  				throwOpenAIResponsesEventError(event, output, model.provider);
  			}
@@ -1229,7 +1229,7 @@ index 7a46595..76feae9 100644
  			if (response?.status === "incomplete" && response.incomplete_details?.reason === "content_filter") {
  				// A content-filtered turn is a failure, not a token-cap truncation —
  				// mapping it to "length" would route the agent loop into "shorten your
-@@ -4851,6 +4875,7 @@ export async function processResponsesStream<TApi extends Api>(
+@@ -4854,6 +4878,7 @@ export async function processResponsesStream<TApi extends Api>(
  		} else if (event.type === "error") {
  			throwOpenAIResponsesEventError(event, output, model.provider);
  		} else if (event.type === "response.failed") {
@@ -1238,10 +1238,10 @@ index 7a46595..76feae9 100644
  		}
  	}
 diff --git a/packages/ai/src/stream.ts b/packages/ai/src/stream.ts
-index 614de9e..658c558 100644
+index 72320e3..c504d3f 100644
 --- a/packages/ai/src/stream.ts
 +++ b/packages/ai/src/stream.ts
-@@ -1943,6 +1943,7 @@ function mapOptionsForApi<TApi extends Api>(
+@@ -1947,6 +1947,7 @@ function mapOptionsForApi<TApi extends Api>(
  		case "openai-responses":
  			return castApi<"openai-responses">({
  				...base,
@@ -1249,7 +1249,7 @@ index 614de9e..658c558 100644
  				reasoning: resolveOpenAiReasoningEffort(model, options),
  				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
  				serviceTier: options?.serviceTier,
-@@ -1972,6 +1973,7 @@ function mapOptionsForApi<TApi extends Api>(
+@@ -1976,6 +1977,7 @@ function mapOptionsForApi<TApi extends Api>(
  		case "openai-codex-responses":
  			return castApi<"openai-codex-responses">({
  				...base,
@@ -1258,7 +1258,7 @@ index 614de9e..658c558 100644
  				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
  				serviceTier: options?.serviceTier,
 diff --git a/packages/ai/src/types.ts b/packages/ai/src/types.ts
-index 11c792e..8c52d67 100644
+index 9099259..b90dbde 100644
 --- a/packages/ai/src/types.ts
 +++ b/packages/ai/src/types.ts
 @@ -2,6 +2,7 @@ export * from "@oh-my-pi/pi-catalog/effort";
@@ -1269,15 +1269,15 @@ index 11c792e..8c52d67 100644
  import type { ToolEffect } from "./tool-effects";
  import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
  import type {
-@@ -654,6 +655,8 @@ export type OpenAIResponseInclude =
- export type DiscardedAttemptReason = "empty-completion" | "provider-error";
+@@ -683,6 +684,8 @@ export interface ModelDoses {
+ }
  
  export interface StreamOptions {
 +	/** Private to the active POMP foreground request; not part of provider JSON. */
 +	pompRun?: PompRun;
  	/**
  	 * Whether a tool call the model writes as text runs, for models the
- 	 * catalog gives a text-call grammar. On unless `false`. Not sound: a call
+ 	 * catalog gives a text-call grammar. Off unless `true`, and dangerous on: a
 diff --git a/packages/ai/src/usage/google-ai-ultra.ts b/packages/ai/src/usage/google-ai-ultra.ts
 index 0371955..b645faf 100644
 --- a/packages/ai/src/usage/google-ai-ultra.ts
@@ -2196,7 +2196,7 @@ index bcdfa29..364d03e 100644
  			authority.staticNames?.get(dynamicModel.id) ??
  			preferDiscoveryName(dynamicModel.name, existingModel.name, dynamicModel.id),
 diff --git a/packages/catalog/src/models.ts b/packages/catalog/src/models.ts
-index 1be2e41..696c63c 100644
+index 8f3fa91..3d8e2f4 100644
 --- a/packages/catalog/src/models.ts
 +++ b/packages/catalog/src/models.ts
 @@ -1,3 +1,4 @@
@@ -2212,7 +2212,7 @@ index 1be2e41..696c63c 100644
  	TimeBasedCost,
  	TokenCost,
  	Usage,
-@@ -23,11 +25,33 @@ import type {
+@@ -23,6 +25,28 @@ import type {
   * For runtime-aware resolution, use `createModelManager()` / `resolveProviderModels()`.
   */
  const catalog = openModelCatalog(modelsData);
@@ -2241,13 +2241,21 @@ index 1be2e41..696c63c 100644
  let bundledCatalogHash: string | undefined;
  
  /** Content identity of the generated catalog, independent of which providers have been decoded. */
- export function getBundledCatalogHash(): string {
--	return (bundledCatalogHash ??= Bun.hash(JSON.stringify(modelsData)).toString(36));
-+	return (bundledCatalogHash ??= Bun.hash(JSON.stringify([modelsData, publicAstra])).toString(36));
+@@ -30,9 +54,11 @@ export function getBundledCatalogHash(): string {
+ 	if (bundledCatalogHash !== undefined) return bundledCatalogHash;
+ 	const hashes = catalog.data.providerHashes;
+ 	if (hashes && Object.keys(hashes).length === catalog.data.providers.length) {
+-		return (bundledCatalogHash = Bun.hash(`${catalog.data.version}:${JSON.stringify(hashes)}`).toString(36));
++		return (bundledCatalogHash = Bun.hash(
++			`${catalog.data.version}:${JSON.stringify(hashes)}:${JSON.stringify(publicAstra)}`,
++		).toString(36));
+ 	}
+-	return (bundledCatalogHash = Bun.hash(JSON.stringify(modelsData)).toString(36));
++	return (bundledCatalogHash = Bun.hash(JSON.stringify([modelsData, publicAstra])).toString(36));
  }
  const bundledProviders: readonly GeneratedProvider[] = Object.freeze(getCatalogProviders(catalog));
  const bundledProviderSet = new Set<string>(bundledProviders);
-@@ -48,6 +72,9 @@ function getProviderModels(provider: string): Map<string, Model<Api>> | undefine
+@@ -53,6 +79,9 @@ function getProviderModels(provider: string): Map<string, Model<Api>> | undefine
  		row.identity ??= classifyModel(provider, id, { lenient: true });
  		providerModels.set(id, row);
  	}
@@ -2257,7 +2265,7 @@ index 1be2e41..696c63c 100644
  	modelRegistry.set(provider, providerModels);
  	return providerModels;
  }
-@@ -117,18 +144,21 @@ export function isBundledModelSlice(models: readonly unknown[]): boolean {
+@@ -122,18 +151,21 @@ export function isBundledModelSlice(models: readonly unknown[]): boolean {
  	return bundledSliceProvider(models) !== undefined;
  }
  
@@ -2438,10 +2446,10 @@ index 6191eb3..e60de34 100644
  
  // ---------------------------------------------------------------------------
 diff --git a/packages/catalog/src/types.ts b/packages/catalog/src/types.ts
-index 59c1eed..fb9f89f 100644
+index 19441df..41758be 100644
 --- a/packages/catalog/src/types.ts
 +++ b/packages/catalog/src/types.ts
-@@ -1751,6 +1751,8 @@ export type ModelTokenizer = (typeof MODEL_TOKENIZERS)[number];
+@@ -1757,6 +1757,8 @@ export type ModelTokenizer = (typeof MODEL_TOKENIZERS)[number];
  
  /** One account's discovered entitlements on a model; see {@link Model.accountAccess}. */
  export interface ModelAccountAccess {
@@ -2450,7 +2458,7 @@ index 59c1eed..fb9f89f 100644
  	/**
  	 * Codex `available_access_programs.cyber`: cyber access programs this account
  	 * may request on the model (`standard`, `daybreak_blue`, `daybreak_red`).
-@@ -2013,6 +2015,12 @@ export interface Model<TApi extends Api = Api> {
+@@ -2028,6 +2030,12 @@ export interface Model<TApi extends Api = Api> {
  	supportsPersistentThinking?: boolean;
  	/** Codex turn budget for a user-selected persistent turn, in seconds. */
  	persistentTurnBudget?: { budgetSeconds: number; refreshIntervalSeconds?: number };
@@ -2614,10 +2622,10 @@ index c8c56a4..73d1e83 100644
 +	expect(scope("openai-codex")).not.toBe(`openai-codex:models-v2:${getCodexClientVersion()}`);
  });
 diff --git a/packages/coding-agent/src/config/model-registry.ts b/packages/coding-agent/src/config/model-registry.ts
-index 33f7669..7a7bb53 100644
+index 9b71a03..ce4be78 100644
 --- a/packages/coding-agent/src/config/model-registry.ts
 +++ b/packages/coding-agent/src/config/model-registry.ts
-@@ -2710,7 +2710,31 @@ export class ModelRegistry {
+@@ -2727,7 +2727,31 @@ export class ModelRegistry {
  			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
  			this.#providerOverrides.get(providerId)?.baseUrl ??
  			(this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined);
@@ -2650,7 +2658,7 @@ index 33f7669..7a7bb53 100644
  	}
  
  	/**
-@@ -4404,6 +4428,7 @@ export class ModelRegistry {
+@@ -4429,6 +4453,7 @@ export class ModelRegistry {
  					if (officialCredential || isOfficialCodexApiUrl(configuredBaseUrl)) {
  						return openaiCodexModelManagerOptions({
  							baseUrl: officialCredential ? undefined : configuredBaseUrl,
@@ -2658,7 +2666,7 @@ index 33f7669..7a7bb53 100644
  							resolveAccounts: () =>
  								resolveOAuthDiscoveryAccounts(this.authStorage, "openai-codex", accessToken),
  							fetch: this.#discoveryFetch("openai-codex"),
-@@ -4411,6 +4436,7 @@ export class ModelRegistry {
+@@ -4436,6 +4461,7 @@ export class ModelRegistry {
  					}
  					return openaiCodexModelManagerOptions({
  						baseUrl: configuredBaseUrl,
@@ -2667,10 +2675,10 @@ index 33f7669..7a7bb53 100644
  						fetch: this.#discoveryFetch("openai-codex"),
  					});
 diff --git a/packages/coding-agent/src/edit/index.ts b/packages/coding-agent/src/edit/index.ts
-index 356df02..babe3f8 100644
+index 4a5c45a..7355921 100644
 --- a/packages/coding-agent/src/edit/index.ts
 +++ b/packages/coding-agent/src/edit/index.ts
-@@ -1292,6 +1292,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
+@@ -1327,6 +1327,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
  				after,
  			});
  		};
@@ -2762,7 +2770,7 @@ index 82171c9..3e71fdb 100644
  		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
  		this.#enqueue(message);
 diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
-index 85abaf4..fc16643 100644
+index eaa3e39..e5397e6 100644
 --- a/packages/coding-agent/src/main.ts
 +++ b/packages/coding-agent/src/main.ts
 @@ -2696,6 +2696,7 @@ export async function runRootCommand(
@@ -3714,7 +3722,7 @@ index 0000000..369e388
 +
 +Cover meaningful failure cases and run the narrow checks requested for your slice. Report what changed, what was verified, and anything the integrator still needs to check.
 diff --git a/packages/coding-agent/src/sdk.ts b/packages/coding-agent/src/sdk.ts
-index c0ea652..985c803 100644
+index 5004584..bdafd30 100644
 --- a/packages/coding-agent/src/sdk.ts
 +++ b/packages/coding-agent/src/sdk.ts
 @@ -19,6 +19,7 @@ import {
@@ -3725,15 +3733,15 @@ index c0ea652..985c803 100644
  	AssistantMessageEventStream,
  	Context,
  	CredentialDisabledEvent,
-@@ -44,6 +45,7 @@ import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+@@ -45,6 +46,7 @@ import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
  import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
  import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
  import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 +import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
- import { writesToolCallsAsText } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
- import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
- import { $env, isBunTestRuntime, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
-@@ -324,6 +326,15 @@ import {
+ import {
+ 	isRefusedTextToolCall,
+ 	textToolCallRefusal,
+@@ -330,6 +332,15 @@ import {
  import { SessionModelRestoreError } from "./session/model-restore-error";
  import { resolvePrewalkTarget } from "./session/prewalk-target";
  import { createSettingsAwareStreamFn } from "./session/settings-stream-fn";
@@ -3749,7 +3757,7 @@ index c0ea652..985c803 100644
  import { SettingsToolCallLoopGuard } from "./session/settings-tool-call-loop-guard";
  import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
  import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-journal";
-@@ -354,7 +365,9 @@ import { isMainThread } from "./thread/identity";
+@@ -360,7 +371,9 @@ import { isMainThread } from "./thread/identity";
  import type { StructuredSubagentSchemaMode } from "./task/task-details";
  import {
  	AUTO_THINKING,
@@ -3759,7 +3767,7 @@ index c0ea652..985c803 100644
  	newSessionThinkingLevel,
  	parseConfiguredThinkingLevel,
  	parseThinkingLevel,
-@@ -3003,6 +3016,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+@@ -3025,6 +3038,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
  				activeToolNames.add(name);
  			}
  		};
@@ -3774,7 +3782,7 @@ index c0ea652..985c803 100644
  		const toolSession: ToolSession = {
  			get cwd() {
  				return sessionManager.getCwd();
-@@ -3133,7 +3154,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+@@ -3155,7 +3176,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
  			getModelString: () => (hasExplicitModel && model ? formatModelStringWithRouting(model) : undefined),
  			getActiveModelString,
  			getActiveModel: () => agent?.state.model ?? model,
@@ -3787,7 +3795,7 @@ index c0ea652..985c803 100644
  			getServiceTierByFamily: () => session?.serviceTierByFamily,
  			getImageAttachments: () => session?.getImageAttachments() ?? [],
  			resolveVideoAttachment: videoId => session?.resolveVideoAttachment(videoId),
-@@ -5774,6 +5799,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+@@ -5802,6 +5827,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
  		// mid-session settings UI toggles take effect without a session recreate.
  		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
  		let mainRequestProvider: string | undefined;
@@ -3813,7 +3821,7 @@ index c0ea652..985c803 100644
  
  		agent = new Agent({
  			initialState: {
-@@ -5815,6 +5859,51 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+@@ -5843,6 +5887,51 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
  					session.reportCostCapRefusal(refusal);
  					return Promise.reject(new CostCapError(refusal));
  				}
@@ -3865,7 +3873,7 @@ index c0ea652..985c803 100644
  				if (notifyFirstChatDispatch) {
  					const cb = notifyFirstChatDispatch;
  					notifyFirstChatDispatch = undefined;
-@@ -5838,11 +5927,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+@@ -5866,11 +5955,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
  				const onPayload = merged.onPayload;
  				mainRequestProvider = streamModel.provider;
  				// The transcript's connection line follows the request from here to its reply's message_end.
@@ -3888,7 +3896,7 @@ index c0ea652..985c803 100644
  						...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
  						onPayload: (payload, payloadModel, signal) => {
  							session.markPromptCacheDispatched(requestContext);
-@@ -5873,7 +5973,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+@@ -5901,7 +6001,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
  				// loop (side-channel, advisor, and maintenance requests use
  				// dedicated wrappers), so it owns the warmer. The replay omits the
  				// one-shot fallback-credit redemption.
@@ -3899,7 +3907,7 @@ index c0ea652..985c803 100644
  				return stream;
  			},
  			cursorExecHandlers,
-@@ -6622,7 +6724,58 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+@@ -6685,7 +6787,58 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
  				}
  			}
  		}
@@ -3959,10 +3967,10 @@ index c0ea652..985c803 100644
  			// commands, rebuild the prompt, and notify command pickers (TUI/RPC/ACP).
  			// `disabledProviders` gates provider sources.
 diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
-index 5c1d5c3..4161d1a 100644
+index d67586e..4087f32 100644
 --- a/packages/coding-agent/src/session/agent-session.ts
 +++ b/packages/coding-agent/src/session/agent-session.ts
-@@ -568,6 +568,7 @@ import {
+@@ -572,6 +572,7 @@ import {
  	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
  } from "./messages";
  import { ModelControls, type ModelControlsHost } from "./model-controls";
@@ -3970,7 +3978,7 @@ index 5c1d5c3..4161d1a 100644
  import {
  	isPrewalkPlanNudge,
  	PrewalkCoordinator,
-@@ -2402,6 +2403,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -2419,6 +2420,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  	 *  not consume them. Restore them afterwards; the interrupt still suppresses their auto-resume.
  	 *  Returns whether the wake dispatches: false when it parked or deferred the records instead. */
  	#startIrcWake(wakeRecords: AgentMessage[]): boolean {
@@ -3983,7 +3991,7 @@ index 5c1d5c3..4161d1a 100644
  		if (this.#queueDrainPauseDepth > 0) {
  			this.#irc.queueAside(wakeRecords);
  			return false;
-@@ -4368,6 +4375,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -4396,6 +4403,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  		this.#toolChoiceQueue.clearPendingInvokers();
  	}
  
@@ -3995,7 +4003,7 @@ index 5c1d5c3..4161d1a 100644
  	/**
  	 * Force the next model call to target a specific active tool, then terminate
  	 * the agent loop. Pushes a two-step sequence [forced, "none"] so the model
-@@ -6123,7 +6135,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -6151,7 +6163,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			this.#runToolCallIds = new Set(event.resumedToolCallIds);
  			this.#prunedTerminalFailure = undefined;
  			this.#advisors.onPrimaryAgentStart();
@@ -4004,7 +4012,7 @@ index 5c1d5c3..4161d1a 100644
  			// The previous loop's end lost the race to this start: announce its pause first,
  			// so every subscriber sees it before the next loop.
  			if (this.#loopEnd) this.#pauseLoop(this.#loopEnd);
-@@ -12041,7 +12053,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -12143,7 +12155,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			commit: () => {
  				const additional = preparation.commit();
  				if (additional === undefined) return undefined;
@@ -4013,7 +4021,7 @@ index 5c1d5c3..4161d1a 100644
  				if (referenced.size === 0) return additional;
  				const notice = this.#tools.takeSessionAgentNotice(
  					[...this.agent.peekUndeliveredQueuedMessages(), ...messages, ...additional],
-@@ -12419,9 +12431,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -12534,9 +12546,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			// back to a concrete level inside the helper.
  			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
  			// `chillax` settles the turn's effort itself, so classification is skipped.
@@ -4778,7 +4786,7 @@ index 444e1b0..cc97a3b 100644
  		return true;
  	});
 diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
-index 5947407..471bb02 100644
+index d7c62f7..20cbede 100644
 --- a/packages/coding-agent/src/task/executor.ts
 +++ b/packages/coding-agent/src/task/executor.ts
 @@ -9,6 +9,7 @@
@@ -4798,7 +4806,7 @@ index 5947407..471bb02 100644
  import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
  import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
  import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
-@@ -92,7 +93,7 @@ import {
+@@ -93,7 +94,7 @@ import {
  	releaseLaunchAfter,
  } from "../registry/agent-lifecycle";
  import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
@@ -4807,7 +4815,7 @@ index 5947407..471bb02 100644
  import {
  	type CreateAgentSessionOptions,
  	type CreateAgentSessionResult,
-@@ -114,11 +115,12 @@ import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/
+@@ -115,11 +116,12 @@ import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/
  import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
  import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
  import type { CompletionJournal } from "../session/model-usage-journal";
@@ -4821,7 +4829,7 @@ index 5947407..471bb02 100644
  import { truncateTail } from "../tools/streaming-output";
  import {
  	AUTO_THINKING,
-@@ -128,13 +130,14 @@ import {
+@@ -129,13 +131,14 @@ import {
  	effortCeilingFor,
  	prewalkWouldBeNoop,
  	resolveTaskEffortLevel,
@@ -4837,7 +4845,7 @@ index 5947407..471bb02 100644
  import { LIST_STATUS_ORDER } from "../irc/irc-types";
  import { DEFAULT_PEER_ROSTER_LIMIT } from "../irc/irc-types";
  import { normalizeSchema } from "../tools/jtd-to-json-schema";
-@@ -578,6 +581,10 @@ export interface ExecutorOptions {
+@@ -581,6 +584,10 @@ export interface ExecutorOptions {
  	 * fails when that model is unavailable or has no usable credentials; the parent's never runs in its place.
  	 */
  	pinnedModel?: boolean;
@@ -4848,7 +4856,7 @@ index 5947407..471bb02 100644
  	thinkingLevel?: ConfiguredThinkingLevel;
  	/**
  	 * The spawning session's effective thinking level (its resolved level under `auto`). The child never thinks
-@@ -766,6 +773,8 @@ export interface ExecutorOptions {
+@@ -769,6 +776,8 @@ export interface ExecutorOptions {
  	 * set this false so disposal unregisters them instead of leaving idle peers.
  	 */
  	keepAlive?: boolean;
@@ -4857,7 +4865,7 @@ index 5947407..471bb02 100644
  	/** Internal ownership handoff for cleanup that outlives the visible Task result. */
  	onCleanupDeferred?: (completion: Promise<void>) => void;
  	/** Releases resources retained for a kept-alive agent when its lifecycle ends. */
-@@ -3547,6 +3556,8 @@ async function driveSessionToResult(
+@@ -3607,6 +3616,8 @@ async function driveSessionToResult(
  
  interface FinalizeRunArgs {
  	monitor: SubagentRunMonitor;
@@ -4866,7 +4874,7 @@ index 5947407..471bb02 100644
  	/**
  	 * Finalize as if the run never yielded when background job results superseded its last yield and it
  	 * submitted no fresh one ({@link SubagentRunMonitor.yieldInvalidatedByAsync}). An IRC wake turn sets it:
-@@ -3617,7 +3628,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
+@@ -3677,7 +3688,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
  	// output); a message-result run is exactly its final report turn, never
  	// the narration of earlier turns.
  	const structured = usesYield(args.outputSchema);
@@ -4875,7 +4883,7 @@ index 5947407..471bb02 100644
  	const yieldItems = args.discardSupersededYield && monitor.yieldInvalidatedByAsync() ? [] : recordedYields(progress);
  	// Breadcrumb the synchronous yield-payload shaping (O(rawOutput)) so a block
  	// here is attributed to this subagent rather than logged as "unknown".
-@@ -4108,6 +4119,125 @@ function emitSubagentStarted(
+@@ -4168,6 +4179,125 @@ function emitSubagentStarted(
  	};
  }
  
@@ -5001,7 +5009,7 @@ index 5947407..471bb02 100644
  /** Options for {@link observeSubagentRun}. */
  export interface ObserveSubagentRunOptions {
  	/** Registry id of the observed agent. */
-@@ -4567,7 +4697,7 @@ export async function finalizeSubagentLifecycle(args: {
+@@ -4627,7 +4757,7 @@ export async function finalizeSubagentLifecycle(args: {
  		try {
  			await untilAborted(AbortSignal.timeout(remainingMs), () => disposal);
  		} catch (error) {
@@ -5010,7 +5018,7 @@ index 5947407..471bb02 100644
  				args.onCleanupDeferred?.(disposal);
  				return;
  			}
-@@ -5014,6 +5144,38 @@ function explicitSubagentToolNames(spec: SubagentSessionSpec): ReadonlySet<strin
+@@ -5074,6 +5204,38 @@ function explicitSubagentToolNames(spec: SubagentSessionSpec): ReadonlySet<strin
  	return new Set((spec.options.customTools ?? []).map(tool => tool.name));
  }
  
@@ -5049,7 +5057,7 @@ index 5947407..471bb02 100644
  function buildSubagentSessionOptions(
  	spec: SubagentSessionSpec,
  	settings: Settings,
-@@ -5264,6 +5426,7 @@ export async function replayRevivedAgentStart(session: AgentSession): Promise<vo
+@@ -5324,6 +5486,7 @@ export async function replayRevivedAgentStart(session: AgentSession): Promise<vo
  
  /** Inputs of a spawn's {@link createDispatchModelGuard}; each field is plain data or process-wide state. */
  interface DispatchModelGuardInputs {
@@ -5057,7 +5065,7 @@ index 5947407..471bb02 100644
  	/** `models.offline`: the provider every dispatch must use; `null` when no parent provider resolved. */
  	allowedProvider: string | null | undefined;
  	perCallModelGrants: PerCallModelGrants | undefined;
-@@ -5277,8 +5440,10 @@ interface DispatchModelGuardInputs {
+@@ -5337,8 +5500,10 @@ interface DispatchModelGuardInputs {
   * would keep the run's scope — its monitor and the session it disposes on park — reachable.
   */
  function createDispatchModelGuard(inputs: DispatchModelGuardInputs): (model: Model) => void {
@@ -5069,7 +5077,7 @@ index 5947407..471bb02 100644
  		if (allowedProvider !== undefined && model.provider !== allowedProvider) {
  			throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
  		}
-@@ -5620,11 +5785,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -5681,11 +5846,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  	) {
  		toolNames = [...toolNames, "wait"];
  	}
@@ -5086,7 +5094,7 @@ index 5947407..471bb02 100644
  
  	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
  	const sessionFile = subtaskSessionFile ?? null;
-@@ -5675,6 +5844,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -5736,6 +5905,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  	let releaseIrcWakes: (() => void) | undefined;
  	let registryAbortUnsubscribe: (() => void) | null = null;
  	let reviveSession: AgentReviver | null = null;
@@ -5094,7 +5102,7 @@ index 5947407..471bb02 100644
  	const wakeOptions: IrcWakeTurnMonitorOptions = {
  		id,
  		index,
-@@ -5785,9 +5955,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -5846,9 +6016,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  					modelRegistry,
  					settings,
  					id,
@@ -5108,7 +5116,7 @@ index 5947407..471bb02 100644
  			if (cfgOffline.get(settings) && !model) {
  				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
  			}
-@@ -5886,10 +6059,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -5947,10 +6120,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  			// exactly as an `effort` hint does.
  			// `task.maxEffortByModel` lowers the ceiling per model, so the session keeps
  			// the resolver and re-derives it for whichever model a fallback lands on.
@@ -5125,7 +5133,7 @@ index 5947407..471bb02 100644
  			const parentThinking = cfgTaskCapEffortAtParent.get(settings) ? options.parentThinkingLevel : undefined;
  			const parentEffort =
  				parentThinking === ThinkingLevel.Off || parentThinking === ThinkingLevel.Inherit
-@@ -5903,16 +6079,26 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -5964,16 +6140,26 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  			// names no level and leaves the hint in charge.
  			const perCallLevel =
  				options.callerSelectedModel && explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING;
@@ -5161,7 +5169,7 @@ index 5947407..471bb02 100644
  				progress.resolvedModelIdentity = formatModelStringWithRouting(model);
  				progress.resolvedThinkingLevel = displayLevel;
  				progress.resolvedModel =
-@@ -5920,13 +6106,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -5981,13 +6167,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  						? formatModelSelectorValue(progress.resolvedModelIdentity, displayLevel)
  						: progress.resolvedModelIdentity;
  			}
@@ -5180,7 +5188,7 @@ index 5947407..471bb02 100644
  			resolvedAt = performance.now();
  			const effectiveCwd = worktree ?? cwd;
  			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Before the transcript opens (opening
-@@ -6110,15 +6297,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -6171,15 +6358,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  					modelPatternDefaultFallbackChain:
  						model || modelOverride === undefined ? undefined : inheritedRetryFallbackChain,
  					thinkingLevel: effectiveThinkingLevel,
@@ -5199,7 +5207,7 @@ index 5947407..471bb02 100644
  								disableServerSideFallback: true,
  							}
  						: {}),
-@@ -6170,7 +6358,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -6231,7 +6419,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  					mcpManager,
  					mcpServers,
  					// MCP proxies are minted per build as `mcpTools` in buildSubagentSessionOptions.
@@ -5210,7 +5218,7 @@ index 5947407..471bb02 100644
  					localProtocolOptions: options.localProtocolOptions,
  					telemetry: subagentTelemetry,
  				},
-@@ -6234,6 +6424,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -6295,6 +6485,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  					}),
  				);
  				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
@@ -5221,7 +5229,7 @@ index 5947407..471bb02 100644
  				// Stash the sibling family candidate once the child session exists,
  				// independent of its initial model, so a later model change (retry
  				// fallback, model switch) still finds it. Consumption is gated per
-@@ -6251,7 +6445,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -6312,7 +6506,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  				// Abort raced session startup. The session may still resolve later
  				// holding live LSP/MCP child processes — dispose it when it does so
  				// a cancelled subagent cannot leak them.
@@ -5231,7 +5239,7 @@ index 5947407..471bb02 100644
  				throw err;
  			}
  			mcpFollower?.bind(session);
-@@ -6316,7 +6511,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -6377,7 +6572,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  			// except under prewalk, whose plan nudge + todo gate require the
  			// subagent to commit its own todo list before the hand-off.
  			const isParentOwnedTool = (name: string): boolean => !prewalk && name === "todo";
@@ -5240,7 +5248,7 @@ index 5947407..471bb02 100644
  				const reviveCapture: WarmReviveCapture = {
  					sessionFile,
  					driver,
-@@ -6495,6 +6690,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -6556,6 +6751,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  					? "This task was not isolated, so its changes may remain in the working directory."
  					: "No isolated changes were applied.";
  			const lateCleanups: Promise<void>[] = [];
@@ -5248,7 +5256,7 @@ index 5947407..471bb02 100644
  			let deferredSessionShutdown: Promise<void> | undefined;
  			const deferCleanup = (completion: Promise<void>): void => {
  				lateCleanups.push(completion);
-@@ -6625,7 +6821,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+@@ -6686,7 +6882,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
  				}
  			}
  			if (lateCleanups.length > 0) {
@@ -6028,10 +6036,10 @@ index 3d31236..2cfdc54 100644
  					)) === true;
  			} catch (error) {
 diff --git a/packages/coding-agent/test/model-discovery.test.ts b/packages/coding-agent/test/model-discovery.test.ts
-index bbbb170..f7ec8bf 100644
+index a96667d..b75ad7e 100644
 --- a/packages/coding-agent/test/model-discovery.test.ts
 +++ b/packages/coding-agent/test/model-discovery.test.ts
-@@ -641,6 +641,50 @@ describe("ModelRegistry runtime discovery", () => {
+@@ -653,6 +653,50 @@ describe("ModelRegistry runtime discovery", () => {
  		expect(registry.find("openai-codex", "gpt-5.4-nano")).toBeUndefined();
  	});
  
@@ -6083,10 +6091,10 @@ index bbbb170..f7ec8bf 100644
  		authStorage.keys.setRuntime("openai-codex", "runtime-openai-codex");
  		const fetch = routes({ [`${CODEX_MODELS}*`]: codexRoster("runtime-codex-model") });
 diff --git a/packages/coding-agent/test/tools/computer.test.ts b/packages/coding-agent/test/tools/computer.test.ts
-index f231af5..2a3a2a5 100644
+index c10acf4..366c78d 100644
 --- a/packages/coding-agent/test/tools/computer.test.ts
 +++ b/packages/coding-agent/test/tools/computer.test.ts
-@@ -6,11 +6,24 @@ import * as path from "node:path";
+@@ -7,11 +7,24 @@ import * as path from "node:path";
  import { inspect } from "node:util";
  import { createContext, runInContext } from "node:vm";
  import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -6112,7 +6120,7 @@ index f231af5..2a3a2a5 100644
  import { computerApproval, createComputerPrelude } from "@oh-my-pi/pi-coding-agent/tools/computer";
  import { isReadOnlyComputerCall, renderComputerCall } from "@oh-my-pi/pi-coding-agent/tools/computer/call";
  import {
-@@ -2418,6 +2431,112 @@ const acquire = (reason: string) => `return await desktop.control.acquire({ reas
+@@ -2486,6 +2499,112 @@ const acquire = (reason: string) => `return await desktop.control.acquire({ reas
  const controlState = async (host: ComputerSupervisor) =>
  	(await host.run("return await desktop.control.state()", 2_000, snapshot(true))).returnValue;
  

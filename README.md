@@ -7,8 +7,8 @@ Visual Studio 2017(15.9) · 2019(16.10+) · 2022 · 2026을 지원한다.
 
 | 구성 요소 | 버전 | 맡는 일 |
 |---|---|---|
-| POMP | 0.7.9 | Visual Studio 확장: 채팅 화면, VS 도구, 승인 카드, 에이전트·팀 관리 |
-| omp | 19.8.10 | [oh-my-pi](https://github.com/can1357/oh-my-pi)(MIT) 대화·에이전트 엔진. Codex 계정에서 제공하는 경우 GPT-6.3 Astra도 선택 가능 |
+| POMP | 0.7.10 | Visual Studio 확장: 채팅 화면, VS 도구, 승인 카드, 에이전트·팀 관리 |
+| omp | 19.8.14 | [oh-my-pi](https://github.com/can1357/oh-my-pi)(MIT) 대화·에이전트 엔진. Codex 계정에서 제공하는 경우 GPT-6.3 Astra도 선택 가능 |
 
 ![POMP 소개](docs/media/pomp-intro.gif)
 
@@ -204,10 +204,13 @@ VS 2017·2019는 32비트, 2022·2026은 64비트 프로그램이어서 패키�
 전체 조건은 [`LICENSE.txt`](LICENSE.txt). Marketplace Publisher ID는 **momopanda123**이다.
 
 POMP의 대화·에이전트 엔진 **omp**는 [oh-my-pi](https://github.com/can1357/oh-my-pi)의 **MIT 라이선스** 소스에
-POMP의 [로컬 패치](engines/omp/pomp-v19.8.10.patch)를 적용해 빌드한다.
-상위 코드의 MIT 권리는 POMP의 PolyForm 라이선스로 바뀌지 않으며, POMP가 작성한 패치는 이 저장소의 라이선스를 따른다. VSIX의
-`omp/THIRD-PARTY-NOTICES.txt`에 포함된 오픈 소스 구성 요소의 고지가 들어 있다. 그 밖의 포함된 구성 요소도
-각자의 라이선스를 유지한다(포함된 구성 요소의 `LICENSE.txt`·`THIRD-PARTY-NOTICES.txt` 참조).
+POMP의 [로컬 패치](engines/omp/pomp-v19.8.14.patch)를 적용해 빌드한다.
+상위 코드의 MIT 권리와 `omp.exe` 안에 포함된 오픈 소스 구성 요소(MPL-2.0의 `axe-core`·`uluru`, 그리고 `bun build --compile`로
+내장된 Bun 런타임(MIT) 및 정적 링크된 WebKit/JavaScriptCore(LGPL-2.0/2.1) 등)의 라이선스 권리는 POMP의 PolyForm 라이선스로
+제한되거나 바뀌지 않는다. POMP가 작성한 패치는 이 저장소의 라이선스를 따르며, 사용자는 저장소의 패치·빌드 스크립트(`build/build-omp.ps1`)로
+직접 빌드한 `omp.exe`를 POMP 옵션의 `omp` 경로 재정의로 교체 실행할 수 있다. 전체 제3자 고지와 출처 안내는
+[`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt), [`engines/omp/NOTICE.txt`](engines/omp/NOTICE.txt), 그리고 VSIX 내부의
+`omp/LICENSE.txt`·`omp/NOTICE.txt`·`omp/THIRD-PARTY-NOTICES.txt`·`WebUI/THIRD-PARTY-NOTICES.txt`에 들어 있다.
 
 이 문서와 화면에 나오는 다른 회사의 제품·서비스 이름은 각 소유자의 상표다. POMP는 그 회사들과 관계가 없고, 그 이름은 연동·호환 대상을
 가리키는 데만 쓴다.

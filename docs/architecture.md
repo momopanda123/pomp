@@ -449,7 +449,7 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
 #### 버전 정의
 
 - `engines/omp/engine.props`가 버전, 패치 빌드 출처, 자산 이름, 크기, SHA-256과 고지 파일 SHA-256을 고정한다.
-- 현재 상위 omp **19.8.10**(커밋 `3d15822d37f008300c4512b7f279aa3894829b45`)에 `engines/omp/pomp-v19.8.10.patch`를
+- 현재 상위 omp **19.8.14**(커밋 `b5d5c0788df0edc83b960a1765eae2158de9b53e`)에 `engines/omp/pomp-v19.8.14.patch`를
   적용하고 공급자 카탈로그를 다시 생성한 빌드다. 실행 파일의 크기와 SHA-256은 [`engine.props`](../engines/omp/engine.props)에서 확인한다.
 - 라이선스는 MIT(`engines/omp/LICENSE.upstream`).
 
@@ -469,6 +469,7 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
 | `omp\omp.exe` | 엔진 |
 | `omp\engine.json` | `{version, sha256, size, asset, source}`, 빌드가 작성 |
 | `omp\LICENSE.txt` | omp 라이선스 |
+| `omp\NOTICE.txt` | Bun/WebKit(LGPL-2.0/2.1)·MPL-2.0 보충 고지 및 라이선스 경계 안내 |
 | `omp\THIRD-PARTY-NOTICES.txt` | 제3자 고지 |
 
 - 이번 Release VSIX의 크기는 약 129–130 MB(로컬 패치 빌드 기준)다.
@@ -1299,7 +1300,7 @@ WebView2 안의 키:
 | 네트워크 접근 설정·로그 | Block omp network tools 옵션·호출 로그 구현, 기본 허용 | 셸/MCP까지 통제하는 샌드박스 아님 |
 | 주기적 하트비트 | 30초 무출력 후 get_state, 3회 무응답 후 재시작 | 실제 프로세스 검증 |
 | 사용 지표(metrics) | 로컬 usage-metrics.json 구현, 외부 전송 없음 | 실제 VS 검증 |
-| 라이선스, Marketplace 메타데이터 | POMP는 PolyForm Noncommercial 1.0.0, 번들 omp는 MIT. Publisher `deanpinb`, 무료 게시, 공개 저장소 URL 생략 | 실제 설치·Marketplace 업로드 확인 |
+| 라이선스, Marketplace 메타데이터 | POMP는 PolyForm Noncommercial 1.0.0, 번들 omp는 상위 MIT(+내장 MPL-2.0·Bun/WebKit LGPL-2.0/2.1). Publisher `momopanda123`, 무료 게시 | 실제 설치·Marketplace 업로드 확인 |
 | 대화 복구 | ui/ready마다 호스트의 현재 세션 로그 재생 | 프로세스 종료 후 영구 보관 아님 |
 
 ### NuGet 변경 수명주기 (T12)

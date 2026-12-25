@@ -136,6 +136,7 @@
     <Content Include="..\Pomp.VisualStudio\Resources\Pomp.imagemanifest" Link="Resources\Pomp.imagemanifest" IncludeInVSIX="true" />
     <!-- Referenced by <License> in source.extension.vsixmanifest (shown by the VSIX installer and the Marketplace). -->
     <Content Include="$(PompSrcDir)..\LICENSE.txt" Link="LICENSE.txt" IncludeInVSIX="true" />
+    <Content Include="$(PompSrcDir)..\THIRD-PARTY-NOTICES.txt" Link="THIRD-PARTY-NOTICES.txt" IncludeInVSIX="true" />
     <Content Include="$(PompSrcDir)Pomp.Core\YamlDotNet.LICENSE.txt" Link="YamlDotNet.LICENSE.txt" IncludeInVSIX="true" />
   </ItemGroup>
 
@@ -225,6 +226,7 @@
     <!-- An engine given with -p:PompOmpExe may have any file name: it is staged as omp.exe (copied only when it changed). -->
     <Copy Condition="'$(PompOmpExe)' != ''" SourceFiles="$(PompOmpExe)" DestinationFiles="$(_PompOmpStage)omp.exe" SkipUnchangedFiles="true" />
     <Copy SourceFiles="$(PompSrcDir)..\engines\omp\LICENSE.upstream" DestinationFiles="$(_PompOmpStage)LICENSE.txt" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(PompSrcDir)..\engines\omp\NOTICE.txt" DestinationFiles="$(_PompOmpStage)NOTICE.txt" SkipUnchangedFiles="true" />
     <PropertyGroup>
       <_PompOmpPackaged Condition="'$(PompOmpExe)' != ''">$(_PompOmpStage)omp.exe</_PompOmpPackaged>
       <_PompOmpPackaged Condition="'$(PompOmpExe)' == ''">$(_PompOmpEngine)</_PompOmpPackaged>
@@ -233,6 +235,7 @@
       <Content Include="$(_PompOmpPackaged)" Link="omp\omp.exe" IncludeInVSIX="true" />
       <Content Include="$(_PompOmpManifest)" Link="omp\engine.json" IncludeInVSIX="true" />
       <Content Include="$(_PompOmpStage)LICENSE.txt" Link="omp\LICENSE.txt" IncludeInVSIX="true" />
+      <Content Include="$(_PompOmpStage)NOTICE.txt" Link="omp\NOTICE.txt" IncludeInVSIX="true" />
       <Content Include="$(_PompOmpNotices)" Link="omp\THIRD-PARTY-NOTICES.txt" IncludeInVSIX="true" />
     </ItemGroup>
   </Target>
