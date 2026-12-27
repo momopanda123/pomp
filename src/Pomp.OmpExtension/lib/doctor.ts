@@ -792,10 +792,9 @@ function readKnowledgeScope(
 		diagnostics.push({
 			level: "warning",
 			area: "knowledge",
-			message: pick(
-				`${scope === "project" ? "프로젝트" : "전역"} 지식에 이전 JSON 파일이 있어요. POMP에서 지식을 업데이트해 주세요.`,
-				`${scope === "project" ? "Project" : "Global"} knowledge has a pending JSON file. Update knowledge in POMP.`,
-			),
+			message: scope === "project"
+				? pick("프로젝트 지식에 이전 JSON 파일이 있어요. POMP에서 지식을 업데이트해 주세요.", "Project knowledge has a pending JSON file. Update knowledge in POMP.")
+				: pick("전역 지식에 이전 JSON 파일이 있어요. POMP에서 지식을 업데이트해 주세요.", "Global knowledge has a pending JSON file. Update knowledge in POMP."),
 		});
 		return { summary, rows };
 	}
@@ -924,10 +923,9 @@ function inspectKnowledge(workspace: string, homeDir: string, diagnostics: Docto
 			diagnostics.push({
 				level: "warning",
 				area: "knowledge",
-				message: pick(
-					`${scope === "project" ? "프로젝트" : "전역"} 지식에 깨진 코드 앵커가 ${summary.anchorIssues.length}개 있어요.`,
-					`${scope === "project" ? "Project" : "Global"} knowledge has ${summary.anchorIssues.length} broken code anchor(s).`,
-				),
+				message: scope === "project"
+					? pick("프로젝트 지식에 깨진 코드 앵커가 {0}개 있어요.", "Project knowledge has {0} broken code anchor(s).", summary.anchorIssues.length)
+					: pick("전역 지식에 깨진 코드 앵커가 {0}개 있어요.", "Global knowledge has {0} broken code anchor(s).", summary.anchorIssues.length),
 			});
 		}
 	}
@@ -972,10 +970,7 @@ function inspectTeams(
 					diagnostics.push({
 						level: "warning",
 						area: "teams",
-						message: pick(
-							`팀 '${title}' (${displayFor(filePath, workspace, homeDir)}): 구성원이 ${members.length}명입니다 (2명 이상 권장).`,
-							`Team '${title}' (${displayFor(filePath, workspace, homeDir)}): has ${members.length} member(s) (expected at least 2).`,
-						),
+						message: pick("팀 '{0}' ({1}): 구성원이 {2}명입니다 (2명 이상 권장).", "Team '{0}' ({1}): has {2} member(s) (expected at least 2).", title, displayFor(filePath, workspace, homeDir), members.length),
 					});
 				}
 				const instructions = typeof data.instructions === "string" ? data.instructions.trim() : "";
@@ -984,10 +979,7 @@ function inspectTeams(
 					diagnostics.push({
 						level: "info",
 						area: "teams",
-						message: pick(
-							`팀 ID '${id}'가 프로젝트와 전역 범위에 모두 있어 프로젝트 팀이 우선 적용됩니다.`,
-							`Team ID '${id}' exists in both project and global scopes; the project team takes precedence.`,
-						),
+						message: pick("팀 ID '{0}'가 프로젝트와 전역 범위에 모두 있어 프로젝트 팀이 우선 적용됩니다.", "Team ID '{0}' exists in both project and global scopes; the project team takes precedence.", id),
 					});
 				}
 				seenByScope.set(idKey, scope);
@@ -1079,29 +1071,26 @@ export function resolveAuditTarget(
 	if (!base) {
 		return {
 			ok: false,
-			error: pick(
-				`대상 경로는 현재 작업 영역 또는 ~/.pomp, ~/.claude, ~/.omp/agent 내부여야 해요: ${trimmed}`,
-				`Target path must be inside the current workspace or ~/.pomp, ~/.claude, ~/.omp/agent: ${trimmed}`,
-			),
+			error: pick("대상 경로는 현재 작업 영역 또는 ~/.pomp, ~/.claude, ~/.omp/agent 내부여야 해요: {0}", "Target path must be inside the current workspace or ~/.pomp, ~/.claude, ~/.omp/agent: {0}", trimmed),
 		};
 	}
 	if (!fs.existsSync(resolved)) {
 		return {
 			ok: false,
-			error: pick(`대상 경로를 찾지 못했어요: ${trimmed}`, `Target path was not found: ${trimmed}`),
+			error: pick("대상 경로를 찾지 못했어요: {0}", "Target path was not found: {0}", trimmed),
 		};
 	}
 	if (!isDirect(base, resolved)) {
 		return {
 			ok: false,
-			error: pick(`심볼릭 링크 경로는 검사할 수 없어요: ${trimmed}`, `Symbolic link paths cannot be audited: ${trimmed}`),
+			error: pick("심볼릭 링크 경로는 검사할 수 없어요: {0}", "Symbolic link paths cannot be audited: {0}", trimmed),
 		};
 	}
 	const stat = fs.lstatSync(resolved);
 	if (!stat.isFile() && !stat.isDirectory()) {
 		return {
 			ok: false,
-			error: pick(`파일이나 폴더 경로를 지정해 주세요: ${trimmed}`, `Specify a regular file or directory path: ${trimmed}`),
+			error: pick("파일이나 폴더 경로를 지정해 주세요: {0}", "Specify a regular file or directory path: {0}", trimmed),
 		};
 	}
 	return {
@@ -1352,10 +1341,7 @@ export function scanDoctor(options: DoctorScanOptions): DoctorReport {
 		diagnostics.push({
 			level: "warning",
 			area: "knowledge",
-			message: pick(
-				`고정(pinned) 지식이 대화 자동 포함 한도(${KNOWLEDGE_BUDGET_ITEMS}개 / ${KNOWLEDGE_BUDGET_CHARS.toLocaleString("en-US")}자)를 넘었습니다 (${totalPinnedItems}개, ${totalPinnedChars.toLocaleString("en-US")}자). 일부를 '자동'으로 바꾸는 것을 권장해요.`,
-				`Pinned knowledge exceeds the automatic conversation budget (${KNOWLEDGE_BUDGET_ITEMS} items / ${KNOWLEDGE_BUDGET_CHARS.toLocaleString("en-US")} chars): ${totalPinnedItems} items, ${totalPinnedChars.toLocaleString("en-US")} chars. Consider switching some items to 'auto'.`,
-			),
+			message: pick("고정(pinned) 지식이 대화 자동 포함 한도({0}개 / {1}자)를 넘었습니다 ({2}개, {3}자). 일부를 '자동'으로 바꾸는 것을 권장해요.", "Pinned knowledge exceeds the automatic conversation budget ({0} items / {1} chars): {2} items, {3} chars. Consider switching some items to 'auto'.", KNOWLEDGE_BUDGET_ITEMS, KNOWLEDGE_BUDGET_CHARS.toLocaleString("en-US"), totalPinnedItems, totalPinnedChars.toLocaleString("en-US")),
 		});
 	}
 
@@ -1391,10 +1377,7 @@ export function scanDoctor(options: DoctorScanOptions): DoctorReport {
 		diagnostics.push({
 			level: "warning",
 			area: "instructions",
-			message: pick(
-				`존재하지 않는 경로 참조 ${totalBrokenRefs}건 감지: ${sample}${totalBrokenRefs > 4 ? " ..." : ""}`,
-				`${totalBrokenRefs} broken path reference(s) detected: ${sample}${totalBrokenRefs > 4 ? " ..." : ""}`,
-			),
+			message: pick("존재하지 않는 경로 참조 {0}건 감지: {1}{2}", "{0} broken path reference(s) detected: {1}{2}", totalBrokenRefs, sample, totalBrokenRefs > 4 ? " ..." : ""),
 		});
 	}
 	const legacyFiles = files.filter(f => f.legacyPatterns.length > 0);
@@ -1403,10 +1386,7 @@ export function scanDoctor(options: DoctorScanOptions): DoctorReport {
 		diagnostics.push({
 			level: "info",
 			area: "instructions",
-			message: pick(
-				`구형 모델용 강한 제약/강조 표현 ${totalLegacyHits}건 (${legacyFiles.length}개 파일) — /doctor prompt-audit으로 정리 후보를 확인할 수 있어요.`,
-				`${totalLegacyHits} legacy/over-constrained directive(s) across ${legacyFiles.length} file(s) — run /doctor prompt-audit to review cleanup suggestions.`,
-			),
+			message: pick("구형 모델용 강한 제약/강조 표현 {0}건 ({1}개 파일) — /doctor prompt-audit으로 정리 후보를 확인할 수 있어요.", "{0} legacy/over-constrained directive(s) across {1} file(s) — run /doctor prompt-audit to review cleanup suggestions.", totalLegacyHits, legacyFiles.length),
 		});
 	}
 
@@ -1416,10 +1396,7 @@ export function scanDoctor(options: DoctorScanOptions): DoctorReport {
 		diagnostics.push({
 			level: "warning",
 			area: "instructions",
-			message: pick(
-				`상시 주입되는 지침·규칙·고정 지식 추정량이 약 ${alwaysInjectedTokens.toLocaleString("en-US")}토큰입니다. 중복 지침을 줄이거나 일부 규칙·지식을 '자동'으로 바꿔 보세요.`,
-				`Always-injected instructions, rules, and pinned knowledge total ~${alwaysInjectedTokens.toLocaleString("en-US")} tokens. Consider removing duplicate instructions or switching some rules or knowledge to 'auto'.`,
-			),
+			message: pick("상시 주입되는 지침·규칙·고정 지식 추정량이 약 {0}토큰입니다. 중복 지침을 줄이거나 일부 규칙·지식을 '자동'으로 바꿔 보세요.", "Always-injected instructions, rules, and pinned knowledge total ~{0} tokens. Consider removing duplicate instructions or switching some rules or knowledge to 'auto'.", alwaysInjectedTokens.toLocaleString("en-US")),
 		});
 	}
 
@@ -1462,45 +1439,33 @@ export function formatDoctorReport(report: DoctorReport): { text: string; level:
 	const knowledgeManual = report.knowledge.reduce((s, k) => s + k.manual, 0);
 
 	const lines: string[] = [];
-	lines.push(pick(
-		`[POMP Doctor] 오류 ${errors.length} · 경고 ${warnings.length} · 참고 ${infos.length}`,
-		`[POMP Doctor] Errors ${errors.length} · Warnings ${warnings.length} · Notes ${infos.length}`,
-	));
+	lines.push(pick("[POMP Doctor] 오류 {0} · 경고 {1} · 참고 {2}", "[POMP Doctor] Errors {0} · Warnings {1} · Notes {2}", errors.length, warnings.length, infos.length));
 
 	const envParts: string[] = [];
-	if (report.modelSummary) envParts.push(pick(`모델 ${report.modelSummary}`, `Model ${report.modelSummary}`));
+	if (report.modelSummary) envParts.push(pick("모델 {0}", "Model {0}", report.modelSummary));
 	if (report.vsConnected) {
 		const sln = report.solutionPath ? path.basename(report.solutionPath) : pick("없음", "none");
-		envParts.push(pick(`솔루션 ${sln} (열린 문서 ${report.openDocuments}, 미저장 ${report.unsavedDocuments})`, `Solution ${sln} (${report.openDocuments} open, ${report.unsavedDocuments} unsaved)`));
+		envParts.push(pick("솔루션 {0} (열린 문서 {1}, 미저장 {2})", "Solution {0} ({1} open, {2} unsaved)", sln, report.openDocuments, report.unsavedDocuments));
 	}
 	if (report.hostTools) {
-		envParts.push(pick(`VS 도구 ${report.hostTools.callable}/${report.hostTools.offered}`, `VS tools ${report.hostTools.callable}/${report.hostTools.offered}`));
+		envParts.push(pick("VS 도구 {0}/{1}", "VS tools {0}/{1}", report.hostTools.callable, report.hostTools.offered));
 	}
-	envParts.push(pick(`MCP 서버 ${report.mcpServerCount}개`, `MCP servers ${report.mcpServerCount}`));
+	envParts.push(pick("MCP 서버 {0}개", "MCP servers {0}", report.mcpServerCount));
 	if (report.localServerCount > 0) {
-		envParts.push(pick(`로컬 서버 ${report.localServerCount}개`, `Local servers ${report.localServerCount}`));
+		envParts.push(pick("로컬 서버 {0}개", "Local servers {0}", report.localServerCount));
 	}
 	lines.push(pick("환경: ", "Environment: ") + envParts.join(" · "));
 
-	lines.push(pick(
-		`자산: 지침 ${instCount} · 규칙 ${ruleCount}(적용 ${report.activeRules}, 꺼짐 ${report.disabledRules}) · 스킬 ${skillCount} · 명령 ${cmdCount} · 역할 ${agentCount} · 팀 ${report.teams.length}`,
-		`Assets: instructions ${instCount} · rules ${ruleCount} (${report.activeRules} active, ${report.disabledRules} disabled) · skills ${skillCount} · commands ${cmdCount} · agents ${agentCount} · teams ${report.teams.length}`,
-	));
-	lines.push(pick(
-		`지식: 총 ${knowledgeTotal}개 (고정 ${knowledgePinned} · 자동 ${knowledgeAuto} · 수동 ${knowledgeManual})`,
-		`Knowledge: ${knowledgeTotal} total (pinned ${knowledgePinned} · auto ${knowledgeAuto} · manual ${knowledgeManual})`,
-	));
-	lines.push(pick(
-		`추정 토큰: 상시 주입 약 ${report.alwaysInjectedTokens.toLocaleString("en-US")}토큰 (전체 지침 자산 약 ${report.totalEstimatedTokens.toLocaleString("en-US")}토큰)`,
-		`Estimated tokens: ~${report.alwaysInjectedTokens.toLocaleString("en-US")} always-injected (~${report.totalEstimatedTokens.toLocaleString("en-US")} across all instruction assets)`,
-	));
+	lines.push(pick("자산: 지침 {0} · 규칙 {1}(적용 {2}, 꺼짐 {3}) · 스킬 {4} · 명령 {5} · 역할 {6} · 팀 {7}", "Assets: instructions {0} · rules {1} ({2} active, {3} disabled) · skills {4} · commands {5} · agents {6} · teams {7}", instCount, ruleCount, report.activeRules, report.disabledRules, skillCount, cmdCount, agentCount, report.teams.length));
+	lines.push(pick("지식: 총 {0}개 (고정 {1} · 자동 {2} · 수동 {3})", "Knowledge: {0} total (pinned {1} · auto {2} · manual {3})", knowledgeTotal, knowledgePinned, knowledgeAuto, knowledgeManual));
+	lines.push(pick("추정 토큰: 상시 주입 약 {0}토큰 (전체 지침 자산 약 {1}토큰)", "Estimated tokens: ~{0} always-injected (~{1} across all instruction assets)", report.alwaysInjectedTokens.toLocaleString("en-US"), report.totalEstimatedTokens.toLocaleString("en-US")));
 
 	for (const d of [...errors, ...warnings, ...infos].slice(0, 14)) {
 		const mark = d.level === "error" ? "✗" : d.level === "warning" ? "!" : "·";
 		lines.push(`${mark} [${d.area}] ${d.message}`);
 	}
 	if (report.diagnostics.length > 14) {
-		lines.push(pick(`... 외 ${report.diagnostics.length - 14}건`, `... and ${report.diagnostics.length - 14} more`));
+		lines.push(pick("... 외 {0}건", "... and {0} more", report.diagnostics.length - 14));
 	}
 	lines.push(pick(
 		"지침 내용의 구형 패턴·모순·최적화 감사는 /doctor prompt-audit [경로] 를 실행하세요.",

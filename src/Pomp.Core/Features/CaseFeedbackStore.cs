@@ -494,13 +494,13 @@ namespace Pomp.Features
             try { ValidateCaseImage(image, workspaceRoot); }
             catch (ArgumentException ex)
             {
-                throw new InvalidOperationException(PompLanguage.Pick("사례 이미지가 올바르지 않아요: " + UserMessage(ex), "Invalid case image: " + UserMessage(ex)), ex);
+                throw new InvalidOperationException(PompLanguage.Pick("사례 이미지가 올바르지 않아요: {0}", "Invalid case image: {0}", UserMessage(ex)), ex);
             }
             string full;
             try { full = Path.GetFullPath(Path.Combine(workspaceRoot, image)); }
             catch (Exception ex)
             {
-                throw new InvalidOperationException(PompLanguage.Pick("사례 이미지 경로가 올바르지 않아요: " + UserMessage(ex), "Invalid case image path: " + UserMessage(ex)), ex);
+                throw new InvalidOperationException(PompLanguage.Pick("사례 이미지 경로가 올바르지 않아요: {0}", "Invalid case image path: {0}", UserMessage(ex)), ex);
             }
             var prefix = Path.GetFullPath(workspaceRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
             if (!full.StartsWith(prefix, Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
@@ -535,11 +535,11 @@ namespace Pomp.Features
             catch (InvalidOperationException) { throw; }
             catch (ArgumentException ex)
             {
-                throw new InvalidOperationException(PompLanguage.Pick("사례 이미지가 올바르지 않아요: " + UserMessage(ex), "Invalid case image: " + UserMessage(ex)), ex);
+                throw new InvalidOperationException(PompLanguage.Pick("사례 이미지가 올바르지 않아요: {0}", "Invalid case image: {0}", UserMessage(ex)), ex);
             }
             catch (Exception ex) when (!(ex is OperationCanceledException))
             {
-                throw new InvalidOperationException(PompLanguage.Pick("사례 이미지를 읽을 수 없어요: " + UserMessage(ex), "Case image is unreadable: " + UserMessage(ex)), ex);
+                throw new InvalidOperationException(PompLanguage.Pick("사례 이미지를 읽을 수 없어요: {0}", "Case image is unreadable: {0}", UserMessage(ex)), ex);
             }
             if (!ImageMimeTypes.TryGetValue(Path.GetExtension(image) ?? "", out var mime))
                 throw new InvalidOperationException(PompLanguage.Pick("사례 이미지 형식이 올바르지 않아요.", "The case image format is invalid."));
@@ -631,7 +631,7 @@ namespace Pomp.Features
                 if (c == null || !CaseIdRegex.IsMatch(c.CaseId ?? ""))
                     throw new ArgumentException(PompLanguage.Pick("사례 ID가 올바르지 않아요.", "The case id is invalid."), nameof(cases));
                 if (!seen.Add(c.CaseId!))
-                    throw new ArgumentException(PompLanguage.Pick($"중복된 사례 ID가 있어요: {c.CaseId}", $"Duplicate case id: {c.CaseId}"), nameof(cases));
+                    throw new ArgumentException(PompLanguage.Pick("중복된 사례 ID가 있어요: {0}", "Duplicate case id: {0}", c.CaseId), nameof(cases));
                 if (string.IsNullOrWhiteSpace(c.Title) || c.Title.Length > MaxTitleChars || c.Title.Any(char.IsControl))
                     throw new ArgumentException(PompLanguage.Pick("사례 제목이 올바르지 않아요.", "The case title is invalid."), nameof(cases));
                 if (string.IsNullOrWhiteSpace(c.BodyMarkdown) || c.BodyMarkdown.Length > MaxBodyChars)
@@ -687,14 +687,14 @@ namespace Pomp.Features
             try { full = Path.GetFullPath(Path.Combine(workspaceRoot, image)); }
             catch (Exception ex)
             {
-                throw new ArgumentException(PompLanguage.Pick("사례 이미지 경로가 올바르지 않아요: " + UserMessage(ex), "Invalid case image path: " + UserMessage(ex)), "cases");
+                throw new ArgumentException(PompLanguage.Pick("사례 이미지 경로가 올바르지 않아요: {0}", "Invalid case image path: {0}", UserMessage(ex)), "cases");
             }
             var prefix = Path.GetFullPath(workspaceRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
             if (!full.StartsWith(prefix, Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                 throw new ArgumentException(PompLanguage.Pick("사례 이미지가 작업 영역 밖에 있어요.", "The case image is outside the workspace."), "cases");
             // A missing file is reported as missing (the link walk below would otherwise misname it); a dangling link is missing too.
             if (!File.Exists(full))
-                throw new ArgumentException(PompLanguage.Pick("사례 이미지 파일을 찾을 수 없어요: " + image, "Case image file was not found: " + image), "cases");
+                throw new ArgumentException(PompLanguage.Pick("사례 이미지 파일을 찾을 수 없어요: {0}", "Case image file was not found: {0}", image), "cases");
             // Refuse any reparse point (symlink/junction) in the path from the root down, including the file itself.
             try { ProjectData.CheckDirectPath(full); }
             catch (IOException)
@@ -705,10 +705,10 @@ namespace Pomp.Features
             try { info = new FileInfo(full); }
             catch (Exception ex)
             {
-                throw new ArgumentException(PompLanguage.Pick("사례 이미지 파일을 확인할 수 없어요: " + UserMessage(ex), "Could not inspect the case image file: " + UserMessage(ex)), "cases");
+                throw new ArgumentException(PompLanguage.Pick("사례 이미지 파일을 확인할 수 없어요: {0}", "Could not inspect the case image file: {0}", UserMessage(ex)), "cases");
             }
             if (!info.Exists)
-                throw new ArgumentException(PompLanguage.Pick("사례 이미지 파일을 찾을 수 없어요: " + image, "Case image file was not found: " + image), "cases");
+                throw new ArgumentException(PompLanguage.Pick("사례 이미지 파일을 찾을 수 없어요: {0}", "Case image file was not found: {0}", image), "cases");
             // A missing path reports Attributes as -1 (all bits set): only a file that exists can be a link.
             if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
                 throw new ArgumentException(PompLanguage.Pick("사례 이미지 경로에 심볼릭 링크나 정션이 있어요.", "The case image path contains a symbolic link or junction."), "cases");
@@ -739,7 +739,7 @@ namespace Pomp.Features
                 if (s == null || !known.Contains(s.CaseId))
                     throw new ArgumentException(PompLanguage.Pick("제안에 없는 사례가 포함되어 있어요.", "Selections contain an unknown case."), nameof(selections));
                 if (!seen.Add(s.CaseId))
-                    throw new ArgumentException(PompLanguage.Pick($"중복된 사례 선택이 있어요: {s.CaseId}", $"Duplicate selection for case: {s.CaseId}"), nameof(selections));
+                    throw new ArgumentException(PompLanguage.Pick("중복된 사례 선택이 있어요: {0}", "Duplicate selection for case: {0}", s.CaseId), nameof(selections));
                 var comment = s.Comment ?? "";
                 var extra = s.Extra ?? "";
                 if (comment.Length > MaxCommentChars || HasForbiddenControl(comment))
@@ -828,7 +828,7 @@ namespace Pomp.Features
             }
             catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException)
             {
-                throw new InvalidOperationException(PompLanguage.Pick("제안 보관함을 읽을 수 없어요: " + UserMessage(ex), "Case feedback store is unreadable: " + UserMessage(ex)), ex);
+                throw new InvalidOperationException(PompLanguage.Pick("제안 보관함을 읽을 수 없어요: {0}", "Case feedback store is unreadable: {0}", UserMessage(ex)), ex);
             }
             if (raw == null) return new JArray();
             RejectUnknownFields(raw, new HashSet<string>(StringComparer.Ordinal) { "version", "proposals" }, "store");
@@ -842,7 +842,7 @@ namespace Pomp.Features
             }
             catch (Exception ex)
             {
-                throw new InvalidOperationException(PompLanguage.Pick("제안 보관함에 잘못된 항목이 있어요: " + UserMessage(ex), "Case feedback store has an invalid entry: " + UserMessage(ex)), ex);
+                throw new InvalidOperationException(PompLanguage.Pick("제안 보관함에 잘못된 항목이 있어요: {0}", "Case feedback store has an invalid entry: {0}", UserMessage(ex)), ex);
             }
             return rows;
         }

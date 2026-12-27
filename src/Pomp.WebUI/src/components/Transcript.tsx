@@ -1,6 +1,6 @@
 import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type WheelEvent as ReactWheelEvent } from 'react';
 import { useT } from '../i18n';
-import type { OlderHistoryState, TranscriptItem, TurnErrorItem } from '../state';
+import type { AssistantItem, OlderHistoryState, TranscriptItem, TurnErrorItem } from '../state';
 import { Icon } from './Icon';
 import {
   AbortedNote,
@@ -193,12 +193,21 @@ function findJumpItemKey(items: readonly TranscriptItem[], target: TranscriptJum
   return tied ? undefined : best;
 }
 
+/** A team's closing answer without the coordinator's reasoning; one object per item, so finished bubbles stay memoized. */
+const teamAnswers = new WeakMap<AssistantItem, AssistantItem>();
+function teamAnswer(item: AssistantItem): AssistantItem {
+  if (!item.thinking) return item;
+  let answer = teamAnswers.get(item);
+  if (!answer) teamAnswers.set(item, answer = { ...item, thinking: '' });
+  return answer;
+}
+
 /** Scrollable message list. Follows the newest content until the user scrolls up; scrolling back down resumes it. */
 export const Transcript = memo(function Transcript({ items: history, busy, pendingAsyncWork, replaying, replayRevision, replayTruncated, olderHistory, olderPrependSeq = 0, onLoadOlder, showTurnBenchmarks = true, canRetry, onRetry, onContinue, request, root, sessionId, teamId, controlsEnabled, preview, findEnabled = true, shortcuts, jumpTarget, onJumpConsumed }: TranscriptProps) {
   const t = useT();
   const loadingOlderHistory = olderHistory?.loading === true;
-  // The session assistant operates the team; it is not a speaker. Project before preview, Find and
-  // rendering so a hidden parent turn cannot leave a blank bubble, search target or benchmark.
+  // The session assistant operates the team: only the answer that ends its turn is shown, not its narration between
+  // tool calls. Project before preview, Find and rendering so a hidden message cannot leave a blank bubble, search target or benchmark.
   const items = useMemo(() => {
     if (!teamId) return history.some(item => item.kind === 'teamMessage') ? history.filter(item => item.kind !== 'teamMessage') : history;
     const visible: TranscriptItem[] = [];
@@ -217,6 +226,13 @@ export const Transcript = memo(function Transcript({ items: history, busy, pendi
           visible.push({ kind: 'notice', key: item.key, level: 'error', message: item.errorMessage || t('error.turn') });
         } else if (item.stopReason === 'length') {
           visible.push({ kind: 'notice', key: item.key, level: 'warning', message: t('msg.lengthCut') });
+        } else if (item.done && item.text.trim() && (item.stopReason === 'stop' || item.stopReason === 'end_turn')) {
+          // An ACP agent ends every message of its turn with "end_turn": the last one is the answer.
+          if (item.stopReason === 'end_turn') {
+            const earlier = visible.findLastIndex(it => it.kind === 'user' || (it.kind === 'assistant' && it.stopReason === 'end_turn'));
+            if (visible[earlier]?.kind === 'assistant') visible.splice(earlier, 1);
+          }
+          visible.push(teamAnswer(item));
         }
       } else if (item.kind !== 'teamMessage' || item.teamId === teamId) {
         if (item.kind === 'user' && !item.steered && !item.subagentAccepted && !item.relay) noteUnanswered();

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type RefObject } from 'react';
 import { isAcpChat, MAX_ULTRA_WORKERS, persistentLabel, ultraHint, workerSettings, type ModeControls, type PersistentPicker } from './modeContext';
 import { PersistentThinkingPicker } from './components/ModelPickers';
-import { UltraWorkerPicker } from './components/UltraWorkerPicker';
+import { currentTask, latestPrompt, nativeTask, turnJobs, UltraWorkerPanel, type WorkerTask } from './components/UltraWorkerPanel';
+import { UltraWorkerPicker, type WorkerProgress } from './components/UltraWorkerPicker';
 import { Icon } from './components/Icon';
 import { formatCount, newId } from './format';
 import { useT, type Translate } from './i18n';
@@ -10,6 +11,7 @@ import { fixedLevels, isAcpRole, reservedModel, thinkingLabel } from './setup';
 import { useSetupCommands } from './setupCommands';
 import type { Action, AppState } from './state';
 import { plainControls } from './components/RevealControls';
+import { useWorkState } from './work/store';
 
 type Mode = SessionMode['mode'];
 type WorkerSettings = Pick<SessionMode, 'ultraWorkers' | 'ultraWorker' | 'ultraThinking'>;
@@ -69,15 +71,15 @@ function persistentChoices(levels: string[] | undefined, managed: boolean): Pers
 }
 
 // Native auto and role routes resolve at delegation time.
-function offeredLevels(model: string | undefined, models?: SetupModel[], current?: SetupModel) {
+function offeredLevels(model: string | undefined, models?: SetupModel[]) {
   if (!model) return { levels: fixedLevels };
   const slash = model.indexOf('/');
   const provider = model.slice(0, slash), id = model.slice(slash + 1);
   const match = models?.find(item => item.provider === provider && item.id === id);
   const levels = models && fixedLevels.filter(level => match?.thinkingLevels?.includes(level));
-  // ACP only reports efforts for its current model. An empty list on another model is not a refusal.
+  // The host reads each ACP model's efforts in the background. Until then the list is absent, which is not a refusal.
   const acp = isAcpRole(model);
-  const unknownAcp = acp && !!match && !match.thinkingLevels?.length && (provider !== current?.provider || id !== current?.id);
+  const unknownAcp = acp && !!match && !match.thinkingLevels;
   return { levels, missingAcp: !match && acp, unknownAcp };
 }
 
@@ -89,11 +91,11 @@ function wireSummary(t: Translate, info: SessionMode, persistentThinking?: Persi
     info.mode === 'persistent' && persistentLabel(t, persistentThinking),
     ultra && ultraHint(t, info),
     ultra && info.ultraWorkers && t('mode.workerThinking', { level: info.ultraWorkers.map(row => thinkingLabel(t, row.thinking ?? 'auto')).join(', ') })].filter(Boolean).join(' · ');
-  if ((managed || ultra) && !info.sentMode) return selected;
-  return [selected, t('mode.wire', { mode: info.sentMode || unknown }),
-    t('mode.effort', { effort: info.effort || unknown }),
-    t('mode.tiers', { sent: info.sentTier ?? (info.sentMode ? t('mode.omitted') : unknown),
-      received: info.responseTier ?? (info.sentMode ? t('mode.noEcho') : unknown) })].filter(Boolean).join(' · ');
+  const effort = t('mode.effort', { effort: info.effort || unknown });
+  // Without sentMode nobody saw the request: a missing tier is unknown then, not omitted. The raw response is never seen.
+  if ((managed || ultra) && !info.sentMode) return info.effort ? `${selected} · ${effort}` : selected;
+  return [selected, t('mode.wire', { mode: info.sentMode || unknown }), effort,
+    t('mode.tiers', { sent: info.sentTier ?? (info.sentMode ? t('mode.omitted') : unknown), received: info.responseTier ?? unknown })].join(' · ');
 }
 
 function modeDetails(t: Translate, info: SessionMode) {
@@ -120,7 +122,7 @@ function progress(t: Translate, info: SessionMode, now: number) {
   };
 }
 
-function ModeTimeline({ info, children }: { info: SessionMode; children?: ReactNode }) {
+function ModeTimeline({ info, action, children }: { info: SessionMode; action?: ReactNode; children?: ReactNode }) {
   const t = useT();
   const tick = active(info) && (info.startedAt !== undefined || info.deadline !== undefined);
   const [, setNow] = useState(0);
@@ -132,6 +134,7 @@ function ModeTimeline({ info, children }: { info: SessionMode; children?: ReactN
   const { phase, elapsed, remaining, tokens } = progress(t, info, Date.now());
   return <div className="mode-timeline" data-testid="mode-timeline">
     <strong>{t(`mode.${info.mode}`)} {phase}</strong>
+    {action}
     {info.warning && <span className="mode-warning" role="alert">{plainControls(info.warning)}</span>}
     {elapsed && <span>{elapsed}</span>}
     {remaining && <span className={elapsed ? 'mode-remaining' : undefined}>{remaining}</span>}
@@ -170,7 +173,6 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
     (session.model.provider === setupModel.provider && session.model.id === setupModel.id);
   const chatLevels = sameModel ? state.setup?.thinkingLevels : undefined;
   const catalog = state.setup?.models;
-  const currentModel = setupModel ?? session?.model;
   const initialWorkers = change?.initialWorkers;
   const rows = useMemo(() => workers?.map(entry => {
     const { worker, thinking } = entry;
@@ -179,11 +181,11 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
     const inheritAcp = acp && (!worker || (!!agent && !agent.model));
     const { levels, missingAcp, unknownAcp } = inheritAcp
       ? { levels: fixedLevels.filter(level => chatLevels?.includes(level)), missingAcp: false, unknownAcp: false }
-      : offeredLevels(model, catalog, currentModel);
+      : offeredLevels(model, catalog);
     // Picker edits replace just the changed entry. Retain saved overrides even if a removal shifted the row.
     const keepSaved = unknownAcp && initialWorkers?.includes(entry);
     return { levels, missingAcp, resetThinking: !!thinking && !keepSaved && !levels?.some(level => level === thinking) };
-  }) ?? [], [workers, role, acp, chatLevels, catalog, currentModel, initialWorkers]);
+  }) ?? [], [workers, role, acp, chatLevels, catalog, initialWorkers]);
   const chatThinking = session?.thinkingLevel || (sameModel && state.setup?.currentThinking);
   const managed = !!info?.persistentManaged;
   const choices = useMemo(() => persistentChoices(chatLevels, managed), [chatLevels, managed]);
@@ -197,6 +199,44 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
   useEffect(() => {
     if (loadingLevels && !models.pending && !change?.requestId) requestModels();
   }, [loadingLevels, models.pending, change?.requestId, requestModels]);
+  // Hosts without worker streams still list the engine's own jobs. Each keeps the row it was first seen for: the engine
+  // moves a job to the end of its list whenever it changes.
+  const background = useWorkState('background');
+  const slots = info?.mode === 'ultra' ? info.ultraWorkers?.length ?? 0 : 0;
+  const runs = state.ultraWorkerRuns;
+  const nativePrompt = slots && !runs.length ? latestPrompt(state.activePromptId, state.items) : undefined;
+  const jobOrder = useMemo(() => new Map<string, number>(), [sessionId, nativePrompt]);
+  const tasks = useMemo((): WorkerTask[] => {
+    if (!slots || runs.length) return slots ? runs : [];
+    return turnJobs(background, sessionId, nativePrompt, state.items).map(job => {
+      if (!jobOrder.has(job.id)) jobOrder.set(job.id, jobOrder.size);
+      return nativeTask(job, jobOrder.get(job.id)!, background!.sessionId, nativePrompt!);
+    }).sort((a, b) => a.workerIndex - b.workerIndex);
+  }, [slots, runs, background, sessionId, nativePrompt, nativePrompt ? state.items : undefined, jobOrder]);
+  const workerTokens = tasks.reduce((sum, task) => sum + (task.tokens ?? 0), 0);
+  // The turn's own count already includes its workers; a fresh ready mode has no run tokens yet.
+  const shownInfo = info && info.phase && info.phase !== 'ready' && info.tokens === undefined && workerTokens > 0
+    ? { ...info, tokens: workerTokens } : info;
+  const [openWorker, setOpenWorker] = useState<{ slot: number; taskId?: string }>();
+  const openWorkerButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => setOpenWorker(undefined), [session?.workingDirectory, sessionId]);
+  // An edit or a removed row closes its chat for good: a row added again later starts collapsed.
+  useLayoutEffect(() => {
+    if (openWorker && (change || openWorker.slot >= slots)) setOpenWorker(undefined);
+  }, [openWorker, change, slots]);
+  const closeWorker = () => {
+    openWorkerButton.current?.focus({ preventScroll: true });
+    setOpenWorker(undefined);
+  };
+  const tasksOf = (slot: number) => tasks.filter(task => task.workerIndex % slots === slot);
+  const workerProgress = (slot: number): WorkerProgress | undefined => {
+    const own = tasksOf(slot);
+    const task = currentTask(own);
+    if (!task && (!tasks.length || !info || !active(info))) return;
+    const open = openWorker?.slot === slot;
+    return { status: task?.status ?? 'waiting', text: task ? task.progressText || t(`mode.${task.status}`) : t('mode.workerWaiting'),
+      count: own.length, open, buttonRef: openWorkerButton, onToggle: () => open ? closeWorker() : setOpenWorker({ slot }) };
+  };
   const automatic = useRef(new Set<string>());
   const disabled = !idle || !session?.sessionId || !info || active(info) || !!change;
   const notice = (message: string, level: 'warning' | 'error' | 'info' = 'warning') => dispatch({ type: 'localNotice', level, message });
@@ -242,7 +282,7 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
   const report = (ultraStatus = false) => {
     if (!info) return;
     const explainUltra = ultraStatus && info.ultraAvailable && info.mode !== 'ultra';
-    const stats = Object.values(progress(t, info, Date.now())).filter(Boolean).join(' · ');
+    const stats = Object.values(progress(t, shownInfo ?? info, Date.now())).filter(Boolean).join(' · ');
     const duration = info.durationMinutes && t('mode.selectedDuration', { count: info.durationMinutes });
     notice([wireSummary(t, info, info.persistentThinking ?? inherited), duration, stats, needsRearm(info) && t('mode.rearm'), info.warning, modeDetails(t, info),
       explainUltra && `${t('mode.ultra')} · ${ultraHint(t, info)}`, explainUltra && t('mode.ultraInfo'),
@@ -388,18 +428,28 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
     if (change) setChange({ ...change, ...settings });
     else choose('ultra', undefined, settings);
   };
+  const workersDisabled = !info?.ultraAvailable || (change ? !!changing : disabled);
+  const addWorkerButton = workers && <button type="button" className="btn subtle mode-worker-add" data-testid="ultra-worker-add"
+    title={t('mode.workerAdd')} aria-label={t('mode.workerAdd')} disabled={workersDisabled || workers.length >= maxWorkers}
+    onClick={() => changeWorkers([...workers, {}])}>+</button>;
   const picker = workers && <div className="mode-workers" key={scope}>
-    {rows.map(({ levels }, index) => <UltraWorkerPicker key={index} workers={workers} index={index} maxWorkers={maxWorkers} levels={levels}
+    {rows.map(({ levels }, index) => <UltraWorkerPicker key={index} workers={workers} index={index} levels={levels}
       setup={state.setup} models={models} requestModels={requestModels} onChange={changeWorkers}
-      disabled={!info?.ultraAvailable || (change ? !!changing : disabled)} />)}
+      disabled={workersDisabled} progress={change ? undefined : workerProgress(index)} />)}
   </div>;
   const invalid = change?.mode === 'ultra' ? waitingForLevels
     : change?.mode === 'persistent' && !!info && !validMinutes(change.minutes ?? '', info.maxMinutes);
-  const unchanged = info && (change?.mode === 'ultra' ? matches(info, change)
-    : change?.mode === 'persistent' && matches(info, change) && info.durationMinutes === Number(change.minutes));
+  const unchanged = info && change?.mode === 'persistent' && matches(info, change) && info.durationMinutes === Number(change.minutes);
+  const apply = () => {
+    if (!change || !info) return;
+    if (change.mode !== 'ultra' || !matches(info, change)) { post(change); return; }
+    // These rows are already in effect: close the edit as an applied one, without a request.
+    finish(); change.command?.done();
+  };
   const panel = change && info ? <div className="mode-pending" data-testid="mode-pending" role="status">
     {changing ? <>{t('mode.changing')}{picker}</> : <>
       <strong>{t(`mode.${change.mode}`)}{change.restoreMode && ` · ${t('mode.once')}`}</strong>
+      {addWorkerButton}
       {picker}
       {change.mode === 'persistent' && <>
         {persistent && choices.length > 0 && <PersistentThinkingPicker picker={persistent} />}
@@ -419,11 +469,11 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
       </>}
       <div className="mode-actions">
         <button type="button" className="btn small primary" data-testid="mode-confirm"
-          disabled={invalid || unchanged} onClick={() => post(change)}>{t('mode.apply')}</button>
+          disabled={invalid || unchanged} onClick={apply}>{t('mode.apply')}</button>
         <button type="button" className="btn small" data-testid="mode-cancel" onClick={cancel}>{t('mode.cancel')}</button>
       </div>
     </>}
-  </div> : info && (info.mode !== 'normal' || info.warning) ? <ModeTimeline info={info}>
+  </div> : info && shownInfo && (info.mode !== 'normal' || info.warning) ? <ModeTimeline info={shownInfo} action={addWorkerButton}>
     {picker}
     {info.mode === 'persistent' && !active(info) && !needsRearm(info) &&
       <button type="button" className="btn small mode-duration-edit" data-testid="persistent-edit"
@@ -432,5 +482,11 @@ export function useReasoningMode(state: AppState, role: (name: string) => Role |
         <Icon name="edit" size={12} />
       </button>}
   </ModeTimeline> : null;
-  return { controls, panel };
+  const openTasks = openWorker ? tasksOf(openWorker.slot) : [];
+  const workerPanel = !change && openWorker && openWorker.slot < slots && workerProgress(openWorker.slot) ? <UltraWorkerPanel slot={openWorker.slot}
+    name={info?.ultraWorkers?.[openWorker.slot]?.worker?.slice(6) || t('mode.ultraAuto')}
+    tasks={openTasks} task={openTasks.find(task => task.taskId === openWorker.taskId) ?? currentTask(openTasks)}
+    sessionId={sessionId} replies={state.agentsReplies}
+    onSelect={taskId => setOpenWorker({ slot: openWorker.slot, taskId })} onCollapse={closeWorker} /> : null;
+  return { controls, panel, workerPanel };
 }

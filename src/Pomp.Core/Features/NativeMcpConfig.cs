@@ -278,7 +278,7 @@ namespace Pomp.Features
                 }
                 // No count limit: every server is sent while the message fits the UI hub (StateBudget); the rest are counted.
                 var left = StateBudget.Fit(result.Servers, StateBudget.Bytes(new UiMessage(UiMessageTypes.McpState, new McpStatePayload { Message = result.Message, RestartRequired = result.RestartRequired })) + 2048);
-                if (left > 0) result.Message = PompLanguage.Pick(left + "개 MCP 서버는 목록이 너무 커서 표시하지 않아요.", left + " MCP servers are not shown: the list is too large.");
+                if (left > 0) result.Message = PompLanguage.Pick("{0}개 MCP 서버는 목록이 너무 커서 표시하지 않아요.", "{0} MCP servers are not shown: the list is too large.", left);
                 return result;
             }
         }

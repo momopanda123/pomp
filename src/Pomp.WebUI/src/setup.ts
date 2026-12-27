@@ -57,9 +57,38 @@ export const reservedModel = /(?:^|\/)\s*(?:antigravity-(?:acp|cli)|google-(?:an
 
 export const fixedLevels: Exclude<PersistentThinking, 'auto'>[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
+/**
+ * The host puts its own ACP row in every list: alone it means that omp's sign-in entries were not read (yet, or because that failed),
+ * or that omp answered with none. An empty list is a loaded one.
+ */
+export const nativeProvidersMissing = (providers: readonly SetupProvider[] | undefined): boolean =>
+  !providers || (providers.length === 1 && providers[0]!.id === ACP_PROVIDER);
+
 /** Direct agent sessions cannot serve as model endpoints for omp. */
 export function ompModels(models?: SetupModel[]): SetupModel[] | undefined {
   return models?.some(model => model.provider === ACP_PROVIDER) ? models.filter(model => model.provider !== ACP_PROVIDER) : models;
+}
+
+/** The provider id of a model server saved in POMP. */
+const LOCAL_SERVER_ID = /^local-[a-z0-9-]{1,40}$/;
+
+/**
+ * The models a role can be given: those of connected providers. The engine only lists providers it can use, so one without a sign-in
+ * entry (set up in omp's own files or environment, or omp's list could not be read) counts as connected. A list read before an account,
+ * key or server was removed may still name it: those are left out. A sign-in that is unavailable does not disable the provider's saved key.
+ */
+export function connectedModels({ models = [], providers = [], keys, localServers, apiKeyProviders, restartRecommended }: SetupState): SetupModel[] {
+  const listed = new Map(providers.map((provider) => [provider.id, provider]));
+  const keyed = new Set(keys.map((key) => key.provider));
+  const servers = new Set(localServers.map((server) => server.id));
+  // The engine still runs with the credentials of its start: a key provider without a saved key may be one whose key was just removed.
+  const unsure = new Set(restartRecommended ? apiKeyProviders.map((provider) => provider.id) : []);
+  return models.filter(({ provider: id }) => {
+    if (LOCAL_SERVER_ID.test(id)) return servers.has(id);
+    const provider = listed.get(id);
+    if (keyed.has(id)) return provider?.kind !== 'apiKey' || provider.available;
+    return provider ? provider.available && provider.authenticated : !unsure.has(id);
+  });
 }
 
 /** The answer to one of this page's `setup/command`s: `error` is why it failed (absent = it worked). */
@@ -387,7 +416,7 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
       return parsed;
     })(),
     localServers: rows(source.localServers, (row) => {
-      if (typeof row.id !== 'string' || !/^local-[a-z0-9-]{1,40}$/.test(row.id) || typeof row.name !== 'string' || typeof row.address !== 'string') return null;
+      if (typeof row.id !== 'string' || !LOCAL_SERVER_ID.test(row.id) || typeof row.name !== 'string' || typeof row.address !== 'string') return null;
       const status = LOCAL_SERVER_STATUSES.find((item) => item === row.status);
       const statusDetail = status === 'offline' ? text(row.statusDetail)?.trim().slice(0, 200) : undefined;
       return {
@@ -436,7 +465,6 @@ export function normalizeSetup(payload: SetupStatePayload): SetupState {
         }
         return provider;
       },
-      MAX_PROVIDERS,
     );
   }
   const providersError = text(source.providersError);
@@ -620,6 +648,17 @@ export function cleanProviderName(name: string): string {
 /** The one name the account tab shows for a provider (connected accounts, add-account tiles, API keys). */
 export function providerLabel(id: string, hostName?: string): string {
   return PROVIDER_LABELS[id] ?? localServerNames.get(id) ?? cleanProviderName(hostName && hostName.trim() ? hostName : id);
+}
+
+/** {@link providerLabel} by provider id; entries that would read the same get omp's own name, or the id when that is no help either. */
+export function distinctProviderLabels(providers: readonly SetupProvider[]): Map<string, string> {
+  const count = (names: string[]) => names.reduce((counts, name) => counts.set(name, (counts.get(name) ?? 0) + 1), new Map<string, number>());
+  const short = count(providers.map((provider) => providerLabel(provider.id, provider.name)));
+  const full = count(providers.map((provider) => provider.name));
+  return new Map(providers.map(({ id, name }) => {
+    const label = providerLabel(id, name);
+    return [id, short.get(label) === 1 ? label : full.get(name) === 1 ? name : `${label} (${id})`];
+  }));
 }
 
 /** The sign-in URL as a normalised http(s) URL, or undefined for anything else (it must never become a link or be opened). */

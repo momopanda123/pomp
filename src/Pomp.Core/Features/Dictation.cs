@@ -70,7 +70,7 @@ namespace Pomp.Features
         {
             if (options == null) throw new ArgumentNullException(nameof(options));
             if (options.Language == AutomaticLanguage) return string.Empty;
-            return options.Language ?? (PompLanguage.IsKorean ? "ko" : "en");
+            return options.Language ?? PompLanguage.Current.SpeechCode;
         }
 
         /// <summary>

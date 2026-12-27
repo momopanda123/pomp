@@ -19,7 +19,7 @@ namespace Pomp.Features
         internal const int MaxRules = 5;
         internal const string Disabled = "disabled", Pinned = "pinned", Auto = "auto";
         private readonly string root, home;
-        private static readonly Regex NewName = new Regex(@"\A[a-z0-9-]{2,40}\z", RegexOptions.CultureInvariant);
+        private static readonly Regex NewName = new Regex(@"\A[a-z0-9가-힣-]{2,40}\z", RegexOptions.CultureInvariant);
         private static readonly Regex Frontmatter = new Regex(@"\A---\n([\s\S]*?)\n---(?:\n|$)", RegexOptions.CultureInvariant);
         private static readonly string[] Scopes = { "project", "user" };
 
@@ -64,7 +64,7 @@ namespace Pomp.Features
                 }
 
                 var left = StateBudget.Fit(result.Rules, StateBudget.Bytes(new UiMessage(UiMessageTypes.RulesState, new RulesStatePayload { Diagnostics = result.Diagnostics })) + 2048);
-                if (left > 0) { result.Diagnostics.Insert(0, PompLanguage.Pick(left + "개 규칙은 목록이 너무 커서 표시하지 않아요.", left + " rules are not shown: the list is too large.")); if (result.Diagnostics.Count > 20) result.Diagnostics.RemoveRange(20, result.Diagnostics.Count - 20); }
+                if (left > 0) { result.Diagnostics.Insert(0, PompLanguage.Pick("{0}개 규칙은 목록이 너무 커서 표시하지 않아요.", "{0} rules are not shown: the list is too large.", left)); if (result.Diagnostics.Count > 20) result.Diagnostics.RemoveRange(20, result.Diagnostics.Count - 20); }
                 return result;
                 void Diagnostic(string message) { if (result.Diagnostics.Count < 20) result.Diagnostics.Add(message.Substring(0, Math.Min(500, message.Length))); }
             }
@@ -262,11 +262,13 @@ namespace Pomp.Features
         {
             internal string Name = "", File = "", Hash = "", Description = "", Body = "";
             internal bool Project, Automatic;
+            /// <summary>How a conversation names the rules it leaves out; lib/project-rules.ts builds the same.</summary>
+            internal string Id => (Project ? "project:" : "user:") + Name;
         }
 
         // Same discovery and priority as lib/project-rules.ts. A project rule shadows the user's
         // copy before automatic selection, so the helper never sees a hidden duplicate.
-        private List<PromptRule> PromptRules()
+        internal List<PromptRule> PromptRules()
         {
             var rules = new List<PromptRule>();
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -299,18 +301,21 @@ namespace Pomp.Features
             return rules;
         }
 
-        internal IReadOnlyList<PromptRule> AutoCandidates()
+        internal IReadOnlyList<PromptRule> AutoCandidates(HashSet<string>? leftOut = null)
         {
             // In the common pinned-only case there is no need to read any rule bodies before sending.
             if (!Scopes.Any(scope => Directory.Exists(Path.Combine(DirectoryFor(scope), ".disabled")))) return Array.Empty<PromptRule>();
             var rules = PromptRules();
+            if (leftOut != null) rules.RemoveAll(r => leftOut.Contains(r.Id));
             if (rules.Count(r => !r.Automatic) >= MaxRules) return Array.Empty<PromptRule>();
             return rules.Where(r => r.Automatic && r.Body.Length <= 24000).ToArray();
         }
 
-        internal string BuildPromptRules(IReadOnlyList<(string File, string Hash)>? selected = null)
+        /// <summary>The pinned and selected rules of one request, without those the conversation leaves out.</summary>
+        internal string BuildPromptRules(IReadOnlyList<(string File, string Hash)>? selected = null, HashSet<string>? leftOut = null)
         {
-            var candidates = PromptRules().Where(r => !r.Automatic || selected != null && selected.Any(s => s.File == r.File && s.Hash == r.Hash));
+            var candidates = PromptRules().Where(r => leftOut?.Contains(r.Id) != true &&
+                (!r.Automatic || selected != null && selected.Any(s => s.File == r.File && s.Hash == r.Hash)));
             var remaining = 24000;
             var admitted = new List<PromptRule>(MaxRules);
             foreach (var rule in candidates.OrderBy(r => r.Automatic).Take(MaxRules))

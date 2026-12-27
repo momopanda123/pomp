@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -138,6 +140,7 @@ internal static class KnowledgeMigrationChecks
         NamedDocumentTool(root);
         HandleRulesAndFileOpenChecks(root);
         OrderedTurnContext(root);
+        RulesLeftOut(root);
         Console.WriteLine("PASS: unified startup updates (knowledge markdown renewal, transitional v3, api keys, skill switches, project roles, workspace files, sessions, title slots, chat tabs), backup, isolation, rules handler, file/anchor open, and progress.");
     }
 
@@ -538,6 +541,59 @@ internal static class KnowledgeMigrationChecks
         var attempts = new[] { Task.Run(() => f.Service.Migrate(id)), Task.Run(() => f.Service.Migrate(id)) };
         Task.WaitAll(attempts);
         Check(attempts.Sum(t => t.Result.Count) == 1 && f.Store.List().Single().Name == "one", "Concurrent conversion published or authorized a duplicate.");
+
+        // The same race, held open: window 1 has published every Markdown file and still has the legacy JSON to retire when window 2
+        // confirms the plan both of them showed. Window 2 has to wait for the store lock instead of reporting a changed target.
+        var shared = new Files(parent, "overlapping-windows");
+        var legacy = shared.Current("project");
+        var folder = shared.CurrentDir("project");
+        Save(legacy, "knowledge", Item(1, "one"), Item(2, "two"));
+        var confirmed = shared.Service.Inspect().Id!;
+        Dictionary<string, byte[]>? published = null;
+        IReadOnlyList<KnowledgeStore.Knowledge>? repeated = null;
+        Exception? failure = null;
+        Thread? second = null;
+        bool waited = false, sent = false;
+        using var reached = new ManualResetEventSlim();
+        // Window 2 is waiting once its own attempt to open the lock was refused; nothing else tells that without a race.
+        void Refused(object? sender, FirstChanceExceptionEventArgs e)
+        {
+            if (Thread.CurrentThread != second || e.Exception is not IOException refused || (refused.HResult & 0xffff) != 32 ||
+                !refused.Message.Contains(KnowledgeStorageLayout.LockFileName)) return;
+            waited = true;
+            reached.Set();
+        }
+        void Overlap()
+        {
+            if (second != null || !Directory.Exists(folder) || Directory.GetFiles(folder, "*.md").Length != 2) return;
+            Check(File.Exists(legacy) && shared.Service.Inspect().Id is string partial && partial != confirmed,
+                "The overlap must start between publishing the Markdown files and retiring the legacy source.");
+            published = Directory.GetFiles(folder).ToDictionary(file => file, File.ReadAllBytes);
+            second = new Thread(() =>
+            {
+                try { repeated = shared.Service.Migrate(confirmed, beforePublish: _ => sent = true); }
+                catch (Exception ex) { failure = ex; }
+                finally { reached.Set(); }
+            }) { IsBackground = true };
+            second.Start();
+            Check(reached.Wait(TimeSpan.FromSeconds(30)), "The second window neither waited nor finished.");
+        }
+        IReadOnlyList<KnowledgeStore.Knowledge> migrated;
+        AppDomain.CurrentDomain.FirstChanceException += Refused;
+        try
+        {
+            migrated = shared.Service.Migrate(confirmed, checkSession: Overlap);
+            Check(second != null && second.Join(TimeSpan.FromSeconds(30)), "The second window did not finish after the first one.");
+        }
+        finally { AppDomain.CurrentDomain.FirstChanceException -= Refused; }
+        Check(failure == null, "The second window failed although the first one finished its plan: " + failure);
+        Check(waited, "The second window did not wait for the store lock.");
+        Check(migrated.Count == 2 && repeated?.Count == 0 && !sent, "The second window published or authorized the same knowledge again.");
+        Check(!File.Exists(legacy) && shared.Service.Inspect().Id == null &&
+            shared.Store.List().Select(k => k.Name).OrderBy(n => n, StringComparer.Ordinal).SequenceEqual(new[] { "one", "two" }) &&
+            Directory.GetFiles(folder).Length == published!.Count && published.All(file => File.ReadAllBytes(file.Key).SequenceEqual(file.Value)),
+            "Overlapping windows duplicated or rewrote the published knowledge.");
+
         File.WriteAllText(f.Current("user"), "broken");
         Check(f.Service.Inspect().Issues.ContainsKey("user") && f.Service.Inspect().Id == null, "Corrupt file fell back.");
         Refuses(() => f.Store.Create("discard", null, "user", null), "Corrupt file overwritten.");
@@ -1211,6 +1267,77 @@ internal static class KnowledgeMigrationChecks
         Send("only-knowledge", _ => bothIds);
         Check(requests.Count == 1 && requests[0].Contains("Reference only.") && AcpPrompt(session).Contains("Pinned guidance."),
             "Pinned or disabled rules caused an unnecessary selector call.");
+    }
+
+    private static void RulesLeftOut(string parent)
+    {
+        var f = new Files(parent, "rules-left-out");
+        var host = new OfflineKnowledgeHost(f.Root, f.Data);
+        using var session = host.Session(new PompSessionOptions { UserHome = f.Home, UserTeamsDirectory = Path.Combine(f.Home, "teams") });
+        var rules = new RuleCatalog(f.Root, f.Home);
+        rules.Create("project", "style", "", "pinned", "Project style.");
+        rules.Create("user", "style", "", "pinned", "Hidden user style.");
+        rules.Create("user", "말투-규칙", "", "pinned", "User tone.");
+        rules.Create("project", "topic", "", "auto", "Only for one topic.");
+        rules.Create("project", "off", "", "disabled", "Disabled rule.");
+        var one = Path.Combine(host.Open(session, "one"), PompSession.SessionKnowledgeFileName);
+        JObject Command(string action, JObject? fields = null) => host.KnowledgeCommand(session, action, fields ?? new JObject());
+        JObject Select(string id, bool on) => Command("selectRule", new JObject { ["id"] = id, ["on"] = on });
+        string Shown(JObject view) => string.Join(" ", view["rules"]!.Select(r => (string)r["id"]! + ((bool)r["selected"]! ? "+" : "-")));
+        string[] Excluded(string file) => JObject.Parse(File.ReadAllText(file))["excludedRules"]?.Select(r => (string)r!).ToArray() ?? Array.Empty<string>();
+
+        var view = Command("refresh");
+        Check(Shown(view) == "project:style+ project:topic+ user:말투-규칙+" && !view.ToString().Contains("Project style."),
+            "The basket must list every enabled rule once, ticked: " + Shown(view));
+        view = Select("project:style", false);
+        Check(view["error"] == null && Shown(view) == "project:style- project:topic+ user:말투-규칙+" && Excluded(one).SequenceEqual(new[] { "project:style" }),
+            "An unticked rule was not left out: " + view);
+        var prompt = AcpPrompt(session);
+        Check(prompt.Contains("User tone.") && !prompt.Contains("Project style.") && !prompt.Contains("Hidden user style."),
+            "A rule left out reached the model, or the user's rule of the same name took its place.");
+
+        var asked = 0;
+        void Turn(string request)
+        {
+            asked = 0;
+            OfflineKnowledgeHost.PrepareTurn(session, request, "One topic");
+            session.SelectTurnContextAsync(f.Root, "one", request, (_, _) => { asked++; return Task.FromResult<string?>("{\"selected\":[\"rule:0\"]}"); }, default).GetAwaiter().GetResult();
+        }
+        Turn("with-topic");
+        Check(asked == 1 && AcpPrompt(session).Contains("Only for one topic."), "An automatic rule was not offered.");
+        Check(Select("project:topic", false)["error"] == null && !AcpPrompt(session).Contains("Only for one topic."), "A rule left out stayed for the running turn.");
+        Turn("without-topic");
+        Check(asked == 0 && !AcpPrompt(session).Contains("Only for one topic."), "A rule left out was still offered to the helper model.");
+
+        // Another conversation has every rule; coming back restores the choice, also in a new host.
+        var two = Path.Combine(host.Open(session, "two"), PompSession.SessionKnowledgeFileName);
+        Check(Shown(Command("refresh")) == "project:style+ project:topic+ user:말투-규칙+" && Excluded(two).Length == 0, "A rule was left out of another conversation.");
+        using (var later = host.Session(new PompSessionOptions { UserHome = f.Home, UserTeamsDirectory = Path.Combine(f.Home, "teams") }))
+        {
+            host.Open(later, "one");
+            Check(Shown(host.KnowledgeCommand(later, "refresh", new JObject())) == "project:style- project:topic- user:말투-규칙+" && Excluded(one).Length == 2,
+                "A reopened conversation took back its rules.");
+        }
+
+        host.Open(session, "one");
+        Check(Select("project:missing", false)["error"] != null && Select("project:off", false)["error"] != null, "A missing or disabled rule was left out.");
+        Check(Shown(Select("PROJECT:Style", true)) == "project:style+ project:topic- user:말투-규칙+" && AcpPrompt(session).Contains("Project style."), "A rule did not come back.");
+        Select("project:topic", true);
+        var stored = Path.Combine(f.Local, "rule-sessions.json");
+        Check(Excluded(one).Length == 0 && !JObject.Parse(File.ReadAllText(stored))["selections"]!.Any(), "A conversation without exclusions kept a row.");
+        var store = new RuleSelection(f.Data, f.Root);
+        store.Set("one", "project:style", false);
+        store.Copy("one", "branch");
+        store.Remove("one");
+        Check(store.Get("branch").Contains("project:style") && store.Get("one").Count == 0, "A branch lost the choice, or a deleted conversation kept it.");
+
+        // A broken file never drops rules, and is never overwritten.
+        File.WriteAllText(stored, "{broken");
+        host.Open(session, "two");
+        host.Open(session, "branch");
+        var broken = Select("user:말투-규칙", false);
+        Check(broken["error"] != null && Shown(broken) == "project:style+ project:topic+ user:말투-규칙+" && File.ReadAllText(stored) == "{broken",
+            "An unreadable rule selection dropped a rule or was reset: " + broken);
     }
 
     private static void HandleRulesAndFileOpenChecks(string parent)

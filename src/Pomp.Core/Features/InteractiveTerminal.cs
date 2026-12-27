@@ -59,7 +59,7 @@ namespace Pomp.Features
             var state=(string?)data["state"];
             if(!new[]{"empty","starting","running","closing","exited","failed"}.Contains(state))throw new InvalidOperationException(PompLanguage.Pick("터미널 상태가 올바르지 않아요.", "Invalid terminal state."));
             foreach(var key in new[]{"shell","command","output","error","terminalId","generation"})
-                if(data[key]?.Type!=JTokenType.String || ((string)data[key]!).Length>(key=="output"?32768:key=="command"?8000:4096))throw new InvalidOperationException(PompLanguage.Pick("터미널 응답이 올바르지 않아요.", "Invalid bounded terminal reply."));
+                if(data[key]?.Type!=JTokenType.String || ((string)data[key]!).Length>(key=="output"?32768:key=="command"?8000:4096))throw new InvalidOperationException(PompLanguage.Pick("터미널 응답이 올바르지 않아요.", "Invalid terminal reply."));
             if(state!="empty" && (!Guid.TryParse((string?)data["terminalId"],out _) || !Guid.TryParse((string?)data["generation"],out _)))throw new InvalidOperationException(PompLanguage.Pick("터미널 식별자가 올바르지 않아요.", "Invalid terminal identity."));
             var start=(long?)data["outputStart"];var total=(long?)data["totalCharacters"];
             if(start==null || total==null || start<0 || total<start || total>9007199254740991 || total-start!=((string)data["output"]!).Length)throw new InvalidOperationException(PompLanguage.Pick("터미널 출력 위치가 올바르지 않아요.", "Invalid terminal output cursor."));
@@ -128,7 +128,7 @@ namespace Pomp.Features
         public async Task<HostToolResult> ExecuteAsync(HostToolInvocation invocation,CancellationToken token)
         {
             var action=(string?)invocation.Arguments["action"];
-            if(action!="status" && action!="stop")return HostToolResult.Error(PompLanguage.Pick("터미널 작업 승인이 필요해요.", "Frozen terminal approval is required."));
+            if(action!="status" && action!="stop")return HostToolResult.Error(PompLanguage.Pick("터미널 작업 승인이 필요해요.", "Approval is required for this terminal action."));
             var command=action=="status"?ContextCommand("status"):(JObject)invocation.Arguments.DeepClone();
             var result=await CommandAsync(command,token).ConfigureAwait(false);return HostToolResult.Text(result.ToString(),result);
         }

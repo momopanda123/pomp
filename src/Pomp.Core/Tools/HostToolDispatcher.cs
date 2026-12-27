@@ -380,7 +380,7 @@ namespace Pomp.Tools
                 request = new PermissionRequest
                 {
                     Title = "Allow " + label + "?",
-                    Message = PompLanguage.Pick("POMP이 VS 도구 '" + invocation.ToolName + "'(" + kind + ")을(를) 실행하려고 해요.\n", "POMP wants to run the VS tool '" + invocation.ToolName + "' (" + kind + ").\n") + Preview(invocation.Arguments, 1500),
+                    Message = PompLanguage.Pick("POMP이 VS 도구 '{0}'({1})을(를) 실행하려고 해요.\n", "POMP wants to run the VS tool '{0}' ({1}).\n", invocation.ToolName, kind) + Preview(invocation.Arguments, 1500),
                 };
             }
 

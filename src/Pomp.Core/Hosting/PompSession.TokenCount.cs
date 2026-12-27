@@ -21,7 +21,7 @@ namespace Pomp.Hosting
         private CancellationTokenSource? _tokenCountRequest;
         /// <summary>
         /// workspace/countDraftTokens: what the basket sends besides the conversation so far — the draft, the attachment list as a send
-        /// writes it, and the knowledge the conversation uses as the extension renders it — counted with the model's tokenizer when
+        /// writes it, and the rules and knowledge the conversation uses as the extension renders them — counted with the model's tokenizer when
         /// the engine can (a characters-based estimate otherwise, or when the text is too long for it).
         /// </summary>
         private async Task CountDraftTokensAsync(JObject args)
@@ -116,7 +116,7 @@ namespace Pomp.Hosting
             return block.Append("\n</pomp_knowledge>").ToString();
         }
 
-        /// <summary>The draft, the attachment list and the conversation's knowledge block, each as the model receives it.</summary>
+        /// <summary>The draft, the attachment list and the conversation's rules and knowledge block, each as the model receives it.</summary>
         private string BasketText(string draft, IReadOnlyList<string> paths, string root, string session, string scope, bool readOnly)
         {
             var parts = new List<string>();
@@ -125,6 +125,8 @@ namespace Pomp.Hosting
             if (draft.Length > 0 || readOnly && parts.Count == 0) parts.Add(draft);
             // The trailer supplies its own separator, even when the basket has no draft text.
             if (readOnly) parts[parts.Count - 1] = PromptDisplay.ReadOnlyRequest(parts[parts.Count - 1]);
+            var rules = new RuleCatalog(root, _options.UserHome).BuildPromptRules(RuleChoicesFor(session), RulesLeftOutFor(session));
+            if (rules.Length > 0) parts.Add(rules);
             try
             {
                 var store = new KnowledgeStore(_environment.DataDirectory, root, _options.UserHome);

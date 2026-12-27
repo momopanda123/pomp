@@ -4,31 +4,35 @@ import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, rm, watch, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, watch, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { findOmpEngine } from './lib/omp-engine.mjs';
 import tools from '../src/Pomp.OmpExtension/extensions/tools.ts';
-import delegation from '../src/Pomp.OmpExtension/extensions/delegation.ts';
-// GPT-6.2+ on Responses carries the system prompt as a leading developer input item (omp 19.6), older envelopes as `instructions`.
-const systemText = body => body.instructions ?? JSON.stringify((body.input ?? []).filter(item => item.role === 'developer' || item.role === 'system'));
 
 const codex = { provider: 'openai-codex', id: 'gpt-6.3-astra', api: 'openai-codex-responses' };
 function session(kind = 'main') {
  const bus = new EventEmitter(), handlers = new EventEmitter(), registered = new Map(), commands = new Map();
- const active = ['read'], resting = [], notices = [];
- bus.on('pomp:resting', event => resting.push(event.resting));
+ const active = ['read'], resting = [], notices = [], branch = [], levels = [];
  const ctx = { model: codex, agent: { kind }, hasPendingMessages: () => false, isIdle: () => true,
-  ui: { notify: text => notices.push(JSON.parse(Buffer.from(text.split(':')[1], 'base64'))) } };
+  sessionManager: { getSessionId: () => 's1', getBranch: () => branch.slice() },
+  ui: { notify: text => {
+   const [name, value] = text.split(':');
+   if (name === 'pomp-mode-resting') resting.push(value === '1');
+   else notices.push(JSON.parse(Buffer.from(value, 'base64')));
+  } } };
  const pi = {
   events: { on(name, fn) { bus.on(name, fn); return () => bus.off(name, fn); }, emit: bus.emit.bind(bus) },
   on: handlers.on.bind(handlers), registerCommand: (name, def) => commands.set(name, def),
   registerTool: def => { registered.set(def.name, def); if (!def.defaultInactive) active.push(def.name); },
   getActiveTools: () => active.slice(), getAllTools: () => [{name:'read'}, ...registered.values()],
   setActiveTools: async names => active.splice(0, active.length, ...names),
+  appendEntry: (customType, data) => branch.push({ type:'custom', customType, data }),
+  setThinkingLevel: level => { levels.push(level); branch.push({ type:'thinking_level_change', thinkingLevel:level, configured:level }); },
  };
  const original = process.env.POMP_HOST;
- try { process.env.POMP_HOST = '1'; tools(pi); delegation(pi); }
+ try { process.env.POMP_HOST = '1'; tools(pi); }
  finally { if (original === undefined) delete process.env.POMP_HOST; else process.env.POMP_HOST = original; }
  const fire = async (name, event = {}) => {
   let result;
@@ -36,7 +40,8 @@ function session(kind = 'main') {
   return result;
  };
  const mode = (value = {}) => bus.emit('pomp:mode', { mode:'persistent', provider:codex.provider, model:codex.id, clock:'codex', ...value });
- return { bus, ctx, resting, notices, active, mode, fire,
+ const host = value => commands.get('pomp-mode').handler(Buffer.from(JSON.stringify({ provider:codex.provider, model:codex.id, ...value })).toString('base64'), ctx);
+ return { ctx, resting, notices, active, mode, fire, host, branch, levels,
   start: () => fire('before_agent_start', {systemPrompt:[]}),
   choose: args => commands.get('pomp-tools').handler(args, ctx),
   now: () => registered.get('current_time').execute('c', {}, undefined, undefined, ctx),
@@ -67,7 +72,7 @@ test('only the matching Codex Persistent run can call its clock; the tool picker
  await assert.rejects(child.sleep(1), /active Persistent/);
  child.mode({inherit:true}); await child.start(); assert.deepEqual(child.active, ['read','current_time','sleep']);
  assert.match((await child.sleep(1)).content[0].text, /^Wall time: \d+\.\d{4} seconds\nSleep completed\.$/);
- assert.deepEqual(child.resting, [true,false]);
+ assert.deepEqual(child.resting, [], 'a subagent\'s sleep is not the conversation\'s phase');
 });
 
 test('managed clock follows the selected model and child policy, not its provider family', async () => {
@@ -108,299 +113,196 @@ test('sleep obeys pending input, steering, abort, shutdown and a shortened activ
  assert.deepEqual(s.resting,[true,false,true,false,true,false,true,false]);
 });
 
-test('Ultra does not infer delegation from an attempted or unrelated spawn, or grant disabled tools', async () => {
- const s = session(); let count = 0;
- s.bus.on('pomp:delegated', () => count++);
- s.mode({mode:'ultra'});
- assert.equal(await s.start(), undefined); assert.deepEqual(s.active,['read']);
- s.active.push('task'); assert.doesNotMatch((await s.start()).systemPrompt.join(' '), /Ultra:/);
- s.active.push('wait'); assert.match((await s.start()).systemPrompt.join(' '), /Ultra:/);
- const started = id => s.bus.emit('task:subagent:lifecycle',{status:'started',parentToolCallId:id});
- await s.fire('before_subagent_spawn',{invocationKind:'task',parentToolCallId:'denied'});
- await s.fire('before_subagent_spawn',{invocationKind:'eval',parentToolCallId:'eval'});
- started('eval'); started('unrelated'); assert.equal(count,0);
- await s.fire('agent_end',{willContinue:false}); started('denied'); assert.equal(count,0);
+test('a level left by an unfinished run is put back once, and never over a later choice', async () => {
+ const s = session();
+ const started = { mode:'persistent', clock:'pomp', deadline:Date.now()+60000, thinking:'high', thinkingBefore:'auto' };
+ const applied = level => s.branch.push({ type:'thinking_level_change', thinkingLevel:level, configured:level });
+ await s.host(started); applied('high');
+ await s.host(started);
+ assert.deepEqual(s.levels, [], 'a running level is left alone');
+ // The process ended here; the conversation is opened again.
+ await s.host({mode:'normal'});
+ assert.deepEqual(s.levels, ['auto']);
+ applied('high');
+ await s.host({mode:'normal'});
+ assert.deepEqual(s.levels, ['auto'], 'a level chosen after the recovery stays');
+
+ await s.host(started); applied('high'); applied('low');
+ await s.host({mode:'normal'});
+ assert.deepEqual(s.levels, ['auto'], 'the host had already changed the level');
+ await s.host(started);
+ await s.host({mode:'normal'});
+ assert.deepEqual(s.levels, ['auto'], 'the run ended before its level was set');
 });
 
-test('Ultra rejects a different task role and counts only the selected worker’s actual start', async () => {
- const s = session(); s.active.push('task','wait');
- s.mode({mode:'ultra',ultraWorker:'agent:developer'});
- await s.start();
- let count = 0;
- s.bus.on('pomp:delegated', () => count++);
- const spawn = agent => s.fire('before_subagent_spawn',{invocationKind:'task',agent,parentToolCallId:agent});
- const lifecycle = (agent,status) => s.bus.emit('task:subagent:lifecycle',{status,parentToolCallId:agent,agent});
- assert.equal((await spawn('scout'))?.block,true);
- lifecycle('scout','started');
- assert.notEqual((await spawn('developer'))?.block,true);
- assert.equal(count,0);
- lifecycle('developer','started'); assert.equal(count,1);
- lifecycle('developer','started'); assert.equal(count,1);
- assert.equal((await spawn('reviewer'))?.block,true);
- await s.fire('agent_end',{willContinue:false});
- s.bus.emit('pomp:team-round',{});
- assert.doesNotMatch((await s.start()).systemPrompt.join(' '),/Ultra: automatically delegate/);
- assert.notEqual((await spawn('scout'))?.block,true);
- lifecycle('scout','started'); assert.equal(count,1);
- await s.fire('agent_end',{willContinue:false});
- assert.equal((await spawn('scout'))?.block,true);
+test('the host learns the tier and effort of real main requests only', async () => {
+ const s = session();
+ const request = payload => s.fire('before_provider_request', { payload });
+ await request({ service_tier:'priority', reasoning:{effort:'high'} });
+ assert.deepEqual(s.notices, [], 'a request outside a run is not the conversation\'s');
+ s.ctx.isIdle = () => false;
+ const seen = { provider:codex.provider, model:codex.id };
+ await request({ service_tier:'priority', reasoning:{effort:'high'} });
+ await request({ service_tier:'priority', reasoning:{effort:'high'} });
+ assert.deepEqual(s.notices, [{ ...seen, mode:'normal', effort:'high', tier:'priority' }]);
+ // A chained frame repeats the envelope and names a changed effort once, in its input.
+ await request({ previous_response_id:'r1', reasoning:{effort:'high'}, input:[{type:'configuration_update',reasoning:{effort:'low'}}] });
+ await request({ previous_response_id:'r2', reasoning:{effort:'high'}, input:[{type:'message'}] });
+ assert.deepEqual(s.notices.slice(1), [{ ...seen, mode:'normal', effort:'low' }], 'an omitted tier is reported as absent');
+ await request({ reasoning:{effort:'disabled'} });
+ assert.deepEqual(s.notices.at(-1), { ...seen, mode:'persistent', effort:'disabled' });
+ await s.start(); await request({ reasoning:{effort:'disabled'} });
+ assert.equal(s.notices.length, 4, 'every run reports its own first request');
+
+ s.ctx.model = { provider:'anthropic', id:'claude', api:'anthropic-messages' };
+ await request({ service_tier:'auto' });
+ const child = session('sub'); child.ctx.isIdle = () => false;
+ await child.fire('before_provider_request', { payload:{ service_tier:'priority' } });
+ assert.equal(s.notices.length, 4); assert.deepEqual(child.notices, []);
 });
 
-test('Ultra ACP requires a verified engine and allows read-only/custom roles like native workers', async t => {
- const root = await mkdtemp(join(tmpdir(), 'pomp-acp-roles-'));
- const saved = Object.fromEntries(['POMP_ACP_WORKERS','POMP_STATE_DIR','POMP_SOLUTION_ROOT','HOME','USERPROFILE'].map(k => [k, process.env[k]]));
- t.after(async () => {
-  for (const [name,value] of Object.entries(saved)) {
-   if (value === undefined) delete process.env[name]; else process.env[name] = value;
-  }
-  await rm(root, {recursive:true,force:true});
- });
- Object.assign(process.env,{POMP_SOLUTION_ROOT:root, POMP_STATE_DIR:root, HOME:root, USERPROFILE:root});
- delete process.env.POMP_ACP_WORKERS;
- const s = session(); s.active.push('task','wait');
- s.mode({mode:'ultra',ultraWorker:'model:antigravity-acp/default'});
- const spawn = agent => s.fire('before_subagent_spawn',{invocationKind:'task',agent,parentToolCallId:agent});
- assert.equal((await spawn('task'))?.block,true);
- process.env.POMP_ACP_WORKERS = '1';
- assert.match((await s.start()).systemPrompt.join(' '),/Antigravity ACP model antigravity-acp\/default/);
- assert.notEqual((await spawn('scout'))?.block,true);
- assert.notEqual((await spawn('task'))?.block,true);
- assert.equal((await spawn('nonexistent-role'))?.block,true);
- s.bus.emit('pomp:team-round',{});
- assert.notEqual((await spawn('scout'))?.block,true);
+test('a live run reaches same-model subagents only with the inherit option, and ends with it', async () => {
+ const main = session();
+ const run = { mode:'persistent', clock:'pomp', deadline:Date.now()+60000, thinking:'high', thinkingBefore:'low' };
+ const spawn = async model => {
+  const child = session('sub');
+  if (model) child.ctx.model = model;
+  await child.fire('session_start'); await child.start();
+  return child;
+ };
+ await main.host({ ...run, inherit:false });
+ assert.deepEqual((await spawn()).active, ['read']);
+ await main.host({ ...run, inherit:true });
+ const child = await spawn(), other = await spawn({ ...codex, id:'other' });
+ assert.deepEqual(child.active, ['read','current_time','sleep']); assert.deepEqual(child.levels, ['high']);
+ assert.deepEqual(other.active, ['read']); assert.deepEqual(other.levels, []);
+ const wait = child.sleep(60000);
+ await main.host({mode:'normal'});
+ await assert.rejects(wait, /cancelled/);
+ await child.start(); assert.deepEqual(child.active, ['read']);
+ await main.host({ ...run, inherit:true }); await main.fire('session_switch');
+ assert.deepEqual((await spawn()).active, ['read'], 'a mode of the previous conversation is not inherited');
+ for (const s of [main, child, other]) await s.fire('session_shutdown');
 });
 
-// The offline fixture keeps workers on the parent provider. Astra and its
-// configured Developer use Responses; the managed pair use Chat Completions.
-function answerAstra(res, id, model, name, args) {
- res.writeHead(200,{'content-type':'text/event-stream'});
- let sequence_number = 0;
- const emit = (type,data) => res.write(`event: ${type}\ndata: ${JSON.stringify({type,sequence_number:sequence_number++,...data})}\n\n`);
- const response = {id:'resp_'+id,object:'response',created_at:Math.floor(Date.now()/1000),model};
- emit('response.created',{response:{...response,status:'in_progress',output:[]}});
- const item = args
-  ? {type:'function_call',id:'fc_'+id,call_id:'call'+id,name,arguments:JSON.stringify(args)}
-  : {type:'message',id:'msg_'+id,role:'assistant',content:[{type:'output_text',text:name,annotations:[]}]};
- const ref = {output_index:0,item_id:item.id};
- emit('response.output_item.added',{output_index:0,item:{...item,status:'in_progress',...(args ? {arguments:''} : {content:[]})}});
- if (args) {
-  emit('response.function_call_arguments.delta',{...ref,delta:item.arguments});
-  emit('response.function_call_arguments.done',{...ref,arguments:item.arguments});
- } else {
-  emit('response.content_part.added',{...ref,content_index:0,part:{...item.content[0],text:''}});
-  emit('response.output_text.delta',{...ref,content_index:0,delta:name});
-  emit('response.output_text.done',{...ref,content_index:0,text:name});
-  emit('response.content_part.done',{...ref,content_index:0,part:item.content[0]});
- }
- const done = {...item,status:'completed'};
- emit('response.output_item.done',{output_index:0,item:done});
- emit('response.completed',{response:{...response,status:'completed',output:[done],usage:{input_tokens:10,output_tokens:2,total_tokens:12}}});
- res.end();
-}
-
-test('managed and native Ultra route parallel workers, report actual starts and honor denial', {timeout:60000}, async t => {
- const version = (await readFile('engines/omp/engine.props','utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
- const root = await mkdtemp(join(tmpdir(),'pomp-ultra-'));
+test('official omp gets the Ultra host tools and the Persistent clock from /pomp-mode, and loses them in normal mode', {timeout:60000}, async t => {
+ const engine = findOmpEngine();
+ const root = await mkdtemp(join(tmpdir(),'pomp-mode-host-'));
  const env = Object.fromEntries(['PATH','SystemRoot','ComSpec','PATHEXT'].filter(k => process.env[k]).map(k => [k,process.env[k]]));
  for (const [key,dir] of Object.entries({HOME:'home',USERPROFILE:'home',APPDATA:'app',LOCALAPPDATA:'local',XDG_CONFIG_HOME:'config',XDG_CACHE_HOME:'cache',XDG_DATA_HOME:'data',XDG_STATE_HOME:'state',PI_CODING_AGENT_DIR:'agent',OMP_AGENT_DIR:'agent',PI_NATIVE_CACHE_DIR:'native',POMP_STATE_DIR:'pomp',OMP_DAEMON_DIR:'daemon',TMP:'temp',TEMP:'temp'})) {
   env[key] = join(root,dir); await mkdir(env[key],{recursive:true});
  }
  const cwd = join(root,'work'); await mkdir(cwd);
- const overlay = join(root,'overlay.yml');
- const roles = ['scout','developer','reviewer'];
- const developerModel = 'gpt-5.6-terra';
- await writeFile(overlay, 'tools:\n  commands: false\nmcp:\n  shared: false\nbrowser:\n  enabled: false\nproviders:\n  openaiResponsesWebsockets: false\ntask:\n  enableEffort: true\n  maxEffort: high\n  agentModelOverrides:\n    developer: openai/'+developerModel+'\n');
- let serial = 0, native = false, deny, dispatched, waits, failure, stderr = '', prefix, workerEffort, limit;
- const events = new EventEmitter(), frames = [], workers = new Set(), pending = [];
- const release = () => {
-  // Force the first wave to fill the limit before any worker can finish. Queued jobs must then drain.
-  if (workers.size >= limit && waits) pending.splice(0).forEach(done => done());
- };
+ const config = join(root,'config.yml');
+ await writeFile(config,'tools:\n  commands: false\nmcp:\n  shared: false\nbrowser:\n  enabled: false\n');
+ const frames = [], requests = [], events = new EventEmitter();
+ let script = [], serial = 0, stderr = '', ended = false, next = 0;
  const server = createServer(async (req,res) => {
-  try {
-   if (req.url === '/v1/models') return res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({data:['fixture','worker'].map(id => ({id,context_length:128000}))}));
-   const responses = req.url === '/v1/responses';
-   if ((!responses && req.url !== '/v1/chat/completions') || req.method !== 'POST') return res.writeHead(404).end();
-   let raw = ''; for await (const chunk of req) raw += chunk;
-   const body = JSON.parse(raw);
-   const {model,messages = [],tools = []} = body;
-   const names = tools.map(t => responses ? t.name : t.function?.name);
-   const sys = responses ? systemText(body) : JSON.stringify(messages.filter(m => m.role === 'system' || m.role === 'developer'));
-   const user = JSON.stringify((responses ? body.input : messages).filter(m => m.role === 'user'));
-   const job = roles.find(name => user.includes(prefix+name));
-   const send = (name,args) => {
-    if (responses) return answerAstra(res,++serial,model,name,args);
-    const delta = args ? {role:'assistant',tool_calls:[{index:0,id:'call'+ ++serial,type:'function',function:{name,arguments:JSON.stringify(args)}}]} : {role:'assistant',content:name};
-    res.writeHead(200,{'content-type':'text/event-stream'});
-    for (const [body,finish_reason] of [[delta,null],[{},args?'tool_calls':'stop']])
-     res.write(`data: ${JSON.stringify({id:'proof',object:'chat.completion.chunk',model,choices:[{index:0,delta:body,finish_reason}]})}\n\n`);
-    res.end('data: [DONE]\n\n');
-   };
-   if (!names.length) return send('Fixture'); // title and task label requests
-   assert.ok(!names.includes('sleep') && !names.includes('current_time'));
-   if (!responses) {
-    assert.equal(body.reasoning_effort,undefined);
-    assert.equal(body.reasoning,undefined);
-   }
-   if (job) {
-    assert.equal(deny,false);
-    assert.equal(model,native ? developerModel : 'worker');
-    if (native) assert.equal(body.reasoning?.effort,workerEffort,`${prefix}${job}: worker effort on the wire`);
-    assert.doesNotMatch(sys,/Ultra: automatically delegate/);
-    workers.add(job);
-    pending.push(() => send('Result for '+prefix+job));
-    release();
-    return;
-   }
-   assert.equal(responses,native);
-   assert.equal(model,native ? codex.id : 'fixture');
-   assert.match(sys,/Ultra: automatically delegate/);
-   if (native) assert.equal(body.reasoning.effort,'max');
-   assert.ok(names.includes('task') && names.includes('wait'));
-   if (dispatched < roles.length) {
-    // With a cap, overlap separate task calls as well as workers inside the second batch.
-    const batch = roles.slice(dispatched, !dispatched && limit < roles.length ? 1 : roles.length);
-    dispatched += batch.length;
-    return send('task',{context:'Three independent checks. No changes.',tasks:batch.map(job => ({
-     agent:native ? 'developer' : job, task:prefix+job+' — report your result only.', solutionSpace:'one known check',
-     ...(native ? {effort:workerEffort === 'low' ? 'hi' : 'lo'} : {}),
-    }))});
-   }
-   if (!deny && (!waits || !roles.every(role => raw.includes('Result for '+prefix+role)))) {
-    if (++waits > 6) throw Error('Missing worker deliveries: '+raw.slice(-1500));
-    send('wait',{});
-    release();
-    return;
-   }
-   send(deny ? 'Refused.' : 'All results collected.');
-  } catch (error) { failure = error; events.emit('change'); res.destroy(); }
+  if (req.url === '/v1/models') return res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({data:[{id:'fixture',context_length:128000}]}));
+  if (req.method !== 'POST' || req.url !== '/v1/chat/completions') return res.writeHead(404).end();
+  let raw = ''; for await (const chunk of req) raw += chunk;
+  const body = JSON.parse(raw);
+  let step = {text:'Metadata'};
+  if (body.tools?.length) { requests.push(body); step = script.shift() ?? {text:'Done.'}; }
+  const delta = step.tool
+   ? {role:'assistant',tool_calls:[{index:0,id:'call'+ ++serial,type:'function',function:{name:step.tool,arguments:JSON.stringify(step.args)}}]}
+   : {role:'assistant',content:step.text};
+  res.writeHead(200,{'content-type':'text/event-stream'});
+  for (const [part,finish_reason] of [[delta,null],[{},step.tool ? 'tool_calls' : 'stop']])
+   res.write(`data: ${JSON.stringify({id:'proof',object:'chat.completion.chunk',model:'fixture',choices:[{index:0,delta:part,finish_reason}]})}\n\n`);
+  res.end('data: [DONE]\n\n');
  });
  server.listen(0,'127.0.0.1'); await once(server,'listening');
- const address = `http://127.0.0.1:${server.address().port}/v1`;
- await writeFile(join(env.OMP_AGENT_DIR,'models.yml'), `providers:\n  openai:\n    baseUrl: ${address}\n`);
- Object.assign(env,{OMP_SKIP_SETUP:'1',PI_AI_CODEX_CLIENT_VERSION:'0.1.0',PI_NO_TITLE:'1',PI_AUTO_QA:'0',PI_AUTO_QA_PUSH:'0',POMP_HOST:'1',POMP_LANGUAGE:'en',OPENAI_API_KEY:'local-only',
-  POMP_LOCAL_MODELS:JSON.stringify([{id:'local-proof',name:'Fixture',address}]),
+ Object.assign(env,{OMP_SKIP_SETUP:'1',PI_NO_TITLE:'1',PI_AUTO_QA:'0',PI_AUTO_QA_PUSH:'0',POMP_HOST:'1',POMP_LANGUAGE:'en',POMP_VERIFY_GATE:'0',OMP_DAEMON_IDLE_GRACE_MS:'500',
+  POMP_LOCAL_MODELS:JSON.stringify([{id:'local-proof',name:'Fixture',address:`http://127.0.0.1:${server.address().port}/v1`}]),
   HTTP_PROXY:'http://127.0.0.1:1',HTTPS_PROXY:'http://127.0.0.1:1',ALL_PROXY:'http://127.0.0.1:1',NO_PROXY:'127.0.0.1,localhost'});
- const ext = resolve('src/Pomp.OmpExtension/extensions');
- const engine = process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp',version,'omp.exe');
- // As in local-server-api.mjs, own the private daemon so it cannot keep the Windows temp folder locked.
- const changes = watch(env.OMP_DAEMON_DIR, {signal:AbortSignal.timeout(20000)});
- const ready = (async () => { for await (const change of changes) if (change.filename === 'token') return; })();
- const daemon = spawn(engine,['__omp_worker_daemon'],{cwd:env.OMP_DAEMON_DIR,env:{...env,OMP_DAEMON_IDLE_GRACE_MS:'120000'},windowsHide:true,stdio:'ignore'});
- const daemonClosed = once(daemon,'close');
- let closeClient;
+ const child = spawn(engine,['--mode','rpc-ui','--offline','--cwd',cwd,'--config',config,'--no-session','--no-extensions','--no-skills','--no-rules',
+  '--no-context-files','--approval-mode','always-ask','-e',resolve('src/Pomp.OmpExtension'),'--model','local-proof/fixture'],{cwd,env,windowsHide:true});
+ const closed = once(child,'close');
  t.after(async () => {
-  try { await closeClient?.(); }
-  finally {
-   server.closeAllConnections(); await server[Symbol.asyncDispose]();
-   daemon.kill(); await daemonClosed;
-   await rm(root,{recursive:true,force:true,maxRetries:4});
+  child.stdin.end(); const timer = setTimeout(() => child.kill(),2000);
+  try { await closed; } finally {
+   clearTimeout(timer); server.closeAllConnections(); await new Promise(done => server.close(done));
+   await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:150});
   }
  });
- await Promise.race([ready,daemonClosed.then(() => { throw Error('Private daemon exited before startup'); })]);
- const child = spawn(engine,[
-  '--mode','rpc-ui','--offline','--cwd',cwd,'--config',overlay,'--no-session','--no-extensions','--no-skills',
-  '--no-rules','--no-context-files','--approval-mode','always-ask','--tools','read,task,wait',
-  ...['local-models','tools','delegation'].flatMap(n => ['-e',join(ext,n+'.ts')]),'--model','local-proof/fixture',
- ],{cwd,env,windowsHide:true});
- const closed = once(child,'close');
- closeClient = async () => {
-  child.stdin.end();
-  const timer = setTimeout(() => child.kill(),1500);
-  try { await closed; } finally { clearTimeout(timer); }
- };
- child.stderr.on('data', b => { stderr = (stderr+b).slice(-1800); });
- child.once('close', () => { failure ??= Error('Engine closed: '+stderr); events.emit('change'); });
  const send = frame => child.stdin.write(JSON.stringify(frame)+'\n');
+ child.stderr.on('data', b => { stderr = (stderr+b).slice(-1800); });
+ child.once('close', () => { ended = true; events.emit('change'); });
  createInterface({input:child.stdout}).on('line', line => {
   const f = JSON.parse(line); frames.push(f);
-  if (f.type === 'extension_error') failure = Error(JSON.stringify(f));
+  if (f.type === 'host_tool_call') {
+   const text = f.toolName === 'delegate_task' ? 'Started task t1.' : f.toolName === 'task_status' ? `Worker report for ${f.arguments.taskId}.` : 'Cancelled.';
+   send({type:'host_tool_result',id:f.id,result:{content:[{type:'text',text}]}});
+  }
   if (f.type === 'extension_ui_request' && f.method === 'select' && f.title.startsWith('Allow tool:'))
-   send({type:'extension_ui_response',id:f.id,value:deny?'Deny':f.options[0]});
+   send({type:'extension_ui_response',id:f.id,value:f.options[0]});
   events.emit('change');
  });
  async function until(predicate, from = 0) {
-  const signal = AbortSignal.timeout(20000);
-  while (!failure && !frames.some((frame,i) => i >= from && predicate(frame))) {
-   try { await once(events,'change',{signal}); }
-   catch { throw Error(`Timeout: ${predicate}; workers: ${[...workers]}; ${stderr}; ${frames.slice(-6).map(f => JSON.stringify(f).slice(0,400)).join('; ')}`); }
+  const signal = AbortSignal.timeout(next ? 15000 : 35000);
+  const trace = () => `${predicate}; ${stderr}; ${frames.slice(-6).map(f => JSON.stringify(f).slice(0,400)).join('; ')}`;
+  while (!frames.some((frame,i) => i >= from && predicate(frame))) {
+   assert.ok(!ended,trace());
+   try { await once(events,'change',{signal}); } catch { assert.fail(trace()); }
   }
-  if (failure) throw failure;
+  return frames.find((frame,i) => i >= from && predicate(frame));
  }
- await until(f => f.type === 'ready');
- async function rpc(type,args={},ok=true) {
-  const id = 'rpc'+frames.length;
-  send({type,id,...args});
-  const reply = f => f.type === 'response' && f.id === id;
-  await until(reply);
-  const response = frames.find(reply);
-  assert.equal(response.success,ok,response.error);
+ async function rpc(type,args={}) {
+  const id = 'rpc'+ ++next; send({type,id,...args});
+  const response = await until(f => f.type === 'response' && f.id === id);
+  assert.equal(response.success,true,response.error);
   return response.data;
  }
- await rpc('negotiate_protocol',{protocolVersion:2});
- await rpc('set_subagent_subscription',{level:'progress'});
- await rpc('set_pomp_mode',{mode:'ultra',ultraWorker:'model:local-proof/worker',ultraThinking:'high'},false);
- assert.equal((await rpc('get_state')).pompMode.mode,'normal');
- // An explicit worker level wins over the parent's task hint, but never over the operator's ceiling.
- for (const {ultraWorker,ultraThinking,expected,maxUltraWorkers} of [
-  {ultraWorker:'model:local-proof/worker'},
-  {ultraWorker:'agent:developer',ultraThinking:'low',expected:'low',maxUltraWorkers:1},
-  {ultraWorker:`model:openai/${developerModel}`,ultraThinking:'medium',expected:'medium',maxUltraWorkers:2},
-  {ultraThinking:'xhigh',expected:'high'},
- ]) {
-  if (expected && !native) {
-   native = true;
-   await rpc('set_model',{provider:'openai',modelId:codex.id});
-   const switched = await rpc('get_state');
-   assert.equal(switched.model.baseUrl,address);
-   assert.equal(switched.pompMode.mode,'ultra');
-   assert.equal(switched.pompMode.ultraWorker,'model:local-proof/worker');
-  }
-  workerEffort = expected;
-  prefix = `${ultraThinking ?? 'local'}-work-`;
-  limit = maxUltraWorkers ?? roles.length;
-  const selected = await rpc('set_pomp_mode',{mode:'ultra',ultraWorker,ultraThinking,maxUltraWorkers});
-  assert.equal(selected.ultraAvailable,true);
-  assert.equal(selected.ultraManaged,native ? undefined : true);
-  assert.equal(selected.ultraWorker,ultraWorker);
-  assert.equal(selected.ultraThinking,ultraThinking);
-  for (deny of !native || ultraWorker === 'agent:developer' ? [false,true] : [false]) {
-   const start = frames.length;
-   dispatched = 0; waits = 0; workers.clear();
-   const id = prefix+(deny ? 'deny' : 'allow');
-   send({id,type:'prompt',message:'Examine the three independent modules.'});
-   await until(f => f.type === 'session_settled',start);
-   const observed = frames.slice(start);
-   assert.ok(observed.some(f => f.type === 'prompt_result' && f.id === id && f.status === 'completed'));
-   const approval = observed.findIndex(f => f.type === 'extension_ui_request' && f.title?.startsWith('Allow tool: task'));
-   assert.notEqual(approval,-1);
-   const delegated = f => f.type === 'pomp_mode' && f.pompMode.delegated === true;
-   const beforeApproval = observed.slice(0,approval);
-   assert.ok(beforeApproval.some(f => f.type === 'pomp_mode' && f.pompMode.delegated === false));
-   assert.ok(!beforeApproval.some(delegated));
-   assert.equal(observed.some(delegated),!deny);
-   const launched = observed.filter(f => f.type === 'subagent_lifecycle' && f.payload.status === 'started');
-   const active = new Set();
-   let peak = 0;
-   for (const f of observed) {
-    if (f.type !== 'subagent_lifecycle') continue;
-    if (f.payload.status === 'started') active.add(f.payload.id);
-    else active.delete(f.payload.id);
-    peak = Math.max(peak,active.size);
-   }
-   assert.equal(peak,deny ? 0 : limit,`${prefix}peak concurrent workers across task calls`);
-   assert.deepEqual(launched.map(f => f.payload.agent).sort(),deny ? [] : roles.map(role => native ? 'developer' : role).sort());
-   const result = (await rpc('get_state')).pompMode;
-   assert.equal(result.phase,'completed');
-   assert.equal(result.ultraWorker,ultraWorker);
-   assert.equal(result.ultraThinking,ultraThinking);
-   assert.equal(result.delegated,!deny);
-   assert.equal(result.sentMode,native ? 'ultra' : undefined);
-   assert.deepEqual(workers,new Set(deny ? [] : roles));
-   if (!deny) {
-    assert.ok(observed.some(f => f.type === 'tool_execution_end' && f.toolName === 'wait' && !f.isError));
-    assert.ok(observed.some(f => f.message?.role === 'assistant' && JSON.stringify(f.message.content).includes('All results collected.')));
-   }
-  }
+ async function mode(value) {
+  const encoded = Buffer.from(JSON.stringify({provider:'local-proof',model:'fixture',...value})).toString('base64');
+  const id = 'mode'+ ++next; send({type:'prompt',id,message:`/pomp-mode ${encoded}`});
+  assert.equal((await until(f => f.type === 'prompt_result' && f.id === id)).status,'completed');
  }
+ async function turn(...steps) {
+  script = steps;
+  const at = frames.length, from = requests.length;
+  await rpc('prompt',{message:'Examine the independent module.'});
+  await until(f => f.type === 'session_settled',at);
+  assert.equal(script.length,0,'every scripted step was requested');
+  return {sent:requests.slice(from), seen:frames.slice(at)};
+ }
+ const hostTools = ['delegate_task','task_status','task_cancel'], clocks = ['current_time','sleep'];
+ const offered = (body, names) => names.filter(name => body.tools.some(tool => tool.function.name === name));
+ const system = body => JSON.stringify(body.messages.filter(m => m.role === 'system' || m.role === 'developer'));
+ const plain = async () => {
+  const [body] = (await turn({text:'Done.'})).sent;
+  assert.deepEqual(offered(body,[...hostTools,...clocks]),[]);
+  assert.doesNotMatch(system(body),/Ultra:|Persistent \(POMP\)/);
+ };
+
+ await until(f => f.type === 'ready');
+ await rpc('negotiate_protocol',{protocolVersion:2});
+ await rpc('set_host_tools',{tools:hostTools.map(name => ({name,description:name,loadMode:'essential',parameters:{type:'object',properties:{tasks:{type:'array',items:{type:'string'}},taskId:{type:'string'}}}}))});
+ await plain();
+
+ await mode({mode:'ultra'});
+ const ultra = await turn({tool:'delegate_task',args:{tasks:['Check module A.']}},{tool:'task_status',args:{taskId:'t1'}},{text:'All results collected.'});
+ assert.deepEqual(offered(ultra.sent[0],hostTools),hostTools);
+ assert.deepEqual(offered(ultra.sent[0],clocks),[]);
+ assert.match(system(ultra.sent[0]),/Ultra: split independent substantive work across POMP workers with `delegate_task/);
+ assert.deepEqual(ultra.seen.filter(f => f.type === 'host_tool_call').map(f => [f.toolName,f.arguments.tasks ?? f.arguments.taskId]),
+  [['delegate_task',['Check module A.']],['task_status','t1']]);
+ assert.match(JSON.stringify(ultra.sent[2].messages.filter(m => m.role === 'tool')),/Started task t1\.[\s\S]*Worker report for t1\./);
+ assert.equal(ultra.seen.find(f => f.type === 'prompt_result')?.status,'completed');
+
+ await mode({mode:'persistent',clock:'pomp',inherit:false,deadline:Date.now()+3600000});
+ script = [{tool:'sleep',args:{duration_ms:60000}}];
+ const at = frames.length, from = requests.length;
+ await rpc('prompt',{message:'Wait for the build.'});
+ await until(f => f.method === 'notify' && f.message === 'pomp-mode-resting:1',at);
+ await rpc('abort');
+ await until(f => f.method === 'notify' && f.message === 'pomp-mode-resting:0',at);
+ await until(f => f.type === 'session_settled',at);
+ assert.deepEqual(offered(requests[from],clocks),clocks);
+ assert.deepEqual(offered(requests[from],hostTools),[]);
+ assert.match(system(requests[from]),/Persistent \(POMP\)/);
+
+ await mode({mode:'normal'});
+ await plain();
 });

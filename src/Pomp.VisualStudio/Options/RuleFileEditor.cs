@@ -35,8 +35,7 @@ namespace Pomp.VisualStudio.Options
             }
             catch (Exception ex)
             {
-                VsShellUtilities.ShowMessageBox(ServiceProvider.GlobalProvider, "Could not open the rule file: " + ex.Message,
-                    "POMP rules", OLEMSGICON.OLEMSGICON_WARNING, OLEMSGBUTTON.OLEMSGBUTTON_OK, OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_FIRST);
+                Editor.PompMessageDialog.Show(Pomp.Hosting.PompLanguage.Pick("규칙 파일을 열지 못했어요: ", "Could not open the rule file: ") + ex.Message);
                 return value;
             }
         }

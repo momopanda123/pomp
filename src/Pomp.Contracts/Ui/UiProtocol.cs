@@ -102,6 +102,12 @@ namespace Pomp.Ui
         /// <summary>Host → UI: answer text of the running side question (<see cref="BtwDeltaPayload"/>).</summary>
         public const string BtwDelta = "btw/delta";
 
+        /// <summary>Host → UI: a lifecycle, tool or token change of one Ultra worker (<see cref="UltraWorkerUpdatePayload"/>); replayed with its turn's transcript.</summary>
+        public const string UltraWorkerUpdate = "ultra/workerUpdate";
+
+        /// <summary>Host → UI: streamed answer or thinking text of one Ultra worker (<see cref="UltraWorkerDeltaPayload"/>); replayed with its turn's transcript.</summary>
+        public const string UltraWorkerDelta = "ultra/workerDelta";
+
         /// <summary>Host → UI answer to <see cref="BtwAsk"/> (<see cref="BtwReplyPayload"/>).</summary>
         public const string BtwReply = "btw/reply";
 
@@ -646,8 +652,6 @@ namespace Pomp.Ui
 
         public ContextUsagePayload? ContextUsage { get; set; }
 
-        public bool ThreeTurnCompaction { get; set; }
-
         public bool IsStreaming { get; set; }
 
         public string? WorkingDirectory { get; set; }
@@ -655,7 +659,7 @@ namespace Pomp.Ui
         /// <summary>omp's fast mode (priority service tier) for the current model; null before the first get_state.</summary>
         public FastModePayload? FastMode { get; set; }
 
-        /// <summary>Present only when the connected engine reports mode capabilities for this conversation.</summary>
+        /// <summary>The conversation's Persistent/Ultra selection, which the host runs; null before the engine reported a session and a model.</summary>
         public PompModePayload? Mode { get; set; }
     }
 
@@ -906,6 +910,49 @@ namespace Pomp.Ui
     {
         public string RecordId { get; set; } = string.Empty;
         public string Delta { get; set; } = string.Empty;
+    }
+
+    public sealed class UltraWorkerUpdatePayload
+    {
+        public string SessionId { get; set; } = string.Empty;
+        public string PromptId { get; set; } = string.Empty;
+        public string TaskId { get; set; } = string.Empty;
+
+        /// <summary>The row of the Ultra worker list that runs this task.</summary>
+        public int WorkerIndex { get; set; }
+
+        /// <summary>"start" | "status" | "toolStart" | "toolUpdate" | "toolEnd" | "end"</summary>
+        public string Kind { get; set; } = string.Empty;
+        public string? WorkerLabel { get; set; }
+
+        /// <summary>"running" | "completed" | "error" | "cancelled"</summary>
+        public string? Status { get; set; }
+        public string? Assignment { get; set; }
+        public string? ProgressText { get; set; }
+        public string? ToolCallId { get; set; }
+        public string? ToolName { get; set; }
+        public string? ToolArgs { get; set; }
+        public string? Text { get; set; }
+        public bool? IsError { get; set; }
+
+        /// <summary>The task's tokens so far: the reported count, or an estimate until one is reported.</summary>
+        public long? Tokens { get; set; }
+        public long? Timestamp { get; set; }
+    }
+
+    public sealed class UltraWorkerDeltaPayload
+    {
+        public string SessionId { get; set; } = string.Empty;
+        public string PromptId { get; set; } = string.Empty;
+        public string TaskId { get; set; } = string.Empty;
+        public int WorkerIndex { get; set; }
+        public string MessageId { get; set; } = string.Empty;
+
+        /// <summary>"text" | "thinking"</summary>
+        public string DeltaKind { get; set; } = "text";
+        public string Delta { get; set; } = string.Empty;
+        public string? ProgressText { get; set; }
+        public long? Tokens { get; set; }
     }
 
     public sealed class ChatAssistantStartPayload
@@ -1277,24 +1324,17 @@ namespace Pomp.Ui
     }
 
     /// <summary>
-    /// Which omp engine runs (docs/ui-protocol.md "Engine version"): the one the POMP package ships and pins (verified), or another one
-    /// the options name or the PC has installed (not verified against this POMP release).
+    /// Which omp engine runs (docs/ui-protocol.md "Engine version"): the one the options name, or the one installed on this PC.
     /// </summary>
     public sealed class EngineInfoPayload
     {
-        /// <summary>"bundled" (the package's own, verified), "settings" (Tools &gt; Options path) or "installed" (PATH / usual install folders).</summary>
-        public string Source { get; set; } = "bundled";
+        /// <summary>"settings" (Tools &gt; Options path) or "installed" (PATH / usual install folders).</summary>
+        public string Source { get; set; } = "installed";
 
-        /// <summary>The engine's version when known (bundled: from the package manifest; others: from <c>omp --version</c>).</summary>
+        /// <summary>The engine's version from <c>omp --version</c>; null until that answered.</summary>
         public string? Version { get; set; }
 
-        /// <summary>The engine is exactly the file this POMP release was tested with (size and SHA-256 match the package manifest).</summary>
-        public bool Verified { get; set; }
-
-        /// <summary>The omp version this POMP release ships and was tested with; null in a development package without an engine.</summary>
-        public string? ExpectedVersion { get; set; }
-
-        /// <summary>Full path of an engine that is not the bundled one (shown so that the user can tell which omp runs).</summary>
+        /// <summary>Full path of the engine (shown so that the user can tell which omp runs).</summary>
         public string? Path { get; set; }
     }
 
@@ -1488,7 +1528,7 @@ namespace Pomp.Ui
         [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
         public string? ReferenceOrder { get; set; }
 
-        /// <summary>Solution Explorer paths to insert at the draft caret as references, not task targets.</summary>
+        /// <summary>Solution Explorer paths to insert at the draft caret as references (chips, which the page also lists in the basket), not task targets.</summary>
         public string[]? InlinePaths { get; set; }
 
         /// <summary>Files added to the context basket (<c>{ path, fullPath }</c> like <c>workspace/files</c>).</summary>
@@ -1674,12 +1714,17 @@ namespace Pomp.Ui
         public string? Description { get; set; }
         public bool Active { get; set; }
         public bool DefaultActive { get; set; }
+        /// <summary>On without a role's restriction (the built-in default preset); null when it is the same as <see cref="DefaultActive"/>.</summary>
+        public bool? StartupActive { get; set; }
     }
     public sealed class ToolsCommandPayload
     {
         public string RequestId { get; set; } = string.Empty;
         public string Action { get; set; } = string.Empty;
         public List<string>? Active { get; set; }
+        /// <summary><c>savePreset</c> (with <see cref="Active"/>) and <c>deletePreset</c>: which preset, and the hash of the one that was shown.</summary>
+        public string? Name { get; set; }
+        public string? ExpectedHash { get; set; }
     }
     public sealed class SkillsStatePayload
     {
@@ -1691,6 +1736,9 @@ namespace Pomp.Ui
         public string Name { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
         public string Source { get; set; } = "omp";
+
+        /// <summary><c>omp</c> rows only: <c>project</c> or <c>user</c>, by the omp folder the skill is in. Absent when it is in neither, and on every other row (the source tells).</summary>
+        public string? Scope { get; set; }
         public string? File { get; set; }
         public string? Hash { get; set; }
         public bool Invocable { get; set; }
@@ -2164,6 +2212,9 @@ namespace Pomp.Ui
         public string StartedAt { get; set; } = string.Empty;
         public string? EndedAt { get; set; }
         public string Status { get; set; } = "running";
+        /// <summary>The process that runs an open entry (<c>pid:startTicks</c>); only that process can end it.</summary>
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public string? Owner { get; set; }
         public bool Pinned { get; set; }
         public string? Label { get; set; }
         public List<AgentRunMemberPayload> Members { get; set; } = new List<AgentRunMemberPayload>();

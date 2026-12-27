@@ -76,7 +76,7 @@ export const APPROVAL_MODES: readonly ApprovalMode[] = ['alwaysAsk', 'write', 'y
 
 /**
  * Keyboard shortcuts of the page as chord strings ("Ctrl+Alt+T": optional Ctrl/Alt/Shift and one key; '' = none), see shortcuts.ts.
- * `send` is 'Enter' (Shift+Enter inserts a line break) or 'Ctrl+Enter' (Enter inserts a line break).
+ * `send` is 'Enter' (Shift+Enter inserts a line break, Ctrl+Enter steers) or 'Ctrl+Enter' (Enter inserts a line break).
  */
 export interface PageShortcuts {
   send: 'Enter' | 'Ctrl+Enter';
@@ -391,12 +391,12 @@ export type SetupCommand = { requestId: string } & (
   | { action: 'connectSharedModels'; address: string; code: string }
   /** Signs out of one stored account (`credentialId`), or every login omp stored for the provider when omitted; POMP-saved API keys stay. */
   | { action: 'logout'; provider: string; credentialId?: number }
-  | { action: 'setModel'; provider: string; modelId: string }
+  | { action: 'setModel'; sessionId?: string; provider: string; modelId: string }
   | { action: 'setEditorModel'; choice: 'auto' | 'chat' }
   | { action: 'setEditorModel'; choice: 'model'; provider: string; modelId: string }
   | { action: 'setModelRole'; role: ModelRoleKey; choice: 'auto' }
   | { action: 'setModelRole'; role: ModelRoleKey; choice: 'model'; provider: string; modelId: string }
-  | { action: 'setThinking'; level: string }
+  | { action: 'setThinking'; sessionId?: string; level: string }
 );
 
 export interface ThemePayload {
@@ -505,12 +505,16 @@ export interface KnowledgeSummaryJob {
   fileSteps?: number;
   large?: number; current?: string; error?: string;
 }
+/** An enabled rule and whether the current conversation uses it. */
+export interface ConversationRule { id: string; name: string; selected: boolean }
 /** The full knowledge list of a workspace and the conversation's selection; the answer to every `knowledge/command`. */
 export interface KnowledgeState {
   requestId?: string | null; root: string; sessionId?: string | null;
   created?: MoveTarget;
   /** Ids of the knowledge selected for the current conversation. */
   selected: string[];
+  /** The rules that are pinned or automatic in Tools › Rules. */
+  rules?: ConversationRule[];
   /** Global auto-inclusion across both scopes, before basket overrides and independent of the items that fit in this message. */
   autoContext?: { total: number; enabled: number; included: number; estimatedTokens: number };
   hidden?: number;
@@ -544,6 +548,7 @@ export type KnowledgeCommand =
   ))
   | { action: 'assign'; kind: 'role' | 'team'; name: string; visibleIds: string[]; ids: string[]; expectedHashes: Record<string, string> }
   | { action: 'select'; ids: string[] }
+  | { action: 'selectRule'; id: string; on: boolean }
   | { action: 'open'; id: string }
   | { action: 'openAnchor'; path: string; line: number };
 /** An ordered, reusable workspace workflow. Each run gets its own conversation plan and task statuses. */
@@ -642,7 +647,6 @@ export interface SessionInfoPayload {
   sessionId?: string;
   sessionName?: string;
   contextUsage?: ContextUsage;
-  threeTurnCompaction?: boolean;
   isStreaming: boolean;
   workingDirectory?: string;
   /** omp's fast mode (priority service tier); absent before the first engine state. */
@@ -780,7 +784,7 @@ export interface ComposerPrefill {
   codeReferences?: CodeReference[];
   /** Mixed selection: consume the next file ('f') or code snapshot ('c') in the given order. */
   referenceOrder?: string;
-  /** Solution Explorer references inserted at the caret, not task scope or basket attachments. */
+  /** Solution Explorer references inserted at the caret, not task scope. */
   inlinePaths?: string[];
   files?: WorkspaceFile[];
   /** Explicit targets for a confirmed Explorer question or the draft, distinct from reference attachments. */
@@ -796,16 +800,12 @@ export interface ComposerPrefill {
   pickTarget?: boolean;
 }
 
-/** Which omp engine runs: the one the POMP package ships and pins (verified), or another one (options path, installed omp). */
+/** Which installed omp runs: the options path, or the one found on this PC. */
 export interface EngineInfo {
-  source: 'bundled' | 'settings' | 'installed';
-  /** Known for the bundled engine (its manifest) and, after `omp --version`, for others. */
+  source: 'settings' | 'installed';
+  /** Known after `omp --version`. */
   version?: string;
-  /** Exactly the engine this POMP release was tested with (size and SHA-256 checked). */
-  verified: boolean;
-  /** The omp version this POMP release ships; absent in a development package without an engine. */
-  expectedVersion?: string;
-  /** Path of an engine that is not the bundled one. */
+  /** Path of the omp executable. */
   path?: string;
 }
 
@@ -912,6 +912,43 @@ export type BtwStatus = 'running' | 'complete' | 'cancelled' | 'error' | 'interr
 export interface BtwTurn { question: string; answer: string; status: BtwStatus; createdAt: number; updatedAt: number; error?: string }
 /** A side-question topic: its first turn, then its follow-ups; the latest turn is the last follow-up, else the record itself. */
 export interface BtwRecord extends BtwTurn { id: string; leafId: string | null; followUps?: BtwTurn[] }
+
+// ---- Ultra workers: live streams of the submodels a turn delegates to ------------------------------
+
+export type UltraWorkerStatus = 'running' | 'completed' | 'error' | 'cancelled';
+
+export interface UltraWorkerUpdatePayload {
+  sessionId: string;
+  promptId: string;
+  taskId: string;
+  /** The `ultraWorkers` row that runs the task. */
+  workerIndex: number;
+  kind: 'start' | 'status' | 'toolStart' | 'toolUpdate' | 'toolEnd' | 'end';
+  workerLabel?: string;
+  status?: UltraWorkerStatus;
+  assignment?: string;
+  progressText?: string;
+  toolCallId?: string;
+  toolName?: string;
+  toolArgs?: string;
+  /** Tool output so far (toolUpdate, toolEnd), or the final answer or failure (end). */
+  text?: string;
+  isError?: boolean;
+  tokens?: number;
+  timestamp?: number;
+}
+
+export interface UltraWorkerDeltaPayload {
+  sessionId: string;
+  promptId: string;
+  taskId: string;
+  workerIndex: number;
+  messageId: string;
+  deltaKind: 'text' | 'thinking';
+  delta: string;
+  progressText?: string;
+  tokens?: number;
+}
 
 export interface WorkspaceFile {
   kind?: string; symbol?: string;
@@ -1338,6 +1375,8 @@ export function canDeleteBackgroundJob(state: string, job: BackgroundAgentJob): 
 
 export type RoleScope = 'project' | 'user' | 'bundled' | 'extension';
 export type RoleTools = 'all' | 'readOnly' | 'custom';
+/** A named tool selection any role can use. `hash` is of the tool list, named by a save or delete of the preset. */
+export interface ToolPreset { name: string; tools: string[]; hash: string }
 
 export interface Role {
   otherScopes?: Role[];
@@ -1349,6 +1388,8 @@ export interface Role {
   model?: string;
   thinkingLevel?: string;
   tools: RoleTools;
+  /** The preset its tool list comes from. saveRole with it takes that preset's tools. */
+  toolsPreset?: string;
   scope: RoleScope;
   file?: string;
   hash?: string;
@@ -1400,6 +1441,7 @@ export interface AgentsStatePayload {
   root: string;
   roles: Role[];
   teams: Team[];
+  toolPresets?: ToolPreset[];
   diagnostics: string[];
   /** Roles and teams the host left out of the message (too large to send them all). */
   rolesHidden?: number;
@@ -1436,6 +1478,8 @@ export interface AgentsCommand {
   name?: string;
   expectedHash?: string;
   subagentId?: string;
+  /** transcript: refused when the conversation changed since the page asked. */
+  sessionId?: string;
   /** Team template text for previewTeamImport / importTeam. */
   text?: string;
   /** The preview's hash: importTeam is refused when the files changed since. */
@@ -1459,6 +1503,8 @@ export interface AgentsReplyPayload {
   requestId: string;
   ok: boolean;
   error?: string;
+  /** The file changed since it was read. */
+  conflict?: boolean;
   name?: string;
   transcript?: {
     agent: string;
@@ -1508,7 +1554,7 @@ export interface AdvisorsCommand {
   path?: string;
 }
 export interface AdvisorsReplyPayload {
-  requestId: string; ok: boolean; error?: string; scope?: AdvisorScope; path?: string; exists?: boolean; hash?: string;
+  requestId: string; ok: boolean; error?: string; /** The file changed since it was read. */ conflict?: boolean; scope?: AdvisorScope; path?: string; exists?: boolean; hash?: string;
   document?: AdvisorDocument; warnings?: string[]; applied?: boolean; active?: number;
   /** history: the compact transcript of this conversation's advisors (null while none runs), its newest part when truncated. */
   history?: string | null; truncated?: boolean;
@@ -1668,6 +1714,8 @@ export interface HostToUi extends ConversationHostToUi, ToolsHostToUi, RemoteHos
   'btw/record': { record: BtwRecord };
   'btw/delta': { recordId: string; delta: string };
   'btw/reply': { requestId: string; ok: boolean; error?: string; record?: BtwRecord };
+  'ultra/workerUpdate': UltraWorkerUpdatePayload;
+  'ultra/workerDelta': UltraWorkerDeltaPayload;
   'workspace/files': WorkspaceFilesPayload;
   'workspace/agentPlanResult': { requestId: string; ok: boolean; error?: string };
   'workspace/agentPlanPageResult': AgentPlanPage;
@@ -1915,6 +1963,8 @@ const HOST_TYPES: Record<HostMessageType, true> = {
   'btw/record': true,
   'btw/delta': true,
   'btw/reply': true,
+  'ultra/workerUpdate': true,
+  'ultra/workerDelta': true,
   'workspace/files': true,
   'workspace/agentPlanResult': true,
   'workspace/agentPlanPageResult': true,

@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { useStatusReport } from '../statusBar';
 import { useRemainingQuota, useUsageNow } from '../hooks';
-import { useT, type MessageKey } from '../i18n';
+import { useLocale, useT, type MessageKey } from '../i18n';
 import { onMessage, send, type BasketTokens, type FastMode, type RequestFile, type SessionInfoPayload, type UsageLimit, type UsageStatus } from '../protocol';
 import { newId } from '../format';
 import { breakdownTokens, CONTEXT_SEGMENT_KEYS, gapFor, layoutSegments, type ContextSegmentKey } from '../contextSegments';
@@ -110,7 +110,7 @@ interface ContextMeterProps extends Omit<BasketInputs, 'measuredAt' | 'reply'> {
 
 /** How full the model's context window is, from the engine's last state: a bar split by source and "42% · 84k / 200k". */
 function ContextMeterView({ session, acp, basketTokens, workspaceKey, sessionId, includeEditorContext, editorSnapshot, readOnly, attachmentPaths, requestFiles, connected }: ContextMeterProps) {
-  const t = useT();
+  const t = useT(); const locale = useLocale();
   const current = !acp || session?.model?.provider === ACP_PROVIDER;
   const usage = current ? session?.contextUsage : undefined;
   const breakdown = usage?.breakdown;
@@ -186,8 +186,8 @@ function ContextMeterView({ session, acp, basketTokens, workspaceKey, sessionId,
     ? `${percentLabel === undefined ? '' : `${percentLabel}% · `}${count} / ${shortTokens(contextWindow)}`
     : total !== undefined ? t('tokens.exact', { count }) : count;
   const title = total === undefined ? t('meter.context')
-    : percentLabel !== undefined ? t('status.context', { percent: percentLabel, tokens: total.toLocaleString(), window: contextWindow.toLocaleString() })
-    : t('meter.contextNoLimit', { tokens: total.toLocaleString() });
+    : percentLabel !== undefined ? t('status.context', { percent: percentLabel, tokens: total.toLocaleString(locale), window: contextWindow.toLocaleString(locale) })
+    : t('meter.contextNoLimit', { tokens: total.toLocaleString(locale) });
 
   // Without a window, show composition rather than implying a percentage of capacity.
   const composition = (position: 'bar' | 'comp') => (

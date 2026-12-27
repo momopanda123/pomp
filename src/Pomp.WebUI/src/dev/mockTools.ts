@@ -1,3 +1,4 @@
+import { RULE_NAME } from '../knowledge';
 import { composeRule, csTrim, jsonString, RULE_BYTES, utf8Bytes } from '../resourceBytes';
 import { MASKED_ENV, type CatalogCommand, type CatalogEntry, type CatalogStatePayload, type ConversationTool, type HooksCommand, type HooksStatePayload, type HookDraft, type HookInfo, type McpCommand, type McpServer, type MoveTarget, type ResourceDocument, type ResourceForm, type RuleInfo, type SkillImportPreview, type SkillInfo, type RulesCommand, type RulesStatePayload, type SkillsCommand, type SkillsStatePayload, type ToolsCommand, type ToolsDomain, type ToolsHostMessage, type ToolsStatePayload } from '../toolsProtocol';
 
@@ -40,6 +41,8 @@ const catalogServers: Record<string, (inputs: Record<string, string>) => Omit<Mc
 /** One instance per mock host. No provider, process, filesystem or user-profile calls. */
 export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void, options: {
   root: string; knowledgeMatches: (target: MoveTarget) => boolean; delay?: number; sessionId?: string; busy?: () => boolean;
+  /** Saves or deletes a tool preset in the mock's agent roster; returns a refusal. */
+  preset?: (command: ToolsCommand, known: string[]) => string | undefined;
 }) {
   const definitions: Array<[ConversationTool['group'], string[], string?]> = [
     ['files', ['read', 'find', 'grep', 'glob', 'lsp']], ['edit', ['ast_edit', 'edit', 'write', 'notebook']], ['exec', ['bash', 'debug', 'eval']], ['web', ['fetch', 'web_search']], ['agents', ['task', 'wait', 'agent_message']],
@@ -54,7 +57,7 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
     { name: 'project-review', description: 'Review this project’s conventions and proposed changes.', source: 'project', file: 'C:\\workspace\\.pomp\\skills\\project-review\\SKILL.md', hash: 'skill-project-1', invocable: true },
     { name: 'release-notes', description: 'Draft release notes from verified changes.', source: 'user', file: 'C:\\mock-user\\.pomp\\skills\\release-notes\\SKILL.md', hash: 'skill-user-1', invocable: true },
     { name: 'deep-local', description: 'A nested local recipe.', source: 'project', file: 'C:\\workspace\\.pomp\\skills\\nested\\deep-local\\SKILL.md', hash: 'skill-nested-1', invocable: false, note: 'Nested skills are available through /skill only.' },
-    { name: 'planning', description: 'Create an implementation plan.', source: 'omp', file: 'C:\\mock-agent\\skills\\planning\\SKILL.md', invocable: true },
+    { name: 'planning', description: 'Create an implementation plan.', source: 'omp', scope: 'user', file: 'C:\\mock-agent\\skills\\planning\\SKILL.md', invocable: true },
     { name: 'visual-studio', description: 'Use Visual Studio integration safely.', source: 'installed', file: 'C:\\mock-extension\\skills\\visual-studio\\SKILL.md', invocable: true },
     // The update badge (the host no longer sets catalogUpdate, since catalog skills are built in rather than copied; the page still shows it when it is true).
     { name: 'api-design', description: 'Design a stable HTTP API before writing it.', source: 'project', file: 'C:\\workspace\\.pomp\\skills\\api-design\\SKILL.md', hash: 'skill-copy-1', invocable: true, catalogId: 'api-design', catalogUpdate: true },
@@ -156,6 +159,7 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
           if (!Array.isArray(p.active) || p.active.some(name => !tools.tools.some(tool => tool.name === name))) error = 'Unknown tool selection.';
           else tools = { ...tools, tools: tools.tools.map(tool => ({ ...tool, active: p.active!.includes(tool.name) })) };
         } else if (p.action === 'reset') tools = { ...tools, tools: tools.tools.map(tool => ({ ...tool, active: tool.defaultActive })) };
+        else if (p.action === 'savePreset' || p.action === 'deletePreset') error = options.preset?.(p, tools.tools.map(tool => tool.name));
         tools = { ...tools, pending: false };
       } else if (domain === 'skills') {
         const p = command as SkillsCommand;
@@ -218,7 +222,7 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
         const key = (name?: string) => `rule:${p.scope ?? 'project'}:${name}`;
         if (p.mode !== undefined && !['disabled', 'pinned', 'auto'].includes(p.mode)) error = 'Invalid rule mode.';
         else if (p.action === 'create' || p.action === 'import') {
-          if (!p.name || !namePattern.test(p.name) || !['project', 'user'].includes(p.scope ?? '')) error = 'Invalid rule name or scope.';
+          if (!p.name || !RULE_NAME.test(p.name) || !['project', 'user'].includes(p.scope ?? '')) error = 'Invalid rule name or scope.';
           else if (p.moveRoot !== undefined && p.moveRoot !== options.root) error = 'The workspace changed.';
           else if (existing) error = 'The rule already exists.';
           else {
@@ -341,7 +345,7 @@ export function createMockToolsHandler(emit: (message: ToolsHostMessage) => void
     }, options.delay ?? 220);
     return true;
   }
-  return Object.assign(handle, { snapshot, setHooksPolicy(policy: HooksStatePayload['policy']) { hooksPolicy = policy; snapshot('hooks'); },
+  return Object.assign(handle, { snapshot, enabledRules: () => rules.rules.filter(rule => rule.mode !== 'disabled').map(rule => ({ id: `${rule.scope}:${rule.name}`, name: rule.name })), setHooksPolicy(policy: HooksStatePayload['policy']) { hooksPolicy = policy; snapshot('hooks'); },
     ruleMatches: (target: MoveTarget): boolean => target.root === options.root && rules.rules.some(rule => rule.scope === target.scope && rule.name === target.id && rule.hash === target.hash),
     resetConversation(sessionId: string) { tools = { ...tools, sessionId, tools: tools.tools.map(tool => ({ ...tool, active: tool.defaultActive })) }; snapshot('tools'); snapshot('rules'); } });
 }

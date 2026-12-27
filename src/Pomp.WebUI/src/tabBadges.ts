@@ -1,4 +1,5 @@
 import { createContext, createElement, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { isCurrentJob } from './components/BackgroundRunControls';
 import type { ShellTab } from './components/TabBar';
 import type { HistoryView } from './components/HistoryPanel';
 import { knowledgeBadgeKeys, sameRoot } from './knowledge';
@@ -168,12 +169,16 @@ export function useTabBadges(
   const rootRef = useRef(root);
   const work = useWorkSnapshot();
   const workKeys = useMemo(() => workBadgeKeys(work), [work]);
-  const bgFailureKeys = useMemo(() => {
-    if (work.background?.state !== 'live') return [];
-    return work.background.jobs
-      .filter(job => FAILED_BG_STATUS.has(job.status.toLowerCase()))
-      .map(job => `bg:${job.id}:${job.status}`);
-  }, [work.background]);
+  const bgFailures = useMemo(() => {
+    const background = work.background;
+    if (!background) return [];
+    const sameSession = background.state === 'live'
+      ? (!background.sessionId || (!!sessionId && background.sessionId === sessionId))
+      : (!!sessionId && background.sessionId === sessionId);
+    if (!sameSession) return [];
+    return background.jobs.filter(job => isCurrentJob(background, job) && FAILED_BG_STATUS.has(job.status.toLowerCase()));
+  }, [work.background, sessionId]);
+  const bgFailureKeys = useMemo(() => bgFailures.map(job => `bg:${job.id}:${job.status}`), [bgFailures]);
   const roleKeys = useMemo(() => agentRoleKeys(options.agents ?? null), [options.agents]);
   const remoteKeys = useMemo(() => remoteMessengerKeys(options.remote ?? null), [options.remote]);
 
@@ -234,11 +239,17 @@ export function useTabBadges(
   }, [workVisible, historyView, work.automationRuns, workKeys, workSeen]);
   useEffect(() => syncSeen(agentsRolesVisible, options.agents != null, roleKeys, agentRolesSeen, setAgentRolesSeen), [agentsRolesVisible, options.agents, roleKeys, agentRolesSeen]);
   useEffect(() => {
-    if ((historyView === 'agent' || historyView === 'team') && work.background?.state === 'live') {
-      const shown = work.background.jobs.filter(job => !!job.team === (historyView === 'team') && FAILED_BG_STATUS.has(job.status.toLowerCase()));
+    if (historyView === 'agent' || historyView === 'team') {
+      const shown = bgFailures.filter(job => !!job.team === (historyView === 'team'));
       syncSeen(true, true, shown.map(job => `bg:${job.id}:${job.status}`), agentRunningSeen, setAgentRunningSeen);
-    } else syncSeen(agentsRunningVisible, work.background?.state === 'live', bgFailureKeys, agentRunningSeen, setAgentRunningSeen);
-  }, [agentsRunningVisible, historyView, work.background, bgFailureKeys, agentRunningSeen]);
+    } else {
+      const bg = work.background;
+      const ready = bg?.state === 'live'
+        ? (!bg.sessionId || (!!sessionId && bg.sessionId === sessionId))
+        : (bg?.state === 'unavailable' && !!sessionId && bg.sessionId === sessionId);
+      syncSeen(agentsRunningVisible, ready, bgFailureKeys, agentRunningSeen, setAgentRunningSeen);
+    }
+  }, [agentsRunningVisible, historyView, work.background, sessionId, bgFailures, bgFailureKeys, agentRunningSeen]);
   useEffect(() => syncSeen(skillsVisible, true, toolsSubKeys.skills, skillsSeen, setSkillsSeen), [skillsVisible, toolsSubKeys.skills, skillsSeen]);
   useEffect(() => syncSeen(mcpVisible, true, toolsSubKeys.mcp, mcpSeen, setMcpSeen), [mcpVisible, toolsSubKeys.mcp, mcpSeen]);
   useEffect(() => syncSeen(knowledgeVisible, knowledge.ready, knowledgeKeys, knowledgeSeen, setKnowledgeSeen), [knowledgeVisible, knowledge.ready, knowledgeKeys, knowledgeSeen]);

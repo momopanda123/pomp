@@ -138,6 +138,7 @@ namespace Pomp.Hosting
                 {
                     next = id;
                     records = SaveAcpPrefix(root, next, target!, action);
+                    CopyBasketChoices(root, source, next);
                 }
                 else
                 {
@@ -182,7 +183,6 @@ namespace Pomp.Hosting
                     projection.Meter = meter;
                     _acpProjection = projection;
                     _acpMcp = mcp;
-                    _acpHistory = null;
                     installed = true;
                 }
                 if (previous != null)

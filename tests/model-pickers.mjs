@@ -297,7 +297,7 @@ try {
   await page.waitForSelector(id(model), { hidden: true });
   assert.deepEqual(
     await page.evaluate(() => window.fixture.commands.filter(c => c.action === 'setModel').at(-1)),
-    { requestId: await page.evaluate(() => window.fixture.commands.filter(c => c.action === 'setModel').at(-1).requestId), action: 'setModel', provider: 'local-tailscale', modelId: 'qwen4-35b-a3b' },
+    { requestId: await page.evaluate(() => window.fixture.commands.filter(c => c.action === 'setModel').at(-1).requestId), action: 'setModel', sessionId: 'picker', provider: 'local-tailscale', modelId: 'qwen4-35b-a3b' },
   );
 
   assert.deepEqual(errors, []);

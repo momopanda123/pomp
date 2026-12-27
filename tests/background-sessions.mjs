@@ -11,7 +11,7 @@ const webui = path.join(root, 'src/Pomp.WebUI');
 const puppeteer = createRequire(path.join(root, '.agents/webui/tools/package.json'))('puppeteer-core');
 const { createServer } = await import(pathToFileURL(path.join(webui, 'node_modules/vite/dist/node/index.js')));
 const temp = await mkdtemp(path.join(tmpdir(), 'pomp-bg-sessions-'));
-const server = await createServer({ root: webui, cacheDir: path.join(temp, 'vite'), logLevel: 'error', server: { host: '127.0.0.1', port: 0 } });
+const server = await createServer({ root: webui, cacheDir: path.join(temp, 'vite'), logLevel: 'error', server: { host: '127.0.0.1', port: 0, hmr: false } });
 const shotDir = process.env.SHOT_DIR || '';
 let browser;
 
@@ -182,8 +182,127 @@ try {
   await page.waitForFunction(() => document.body.innerText.includes('상한(1개)'), { timeout: 8000 });
   assert.equal(await page.$eval(id('partner-tab-agent:pomp'), el => el.dataset.sessionId), cap2, 'Refused new-session at cap must keep current session intact');
 
+  // 6. One conversation's state never survives into another one, nor past a lost connection.
+  const ROOT = 'C:\\repo\\Pomp';
+  const emit = (...messages) => page.evaluate(list => {
+    for (const [type, payload] of list) window.pompMockHost.emit({ type, payload });
+  }, messages);
+  const info = sessionId => ['session/info', { sessionId, workingDirectory: ROOT, isStreaming: false, hasPendingAsyncWork: false }];
+  const tabsState = (current, others = []) => ['conversation/tabsState', { root: ROOT, sessionId: current, partner: { kind: 'agent', id: 'pomp' }, plans: [], backgroundSessions: [],
+    tabs: [current, ...others].map((sessionId, index) => ({ sessionId, partner: { kind: 'agent', id: index ? 'architect' : 'pomp' }, title: sessionId, isRunning: false })) }];
+  const worker = (id, status = 'running') => ({ id, agent: 'reviewer', description: `Task ${id}`, status, team: 'feature-dev', lastUpdate: Date.now(), progress: { durationMs: 1000 } });
+  const jobs = (sessionId, state, list, message = '') => ['workspace/backgroundState', { root: ROOT, sessionId, state, message, controlVersion: 0, stopAvailable: true,
+    controlPending: false, controlMessage: '', controlRequestId: '', jobs: list }];
+  const label = key => page.$eval(id(key), el => el.innerText.trim());
+
+  await load('locale=en&speed=1');
+  const own = await page.$eval(id('partner-tab-agent:pomp'), el => el.dataset.sessionId);
+  await click('tab-history');
+  await click('history-tab-team');
+  await emit(jobs(own, 'unavailable', [worker('pomp-own')], 'own workers'));
+  await visible(id('run-stop-pomp-own'));
+  assert.equal(await label('running-status-pomp-own'), 'Running', 'A host worker of the open conversation is current without the engine list');
+  // Another conversation's snapshot changes nothing here.
+  await emit(jobs('someone-else', 'unavailable', [worker('pomp-foreign')]), jobs('someone-else', 'loading', [worker('pomp-foreign')]), ['chat/notice', { level: 'info', message: 'after foreign' }]);
+  await page.waitForFunction(() => document.querySelector('#page-chat')?.textContent.includes('after foreign'));
+  assert.equal(await page.$(id('running-row-pomp-foreign')), null);
+  await visible(id('run-stop-pomp-own'));
+  // The connection is lost and returns. The old snapshot stays a record until the host reports the new engine's jobs.
+  await emit(['bridge/state', { state: 'reconnecting' }]);
+  await gone(id('run-stop-pomp-own'));
+  await emit(['bridge/state', { state: 'running' }], ['chat/notice', { level: 'info', message: 'after reconnect' }]);
+  await page.waitForFunction(() => document.querySelector('#page-chat')?.textContent.includes('after reconnect'));
+  assert.equal(await page.$(id('run-stop-pomp-own')), null, 'A snapshot from before the reconnect offers no Stop');
+  assert.notEqual(await label('running-status-pomp-own'), 'Running', 'A snapshot from before the reconnect is not live');
+  // A snapshot that overtakes the bridge's `running` belongs to the new connection.
+  await emit(['bridge/state', { state: 'starting' }], jobs(own, 'loading', [worker('pomp-next')]), ['bridge/state', { state: 'running' }]);
+  await visible(id('run-stop-pomp-next'));
+
+  // The next conversation's messages arrive before React has committed the one before it: its jobs are kept.
+  await page.evaluate(({ first, rest }) => {
+    const { setTimeout: real } = window;
+    window.pompMockHost.emit({ type: first[0], payload: first[1] });
+    const held = [];
+    window.setTimeout = fn => { held.push(fn); return 0; };
+    for (const [type, payload] of rest) window.pompMockHost.emit({ type, payload });
+    window.setTimeout = (fn, ms, ...args) => {
+      if (fn.name !== 'flush') return real(fn, ms, ...args);
+      window.setTimeout = real;
+      return real(() => { fn(); held.forEach(deliver => deliver()); }, ms);
+    };
+  }, { first: info('rapid-1'), rest: [info('rapid-2'), jobs('rapid-2', 'live', [worker('job-rapid')])] });
+  await visible(id('running-row-job-rapid'));
+
+  // The page gave up its request when the connection was lost, but the host still finished the switch: only the new conversation shows.
+  await load('locale=en&speed=1');
+  const left = await page.$eval(id('partner-tab-agent:pomp'), el => el.dataset.sessionId);
+  await emit(['chat/turnStarted', { promptId: 'left-turn', text: 'Question of the left chat' }],
+    ['permission/request', { requestId: 'left-permission', source: 'hostTool', kind: 'exec', toolName: 'run_terminal', title: 'Left chat permission' }]);
+  await page.waitForFunction(() => document.querySelector('#page-chat')?.innerText.includes('Left chat permission'));
+  await emit(['session/newResult', { requestId: 'abandoned', status: 'completed' }], tabsState('chat-new', [left]), info('chat-new'));
+  await visible('.partner-tab[data-session-id="chat-new"].active');
+  await page.waitForFunction(() => !document.querySelector('#page-chat').innerText.includes('Question of the left chat'), { timeout: 3000 })
+    .catch(() => assert.fail('The left conversation\'s transcript is shown in the new one'));
+  assert.doesNotMatch(await page.$eval('#page-chat', el => el.innerText), /Left chat permission/, 'The left conversation\'s approval is not offered in the new one');
+  await page.waitForFunction(() => !document.querySelector('[data-testid="stop"]'));
+
+  // An agent and a team work at the same time: each keeps its own messages and its own Stop across switches.
+  await load('locale=en&speed=0.5', 420);
+  const agentTab = await page.$eval(id('partner-tab-agent:pomp'), el => el.dataset.sessionId);
+  const chatText = () => page.$eval('.transcript', el => el.innerText);
+  await sendMessage('Work of the agent chat');
+  await click('partner-chip');
+  await visible(`${id('partner-popover')} [role="option"]`);
+  await page.evaluate(() => [...document.querySelectorAll('[data-testid="partner-popover"] [role="option"]')].find(el => el.innerText.includes('기능 개발팀')).click());
+  await visible(`${id('partner-tab-team:feature-dev')}.active`);
+  const teamTab = await page.$eval(id('partner-tab-team:feature-dev'), el => el.dataset.sessionId);
+  await sendMessage('Work of the team chat');
+  await visible(`${id('partner-tab-dot-agent:pomp')}[data-mark="running"]`);
+  assert.doesNotMatch(await chatText(), /Work of the agent chat/);
+  await (await visible(`${id('partner-tab-agent:pomp')} [role="tab"]`)).click();
+  await visible(id('stop'));
+  await visible(`${id('partner-tab-dot-team:feature-dev')}[data-mark="running"]`);
+  await page.waitForFunction(() => document.querySelector('.transcript')?.innerText.includes('Work of the agent chat'));
+  assert.doesNotMatch(await chatText(), /Work of the team chat/);
+  await click('stop');
+  await gone(id('stop'));
+  assert.deepEqual(await page.evaluate(() => window.pompMockHost.sent.filter(m => m.type === 'chat/stop').map(m => m.payload.sessionId)), [agentTab]);
+  await visible(`${id('partner-tab-dot-team:feature-dev')}[data-mark="running"]`);
+  await (await visible(`${id('partner-tab-team:feature-dev')} [role="tab"]`)).click();
+  await visible(id('stop'));
+  await page.waitForFunction(() => document.querySelector('.transcript')?.innerText.includes('Work of the team chat'));
+  assert.doesNotMatch(await chatText(), /Work of the agent chat/);
+  await click('stop');
+  await gone(id('stop'));
+  assert.equal(await page.evaluate(() => window.pompMockHost.sent.findLast(m => m.type === 'chat/stop').payload.sessionId), teamTab);
+
+  await load('locale=en&speed=1');
+  // Screen control belongs to the conversation that switched it on. A live one replays before its own panels arrive.
+  const computer = desktop => ['computer/state', { policy: 'perConversation', available: true, desktop, pending: false, browser: false, acpScope: null, message: null, ownerElsewhere: null }];
+  await emit(computer(true));
+  await visible(`${id('computer-toggle')}[aria-pressed="true"]`);
+  await emit(['session/newResult', { status: 'completed', replaySessionId: 'chat-live' }], tabsState('chat-live', ['chat-new']), info('chat-live'),
+    ['chat/replayBegin', {}], ['chat/turnStarted', { promptId: 'live-turn', text: 'Question of the live chat' }], ['chat/replayEnd', {}]);
+  await page.waitForFunction(() => document.querySelector('.transcript')?.innerText.includes('Question of the live chat'));
+  assert.equal(await page.$(`${id('computer-toggle')}[aria-pressed="true"]`), null, 'The left conversation\'s screen control is not shown as this one\'s');
+  await emit(computer(false));
+  await visible(`${id('computer-toggle')}[aria-pressed="false"]`);
+
+  // A side question whose engine went away has ended: a new one can be asked after the reconnect.
+  await load('locale=en&speed=1');
+  const ask = await visible(`${id('composer-input')}:enabled`);
+  await ask.focus();
+  await page.keyboard.sendCharacter('/btw What is running?');
+  await page.keyboard.press('Enter');
+  await visible('.btw-status.running');
+  await emit(['bridge/state', { state: 'reconnecting' }]);
+  await visible('.btw-status.interrupted', 3000);
+  await emit(['bridge/state', { state: 'running' }]);
+  await (await visible(`${id('btw-input')}:enabled`)).type('And now?');
+  await visible(`${id('btw-ask')}:enabled`);
+
   assert.deepEqual(errors, []);
-  console.log('PASS: background-sessions (single-tab switch, running/waiting/unseen-done dots, idle auto-reap persistence, manual stop, tab close confirm, concurrency cap).');
+  console.log('PASS: background-sessions (single-tab switch, running/waiting/unseen-done dots, idle auto-reap persistence, manual stop, tab close confirm, concurrency cap, conversation and reconnect isolation).');
 } finally {
   if (browser) await browser.close();
   await server.close();

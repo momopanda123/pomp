@@ -190,13 +190,13 @@ namespace Pomp.Features
                 item.PatchText = await ReadPatchAsync(patchPath, token).ConfigureAwait(false);
                 if (item.PatchText.Trim().Length == 0)
                 {
-                    NoticeFor(item, "info", PompLanguage.Pick(agent + " · 변경 없음", agent + " · No changes"));
+                    NoticeFor(item, "info", PompLanguage.Pick("{0} · 변경 없음", "{0} · No changes", agent));
                     return;
                 }
 
                 item.RepoRoot = PompSession.FindGitRoot(item.Root) ?? throw new InvalidDataException(PompLanguage.Pick("작업 영역이 Git 저장소가 아니에요.", "The workspace is not a Git repository."));
                 item.Changes = GitPatch.Parse(item.PatchText);
-                if (item.Changes.Count == 0) { NoticeFor(item, "info", PompLanguage.Pick(agent + " · 텍스트 변경 없음", agent + " · No text changes")); return; }
+                if (item.Changes.Count == 0) { NoticeFor(item, "info", PompLanguage.Pick("{0} · 텍스트 변경 없음", "{0} · No text changes", agent)); return; }
                 foreach (var change in item.Changes) FullPath(item, change);
             }
             catch (Exception ex) when (!(ex is OperationCanceledException))
@@ -219,14 +219,14 @@ namespace Pomp.Features
 
             if (full)
             {
-                NoticeFor(item, "warning", PompLanguage.Pick(agent + " · 격리 결과를 둘 공간이 없어요", agent + " · No room for the isolation result"));
+                NoticeFor(item, "warning", PompLanguage.Pick("{0} · 격리 결과를 둘 공간이 없어요", "{0} · No room for the isolation result", agent));
                 return;
             }
 
             Publish();
             NoticeFor(item, item.Status == "blocked" ? "warning" : "info", item.Status == "blocked"
-                ? PompLanguage.Pick(agent + " · 격리 결과 준비 실패 · " + item.Message, agent + " · Isolation result failed · " + item.Message)
-                : PompLanguage.Pick(agent + " · 검토 대기 · 파일 " + item.Changes.Count + "개", agent + " · Awaiting review · " + item.Changes.Count + " files"));
+                ? PompLanguage.Pick("{0} · 격리 결과 준비 실패 · {1}", "{0} · Isolation result failed · {1}", agent, item.Message)
+                : PompLanguage.Pick("{0} · 검토 대기 · 파일 {1}개", "{0} · Awaiting review · {1} files", agent, item.Changes.Count));
         }
 
         public async Task HandleAsync(JObject args)
@@ -292,10 +292,9 @@ namespace Pomp.Features
                 {
                     Source = PermissionSource.HostTool, Kind = PermissionKind.FileWrite, ToolName = ApplyToolName, Target = root, CanRemember = false, RequiresUserDecision = true,
                     Title = item.IsTeam
-                        ? PompLanguage.Pick("팀 " + item.Agent + "의 격리 결과를 적용할까요?", "Apply team " + item.Agent + "'s isolated result?")
-                        : PompLanguage.Pick("구성원 " + item.Agent + "의 격리 결과를 적용할까요?", "Apply member " + item.Agent + "'s isolated result?"),
-                    Message = PompLanguage.Pick("파일 " + plan.Count + "개 · 추가 " + created + "개 · 삭제 " + deleted + "개",
-                        plan.Count + " files · " + created + " added · " + deleted + " deleted"),
+                        ? PompLanguage.Pick("팀 {0}의 격리 결과를 적용할까요?", "Apply team {0}'s isolated result?", item.Agent)
+                        : PompLanguage.Pick("구성원 {0}의 격리 결과를 적용할까요?", "Apply member {0}'s isolated result?", item.Agent),
+                    Message = PompLanguage.Pick("파일 {0}개 · 추가 {1}개 · 삭제 {2}개", "{0} files · {1} added · {2} deleted", plan.Count, created, deleted),
                     Diff = item.PatchText.Length > ApprovalDiffChars ? item.PatchText.Substring(0, ApprovalDiffChars) : item.PatchText,
                 }, token).ConfigureAwait(false);
                 if (!answer.IsAllowed)
@@ -339,20 +338,32 @@ namespace Pomp.Features
                 var full = FullPath(item, change);
                 ProjectData.CheckDirectPath(full);
                 var buffer = await buffers.ReadAsync(full, token).ConfigureAwait(false);
-                if (buffer?.IsDirty == true) throw new InvalidOperationException(PompLanguage.Pick("저장하지 않은 변경이 있는 파일이에요: " + change.Path, "This file has unsaved changes: " + change.Path));
+                if (buffer?.IsDirty == true) throw new InvalidOperationException(PompLanguage.Pick("저장하지 않은 변경이 있는 파일이에요: {0}", "This file has unsaved changes: {0}", change.Path));
                 var planned = new PlannedFile { Path = full, Display = change.Path, Change = change, Existed = File.Exists(full) };
                 if (planned.Existed)
                 {
                     var bytes = await Task.Run(() => File.ReadAllBytes(full), token).ConfigureAwait(false);
                     // Git includes a UTF-8 BOM in line one. Keep it as text through comparison, write and rollback.
                     try { planned.Before = StrictUtf8.GetString(bytes); }
-                    catch (DecoderFallbackException) { throw new InvalidOperationException(PompLanguage.Pick("UTF-8이 아닌 파일은 적용할 수 없어요: " + change.Path, "Files that are not UTF-8 cannot be applied: " + change.Path)); }
+                    catch (DecoderFallbackException) { throw new InvalidOperationException(PompLanguage.Pick(
+                        "UTF-8이 아닌 파일은 적용할 수 없어요: {0}",
+                        "Files that are not UTF-8 cannot be applied: {0}",
+                        change.Path)); }
                 }
 
-                if (change.Kind == GitPatch.ChangeKind.Create && planned.Existed) throw new InvalidOperationException(PompLanguage.Pick("새로 만들 파일이 이미 있어요: " + change.Path, "The file to create already exists: " + change.Path));
-                if (change.Kind != GitPatch.ChangeKind.Create && !planned.Existed) throw new InvalidOperationException(PompLanguage.Pick("바꿀 파일이 없어요: " + change.Path, "The file to change does not exist: " + change.Path));
+                if (change.Kind == GitPatch.ChangeKind.Create && planned.Existed) throw new InvalidOperationException(PompLanguage.Pick(
+                    "새로 만들 파일이 이미 있어요: {0}",
+                    "The file to create already exists: {0}",
+                    change.Path));
+                if (change.Kind != GitPatch.ChangeKind.Create && !planned.Existed) throw new InvalidOperationException(PompLanguage.Pick(
+                    "바꿀 파일이 없어요: {0}",
+                    "The file to change does not exist: {0}",
+                    change.Path));
                 planned.After = GitPatch.Apply(change, planned.Before);
-                if (planned.Before.Length > MaxFileChars || planned.After.Length > MaxFileChars) throw new InvalidOperationException(PompLanguage.Pick("파일이 너무 커요: " + change.Path, "The file is too large: " + change.Path));
+                if (planned.Before.Length > MaxFileChars || planned.After.Length > MaxFileChars) throw new InvalidOperationException(PompLanguage.Pick(
+                    "파일이 너무 커요: {0}",
+                    "The file is too large: {0}",
+                    change.Path));
                 plan.Add(planned);
             }
 
@@ -404,7 +415,7 @@ namespace Pomp.Features
             var full = Path.GetFullPath(Path.Combine(item.RepoRoot, change.Path.Replace('/', Path.DirectorySeparatorChar)));
             var root = Path.GetFullPath(item.Root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
             if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException(PompLanguage.Pick("작업 영역 밖의 파일을 바꾸는 결과예요: " + change.Path, "The result changes a file outside the workspace: " + change.Path));
+                throw new InvalidDataException(PompLanguage.Pick("작업 영역 밖의 파일을 바꾸는 결과예요: {0}", "The result changes a file outside the workspace: {0}", change.Path));
             return full;
         }
 

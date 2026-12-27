@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-    Builds the pomp Visual Studio extensions: optional WebUI bundle, then both VSIX projects, then copies the .vsix files
-    to artifacts\.
+    Builds the pomp Visual Studio extensions: WebUI bundle and omp extension vendor bundle (optional), then the VSIX projects,
+    then copies the .vsix files to artifacts\.
 
 .DESCRIPTION
     1. WebUI (optional): when src\Pomp.WebUI\package.json exists, runs "npm ci" (or "npm install" without a lockfile) and
@@ -14,9 +14,7 @@
        (<version> = the <Version> of Directory.Build.props, the same number the manifests carry), then removes the other
        versions of each flavor it built from artifacts\ (Pomp.VS2022-0.6.8.vsix, ...). Subfolders of artifacts\ are not touched.
 
-    Every VSIX ships the locally patched omp engine pinned in engines\omp\engine.props (version, size, SHA-256).
-    If the cache is missing or mismatched, this script builds the pinned upstream source plus the pinned POMP patch
-    with build\build-omp.ps1. Git, Bun, Rust/Cargo and Visual Studio C++ build tools are required for a clean build.
+    The packages contain no omp executable: POMP runs the user's installed official omp and installs it when it is missing.
 
     Works in Windows PowerShell 5.1 and PowerShell 7.
 
@@ -29,12 +27,6 @@
 .PARAMETER SkipWebUI
     Do not run npm: use an existing src\Pomp.WebUI\dist (or the placeholder page) and src\Pomp.OmpExtension\vendor.
 
-.PARAMETER OmpExe
-    Optional local copy of the pinned locally patched omp engine to package as omp\omp.exe instead of the build cache
-    (MSBuild property PompOmpExe), e.g. for an offline build. It must match engines\omp\engine.props (same SHA-256);
-    the build fails (POMP1011). A relative path is resolved against the current directory (not the project directory, as MSBuild
-    would do) and the script fails when the file does not exist; the resolved absolute path is what MSBuild receives.
-
 .PARAMETER MSBuildPath
     Explicit MSBuild.exe; by default the newest Visual Studio installation with MSBuild is used (vswhere).
 
@@ -45,7 +37,7 @@
     .\build\build.ps1 -SkipWebUI
 
 .EXAMPLE
-    .\build\build.ps1 -Configuration Debug -Flavor VS2022 -OmpExe C:\tools\omp.exe
+    .\build\build.ps1 -Configuration Debug -Flavor VS2022
 #>
 [CmdletBinding()]
 param(
@@ -56,8 +48,6 @@ param(
     [string]$Flavor = 'All',
 
     [switch]$SkipWebUI,
-
-    [string]$OmpExe,
 
     [string]$MSBuildPath,
 
@@ -110,11 +100,6 @@ function Invoke-Tool([string]$file, [string[]]$arguments, [string]$workingDirect
     }
 }
 
-# MSBuild splits "-p:" values on ';' and ',' and expands $(...), @(...) and %XX, so escape what can legally appear in a Windows path.
-function ConvertTo-MSBuildPropertyValue([string]$value) {
-    return $value.Replace('%', '%25').Replace(';', '%3B').Replace(',', '%2C').Replace('$', '%24').Replace('@', '%40').Replace("'", '%27')
-}
-
 function Find-MSBuild {
     if ($MSBuildPath) {
         if (-not (Test-Path $MSBuildPath)) {
@@ -154,19 +139,6 @@ function Find-MSBuild {
     return $found
 }
 
-# ---- 0. Arguments ---------------------------------------------------------------------------------------
-
-# MSBuild would resolve a relative PompOmpExe against the project directory, so resolve it against the caller's directory here and
-# fail early (before npm/MSBuild) with a clear message when the file is missing. The Pomp.Vsix targets re-check it (POMP1001/POMP1002).
-if ($OmpExe) {
-    if (-not (Test-Path -LiteralPath $OmpExe -PathType Leaf)) {
-        throw "-OmpExe '$OmpExe' does not exist or is not a file."
-    }
-
-    $OmpExe = (Resolve-Path -LiteralPath $OmpExe).ProviderPath
-    Write-Step "omp engine taken from: $OmpExe"
-}
-
 # ---- 1. WebUI -------------------------------------------------------------------------------------------
 
 $webUiPackageJson = Join-Path $webUiDir 'package.json'
@@ -201,25 +173,7 @@ else {
     }
 }
 
-# ---- 2. Patched omp engine ------------------------------------------------------------------------------
-
-if (-not $OmpExe) {
-    $engineProps = [xml](Get-Content -LiteralPath (Join-Path $repoRoot 'engines\omp\engine.props') -Raw)
-    $engineVersion = $engineProps.Project.PropertyGroup.PompOmpVersion
-    $engineFile = Join-Path $artifactsDir "engines\omp\$engineVersion\omp.exe"
-    $needsEngine = -not (Test-Path -LiteralPath $engineFile -PathType Leaf)
-    if (-not $needsEngine) {
-        $needsEngine = (Get-FileHash -LiteralPath $engineFile -Algorithm SHA256).Hash -ne
-            $engineProps.Project.PropertyGroup.PompOmpSha256
-    }
-    if ($needsEngine) {
-        Write-Step 'Building locally patched omp engine'
-        if ($DryRun) { Write-Host '[dry-run] build\build-omp.ps1' }
-        else { & (Join-Path $PSScriptRoot 'build-omp.ps1') }
-    }
-}
-
-# ---- 3. VSIX --------------------------------------------------------------------------------------------
+# ---- 2. VSIX --------------------------------------------------------------------------------------------
 
 Write-Step 'Locating MSBuild'
 $msbuild = if ($DryRun -and -not $MSBuildPath) { try { Find-MSBuild } catch { 'MSBuild.exe' } } else { Find-MSBuild }
@@ -258,10 +212,6 @@ foreach ($item in $projects) {
         '-verbosity:minimal',
         '-nologo'
     )
-
-    if ($OmpExe) {
-        $arguments += "-p:PompOmpExe=$(ConvertTo-MSBuildPropertyValue $OmpExe)"
-    }
 
     Invoke-Tool $msbuild $arguments $repoRoot
 

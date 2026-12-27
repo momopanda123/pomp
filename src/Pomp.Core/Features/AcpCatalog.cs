@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json;
@@ -34,6 +36,8 @@ namespace Pomp.Features
         private IPompLogger _logger = NullPompLogger.Instance;
         private int _generation;
         private bool _needsVerification;
+        // Models whose efforts were already asked for in this window. A refusal must not start the CLI again and again.
+        private readonly HashSet<string> _asked = new HashSet<string>(StringComparer.Ordinal);
 
         internal event Action? Changed;
 
@@ -60,14 +64,25 @@ namespace Pomp.Features
             if (restored != null) Changed?.Invoke();
         }
 
-        internal bool ClaimStartupVerification(out int generation)
+        /// <summary>True once for a restored catalog, and once for models whose efforts are still unknown.</summary>
+        internal bool ClaimVerification(out int generation)
         {
             lock (_lock)
             {
                 generation = _generation;
                 if (!_needsVerification || _models == null) return false;
                 _needsVerification = false;
+                foreach (var model in _models) _asked.Add((string)model["id"]!);
                 return true;
+            }
+        }
+
+        internal void ReleaseVerification()
+        {
+            lock (_lock)
+            {
+                _asked.Clear();
+                _needsVerification = _models != null;
             }
         }
 
@@ -109,13 +124,20 @@ namespace Pomp.Features
             JArray? toSave;
             lock (_lock)
             {
-                if (expectedGeneration.HasValue && _generation != expectedGeneration.Value) return;
+                if (expectedGeneration.HasValue && _generation != expectedGeneration.Value)
+                {
+                    // A chat published a newer list meanwhile. Only the efforts it could not know are still news.
+                    if (models == null || _models == null) return;
+                    models = WithKnownLevels(_models, models);
+                }
+                else if (models != null) models = WithKnownLevels(models, _models);
                 file = _file;
                 logger = _logger;
-                _needsVerification = false;
+                if (models == null) _asked.Clear();
+                _needsVerification = models?.Any(model => model["thinkingLevels"] == null && !_asked.Contains((string)model["id"]!)) == true;
                 if (!JToken.DeepEquals(_models, models))
                 {
-                    _models = (JArray?)models?.DeepClone();
+                    _models = models;
                     _generation++;
                     changed = true;
                 }
@@ -124,6 +146,16 @@ namespace Pomp.Features
 
             if (file != null) Persist(file, toSave, logger);
             if (changed) Changed?.Invoke();
+        }
+
+        /// <summary>A copy of <paramref name="models"/> whose unknown efforts come from an earlier answer for the same model.</summary>
+        private static JArray WithKnownLevels(JArray models, JArray? known)
+        {
+            var rows = (JArray)models.DeepClone();
+            foreach (var row in rows)
+                if (row["thinkingLevels"] == null && known?.FirstOrDefault(model => (string?)model["id"] == (string?)row["id"])?["thinkingLevels"] is { } levels)
+                    row["thinkingLevels"] = levels.DeepClone();
+            return rows;
         }
 
         private static JArray? ReadModels(string file)
@@ -164,8 +196,10 @@ namespace Pomp.Features
                     }
                     var row = new JObject
                     {
-                        ["provider"] = Provider, ["id"] = id, ["name"] = name, ["thinkingLevels"] = levels,
+                        ["provider"] = Provider, ["id"] = id, ["name"] = name,
                     };
+                    // Earlier versions saved an empty list for efforts they did not know.
+                    if (levels.Count > 0) row["thinkingLevels"] = levels;
                     if (item["contextWindow"]?.Type == JTokenType.Integer && (long)item["contextWindow"]! > 0)
                         row["contextWindow"] = (long)item["contextWindow"]!;
                     sanitized.Add(row);
@@ -206,7 +240,7 @@ namespace Pomp.Features
         {
             lock (_lock)
             {
-                var choices = activeModels ?? _models;
+                var choices = activeModels == null ? _models : WithKnownLevels(activeModels, _models);
                 providers.Add(new JObject
                 {
                     ["id"] = Provider, ["name"] = "Antigravity ACP", ["kind"] = "signIn",

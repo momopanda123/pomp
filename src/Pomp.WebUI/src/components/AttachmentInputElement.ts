@@ -15,7 +15,6 @@ const codeHighlight = 'pomp-draft-code';
 const lf = (text: string) => text.replace(/\r\n?/gu, '\n');
 const isAttachment = (span: Span): span is Attachment => !('reference' in span);
 const isBlock = (node: Node | null) => node?.nodeName === 'DIV' || node?.nodeName === 'P';
-const translations = { ko: makeTranslate('ko'), en: makeTranslate('en') };
 
 /** A single index for value, DOM selection and Range geometry. Chromium may split text into
  * several nodes, create a div for Enter, and end an empty visual line with a placeholder br. */
@@ -477,7 +476,7 @@ export class AttachmentInputElement extends BrowserElement {
     const key = this.keys.get(identity) ?? String(this.attachments.size + 1);
     this.keys.set(identity, key);
     node.dataset.attachmentKey = key; this.attachments.set(key, span);
-    const t = translations[localeFromHost(doc.documentElement.lang)];
+    const t = makeTranslate(localeFromHost(doc.documentElement.lang));
     const remove = doc.createElement('button'); remove.type = 'button'; remove.textContent = '×';
     remove.disabled = this.disabled || this.readOnly;
     if ('partner' in span) {

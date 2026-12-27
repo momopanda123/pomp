@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -350,6 +351,81 @@ namespace Pomp.Features
             public Dictionary<string, string> Titles { get; } = new Dictionary<string, string>(StringComparer.Ordinal);
             public HashSet<string> Hidden { get; } = new HashSet<string>(StringComparer.Ordinal);
             public Dictionary<string, DateTime> ActivityUtc { get; } = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+            /// <summary>What a list needs without the CLI, for the sessions it reported or that were opened here.</summary>
+            public Dictionary<string, AcpSessionRow> Sessions { get; } = new Dictionary<string, AcpSessionRow>(StringComparer.Ordinal);
+            /// <summary>The CLI has reported its sessions: a closed conversation missing from <see cref="Sessions"/> is gone there.</summary>
+            internal bool Listed { get; set; }
+
+            /// <summary>The user's name, else the first question, else the CLI's own title (made from POMP's instructions).</summary>
+            public string? TitleOf(string id)
+            {
+                if (Titles.TryGetValue(id, out var title)) return title;
+                return Sessions.TryGetValue(id, out var row) ? row.Question ?? row.Title : null;
+            }
+        }
+
+        internal sealed class AcpSessionRow
+        {
+            public string? Title { get; set; }
+            public string? Question { get; set; }
+            public DateTime? UpdatedUtc { get; set; }
+            /// <summary>Reported by the CLI; kept with the other message times (<see cref="AcpMeta.ActivityUtc"/>).</summary>
+            public DateTime? LastMessageUtc { get; set; }
+        }
+
+        /// <summary>Replaces the CLI's part of the known sessions; first questions stay.</summary>
+        internal void RememberAcpSessions(string root, IReadOnlyDictionary<string, AcpSessionRow> listed)
+        {
+            lock (Gate)
+            {
+                var file = AcpMetaFile(root);
+                var meta = LoadAcpMeta(file, forWrite: true);
+                var changed = !meta.Listed;
+                meta.Listed = true;
+                // A CLI may not report a session that has only just begun.
+                var open = new HashSet<string>(Read(root).Conversations.Where(e => e.Open).Select(e => e.SessionId), StringComparer.Ordinal);
+                foreach (var gone in meta.Sessions.Keys.Where(id => !listed.ContainsKey(id) && !open.Contains(id)).ToList()) changed |= meta.Sessions.Remove(gone);
+                foreach (var pair in listed)
+                {
+                    if (!ValidId(pair.Key) || meta.Hidden.Contains(pair.Key)) continue;
+                    if (pair.Value.LastMessageUtc is DateTime message && !(meta.ActivityUtc.TryGetValue(pair.Key, out var saved) && saved >= message))
+                    {
+                        meta.ActivityUtc[pair.Key] = message;
+                        changed = true;
+                    }
+                    if (!meta.Sessions.TryGetValue(pair.Key, out var row)) { meta.Sessions[pair.Key] = row = new AcpSessionRow(); changed = true; }
+                    changed |= row.Title != pair.Value.Title || row.UpdatedUtc != pair.Value.UpdatedUtc;
+                    row.Title = pair.Value.Title;
+                    row.UpdatedUtc = pair.Value.UpdatedUtc;
+                }
+                if (changed) WriteAcpMeta(file, meta);
+            }
+        }
+
+        /// <summary>
+        /// The rows of the ACP conversations known here, the same whichever conversation asks. <paramref name="active"/> is listed even
+        /// before the CLI reports it.
+        /// </summary>
+        internal List<JObject> ListAcpSessions(string root, string? active)
+        {
+            var meta = ReadAcpMeta(root);
+            var saved = Read(root).Conversations;
+            var ids = new HashSet<string>(meta.Sessions.Keys, StringComparer.Ordinal);
+            ids.UnionWith(saved.Where(e => PompSession.IsAcpId(e.SessionId) && (e.Open || !meta.Listed)).Select(e => e.SessionId));
+            if (PompSession.IsAcpId(active)) ids.Add(active!);
+            var rows = new List<JObject>();
+            foreach (var id in ids)
+            {
+                if (meta.Hidden.Contains(id) && id != active) continue;
+                meta.Sessions.TryGetValue(id, out var known);
+                var activity = meta.ActivityUtc.TryGetValue(id, out var at) ? at : (DateTime?)null;
+                var row = new JObject { ["id"] = id, ["sessionId"] = id, ["title"] = meta.TitleOf(id), ["current"] = id == active };
+                if (meta.Titles.TryGetValue(id, out var name)) row["name"] = name;
+                if ((known?.UpdatedUtc ?? activity) is DateTime modified) row["modifiedUtc"] = modified.ToString("O", CultureInfo.InvariantCulture);
+                if (activity is DateTime last) row["activityUtc"] = last.ToString("O", CultureInfo.InvariantCulture);
+                rows.Add(row);
+            }
+            return rows;
         }
 
         private string AcpMetaFile(string root) => ProjectData.File(string.IsNullOrWhiteSpace(root) ? Path.Combine(dataDirectory, "workspace") : root, "acp-sessions.json");
@@ -374,19 +450,26 @@ namespace Pomp.Features
 
         // Older clients replay undated messages. Seed those once from the pre-load listing;
         // after that, only a timestamp from a chat bubble can advance the saved time.
-        internal void RememberAcpActivity(string root, string sessionId, DateTime? messageUtc, DateTime? fallbackUtc)
+        internal void RememberAcpActivity(string root, string sessionId, DateTime? messageUtc, DateTime? fallbackUtc, string? question = null)
         {
-            if ((messageUtc ?? fallbackUtc) is not DateTime time) return;
+            var reported = messageUtc ?? fallbackUtc;
+            if (reported == null && string.IsNullOrEmpty(question)) return;
             try
             {
                 lock (Gate)
                 {
                     var file = AcpMetaFile(root);
                     var meta = LoadAcpMeta(file, forWrite: true);
-                    if (meta.Hidden.Contains(sessionId) || (meta.ActivityUtc.TryGetValue(sessionId, out var previous) &&
-                        (!messageUtc.HasValue || previous >= time))) return;
-                    meta.ActivityUtc[sessionId] = time;
-                    WriteAcpMeta(file, meta);
+                    if (meta.Hidden.Contains(sessionId)) return;
+                    var changed = false;
+                    if (reported is DateTime time && !(meta.ActivityUtc.TryGetValue(sessionId, out var previous) && (!messageUtc.HasValue || previous >= time)))
+                    {
+                        meta.ActivityUtc[sessionId] = time;
+                        changed = true;
+                    }
+                    if (!meta.Sessions.TryGetValue(sessionId, out var row)) { meta.Sessions[sessionId] = row = new AcpSessionRow(); changed = true; }
+                    if (!string.IsNullOrEmpty(question) && row.Question != question) { row.Question = question; changed = true; }
+                    if (changed) WriteAcpMeta(file, meta);
                 }
             }
             catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
@@ -420,6 +503,7 @@ namespace Pomp.Features
                 meta.Hidden.Add(sessionId);
                 meta.Titles.Remove(sessionId);
                 meta.ActivityUtc.Remove(sessionId);
+                meta.Sessions.Remove(sessionId);
                 WriteAcpMeta(file, meta);
             }
         }
@@ -446,6 +530,14 @@ namespace Pomp.Features
                 foreach (var p in activity.Properties())
                     if (ValidId(p.Name) && RecentSessionStore.TimestampUtc(p.Value) is DateTime stamp)
                         meta.ActivityUtc[p.Name] = stamp;
+            meta.Listed = obj.GetBool("listed") == true;
+            if (obj["sessions"] is JObject sessions)
+                foreach (var p in sessions.Properties())
+                    if (ValidId(p.Name) && p.Value is JObject row)
+                        meta.Sessions[p.Name] = new AcpSessionRow
+                        {
+                            Title = row.GetString("title"), Question = row.GetString("question"), UpdatedUtc = RecentSessionStore.TimestampUtc(row["updatedUtc"]),
+                        };
             return meta;
         }
 
@@ -464,9 +556,28 @@ namespace Pomp.Features
                 foreach (var pair in meta.ActivityUtc) activity[pair.Key] = new DateTimeOffset(pair.Value).ToUnixTimeMilliseconds();
                 obj["activityUtc"] = activity;
             }
+            if (meta.Listed) obj["listed"] = true;
+            if (meta.Sessions.Count != 0)
+            {
+                var sessions = new JObject();
+                foreach (var pair in meta.Sessions)
+                {
+                    var row = new JObject();
+                    if (pair.Value.Title != null) row["title"] = pair.Value.Title;
+                    if (pair.Value.Question != null) row["question"] = pair.Value.Question;
+                    if (pair.Value.UpdatedUtc is DateTime updated) row["updatedUtc"] = new DateTimeOffset(updated).ToUnixTimeMilliseconds();
+                    sessions[pair.Key] = row;
+                }
+                obj["sessions"] = sessions;
+            }
             var text = obj.ToString(Formatting.None);
-            // Cached times may never crowd a title or a hidden session out of the bounded store.
-            if (Encoding.UTF8.GetByteCount(text) > MaxBytes && obj.Remove("activityUtc")) text = obj.ToString(Formatting.None);
+            // Cached data may never crowd a title or a hidden session out of the bounded store.
+            foreach (var cached in new[] { "activityUtc", "sessions" })
+                if (Encoding.UTF8.GetByteCount(text) > MaxBytes && obj.Remove(cached))
+                {
+                    if (cached == "sessions") obj.Remove("listed");
+                    text = obj.ToString(Formatting.None);
+                }
             LocalStoreJson.Write(file, text, MaxBytes, meta.SourceHash);
         }
     }

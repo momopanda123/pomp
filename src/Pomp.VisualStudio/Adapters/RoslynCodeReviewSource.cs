@@ -67,12 +67,12 @@ namespace Pomp.VisualStudio.Adapters
                 }
                 if (scan.Target != null) break;
             }
-            scan.Notices.Add(PompLanguage.Pick("Roslyn 구문 검사 · 문서 " + files + "개", "Roslyn syntax checks · " + files + " documents"));
+            scan.Notices.Add(PompLanguage.Pick("Roslyn 구문 검사 · 문서 {0}개", "Roslyn syntax checks · {0} documents", files));
             if (scan.Limited) scan.Notices.Add(PompLanguage.Pick("Roslyn 검토 한도에 도달했어요.", "Roslyn review limit reached."));
             if (oversized > 0)
             {
                 scan.Limited = true;
-                scan.Notices.Add(PompLanguage.Pick("큰 Roslyn 문서 " + oversized + "개 제외", "Oversized Roslyn documents omitted: " + oversized));
+                scan.Notices.Add(PompLanguage.Pick("큰 Roslyn 문서 {0}개 제외", "Oversized Roslyn documents omitted: {0}", oversized));
             }
         }
         public async Task<bool> VerifyEvidenceAsync(string root, string path, string hash, int line, string evidence, CancellationToken token)

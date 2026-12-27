@@ -8,7 +8,7 @@
 /* Conversation selection leads the header actions; the task editor is the first block of the card body. */
 .work-plan .ui-form { border-bottom: 1px solid var(--pomp-border); }
 .work-plan > .view-section-header > .view-section-actions { flex: 1 1 100%; margin-left: 0; justify-content: flex-start; }
-.work-plan > .view-section-header > .view-section-actions > .btn { flex: 1 1 6em; min-width: 0; max-width: 100%; align-self: stretch; padding-inline: 2px; white-space: normal; }
+.work-plan > .view-section-header > .view-section-actions > .btn { flex: 1 0 auto; min-width: 0; max-width: 100%; align-self: stretch; padding-inline: 2px; white-space: normal; }
 .agent-plan .plan-conversation-field { flex: 1 1 100%; min-width: 0; }
 .plan-conversation-picker { position: relative; }
 .plan-conversation-trigger { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; max-width: 100%;

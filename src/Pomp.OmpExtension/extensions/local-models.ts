@@ -16,8 +16,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import * as dns from "node:dns/promises";
 import * as net from "node:net";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { isPompHost } from "../lib/vs-state.ts";
 import { disableQwenReasoningPayload } from "../lib/local-reasoning.ts";
@@ -46,7 +44,7 @@ export interface LocalModel {
 	 * Effort levels offered for this model: from POMP's gateway (`reasoning_efforts`), omp's catalog, the server's `/props`
 	 * template or `/api/show` capabilities, or recognized reasoning model families.
 	 */
-	thinking?: { mode: "effort"; efforts: string[]; defaultLevel?: string };
+	thinking?: { mode: "effort"; efforts: string[]; defaultLevel?: string; requiresEffort?: boolean };
 	compat?: Record<string, unknown>;
 	input: ("text" | "image")[];
 	cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
@@ -68,7 +66,7 @@ export interface ServerModelHint {
 /** What omp's own catalog knows about `provider/id`: whether it thinks, and its levels. */
 export type CatalogLookup = (provider: string, id: string) => { reasoning?: boolean; thinking?: { efforts?: readonly string[]; defaultLevel?: string } } | undefined;
 
-type FetchInit = { method?: string; headers: Record<string, string>; body?: string; signal: AbortSignal };
+type FetchInit = { method?: string; headers: Record<string, string>; body?: string; signal: AbortSignal; keepalive?: boolean };
 type Fetch = (url: string, init: FetchInit) => Promise<{ ok: boolean; status?: number; text(): Promise<string> }>;
 
 const SERVER_ID = /^local-[a-z0-9-]{1,40}$/;
@@ -260,8 +258,31 @@ export async function probeTcpReachable(address: string, timeoutMs = CONNECT_PRO
 	});
 }
 
+/** What this module uses of omp's own catalog; each part stays empty when this omp does not have it in the expected place. */
+interface CatalogHelpers { getModel?: CatalogLookup; defaults: Readonly<Record<string, string>> }
+let catalogHelpers: CatalogHelpers = { defaults: {} };
+let catalogLoad: Promise<CatalogHelpers> | undefined;
+
+/** Loads omp's catalog helpers once; never rejects. */
+function loadCatalogHelpers(): Promise<CatalogHelpers> {
+	return catalogLoad ??= (async () => {
+		// Internal engine modules, not part of the extension API: imported at run time so a moved module cannot stop the extension from loading.
+		const [models, providers] = await Promise.all([
+			import("@oh-my-pi/pi-catalog/models").catch(() => undefined),
+			import("@oh-my-pi/pi-catalog/provider-models").catch(() => undefined),
+		]) as unknown as [{ getBundledModel?: CatalogLookup } | undefined, { DEFAULT_MODEL_PER_PROVIDER?: unknown } | undefined];
+		const getModel = models?.getBundledModel;
+		const defaults = providers?.DEFAULT_MODEL_PER_PROVIDER;
+		return catalogHelpers = {
+			getModel: typeof getModel === "function" ? getModel : undefined,
+			defaults: isRecord(defaults) ? defaults as Record<string, string> : {},
+		};
+	})();
+}
+
+/** Knows nothing until `loadCatalogHelpers` has finished (`readModelsDetailed` waits for it before it maps rows). */
 const bundledCatalog: CatalogLookup = (provider, id) => {
-	try { return getBundledModel(provider, id) ?? undefined; } catch { return undefined; }
+	try { return catalogHelpers.getModel?.(provider, id) ?? undefined; } catch { return undefined; }
 };
 
 /** The servers of `POMP_LOCAL_MODELS` (or an authenticated sync payload); anything malformed is left out. */
@@ -531,7 +552,7 @@ export function modelOf(row: unknown, catalog: CatalogLookup = bundledCatalog, h
 		id,
 		name,
 		reasoning: thinks,
-		...(thinks && efforts.length > 0 ? { thinking: { mode: "effort" as const, efforts, ...(typeof defaultLevel === "string" ? { defaultLevel } : {}) } } : {}),
+		...(thinks && efforts.length > 0 ? { thinking: { mode: "effort" as const, efforts, ...(typeof defaultLevel === "string" ? { defaultLevel } : {}), ...(compat?.qwenTemplateReasoningEffort === true ? { requiresEffort: false } : {}) } } : {}),
 		...(compat ? { compat } : {}),
 		input: image ? ["text", "image"] : ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -693,7 +714,8 @@ export async function readModelsDetailed(server: LocalServer, fetchImpl: Fetch =
 	let sawInvalidBody = false;
 	for (const root of roots) {
 		try {
-			const response = await fetchImpl(`${root}/models`, { headers: listHeaders(server), signal: AbortSignal.timeout(FETCH_MS) });
+			// Fresh connection so POMP's ModelShareTlsFront inspects GET /v1/models and enriches reasoning_efforts even after a chat turn.
+			const response = await fetchImpl(`${root}/models`, { headers: { ...listHeaders(server), Connection: "close" }, signal: AbortSignal.timeout(FETCH_MS), keepalive: false });
 			if (!response.ok) {
 				if (typeof response.status === "number" && Number.isInteger(response.status) && response.status >= 100 && response.status <= 599) {
 					lastHttpStatus = response.status;
@@ -709,6 +731,7 @@ export async function readModelsDetailed(server: LocalServer, fetchImpl: Fetch =
 			const serverBase = root.replace(/\/v1$/i, "");
 			const props = shouldProbe ? await readLlamaProps(server, serverBase, fetchImpl) : null;
 			const ollamaHints = shouldProbe && !props ? await readOllamaHints(server, serverBase, rows, fetchImpl) : null;
+			const { defaults } = await loadCatalogHelpers();
 			const seen = new Set<string>();
 			const models = rows.map(row => {
 				const id = rowId(row);
@@ -720,7 +743,7 @@ export async function readModelsDetailed(server: LocalServer, fetchImpl: Fetch =
 				}
 				return modelOf(row, catalog, hint);
 			}).filter((model): model is LocalModel => model !== null && !seen.has(model.id) && !!seen.add(model.id));
-			return { ok: true, baseUrl: root, models: defaultFirst(models, DEFAULT_MODEL_PER_PROVIDER) };
+			return { ok: true, baseUrl: root, models: defaultFirst(models, defaults) };
 		} catch (error) {
 			if (error instanceof SyntaxError) {
 				sawInvalidBody = true;
@@ -907,7 +930,6 @@ export default async function localModels(pi: ExtensionAPI): Promise<void> {
 		await discovered;
 	}
 
-	let pompMode: string | undefined;
 	let probedForNextRequest = false;
 	let watchdogToken = 0;
 	let watchdogTimer: ReturnType<typeof setInterval> | undefined;
@@ -1042,10 +1064,6 @@ export default async function localModels(pi: ExtensionAPI): Promise<void> {
 		return true;
 	};
 
-	pi.events.on("pomp:mode", (data: unknown) => {
-		if (isRecord(data) && typeof data.mode === "string") pompMode = data.mode;
-	});
-
 	// Fail fast before omp's nested HTTP + auto-retry loops burn minutes on an unreachable local/LAN server.
 	pi.on("before_agent_start", async (_event, ctx) => {
 		probedForNextRequest = false;
@@ -1085,8 +1103,7 @@ export default async function localModels(pi: ExtensionAPI): Promise<void> {
 			stopWatchdog();
 		}
 		if (!model || typeof model.provider !== "string" || !SERVER_ID.test(model.provider) || model.compat?.qwenTemplateReasoningEffort !== true) return;
-		// Persistent mode can override the session's base `off` level per turn; leave its outgoing effort untouched.
-		if (pompMode === "persistent" || pi.getThinkingLevel() !== "off") return;
+		if (pi.getThinkingLevel() !== "off") return;
 		if (!isRecord(event.payload)) return;
 		if (typeof event.payload.model === "string" && event.payload.model !== model.id) return;
 		return disableQwenReasoningPayload(event.payload);

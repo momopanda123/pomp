@@ -342,7 +342,10 @@ namespace Pomp.Features
             {
                 this.owner = owner; this.root = root; this.command = command; this.timeout = timeout; this.origin = (JObject)origin.DeepClone();
                 Permission = new PermissionRequest { Kind = PermissionKind.ProcessExec, Source = PermissionSource.HostTool, ToolName = "run_terminal", CanRemember = false,
-                    Title = PompLanguage.Pick("이 PowerShell 명령을 실행할까요?", "Run this PowerShell command?"), Target = root, Message = PompLanguage.Pick("샌드박스 없이 실행돼 파일과 네트워크에 접근할 수 있어요.\n제한 시간: " + timeout + "초\n\n" + command, "Runs without a sandbox and can access files and the network.\nTimeout: " + timeout + " s\n\n" + command) };
+                    Title = PompLanguage.Pick("이 PowerShell 명령을 실행할까요?", "Run this PowerShell command?"), Target = root, Message = PompLanguage.Pick(
+                        "샌드박스 없이 실행돼 파일과 네트워크에 접근할 수 있어요.\n제한 시간: {0}초\n\n{1}",
+                        "Runs without a sandbox and can access files and the network.\nTimeout: {0} s\n\n{1}",
+                        timeout, command) };
             }
             public Action? PrelaunchCheck { get; set; }
             public PermissionRequest Permission { get; }

@@ -131,6 +131,25 @@ namespace Pomp.Features
             });
         }
 
+        /// <summary>A conversation branched from another starts with the choice that one has now.</summary>
+        internal void Copy(string from, string to)
+        {
+            slot.RequireReady();
+            static JObject? Row(JArray rows, string sessionId) => rows.OfType<JObject>().FirstOrDefault(r => (string?)r["sessionId"] == sessionId);
+            if (Row(slot.Current.Read(), from) == null) return;
+            slot.Current.Mutate(rows =>
+            {
+                if (Row(rows, from)?.DeepClone() is not JObject copy) return false;
+                Row(rows, to)?.Remove();
+                copy["id"] = RowId(to);
+                copy["sessionId"] = to;
+                copy["updatedAt"] = DateTimeOffset.UtcNow.ToString("O");
+                rows.Add(copy);
+                while (rows.Count > MaxRows) rows.RemoveAt(0);
+                return true;
+            });
+        }
+
         internal void Remove(string sessionId)
         {
             if (!KnowledgeStorageLayout.Slot.Exists(slot.Target)) return;

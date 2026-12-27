@@ -1,5 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
-import { makeTranslate } from '../i18n';
+import { localeFromHost, makeTranslate } from '../i18n';
 import { logToHost } from '../protocol';
 
 interface State {
@@ -21,7 +21,7 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
   override render(): ReactNode {
     if (!this.state.failed) return this.props.children;
     // The i18n context may be part of the crashed tree, so the strings are resolved directly.
-    const t = makeTranslate(document.documentElement.lang === 'en' ? 'en' : 'ko');
+    const t = makeTranslate(localeFromHost(document.documentElement.lang));
     return (
       <div className="crash" role="alert">
         <p>{t('crash.title')}</p>

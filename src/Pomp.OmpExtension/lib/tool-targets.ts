@@ -13,6 +13,8 @@
  * For hashline, omp also adds derived `path` / `paths` fields to the event input.
  */
 
+import { toAbsolute } from "./vs-state.ts";
+
 export interface MutationTargets {
 	/** Individual files the call writes, deletes, moves or renames. */
 	files: string[];
@@ -104,8 +106,8 @@ function editTargets(input: Record<string, unknown>): string[] {
 
 /**
  * `lsp` actions that change files on disk. `rename` and `rename_file` apply unless `apply: false` (a preview writes nothing);
- * `code_actions` only with `apply: true`. `rename_file` moves its source on disk and the source may be a directory whose whole
- * tree moves, so it is a scope (a file, or a directory with everything below it), not one exact file. The other actions only
+ * `code_actions` only with `apply: true`. `rename_file` moves its source on disk to `new_name` and the source may be a directory
+ * whose whole tree moves, so both ends are scopes (a file, or a directory with everything below it). The other actions only
  * have their `file` checked: the workspace-wide edits they may return reach further, which is not covered.
  */
 function lspTargets(input: Record<string, unknown>): MutationTargets {
@@ -113,7 +115,11 @@ function lspTargets(input: Record<string, unknown>): MutationTargets {
 	if (!file || file === "*") return { files: [], scopes: [] };
 	switch (input.action) {
 		case "rename_file":
-			return input.apply !== false ? { files: [], scopes: [file] } : { files: [], scopes: [] };
+		{
+			if (input.apply === false) return { files: [], scopes: [] };
+			const destination = typeof input.new_name === "string" ? input.new_name.trim() : "";
+			return { files: [], scopes: destination ? [file, destination] : [file] };
+		}
 		case "rename":
 			return input.apply !== false ? { files: [file], scopes: [] } : { files: [], scopes: [] };
 		case "code_actions":
@@ -121,6 +127,18 @@ function lspTargets(input: Record<string, unknown>): MutationTargets {
 		default:
 			return { files: [], scopes: [] };
 	}
+}
+
+/** The local file a tool's path names, normalized like the editor guard; undefined for any URL but a well-formed `file://`. */
+export function localPath(target: string, cwd: string): string | undefined {
+	// Only double quotes wrap a path: `'` is a valid Windows filename character.
+	let value = target.trim().replace(/^"(.*)"$/s, "$1").trim();
+	// `~temp.txt` and `~$Report.docx` are file names, not the home directory.
+	value = value.replace(/^:?(?=~[^/\\])/, "./");
+	const full = toAbsolute(value, cwd);
+	// The host can only lock a path beyond 260 characters with its extended-length prefix (PompSession.WriteHolds.cs).
+	if (!full || !value.startsWith("\\\\?\\")) return full;
+	return full.startsWith("\\\\") ? `\\\\?\\UNC\\${full.slice(2)}` : `\\\\?\\${full}`;
 }
 
 /** Files or scopes a built-in tool call would modify; undefined for tools that never mutate project files. */
@@ -163,6 +181,12 @@ const REMOTE_READ_URL = /^(?:issue|pr|mr|ssh):\/\//i;
 
 /** POMP's decision card is a policy control; enabling it adds no workspace capability. */
 export const EDIT_PLAN_TOOL = 'choose_edit_plan';
+
+/** Host tools that start workers, which may change project files and count as engine `task` runs in the project's permission policy. */
+export const WORKER_HOST_TOOLS: ReadonlySet<string> = new Set(['delegate_task', 'run_team']);
+
+/** The host tool with which a team member writes to a teammate. */
+export const TEAM_MESSAGE_TOOL = 'team_message';
 
 /** VS host tools that change project files. */
 export const HOST_FILE_EDIT_TOOLS: ReadonlySet<string> = new Set([

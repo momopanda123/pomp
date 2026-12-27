@@ -64,8 +64,9 @@ namespace Pomp.Features
                             all.Observe();
                             if (cancellationToken.IsCancellationRequested) throw;
                             throw new ProviderSetupException(SetupText.Get(
-                                "사용량 조회가 시간 초과되었습니다 (" + timeout.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture) + "초).",
-                                "The usage lookup timed out (" + timeout.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture) + " s)."));
+                                "사용량 조회가 시간 초과되었습니다 ({0}초).",
+                                "The usage lookup timed out ({0} s).",
+                                timeout.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture)));
                         }
                     }
 
@@ -75,9 +76,7 @@ namespace Pomp.Features
                     if (code.HasValue && code.Value != 0)
                     {
                         logger.Debug("Usage CLI exited with code " + code.Value.ToString(CultureInfo.InvariantCulture));
-                        throw new ProviderSetupException(SetupText.Get(
-                            "사용량 조회가 코드 " + code.Value.ToString(CultureInfo.InvariantCulture) + "(으)로 끝났습니다.",
-                            "The usage lookup exited with code " + code.Value.ToString(CultureInfo.InvariantCulture) + "."));
+                        throw new ProviderSetupException(SetupText.Get("사용량 조회가 코드 {0}(으)로 끝났습니다.", "The usage lookup exited with code {0}.", code.Value.ToString(CultureInfo.InvariantCulture)));
                     }
 
                     return new UTF8Encoding(false).GetString(stdout.Result);
@@ -229,6 +228,25 @@ namespace Pomp.Features
             {
                 ["provider"] = AcpCatalog.Provider, ["fetchedAt"] = Iso(now), ["limits"] = limits,
             };
+        }
+
+        /// <summary>The usage of the accounts omp keeps on this PC, and what the <paramref name="previous"/> run knew of every other provider.</summary>
+        public static JObject WithLocal(JObject? previous, JObject local)
+        {
+            if (previous == null) return local;
+            const string reports = "reports";
+            string[] lists = { "unreportedProviders", "reauthProviders" };
+            string? Provider(JToken row) => row is JObject report ? report.GetString("provider") : (string?)row;
+            var known = new HashSet<string?>(lists.Append(reports).SelectMany(name => local[name] as JArray ?? new JArray()).Select(Provider), StringComparer.Ordinal);
+            var result = (JObject)local.DeepClone();
+            foreach (var name in lists.Append(reports))
+            {
+                var others = (previous[name] as JArray ?? new JArray()).Where(row => !known.Contains(Provider(row))).ToArray();
+                if (others.Length == 0) continue;
+                if (result[name] is not JArray rows) result[name] = rows = new JArray();
+                foreach (var row in others) rows.Add(row.DeepClone());
+            }
+            return result;
         }
 
         /// <summary>The previous usage (or an empty one) carrying the reason the latest run failed.</summary>

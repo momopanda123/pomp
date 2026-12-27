@@ -1,5 +1,5 @@
-import { toolsTranslate, type ToolsStringKey } from '../../i18n/toolsStrings';
-import type { SkillInfo } from '../../toolsProtocol';
+import { toolsTranslate, type ToolsStringKey } from '../../toolsTranslate';
+import type { ResourceScope, SkillInfo } from '../../toolsProtocol';
 
 /** The catalog's categories in display order; any other category comes after them in the order it first appears. */
 export const CATEGORIES = ['process', 'planning', 'testing', 'debugging', 'review', 'architecture', 'dotnet', 'security', 'data', 'ops', 'design', 'dev', 'docs'] as const;
@@ -12,6 +12,8 @@ export const categoryLabel = (t: ReturnType<typeof toolsTranslate>, category: st
 export const skillOn = (skill: SkillInfo) => skill.enabled !== false;
 /** Rows the user wrote can be edited and deleted; every other row (built into POMP, engine, VS extension) is read only. */
 export const writableSkill = (skill: SkillInfo) => skill.source === 'project' || skill.source === 'user';
+/** Where a skill applies: this project or every project. What POMP or a VS extension ships applies everywhere; an engine skill has a scope only when the host found its folder. */
+export const skillScope = (skill: SkillInfo): ResourceScope | undefined => skill.source === 'omp' ? skill.scope : skill.source === 'project' ? 'project' : 'user';
 
 export type SkillFilter = 'all' | 'on' | 'off';
 const includes = (query: string, ...texts: Array<string | undefined>) => { const needle = query.trim().toLowerCase(); return !needle || texts.some(text => (text ?? '').toLowerCase().includes(needle)); };

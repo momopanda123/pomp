@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Text.RegularExpressions;
 using System.Linq;
 using Newtonsoft.Json.Linq;
+using Pomp.Hosting;
 using Pomp.Permissions;
 using Pomp.Internal;
 namespace Pomp.Features
@@ -70,7 +71,11 @@ namespace Pomp.Features
         // Without .pomp/permissions.json the normal approval model applies (reads run, changes and execution ask first): installing the
         // extension must be enough. A policy file only narrows that; project hooks alone require one (HookExecutionPolicy).
         internal const string MissingPolicy = "No .pomp/permissions.json is configured.";
-        public static string? CheckTool(string root, string tool, JObject args, ToolFileRoots roots = default)
+        /// <param name="allowImplicitTeamMessage">
+        /// False for an ACP agent's own tool: one that happens to be named <c>team_message</c> or <c>resolve</c> is not POMP's or omp's,
+        /// so it needs an allow rule and gets no exemption from path rules.
+        /// </param>
+        public static string? CheckTool(string root, string tool, JObject args, ToolFileRoots roots = default, bool allowImplicitTeamMessage = true)
         {
             try
             {
@@ -81,11 +86,18 @@ namespace Pomp.Features
                 if((bool?)policy["requireSandbox"]==true)return "Required OS sandbox has not been verified; project tools are blocked.";
                 var cwd=args["cwd"]; if(cwd==null || cwd.Type==JTokenType.Null)cwd=args["workdir"];
                 if(cwd!=null && cwd.Type!=JTokenType.Null && (cwd.Type!=JTokenType.String || !SamePath(Path.GetFullPath(cwdRoot),Path.GetFullPath(Path.Combine(cwdRoot,(string)cwd!)))))return "Tool-specific working-directory override is not allowed by the project filter.";
-                var allowed=false;
+                // A message to a teammate reaches no file or process, so it needs no allow rule; a deny rule still stops it.
+                var allowed=allowImplicitTeamMessage && tool==HostControlTools.TeamMessage;
+                // These name no file, so "every tool, in this folder" does not mean them. The edit that `resolve` applies was judged when it was staged.
+                var pathless=allowImplicitTeamMessage && tool is HostControlTools.TeamMessage or "resolve";
                 foreach(var rule in ((JArray)policy["rules"]!).Cast<JObject>())
                 {
-                    if((string?)rule["tool"]!="*" && (string?)rule["tool"]!=tool)continue;
                     var deny=(string?)rule["effect"]=="deny";
+                    // Host workers do what `task` does: a rule that denies `task` denies them too. Allowing `task` does not allow them.
+                    // Mirrors the engine guard (Pomp.OmpExtension extensions/permissions.ts).
+                    if((string?)rule["tool"]!="*" && (string?)rule["tool"]!=tool &&
+                       !(deny && (string?)rule["tool"]=="task" && (tool==HostControlTools.DelegateTask || tool==HostControlTools.RunTeam)))continue;
+                    if(deny && pathless && (string?)rule["tool"]=="*" && rule["paths"]!=null)continue;
                     if(rule["paths"] is JArray paths && !PathsMatch(cwdRoot,paths,tool,args,deny))continue;
                     if(rule["commands"] is JArray commands && (args["command"]?.Type!=JTokenType.String || !commands.Values<string>().Contains((string)args["command"]!,StringComparer.Ordinal)))continue;
                     if(deny)return "Denied by a matching .pomp/permissions.json rule.";

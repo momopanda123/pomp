@@ -59,6 +59,8 @@ namespace Pomp.Hosting
         // The session's chat/* log replayed after every ui/ready: with the pending requests it must still fit the outbox.
         private const long MaxTranscriptBytes = 3 * 1024 * 1024;
         private const int MaxTranscriptMessages = 3000;
+        // How far back a worker frame looks for its task's last one: well over the frames that 16 parallel workers interleave.
+        private const int MaxWorkerFoldDistance = 64;
         // Keep a single dispatch short enough to yield the VS UI thread to input between batches.
         private const int MaxReplayDispatchFrames = 64;
         private const long MaxReplayDispatchBytes = 128 * 1024;
@@ -290,6 +292,8 @@ namespace Pomp.Hosting
 
                 _channel = null;
                 _ready = false;
+                // The failure was that page's. Without a page, approvals wait for the next one instead of being denied.
+                _deliveryFailed = false;
                 stale = NextGenerationLocked();
                 _draining = false;
                 ClearOutboxLocked();
@@ -482,7 +486,10 @@ namespace Pomp.Hosting
             message.Payload.GetString("code") == "queue_rejected" && !string.IsNullOrEmpty(message.Payload.GetString("clientMessageId"));
 
         private static bool IsTranscriptMessage(UiMessage message) =>
-            message.Type.StartsWith("chat/", StringComparison.Ordinal) || IsSendRejection(message);
+            message.Type.StartsWith("chat/", StringComparison.Ordinal) || IsWorkerFrame(message) || IsSendRejection(message);
+
+        private static bool IsWorkerFrame(UiMessage message) =>
+            message.Type is UiMessageTypes.UltraWorkerUpdate or UiMessageTypes.UltraWorkerDelta;
 
         private static UiMessage Clone(UiMessage message) => new UiMessage(message.Type, message.Payload?.DeepClone(), message.Id);
 
@@ -506,12 +513,13 @@ namespace Pomp.Hosting
 
             // A copy: the outbox folds later messages into its own tail, which must not change the logged one (or the reverse).
             var copy = Clone(message);
-            var last = _transcript.Count - 1;
-            if (last >= 0 && TryMerge(_transcript[last], copy))
+            var index = _transcript.Count - 1;
+            if (index < 0 || !TryMerge(_transcript[index], copy)) index = FoldWorkerFrameLocked(copy);
+            if (index >= 0)
             {
-                var merged = MessageBytes(_transcript[last]);
-                _transcriptBytes += merged - _transcriptSizes[last];
-                _transcriptSizes[last] = merged;
+                var merged = MessageBytes(_transcript[index]);
+                _transcriptBytes += merged - _transcriptSizes[index];
+                _transcriptSizes[index] = merged;
             }
             else
             {
@@ -522,6 +530,31 @@ namespace Pomp.Hosting
             }
 
             TrimTranscriptLocked();
+        }
+
+        /// <summary>
+        /// Folds a worker frame into its own task's last logged frame and returns that index, or -1. Parallel workers interleave, so folding
+        /// only into the tail would let a long run push its own turn out of the log. Each task's frames keep their order.
+        /// </summary>
+        private int FoldWorkerFrameLocked(UiMessage next)
+        {
+            if (!IsWorkerFrame(next)) return -1;
+            var oldest = Math.Max(0, _transcript.Count - MaxWorkerFoldDistance);
+            for (var i = _transcript.Count - 1; i >= oldest && _transcript[i].Type != UiMessageTypes.ChatTurnStarted; i--)
+            {
+                if (!IsWorkerFrame(_transcript[i]) || !SameWorkerTask(_transcript[i].Payload!, next.Payload!)) continue;
+                // A replay may still have this sealed frame queued: replace it instead of changing it.
+                var folded = Clone(_transcript[i]);
+                if (!TryMerge(folded, next))
+                {
+                    // A status only carries the latest progress and tokens, which every worker frame can carry.
+                    if ((string?)next.Payload!["kind"] != "status") return -1;
+                    MergeWorkerProgress(folded.Payload!, next.Payload);
+                }
+                _transcript[i] = folded;
+                return i;
+            }
+            return -1;
         }
 
         /// <summary>Drops the oldest turns until the log fits again; the log always starts at a turn start (never mid-turn).</summary>
@@ -994,6 +1027,20 @@ namespace Pomp.Hosting
             return null;
         }
 
+        /// <summary>
+        /// The user's answer to a request of this conversation, also when another conversation is on the page by now: the owner of the
+        /// page has matched the request to this conversation. An answered or withdrawn request ignores it.
+        /// </summary>
+        internal void HandleAnswer(UiMessage message)
+        {
+            try
+            {
+                if (message.Type == UiMessageTypes.PermissionRespond) HandlePermissionRespond(message);
+                else if (message.Type == UiMessageTypes.DialogRespond) HandleDialogRespond(message);
+            }
+            catch (Exception ex) { _logger.Error("Failed to handle the UI message '" + message.Type + "'", ex); }
+        }
+
         private void HandlePermissionRespond(UiMessage message)
         {
             var id = message.Payload.GetString("requestId");
@@ -1416,9 +1463,45 @@ namespace Pomp.Hosting
 
                     queued.Payload["text"] = next.Payload["text"]?.DeepClone();
                     return true;
+                case UiMessageTypes.UltraWorkerDelta:
+                    if (!SameWorkerTask(queued.Payload, next.Payload) || (string?)queued.Payload["messageId"] != (string?)next.Payload["messageId"]
+                        || (string?)queued.Payload["deltaKind"] != (string?)next.Payload["deltaKind"])
+                    {
+                        return false;
+                    }
+
+                    if (((string?)queued.Payload["delta"] ?? string.Empty).Length + ((string?)next.Payload["delta"] ?? string.Empty).Length > MaxMergedCharacters) return false;
+                    queued.Payload["delta"] = (string?)queued.Payload["delta"] + (string?)next.Payload["delta"];
+                    MergeWorkerProgress(queued.Payload, next.Payload);
+                    return true;
+                case UiMessageTypes.UltraWorkerUpdate:
+                    var kind = (string?)next.Payload["kind"];
+                    if ((string?)queued.Payload["kind"] != kind || !SameWorkerTask(queued.Payload, next.Payload)) return false;
+                    switch (kind)
+                    {
+                        case "toolUpdate" when (string?)queued.Payload["toolCallId"] == (string?)next.Payload["toolCallId"]:
+                            queued.Payload["text"] = next.Payload["text"]?.DeepClone();
+                            break;
+                        case "status" when (string?)queued.Payload["status"] == (string?)next.Payload["status"]:
+                            break;
+                        default:
+                            return false;
+                    }
+
+                    MergeWorkerProgress(queued.Payload, next.Payload);
+                    return true;
                 default:
                     return false;
             }
+        }
+
+        private static bool SameWorkerTask(JToken queued, JToken next) =>
+            (string?)queued["taskId"] == (string?)next["taskId"] && (string?)queued["sessionId"] == (string?)next["sessionId"];
+
+        private static void MergeWorkerProgress(JToken queued, JToken next)
+        {
+            if ((string?)next["progressText"] is string progress) queued["progressText"] = progress;
+            if ((long?)next["tokens"] is long tokens) queued["tokens"] = tokens;
         }
 
         private sealed class PendingPermission

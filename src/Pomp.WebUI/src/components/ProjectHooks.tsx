@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { sameRoot } from '../knowledge';
 import { onMessage, send, type ProjectHookState } from '../protocol';
-import { useWorkScope, useWorkState } from '../work/store';
+import { useWorkState } from '../work/store';
 import { useRefreshOnShow } from '../useRefreshOnShow';
 
 export interface ProjectHooks {
@@ -12,7 +12,6 @@ export interface ProjectHooks {
 
 /** This conversation's hook runtime (`workspace/hooksState`): the listening switch, the running hook and the run history. */
 export function useProjectHooks({ sessionId, workspaceKey, disabled, inert }: { sessionId?: string; workspaceKey: string; disabled: boolean; inert: boolean }): ProjectHooks {
-  useWorkScope(workspaceKey, sessionId);
   const state = useWorkState('hooks');
   const [transportError, setTransportError] = useState(false);
   useEffect(() => {

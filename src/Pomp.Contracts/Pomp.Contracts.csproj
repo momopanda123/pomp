@@ -18,5 +18,7 @@
     -->
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     <EmbeddedResource Include="..\Pomp.WebUI\src\rpc-slash-fallbacks.json" LogicalName="Pomp.Ui.RpcSlashFallbacks" />
+    <!-- PompLanguage: the texts of every language but Korean and English, keyed by the English text. -->
+    <EmbeddedResource Include="Texts\*.json" LogicalName="Pomp.Texts.%(Filename)" />
   </ItemGroup>
 </Project>

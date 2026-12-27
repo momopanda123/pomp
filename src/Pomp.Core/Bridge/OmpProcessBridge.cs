@@ -31,6 +31,7 @@ namespace Pomp.Bridge
         private readonly IPompLogger _logger;
         private readonly OmpBridgeOptions _options;
         private readonly Func<OmpConnection, CancellationToken, Task>? _validateConnection;
+        private readonly Func<IReadOnlyList<HostToolDefinition>>? _extraTools;
 
         private readonly object _gate = new object();
         private readonly System.Runtime.CompilerServices.ConditionalWeakTable<OmpFrame, OmpConnection> _frameOrigins =
@@ -72,8 +73,10 @@ namespace Pomp.Bridge
             ICustomToolRegistry registry,
             IPompLogger logger,
             OmpBridgeOptions options,
-            Func<OmpConnection, CancellationToken, Task>? validateConnection = null)
+            Func<OmpConnection, CancellationToken, Task>? validateConnection = null,
+            Func<IReadOnlyList<HostToolDefinition>>? extraTools = null)
         {
+            _extraTools = extraTools;
             _optionsProvider = optionsProvider ?? throw new ArgumentNullException(nameof(optionsProvider));
             _launcher = launcher ?? throw new ArgumentNullException(nameof(launcher));
             _registry = registry ?? throw new ArgumentNullException(nameof(registry));
@@ -425,7 +428,7 @@ namespace Pomp.Bridge
 
             if (connection == null || connection.HasEnded || (state != BridgeState.Running && state != BridgeState.Handshaking))
             {
-                throw new OmpBridgeException(PompLanguage.Pick("연결되어 있지 않아요(상태: " + state + ").", "Not connected (state: " + state + ")."));
+                throw new OmpBridgeException(PompLanguage.Pick("연결되어 있지 않아요(상태: {0}).", "Not connected (state: {0}).", state));
             }
 
             return connection;
@@ -480,7 +483,7 @@ namespace Pomp.Bridge
                     {
                         var message = outcome.Fatal
                             ? outcome.Message
-                            : PompLanguage.Pick("연결을 유지하지 못했어요 (연속 " + failures + "회 실패). 마지막 오류: ", "The connection could not be kept up (" + failures + " failures in a row). Last error: ") + outcome.Message;
+                            : PompLanguage.Pick("연결을 유지하지 못했어요 (연속 {0}회 실패). 마지막 오류: ", "The connection could not be kept up ({0} failures in a row). Last error: ", failures) + outcome.Message;
                         // A deliberate refusal with its own UI (e.g. an untrusted workspace) is logged once, as information.
                         var refusal = outcome.Fatal ? outcome.Reason : null;
                         if (refusal != null) _logger.Info("omp was not started: " + message);
@@ -558,7 +561,8 @@ namespace Pomp.Bridge
                     return AttemptOutcome.Unrecoverable(ex.Message, (ex as OmpBridgeException)?.Reason);
                 }
 
-                var tools = _registry.GetDefinitions();
+                // The host's own control tools are offered next to the registry's, without becoming registry tools.
+                var tools = _extraTools == null ? _registry.GetDefinitions() : _registry.GetDefinitions().Concat(_extraTools()).ToList();
 
                 IOmpProcess process;
                 try
@@ -569,7 +573,7 @@ namespace Pomp.Bridge
                 {
                     var missing = IsFileNotFound(ex) || ex is ArgumentException;
                     var text = missing
-                        ? PompLanguage.Pick("시작하지 못했어요: '" + options.ExecutablePath + "'를 찾을 수 없거나 실행할 수 없어요 (", "Could not start: '" + options.ExecutablePath + "' was not found or cannot be run (") + ex.Message + ")"
+                        ? PompLanguage.Pick("시작하지 못했어요: '{0}'를 찾을 수 없거나 실행할 수 없어요 (", "Could not start: '{0}' was not found or cannot be run (", options.ExecutablePath) + ex.Message + ")"
                         : PompLanguage.Pick("시작하지 못했어요: ", "Could not start: ") + ex.Message;
                     _logger.Error(text, ex);
                     return missing ? AttemptOutcome.Unrecoverable(text) : AttemptOutcome.Failed(text);
@@ -659,7 +663,7 @@ namespace Pomp.Bridge
                 }
 
                 _logger.Info("omp is running (pid " + connection.ProcessId + ", protocol v" + info.ProtocolVersion + ", " + info.RegisteredHostTools.Count + " host tools).");
-                var missingTools = tools.Select(tool => tool.Name).Where(name => !info.RegisteredHostTools.Contains(name)).ToList();
+                var missingTools = tools.Select(tool => tool.Name).Where(name => !connection.SupportsHostTool(name)).ToList();
                 if (missingTools.Count > 0)
                 {
                     _logger.Warn("omp did not register the host tool(s) " + string.Join(", ", missingTools) + "; the model cannot call them.");
@@ -755,7 +759,10 @@ namespace Pomp.Bridge
                         misses++;
                         if (misses >= _options.HeartbeatMisses)
                         {
-                            var reason = PompLanguage.Pick("응답이 없어요: " + Seconds(connection.SinceLastOutput) + " 동안 출력이 없고 " + misses + "번의 상태 요청에 답이 없어요", "it stopped responding: no output for " + Seconds(connection.SinceLastOutput) + " and " + misses + " unanswered state requests");
+                            var reason = PompLanguage.Pick(
+                                "응답이 없어요: {0} 동안 출력이 없고 {1}번의 상태 요청에 답이 없어요",
+                                "it stopped responding: no output for {0} and {1} unanswered state requests",
+                                Seconds(connection.SinceLastOutput), misses);
                             _logger.Error("omp " + reason + "; stopping this omp process so that it can be restarted.");
                             connection.Kill(reason);
                             return;

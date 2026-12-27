@@ -271,7 +271,6 @@ namespace Pomp.Hosting
                             if (!stopped)
                             {
                                 lock (_stateLock) if (CurrentTurnLocked()) _turns[prompt!].ScopedAbort = false;
-                                SettleStoppedTurnsAsync(new[] { prompt! }).Forget(_logger, "message stop settlement");
                             }
                             Reply(stopped ? null : PompLanguage.Pick("응답을 중지하지 못했어요.", "Could not stop the response."));
                         }
@@ -431,6 +430,7 @@ namespace Pomp.Hosting
                 var next = fresh.GetString("sessionId");
                 if (fresh.GetBool("isSettled") != true || string.IsNullOrEmpty(next) || next == source || string.IsNullOrEmpty(fresh.GetString("sessionFile")) || SameSessionPath(file, fresh.GetString("sessionFile"))) throw StaleBubble();
                 epoch.ThrowIfCancellationRequested();
+                CopyBasketChoices(root, source, next!);
                 lock (_stateLock) _newConversationPartner = partner.Kind == "main" ? null : partner;
                 if (!ApplyState(fresh, acceptRecovery: true, currentLocked: () => !epoch.IsCancellationRequested && ReferenceEquals(connection, _epochConnection) && root == _workingDirectory, confirmSession: true)) throw StaleBubble();
                 confirmed = true;
@@ -448,8 +448,18 @@ namespace Pomp.Hosting
                 if (partner.Kind != "main") await ApplyConversationPartnerAsync(next!, assigned: true, requireSuccess: true).ConfigureAwait(false);
                 if (replay != null)
                 {
+                    static InvalidOperationException NotSent() => new InvalidOperationException(PompLanguage.Pick("원래 요청을 보내지 못했어요.", "The original request was not sent."));
+                    // Applying the agent leaves the engine unsettled for a moment, and a send that skips the queue would be refused.
+                    var ready = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(15), epoch).ConfigureAwait(false);
+                    if (!ready.Success || ready.Data is not JObject settled) throw NotSent();
+                    settled = await WaitForSettledStateAsync(connection, settled, epoch, "Message retry").ConfigureAwait(false);
+                    if (settled.GetBool("isSettled") != true) throw NotSent();
+                    if (settled.GetString("sessionId") != next) throw StaleBubble();
+                    // A background refresh may still hold an answer from before that. It must not make the conversation busy again.
+                    lock (_stateLock) _streamingRevision++;
+                    if (!ApplyState(settled, currentLocked: () => !epoch.IsCancellationRequested && ReferenceEquals(connection, _epochConnection) && next == _info.SessionId)) throw StaleBubble();
                     long generation; lock (_stateLock) { if (next != _info.SessionId || !ReferenceEquals(connection, _epochConnection)) throw StaleBubble(); generation = _chatStopGeneration; }
-                    if (!await HandleChatSendAsync(replay.RetrySend(), generation, epoch, next, bypassQueue: true, replay: replay).ConfigureAwait(false)) throw new InvalidOperationException(PompLanguage.Pick("원래 요청을 보내지 못했어요.", "The original request was not sent."));
+                    if (!await HandleChatSendAsync(replay.RetrySend(), generation, epoch, next, bypassQueue: true, replay: replay).ConfigureAwait(false)) throw NotSent();
                 }
                 return rewindText;
             }

@@ -59,7 +59,7 @@ namespace Pomp.Features
                     ["where"] = ShortcutsPage + " (every key below; the Visual Studio command keys are applied to the IDE's key bindings when the options are applied)",
                     ["chatWindow"] = new JObject
                     {
-                        ["send"] = chat.Send + (chat.Send == "Ctrl+Enter" ? " (Enter inserts a line break)" : " (Shift+Enter inserts a line break)"),
+                        ["send"] = chat.Send + (chat.Send == "Ctrl+Enter" ? " (Enter inserts a line break)" : " (Shift+Enter inserts a line break, Ctrl+Enter steers the running task)"),
                         ["pickSendTarget"] = Key(chat.SendTargetPicker),
                         ["previousSendTarget"] = Key(chat.PreviousTarget),
                         ["nextSendTarget"] = Key(chat.NextTarget),
@@ -112,7 +112,7 @@ namespace Pomp.Features
                     ["loadDiscoveredExtensions"] = settings.LoadDiscoveredOmpExtensions,
                     ["blockNetworkTools"] = settings.BlockOmpNetworkTools,
                     ["verifyAfterEdits"] = settings.VerifyAfterEdits,
-                    ["agentExecutablePath"] = settings.OmpExecutablePath ?? "built in",
+                    ["agentExecutablePath"] = settings.OmpExecutablePath ?? "auto (the omp installed on this PC)",
                 },
                 ["inTheChatWindow"] = new JObject
                 {

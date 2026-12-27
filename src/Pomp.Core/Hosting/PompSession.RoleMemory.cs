@@ -130,6 +130,8 @@ namespace Pomp.Hosting
             {
                 var rules = RuleChoicesFor(session);
                 if (rules.Length != 0) context["rules"] = new JArray(rules.Select(r => new JObject { ["file"] = r.File, ["hash"] = r.Hash }));
+                var leftOut = RulesLeftOutFor(session);
+                if (leftOut.Count != 0) context["excludedRules"] = new JArray(leftOut);
             }
             WriteStateFile(directory, SessionKnowledgeFileName, context);
         }

@@ -107,8 +107,14 @@ namespace Pomp.Tools
             IReadOnlyList<PackageInfo> packages = await Adapters.Solution.ListPackagesAsync(project, cancellationToken).ConfigureAwait(false)
                 ?? new List<PackageInfo>();
             var matching = packages
-                .Where(p => p != null && (packageId == null || (p.Id ?? string.Empty).IndexOf(packageId, StringComparison.OrdinalIgnoreCase) >= 0))
+                .Where(p => p != null && p.Error == null && (packageId == null || (p.Id ?? string.Empty).IndexOf(packageId, StringComparison.OrdinalIgnoreCase) >= 0))
                 .ToList();
+            var unread = packages.Where(p => p?.Error != null).ToList();
+            void AppendUnread(StringBuilder text)
+            {
+                foreach (var skipped in unread)
+                    text.Append("\n[not read: ").Append(skipped.Project).Append(" - ").Append(skipped.Error!.Replace("\r", "").Replace('\n', ' ')).Append(']');
+            }
 
             if (matching.Count == 0)
             {
@@ -123,7 +129,8 @@ namespace Pomp.Tools
                     none.Append(" matching '").Append(packageId).Append('\'');
                 }
 
-                return HostToolResult.Text(none.Append('.').ToString(), new JObject { ["packages"] = 0, ["projects"] = 0 });
+                AppendUnread(none.Append('.'));
+                return HostToolResult.Text(none.ToString(), new JObject { ["packages"] = 0, ["projects"] = 0, ["unread"] = unread.Count });
             }
 
             // Group by project in first-seen order, packages sorted by id.
@@ -175,7 +182,8 @@ namespace Pomp.Tools
                 builder.Append("\n[").Append(matching.Count - written).Append(" more package(s) not shown; filter with project or packageId]");
             }
 
-            var details = new JObject { ["packages"] = matching.Count, ["projects"] = projectOrder.Count };
+            AppendUnread(builder);
+            var details = new JObject { ["packages"] = matching.Count, ["projects"] = projectOrder.Count, ["unread"] = unread.Count };
             return HostToolResult.Text(builder.ToString(), details);
         }
 

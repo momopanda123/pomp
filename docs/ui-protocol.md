@@ -110,7 +110,7 @@ Payload: `{ chord }`, for example `"F5"`, `"Ctrl+F5"`, `"Ctrl+Shift+B"`, `"Ctrl+
 - The chat input reserves its selection and sends `{ requestId, sessionId }` for a paste of files or an image without plain text. A page cannot read their paths.
 - The VS host reads the clipboard on its UI thread: the file drop list, else the `PNG` format or the bitmap.
 - The originating page receives `ui/pasteFilesResult { requestId, sessionId, files: [{ path, fullPath }], error? }`. Each result belongs to its own inline slot, even if the user keeps typing or changes tabs. A cancelled slot ignores a late result.
-- An image is saved as a unique PNG under `<root>/.pomp/local/clipboard/`. On send, inline files occur at their original positions as `<pomp_file_reference>` JSON records in the prompt. Only files explicitly added to the basket are sent in the separate attachment list.
+- An image is saved as a unique PNG under `<root>/.pomp/local/clipboard/`. On send, inline files occur at their original positions as `<pomp_file_reference>` JSON records in the prompt. The basket lists every inline file too, but only files added to the basket by themselves are sent in the separate attachment list.
 - An `@` file or symbol uses a `<pomp_file_reference>` record at its input position. The record preserves the file, original token and, when supplied, owning project, symbol and one-based line and column. It is not a work target. Manually typed `@path` text is still ordinary text.
 - An agent or team chosen from that list stays in the message text as `@[agent:developer]` or `@[team:feature-dev]`. The kind and roster ID distinguish identically named roles, teams and files. Mentions never set or clear the one-message recipient.
 - **Copy message** puts readable text and an identity for the remembered message on the clipboard. The page restores references, ordered attachments and targets only when both the identity and the text match. Copying identical plain text elsewhere never brings back metadata.
@@ -126,6 +126,7 @@ Payload: `{ chord }`, for example `"F5"`, `"Ctrl+F5"`, `"Ctrl+Shift+B"`, `"Ctrl+
 - A `text/uri-list` drag (Solution Explorer in VS 2017) is sent as `ui/dropFiles { paths }` (at most 500). The paths come from its `file:` URIs or, because Chromium hides those from pages, from the absolute paths the drag carries as plain text lines; other lines are ignored.
 - A drag whose data the page cannot read at all (no types: Solution Explorer in later versions uses Visual Studio's own formats) is sent as `ui/dropFiles { projectItems: true }` with a plain `postMessage`.
   The host then adds Solution Explorer's selected files (the dragged items), only while Solution Explorer is the active window.
+- The page accepts a drag as a copy, or as a link when its source allows no copy; no modifier key is needed. A source that only allows a move is refused, since it would then remove its file.
 - The page cancels every file drop, so the WebView never navigates to a dropped file. Text dragged from the editor still drops into the chat input.
 
 #### `ui/status`
@@ -325,7 +326,7 @@ Host text the page shows says what happened, the current state or a reason.
 | `knowledge/draft` | `{ root, path, startLine, endLine, text }` | The editor's POMP ▸ Add to Knowledge. See "Knowledge". |
 | `composer/prefill` | `{ sessionId?, text?, codeReference?, codeReferences?, referenceOrder?, inlinePaths?, files?, requestFiles?, includeEditorContext, editorSnapshot?, readOnly?, send, target?, pickTarget? }` | Input from the editor or Solution Explorer's POMP menu. See "composer/prefill" below. |
 | `work/open` | `{ view }` | Open that view of the work tab. See "work/open" below. |
-| `engine/info` | `{ source: "bundled"\|"settings"\|"installed", version?, verified, expectedVersion?, path? }` | Which omp runs. See "Engine version" below. |
+| `engine/info` | `{ source: "settings"\|"installed", version?, path? }` | Which omp runs. See "Engine version" below. |
 | `session/newResult` | `{ requestId?, status: "completed"\|"failed"\|"cancelled", message?, replaySessionId? }` | Exactly one answer per `session/new`. See "session/newResult" below. |
 | `workspace/files` | `{ requestId, files: [{ path, fullPath }], truncated, error? }` | Answer to `workspace/findFiles` / `workspace/pickFiles`. |
 | `chat/replayBegin` | `{ truncated }` | Drop the transcript and rebuild it from the following `chat/*` messages. |
@@ -338,6 +339,8 @@ Host text the page shows says what happened, the current state or a reason.
 | `btw/record` | `{ record: BtwRecord }` | A side question's full record at each lifecycle change. See "Side questions (/btw)". |
 | `btw/delta` | `{ recordId, delta }` | Answer text of the running side question. |
 | `btw/reply` | `{ requestId, ok, error?, record? }` | Exactly one answer per `btw/ask`. |
+| `ultra/workerUpdate` | `{ sessionId, promptId, taskId, workerIndex, kind, workerLabel?, status?, assignment?, progressText?, toolCallId?, toolName?, toolArgs?, text?, isError?, tokens?, timestamp? }` | Lifecycle, tool call, status and token updates for one Ultra worker sub-chat. See "Ultra worker sub-chats". |
+| `ultra/workerDelta` | `{ sessionId, promptId, taskId, workerIndex, messageId, deltaKind, delta, progressText?, tokens? }` | Streamed thinking or answer text of one Ultra worker sub-chat. |
 
 `kind` of a permission request: `fileWrite` `projectChange` `processExec` `debuggerControl` `breakpointChange`
 `bookmarkChange` `packageChange` `vcsWrite` `testRun` `other`.
@@ -349,15 +352,15 @@ shows that the answer was cut.
 
 - It is the first message after `ui/ready`.
 - It is sent again when:
-  - the language option changes the effective locale. The option is Tools > Options > Pomp > General > Chat > Language: Automatic / 한국어 / English;
+  - the language option changes the effective locale. The option is Tools > Options > Pomp > General > Chat > Language: Automatic or one of the 15 languages;
   - the approval mode changes;
   - the shortcuts change;
   - a Chat option it carries changes (`includeEditorContextByDefault`, `composerPredictions`, `wordCompletion`, `showTurnBenchmarks`, `autoExpandThinking`, `showRemainingQuota`).
 - Nothing else resets it. The page compares nothing; it applies what it gets.
-- `locale` is `ko-KR`/`en-US` for an explicit choice, else VS's UI culture.
+- `locale` is the language's culture (`ko-KR`, `en-US`, `ja-JP`, `zh-TW`, ...) for an explicit choice, else VS's UI culture. The page shows English for a culture it has no texts in.
 - `approvalMode` is the applied POMP approval policy: `alwaysAsk` \| `write` \| `yolo`.
   The composer's permission-mode chip shows it. `permission/mode` changes it.
-- `chat/questions {requestId, root, sessionId, enabled}` changes the interactive question policy. With it on, an edit approach must be selected through a chat `dialog/request` (`select`) before the agent can change files: the engine's `edit`, `write` to a file, `ast_edit`, `apply_patch` and mutating `lsp` actions, `resolve` (which applies a staged `ast_edit`), and the host's buffer and project-item edits. The list ends with a free-text row and a no-change row; the free-text row is followed by an `input` request, and the text entered there is the selected approach. Commands, builds, tests, delegation, screen control and other tools are not gated; the normal approvals apply. A tool approval, a clarification answer, or cancellation is not an edit choice. Neither state makes the agent ask about tool use: `approvalMode` and the enabled tools decide that. `chat/questionsResult {requestId, root, sessionId, enabled, ok, error?}` acknowledges the preference; `host/hello.questionsEnabled` publishes it. No engine restart or permission-mode change.
+- `chat/questions {requestId, root, sessionId, enabled}` changes the interactive question policy. With it on, an edit approach must be selected through a chat `dialog/request` (`select`) before the agent can change files: the engine's `edit`, `write` to a file, `ast_edit`, `apply_patch` and mutating `lsp` actions, `resolve` (which applies a staged `ast_edit`), and the host's buffer and project-item edits. The list ends with a free-text row and a no-change row; the free-text row is followed by an `input` request, and the text entered there is the selected approach. `delegate_task` and `run_team` also need a selected approach, except in a read-only request. Commands, builds, tests, screen control and other tools are not gated; the normal approvals apply. A tool approval, a clarification answer, or cancellation is not an edit choice. Neither state makes the agent ask about tool use: `approvalMode` and the enabled tools decide that. `chat/questionsResult {requestId, root, sessionId, enabled, ok, error?}` acknowledges the preference; `host/hello.questionsEnabled` publishes it. No engine restart or permission-mode change.
 - `wordCompletion` is Tools > Options > Pomp > General > Chat > Word completion (default on; absent from an older host means on).
   While it is true, the page shows the rest of the word being typed and Tab inserts it. See "Word completion".
 - `showTurnBenchmarks` is Tools > Options > Pomp > General > Chat > Show turn benchmarks (default on).
@@ -474,7 +477,8 @@ When the host measures a native conversation:
 - `persistentThinking` selects `auto` or a fixed level supported by the current model, only for Persistent. `auto` uses native adaptive Persistent where available, otherwise omp's per-turn selection. On ACP, `auto` prefers the CLI's automatic level, otherwise selects an advertised level from the scope of the user's request when the previous level can be restored. A fixed level uses the model's ordinary reasoning controls with POMP clock tools and limits (`persistentManaged`). Omitting the selector retains the native or ordinary model default. The selection is independent of the last request's `effort`; without a wire observer, `sentMode` and tier evidence are absent.
 - Ultra is independent of the ordinary reasoning selector. It stays selected when switching between supported main models in the same conversation, including ACP. `ultraManaged` means ordinary provider reasoning instead of a dedicated Ultra effort. `effort` describes the parent request.
 - `ultraWorkers` lists `{worker?, thinking?}` rows in assignment order. Tasks cycle through the rows within a turn. `agent:role-name` selects a role; `model:provider/model-id` pins the actual worker model without changing role permissions. Omitted fields mean automatic assignment or default worker reasoning. `ultraWorker` and `ultraThinking` mirror the first row. Temporary Persistent tasks preserve the full list for restoration.
-- `maxUltraWorkers` is the host's limit on both configured rows and concurrent Ultra workers (1–16, default 4). It is not a user-supplied `session/mode` field. A non-current ACP model's empty `thinkingLevels` means its options are unknown; keep saved overrides when editing other rows.
+- `maxUltraWorkers` is the host's limit on both configured rows and concurrent Ultra workers (1–16, default 4). It is not a user-supplied `session/mode` field. The host reads every ACP model's levels on a background CLI session. Until then, or if the CLI refuses that model, `thinkingLevels` is absent for it: its options are unknown, so keep saved overrides when editing other rows.
+- In Ultra, `tokens` is the turn's total including its delegated workers. When the engine reports no count, the host uses the sum of the current turn's subagent job tokens instead. The two are never added together; do not add `ultra/worker*` or job tokens to a reported `tokens`.
 - `startedAt` and `deadline` are UTC epoch milliseconds. `expired` and `limited` do not schedule another turn.
 
 **Session change**
@@ -573,7 +577,7 @@ It comes from the code editor or Solution Explorer's POMP menu: ask, explain, re
 | `codeReference` | `{ path, projectPath?, startLine, endLine, text }`: snapshot of the live editor selection (or current line), with inclusive one-based line numbers |
 | `codeReferences` | ordered snapshots in the same format, inserted together; may accompany reference `files` |
 | `referenceOrder` | mixed picker selection only: each `c` takes the next snapshot, each `f` the next file. Every item must occur exactly once. Files are inline references mirrored in the basket, not duplicate attachments. |
-| `inlinePaths` | absolute paths from Solution Explorer inserted as inline path chips at the saved draft selection, not request targets or basket files |
+| `inlinePaths` | absolute paths from Solution Explorer inserted as inline path chips at the saved draft selection, not request targets; the page lists them in the basket like any chip |
 | `files: [{ path, fullPath, projectPath? }]` | files for the context basket; `projectPath` is only valid with `referenceOrder` |
 | `requestFiles: [{ path, fullPath, kind?, projectPath?, range? }]` | ordered work targets: display path, absolute path, kind, optional owning project and exact range (see `chat/send`) |
 | `includeEditorContext` | turn the editor context on |
@@ -620,14 +624,11 @@ It comes from the code editor or Solution Explorer's POMP menu: ask, explain, re
 
 | `source` | meaning |
 |---|---|
-| `bundled` | the engine this POMP release ships; with `verified: true` its size and SHA-256 were checked |
 | `settings` | the omp path of Tools > Options > Pomp |
-| `installed` | a development package without an engine uses an omp found on PATH / usual folders |
+| `installed` | the official omp installed on this PC (PATH or usual install folders, auto-installed when missing) |
 
-- `expectedVersion` is the omp version the release ships. It is absent without a bundled engine.
-- For an unverified engine named `omp`, `version` arrives in a second `engine/info` after one `omp --version` run.
-- The page shows it at the bottom of the ⋯ menu.
-- While the engine is unverified, the page shows a dismissible warning above the chat.
+- `version` arrives in a second `engine/info` after one `omp --version` run.
+- The page shows no engine text in the ⋯ menu and no banner above the chat.
 - See docs/architecture.md §4 "엔진 버전".
 
 ### session/newResult
@@ -778,7 +779,7 @@ Payload:
 - A read-only request cannot use a running child, execute an engine slash command or override a running turn through steering. A team round receives a new assignment. If `chat/relayResult.rejectedClientMessageId` is present, that send was refused before submission. A failed response without confirmed rejection is not permission to retry automatically.
 - A `solution` path ending in a separator represents VS Open Folder membership, not a recursive `folder` target. Keep that separator on the wire.
 - A declaration can carry `range.symbolId` (opaque 64-character lowercase hex), `symbolKind`, and the optional navigation triple `nameLine`, `nameColumn`, `nameLength` (zero-based UTF-16, inside the interval). The host rebinds an identified symbol only if the owner, declaration and source fingerprint still match. Use the confirmed range in subsequent history and retries.
-- Queued sends retain the original editor context, not a later active document. Inline path chips are independent of both the basket and `requestFiles`. Admission errors use `queue_rejected` with the client message ID; `draft_rejected` in a turn end means no prompt was submitted. Restore the rejected input without overwriting another draft. Do not automatically resend on an unconfirmed transport outcome.
+- Queued sends retain the original editor context, not a later active document. Inline path chips are independent of `requestFiles`; their basket rows are not sent as attachments. Admission errors use `queue_rejected` with the client message ID; `draft_rejected` in a turn end means no prompt was submitted. Restore the rejected input without overwriting another draft. Do not automatically resend on an unconfirmed transport outcome.
 - For oversized live lines, `read_buffer` accepts a single one-based `startLine` and zero-based UTF-16 `startColumn`; continue at `nextColumn`. Partial rows are not edit anchors.
 - Scope replaces active-selection context. The model is asked to read whole-file targets, and to inspect relevant members of broader targets as needed. `read_buffer` is preferred when available; disk-only recipients must disclose that unsaved changes are excluded.
 - This is task intent, not a sandbox or permission grant. Reference attachments are context, not extra targets.
@@ -856,7 +857,7 @@ Payload:
 - `write` answers ordinary disk writes and edits, and VS file, project, breakpoint and bookmark changes, without asking. An operation without an identifiable safe target does not qualify as a disk edit.
 - Under `write`, process runs, tests, debugger, Git and package changes still ask.
 - `yolo` also allows execution. Explicit tool prompts, restricted folders and provider safety prompts still require a person. A project denial is never an approval.
-- For the confirmed desktop-owning engine/session, `yolo` answers ordinary computer calls once. The bundled engine marks only mode-sourced prelude selects (`pompComputerApproval: "action"`) and default foreground confirms (`"foreground"`). Untagged two-choice prompts, explicit policies, browser control and provider safety checks remain manual. Turning off screen control or changing modes ends this automatic consent.
+- For the conversation that holds screen control, `yolo` sends the host `computer` tool's input without asking, unless reads are confirmed. Explicit policies, browser control and provider safety checks remain manual.
 - Under `write` and `alwaysAsk`, forced prompts always ask; remembered rules never answer them.
 
 #### `permission/respond`
@@ -909,9 +910,9 @@ Payload:
 
 #### `computer/set`
 
-- The native host runs omp's `/computer on|off`, with no model request. ACP grants control only to the current top-level conversation on the matching connection, without enabling the underlying native engine. Delegated, unscoped and stale calls are refused. Disabling the switch cancels pending actions; switching between ACP and native models, branching or reconnecting never transfers a grant.
+- For a native chat the host writes `computer-state.json` and runs `/pomp-computer-sync`, which makes the host `computer` tool callable or not, with no model request. ACP grants control only to the current top-level conversation on the matching connection, without enabling the underlying native engine. Delegated, unscoped and stale calls are refused. Disabling the switch cancels pending actions; switching between ACP and native models, branching or reconnecting never transfers a grant.
 - It runs in order with the chat commands.
-- Both directions are carried out at once, also during a reply. Switched on during a reply, the running turn has the `computer` prelude from its next Eval cell, and omp tells the model so with the next user message.
+- Both directions are carried out at once, also during a reply: the running turn's tool list changes right away.
 - Answered by `computer/reply`. The reply goes to the conversation the request was sent in: once the page shows another conversation it
   no longer arrives, so the page drops its pending request on a conversation change, and after 15 s without a reply (unless
   `computer/state.pending` says the host still holds the request) it gives the button back and reports "no response" to the status bar.
@@ -1084,7 +1085,7 @@ Each open chat tab owns a separate omp process and conversation: the Default cha
 - An agent conversation sends the message as typed: the engine extension (`extensions/partner.ts`) gives that conversation the role's instructions, model, thinking level and tools. No subagent. A relayed message from another tab is handled the same way.
 - A team conversation sends every message with `/pomp-team`, as before, inside its own conversation.
 - A one-message target that differs from the conversation's partner is relayed to that partner's tab. Selecting the current agent stays in the current conversation.
-- `chat/teamMessage { id, teamId, from, to, text, fromRole?, toRole? }` is a member-to-member utterance in the owning team transcript. The endpoints are native agent instance IDs; optional role IDs identify their roster roles. Only an observed peer delivery is rendered, not text in which the leader quotes or impersonates a role. Replay deduplicates by message ID, not by matching text.
+- `chat/teamMessage { id, teamId, from, to, text, fromRole?, toRole? }` is a member-to-member utterance in the owning team transcript. The endpoints are member ids: the host's worker ids (`pomp-<32 hex>`), or omp's agent instance ids in older conversations. Optional role IDs identify their roster roles; the page shows the role title in place of a generated id. Only an observed peer delivery is rendered, not text in which the leader quotes or impersonates a role. Replay deduplicates by message ID, not by matching text.
 
 **Relayed sends**
 
@@ -1112,7 +1113,7 @@ Each open chat tab owns a separate omp process and conversation: the Default cha
 |---|---|---|
 | `chat/queued` | host → UI | `{ clientMessageId, itemId }` |
 | `chat/queueState` | host → UI | see below |
-| `chat/queue` | UI → host | `{ requestId, action: "edit"\|"remove"\|"move"\|"clear"\|"pause"\|"resume"\|"steer", id?, text?, index? }` |
+| `chat/queue` | UI → host | `{ requestId, sessionId?, action: "edit"\|"remove"\|"move"\|"clear"\|"pause"\|"resume"\|"steer", id?, text?, index? }`. The visible session owns the command. A late command cannot change another chat's queue. |
 | `chat/queueReply` | host → UI | Reply to `chat/queue`. |
 
 `chat/queueState` payload:
@@ -1217,6 +1218,37 @@ between turns, the message starts a new child turn. Codex children use the same 
   an answer runs, and before a new `/btw` replaces a topic. It never affects the conversation's run.
 - A conversation change (new conversation, switch, tab) cancels the side question in omp; the page closes the panel.
 
+### Ultra worker sub-chats
+
+In Ultra mode each delegated task streams to a sub-chat of its own, opened from its worker's row in the composer. These streams never create or change main transcript bubbles.
+
+`sessionId`, `promptId` and `taskId` identify the task; `workerIndex` is the zero-based `ultraWorkers` row that runs it. One row can run several tasks in a turn.
+
+`ultra/workerUpdate` by `kind`:
+
+| kind | fields |
+|---|---|
+| `start` | `status: "running"`, `workerLabel` (role name or model), `assignment` (at most 8,000 characters), `progressText`, `timestamp` |
+| `status` | `status: "running"`, `tokens` |
+| `toolStart` | `toolCallId`, `toolName`, `toolArgs?` (text, at most 1,000 characters), `progressText` |
+| `toolUpdate` | `toolCallId`, `text` (at most 4,000 characters): the output so far; replace, not append. At most five a second per call |
+| `toolEnd` | `toolCallId`, `toolName`, `text?` (at most 4,000 characters), `isError` |
+| `end` | `status: "completed"\|"error"\|"cancelled"`, `workerLabel`, `text` (final answer or failure, at most 16,000 characters), `progressText`, `tokens?`, `timestamp` |
+
+- `ultra/workerDelta` appends `delta` to the `text` or `thinking` (`deltaKind`) of the worker's message `messageId`.
+- `progressText` is one line for the worker's row, at most 160 characters; when absent, the previous line stays.
+- `tokens` is the task's running total, not an increment: the reported count, or an estimate until one is reported. `timestamp` is Unix milliseconds.
+- A task begins with `start` and has exactly one `end`, also when it is cancelled. The page ignores messages for an unknown or ended task and for another session. It shows the `text` of a completed `end` only when no answer text was streamed.
+- The page keeps the last 32 tasks of the turn, 200 entries per task, 8,000 characters per tool output, and 40,000 characters each of text and thinking per message.
+- The host replays the streams of the active or latest turn on `ui/ready`, after that turn's `chat/turnStarted`.
+- The sub-chats stay readable after the turn ends. The page clears them on a new turn, `chat/replayBegin`, a session or workspace change, and when `session/info` leaves Ultra mode. When the engine connection is lost, running tasks become `cancelled`.
+
+**Native OMP fallback**
+
+- When a turn has no `ultra/worker*` stream, the page maps that turn's `workspace/backgroundState` jobs to the worker rows, in the order it first saw them.
+- An open sub-chat reads its job's transcript with `agents/command` (`action: "transcript"`, `subagentId`: the job id), and again every 1.5 seconds while the job runs.
+- If `mode.tokens` is absent, the page shows the sum of the workers' tokens.
+
 ### Agent run history
 
 | type | direction | payload |
@@ -1297,9 +1329,8 @@ between turns, the message starts a new child turn. Codex children use the same 
 
 **Tools tab layout**
 
-- The Tools tab has the sub-screens **대화 설정 · 스킬 · MCP · 지식 · 규칙**.
-  These are conversation settings, skills, MCP, knowledge and rules.
-- Conversation settings hold the tools to use and the screen-input control.
+- The Tools tab has the sub-screens **<agent> 도구 · 스킬 · MCP · 지식 · 규칙**.
+  The first holds the tools of the current conversation and names its agent. All agents share the others.
 - A skill row's **채팅에서 사용** action puts the command into the chat input. It does not send it.
 - Each instruction rule has an enable switch in the rules list. Its matching conditions are independent of its enabled state. Project execution policy is enforced independently of these settings.
 - MCP is ordered **MCP 서버 → 추가할 수 있는 서버**.
@@ -1330,7 +1361,7 @@ between turns, the message starts a new child turn. Codex children use the same 
 | type | payload | meaning |
 | --- | --- | --- |
 | `tools/state` | see below | Registered tools of the main conversation and their selection. |
-| `tools/command` | `{ requestId, action, active? }` | Refresh, set or reset the active tool selection. |
+| `tools/command` | `{ requestId, action, active?, name?, expectedHash? }` | Refresh, set or reset the active tool selection; save or delete a tool preset. |
 | `tools/reply` | `{ requestId, ok, error? }` | Result of one `tools/command`. |
 
 #### `tools/state`
@@ -1338,18 +1369,27 @@ between turns, the message starts a new child turn. Codex children use the same 
 ```
 { sessionId?,
   tools: [{ name, group: "planning"|"files"|"edit"|"exec"|"web"|"agents"|"host"|"mcp"|"autoresearch"|"other",
-            server?, description?, active, defaultActive }],
+            server?, description?, active, defaultActive, startupActive? }],
   pending, available, message? }
 ```
 
 - The first group, `planning`, opens expanded with `goal` first. `autoresearch` groups the benchmark tools separately. Grouping does not change activation.
+- `startupActive` is sent when it differs from `defaultActive`: whether the tool is on without the role's restriction. The built-in default preset selects these tools.
 - MCP tools are grouped by server. Unclassified tools appear under `other`.
 - Descriptions are bounded to 200 characters.
 
 #### `tools/command`
 
-- `action` is `"refresh"`, `"set"` or `"reset"`. `active` is a `string[]`.
+- `action` is `"refresh"`, `"set"`, `"reset"`, `"savePreset"` or `"deletePreset"`. `active` is a `string[]`.
 - `set` replaces the visible selection.
+- `savePreset` stores `active` as the preset `name`. It does not change the conversation's selection.
+  - `expectedHash` names the preset it replaces. Without it the name must be free, ignoring case.
+  - The names of the built-in presets (`기본`, `읽기 도구`, `Default`, `Read tools`) are refused. Those two are a role's `tools` values `all` and `readOnly`.
+  - Tools of the stored preset that this conversation does not list stay in it.
+  - Every user role and every role of the open project that uses the preset gets the new `tools` line. If one of them cannot be rewritten, nothing is changed. If a file is in use, the preset is saved, the reply names the role, and the role follows at the next engine start.
+  - Roles of other projects follow when an engine starts there.
+- `deletePreset` needs `name` and `expectedHash`. Roles that used the preset keep their tools. It is refused when a role that uses the preset has a file POMP cannot rewrite.
+- Both are refused in an Antigravity conversation. Both republish `agents/state`, which carries the presets.
 
 **Engine side: `/pomp-tools`**
 
@@ -1381,31 +1421,30 @@ between turns, the message starts a new child turn. Codex children use the same 
 **Computer-control guard**
 
 - Computer-control permission is validated by `extensions/computer-guard.ts`.
-- The guard reads the current session's actual computer/browser enabled settings
-  through `SettingsManager.create(ctx.cwd).rawValue(...)`.
+- The guard reads the engine's effective computer/browser enabled settings
+  (`cfgComputerEnabled`, `cfgBrowserEnabled`).
 - For an enabled capability, `computer-state.json` must hold a POMP allowance for the same `sessionId` and that capability.
   Without it, `eval` is blocked.
 - Dynamic code and the prelude are blocked at the outer `eval` as well.
 - Direct `computer` and `browser` calls need that capability's allowance for the same session.
   They also need the main session.
-- If the settings API cannot be read, `eval` is blocked.
+- When the installed omp has no such settings API, the launch values apply: desktop off, browser as the Browser control option.
+- If reading the settings fails, `eval` is blocked.
 - If the state file cannot be read, `eval` and direct control calls are blocked for enabled capabilities.
 - Subagents cannot use the screen or the browser.
 - A subagent's `eval` is also blocked when a control allowance exists or the state file cannot be read.
 - Environment variables alone grant nothing.
 - POMP intercepts every command-boundary spelling of `/computer` and never passes it to the engine directly.
   This includes colons, unusual whitespace and FormKC normalization.
-- The guard relies on the engine's **session-scoped settings API**.
-  Every engine upgrade therefore re-verifies the actual settings resolution and permission bypass.
 
 **Screen & input control note**
 
-- While `computer-state.json` holds `desktop: true` for the current `sessionId`, the same module appends one English section to the main agent's system prompt.
+- The same module appends one English section to the system prompt on every turn.
   Its heading is `## Screen & input control (pomp)`.
-- The section says that screen & input control is enabled for this conversation and that the model uses the Eval tool's `computer` prelude (docs: `help://eval/computer`).
-  It forbids launching or using external programs or CLIs (such as Orca) for GUI control.
-- It is decided in `before_agent_start` on every turn from the state file. When the switch is off, there is no section.
-- Subagents never get it.
+- While `computer-state.json` holds `desktop: true` for the current `sessionId`, the main agent's section says that screen & input control is enabled and that the model uses only the host `computer` tool.
+  Otherwise, and for subagents, it says that control is disabled.
+- Both forms forbid launching or using external programs or CLIs (such as Orca) for GUI control.
+- It is decided in `before_agent_start` on every turn from the state file.
 
 ### Skills
 
@@ -1419,7 +1458,7 @@ between turns, the message starts a new child turn. Codex children use the same 
 
 ```
 { skills: [{ name, description, source: "project"|"user"|"omp"|"installed"|"pomp",
-             file?, hash?, invocable, note?, unreadable?, enabled?, catalogId?,
+             scope?: "project"|"user", file?, hash?, invocable, note?, unreadable?, enabled?, catalogId?,
              catalogUpdate?, defaultEnabled?, category? }],
   diagnostics: string[] }
 ```
@@ -1427,6 +1466,7 @@ between turns, the message starts a new child turn. Codex children use the same 
 - At most 100 project rows and 100 user rows are listed.
 - Other rows are capped separately, so they never push project or user rows out.
 - At most 20 bounded diagnostics are sent.
+- `scope` is on `omp` rows only. The host finds it by name in omp's own skill folders and omits it for a skill from anywhere else.
 - `invocable` means the live engine advertises `/skill:<name>`.
 - `pomp` rows are the skills built into POMP. See "Skill switches, MCP headers and the POMP catalog".
 - `pomp` rows are read-only and are listed even before the engine reports them.
@@ -1482,7 +1522,7 @@ Writing:
 
 **Engine rediscovery**
 
-- `refresh`, `create`, `import`, `update` and `delete` use `/reload keep` to reload skills without a model request or a prompt-cache reset. An older external engine that advertises `/reload-plugins` uses that command.
+- `refresh`, `create`, `import`, `update` and `delete` use `/reload keep` to reload skills without a model request or a prompt-cache reset.
 - The reply waits for that reload. The page waits up to 60 seconds for any skills reply.
 - The automatic reload output is not shown as a chat notice.
 - While a reply or request runs, the reload waits for the end of that reply.
@@ -1577,7 +1617,7 @@ Writing:
   scope?, name?, description?, mode?, body?, content?, expectedHash?, moveRoot?, forKnowledge? }
 ```
 
-- Names are 2–40 lowercase letters, digits and hyphens.
+- Names of new rules match `^[a-z0-9가-힣-]{2,40}$`.
 - `create` writes JSON-quoted frontmatter.
 - Its description is at most 500 single-line characters.
 - `mode` accepts `disabled`, `pinned` or `auto`. `create` and `import` default to `auto`; `update` preserves the existing mode if omitted.
@@ -1596,7 +1636,7 @@ The file stays the source of truth. "Open in VS" is a secondary action.
 
 **Common rules**
 
-- New names match `^[a-z0-9-]{2,40}$`.
+- New names match `^[a-z0-9-]{2,40}$`; a rule's name can also have Hangul syllables (`가-힣`).
 - An existing file the list shows keeps its own name and stays editable and deletable.
 - Create never overwrites. It writes a sibling temporary file and moves it.
 - Update and delete name the hash the page last saw.
@@ -1962,7 +2002,7 @@ The palette lists the plain name; the host sends the registered one.
 
 - `/goal` is the page's command; the host never receives it as text.
 - `/review` is not terminal-UI-only.
-  - The bundled engine's custom `/review` runs a local review in headless text mode.
+  - omp's custom `/review` runs a local review in headless text mode.
   - It also accepts a GitHub PR URL or `pr://owner/repo/N`, and an optional review focus.
 - When the engine advertises a non-builtin command of the same name, that command wins over the host's `/review` mapping.
   Examples: `file`, `custom`, `mcp_prompt`, another extension.
@@ -2226,14 +2266,15 @@ session/historyState: { requestId?, error?, root,
 
 **`entries`**
 
-- They are this workspace's omp sessions, newest first.
+- They are this workspace's omp sessions and the Antigravity sessions known to POMP, newest first. Every conversation lists the same rows;
+  an Antigravity row has an `acp:…` id, and `rename`, `delete` and `switch` follow the row's kind, not the conversation that asks.
 - History orders conversations by `activityUtc` (last message, not last visit). For older hosts it uses `modifiedUtc`, never `visitedUtc`.
 - There is no count limit.
 - Rows that would take the message past the UI hub's size are left out and counted in `hidden`.
 - They include the sessions POMP has seen.
 - They also include the other `.jsonl` files in the folder of the current session file.
   omp keeps one folder per working directory.
-- `title` is the session name, else the first user message (at most 120 characters), else an empty string. The page labels an empty conversation with its short session ID; that label is never saved as a name.
+- `title` is the session name, else the first user message (at most 120 characters; looked for in the first 1 MiB or so), else the Antigravity CLI's own title, else an empty string. The page labels an empty conversation with its short session ID; that label is never saved as a name.
 - `id` is an opaque handle that only `switch` understands.
 - The host resolves it to a file inside that folder or to a remembered session; it is never a path from the page.
 
@@ -2284,12 +2325,11 @@ omp can only start its RPC mode once a model is usable.
 So sign-in, first run included, runs in a separate, short-lived **auth helper** omp process that the host owns:
 
 ```
-omp --mode rpc --no-session --no-extensions --no-skills --no-rules --model openai/gpt-5.5 --api-key pomp-setup-placeholder
+omp --mode rpc --no-session --no-extensions --no-skills --no-rules -e <package>\extensions\provider-meta.ts --model pomp-setup/setup --api-key pomp-setup-placeholder
 ```
 
-- The placeholder key is passed on the command line only.
-- The model must be an exact id: since omp 18.14 a provider-qualified `--model` that is not one stops the start.
-- `OPENAI_BASE_URL` points at a closed loopback port, so nothing can reach OpenAI with it.
+- `<package>` is the `omp-extension` folder. The environment has `POMP_HOST=1` and `POMP_SETUP_BASE_URL`.
+- `provider-meta.ts` registers the placeholder model `pomp-setup/setup` at `POMP_SETUP_BASE_URL`, a closed loopback port, so the placeholder key reaches nobody.
 - The helper never prompts a model.
 - It shares the user's omp profile, so a credential it stores is the one the chat engine uses.
 - It writes no session and no settings.
@@ -2318,8 +2358,8 @@ Helper RPC calls:
   The page offers `apiKey` entries with the API keys and shows only `signIn` entries as sign-in tiles.
   An `apiKey` entry that is a model server the user runs (the engine's endpoint types: LiteLLM, llama.cpp, LM Studio, Ollama, vLLM)
   is in neither list: a key alone does not connect it, and the local model server form takes its address.
-- omp's RPC carries neither fact. Both come from `OmpProviderCatalog.g.cs`, which the engine build writes from the compiled rules
-  of the pinned source (`build/omp-providers.mjs`).
+- A usable `/pomp-provider-meta` reply from the installed omp replaces the previous catalog, including sign-in aliases and key entries.
+  Until then the host uses the last saved catalog, or the embedded `OmpProviderDefaults.json` snapshot on first use.
 
 **`login { providerId }`**
 
@@ -2351,7 +2391,7 @@ While it runs, omp sends `extension_ui_request`s:
            url?, instructions?,                       // open_url of the running sign-in (already opened in the browser)
            progress?,                                 // latest notify text
            prompt?: { id, message, placeholder? } },
-  apiKeyProviders: [{ id, label, envVar }],  // the only providers a key can be saved for: POMP's own, then omp's API-key entries
+  apiKeyProviders: [{ id, label, envVar }],  // providers the installed engine can use with a saved key
   keys: [{ id, provider, envVar, savedUtc, label?, active }], // saved keys; the key itself never leaves the host
   models?: [{ provider, id, name?, thinkingLevels?: string[] }], modelsError?, currentModel?: { provider, id },
   thinkingLevels?: string[], currentThinking?, // get_available_thinking_levels for the current model; session level
@@ -2392,9 +2432,9 @@ UsageReport = { provider, account?, org?, accountId?, credentialId?, credentialI
 | `login.url`, `login.instructions` | `open_url` of the running sign-in, already opened in the browser. |
 | `login.progress` | Latest `notify` text. |
 | `login.prompt` | The sign-in waits for this input. |
-| `apiKeyProviders` | The only providers a key can be saved for: POMP's own nine, then every API-key sign-in entry of the bundled omp that a key alone connects, with the variable omp reads its key from. |
-| `keys` | Saved keys; the key itself never leaves the host. |
-| `models[].thinkingLevels` | Explicit levels offered by that worker model. Empty for models without controllable effort. |
+| `apiKeyProviders` | Supported built-in entries, then additional key-only services from the running omp catalog. The engine supplies the environment variable for each key. Older catalogs without that mapping keep the built-in defaults. |
+| `keys` | Saved keys for currently supported providers. Hidden keys stay in storage. The key itself never leaves the host. |
+| `models[].thinkingLevels` | Explicit levels offered by that worker model. Empty for models without controllable effort; absent when unknown. |
 | `thinkingLevels` | `get_available_thinking_levels` for the current model. |
 | `currentThinking` | The session's thinking level. |
 | `localServers` | Saved model servers, never the key. `api`: the format requests to it go out in (`openai-completions`, `openai-responses` or `anthropic-messages`). `shared`: saved by connecting to another PC's model sharing (a pinned certificate). `status`: live reachability in the running engine (`"online"`, `"offline"`, or `"restartRequired"` for a server added/changed after launch); absent before probed. `statusDetail`: short localized reason when `"offline"`. |
@@ -2456,9 +2496,9 @@ UsageReport = { provider, account?, org?, accountId?, credentialId?, credentialI
 | `logout` | `provider`, `credentialId?` | With `credentialId`, signs out of that single stored account via RPC; without it, signs out of every sign-in omp stored for the provider. |
 | `listModels` | | Saved model servers read again (see below), then `get_available_models` → `models` / `modelsError`. |
 | `refreshModels` | | Refresh signed-in providers and saved servers in the running engine, then read `get_available_models`. Other chat tabs reload the shared catalog on their next listing. |
-| `setModel` | `provider`, `modelId` | `set_model` for the current session. |
+| `setModel` | `provider`, `modelId`, `sessionId?` | `set_model` for the indicated conversation. Reject if the conversation has changed. |
 | `listThinking` | | `get_available_thinking_levels` → `thinkingLevels`. |
-| `setThinking` | `level` | `set_thinking_level`; one of `thinkingLevels`. |
+| `setThinking` | `level`, `sessionId?` | `set_thinking_level`; one of `thinkingLevels`. Same conversation check as `setModel`. |
 | `setOrchestrator` | `sessionId`, `modelId`, `preset`, `custom`, `planner?`, `executor?` | ACP only. Both roles contain `{modelId,level}` from `orchestrator.choices`. The executor is the chat model. `custom:false` restores the CLI preset. |
 | `setEditorModel` | `choice`, `provider?`, `modelId?` | Saves the helper model, then resolves all model selections. |
 | `setModelRole` | `role`, `choice`, `provider?`, `modelId?` | Saves one omp model role (`smol`\|`slow`\|`task`\|`plan`\|`commit`\|`vision`), updates live overlays, then resolves all model selections. |
@@ -2516,7 +2556,7 @@ UsageReport = { provider, account?, org?, accountId?, credentialId?, credentialI
   `pomp-local-models-result:` notification that never reaches the chat): an answering server's list replaces the old one, a silent
   one keeps it. Skipped while a reply runs. omp's own model cache is not used.
 - The page asks for `listModels` on every open of a model picker while servers are saved, keeping the last list in view meanwhile.
-- A shared row thinks with the efforts the sharing PC lists for it (`reasoning_efforts`, POMP's engine patch; empty: no thinking);
+- A shared row thinks with the efforts the sharing PC lists for it (`reasoning_efforts`, added to the list by that PC's POMP; empty: no thinking);
   a `provider/id` row without that list thinks like the model in omp's catalog. The efforts go as plain `reasoning_effort` values.
 - Non-shared local model servers sync live into running engines over an authenticated `/pomp-local-models` command (bound to the per-launch `POMP_LOCAL_MODELS_TOKEN` HMAC) without setting `restartRecommended` or restarting the engine. Shared model servers (which pin certificates via `NODE_EXTRA_CA_CERTS`) still set `restartRecommended`.
 
@@ -2680,7 +2720,7 @@ UsageReport = { provider, account?, org?, accountId?, credentialId?, credentialI
 
 **Forms (`dialog/request` with `method: "form"`)**
 
-- Since omp 19.1 the `ask` tool sends one request with its whole HTML `<form>` in `html`; the page shows it as one card.
+- The `ask` tool sends one request with its whole HTML `<form>` in `html`; the page shows it as one card.
 - The page parses `html` with `DOMParser` into a field model and draws its own controls from that model.
   The HTML is never inserted: scripts, styles, event handlers, links, frames and the form's own buttons have no effect.
 - Context is drawn from paragraphs, headings, lists, tables and preformatted text. Pictures are `<img>` with a `data:image/` or http(s) source and inline `<svg>` (drawn as an image).
@@ -2717,7 +2757,7 @@ UsageReport = { provider, account?, org?, accountId?, credentialId?, credentialI
 **Composer**
 
 - `Esc` inside the tool window returns focus to the composer.
-- `Enter` sends and `Shift+Enter` inserts a newline (`host/hello.shortcuts.send` = `Enter`).
+- `Enter` sends, `Shift+Enter` inserts a newline and `Ctrl+Enter` steers like `/steer` (`host/hello.shortcuts.send` = `Enter`).
 - With `Ctrl+Enter`, only Ctrl+Enter sends and Enter inserts a newline.
 - While busy, the Send button becomes Stop. New chat and conversation navigation remain available, but a requested switch waits for the current reply to finish.
 - Busy means a turn of this page is open or `session/info.isStreaming`.
@@ -2777,7 +2817,6 @@ The page's own chords come from `host/hello.shortcuts`, set in Tools > Options >
 - The Work views are **워크플로 · 코드 점검 · 자동화**: Workflows, Code check and Automation.
 - Workflows shows isolated team results, each connected conversation's task plan (`workspace/agentPlan`) and reusable workflows (`agentHooks/command`).
 - The interactive terminal card at the bottom shows only when both the option and engine support are present.
-- The bundled engine does not support it.
 - An approved command job attaches to its tool card in the chat via `origin.sessionId` and `origin.toolCallId`.
 - That card shows the job's status, output and cancel.
 
@@ -2859,11 +2898,13 @@ Item fields: `{ id, source: "agent"|"compiler", severity: "error"|"warning", cod
 | `error` | The file cannot be used, e.g. no frontmatter, no description, too large. Such a role is not a team member. |
 | `note` | The role works in omp, but POMP lists it read-only. |
 | `tools` | `all`, `readOnly` or `custom`. |
+| `toolsPreset` | The name of the preset its tool list comes from, when this user has that preset. |
 
 - `note` cases: multi-line YAML values, block lists, model lists that a rewrite would corrupt.
 - `tools: all` means there is no `tools` key.
 - `tools: readOnly` means exactly read, find, grep, glob, lsp, yield.
 - `tools: custom` means anything else, including `tools: []`.
+- `toolPresets: [{ name, tools, hash }]` next to `roles` lists the presets of `~/.pomp/tool-presets.json`.
 - There is no rename. A role's name is its file name; a team's id is its file name.
 - Teams carry `isolation` (boolean, default false).
   With it, a sequential team uses one isolated copy per run; other modes use one copy per member.
@@ -2908,6 +2949,7 @@ The UI sends `agents/command` to manage roles and teams. Each is answered by `ag
 - A new file for `builtin` starts from the engine's definition of that role.
 - Frontmatter the form does not write, such as `output` and `spawns`, is kept.
 - `tools: "custom"` keeps the role's tool list. This also applies when editing any existing file.
+- `toolsPreset` takes the tools of that preset instead of `tools`. An unknown preset is refused. Without it the link is dropped, except that `tools: "custom"` keeps a link to a preset this user does not have.
 - The file replaces the bundled role for the engine. Deleting it brings the bundled role back.
 - Bundled names are allowed as role names. Only `main` and `sub` are reserved.
 
@@ -2965,7 +3007,7 @@ Each knowledge item is a single Markdown file with a name, a color and one edita
 
 #### `knowledge/state`
 
-Payload: `{ requestId?, root, sessionId?, selected: string[], items: KnowledgeItem[], hidden?: number, autoContext?: { total: number, enabled: number, included: number, estimatedTokens: number }, migration?, summaryPlanId?, summaryJob?, created?, error? }`.
+Payload: `{ requestId?, root, sessionId?, selected: string[], rules?: { id, name, selected }[], items: KnowledgeItem[], hidden?: number, autoContext?: { total: number, enabled: number, included: number, estimatedTokens: number }, migration?, summaryPlanId?, summaryJob?, created?, error? }`.
 
 - `migration`: `{ planId?, project?: number, user?: number, blocked: ("project" | "user")[], share?, needsModel?, categories?: { id: string, count: number }[], progress?: { completed: number, total: number, failed: number, skipped: number, current?: string }, localPending?, running?, deferred?, error? }`. Only counts, category IDs, progress and readiness are exposed before consent, never previous-generation names, text, summaries or paths. `share` means previously local material will become shareable. `needsModel: false` indicates deterministic-only updates requiring no AI model. While `running` is true (or `summaryJob.status === "running"`), progress renders inside the locked startup update dialog (no separate chat-top banner) and the dialog cannot be dismissed. A blocked scope cannot receive new items or a scope move.
 - `summaryPlanId`: opaque confirmation token for all eligible current knowledge, including hidden rows. Capture it when opening the full update dialog, not on submit. A changed target requires a new confirmation.
@@ -2979,7 +3021,8 @@ Payload: `{ requestId?, root, sessionId?, selected: string[], items: KnowledgeIt
 - `estimatedTokens` is `ceil(UTF-8 byte length / 4)` for the one rendered `<pomp_knowledge>` block, including its headings, separators and wrapper; no included items means no block and zero tokens. It is an estimate, not a model tokenizer or billing result.
 - This summary covers the host's entire list, even when some items are omitted from the payload. Tools › Knowledge shows it unchanged across search and pagination; if absent, it shows no estimate.
 - `selected` lists the knowledge ids selected for the current conversation: every pinned knowledge it did not untick, then what it explicitly picked, then helper-model auto-selected knowledge (session-retained or active for the current turn).
-- `select` stores explicit picks (`ids`), exclusions (`excluded`) and session-retained auto selections (`autoIds`) in `.pomp/local/knowledge-sessions.json`. Unticking an auto-selected item excludes it for the conversation. Unknown or deferred IDs are retained. Per-turn choices are never persisted.
+- `select` stores explicit picks (`ids`), exclusions (`excluded`) and session-retained auto selections (`autoIds`) in `.pomp/local/knowledge-sessions.json`. Unticking an auto-selected item excludes it for the conversation. Unknown or deferred IDs are retained. Per-turn choices are never persisted. A rewind, retry or branch starts with a copy of the source conversation's current choice.
+- `rules` lists the enabled rules (pinned or automatic, a project rule in place of the user's rule of the same name). `id` is `project:<name>` or `user:<name>`. `selected: false` means this conversation leaves the rule out. `selectRule` keeps that in `.pomp/local/rule-sessions.json`; a retry or branch continues it.
 - Unasked pushes have no `requestId`.
 
 `KnowledgeItem`:
@@ -2992,7 +3035,7 @@ Payload: `{ requestId?, root, sessionId?, selected: string[], items: KnowledgeIt
   proposals: [{ id, text, anchor?: { path, startLine, endLine, status } }] }
 ```
 
-- An item with pending proposals but no saved body is a candidate. The page shows only its proposals.
+- An item with pending proposals but no saved body is a candidate. The page lists it with its proposals, without mode, order, edit or delete controls.
 
 #### `knowledge/draft`
 
@@ -3034,6 +3077,7 @@ Payload: `{ requestId, root, action }` plus the action's fields.
 | `rejectProposal` | `id`, `revision`, `expectedHash`, `proposalId` | Remove only the proposal, deleting an empty candidate after its last proposal. |
 | `assign` | `kind: "role"\|"team"`, `name`, `ids`, `visibleIds` | Change only the role or team assignments covered by the edit. |
 | `select` | `ids` | Sets the selection of the current conversation. |
+| `selectRule` | `id`, `on` | `on: false` leaves an enabled rule out of the current conversation, `on: true` takes it back in. The rule file and its mode do not change. |
 
 - `create`: an existing name (case-insensitive) is an error, even if the item was omitted by the message-size limit.
 - `update`: renaming onto another existing name is an error.
@@ -3082,9 +3126,9 @@ These are not instructions that change tool permissions, approvals or host polic
   - Limit: 20 items / 24,000 characters.
 - **Selected knowledge of the conversation** (ticked defaults first)
   - Limit: 20 items / 24,000 characters.
-  - Written to `POMP_STATE_DIR/session-knowledge.json` as `{ root, sessionId, items: [{ title, body }] }`.
+  - Written to `POMP_STATE_DIR/session-knowledge.json` as `{ root, sessionId, items: [{ title, body }], rules?, excludedRules? }`.
   - The omp extension appends it to the main session's system prompt as `<pomp_knowledge>` when root and session match.
-  - A resumed conversation keeps its choice. A new one starts with the defaults ticked.
+  - A resumed conversation keeps its choice, and a branched one takes over its source's. A new one starts with the defaults ticked.
 - **Knowledge assigned to a team**
   - Limit: newest 10 / 12,000 characters.
   - Sent as a `<team_knowledge>` block appended to the messages the user sends to that team.
@@ -3335,13 +3379,13 @@ Payload: `{ notes: [{ advisor, severity?, note }] }`.
 - It sets `worktree.base` to the workspace's `.pomp/local/wt`.
 - A team with `isolation` runs only in a Git workspace and always starts new members.
 - The extension blocks `isolated` task requests outside such a run.
-- Member tasks use `isolated: true` for native roles and host-owned isolation for ACP roles.
+- The host runs team members itself (`run_team`) and gives each isolated member a work tree of its own.
 - In sequential mode the host admits the ordered roster for this turn and shares one worktree across those tasks, including mixed native/ACP teams. Only a settled successful task advances the worktree to the next member.
 
 **Result pickup**
 
 - The host publishes one final patch for a successful sequential run. Failed, denied, or cancelled runs publish no intermediate patch.
-- In other modes, a native member's terminal `subagent_lifecycle` frame carries `sessionFile`; the host reads the patch next to that file. Host-isolated ACP workers register their own patches.
+- In other modes, the host captures each member's patch from its work tree when the member finishes.
 - The host parses every patch strictly.
 - Strict UTF-8, ≤ 2 MiB. There is no file count limit per result.
 - Only text add/modify/delete. No renames, copies or binaries.
@@ -3431,11 +3475,12 @@ Payload: `{ action: "refresh"|"apply"|"discard"|"openPatch", requestId, root?, i
 
 ### Stopping one member
 
-- `workspace/backgroundState.stopAvailable` is true while the engine lists POMP's `pomp-stop` extension command.
+- `workspace/backgroundState.stopAvailable` is true while the engine lists POMP's `pomp-stop` extension command, or while one of the host's own workers runs.
+- The host stops its own workers (`pomp-<32 hex>`) itself, also in a `loading` or `unavailable` snapshot. Any other member needs a `live` one.
   See docs/architecture.md §8.12.
 - Request: `workspace/background { action: "stop", requestId, root, sessionId, id }`, with no `generation`.
 - It stops that running member only.
-- The host sends `/pomp-stop <id> --request <id>`.
+- For a member the engine runs, the host sends `/pomp-stop <id> --request <id>`.
 - It waits up to 10 seconds for the extension's `pomp-stop-result:` notification.
 - That notification never reaches the transcript.
 - The answer is the `workspace/backgroundState` carrying `controlRequestId` with `controlPending: false`.

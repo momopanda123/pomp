@@ -11,7 +11,7 @@ namespace Pomp.Hosting
     /// <summary>User settings (VS options page). Implementations raise <see cref="Changed"/> after a save.</summary>
     public interface IPompSettings
     {
-        /// <summary>Explicit omp executable; highest priority in path resolution (settings → bundled → PATH).</summary>
+        /// <summary>Explicit omp executable; highest priority in path resolution (settings → PATH → usual install folders).</summary>
         string? OmpExecutablePath { get; }
 
         OmpApprovalMode ApprovalMode { get; }
@@ -256,7 +256,7 @@ namespace Pomp.Hosting
         /// <summary>Visual Studio version, e.g. "17.14.5" or "16.11.40".</summary>
         string VsVersion { get; }
 
-        /// <summary>Install folder of the extension (contains WebUI/, omp-extension/ and optionally omp/omp.exe).</summary>
+        /// <summary>Install folder of the extension (contains WebUI/ and omp-extension/).</summary>
         string ExtensionDirectory { get; }
 
         /// <summary>Per-user writable folder, %LOCALAPPDATA%\Pomp (logs, omp overlay/state files, WebView2 data).</summary>

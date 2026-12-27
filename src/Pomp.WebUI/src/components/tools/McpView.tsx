@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { toolsTranslate, type ToolsStringKey } from '../../i18n/toolsStrings';
+import { toolsTranslate, type ToolsStringKey } from '../../toolsTranslate';
 import type { CatalogEntry, ResourceScope } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';
 import { Icon } from '../Icon';
@@ -89,7 +89,7 @@ export function McpView({ controller, locale, disabled, busy }: { controller: To
   </div>;
 }
 
-/** The catalog's MCP servers: name, pinned version and Install (asks the scope and the inputs the entry needs). An entry installed in every scope it allows shows Installed. */
+/** The catalog's MCP servers: name, pinned version and Install (asks the scope and the inputs the entry needs). An entry installed in any scope shows Installed. */
 function CatalogSection({ controller, locale, locked: blocked, onEditing }: { controller: ToolsController; locale: string; locked: boolean; onEditing: (editing: boolean) => void }) {
   const t = toolsTranslate(locale);
   const entries = controller.catalog.entries.filter(entry => entry.kind === 'mcp');
@@ -97,7 +97,7 @@ function CatalogSection({ controller, locale, locked: blocked, onEditing }: { co
   const pending = controller.pending('catalog'); const locked = blocked || pending;
   useEffect(() => { onEditing(!!installing); }, [installing, onEditing]);
   const occupied = new Set(controller.mcp.servers.map(server => `${server.scope}:${server.name}`));
-  const open = (entry: CatalogEntry) => entry.scopes.filter(scope => !entry.installed.includes(scope) && !occupied.has(`${scope}:${entry.id}`));
+  const open = (entry: CatalogEntry) => entry.installed.length ? [] : entry.scopes.filter(scope => !occupied.has(`${scope}:${entry.id}`));
   const entry = entries.find(item => item.id === installing?.id);
   const scopes = entry ? open(entry) : [];
   useEffect(() => { if (installing && !entry) setInstalling(undefined); }, [installing, entry]);
@@ -143,7 +143,7 @@ function CatalogSection({ controller, locale, locked: blocked, onEditing }: { co
             <Cell className="narrow-hide ui-mono ui-muted">{item.version}</Cell>
             <Actions>{free.length
               ? <button type="button" className="btn small" data-testid={`catalog-install-${item.id}`} disabled={locked || !!installing} onClick={() => { setValidation(''); setInstalling({ id: item.id, scope: free[0], inputs: {} }); }}>{t('catalog.install')}</button>
-              : item.scopes.every(scope => item.installed.includes(scope)) ? <Badge tone="ok" icon="check">{t('catalog.installed')}</Badge> : <Badge tone="warn">{t('mcp.nameTaken')}</Badge>}</Actions>
+              : item.installed.length ? <Badge tone="ok" icon="check">{t('catalog.installed')}</Badge> : <Badge tone="warn">{t('mcp.nameTaken')}</Badge>}</Actions>
           </Row>;
         })}
       </DataTable>

@@ -471,6 +471,30 @@ try {
       visibleInViewport: h.top >= s.top - 4 && h.bottom <= s.bottom + 4,
     };
   });
+  // The team's closing answer is part of its chat; the coordinator's narration between tool calls and its reasoning are not.
+  await page.evaluate(() => {
+    const emit = (type, payload) => window.pompMockHost.emit({ type, payload });
+    const say = (messageId, stopReason, text) => {
+      emit('chat/assistantStart', { messageId });
+      emit('chat/assistantDelta', { messageId, kind: 'thinking', delta: 'coordinator reasoning' });
+      emit('chat/assistantDelta', { messageId, kind: 'text', delta: text });
+      emit('chat/assistantEnd', { messageId, stopReason });
+    };
+    emit('chat/turnStarted', { promptId: 'team-final', team: 'feature-dev', text: 'team final request' });
+    say('team-step', 'toolUse', 'coordinator narration');
+    emit('chat/teamMessage', { id: 'tm-final', teamId: 'feature-dev', from: 'ScoutOne', fromRole: 'scout', to: 'lead', text: 'member report', messageKind: 'result' });
+    say('team-end', 'stop', 'team closing answer');
+    emit('chat/turnEnd', { promptId: 'team-final', status: 'completed' });
+    emit('chat/turnStarted', { promptId: 'team-acp', team: 'feature-dev', text: 'team acp request' });
+    say('acp-step', 'end_turn', 'coordinator narration');
+    say('acp-end', 'end_turn', 'acp closing answer');
+    emit('chat/turnEnd', { promptId: 'team-acp', status: 'completed' });
+  });
+  await page.waitForFunction(() => document.querySelector('.transcript')?.textContent.includes('acp closing answer'));
+  const teamText = await page.$eval('.transcript', el => el.textContent);
+  assert.ok(teamText.indexOf('member report') < teamText.indexOf('team closing answer'), 'the closing answer follows the member reports');
+  assert.doesNotMatch(teamText, /coordinator (narration|reasoning)/);
+  assert.ok(teamText.includes('team closing answer'), 'the next request keeps the earlier answer');
   assert.ok(teamJump, 'team transcript and highlighted turn must exist');
   assert.equal(teamJump.bodyText, '흠', `expected exact "흠" body, got ${JSON.stringify(teamJump)}`);
   assert.doesNotMatch(teamJump.hitText, /흠\.\.\?/);

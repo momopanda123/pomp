@@ -1,4 +1,4 @@
-import { toolsTranslate, type ToolsStringKey } from './i18n/toolsStrings';
+import { toolsTranslate, type ToolsStringKey } from './toolsTranslate';
 
 const labels: Record<string, ToolsStringKey> = {
   notified: 'state.notified', skipped: 'state.unchanged', suppressed: 'state.blocked', refused: 'state.denied', forwarded: 'state.notified',

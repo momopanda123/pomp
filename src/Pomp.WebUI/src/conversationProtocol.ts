@@ -58,7 +58,7 @@ export interface ConversationUiToHost {
   /** Open a partner, or activate/close/stop/reorder the tab or background session identified by its session id. */
   'conversation/tab': { requestId: string; action: 'open' | 'activate' | 'close' | 'stop' | 'reorder'; partner?: ConversationPartner; sessionId?: string; targetSessionId?: string; after?: boolean; switching?: boolean };
   /** steer: the item leaves the queue and goes to the running agent now (with nothing running it is sent normally). */
-  'chat/queue': { requestId: string; action: 'edit' | 'remove' | 'move' | 'clear' | 'pause' | 'resume' | 'steer'; id?: string; text?: string; index?: number };
+  'chat/queue': { requestId: string; sessionId?: string; action: 'edit' | 'remove' | 'move' | 'clear' | 'pause' | 'resume' | 'steer'; id?: string; text?: string; index?: number };
   /** With ids, clear only selected finished, unpinned records in the workspace; root and sessionId bind the requesting view. */
   'agents/history': { requestId: string; action: 'refresh' | 'delete' | 'clear' | 'pin' | 'unpin' | 'label' | 'rerun'; id?: string; label?: string; filter?: HistoryFilter; ids?: string[]; root?: string; sessionId?: string };
 }

@@ -3,10 +3,12 @@ import { formatCount, formatDuration } from '../format';
 import { useLocale, useT } from '../i18n';
 import type { AssistantItem, TeamMessageItem, UserItem } from '../state';
 
-const clock = {
-  ko: new Intl.DateTimeFormat('ko', { hour: '2-digit', minute: '2-digit' }),
-  en: new Intl.DateTimeFormat('en', { hour: '2-digit', minute: '2-digit' }),
-};
+const clocks = new Map<string, Intl.DateTimeFormat>();
+function clock(locale: string): Intl.DateTimeFormat {
+  let format = clocks.get(locale);
+  if (!format) clocks.set(locale, format = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit' }));
+  return format;
+}
 
 export const BubbleMeta = memo(function BubbleMeta({ item }: { item: UserItem | AssistantItem | TeamMessageItem }) {
   const t = useT();
@@ -15,7 +17,7 @@ export const BubbleMeta = memo(function BubbleMeta({ item }: { item: UserItem | 
   const time = useMemo(() => {
     if (typeof stamp !== 'number' || !Number.isSafeInteger(stamp) || stamp <= 0 || stamp > 8640000000000000) return null;
     const date = new Date(stamp);
-    return <time dateTime={date.toISOString()} title={date.toLocaleString(locale)}>{clock[locale].format(date)}</time>;
+    return <time dateTime={date.toISOString()} title={date.toLocaleString(locale)}>{clock(locale).format(date)}</time>;
   }, [stamp, locale]);
   const turn = item.kind === 'assistant' ? item.turnBenchmark : undefined;
   const hasCall = item.kind === 'assistant' && (item.outputTokens != null || item.generationDurationMs != null);

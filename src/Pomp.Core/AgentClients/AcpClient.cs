@@ -171,6 +171,7 @@ namespace Pomp.AgentClients
                 }
             }
             catch { Dispose(); throw; }
+            if (!mcp.Discovered) _logger.Warn("Antigravity CLI opened the session without asking for POMP's tools.");
         }
 
         private async Task BindSessionAsync(string? sessionId, JArray mcpServers, CancellationToken token)
@@ -365,6 +366,25 @@ namespace Pomp.AgentClients
 
         public Task SetModelAsync(string id, CancellationToken token) => SetOptionAsync("model", id, token);
         public Task SetThinkingAsync(string level, CancellationToken token) => SetOptionAsync("thought_level", level, token);
+
+        /// <summary>Selects each model in turn to read its efforts. Only for a session that is discarded afterwards; no prompt is sent.</summary>
+        internal async Task<JArray> ReadAllThinkingLevelsAsync(CancellationToken token)
+        {
+            var rows = (JArray)Models.DeepClone();
+            foreach (var row in rows.Children<JObject>().Where(row => row["thinkingLevels"] == null))
+            {
+                try
+                {
+                    await SetModelAsync(row.GetString("id")!, token).ConfigureAwait(false);
+                    row["thinkingLevels"] = ThinkingLevels.DeepClone();
+                }
+                catch (AcpRpcException ex) when (ex.Code != -32000)
+                {
+                    // One refused model stays unknown; the others can still be read.
+                }
+            }
+            return rows;
+        }
 
         private async Task SetOptionAsync(string id, string value, CancellationToken token)
         {

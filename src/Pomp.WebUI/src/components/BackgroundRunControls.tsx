@@ -7,14 +7,17 @@ import { revealControls } from './RevealControls';
 const STOPPABLE = ['running', 'pending', 'queued', 'inProgress'];
 /** A member that has not ended yet: the states the host's stop accepts. */
 export const isRunningJob = (job: BackgroundAgentJob) => STOPPABLE.includes(job.status);
+/** The snapshot is current for this job. The host runs `pomp-` workers itself, so theirs is also while the engine's own list is not read. */
+export const isCurrentJob = (state: BackgroundAgentState | undefined, job: BackgroundAgentJob) =>
+  state?.state === 'live' || ((state?.state === 'loading' || state?.state === 'unavailable') && job.id.startsWith('pomp-'));
 
 /**
  * Controls stay generation- and session-bound, just as in the former background Work panel. Pause/resume/cancel need the
  * engine's control protocol; without it, Stop (one member only, after confirmation) appears when the engine offers POMP's stop command.
  */
 export function BackgroundRunControls({ state, job, sessionId, disabled }: { state: BackgroundAgentState | undefined; job: BackgroundAgentJob; sessionId?: string; disabled: boolean }) {
-  if (!sessionId || state?.state !== 'live' || state.sessionId !== sessionId || !isRunningJob(job)) return null;
-  const controlled = state.controlVersion === 1 && !!job.control;
+  if (!sessionId || state?.sessionId !== sessionId || !isCurrentJob(state, job) || !isRunningJob(job)) return null;
+  const controlled = state.state === 'live' && state.controlVersion === 1 && !!job.control;
   if (!controlled && !state.stopAvailable) return null;
   // Unmount confirmations and pending requests whenever their actual target changes, even for reused job IDs.
   return <JobControls key={JSON.stringify([state.root, sessionId, job.id, controlled && job.control?.generation])}

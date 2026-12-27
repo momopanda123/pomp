@@ -482,7 +482,7 @@ namespace Pomp.Features.RemoteChannels.Adapters
                     current = download.Location.IsAbsoluteUri ? download.Location : new Uri(target, download.Location);
                     continue;
                 }
-                throw new ChatApiException(L("Slack에서 파일을 받지 못했어요(HTTP " + download.Status + ").", "Could not download the file from Slack (HTTP " + download.Status + ")."), download.Status);
+                throw new ChatApiException(L("Slack에서 파일을 받지 못했어요(HTTP {0}).", "Could not download the file from Slack (HTTP {0}).", download.Status), download.Status);
             }
             throw new ChatApiException(L("Slack 파일 주소가 너무 많이 넘겨졌어요.", "The Slack file redirected too often."));
         }
@@ -595,7 +595,7 @@ namespace Pomp.Features.RemoteChannels.Adapters
                 bytes.Headers.ContentType = MediaTypeHeaderValue.Parse(string.IsNullOrEmpty(file.MediaType) ? "application/octet-stream" : file.MediaType);
                 return new HttpRequestMessage(HttpMethod.Post, uploadUrl) { Content = bytes };
             }, Platform, cancellationToken, null, TimeSpan.FromMinutes(2)).ConfigureAwait(false);
-            if (!uploaded.Success) throw new ChatApiException(L("Slack에 파일을 올리지 못했어요(HTTP " + uploaded.Status + ").", "Could not upload the file to Slack (HTTP " + uploaded.Status + ")."), uploaded.Status);
+            if (!uploaded.Success) throw new ChatApiException(L("Slack에 파일을 올리지 못했어요(HTTP {0}).", "Could not upload the file to Slack (HTTP {0}).", uploaded.Status), uploaded.Status);
 
             var complete = new Dictionary<string, string>
             {
@@ -646,9 +646,11 @@ namespace Pomp.Features.RemoteChannels.Adapters
         private RemoteChannelFatalException TokenRejected(string code, bool appToken)
         {
             var message = appToken
-                ? L("Slack이 앱 토큰을 거부했어요(" + code + "). Socket Mode를 켜고 connections:write 범위의 xapp 토큰을 넣으세요.",
-                    "Slack rejected the app token (" + code + "). Turn on Socket Mode and use an xapp token with connections:write.")
-                : L("Slack이 봇 토큰을 거부했어요(" + code + ").", "Slack rejected the bot token (" + code + ").");
+                ? L(
+                    "Slack이 앱 토큰을 거부했어요({0}). Socket Mode를 켜고 connections:write 범위의 xapp 토큰을 넣으세요.",
+                    "Slack rejected the app token ({0}). Turn on Socket Mode and use an xapp token with connections:write.",
+                    code)
+                : L("Slack이 봇 토큰을 거부했어요({0}).", "Slack rejected the bot token ({0}).", code);
             Refused(message);
             return new RemoteChannelFatalException(message);
         }

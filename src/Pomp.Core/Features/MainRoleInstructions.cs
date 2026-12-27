@@ -86,18 +86,18 @@ namespace Pomp.Features
         {
             var path = scope == "project" ? ProjectFile ?? throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 열려 있지 않아요.", "No workspace is open."))
                 : scope == "user" ? UserFile
-                : throw new ArgumentException(PompLanguage.Pick($"알 수 없는 범위예요: '{scope}'", $"Unknown scope: '{scope}'"), nameof(scope));
+                : throw new ArgumentException(PompLanguage.Pick("알 수 없는 범위예요: '{0}'", "Unknown scope: '{0}'", scope), nameof(scope));
             text ??= string.Empty;
             if (text.Length > MaxChars) throw new InvalidOperationException(PompLanguage.Pick("지시가 너무 길어요.", "The instructions are too long."));
             ProjectData.CheckDirectPath(path);
             if (File.Exists(path))
             {
                 if (string.IsNullOrEmpty(expectedHash) || !string.Equals(AgentRoster.ComputeFileHash(path), expectedHash, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
+                    throw new FileConflictException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
             }
             else if (!string.IsNullOrEmpty(expectedHash))
             {
-                throw new InvalidOperationException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
+                throw new FileConflictException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
             }
 
             var body = text.Replace("\r\n", "\n").Trim();

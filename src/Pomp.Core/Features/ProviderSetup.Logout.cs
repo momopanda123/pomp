@@ -88,6 +88,7 @@ namespace Pomp.Features
                     throw new ProviderSetupException(SetupText.Get("로그인이 진행 중이어서 로그아웃할 수 없습니다.", "A provider login is running, so signing out is not possible."));
             }
 
+            await EnsureEngineAsync(_token).ConfigureAwait(false);
             if (credentialId.HasValue)
             {
                 return await LogoutCredentialAsync(provider, credentialId.Value).ConfigureAwait(false);
@@ -131,7 +132,7 @@ namespace Pomp.Features
             catch (TimeoutException)
             {
                 var seconds = _logoutTimeout.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture);
-                throw new ProviderSetupException(SetupText.Get("로그아웃이 시간 초과되었습니다 (" + seconds + "초).", "Signing out timed out (" + seconds + " s)."));
+                throw new ProviderSetupException(SetupText.Get("로그아웃이 시간 초과되었습니다 ({0}초).", "Signing out timed out ({0} s).", seconds));
             }
             catch (Exception ex)
             {
@@ -268,7 +269,7 @@ namespace Pomp.Features
                             all.Observe();
                             if (cancellationToken.IsCancellationRequested) throw;
                             var seconds = timeout.TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture);
-                            throw new ProviderSetupException(SetupText.Get("로그아웃이 시간 초과되었습니다 (" + seconds + "초).", "Signing out timed out (" + seconds + " s)."));
+                            throw new ProviderSetupException(SetupText.Get("로그아웃이 시간 초과되었습니다 ({0}초).", "Signing out timed out ({0} s).", seconds));
                         }
                     }
 
@@ -279,7 +280,7 @@ namespace Pomp.Features
                     {
                         logger.Debug("omp sign-out exited with " + (code.HasValue ? "code " + code.Value.ToString(CultureInfo.InvariantCulture) : "an unknown status") + ".");
                         throw new ProviderSetupException(code.HasValue
-                            ? SetupText.Get("로그아웃이 코드 " + code.Value.ToString(CultureInfo.InvariantCulture) + "(으)로 끝났습니다.", "Signing out exited with code " + code.Value.ToString(CultureInfo.InvariantCulture) + ".")
+                            ? SetupText.Get("로그아웃이 코드 {0}(으)로 끝났습니다.", "Signing out exited with code {0}.", code.Value.ToString(CultureInfo.InvariantCulture))
                             : SetupText.Get("로그아웃의 종료 상태를 알 수 없습니다.", "The sign-out exit status is unknown."));
                     }
                 }

@@ -132,7 +132,7 @@ namespace Pomp.Features.RemoteChannels.Adapters
             {
                 // The server closes the stream of a session it does not accept without saying why.
                 if (await TokenRejectedAsync(linked.Token).ConfigureAwait(false)) throw new RemoteChannelFatalException(TokenRejected());
-                throw new RemoteChannelException((PompLanguage.IsKorean ? "Mattermost 실시간 연결을 열지 못했어요: " : "Could not open the Mattermost event stream: ") + ex.Message);
+                throw new RemoteChannelException((PompLanguage.Pick("Mattermost 실시간 연결을 열지 못했어요: ", "Could not open the Mattermost event stream: ")) + ex.Message);
             }
             sink.SetState(ChannelState.Connected);
             lock (_gate) _loop = Task.Run(() => RunAsync(socket, stop.Token));
@@ -195,7 +195,7 @@ namespace Pomp.Features.RemoteChannels.Adapters
         internal static string ParseServer(string value)
         {
             if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) || uri.Host.Length == 0)
-                throw new RemoteChannelFatalException(PompLanguage.IsKorean ? "Mattermost 서버 주소가 올바르지 않아요(https://…)." : "The Mattermost server URL is not valid (https://…).");
+                throw new RemoteChannelFatalException(PompLanguage.Pick("Mattermost 서버 주소가 올바르지 않아요(https://…).", "The Mattermost server URL is not valid (https://…)."));
             return uri.GetLeftPart(UriPartial.Path).TrimEnd('/');
         }
 
@@ -203,7 +203,7 @@ namespace Pomp.Features.RemoteChannels.Adapters
         {
             _base = ParseServer(_context.Value(ServerUrlKey));
             _token = _context.Value(TokenKey);
-            if (_token.Length == 0) throw new RemoteChannelFatalException(PompLanguage.IsKorean ? "Mattermost 토큰이 없어요." : "The Mattermost token is missing.");
+            if (_token.Length == 0) throw new RemoteChannelFatalException(PompLanguage.Pick("Mattermost 토큰이 없어요.", "The Mattermost token is missing."));
         }
 
         /// <summary>An answer quoting @channel, @all or @here must not notify the whole channel.</summary>
@@ -252,7 +252,7 @@ namespace Pomp.Features.RemoteChannels.Adapters
                     while (true)
                     {
                         var text = await ReceiveAsync(socket, buffer, timeout.Token).ConfigureAwait(false)
-                            ?? throw new WebSocketException(PompLanguage.IsKorean ? "서버가 연결을 닫았어요." : "The server closed the connection.");
+                            ?? throw new WebSocketException(PompLanguage.Pick("서버가 연결을 닫았어요.", "The server closed the connection."));
                         var message = ParseObject(text);
                         if (message == null) continue;
                         if (ChallengeFailed(message)) throw new RemoteChannelFatalException(TokenRejected());
@@ -725,11 +725,11 @@ namespace Pomp.Features.RemoteChannels.Adapters
         }
 
         private static string TokenRejected() =>
-            PompLanguage.IsKorean ? "Mattermost가 토큰을 거부했어요. 토큰과 봇 계정 상태를 확인하세요." : "Mattermost rejected the token. Check the token and the bot account.";
+            PompLanguage.Pick("Mattermost가 토큰을 거부했어요. 토큰과 봇 계정 상태를 확인하세요.", "Mattermost rejected the token. Check the token and the bot account.");
 
         private static string Failed(int status, string? detail)
         {
-            var text = (PompLanguage.IsKorean ? "Mattermost 요청이 실패했어요" : "The Mattermost request failed")
+            var text = (PompLanguage.Pick("Mattermost 요청이 실패했어요", "The Mattermost request failed"))
                 + " (HTTP " + status.ToString(CultureInfo.InvariantCulture) + ")";
             return string.IsNullOrWhiteSpace(detail) ? text + "." : text + ": " + detail;
         }

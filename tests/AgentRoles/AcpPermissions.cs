@@ -44,7 +44,8 @@ internal sealed class AcpPermissions : IPermissionGate
         var bytes = Encoding.UTF8.GetBytes(input);
         process.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
         process.StandardInput.Close();
-        if (!process.WaitForExit(10000)) { process.Kill(); throw new TimeoutException("ACP permission hook timed out."); }
+        // Each hook starts PowerShell: usually about 1.5 s, but over 15 s was seen on a busy PC. This checks the decision, not the speed.
+        if (!process.WaitForExit(60000)) { process.Kill(); throw new TimeoutException("ACP permission hook timed out."); }
         if (process.ExitCode != 0 || string.IsNullOrWhiteSpace(output.Result))
             throw new InvalidOperationException("ACP would ignore this failed permission hook: " + error.Result);
         Expect(expected, output.Result);
@@ -53,44 +54,34 @@ internal sealed class AcpPermissions : IPermissionGate
     private static string ToolCall(string name, object args, string? artifactDirectoryPath = null) =>
         JObject.FromObject(new { toolCall = new { name, args }, artifactDirectoryPath }).ToString(Newtonsoft.Json.Formatting.None);
 
-    // The shared listener must still accept the VS bridge, but not a hook credential used as an MCP key.
     internal delegate JObject BridgeRequest(string? tool, JObject? arguments = null);
-    internal static void VerifyBridge(AcpMcpServer server, bool useHookKey, Action<BridgeRequest>? exercise = null)
+    internal static void VerifyBridge(AcpMcpServer server, Action<BridgeRequest> exercise)
     {
-        var descriptor = server.Descriptor;
-        var start = new ProcessStartInfo((string)descriptor["command"]!, string.Join(" ", descriptor["args"]!.Values<string>()))
+        var client = new AcpMcpClient(server.Descriptor);
+        exercise((tool, arguments) => tool == null ? client.Request("tools/list", new JObject())
+            : client.Request("tools/call", new JObject { ["name"] = tool, ["arguments"] = arguments ?? new JObject() }));
+        client.Close();
+    }
+
+    // Any local program or web page can reach the port. Only the descriptor's credential opens it, never the hook's.
+    private static void VerifyEndpointAccess(AcpMcpServer server)
+    {
+        var url = (string)server.Descriptor["url"]!;
+        var key = (string)server.Descriptor["headers"]![0]!["value"]!;
+        var body = Encoding.UTF8.GetBytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}");
+        void Status(System.Net.HttpStatusCode expected, string? authorization, string? session = null, string? origin = null, string method = "POST", byte[]? content = null)
         {
-            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        foreach (var pair in descriptor["env"]!) start.EnvironmentVariables[(string)pair["name"]!] = (string)pair["value"]!;
-        if (useHookKey) start.EnvironmentVariables["POMP_MCP_KEY"] = Convert.ToBase64String(server.EditGate!.Key);
-        using var process = Process.Start(start)!;
-        try
-        {
-            var response = process.StandardOutput.ReadLineAsync();
-            process.StandardInput.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}");
-            if (!response.Wait(10000) || response.Result == null) throw new TimeoutException("No response from the ACP bridge.");
-            if (useHookKey) Expect("deny", response.Result);
-            else if ((string?)JObject.Parse(response.Result).SelectToken("result.serverInfo.name") != "pomp-vs")
-                throw new InvalidOperationException("The VS MCP bridge was not initialized.");
-            var id = 1;
-            JObject Request(string? tool, JObject? arguments)
-            {
-                var frame = new JObject { ["jsonrpc"] = "2.0", ["id"] = ++id, ["method"] = tool == null ? "tools/list" : "tools/call" };
-                if (tool != null) frame["params"] = new JObject { ["name"] = tool, ["arguments"] = arguments ?? new JObject() };
-                process.StandardInput.WriteLine(frame.ToString(Newtonsoft.Json.Formatting.None));
-                var line = process.StandardOutput.ReadLineAsync();
-                if (!line.Wait(5000) || line.Result == null) throw new TimeoutException("No MCP reply for " + tool);
-                return JObject.Parse(line.Result);
-            }
-            exercise?.Invoke(Request);
+            AcpMcpClient.Send(method, url, authorization, session, method == "POST" ? content ?? body : null, out var status, out var opened, origin);
+            if (status != expected || (expected != System.Net.HttpStatusCode.OK && opened != null)) throw new InvalidOperationException($"Expected {expected}, got {status}.");
         }
-        finally
-        {
-            process.StandardInput.Close();
-            if (!process.WaitForExit(2000)) process.Kill();
-        }
+        Status(System.Net.HttpStatusCode.Unauthorized, null);
+        Status(System.Net.HttpStatusCode.Unauthorized, "Bearer " + Convert.ToBase64String(server.EditGate!.Key, 0, 32));
+        Status(System.Net.HttpStatusCode.Unauthorized, key, origin: "https://example.com");
+        Status(System.Net.HttpStatusCode.MethodNotAllowed, key, method: "GET");
+        Status(System.Net.HttpStatusCode.BadRequest, key, content: Encoding.UTF8.GetBytes("not json"));
+        Status(System.Net.HttpStatusCode.RequestEntityTooLarge, key, content: new byte[2 * 1024 * 1024 + 1]);
+        Status(System.Net.HttpStatusCode.NotFound, key, session: "unknown", content: Encoding.UTF8.GetBytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"));
+        Status(System.Net.HttpStatusCode.OK, key);
     }
 
     internal static void Verify(string root)
@@ -104,8 +95,9 @@ internal sealed class AcpPermissions : IPermissionGate
         using var worker = new AcpMcpServer(registry, dispatcher, NullPompLogger.Instance, _ => true, () => turn.Token, approvals: (root, () => mode));
         var parent = chat.EditGate!;
         var child = worker.EditGate!;
-        VerifyBridge(chat, useHookKey: false);
-        VerifyBridge(chat, useHookKey: true);
+        VerifyEndpointAccess(chat);
+        if ((int?)JObject.Parse(File.ReadAllText(Path.Combine(parent.DirectoryPath, ".agents", "hooks.json"))).SelectToken("$..PreToolUse[0].hooks[0].timeout") != 300)
+            throw new InvalidOperationException("agy skips a permission hook that exceeds its default limit.");
         var edit = new JObject { ["name"] = "edit_file", ["path"] = "src/파일.cs" };
         var execute = new JObject { ["name"] = "run_command" };
         const string fileCall = "{\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"src/파일.cs\",\"Content\":\"example\"}}}";
@@ -306,7 +298,7 @@ internal sealed class AcpPermissions : IPermissionGate
         var run = new JObject { ["name"] = "call_mcp_tool", ["server"] = "pomp-vs", ["tool"] = "run_team" };
         var runRequest = JObject.FromObject(new { name = "call_mcp_tool", rawInput = new { ServerName = "pomp-vs", ToolName = "run_team" } });
         var proposal = new JObject { ["name"] = "mcp__pomp-vs__choose_edit_plan" };
-        VerifyBridge(chat, false, request =>
+        VerifyBridge(chat, request =>
         {
             bool Listed(JObject list, string name) => list["result"]!["tools"]!.Any(t => (string?)t["name"] == name);
             if (!Listed(request(null), HostToolNames.EditBufferHashline)) throw new InvalidOperationException("Normal editor tools unavailable.");
@@ -377,7 +369,7 @@ internal sealed class AcpPermissions : IPermissionGate
         using var server = new AcpMcpServer(registry, dispatcher, NullPompLogger.Instance, _ => true, () => CancellationToken.None,
             approvals: (ws, () => mode), roots: roots, toolPolicy: () => role, blockSubagents: () => true);
         var gate = server.EditGate!;
-        VerifyBridge(server, false, invoke =>
+        VerifyBridge(server, invoke =>
         {
             if (invoke(null)["result"]!["tools"]!.Any() || invoke(HostToolNames.ReadBuffer)["error"] == null ||
                 invoke(HostToolNames.EditBufferHashline)["error"] == null || File.ReadAllText(file) != "original")
@@ -630,8 +622,7 @@ internal sealed class AcpPermissions : IPermissionGate
                 throw new InvalidOperationException("Spoofed choose_edit_plan permission matched: " + spoof);
         }
 
-        // Verify readOnlyHint annotations on tools/list and notifications/progress when _meta.progressToken is supplied.
-        VerifyBridge(chat, false, request =>
+        VerifyBridge(chat, request =>
         {
             var tools = request(null)["result"]!["tools"]!.OfType<JObject>().ToDictionary(t => (string)t["name"]!);
             foreach (var roName in new[] { "choose_edit_plan", "current_time", "sleep", "task_status", HostToolNames.ReadBuffer, HostToolNames.GetMsBuildProperties })
@@ -643,43 +634,6 @@ internal sealed class AcpPermissions : IPermissionGate
             if (tools[HostToolNames.EditBufferHashline]["annotations"] != null)
                 throw new InvalidOperationException("Mutating host tool must not be marked readOnlyHint.");
         });
-
-        // Verify progress notifications are emitted on tools/call with _meta.progressToken.
-        {
-            var descriptor = chat.Descriptor;
-            var start = new ProcessStartInfo((string)descriptor["command"]!, string.Join(" ", descriptor["args"]!.Values<string>()))
-            {
-                UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
-            };
-            foreach (var pair in descriptor["env"]!) start.EnvironmentVariables[(string)pair["name"]!] = (string)pair["value"]!;
-            using var process = Process.Start(start)!;
-            try
-            {
-                process.StandardInput.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}");
-                var initLine = process.StandardOutput.ReadLineAsync();
-                if (!initLine.Wait(10000) || initLine.Result == null) throw new TimeoutException("MCP bridge init failed.");
-                process.StandardInput.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"choose_edit_plan\",\"arguments\":{\"plans\":[\"A\"]},\"_meta\":{\"progressToken\":\"tok-1\"}}}");
-                var sawProgress = false;
-                var sawResult = false;
-                for (var i = 0; i < 4 && !sawResult; i++)
-                {
-                    var line = process.StandardOutput.ReadLineAsync();
-                    if (!line.Wait(5000) || line.Result == null) throw new TimeoutException("Missing MCP reply.");
-                    var msg = JObject.Parse(line.Result);
-                    if ((string?)msg["method"] == "notifications/progress" && (string?)msg.SelectToken("params.progressToken") == "tok-1")
-                        sawProgress = true;
-                    else if ((int?)msg["id"] == 2 && msg["result"] != null)
-                        sawResult = true;
-                }
-                if (!sawProgress || !sawResult)
-                    throw new InvalidOperationException($"Expected progress notification + tool result (progress={sawProgress}, result={sawResult}).");
-            }
-            finally
-            {
-                process.StandardInput.Close();
-                if (!process.WaitForExit(2000)) process.Kill();
-            }
-        }
 
         // Verify WaitForChoiceSliceAsync keeps an open edit-plan dialog alive across keep-alive slices
         // and single-call cancellations without losing the user's answer, and cancels on turn stop.

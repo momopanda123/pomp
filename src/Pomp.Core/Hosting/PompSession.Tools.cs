@@ -287,7 +287,8 @@ namespace Pomp.Hosting
 
             var extendedContext = ExtendedContextSetting;
             var modelRoles = ModelRolesForOverlay();
-            OmpOverlayWriter.Write(overlayPath, hostTools, deniedTools, computer, directories, worktreeBase, disabled, DictationOptionsForOverlay(), textQuestionsOnly: !_questionPolicyInstalled, extendedContext: extendedContext, modelRoles: modelRoles, disabledProviders: disabledProviders, defaultMaxRetries: hasRetryMaxRetries ? (int?)null : OmpOverlayWriter.DefaultMaxRetries);
+            var toolNames = _packageLoaded ? hostTools.Concat(HostControlTools.PreApproved).ToList() : hostTools;
+            OmpOverlayWriter.Write(overlayPath, toolNames, deniedTools, computer, directories, worktreeBase, disabled, DictationOptionsForOverlay(), textQuestionsOnly: !_questionPolicyInstalled, extendedContext: extendedContext, modelRoles: modelRoles, disabledProviders: disabledProviders, defaultMaxRetries: hasRetryMaxRetries ? (int?)null : OmpOverlayWriter.DefaultMaxRetries);
             if (_writtenExtendedContext.HasValue && _writtenExtendedContext.Value != extendedContext && _bridge.State == BridgeState.Running)
                 RefreshContextPolicyAsync(_disposeCts.Token).Forget(_logger, "refresh model context window");
             _writtenExtendedContext = extendedContext;
@@ -313,7 +314,10 @@ namespace Pomp.Hosting
                 var disabled = ConfigDisabledSkills(requireComplete: true);
                 foreach (var member in names)
                     if (disabled.Contains(member))
-                        throw new InvalidOperationException(PompLanguage.Pick($"스킬을 켜려면 omp 설정 파일(config.yml)의 disabledExtensions에서 'skill:{member}'을 지워 주세요.", $"To enable this skill, remove 'skill:{member}' from disabledExtensions in the omp settings file (config.yml)."));
+                        throw new InvalidOperationException(PompLanguage.Pick(
+                            "스킬을 켜려면 omp 설정 파일(config.yml)의 disabledExtensions에서 'skill:{0}'을 지워 주세요.",
+                            "To enable this skill, remove 'skill:{0}' from disabledExtensions in the omp settings file (config.yml).",
+                            member));
             }
             return enabled.HasValue ? SkillSwitches().SetMany(names, enabled.Value) : SkillSwitches().Reset(name);
         }
@@ -412,16 +416,39 @@ namespace Pomp.Hosting
         }
         private async Task HandleToolsAsync(JObject payload)
         {
-            var requestId = payload.GetString("requestId") ?? ""; string? error = null;
+            var requestId = payload.GetString("requestId") ?? ""; string? error = null; var preset = false;
             try
             {
                 var command = new UiMessage("", payload).PayloadAs<ToolsCommandPayload>() ?? throw new ArgumentException();
-                if (command.Action is not ("refresh" or "set" or "reset")) throw new ArgumentException(PompLanguage.Pick("알 수 없는 도구 동작이에요.", "Unknown tools action."));
+                preset = command.Action is "savePreset" or "deletePreset";
+                if (!preset && command.Action is not ("refresh" or "set" or "reset")) throw new ArgumentException(PompLanguage.Pick("알 수 없는 도구 동작이에요.", "Unknown tools action."));
                 if (ResourcesBusy()) throw new InvalidOperationException(ResourceBusyMessage());
-                await SendToolsAsync(command.Action, command.Active).ConfigureAwait(false);
+                if (preset) ChangeToolPreset(command);
+                else await SendToolsAsync(command.Action, command.Active).ConfigureAwait(false);
             }
             catch (Exception ex) { error = ResourceError(ex); }
+            // Also after a refusal: the page then shows the preset and the roles as the files hold them now.
+            if (preset) PublishChangedRoster();
             _ui.Post(UiMessageTypes.ToolsReply, new UiCommandReplyPayload { RequestId = requestId, Ok = error == null, Error = error }, UiDelivery.State);
+            // The defaults of this conversation come from its role's file, which the preset may have changed.
+            if (preset && error == null)
+                try { await SendToolsAsync("refresh").ConfigureAwait(false); }
+                catch (Exception ex) { _logger.Debug("Could not refresh the tool defaults: " + ResourceError(ex)); }
+        }
+        private void ChangeToolPreset(ToolsCommandPayload command)
+        {
+            // An ACP conversation lists that client's own tool names, which no role file can hold.
+            if (IsAcp) throw new InvalidOperationException(PompLanguage.Pick("Antigravity 대화에서는 프리셋을 저장할 수 없어요.", "Presets cannot be saved from an Antigravity conversation."));
+            var roster = GetAgentRoster();
+            if (command.Action == "deletePreset") { roster.DeleteToolPreset(command.Name, command.ExpectedHash); return; }
+            HashSet<string> known;
+            lock (_stateLock)
+            {
+                if (!_toolsView.Available || _toolsView.SessionId != _info.SessionId) throw new InvalidOperationException(PompLanguage.Pick("도구 선택을 사용할 수 없어요.", "Tool selection is unavailable."));
+                known = new HashSet<string>(_toolsView.Tools.Select(tool => tool.Name), StringComparer.Ordinal);
+            }
+            if (command.Active == null || command.Active.Any(name => name == null || !known.Contains(name))) throw new ArgumentException(PompLanguage.Pick("도구 선택이 올바르지 않아요.", "The tool selection is invalid."));
+            roster.SaveToolPreset(command.Name, command.Active, known, command.ExpectedHash);
         }
         private async Task SendToolsAsync(string action, IReadOnlyList<string>? active = null)
         {
@@ -456,7 +483,8 @@ namespace Pomp.Hosting
                 var input = action == "set" ? "set " + new JArray(active!).ToString(Formatting.None) : action == "reset" ? "reset" : "list";
                 var response = await ticket.Origin!.SendCommandAsync(OmpCommands.Prompt("/pomp-tools " + input + " --request " + ticket.Id), TimeSpan.FromSeconds(10), _disposeCts.Token).ConfigureAwait(false);
                 if (!response.Success) throw new InvalidOperationException(PompLanguage.Pick("도구 선택을 적용하지 못했어요.", "Tool selection could not be applied."));
-                if (!await AsyncUtil.WaitForAsync(ticket.Completion.Task, TimeSpan.FromSeconds(3)).WithCancellation(_disposeCts.Token).ConfigureAwait(false)) throw new TimeoutException(PompLanguage.Pick("도구 선택 결과가 오지 않았어요.", "Tool selection did not return a result."));
+                // The engine acknowledges the command before it has necessarily run it: on a busy PC the result comes seconds later.
+                if (!await AsyncUtil.WaitForAsync(ticket.Completion.Task, TimeSpan.FromSeconds(15)).WithCancellation(_disposeCts.Token).ConfigureAwait(false)) throw new TimeoutException(PompLanguage.Pick("도구 선택 결과가 오지 않았어요.", "Tool selection did not return a result."));
                 var result = await ticket.Completion.Task.ConfigureAwait(false);
                 if (result.GetString("error") is string engineError) throw new InvalidOperationException(Bound(engineError, 500));
                 if (result.GetBool("available") != true) throw new InvalidOperationException(PompLanguage.Pick("도구 선택을 사용할 수 없어요.", "Tool selection is unavailable."));
@@ -484,11 +512,45 @@ namespace Pomp.Hosting
                         if (!tool.Active) disabled.Add(tool.Name);
                     foreach (var group in _toolsView.Tools.Where(t => t.Group == "mcp" && !string.IsNullOrEmpty(t.Server))
                         .GroupBy(t => t.Server!, StringComparer.OrdinalIgnoreCase))
-                        if (group.All(t => !t.Active)) disabled.Add("mcp:" + group.Key);
+                        if (group.All(t => !t.Active)) disabled.Add(McpToggle + group.Key);
                     return disabled.Count == 0 ? null : disabled;
                 }
                 return null;
             }
+        }
+
+        /// <summary>A whole MCP server in the tool selection: this and its name.</summary>
+        private const string McpToggle = "mcp:";
+
+        /// <summary>What the conversation's tool selection leaves out, by omp's tool names; a whole MCP server as "mcp:&lt;name&gt;".</summary>
+        private HashSet<string> WorkerDisabledTools()
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (AcpDisabledToolsSnapshot() is not { } disabled) return names;
+            names.UnionWith(disabled);
+            if (!IsAcp) return names;
+            // One row of an Antigravity conversation's list stands for several omp tools.
+            foreach (var name in disabled)
+                names.UnionWith(name switch
+                {
+                    "read" => new[] { "find", "grep", "glob", "ls", "lsp", "search", "code_search", "ast_grep", "ast_grep_search" },
+                    "edit" => new[] { "apply_patch", "ast_edit", "notebook" },
+                    "bash" => new[] { "exec", "eval", "python", "terminal", "debug" },
+                    "web_search" => new[] { "fetch", "web_fetch" },
+                    "todo" => new[] { "todo_write" },
+                    _ => Array.Empty<string>(),
+                });
+            return names;
+        }
+
+        private bool WorkerToolDisabled(string tool)
+        {
+            var disabled = WorkerDisabledTools();
+            if (disabled.Contains(tool)) return true;
+            if (disabled.Count == 0 || !tool.StartsWith("mcp__", StringComparison.Ordinal)) return false;
+            string[] servers;
+            lock (_stateLock) servers = _mcpView.Servers.Select(server => server.Name).ToArray();
+            return McpServerOf(tool, servers) is string owner && disabled.Contains(McpToggle + owner);
         }
 
         private static readonly (string Name, string Group, string Description, string ProbeAgy)[] AcpBuiltinTools =
@@ -546,7 +608,7 @@ namespace Pomp.Hosting
                 if (policy.CheckRoleAndToggles("call_mcp_tool", null, probe, readOnlyRun, null) != null) continue;
                 candidates.Add(new ToolSelectionPayload
                 {
-                    Name = "mcp:" + server.Name,
+                    Name = McpToggle + server.Name,
                     Group = "mcp",
                     Server = server.Name,
                     Description = Bound(server.Command ?? server.Url ?? server.Name, 200),
@@ -586,6 +648,7 @@ namespace Pomp.Hosting
             if (message.Length > 6 * 1024 * 1024) return true;
             try
             {
+                SessionInfoPayload? ultra;
                 var result = JObject.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(message.Substring(ToolsResultPrefix.Length))));
                 lock (_stateLock)
                 {
@@ -593,7 +656,8 @@ namespace Pomp.Hosting
                     var session = result.GetString("sessionId"); if (session != null && _info.SessionId != null && session != _info.SessionId) return true;
                     var id = result.GetString("id");
                     if (!string.IsNullOrEmpty(id) && (_toolsTicket == null || _toolsTicket.Id != id || !ReferenceEquals(_toolsTicket.Origin, origin))) return true;
-                    var active = ToolNames(result["active"]); var defaults = ToolNames(result["defaults"]); var host = new HashSet<string>(_registry.GetDefinitions().Select(t => t.Name), StringComparer.Ordinal);
+                    var active = ToolNames(result["active"]); var defaults = ToolNames(result["defaults"]); var startup = result["startup"] is JArray ? ToolNames(result["startup"]) : defaults;
+                    var host = new HashSet<string>(_registry.GetDefinitions().Concat(HostControlTools.NativeDefinitions(_environment is IDesktopControl)).Select(t => t.Name), StringComparer.Ordinal);
                     var servers = _mcpView.Servers.Select(s => s.Name).Distinct().OrderByDescending(s => s.Length).ToArray();
                     var rows = (result["all"] as JArray ?? throw new JsonException()).OfType<JObject>().Where(t => PlainToolName(t.GetString("name"))).GroupBy(t => t.GetString("name")!, StringComparer.Ordinal).Select(group =>
                     {
@@ -601,7 +665,7 @@ namespace Pomp.Hosting
                         var kind = host.Contains(name) ? (name == "request_goal_run" ? "planning" : "host")
                             : tool.GetString("source") == "mcp" || name.StartsWith("mcp__", StringComparison.Ordinal) ? "mcp"
                             : BuiltinToolGroup(name);
-                        return new ToolSelectionPayload { Name = name, Group = kind, Server = kind == "mcp" ? server : null, Description = Bound(new string((tool.GetString("description") ?? "").Where(c => !char.IsControl(c)).ToArray()), 200), Active = active.Contains(name), DefaultActive = defaults.Contains(name) };
+                        return new ToolSelectionPayload { Name = name, Group = kind, Server = kind == "mcp" ? server : null, Description = Bound(new string((tool.GetString("description") ?? "").Where(c => !char.IsControl(c)).ToArray()), 200), Active = active.Contains(name), DefaultActive = defaults.Contains(name), StartupActive = startup.Contains(name) == defaults.Contains(name) ? null : startup.Contains(name) };
                     }).OrderBy(t => t.Group, StringComparer.Ordinal).ThenBy(t => t.Server, StringComparer.Ordinal).ThenBy(t => t.Name, StringComparer.Ordinal).ToList();
                     _toolsSession = session ?? _info.SessionId;
                     // The page already explains the per-conversation defaults; Message is kept for exceptional states only.
@@ -614,9 +678,13 @@ namespace Pomp.Hosting
                         toolsBytes -= System.Text.Encoding.UTF8.GetByteCount(rows[index].Description ?? "");
                         rows[index].Description = null;
                     }
+                    ultra = PublishUltraAvailabilityLocked();
                     if (!string.IsNullOrEmpty(id)) _toolsTicket?.Completion.TrySetResult(result);
                 }
                 PublishTools();
+                if (ultra != null) PostSessionInfo(ultra);
+                // An Antigravity model on this conversation follows the same selection: its Ultra and its brief depend on it.
+                if (AcpSelected) RefreshAcpBrief();
             }
             catch (Exception ex) when (ex is FormatException or JsonException or InvalidCastException or ArgumentException) { _logger.Debug("Ignored malformed tool-selection result."); }
             return true;
@@ -672,7 +740,10 @@ namespace Pomp.Hosting
             string fingerprint;
             lock (_stateLock) fingerprint = _skillFingerprint;
             if (fingerprint.Length == 0) try { fingerprint = files.Fingerprint(); } catch (Exception ex) { _logger.Debug("Could not check the skill folders: " + ex.Message); }
-            var catalog = files.View(commands, installed.Skills, builtins, off, ConfigDisabledSkills());
+            string? ompAgent = null;
+            try { ompAgent = NativeMcpConfig.AgentDirectory(_options.UserHome, OmpProfile(), Path.Combine(_environment.DataDirectory, "workspace")); }
+            catch (ArgumentException ex) { _logger.Debug("Could not resolve the omp agent folder: " + ex.Message); }
+            var catalog = files.View(commands, installed.Skills, builtins, off, ConfigDisabledSkills(), ompAgentDirectory: ompAgent);
             foreach (var row in catalog.Skills)
                 row.Overridden = row.Source != "installed" && !row.Unreadable && (overrides.On.Contains(row.Name) || overrides.Off.Contains(row.Name));
             catalog.Diagnostics.AddRange(installed.Diagnostics.Take(Math.Max(0, 20 - catalog.Diagnostics.Count)));
@@ -814,9 +885,7 @@ namespace Pomp.Hosting
         }
         /// <summary>True when <paramref name="frame"/> is the output of POMP's own skill reload (not shown in the chat).</summary>
         private bool ObserveSkillReloadOutput(OmpFrame frame) =>
-            Volatile.Read(ref _skillReloadsRunning) > 0 && frame.Json.GetString("text") is
-                "Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now.\nExtension hooks and tools are unchanged; restart omp to apply their changes." or
-                "Reloaded; the model already has the current context.\nExtension hooks and tools are unchanged; restart omp to apply their changes.";
+            Volatile.Read(ref _skillReloadsRunning) > 0 && frame.Json.GetString("text")?.StartsWith("Reloaded", StringComparison.Ordinal) == true;
         /// <summary>After a reply: when a SKILL.md was added, changed or removed (the model may write one) or a change waited, the list and the engine catch up.</summary>
         private async Task CatchUpSkillsAfterReplyAsync()
         {
@@ -872,6 +941,8 @@ namespace Pomp.Hosting
                 else if (command.Action != "refresh") throw new ArgumentException(PompLanguage.Pick("알 수 없는 규칙 동작이에요.", "Unknown rules action."));
                 if (command.Action is not ("refresh" or "read" or "open") && (IsAcp || AcpSelected)) RefreshAcpBrief();
                 if (command.Action != "read") RefreshRules();
+                // The basket lists the enabled rules too.
+                if (command.Action is not ("refresh" or "read" or "open")) _ui.Post(UiMessageTypes.KnowledgeState, KnowledgeView(null), UiDelivery.State);
                 if (open != null)
                     await OpenResourceAsync(open, "open rule", PompLanguage.Pick("규칙 파일을 VS 편집기에서 열지 못했어요.", "Could not open the rule in the VS editor.")).ConfigureAwait(false);
             }

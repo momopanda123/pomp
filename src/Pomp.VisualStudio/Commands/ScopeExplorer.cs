@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using EnvDTE;
 using Constants = EnvDTE.Constants;
 using DTE2 = EnvDTE80.DTE2;
+using Microsoft.VisualStudio;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Shell.Interop;
 using Pomp.Hosting;
@@ -65,6 +66,40 @@ namespace Pomp.VisualStudio.Commands
                 return true;
             }
             catch (Exception ex) when (Unavailable(ex)) { return false; }
+        }
+
+        /// <summary>
+        /// The paths of Solution Explorer's selection when every selected item is a plain file of a project; null for anything else (folders,
+        /// filters, projects, references), which <see cref="Selected"/> resolves. Reads the hierarchy directly, without the automation model.
+        /// </summary>
+        internal static List<string>? SelectedFiles(IServiceProvider services)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            var window = VsShellUtilities.GetUIHierarchyWindow(services, VSConstants.StandardToolWindows.SolutionExplorer);
+            if (window == null || ErrorHandler.Failed(window.GetCurrentSelection(out var pointer, out var id, out var several))) return null;
+            IVsHierarchy? single = null;
+            if (pointer != IntPtr.Zero)
+            {
+                try { single = Marshal.GetObjectForIUnknown(pointer) as IVsHierarchy; }
+                finally { Marshal.Release(pointer); }
+            }
+            VSITEMSELECTION[] items;
+            if (id == VSConstants.VSITEMID_SELECTION)
+            {
+                if (several == null || ErrorHandler.Failed(several.GetSelectionInfo(out var count, out _)) || count == 0) return null;
+                items = new VSITEMSELECTION[count];
+                if (ErrorHandler.Failed(several.GetSelectedItems(0, count, items))) return null;
+            }
+            else items = new[] { new VSITEMSELECTION { pHier = single, itemid = id } };
+            var paths = new List<string>(items.Length);
+            foreach (var item in items)
+            {
+                if (item.pHier == null || item.itemid == VSConstants.VSITEMID_ROOT || item.itemid == VSConstants.VSITEMID_NIL
+                    || HierarchyHelper.GetGuid(item.pHier, item.itemid, __VSHPROPID.VSHPROPID_TypeGuid) != VSConstants.GUID_ItemType_PhysicalFile
+                    || FileCommandSelection.Absolute(HierarchyHelper.GetMkDocument(item.pHier, item.itemid)) is not { } path) return null;
+                if (!paths.Exists(other => Is(other, path))) paths.Add(path); // One file can belong to several projects.
+            }
+            return paths;
         }
 
         internal static List<ComposerPrefillFile> Selected(DTE2 dte, Action<Exception> failed)
@@ -195,7 +230,7 @@ namespace Pomp.VisualStudio.Commands
                 ? FileCommandSelection.Absolute(location.RootDirectory, folder: true) : null;
         }
 
-        private static SolutionLocation? Location()
+        internal static SolutionLocation? Location()
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             return Package.GetGlobalService(typeof(SVsSolution)) is IVsSolution solution ? SolutionLocation.Resolve(solution) : null;

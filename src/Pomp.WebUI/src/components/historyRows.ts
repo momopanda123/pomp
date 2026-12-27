@@ -6,6 +6,7 @@ import { useT, type MessageKey } from '../i18n';
 import { canDeleteBackgroundJob, type AdvisorNote, type BackgroundAgentJob, type BackgroundAgentState, type ProjectHookState, type SessionEntry } from '../protocol';
 import type { RemoteState } from '../remoteChannels';
 import { sessionLabel } from '../sessionHistory';
+import { isCurrentJob } from './BackgroundRunControls';
 import { stateLabel } from '../stateLabels';
 import { useRoster } from '../teamsCache';
 import { RULE_EVENTS, type AgentHookRules, type RuleEvent } from './AgentHooksPanel';
@@ -64,7 +65,7 @@ const finishedRuns = new Set(['done', 'failed', 'notified', 'skipped', 'stopped'
 const finishedHooks = new Set(['denied', 'exited', 'failed', 'cancelled', 'timedOut', 'blocked or failed', 'result unavailable', 'cancellation requested']);
 
 export function useHistoryRows(locale: string, rules: AgentHookRules, hooks: ProjectHookState | undefined,
-  background: BackgroundAgentState | undefined, live: boolean, requests: AgentHistoryEntry[], notes: AdvisorNote[], remote: RemoteState | null,
+  background: BackgroundAgentState | undefined, connected: boolean, requests: AgentHistoryEntry[], notes: AdvisorNote[], remote: RemoteState | null,
   sessions: readonly SessionEntry[] = [], activeSessionId?: string, tabs: readonly ConversationTab[] = [], backgroundSessions: readonly BackgroundSession[] = []) {
   const t = useT(); const roster = useRoster();
   return useMemo(() => {
@@ -112,7 +113,7 @@ export function useHistoryRows(locale: string, rules: AgentHookRules, hooks: Pro
         removeId: background && canDeleteBackgroundJob(background.state, job) ? job.id : undefined,
         title: job.description?.trim() || t('running.task', { id: job.id }),
         source: [job.team && displayName('team', job.team), displayName('agent', job.agent), job.id].filter(Boolean).join(' · '), detail: job.result ?? undefined,
-        status: !live && (status === 'active' || status === 'waiting') ? 'info' : status, label: stateLabel(job.status, locale) });
+        status: !(connected && isCurrentJob(background, job)) && (status === 'active' || status === 'waiting') ? 'info' : status, label: stateLabel(job.status, locale) });
     }
     for (const request of requests) {
       const { target, status } = request;
@@ -172,7 +173,7 @@ export function useHistoryRows(locale: string, rules: AgentHookRules, hooks: Pro
     // The recent-session picker can reorder equal timestamps on a visit. The log must not.
     return rows.sort((a, b) => sortTime(b) - sortTime(a) ||
       (a.session && b.session ? a.key.localeCompare(b.key) : Number(!!b.session) - Number(!!a.session)));
-  }, [t, locale, roster, sessions, activeSessionId, tabs, backgroundSessions, background, live, requests, rules.rules, rules.runs, rules.log, hooks, notes, remote]);
+  }, [t, locale, roster, sessions, activeSessionId, tabs, backgroundSessions, background, connected, requests, rules.rules, rules.runs, rules.log, hooks, notes, remote]);
 }
 
 export function memberDetails(request: AgentHistoryEntry) {

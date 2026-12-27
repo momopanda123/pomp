@@ -20,7 +20,7 @@ namespace Pomp.VisualStudio
     /// binding path, and owns <see cref="PompServices"/>. Loads in the background (async package).
     /// </summary>
     [PackageRegistration(UseManagedResourcesOnly = true, AllowsBackgroundLoading = true)]
-    [InstalledProductRegistration("Pomp", "AI coding partner for Visual Studio.", "0.7.9")]
+    [InstalledProductRegistration("Pomp", "AI coding partner for Visual Studio.", "0.8.0")]
     [ProvideMenuResource("Menus.ctmenu", 1)]
     [ProvideBindingPath]
     // The chat opens as a tab of the Solution Explorer group (right edge, full height), like other assistant panes.
@@ -103,11 +103,8 @@ namespace Pomp.VisualStudio
             try
             {
                 // Only an explicit Yes authorizes shutdown. Do not stop anything here: VS or another package may still veto it.
-                canClose = VsShellUtilities.ShowMessageBox(this,
-                    PompLanguage.Pick("POMP 작업이 진행 중입니다. 작업을 중단하고 Visual Studio를 종료할까요?",
-                        "POMP has work in progress. Stop the work and exit Visual Studio?"),
-                    "POMP", OLEMSGICON.OLEMSGICON_WARNING, OLEMSGBUTTON.OLEMSGBUTTON_YESNO,
-                    OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_SECOND) == (int)System.Windows.MessageBoxResult.Yes;
+                canClose = Editor.PompMessageDialog.Confirm(PompLanguage.Pick("POMP 작업이 진행 중입니다. 작업을 중단하고 Visual Studio를 종료할까요?",
+                    "POMP has work in progress. Stop the work and exit Visual Studio?"));
                 return result;
             }
             finally { confirmingExit = false; }

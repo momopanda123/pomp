@@ -227,7 +227,6 @@ namespace Pomp.Features
 
         internal SessionDeletionTarget ResolveForDeletion(string expectedRoot, string id, string expectedSessionId, string? currentSessionFile, string? currentSessionId, string? currentName)
         {
-            if (string.IsNullOrEmpty(currentSessionFile)) throw new InvalidOperationException(PompLanguage.Pick("대화 폴더를 확인할 수 없어요.", "The conversation folder is unavailable."));
             if (!string.Equals(expectedRoot, root, Comparison) || string.IsNullOrWhiteSpace(expectedSessionId))
                 throw new InvalidOperationException(PompLanguage.Pick("삭제할 대화가 바뀌었어요. 목록을 새로 고쳐 주세요.", "The conversation to delete changed. Refresh the list."));
             var listed = (List(currentSessionFile, currentSessionId, currentName)["entries"] as JArray)?.OfType<JObject>().FirstOrDefault(entry => (string?)entry["id"] == id);
@@ -235,7 +234,9 @@ namespace Pomp.Features
             if ((string?)listed["sessionId"] != expectedSessionId)
                 throw new InvalidOperationException(PompLanguage.Pick("선택한 대화와 파일의 세션 ID가 달라요.", "The selected conversation and the file have different session IDs."));
             var path = Resolve(root, id, currentSessionFile);
-            var folder = Path.GetDirectoryName(Path.GetFullPath(currentSessionFile))!;
+            var folder = string.IsNullOrEmpty(currentSessionFile)
+                ? Path.Combine(ProjectData.LocalFolder(root), "sessions")
+                : Path.GetDirectoryName(Path.GetFullPath(currentSessionFile!))!;
             if (!string.Equals(Path.GetDirectoryName(path), folder, Comparison)) throw new InvalidOperationException(PompLanguage.Pick("대화 파일이 현재 대화 폴더 밖에 있어요.", "The conversation file is outside the active conversation folder."));
             ProjectData.CheckDirectPath(path);
             // Read the real header again; a cached title or remembered reference is not deletion authority. The engine keeps the
@@ -641,6 +642,11 @@ namespace Pomp.Features
                     metadata = ParseSession(text, complete, modified, out var activity, out var created);
                     if (metadata != null)
                     {
+                        if (!complete && metadata["firstMessage"] == null && FirstQuestion(stream, prefix) is { Length: > 0 } question)
+                        {
+                            metadata["firstMessage"] = question;
+                            if (metadata["name"] == null) metadata["title"] = question;
+                        }
                         if (!complete && TailActivity(stream, bytes, prefix, length) is DateTime tail && (!activity.HasValue || tail > activity))
                             activity = tail;
                         metadata["activityUtc"] = (activity ?? created ?? JournalCreationUtc(info)).ToString("O", CultureInfo.InvariantCulture);
@@ -677,6 +683,39 @@ namespace Pomp.Features
             if (json.Read()) throw new JsonReaderException("Unexpected trailing session data.");
             return entry;
         }
+
+        // omp can write a record larger than the title scan (its committed prompt) before the first question.
+        private static string FirstQuestion(Stream stream, int offset)
+        {
+            stream.Position = offset;
+            var reader = new StreamReader(stream, Encoding.UTF8, false, 32 * 1024, leaveOpen: true);
+            var line = new StringBuilder();
+            for (var read = 0; read < 1024 * 1024; read++)
+            {
+                var c = reader.Read();
+                if (c == -1) break; // An unfinished last record is still being written.
+                if (c != '\n') { line.Append((char)c); continue; }
+                var row = line.ToString();
+                line.Clear();
+                if (row.IndexOf("\"user\"", StringComparison.Ordinal) < 0) continue;
+                try { if (UserTitle(ParseRow(row)) is { Length: > 0 } title) return title; }
+                catch (JsonException) { }
+            }
+            return "";
+        }
+
+        /// <summary>The first text a user message or ACP exchange shows, as a title; empty for any other record.</summary>
+        private static string UserTitle(JObject entry)
+        {
+            if (ChatMessageBranch.AcpRecord(entry) is JObject record)
+                return ChatMessageBranch.AcpMessages(record).Where(item => item.Role == "user").Select(item => QuestionTitle(item.Text)).FirstOrDefault(title => title.Length > 0) ?? "";
+            if (entry.GetString("type") != "message" || entry["message"] is not JObject message || message.GetString("role") != "user") return "";
+            var content = message["content"];
+            return QuestionTitle(content?.Type == JTokenType.String ? (string?)content : string.Join(" ", (content as JArray ?? new JArray()).OfType<JObject>()
+                .Where(block => block.GetString("type") == "text").Select(block => block.GetString("text") ?? "")));
+        }
+
+        internal static string QuestionTitle(string? text) => SingleLine(PromptDisplay.UserPreview(text), 120);
 
         // A migration can replace the file, but not the original omp creation stamp in its name.
         private static DateTime JournalCreationUtc(FileInfo info)
@@ -799,25 +838,13 @@ namespace Pomp.Features
                 {
                     // A journal of only custom ACP records is not an empty, silently deletable session.
                     if (!(exchanges ??= new HashSet<string>(StringComparer.Ordinal)).Add(record.GetString("relayId")!)) continue;
-                    foreach (var item in ChatMessageBranch.AcpMessages(record))
-                    {
-                        count++;
-                        if (result["firstMessage"] != null || item.Role != "user") continue;
-                        var title = SingleLine(PromptDisplay.UserPreview(item.Text), 120);
-                        if (title.Length > 0) result["firstMessage"] = title;
-                    }
+                    count += ChatMessageBranch.AcpMessages(record).Count();
+                    if (result["firstMessage"] == null && UserTitle(entry) is { Length: > 0 } title) result["firstMessage"] = title;
                 }
-                else if (type == "message" && entry["message"] is JObject message)
+                else if (type == "message" && entry["message"] is JObject)
                 {
                     count++;
-                    if (result["firstMessage"] == null && message.GetString("role") == "user")
-                    {
-                        var content = message["content"];
-                        var first = content?.Type == JTokenType.String ? (string?)content : string.Join(" ", (content as JArray ?? new JArray()).OfType<JObject>()
-                            .Where(block => block.GetString("type") == "text").Select(block => block.GetString("text") ?? ""));
-                        var title = SingleLine(PromptDisplay.UserPreview(first), 120);
-                        if (title.Length > 0) result["firstMessage"] = title;
-                    }
+                    if (result["firstMessage"] == null && UserTitle(entry) is { Length: > 0 } title) result["firstMessage"] = title;
                 }
             }
             if (result == null) return null;

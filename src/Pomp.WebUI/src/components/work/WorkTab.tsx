@@ -1,6 +1,6 @@
 import { useViewChoice } from '../../useViewChoice';
 import type { WorkAttention } from '../../workAttention';
-import { useWorkScope, useWorkSnapshot } from '../../work/store';
+import { useWorkSnapshot } from '../../work/store';
 import { useT } from '../../i18n';
 import { ConversationPlans } from './ConversationPlans';
 import type { ConversationPlan } from '../../conversationProtocol';
@@ -30,7 +30,6 @@ export interface WorkTabProps {
 
 export function WorkTab({ locale, plans, workspaceKey, sessionId, connected, busy, newSessionPending = false, inert = false,
   attention, requestedView = 'progress', onViewChange, setup, cmd, onOpenProblemAgent, onOpenConversation }: WorkTabProps) {
-  useWorkScope(workspaceKey, sessionId);
   const { interactive } = useWorkSnapshot();
   const { rules, runtime } = useHistorySources();
   const [automationCount, setAutomationCount] = useState<number | undefined>(undefined);

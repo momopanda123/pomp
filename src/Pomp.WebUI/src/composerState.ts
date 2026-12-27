@@ -91,7 +91,10 @@ export function addAttachments(state: ComposerState, incoming: readonly Workspac
   return { ...state, attachments };
 }
 
-/** Only @ references mirror into the basket. A path chip and an explicit file with the same path are independent. */
+/**
+ * Every file chip of the input has a basket row, however it got there (@, paste, drop, Solution Explorer). The row leaves with the last
+ * chip of its file; a file also added to the basket by itself stays.
+ */
 export function applyReferenceEdit(state: ComposerState, edit: ReferenceDraft, composing = state.composing): ComposerState {
   const next = { ...state, text: edit.text, references: edit.references, composing };
   if (!composing && state.text && !edit.text) next.editorSnapshot = undefined;
@@ -103,10 +106,10 @@ export function applyReferenceEdit(state: ComposerState, edit: ReferenceDraft, c
   // Ordinary typing only shifts spans. Don't rebuild a basket of thousands of paths on each keystroke.
   if (before === after || before && after && before.length === after.length && before.every((span, i) => {
     const other = after[i]!;
-    return 'mention' in span ? 'mention' in other && span.file === other.file : !('mention' in other);
-  }) || !before?.some(span => 'mention' in span) && !after?.some(span => 'mention' in span)) return next;
+    return 'file' in span ? 'file' in other && span.file === other.file : !('file' in other);
+  }) || !before?.some(span => 'file' in span) && !after?.some(span => 'file' in span)) return next;
   const needed = new Map<string, WorkspaceFile>();
-  for (const span of after ?? []) if ('mention' in span) needed.set(fileIdentity(span.file.fullPath), span.file);
+  for (const span of after ?? []) if ('file' in span) needed.set(fileIdentity(span.file.fullPath), span.file);
   const attachments = state.attachments.filter(file => {
     const used = needed.delete(fileIdentity(file.fullPath));
     return used || !file.inlineOnly;
@@ -200,7 +203,7 @@ export function receiveFiles(state: ComposerState, payload: WorkspaceFilesPayloa
   };
 }
 
-/** Only file mentions join the basket. Partner mentions belong to the sentence, not the recipient picker. */
+/** Partner mentions belong to the sentence, not to the basket or the recipient picker. */
 export function selectMention(state: ComposerState, item: WorkspaceFile | PartnerMention): ComposerState {
   const range = state.mention;
   if (!range) return state;
@@ -213,10 +216,11 @@ export function selectMention(state: ComposerState, item: WorkspaceFile | Partne
   };
 }
 
-/** Only selected mentions belong to the basket, not text the user typed with the same spelling. */
-export function withoutMentions(state: ComposerState, removed: readonly WorkspaceFile[]): ComposerState {
-  const ids = new Set(removed.map(file => fileIdentity(file.fullPath)));
-  const next = removeDraftRanges(state, state.references?.filter(span => 'mention' in span && ids.has(fileIdentity(span.file.fullPath))) ?? []);
+/** Takes a file out of the basket together with its chips, not with text the user typed with the same spelling. */
+export function removeAttachment(state: ComposerState, fullPath: string): ComposerState {
+  const id = fileIdentity(fullPath);
+  state = { ...state, attachments: state.attachments.filter(file => fileIdentity(file.fullPath) !== id) };
+  const next = removeDraftRanges(state, state.references?.filter(span => 'file' in span && fileIdentity(span.file.fullPath) === id) ?? []);
   return next === state ? state : { ...applyReferenceEdit(state, next), mention: null };
 }
 

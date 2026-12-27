@@ -6,6 +6,7 @@ import { installContextMenuGuard } from './components/ContextMenu';
 import { installTooltips } from './tooltips';
 import { installFocusMemory } from './focusMemory';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { loadRememberedLocale } from './i18n';
 import { hasHost } from './protocol';
 import './styles/base.css';
 import './styles/chat.css';
@@ -29,6 +30,7 @@ async function boot(): Promise<void> {
     installMockHost();
   }
 
+  await loadRememberedLocale();
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       <ErrorBoundary>

@@ -165,7 +165,12 @@ namespace Pomp.Permissions
         public Task<PermissionResponse> RequestAsync(PermissionRequest request, CancellationToken cancellationToken) =>
             RequestForSessionAsync(request, cancellationToken, computerEnabled: false);
 
-        internal async Task<PermissionResponse> RequestForSessionAsync(PermissionRequest request, CancellationToken cancellationToken, bool computerEnabled, string? worktree = null)
+        /// <param name="forced">
+        /// Whether omp insisted on a person for this prompt. Null: it did when <see cref="PermissionRequest.CanRemember"/> is false. A caller
+        /// that turns remembering off for its own reasons (a worker's calls) passes what the prompt itself said.
+        /// </param>
+        internal async Task<PermissionResponse> RequestForSessionAsync(PermissionRequest request, CancellationToken cancellationToken, bool computerEnabled, string? worktree = null,
+            bool? forced = null)
         {
             if (request == null)
             {
@@ -173,7 +178,7 @@ namespace Pomp.Permissions
             }
 
             var remembered = false;
-            var response = await DecideAsync(request, () => remembered = true, cancellationToken, computerEnabled, worktree).ConfigureAwait(false);
+            var response = await DecideAsync(request, () => remembered = true, cancellationToken, computerEnabled, worktree, forced ?? !request.CanRemember).ConfigureAwait(false);
             if (_metrics != null)
             {
                 var outcome = remembered ? "remembered" : response.SystemReason != null ? "system" : response.IsAllowed ? "allowed" : "denied";
@@ -183,24 +188,27 @@ namespace Pomp.Permissions
             return response;
         }
 
-        private bool IsConcreteAstFile(string? target)
+        private bool IsConcreteAstFile(string? target, string? worktree)
         {
             // omp renders the native paths array as one comma-separated row. A directory (even one
             // named *.cs) or an ambiguous list is a recursive scope, not proof of what it will edit.
             if (string.IsNullOrWhiteSpace(target) || target!.IndexOf(',') >= 0) return false;
             try
             {
-                var root = _workspaceRoot?.Invoke();
+                var root = worktree ?? _workspaceRoot?.Invoke();
                 if (string.IsNullOrWhiteSpace(root)) return false;
-                var file = System.IO.Path.GetFullPath(System.IO.Path.Combine(root!, target));
+                var rootFull = System.IO.Path.GetFullPath(root!).TrimEnd('\\', '/') + System.IO.Path.DirectorySeparatorChar;
+                var file = System.IO.Path.GetFullPath(System.IO.Path.Combine(rootFull, target));
+                if (!file.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase)) return false;
                 Pomp.Features.ProjectData.CheckDirectPath(file);
-                return System.IO.File.Exists(file) && !TouchesProtectedConfig(file);
+                // A work tree is itself inside .pomp/local: only the resolved path within it tells what the edit touches.
+                return System.IO.File.Exists(file) && !TouchesProtectedConfig(worktree == null ? file : file.Substring(rootFull.Length));
             }
             catch (Exception ex) when (ex is System.IO.IOException || ex is UnauthorizedAccessException || ex is ArgumentException
                 || ex is NotSupportedException || ex is System.Security.SecurityException) { return false; }
         }
 
-        private async Task<PermissionResponse> DecideAsync(PermissionRequest request, Action byRule, CancellationToken cancellationToken, bool computerEnabled, string? worktree)
+        private async Task<PermissionResponse> DecideAsync(PermissionRequest request, Action byRule, CancellationToken cancellationToken, bool computerEnabled, string? worktree, bool forced)
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -220,11 +228,13 @@ namespace Pomp.Permissions
                         return PermissionResponse.DeniedBySystem(KnowledgeFileGuard.Reason);
             }
 
-            if (request.CanRemember && request.Source == PermissionSource.OmpApproval && request.ToolName == "ast_edit"
-                && !IsConcreteAstFile(request.Target)) request.CanRemember = false;
-
-            // omp prompts a person must answer (a "Reason:" line, provider safety checks) arrive with CanRemember false.
-            var forced = !request.CanRemember;
+            // Not only for a request that can be remembered: a recursive scope must not pass as an ordinary edit of a worker either.
+            if (!forced && request.Source == PermissionSource.OmpApproval && request.ToolName == "ast_edit"
+                && !IsConcreteAstFile(request.Target, worktree))
+            {
+                request.CanRemember = false;
+                forced = true;
+            }
             // The request object travels on to the prompt, so the dialog offers only "allow once" for these.
             if (request.CanRemember && IsOnceOnly(request)) request.CanRemember = false;
             var askEveryTime = AskEveryTime?.Invoke() == true;

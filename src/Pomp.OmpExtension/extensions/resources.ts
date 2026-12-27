@@ -89,12 +89,12 @@ export default function projectResources(pi:ExtensionAPI):void {
   handler:async(args,ctx)=>{
    const match=/^\s*([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})(?:\s+([\s\S]*))?$/.exec(args);
    const usage=`/${command.slice('pomp-'.length)} ${pick('이름','name')}`;
-   if(!match){ctx.ui.notify(pick(`올바른 이름을 입력하세요. 사용법: ${usage} [인수]`,`Enter a valid resource name. Usage: ${usage} [arguments]`),'warning');return;}
+   if(!match){ctx.ui.notify(pick("올바른 이름을 입력하세요. 사용법: {0} [인수]", "Enter a valid resource name. Usage: {0} [arguments]", usage),'warning');return;}
    const name=match[1].toLowerCase();
    const native=kind==='skills' ? pi.getCommands().find(c=>c.source==='skill' && c.name.toLowerCase()==='skill:'+name) : undefined;
    const catalog=availableCatalog(readVsState()?.solutionRoot??ctx.cwd,native?.path);
    const resource=catalog.resources.find(r=>r.kind===kind&&r.name.toLowerCase()===name);
-   if(!resource){ctx.ui.notify(pick(`.pomp/${kind}에서 ${match[1]}을(를) 찾지 못했어요. /resources에서 목록과 진단을 확인하세요.`,`Could not find ${match[1]} in .pomp/${kind}. Use /resources for the list and diagnostics.`),'warning');return;}
+   if(!resource){ctx.ui.notify(pick(".pomp/{0}에서 {1}을(를) 찾지 못했어요. /resources에서 목록과 진단을 확인하세요.", "Could not find {1} in .pomp/{0}. Use /resources for the list and diagnostics.", kind, match[1]),'warning');return;}
    try { await pi.sendUserMessage(expandResource(resource,match[2]??'')); }
    catch(error){ctx.ui.notify(error instanceof Error?error.message:String(error),'warning');}
   }

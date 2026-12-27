@@ -155,7 +155,7 @@ export function RolesCard({ models, modelRoles, catalogReady, connected, inert, 
             <span className="agents-badges">
               {!role.error && <Badge tone={role.model ? 'info' : 'neutral'} icon="cpu" title={[role.model, resolvedRoleLabel, role.thinkingLevel].filter(Boolean).join(' · ') || undefined} testId={`role-model-${role.name}`}>{revealControls(model.label)}</Badge>}
               {isFileRole(role) && <Badge tone={scopeTone}>{role.scope === 'user' ? t('ui.scope.user') : t('ui.scope.project')}</Badge>}
-              {!role.error && <Badge>{t(`agents.tools.${role.tools}`)}</Badge>}
+              {!role.error && <Badge testId={`role-tools-${role.name}`}>{role.toolsPreset ? revealControls(role.toolsPreset) : t(`agents.tools.${role.tools}`)}</Badge>}
               {role.error && <Badge tone="error" icon="error">{t('agents.fileError')}</Badge>}
               {!role.error && role.note && <Badge title={plainControls(role.note)} testId={`role-note-${role.name}`}>{t('agents.editInVs')}</Badge>}
               {shadowed && <Badge title={t('agents.shadowed')} testId={`role-shadowed-${role.scope}-${role.name}`}>{t('agents.hidden')}</Badge>}

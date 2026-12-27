@@ -389,16 +389,5 @@ namespace Pomp.Hosting
                 return SteerOutcome.Failed;
             }
         }
-
-        /// <summary>The steers this run took, oldest first (and clears them): Stop withdraws omp's queue instead of a plain abort when any.</summary>
-        private List<string> TakeSteersSent()
-        {
-            lock (_stateLock)
-            {
-                var sent = _steersSent.ToList();
-                _steersSent.Clear();
-                return sent;
-            }
-        }
     }
 }

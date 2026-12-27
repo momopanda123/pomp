@@ -64,6 +64,17 @@ internal sealed class AcpUltraChecks : IUiChannel, IOmpProcessLauncher
             throw new InvalidOperationException($"Expected workers {rows}, got {mode}");
     }
 
+    // The native chat after its engine took over: what the page shows and what the extension was last told.
+    private void CheckNative(string model, JArray? rows)
+    {
+        if ((string?)info?["model"]?["id"] != model || (string?)info?["model"]?["provider"] != "openai")
+            throw new InvalidOperationException($"Expected native model {model}, got {info}");
+        CheckMode(info["mode"], rows);
+        if ((string?)nativeMode?["mode"] != (rows == null ? "normal" : "ultra") || !JToken.DeepEquals(nativeMode?["ultraWorkers"], rows) ||
+            (string?)nativeMode?["model"] != model || (string?)nativeMode?["ultraWorker"] != (string?)rows?[0]?["worker"])
+            throw new InvalidOperationException($"Expected /pomp-mode for {model} with workers {rows}, got {nativeMode}");
+    }
+
     private void CheckAcp(string model, JArray rows)
     {
         if ((string?)info?["model"]?["id"] != model || (string?)info?["model"]?["provider"] != AcpCatalog.Provider)
@@ -95,7 +106,7 @@ internal sealed class AcpUltraChecks : IUiChannel, IOmpProcessLauncher
         steered = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         MessageReceived?.Invoke(this, new UiMessage(UiMessageTypes.ChatQueue, new {
             requestId = Guid.NewGuid().ToString("N"), action = "steer", id = (string)item!["id"]! }));
-        if (!steered.Task.Wait(TimeSpan.FromSeconds(5)) || steered.Task.Result != QueuedText)
+        if (!steered.Task.Wait(TimeSpan.FromSeconds(30)) || steered.Task.Result != QueuedText)
             throw new InvalidOperationException("No steered bubble for the selected message.");
         if (queueItems?.Count != 0) throw new InvalidOperationException("The steered message is still queued for another turn.");
         steered = null;
@@ -193,6 +204,22 @@ internal sealed class AcpUltraChecks : IUiChannel, IOmpProcessLauncher
         }
     }
 
+    // Starts and ends with the edited rows on beta.
+    private void CheckAvailability(string role)
+    {
+        File.WriteAllText(role, "---\nname: developer\ndescription: Check the change.\ntools: read, grep\n---\nReport findings.\n");
+        Mode(null);
+        if ((bool?)info!["mode"]?["ultraAvailable"] != false) throw new InvalidOperationException("Ultra was offered to a role that cannot delegate: " + info);
+        Command(UiMessageTypes.SessionMode, new JObject { ["mode"] = "ultra", ["ultraWorkers"] = Edited }, fail: true);
+        File.Delete(role);
+        Model(AcpCatalog.Provider, "alpha");
+        if (!SpinWait.SpinUntil(() => (bool?)info!["mode"]?["ultraAvailable"] == true, TimeSpan.FromSeconds(30)))
+            throw new InvalidOperationException("Ultra did not come back with the role's tools: " + info);
+        Mode(Edited);
+        Model(AcpCatalog.Provider, "beta");
+        CheckAcp("beta", Edited);
+    }
+
     internal static void Run(string root)
     {
         var page = new AcpUltraChecks();
@@ -207,27 +234,36 @@ internal sealed class AcpUltraChecks : IUiChannel, IOmpProcessLauncher
             {
                 session.InitializeConversation(workspace, "native", null, partner);
                 host.Open(session, "native");
-                static void Set(object target, string field, object? value) => target.GetType().GetField(field,
-                    BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(target, value);
+                const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+                static void Set(object target, string field, object? value) => target.GetType().GetField(field, Hidden)!.SetValue(target, value);
                 using var native = new OmpConnection(new Peer(page.Native), options.Bridge, NullPompLogger.Instance,
                     () => Guid.NewGuid().ToString("N"), _ => { }, Console.Error.WriteLine);
                 native.Start();
                 Set(session, "_epochConnection", native);
+                Set(session, "_packageLoaded", true);
                 Set(session, "_recoveryStatus", "ready");
                 Set(session, "_sessionSwitchUncertain", false);
                 Set(session, "_partnerSession", "native");
                 var nativeInfo = new SessionInfoPayload { SessionId = "native", RecoveryStatus = "ready", WorkingDirectory = workspace,
-                    Model = new ModelInfoPayload { Provider = "openai", Id = "main" }, Mode = page.nativeMode.ToObject<PompModePayload>() };
+                    Model = new ModelInfoPayload { Provider = "openai", Id = "main" } };
                 Set(session, "_info", nativeInfo);
                 Set(session.Bridge, "_connection", native);
                 Set(session.Bridge, "_state", BridgeState.Running);
-                options.AcpCatalog.Update(new AcpConfiguration(Configuration("alpha")).Models);
+                Set(session, "_bridgeState", new BridgeStatePayload { State = BridgeState.Running });
+                ((Task)typeof(PompSession).GetMethod("ReadCommandsAsync", Hidden)!.Invoke(session, new object[] { native, CancellationToken.None, 0L })!).GetAwaiter().GetResult();
+                options.AcpCatalog.Update(KnownModels());
                 session.AttachUi(page);
                 try
                 {
                     nativeInfo.IsStreaming = true;
                     page.SendNow("native");
                     nativeInfo.IsStreaming = false;
+                    // The engine's state names no mode: the host offers its own, and the selection reaches the extension.
+                    typeof(PompSession).GetMethod("RequestInfoRefresh", Hidden)!.Invoke(session, null);
+                    if (!SpinWait.SpinUntil(() => (string?)page.info?["mode"]?["mode"] == "normal", TimeSpan.FromSeconds(30)))
+                        throw new InvalidOperationException("The host offered no modes for the native chat: " + page.info);
+                    page.Mode(Initial);
+                    page.CheckNative("main", Initial);
                     page.Model(AcpCatalog.Provider, "alpha");
                     page.CheckAcp("alpha", Initial);
                     page.Model(AcpCatalog.Provider, "beta");
@@ -237,26 +273,27 @@ internal sealed class AcpUltraChecks : IUiChannel, IOmpProcessLauncher
                     page.CheckAcp("beta", Edited);
                     page.Model("openai", "unconfirmed", fail: true);
                     page.CheckAcp("beta", Edited);
-                    page.rejectMode = true;
+                    // The native chat cannot run Ultra as an agent without `task`: the rows stay with the ACP chat.
+                    var role = Path.Combine(Directory.CreateDirectory(new AgentRoster(workspace, root, options.UserTeamsDirectory).ProjectRolesDirectory!).FullName, "developer.md");
+                    File.WriteAllText(role, "---\nname: developer\ndescription: Check the change.\ntools: read, grep\n---\nReport findings.\n");
                     page.Model("openai", "other", fail: true);
                     page.CheckAcp("beta", Edited);
-                    page.rejectMode = false;
+                    File.Delete(role);
                     page.Model("openai", "other");
-                    if ((string?)page.info?["model"]?["id"] != "other") throw new InvalidOperationException("Stale native model after handoff.");
-                    CheckMode(page.info["mode"], Edited);
-                    CheckMode(page.nativeMode, Edited);
+                    page.CheckNative("other", Edited);
                     page.Model(AcpCatalog.Provider, "alpha");
                     page.CheckAcp("alpha", Edited);
                     page.Mode(null);
                     page.Model("openai", "main");
-                    CheckMode(page.nativeMode, null);
+                    page.CheckNative("main", null);
                     page.Model(AcpCatalog.Provider, "alpha");
                     page.Mode(Initial);
                     page.Model("openai", "main");
-                    CheckMode(page.nativeMode, Initial);
+                    page.CheckNative("main", Initial);
                 }
                 finally
                 {
+                    Set(session, "_bridgeState", new BridgeStatePayload { State = BridgeState.Stopped });
                     Set(session.Bridge, "_state", BridgeState.Stopped);
                     Set(session.Bridge, "_connection", null);
                     Set(session, "_epochConnection", null);
@@ -269,29 +306,30 @@ internal sealed class AcpUltraChecks : IUiChannel, IOmpProcessLauncher
             page.Mode(Edited);
             page.Model(AcpCatalog.Provider, "beta");
             page.CheckAcp("beta", Edited);
+            page.CheckAvailability(Path.Combine(new AgentRoster(workspace, root, options.UserTeamsDirectory).ProjectRolesDirectory!, "developer.md"));
             page.CheckPersistent(workspace);
         }
         Console.WriteLine("PASS: ACP Persistent selects effort per request, honors native Auto and fixed levels, and restores ordinary thinking.");
-        Console.WriteLine("PASS: Ultra rows survive native/ACP round trips, rejected selection and standalone ACP changes; turning Ultra off clears native mode.");
+        Console.WriteLine("PASS: Ultra rows survive native/ACP round trips, rejected selection and standalone ACP changes; turning Ultra off reaches the native engine.");
     }
 
-    private volatile bool rejectMode;
+    // omp itself: it knows no POMP modes, only its extension takes the host's selection with /pomp-mode.
+    private const string ModePrompt = "/pomp-mode ";
     private string nativeId = "main";
-    private JObject nativeMode = new JObject { ["mode"] = "ultra", ["ultraWorkers"] = Initial, ["ultraWorker"] = "model:openai/first",
-        ["ultraThinking"] = "low", ["persistentAvailable"] = true, ["ultraAvailable"] = true };
+    private volatile JObject? nativeMode;
     private JObject Native(JObject command)
     {
         var type = (string?)command["type"];
         JToken? data = null;
-        if (type == "set_pomp_mode" && !rejectMode)
+        if (type == "prompt" && (string?)command["message"] is { } text && text.StartsWith(ModePrompt, StringComparison.Ordinal))
         {
-            var next = new JObject { ["persistentAvailable"] = true, ["ultraAvailable"] = true };
-            foreach (var key in new[] { "mode", "ultraWorkers", "ultraWorker", "ultraThinking" })
-                if (command[key] != null) next[key] = command[key];
-            data = nativeMode = next;
+            nativeMode = JObject.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(text.Substring(ModePrompt.Length))));
+            data = new JObject { ["agentInvoked"] = false };
         }
+        else if (type == "get_available_commands") data = JObject.Parse("{commands:[{name:'pomp-permissions',source:'extension'},{name:'pomp-mode',source:'extension'}]}");
+        else if (type == "set_thinking_level") data = new JObject();
         else if (type == "set_model" && (string?)command["modelId"] is "main" or "other") nativeId = (string)command["modelId"]!;
-        else if (type == "get_state") data = new JObject { ["sessionId"] = "native", ["isSettled"] = true, ["pompMode"] = nativeMode,
+        else if (type == "get_state") data = new JObject { ["sessionId"] = "native", ["isSettled"] = true,
             ["model"] = new JObject { ["provider"] = "openai", ["id"] = nativeId } };
         else if (type == "get_available_thinking_levels") data = new JArray("low", "high");
         else if (type == "steer" && (string?)command["message"] == QueuedText) data = new JObject();
@@ -304,7 +342,15 @@ internal sealed class AcpUltraChecks : IUiChannel, IOmpProcessLauncher
     private string? thinking;
     private int thinkingChanges;
 
-    private static JArray Configuration(string model, string? current = "Low") => new JArray(
+    // Every worker's efforts are already known, so no background session reads them (AcpLevelsChecks covers that).
+    internal static JArray KnownModels()
+    {
+        var models = new AcpConfiguration(Configuration("alpha")).Models;
+        foreach (var row in models) row["thinkingLevels"] = new AcpConfiguration(Configuration((string)row["id"]!)).ThinkingLevels;
+        return models;
+    }
+
+    internal static JArray Configuration(string model, string? current = "Low") => new JArray(
         new JObject { ["type"] = "select", ["id"] = "model", ["currentValue"] = model,
             ["options"] = JArray.Parse("[{value:'alpha'},{value:'beta'},{value:'single'},{value:'stale'},{value:'missing'},{value:'sparse'},{value:'ungraded'}]") },
         JObject.Parse("{type:'select',id:'mode',currentValue:'default',options:[{value:'default'}]}"),

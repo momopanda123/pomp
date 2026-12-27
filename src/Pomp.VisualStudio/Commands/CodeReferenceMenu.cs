@@ -84,7 +84,7 @@ namespace Pomp.VisualStudio.Commands
         private static bool Named(MenuItem item, (string Korean, string English) label)
         {
             var name = AutomationProperties.GetName(item);
-            return name == label.Korean || name == label.English;
+            return Pomp.Hosting.PompLanguage.IsLabel(name, label.Korean, label.English);
         }
 
         private static void Place(MenuItem item, ControlTemplate template, double height, Thickness margin)

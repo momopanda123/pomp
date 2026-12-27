@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
@@ -19,6 +20,8 @@ namespace Pomp.Hosting
         // replace its own mode, nor let its replies clobber a selection or timer owned by ACP.
         private PompModePayload? _acpMode, _acpRestore;
         private string? _acpModeModel;
+        // Whether the ACP chat's role and tool selection let it delegate; the native chat has CanUseHostUltraLocked.
+        private bool _acpUltraAvailable = true;
 
         private PompModePayload AcpMode(SessionModePayload? change = null, PompModePayload? from = null,
             string phase = "ready", long? start = null, long? tokens = null, string? effort = null)
@@ -30,15 +33,35 @@ namespace Pomp.Hosting
             var minutes = from?.DurationMinutes ?? (int?)change?.MaxMinutes ?? policy.MaxMinutes;
             return new PompModePayload
             {
-                Mode = mode, PersistentAvailable = true, UltraAvailable = true, PersistentManaged = true, UltraManaged = true,
+                Mode = mode, PersistentAvailable = true, UltraAvailable = _acpUltraAvailable, PersistentManaged = true, UltraManaged = true,
                 Confirm = policy.Confirm, MaxMinutes = policy.MaxMinutes, TokenLimit = from?.TokenLimit ?? policy.TokenLimit,
                 DurationMinutes = mode == "persistent" ? minutes : null,
                 PersistentThinking = change?.PersistentThinking ?? from?.PersistentThinking,
                 UltraWorkers = workers, UltraWorker = workers?[0].Worker, UltraThinking = workers?[0].Thinking,
                 MaxUltraWorkers = policy.MaxUltraWorkers,
-                Phase = phase, StartedAt = start, Tokens = tokens, Effort = effort, SentMode = start == null ? null : mode,
+                // SentMode, SentTier and ResponseTier stay empty: a run that started says nothing about the request on the wire.
+                Phase = phase, StartedAt = start, Tokens = tokens, Effort = effort,
                 Deadline = mode == "persistent" ? start + minutes * 60000L : null,
             };
+        }
+
+        /// <summary>
+        /// Reads the agent's role outside the state lock (it is a file) and the tool selection; true when Ultra became available or
+        /// unavailable. A running turn keeps the role and the selection it started with.
+        /// </summary>
+        private bool RefreshAcpUltra(AcpClient client)
+        {
+            lock (_stateLock) if (_acpClient != client || _acpRun != null || _acpMode == null) return false;
+            var available = AcpCurrentRolePolicy(client).CheckRoleAndToggles("call_mcp_tool", HostControlTools.DelegateTask, new JObject(),
+                readOnlyRun: false, AcpDisabledToolsSnapshot()) == null;
+            lock (_stateLock)
+            {
+                if (_acpClient != client || _acpRun != null || _acpMode == null) return false;
+                _acpUltraAvailable = available;
+                if (_acpMode.UltraAvailable == available) return false;
+                _acpMode.UltraAvailable = available;
+                return true;
+            }
         }
 
         // A different main model starts with a fresh run, not a new Ultra worker selection.
@@ -83,11 +106,7 @@ namespace Pomp.Hosting
             string? first = null, last = null, low = null, medium = null, high = null;
             foreach (var choice in levels.Values<string>())
             {
-                var rank = choice switch
-                {
-                    "off" or "none" => 0, "minimal" => 1, "low" => 2, "medium" => 3,
-                    "high" => 4, "xhigh" or "extra" => 5, "max" => 6, _ => -1,
-                };
+                var rank = AcpEffortRank(choice);
                 if (rank < 0) continue;
                 if (rank < lowest) { lowest = rank; first = choice; }
                 if (rank > highest) { highest = rank; last = choice; }
@@ -104,6 +123,28 @@ namespace Pomp.Hosting
                 "medium" => medium ?? light,
                 _ => light,
             };
+        }
+
+        private static int AcpEffortRank(string? level) => level?.ToLowerInvariant() switch
+        {
+            "off" or "none" => 0, "minimal" => 1, "low" => 2, "medium" => 3,
+            "high" => 4, "xhigh" or "extra" => 5, "max" => 6, _ => -1,
+        };
+
+        /// <summary>The level itself, else the closest supported one below it, else the lowest above it. Null keeps the model's own default.</summary>
+        internal static string? FitAcpEffort(string level, JArray levels)
+        {
+            var wanted = AcpEffortRank(level);
+            string? below = null, above = null;
+            foreach (var choice in levels.Values<string>())
+            {
+                if (string.Equals(choice, level, StringComparison.OrdinalIgnoreCase)) return choice;
+                var rank = AcpEffortRank(choice);
+                if (wanted < 0 || rank < 0) continue;
+                if (rank <= wanted) { if (below == null || rank > AcpEffortRank(below)) below = choice; }
+                else if (above == null || rank < AcpEffortRank(above)) above = choice;
+            }
+            return below ?? above;
         }
 
         private static string AcpRequestGrade(string text)
@@ -140,12 +181,17 @@ namespace Pomp.Hosting
             try
             {
                 RequireAcpWorkspace(ConversationRoot);
+                if (request.Mode == "ultra")
+                {
+                    if (RefreshAcpUltra(client)) PublishAcpInfo();
+                    lock (_stateLock) if (!_acpUltraAvailable) throw new InvalidOperationException(ModeUnavailableMessage);
+                }
                 ValidateAcpUltraWorkers(client, request.UltraWorkers);
                 if (request.Mode != "persistent" && request.MaxMinutes != null) throw new ArgumentException(ModeChangedMessage);
                 if (request.Mode == "persistent")
                 {
                     if (request.MaxMinutes is JToken limit && (PositiveInteger(limit) is not long n || n > ModePolicy.MaxMinutes))
-                        throw new InvalidOperationException(PompLanguage.Pick($"시간 제한: 1~{ModePolicy.MaxMinutes}분", $"Time limit: 1–{ModePolicy.MaxMinutes} min"));
+                        throw new InvalidOperationException(PompLanguage.Pick("시간 제한: 1~{0}분", "Time limit: 1–{0} min", ModePolicy.MaxMinutes));
                     if (request.PersistentThinking is { } level && level != "auto")
                         ValidateAcpFixedEffort(level, client.Thinking, client.ThinkingLevels);
                 }
@@ -193,8 +239,9 @@ namespace Pomp.Hosting
             SessionInfoPayload info;
             lock (_stateLock)
             {
-                if (run != _acpRun) return;
-                _acpMode = AcpMode(from: run.Mode, phase: phase, start: run.StartedAt, tokens: run.Tokens, effort: run.Effort);
+                // A token update decided just before Stop must not overwrite the final phase.
+                if (run != _acpRun || (phase == "running" && run.Stop.IsCancellationRequested)) return;
+                _acpMode = AcpMode(from: run.Mode, phase: phase, start: run.StartedAt, tokens: run.DisplayTokens, effort: run.Effort);
                 info = _info = CloneInfo(_info);
             }
             PostSessionInfo(info);
@@ -214,7 +261,7 @@ namespace Pomp.Hosting
         {
             AcpRun? run;
             bool limited = false;
-            bool modeActive = false;
+            bool publish = false;
             long delta = 0;
             lock (_stateLock)
             {
@@ -226,11 +273,15 @@ namespace Pomp.Hosting
                 else return;
                 var nextTotal = Math.Max(run.Tokens ?? 0, run.Estimate);
                 delta = Math.Max(0, nextTotal - prevTotal);
-                modeActive = run.Mode.Mode != "normal";
-                if (modeActive)
+                if (run.Mode.Mode != "normal")
                 {
-                    limited = run.Mode.Mode == "persistent" && run.Mode.TokenLimit > 0 && nextTotal >= run.Mode.TokenLimit;
+                    limited = run.Mode.Mode == "persistent" && run.Mode.TokenLimit > 0 && nextTotal + run.WorkerTokens >= run.Mode.TokenLimit;
                     if (limited && run.Tokens == null) run.Tokens = run.Estimate;
+                    // Not every CLI reports a running total, so estimates also move the live count, once a second.
+                    // They must not end a displayed rest.
+                    var now = Stopwatch.GetTimestamp();
+                    publish = !limited && (reported != null || (run.Sleep == null && now - run.LastTokenPostTick >= Stopwatch.Frequency));
+                    if (publish) run.LastTokenPostTick = now;
                 }
             }
             if (delta > 0)
@@ -239,7 +290,35 @@ namespace Pomp.Hosting
                 CheckAutomationBudget();
             }
             if (limited) LimitAcpRun(run, "limited");
-            else if (modeActive && reported != null) AcpPhase(run, "running");
+            else if (publish) AcpPhase(run, "running");
+        }
+
+        /// <summary>Adds what one delegated job used to its turn and to the conversation; returns the job's tokens so far.</summary>
+        private long ObserveAcpWorkerTokens(AcpRun run, WorkerTask job, long? reportedTotal, (long Work, long Budget) reportedDelta,
+            long estimatedDelta, bool forcePublish)
+        {
+            long tokens, delta;
+            bool publish, limited;
+            lock (_stateLock)
+            {
+                if (_acpRun != run) return job.EffectiveTokens;
+                delta = job.AddTokens(reportedTotal, reportedDelta, estimatedDelta);
+                tokens = job.EffectiveTokens;
+                var now = Stopwatch.GetTimestamp();
+                limited = run.Mode.Mode == "persistent" && run.Mode.TokenLimit > 0 &&
+                    Math.Max(run.Tokens ?? 0, run.Estimate) + run.WorkerTokens >= run.Mode.TokenLimit;
+                publish = !limited && run.Mode.Mode != "normal" && !run.Stop.IsCancellationRequested && (forcePublish || reportedTotal.HasValue ||
+                    reportedDelta.Budget > 0 || (delta > 0 && now - run.LastTokenPostTick >= Stopwatch.Frequency));
+                if (publish) run.LastTokenPostTick = now;
+            }
+            if (delta > 0)
+            {
+                Interlocked.Add(ref _usageTokens, delta);
+                CheckAutomationBudget();
+            }
+            if (limited) LimitAcpRun(run, "limited");
+            else if (publish) AcpPhase(run, "running");
+            return tokens;
         }
 
         private async Task<HostToolResult> AcpClockAsync(AcpRun run, HostToolInvocation call, CancellationToken token)
@@ -250,12 +329,14 @@ namespace Pomp.Hosting
                 return HostToolResult.Text(string.Format(CultureInfo.InvariantCulture, "UTC {0:u}; deadline {1:u}.", DateTimeOffset.UtcNow, end));
             if (PositiveInteger(call.Arguments["duration_ms"]) is not long milliseconds || milliseconds > 43200000)
                 return HostToolResult.Error("duration_ms must be an integer from 1 to 43200000.");
-            using var sleep = CancellationTokenSource.CreateLinkedTokenSource(token, run.Stop.Token);
+            CancellationTokenSource sleep;
             lock (_stateLock)
             {
+                // The end of the run disposes its Stop under this lock.
                 if (run != _acpRun || run.Sleep != null) return HostToolResult.Error("No active request, or another sleep is pending.");
-                run.Sleep = sleep;
+                run.Sleep = sleep = CancellationTokenSource.CreateLinkedTokenSource(token, run.Stop.Token);
             }
+            using var owned = sleep;
             AcpPhase(run, "resting");
             try
             {

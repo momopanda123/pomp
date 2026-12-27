@@ -153,7 +153,7 @@ namespace Pomp.Features
             if (!string.Equals(scope, "project", StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(scope, "user", StringComparison.OrdinalIgnoreCase))
             {
-                throw new ArgumentException(PompLanguage.Pick($"알 수 없는 범위예요: '{scope}'", $"Unknown scope: '{scope}'"));
+                throw new ArgumentException(PompLanguage.Pick("알 수 없는 범위예요: '{0}'", "Unknown scope: '{0}'", scope));
             }
         }
 
@@ -180,7 +180,7 @@ namespace Pomp.Features
             catch (InvalidOperationException) { throw; }
             catch (Exception ex)
             {
-                throw new InvalidOperationException(PompLanguage.Pick("템플릿 형식이 올바르지 않아요: " + ex.Message, "Template is not valid: " + ex.Message));
+                throw new InvalidOperationException(PompLanguage.Pick("템플릿 형식이 올바르지 않아요: {0}", "Template is not valid: {0}", ex.Message));
             }
 
             CheckKeys(doc, "template", TemplateKeys);
@@ -208,21 +208,24 @@ namespace Pomp.Features
                     (toolsText != null && !string.Equals(toolsText, "all", StringComparison.OrdinalIgnoreCase) && !string.Equals(toolsText, "readOnly", StringComparison.OrdinalIgnoreCase)))
                 {
                     var carriedName = (string?)roleObj["name"] ?? "?";
-                    throw new InvalidOperationException(PompLanguage.Pick($"템플릿 역할 '{carriedName}'은(는) 사용자 지정 도구라 가져올 수 없어요.", $"Template role '{carriedName}' uses custom tools and cannot be imported."));
+                    throw new InvalidOperationException(PompLanguage.Pick("템플릿 역할 '{0}'은(는) 사용자 지정 도구라 가져올 수 없어요.", "Template role '{0}' uses custom tools and cannot be imported.", carriedName));
                 }
                 var fields = AgentRoster.ValidateRoleContent(roleObj);
                 if (!seen.Add(fields.Name))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick($"템플릿에 중복된 역할 '{fields.Name}'이(가) 있어요.", $"Template has a duplicate role '{fields.Name}'."));
+                    throw new InvalidOperationException(PompLanguage.Pick("템플릿에 중복된 역할 '{0}'이(가) 있어요.", "Template has a duplicate role '{0}'.", fields.Name));
                 }
                 if (AgentRoster.IsBundledRoleName(fields.Name))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick($"템플릿 역할 '{fields.Name}'은(는) POMP에 들어 있는 역할 이름이라 담을 수 없어요.", $"Template role '{fields.Name}' is a bundled name and cannot be carried."));
+                    throw new InvalidOperationException(PompLanguage.Pick(
+                        "템플릿 역할 '{0}'은(는) POMP에 들어 있는 역할 이름이라 담을 수 없어요.",
+                        "Template role '{0}' is a bundled name and cannot be carried.",
+                        fields.Name));
                 }
                 if (!string.Equals(fields.Tools, "all", StringComparison.OrdinalIgnoreCase) &&
                     !string.Equals(fields.Tools, "readOnly", StringComparison.OrdinalIgnoreCase))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick($"템플릿 역할 '{fields.Name}'은(는) 사용자 지정 도구라 가져올 수 없어요.", $"Template role '{fields.Name}' uses custom tools and cannot be imported."));
+                    throw new InvalidOperationException(PompLanguage.Pick("템플릿 역할 '{0}'은(는) 사용자 지정 도구라 가져올 수 없어요.", "Template role '{0}' uses custom tools and cannot be imported.", fields.Name));
                 }
                 parsed.AddRole(roleObj, fields);
             }
@@ -236,7 +239,7 @@ namespace Pomp.Features
             {
                 if (!allowed.Contains(prop.Name))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick($"템플릿 {what}에 알 수 없는 키 '{prop.Name}'이(가) 있어요.", $"Template {what} has an unknown key '{prop.Name}'."));
+                    throw new InvalidOperationException(PompLanguage.Pick("템플릿 {0}에 알 수 없는 키 '{1}'이(가) 있어요.", "Template {0} has an unknown key '{1}'.", what, prop.Name));
                 }
             }
         }
@@ -277,7 +280,7 @@ namespace Pomp.Features
             }
             if (missingRefs != null)
             {
-                throw new InvalidOperationException(PompLanguage.Pick($"템플릿에 없는 구성원이 있어요: {string.Join(", ", missingRefs)}", $"Template is missing members: {string.Join(", ", missingRefs)}"));
+                throw new InvalidOperationException(PompLanguage.Pick("템플릿에 없는 구성원이 있어요: {0}", "Template is missing members: {0}", string.Join(", ", missingRefs)));
             }
 
             return new JObject
@@ -316,16 +319,19 @@ namespace Pomp.Features
             }
             catch (Exception ex)
             {
-                problems.Add(PompLanguage.Pick($"팀 '{fields.Id}' 파일을 읽을 수 없어요: {ex.Message}", $"Cannot read team '{fields.Id}': {ex.Message}"));
+                problems.Add(PompLanguage.Pick("팀 '{0}' 파일을 읽을 수 없어요: {1}", "Cannot read team '{0}': {1}", fields.Id, ex.Message));
                 return "conflict";
             }
             if (!string.IsNullOrEmpty(current.Error))
             {
-                problems.Add(PompLanguage.Pick($"팀 '{fields.Id}' 파일에 오류가 있어요: {current.Error}", $"Team file '{fields.Id}' has an error: {current.Error}"));
+                problems.Add(PompLanguage.Pick("팀 '{0}' 파일에 오류가 있어요: {1}", "Team file '{0}' has an error: {1}", fields.Id, current.Error));
                 return "conflict";
             }
-            if (string.Equals(current.Title, fields.Title, StringComparison.Ordinal) &&
-                string.Equals(current.Goal, fields.Goal, StringComparison.Ordinal) &&
+            // The roster shows the shipped team's title and goal in POMP's language: compare the stored form of both sides.
+            if (string.Equals(AgentRoster.DefaultTeamText(fields.Id, current.Title, store: true),
+                    AgentRoster.DefaultTeamText(fields.Id, fields.Title, store: true), StringComparison.Ordinal) &&
+                string.Equals(AgentRoster.DefaultTeamText(fields.Id, current.Goal, store: true),
+                    AgentRoster.DefaultTeamText(fields.Id, fields.Goal, store: true), StringComparison.Ordinal) &&
                 string.Equals(current.Mode, fields.Mode, StringComparison.Ordinal) &&
                 string.Equals(current.Instructions, fields.Instructions, StringComparison.Ordinal) &&
                 current.MembersOnly == fields.MembersOnly &&
@@ -365,7 +371,7 @@ namespace Pomp.Features
                 }
                 catch (Exception ex)
                 {
-                    problems.Add(PompLanguage.Pick($"역할 '{fields.Name}' 파일을 읽을 수 없어요: {ex.Message}", $"Cannot read role '{fields.Name}': {ex.Message}"));
+                    problems.Add(PompLanguage.Pick("역할 '{0}' 파일을 읽을 수 없어요: {1}", "Cannot read role '{0}': {1}", fields.Name, ex.Message));
                     entry["status"] = "conflict";
                     return entry;
                 }

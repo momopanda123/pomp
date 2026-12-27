@@ -49,7 +49,7 @@ namespace Pomp.Hosting
             {
                 root = _workingDirectory;
             }
-            return new AgentRoster(root, _options.UserHome, _options.UserTeamsDirectory) { AcpWorkers = AcpWorkersEnabled };
+            return new AgentRoster(root, _options.UserHome, _options.UserTeamsDirectory);
         }
 
         /// <summary>
@@ -109,6 +109,7 @@ namespace Pomp.Hosting
 
         private void PublishChangedRoster()
         {
+            RefreshPartnerDelegation();
             RefreshAcpBrief();
             // The host has one page. A save can finish after that page has switched to another conversation.
             if (AgentRosterChanged is { } notify) notify();
@@ -350,7 +351,7 @@ namespace Pomp.Hosting
                     }
 
                     default:
-                        throw new InvalidOperationException(PompLanguage.Pick($"알 수 없는 에이전트 명령이에요: '{action}'", $"Unknown agents command action: '{action}'"));
+                        throw new InvalidOperationException(PompLanguage.Pick("알 수 없는 에이전트 명령이에요: '{0}'", "Unknown agents command action: '{0}'", action));
                 }
             }
             catch (Exception ex)
@@ -361,7 +362,8 @@ namespace Pomp.Hosting
                     {
                         ["requestId"] = requestId,
                         ["ok"] = false,
-                        ["error"] = ex.Message
+                        ["error"] = ex.Message,
+                        ["conflict"] = ex is FileConflictException
                     },
                     UiDelivery.State);
             }
@@ -407,29 +409,6 @@ namespace Pomp.Hosting
             return (result, truncated);
         }
 
-        private static string ExtractMessageText(JObject message)
-        {
-            if (message["content"] is JArray contentArray)
-            {
-                var sb = new StringBuilder();
-                foreach (var block in contentArray)
-                {
-                    var t = block.AnswerText();
-                    if (!string.IsNullOrEmpty(t))
-                    {
-                        if (sb.Length > 0) sb.Append("\n");
-                        sb.Append(t);
-                    }
-                }
-                if (sb.Length > 0) return sb.ToString();
-            }
-
-            // Only plain strings: a content array without text blocks (tool calls, images) has no text to show.
-            foreach (var field in new[] { "text", "content" })
-                if (message[field] is JValue { Type: JTokenType.String } value) return (string)value!;
-            return string.Empty;
-        }
-
         private static void ValidateChatTarget(ChatSendPayload send)
         {
             var targets = new[] { send.Team, send.Agent, send.AgentInstance }.Count(target => !string.IsNullOrWhiteSpace(target));
@@ -450,25 +429,23 @@ namespace Pomp.Hosting
             var roles = GetAgentRoster().ListRoles();
             var team = ResolveTeam(send.Team!, roles);
             ValidateAcpTeam(team, roles);
-            RefuseInReviewOnlyWorkspace();
+            var readOnly = PromptDisplay.IsReadOnlyRequest(body);
+            if (!readOnly) RefuseInReviewOnlyWorkspace();
             var activeMembers = AgentRoster.ResolveActiveTeamMembers(team, send.Text, roles);
             if (activeMembers.Count == 0)
             {
                 var tags = string.Join(", ", team.Members.Select(m => "@" + m));
-                throw new InvalidOperationException(PompLanguage.Pick(
-                    $"응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. ({tags})",
-                    $"No team members matched. Tag a member with @ to ask them. ({tags})"));
+                throw new InvalidOperationException(PompLanguage.Pick("응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. ({0})", "No team members matched. Tag a member with @ to ask them. ({0})", tags));
             }
-            var continuation = send.ReadOnly ? " --new" : TeamContinuation(team);
-            var command = "pomp-team";
-            if (team.Isolation && team.Mode == "pipeline")
-            {
-                continuation += AdmitNativePipeline(turn, team, activeMembers, roles);
-                command = PipelineTeamCommand;
-            }
+            // Isolated members work in Git work trees; a read-only request needs none.
+            if (team.Isolation && !readOnly && FindGitRoot(ConversationRoot) == null)
+                throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 Git 저장소가 아니에요.", "The workspace is not a Git repository."));
             _backgroundAgents.SetCurrentTurnTeam(team.Id);
             if (!replay) body += TeamKnowledge(team.Id);
-            return "/" + command + " " + team.Id + continuation + " " + body;
+            turn.HostTeam = new HostTeamPending(team, activeMembers, roles, body);
+            // The marker delimits the user's text. The host restores the members' history, not engine process IDs.
+            var command = team.Isolation && team.Mode == "pipeline" ? PipelineTeamCommand : TeamCommand;
+            return "/" + command + " " + team.Id + " --new " + body;
         }
 
         private void ValidateAgentInstance(string id)
@@ -494,7 +471,7 @@ namespace Pomp.Hosting
             if (string.IsNullOrEmpty(currentRoot)) return;
             JObject? policy;
             try { policy = ProjectExecutionPolicy.Read(currentRoot!); }
-            catch (Exception ex) { throw new InvalidOperationException(PompLanguage.Pick("프로젝트 정책을 확인할 수 없어 실행하지 않았어요: " + ex.Message, "Cannot verify the project policy: " + ex.Message)); }
+            catch (Exception ex) { throw new InvalidOperationException(PompLanguage.Pick("프로젝트 정책을 확인할 수 없어 실행하지 않았어요: {0}", "Cannot verify the project policy: {0}", ex.Message)); }
             if ((bool?)policy?["requireReviewedEdits"] == true)
                 throw new InvalidOperationException(PompLanguage.Pick(".pomp/permissions.json의 requireReviewedEdits 설정으로 하위 에이전트와 팀 실행이 차단됐어요.", "The requireReviewedEdits setting in .pomp/permissions.json blocks subagents and teams."));
         }
@@ -506,22 +483,22 @@ namespace Pomp.Hosting
             var teamObj = GetAgentRoster().ListTeams(roles).FirstOrDefault(t => string.Equals(t.Id, teamId, StringComparison.OrdinalIgnoreCase) && !t.Shadowed);
             if (teamObj == null)
             {
-                throw new InvalidOperationException(PompLanguage.Pick($"팀 '{teamId}'을(를) 찾을 수 없어요.", $"Team '{teamId}' was not found."));
+                throw new InvalidOperationException(PompLanguage.Pick("팀 '{0}'을(를) 찾을 수 없어요.", "Team '{0}' was not found.", teamId));
             }
 
             if (!string.IsNullOrEmpty(teamObj.Error))
             {
-                throw new InvalidOperationException(PompLanguage.Pick($"팀 '{teamId}'에 오류가 있어요: {teamObj.Error}", $"Team '{teamId}' has an error: {teamObj.Error}"));
+                throw new InvalidOperationException(PompLanguage.Pick("팀 '{0}'에 오류가 있어요: {1}", "Team '{0}' has an error: {1}", teamId, teamObj.Error));
             }
 
             if (teamObj.Members.Count < 2)
             {
-                throw new InvalidOperationException(PompLanguage.Pick($"팀 '{teamId}'의 구성원 수가 올바르지 않아요.", $"The member count of team '{teamId}' is invalid."));
+                throw new InvalidOperationException(PompLanguage.Pick("팀 '{0}'의 구성원 수가 올바르지 않아요.", "The member count of team '{0}' is invalid.", teamId));
             }
 
             if (teamObj.Missing.Count > 0)
             {
-                throw new InvalidOperationException(PompLanguage.Pick($"팀 '{teamId}'의 일부 구성원을 찾을 수 없어요: {string.Join(", ", teamObj.Missing)}", $"Some members of team '{teamId}' are missing: {string.Join(", ", teamObj.Missing)}"));
+                throw new InvalidOperationException(PompLanguage.Pick("팀 '{0}'의 일부 구성원을 찾을 수 없어요: {1}", "Some members of team '{0}' are missing: {1}", teamId, string.Join(", ", teamObj.Missing)));
             }
 
             return teamObj;
@@ -530,8 +507,8 @@ namespace Pomp.Hosting
 
         private sealed class BuiltinRoleDefinitions
         {
-            public BuiltinRoleDefinitions(string engine, Dictionary<string, string> texts) { Engine = engine; Texts = texts; }
-            public string Engine { get; }
+            public BuiltinRoleDefinitions((string, long, long) engine, Dictionary<string, string> texts) { Engine = engine; Texts = texts; }
+            public (string, long, long) Engine { get; }
             public Dictionary<string, string> Texts { get; }
         }
 
@@ -539,20 +516,24 @@ namespace Pomp.Hosting
         private BuiltinRoleDefinitions? _builtinRoles;
 
         /// <summary>
-        /// The engine's own definition of a built-in role, as <c>omp agents unpack</c> writes it (frontmatter and instructions). The engine
-        /// writes all of them into a temporary folder once; they are kept for as long as the same engine is used.
+        /// The definition of a built-in role (frontmatter and instructions): POMP's own from the extension package, else the engine's as
+        /// <c>omp agents unpack</c> writes it. The engine writes all of them into a temporary folder once; they are kept for as long as the
+        /// same engine file is used: an in-place update changes its size or write time.
         /// </summary>
         private async Task<string> BuiltinRoleDefinitionAsync(string name)
         {
-            var resolution = _resolver.Resolve(_settings.OmpExecutablePath, _environment.ExtensionDirectory);
-            var refusal = BundledEngine.Refusal(resolution, _environment.ExtensionDirectory, out _);
-            if (refusal != null) throw new InvalidOperationException(refusal);
-            if (!resolution.Found) throw new InvalidOperationException(OmpExecutableResolver.DescribeNotFound(resolution));
+            if (AgentRoster.IsValidName(name) && OmpExtensionArguments.FindPackageDirectory(_environment.ExtensionDirectory) is string package)
+            {
+                var own = Path.Combine(package, "builtin-roles", name + ".md");
+                if (File.Exists(own)) return File.ReadAllText(own, Encoding.UTF8);
+            }
+            var resolution = await _installer.EnsureInstalledAsync(_settings.OmpExecutablePath, _disposeCts.Token).ConfigureAwait(false);
             var engine = Path.GetFullPath(resolution.Path!);
+            var stamp = EngineStamp(engine);
             await _builtinRolesGate.WaitAsync(_disposeCts.Token).ConfigureAwait(false);
             try
             {
-                if (_builtinRoles == null || !string.Equals(_builtinRoles.Engine, engine, StringComparison.OrdinalIgnoreCase))
+                if (_builtinRoles == null || _builtinRoles.Engine != stamp)
                 {
                     var folder = Path.Combine(Path.GetTempPath(), "pomp-roles-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(folder);
@@ -560,9 +541,8 @@ namespace Pomp.Hosting
                     {
                         var launch = new OmpLaunchOptions { ExecutablePath = engine, WorkingDirectory = folder };
                         launch.Environment["POMP_HOST"] = "1";
-                        BundledEngine.UseOwnNatives(launch, _environment.DataDirectory);
                         foreach (var argument in new[] { "agents", "unpack", "--dir", folder, "--force" }) launch.Arguments.Add(argument);
-                        try { await OmpUsageRunner.RunAsync(_processLauncher, launch, TimeSpan.FromSeconds(30), 64 * 1024, _logger, _disposeCts.Token).ConfigureAwait(false); }
+                        try { await OmpUsageRunner.RunAsync(_processLauncher, launch, _options.EngineStartTimeout, 64 * 1024, _logger, _disposeCts.Token).ConfigureAwait(false); }
                         catch (ProviderSetupException ex)
                         {
                             _logger.Warn("omp agents unpack failed: " + ex.Message);
@@ -573,7 +553,7 @@ namespace Pomp.Hosting
                         {
                             if (new FileInfo(file).Length <= 256 * 1024) texts[Path.GetFileNameWithoutExtension(file)] = File.ReadAllText(file, Encoding.UTF8);
                         }
-                        _builtinRoles = new BuiltinRoleDefinitions(engine, texts);
+                        _builtinRoles = new BuiltinRoleDefinitions(stamp, texts);
                     }
                     finally
                     {

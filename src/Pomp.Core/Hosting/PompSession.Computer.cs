@@ -13,23 +13,22 @@ using Pomp.Ui;
 
 namespace Pomp.Hosting
 {
-    // Computer use for this conversation (docs/architecture.md §8.5). The composer's button runs omp's /computer on|off, a builtin answered
-    // with command_output and no model request. The extension's guard keeps subagents (they run unasked) away from Eval while it is on, so the
-    // guard's state file is written before switching on and after switching off. Everything starts off: each omp process (the overlay) and a
-    // reconnect. One conversation on the PC holds it (ComputerOwnerLock): taken when it is switched on and kept while
-    // that conversation's engine is open, even if another tab is selected and its run continues. Other engines cannot
-    // take the lock until it is switched off, its tab closes, its engine restarts, or POMP closes.
+    // Computer use for this conversation (docs/architecture.md §8.5). The composer's button grants the host's own computer tool
+    // (PompSession.HostComputer.cs); omp's computer prelude stays off (the overlay). The extension's guard keeps subagents (they run
+    // unasked) away from Eval while it is on, so the guard's state file is written before the grant and after revoking it. Everything
+    // starts off: each omp process and a reconnect. One conversation on the PC holds it (ComputerOwnerLock): taken when it is switched
+    // on and kept while that conversation's engine is open, even if another tab is selected and its run continues. Other engines
+    // cannot take the lock until it is switched off, its tab closes, its engine restarts, or POMP closes.
     public sealed partial class PompSession
     {
+        private const string ComputerSyncCommand = "pomp-computer-sync";
         private readonly object _computerLock = new object();
         private ComputerUseOptions _computerOptions = ComputerUseOptions.Default; // what the running omp was started with
         private string? _computerStateDirectory;
         private bool _computerGuard;
         private bool _computerDesktop;
-        private bool _computerPending;
         private string? _computerMessage;
         private string? _computerSessionId;
-        private TaskCompletionSource<string>? _computerAnswer;
         private ComputerOwnerLock? _computerOwner;
         private string? _computerOwnerTab; // the tab that took the record: main, agent:<name> or team:<id>
 
@@ -39,7 +38,7 @@ namespace Pomp.Hosting
         // its grant on the command queue before binding the guest. Never restore it on a switch back.
         private async Task RevokeComputerForAcpAsync()
         {
-            lock (_computerLock) if (!_computerDesktop && !_computerPending) return;
+            lock (_computerLock) if (!_computerDesktop) return;
             var error = await SetComputerDesktopAsync(false, reason: null).ConfigureAwait(false);
             if (error != null) throw new ProviderSetupException(error);
         }
@@ -51,6 +50,7 @@ namespace Pomp.Hosting
             var effective = guardInstalled
                 ? new ComputerUseOptions(options.Policy, options.Browser && !blockNetwork, options.ConfirmReads)
                 : new ComputerUseOptions(ComputerUsePolicy.Off, browser: false, options.ConfirmReads);
+            RevokeNativeDesktop();
             lock (_computerLock)
             {
                 _computerOptions = effective;
@@ -124,17 +124,35 @@ namespace Pomp.Hosting
                 {
                     ["policy"] = options.Policy == ComputerUsePolicy.Off ? "off" : "perConversation",
                     ["browser"] = !acp && _computerOptions.Browser,
-                    ["confirmReads"] = acp ? options.ConfirmReads : _computerOptions.ConfirmReads,
+                    ["confirmReads"] = options.ConfirmReads,
                     ["acpScope"] = scope,
                     ["desktop"] = acp ? scope != null && _acpDesktop?.Session == current && here : _computerDesktop,
-                    ["pending"] = _computerPending,
+                    ["pending"] = false,
                     ["available"] = acp ? scope != null && ownerLock != null && options.Policy != ComputerUsePolicy.Off
-                        : _computerGuard && _computerOptions.Policy != ComputerUsePolicy.Off && _bridge.State == BridgeState.Running,
+                        : _environment is IDesktopControl && _computerGuard && options.Policy != ComputerUsePolicy.Off &&
+                            _computerOptions.Policy != ComputerUsePolicy.Off && _bridge.State == BridgeState.Running,
                     ["message"] = acp ? null : _computerMessage,
                     // Another conversation (another tab here, or another POMP on this PC) holds it: this one cannot switch it on.
                     ["ownerElsewhere"] = owner == null || here ? null : ComputerOwnerName(owner),
                 });
             }
+        }
+
+        /// <summary>
+        /// The options changed while the engine runs. "Off" ends the native and the ACP grant and gives the PC-wide record back at once;
+        /// <c>ConfirmReads</c> is read again for every action, so a grant survives it.
+        /// </summary>
+        private void ComputerOptionsChanged()
+        {
+            if (ComputerOptions.Policy == ComputerUsePolicy.Off)
+            {
+                if (RevokeAcpDesktop()) RefreshAcpBrief();
+                bool held;
+                lock (_computerLock) held = _computerDesktop || _computerOwnerTab != null;
+                if (held && SetComputerDesktop(false, reason: null, keepOwner: false, replaces: null) is string error)
+                    _logger.Warn("Switching computer use off failed: " + error);
+            }
+            PublishComputerState();
         }
 
         private void PublishComputerState()
@@ -171,14 +189,13 @@ namespace Pomp.Hosting
                 sessionId = _info.SessionId;
             }
             lock (_computerLock)
-                return !string.IsNullOrEmpty(sessionId) && sessionId == _computerSessionId && _computerGuard && _computerDesktop
-                    && !_computerPending && ComputerOptions.Policy != ComputerUsePolicy.Off && !_computerOptions.ConfirmReads;
+                return !string.IsNullOrEmpty(sessionId) && _computerGuard && _computerDesktop && _nativeDesktop?.Session == sessionId
+                    && ComputerOptions.Policy != ComputerUsePolicy.Off;
         }
 
         /// <summary>
         /// computer/set from the page (queued with the chat commands): answers with one computer/reply. Both directions take effect at
-        /// once, also while a reply runs: the agent that is working gets the screen as soon as the user allows it (its next Eval cell
-        /// has the prelude, and omp tells it so with the user's next message).
+        /// once, also while a reply runs: the agent that is working gets the screen as soon as the user allows it.
         /// </summary>
         private async Task HandleComputerSetAsync(JObject payload)
         {
@@ -205,7 +222,10 @@ namespace Pomp.Hosting
         /// Switches computer use for this conversation; null when done, else why not. Switching on takes the PC-wide owner record first;
         /// switching off releases it unless <paramref name="keepOwner"/> (another tab is shown and the owner's tab stays open).
         /// </summary>
-        private async Task<string?> SetComputerDesktopAsync(bool on, string? reason, bool keepOwner = false, string? replaces = null)
+        private Task<string?> SetComputerDesktopAsync(bool on, string? reason, bool keepOwner = false, string? replaces = null) =>
+            Task.FromResult(SetComputerDesktop(on, reason, keepOwner, replaces));
+
+        private string? SetComputerDesktop(bool on, string? reason, bool keepOwner, string? replaces)
         {
             string? sessionId;
             lock (_stateLock)
@@ -215,112 +235,106 @@ namespace Pomp.Hosting
             }
 
             ComputerOwnerLock? ownerLock;
+            bool settled;
             lock (_computerLock)
             {
+                if (on && !(_environment is IDesktopControl))
+                    return PompLanguage.Pick("컴퓨터 사용을 쓸 수 없어요.", "Computer use is unavailable.");
                 if (on && ComputerOptions.Policy == ComputerUsePolicy.Off)
                     return PompLanguage.Pick("컴퓨터 사용이 설정에서 '사용 안 함'이에요.", "Computer use is turned off in the settings.");
                 if (on && (!_computerGuard || _computerOptions.Policy == ComputerUsePolicy.Off))
                     return _computerMessage ?? PompLanguage.Pick("컴퓨터 사용이 꺼진 채로 시작됐어요.", "Started with computer use off.");
-                if (_computerPending) return PompLanguage.Pick("이전 요청을 처리하고 있어요.", "The previous request is still running.");
-                if (_computerDesktop == on)
+                settled = on ? _computerDesktop && _nativeDesktop?.Session == sessionId : !_computerDesktop;
+                if (settled)
                 {
                     if (reason != null) _computerMessage = reason;
-                    if (!on && !keepOwner) { _computerOwner?.Release(); _computerOwnerTab = null; }
-                    return null;
+                    if (!on && !keepOwner) _computerOwnerTab = null;
                 }
-                _computerPending = true;
                 ownerLock = _computerOwner;
             }
-
-            PublishComputerState();
-            var taken = false;
-            try
+            if (settled)
             {
-                if (_bridge.State != BridgeState.Running) return PompLanguage.Pick("연결되어 있지 않아요.", "Not connected.");
-                if (on && ownerLock == null) return PompLanguage.Pick("컴퓨터 사용 잠금을 사용할 수 없어요.", "The computer use owner lock is unavailable.");
-                if (on && ownerLock != null)
-                {
-                    if (TakeComputerOwner(ownerLock, sessionId ?? "", replaces) is string error) return error;
-                    taken = true;
-                }
-
-                // On: subagents are kept away first. The guard must know before omp does, or a subagent could act unasked.
-                if (on && !TryWriteComputerState(sessionId, desktop: true))
-                    return PompLanguage.Pick("상태 파일을 쓸 수 없어 켜지 않았어요.", "The state file could not be written, so it stays off.");
-                var answer = await RunComputerCommandAsync(on ? "/computer on" : "/computer off").ConfigureAwait(false);
-                var result = ComputerUse.ParseToggleOutput(answer, out var unavailable);
-                if (on && result != true)
-                {
-                    return unavailable
-                        ? PompLanguage.Pick("컴퓨터 사용을 쓸 수 없어요.", "Computer use is unavailable.")
-                        : PompLanguage.Pick("켜졌는지 확인하지 못했어요. 꺼진 것으로 둘게요.", "It was not confirmed on; it stays off.");
-                }
-
-                if (!on)
-                {
-                    // A prelude mention can reactivate the engine setting. Do not release the owner or
-                    // allow a provider change until the extension's session grant is also revoked.
-                    if (result != false || unavailable)
-                        return PompLanguage.Pick("꺼졌는지 확인하지 못했어요.", "It was not confirmed off.");
-                    if (!TryWriteComputerState(sessionId, desktop: false))
-                        return PompLanguage.Pick("화면 입력 제어 권한을 해제하지 못했어요. 다시 꺼 주세요.", "Could not revoke screen & input control. Try switching it off again.");
-                }
-
-                lock (_computerLock)
-                {
-                    _computerDesktop = on;
-                    _computerSessionId = sessionId;
-                    _computerMessage = reason;
-                }
-
-                taken = false;
+                // Outside the lock: a release publishes the state, which takes the state lock first.
                 if (!on && !keepOwner) ownerLock?.Release();
-
                 return null;
             }
-            finally
+
+            if (!on)
             {
-                if (taken)
+                // No further action at once; the owner stays until the guard's file says so too.
+                RevokeNativeDesktop();
+                if (!TryWriteComputerState(sessionId, desktop: false))
                 {
-                    // Includes a transport error after the guard was written but before /computer on replied.
-                    TryWriteComputerState(sessionId, desktop: false);
-                    ownerLock?.Release();
+                    PublishComputerState();
+                    return PompLanguage.Pick("화면 입력 제어 권한을 해제하지 못했어요. 다시 꺼 주세요.", "Could not revoke screen & input control. Try switching it off again.");
                 }
-                string? latest;
-                lock (_computerLock) { if (taken || (!on && !keepOwner && !_computerDesktop)) _computerOwnerTab = null; _computerPending = false; }
-                lock (_stateLock) latest = _info.SessionId;
-                if (latest != sessionId) ComputerSessionObserved(latest);
+                lock (_computerLock)
+                {
+                    _computerDesktop = false;
+                    _computerSessionId = sessionId;
+                    _computerMessage = reason;
+                    if (!keepOwner) _computerOwnerTab = null;
+                }
+                if (!keepOwner) ownerLock?.Release();
                 PublishComputerState();
+                SyncComputerTool();
+                return null;
             }
+
+            if (_bridge.State != BridgeState.Running) return PompLanguage.Pick("연결되어 있지 않아요.", "Not connected.");
+            if (ownerLock == null) return PompLanguage.Pick("컴퓨터 사용 잠금을 사용할 수 없어요.", "The computer use owner lock is unavailable.");
+            if (TakeComputerOwner(ownerLock, sessionId ?? "", replaces) is string error) return error;
+            RevokeNativeDesktop();
+            // Subagents are kept away first: the guard must know before the model can use the tool.
+            string? failure = null;
+            if (!TryWriteComputerState(sessionId, desktop: true))
+                failure = PompLanguage.Pick("상태 파일을 쓸 수 없어 켜지 않았어요.", "The state file could not be written, so it stays off.");
+            else
+            {
+                lock (_stateLock)
+                lock (_computerLock)
+                {
+                    if (IsAcp || AcpSelected || _info.SessionId != sessionId || string.IsNullOrEmpty(sessionId) || _computerOwner != ownerLock ||
+                        ComputerOptions.Policy == ComputerUsePolicy.Off) failure = ModeChangedMessage;
+                    else
+                    {
+                        _nativeDesktop = new NativeDesktopGrant(sessionId!);
+                        _computerDesktop = true;
+                        _computerSessionId = sessionId;
+                        _computerMessage = reason;
+                    }
+                }
+                if (failure != null) TryWriteComputerState(sessionId, desktop: false);
+            }
+            if (failure != null)
+            {
+                ownerLock.Release();
+                lock (_computerLock) { _computerDesktop = false; _computerOwnerTab = null; }
+            }
+            PublishComputerState();
+            if (failure == null) SyncComputerTool();
+            return failure;
         }
 
-        /// <summary>Sends one /computer prompt and returns its command_output text (written before the response; null when none came).</summary>
-        private async Task<string?> RunComputerCommandAsync(string command)
+        /// <summary>Has the extension add or remove the `computer` tool now, so a reply that is running sees the switch; best effort.</summary>
+        private void SyncComputerTool()
         {
-            var answer = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-            lock (_computerLock) _computerAnswer = answer;
-            try
+            OmpConnection connection;
+            lock (_stateLock)
             {
-                var response = await _bridge.SendCommandAsync(OmpCommands.Prompt(command), TimeSpan.FromSeconds(10), _disposeCts.Token).ConfigureAwait(false);
-                if (!response.Success) throw new InvalidOperationException(response.Error ?? PompLanguage.Pick("요청을 거부했어요.", "The request was refused."));
-                var done = await Task.WhenAny(answer.Task, Task.Delay(TimeSpan.FromSeconds(1), _disposeCts.Token)).ConfigureAwait(false);
-                return done == answer.Task ? answer.Task.Result : null;
+                if (_epochConnection is not { IsClosed: false } current || !HasEngineCommandLocked(ComputerSyncCommand)) return;
+                connection = current;
             }
-            finally
-            {
-                lock (_computerLock) if (_computerAnswer == answer) _computerAnswer = null;
-            }
-        }
+            SendAsync().Forget(_logger, "computer tool sync");
 
-        /// <summary>True when <paramref name="frame"/> answers a pending /computer toggle (then it is not a chat notice).</summary>
-        private bool ObserveCommandOutput(OmpFrame frame)
-        {
-            var text = frame.Json.GetString("text");
-            lock (_computerLock)
+            async Task SendAsync()
             {
-                if (_computerAnswer == null || ComputerUse.ParseToggleOutput(text, out _) == null) return false;
-                _computerAnswer.TrySetResult(text!);
-                return true;
+                try
+                {
+                    var response = await connection.SendCommandAsync(OmpCommands.Prompt("/" + ComputerSyncCommand), _options.PromptTimeout, _disposeCts.Token).ConfigureAwait(false);
+                    if (!response.Success) _logger.Debug("omp refused the computer tool sync: " + response.Error);
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException)) { _logger.Debug("Computer tool sync failed: " + ex.Message); }
             }
         }
 
@@ -336,7 +350,7 @@ namespace Pomp.Hosting
             bool desktop;
             lock (_computerLock)
             {
-                if (string.IsNullOrEmpty(sessionId) || _computerPending || _acpDesktop != null || sessionId == _computerSessionId) return;
+                if (string.IsNullOrEmpty(sessionId) || _acpDesktop != null || sessionId == _computerSessionId) return;
                 desktop = _computerDesktop;
                 left = _computerSessionId;
                 if (!desktop) { if (TryWriteComputerState(sessionId, desktop: false)) _computerSessionId = sessionId; }
@@ -451,6 +465,7 @@ namespace Pomp.Hosting
             if (state != BridgeState.Running)
             {
                 RevokeAcpDesktop();
+                RevokeNativeDesktop();
                 bool wasOn;
                 ComputerOwnerLock? ownerLock;
                 lock (_computerLock)
@@ -473,6 +488,7 @@ namespace Pomp.Hosting
         /// <summary>POMP closes: the record goes with it (another chat may switch it on at once).</summary>
         private void DisposeComputerOwner()
         {
+            RevokeNativeDesktop();
             ComputerOwnerLock? ownerLock;
             lock (_computerLock) { ownerLock = _computerOwner; _computerOwner = null; }
             ownerLock?.Dispose();

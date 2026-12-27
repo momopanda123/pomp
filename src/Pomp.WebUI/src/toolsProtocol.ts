@@ -4,11 +4,14 @@ import { send } from './protocol';
 export const TOOL_GROUPS = ['planning', 'files', 'edit', 'exec', 'web', 'agents', 'host', 'mcp', 'autoresearch', 'other'] as const;
 export type ToolGroup = typeof TOOL_GROUPS[number];
 export type ResourceScope = 'project' | 'user';
-export interface ConversationTool { name: string; group: ToolGroup; server?: string; description?: string; active: boolean; defaultActive: boolean }
+export interface ConversationTool { name: string; group: ToolGroup; server?: string; description?: string; active: boolean; defaultActive: boolean;
+  /** On without a role's restriction (the built-in default preset). Absent: the same as defaultActive. */
+  startupActive?: boolean }
 export interface ToolsStatePayload { sessionId?: string; tools: ConversationTool[]; pending: boolean; available: boolean; message?: string }
 /** `unreadable` (all resource rows): the file cannot be loaded into the in-page editor (over the size limit, not UTF-8) — open and delete only. */
 /** `enabled` false (absent = on): switched off (POMP's overrides or the omp config's disabledExtensions). `pomp` rows are built into POMP (read-only): `catalogId` is the entry id, `defaultEnabled` the shipped state, `category` the catalog group. `catalogUpdate` is deprecated, always false. */
-export interface SkillInfo { name: string; description: string; source: ResourceScope | 'omp' | 'installed' | 'pomp'; file?: string; hash?: string; invocable: boolean; note?: string; unreadable?: boolean; enabled?: boolean; overridden?: boolean; catalogId?: string; catalogUpdate?: boolean; defaultEnabled?: boolean; category?: string }
+/** `scope`: `omp` rows only, absent when the host does not know it. */
+export interface SkillInfo { name: string; description: string; source: ResourceScope | 'omp' | 'installed' | 'pomp'; scope?: ResourceScope; file?: string; hash?: string; invocable: boolean; note?: string; unreadable?: boolean; enabled?: boolean; overridden?: boolean; catalogId?: string; catalogUpdate?: boolean; defaultEnabled?: boolean; category?: string }
 export interface SkillsStatePayload { skills: SkillInfo[]; diagnostics: string[] }
 export const MASKED_ENV = '••••';
 /** `headers` (http/sse) are masked like `env`. `catalogId`: installed from the POMP catalog. */
@@ -32,7 +35,8 @@ export interface SkillImportPreview { ticket: string; name: string; description:
 /** Host receipt for the exact destination bytes. Id is a rule name or a knowledge id. */
 export interface MoveTarget { root: string; scope: ResourceScope; id: string; hash: string }
 export interface ToolsReply { requestId: string; ok: boolean; error?: string; output?: string; document?: ResourceDocument; skillImport?: SkillImportPreview; created?: MoveTarget }
-export interface ToolsCommand { requestId: string; action: 'refresh' | 'set' | 'reset'; active?: string[] }
+/** savePreset: name, active and the hash of the preset it replaces (none for a new one). deletePreset: name, expectedHash. The presets come with `agents/state`. */
+export interface ToolsCommand { requestId: string; action: 'refresh' | 'set' | 'reset' | 'savePreset' | 'deletePreset'; active?: string[]; name?: string; expectedHash?: string }
 /**
  * create: name, scope, description and an optional body (empty: a starter body). read: the file of one row (scope is the listed source) → reply.document. update: expectedHash plus either the form fields (description, body) or the whole text (content).
  * pick: the host's open-file dialog → reply.skillImport (absent when it was closed). import: scope and the ticket of that preview.

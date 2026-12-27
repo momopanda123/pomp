@@ -1,8 +1,8 @@
 import { useState, type ReactNode } from 'react';
 import { useLocale, useT } from '../i18n';
 import {
-  LIMIT_KEYS, isSecretField, parseTargetKey, targetKey,
-  type ConnectorDraft, type RemoteAccess, type RemoteField, type RemoteSessionPolicy, type RemoteTargetOption, type RemoteType,
+  LIMIT_KEYS, isSecretField, parseTargetKey, sameTarget, targetKey,
+  type ConnectorDraft, type RemoteAccess, type RemoteField, type RemoteSessionPolicy, type RemoteTargetOption, type RemoteTargetRef, type RemoteType,
 } from '../remoteChannels';
 import { Icon } from './Icon';
 import { plainControls } from './RevealControls';
@@ -15,6 +15,24 @@ const POLICIES: readonly RemoteSessionPolicy[] = ['room', 'thread', 'shared'];
 export function useFieldLabel(): (field: RemoteField) => string {
   const ko = useLocale() === 'ko';
   return field => (ko && field.labelKo) || field.label;
+}
+
+/** A saved choice that is not offered now: shown as it is (a select would otherwise show its first option), but not selectable again. */
+function UnavailableOption({ value, label }: { value: string; label: string }) {
+  const t = useT();
+  return <option value={value} disabled>{`${plainControls(label)} · ${t('setup.add.unavailable')}`}</option>;
+}
+
+/** The options of a target select, with the saved target even while its role or team is missing or could not be listed. */
+export function TargetOptions({ targets, value }: { targets: readonly RemoteTargetOption[]; value: RemoteTargetRef }) {
+  const t = useT();
+  const key = targetKey(value);
+  return <>
+    <option value="main">{t('remote.m.targetMain')}</option>
+    {key !== 'main' && !targets.some(target => sameTarget(target, value)) && <UnavailableOption value={key} label={value.id!} />}
+    {targets.map(target => <option key={targetKey(target)} value={targetKey(target)}>
+      {plainControls(t(target.kind === 'team' ? 'remote.m.targetTeam' : 'remote.m.targetAgent', { title: target.title }))}</option>)}
+  </>;
 }
 
 interface SettingsProps {
@@ -88,9 +106,11 @@ export function ConnectorSettings({ type, draft, onChange, mode, stored, targets
       </span>}</Field>;
     }
     const value = draft.values[field.key] ?? '';
+    const chosen = value || field.default || '';
     return <Field key={field.key} label={heading}>{id => field.type === 'select'
-      ? <select id={id} data-testid={fieldTest} value={value || field.default || ''} disabled={pending} onChange={event => setValue(field.key, event.target.value)}>
+      ? <select id={id} data-testid={fieldTest} value={chosen} disabled={pending} onChange={event => setValue(field.key, event.target.value)}>
         {!field.required && !field.default && <option value="" />}
+        {chosen && !field.options?.includes(chosen) && <UnavailableOption value={chosen} label={chosen} />}
         {(field.options ?? []).map(option => <option key={option} value={option}>{plainControls(option)}</option>)}
       </select>
       : field.type === 'textarea'
@@ -110,9 +130,7 @@ export function ConnectorSettings({ type, draft, onChange, mode, stored, targets
     {type.fields.filter(field => !field.advanced).map(control)}
     <Field label={t('remote.m.target')}>{id => <select id={id} data-testid={`${testId}-target`} disabled={pending} value={targetKey(draft.defaultTarget)}
       onChange={event => set({ defaultTarget: parseTargetKey(event.target.value) })}>
-      <option value="main">{t('remote.m.targetMain')}</option>
-      {targets.map(target => <option key={targetKey(target)} value={targetKey(target)}>
-        {plainControls(t(target.kind === 'team' ? 'remote.m.targetTeam' : 'remote.m.targetAgent', { title: target.title }))}</option>)}
+      <TargetOptions targets={targets} value={draft.defaultTarget} />
     </select>}</Field>
     {edit && <Field label={t('remote.m.workspace')}>{id => <select id={id} data-testid={`${testId}-workspace`} disabled={pending} value={draft.workspace ?? ''}
       onChange={event => set({ workspace: event.target.value || null })}>

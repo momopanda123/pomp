@@ -88,7 +88,7 @@ namespace Pomp.Features
                 Update(root, snapshot, rebuild, linked.Token); queryNotice = ""; refreshNotice = "";
             }
             catch (OperationCanceledException) { }
-            catch (Exception ex) { refreshNotice = PompLanguage.Pick("인덱스 새로고침에 실패했어요: " + ex.Message, "Index refresh failed: " + ex.Message); }
+            catch (Exception ex) { refreshNotice = PompLanguage.Pick("인덱스 새로고침에 실패했어요: {0}", "Index refresh failed: {0}", ex.Message); }
             finally { Interlocked.Exchange(ref warmActive, 0); operation.Release(); Publish(); }
         }
         private void Update(string root, CodeIndexSnapshot snapshot, bool rebuild, CancellationToken token)

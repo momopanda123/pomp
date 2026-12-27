@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -31,11 +32,18 @@ namespace Pomp.Features
             {
                 Provider = provider;
                 Cts = new CancellationTokenSource();
+                Token = Cts.Token;
             }
 
             public string Provider { get; }
             public bool IsAcp => Provider == AcpCatalog.Provider;
+            /// <summary>
+            /// Only ever cancelled, never disposed: the sign-in and a prompt answer may still use <see cref="Token"/> after the run left
+            /// <c>_run</c>, and a source without a timer or a wait handle holds nothing to release.
+            /// </summary>
             public CancellationTokenSource Cts { get; }
+            /// <summary>Usable for as long as anything holds it, also after a cancellation (registering on it would throw once <see cref="Cts"/> were disposed).</summary>
+            public CancellationToken Token { get; }
             public bool Cancelled;
             public string? PromptId;
             public int BrowserOpens;
@@ -55,11 +63,7 @@ namespace Pomp.Features
             {
                 if (_disposed) throw new OperationCanceledException();
                 if (_login != null || _run != null) throw new ProviderSetupException(SetupText.Get("이미 로그인이 진행 중입니다.", "A provider login is already running."));
-                if (acp)
-                {
-                    if (ConnectAcp == null) throw new ProviderSetupException(SetupText.Get("Antigravity ACP에 연결할 수 없습니다.", "Antigravity ACP is unavailable."));
-                }
-                else if (!_resolver.Resolve(_settings.OmpExecutablePath, _environment.ExtensionDirectory).Found) throw new ProviderSetupException(OmpNotFoundText());
+                if (acp && ConnectAcp == null) throw new ProviderSetupException(SetupText.Get("Antigravity ACP에 연결할 수 없습니다.", "Antigravity ACP is unavailable."));
                 _loginState = new JObject { ["state"] = "running", ["provider"] = provider };
                 return _run = new LoginRun(provider);
             }
@@ -71,20 +75,21 @@ namespace Pomp.Features
             string? failure = null;
             try
             {
-                run.Cts.Token.ThrowIfCancellationRequested();
+                run.Token.ThrowIfCancellationRequested();
                 if (run.IsAcp)
                 {
                     // The CLI handles authentication. It receives neither the setup payload nor any omp credentials.
-                    await ConnectAcp!(run.Cts.Token).ConfigureAwait(false);
+                    await ConnectAcp!(run.Token).ConfigureAwait(false);
                     succeeded = true;
                 }
                 else
                 {
+                    await EnsureEngineAsync(run.Token).ConfigureAwait(false);
                     Action<JObject> handler = frame => OnHelperUiRequest(run, frame);
                     _helper.SetUiRequestHandler(handler);
                     try
                     {
-                        var response = await _helper.SendAsync(new JObject { ["type"] = LoginCommand, ["providerId"] = run.Provider }, _loginTimeout, run.Cts.Token).ConfigureAwait(false);
+                        var response = await _helper.SendAsync(new JObject { ["type"] = LoginCommand, ["providerId"] = run.Provider }, _loginTimeout, run.Token).ConfigureAwait(false);
                         if (response.Success) succeeded = true;
                         else failure = LoginFailureText(run, response.Error);
                     }
@@ -143,7 +148,6 @@ namespace Pomp.Features
                     };
             }
 
-            run.Cts.Dispose();
             Publish();
 
             // What follows changes shared state (provider list, models): it waits for the other commands.
@@ -422,7 +426,7 @@ namespace Pomp.Features
                 _loginState.Remove("prompt");
                 // Capture the current helper connection before a concurrent cancel/new login can replace it.
                 var frame = value == null ? OmpCommands.ExtensionUiCancelled(promptId!) : OmpCommands.ExtensionUiValue(promptId!, value);
-                return DeliverPromptAnswerAsync(frame, run.Cts.Token);
+                return DeliverPromptAnswerAsync(frame, run.Token);
             }
         }
 
@@ -513,7 +517,7 @@ namespace Pomp.Features
             if (run != null)
             {
                 try { run.Cts.Cancel(); }
-                catch (Exception) { /* Already disposed. */ }
+                catch (Exception) { /* A cancellation callback failed; the run is cancelled anyway. */ }
                 if (!run.IsAcp || stale) _helper.Kill("the sign-in was cancelled");
                 // A key changed during the sign-in: a loaded provider list is read again from a fresh helper.
                 if (stale) ScheduleProvidersRefresh();
@@ -551,10 +555,8 @@ namespace Pomp.Features
             {
                 if (_disposed) throw new OperationCanceledException();
                 if (_login != null || _run != null) throw new ProviderSetupException(SetupText.Get("이미 로그인이 진행 중입니다.", "A provider login is already running."));
-                var resolution = _resolver.Resolve(_settings.OmpExecutablePath, _environment.ExtensionDirectory);
-                // The same engine policy as every other launch: a damaged or replaced bundled engine starts nothing, not this console either.
-                var refusal = BundledEngine.Refusal(resolution, _environment.ExtensionDirectory, out _);
-                if (refusal != null) throw new ProviderSetupException(refusal);
+                var resolution = ResolveEngine();
+                if (resolution.ConfiguredPathProblem != null) throw new ProviderSetupException(OmpExecutableResolver.DescribeNotFound(resolution));
                 if (!resolution.Found) throw new ProviderSetupException(OmpNotFoundText());
                 try
                 {
@@ -569,8 +571,7 @@ namespace Pomp.Features
                         UseShellExecute = false, CreateNoWindow = false,
                         RedirectStandardInput = false, RedirectStandardOutput = false, RedirectStandardError = false,
                     };
-                    var natives = BundledEngine.NativesDirectory(launch.ExecutablePath, _environment.DataDirectory);
-                    if (natives != null) startInfo.EnvironmentVariables[BundledEngine.NativesDirectoryVariable] = natives;
+                    SystemOmpProcessLauncher.CompletePath(startInfo, launch.ExecutablePath);
                     _login = _startLogin(startInfo);
                     _loginState = new JObject { ["state"] = "running", ["provider"] = provider };
                     return _login;
@@ -599,9 +600,7 @@ namespace Pomp.Features
                     _login = null;
                     _loginState["state"] = code == 0 ? "succeeded" : "failed";
                     _loginState["message"] = code == 0 ? SetupText.Get("로그인했습니다.", "Login completed.") : code.HasValue
-                        ? SetupText.Get(
-                            "로그인이 코드 " + code.Value.ToString(CultureInfo.InvariantCulture) + "(으)로 끝났습니다.",
-                            "Sign-in ended with code " + code.Value.ToString(CultureInfo.InvariantCulture) + ".")
+                        ? SetupText.Get("로그인이 코드 {0}(으)로 끝났습니다.", "Sign-in ended with code {0}.", code.Value.ToString(CultureInfo.InvariantCulture))
                         : SetupText.Get("로그인 창의 종료 상태를 알 수 없습니다.", "The login window's exit status is unknown.");
                 }
 
@@ -629,7 +628,8 @@ namespace Pomp.Features
 
     /// <remarks>
     /// Deliberately not in a kill-on-close job object (unlike the RPC child): omp login opens the user's browser, which
-    /// would otherwise be part of the job and be closed with it. Cancel and shutdown end the omp process itself only.
+    /// would otherwise be part of the job and be closed with it. Cancel and shutdown end the process tree as it is then: the npm
+    /// <c>omp.cmd</c> is a cmd.exe whose child is the actual sign-in.
     /// </remarks>
     internal sealed class SystemProviderLoginProcess : IProviderLoginProcess
     {
@@ -664,7 +664,20 @@ namespace Pomp.Features
 
         public void Kill()
         {
-            if (!_process.HasExited) _process.Kill();
+            try
+            {
+                if (_process.HasExited) return;
+                try { SystemOmpProcessLauncher.KillTree(_process.Id); }
+                catch (Exception) { /* taskkill did not run: the login process itself is still ended below. */ }
+                if (!_process.WaitForExit(1000)) _process.Kill();
+            }
+            catch (Exception ex) when ((ex is InvalidOperationException || ex is Win32Exception) && HasEnded()) { /* It ended by itself meanwhile. */ }
+        }
+
+        private bool HasEnded()
+        {
+            try { return _process.WaitForExit(1000); }
+            catch (InvalidOperationException) { return true; } // Already disposed, which follows its end.
         }
 
         private void OnExited(object? sender, EventArgs e)

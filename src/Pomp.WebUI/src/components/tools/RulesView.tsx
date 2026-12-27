@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { toolsTranslate } from '../../i18n/toolsStrings';
-import { KNOWLEDGE_BYTES, defaultKnowledgeColor, fileBaseName, stripFrontmatter } from '../../knowledge';
+import { toolsTranslate } from '../../toolsTranslate';
+import { KNOWLEDGE_BYTES, RULE_NAME, defaultKnowledgeColor, fileBaseName, stripFrontmatter } from '../../knowledge';
 import { useKnowledge } from '../../knowledgeState';
 import type { KnowledgeMode, KnowledgeScope } from '../../protocol';
 import { RULE_BYTES, composeRule } from '../../resourceBytes';
@@ -43,10 +43,11 @@ export function RulesView({ controller, locale, disabled, onSwitchToKnowledge }:
   const editForm = editor?.document.form;
   async function save() {
     if (!draft || locked) return;
-    const name = draft.name.trim();
-    const valid = /^[a-z0-9-]{2,40}$/.test(name) && (draft.action === 'import'
+    const name = draft.name.trim().normalize();
+    if (!RULE_NAME.test(name)) { setValidation(t('rules.nameInvalid')); return; }
+    const valid = draft.action === 'import'
       ? draft.content.trim().length > 0
-      : draft.description.length <= 500 && !control.test(draft.description));
+      : draft.description.length <= 500 && !control.test(draft.description);
     if (!valid) { setValidation(t('rules.invalid')); return; }
     const description = draft.description.trim();
     const createText = draft.action === 'import' ? draft.content : composeRule(name, description, draft.body);

@@ -117,18 +117,18 @@ namespace Pomp.Features.RemoteChannels
         private static JObject TypeJson(ChannelTypeInfo info) => new JObject
         {
             ["id"] = info.Id,
-            ["name"] = info.Name,
+            ["name"] = Pomp.Hosting.PompLanguage.Translate(info.Name),
             ["nameKo"] = info.NameKo,
             ["commandPrefix"] = info.CommandPrefix,
             ["builtIn"] = info.Order < 100,
             ["order"] = info.Order,
-            ["help"] = info.Help,
+            ["help"] = info.Help == null ? null : Pomp.Hosting.PompLanguage.Translate(info.Help),
             ["helpKo"] = info.HelpKo,
             ["capabilities"] = CapabilitiesJson(info.Capabilities),
             ["fields"] = new JArray(info.Fields.Select(f => new JObject
             {
                 ["key"] = f.Key,
-                ["label"] = f.Label,
+                ["label"] = Pomp.Hosting.PompLanguage.Translate(f.Label),
                 ["labelKo"] = f.LabelKo,
                 ["type"] = f.Type,
                 ["required"] = f.Required,

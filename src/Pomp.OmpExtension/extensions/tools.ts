@@ -2,7 +2,7 @@ import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 import { partnerRole } from '../lib/conversation-partner.ts';
 import { isPompHost, pick, readVsState } from '../lib/vs-state.ts';
 import { changesProjectFiles, EDIT_PLAN_TOOL } from '../lib/tool-targets.ts';
-import { CLOCK_TOOLS, registerPersistentClock } from '../lib/mode-tools.ts';
+import { CLOCK_TOOLS, HOST_CONTROL_TOOLS, registerPersistentClock } from '../lib/mode-tools.ts';
 
 /** Local RPC commands only: selecting tools never starts inference or changes subagent definitions. */
 export default function tools(pi: ExtensionAPI): void {
@@ -16,7 +16,9 @@ export default function tools(pi: ExtensionAPI): void {
  // Follow-up tools the engine switches on and off by itself (apply or discard a staged edit, submit a plan, report a tool
  // issue). They are not capabilities to choose, so they are neither listed nor counted in a selection.
  const ENGINE_MANAGED: ReadonlySet<string> = new Set(['resolve', 'reject', 'propose', 'report_issue']);
- const hidden = (name: string): boolean => name === EDIT_PLAN_TOOL || CLOCK_TOOLS.includes(name) || ENGINE_MANAGED.has(name);
+ // Tools a POMP setting, mode or team turn switches on and off. They are never selected here either.
+ const POMP_MANAGED: ReadonlySet<string> = new Set([EDIT_PLAN_TOOL, ...CLOCK_TOOLS, ...HOST_CONTROL_TOOLS]);
+ const hidden = (name: string): boolean => POMP_MANAGED.has(name) || ENGINE_MANAGED.has(name);
  const names = (value: string[]): string[] => [...new Set(value)].filter(n => typeof n === 'string' && n.length > 0 && n.length <= 256 && !/[\x00-\x1f\x7f]/.test(n)).sort();
  const supported = (): boolean => typeof pi.getAllTools === 'function' && typeof pi.getActiveTools === 'function' && typeof pi.setActiveTools === 'function';
  // The plan card is a policy control, not a workspace capability. Keep it reachable
@@ -37,7 +39,8 @@ export default function tools(pi: ExtensionAPI): void {
  };
  const snapshot = (ctx: any, id: string, error?: string): void => {
   const all = supported() ? pi.getAllTools().filter(t => !hidden(t.name) && names([t.name]).length === 1).sort((a,b) => a.name.localeCompare(b.name)).map(t => ({ name: t.name, description: String(t.description ?? '').replace(/[\x00-\x1f\x7f]/g,' ').slice(0,200), source: t.sourceInfo?.source })) : [];
-  ctx.ui.notify('pomp-tools-result:' + Buffer.from(JSON.stringify({ id, sessionId: ctx.sessionManager?.getSessionId(), all, active: supported() ? names(pi.getActiveTools().filter(n => !hidden(n) && !forced.has(n))) : [], defaults: supported() ? conversationDefaults(ctx.sessionManager?.getSessionId()) : [], available: supported(), ...(error ? { error } : {}) })).toString('base64'), 'info');
+  // `startup`: the tools without a role's restriction, what the built-in default preset selects.
+  ctx.ui.notify('pomp-tools-result:' + Buffer.from(JSON.stringify({ id, sessionId: ctx.sessionManager?.getSessionId(), all, active: supported() ? names(pi.getActiveTools().filter(n => !hidden(n) && !forced.has(n))) : [], defaults: supported() ? conversationDefaults(ctx.sessionManager?.getSessionId()) : [], startup: defaults ?? [], available: supported(), ...(error ? { error } : {}) })).toString('base64'), 'info');
  };
  const start: any = async (_event: unknown,ctx: any) => {
   if (ctx.agent?.kind === 'sub' || !supported()) return;
@@ -73,7 +76,7 @@ export default function tools(pi: ExtensionAPI): void {
      if (input === 'reset') active = conversationDefaults(ctx.sessionManager?.getSessionId());
      else if (input.startsWith('set ')) {
       const value: unknown = JSON.parse(input.slice(4));
-      if (!Array.isArray(value) || value.some(n => typeof n !== 'string' || n === EDIT_PLAN_TOOL || CLOCK_TOOLS.includes(n) || !known.has(n))) throw new Error('Choose registered tool names only.');
+      if (!Array.isArray(value) || value.some(n => typeof n !== 'string' || POMP_MANAGED.has(n) || !known.has(n))) throw new Error('Choose registered tool names only.');
       active = names(value);
       if (active.length !== new Set(value).size) throw new Error('Invalid tool name.');
       // A bounded UI catalog must not silently disable active tools the user cannot see.

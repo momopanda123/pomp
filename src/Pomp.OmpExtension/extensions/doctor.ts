@@ -59,7 +59,7 @@ export default function doctor(pi: ExtensionAPI): void {
 			if (!hasAnything) {
 				ctx.ui.notify(
 					parsed.target
-						? pick(`지정한 경로(${parsed.target})에서 감사할 지침 파일을 찾지 못했어요.`, `No auditable instruction files were found in ${parsed.target}.`)
+						? pick("지정한 경로({0})에서 감사할 지침 파일을 찾지 못했어요.", "No auditable instruction files were found in {0}.", parsed.target)
 						: pick("감사할 지침·규칙·스킬·지식 파일이 없어요.", "No instruction, rule, skill, or knowledge files were found to audit."),
 					"warning",
 				);

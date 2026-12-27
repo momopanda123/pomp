@@ -33,7 +33,11 @@ namespace Pomp.Hosting
                 (name, toolCallId) => { if (name == "report_review_findings") _codeReview?.NoteReporter(toolCallId, CurrentReviewReporter()); },
                 approvals: (root, () => AcpApprovalMode(client)), roots: ToolRoots(),
                 blockSubagents: () => AcpBlockSubagents(client),
-                toolPolicy: () => AcpCurrentRolePolicy(client),
+                toolPolicy: () =>
+                {
+                    var policy = AcpCurrentRolePolicy(client);
+                    return AcpDesktopEnabled(client) ? policy.WithDesktop() : policy;
+                },
                 readOnlyRun: () => AutomationApprovalBlock() != null,
                 disabledTools: AcpDisabledToolsSnapshot, isolatedCoordinator: IsolatedCoordinator);
         }
@@ -75,11 +79,11 @@ namespace Pomp.Hosting
                 if (AcpToolPolicy.PermissionHostTool(call, trackedName) is { Host: var host })
                 {
                     if (host == AcpControlTools.Computer) return AcpDesktopEnabled(client) ? gate : null;
-                    return gate.Permitted || AcpEditGate.ReadOnly(host) || host is "choose_edit_plan" or "current_time" or "sleep" ? gate : null;
+                    return gate.Permitted || AcpEditGate.ReadOnly(host) || AcpControlTools.OnlyWaits(host) ? gate : null;
                 }
                 var callName = call.GetString("name") is string rawName ? AcpToolPolicy.NormalizeToolName(rawName) : null;
                 return gate.Permitted || call.GetString("kind") is "read" or "search" or "think" or "fetch" ||
-                    callName is "choose_edit_plan" or "current_time" or "sleep" or "read_file" ||
+                    callName == "read_file" || AcpControlTools.OnlyWaits(callName) ||
                     AcpToolPolicy.IsChooseEditPlanPermission(call, trackedName) ? gate : null;
             }
         }
@@ -294,9 +298,9 @@ namespace Pomp.Hosting
             return text.ToString();
         }
 
-        private string AcpRules(string? session)
+        private string AcpRules(string session, bool automatic = true)
         {
-            try { return RuleFiles().BuildPromptRules(session == null ? null : RuleChoicesFor(session)).Replace("<!-- /pomp-agent -->", ""); }
+            try { return RuleFiles().BuildPromptRules(automatic ? RuleChoicesFor(session) : null, RulesLeftOutFor(session)).Replace("<!-- /pomp-agent -->", ""); }
             catch { return string.Empty; }
         }
 
@@ -360,11 +364,9 @@ namespace Pomp.Hosting
                 if (activeMembers.Count == 0)
                 {
                     var tags = string.Join(", ", team.Members.Select(m => "@" + m));
-                    throw new InvalidOperationException(PompLanguage.Pick(
-                        $"응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. ({tags})",
-                        $"No team members matched. Tag a member with @ to ask them. ({tags})"));
+                    throw new InvalidOperationException(PompLanguage.Pick("응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. ({0})", "No team members matched. Tag a member with @ to ask them. ({0})", tags));
                 }
-                if (team.Isolation && FindGitRoot(ConversationRoot) == null)
+                if (team.Isolation && !PromptDisplay.IsReadOnlyRequest(run.Turn.SubmittedText) && FindGitRoot(ConversationRoot) == null)
                     throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 Git 저장소가 아니에요.", "The workspace is not a Git repository."));
                 run.TeamInfo = team;
                 run.Team = activeMembers.Select(name => ResolveAcpWorker("agent:" + name, null, client, roles)).ToArray();

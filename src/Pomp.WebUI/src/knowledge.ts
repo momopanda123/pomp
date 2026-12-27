@@ -1,4 +1,4 @@
-import type { KnowledgeAnchor, KnowledgeAnchorStatus, KnowledgeAutoRetention, KnowledgeItem, KnowledgeLocation, KnowledgeMode, KnowledgeProposal, KnowledgeState } from './protocol';
+import type { ConversationRule, KnowledgeAnchor, KnowledgeAnchorStatus, KnowledgeAutoRetention, KnowledgeItem, KnowledgeLocation, KnowledgeMode, KnowledgeProposal, KnowledgeState } from './protocol';
 
 export const KNOWLEDGE_BYTES = 4 * 1024 * 1024;
 
@@ -34,9 +34,12 @@ export const anchorLabel = (anchor: KnowledgeLocation): string => `${anchor.path
 /** The final filename segment of a Windows or POSIX path. */
 export const fileBaseName = (path?: string): string => path ? path.split(/[\\/]/).filter(Boolean).pop() ?? path : '';
 
-/** Suggests a valid `.mdc` rule filename (`[a-z0-9-]{2,40}`) from a knowledge title, or empty when the title has no ASCII letters/digits. */
+/** The name of a new rule, which is also its `.mdc` file name (RuleCatalog.NewName). */
+export const RULE_NAME = /^[a-z0-9가-힣-]{2,40}$/;
+
+/** Suggests a valid rule name from a knowledge title, or empty when the title has nothing to make one of. */
 export function slugifyRuleName(name: string): string {
-  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/g, '');
+  const slug = name.normalize().toLowerCase().replace(/[^a-z0-9가-힣]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/g, '');
   return slug.length >= 2 && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(slug) ? slug : '';
 }
 
@@ -79,7 +82,7 @@ export function knowledgeBadgeKeys(input: {
 /** A snapshot of the host's knowledge state in the shape the page uses. */
 /** `hidden`: knowledge the host left out of its message (too large to send it all). */
 export interface KnowledgeSnapshot extends Pick<KnowledgeState, 'autoContext' | 'migration' | 'summaryPlanId' | 'summaryJob'> {
-  items: KnowledgeItem[]; selected: string[]; hidden?: number;
+  items: KnowledgeItem[]; selected: string[]; rules: ConversationRule[]; hidden?: number;
 }
 
 const ANCHOR_STATUS = new Set<KnowledgeAnchorStatus>(['current', 'moved', 'changed', 'missing']);
@@ -165,8 +168,10 @@ export function normalizeKnowledge(state: KnowledgeState): KnowledgeSnapshot | n
   if (!Array.isArray(state.items)) return null;
   const items = state.items.map(normalizeItem).filter((item): item is KnowledgeItem => item !== null);
   const selected = words(state.selected);
+  const rules = (Array.isArray(state.rules) ? state.rules : []).filter(rule => typeof rule?.id === 'string' && typeof rule.name === 'string')
+    .map(({ id, name, selected }) => ({ id, name, selected: selected !== false }));
   const { hidden, autoContext, summaryPlanId } = state;
-  return { items, selected, migration: migrationState(state.migration), summaryJob: summaryState(state.summaryJob),
+  return { items, selected, rules, migration: migrationState(state.migration), summaryJob: summaryState(state.summaryJob),
     ...(typeof summaryPlanId === 'string' && summaryPlanId ? { summaryPlanId } : {}),
     ...(autoContext && [autoContext.total, autoContext.enabled, autoContext.included, autoContext.estimatedTokens].every(n => Number.isSafeInteger(n) && n >= 0)
       && autoContext.included <= autoContext.enabled && autoContext.enabled <= autoContext.total ? { autoContext } : {}),

@@ -539,7 +539,7 @@ namespace Pomp.VisualStudio.Commands
         {
             await services.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
             var cleared = services.EditorFollow.ClearChanges();
-            await SetStatusAsync(PompLanguage.Pick("POMP: 변경 내용 표시 " + cleared + "개를 지웠어요. 코드는 그대로예요.", "POMP: cleared " + cleared + " Live change mark(s); the code is unchanged."));
+            await SetStatusAsync(PompLanguage.Pick("POMP: 변경 내용 표시 {0}개를 지웠어요. 코드는 그대로예요.", "POMP: cleared {0} Live change mark(s); the code is unchanged.", cleared));
         }
 
         /// <summary>Removes POMP's bookmarks (the user's own are kept) and reports the count or the failure in the status bar.</summary>
@@ -550,12 +550,12 @@ namespace Pomp.VisualStudio.Commands
             try
             {
                 var removed = services.EditorFollow.CleanupPompBookmarks();
-                message = PompLanguage.Pick("POMP: 책갈피 " + removed + "개를 정리했어요.", "POMP: removed " + removed + " POMP bookmark(s).");
+                message = PompLanguage.Pick("POMP: 책갈피 {0}개를 정리했어요.", "POMP: removed {0} POMP bookmark(s).", removed);
             }
             catch (Exception ex)
             {
                 services.Logger.Error("Cleaning up POMP bookmarks failed.", ex);
-                message = PompLanguage.Pick("POMP: 책갈피 정리 실패 - " + ex.Message, "POMP: bookmark cleanup failed - " + ex.Message);
+                message = PompLanguage.Pick("POMP: 책갈피 정리 실패 - {0}", "POMP: bookmark cleanup failed - {0}", ex.Message);
             }
             await SetStatusAsync(message);
         }
@@ -625,12 +625,22 @@ namespace Pomp.VisualStudio.Commands
         /// <summary>
         /// The files of a drag onto the chat page. No paths means a Solution Explorer drag (the page cannot read Visual Studio's
         /// project-item formats): the dragged items are Solution Explorer's selection, taken only while Solution Explorer is the active
-        /// window, where the drag started.
+        /// window, where the drag started. Everything Visual Studio is asked happens before the first wait: each return to a busy UI thread
+        /// delays the chip the user is waiting for, so only the disk check leaves it.
         /// </summary>
         public async Task<List<ComposerPrefillFile>> DroppedFilesAsync(IReadOnlyList<string> paths)
         {
-            if (paths.Count == 0) paths = await SolutionExplorerSelectionAsync();
-            return paths.Count == 0 ? new List<ComposerPrefillFile>() : await ComposerFiles.ResolveAsync(services.Environment, paths, null, package.DisposalToken);
+            await services.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var explorer = paths.Count == 0;
+            if (explorer) paths = SolutionExplorerSelection();
+            var selected = watch.ElapsedMilliseconds;
+            if (paths.Count == 0) return new List<ComposerPrefillFile>();
+            var root = ScopeExplorer.Location()?.RootDirectory ?? VsAdapterContext.FallbackWorkspaceDirectory;
+            var files = await Task.Run(() => ComposerFiles.Resolve(root, paths), package.DisposalToken);
+            services.Logger.Info("Files dropped on the chat page: " + files.Count + (explorer ? " from Solution Explorer (selection read in " + selected + " ms)" : "")
+                + ", ready in " + watch.ElapsedMilliseconds + " ms.");
+            return files;
         }
 
         /// <summary>Files dragged onto the chat page, outside the message input, go into the context basket.</summary>
@@ -641,15 +651,16 @@ namespace Pomp.VisualStudio.Commands
             if (files.Count > 0) chat.Session.PrefillComposer(new ComposerPrefillPayload { SessionId = chat.Id, Files = files });
         }
 
-        private async Task<IReadOnlyList<string>> SolutionExplorerSelectionAsync()
+        private IReadOnlyList<string> SolutionExplorerSelection()
         {
-            await services.JoinableTaskFactory.SwitchToMainThreadAsync(package.DisposalToken);
+            ThreadHelper.ThrowIfNotOnUIThread();
             try
             {
                 if (!string.Equals(fileCommandDte?.ActiveWindow?.ObjectKind, EnvDTE.Constants.vsWindowKindSolutionExplorer, StringComparison.OrdinalIgnoreCase))
                     return Array.Empty<string>();
             }
             catch (System.Runtime.InteropServices.COMException) { return Array.Empty<string>(); }
+            if (ScopeExplorer.SelectedFiles(package) is { } files) return files;
             // Dropping items into the basket still adds reference files, never a task scope.
             var targets = SelectedTargets(FileCommandOrigin.SolutionExplorerMenu);
             targets.RemoveAll(target => target.Kind != null);

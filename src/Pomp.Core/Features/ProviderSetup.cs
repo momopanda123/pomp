@@ -62,10 +62,19 @@ namespace Pomp.Features
         private readonly object _lock = new object();
         private readonly object _publishLock = new object();
         private readonly SemaphoreSlim _commands = new SemaphoreSlim(1, 1);
+        // Every conversation and its sign-in helper publish to the same runtime catalog and cache file.
+        private static readonly object CatalogLock = new object();
+        private static long _catalogSequence, _appliedCatalog;
+        /// <summary>A conversation (the argument) took over another catalog: every open one publishes what it offers now.</summary>
+        private static event Action<ProviderSetup>? CatalogChanged;
+        internal static long BeginCatalogRequest() => Interlocked.Increment(ref _catalogSequence);
+        private static readonly TimeSpan MaxCatalogAnswerTime = TimeSpan.FromSeconds(5);
         private readonly ProviderCredentialStore _credentials;
         private readonly IPompSettings _settings;
         private readonly IPompHostEnvironment _environment;
         private readonly OmpExecutableResolver _resolver;
+        private readonly OmpInstaller _installer;
+        private readonly string? _userHome;
         private readonly UiHub _ui;
         private readonly Func<BridgeState> _bridgeState;
         private readonly Func<JObject, CancellationToken, Task<ResponseFrame>> _send;
@@ -96,6 +105,7 @@ namespace Pomp.Features
         // Returns true when an ACP handoff already obtained the resulting native session state.
         internal Func<string, string, Task<bool>>? NativeModelSelected { get; set; }
         internal Func<bool>? HasNativeEngine { get; set; }
+        internal Func<string?>? CurrentSessionId { get; set; }
         internal Func<bool>? LocalServersPending { get; set; }
         internal Action? AcpConfigurationChanged { get; set; }
 
@@ -120,17 +130,24 @@ namespace Pomp.Features
         private bool _usageLoading;
         private bool _helperStale;
         private bool _disposed;
+        // The catalog request a provider list refresh waits for, and what the refresh holds back until its helper calls are done.
+        private (string Id, TaskCompletionSource<JObject> Answer)? _catalogRequest;
+        private bool _refreshingProviders;
+        private bool _keysUpgradePending;
 
         /// <param name="credentialEpoch">The window's credential changes, shared by every tab's engine.</param>
         /// <param name="engineCredentialsStale">True while this engine runs with credentials from before the latest change.</param>
         /// <param name="refreshModelSources">Updates the running engine's catalog before it lists models.</param>
+        /// <param name="installer">Installs omp when there is none (tests inject one).</param>
         public ProviderSetup(ProviderCredentialStore credentials, IPompSettings settings, IPompHostEnvironment environment,
             OmpExecutableResolver resolver, IOmpProcessLauncher launcher, PompSessionOptions options, UiHub ui, Func<BridgeState> bridgeState,
             Func<JObject, CancellationToken, Task<ResponseFrame>> send, Func<JObject?> currentModel, Func<string?> currentThinking,
             Action refreshInfo, Func<Task> restart, CredentialEpoch credentialEpoch, Func<bool> engineCredentialsStale,
-            Func<ModelListRefresh, CancellationToken, Task> refreshModelSources, IPompLogger logger, CancellationToken token)
+            Func<ModelListRefresh, CancellationToken, Task> refreshModelSources, IPompLogger logger, CancellationToken token,
+            OmpInstaller? installer = null)
         {
-            _credentials = credentials; _settings = settings; _environment = environment; _resolver = resolver; _ui = ui;
+            _credentials = credentials; _settings = settings; _environment = environment; _resolver = resolver; _ui = ui; _userHome = options.UserHome;
+            _installer = installer ?? new OmpInstaller(resolver, launcher, logger);
             _bridgeState = bridgeState; _send = send; _currentModel = currentModel; _currentThinking = currentThinking; _refreshInfo = refreshInfo;
             _restart = restart; _credentialEpoch = credentialEpoch; _engineCredentialsStale = engineCredentialsStale; _refreshModelSources = refreshModelSources;
             _logger = logger; _token = token;
@@ -146,12 +163,13 @@ namespace Pomp.Features
             _runLogout = (launch, cancellationToken) => OmpLogoutRunner.RunAsync(launcher, launch, _logoutTimeout, logger, cancellationToken);
             _runAcpLogout = options.AcpLauncher == null ? _runLogout : (launch, cancellationToken) =>
                 OmpLogoutRunner.RunAsync(options.AcpLauncher, launch, _logoutTimeout, logger, cancellationToken);
-            _helper = new OmpAuthHelper(launcher, BuildHelperLaunch, options.Bridge, logger, options.AuthHelperIdleTimeout, options.AuthHelperStartTimeout);
+            _helper = new OmpAuthHelper(launcher, BuildHelperLaunch, options.Bridge, logger, OnHelperCatalog, options.AuthHelperIdleTimeout, options.AuthHelperStartTimeout);
             _modelShare = options.ModelShare;
             _acpCatalog = options.AcpCatalog;
             _lastModelSelectionFingerprint = CurrentModelSelectionFingerprint();
             if (_modelShare != null) _modelShare.Changed += OnModelShareChanged;
             _acpCatalog.Changed += OnAcpCatalogChanged;
+            CatalogChanged += OnCatalogChanged;
         }
 
         /// <summary>
@@ -169,6 +187,13 @@ namespace Pomp.Features
             var entered = false;
             try
             {
+                if (NeedsEngine(action, request))
+                {
+                    // Outside the queue: an install takes minutes and must not freeze the other setup commands.
+                    try { await EnsureEngineAsync(_token).ConfigureAwait(false); }
+                    catch (ProviderSetupException) { /* The command below meets the same failure (the installer repeats it) and reports it. */ }
+                }
+
                 if (!RunsUnqueued(action))
                 {
                     await _commands.WaitAsync(_token).ConfigureAwait(false);
@@ -176,6 +201,10 @@ namespace Pomp.Features
                 }
 
                 _token.ThrowIfCancellationRequested();
+                // WebView2 can deliver the old picker's click after the tab switch. Check after waiting for the setup queue.
+                if (action is "setModel" or "setThinking" && request["sessionId"] is JToken owner &&
+                    (owner.Type != JTokenType.String || (string?)owner != CurrentSessionId?.Invoke()))
+                    throw new ProviderSetupException(SetupText.Get("대화가 바뀌어 요청을 적용하지 않았어요.", "The conversation changed; the request was not applied."));
                 var acp = Acp?.Invoke();
                 switch (action)
                 {
@@ -193,6 +222,7 @@ namespace Pomp.Features
                         CancelLogin();
                         break;
                     case "loginConsole":
+                        await EnsureEngineAsync(_token).ConfigureAwait(false);
                         observe = StartConsoleLogin(request);
                         break;
                     case "saveKey":
@@ -313,6 +343,9 @@ namespace Pomp.Features
         private static bool RunsUnqueued(string? action) => action == "refresh" || action == "answerPrompt" || action == "cancelLogin" || action == "listUsage"
             || action == "shareEnable" || action == "shareConfigure" || action == "shareNewCode" || action == "shareRevoke";
 
+        private static bool NeedsEngine(string? action, JObject request) => action == "listProviders" || action == "loginConsole"
+            || action == "logout" && Text(request, "provider") is { } provider && SetupSanitize.IsProviderId(provider) && IsNativeProvider(provider);
+
         private void OnAcpCatalogChanged()
         {
             if (!_acpCatalog.Connected)
@@ -391,6 +424,7 @@ namespace Pomp.Features
                         ["usageLoading"] = _usageLoading,
                     };
                     var providers = (JArray?)_providers?.DeepClone() ?? new JArray();
+                    ApplyProviderCatalog(providers);
                     // A missing native list tells the picker to request one. Do not replace that signal with only the ACP rows.
                     var models = native ? (JArray?)_models?.DeepClone() : new JArray();
                     if (models == null && _modelsError != null) models = new JArray();
@@ -663,10 +697,21 @@ namespace Pomp.Features
         }
 
         /// <summary>
-        /// Refreshes provider state and credentials epoch after the startup update upgrades legacy <c>provider-keys.json</c>.
+        /// Refreshes provider state and credentials epoch after the keys an omp launch gets changed outside a setup command: the startup
+        /// update upgraded a legacy <c>provider-keys.json</c>, or the installed omp reported other entries (<see cref="ApplyCatalog"/>).
         /// </summary>
         internal void NotifyApiKeysUpgraded()
         {
+            lock (_lock)
+            {
+                // Ending the helper now would cut a provider list read short: the refresh calls again when it is done.
+                if (_refreshingProviders)
+                {
+                    _keysUpgradePending = true;
+                    return;
+                }
+            }
+
             CredentialSourcesChanged();
             var restart = CredentialsChanged();
             Publish();
@@ -738,14 +783,17 @@ namespace Pomp.Features
         private async Task RefreshProvidersAsync()
         {
             string message;
+            lock (_lock) _refreshingProviders = true;
             try
             {
+                await EnsureEngineAsync(_token).ConfigureAwait(false);
                 var response = await _helper.SendAsync(new JObject { ["type"] = GetLoginProvidersCommand }, _providersTimeout, _token).ConfigureAwait(false);
                 if (response.Success)
                 {
                     var providers = ParseProviders(response.Data);
                     if (providers != null)
                     {
+                        await RequestCatalogAsync().ConfigureAwait(false);
                         await LoadProviderAccountsAsync(providers).ConfigureAwait(false);
                         lock (_lock) { _providers = providers; _providersError = null; }
                         return;
@@ -764,9 +812,111 @@ namespace Pomp.Features
                 _logger.Warn("The provider list could not be loaded: " + ex.GetType().Name);
                 message = SetupText.Get("공급자 목록을 불러오지 못했습니다.", "The provider list could not be loaded.");
             }
+            finally
+            {
+                bool upgrade;
+                lock (_lock)
+                {
+                    _refreshingProviders = false;
+                    upgrade = _keysUpgradePending && !_disposed;
+                    _keysUpgradePending = false;
+                }
+
+                if (upgrade) NotifyApiKeysUpgraded();
+            }
 
             lock (_lock) _providersError = message;
             throw new ProviderSetupException(message);
+        }
+
+        /// <summary>
+        /// Asks the helper for the installed omp's own sign-in entries (<see cref="OmpProviderCatalog"/>): the chat engine, which reports
+        /// them too, does not run before the first credential, or without POMP's extensions. The answer comes as a notification; it is
+        /// waited for and applied here, so the accounts are read with it. Only here: the caller holds the command lock, so an older answer
+        /// of the helper can never replace a newer one. One that comes after its request ended is dropped; the next refresh asks again.
+        /// </summary>
+        private async Task RequestCatalogAsync()
+        {
+            if (OmpExtensionArguments.FindPackageDirectory(_environment.ExtensionDirectory) == null) return;
+            var requestId = Guid.NewGuid().ToString("N");
+            var answer = new TaskCompletionSource<JObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var sequence = BeginCatalogRequest();
+            lock (_lock) _catalogRequest = (requestId, answer);
+            try
+            {
+                var command = OmpCommands.Prompt("/" + OmpProviderCatalog.Command + " " + requestId);
+                var response = await _helper.SendAsync(command, _providersTimeout, _token).ConfigureAwait(false);
+                if (!response.Success)
+                {
+                    _logger.Debug("omp refused the provider catalog request.");
+                    return;
+                }
+
+                using (var limit = CancellationTokenSource.CreateLinkedTokenSource(_token))
+                {
+                    limit.CancelAfter(_providersTimeout < MaxCatalogAnswerTime ? _providersTimeout : MaxCatalogAnswerTime);
+                    using (limit.Token.Register(() => answer.TrySetCanceled()))
+                    {
+                        try
+                        {
+                            var catalog = await answer.Task.ConfigureAwait(false);
+                            _token.ThrowIfCancellationRequested();
+                            ApplyCatalog(catalog, sequence);
+                        }
+                        catch (OperationCanceledException) when (!_token.IsCancellationRequested) { _logger.Debug("The provider catalog did not arrive in time."); }
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is TimeoutException || ex is AuthHelperStartException || ex is OmpBridgeException)
+            {
+                _logger.Debug("Provider catalog request failed: " + ex.GetType().Name);
+            }
+            finally
+            {
+                lock (_lock) _catalogRequest = null;
+            }
+        }
+
+        private void OnHelperCatalog(string message)
+        {
+            if (OmpProviderCatalog.ParseAnswer(message) is not { } answer) return;
+            lock (_lock)
+            {
+                // A second answer to the same request changes nothing: the first one is set.
+                if (_catalogRequest is { } request && answer.GetString("requestId") == request.Id) request.Answer.TrySetResult(answer);
+            }
+        }
+
+        /// <summary>
+        /// Takes over the sign-in entries the installed omp reported and keeps them for the next start. A saved key can thereby reach omp
+        /// for the first time, or under another variable: a running engine was started without it, as after any change of the keys.
+        /// </summary>
+        internal void ApplyCatalog(JObject answer, long sequence)
+        {
+            if (answer.GetBool("unavailable") == true) return;
+            bool unchanged, sameCatalog;
+            // The helper and the chat engine both report: a diff that overlapped another apply could miss the change.
+            lock (CatalogLock)
+            {
+                if (sequence <= _appliedCatalog || _token.IsCancellationRequested) return;
+                var before = _credentials.GetLaunchEnvironment();
+                var previous = OmpProviderCatalog.Current;
+                if (!OmpProviderCatalog.ApplyRuntimeCatalog(answer)) return;
+                sameCatalog = previous.Matches(OmpProviderCatalog.Current);
+                _appliedCatalog = sequence;
+                OmpProviderCatalog.SaveCached(_environment.DataDirectory, answer, _logger);
+                var after = _credentials.GetLaunchEnvironment();
+                unchanged = before.Count == after.Count && before.All(pair => after.TryGetValue(pair.Key, out var value) && value == pair.Value);
+            }
+
+            if (unchanged) Publish();
+            else NotifyApiKeysUpgraded();
+            if (!sameCatalog) CatalogChanged?.Invoke(this);
+        }
+
+        private void OnCatalogChanged(ProviderSetup source)
+        {
+            if (!ReferenceEquals(source, this)) Publish();
         }
 
         /// <summary>Re-reads an already loaded provider list in the background (credentials changed under it).</summary>
@@ -811,10 +961,11 @@ namespace Pomp.Features
         private static bool IsNativeProvider(string id) =>
             !AcpCatalog.IsReserved(id) && (!StoredUnder.TryGetValue(id, out var storedAs) || !AcpCatalog.IsReserved(storedAs));
 
-        private static JArray? ParseProviders(JToken? data)
+        /// <summary>The usable rows of omp's provider list, which may be empty; null when it is not a list, or has rows but none with a provider id.</summary>
+        internal static JArray? ParseProviders(JToken? data)
         {
             var raw = (data as JObject)?["providers"] as JArray ?? data as JArray;
-            if (raw == null) return null;
+            if (raw == null || raw.Count > 0 && !raw.OfType<JObject>().Any(row => Text(row, "id") is { } id && SetupSanitize.IsProviderId(id))) return null;
             var seen = new HashSet<string>(StringComparer.Ordinal);
             var providers = new JArray();
             foreach (var item in raw.OfType<JObject>())
@@ -825,16 +976,31 @@ namespace Pomp.Features
                 {
                     ["id"] = id,
                     ["name"] = SetupSanitize.Line(Text(item, "name"), 200) ?? id,
-                    // An entry omp signs in to with a pasted API key belongs with the API keys, not with the subscription sign-ins.
-                    ["kind"] = OmpProviderCatalog.IsApiKey(id) ? "apiKey" : "signIn",
-                    // A sign-in method stays in the list (it is another way to sign in) but is never an account itself: the provider it stores as is.
-                    ["authenticated"] = !StoredUnder.ContainsKey(id) && (item.GetBool("authenticated") ?? false),
+                    ["authenticated"] = item.GetBool("authenticated") ?? false,
                     ["available"] = item.GetBool("available") ?? true,
                 });
-                if (providers.Count == 256) break;
             }
 
-            return providers;
+            // Reject an oversized reply as a whole; a truncated list would make the remaining services look removed.
+            return StateBudget.Bytes(providers) <= StateBudget.Limit ? providers : null;
+        }
+
+        /// <summary>
+        /// What the RPC list does not say comes from the catalog as it is at publish time, so the installed omp's entries
+        /// (<see cref="OmpProviderCatalog.ApplyRuntimeCatalog"/>) also reach a list read before them. An unknown id is a sign-in.
+        /// </summary>
+        internal static void ApplyProviderCatalog(JArray providers)
+        {
+            foreach (var provider in providers.OfType<JObject>())
+            {
+                var id = (string)provider["id"]!;
+                // An entry omp signs in to with a pasted API key belongs with the API keys, not with the subscription sign-ins.
+                provider["kind"] = OmpProviderCatalog.IsApiKey(id) ? "apiKey" : "signIn";
+                if (!StoredUnder.ContainsKey(id)) continue;
+                // A sign-in method stays in the list (it is another way to sign in) but is never an account itself: the provider it stores as is.
+                provider["authenticated"] = false;
+                provider.Remove("accounts");
+            }
         }
 
         private async Task LoadProviderAccountsAsync(JArray providers)
@@ -903,29 +1069,36 @@ namespace Pomp.Features
         // ---- launches of omp that are not the chat engine ---------------------------------------------------------------
 
         /// <summary>
-        /// The auth helper's launch: <c>omp</c> with <see cref="OmpAuthHelper.Arguments"/> in an empty folder of POMP's own; the
-        /// environment is the host's plus the saved API keys and a closed <c>OPENAI_BASE_URL</c> (never a <c>POMP_*</c> variable).
+        /// The auth helper's launch: <c>omp</c> as <see cref="OmpAuthHelper.Configure"/> sets it up, in an empty folder of POMP's own; the
+        /// environment is the host's plus the saved API keys and what <c>provider-meta.ts</c> needs.
         /// </summary>
         private OmpLaunchOptions BuildHelperLaunch()
         {
             var launch = NewAuxiliaryLaunch();
-            foreach (var argument in OmpAuthHelper.Arguments) launch.Arguments.Add(argument);
-            launch.Environment["OPENAI_BASE_URL"] = OmpAuthHelper.ClosedBaseUrl;
+            OmpAuthHelper.Configure(launch, OmpExtensionArguments.FindPackageDirectory(_environment.ExtensionDirectory));
             return launch;
+        }
+
+        private OmpExecutableResolution ResolveEngine() => _resolver.Resolve(_settings.OmpExecutablePath, includeRegistryPath: true);
+
+        /// <summary>
+        /// Installs the official omp when there is none: the accounts page can need it before any conversation started one. A broken
+        /// configured path is refused, as for the chat engine, never replaced by an omp found elsewhere.
+        /// </summary>
+        private async Task EnsureEngineAsync(CancellationToken cancellationToken)
+        {
+            if (ResolveEngine() is { Found: true, ConfiguredPathProblem: null }) return;
+            try { await _installer.EnsureInstalledAsync(_settings.OmpExecutablePath, cancellationToken).ConfigureAwait(false); }
+            catch (OmpBridgeException ex) { throw new ProviderSetupException(ex.Message); }
         }
 
         /// <summary>omp resolved like for the engine, started in <c>&lt;data&gt;\workspace</c> with the saved keys in its environment.</summary>
         private OmpLaunchOptions NewAuxiliaryLaunch()
         {
-            var resolution = _resolver.Resolve(_settings.OmpExecutablePath, _environment.ExtensionDirectory);
-            // The same engine policy as the chat engine (docs/architecture.md "엔진 버전"): a damaged bundled engine starts nothing.
-            var refusal = BundledEngine.Refusal(resolution, _environment.ExtensionDirectory, out _);
-            if (refusal != null) throw new ProviderSetupException(refusal);
+            var resolution = ResolveEngine();
+            if (resolution.ConfiguredPathProblem != null) throw new ProviderSetupException(OmpExecutableResolver.DescribeNotFound(resolution));
             if (!resolution.Found) throw new ProviderSetupException(OmpNotFoundText());
-            if (resolution.ConfiguredPathProblem != null)
-                _logger.Warn(resolution.ConfiguredPathProblem + " Using " + resolution.Path + " (" + resolution.Source + ") instead.");
             var launch = new OmpLaunchOptions { ExecutablePath = resolution.Path!, WorkingDirectory = AuxiliaryWorkspace() };
-            BundledEngine.UseOwnNatives(launch, _environment.DataDirectory);
             foreach (var pair in _credentials.GetLaunchEnvironment())
             {
                 if (!pair.Key.StartsWith("POMP_", StringComparison.OrdinalIgnoreCase)) launch.Environment[pair.Key] = pair.Value;
@@ -969,6 +1142,13 @@ namespace Pomp.Features
             return levels;
         }
 
+        /// <summary>"provider/id" of the models last listed from the running engine; null before a listing.</summary>
+        internal HashSet<string>? KnownModels()
+        {
+            lock (_lock)
+                return _models == null ? null : new HashSet<string>(_models.Select(model => (string?)model["provider"] + "/" + (string?)model["id"]), StringComparer.Ordinal);
+        }
+
         private async Task<JArray> FetchModelsAsync(ModelListRefresh refresh)
         {
             if (!NativeRunning) throw new ProviderSetupException(SetupText.Get("연결되어 있지 않습니다.", "Not connected."));
@@ -998,7 +1178,7 @@ namespace Pomp.Features
             lock (_lock)
             {
                 _models = models;
-                _modelsError = omitted == 0 ? null : SetupText.Get($"목록 크기 제한으로 모델 {omitted}개를 표시하지 못했습니다.", $"{omitted} models did not fit in the list.");
+                _modelsError = omitted == 0 ? null : SetupText.Get("목록 크기 제한으로 모델 {0}개를 표시하지 못했습니다.", "{0} models did not fit in the list.", omitted);
             }
             return models;
         }
@@ -1139,16 +1319,13 @@ namespace Pomp.Features
 
             // Validate the native executable before acknowledging listUsage. A connected CLI can
             // still report its own limits when native launch fails or no native session is running.
+            // A missing omp is installed by the run itself.
+            var runNative = native || !acpEpoch.HasValue;
             OmpLaunchOptions? launch = null;
             string? error = null;
             try
             {
-                if (native || !acpEpoch.HasValue)
-                {
-                    launch = NewAuxiliaryLaunch();
-                    launch.Arguments.Add("usage");
-                    launch.Arguments.Add("--json");
-                }
+                if (runNative && ResolveEngine().Found) launch = NewUsageLaunch();
             }
             catch (ProviderSetupException ex) when (acpEpoch.HasValue) { error = ex.Message; }
             catch
@@ -1157,7 +1334,53 @@ namespace Pomp.Features
                 throw;
             }
 
-            Task.Run(() => RunUsageAsync(launch, acpEpoch, error)).Forget(_logger, "account usage");
+            Task.Run(() => RunUsageAsync(runNative, launch, acpEpoch, error)).Forget(_logger, "account usage");
+        }
+
+        private OmpLaunchOptions NewUsageLaunch()
+        {
+            var launch = NewAuxiliaryLaunch();
+            launch.Arguments.Add("usage");
+            launch.Arguments.Add("--json");
+            var package = OmpExtensionArguments.FindPackageDirectory(_environment.ExtensionDirectory);
+            if (package != null)
+            {
+                launch.Arguments.Add("-e");
+                launch.Arguments.Add(Path.Combine(package, "extensions", "google-ai-ultra-usage.ts"));
+            }
+            return launch;
+        }
+
+        private bool UsesAuthBroker(OmpLaunchOptions launch) =>
+            !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(AuthBrokerUrl)) ||
+            OmpConfigLayers.Read(OmpConfigLayers.UserConfigPath(_userHome, null, launch.WorkingDirectory), _logger).HasAuthBroker;
+
+        private const string AuthBrokerUrl = "OMP_AUTH_BROKER_URL";
+
+        /// <summary>
+        /// The usage of the accounts omp keeps on this PC although it uses an auth broker (Google AI Ultra signs in per device). omp asks
+        /// for them only after the broker answered and otherwise reports nothing, so this run gets a broker without accounts: a <c>data:</c>
+        /// address whose fragment takes the paths omp appends, so each of them reads the same document. No omp setting switches a
+        /// configured broker off. Null when this run fails too.
+        /// </summary>
+        private async Task<JObject?> ReadLocalUsageAsync()
+        {
+            try
+            {
+                var now = DateTimeOffset.UtcNow;
+                var launch = NewUsageLaunch();
+                launch.Environment[AuthBrokerUrl] = "data:application/json," + Uri.EscapeDataString(new JObject
+                {
+                    ["generation"] = 1, ["generatedAt"] = now.ToUnixTimeMilliseconds(), ["serverNowMs"] = now.ToUnixTimeMilliseconds(),
+                    ["credentials"] = new JArray(), ["reports"] = new JArray(), ["disabled"] = new JArray(),
+                    ["refresher"] = new JObject { ["enabled"] = false, ["intervalMs"] = 60000, ["skewMs"] = 0, ["nextSweepInMs"] = 60000 },
+                }.ToString(Newtonsoft.Json.Formatting.None)) + "#";
+                launch.Environment["OMP_AUTH_BROKER_TOKEN"] = "none";
+                // omp's saved copy of the real broker's accounts stays as it is.
+                launch.Environment["OMP_AUTH_BROKER_SNAPSHOT_TTL_MS"] = "0";
+                return OmpUsageReader.Parse(await _runUsage(launch, _token).ConfigureAwait(false), now);
+            }
+            catch (ProviderSetupException) { return null; }
         }
 
         private async Task<JObject?> ReadAcpUsageAsync()
@@ -1182,16 +1405,26 @@ namespace Pomp.Features
             }
         }
 
-        private async Task RunUsageAsync(OmpLaunchOptions? launch, int? acpEpoch, string? error)
+        private async Task RunUsageAsync(bool runNative, OmpLaunchOptions? launch, int? acpEpoch, string? error)
         {
             var acp = acpEpoch.HasValue ? ReadAcpUsageAsync() : null;
-            JObject? usage = null;
+            JObject? usage = null, local = null;
             try
             {
-                if (launch != null)
+                if (runNative && error == null)
                 {
-                    var text = await _runUsage(launch, _token).ConfigureAwait(false);
-                    usage = OmpUsageReader.Parse(text, DateTimeOffset.UtcNow);
+                    if (launch == null)
+                    {
+                        await EnsureEngineAsync(_token).ConfigureAwait(false);
+                        launch = NewUsageLaunch();
+                    }
+
+                    try { usage = OmpUsageReader.Parse(await _runUsage(launch, _token).ConfigureAwait(false), DateTimeOffset.UtcNow); }
+                    catch (ProviderSetupException ex) when (UsesAuthBroker(launch))
+                    {
+                        error = ex.Message;
+                        local = await ReadLocalUsageAsync().ConfigureAwait(false);
+                    }
                 }
                 else if (error == null) usage = new JObject { ["reports"] = new JArray(), ["fetchedAt"] = DateTimeOffset.UtcNow.ToString("O") };
             }
@@ -1217,7 +1450,7 @@ namespace Pomp.Features
                     _acpChecked = true;
                     _acpReport = acpReport;
                 }
-                _usage = usage ?? OmpUsageReader.WithError(_usage, error ?? string.Empty, DateTimeOffset.UtcNow);
+                _usage = usage ?? OmpUsageReader.WithError(local == null ? _usage : OmpUsageReader.WithLocal(_usage, local), error ?? string.Empty, DateTimeOffset.UtcNow);
                 // generatedAt is the provider's clock, not a completion token. Failures deliberately retain it.
                 _usage["revision"] = ++_usageRevision;
             }
@@ -1262,6 +1495,7 @@ namespace Pomp.Features
             catch (Exception) { /* Shutdown is best effort. */ }
             if (_modelShare != null) _modelShare.Changed -= OnModelShareChanged;
             _acpCatalog.Changed -= OnAcpCatalogChanged;
+            CatalogChanged -= OnCatalogChanged;
             _helper.Dispose();
         }
     }
@@ -1271,6 +1505,8 @@ namespace Pomp.Features
     {
         public static string Get(string korean, string english) =>
             PompLanguage.Pick(korean, english);
+
+        public static string Get(string korean, string english, params object?[] values) => PompLanguage.Pick(korean, english, values);
     }
 
     /// <summary>Text that omp or a provider supplied and the setup page shows: bounded, without control or bidi/zero-width characters.</summary>

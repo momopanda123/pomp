@@ -250,7 +250,7 @@ namespace Pomp.Features
                 if (notify is not ("failure" or "always")) throw Bad();
                 CheckTokens(input.TokensPerRun); CheckTokens(input.TokensPerDay);
                 if (input.RunsPerHour is int perHour && (perHour < 1 || perHour > MaxRunsPerHour))
-                    throw new ArgumentException(PompLanguage.Pick("시간당 실행 수는 1에서 " + MaxRunsPerHour + " 사이여야 해요.", "Runs per hour must be from 1 to " + MaxRunsPerHour + "."));
+                    throw new ArgumentException(PompLanguage.Pick("시간당 실행 수는 1에서 {0} 사이여야 해요.", "Runs per hour must be from 1 to {0}.", MaxRunsPerHour));
             }
             else if (input.Access != null || input.Notify != null || input.TokensPerRun != null || input.TokensPerDay != null || input.RunsPerHour != null) throw Bad();
             string? until = null;
@@ -269,8 +269,10 @@ namespace Pomp.Features
             static void CheckTokens(long? tokens)
             {
                 if (tokens is long value && (value < GoalRunner.MinTokenBudget || value > GoalRunner.MaxTokenBudget))
-                    throw new ArgumentException(PompLanguage.Pick("토큰 한도는 " + GoalRunner.MinTokenBudget.ToString("N0", CultureInfo.InvariantCulture) + "에서 " + GoalRunner.MaxTokenBudget.ToString("N0", CultureInfo.InvariantCulture) + " 사이의 정수여야 해요.",
-                        "A token limit must be a whole number from " + GoalRunner.MinTokenBudget.ToString("N0", CultureInfo.InvariantCulture) + " to " + GoalRunner.MaxTokenBudget.ToString("N0", CultureInfo.InvariantCulture) + "."));
+                    throw new ArgumentException(PompLanguage.Pick(
+                        "토큰 한도는 {0}에서 {1} 사이의 정수여야 해요.",
+                        "A token limit must be a whole number from {0} to {1}.",
+                        GoalRunner.MinTokenBudget.ToString("N0", CultureInfo.InvariantCulture), GoalRunner.MaxTokenBudget.ToString("N0", CultureInfo.InvariantCulture)));
             }
 
             static void CheckTarget(Rule input)

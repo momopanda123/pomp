@@ -36,6 +36,7 @@ export function isPompHost(env: Env = process.env): boolean {
 
 /** Absolute path of vs-state.json, or undefined when POMP_STATE_DIR is not set. */
 export function stateFilePath(env: Env = process.env): string | undefined {
+	if (env.POMP_NATIVE_WORKER === "1" && env.POMP_WORKER_EDITOR_STATE) return env.POMP_WORKER_EDITOR_STATE;
 	const dir = env.POMP_STATE_DIR?.trim();
 	return dir ? path.join(dir, "vs-state.json") : undefined;
 }
@@ -152,6 +153,7 @@ export function readVsState(env: Env = process.env): VsState | undefined {
 		if (!isRecord(json)) return undefined;
 		const documents: VsDocument[] = [];
 		const rawDocuments = prop(json, "openDocuments");
+		if (env.POMP_NATIVE_WORKER === "1" && !Array.isArray(rawDocuments)) return undefined;
 		if (Array.isArray(rawDocuments)) {
 			for (const doc of rawDocuments) {
 				if (!isRecord(doc)) continue;
@@ -473,12 +475,26 @@ export function matchDirtyScopes(index: DirtyIndex, scopes: Iterable<string>, cw
 	return [...hits];
 }
 
-/** True when POMP shows Korean (`POMP_LANGUAGE=ko`, set by the host at launch). */
-export function isKorean(env: Env = process.env): boolean {
-	return env.POMP_LANGUAGE?.trim().toLowerCase() === "ko";
+/** The language POMP shows (`POMP_LANGUAGE`, set by the host at launch): "ko", "en", "ja", "zh-Hans", ... */
+const language = (): string => process.env.POMP_LANGUAGE?.trim() || "en";
+
+const TEXTS = path.join(path.dirname(fileURLToPath(import.meta.url)), "texts");
+let texts: { language: string; table: Record<string, string> } | undefined;
+
+/** The translations of a language, keyed by the English text; empty when POMP has none (the English text is shown). */
+function translations(code: string): Record<string, string> {
+	if (texts?.language === code) return texts.table;
+	let table: Record<string, string> = {};
+	if (code !== "ko" && code !== "en" && /^[A-Za-z-]{2,10}$/.test(code)) {
+		try { table = JSON.parse(fs.readFileSync(path.join(TEXTS, `${code}.json`), "utf8")) as Record<string, string>; } catch { /* no texts in this language */ }
+	}
+	texts = { language: code, table };
+	return table;
 }
 
-/** Picks the Korean or English text of a user-visible notice by the POMP language. */
-export function pick(korean: string, english: string, env: Env = process.env): string {
-	return isKorean(env) ? korean : english;
+/** The text of a user-visible notice in the POMP language, with its `{0}`-style places filled in. */
+export function pick(korean: string, english: string, ...values: unknown[]): string {
+	const code = language();
+	const text = code === "ko" ? korean : translations(code)[english] ?? english;
+	return values.length === 0 ? text : text.replace(/\{(\d+)\}/g, (place, index: string) => Number(index) < values.length ? String(values[Number(index)]) : place);
 }

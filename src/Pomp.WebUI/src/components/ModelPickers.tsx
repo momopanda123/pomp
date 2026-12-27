@@ -588,7 +588,7 @@ function ModelPickersView({ session, setup, replies, connected, variant, onManag
   const chooseModel = (item: PickerItem): void => {
     const model = parseModelKey(item.id);
     if (model && item.id !== currentKey) {
-      const posted = post('setModel', (requestId) => ({ requestId, action: 'setModel', provider: model.provider, modelId: model.id }));
+      const posted = post('setModel', (requestId) => ({ requestId, sessionId: session?.sessionId, action: 'setModel', provider: model.provider, modelId: model.id }));
       if (posted) setPendingModel({ key: item.id, name: item.label });
     }
     finish('model');
@@ -599,7 +599,7 @@ function ModelPickersView({ session, setup, replies, connected, variant, onManag
     if (persistent) {
       choosePersistent(persistent, item);
     } else if (item.id !== currentLevel) {
-      const posted = post('setThinking', (requestId) => ({ requestId, action: 'setThinking', level: item.id }));
+      const posted = post('setThinking', (requestId) => ({ requestId, sessionId: session?.sessionId, action: 'setThinking', level: item.id }));
       if (posted) setPendingLevel(item.id);
     }
     finish('thinking');

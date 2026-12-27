@@ -89,7 +89,17 @@ namespace Pomp.Bridge
         /// <summary>True for <c>.cmd</c>/<c>.bat</c> files, which CreateProcess cannot run directly with safe argument passing.</summary>
         public static bool IsBatchFile(string path)
         {
-            var extension = Path.GetExtension(path ?? string.Empty);
+            string extension;
+            try
+            {
+                extension = Path.GetExtension(path ?? string.Empty);
+            }
+            catch (ArgumentException)
+            {
+                // .NET Framework refuses characters no file name can have.
+                return false;
+            }
+
             return string.Equals(extension, ".cmd", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(extension, ".bat", StringComparison.OrdinalIgnoreCase);
         }

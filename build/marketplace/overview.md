@@ -2,7 +2,7 @@
 
 POMP brings AI agents into Visual Studio to help you understand code, make changes, run builds and tests, and investigate problems. Agents work directly with your live editor buffers, solution, Error List, test runner, debugger, and Git while you review every proposed change and control permissions.
 
-Connect a supported subscription account or API key to use your preferred model provider. Everything ships inside the extension—no separate CLI install required.
+Connect a supported subscription account or API key to use your preferred model provider. POMP runs the official [oh-my-pi](https://github.com/can1357/oh-my-pi) (`omp`) engine installed on your PC and installs it automatically when it is missing.
 
 **Links:** [GitHub Repository](https://github.com/momopanda123/pomp) · [Full Documentation (EN)](https://github.com/momopanda123/pomp/blob/master/README.en.md) · [한국어 문서 (KO)](https://github.com/momopanda123/pomp/blob/master/README.md) · [Releases](https://github.com/momopanda123/pomp/releases) · [Issues & Feedback](https://github.com/momopanda123/pomp/issues)
 
@@ -19,7 +19,7 @@ Connect a supported subscription account or API key to use your preferred model 
 * **Context control & advanced reasoning** — Attach files, symbols, and saved knowledge via `@` mentions in the **Context Basket** with a segmented token breakdown bar. Steer an active turn with **Send now** or ask side questions with `/btw`, switch to **Ultra** (submodel + thinking level) or **Persistent (`∞`)** for longer tasks, and optionally enable per-conversation **Screen Control (Computer Use)** with approval.
 * **Agents, teams, advisors & automation** — Customize role agents with their own avatars, models, instructions, and tool scopes; open them in dedicated tabs with **copy / rewind / retry / fork** actions on every reply. Run multi-agent **Teams**, enable live **Advisors**, track **Workflows**, and automate responses to build events or schedules.
 * **Flexible model access & remote sharing** — Sign in with supported subscriptions (including OpenAI, Anthropic, Google AI Ultra, Antigravity ACP, and more) or API keys, assign role and helper models, monitor usage live, and share models across PCs on the same network via one-time **Remote** codes.
-* **Integrated Visual Studio UI** — Native tool window with Visual Studio theme support, local conversation history, reusable Skills / MCP / Rules / Knowledge, and English or Korean UI.
+* **Integrated Visual Studio UI** — Native tool window with Visual Studio theme support, local conversation history, reusable Skills / MCP / Rules / Knowledge, and a UI in 15 languages (English, Korean, Japanese, Simplified and Traditional Chinese, German, French, Spanish, Brazilian Portuguese, Italian, Russian, Polish, Czech, Turkish, Norwegian).
 
 ---
 
@@ -73,6 +73,7 @@ Connect a supported subscription account or API key to use your preferred model 
 * **Windows:** Windows 10 or 11.
 * **Dependencies:** Microsoft Edge WebView2 Runtime 111.0.1661.41 or later and .NET Framework 4.7.2 or later.
 * **Model access:** A supported provider account or API key. Provider usage limits and charges may apply.
+* **Internet connection:** Required the first time if `omp` is not installed yet, so POMP can install it automatically, and for model requests to online providers.
 
 Use the **VS2017** package for Visual Studio 2017, the **VS2019** package for Visual Studio 2019, and the **VS2022** package for both Visual Studio 2022 and 2026.
 
@@ -82,4 +83,4 @@ Tested on Visual Studio 2019 16.11 and Visual Studio 2026 18.10 experimental ins
 
 ## License
 
-POMP is source-available under the **PolyForm Noncommercial License 1.0.0** (free for personal and noncommercial use). Bundled open-source components (including [oh-my-pi](https://github.com/can1357/oh-my-pi), MIT) remain under their respective licenses—see `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt` in the [GitHub repository](https://github.com/momopanda123/pomp).
+POMP is source-available under the **PolyForm Noncommercial License 1.0.0** (free for personal and noncommercial use). Bundled open-source packages remain under their respective licenses—see `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt` in the [GitHub repository](https://github.com/momopanda123/pomp) and in the installed package. The [oh-my-pi](https://github.com/can1357/oh-my-pi) (`omp`) engine is not part of the package.

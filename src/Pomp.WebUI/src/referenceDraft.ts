@@ -3,7 +3,7 @@ import { encodeInlineFile, mentionSelectionToken, mentionText, splitUserReferenc
 import type { WorkspaceFile } from './protocol';
 
 export interface SelectionRange { start: number; end: number }
-// Only an @ selection has a mention token and a matching basket row, including after restoration.
+// Only an @ selection has a mention token. Every file span has a matching basket row (applyReferenceEdit).
 type ReferenceSpan = SelectionRange & ({ reference: CodeReference } | { file: WorkspaceFile; mention?: string } | { partner: PartnerMention } |
   { pasteId: string; original: ReferenceDraft; files?: readonly InlineFile[] });
 export interface ReferenceDraft { text: string; references?: readonly ReferenceSpan[] }

@@ -1,27 +1,26 @@
 // From the repository root: node --test tests/inline-concurrency.mjs
-// Uses the pinned local engine, a disposable profile/workspace and a loopback-only model.
+// Uses the installed engine, a disposable profile/workspace and a loopback-only model.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once, EventEmitter } from 'node:events';
-import { access, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { findOmpEngine, OMP_READY_MS, startOmpDaemon } from './lib/omp-engine.mjs';
 
-test('registered editor inference completes during streaming and an unanswered native approval', { timeout: 90000 }, async t => {
-  const props = await readFile('engines/omp/engine.props', 'utf8');
-  const version = props.match(/<PompOmpVersion>([^<]+)</)[1];
-  const engine = resolve('artifacts/engines/omp', version, 'omp.exe');
+test('registered editor inference completes during streaming and an unanswered native approval', { timeout: OMP_READY_MS + 65000 }, async t => {
+  const engine = findOmpEngine();
   await access(engine);
   const root = await mkdtemp(join(tmpdir(), 'pomp-inline-'));
   const cwd = join(root, 'workspace');
   const env = {};
-  for (const key of ['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP'])
+  for (const key of ['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT'])
     if (process.env[key]) env[key] = process.env[key];
-  for (const [key, dir] of Object.entries({ HOME: 'home', USERPROFILE: 'home', LOCALAPPDATA: 'local', APPDATA: 'app', XDG_DATA_HOME: 'data', XDG_CONFIG_HOME: 'cfg', XDG_CACHE_HOME: 'cache', XDG_STATE_HOME: 'state', OMP_AGENT_DIR: 'agent', PI_CODING_AGENT_DIR: 'agent', PI_NATIVE_CACHE_DIR: 'native', POMP_STATE_DIR: 'pomp' })) {
+  for (const [key, dir] of Object.entries({ HOME: 'home', USERPROFILE: 'home', LOCALAPPDATA: 'local', APPDATA: 'app', XDG_DATA_HOME: 'data', XDG_CONFIG_HOME: 'cfg', XDG_CACHE_HOME: 'cache', XDG_STATE_HOME: 'state', OMP_AGENT_DIR: 'agent', PI_CODING_AGENT_DIR: 'agent', PI_NATIVE_CACHE_DIR: 'native', POMP_STATE_DIR: 'pomp', OMP_DAEMON_DIR: 'daemon', TEMP: 'tmp', TMP: 'tmp' })) {
     env[key] = join(root, dir);
     await mkdir(env[key], { recursive: true });
   }
@@ -65,28 +64,37 @@ test('registered editor inference completes during streaming and an unanswered n
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   Object.assign(env, { OMP_SKIP_SETUP: '1', PI_NO_TITLE: '1', PI_AUTO_QA: '0', PI_AUTO_QA_PUSH: '0', POMP_HOST: '1', POMP_VERIFY_GATE: '0', POMP_LOCAL_MODELS: JSON.stringify([{ id: 'local-proof', name: 'Loopback', address: `http://127.0.0.1:${server.address().port}/v1` }]) });
-  const child = spawn(engine, ['--mode', 'rpc-ui', '--cwd', cwd, '--no-session', '--approval-mode', 'always-ask', '--no-extensions', '--no-skills', '--no-rules', '--no-context-files', '--tools', 'write', '-e', resolve('src/Pomp.OmpExtension'), '--model', 'local-proof/local-test'], { cwd, env, windowsHide: true, stdio: 'pipe' });
-  const closed = once(child, 'close');
+  let stopDaemon, closeClient;
   t.after(async () => {
-    child.stdin.end();
-    const timer = setTimeout(() => child.kill(), 3000);
-    try { await closed; } finally {
-      clearTimeout(timer); server.closeAllConnections(); await new Promise(done => server.close(done));
+    try { await closeClient?.(); } finally {
+      server.closeAllConnections(); await new Promise(done => server.close(done));
+      await stopDaemon?.();
       await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     }
   });
+  stopDaemon = await startOmpDaemon(engine, env);
+  const child = spawn(engine, ['--mode', 'rpc-ui', '--offline', '--cwd', cwd, '--no-session', '--approval-mode', 'always-ask', '--no-extensions', '--no-skills', '--no-rules', '--no-context-files', '--tools', 'write', '-e', resolve('src/Pomp.OmpExtension'), '--model', 'local-proof/local-test'], { cwd, env, windowsHide: true, stdio: 'pipe' });
+  const closed = once(child, 'close');
+  closeClient = async () => {
+    child.stdin.end();
+    const timer = setTimeout(() => child.kill(), 3000);
+    try { await closed; } finally { clearTimeout(timer); }
+  };
   const events = new EventEmitter(); const frames = []; let stderr = ''; let ended = false;
   child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-2048); });
   const inlinePrefix = 'pomp-inline-result:';
   createInterface({ input: child.stdout }).on('line', line => {
     const frame = JSON.parse(line);
+    // The host acknowledges the file guard immediately. Only the user's native approval stays unanswered.
+    if (frame.type === 'extension_ui_request' && frame.method === 'confirm' && frame.title === 'pomp-write-hold')
+      child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: frame.id, confirmed: true }) + '\n');
     if (frame.method === 'notify' && frame.message?.startsWith(inlinePrefix))
       frame.reply = JSON.parse(Buffer.from(frame.message.slice(inlinePrefix.length), 'base64'));
     frames.push(frame); events.emit('frame');
   });
   child.on('close', () => { ended = true; events.emit('frame'); });
-  async function waitFor(predicate, from = 0) {
-    const signal = AbortSignal.timeout(25000);
+  async function waitFor(predicate, from = 0, timeout = 25000) {
+    const signal = AbortSignal.timeout(timeout);
     for (;;) {
       const hit = frames.slice(from).find(predicate); if (hit) return hit;
       if (ended) throw new Error(`Engine exited: ${stderr}`);
@@ -101,7 +109,7 @@ test('registered editor inference completes during streaming and an unanswered n
     const id = send(type, args); const response = await waitFor(f => f.type === 'response' && f.id === id);
     assert.equal(response.success, true, JSON.stringify(response)); return response.data;
   }
-  await waitFor(f => f.type === 'ready');
+  await waitFor(f => f.type === 'ready', 0, OMP_READY_MS);
   await command('negotiate_protocol', { protocolVersion: 2 });
   const { commands } = await command('get_available_commands');
   assert.ok(commands.some(item => item.name === 'pomp-inline' && item.source === 'extension'));

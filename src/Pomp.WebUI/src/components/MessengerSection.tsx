@@ -9,7 +9,7 @@ import {
 import { reportStatus } from '../statusBar';
 import { useRefreshOnShow } from '../useRefreshOnShow';
 import { Icon } from './Icon';
-import { ConnectorSettings, useFieldLabel } from './MessengerConnectorForm';
+import { ConnectorSettings, TargetOptions, useFieldLabel } from './MessengerConnectorForm';
 import { Note } from './Note';
 import { plainControls, revealControls } from './RevealControls';
 import { SectionRefresh, ViewSection } from './ViewSection';
@@ -202,7 +202,9 @@ function ConnectorList({ state, remote, inert, selected, onSelect }: { state: Re
         </button>
         <div className="remote-card-switch">
           <Switch checked={connector.enabled} label={plainControls(t('remote.m.enable', { name: connector.name }))} showLabel={false} testId={`remote-enable-${connector.id}`}
-            disabled={inert || enable?.pending} onChange={enabled => remote.run(`enable:${connector.id}`, { action: 'setEnabled', id: connector.id, enabled })} />
+            // A connection whose type this POMP does not have cannot run; one that is on can still be turned off.
+            disabled={inert || enable?.pending || (!connector.enabled && !state.types.some(type => type.id === connector.type))}
+            onChange={enabled => remote.run(`enable:${connector.id}`, { action: 'setEnabled', id: connector.id, enabled })} />
         </div>
       </div>;
     })}
@@ -346,7 +348,10 @@ function ConnectorDetail({ state, connector, remote, inert, tab, onTab, onClose,
     </div>
 
     <div className="remote-detail-body" id={`remote-detail-${tab}`} role="tabpanel" aria-labelledby={`remote-detail-tab-${tab}`}>
-      {tab === 'overview' && <Overview connector={connector} prefix={type?.commandPrefix ?? '/'} remote={remote} inert={inert} />}
+      {tab === 'overview' && <Overview connector={connector} type={type} remote={remote} inert={inert} />}
+      {tab === 'settings' && !type && <div className="ui-form" data-testid="remote-type-unavailable">
+        <Note tone="error" text={`${connector.type} · ${t('setup.add.unavailable')}`} />
+      </div>}
       {tab === 'settings' && type && <ConnectorSettings type={type} draft={draft} onChange={setEdited} mode="edit" stored={connector.secrets} targets={state.targets}
         workspace={state.workspace} pinned={connector.workspace} threads={connector.capabilities.threads || type.capabilities.threads} pending={pending} testId="remote-edit" />}
       {tab === 'access' && <>
@@ -376,8 +381,8 @@ function ConnectorDetail({ state, connector, remote, inert, tab, onTab, onClose,
   </div>;
 }
 
-function Overview({ connector, prefix, remote, inert }: { connector: RemoteConnector; prefix: string; remote: RemoteChannels; inert: boolean }) {
-  const t = useT();
+function Overview({ connector, type, remote, inert }: { connector: RemoteConnector; type: RemoteType | undefined; remote: RemoteChannels; inert: boolean }) {
+  const t = useT(); const locale = useLocale();
   const id = connector.id;
   const [asking, setAsking] = useState(false);
   const pair = remote.reply(`pair:${id}`); const test = remote.reply(`test:${id}`); const lease = remote.reply(`lease:${id}`); const del = remote.reply(`delete:${id}`);
@@ -404,7 +409,7 @@ function Overview({ connector, prefix, remote, inert }: { connector: RemoteConne
       </div>}
       {connector.usage && <div className="remote-summary-cell">
         <span className="remote-summary-label">{t('remote.m.usage')}</span>
-        <span className="remote-summary-val">{t('remote.m.usageText', { tokens: connector.usage.tokens.toLocaleString(), messages: connector.usage.messages })}</span>
+        <span className="remote-summary-val">{t('remote.m.usageText', { tokens: connector.usage.tokens.toLocaleString(locale), messages: connector.usage.messages })}</span>
       </div>}
     </div>
 
@@ -424,9 +429,9 @@ function Overview({ connector, prefix, remote, inert }: { connector: RemoteConne
     {lease?.error && <Note tone="error" text={lease.error} onDismiss={() => remote.clear(`lease:${id}`)} />}
 
     <div className="remote-detail-actions">
-      <button type="button" className="btn small primary" data-testid="remote-pair" disabled={inert || pair?.pending} onClick={() => remote.run(`pair:${id}`, { action: 'pair', id })}>
+      <button type="button" className="btn small primary" data-testid="remote-pair" disabled={inert || !type || pair?.pending} onClick={() => remote.run(`pair:${id}`, { action: 'pair', id })}>
         <Icon name="key" size={12} />{t('remote.m.pair')}</button>
-      <button type="button" className="btn small" data-testid="remote-test" disabled={inert || test?.pending} onClick={() => remote.run(`test:${id}`, { action: 'test', id })}>
+      <button type="button" className="btn small" data-testid="remote-test" disabled={inert || !type || test?.pending} onClick={() => remote.run(`test:${id}`, { action: 'test', id })}>
         {test?.pending ? <span className="spinner" aria-hidden="true" /> : <Icon name="play" size={12} />}{t('remote.m.test')}</button>
       <button type="button" className="btn small subtle danger remote-delete-btn" data-testid="remote-delete" disabled={inert || del?.pending || asking} onClick={() => setAsking(true)}>
         <Icon name="trash" size={12} />{t('remote.m.delete')}</button>
@@ -444,7 +449,7 @@ function Overview({ connector, prefix, remote, inert }: { connector: RemoteConne
     {del?.error && <Note tone="error" text={del.error} onDismiss={() => remote.clear(`delete:${id}`)} />}
     {pair?.error && <Note tone="error" text={pair.error} onDismiss={() => remote.clear(`pair:${id}`)} />}
     {test && !test.pending && (test.error || test.message) && <Note tone={test.error ? 'error' : 'ok'} text={test.error ?? test.message ?? ''} onDismiss={() => remote.clear(`test:${id}`)} />}
-    {connector.pairing && <PairingPanel connector={connector} prefix={prefix} remote={remote} inert={inert} />}
+    {connector.pairing && <PairingPanel connector={connector} prefix={type?.commandPrefix ?? '/'} remote={remote} inert={inert} />}
   </div>;
 }
 
@@ -483,7 +488,7 @@ function PairingPanel({ connector, prefix, remote, inert }: { connector: RemoteC
 }
 
 function AllowList({ connector, remote, inert, kind }: { connector: RemoteConnector; remote: RemoteChannels; inert: boolean; kind: 'users' | 'rooms' }) {
-  const t = useT();
+  const t = useT(); const locale = useLocale();
   const items = kind === 'users' ? connector.users.map(user => ({ id: user.id, name: user.name, at: user.pairedAt })) : connector.rooms.map(room => ({ id: room.id, name: room.name, at: room.addedAt }));
   const title = t(kind === 'users' ? 'remote.m.users' : 'remote.m.rooms');
   return <div className="remote-allow-block" data-testid={`remote-${kind}`}>
@@ -499,7 +504,7 @@ function AllowList({ connector, remote, inert, kind }: { connector: RemoteConnec
           return <div key={item.id} role="listitem" className="remote-allow-row" data-testid={`remote-${kind}-${item.id}`}>
             <div className="remote-allow-info" title={plainControls(item.id)}>
               <strong className="remote-name">{revealControls(name)}</strong>
-              <span className="remote-allow-meta ui-mono">{plainControls(item.name ? item.id : '')}{item.at ? `${item.name ? ' · ' : ''}${new Date(item.at).toLocaleDateString()}` : ''}</span>
+              <span className="remote-allow-meta ui-mono">{plainControls(item.name ? item.id : '')}{item.at ? `${item.name ? ' · ' : ''}${new Date(item.at).toLocaleDateString(locale)}` : ''}</span>
               {answer?.error && <span className="ui-sub ui-err" role="alert">{revealControls(answer.error)}</span>}
             </div>
             <IconButton icon="trash" tone="danger" testId={`remote-remove-${kind}-${item.id}`} disabled={inert || answer?.pending}
@@ -551,9 +556,7 @@ function RoutesEditor({ state, connector, routes, onChange, disabled }: {
         <div className="ui-field-row">
           <Field label={t('remote.m.route.target')}>{id => <select id={id} data-testid={`remote-route-${index}-target`} disabled={disabled} value={targetKey(route.target)}
             onChange={event => change(index, { target: parseTargetKey(event.target.value) })}>
-            <option value="main">{t('remote.m.targetMain')}</option>
-            {state.targets.map(target => <option key={targetKey(target)} value={targetKey(target)}>
-              {plainControls(t(target.kind === 'team' ? 'remote.m.targetTeam' : 'remote.m.targetAgent', { title: target.title }))}</option>)}
+            <TargetOptions targets={state.targets} value={route.target} />
           </select>}</Field>
           <Field label={t('remote.m.route.access')}>{id => <select id={id} data-testid={`remote-route-${index}-access`} disabled={disabled} value={route.access ?? ''}
             onChange={event => change(index, { access: (event.target.value || null) as RemoteAccess | null })}>
@@ -594,13 +597,13 @@ function ActivitySection({ state, remote, inert }: { state: RemoteState; remote:
 const KINDS: Record<string, true> = { message: true, command: true, approval: true, pair: true, state: true, limit: true, stale: true, denied: true };
 
 function ActivityRow({ entry, name }: { entry: RemoteActivity; name: string }) {
-  const t = useT();
+  const t = useT(); const locale = useLocale();
   const at = new Date(entry.at);
   const kind = Object.hasOwn(KINDS, entry.kind) ? t(`remote.m.kind.${entry.kind as 'message'}`) : entry.kind;
   const who = [entry.user, entry.room].filter(Boolean).join(' · ');
   return <li className={`remote-activity-row level-${entry.level}`} data-testid="remote-activity-row">
-    <time className="remote-activity-time" dateTime={entry.at} title={Number.isNaN(at.getTime()) ? undefined : at.toLocaleString()}>
-      {Number.isNaN(at.getTime()) ? '' : at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>
+    <time className="remote-activity-time" dateTime={entry.at} title={Number.isNaN(at.getTime()) ? undefined : at.toLocaleString(locale)}>
+      {Number.isNaN(at.getTime()) ? '' : at.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })}</time>
     <Badge tone={entry.level === 'error' ? 'error' : entry.level === 'warn' ? 'warn' : 'neutral'}>{plainControls(kind)}</Badge>
     <span className="remote-activity-body">
       <span className="remote-activity-meta">{plainControls(who ? `${name} · ${who}` : name)}</span>

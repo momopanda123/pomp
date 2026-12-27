@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -25,6 +26,11 @@ namespace Pomp.Features
         public string Tools { get; set; } = "all"; // 'all' | 'readOnly' | 'custom'
         [Newtonsoft.Json.JsonIgnore]
         internal IReadOnlyList<string>? CustomToolNames { get; set; }
+        /// <summary>The name of the preset its tool list comes from; saving that preset rewrites the list. Null for any other choice.</summary>
+        public string? ToolsPreset { get; set; }
+        /// <summary>The preset id in the file, also when this user has no such preset.</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        internal string? ToolsPresetId { get; set; }
         public string Scope { get; set; } = "project"; // 'project' | 'user' | 'bundled' | 'extension'
         public string? File { get; set; }
         public string? Hash { get; set; }
@@ -75,6 +81,7 @@ namespace Pomp.Features
         public string? Root { get; set; }
         public List<AgentRole> Roles { get; set; } = new List<AgentRole>();
         public List<AgentTeam> Teams { get; set; } = new List<AgentTeam>();
+        public List<ToolPreset> ToolPresets { get; set; } = new List<ToolPreset>();
         public List<string> Diagnostics { get; set; } = new List<string>();
 
         /// <summary>Roles and teams left out because the message would pass the UI hub's size (no count limit; null when none were).</summary>
@@ -130,6 +137,10 @@ namespace Pomp.Features
             return ParseToolsList(value.Trim('[', ']')).Any(AcpCatalog.IsReserved);
         }
 
+        /// <summary>A role's model selectors: one, or omp's fallback list (comma separated, or a flow list).</summary>
+        internal static IReadOnlyList<string> ModelSelectors(string model) =>
+            model.IndexOf(',') < 0 && !model.StartsWith("[", StringComparison.Ordinal) ? new[] { model } : ParseToolsList(model);
+
         internal static bool IsAcpWorkerModel(string? model) =>
             model != null && model.StartsWith("antigravity-acp/", StringComparison.Ordinal) &&
             model.Length > "antigravity-acp/".Length && model.Length <= 506 &&
@@ -138,10 +149,19 @@ namespace Pomp.Features
         private const int MaxFileSizeRoleBytes = 64 * 1024;
         private const int MaxFileSizeTeamBytes = 32 * 1024;
 
+        /// <summary>POMP's own built-in roles, which omp does not have: <c>&lt;package&gt;/builtin-roles/&lt;name&gt;.md</c>.</summary>
+        private static readonly string[] PompRoleNames = { "pomp", "developer" };
+        /// <summary>
+        /// The omp-side package of each workspace's engine copy (<see cref="SyncEngineAgents"/>): a role change refreshes that copy
+        /// through a roster that was not given the package.
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, string> EnginePackages = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>One writer per workspace's engine copy: every tab starts an engine, and a role change refreshes the copy meanwhile.</summary>
+        private static readonly ConcurrentDictionary<string, object> EngineCopyLocks = new ConcurrentDictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+
         private readonly string? _workspaceRoot;
         private readonly string _userHome;
         private readonly string _userTeamsDirectory;
-        internal bool AcpWorkers { get; set; }
 
         public AgentRoster(string? workspaceRoot, string? userHome = null, string? userTeamsDirectory = null)
         {
@@ -255,7 +275,7 @@ namespace Pomp.Features
         private string AvatarsFileFor(string scope) => scope == "project"
             ? ProjectAvatarsFile ?? throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 열려 있지 않아요.", "No workspace is open."))
             : scope == "user" || scope == "bundled" || scope == "extension" ? UserAvatarsFile
-            : throw new ArgumentException(PompLanguage.Pick($"알 수 없는 범위예요: '{scope}'", $"Unknown scope: '{scope}'"), nameof(scope));
+            : throw new ArgumentException(PompLanguage.Pick("알 수 없는 범위예요: '{0}'", "Unknown scope: '{0}'", scope), nameof(scope));
 
         /// <summary>Sets the picture of a role (shape, color, optional image), or with null gives it back its letter in a circle.</summary>
         public void SetAvatar(string scope, string name, JObject? avatar)
@@ -336,10 +356,31 @@ namespace Pomp.Features
             return results;
         }
 
+        private const string DefaultTeamId = "code-delivery";
+
+        /// <summary>The title and goal of the shipped team: its file (src/Pomp.OmpExtension/teams) holds the Korean ones.</summary>
+        private static readonly (string Korean, string English)[] DefaultTeamTexts =
+        {
+            ("개발·리뷰 팀", "Development & Review Team"),
+            ("요청한 변경을 구현한 뒤 실제 변경 내용을 검토한다.", "Implement the requested change, then review what actually changed.")
+        };
+
+        /// <summary>
+        /// A title or goal of the shipped team that the user has not reworded: in POMP's language to show, in Korean to store,
+        /// so that the file keeps following the language after another field was edited. Any other text is returned as it is.
+        /// </summary>
+        internal static string DefaultTeamText(string teamId, string text, bool store)
+        {
+            if (teamId != DefaultTeamId) return text;
+            foreach (var (korean, english) in DefaultTeamTexts)
+                if (PompLanguage.IsLabel(text, korean, english)) return store ? korean : PompLanguage.Pick(korean, english);
+            return text;
+        }
+
         /// <summary>Install the shipped team once as an ordinary user file, even for a profile that already has teams.</summary>
         internal void SeedDefaultTeam(string packageDirectory)
         {
-            const string fileName = "code-delivery.json";
+            const string fileName = DefaultTeamId + ".json";
             var source = Path.Combine(packageDirectory, "teams", fileName);
             if (!File.Exists(source)) return;
 
@@ -436,24 +477,32 @@ namespace Pomp.Features
             void Describe(AgentRole r)
             {
                 if (!string.IsNullOrEmpty(r.Error))
-                    diagnostics.Add(PompLanguage.Pick($"역할 '{r.Name}' 오류: {r.Error}", $"Role '{r.Name}' error: {r.Error}"));
+                    diagnostics.Add(PompLanguage.Pick("역할 '{0}' 오류: {1}", "Role '{0}' error: {1}", r.Name, r.Error));
                 r.Avatar = AgentAvatars.Summary((r.Scope == "project" ? projectAvatars : userAvatars)[r.Name] as JObject);
             }
+            var presets = new List<ToolPreset>();
+            try { presets = Presets.List(); }
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex))
+            {
+                diagnostics.Add(PompLanguage.Pick("도구 프리셋을 읽을 수 없어요: ", "Could not load tool presets: ") + ToolPresetStore.FileName);
+            }
+            void NamePreset(AgentRole role) => role.ToolsPreset = role.ToolsPresetId == null ? null : presets.Find(preset => preset.Id == role.ToolsPresetId)?.Name;
             foreach (var role in roles)
             {
                 Describe(role);
+                NamePreset(role);
                 if (role.OtherScopes != null)
-                    foreach (var file in role.OtherScopes) Describe(file);
+                    foreach (var file in role.OtherScopes) { Describe(file); NamePreset(file); }
             }
             foreach (var t in teams)
             {
                 if (!string.IsNullOrEmpty(t.Error))
                 {
-                    diagnostics.Add(PompLanguage.Pick($"팀 '{t.Id}' 오류: {t.Error}", $"Team '{t.Id}' error: {t.Error}"));
+                    diagnostics.Add(PompLanguage.Pick("팀 '{0}' 오류: {1}", "Team '{0}' error: {1}", t.Id, t.Error));
                 }
                 else if (t.Missing.Count > 0)
                 {
-                    diagnostics.Add(PompLanguage.Pick($"팀 '{t.Id}'에 누락된 구성원이 있어요: {string.Join(", ", t.Missing)}", $"Team '{t.Id}' has missing members: {string.Join(", ", t.Missing)}"));
+                    diagnostics.Add(PompLanguage.Pick("팀 '{0}'에 누락된 구성원이 있어요: {1}", "Team '{0}' has missing members: {1}", t.Id, string.Join(", ", t.Missing)));
                 }
             }
 
@@ -462,11 +511,12 @@ namespace Pomp.Features
                 Root = _workspaceRoot,
                 Roles = roles.ToList(),
                 Teams = teams.ToList(),
+                ToolPresets = presets,
                 Diagnostics = diagnostics,
                 Main = new MainRoleState { Avatar = AgentAvatars.Summary(userAvatars[MainRoleState.Name] as JObject), Scope = MainInstructions().Effective()?.Scope },
             };
             // No count limit: every role and team is sent while the message fits the UI hub (StateBudget); the rest are counted, never silently dropped.
-            AgentsStatePayload Without(bool roles, bool teams) => new AgentsStatePayload { Root = state.Root, Roles = roles ? state.Roles : new List<AgentRole>(), Teams = teams ? state.Teams : new List<AgentTeam>(), Diagnostics = state.Diagnostics, Main = state.Main };
+            AgentsStatePayload Without(bool roles, bool teams) => new AgentsStatePayload { Root = state.Root, Roles = roles ? state.Roles : new List<AgentRole>(), Teams = teams ? state.Teams : new List<AgentTeam>(), ToolPresets = state.ToolPresets, Diagnostics = state.Diagnostics, Main = state.Main };
             var rolesLeft = StateBudget.Fit(state.Roles, StateBudget.Bytes(new UiMessage(UiMessageTypes.AgentsState, Without(false, true))) + 2048);
             var teamsLeft = StateBudget.Fit(state.Teams, StateBudget.Bytes(new UiMessage(UiMessageTypes.AgentsState, Without(true, false))) + 2048);
             if (rolesLeft > 0) state.RolesHidden = rolesLeft;
@@ -490,20 +540,31 @@ namespace Pomp.Features
 
             bool edit = !string.IsNullOrEmpty(expectedHash);
             string? baseText = null;
+            string? presetId = null;
             if (edit)
             {
                 if (!File.Exists(targetFile))
-                    throw new InvalidOperationException(PompLanguage.Pick("새 파일에 expectedHash가 지정되었어요.", "expectedHash was given for a new file."));
+                    throw new FileConflictException(PompLanguage.Pick("새 파일에 expectedHash가 지정되었어요.", "expectedHash was given for a new file."));
                 var current = ParseRoleFile(targetFile, scope, _workspaceRoot);
                 if (current.Name != name || !string.Equals(current.Hash, expectedHash, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
+                    throw new FileConflictException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
                 if (!current.Editable)
                     throw new InvalidOperationException(current.Note ?? current.Error ?? PompLanguage.Pick("이 역할 파일은 POMP에서 고칠 수 없어요.", "POMP cannot edit this role file."));
                 baseText = File.ReadAllText(targetFile, Encoding.UTF8);
+                // The form shows a link it cannot name (another user's preset, an unreadable file) as the role's own list: keeping that list keeps the link.
+                if (fields.Tools == "custom" && !KnownPreset(current.ToolsPresetId)) presetId = current.ToolsPresetId;
             }
             else if (IsBundledRoleName(name)) baseText = builtinDefinition;
 
-            string content = BuildRoleMarkdown(baseText, name, fields.Title, fields.Job, fields.Description, fields.Model, fields.ThinkingLevel, fields.Tools, fields.CustomToolsArray, fields.Instructions);
+            if (fields.ToolsPreset != null)
+            {
+                var preset = Presets.Find(fields.ToolsPreset)
+                    ?? throw new InvalidOperationException(PompLanguage.Pick("도구 프리셋을 찾을 수 없어요. 다시 고르세요.", "The tool preset was not found. Choose again."));
+                presetId = preset.Id;
+                fields.Tools = "custom";
+                fields.CustomToolsArray = new JArray(preset.Tools);
+            }
+            string content = BuildRoleMarkdown(baseText, name, fields.Title, fields.Job, fields.Description, fields.Model, fields.ThinkingLevel, fields.Tools, fields.CustomToolsArray, presetId, fields.Instructions);
             var byteCount = Encoding.UTF8.GetByteCount(content);
             if (byteCount > MaxFileSizeRoleBytes)
             {
@@ -518,7 +579,7 @@ namespace Pomp.Features
                 lock (ToolResourceFiles.Gate)
                 {
                     if (File.Exists(targetFile) || RoleFiles().Any(r => string.Equals(r.Name, name, StringComparison.OrdinalIgnoreCase)))
-                        throw new InvalidOperationException(PompLanguage.Pick($"'{name}' 이름의 역할이 이미 있어요.", $"A role named '{name}' already exists."));
+                        throw new InvalidOperationException(PompLanguage.Pick("'{0}' 이름의 역할이 이미 있어요.", "A role named '{0}' already exists.", name));
                     if (IsBundledRoleName(name))
                     {
                         // A removed name is free for an explicit file, but a stale built-in edit must not restore it.
@@ -531,9 +592,158 @@ namespace Pomp.Features
                     ToolResourceFiles.WriteNew(targetFile, bytes);
                 }
             }
-            if (dir == ProjectRolesDirectory) RefreshEngineAgents();
+            if (dir == ProjectRolesDirectory || CopiesBuiltins) RefreshEngineAgents();
 
             return ParseRoleFile(targetFile, scope, _workspaceRoot);
+        }
+
+        private ToolPresetStore Presets => new ToolPresetStore(_userHome);
+
+        private bool KnownPreset(string? id)
+        {
+            try { return id != null && Presets.List().Any(preset => preset.Id == id); }
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex)) { return false; }
+        }
+
+        /// <summary>
+        /// Saves a preset and gives its tools to every role that uses it (those of other projects follow when they are opened, <see cref="FollowPresets"/>).
+        /// <paramref name="known"/> are the tools the caller could choose from: a tool the stored preset has beyond them (another project's MCP
+        /// server, say) stays in it.
+        /// </summary>
+        internal void SaveToolPreset(string? name, IEnumerable<string> tools, ICollection<string> known, string? expectedHash)
+        {
+            var store = Presets;
+            var preset = ToolPresetStore.CheckName(name);
+            ToolPresetStore.RefuseBuiltin(preset);
+            lock (ToolResourceFiles.Gate)
+            {
+                var presets = store.List();
+                var index = ToolPresetStore.Expected(presets, preset, expectedHash);
+                var list = tools.Concat(index < 0 ? Enumerable.Empty<string>() : presets[index].Tools.Where(tool => !known.Contains(tool)))
+                    .Distinct(StringComparer.Ordinal).OrderBy(tool => tool, StringComparer.Ordinal).ToList();
+                if (list.Count == 0 || !list.All(ToolPresetStore.IsToolName))
+                    throw new InvalidOperationException(PompLanguage.Pick("도구를 하나 이상 켜세요.", "Turn on at least one tool."));
+                var changes = index < 0 ? null : PresetRoleChanges(presets[index].Id, list);
+                store.Save(preset, list, expectedHash);
+                if (changes != null && WriteRoleChanges(changes) is { Count: > 0 } failed)
+                    throw new InvalidOperationException(PompLanguage.Pick(
+                        "프리셋은 저장했지만 역할 파일을 고치지 못했어요: {0}. 엔진을 다시 시작하면 반영돼요.",
+                        "The preset was saved, but these role files could not be updated: {0}. They follow when the engine restarts.",
+                        string.Join(", ", failed)));
+            }
+        }
+
+        /// <summary>Removes a preset. The roles that use it keep their tools and only lose the link.</summary>
+        internal void DeleteToolPreset(string? name, string? expectedHash)
+        {
+            var store = Presets;
+            var preset = ToolPresetStore.CheckName(name);
+            lock (ToolResourceFiles.Gate)
+            {
+                var presets = store.List();
+                var changes = PresetRoleChanges(presets[ToolPresetStore.Expected(presets, preset, expectedHash ?? string.Empty)].Id, null);
+                // The preset first: a refused delete keeps every link, while a link left in a role file that is in use names nothing and does nothing.
+                store.Delete(preset, expectedHash);
+                WriteRoleChanges(changes);
+            }
+        }
+
+        /// <summary>The role files of one folder that link to a preset.</summary>
+        private IEnumerable<(string File, AgentRole Role)> LinkedRoles(string scope)
+        {
+            var dir = GetRoleDirectory(scope, forWrite: false);
+            if (!Directory.Exists(dir)) yield break;
+            ProjectData.CheckDirectPath(dir);
+            foreach (var file in Directory.EnumerateFiles(dir, "*.md").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            {
+                ProjectData.CheckDirectPath(file);
+                var role = ParseRoleFile(file, scope, _workspaceRoot);
+                if (role.ToolsPresetId != null) yield return (file, role);
+            }
+        }
+
+        /// <summary>The linked role files of the user and of the open project.</summary>
+        private IEnumerable<(string File, AgentRole Role)> LinkedRoles() =>
+            _workspaceRoot == null ? LinkedRoles("user") : LinkedRoles("user").Concat(LinkedRoles("project"));
+
+        /// <summary>The new text of every role file that uses the preset. Refuses before anything is written when one of them cannot be rewritten.</summary>
+        private List<(string File, AgentRole Role, byte[] Bytes)> PresetRoleChanges(string presetId, IReadOnlyList<string>? tools)
+        {
+            var changes = new List<(string, AgentRole, byte[])>();
+            foreach (var (file, role) in LinkedRoles())
+            {
+                if (role.ToolsPresetId != presetId) continue;
+                var bytes = role.Editable ? Encoding.UTF8.GetBytes(RelinkTools(Encoding.UTF8.GetString(File.ReadAllBytes(file)), tools)) : null;
+                if (bytes == null || bytes.Length > MaxFileSizeRoleBytes)
+                    throw new InvalidOperationException(PompLanguage.Pick(
+                        "'{0}' 역할 파일을 고칠 수 없어 프리셋을 바꾸지 않았어요.",
+                        "The role file of '{0}' cannot be rewritten, so the preset was not changed.",
+                        role.Title));
+                changes.Add((file, role, bytes));
+            }
+            return changes;
+        }
+
+        /// <summary>
+        /// A preset may have changed while another project was open or while a role file was in use: the roles take its tools before the engine
+        /// reads them.
+        /// </summary>
+        private void FollowPresets()
+        {
+            try
+            {
+                lock (ToolResourceFiles.Gate)
+                {
+                    var presets = Presets.List();
+                    if (presets.Count == 0) return;
+                    foreach (var (file, role) in LinkedRoles().ToList())
+                    {
+                        var preset = presets.Find(item => item.Id == role.ToolsPresetId);
+                        if (preset == null || !role.Editable) continue;
+                        var text = Encoding.UTF8.GetString(File.ReadAllBytes(file));
+                        var followed = RelinkTools(text, preset.Tools);
+                        if (followed == text) continue;
+                        try { ToolResourceFiles.Replace(file, Encoding.UTF8.GetBytes(followed), role.Hash, MaxFileSizeRoleBytes); }
+                        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException) { } // Still in use. The other roles follow.
+                    }
+                }
+            }
+            // The roles keep the tools they have; the next start tries again.
+            catch (Exception ex) when (LocalStoreJson.IsReadFailure(ex) || ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException) { }
+        }
+
+        /// <summary>Returns the titles of the roles whose file could not be written.</summary>
+        private List<string> WriteRoleChanges(List<(string File, AgentRole Role, byte[] Bytes)> changes)
+        {
+            var failed = new List<string>();
+            foreach (var (file, role, bytes) in changes)
+            {
+                try { ToolResourceFiles.Replace(file, bytes, role.Hash, MaxFileSizeRoleBytes); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException) { failed.Add(role.Title); }
+            }
+            if (changes.Count > failed.Count) RefreshEngineAgents();
+            return failed;
+        }
+
+        /// <summary>Rewrites only the tool lines of an editable role file (<see cref="UnsupportedFrontmatter"/>: each is one line); null tools drop the link.</summary>
+        private static string RelinkTools(string text, IReadOnlyList<string>? tools)
+        {
+            var lines = text.Split('\n').ToList();
+            for (var index = 1; index < lines.Count && !lines[index].StartsWith("---", StringComparison.Ordinal); index++)
+            {
+                var line = lines[index];
+                var colon = line.IndexOf(':');
+                if (colon <= 0 || IsContinuation(line)) continue;
+                var key = line.Substring(0, colon).Trim();
+                var end = line.EndsWith("\r", StringComparison.Ordinal) ? "\r" : string.Empty;
+                if (tools == null)
+                {
+                    if (string.Equals(key, ToolsPresetKey, StringComparison.OrdinalIgnoreCase)) lines.RemoveAt(index--);
+                }
+                else if (string.Equals(key, "tools", StringComparison.OrdinalIgnoreCase))
+                    lines[index] = "tools: " + new JArray(tools).ToString(Formatting.None) + end;
+            }
+            return string.Join("\n", lines);
         }
 
         internal void RequireActiveBuiltin(string name)
@@ -551,12 +761,13 @@ namespace Pomp.Features
                 {
                     RequireActiveBuiltin(name);
                     if (!string.IsNullOrEmpty(expectedHash))
-                        throw new InvalidOperationException(PompLanguage.Pick("내장 역할에는 expectedHash를 지정할 수 없어요.", "A built-in role has no expectedHash."));
+                        throw new FileConflictException(PompLanguage.Pick("내장 역할에는 expectedHash를 지정할 수 없어요.", "A built-in role has no expectedHash."));
                     var directory = DisabledRolesDirectory;
                     var marker = DisabledRoleMarker(directory, name);
                     VerifyPathInsideScope(directory, marker);
                     ToolResourceFiles.WriteNew(marker, Array.Empty<byte>());
                 }
+                if (CopiesBuiltins) RefreshEngineAgents();
                 return;
             }
 
@@ -573,17 +784,17 @@ namespace Pomp.Features
 
             if (string.IsNullOrEmpty(expectedHash))
             {
-                throw new InvalidOperationException(PompLanguage.Pick("expectedHash가 없어요.", "expectedHash is missing."));
+                throw new FileConflictException(PompLanguage.Pick("expectedHash가 없어요.", "expectedHash is missing."));
             }
 
             var currentHash = ComputeFileHash(targetFile);
             if (!string.Equals(currentHash, expectedHash, StringComparison.OrdinalIgnoreCase))
             {
-                throw new InvalidOperationException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
+                throw new FileConflictException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
             }
 
             File.Delete(targetFile);
-            if (dir == ProjectRolesDirectory) RefreshEngineAgents();
+            if (dir == ProjectRolesDirectory || CopiesBuiltins) RefreshEngineAgents();
         }
 
         public AgentTeam SaveTeam(string scope, JObject teamObj, string? expectedHash)
@@ -605,28 +816,28 @@ namespace Pomp.Features
             {
                 if (string.IsNullOrEmpty(expectedHash))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick("expectedHash가 없어요.", "expectedHash is missing."));
+                    throw new FileConflictException(PompLanguage.Pick("expectedHash가 없어요.", "expectedHash is missing."));
                 }
                 var bytes = ToolResourceFiles.Read(targetFile, MaxFileSizeTeamBytes);
                 ParseSavedTeam(bytes, id);
                 if (!string.Equals(ComputeSha256(bytes), expectedHash, StringComparison.OrdinalIgnoreCase))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
+                    throw new FileConflictException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
                 }
             }
             else
             {
                 if (!string.IsNullOrEmpty(expectedHash))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick("새 파일에 expectedHash가 지정되었어요.", "expectedHash was given for a new file."));
+                    throw new FileConflictException(PompLanguage.Pick("새 파일에 expectedHash가 지정되었어요.", "expectedHash was given for a new file."));
                 }
             }
 
             var doc = new JObject
             {
                 ["id"] = id,
-                ["title"] = fields.Title,
-                ["goal"] = fields.Goal,
+                ["title"] = DefaultTeamText(id, fields.Title, store: true),
+                ["goal"] = DefaultTeamText(id, fields.Goal, store: true),
                 ["members"] = new JArray(fields.Members),
                 ["mode"] = fields.Mode,
                 ["instructions"] = fields.Instructions,
@@ -662,28 +873,40 @@ namespace Pomp.Features
 
             if (string.IsNullOrEmpty(expectedHash))
             {
-                throw new InvalidOperationException(PompLanguage.Pick("expectedHash가 없어요.", "expectedHash is missing."));
+                throw new FileConflictException(PompLanguage.Pick("expectedHash가 없어요.", "expectedHash is missing."));
             }
 
             var currentHash = ComputeFileHash(targetFile);
             if (!string.Equals(currentHash, expectedHash, StringComparison.OrdinalIgnoreCase))
             {
-                throw new InvalidOperationException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
+                throw new FileConflictException(PompLanguage.Pick("파일이 다른 프로세스에 의해 변경되었어요 (해시 불일치).", "File was modified by another process (hash mismatch)."));
             }
 
             File.Delete(targetFile);
         }
 
+        /// <summary>The engine's copy holds built-in roles, so user roles and disable markers change it too.</summary>
+        private bool CopiesBuiltins => _workspaceRoot != null && EnginePackages.ContainsKey(_workspaceRoot);
+
         /// <summary>
         /// The engine's copy of the project roles: <c>.pomp/local/engine-plugin/agents</c>, given to omp as a plugin folder (<c>--plugin-dir</c>).
         /// omp would load skills and commands too from a plugin folder, so it never gets <c>.pomp</c> itself: only the role files, direct and
-        /// bounded like the roster reads them, are copied, and copies whose role is gone are removed. Returns the plugin folder, or null
-        /// without a workspace.
+        /// bounded like the roster reads them, are copied, and copies whose role is gone are removed. With the omp-side package under
+        /// <paramref name="extensionDirectory"/> (remembered for the workspace's later refreshes), POMP's built-in roles are copied too,
+        /// each unless a user or project role or a <c>.disabled/&lt;name&gt;.off</c> marker takes its name (a project file that only has
+        /// its file name moves the built-in copy to <c>pomp-builtin-&lt;name&gt;.md</c>). Returns the plugin folder, or null without a workspace.
         /// </summary>
-        internal string? SyncEngineAgents()
+        internal string? SyncEngineAgents(string? extensionDirectory = null)
         {
             if (_workspaceRoot == null || ProjectRolesDirectory == null) return null;
-            var plugin = ProjectData.Folder(_workspaceRoot, "engine-plugin");
+            FollowPresets();
+            lock (EngineCopyLocks.GetOrAdd(_workspaceRoot, _ => new object()))
+                return CopyEngineAgents(_workspaceRoot, ProjectRolesDirectory, extensionDirectory);
+        }
+
+        private string CopyEngineAgents(string workspaceRoot, string projectRoles, string? extensionDirectory)
+        {
+            var plugin = ProjectData.Folder(workspaceRoot, "engine-plugin");
             var agents = Path.Combine(plugin, "agents");
             ProjectData.CheckDirectPath(plugin);
             Directory.CreateDirectory(plugin);
@@ -694,28 +917,84 @@ namespace Pomp.Features
             Directory.CreateDirectory(agents);
             foreach (var entry in Directory.EnumerateDirectories(agents).ToList()) RemoveEntry(entry);
             var wanted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (Directory.Exists(ProjectRolesDirectory))
+            // The role names the user's and the project's files define, also files kept from the engine: a built-in never stands in for one.
+            var takenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void Take(string file, string? text)
             {
-                ProjectData.CheckDirectPath(ProjectRolesDirectory);
-                foreach (var file in Directory.EnumerateFiles(ProjectRolesDirectory, "*.md").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+                ParseFrontmatterLines(FrontmatterOf(text) ?? string.Empty).TryGetValue("name", out var declared);
+                takenNames.Add(string.IsNullOrWhiteSpace(declared) ? Path.GetFileNameWithoutExtension(file) : declared!);
+            }
+            void Copy(string fileName, string text)
+            {
+                var copy = Path.Combine(agents, fileName);
+                wanted.Add(fileName);
+                // The entry itself: File.Exists is false for a link whose target is gone.
+                try { if ((File.GetAttributes(copy) & FileAttributes.ReparsePoint) != 0) RemoveEntry(copy); }
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
+                if (!File.Exists(copy) || File.ReadAllText(copy) != text) AtomicFile.WriteAllText(copy, text);
+            }
+            if (Directory.Exists(projectRoles))
+            {
+                ProjectData.CheckDirectPath(projectRoles);
+                foreach (var file in Directory.EnumerateFiles(projectRoles, "*.md").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
                 {
                     var info = new FileInfo(file);
                     if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length > MaxFileSizeRoleBytes) continue;
                     var text = File.ReadAllText(file);
-                    if (text.IndexOf("antigravity", StringComparison.OrdinalIgnoreCase) >= 0 || text.IndexOf("google-gemini-cli", StringComparison.OrdinalIgnoreCase) >= 0)
+                    Take(file, text);
+                    // Antigravity roles are run by POMP (delegation, teams): omp must not resolve one as a native model or fallback.
+                    if ((text.IndexOf("antigravity", StringComparison.OrdinalIgnoreCase) >= 0 || text.IndexOf("google-gemini-cli", StringComparison.OrdinalIgnoreCase) >= 0) &&
+                        FrontmatterList(FrontmatterOf(text), "model").Any(IsAntigravitySelector)) continue;
+                    Copy(info.Name, text);
+                }
+            }
+            var package = OmpExtensionArguments.FindPackageDirectory(extensionDirectory);
+            if (package == null) EnginePackages.TryGetValue(workspaceRoot, out package);
+            if (package != null)
+            {
+                // A linked or unreadable folder is skipped: it must not cost the engine the project's and the built-in roles.
+                try
+                {
+                    if (Directory.Exists(UserRolesDirectory))
                     {
-                        // An unpatched engine must not resolve an external task as a native model or fallback.
-                        var selectors = FrontmatterList(FrontmatterOf(text), "model");
-                        if (selectors.Any(IsAntigravitySelector) &&
-                            (!AcpWorkers || selectors.Count != 1 || selectors[0].Length > 200 || !IsAcpWorkerModel(selectors[0]))) continue;
+                        ProjectData.CheckDirectPath(UserRolesDirectory);
+                        // omp reads these itself, so only their names matter; one in use right now counts under its file name.
+                        foreach (var file in Directory.EnumerateFiles(UserRolesDirectory, "*.md"))
+                        {
+                            string? text = null;
+                            try
+                            {
+                                // A link is not read through: like an unreadable file it counts under its file name.
+                                var info = new FileInfo(file);
+                                if ((info.Attributes & FileAttributes.ReparsePoint) == 0 && info.Length <= MaxFileSizeRoleBytes) text = File.ReadAllText(file);
+                            }
+                            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+                            Take(file, text);
+                        }
                     }
-                    var copy = Path.Combine(agents, info.Name);
-                    wanted.Add(info.Name);
-                    if (File.Exists(copy) && (File.GetAttributes(copy) & FileAttributes.ReparsePoint) != 0) RemoveEntry(copy);
-                    if (!File.Exists(copy) || File.ReadAllText(copy) != text) AtomicFile.WriteAllText(copy, text);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+                var hasMarkers = false;
+                try
+                {
+                    ProjectData.CheckDirectPath(DisabledRolesDirectory);
+                    hasMarkers = Directory.Exists(DisabledRolesDirectory);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+                foreach (var name in PompRoleNames)
+                {
+                    var fileName = name + ".md";
+                    if (takenNames.Contains(name) || (hasMarkers && File.Exists(DisabledRoleMarker(DisabledRolesDirectory, name)))) continue;
+                    var source = Path.Combine(package, "builtin-roles", fileName);
+                    if (!File.Exists(source)) continue;
+                    // A project file of this name defines another role: both reach the engine.
+                    for (var n = 1; wanted.Contains(fileName); n++) fileName = "pomp-builtin-" + name + (n == 1 ? "" : "-" + n) + ".md";
+                    Copy(fileName, File.ReadAllText(source));
                 }
             }
             foreach (var stale in Directory.EnumerateFiles(agents).Where(f => !wanted.Contains(Path.GetFileName(f)) || (File.GetAttributes(f) & FileAttributes.ReparsePoint) != 0).ToList()) RemoveEntry(stale);
+            if (package != null) EnginePackages[workspaceRoot] = package;
             return plugin;
         }
 
@@ -766,7 +1045,7 @@ namespace Pomp.Features
                 }
                 return UserRolesDirectory;
             }
-            throw new ArgumentException(PompLanguage.Pick($"알 수 없는 범위예요: '{scope}'", $"Unknown scope: '{scope}'"), nameof(scope));
+            throw new ArgumentException(PompLanguage.Pick("알 수 없는 범위예요: '{0}'", "Unknown scope: '{0}'", scope), nameof(scope));
         }
 
         private string GetTeamDirectory(string scope, bool forWrite)
@@ -793,7 +1072,7 @@ namespace Pomp.Features
                 }
                 return UserTeamsDirectory;
             }
-            throw new ArgumentException(PompLanguage.Pick($"알 수 없는 범위예요: '{scope}'", $"Unknown scope: '{scope}'"), nameof(scope));
+            throw new ArgumentException(PompLanguage.Pick("알 수 없는 범위예요: '{0}'", "Unknown scope: '{0}'", scope), nameof(scope));
         }
 
         /// <summary>The name shape omp agents and POMP roles share (bundled names included).</summary>
@@ -811,6 +1090,7 @@ namespace Pomp.Features
             public string? ThinkingLevel { get; set; }
             public string Tools { get; set; } = "all";
             public JArray? CustomToolsArray { get; set; }
+            public string? ToolsPreset { get; set; }
         }
 
         /// <summary>Validated team fields without touching the file system (docs/architecture.md §8.13 shares SaveTeam's rules).</summary>
@@ -882,7 +1162,8 @@ namespace Pomp.Features
                 Model = model,
                 ThinkingLevel = thinkingLevel,
                 Tools = tools,
-                CustomToolsArray = customToolsArray
+                CustomToolsArray = customToolsArray,
+                ToolsPreset = roleObj["toolsPreset"] is JValue { Value: string preset } ? ToolPresetStore.CheckName(preset) : null
             };
         }
 
@@ -929,11 +1210,11 @@ namespace Pomp.Features
                 memberName = memberName!.Trim();
                 if (!ValidNameRegex.IsMatch(memberName))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick($"구성원 이름 '{memberName}'이(가) 형식에 맞지 않아요.", $"Member name '{memberName}' is invalid."));
+                    throw new InvalidOperationException(PompLanguage.Pick("구성원 이름 '{0}'이(가) 형식에 맞지 않아요.", "Member name '{0}' is invalid.", memberName));
                 }
                 if (!seen.Add(memberName))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick($"팀 구성원에 중복된 이름 '{memberName}'이(가) 있어요.", $"Duplicate member name '{memberName}' in team."));
+                    throw new InvalidOperationException(PompLanguage.Pick("팀 구성원에 중복된 이름 '{0}'이(가) 있어요.", "Duplicate member name '{0}' in team.", memberName));
                 }
                 members.Add(memberName);
             }
@@ -1001,7 +1282,7 @@ namespace Pomp.Features
                 }
                 if (!canonical.TryGetValue(name!, out var resolved))
                 {
-                    throw new InvalidOperationException(PompLanguage.Pick($"@태그 응답 설정의 '{name}'은(는) 팀 구성원이 아니에요.", $"Mention-only member '{name}' is not in the team."));
+                    throw new InvalidOperationException(PompLanguage.Pick("@태그 응답 설정의 '{0}'은(는) 팀 구성원이 아니에요.", "Mention-only member '{0}' is not in the team.", name));
                 }
                 selected.Add(resolved);
             }
@@ -1166,7 +1447,7 @@ namespace Pomp.Features
             }
             if (ProhibitedRoleNames.Contains(name))
             {
-                throw new ArgumentException(PompLanguage.Pick($"'{name}'은(는) 예약된 이름이라 역할 이름으로 쓸 수 없어요.", $"'{name}' is a reserved name and cannot be used as a role name."), nameof(name));
+                throw new ArgumentException(PompLanguage.Pick("'{0}'은(는) 예약된 이름이라 역할 이름으로 쓸 수 없어요.", "'{0}' is a reserved name and cannot be used as a role name.", name), nameof(name));
             }
         }
 
@@ -1182,7 +1463,7 @@ namespace Pomp.Features
             }
             if (ProhibitedTeamIds.Contains(id))
             {
-                throw new ArgumentException(PompLanguage.Pick($"'{id}'은(는) 예약된 이름이라 팀 ID로 쓸 수 없어요.", $"'{id}' is a reserved ID and cannot be used as a team ID."), nameof(id));
+                throw new ArgumentException(PompLanguage.Pick("'{0}'은(는) 예약된 이름이라 팀 ID로 쓸 수 없어요.", "'{0}' is a reserved ID and cannot be used as a team ID.", id), nameof(id));
             }
         }
 
@@ -1234,7 +1515,7 @@ namespace Pomp.Features
                     Title = scope,
                     Scope = scope,
                     Editable = false,
-                    Error = PompLanguage.Pick("역할 디렉터리를 읽을 수 없어요: " + ex.Message, "Cannot read roles directory: " + ex.Message)
+                    Error = PompLanguage.Pick("역할 디렉터리를 읽을 수 없어요: {0}", "Cannot read roles directory: {0}", ex.Message)
                 });
             }
             return list;
@@ -1274,7 +1555,7 @@ namespace Pomp.Features
                     Id = scope,
                     Title = scope,
                     Scope = scope,
-                    Error = PompLanguage.Pick("팀 디렉터리를 읽을 수 없어요: " + ex.Message, "Cannot read teams directory: " + ex.Message)
+                    Error = PompLanguage.Pick("팀 디렉터리를 읽을 수 없어요: {0}", "Cannot read teams directory: {0}", ex.Message)
                 });
             }
             return list;
@@ -1346,7 +1627,7 @@ namespace Pomp.Features
             if (model == string.Empty)
             {
                 var selectors = FrontmatterList(frontmatterText, "model");
-                if (selectors.Any(IsAntigravitySelector)) model = string.Join(", ", selectors);
+                if (selectors.Count > 0) model = string.Join(", ", selectors);
             }
             var thinkingLevel = parsedKeys.TryGetValue("thinking-level", out var tl)
                 ? tl
@@ -1356,8 +1637,10 @@ namespace Pomp.Features
 
             string toolsMapped = "all";
             IReadOnlyList<string>? customToolNames = null;
+            string? toolsPresetId = null;
             if (parsedKeys.TryGetValue("tools", out var toolsRaw))
             {
+                if (parsedKeys.TryGetValue(ToolsPresetKey, out var linked) && linked.Length > 0) toolsPresetId = linked;
                 var toolsList = ParseToolsList(toolsRaw);
                 if (toolsList.Count == 0)
                 {
@@ -1406,6 +1689,7 @@ namespace Pomp.Features
                 ThinkingLevel = thinkingLevel,
                 Tools = toolsMapped,
                 CustomToolNames = customToolNames,
+                ToolsPresetId = toolsPresetId,
                 Scope = scope,
                 File = FormatDisplayPath(filePath, workspaceRoot),
                 Hash = hash,
@@ -1486,8 +1770,8 @@ namespace Pomp.Features
             return new AgentTeam
             {
                 Id = fields.Id,
-                Title = fields.Title,
-                Goal = fields.Goal,
+                Title = DefaultTeamText(fields.Id, fields.Title, store: false),
+                Goal = DefaultTeamText(fields.Id, fields.Goal, store: false),
                 Members = fields.Members,
                 MentionOnlyMembers = fields.MentionOnlyMembers,
                 Mode = fields.Mode,
@@ -1561,7 +1845,8 @@ namespace Pomp.Features
                 }
                 catch
                 {
-                    // Fall through to CSV
+                    // An unquoted YAML flow list: its brackets are not part of the first and last item.
+                    raw = raw.Substring(1, raw.Length - 2);
                 }
             }
             var parts = raw.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
@@ -1650,6 +1935,7 @@ namespace Pomp.Features
             string? thinkingLevel,
             string tools,
             JArray? customToolsArray,
+            string? toolsPresetId,
             string instructions)
         {
             var unknownLines = new List<string>();
@@ -1708,6 +1994,7 @@ namespace Pomp.Features
                 sb.AppendLine("tools: " + new JArray(baseTools.ToArray<object>()).ToString(Formatting.None));
             }
             // If tools == 'all', omit tools line
+            if (toolsPresetId != null) sb.AppendLine(ToolsPresetKey + ": " + JsonConvert.ToString(toolsPresetId));
 
             foreach (var unk in unknownLines)
             {
@@ -1723,6 +2010,9 @@ namespace Pomp.Features
             return sb.ToString();
         }
 
+        /// <summary>The id of the preset the role's <c>tools</c> line was written from; the engine reads only that line.</summary>
+        private const string ToolsPresetKey = "pomp-tools-preset";
+
         private static bool IsKnownPompKey(string key)
         {
             return string.Equals(key, "name", StringComparison.OrdinalIgnoreCase) ||
@@ -1733,6 +2023,7 @@ namespace Pomp.Features
                    string.Equals(key, "thinking-level", StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(key, "thinkingLevel", StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(key, "thinking", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(key, ToolsPresetKey, StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(key, "tools", StringComparison.OrdinalIgnoreCase);
         }
 

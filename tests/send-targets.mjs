@@ -55,6 +55,15 @@ try {
   await click('send-target-chip'); await page.waitForSelector(option('architect'));
   assert.equal(await page.$(option('pomp')), null, 'the current agent is not a relay target');
   assert.equal(await page.$(option('Main chat')), null);
+  // Running subagents of this conversation are not recipients: the list holds None, the teams and one row per agent.
+  const recipients = () => page.$$eval(`${pop} [role="option"]`, rows => rows.map(row => row.textContent));
+  const idle = await recipients();
+  await page.evaluate(sessionId => {
+    window.pompMockHost.emit({ type: 'workspace/backgroundState', payload: { root: 'C:\\repo\\Pomp', sessionId, state: 'live', message: '',
+      jobs: ['CoreParity', 'HostParity', 'UiParity'].map(id => ({ id, agent: 'tester', description: id, status: 'running' })) } });
+  }, initialSession);
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  assert.deepEqual(await recipients(), idle, 'running subagents must not add recipients');
   await page.keyboard.press('Escape');
   await click('tab-agents'); await click('agents-tab-roles');
   await page.waitForSelector(id('role-message-architect'), { visible: true });

@@ -11,6 +11,7 @@ import { createRequire } from 'node:module';
 globalThis.require = createRequire(import.meta.url);
 const { default: permissions } = await import('../src/Pomp.OmpExtension/extensions/permissions.ts');
 delete globalThis.require;
+const { default: preEdit } = await import('../src/Pomp.OmpExtension/extensions/pre-edit.ts');
 
 function fixture(t,native=false) {
  const sandbox=mkdtempSync(join(tmpdir(),'pomp-guard-'));
@@ -29,6 +30,41 @@ function fixture(t,native=false) {
  const call=(toolName,input,cwd=root,kind='main')=>hook({toolName,input},{cwd,agent:{kind}});
  return {root,home,data,member,call};
 }
+
+test('a native worker cannot write over unsaved Visual Studio edits, and its isolated copy stays writable',t=>{
+ const {root,member}=fixture(t,true);
+ // The worker reads only the editor snapshot from the parent, keeping its own state folder.
+ const state=join(root,'..','worker-state'),dirty=join(root,'src','Dirty.cs');
+ for(const folder of [state,join(root,'src'),join(member,'src')])mkdirSync(folder,{recursive:true});
+ writeFileSync(dirty,'');writeFileSync(join(member,'src','Dirty.cs'),'');
+ const publish=isDirty=>writeFileSync(join(state,'vs-state.json'),JSON.stringify({solutionRoot:root,openDocuments:[{path:dirty,isDirty}]}));
+ publish(true);
+ for(const [key,value] of Object.entries({POMP_STATE_DIR:member,POMP_WORKER_EDITOR_STATE:join(state,'vs-state.json'),POMP_PRE_EDIT_MODE:'block'})){
+  const previous=process.env[key];
+  t.after(()=>{if(previous===undefined)delete process.env[key];else process.env[key]=previous;});
+  process.env[key]=value;
+ }
+ let hook;const commands=[];
+ preEdit({on(name,handler){if(name==='tool_call')hook=handler;},registerCommand(name){commands.push(name);}});
+ // The host refuses a worker that does not advertise the guard.
+ assert.deepEqual(commands,['pomp-guard']);
+ const call=(toolName,input,cwd)=>hook({toolName,input},{cwd});
+ const writes=path=>[['write',{path,content:''}],['edit',{input:`[${path}#aaaa]\nREM`}],['ast_edit',{paths:[path]}],
+  ['lsp',{action:'rename',file:path,new_name:'Other'}],['lsp',{action:'rename_file',file:path,new_name:'Other.cs'}]];
+ for(const [toolName,input] of writes('src/Dirty.cs')){
+  assert.equal(call(toolName,input,root)?.block,true,toolName);
+  // The same relative name in the worker's copy is another file.
+  assert.equal(call(toolName,input,member),undefined,toolName);
+ }
+ for(const [toolName,input] of writes(dirty))assert.equal(call(toolName,input,member)?.block,true,`${toolName} from the copy`);
+ assert.equal(call('ast_edit',{paths:['src']},root)?.block,true);
+ assert.equal(call('write',{path:'src/Clean.cs',content:''},root),undefined);
+ // The host keeps the file current: a saved document is writable again.
+ publish(false);
+ assert.equal(call('write',{path:dirty,content:''},root),undefined);
+ rmSync(join(state,'vs-state.json'));
+ assert.equal(call('write',{path:dirty,content:''},root)?.block,true,'missing editor state cannot authorize a worker write');
+});
 
 for(const configured of [false,true])test(`native ACP worker protects both copies and uses the original policy (configured=${configured})`,t=>{
  const {root,home,data,member,call}=fixture(t,true);

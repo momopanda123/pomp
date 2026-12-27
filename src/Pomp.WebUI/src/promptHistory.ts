@@ -25,13 +25,13 @@ function validEntry(value: unknown): value is PromptEntry {
   if (typeof text !== 'string' || (readOnly !== undefined && readOnly !== true)) return false;
   if (requestFiles !== undefined && (!Array.isArray(requestFiles) || !requestFiles.length || !requestFiles.every(file => validRequestFile(file)))) return false;
   if (attachments !== undefined) {
-    if (!Array.isArray(attachments) || !attachments.length || !attachments.every(file => validInlineFile(file) && validRequestFile(file, true) &&
-      Object.keys(file).length === (file.inlineOnly === true ? 3 : 2))) return false;
+    if (!Array.isArray(attachments) || !attachments.length || !attachments.every((file: ComposerState['attachments'][number]) => validInlineFile(file) &&
+      (file.inlineOnly === true ? Object.keys(file).length === 3 : validRequestFile(file, true) && Object.keys(file).length === 2))) return false;
     // A mirrored row is only an ordering hint. It cannot supply a missing reference or become an attachment.
     if (attachments.some(file => file.inlineOnly)) {
-      const mentions = new Set<string>();
-      for (const part of splitInlineFiles(text)) if (typeof part !== 'string' && part.mention) mentions.add(fileIdentity(part.fullPath));
-      if (attachments.some(file => file.inlineOnly && !mentions.has(fileIdentity(file.fullPath)))) return false;
+      const chips = new Set<string>();
+      for (const part of splitInlineFiles(text)) if (typeof part !== 'string') chips.add(fileIdentity(part.fullPath));
+      if (attachments.some(file => file.inlineOnly && !chips.has(fileIdentity(file.fullPath)))) return false;
     }
   }
   return !!(text.trim() || attachments?.length) && !!(requestFiles || attachments || readOnly);

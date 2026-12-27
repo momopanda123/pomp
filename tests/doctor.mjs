@@ -4,11 +4,12 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once, EventEmitter } from 'node:events';
-import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { findOmpEngine } from './lib/omp-engine.mjs';
 import { loadRules } from '../src/Pomp.OmpExtension/lib/project-rules.ts';
 import {
   buildPromptAuditMessage,
@@ -299,6 +300,22 @@ test('pinned rules take the five slots before auto; a body over budget does not 
   assert.deepEqual(names(), ['user', 'A', 'b', 'c', 'd']);
 });
 
+test('a rule left out of the conversation frees its slot, and no rule of the same name takes its place', async t => {
+  const { project, user, load, audit, select } = await ruleFixture(t);
+  for (const name of ['A', 'b', 'c', 'd', 'e', '말투']) await writeFile(join(project, name + '.mdc'), name);
+  await writeFile(join(user, 'a.mdc'), 'User a.');
+  const names = () => load().rules.map(rule => basename(rule.file, '.mdc'));
+  assert.deepEqual(names(), ['A', 'b', 'c', 'd', 'e']);
+  await select(undefined, { excludedRules: ['project:a', 'user:b', 7] });
+  assert.deepEqual(names(), ['b', 'c', 'd', 'e', '말투']);
+  // A bad automatic choice does not bring the rule back; another conversation has all of them.
+  await select([{ hash: 'bad' }], { excludedRules: ['project:a'] });
+  assert.deepEqual(names(), ['b', 'c', 'd', 'e', '말투']);
+  await select([], { sessionId: 'other', excludedRules: ['project:a'] });
+  assert.deepEqual(names(), ['A', 'b', 'c', 'd', 'e']);
+  assert.equal(audit().activeRules, 5);
+});
+
 test('linked switch folders and non-file switches never promote a rule to pinned', async t => {
   const { workspace, project, user, load, audit } = await ruleFixture(t);
   await writeFile(join(project, 'bad.mdc'), 'Invalid switch.');
@@ -526,8 +543,7 @@ test('scanDoctor imports legacy saved text and variable-length fences without au
 });
 
 test('bundled omp engine executes /pomp-doctor checkup locally and /pomp-doctor prompt-audit read-only via model', { timeout: 90000 }, async t => {
-  const version = (await readFile('engines/omp/engine.props', 'utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
-  const engine = process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp', version, 'omp.exe');
+  const engine = findOmpEngine();
   await access(engine);
 
   const root = await mkdtemp(join(tmpdir(), 'pomp-doctor-rpc-'));

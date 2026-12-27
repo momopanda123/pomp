@@ -61,7 +61,7 @@ namespace Pomp.Features
                 catch (Exception ex) { Diagnostic(ex.Message); }
                 // No count limit: every hook is sent while the message fits the UI hub (StateBudget); the rest are counted, never silently dropped.
                 var left = StateBudget.Fit(result.Hooks, StateBudget.Bytes(new UiMessage(UiMessageTypes.HooksState, new HooksStatePayload { Diagnostics = result.Diagnostics, Policy = result.Policy })) + 2048);
-                if (left > 0) { result.Diagnostics.Insert(0, PompLanguage.Pick(left + "개 훅은 목록이 너무 커서 표시하지 않아요.", left + " hooks are not shown: the list is too large.")); if (result.Diagnostics.Count > 20) result.Diagnostics.RemoveRange(20, result.Diagnostics.Count - 20); }
+                if (left > 0) { result.Diagnostics.Insert(0, PompLanguage.Pick("{0}개 훅은 목록이 너무 커서 표시하지 않아요.", "{0} hooks are not shown: the list is too large.", left)); if (result.Diagnostics.Count > 20) result.Diagnostics.RemoveRange(20, result.Diagnostics.Count - 20); }
                 return result;
                 void Diagnostic(string message) { if (result.Diagnostics.Count < 20) result.Diagnostics.Add(Bound(message)); }
             }

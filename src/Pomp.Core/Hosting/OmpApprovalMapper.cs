@@ -18,7 +18,7 @@ namespace Pomp.Hosting
             "bash", "eval", "python", "shell", "sh", "zsh", "cmd", "powershell", "pwsh", "exec", "run", "terminal",
         };
 
-        // Only actual built-ins from the pinned engine. A plugin named "delete" or "notebook" has no
+        // Only actual built-ins of omp. A plugin named "delete" or "notebook" has no
         // declared file-write semantics. Even the native editing tools can dispatch non-file actions.
         private static readonly HashSet<string> FileWriteTools = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -97,10 +97,10 @@ namespace Pomp.Hosting
             if (toolName == "bash" && title.StartsWith("Allow tool: bash\nReason: Critical pattern detected\n", StringComparison.Ordinal)
                 && !title.Contains(OmpApprovalPrompt.ProviderSafetyChecksPrefix)) requiresPerson = false;
 
-            // Eval preludes use two choices even for mode-sourced prompts. Only the native resolver can
-            // distinguish those from explicit tools.approval.computer: prompt. Unknown engines stay manual.
+            // Eval preludes use two choices even for mode-sourced prompts, and the request does not tell those
+            // from an explicit tools.approval.computer: prompt: both stay with a person, as does a forced prompt.
             if (toolName == "computer")
-                requiresPerson = forced || (!modePrompt && request.PompComputerApproval != "action");
+                requiresPerson = forced || !modePrompt;
             if (toolName == "write")
             {
                 var path = DiskWriteHeader.Match(title);
@@ -120,7 +120,7 @@ namespace Pomp.Hosting
             }
             else if (toolName == "ast_edit")
             {
-                // In the pinned formatter the final row names ALL paths. Pattern and Replacement are
+                // In omp's formatter the final row names ALL paths. Pattern and Replacement are
                 // arbitrary multiline source text. Never use those as targets, or trust a duplicate
                 // Paths row which could conceal the real one in an injected newline.
                 const string marker = "\nPaths: ";
@@ -142,7 +142,7 @@ namespace Pomp.Hosting
             }
             else if (toolName == "edit")
             {
-                // The pinned edit formatter emits only File and Move targets, never the patch body.
+                // omp's edit formatter emits only File and Move targets, never the patch body.
                 var files = DiskEditDetails.Match(title);
                 var complete = files.Success;
                 if (complete)

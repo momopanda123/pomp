@@ -128,7 +128,7 @@ namespace Pomp.Features.RemoteChannels.Adapters.External
                 if (status < 200 || status >= 300)
                 {
                     response.Dispose();
-                    throw new IOException(PompLanguage.Pick("첨부를 내려받지 못했어요(HTTP " + status + ").", "Could not download the attachment (HTTP " + status + ")."));
+                    throw new IOException(PompLanguage.Pick("첨부를 내려받지 못했어요(HTTP {0}).", "Could not download the attachment (HTTP {0}).", status));
                 }
                 if (response.Content.Headers.ContentLength > MaxFileBytes)
                 {

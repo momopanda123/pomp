@@ -72,11 +72,12 @@ namespace Pomp.Features
             if (attempted.Count > 0)
             {
                 Notices.Add(PompLanguage.Pick(
-                    $"C/C++ 소스·헤더 {files}개 읽음 · 기존 VS 오류 목록 진단 {diagnostics}개. C/C++ 구문 검사나 컴파일은 하지 않았어요. read_buffer로 현재 코드를 확인하세요.",
-                    $"C/C++ sources and headers read: {files} · existing VS Error List diagnostics: {diagnostics}. No C/C++ syntax check or compilation. Inspect current code with read_buffer."));
-                if (omitted > 0) Notices.Add(PompLanguage.Pick($"읽을 수 없거나 너무 큰 C/C++ 파일 {omitted}개 제외", $"Unreadable, binary or oversized C/C++ files omitted: {omitted}"));
+                    "C/C++ 소스·헤더 {0}개 읽음 · 기존 VS 오류 목록 진단 {1}개. C/C++ 구문 검사나 컴파일은 하지 않았어요. read_buffer로 현재 코드를 확인하세요.",
+                    "C/C++ sources and headers read: {0} · existing VS Error List diagnostics: {1}. No C/C++ syntax check or compilation. Inspect current code with read_buffer.",
+                    files, diagnostics));
+                if (omitted > 0) Notices.Add(PompLanguage.Pick("읽을 수 없거나 너무 큰 C/C++ 파일 {0}개 제외", "Unreadable, binary or oversized C/C++ files omitted: {0}", omitted));
                 if (sourceLimit) Notices.Add(PompLanguage.Pick("C/C++ 소스 읽기 한도에 도달했어요.", "C/C++ source read limit reached."));
-                if (files > hashes.Count) Notices.Add(PompLanguage.Pick($"cppSources에는 해시 {hashes.Count}개만 표시해요.", $"cppSources lists only {hashes.Count} source hashes."));
+                if (files > hashes.Count) Notices.Add(PompLanguage.Pick("cppSources에는 해시 {0}개만 표시해요.", "cppSources lists only {0} source hashes.", hashes.Count));
             }
             return new CodeReviewResult(Findings, Notices) { CppSourceHashes = hashes, Limited = Limited || omitted > 0 || sourceLimit || files > hashes.Count };
         }

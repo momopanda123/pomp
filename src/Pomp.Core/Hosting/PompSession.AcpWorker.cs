@@ -14,8 +14,9 @@ namespace Pomp.Hosting
     {
         // A delegation owns a fresh CLI session, its MCP capability and its approvals. It never borrows
         // the conversation's ACP connection, turn or model, even when several jobs run side by side.
-        internal async Task<string> RunAcpWorkerAsync(string root, AgentRole? role, string modelId, string? thinking,
-            string body, Action<string>? progress, CancellationToken token, bool blockSubagents = false, string? workRoot = null)
+        private async Task<string> RunAcpWorkerAsync(string root, AgentRole? role, string modelId, string? thinking,
+            string body, Action<string>? progress, CancellationToken token, bool blockSubagents = false, string? workRoot = null, bool exactThinking = false,
+            WorkerStream? stream = null, bool readOnly = false)
         {
             token.ThrowIfCancellationRequested();
 
@@ -42,18 +43,20 @@ namespace Pomp.Hosting
             {
                 if (!Current()) throw new OperationCanceledException(stop);
                 RequireAcpWorkspace(root);
-                RefuseInReviewOnlyWorkspace();
+                if (!readOnly) RefuseInReviewOnlyWorkspace();
             }
 
             RequireCurrent();
-            // A delegated session uses pinned rules, not the main turn's automatic choices.
-            var workerRules = AcpRules(null);
+            // A delegated session uses the pinned rules this conversation keeps, not the main turn's automatic choices.
+            var workerRules = AcpRules(session!, automatic: false);
             var workerControls = workerRules.Length == 0 ? AcpNoDesktop : AcpNoDesktop + "\n" + workerRules;
+            var knowledge = WorkerKnowledge(session, out var defaults);
+            if (defaults.Length != 0) workerControls += "\n" + defaults.Replace("<!-- /pomp-agent -->", "");
             if (workRoot != null)
                 workerControls += "\nUse native file tools only in your isolated working directory. Visual Studio tools refer to the original solution and are unavailable.";
             var content = AcpContent(role == null
                 ? "<!-- pomp-agent:worker -->\n" + workerControls + "\n<!-- /pomp-agent -->\n\n" + body
-                : AcpRolePrompt(role, body, workerControls));
+                : AcpRolePrompt(role, body, workerControls, knowledge: knowledge));
             var prompting = false;
             var runRoot = workRoot ?? root;
             var rolePolicy = AcpToolPolicy.FromRole(role);
@@ -66,9 +69,9 @@ namespace Pomp.Hosting
                 approvals: (root, () => AcpApprovalMode(client)), roots: ToolRoots(workRoot),
                 blockSubagents: blockSubagents ? () => true : null,
                 toolPolicy: () => rolePolicy,
-                readOnlyRun: () => AutomationApprovalBlock() != null,
+                readOnlyRun: () => readOnly || AutomationApprovalBlock() != null,
                 disabledTools: AcpDisabledToolsSnapshot);
-            await client.OpenAsync(runRoot, null, false, mcp, stop, extraMcpServers: workRoot != null || rolePolicy.IsReadOnly || AutomationApprovalBlock() != null ? null : AcpExternalMcpServers).ConfigureAwait(false);
+            await client.OpenAsync(runRoot, null, false, mcp, stop, extraMcpServers: workRoot != null || rolePolicy.IsReadOnly || readOnly || AutomationApprovalBlock() != null ? null : AcpExternalMcpServers).ConfigureAwait(false);
             if (AcpCatalog.IsOrchestratorPreset(modelId)) modelId = "default";
             if (modelId == "default" && AcpCatalog.IsOrchestratorPreset(client.Model.Id))
                 modelId = client.Models.OfType<JObject>().Select(m => m.GetString("id")).FirstOrDefault(id => !string.IsNullOrEmpty(id) && id != "default") ?? "default";
@@ -76,6 +79,12 @@ namespace Pomp.Hosting
                 await client.SetModelAsync(modelId, stop).ConfigureAwait(false);
             var level = thinking ?? (AgentRoster.IsAcpWorkerModel(role?.Model) ? role!.ThinkingLevel : null);
             var selectLevel = !string.IsNullOrEmpty(level) && level is not ("inherit" or "default" or "auto");
+            // A role or an automatic row does not know its model's efforts. Only an explicit choice must be applied as is.
+            if (selectLevel && !exactThinking)
+            {
+                level = FitAcpEffort(level!, client.ThinkingLevels);
+                selectLevel = level != null;
+            }
             if (selectLevel && !string.Equals(client.Thinking, level, StringComparison.OrdinalIgnoreCase))
                 await client.SetThinkingAsync(level!, stop).ConfigureAwait(false);
             if ((modelId != "default" && client.Model.Id != modelId) ||
@@ -90,12 +99,13 @@ namespace Pomp.Hosting
             client.Permission = (args, request) => projection.RequestPermissionAsync(args, request, stop, Current, worker, mcp.EditGate!);
             client.Update += update =>
             {
-                if (Volatile.Read(ref prompting) && Current()) projection.WorkerUpdate(update, progress, stop);
+                if (Volatile.Read(ref prompting) && Current()) projection.WorkerUpdate(update, progress, stop, stream);
             };
             Volatile.Write(ref prompting, true);
             try
             {
                 var result = await client.PromptAsync(content, stop).ConfigureAwait(false);
+                if ((AcpUsage.TurnTokens(result) ?? AcpUsage.Output(result)) is long total) stream?.OnTokens(reportedTotal: total, forcePublish: true);
                 if (!Current()) throw new OperationCanceledException(stop);
                 var reason = result.GetString("stopReason");
                 if (reason == "cancelled") throw new OperationCanceledException(stop);

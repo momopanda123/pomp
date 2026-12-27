@@ -127,12 +127,12 @@ export function solutionText(state: VsState, previous: SolutionDetails | undefin
 	return `Visual Studio solution changed: now ${state.solutionPath}${root}${was}. Earlier paths and solution query results may be stale.`;
 }
 
-/** What a typed /rules shows: current rule names and file diagnostics, never the instructions. */
-export function rulesText(state: VsState | undefined, cwd: string): string {
-	const selected = scanRules(state?.solutionRoot ?? cwd);
+/** What a typed /rules shows: the rule names this conversation uses and file diagnostics, never the instructions. */
+export function rulesText(state: VsState | undefined, cwd: string, sessionId?: string): string {
+	const selected = scanRules(state?.solutionRoot ?? cwd, undefined, sessionId);
 	const lines = selected.enabled.map(({ file, mode }) =>
 		`- ${path.parse(file).name} (${mode === "pinned" ? pick("고정", "pinned") : pick("자동", "auto")})`);
-	const head = lines.length > 0 ? pick(`켜진 규칙 ${lines.length}개:`, `Enabled rules (${lines.length}):`) : pick("켜진 규칙이 없어요.", "No rules enabled.");
+	const head = lines.length > 0 ? pick("켜진 규칙 {0}개:", "Enabled rules ({0}):", lines.length) : pick("켜진 규칙이 없어요.", "No rules enabled.");
 	return [head, ...lines, ...selected.diagnostics.map(diagnostic => `! ${diagnostic}`)].join("\n");
 }
 
@@ -195,7 +195,7 @@ export default function pompContext(pi: ExtensionAPI): void {
 
 	pi.registerCommand("pomp-rules", {
 		description: "Show current project and user rules and their diagnostics",
-		handler: async (args, ctx) => { if (acceptsNoArguments("rules", args, ctx)) ctx.ui.notify(rulesText(readVsState(), ctx.cwd), "info"); },
+		handler: async (args, ctx) => { if (acceptsNoArguments("rules", args, ctx)) ctx.ui.notify(rulesText(readVsState(), ctx.cwd, ctx.sessionManager?.getSessionId?.()), "info"); },
 	});
 
 	pi.registerCommand("pomp-context", {
@@ -211,8 +211,9 @@ export default function pompContext(pi: ExtensionAPI): void {
 			ctx.ui.notify(
 				state
 					? pick(
-							`Visual Studio${vs ? ` ${vs}` : ""} 연결: 솔루션 ${state.solutionPath ?? "없음"}, 열린 문서 ${open}개, 저장 안 한 파일 ${dirty}개, 이 대화에서 쓸 수 있는 VS 도구 ${callable}/${offered}개`,
-							`Visual Studio${vs ? ` ${vs}` : ""} connection: solution ${state.solutionPath ?? "none"}, ${open} open documents, ${dirty} unsaved files, ${callable} of ${offered} VS tools callable in this conversation`,
+							"Visual Studio{0} 연결: 솔루션 {1}, 열린 문서 {2}개, 저장 안 한 파일 {3}개, 이 대화에서 쓸 수 있는 VS 도구 {4}/{5}개",
+							"Visual Studio{0} connection: solution {1}, {2} open documents, {3} unsaved files, {4} of {5} VS tools callable in this conversation",
+							vs ? ` ${vs}` : "", state.solutionPath ?? pick("없음", "none"), open, dirty, callable, offered,
 						)
 					: pick("Visual Studio 상태를 읽지 못했어요.", "The Visual Studio state could not be read."),
 				state ? "info" : "warning",

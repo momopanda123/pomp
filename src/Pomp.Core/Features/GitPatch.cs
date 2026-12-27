@@ -50,7 +50,7 @@ namespace Pomp.Features
             {
                 var header = lines[i].TrimEnd('\r');
                 if (header.Length == 0 && i == lines.Length - 1) break;
-                if (!header.StartsWith(FileHeader, StringComparison.Ordinal)) throw Bad("패치 형식을 알 수 없어요(" + (i + 1) + "번째 줄).", "Unrecognized patch line " + (i + 1) + ".");
+                if (!header.StartsWith(FileHeader, StringComparison.Ordinal)) throw Bad("패치 형식을 알 수 없어요({0}번째 줄).", "Unrecognized patch line {0}.", i + 1);
                 i++;
                 var kind = ChangeKind.Modify; string? oldPath = null, newPath = null; var sawPaths = false;
                 // Extended header lines up to the first hunk or the next file.
@@ -67,7 +67,7 @@ namespace Pomp.Features
                         throw Bad("바이너리 파일 변경은 검토에 올릴 수 없어요.", "Binary file changes cannot be reviewed.");
                     else if (line.StartsWith("rename ", StringComparison.Ordinal) || line.StartsWith("copy ", StringComparison.Ordinal) || line.StartsWith("similarity index", StringComparison.Ordinal) || line.StartsWith("dissimilarity index", StringComparison.Ordinal))
                         throw Bad("파일 이름 바꾸기·복사는 검토에 올릴 수 없어요.", "Renamed or copied files cannot be reviewed.");
-                    else throw Bad("패치 형식을 알 수 없어요(" + (i + 1) + "번째 줄).", "Unrecognized patch line " + (i + 1) + ".");
+                    else throw Bad("패치 형식을 알 수 없어요({0}번째 줄).", "Unrecognized patch line {0}.", i + 1);
                 }
 
                 var change = new FileChange { Kind = kind };
@@ -84,7 +84,7 @@ namespace Pomp.Features
                         throw Bad("파일 경로가 맞지 않는 항목이 있어요.", "A file entry has inconsistent paths.");
                     change.Path = newPath ?? oldPath!;
                 }
-                if (!paths.Add(change.Path)) throw Bad("같은 파일이 두 번 나와요: " + change.Path, "A file appears twice: " + change.Path);
+                if (!paths.Add(change.Path)) throw Bad("같은 파일이 두 번 나와요: {0}", "A file appears twice: {0}", change.Path);
                 changes.Add(change);
             }
 
@@ -97,7 +97,7 @@ namespace Pomp.Features
         /// </summary>
         internal static string Apply(FileChange change, string before)
         {
-            if (change.Kind == ChangeKind.Create && before.Length != 0) throw Bad("새로 만들 파일이 이미 있어요: " + change.Path, "The file to create already exists: " + change.Path);
+            if (change.Kind == ChangeKind.Create && before.Length != 0) throw Bad("새로 만들 파일이 이미 있어요: {0}", "The file to create already exists: {0}", change.Path);
             if (change.Hunks.Count == 0)
             {
                 if (before.Length != 0) throw Mismatch(change);
@@ -146,7 +146,7 @@ namespace Pomp.Features
         private static Hunk ReadHunk(string[] lines, ref int i)
         {
             var match = HunkHeader.Match(lines[i].TrimEnd('\r'));
-            if (!match.Success) throw Bad("변경 묶음 머리글이 올바르지 않아요(" + (i + 1) + "번째 줄).", "Invalid hunk header at line " + (i + 1) + ".");
+            if (!match.Success) throw Bad("변경 묶음 머리글이 올바르지 않아요({0}번째 줄).", "Invalid hunk header at line {0}.", i + 1);
             static int Number(Group group, int fallback) => group.Success ? int.Parse(group.Value, System.Globalization.CultureInfo.InvariantCulture) : fallback;
             var hunk = new Hunk { OldStart = Number(match.Groups[1], 0), OldCount = Number(match.Groups[2], 1), NewStart = Number(match.Groups[3], 0), NewCount = Number(match.Groups[4], 1) };
             i++;
@@ -169,7 +169,7 @@ namespace Pomp.Features
                 if (op == ' ') { oldLeft--; newLeft--; }
                 else if (op == '-') oldLeft--;
                 else if (op == '+') newLeft--;
-                else throw Bad("변경 묶음 형식이 올바르지 않아요(" + (i + 1) + "번째 줄).", "Malformed hunk line " + (i + 1) + ".");
+                else throw Bad("변경 묶음 형식이 올바르지 않아요({0}번째 줄).", "Malformed hunk line {0}.", i + 1);
                 if (oldLeft < 0 || newLeft < 0) throw Bad("변경 묶음의 줄 수가 머리글과 달라요.", "Hunk line counts do not match its header.");
                 hunk.Lines.Add(new KeyValuePair<char, string>(op, body)); previous = op; i++;
             }
@@ -206,7 +206,7 @@ namespace Pomp.Features
                 try { return PortableRelativePath.Validate(value, MaxPathChars); }
                 catch (ArgumentException) { }
             }
-            throw Bad("작업 영역 밖이나 올바르지 않은 경로가 있어요: " + value, "The patch names an invalid path: " + value);
+            throw Bad("작업 영역 밖이나 올바르지 않은 경로가 있어요: {0}", "The patch names an invalid path: {0}", value);
         }
 
         private static string Unquote(string quoted)
@@ -237,8 +237,9 @@ namespace Pomp.Features
         }
 
         private static InvalidDataException Mismatch(FileChange change) =>
-            Bad("현재 파일이 패치와 맞지 않아요: " + change.Path, "The current file does not match the patch: " + change.Path);
+            Bad("현재 파일이 패치와 맞지 않아요: {0}", "The current file does not match the patch: {0}", change.Path);
 
-        private static InvalidDataException Bad(string ko, string en) => new InvalidDataException(PompLanguage.Pick(ko, en));
+        private static InvalidDataException Bad(string ko, string en, params object?[] values) =>
+            new InvalidDataException(values.Length == 0 ? PompLanguage.Pick(ko, en) : PompLanguage.Pick(ko, en, values));
     }
 }

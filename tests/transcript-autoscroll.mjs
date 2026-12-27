@@ -84,6 +84,9 @@ try {
   info = await scrollInfo(page);
   assert.ok(info.distance < 4 && !info.hasJump, `pinned during tool progress: ${JSON.stringify(info)}`);
 
+  assert.equal(await page.evaluate(() => [...document.querySelectorAll('.md-block p')].some(p => /Paragraph line 1<br>\s*Paragraph line 2/.test(p.innerHTML))), true,
+    'an answer keeps one item per line');
+
   // Collapse tool-progress (toolEnd) and stream several chunks right away.
   await page.evaluate(() => {
     const emit = (type, payload) => window.pompMockHost.emit({ type, payload });

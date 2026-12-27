@@ -36,6 +36,12 @@ namespace Pomp.Hosting
 
         public TimeSpan PromptTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
+        /// <summary>
+        /// How long an engine may take to get ready. After 30 s it is often alive and still starting: the first start after an install or update
+        /// waits while the virus scanner checks the new files, and a busy PC is slow. Ending it then only makes the next attempt start over.
+        /// </summary>
+        public TimeSpan EngineStartTimeout { get; set; } = TimeSpan.FromSeconds(90);
+
         /// <summary>After a successful abort, how long an idle omp may take to report the stopped turns before the host ends them.</summary>
         public TimeSpan StopSettleDelay { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -60,8 +66,8 @@ namespace Pomp.Hosting
         /// <summary>How long the auth helper omp (RPC sign-in) lives without a command in flight; a running sign-in is never idle.</summary>
         public TimeSpan AuthHelperIdleTimeout { get; set; } = TimeSpan.FromMinutes(2);
 
-        /// <summary>How long the auth helper may take to start (until omp's ready frame).</summary>
-        public TimeSpan AuthHelperStartTimeout { get; set; } = TimeSpan.FromSeconds(30);
+        /// <summary>How long the auth helper may take to start (until omp's ready frame): the same engine, see <see cref="EngineStartTimeout"/>.</summary>
+        public TimeSpan AuthHelperStartTimeout { get; set; } = TimeSpan.FromSeconds(90);
 
         /// <summary>Time limit of <c>get_login_providers</c> on the auth helper.</summary>
         public TimeSpan AuthHelperProvidersTimeout { get; set; } = TimeSpan.FromSeconds(30);
@@ -124,6 +130,7 @@ namespace Pomp.Hosting
         private readonly EditorContextBuilder _contextBuilder;
         private readonly VsStateWriter _vsState;
         private readonly OmpExecutableResolver _resolver;
+        private readonly OmpInstaller _installer;
         private readonly SerialQueue _commands;
         private readonly SerialQueue _sessionReferences;
         private readonly SerialQueue _diskEdits;
@@ -385,18 +392,20 @@ namespace Pomp.Hosting
             // The sign-in helper and `omp usage` start through the same launcher as the engine (tests substitute it for all three).
             var processLauncher = launcher ?? new SystemOmpProcessLauncher(_logger);
             _processLauncher = processLauncher;
+            _installer = new OmpInstaller(_resolver, processLauncher, _logger);
             _bridge = new OmpProcessBridge(
                 BuildLaunchOptionsAsync,
                 processLauncher,
                 registry,
                 _logger,
-                _options.Bridge, VerifyEnginePoliciesAsync);
+                _options.Bridge, VerifyEnginePoliciesAsync,
+                () => _packageLoaded ? HostControlTools.NativeDefinitions(_environment is IDesktopControl) : Array.Empty<HostToolDefinition>());
             _options.AcpCatalog.BindStore(environment.DataDirectory, _logger);
             _providerCredentials = new ProviderCredentialStore(environment.DataDirectory, _logger);
             _providerSetup = new ProviderSetup(_providerCredentials, settings, environment, _resolver, processLauncher, _options, _ui,
                 () => ChatBridgeState, (command, token) => _bridge.SendCommandAsync(command, TimeSpan.FromSeconds(15), token),
                 CurrentSetupModel, CurrentSetupThinking, RequestInfoRefresh, () => RestartAsync(_disposeCts.Token), _credentialEpoch,
-                () => EngineCredentialsStale, RefreshModelSourcesAsync, _logger, _disposeCts.Token)
+                () => EngineCredentialsStale, RefreshModelSourcesAsync, _logger, _disposeCts.Token, _installer)
             {
                 ResolveEditorModel = ResolveEditorModelAsync,
                 ResolveModels = ResolveModelsAsync,
@@ -404,6 +413,7 @@ namespace Pomp.Hosting
                 FindAcpExecutable = _options.AntigravityCliLocator ?? (() => AgentClients.AcpExecutable.Find(string.IsNullOrWhiteSpace(ConversationRoot) ? null : new PathGuard(ConversationRoot))),
                 AcpConfigurationChanged = PublishAcpInfo,
                 HasNativeEngine = () => !IsAcp && _bridge.State == BridgeState.Running,
+                CurrentSessionId = () => ConversationId,
                 LocalServersPending = () => LocalServersSyncPending,
                 ConnectAcp = ConnectAcpAsync,
                 DisconnectAcp = () => (AcpLogoutRequested ?? DisconnectAcp)(),
@@ -500,8 +510,7 @@ namespace Pomp.Hosting
                 await StartAcpAsync(restart: false, cancellationToken).ConfigureAwait(false);
                 return;
             }
-            if (_options.AcpCatalog.Connected)
-                VerifyRestoredAcpCatalogAsync(_disposeCts.Token).Forget(_logger, "verify Antigravity ACP sign-in");
+            VerifyAcpCatalog();
             switch (_bridge.State)
             {
                 case BridgeState.Running:
@@ -549,6 +558,16 @@ namespace Pomp.Hosting
             }
         }
 
+        /// <summary>
+        /// Stops a reply that still runs, so its engine records what it has written. Closing several conversations asks all of them first:
+        /// their engines then finish side by side while each <see cref="Dispose"/> waits for its own.
+        /// </summary>
+        internal void StopForClose()
+        {
+            lock (_stateLock) if (_turns.Count == 0 || _turns.Values.All(turn => turn.StopRequested) && _lastChatStop != null) return;
+            QueueChatStop().Forget(_logger, "stop before closing");
+        }
+
         /// <inheritdoc />
         public void Dispose()
         {
@@ -556,6 +575,8 @@ namespace Pomp.Hosting
             {
                 return;
             }
+
+            StopForClose();
 
             try
             {
@@ -573,6 +594,8 @@ namespace Pomp.Hosting
                 solutionTimer = _solutionTimer;
                 stop = _lastChatStop;
                 _solutionTimer = null;
+                _hostRun?.Timer?.Dispose();
+                _hostRun = null;
             }
 
             solutionTimer?.Dispose();
@@ -591,9 +614,16 @@ namespace Pomp.Hosting
             UnsubscribeSharedResources();
             // An explicit stop is queued behind the prompt. Let omp record its partial message and close
             // the journal on stdin EOF before Dispose kills the process. Never wait indefinitely for a tool.
-            if (stop != null && !IsAcp)
+            var grace = _options.Bridge.GracefulStopTimeout;
+            if (stop != null && IsAcp)
             {
-                var grace = _options.Bridge.GracefulStopTimeout;
+                // The run ends once the CLI has confirmed the cancellation.
+                bool Ended() { lock (_stateLock) return _acpRun == null; }
+                if (!SpinWait.SpinUntil(() => stop.IsCompleted && Ended(), grace))
+                    _logger.Warn("Closing the conversation before Antigravity confirmed its stop.");
+            }
+            else if (stop != null)
+            {
                 if (!AsyncUtil.WaitForAsync(stop, grace).GetAwaiter().GetResult())
                     _logger.Warn("Closing the conversation before omp confirmed its stop.");
                 var shutdown = _bridge.StopAsync(false, CancellationToken.None);
@@ -601,6 +631,8 @@ namespace Pomp.Hosting
                 if (!AsyncUtil.WaitForAsync(shutdown, grace).GetAwaiter().GetResult())
                     _logger.Warn("The stopped conversation did not finish closing within the shutdown grace period.");
             }
+
+            EndOpenRuns();
 
             Cancel(_disposeCts);
             if (IsAcp) CloseAcp();
@@ -624,6 +656,8 @@ namespace Pomp.Hosting
             _dispatcher.Dispose();
             _dispatcher.Completed -= OnHostToolCompleted;
             _bridge.Dispose();
+            // After omp has ended: until then a stopped call could still write.
+            _writeHolds.Dispose();
             try { File.Delete(Path.Combine(Path.GetFullPath(_environment.DataDirectory), "omp", "pomp-overlay-" + _engineKey + ".yml")); }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { _logger.Debug("Could not remove the engine overlay: " + ex.Message); }
             _ui.Dispose();
@@ -633,6 +667,18 @@ namespace Pomp.Hosting
             {
                 _metrics.Dispose();
                 _logger.Info(_metrics.Describe());
+            }
+        }
+
+        /// <summary>The turns closing cut off: no engine event ends them any more, and their history entries would say "running" for good.</summary>
+        private void EndOpenRuns()
+        {
+            TurnState[] open;
+            lock (_stateLock) open = _turns.Values.Where(turn => turn.History != null && turn.RunId != null).ToArray();
+            foreach (var turn in open)
+            {
+                try { turn.History!.End(turn.RunId!, "aborted"); }
+                catch (Exception ex) { _logger.Warn("Run history could not be saved: " + ex.Message); }
             }
         }
 
@@ -708,12 +754,6 @@ namespace Pomp.Hosting
         private async Task<OmpLaunchOptions> BuildLaunchOptionsAsync(CancellationToken cancellationToken)
         {
             var resolution = await ResolveEngineAsync(cancellationToken).ConfigureAwait(false);
-
-            if (resolution.ConfiguredPathProblem != null)
-            {
-                _logger.Warn(resolution.ConfiguredPathProblem + " Using " + resolution.Path + " (" + resolution.Source + ") instead.");
-            }
-
             var dataDirectory = Path.GetFullPath(_environment.DataDirectory);
             var root = await ResolveWorkspaceRootAsync(dataDirectory, cancellationToken).ConfigureAwait(false);
             // A managed child belongs to the workspace it was created for, including on
@@ -749,6 +789,7 @@ namespace Pomp.Hosting
             {
                 // The state file only feeds omp's pre-edit guard: failing to provide it must not stop omp from starting.
                 CleanStaleStateDirectories(Path.Combine(dataDirectory, "state"));
+                WorkerDirectories.DeleteStale(dataDirectory, _hostProcessId, IsProcessRunning, _logger);
                 _vsState.SetDirectory(stateDirectory);
                 await _vsState.WriteAsync(true, cancellationToken).ConfigureAwait(false);
             }
@@ -758,7 +799,7 @@ namespace Pomp.Hosting
             }
 
             var package = OmpExtensionArguments.FindPackageDirectory(_environment.ExtensionDirectory);
-            var loadPackage = _settings.LoadOmpExtensions && package != null;
+            var loadPackage = _packageLoaded = _settings.LoadOmpExtensions && package != null;
             // The disk guard is independent of both optional extensions and the project rule file.
             if ((package != null || ProjectExecutionPolicy.Exists(root)) && !OmpExtensionArguments.ContainsModule(_environment.ExtensionDirectory, "./extensions/permissions.ts"))
                 throw new OmpBridgeException(PompLanguage.Pick("작업 영역 파일 보호를 적용할 수 없어요.", "Workspace file protection cannot be enforced."));
@@ -771,7 +812,7 @@ namespace Pomp.Hosting
             var sessionDirectory = ProjectData.Sessions(root);
             // The project's roles reach omp as a copy in a plugin folder (never .pomp itself, whose skills and commands omp would load too).
             string? pluginDirectory = null;
-            try { pluginDirectory = new AgentRoster(root, _options.UserHome, _options.UserTeamsDirectory) { AcpWorkers = AcpWorkersEnabled }.SyncEngineAgents(); }
+            try { pluginDirectory = new AgentRoster(root, _options.UserHome, _options.UserTeamsDirectory).SyncEngineAgents(_environment.ExtensionDirectory); }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { _logger.Warn("Could not prepare the project roles for the engine: " + ex.Message); }
             ConfigureQuestionPolicy(dataDirectory);
             var extensionArguments = OmpExtensionArguments.ChatPolicies(package, loadPackage, _questionPolicyInstalled);
@@ -781,8 +822,7 @@ namespace Pomp.Hosting
             // folder so a repository's .env can never set provider endpoints, proxies or keys for the engine.
             var launchDirectory = Path.Combine(dataDirectory, "workspace");
             Directory.CreateDirectory(launchDirectory);
-            var launch = new OmpLaunchOptions { ExecutablePath = resolution.Path!, WorkingDirectory = launchDirectory };
-            BundledEngine.UseOwnNatives(launch, dataDirectory);
+            var launch = new OmpLaunchOptions { ExecutablePath = resolution.Path!, WorkingDirectory = launchDirectory, HandshakeTimeout = _options.EngineStartTimeout };
             var launchModel = LaunchModel() ?? string.Empty;
             var launchThinking = _settings.ThinkingLevel ?? string.Empty;
             lock (_stateLock)
@@ -838,10 +878,6 @@ namespace Pomp.Hosting
             }
             launch.Environment["POMP_HOST"] = "1";
             launch.Environment["POMP_NATIVE_WORKER"] = "0";
-            var verifiedEngine = AcpWorkersEnabled;
-            var pipelineEnabled = verifiedEngine && worktreeBase != null;
-            launch.Environment["POMP_ACP_WORKERS"] = verifiedEngine ? "1" : "0";
-            launch.Environment["POMP_PIPELINE_WORKSPACE"] = pipelineEnabled ? "1" : "0";
             launch.Environment["POMP_HOST_VERSION"] = _environment.HostVersion ?? string.Empty;
             launch.Environment["POMP_VS_VERSION"] = _environment.VsVersion ?? string.Empty;
             launch.Environment["POMP_SOLUTION_ROOT"] = root;
@@ -868,7 +904,7 @@ namespace Pomp.Hosting
             launch.Environment["POMP_VERIFY_GATE"] = _settings.VerifyAfterEdits ? "1" : "0";
 
             // Read by the extension's command output (VS status, guard), which shows in the chat in the POMP language.
-            launch.Environment["POMP_LANGUAGE"] = PompLanguage.IsKorean ? "ko" : "en";
+            launch.Environment["POMP_LANGUAGE"] = PompLanguage.Current.Code;
 
             // omp's own tool-issue reporting (the report_issue tool, sent to the engine vendor's collector) is for omp's development.
             // Left on, the model spends a tool call on such a report whenever a tool surprises it.
@@ -889,7 +925,6 @@ namespace Pomp.Hosting
                     if (_workingDirectory.Length > 0) _managedInitialSession = null;
                 }
                 _workingDirectory = root;
-                _pipelineWorkspaceEnabled = pipelineEnabled;
                 // Pin the actual launch argv, not a subsequently changed profile setting.
                 _runningMcpFiles = new NativeMcpConfig(root, _options.UserHome, LaunchProfile(launch.Arguments as IReadOnlyList<string> ?? launch.Arguments.ToArray()), launchDirectory);
                 _mcpEditedDuringLaunch = false;
@@ -1036,6 +1071,8 @@ namespace Pomp.Hosting
         // The configured model omp refused at start-up; launches leave it out until the setting names another model.
         private string? _refusedModel;
 
+        /// <summary>omp was started with POMP's whole extension. Without it nothing switches the modes, teams and screen control on.</summary>
+        private volatile bool _packageLoaded;
         // The Model and Thinking level settings of the latest launch, and whether either differed from the launch before it. Until a
         // recovery has applied them, the conversation's earlier model or level is not put back over the new setting (_stateLock).
         private bool _launchSettingsKnown, _modelSettingChanged, _thinkingSettingChanged;
@@ -1057,7 +1094,7 @@ namespace Pomp.Hosting
                 if (string.IsNullOrWhiteSpace(model) || model == _refusedModel) return;
                 _refusedModel = model;
             }
-            PostNotice("warning", PompLanguage.Pick($"저장된 모델 {model!.Trim()}을(를) 찾을 수 없어 기본 모델로 시작해요.", $"The saved model {model!.Trim()} was not found; starting with the default model."));
+            PostNotice("warning", PompLanguage.Pick("저장된 모델 {0}을(를) 찾을 수 없어 기본 모델로 시작해요.", "The saved model {0} was not found; starting with the default model.", model!.Trim()));
             Task.Run(() => _bridge.StartAsync(CancellationToken.None)).Forget(_logger, "start without the saved model");
         }
 
@@ -1087,6 +1124,8 @@ namespace Pomp.Hosting
             _interactiveTerminal.ProbeAsync(_disposeCts.Token).Forget(_logger, "terminal capability");
             _vsState.Start(_options.StateRefreshInterval);
             _commands.Enqueue(RecoverSessionAsync);
+            // The command list may have been read before the recovery was queued.
+            _commands.Enqueue(RequestProviderCatalogAsync);
         }
 
         /// <summary>
@@ -1132,6 +1171,8 @@ namespace Pomp.Hosting
             EndAllTurns(
                 e.StoppedByHost ? "aborted" : "error",
                 e.StoppedByHost ? null : new UiErrorInfo { Code = "connection_lost", Message = e.Message, Retryable = true });
+            // A run whose turn had ended before was still waiting for this omp to settle: its timer must not stop work of the next one.
+            SettleHostRun();
         }
 
         private void OnDiagnostic(object? sender, string line)
@@ -1157,11 +1198,9 @@ namespace Pomp.Hosting
             lock (_stateLock)
             {
                 old = _epoch;
-                foreach (var turn in _turns.Values)
-                    if (turn.NativePipeline is NativePipeline round) CloseNativePipelineLocked(round);
                 _epoch = new CancellationTokenSource();
                 _epochConnection = connection;
-                _availableCommands = new JArray();
+                SetCommandsLocked(new JArray());
                 _commandCatalogRevision++;
                 BeginSessionRecoveryLocked();
                 _sessionFile = null;
@@ -1180,13 +1219,7 @@ namespace Pomp.Hosting
         private void CancelEpoch()
         {
             CancellationTokenSource old;
-            lock (_stateLock)
-            {
-                old = _epoch;
-                foreach (var turn in _turns.Values)
-                    if (turn.NativePipeline is NativePipeline round) CloseNativePipelineLocked(round);
-            }
-
+            lock (_stateLock) old = _epoch;
             Cancel(old);
         }
 

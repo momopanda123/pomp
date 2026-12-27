@@ -18,7 +18,7 @@
 .history-summary time { flex: none; display: grid; gap: 1px; padding-top: 1px; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .history-summary time span { font-size: 10px; }
 .history-body { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
-.history-title { display: block; font-weight: 500; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.history-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; font-weight: 500; overflow: hidden; overflow-wrap: anywhere; white-space: normal; }
 .history-meta { display: flex; gap: 6px; align-items: center; min-width: 0; font-size: .9em; }
 .history-meta > :first-child { flex: none; }
 .history-source { flex: 1 1 auto; min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }

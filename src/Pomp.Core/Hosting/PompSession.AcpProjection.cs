@@ -37,7 +37,7 @@ namespace Pomp.Hosting
             internal bool ManagedPlan;
             private bool _incompleteUser;
             private readonly Dictionary<string, Tool> _tools = new Dictionary<string, Tool>(StringComparer.Ordinal);
-            private string? _anonymous, _historyTurn, _userId, _replyId;
+            private string? _anonymous, _historyTurn, _userId, _replyId, _workerMessageId, _workerRemoteId;
             private StringBuilder? _user, _reply;
             private bool _replaying, _workerFailed;
             private int _serial;
@@ -183,7 +183,7 @@ namespace Pomp.Hosting
                             }
                             return;
                         case "session_info_update":
-                            if (update.GetString("title") is string title) ChangeInfo(info => info.SessionName = LimitPlanText(OneLine(title), 160));
+                            // The CLI titles a session after POMP's own instructions. The name is the user's; else the first question shows.
                             return;
                         case "plan":
                             if (update["entries"] is JArray plan) ChangeInfo(info =>
@@ -280,11 +280,24 @@ namespace Pomp.Hosting
                 _reply.Append(text, 0, Math.Min(text.Length, limit - _reply.Length));
             }
 
+            // One model step of a worker is one message. Agents that send no messageId start the next one at a tool call.
+            private string WorkerMessage(string? remoteId)
+            {
+                if (remoteId != null && _workerRemoteId != null && remoteId != _workerRemoteId) _workerMessageId = null;
+                _workerRemoteId = remoteId ?? _workerRemoteId;
+                return _workerMessageId ??= NextId();
+            }
+
             // A delegated job has no chat projection. Retain metadata for permission questions
             // and Live, but never forward titles, arguments, thoughts or tool results to the parent.
-            internal void WorkerUpdate(JObject update, Action<string>? progress, CancellationToken stop)
+            // Only an Ultra worker's own sub-chat (stream) shows them.
+            internal void WorkerUpdate(JObject update, Action<string>? progress, CancellationToken stop, WorkerStream? stream = null)
             {
                 var type = update.GetString("sessionUpdate");
+                string? messageId = null;
+                var text = "";
+                Tool? tool = null;
+                var first = false;
                 lock (_sync)
                 {
                     if (_workerEnded || stop.IsCancellationRequested) return;
@@ -293,32 +306,57 @@ namespace Pomp.Hosting
                         case "notice":
                             if (update.GetString("severity") == "error") _workerFailed = true;
                             return;
+                        case "agent_thought_chunk":
                         case "agent_message_chunk":
-                            var block = update["content"] as JObject;
-                            AppendReply(update.GetString("messageId"), block.GetString("type") == "text" ? block.GetString("text") ?? "" : "");
-                            return;
+                            if (type == "agent_message_chunk")
+                            {
+                                var block = update["content"] as JObject;
+                                AppendReply(update.GetString("messageId"), block.GetString("type") == "text" ? block.GetString("text") ?? "" : "");
+                            }
+                            if (stream == null) return;
+                            text = ContentText(update["content"]);
+                            if (text.Length == 0) return;
+                            messageId = WorkerMessage(update.GetString("messageId"));
+                            break;
                         case "tool_call":
                         case "tool_call_update":
                             // Some agents omit messageId or reuse it across tool rounds.
                             if (type == "tool_call") _reply?.Clear();
+                            first = type == "tool_call";
                             if (update.GetString("toolCallId") is string id)
                             {
-                                TrackTool(id, update, out _, stop);
+                                first |= !_tools.ContainsKey(id);
+                                tool = TrackTool(id, update, out _, stop);
                                 if (update.GetString("status") is "completed" or "failed" or "cancelled") _tools.Remove(id);
                             }
+                            if (first) _workerMessageId = _workerRemoteId = null;
+                            break;
+                        case "usage_update":
                             break;
                         default:
                             return;
                     }
                 }
-                if (type == "tool_call") progress?.Invoke(update.GetString("kind") switch
+                if (type == "tool_call") progress?.Invoke(WorkerToolLabel(update.GetString("kind")));
+                if (stream == null) return;
+                if (first && tool != null) stream.CountTool();
+                // Outside the lock: counting tokens can reach a budget and cancel this worker.
+                if (messageId != null) stream.OnText(messageId, type == "agent_thought_chunk" ? "thinking" : "text", text);
+                else if (type == "usage_update")
                 {
-                    "read" => PompLanguage.Pick("파일 읽는 중", "Reading files"),
-                    "edit" or "move" or "delete" => PompLanguage.Pick("파일 변경 중", "Changing files"),
-                    "search" => PompLanguage.Pick("검색 중", "Searching"),
-                    "execute" => PompLanguage.Pick("명령 실행 중", "Running a command"),
-                    _ => PompLanguage.Pick("도구 사용 중", "Using a tool"),
-                });
+                    if (AcpUsage.TurnTokens(update) is long turnTokens) stream.OnTokens(reportedTotal: turnTokens);
+                }
+                else if (tool != null && stream.Visible)
+                {
+                    if (first)
+                        stream.OnToolStart(tool.Id, tool.Title, tool.Args?.ToString(Formatting.None), WorkerToolProgress(update.GetString("kind"),
+                            update.GetString("title") ?? (update["locations"] as JArray)?.OfType<JObject>().FirstOrDefault().GetString("path"), tool.Args));
+                    var output = ToolOutput(update);
+                    if (output.Length > 0) tool.Text = LimitPlanText(output, 4000);
+                    var status = update.GetString("status");
+                    if (status is "completed" or "failed" or "cancelled") stream.OnToolEnd(tool.Id, tool.Title, tool.Text, status != "completed", null);
+                    else if (output.Length > 0) stream.OnToolUpdate(tool.Id, tool.Text, null);
+                }
             }
 
             internal string WorkerReply()

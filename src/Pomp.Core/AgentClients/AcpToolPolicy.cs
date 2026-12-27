@@ -67,10 +67,14 @@ namespace Pomp.AgentClients
         {
             if (role == null || string.Equals(role.Tools, "all", StringComparison.OrdinalIgnoreCase))
                 return All;
-            if (string.Equals(role.Tools, "readOnly", StringComparison.OrdinalIgnoreCase))
+            // omp's bundled scout and reviewers name no tools here, only that they are limited: they read, and nothing else is assumed.
+            if (string.Equals(role.Tools, "readOnly", StringComparison.OrdinalIgnoreCase) || role.CustomToolNames == null)
                 return new AcpToolPolicy("readOnly", null);
-            return new AcpToolPolicy("custom", role.CustomToolNames ?? Array.Empty<string>());
+            return new AcpToolPolicy("custom", role.CustomToolNames);
         }
+
+        /// <summary>This policy while the user's screen control is on in the chat: that switch, not a custom role's list, decides about it.</summary>
+        internal AcpToolPolicy WithDesktop() => IsCustom ? new AcpToolPolicy(RoleTools, CustomAllowed!.Append(AcpControlTools.Computer)) : this;
 
         internal AcpToolPolicy(string roleTools, IEnumerable<string>? customTools = null)
         {
@@ -137,20 +141,53 @@ namespace Pomp.AgentClients
             if (name.StartsWith("mcp_pomp-vs_", StringComparison.Ordinal) || name.StartsWith("mcp_pomp_vs_", StringComparison.Ordinal) ||
                 name.StartsWith("mcp__pomp-vs__", StringComparison.Ordinal) || name.StartsWith("mcp__pomp_vs__", StringComparison.Ordinal))
                 return null;
-            if (name.StartsWith("mcp__", StringComparison.Ordinal))
+            return SplitDirectMcpName(name) is { } direct ? direct.Name.Substring(0, direct.At) : null;
+        }
+
+        /// <summary>
+        /// The part after the prefix of <c>mcp__server__tool</c>, <c>mcp__server_tool</c> or <c>mcp_server_tool</c>, and its first
+        /// separator. After a single underscore the server's name may go on: <see cref="IsOnServer"/> tries every place.
+        /// </summary>
+        private static (string Name, int At, string Separator)? SplitDirectMcpName(string name)
+        {
+            if (!name.StartsWith("mcp_", StringComparison.Ordinal)) return null;
+            var wide = name.StartsWith("mcp__", StringComparison.Ordinal);
+            var rest = name.Substring(wide ? 5 : 4);
+            var at = wide ? rest.IndexOf("__", StringComparison.Ordinal) : -1;
+            if (at > 0) return (rest, at, "__");
+            at = rest.IndexOf('_');
+            return at > 0 ? (rest, at, "_") : null;
+        }
+
+        /// <summary>Whether the external MCP call can be one of the server with this normalized name.</summary>
+        private static bool IsOnServer(string name, JObject call, string server)
+        {
+            name = NormalizeToolName(name);
+            if (SplitDirectMcpName(name) is not { } direct)
+                return ExtractExternalMcpServer(name, call) is string named && NormalizeServerSegment(named) == server;
+            for (var at = direct.At; at > 0; at = direct.Name.IndexOf(direct.Separator, at + 1, StringComparison.Ordinal))
+                if (NormalizeServerSegment(direct.Name.Substring(0, at)) == server) return true;
+            return false;
+        }
+
+        /// <summary>Whether the conversation has this external MCP tool's server (<c>mcp:server</c>) or the tool itself (<c>mcp__server_tool</c>) off.</summary>
+        private static string? ExternalMcpRefusal(string name, JObject call, ISet<string> disabledTools)
+        {
+            const string server = "mcp:", tool = "mcp__";
+            var canonical = CanonicalToolName(name, null, call);
+            var normalized = canonical.StartsWith(tool, StringComparison.Ordinal) ? NormalizeServerSegment(canonical.Substring(tool.Length)) : null;
+            var off = disabledTools.Contains(canonical) || disabledTools.Contains(name);
+            foreach (var entry in disabledTools)
             {
-                var rest = name.Substring(5);
-                var sep = rest.IndexOf("__", StringComparison.Ordinal);
-                if (sep <= 0) sep = rest.IndexOf('_');
-                return sep > 0 ? rest.Substring(0, sep) : null;
+                if (entry.StartsWith(server, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (IsOnServer(name, call, NormalizeServerSegment(entry.Substring(server.Length))))
+                        return "This MCP server is disabled in the current conversation's tool settings.";
+                }
+                else if (normalized != null && entry.StartsWith(tool, StringComparison.OrdinalIgnoreCase))
+                    off = off || NormalizeServerSegment(entry.Substring(tool.Length)) == normalized;
             }
-            if (name.StartsWith("mcp_", StringComparison.Ordinal))
-            {
-                var rest = name.Substring(4);
-                var sep = rest.IndexOf('_');
-                return sep > 0 ? rest.Substring(0, sep) : null;
-            }
-            return null;
+            return off ? "This tool is disabled in the current conversation's tool settings." : null;
         }
 
         // Role filters, project rules and the approval gate must classify the same file tools.
@@ -354,6 +391,8 @@ namespace Pomp.AgentClients
                 if (!string.IsNullOrEmpty(server) && !string.IsNullOrEmpty(tool))
                     return "mcp__" + NormalizeServerSegment(server!) + "_" + tool;
             }
+            if (SplitDirectMcpName(name) is { } direct)
+                return "mcp__" + NormalizeServerSegment(direct.Name.Substring(0, direct.At)) + "_" + direct.Name.Substring(direct.At + direct.Separator.Length);
             return name;
         }
 
@@ -381,7 +420,7 @@ namespace Pomp.AgentClients
         internal string? CheckRoleAndToggles(string name, string? host, JObject call, bool readOnlyRun, ISet<string>? disabledTools)
         {
             var action = call.GetString("action");
-            if (host is "choose_edit_plan" or "current_time" or "sleep")
+            if (AcpControlTools.OnlyWaits(host))
                 return null;
 
             // 1. Read-only restriction (from role.Tools == "readOnly" or read-only remote/automation run).
@@ -416,20 +455,17 @@ namespace Pomp.AgentClients
                 {
                     if (disabledTools.Contains(host))
                         return "This tool is disabled in the current conversation's tool settings.";
+                    // A chat that keeps its omp session lists omp's own `task`, which stands for Ultra's workers there.
                     if (host is "delegate_task" or "task_status" or "task_cancel" or "run_team" &&
-                        disabledTools.Contains("subagent"))
+                        (disabledTools.Contains("subagent") || host != "run_team" && disabledTools.Contains("task")))
                         return "Subagent delegation is disabled in the current conversation's tool settings.";
                 }
                 else
                 {
-                    var externalServer = ExtractExternalMcpServer(name, call);
-                    if (externalServer != null)
+                    if (ExtractExternalMcpServer(name, call) != null)
                     {
-                        var norm = NormalizeServerSegment(externalServer);
-                        if (disabledTools.Contains("mcp:" + externalServer) ||
-                            disabledTools.Contains("mcp:" + norm) ||
-                            disabledTools.Contains(name))
-                            return "This MCP server is disabled in the current conversation's tool settings.";
+                        // A native chat lists each MCP tool by omp's name for it.
+                        if (ExternalMcpRefusal(name, call, disabledTools) is string refusal) return refusal;
                     }
                     else
                     {
@@ -492,7 +528,7 @@ namespace Pomp.AgentClients
             // File calls must pass the knowledge guard even without a project policy, before
             // the ACP hook can return auto_approve or force_ask for either endpoint.
             if (FileMutationKind(name) == null && !ProjectExecutionPolicy.Exists(root)) return null;
-            if (host is "choose_edit_plan" or "current_time" or "sleep") return null;
+            if (AcpControlTools.OnlyWaits(host)) return null;
 
             var policyArgs = new JObject();
             if (call.GetString("path") is string path && path.Length > 0) policyArgs["path"] = path;
@@ -501,12 +537,20 @@ namespace Pomp.AgentClients
             if (call.GetString("cwd") is string cwd && cwd.Length > 0) policyArgs["cwd"] = cwd;
 
             var canonical = CanonicalToolName(name, host, call);
-            var error = ProjectExecutionPolicy.CheckTool(root, canonical, policyArgs, roots);
-            if (error != null && !string.Equals(canonical, name, StringComparison.Ordinal) &&
-                error.IndexOf("no matching allow rule", StringComparison.OrdinalIgnoreCase) >= 0)
+            // The implicit allow of team_message is for POMP's own tool, not for an agent's tool of that name.
+            string? Check(string tool) => ProjectExecutionPolicy.CheckTool(root, tool, policyArgs, roots, allowImplicitTeamMessage: host != null);
+            static bool NoRule(string reason) => reason.IndexOf("no matching allow rule", StringComparison.OrdinalIgnoreCase) >= 0;
+            var error = Check(canonical);
+            if (!string.Equals(canonical, name, StringComparison.Ordinal))
             {
-                var rawError = ProjectExecutionPolicy.CheckTool(root, name, policyArgs, roots);
-                if (rawError == null) error = null;
+                if (error != null && NoRule(error))
+                {
+                    var rawError = Check(name);
+                    // A rule may name an MCP tool as the agent does: its denial counts too.
+                    if (rawError == null || !NoRule(rawError)) error = rawError;
+                }
+                else if (error == null && host == null && SplitDirectMcpName(name) != null && Check(name) is string denied && !NoRule(denied))
+                    error = denied;
             }
             if (error != null) return error;
 

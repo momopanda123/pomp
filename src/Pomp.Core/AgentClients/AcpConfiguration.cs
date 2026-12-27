@@ -67,9 +67,9 @@ namespace Pomp.AgentClients
                 var row = new JObject
                 {
                     ["provider"] = Provider, ["id"] = id, ["name"] = name,
-                    // The available effort variants belong to the current model, not every account model.
-                    ["thinkingLevels"] = id == Model.Id ? ThinkingLevels : new JArray(),
                 };
+                // The CLI only reports the current model's efforts. Absent means unknown; empty means none.
+                if (id == Model.Id) row["thinkingLevels"] = ThinkingLevels;
                 if (window.HasValue) row["contextWindow"] = window;
                 Models.Add(row);
             }

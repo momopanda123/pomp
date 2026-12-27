@@ -29,11 +29,11 @@ namespace Pomp.Tools
             {
                 Name = HostToolNames.ManageBreakpoints,
                 Label = "Manage Breakpoints",
-                Description = "Add, remove, enable or disable Visual Studio breakpoints. Add accepts either file+line or function, with optional condition, hit count and tracepoint log message. File paths must be inside the workspace. Every change requires user approval. Returns the binding state when known; a pending or unbound breakpoint may not hit until its code is loaded.",
+                Description = "Add, remove, enable or disable Visual Studio breakpoints. Add accepts either file+line or function, with optional condition, hit count and tracepoint log message. File paths must be inside the workspace. Every change requires user approval. Returns the text of the line and the binding state when known; a pending or unbound breakpoint may not hit until its code is loaded.",
                 Parameters = new SchemaBuilder()
                     .Enum("action", "What to do: add, remove, enable or disable.", Actions, required: true)
                     .String("file", "Workspace-relative or absolute source file of a line breakpoint.")
-                    .Integer("line", "1-based line of a line breakpoint.", 1)
+                    .Integer("line", "1-based line of a line breakpoint, as numbered by read_buffer.", 1)
                     .String("function", "Function name of a function breakpoint (action add only), e.g. MyNamespace.MyClass.Run.")
                     .String("condition", "Condition expression in the language of the code; the breakpoint only breaks when it is true (add only).")
                     .Integer("hitCount", "Hit count that triggers the breakpoint (add only).", 1)
@@ -128,6 +128,11 @@ namespace Pomp.Tools
                 var display = HostToolContext.DisplayFunc(guard);
                 var builder = new StringBuilder("Added ").Append(parsed.LogMessage == null ? "breakpoint: " : "tracepoint: ")
                     .Append(IdeWriteToolText.ShortLine(ListBreakpointsTool.FormatBreakpoint(breakpoint, display), MaxArgumentLength));
+                if (fullPath != null && await ReadLineAsync(fullPath, breakpoint.Line ?? parsed.Line!.Value, cancellationToken).ConfigureAwait(false) is string source)
+                {
+                    builder.Append("\nLine text: ").Append(source);
+                }
+
                 if (!string.IsNullOrWhiteSpace(breakpoint.BindingState))
                 {
                     builder.Append("\nBinding state: ").Append(IdeWriteToolText.ShortLine(breakpoint.BindingState, 128));
@@ -154,6 +159,22 @@ namespace Pomp.Tools
                 ? PastVerb(parsed.Action!) + " breakpoints at " + location + "."
                 : "No breakpoint at " + location + "; nothing was changed.";
             return HostToolResult.Text(outcome, new JObject { ["action"] = parsed.Action, ["changed"] = changed, ["location"] = location });
+        }
+
+        /// <summary>What the breakpoint stands on, so that a miscounted line shows at once. The breakpoint already exists: a failure here only leaves it out.</summary>
+        private async Task<string?> ReadLineAsync(string path, int line, CancellationToken cancellationToken)
+        {
+            try
+            {
+                var text = (await Adapters.TextBuffers.ReadAsync(path, cancellationToken).ConfigureAwait(false))?.Text;
+                if (text == null) return null;
+                using var reader = new System.IO.StringReader(text);
+                string? row = null;
+                for (var number = 0; number < line; number++)
+                    if ((row = reader.ReadLine()) == null) return null;
+                return TextUtil.ToSingleLine(row!, 200);
+            }
+            catch (Exception) { return null; }
         }
 
         private PermissionRequest GenericPermission() => NewPermissionRequest(
@@ -280,8 +301,8 @@ namespace Pomp.Tools
             if (parsed.HitCount.HasValue)
             {
                 var count = parsed.HitCount.Value.ToString(CultureInfo.InvariantCulture);
-                var value = parsed.HitCountMode == "greaterOrEqual" ? PompLanguage.Pick(count + " 이상", "at least " + count)
-                    : parsed.HitCountMode == "multiple" ? PompLanguage.Pick(count + "의 배수", "multiple of " + count)
+                var value = parsed.HitCountMode == "greaterOrEqual" ? PompLanguage.Pick("{0} 이상", "at least {0}", count)
+                    : parsed.HitCountMode == "multiple" ? PompLanguage.Pick("{0}의 배수", "multiple of {0}", count)
                     : count;
                 AppendLine(message, PompLanguage.Pick("적중 횟수: ", "Hit count: ") + value);
             }

@@ -118,25 +118,50 @@ namespace Pomp.Features.ModelShare
         }
     }
 
-    /// <summary>Runs <c>omp auth-broker token --json</c> / <c>omp auth-gateway token --json</c> hidden and returns the printed token (never logged).</summary>
-    internal static class ModelShareTokenCommand
+    /// <summary>The one-shot omp commands of model sharing, run hidden; their output is never logged.</summary>
+    internal static class ModelShareCommand
     {
-        private const int MaxOutputBytes = 64 * 1024;
+        private const int MaxTokenBytes = 64 * 1024;
+        private const int MaxModelsBytes = 16 * 1024 * 1024;
         private const int MaxErrorBytes = 16 * 1024;
         private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
 
+        /// <summary>The token printed by <c>omp auth-broker token --json</c> / <c>omp auth-gateway token --json</c>.</summary>
         /// <exception cref="ProviderSetupException">The command could not start, timed out, failed or printed no token.</exception>
-        public static async Task<string> RunAsync(IOmpProcessLauncher launcher, OmpLaunchOptions launch, string name, IPompLogger logger, CancellationToken cancellationToken)
+        public static async Task<string> TokenAsync(IOmpProcessLauncher launcher, OmpLaunchOptions launch, string name, IPompLogger logger, CancellationToken cancellationToken)
         {
+            var stdout = await RunAsync(launcher, launch, name + " token", MaxTokenBytes, Array.Empty<string>(), logger, cancellationToken).ConfigureAwait(false);
+            if (stdout == null) throw new ProviderSetupException(FailedText(name));
+            try
+            {
+                var token = Parse(new UTF8Encoding(false).GetString(stdout));
+                if (token != null) return token;
+            }
+            finally { Array.Clear(stdout, 0, stdout.Length); }
+            logger.Warn("omp " + name + " token printed no usable token.");
+            throw new ProviderSetupException(FailedText(name));
+        }
+
+        /// <summary>What <c>omp models ls --json</c> printed; null when it could not start, timed out or failed (logged).</summary>
+        public static async Task<string?> ModelsAsync(IOmpProcessLauncher launcher, OmpLaunchOptions launch, IReadOnlyList<string> secrets, IPompLogger logger, CancellationToken cancellationToken)
+        {
+            var stdout = await RunAsync(launcher, launch, "models", MaxModelsBytes, secrets, logger, cancellationToken).ConfigureAwait(false);
+            return stdout == null ? null : new UTF8Encoding(false).GetString(stdout);
+        }
+
+        /// <summary>The command's stdout; null when it could not start, timed out or failed (logged, without <paramref name="secrets"/>). Never started once cancelled.</summary>
+        private static async Task<byte[]?> RunAsync(IOmpProcessLauncher launcher, OmpLaunchOptions launch, string name, int maxOutputBytes, IReadOnlyList<string> secrets,
+            IPompLogger logger, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             IOmpProcess process;
             try { process = launcher.Start(launch); }
             catch (Exception ex)
             {
-                logger.Warn("omp " + name + " token could not be started: " + ex.GetType().Name);
-                throw new ProviderSetupException(FailedText(name));
+                logger.Warn("omp " + name + " could not be started: " + ex.GetType().Name);
+                return null;
             }
 
-            byte[]? stdout = null;
             using (process)
             {
                 var exited = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -148,7 +173,7 @@ namespace Pomp.Features.ModelShare
                     try { process.StandardInput.Dispose(); }
                     catch (Exception) { /* Nothing is written to it. */ }
 
-                    var output = OmpUsageRunner.ReadBoundedAsync(process.StandardOutput, MaxOutputBytes, null);
+                    var output = OmpUsageRunner.ReadBoundedAsync(process.StandardOutput, maxOutputBytes, null);
                     var errors = OmpUsageRunner.ReadBoundedAsync(process.StandardError, MaxErrorBytes, null);
                     var all = Task.WhenAll(output, errors, exited.Task);
                     using (var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
@@ -161,34 +186,23 @@ namespace Pomp.Features.ModelShare
                             catch (Exception) { /* Already gone. */ }
                             all.Observe();
                             cancellationToken.ThrowIfCancellationRequested();
-                            logger.Warn("omp " + name + " token timed out.");
-                            throw new ProviderSetupException(FailedText(name));
+                            logger.Warn("omp " + name + " timed out.");
+                            return null;
                         }
                     }
 
-                    stdout = output.Result;
                     var code = process.ExitCode;
                     if (code.HasValue && code.Value != 0)
                     {
-                        var detail = ModelShareProcess.Redact(new UTF8Encoding(false).GetString(errors.Result), Array.Empty<string>(), 300);
-                        logger.Warn("omp " + name + " token exited with code " + code.Value.ToString(CultureInfo.InvariantCulture) + ": " + (detail ?? "(no stderr)"));
-                        throw new ProviderSetupException(FailedText(name));
+                        Array.Clear(output.Result, 0, output.Result.Length);
+                        var detail = ModelShareProcess.Redact(new UTF8Encoding(false).GetString(errors.Result), secrets, 300);
+                        logger.Warn("omp " + name + " exited with code " + code.Value.ToString(CultureInfo.InvariantCulture) + ": " + (detail ?? "(no stderr)"));
+                        return null;
                     }
 
-                    var token = Parse(new UTF8Encoding(false).GetString(stdout));
-                    if (token == null)
-                    {
-                        logger.Warn("omp " + name + " token printed no usable token.");
-                        throw new ProviderSetupException(FailedText(name));
-                    }
-
-                    return token;
+                    return output.Result;
                 }
-                finally
-                {
-                    process.Exited -= onExited;
-                    if (stdout != null) Array.Clear(stdout, 0, stdout.Length);
-                }
+                finally { process.Exited -= onExited; }
             }
         }
 
@@ -210,8 +224,6 @@ namespace Pomp.Features.ModelShare
             return value;
         }
 
-        private static string FailedText(string name) => SetupText.Get(
-            "모델 공유용 " + name + " 토큰을 준비하지 못했습니다.",
-            "The " + name + " token for model sharing could not be prepared.");
+        private static string FailedText(string name) => SetupText.Get("모델 공유용 {0} 토큰을 준비하지 못했습니다.", "The {0} token for model sharing could not be prepared.", name);
     }
 }

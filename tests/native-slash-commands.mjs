@@ -2,12 +2,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once, EventEmitter } from 'node:events';
-import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { findOmpEngine } from './lib/omp-engine.mjs';
 
 const mcpFixture = `import { createInterface } from 'node:readline';
 createInterface({input:process.stdin}).on('line', line => {
@@ -21,8 +22,7 @@ createInterface({input:process.stdin}).on('line', line => {
 });`;
 
 for (const discovery of [false,true]) test(discovery ? 'shipped rpc-ui executes native text, file, skill, custom and MCP actions' : 'default POMP engine excludes bundled custom commands; typing absent names is ordinary native input', {timeout:90000}, async t => {
-  const version = (await readFile('engines/omp/engine.props', 'utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
-  const engine = process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp',version,'omp.exe');
+  const engine = findOmpEngine();
   const root = await mkdtemp(join(tmpdir(), 'pomp-native-slash-'));
   const cwd = join(root,'workspace'); await mkdir(cwd);
   const env = Object.fromEntries(['PATH','SystemRoot','ComSpec','PATHEXT'].filter(k=>process.env[k]).map(k=>[k,process.env[k]]));
@@ -32,6 +32,8 @@ for (const discovery of [false,true]) test(discovery ? 'shipped rpc-ui executes 
   // No real Git configuration, hooks, remotes, credentials or branches are used by the navigation probes.
   Object.assign(env,{GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:join(root,'fixture.gitconfig'),GIT_TERMINAL_PROMPT:'0'});
   execFileSync('git',['init','--quiet'],{cwd,env,windowsHide:true});
+  const version = execFileSync(engine,['--version'],{cwd,env,windowsHide:true,encoding:'utf8'}).match(/^omp\/(\S+)/)[1];
+  const atLeast = min => version.localeCompare(min, undefined, {numeric:true}) >= 0;
   const requests=[];let rejectedShares=0;
   const server=createServer(async (req,res)=>{
     if(req.url==='/v1/models') {res.setHeader('content-type','application/json');return res.end(JSON.stringify({data:[{id:'audit',context_length:65536,max_output_tokens:4096}]}));}
@@ -118,6 +120,9 @@ for (const discovery of [false,true]) test(discovery ? 'shipped rpc-ui executes 
     ['/refresh',/^(?:Applied the held context changes\.|Nothing to apply; the model already has the current context\.)/],
     ['/force absent-fixture-tool',/Tool "absent-fixture-tool" is not currently active/], ['/force: absent-fixture-tool',/Tool "absent-fixture-tool" is not currently active/],
     ['/forget-approvals',/Remembered approvals forgotten/],
+    ...(atLeast('19.8.12') ? [['/text-tools',/Text tool calls for local-proof\/audit: off/]] : []),
+    ...(atLeast('19.8.13') ? [['/dose',/does not take neuron doses/]] : []),
+    ['/goal',/Usage: \/goal <objective>/], ['/loop',/Loop mode enabled/], ['/loop',/Loop mode disabled/],
   ]) await t.test(line,()=>local(line,answer));
   assert.equal(rejectedShares,1,'the disposable receiver refused the only share attempt');
   // /fresh rotates the provider-side id, so the RPC input guard marks the otherwise successful
@@ -171,6 +176,9 @@ for (const discovery of [false,true]) test(discovery ? 'shipped rpc-ui executes 
   {const before=requests.length;const {start,id}=await rpc('prompt',{message:'/annotate "example text"'});await wait(start,f=>f.type==='prompt_result'&&f.id===id);
    assert.equal(requests.length,before);assert.ok(!frames.slice(start).some(f=>f.type==='extension_ui_request'&&['select','editor','input','form'].includes(f.method)));}
   assert.match(await modelInput('/ratchet isolated-flow'),/<ratchet-request>\s*isolated-flow\s*<\/ratchet-request>/);
+  // The interview kickoff reaches the model as a hidden message carrying the rough goal.
+  {const from=requests.length;const {id,start}=await rpc('prompt',{message:'/guided-goal fixture-objective'});await wait(start,f=>f.type==='prompt_result'&&f.id===id);
+   assert.match(JSON.stringify(requests.slice(from).at(-1)?.messages??[]),/<rough-goal>[^<]*fixture-objective[^<]*<\/rough-goal>/);}
   // Last: relocating the real native session changes its cwd (the VS host has its own workspace).
   await local('/move '+extra,/Moved to .*extra/);await local('/session info',/CWD: .*extra/);
   await local('/cd '+cwd,/Moved to .*workspace/);await local('/session info',/CWD: .*workspace/);

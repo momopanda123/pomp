@@ -1,10 +1,9 @@
-import { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
+import { useCallback, useMemo } from 'react';
 import { roleTitle } from '../bundledDescriptions';
 import type { ConversationPartner } from '../conversationProtocol';
 import { useT } from '../i18n';
-import type { BackgroundAgentJob, SendTarget } from '../protocol';
+import type { SendTarget } from '../protocol';
 import { targetKey, useRoster } from '../teamsCache';
-import { useWorkState } from '../work/store';
 import { byName } from './ui';
 
 type Named = { kind: 'agent' | 'team'; id: string };
@@ -23,36 +22,11 @@ export function relayTarget(target: SendTarget | undefined, partner?: Conversati
   return local ? undefined : target;
 }
 
-const noWorkers: readonly BackgroundAgentJob[] = [];
-
-/** A transient lookup failure must not drop a selected live worker. A scope change or disconnect must. */
-function useLiveWorkers(workspaceKey?: string, sessionId?: string) {
-  const background = useWorkState('background');
-  const known = useRef<{ workspaceKey?: string; sessionId?: string; jobs: readonly BackgroundAgentJob[] }>(undefined);
-  const jobs = useMemo(() => {
-    if (background?.state === 'archived') return noWorkers;
-    const last = known.current;
-    const previous = last && last.workspaceKey === workspaceKey && last.sessionId === sessionId ? last.jobs : noWorkers;
-    if (background?.state !== 'live' || background.sessionId !== sessionId) return previous;
-    // Progress updates alone don't change recipient labels, order or routing.
-    const running = background.jobs.filter(job => job.status === 'running');
-    return running.length === previous.length && running.every((job, i) => job.id === previous[i]!.id && job.agent === previous[i]!.agent)
-      ? previous : running;
-  }, [background, sessionId, workspaceKey]);
-  useLayoutEffect(() => { known.current = { workspaceKey, sessionId, jobs }; }, [workspaceKey, sessionId, jobs]);
-  return jobs;
-}
-
-interface RecipientScope {
-  workspaceKey?: string; sessionId?: string; partner?: ConversationPartner;
-  selectedTarget?: SendTarget;
-}
-
-export function useRecipients({ workspaceKey, sessionId, partner, selectedTarget }: RecipientScope) {
+/** Recipients are teams and agents only: a running subagent of a conversation is never listed as one. */
+export function useRecipients({ partner, selectedTarget }: { partner?: ConversationPartner; selectedTarget?: SendTarget }) {
   const t = useT();
   const roster = useRoster();
-  const workers = useLiveWorkers(workspaceKey, sessionId);
-  // Mentions and slash commands can name this tab too, but never a worker instance.
+  // Mentions and slash commands can name this tab too.
   const catalog = useMemo(() => {
     const teams = roster.runnableTeams.map(team => named({ kind: 'team', id: team.id }, team.title || team.id)).sort(order);
     const agents = roster.roles.map(role => named({ kind: 'agent', id: role.name }, roleTitle(role, t))).sort(order);
@@ -75,20 +49,8 @@ export function useRecipients({ workspaceKey, sessionId, partner, selectedTarget
     return { teams, agents, mentions, resolve };
   }, [roster, t]);
 
-  const choices = useMemo(() => {
-    const teams = partner?.kind === 'team' ? catalog.teams.filter(item => relayTarget(item.target, partner)) : catalog.teams;
-    if (partner?.kind !== 'agent' && !workers.length) return teams.concat(catalog.agents);
-    const agents = catalog.agents.filter(item => relayTarget(item.target, partner));
-    for (const job of workers) {
-      if (partner?.kind === 'agent' && partner.id && partner.id === job.agent) continue;
-      const name = `${roleTitle(roster.role(job.agent), t, job.agent)} #${job.id.slice(-8)}`;
-      const target = { kind: 'instance', id: job.id } as const;
-      agents.push({ key: targetKey(target), target, avatar: { kind: 'agent', id: job.agent }, name,
-        label: `${name} · ${t('agents.status.running')}`, title: `${job.agent} · ${job.id}` });
-    }
-    if (workers.length) agents.sort(order);
-    return teams.concat(agents);
-  }, [catalog, roster, workers, partner?.kind, partner?.id, t]);
+  const choices = useMemo(() => [...catalog.teams, ...catalog.agents].filter(item => relayTarget(item.target, partner)),
+    [catalog, partner?.kind, partner?.id]);
 
   const index = useMemo(() => {
     if (!selectedTarget) return -1;

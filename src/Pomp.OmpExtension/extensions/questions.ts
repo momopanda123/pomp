@@ -1,7 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { readFileSync, statSync } from 'node:fs';
-import { changesProjectFiles, EDIT_PLAN_TOOL } from '../lib/tool-targets.ts';
+import { changesProjectFiles, EDIT_PLAN_TOOL, WORKER_HOST_TOOLS } from '../lib/tool-targets.ts';
 import { pick } from '../lib/vs-state.ts';
+import { isReviewTurnActive } from './permissions.ts';
 
 // Tool use is not a Q&A topic: the enabled tools and the permission mode decide it, and the host asks when an approval is due.
 const toolUse = 'Never ask whether to use a tool, run a command or control the screen, neither through ask nor as a question in the reply: the enabled tools and the permission mode already decide that. Call the tool when the step serves the request; the host asks the user when an approval is required.';
@@ -10,9 +11,9 @@ const PLAN_CHARS = 1200;
 const PLAN_LINES = 7;
 const PLAN_TITLE_CHARS = 120;
 const PLAN_FORMAT = `Write each plan as a short title line (up to ${PLAN_TITLE_CHARS} characters), then up to ${PLAN_LINES - 1} lines starting with "- " that name the files or symbols in \`backticks\`, what changes, and how it differs from the other plans.`;
-const interactive = `Q&A is ON. It covers how to change code, not tool use. Before changing files on each user request, inspect what is needed, then call ${EDIT_PLAN_TOOL} alone. Supply concrete implementation plans in the user's language: say what each changes and why the alternatives differ. ${PLAN_FORMAT} Wait for the user's answer in the chat card, then in a later tool batch implement only the plan they selected, or the plan they typed there instead of yours. Never change files by other means (shell, scripts, eval or delegation) before the user answers. No edit card is needed for requests that do not change files. Call ask only when the task itself is ambiguous, and wait for the answer. ${toolUse}`;
+const interactive = `Q&A is ON. It covers how to change code, not tool use. Before changing files on each user request, inspect what is needed, then call ${EDIT_PLAN_TOOL} alone. Supply concrete implementation plans in the user's language: say what each changes and why the alternatives differ. ${PLAN_FORMAT} Wait for the user's answer in the chat card, then in a later tool batch implement only the plan they selected, or the plan they typed there instead of yours. Never change files by other means (shell, scripts, eval or delegation) before the user answers. No edit card is needed for requests that do not change files, but delegate_task and run_team start only after a plan is selected, except in a read-only request. Call ask only when the task itself is ambiguous, and wait for the answer. ${toolUse}`;
 const textOnly = `Interactive questions are off. If the task itself is ambiguous, ask in ordinary chat text and end the turn; do not choose for the user. ${toolUse}`;
-const needsPlan = `Before changing files, call ${EDIT_PLAN_TOOL} alone with concrete implementation plans and wait for the user's choice. Do not change files via shell, scripts, eval or delegation instead.`;
+const needsPlan = `Before changing files or starting workers, call ${EDIT_PLAN_TOOL} alone with concrete implementation plans and wait for the user's choice. Do not change files via shell, scripts, eval or delegation instead.`;
 const stopped = 'No edit plan was selected. Do not ask again or change files, including via shell, scripts, eval or delegation.';
 // The card's free-text row: how often an empty or cancelled text returns to the plans, and how much typed text is kept.
 const OWN_PLAN_ROUNDS = 8;
@@ -26,6 +27,12 @@ function policyStamp(file: string): string | undefined {
     if (stat.size === 4n && readFileSync(file, 'utf8') === 'true') return `${stat.ino}:${stat.ctimeNs}:${stat.mtimeNs}`;
   } catch { /* missing/invalid preference means OFF */ }
   return undefined;
+}
+
+/** Whether starting host workers needs a selected plan now: Q&A is ON and the turn is not a read-only request. */
+export function planCardNeeded(): boolean {
+  const file = process.env.POMP_QUESTIONS_FILE;
+  return !!file && policyStamp(file) !== undefined && !isReviewTurnActive();
 }
 
 interface EditTurn {
@@ -65,7 +72,7 @@ export default function questions(pi: ExtensionAPI): void {
     if (ctx.agent?.kind === 'sub') childTurn = editSession.turn;
     else if (!editSession.turn) reset(ctx);
     const on = refresh(current(ctx));
-    // Standalone policy and restricted native agent roles do not run the POMP tool picker.
+    // Standalone policy and restricted native agent roles do not run the POMP tool picker. Host worker tools bring the card themselves (syncHostTools).
     if (on && typeof pi.getActiveTools === 'function' && typeof pi.setActiveTools === 'function') {
       const active = pi.getActiveTools();
       if (!active.includes(EDIT_PLAN_TOOL) && active.some(name => changesProjectFiles(name)) && pi.getAllTools().some(t => t.name === EDIT_PLAN_TOOL))
@@ -88,14 +95,26 @@ export default function questions(pi: ExtensionAPI): void {
   pi.on('tool_call', (event, ctx) => {
     const turn = current(ctx);
     const name = event.toolName;
-    if (name !== 'ask' && name !== EDIT_PLAN_TOOL && !changesProjectFiles(name, event.input ?? {})) return;
+    // In a read-only turn permissions.ts decides which workers may start, and those cannot change files.
+    const startsWorkers = WORKER_HOST_TOOLS.has(name) && !isReviewTurnActive();
+    if (name !== 'ask' && name !== EDIT_PLAN_TOOL && !startsWorkers && !changesProjectFiles(name, event.input ?? {})) return;
     if (!refresh(turn)) {
       if (name === 'ask' || name === EDIT_PLAN_TOOL) return { block: true, reason: textOnly };
       return;
     }
     if (name === 'ask') return;
     if (name === EDIT_PLAN_TOOL) return turn?.stopped ? { block: true, reason: stopped } : undefined;
-    if (turn?.selected && turn.selected.batch !== batch) return;
+    if (turn?.selected && turn.selected.batch !== batch) {
+      // Bind the card's answer to this exact host call. Never take an approved scope from model arguments.
+      if (startsWorkers) {
+        const sessionId = ctx.sessionManager?.getSessionId();
+        const toolCallId = event.toolCallId;
+        if (!sessionId || !toolCallId || !turn.ui) return { block: true, reason: needsPlan };
+        const note = JSON.stringify({ sessionId, toolCallId, plan: turn.selected.plan });
+        turn.ui.notify('pomp-worker-plan:' + Buffer.from(note).toString('base64'), 'info');
+      }
+      return;
+    }
     return { block: true, reason: turn?.stopped ? stopped : needsPlan };
   });
 
@@ -159,7 +178,8 @@ export default function questions(pi: ExtensionAPI): void {
         turn.pending = undefined;
         if (editSession.turn === turn && turn.stamp === stamp && !turn.selected) turn.stopped = true;
       }
-      return result(stopped);
+      // The host ends a team turn without an error when the user themself chose no changes.
+      return controller.signal.aborted ? result(stopped) : { ...result(stopped), details: { declined: true } };
     },
   } as never);
   pi.registerCommand('pomp-question-policy', {

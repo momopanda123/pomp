@@ -66,7 +66,7 @@
 .context-count { height: var(--pomp-bar-height); padding: 1px 4px; border: 1px solid var(--pomp-border); border-radius: var(--pomp-radius); background: transparent; color: var(--pomp-muted-fg); font-size: .82em; white-space: nowrap; cursor: pointer; }
 .composer-bar > .btn { flex: none; width: var(--pomp-bar-height); height: var(--pomp-bar-height); min-height: var(--pomp-bar-height); padding: 2px; font-size: 0; gap: 0; }
 .composer-bar > .btn .icon { width: 13px; height: 13px; }
-.composer-bar .pickers-composer { min-width: 0; margin: 0; position: static; }
+.composer-bar .pickers-composer { min-width: min(104px, 40%); margin: 0; position: static; }
 .composer-bar .picker-row { flex-wrap: nowrap; gap: var(--bar-gap); }
 .composer-bar .picker-model { anchor-name: --model-picker; flex: 1 1 auto; min-width: 36px; }
 .composer-bar .picker-thinking { anchor-name: --thinking-picker; flex: 1 0 auto; max-width: calc(100% - 36px - 3 * var(--bar-toggle-width) - 4 * var(--bar-gap)); }
@@ -182,17 +182,38 @@
   .mode-worker > .btn.small { padding-inline: 3px; gap: 2px; }
 }
 .mode-worker { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--pomp-fg); anchor-scope: --worker-picker; }
-.mode-worker > button[aria-expanded="true"] { anchor-name: --worker-picker; }
+.mode-worker > button[aria-expanded="true"]:not(.mode-worker-progress) { anchor-name: --worker-picker; }
 .mode-worker .picker-pop.up { position-anchor: --worker-picker; --picker-width: 280px; }
 .mode-worker > .mode-thinking[aria-expanded="true"] ~ .picker-pop.up { --picker-width: 10em; }
-.mode-worker-ops { display: flex; flex: none; gap: 2px; }
-.mode-worker-ops .btn { width: 20px; height: 20px; min-height: 0; padding: 0; line-height: 1; }
+.mode-worker-ops { display: flex; flex: none; }
+.mode-worker-ops .btn, .btn.mode-worker-add { flex: none; width: 20px; height: 20px; min-height: 0; padding: 0; line-height: 1; }
 .mode-worker > button { min-width: 0; max-width: 100%; white-space: nowrap; gap: 3px; }
 .mode-worker > button:not(.mode-thinking) { flex: 1 1 0; justify-content: space-between; }
 .mode-worker > .mode-thinking { flex: none; max-width: 44%; }
 .mode-timeline:has(.mode-workers) { flex-wrap: wrap; }
-.mode-timeline .mode-workers { flex: 1 1 16em; }
+.mode-timeline .mode-workers { flex: 1 1 11em; }
+.mode-timeline .mode-workers:has(.mode-worker-progress) { flex-basis: 100%; }
 .mode-worker > button > svg { flex: none; }
+/* The name is never cut while the row can hold it: the progress message moves to the next line instead. */
+.mode-timeline .mode-worker:has(.mode-worker-progress) { flex-wrap: wrap; }
+.mode-timeline .mode-worker > button:not(.mode-thinking):not(.mode-worker-progress) { flex: 0 1 auto; min-width: 4.5em; max-width: 100%; }
+.mode-timeline .mode-worker > .mode-thinking { max-width: 34%; }
+.mode-timeline .mode-worker > .mode-worker-progress { flex: 1 1 7em; min-width: 0; justify-content: flex-start; gap: 4px; padding-inline: 5px; color: var(--pomp-muted-fg); }
+.mode-timeline .mode-worker > .mode-worker-progress:is(.status-running, .is-open) { color: var(--pomp-fg); }
+.mode-timeline .mode-worker > .mode-worker-progress.is-open { border-color: var(--pomp-focus-border); background: var(--pomp-active-bg); }
+.mode-worker-progress > .spinner { width: 10px; height: 10px; }
+.mode-worker-progress.status-completed > svg:first-child { color: var(--pomp-success); }
+.mode-worker-progress.status-error > svg:first-child { color: var(--pomp-error); }
+.mode-worker-progress-text { flex: 1 1 auto; min-width: 0; text-align: left; }
+.mode-worker-progress-count { flex: none; }
+/* The room goes to the names and the message; both pickers keep their full label as title and accessible name. */
+@container (max-width: 480px) {
+  .mode-worker:has(.mode-worker-progress) .mode-worker-label { display: none; }
+}
+@container (max-width: 260px) {
+  .mode-timeline .mode-worker:has(.mode-worker-progress) > button:not(.mode-thinking):not(.mode-worker-progress) { flex: 1 1 auto; }
+  .mode-timeline .mode-worker > .mode-worker-progress { flex-basis: 100%; }
+}
 .mode-worker .picker-pop, .mode-persistent-thinking .picker-pop { font-size: var(--pomp-font-size); white-space: normal; }
 .mode-persistent-thinking { min-width: 0; }
 .mode-persistent-thinking > .btn.small { max-width: 100%; white-space: nowrap; gap: 2px; padding-inline: 4px; }
@@ -203,19 +224,22 @@
 }
 .mode-warning { color: var(--pomp-warning); }
 @container (max-width: 34em) {
-  .mode-timeline .mode-tokens:nth-child(n+4), .mode-timeline:has(.mode-worker) .mode-tokens:nth-child(n+3) { display: none; }
+  .mode-timeline:not(:has(.mode-workers)) .mode-tokens:nth-child(n+4) { display: none; }
 }
+/* Ultra's workers wrap to their own row, so the tokens keep their place beside the status. */
 @container (max-width: 26em) {
-  .mode-timeline .mode-remaining, .mode-timeline .mode-tokens:not(:nth-child(2)) { display: none; }
+  .mode-timeline .mode-remaining, .mode-timeline:not(:has(.mode-workers)) .mode-tokens:not(:nth-child(2)) { display: none; }
 }
-@container (max-width: 19em) { .mode-timeline > span:nth-child(n+3) { display: none; } }
+@container (max-width: 19em) {
+  .mode-timeline:not(:has(.mode-workers)) > span:nth-child(n+3), .mode-timeline:has(.mode-workers):has(.mode-tokens) > span:not(.mode-warning, .mode-tokens) { display: none; }
+}
 @media (max-width: 299px) {
   /* Never collapse the submodel or time limit to an unlabeled icon. */
   .mode-timeline { margin-inline: 6px; }
   .mode-timeline:has(.mode-duration-edit) { flex-wrap: wrap; }
   .mode-timeline .mode-workers { flex-basis: 100%; }
   .mode-worker { gap: 2px; }
-  .mode-worker-ops .btn { width: 18px; height: 18px; }
+  .mode-worker-ops .btn, .btn.mode-worker-add { width: 18px; height: 18px; }
   .mode-worker .picker-option { flex-wrap: wrap; row-gap: 1px; }
   .mode-worker .picker-hint { margin-left: 18px; max-width: calc(100% - 18px); }
   .mode-worker .picker-label { flex: 1 1 calc(100% - 18px); }
@@ -233,7 +257,7 @@
   .mode-pending:has(.mode-workers) > .mode-actions { gap: 2px; }
 }
 @media (max-width: 299px) {
-  .mode-pending > .mode-workers { flex-basis: 120px; }
+  .mode-pending > .mode-workers { flex-basis: 100px; }
   .mode-pending > .mode-workers + .mode-actions { flex-basis: 100%; justify-content: flex-end; }
 }
 .fast-toggle.failed { box-shadow: inset 0 0 0 2px var(--pomp-error); }
@@ -280,9 +304,5 @@
   .shell-tab:not([aria-selected='true']) .tab-label { display: none; }
 }
 @media (max-width: 509px) {
-  html:lang(en) .shell-tab:not([aria-selected='true']) .tab-label { display: none; }
+  html:not(:lang(ko)) .shell-tab:not([aria-selected='true']) .tab-label { display: none; }
 }
-.shell-menu-info { margin-top: 3px; padding: 5px 8px 3px; border-top: 1px solid var(--pomp-border); color: var(--pomp-muted-fg); font-size: .92em; overflow-wrap: anywhere; cursor: default; }
-.shell-menu-info.unverified { color: var(--pomp-warning); }
-.engine-notice > .icon { color: var(--pomp-warning); flex: none; }
-.engine-notice .banner-text { display: block; overflow-wrap: anywhere; }

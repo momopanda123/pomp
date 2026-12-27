@@ -182,9 +182,7 @@ namespace Pomp.Features
             return Strict.GetBytes(text);
         }
         /// <summary>"스킬 파일이 너무 커요." (the noun is the Korean/English subject, e.g. 스킬 파일 / skill file).</summary>
-        internal static ArgumentException TooLarge(string koreanNoun, string englishNoun, int limit, long actual) => new ArgumentException(PompLanguage.Pick(
-            koreanNoun + "이 너무 커요.",
-            "The " + englishNoun + " is too large."));
+        internal static ArgumentException TooLarge(string koreanNoun, string englishNoun, int limit, long actual) => new ArgumentException(PompLanguage.Pick("{0}이 너무 커요.", "The {0} is too large.", PompLanguage.Pick(koreanNoun, englishNoun)));
         internal static string Number(long value) => value.ToString("N0", CultureInfo.InvariantCulture);
         internal static string ScopeName(string scope) => scope == "user" ? PompLanguage.Pick("사용자", "user") : PompLanguage.Pick("프로젝트", "project");
         /// <summary>

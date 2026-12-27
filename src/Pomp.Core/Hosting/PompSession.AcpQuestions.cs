@@ -30,7 +30,7 @@ namespace Pomp.Hosting
             var newline = plan.IndexOf('\n');
             if ((newline < 0 ? plan.Length : newline) > 120) return false;
             var title = (newline < 0 ? plan : plan.Substring(0, newline)).Replace("**", "").Replace("`", "").Trim();
-            return title.Length != 0 && title is not (AcpOwnPlanEn or AcpOwnPlanKo or AcpDeclinePlanEn or AcpDeclinePlanKo);
+            return title.Length != 0 && !PompLanguage.IsLabel(title, AcpOwnPlanKo, AcpOwnPlanEn) && !PompLanguage.IsLabel(title, AcpDeclinePlanKo, AcpDeclinePlanEn);
         }
 
         private static List<string> AcpPlanOptions(JObject args)

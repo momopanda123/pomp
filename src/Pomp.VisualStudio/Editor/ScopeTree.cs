@@ -389,7 +389,7 @@ namespace Pomp.VisualStudio.Editor
                     {
                         int first = range.StartLine + 1, last = Math.Max(first, range.EndLine + (range.EndColumn == 0 ? 0 : 1));
                         string span = first == last ? first.ToString() : first + "~" + last;
-                        lines = "   " + (showFile ? System.IO.Path.GetFileName(target.FullPath) + ":" + span : PompLanguage.Pick(span + "행", "L" + span));
+                        lines = "   " + (showFile ? System.IO.Path.GetFileName(target.FullPath) + ":" + span : PompLanguage.Pick("{0}행", "L{0}", span));
                     }
                     return (Item.IsEstimated ? PompLanguage.Pick("추정 · ", "Estimated · ") : "") +
                         (Distinguish ? ScopeSpan.DistinctLabel(Item) : Item.Label + lines);

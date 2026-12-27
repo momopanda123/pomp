@@ -50,7 +50,7 @@ namespace Pomp.Features.ModelShare
         private readonly IOmpProcessLauncher _launcher;
         private readonly IModelShareCertificateFactory _certificates;
         private readonly IPompLogger _logger;
-        private readonly OmpExecutableResolver _resolver = new OmpExecutableResolver();
+        private readonly OmpInstaller _installer;
         private readonly string _folder;
         private readonly string _settingsPath;
         private readonly string _identityPath;
@@ -78,6 +78,7 @@ namespace Pomp.Features.ModelShare
             _launcher = launcher ?? throw new ArgumentNullException(nameof(launcher));
             _certificates = certificates ?? throw new ArgumentNullException(nameof(certificates));
             _logger = logger ?? NullPompLogger.Instance;
+            _installer = new OmpInstaller(new OmpExecutableResolver(), _launcher, _logger);
             _folder = Path.Combine(Path.GetFullPath(environment.DataDirectory), "model-share");
             _settingsPath = Path.Combine(_folder, "settings.json");
             _identityPath = Path.Combine(_folder, "identity.pfx.dpapi");
@@ -419,13 +420,14 @@ namespace Pomp.Features.ModelShare
                 }
             }
 
-            var front = run.Attach(ModelShareTlsFront.Bind(address, share.Port, certificate, Register, message => OnRunFault(run, message), _logger));
+            // Before the port is bound: an install takes minutes, and connections would wait unanswered in the backlog.
+            var engine = await ResolveEngineAsync(token).ConfigureAwait(false);
+            var front = run.Attach(ModelShareTlsFront.Bind(address, share.Port, certificate, Register, message => OnRunFault(run, message), _logger,
+                modelId => run.Efforts!.LookupAsync(modelId)));
             token.ThrowIfCancellationRequested();
-
-            var engine = ResolveEngine();
             // Each command is a cold omp start: run both at once.
-            var brokerTokenRun = ModelShareTokenCommand.RunAsync(_launcher, engine.Launch("auth-broker", "token", "--json"), "auth-broker", _logger, token);
-            var gatewayTokenRun = ModelShareTokenCommand.RunAsync(_launcher, engine.Launch("auth-gateway", "token", "--json"), "auth-gateway", _logger, token);
+            var brokerTokenRun = ModelShareCommand.TokenAsync(_launcher, engine.Launch("auth-broker", "token", "--json"), "auth-broker", _logger, token);
+            var gatewayTokenRun = ModelShareCommand.TokenAsync(_launcher, engine.Launch("auth-gateway", "token", "--json"), "auth-gateway", _logger, token);
             await Task.WhenAll(brokerTokenRun, gatewayTokenRun).ConfigureAwait(false);
             var brokerToken = brokerTokenRun.Result;
             var gatewayToken = gatewayTokenRun.Result;
@@ -441,15 +443,32 @@ namespace Pomp.Features.ModelShare
 
             var gatewayPort = FreeLoopbackPort(brokerPort);
             var gatewayLaunch = engine.Launch("auth-gateway", "serve", "--bind=127.0.0.1:" + gatewayPort.ToString(CultureInfo.InvariantCulture), "--clients=" + _gatewayClientsPath);
-            gatewayLaunch.Environment["OMP_AUTH_BROKER_URL"] = brokerUrl;
-            gatewayLaunch.Environment["OMP_AUTH_BROKER_TOKEN"] = brokerToken;
+            UseBroker(gatewayLaunch);
             var gateway = run.Attach(ModelShareProcess.Start(_launcher, gatewayLaunch, "auth-gateway", secrets, _logger, process => OnRunFault(run, ExitedText(process))));
             run.Processes.Add(gateway);
-            var models = await WaitReadyAsync(run, gateway, "http://127.0.0.1:" + gatewayPort.ToString(CultureInfo.InvariantCulture) + "/v1/models", gatewayToken, true, GatewayReadyTimeout, token).ConfigureAwait(false);
+            var gatewayUrl = "http://127.0.0.1:" + gatewayPort.ToString(CultureInfo.InvariantCulture);
+            var models = await WaitReadyAsync(run, gateway, gatewayUrl + "/v1/models", gatewayToken, true, GatewayReadyTimeout, token).ConfigureAwait(false);
+            run.Efforts = new ModelShareEfforts(
+                () => ReadOkAsync(run.Http, gatewayUrl + "/v1/pi/models", gatewayToken, token),
+                () =>
+                {
+                    // The same sign-ins and model cache as the gateway's.
+                    var list = engine.Launch("models", "ls", "--json", "--no-extensions");
+                    UseBroker(list);
+                    return ModelShareCommand.ModelsAsync(_launcher, list, secrets, _logger, token);
+                },
+                _logger);
+            await run.Efforts.ReadAsync().ConfigureAwait(false);
 
             token.ThrowIfCancellationRequested();
             front.Start(gatewayPort);
             return models;
+
+            void UseBroker(OmpLaunchOptions launch)
+            {
+                launch.Environment["OMP_AUTH_BROKER_URL"] = brokerUrl;
+                launch.Environment["OMP_AUTH_BROKER_TOKEN"] = brokerToken;
+            }
         }
 
         /// <summary>Polls <paramref name="url"/> until it answers 200 (at most <paramref name="timeout"/>); optionally counts models available to chat.</summary>
@@ -462,20 +481,8 @@ namespace Pomp.Features.ModelShare
                 if (process.HasExited) throw new ProviderSetupException(ExitedText(process));
                 try
                 {
-                    using (var attempt = CancellationTokenSource.CreateLinkedTokenSource(token))
-                    using (var request = new HttpRequestMessage(HttpMethod.Get, url))
-                    {
-                        attempt.CancelAfter(ProbeTimeout);
-                        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
-                        using (var response = await run.Http.SendAsync(request, HttpCompletionOption.ResponseContentRead, attempt.Token).ConfigureAwait(false))
-                        {
-                            if (response.StatusCode == HttpStatusCode.OK)
-                            {
-                                if (!countModels) return null;
-                                return CountModels(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
-                            }
-                        }
-                    }
+                    var text = await ReadOkAsync(run.Http, url, bearer, token).ConfigureAwait(false);
+                    if (text != null) return countModels ? CountModels(text) : null;
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested && (ex is HttpRequestException || ex is OperationCanceledException || ex is IOException))
                 {
@@ -487,11 +494,25 @@ namespace Pomp.Features.ModelShare
                     var tail = process.Tail();
                     _logger.Warn("Model sharing: " + process.Name + " did not become ready in time." + (tail == null ? "" : " Output: " + tail));
                     throw new ProviderSetupException(SetupText.Get(
-                        process.Name + "이(가) " + timeout.TotalSeconds.ToString("0", CultureInfo.InvariantCulture) + "초 안에 준비되지 않았습니다.",
-                        process.Name + " was not ready within " + timeout.TotalSeconds.ToString("0", CultureInfo.InvariantCulture) + " s."));
+                        "{0}이(가) {1}초 안에 준비되지 않았습니다.",
+                        "{0} was not ready within {1} s.",
+                        process.Name, timeout.TotalSeconds.ToString("0", CultureInfo.InvariantCulture)));
                 }
 
                 await Task.Delay(250, token).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>One GET on loopback, at most <see cref="ProbeTimeout"/>: the text of a 200 answer, or null for another status.</summary>
+        private static async Task<string?> ReadOkAsync(HttpClient http, string url, string bearer, CancellationToken token)
+        {
+            using (var attempt = CancellationTokenSource.CreateLinkedTokenSource(token))
+            using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+            {
+                attempt.CancelAfter(ProbeTimeout);
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+                using (var response = await http.SendAsync(request, HttpCompletionOption.ResponseContentRead, attempt.Token).ConfigureAwait(false))
+                    return response.StatusCode == HttpStatusCode.OK ? await response.Content.ReadAsStringAsync().ConfigureAwait(false) : null;
             }
         }
 
@@ -523,9 +544,8 @@ namespace Pomp.Features.ModelShare
         {
             var code = process.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "?";
             var tail = process.Tail();
-            var korean = process.Name + "이(가) 종료되었습니다(코드 " + code + ").";
-            var english = process.Name + " exited (code " + code + ").";
-            return SetupText.Get(tail == null ? korean : korean + " " + tail, tail == null ? english : english + " " + tail);
+            var text = SetupText.Get("{0}이(가) 종료되었습니다(코드 {1}).", "{0} exited (code {1}).", process.Name, code);
+            return tail == null ? text : text + " " + tail;
         }
 
         private static int FreeLoopbackPort(int except)
@@ -693,6 +713,8 @@ namespace Pomp.Features.ModelShare
                 // Never publish defaults obtained from a failed read.
                 if (settingsSaved)
                 {
+                    try { _share.Write(_settingsPath); }
+                    catch (Exception undo) { _logger.Warn("The previous model share settings could not be restored: " + undo.GetType().Name); }
                     try { _share.WriteGatewayClients(_gatewayClientsPath); }
                     catch (Exception) { /* The gateway keeps what it read last. */ }
                 }
@@ -867,16 +889,12 @@ namespace Pomp.Features.ModelShare
 
         // ---- engine -----------------------------------------------------------------------------------------------------
 
-        /// <summary>omp resolved like the chat engine (same policy as <c>ProviderSetup.NewAuxiliaryLaunch</c>), started in <c>&lt;data&gt;\workspace</c>.</summary>
-        private Engine ResolveEngine()
+        /// <summary>omp resolved, and installed when there is none, like the chat engine; started in <c>&lt;data&gt;\workspace</c>.</summary>
+        private async Task<Engine> ResolveEngineAsync(CancellationToken token)
         {
-            var resolution = _resolver.Resolve(_settings.OmpExecutablePath, _environment.ExtensionDirectory);
-            // The same engine policy as the chat engine (docs/architecture.md "엔진 버전"): a damaged bundled engine starts nothing.
-            var refusal = BundledEngine.Refusal(resolution, _environment.ExtensionDirectory, out _);
-            if (refusal != null) throw new ProviderSetupException(refusal);
-            if (!resolution.Found) throw new ProviderSetupException(SetupText.Get("POMP 에이전트 실행 파일을 찾을 수 없습니다.", "The POMP agent executable was not found."));
-            if (resolution.ConfiguredPathProblem != null)
-                _logger.Warn(resolution.ConfiguredPathProblem + " Using " + resolution.Path + " (" + resolution.Source + ") instead.");
+            OmpExecutableResolution resolution;
+            try { resolution = await _installer.EnsureInstalledAsync(_settings.OmpExecutablePath, token).ConfigureAwait(false); }
+            catch (OmpBridgeException ex) { throw new ProviderSetupException(ex.Message); }
             string workspace;
             try
             {
@@ -888,26 +906,23 @@ namespace Pomp.Features.ModelShare
                 throw new ProviderSetupException(SetupText.Get("POMP 데이터 폴더를 준비하지 못했습니다.", "The POMP data folder could not be prepared."));
             }
 
-            return new Engine(resolution.Path!, workspace, _environment.DataDirectory);
+            return new Engine(resolution.Path!, workspace);
         }
 
         private sealed class Engine
         {
             private readonly string _path;
             private readonly string _workspace;
-            private readonly string _dataDirectory;
 
-            public Engine(string path, string workspace, string dataDirectory)
+            public Engine(string path, string workspace)
             {
                 _path = path;
                 _workspace = workspace;
-                _dataDirectory = dataDirectory;
             }
 
             public OmpLaunchOptions Launch(params string[] arguments)
             {
                 var launch = new OmpLaunchOptions { ExecutablePath = _path, WorkingDirectory = _workspace };
-                BundledEngine.UseOwnNatives(launch, _dataDirectory);
                 foreach (var argument in arguments) launch.Arguments.Add(argument);
                 return launch;
             }
@@ -1063,18 +1078,22 @@ namespace Pomp.Features.ModelShare
         {
             private readonly object _gate = new object();
             private readonly List<IDisposable> _owned = new List<IDisposable>();
+            // Only ever cancelled, never disposed: Efforts may still link to Token after Stop, and without a timer or a wait handle there is nothing to release.
             private readonly CancellationTokenSource _cts = new CancellationTokenSource();
             private bool _stopped;
 
             public Run()
             {
+                Token = _cts.Token;
                 Http = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = Timeout.InfiniteTimeSpan, MaxResponseContentBufferSize = 4 * 1024 * 1024 };
             }
 
             public HttpClient Http { get; }
-            public CancellationToken Token => _cts.Token;
+            public CancellationToken Token { get; }
             public List<ModelShareProcess> Processes { get; } = new List<ModelShareProcess>();
             public byte[]? Pin { get; set; }
+            /// <summary>Set before the listener starts.</summary>
+            public ModelShareEfforts? Efforts { get; set; }
             public string Endpoint { get; set; } = string.Empty;
             public bool Started { get; set; }
             public string? Fault { get; set; }
@@ -1104,7 +1123,7 @@ namespace Pomp.Features.ModelShare
             public void CancelStart()
             {
                 try { _cts.Cancel(); }
-                catch (ObjectDisposedException) { /* Stopped. */ }
+                catch (AggregateException) { /* A cancellation callback failed; the run is cancelled anyway and must still be released. */ }
             }
 
             public void Stop()

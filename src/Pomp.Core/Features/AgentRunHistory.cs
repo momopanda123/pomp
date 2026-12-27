@@ -21,6 +21,7 @@ namespace Pomp.Features
         /// <summary>Older builds wrote up to 2 MiB. A targeted clear must not trim their hidden entries to the view budget.</summary>
         private const int MaxFileBytes = 2 * 1024 * 1024;
         private static readonly object Gate = new object();
+        private static readonly string ThisProcess = OwnerOfThisProcess();
         private readonly string dataDirectory;
         private readonly string workspaceRoot;
         private readonly string file;
@@ -78,6 +79,7 @@ namespace Pomp.Features
                     Text = text, ReadOnly = readOnly, Attachments = PromptDisplay.CopyAttachments(attachments), RequestFiles = PromptDisplay.CopyRequestFiles(requestFiles),
                     HasEditorContext = editorContext != null, CapturedEditorContext = editorContext,
                     StartedAt = now, EndedAt = completed ? now : null, Status = completed ? "completed" : "running",
+                    Owner = completed ? null : ThisProcess,
                 });
                 Save(state); return id;
             }
@@ -100,7 +102,7 @@ namespace Pomp.Features
             lock (Gate)
             {
                 var state = Read(); var entry = state.Entries.FirstOrDefault(e => e.Id == id); if (entry == null) return;
-                entry.Status = status; entry.EndedAt = DateTimeOffset.UtcNow.ToString("O");
+                entry.Status = status; entry.EndedAt = DateTimeOffset.UtcNow.ToString("O"); entry.Owner = null;
                 if (SafeSessionId(targetSessionId) is string target) entry.TargetSessionId = target;
                 Save(state);
             }
@@ -233,6 +235,12 @@ namespace Pomp.Features
                     PromptDisplay.ValidateRequestFiles(e.RequestFiles, requireExisting: false);
                     if (e.HasEditorContext && !forDisplay && snapshots.TryGetValue(e.Id, out var saved)) e.CapturedEditorContext = saved;
                     foreach (var m in e.Members) if (m == null || m.JobId.Length > 128 || m.Agent.Length > 120 || m.Status.Length > 40 || m.ToolCount < 0 || m.Tokens < 0 || (m.DurationMs < 0) || m.Result?.Length > 8000) throw new InvalidDataException("Invalid run member.");
+                    // Its Visual Studio is gone (a crash, or a build that did not close its entries): nothing will end this run any more.
+                    if (e.Status == "running" && !OwnerRuns(e.Owner))
+                    {
+                        e.Status = "aborted"; e.Owner = null;
+                        foreach (var m in e.Members) if (m.Status == "running") m.Status = "aborted";
+                    }
                 }
                 return state;
             }
@@ -242,6 +250,17 @@ namespace Pomp.Features
                 if (forDisplay) return new AgentsHistoryStatePayload();
                 throw new InvalidOperationException("Could not read agent run history.", ex);
             }
+        }
+        private static string OwnerOfThisProcess()
+        {
+            using var process = System.Diagnostics.Process.GetCurrentProcess();
+            return process.Id + ":" + (ComputerOwnerLock.StartTicks(process.Id) ?? 0);
+        }
+        private static bool OwnerRuns(string? owner)
+        {
+            if (owner == ThisProcess) return true;
+            var parts = owner?.Split(':');
+            return parts?.Length == 2 && int.TryParse(parts[0], out var pid) && long.TryParse(parts[1], out var start) && ComputerOwnerLock.IsLive(pid, start);
         }
         private void ResolveLegacyRelayTargets(AgentsHistoryStatePayload state)
         {

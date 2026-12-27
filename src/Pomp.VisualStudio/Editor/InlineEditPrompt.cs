@@ -283,7 +283,12 @@ namespace Pomp.VisualStudio.Editor
         protected override void OnSourceInitialized(EventArgs e)
         {
             base.OnSourceInitialized(e);
-            var handle = new WindowInteropHelper(this).Handle;
+            RemoveDialogFrame(this);
+        }
+
+        internal static void RemoveDialogFrame(Window window)
+        {
+            var handle = new WindowInteropHelper(window).Handle;
             if (handle == IntPtr.Zero) return;
             const int GWL_STYLE = -16, GWL_EXSTYLE = -20;
             const int WS_CAPTION = 0x00C00000, WS_THICKFRAME = 0x00040000, WS_SYSMENU = 0x00080000;

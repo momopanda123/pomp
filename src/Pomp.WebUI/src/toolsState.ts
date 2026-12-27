@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { newId } from './format';
 import { onMessage } from './protocol';
-import { toolsTranslate } from './i18n/toolsStrings';
+import { toolsTranslate } from './toolsTranslate';
 import { useRefreshOnShow } from './useRefreshOnShow';
 import { MASKED_ENV, TOOL_GROUPS, sendToolsCommand, type CatalogNeed, type CatalogStatePayload, type HooksStatePayload, type McpStatePayload, type RulesStatePayload, type SkillInfo, type SkillsStatePayload, type ToolsCommandFor, type ToolsDomain, type ToolsHostMessage, type ToolsReply, type ToolsStatePayload, type ToolsUiToHost } from './toolsProtocol';
 
@@ -110,8 +110,9 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
         });
         resolve(reply);
       };
-      // The skills import dialog waits for the user; a skills change waits for the engine to rediscover its skills (up to 30 s on the host).
-      const timeout = domain === 'skills' && payload.action === 'pick' ? 600000 : domain === 'skills' || (domain === 'mcp' && ['test', 'save'].includes(payload.action)) ? 60000 : 15000;
+      // The skills import dialog waits for the user; a skills change waits for the engine to rediscover its skills (up to 30 s on the host),
+      // a tool selection for the engine to run its command (up to 55 s on a busy PC).
+      const timeout = domain === 'skills' && payload.action === 'pick' ? 600000 : domain === 'skills' || domain === 'tools' || (domain === 'mcp' && ['test', 'save'].includes(payload.action)) ? 60000 : 15000;
       const timer = window.setTimeout(() => finish({ requestId, ok: false, error: toolsTranslate(settings.current.locale)('tools.noReply') }), timeout);
       requests.current.set(requestId, { domain, action: payload.action, timer, resolve: finish, abort: resolve });
       const envelope = { ...payload, requestId } as ToolsUiToHost[`${D}/command`];
@@ -147,6 +148,7 @@ export function useToolsState({ locale, connected, busy, active, workspaceKey, s
           // Only a boolean false switches a row off (absent = on) and only a boolean true marks an update; anything else claims nothing.
           if (Array.isArray(message.payload.skills)) setSkills({ skills: message.payload.skills.filter(skill => typeof skill.name === 'string' && ['project', 'user', 'omp', 'installed', 'pomp'].includes(skill.source))
             .map((skill: SkillInfo) => ({ ...skill, unreadable: skill.unreadable === true, enabled: skill.enabled !== false, catalogUpdate: skill.catalogUpdate === true,
+              scope: skill.scope === 'project' || skill.scope === 'user' ? skill.scope : undefined,
               // Rows built into POMP carry a default state and a category; anything but a boolean or a non-empty string claims neither.
               defaultEnabled: typeof skill.defaultEnabled === 'boolean' ? skill.defaultEnabled : undefined,
               category: typeof skill.category === 'string' && skill.category ? skill.category : undefined })),

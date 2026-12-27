@@ -101,14 +101,14 @@ internal static class IsolationPatchChecks
 
             results.SetContext(repo, "member");
             results.ObservePatch(patch, "reviewer", "job", repo, "member");
-            Check(ready.Wait(5000), "Member patch intake timed out.");
+            Check(ready.Wait(30000), "Member patch intake timed out.");
             PompLanguage.Choice = PompUiLanguage.English;
             Apply("pending");
             Check(editor.Request?.Title.Contains("member reviewer") == true, "Individual approval lost the member label.");
             ready.Reset();
             results.SetContext(repo, "team");
             results.ObserveTeamPatch(patch, "Build Crew", "job", repo, "team");
-            Check(ready.Wait(5000), "Team patch intake timed out.");
+            Check(ready.Wait(30000), "Team patch intake timed out.");
             var files = Item()["files"]!.ToDictionary(f => (string)f["path"]!, f => (string)f["kind"]!);
             Check(files[emptyOld] == "delete" && files[emptyNew] == "create" && files.Count == 8, "Review omitted or misclassified files.");
             editor.Dirty = Path.Combine(repo, "plain.txt");

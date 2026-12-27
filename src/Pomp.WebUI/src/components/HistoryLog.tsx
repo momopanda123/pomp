@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useT } from '../i18n';
+import { useLocale, useT } from '../i18n';
 import type { BackgroundAgentState } from '../protocol';
 import { TaskTime } from './AgentsRunning';
-import { BackgroundRunControls, isRunningJob } from './BackgroundRunControls';
+import { BackgroundRunControls, isCurrentJob, isRunningJob } from './BackgroundRunControls';
 import { categoryLabel, memberDetails, tones, type Category, type HistoryRow } from './historyRows';
 import { TaskProgress, TaskStatus } from './LiveAgentProgress';
 import { revealControls } from './RevealControls';
@@ -18,7 +18,7 @@ interface LogProps {
   restore?: HistoryAnchor;
   rows: HistoryRow[]; category: Category; label: string; truncated: boolean;
   state?: BackgroundAgentState; sessionId?: string; starts: ReadonlyMap<string, number>;
-  live: boolean; pending: boolean; blocked: boolean;
+  connected: boolean; pending: boolean; blocked: boolean;
   onDelete: (row: HistoryRow) => void; eligible: (row: HistoryRow) => boolean;
   openAction: (row: HistoryRow) => RowOpenAction | undefined;
 }
@@ -71,24 +71,25 @@ export function HistoryLog({ rows, category, label, truncated, restore, ...actio
   </div>;
 }
 
-function LogRow({ row, index, rowOffset, state, sessionId, starts, live, pending, blocked, eligible, onDelete, openAction }:
+function LogRow({ row, index, rowOffset, state, sessionId, starts, connected, pending, blocked, eligible, onDelete, openAction }:
   Omit<LogProps, 'rows' | 'category' | 'label' | 'truncated' | 'restore'> & { row: HistoryRow; index: number; rowOffset: (index: number) => number }) {
-  const t = useT(); const [expanded, setExpanded] = useState(false);
+  const t = useT(); const locale = useLocale(); const [expanded, setExpanded] = useState(false);
   const { job, request } = row;
   const at = Number.isFinite(row.at) ? new Date(row.at) : undefined;
-  const running = live && !!job && isRunningJob(job);
+  const current = connected && !!job && isCurrentJob(state, job);
+  const running = current && !!job && isRunningJob(job);
   const title = row.title || row.source;
   const metaSource = [t(categoryLabel[row.category]), row.source].filter(Boolean).join(' · ');
   const open = openAction(row);
   return <li className="history-row" data-testid={job ? `running-row-${job.id}` : `history-row-${row.key}`}>
     <button type="button" className="history-summary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-      <time className="ui-mono ui-muted" dateTime={at?.toISOString()} title={at?.toLocaleString()}>
+      <time className="ui-mono ui-muted" dateTime={at?.toISOString()} title={at?.toLocaleString(locale)}>
         {at ? <>{at.toTimeString().slice(0, 8)}<span>{at.getFullYear()}-{String(at.getMonth() + 1).padStart(2, '0')}-{String(at.getDate()).padStart(2, '0')}</span></> : '—'}
       </time>
       <span className="history-body">
         <span className="history-title">{revealControls(title)}</span>
         <span className="history-meta">
-          {job ? <TaskStatus job={job} live={live} /> : <Badge tone={tones[row.status]}>{revealControls(row.label)}</Badge>}
+          {job ? <TaskStatus job={job} live={current} /> : <Badge tone={tones[row.status]}>{revealControls(row.label)}</Badge>}
           <span className="ui-muted history-source">{revealControls(metaSource)}</span>
         </span>
       </span>

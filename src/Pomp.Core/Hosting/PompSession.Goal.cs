@@ -29,7 +29,7 @@ namespace Pomp.Hosting
         /// <summary>Adds the tokens of one finished assistant message, when it came from the running engine process.</summary>
         private void CountUsage(OmpFrame frame, JObject? message)
         {
-            var tokens = MessageUsage.Tokens(message?["usage"]);
+            var tokens = MessageUsage.Tokens(message?["usage"]) + MessageUsage.UnreportedOutput(message);
             if (tokens <= 0) return;
             var origin = _bridge.OriginOf(frame);
             lock (_stateLock) if (origin != null && (origin.IsClosed || !ReferenceEquals(origin, _epochConnection))) return;

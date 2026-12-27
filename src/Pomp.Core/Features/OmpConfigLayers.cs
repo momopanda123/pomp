@@ -27,6 +27,10 @@ namespace Pomp.Features
             internal readonly List<string> DisabledProviders = new List<string>();
             internal readonly List<string> CustomDirectories = new List<string>();
             internal bool HasRetryMaxRetries;
+            /// <summary>The tools <c>tools.approval</c> gives a policy omp knows.</summary>
+            internal readonly HashSet<string> ToolPolicies = new HashSet<string>(StringComparer.Ordinal);
+            /// <summary><c>auth.broker.url</c>: omp reads the accounts from another machine.</summary>
+            internal bool HasAuthBroker;
         }
 
         internal static LayerValues Read(string path, IPompLogger? logger, bool requireComplete = false)
@@ -41,6 +45,11 @@ namespace Pomp.Features
                 if (doc.TryGetValue("disabledProviders", out var providers)) ReadStrings(providers, values.DisabledProviders);
                 if (doc.TryGetValue("skills", out var skills) && skills is Dictionary<string, object?> settings && settings.TryGetValue("customDirectories", out var dirs)) ReadStrings(dirs, values.CustomDirectories);
                 if (doc.TryGetValue("retry", out var retry) && retry is Dictionary<string, object?> retrySettings && retrySettings.ContainsKey("maxRetries")) values.HasRetryMaxRetries = true;
+                if (doc.TryGetValue("tools", out var tools) && tools is Dictionary<string, object?> toolSettings && toolSettings.TryGetValue("approval", out var approval) && approval is Dictionary<string, object?> policies)
+                    foreach (var policy in policies)
+                        if (ResourceYaml.StringValue(policy.Value)?.Trim().ToLowerInvariant() is "allow" or "deny" or "prompt") values.ToolPolicies.Add(policy.Key);
+                if (doc.TryGetValue("auth", out var auth) && auth is Dictionary<string, object?> authSettings && authSettings.TryGetValue("broker", out var broker) && broker is Dictionary<string, object?> brokerSettings)
+                    values.HasAuthBroker = brokerSettings.TryGetValue("url", out var url) && !string.IsNullOrWhiteSpace(ResourceYaml.StringValue(url));
                 return values;
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException || ex is YamlException || ex is DecoderFallbackException)

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { toolsTranslate, type ToolsTranslate } from '../../i18n/toolsStrings';
+import { toolsTranslate, type ToolsTranslate } from '../../toolsTranslate';
 import { SKILL_BYTES, composeSkill, csTrim } from '../../resourceBytes';
 import type { ResourceDocument, ResourceForm, ResourceScope, SkillImportPreview, SkillInfo } from '../../toolsProtocol';
 import type { ToolsController } from '../../toolsState';

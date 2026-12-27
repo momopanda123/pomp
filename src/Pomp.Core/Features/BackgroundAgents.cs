@@ -37,14 +37,51 @@ namespace Pomp.Features
         private static string HistoryKey(string id) => ContentHash.Compute(id).Substring(0, 24);
         private static bool Finished(string? value) => value is "completed" or "failed" or "cancelled" or "aborted" or "error" or "stopped";
 
-        // Clearing the display does not invalidate a member this engine has already run for a team.
-        internal bool HasTeamMember(string? sessionId, string id)
+        // Workers POMP runs itself (delegation, team members): omp's snapshot does not know them.
+        private readonly System.Collections.Generic.Dictionary<string, JObject> hostJobs = new System.Collections.Generic.Dictionary<string, JObject>(StringComparer.Ordinal);
+        private bool HostJobRunning => hostJobs.Values.Any(job => Stoppable((string?)job["status"]));
+
+        /// <summary>A worker of POMP started or ended; shown with the engine's jobs, stoppable through <see cref="StopMember"/>.</summary>
+        public void SetHostJob(string sessionId, JObject entry)
         {
             lock (gate)
-                return connected && session == sessionId && (jobs.Any(j => (string?)j["id"] == id)
-                    || deleted.Count > 0 && observedJobs.Contains(id) && deleted.Contains(HistoryKey(id)));
+            {
+                if (disposed || !connected || session.Length == 0 || session != sessionId) return;
+                var shown = Project(new JArray(entry), false, null).OfType<JObject>().FirstOrDefault();
+                if (shown == null) return;
+                var id = (string)shown["id"]!;
+                shown["lastUpdate"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                // A later update carries no assignment: keep the title of the start.
+                if (hostJobs.TryGetValue(id, out var prior) && string.IsNullOrEmpty((string?)shown["description"])) shown["description"] = prior["description"];
+                hostJobs[id] = shown;
+                TrimHostJobs();
+                observedJobs.Add(id);
+                jobs.OfType<JObject>().FirstOrDefault(j => (string?)j["id"] == id)?.Remove();
+                jobs.Add(shown.DeepClone());
+                TrimOldest(jobs);
+            }
+            Publish();
+            Schedule();
         }
-        private bool connected, subscribed, disposed, controlPending;
+        /// <summary>The workers that ended longest ago leave until the list fits <see cref="MaxJobsBytes"/>; a running one stays, however long the list.</summary>
+        private void TrimHostJobs()
+        {
+            var total = hostJobs.Values.Sum(job => Size(job));
+            if (total <= MaxJobsBytes) return;
+            foreach (var pair in hostJobs.Where(pair => Finished((string?)pair.Value["status"])).OrderBy(pair => (long?)pair.Value["lastUpdate"]).ToArray())
+            {
+                hostJobs.Remove(pair.Key);
+                total -= Size(pair.Value);
+                if (total <= MaxJobsBytes) return;
+            }
+        }
+        private bool connected, subscriptionResolved, disposed, controlPending;
+        // Optional RPCs vary independently between engines. Only an explicit refusal lasts until reconnect.
+        private bool noSnapshots, noDetails;
+        private static bool Unsupported(ResponseFrame response, string command) =>
+            !response.Success && response.Error?.Trim() is string error &&
+            (error.Equals("Unknown command: " + command, StringComparison.OrdinalIgnoreCase) ||
+             error.Equals("Unsupported command: " + command, StringComparison.OrdinalIgnoreCase));
         private int controlVersion;
         private string controlMessage = "", controlRequestId = "";
         private readonly System.Collections.Generic.List<JObject> endedJobs = new System.Collections.Generic.List<JObject>();
@@ -131,11 +168,19 @@ namespace Pomp.Features
         /// <summary>The jobs a list holds, by their JSON size: no count limit, and the archive file (512 KiB) always takes them.</summary>
         private const int MaxJobsBytes = 448 * 1024;
         private static long Size(JToken token) => System.Text.Encoding.UTF8.GetByteCount(token.ToString(Formatting.None)) + 1;
-        /// <summary>The oldest entries (the front) leave until the list fits <see cref="MaxJobsBytes"/>; each one leaving is passed to <paramref name="leaving"/>.</summary>
+        /// <summary>
+        /// Entries leave until the list fits <see cref="MaxJobsBytes"/>: the ones that ended longest ago first, a running one (from the
+        /// front) only when no ended one is left. Each one leaving is passed to <paramref name="leaving"/>.
+        /// </summary>
         private static void TrimOldest<T>(System.Collections.Generic.IList<T> list, Action<T>? leaving = null) where T : JToken
         {
             long total = 0; foreach (var item in list) total += Size(item);
-            while (list.Count > 0 && total > MaxJobsBytes) { total -= Size(list[0]); leaving?.Invoke(list[0]); list.RemoveAt(0); }
+            if (total <= MaxJobsBytes) return;
+            foreach (var item in list.OrderBy(item => Finished((string?)item["status"]) ? (long?)item["lastUpdate"] ?? 0 : long.MaxValue).ToArray())
+            {
+                total -= Size(item); leaving?.Invoke(item); list.Remove(item);
+                if (total <= MaxJobsBytes) return;
+            }
         }
         public static JArray Project(JArray values, bool includeControls, Func<string, string?>? getTeam) => Project(values, includeControls, getTeam, out _);
         /// <summary>The jobs as the page shows them, in the engine's order while they fit <see cref="MaxJobsBytes"/>; <paramref name="dropped"/> counts the rest.</summary>
@@ -239,7 +284,7 @@ namespace Pomp.Features
             {
                 if (disposed || (root == workspaceRoot && session == sessionId)) return;
                 generation.Cancel(); generation.Dispose(); generation = new CancellationTokenSource();
-                root = workspaceRoot; session = sessionId; jobs = new JArray(); endedJobs.Clear(); pendingEnded.Clear(); detailedJobs.Clear(); detailAttempts.Clear(); controlVersion = 0; controlMessage = ""; controlRequestId = ""; notificationBaseline = false; lastSummary = ""; status = connected ? "loading" : "disconnected"; message = ""; currentTurnTeam = null; jobTeams.Clear(); observedJobs.Clear(); jobPrompts.Clear(); currentTurnPrompt = null;
+                root = workspaceRoot; session = sessionId; jobs = new JArray(); endedJobs.Clear(); pendingEnded.Clear(); detailedJobs.Clear(); detailAttempts.Clear(); controlVersion = 0; controlMessage = ""; controlRequestId = ""; notificationBaseline = false; lastSummary = ""; status = connected ? "loading" : "disconnected"; message = ""; currentTurnTeam = null; jobTeams.Clear(); observedJobs.Clear(); jobPrompts.Clear(); currentTurnPrompt = null; hostJobs.Clear();
                 deleted = new HashSet<string>(StringComparer.Ordinal); omittedFinished = null; archiveStamp = null;
             }
             ResetNativeStatus();
@@ -251,9 +296,10 @@ namespace Pomp.Features
             {
                 if (disposed || connected) return;
                 generation.Cancel(); generation.Dispose(); generation = new CancellationTokenSource();
-                connected = true; subscribed = false; status = "loading"; controlVersion = 0; jobs = new JArray();
+                connected = true; subscriptionResolved = noSnapshots = noDetails = false;
+                status = "loading"; controlVersion = 0; jobs = new JArray();
                 endedJobs.Clear(); pendingEnded.Clear(); detailedJobs.Clear(); detailAttempts.Clear(); observedJobs.Clear();
-                jobTeams.Clear(); jobPrompts.Clear(); currentTurnPrompt = null; notificationBaseline = false; lastSummary = "";
+                jobTeams.Clear(); jobPrompts.Clear(); currentTurnPrompt = null; notificationBaseline = false; lastSummary = ""; hostJobs.Clear();
                 deleted = new HashSet<string>(StringComparer.Ordinal); omittedFinished = null; archiveStamp = null;
                 controlRequestId = controlMessage = message = "";
             }
@@ -264,7 +310,7 @@ namespace Pomp.Features
             lock (gate)
             {
                 if (connected) archivedSession = session;
-                connected = false; subscribed = false; controlVersion = 0; pendingEnded.Clear();
+                connected = false; controlVersion = 0; pendingEnded.Clear();
                 generation.Cancel(); generation.Dispose(); generation = new CancellationTokenSource();
                 status = "archived"; message = PompLanguage.Pick("연결 끊김", "Disconnected");
             }
@@ -281,9 +327,7 @@ namespace Pomp.Features
         private static string DescribeRunning(int running, int observed)
         {
             if (observed == 0) return string.Empty;
-            return PompLanguage.IsKorean
-                ? "POMP: 위임 작업 " + running + "건 실행 중 (전체 " + observed + "건)"
-                : "POMP: " + running + " delegated tasks running, " + observed + " total";
+            return PompLanguage.Pick("POMP: 위임 작업 {0}건 실행 중 (전체 {1}건)", "POMP: {0} delegated tasks running, {1} total", running, observed);
         }
         public void ObserveLifecycle(JObject payload)
         {
@@ -394,23 +438,26 @@ namespace Pomp.Features
                 }
                 lock (gate)
                 {
-                    var available = stop ? stopAvailable && StopMember != null : controlVersion == 1;
-                    if (!connected || status != "live" || !available || (string?)args["sessionId"] != session || !string.Equals((string?)args["root"], root, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException(PompLanguage.Pick("지금은 제어할 수 없거나 대화가 바뀌었어요.", "Controls are unavailable or the conversation changed."));
                     id = (string?)args["id"] ?? ""; identity = (string?)args["generation"] ?? "";
-                    var job = jobs.OfType<JObject>().FirstOrDefault(row => (string?)row["id"] == id);
+                    // POMP's own worker is stopped in this process: that needs no answer from the engine, so also no live snapshot of its jobs.
+                    JObject? own = null;
+                    var hosted = stop && hostJobs.TryGetValue(id, out own);
+                    var available = stop ? (stopAvailable || hosted) && StopMember != null : controlVersion == 1;
+                    if (!connected || (status != "live" && !hosted) || !available || (string?)args["sessionId"] != session || !string.Equals((string?)args["root"], root, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException(PompLanguage.Pick("지금은 제어할 수 없거나 대화가 바뀌었어요.", "Controls are unavailable or the conversation changed."));
+                    var job = own ?? jobs.OfType<JObject>().FirstOrDefault(row => (string?)row["id"] == id);
                     if (stop)
                     {
                         // The extension checks again in the engine (running, started by this conversation); this only spares a pointless call.
                         if (job == null || !Stoppable((string?)job["status"])) throw new InvalidOperationException(PompLanguage.Pick("실행 중인 작업이 아니에요.", "This task is not running."));
                     }
                     else if (job?["control"] == null || (string?)job["control"]?["generation"] != identity) throw new InvalidOperationException(PompLanguage.Pick("작업 세대가 바뀌었어요.", "Task generation changed."));
-                    controlPending = true; controlMessage = stop ? PompLanguage.Pick("작업 중지 중 · " + id, "Stopping task · " + id) : PompLanguage.Pick(action + " 요청을 보내고 있어요", "Sending " + action);
+                    controlPending = true; controlMessage = stop ? PompLanguage.Pick("작업 중지 중 · {0}", "Stopping task · {0}", id) : PompLanguage.Pick("{0} 요청을 보내고 있어요", "Sending {0}", action);
                 }
                 Publish();
                 if (stop)
                 {
                     await StopMember!(id, linked.Token).ConfigureAwait(false);
-                    lock (gate) { linked.Token.ThrowIfCancellationRequested(); controlMessage = PompLanguage.Pick("작업 중지됨 · " + id, "Task stopped · " + id); }
+                    lock (gate) { linked.Token.ThrowIfCancellationRequested(); controlMessage = PompLanguage.Pick("작업 중지됨 · {0}", "Task stopped · {0}", id); }
                     return;
                 }
                 var response = await rpc(new JObject { ["type"] = "pomp_control_subagent", ["sessionId"] = currentSession, ["subagentId"] = id, ["generation"] = identity, ["action"] = action }, linked.Token).WithCancellation(linked.Token).ConfigureAwait(false);
@@ -483,7 +530,7 @@ namespace Pomp.Features
                 foreach (var id in ids)
                 {
                     pendingEnded.Remove(id); detailedJobs.Remove(id); detailAttempts.Remove(id);
-                    jobTeams.Remove(id); jobPrompts.Remove(id); omittedFinished?.Remove(id);
+                    jobTeams.Remove(id); jobPrompts.Remove(id); omittedFinished?.Remove(id); hostJobs.Remove(id);
                 }
             }
             if (!archived) Schedule();
@@ -498,7 +545,7 @@ namespace Pomp.Features
             if (Interlocked.Exchange(ref scheduled,1) != 0) return;
             try { timer.Change(1000, Timeout.Infinite); } catch (ObjectDisposedException) { }
         }
-        public JObject View() { lock (gate) return new JObject { ["root"] = root, ["sessionId"] = ViewSession, ["state"] = status, ["message"] = message, ["controlVersion"] = controlVersion, ["stopAvailable"] = stopAvailable, ["controlPending"] = controlPending, ["controlMessage"] = controlMessage, ["controlRequestId"] = controlRequestId, ["jobs"] = jobs.DeepClone() }; }
+        public JObject View() { lock (gate) return new JObject { ["root"] = root, ["sessionId"] = ViewSession, ["state"] = status, ["message"] = message, ["controlVersion"] = controlVersion, ["stopAvailable"] = stopAvailable || HostJobRunning, ["controlPending"] = controlPending, ["controlMessage"] = controlMessage, ["controlRequestId"] = controlRequestId, ["jobs"] = jobs.DeepClone() }; }
         public void Publish() => ui.Post(StateMessage, View(), UiDelivery.State);
         private string FilePath(string workspace) => ProjectData.File(workspace, "background-agents.json");
         /// <summary>
@@ -514,10 +561,10 @@ namespace Pomp.Features
             {
                 for (var attempt = 0; attempt < 3; attempt++)
                 {
-                    lock (gate) if (disposed || !connected || root.Length == 0 || notificationBaseline) return;
+                    lock (gate) if (disposed || !connected || root.Length == 0 || noSnapshots || notificationBaseline) return;
                     // The connect-time refresh may be running: wait for it, then take one here if it did not set the baseline.
                     await operation.WaitAsync(limit.Token).ConfigureAwait(false); operation.Release();
-                    lock (gate) if (disposed || !connected || notificationBaseline) return;
+                    lock (gate) if (disposed || !connected || noSnapshots || notificationBaseline) return;
                     await RefreshAsync().WithCancellation(limit.Token).ConfigureAwait(false);
                 }
             }
@@ -565,14 +612,35 @@ namespace Pomp.Features
                         }
                     }
                 }
-                bool subscribe; lock (gate) subscribe = !subscribed;
+                bool subscribe;
+                lock (gate)
+                {
+                    linked.Token.ThrowIfCancellationRequested();
+                    if (noSnapshots) { status = "unavailable"; return; }
+                    subscribe = !subscriptionResolved;
+                }
                 if (subscribe)
                 {
                     var result = await rpc(new JObject { ["type"] = "set_subagent_subscription", ["level"] = "progress" }, linked.Token).ConfigureAwait(false);
-                    if (!result.Success) throw new InvalidOperationException(result.Error ?? PompLanguage.Pick("작업 진행 상황 구독을 사용할 수 없어요.", "Task progress subscription is unavailable."));
-                    lock (gate) { linked.Token.ThrowIfCancellationRequested(); subscribed = true; }
+                    lock (gate)
+                    {
+                        linked.Token.ThrowIfCancellationRequested();
+                        subscriptionResolved = result.Success || Unsupported(result, "set_subagent_subscription");
+                    }
                 }
                 var response = await rpc(new JObject { ["type"] = "get_subagents" }, linked.Token).ConfigureAwait(false);
+                if (Unsupported(response, "get_subagents"))
+                {
+                    lock (gate)
+                    {
+                        linked.Token.ThrowIfCancellationRequested();
+                        noSnapshots = true;
+                        status = "unavailable";
+                        message = response.Error!;
+                        controlVersion = 0;
+                    }
+                    return;
+                }
                 if (!response.Success || !(response.Data?["subagents"] is JArray values)) throw new InvalidOperationException(response.Error ?? PompLanguage.Pick("에이전트 작업 스냅샷을 사용할 수 없어요.", "Agent task snapshots are unavailable."));
                 var version = (int?)response.Data?["pompControlVersion"] == 1 ? 1 : 0;
                 HashSet<string> removed; lock (gate) removed = deleted;
@@ -588,7 +656,10 @@ namespace Pomp.Features
                         if (projected.Sum(job => Size(job)) + Size(ended) <= MaxJobsBytes) projected.Add(ended.DeepClone());
                     }
                 }
-                var terminalJobs = projected.OfType<JObject>().Where(j => Finished((string?)j["status"])).ToArray();
+                // POMP's own workers have no engine transcript to read and are reported to the session by the session itself.
+                JObject[] terminalJobs;
+                lock (gate) terminalJobs = noDetails ? Array.Empty<JObject>() :
+                    projected.OfType<JObject>().Where(j => Finished((string?)j["status"]) && !hostJobs.ContainsKey((string)j["id"]!)).ToArray();
                 var pendingDetails = terminalJobs.Where(j => { lock (gate) return !detailedJobs.Contains((string)j["id"]!) && (!detailAttempts.TryGetValue((string)j["id"]!, out var attempts) || attempts < 3); }).ToArray();
                 foreach (var job in pendingDetails.Take(5))
                 {
@@ -598,6 +669,11 @@ namespace Pomp.Features
                     {
                         using var detailLimit = CancellationTokenSource.CreateLinkedTokenSource(linked.Token); detailLimit.CancelAfter(TimeSpan.FromSeconds(5));
                         var detail = await rpc(new JObject { ["type"] = "get_subagent_messages", ["subagentId"] = job["id"] }, detailLimit.Token).ConfigureAwait(false);
+                        if (Unsupported(detail, "get_subagent_messages"))
+                        {
+                            lock (gate) { linked.Token.ThrowIfCancellationRequested(); noDetails = true; }
+                            break;
+                        }
                         if (!detail.Success || detail.Data?["messages"] is not JArray messages) continue;
                         var final = MemberTranscript.Final(messages);
                         if (final.result != null) job["result"] = final.result;
@@ -617,29 +693,37 @@ namespace Pomp.Features
                     catch (OperationCanceledException) when (!linked.IsCancellationRequested) { }
                     catch (Exception ex) when (!(ex is OperationCanceledException)) { /* Keep reported progress when final messages are unavailable. */ }
                 }
-                lock (gate) if (pendingDetails.Any(j => !detailedJobs.Contains((string)j["id"]!) && (!detailAttempts.TryGetValue((string)j["id"]!, out var attempts) || attempts < 3)) || pendingDetails.Length > 5) Schedule();
                 string? notice = null; string summary; bool changed; bool allowNew;
-                lock (gate) allowNew = notificationBaseline;
                 lock (gate)
                 {
                     linked.Token.ThrowIfCancellationRequested();
+                    if (!noDetails && (pendingDetails.Length > 5 || pendingDetails.Any(j => !detailedJobs.Contains((string)j["id"]!) &&
+                        (!detailAttempts.TryGetValue((string)j["id"]!, out var attempts) || attempts < 3)))) Schedule();
+                    allowNew = notificationBaseline;
+                    // The host can start or finish workers during a transcript request. Merge at publication, not before the await.
+                    foreach (var pair in hostJobs.OrderBy(pair => (long?)pair.Value["lastUpdate"]))
+                    {
+                        if (Finished((string?)pair.Value["status"]) && deleted.Contains(HistoryKey(pair.Key))) continue;
+                        projected.FirstOrDefault(job => (string?)job["id"] == pair.Key)?.Remove();
+                        projected.Add(pair.Value.DeepClone());
+                    }
+                    TrimOldest(projected, job =>
+                    {
+                        dropped++;
+                        if (Finished((string?)job["status"])) (omitted ??= new HashSet<string>(StringComparer.Ordinal)).Add((string)job["id"]!);
+                    });
                     var ended = notificationBaseline ? projected.OfType<JObject>().Where(job => Finished((string?)job["status"]) && jobs.Any(old => (string?)old["id"] == (string?)job["id"] && !Finished((string?)old["status"]))).ToArray() : Array.Empty<JObject>();
                     var endedCount = ended.Select(job => (string)job["id"]!).Concat(pendingEnded).Distinct(StringComparer.Ordinal).Count(); pendingEnded.Clear();
-                    if (endedCount > 0) notice = PompLanguage.IsKorean
-                        ? "POMP: 에이전트 작업 " + endedCount + "개가 끝났어요."
-                        : "POMP: " + endedCount + " agent task(s) ended.";
+                    if (endedCount > 0) notice = PompLanguage.Pick("POMP: 에이전트 작업 {0}개가 끝났어요.", "POMP: {0} agent task(s) ended.", endedCount);
                     var running = projected.Count(job => Stoppable((string?)job["status"]));
                     summary = DescribeRunning(running, projected.Count);
                     changed = summary != lastSummary; lastSummary = summary; notificationBaseline = true;
-                }
-
-                lock (gate)
-                {
-                    linked.Token.ThrowIfCancellationRequested();
                     jobs = projected; omittedFinished = omitted; removed = deleted; status = "live";
-                    message = dropped > 0 ? PompLanguage.Pick("작업 " + dropped + "건 생략", "Tasks omitted: " + dropped) : "";
+                    message = dropped > 0 ? PompLanguage.Pick("작업 {0}건 생략", "Tasks omitted: {0}", dropped) : "";
                 }
-                ReportJobs(currentSession, projected.OfType<JObject>(), allowNew);
+                JObject[] engineJobs;
+                lock (gate) engineJobs = projected.OfType<JObject>().Where(j => !hostJobs.ContainsKey((string)j["id"]!)).ToArray();
+                ReportJobs(currentSession, engineJobs, allowNew);
                 if ((changed || notice != null) && environment is IBackgroundTaskNotifications notifications)
                 {
                     try { await notifications.UpdateBackgroundTasksAsync(summary, notice, token).ConfigureAwait(false); }
@@ -650,7 +734,10 @@ namespace Pomp.Features
                     if (currentSession.Length > 0)
                         await Task.Run(() => Save(workspace, currentSession, projected, removed, linked.Token), linked.Token).ConfigureAwait(false);
                 }
-                catch (Exception ex) when (!(ex is OperationCanceledException)) { lock (gate) { if (!linked.IsCancellationRequested) message += PompLanguage.Pick(" · 메타데이터 저장 실패 · " + ex.Message, " · Metadata save failed · " + ex.Message); } }
+                catch (Exception ex) when (!(ex is OperationCanceledException)) { lock (gate) { if (!linked.IsCancellationRequested) message += PompLanguage.Pick(
+                    " · 메타데이터 저장 실패 · {0}",
+                    " · Metadata save failed · {0}",
+                    ex.Message); } }
             }
             catch (OperationCanceledException) { }
             catch (Exception ex) { lock (gate) { if (!linked.IsCancellationRequested) { status = "unavailable"; message = ex.Message; } } }

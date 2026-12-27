@@ -40,7 +40,7 @@ export function SharedInstructionsEditor({ returnFocus, disabled, replies, onClo
     setPending(null);
     if (!reply.ok || (pending.kind === 'load' && !reply.main)) {
       setError(reply.error || t('agents.saveFailed'));
-      if (/해시|hash|conflict/i.test(reply.error ?? '')) setConflict(true);
+      if (reply.conflict) setConflict(true);
       return;
     }
     if (pending.kind === 'save') { onClose(); return; }

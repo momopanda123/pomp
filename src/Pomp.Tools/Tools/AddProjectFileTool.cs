@@ -106,8 +106,9 @@ namespace Pomp.Tools
                 var size = contentBytes.ToString(CultureInfo.InvariantCulture);
                 var request = NewPermissionRequest(PermissionKind.ProjectChange, PompLanguage.Pick("프로젝트에 파일을 추가할까요?", "Add a file to the project?"),
                     PompLanguage.Pick(
-                        "프로젝트: " + projectName + " (" + projectPath + ")\n파일: " + target + "\n크기: " + size + "바이트\n새 파일을 만들고 프로젝트에 등록해요.",
-                        "Project: " + projectName + " (" + projectPath + ")\nFile: " + target + "\nSize: " + size + " bytes\nCreates the new file and registers it in the project."),
+                        "프로젝트: {0} ({1})\n파일: {2}\n크기: {3}바이트\n새 파일을 만들고 프로젝트에 등록해요.",
+                        "Project: {0} ({1})\nFile: {2}\nSize: {3} bytes\nCreates the new file and registers it in the project.",
+                        projectName, projectPath, target, size),
                     target);
                 request.Diff = CreateDiff(guard.ToDisplayPath(target), content);
                 return new PreparedCall(this, plan, request, guard.Root, projectName, target);

@@ -1,13 +1,13 @@
 /**
  * pomp delegation guidance (omp extension module, `before_agent_start`; docs/architecture.md §8.2 "팀 없이 일 나누기").
  *
- * Keep the main agent's delegation instructions stable within each mode. In Ultra, attribute only actual
- * task launches to the current run. Team membership, isolation and approval rules still apply.
+ * Keep the main agent's delegation instructions stable within each mode. Ultra runs through the host's own
+ * worker tools, which are callable only in Ultra and outside team turns.
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { enabledTools, isPompHost, readVsState } from "../lib/vs-state.ts";
-import { antigravitySelector, resolveRole } from "../lib/agent-roles.ts";
-import { matchesMode, watchMode, type PompMode } from "../lib/mode-tools.ts";
+import { enabledTools, isPompHost } from "../lib/vs-state.ts";
+import { matchesMode, syncHostTools, watchMode, type PompMode } from "../lib/mode-tools.ts";
+import { planCardNeeded } from "./questions.ts";
 
 export const DELEGATION_MARKER = "## Splitting work across subagents (pomp)";
 
@@ -22,78 +22,50 @@ export const DELEGATION_GUIDANCE = [
 	"- Workers cannot ask the user anything or show cards; bring their open questions to the user yourself.",
 ].join("\n");
 
-const ULTRA_GUIDANCE = `${DELEGATION_GUIDANCE}
-- Ultra: automatically delegate useful independent work with the real \`task\` tool, without waiting for the user to propose a split. Follow user restrictions, team assignments, plan-only and edit approval rules first. Do not delegate trivial, tightly coupled or forbidden work.
-- Use only roles advertised by \`task\` and respect their permissions. Use one parallel tasks batch where supported, otherwise issue separate calls together.
-- Keep the critical path yourself. Continue useful local work while agents run, then use \`wait\` for outstanding results. Never claim an agent ran on a refusal or treat a launch as a completed result.`;
+const ULTRA_HOST_TOOLS = ["delegate_task", "task_status", "task_cancel"];
+
+const ULTRA_HOST_GUIDANCE = [
+	DELEGATION_MARKER,
+	"- Ultra: split independent substantive work across POMP workers with `delegate_task({ tasks: [\"assignment 1\", \"assignment 2\"] })`, without waiting for the user to propose a split. Follow user restrictions, plan-only and edit approval rules first. Do trivial or tightly coupled work yourself and never delegate forbidden work.",
+	"- Use `delegate_task`, not the `task` tool. Supply `roles` in task order for specialized assignments (e.g. reviewer for review, developer for implementation). A user-pinned role takes precedence. A model pin preserves the role's permissions.",
+	"- Each assignment is self-contained (a worker does not see this conversation): the area and files it may change, the files it must leave alone, the exact error text or failing test names, what must be true when it is done, and the shape of its report (cause, changes, evidence). No two workers edit the same files.",
+	"- `delegate_task` returns task IDs, not results. Keep the critical path yourself and continue useful local work, then collect every report with `task_status({ taskId })` before you answer; call it again while a worker is still running. Stop a worker that is no longer needed with `task_cancel({ taskId })`.",
+	"- Never claim a worker ran on a refusal. Read every report and look at the changes yourself, then run the solution build and the tests once after integrating.",
+	"- Workers cannot ask the user anything or show cards; bring their open questions to the user yourself.",
+].join("\n");
 
 export default function delegation(pi: ExtensionAPI): void {
 	if (!isPompHost()) return;
 	let ultra: PompMode | undefined;
-	const pending = new Set<string>();
-	let delegated = false;
 	let teamRound = false;
-	const reset = () => {
-		pending.clear();
-		delegated = false;
-		teamRound = false;
-	};
+	let hostDelegation = false;
 	const unsubscribeTeam = pi.events.on("pomp:team-round", () => { teamRound = true; });
+	const unsubscribeTeamFailed = pi.events.on("pomp:team-round-failed", () => { teamRound = false; });
 	watchMode(pi, mode => {
-		if (mode?.mode !== "ultra" || mode.provider !== ultra?.provider || mode.model !== ultra?.model) reset();
+		if (mode?.mode !== "ultra") hostDelegation = false;
+		if (mode?.mode !== "ultra" || mode.provider !== ultra?.provider || mode.model !== ultra?.model) teamRound = false;
 		ultra = mode?.mode === "ultra" ? mode : undefined;
 	});
-	pi.on("before_agent_start", (event, ctx) => {
+	pi.on("before_agent_start", async (event, ctx) => {
 		if (ctx.agent.kind !== "main") return;
+		// The host's workers replace `task`: with it switched off, or not listed by the conversation's role, they stay off too.
 		const active = enabledTools(pi);
-		if (!active?.has("task")) return;
-		const enabled = !teamRound && ultra && matchesMode(ultra, ctx) && active.has("wait");
-		const worker = enabled ? ultra?.ultraWorker : undefined;
-		let guidance = enabled ? ULTRA_GUIDANCE : DELEGATION_GUIDANCE;
-		if (enabled && ultra?.ultraWorkers && ultra.ultraWorkers.length > 1) {
-			const routes = ultra.ultraWorkers.map(entry => entry.worker ?? "auto");
-			guidance += `\n- POMP assigns Ultra workers in order, cycling through ${JSON.stringify(routes)}. Omit per-call model overrides. For agent slots use the specified role. Model slots keep the chosen role's permissions but use the selected model. For Antigravity ACP choose an unrestricted role and wait for its report.`;
-		} else if (worker?.startsWith("agent:")) {
-			guidance += `\n- The user requires agent "${worker.slice(6)}" for every delegated task. Set that agent explicitly. Omit per-call model overrides. Keep work outside its permissions with the parent.`;
-		} else if (worker?.startsWith("model:antigravity-acp/")) {
-			guidance += `\n- POMP routes every task to the user-selected Antigravity ACP model ${worker.slice(6)}. Choose an unrestricted role instead of a restricted scout or reviewer. Omit per-call model overrides. Each task is a complete, independent CLI job. Use \`wait\` for its report; workers cannot receive follow-up messages.`;
-		} else if (worker?.startsWith("model:")) {
-			guidance += `\n- POMP routes every task to the user-selected model ${worker.slice(6)}. Choose suitable roles but omit the per-call model. Do not substitute other models.`;
-		}
+		const ultraOn = !teamRound && !!ultra && matchesMode(ultra, ctx) && (!active || active.has("task"));
+		const hosted = await syncHostTools(pi, ULTRA_HOST_TOOLS, ultraOn, planCardNeeded());
+		hostDelegation = hosted && ultraOn;
 		const sections = event.systemPrompt.filter(part => !part.startsWith(DELEGATION_MARKER));
-		return { systemPrompt: [...sections, guidance] };
+		if (hosted && ultraOn) return { systemPrompt: [...sections, ULTRA_HOST_GUIDANCE] };
+		if (active?.has("task")) return { systemPrompt: [...sections, DELEGATION_GUIDANCE] };
 	});
-
-	// A tool call can be denied, and even a returned background job may fail preflight.
-	// Correlate the parent session's native task dispatch with the executor's actual start.
-	pi.on("before_subagent_spawn", (event, ctx) => {
-		if (!ultra || ctx.agent.kind !== "main" || !matchesMode(ultra, ctx) || event.invocationKind !== "task") return;
-		const model = ultra.ultraWorker?.startsWith("model:") ? ultra.ultraWorker.slice(6) : undefined;
-		if (model && antigravitySelector(model)) {
-			if (process.env.POMP_ACP_WORKERS !== "1" || !model.startsWith("antigravity-acp/"))
-				return { block: true, reason: "Select a supported Antigravity ACP worker in a local POMP session." };
-			if (!teamRound) {
-				const role = resolveRole(event.agent, readVsState()?.solutionRoot ?? process.env.POMP_SOLUTION_ROOT ?? ctx.cwd);
-				if (!role)
-					return { block: true, reason: `Unknown role "${event.agent}".` };
-			}
-		}
-		if (teamRound) return;
-		if (ultra.ultraWorker?.startsWith("agent:")) {
-			const required = ultra.ultraWorker.slice(6);
-			if (event.agent !== required) return { block: true, reason: `Ultra requires agent "${required}" for every task.` };
-		}
-		if (!delegated && event.parentToolCallId) pending.add(event.parentToolCallId);
+	pi.on("tool_call", (event, ctx) => {
+		if (ctx.agent.kind === "main" && event.toolName === "task" && hostDelegation && !teamRound)
+			return { block: true, reason: "Use delegate_task for Ultra assignments." };
 	});
-	const unsubscribe = pi.events.on("task:subagent:lifecycle", data => {
-		const frame = data as { status?: string; parentToolCallId?: string } | undefined;
-		if (frame?.status !== "started" || !frame.parentToolCallId || !pending.has(frame.parentToolCallId)) return;
-		delegated = true;
-		pending.clear();
-		pi.events.emit("pomp:delegated", {});
+	pi.on("before_subagent_spawn", () => {
+		if (hostDelegation && !teamRound) return { block: true, reason: "Use delegate_task for Ultra assignments." };
 	});
 	pi.on("agent_end", (event, ctx) => {
-		if (ctx.agent.kind === "main" && !event.willContinue) reset();
+		if (ctx.agent.kind === "main" && !event.willContinue) teamRound = hostDelegation = false;
 	});
-	pi.on("session_shutdown", () => { unsubscribe(); unsubscribeTeam(); });
+	pi.on("session_shutdown", () => { unsubscribeTeam(); unsubscribeTeamFailed(); });
 }

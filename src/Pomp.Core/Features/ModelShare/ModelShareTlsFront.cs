@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -34,22 +35,29 @@ namespace Pomp.Features.ModelShare
     /// The LAN side of model sharing: a TLS listener (TLS 1.2, the sharing certificate) on the chosen address and port. The first request of
     /// each connection is read (head ≤ 16 KB): <c>POST /pomp/v1/register</c> is answered here (body ≤ 4 KB, then the connection closes);
     /// anything else is forwarded byte for byte to the fixed loopback gateway (the bytes already read first, then both directions until
-    /// either side closes). There is no other destination and no CONNECT. Request contents are never logged.
+    /// either side closes). Only the gateway's answer to <c>GET /v1/models</c> is completed on the way back, with the thinking efforts omp
+    /// does not list (then the connection closes). There is no other destination and no CONNECT. Request contents are never logged.
     /// </summary>
     internal sealed class ModelShareTlsFront : IDisposable
     {
         public const int MaxConnections = 64;
         public const string RegisterPath = "/pomp/v1/register";
+        private const string ModelsPath = "/v1/models";
+        private const string EffortsField = "reasoning_efforts";
         private const int MaxHeadBytes = 16 * 1024;
         private const int MaxRegisterBodyBytes = 4 * 1024;
+        private const int MaxModelListBytes = 4 * 1024 * 1024;
         private static readonly TimeSpan HandshakeAndHeadTimeout = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan AdmitTimeout = TimeSpan.FromSeconds(15);
+        private static readonly TimeSpan ModelListTimeout = TimeSpan.FromSeconds(30);
         private static readonly byte[] HeadEnd = { 13, 10, 13, 10 };
+        private static readonly byte[] LineEnd = { 13, 10 };
 
         private readonly TcpListener _listener;
         private readonly X509Certificate2 _certificate;
         private readonly Func<string?, string?, ModelShareRegistrationReply> _register;
         private readonly Action<string> _fault;
+        private readonly Func<string, Task<IReadOnlyList<string>?>>? _enrichModelEfforts;
         private readonly IPompLogger _logger;
         private readonly string _endpointText;
         private readonly SemaphoreSlim _slots = new SemaphoreSlim(MaxConnections, MaxConnections);
@@ -60,7 +68,8 @@ namespace Pomp.Features.ModelShare
         private int _disposed;
 
         private ModelShareTlsFront(TcpListener listener, X509Certificate2 certificate, string endpointText,
-            Func<string?, string?, ModelShareRegistrationReply> register, Action<string> fault, IPompLogger logger)
+            Func<string?, string?, ModelShareRegistrationReply> register, Action<string> fault, IPompLogger logger,
+            Func<string, Task<IReadOnlyList<string>?>>? enrichModelEfforts)
         {
             _listener = listener;
             _certificate = certificate;
@@ -68,14 +77,20 @@ namespace Pomp.Features.ModelShare
             _register = register;
             _fault = fault;
             _logger = logger;
+            _enrichModelEfforts = enrichModelEfforts;
         }
 
         /// <summary>Binds the listener (connections wait in the backlog until <see cref="Start"/>).</summary>
         /// <param name="register">Called with the request's <c>secret</c> and <c>name</c> (either may be null when absent).</param>
         /// <param name="fault">Called once when the listener stops working on its own (localized text).</param>
+        /// <param name="enrichModelEfforts">
+        /// The efforts of a listed model (its <c>id</c>; empty: no thinking to choose), or null when they are not known. Called for the
+        /// rows that have none. Null forwards the model list like everything else.
+        /// </param>
         /// <exception cref="ProviderSetupException">The address/port cannot be used (localized, names the address and port).</exception>
         public static ModelShareTlsFront Bind(IPAddress address, int port, X509Certificate2 certificate,
-            Func<string?, string?, ModelShareRegistrationReply> register, Action<string> fault, IPompLogger logger)
+            Func<string?, string?, ModelShareRegistrationReply> register, Action<string> fault, IPompLogger logger,
+            Func<string, Task<IReadOnlyList<string>?>>? enrichModelEfforts = null)
         {
             var endpoint = address + ":" + port.ToString(CultureInfo.InvariantCulture);
             var listener = new TcpListener(address, port) { ExclusiveAddressUse = true };
@@ -91,7 +106,7 @@ namespace Pomp.Features.ModelShare
                 throw new ProviderSetupException(BindText(endpoint, ex.SocketErrorCode));
             }
 
-            return new ModelShareTlsFront(listener, certificate, endpoint, register, fault, logger);
+            return new ModelShareTlsFront(listener, certificate, endpoint, register, fault, logger, enrichModelEfforts);
         }
 
         /// <summary>Starts accepting; requests other than registration go to <c>127.0.0.1:<paramref name="gatewayPort"/></c>.</summary>
@@ -106,21 +121,13 @@ namespace Pomp.Features.ModelShare
             switch (error)
             {
                 case SocketError.AddressAlreadyInUse:
-                    return SetupText.Get(
-                        endpoint + " 포트를 이미 다른 프로그램이 쓰고 있습니다. 다른 포트를 고르세요.",
-                        "Another program already uses " + endpoint + ". Choose another port.");
+                    return SetupText.Get("{0} 포트를 이미 다른 프로그램이 쓰고 있습니다. 다른 포트를 고르세요.", "Another program already uses {0}. Choose another port.", endpoint);
                 case SocketError.AddressNotAvailable:
-                    return SetupText.Get(
-                        "이 PC에 " + endpoint + " 주소가 없습니다. 주소를 다시 고르세요.",
-                        "This PC has no address " + endpoint + ". Choose the address again.");
+                    return SetupText.Get("이 PC에 {0} 주소가 없습니다. 주소를 다시 고르세요.", "This PC has no address {0}. Choose the address again.", endpoint);
                 case SocketError.AccessDenied:
-                    return SetupText.Get(
-                        endpoint + "에서 연결을 받을 권한이 없습니다. 다른 포트를 고르세요.",
-                        "Listening on " + endpoint + " is not allowed. Choose another port.");
+                    return SetupText.Get("{0}에서 연결을 받을 권한이 없습니다. 다른 포트를 고르세요.", "Listening on {0} is not allowed. Choose another port.", endpoint);
                 default:
-                    return SetupText.Get(
-                        endpoint + "에서 연결을 받을 수 없습니다.",
-                        "Connections cannot be accepted on " + endpoint + ".");
+                    return SetupText.Get("{0}에서 연결을 받을 수 없습니다.", "Connections cannot be accepted on {0}.", endpoint);
             }
         }
 
@@ -146,9 +153,7 @@ namespace Pomp.Features.ModelShare
                     }
 
                     _logger.Warn("The model share listener on " + _endpointText + " stopped: " + ex.GetType().Name);
-                    _fault(SetupText.Get(
-                        _endpointText + "에서 연결을 더 받을 수 없습니다.",
-                        "Connections are no longer accepted on " + _endpointText + "."));
+                    _fault(SetupText.Get("{0}에서 연결을 더 받을 수 없습니다.", "Connections are no longer accepted on {0}.", _endpointText));
                     return;
                 }
 
@@ -237,6 +242,8 @@ namespace Pomp.Features.ModelShare
                     var gateway = upstream.GetStream();
                     await gateway.WriteAsync(buffer, 0, total).ConfigureAwait(false);
                     Array.Clear(buffer, 0, total);
+                    if (_enrichModelEfforts != null && total == headLength && IsModelListRequest(method, target!, headers)
+                        && await AnswerModelListAsync(tls, upstream, _enrichModelEfforts).ConfigureAwait(false)) return;
                     var toGateway = PumpAsync(tls, gateway);
                     var toClient = PumpAsync(gateway, tls);
                     await Task.WhenAny(toGateway, toClient).ConfigureAwait(false);
@@ -360,6 +367,41 @@ namespace Pomp.Features.ModelShare
             }
         }
 
+        /// <summary>A <c>GET /v1/models</c> without a body: the gateway's answer is the only thing left to come.</summary>
+        private static bool IsModelListRequest(string method, string target, Dictionary<string, string> headers) =>
+            method == "GET"
+            && (target == ModelsPath || target.StartsWith(ModelsPath + "?", StringComparison.Ordinal))
+            && !headers.ContainsKey("transfer-encoding")
+            && (!headers.TryGetValue("content-length", out var length) || length == "0");
+
+        /// <summary>
+        /// Sends the gateway's model list on with the efforts it does not name. Any other answer (an error, not a model list, too large)
+        /// goes out exactly as it came: false, and the connection is forwarded from there like every other.
+        /// </summary>
+        private static async Task<bool> AnswerModelListAsync(SslStream tls, TcpClient upstream, Func<string, Task<IReadOnlyList<string>?>> enrichModelEfforts)
+        {
+            var answer = new GatewayAnswer(upstream.GetStream());
+            JObject? list;
+            using (var timeout = new CancellationTokenSource(ModelListTimeout))
+            using (timeout.Token.Register(() => Close(upstream)))
+                list = await answer.ReadModelListAsync().ConfigureAwait(false);
+            if (list == null)
+            {
+                await tls.WriteAsync(answer.Bytes, 0, answer.Length).ConfigureAwait(false);
+                await tls.FlushAsync().ConfigureAwait(false);
+                return false;
+            }
+
+            foreach (var row in ((JArray)list["data"]!).OfType<JObject>())
+            {
+                if (row[EffortsField] is JArray || row.GetString("id") is not { } id) continue;
+                if (await enrichModelEfforts(id).ConfigureAwait(false) is { } efforts) row[EffortsField] = new JArray(efforts);
+            }
+
+            await ReplyAsync(tls, 200, list).ConfigureAwait(false);
+            return true;
+        }
+
         private static async Task ReplyAsync(SslStream tls, int status, JObject body)
         {
             var content = new UTF8Encoding(false).GetBytes(body.ToString(Formatting.None));
@@ -398,22 +440,29 @@ namespace Pomp.Features.ModelShare
             var lines = Encoding.ASCII.GetString(buffer, 0, headLength - 4).Split(new[] { "\r\n" }, StringSplitOptions.None);
             var parts = lines[0].Split(' ');
             if (parts.Length != 3 || parts[0].Length == 0 || parts[1].Length == 0 || !parts[2].StartsWith("HTTP/1.", StringComparison.Ordinal)) return;
+            if (!TryParseHeaders(lines, headers)) return;
+            method = parts[0];
+            target = parts[1];
+        }
+
+        /// <summary>The header lines after the first line; false when one is malformed or a repeated one leaves the body's length unclear.</summary>
+        private static bool TryParseHeaders(string[] lines, Dictionary<string, string> headers)
+        {
             for (var i = 1; i < lines.Length; i++)
             {
                 var colon = lines[i].IndexOf(':');
-                if (colon <= 0) return;
+                if (colon <= 0) return false;
                 var name = lines[i].Substring(0, colon).Trim().ToLowerInvariant();
                 if (headers.ContainsKey(name))
                 {
-                    if (name == "content-length" || name == "transfer-encoding") return;
+                    if (name == "content-length" || name == "transfer-encoding") return false;
                     continue;
                 }
 
                 headers[name] = lines[i].Substring(colon + 1).Trim();
             }
 
-            method = parts[0];
-            target = parts[1];
+            return true;
         }
 
         private static int IndexOf(byte[] buffer, int from, int end, byte[] pattern)
@@ -473,6 +522,125 @@ namespace Pomp.Features.ModelShare
             }
 
             foreach (var client in open) Close(client);
+        }
+
+        /// <summary>
+        /// The gateway's answer to <c>GET /v1/models</c>, kept as it arrived (bounded) so that one which is no model list can still be
+        /// passed on unchanged.
+        /// </summary>
+        private sealed class GatewayAnswer
+        {
+            private const int MaxBytes = MaxHeadBytes + MaxModelListBytes;
+            private const int MaxChunkLineBytes = 1024;
+            private readonly Stream _gateway;
+
+            public GatewayAnswer(Stream gateway) => _gateway = gateway;
+
+            /// <summary>What arrived so far: the first <see cref="Length"/> bytes.</summary>
+            public byte[] Bytes { get; private set; } = new byte[64 * 1024];
+            public int Length { get; private set; }
+
+            /// <summary>The body of a complete 200 answer that is an object with a <c>data</c> array, else null.</summary>
+            public async Task<JObject?> ReadModelListAsync()
+            {
+                int body;
+                var from = 0;
+                while ((body = IndexOf(Bytes, from, Length, HeadEnd)) < 0)
+                {
+                    if (Length >= MaxHeadBytes) return null;
+                    from = Math.Max(0, Length - 3);
+                    if (!await ReadMoreAsync().ConfigureAwait(false)) return null;
+                }
+
+                var lines = Encoding.ASCII.GetString(Bytes, 0, body).Split(new[] { "\r\n" }, StringSplitOptions.None);
+                body += HeadEnd.Length;
+                var headers = new Dictionary<string, string>(StringComparer.Ordinal);
+                if (!IsOk(lines[0]) || !TryParseHeaders(lines, headers)) return null;
+
+                if (headers.TryGetValue("transfer-encoding", out var encoding))
+                {
+                    if (!encoding.Equals("chunked", StringComparison.OrdinalIgnoreCase)) return null;
+                    var joined = await ReadChunksAsync(body).ConfigureAwait(false);
+                    return joined == null ? null : ParseModelList(joined, 0, joined.Length);
+                }
+
+                if (headers.TryGetValue("content-length", out var lengthText))
+                {
+                    if (!int.TryParse(lengthText, NumberStyles.None, CultureInfo.InvariantCulture, out var length) || length > MaxModelListBytes) return null;
+                    while (Length < body + length)
+                    {
+                        if (!await ReadMoreAsync().ConfigureAwait(false)) return null;
+                    }
+
+                    return ParseModelList(Bytes, body, length);
+                }
+
+                // Neither header: the body ends with the connection.
+                while (await ReadMoreAsync().ConfigureAwait(false)) { }
+                return Length >= MaxBytes ? null : ParseModelList(Bytes, body, Length - body);
+            }
+
+            /// <summary>The joined chunks that start at <paramref name="at"/>, or null when they are malformed, cut off or too large.</summary>
+            private async Task<byte[]?> ReadChunksAsync(int at)
+            {
+                using (var joined = new MemoryStream())
+                {
+                    while (true)
+                    {
+                        int lineEnd;
+                        while ((lineEnd = IndexOf(Bytes, at, Length, LineEnd)) < 0)
+                        {
+                            if (Length - at > MaxChunkLineBytes || !await ReadMoreAsync().ConfigureAwait(false)) return null;
+                        }
+
+                        var sizeText = Encoding.ASCII.GetString(Bytes, at, lineEnd - at).Split(';')[0].Trim();
+                        if (!int.TryParse(sizeText, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var size)
+                            || size < 0 || size > MaxModelListBytes - joined.Length) return null;
+                        if (size == 0) return joined.ToArray();
+                        at = lineEnd + LineEnd.Length;
+                        while (Length < at + size + LineEnd.Length)
+                        {
+                            if (!await ReadMoreAsync().ConfigureAwait(false)) return null;
+                        }
+
+                        joined.Write(Bytes, at, size);
+                        at += size;
+                        if (IndexOf(Bytes, at, at + LineEnd.Length, LineEnd) < 0) return null;
+                        at += LineEnd.Length;
+                    }
+                }
+            }
+
+            /// <summary>False when the gateway closed the connection or the answer is too large.</summary>
+            private async Task<bool> ReadMoreAsync()
+            {
+                if (Length == Bytes.Length)
+                {
+                    if (Length >= MaxBytes) return false;
+                    var larger = new byte[Math.Min(Length * 2, MaxBytes)];
+                    Buffer.BlockCopy(Bytes, 0, larger, 0, Length);
+                    Bytes = larger;
+                }
+
+                var read = await _gateway.ReadAsync(Bytes, Length, Bytes.Length - Length).ConfigureAwait(false);
+                Length += read;
+                return read > 0;
+            }
+
+            private static bool IsOk(string statusLine) =>
+                statusLine.StartsWith("HTTP/1.", StringComparison.Ordinal) && statusLine.Length >= 12
+                && string.CompareOrdinal(statusLine, 8, " 200", 0, 4) == 0 && (statusLine.Length == 12 || statusLine[12] == ' ');
+
+            private static JObject? ParseModelList(byte[] bytes, int from, int count)
+            {
+                try
+                {
+                    var text = new UTF8Encoding(false, true).GetString(bytes, from, count);
+                    using (var reader = new JsonTextReader(new StringReader(text)) { DateParseHandling = DateParseHandling.None, MaxDepth = 32 })
+                        return JToken.Load(reader) is JObject list && list["data"] is JArray && !reader.Read() ? list : null;
+                }
+                catch (Exception ex) when (ex is JsonException || ex is DecoderFallbackException) { return null; }
+            }
         }
     }
 }

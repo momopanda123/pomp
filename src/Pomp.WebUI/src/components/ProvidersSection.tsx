@@ -1,7 +1,7 @@
 import { useId, useMemo, useState } from 'react';
 import { useT } from '../i18n';
 import type { SetupProvider } from '../protocol';
-import { ACP_PROVIDER, isProviderId, POPULAR_PROVIDERS, providerLabel } from '../setup';
+import { ACP_PROVIDER, distinctProviderLabels, isProviderId, POPULAR_PROVIDERS } from '../setup';
 import { Icon } from './Icon';
 import { plainControls, revealControls } from './RevealControls';
 import { ViewSection } from './ViewSection';
@@ -38,8 +38,9 @@ export function ProvidersSection({ signIns, loading, required, revealOnMount, bu
   const ordered = useMemo(() => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
     const rank = (provider: SetupProvider) => { const index = POPULAR_PROVIDERS.indexOf(provider.id); return index < 0 ? POPULAR_PROVIDERS.length : index; };
+    const labels = distinctProviderLabels(signIns);
     return signIns
-      .map((provider) => ({ provider, label: providerLabel(provider.id, provider.name) }))
+      .map((provider) => ({ provider, label: labels.get(provider.id)! }))
       .filter(({ provider, label }) => { const text = `${label} ${provider.name} ${provider.id}`.toLowerCase(); return words.every((word) => text.includes(word)); })
       .sort((a, b) => rank(a.provider) - rank(b.provider) || collator.compare(a.label, b.label) || collator.compare(a.provider.id, b.provider.id));
   }, [signIns, query]);

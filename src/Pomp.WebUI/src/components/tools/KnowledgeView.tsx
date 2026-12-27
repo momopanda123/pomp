@@ -1,10 +1,10 @@
 import { roleTitle as bundledRoleTitle } from '../../bundledDescriptions';
 import { useLocale, useT, type Translate } from '../../i18n';
 import { useEffect, useId, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type ReactNode } from 'react';
-import { KNOWLEDGE_BYTES, KNOWLEDGE_SWATCHES, anchorLabel, defaultKnowledgeColor, fileBaseName, isKnowledgeColor, sameRoot, slugifyRuleName, usableKnowledge } from '../../knowledge';
+import { KNOWLEDGE_BYTES, KNOWLEDGE_SWATCHES, RULE_NAME, anchorLabel, defaultKnowledgeColor, fileBaseName, isKnowledgeColor, sameRoot, slugifyRuleName, usableKnowledge } from '../../knowledge';
 import { useKnowledge } from '../../knowledgeState';
 import { newId } from '../../format';
-import type { KnowledgeAutoRetention, KnowledgeDraft, KnowledgeItem, KnowledgeLocation, KnowledgeMode, KnowledgeScope } from '../../protocol';
+import type { KnowledgeAutoRetention, KnowledgeDraft, KnowledgeItem, KnowledgeLocation, KnowledgeMode, KnowledgeProposal, KnowledgeScope } from '../../protocol';
 import { RULE_BYTES, composeRule } from '../../resourceBytes';
 import { useRoster } from '../../teamsCache';
 import type { MoveTarget, ResourceForm, ResourceScope, RuleMode, ToolsReply } from '../../toolsProtocol';
@@ -74,7 +74,7 @@ export interface KnowledgeViewProps {
   onSwitchToRules?: () => void;
 }
 
-/** Markdown is edited as plain text; agent proposals are shown separately until accepted. */
+/** Markdown is edited as plain text; an agent proposal is listed under its knowledge, outside the text, until accepted. */
 export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone, onInsertText, onCreateRule, onSwitchToRules }: KnowledgeViewProps) {
   const t = useT();
   const locale = useLocale();
@@ -169,9 +169,9 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
 
   const closeForms = () => { setValidation(''); setFormError(''); setDeleting(undefined); setToRule(undefined); };
   const usable = usableKnowledge(items);
-  const listed = query ? usable.filter(item => matches(query, item.name, item.body)) : usable;
+  // A knowledge that is only proposed comes first: it cannot be ordered, and a new one shows on the first page.
+  const listed = [...items.filter(item => item.candidate), ...usable].filter(item => matches(query, item.name, item.body, ...item.proposals.map(proposal => proposal.text)));
   const paged = usePaged(listed, `${workspaceKey}:${query}`);
-  const proposals = items.flatMap(item => item.proposals.map(proposal => ({ item, proposal })));
   const color = editor?.color ?? defaultKnowledgeColor(items);
   // Resolve names only on user input. Never rebind a selection to a newer revision or another item in a later snapshot.
   function enterName(form: Editor, name: string, choice?: KnowledgeItem) {
@@ -217,18 +217,18 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
   }
   function dropTarget(event: DragEvent): DropTarget | undefined {
     const el = event.target as Element;
-    const row = el.closest<HTMLElement>('.knowledge-row');
+    const row = el.closest<HTMLElement>('.knowledge-row, .knowledge-proposal');
     const id = row?.closest<HTMLElement>('[data-knowledge-id]')?.dataset.knowledgeId;
     if (row && id && id !== drag.current?.id) {
       const bounds = row.getBoundingClientRect();
-      return { id, after: event.clientY >= bounds.top + bounds.height / 2 };
+      return { id, after: row.matches('.knowledge-proposal') || event.clientY >= bounds.top + bounds.height / 2 };
     }
     const arrow = el.closest<HTMLButtonElement>('.ui-pager button:enabled');
     if (!arrow) return;
     const next = arrow.value === 'next';
     const neighbour = listed[next ? paged.to : paged.from - 2];
     // Removing the source shifts the page boundary. Land first on the next page, or last on the previous one.
-    return neighbour ? { id: neighbour.id, after: next, page: paged.page + (next ? 1 : -1) } : undefined;
+    return neighbour && !neighbour.candidate ? { id: neighbour.id, after: next, page: paged.page + (next ? 1 : -1) } : undefined;
   }
   async function move(id: string, to: DropTarget, focus = false) {
     if (!await act({ action: 'move', id, targetId: to.id, after: to.after })) return;
@@ -255,7 +255,7 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
     const index = listed.findIndex(item => item.id === id);
     const down = event.key === 'ArrowDown';
     const to = index + (down ? 1 : -1);
-    if (index >= 0 && listed[to]) void move(id, { id: listed[to].id, after: down, page: Math.floor(to / paged.size) }, true);
+    if (index >= 0 && listed[to] && !listed[to].candidate) void move(id, { id: listed[to].id, after: down, page: Math.floor(to / paged.size) }, true);
   }
   async function save() {
     if (!editor || saveLocked) return;
@@ -304,10 +304,11 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
       setValidation(`${t('knowledge.candidates')} · ${t('tools.failed')}`);
       return;
     }
-    const name = toRule.name.trim();
+    const name = toRule.name.trim().normalize();
     const description = toRule.description.trim();
     const body = toRule.body.trim();
-    const valid = /^[a-z0-9-]{2,40}$/.test(name) && description.length <= 500 && !control.test(description) && body.length > 0;
+    if (!RULE_NAME.test(name)) { setValidation(t('rules.nameInvalid')); return; }
+    const valid = description.length <= 500 && !control.test(description) && body.length > 0;
     if (!valid) { setValidation(t('rules.invalid')); return; }
     const composed = composeRule(name, description, body);
     const over = bytesOver(t, composed, RULE_BYTES);
@@ -347,23 +348,6 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
     onDragStart={startDrag} onDragEnd={endDrag} onDragEnter={event => handleDrag(event, false)} onDragOver={event => handleDrag(event, false)} onDrop={event => handleDrag(event, true)}
     onDragLeave={event => { if (marker && (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget))) setMarker(undefined); }}
     onKeyDown={step} data-drop-page={marker?.page === undefined ? undefined : marker.page > paged.page ? 'next' : 'previous'}>
-    {proposals.length > 0 && <ViewSection sectionKey="tools-knowledge-candidates" title={t('knowledge.candidates')} status={proposals.length} bodyClassName="ui-flush" data-testid="knowledge-candidates">
-      <DataTable columns="minmax(0, 1fr) 56px" label={t('knowledge.candidates')} head={[t('knowledge.col.proposal'), '']}>
-        {proposals.map(({ item, proposal }) => <Row key={proposal.id} testId={`knowledge-candidate-${proposal.id}`}>
-          <Cell wrap><span className="knowledge-name"><KnowledgeDot color={item.color} /><strong>{revealControls(item.name)}</strong>
-            {proposal.anchor && <button type="button" className="knowledge-anchor-link knowledge-anchor-inline"
-              data-testid={`knowledge-candidate-anchor-${proposal.id}`}
-              title={t('knowledge.openAnchor')} disabled={locked || proposal.anchor.status === 'missing'}
-              onClick={() => { void act({ action: 'openAnchor', path: proposal.anchor!.path, line: proposal.anchor!.startLine }); }}>
-              <Icon name="file" size={11} /><code>{revealControls(anchorLabel(proposal.anchor))}</code></button>}</span>
-            <pre className="knowledge-text">{revealControls(proposal.text)}</pre></Cell>
-          <Actions>
-            <IconButton icon="check" label={t('knowledge.accept')} disabled={locked} testId={`knowledge-accept-${proposal.id}`} onClick={() => { void act({ action: 'acceptProposal', ...editTarget(item), proposalId: proposal.id }); }} />
-            <IconButton icon="x" tone="danger" label={t('knowledge.reject')} disabled={locked} testId={`knowledge-reject-${proposal.id}`} onClick={() => { void act({ action: 'rejectProposal', ...editTarget(item), proposalId: proposal.id }); }} />
-          </Actions>
-        </Row>)}
-      </DataTable>
-    </ViewSection>}
     <ViewSection sectionKey="tools-knowledge" className="ui-page-section" title={t('tools.knowledge')} bodyClassName="ui-flush"
       status={usage && <><span>{t('knowledge.total', { count: usage.total.toLocaleString(locale) })}</span>
         <span className="knowledge-stat" data-testid="knowledge-selected-count">{t('knowledge.selectedCount', { count: usage.enabled.toLocaleString(locale) })}</span>
@@ -462,6 +446,8 @@ export function KnowledgeView({ workspaceKey, active, disabled, draft, draftDone
           locked={locked} orderLocked={orderLocked} roleTitle={roleTitle} teamTitle={teamTitle} canInsert={!!onInsertText}
           onInsert={() => onInsertText?.(item.body)}
           onMode={mode => { void act({ action: 'setMode', ...editTarget(item), mode }); }}
+          onProposal={(proposal, accept) => { void act({ action: accept ? 'acceptProposal' : 'rejectProposal', ...editTarget(item), proposalId: proposal.id }); }}
+          onAnchor={anchor => { void act({ action: 'openAnchor', path: anchor.path, line: anchor.startLine }); }}
           onEdit={() => { closeForms(); showEditor({ item, name: item.name, color: item.color, scope: item.scope, mode: item.mode, autoRetention: item.autoRetention, text: item.body }); }}
           onDelete={() => { closeForms(); showEditor(); setDeleting(item); }}
           confirm={deleting?.id === item.id && <ConfirmDelete t={t} testId="knowledge-delete-confirm" yesTestId="knowledge-delete-yes" question={t('knowledge.deleteQuestion', { name: deleting.name })}
@@ -508,33 +494,51 @@ interface RowProps {
   dropSide?: 'before' | 'after';
   roleTitle: (name: string) => string; teamTitle: (id: string) => string;
   onInsert: () => void; onMode: (mode: KnowledgeMode) => void; onEdit: () => void; onDelete: () => void; confirm: ReactNode;
+  onProposal: (proposal: KnowledgeProposal, accept: boolean) => void; onAnchor: (anchor: KnowledgeLocation) => void;
 }
 
-function KnowledgeRow({ item, t, locked, orderLocked, canInsert, roleTitle, teamTitle, onInsert, onMode, onEdit, onDelete, confirm, dropSide }: RowProps) {
-  return <div role="rowgroup" className="knowledge-group" data-knowledge-id={item.id} data-drop-side={dropSide} data-testid={`knowledge-row-${item.id}`}>
+/** One knowledge with its pending proposals. A knowledge that is only proposed has no text yet: it can be accepted or rejected, not ordered, applied or edited. */
+function KnowledgeRow({ item, t, locked, orderLocked, canInsert, roleTitle, teamTitle, onInsert, onMode, onEdit, onDelete, onProposal, onAnchor, confirm, dropSide }: RowProps) {
+  const movable = !orderLocked && !item.candidate;
+  return <div role="rowgroup" className="knowledge-group" data-pager-item data-knowledge-id={item.candidate ? undefined : item.id} data-drop-side={dropSide} data-testid={`knowledge-row-${item.id}`}>
     <Row className="knowledge-row">
       <Cell className="knowledge-line">
         <span className="knowledge-tag" style={{ '--knowledge-color': item.color } as CSSProperties}
-          data-knowledge-handle={item.id} draggable={!orderLocked} tabIndex={orderLocked ? undefined : 0}
-          aria-keyshortcuts={orderLocked ? undefined : 'Alt+ArrowUp Alt+ArrowDown'} title={orderLocked ? undefined : t('knowledge.reorder')}>
+          data-knowledge-handle={item.candidate ? undefined : item.id} draggable={movable} tabIndex={movable ? 0 : undefined}
+          aria-keyshortcuts={movable ? 'Alt+ArrowUp Alt+ArrowDown' : undefined} title={movable ? t('knowledge.reorder') : undefined}>
           <KnowledgeDot color={item.color} /><span>{revealControls(item.name)}</span>
         </span>
         <span className="knowledge-badges">
           <Badge tone={item.scope === 'project' ? 'accent' : 'neutral'} testId={`knowledge-scope-${item.id}`}>{t(`knowledge.scope.${item.scope}`)}</Badge>
+          {item.proposals.length > 0 && <Badge tone="info" testId={`knowledge-proposed-${item.id}`}>{t('knowledge.col.proposal')}</Badge>}
           {item.roles.map(name => <Badge key={`role:${name}`} icon="user">{roleTitle(name)}</Badge>)}
           {item.teams.map(id => <Badge key={`team:${id}`} icon="users">{teamTitle(id)}</Badge>)}
         </span>
       </Cell>
       <Cell className="tools-mode">
-        <ApplyMode t={t} value={item.mode} disabled={locked} rowLabel={t('knowledge.modeLabel', { name: plainControls(item.name) })}
-          testId={`knowledge-mode-${item.id}`} onChange={onMode} />
+        {!item.candidate && <ApplyMode t={t} value={item.mode} disabled={locked} rowLabel={t('knowledge.modeLabel', { name: plainControls(item.name) })}
+          testId={`knowledge-mode-${item.id}`} onChange={onMode} />}
       </Cell>
-      <Actions>
+      <Actions>{!item.candidate && <>
         <IconButton icon="send" label={t('knowledge.insert')} testId={`knowledge-insert-${item.id}`} disabled={!canInsert || item.body.length > INSERT_LIMIT || !item.body.trim()} onClick={onInsert} />
         <IconButton icon="edit" label={t('knowledge.edit')} testId={`knowledge-edit-${item.id}`} disabled={locked} onClick={onEdit} />
         <IconButton icon="trash" tone="danger" label={t('knowledge.delete')} testId={`knowledge-delete-${item.id}`} disabled={locked} onClick={onDelete} />
-      </Actions>
+      </>}</Actions>
     </Row>
+    {item.proposals.map(proposal => {
+      const { anchor } = proposal;
+      return <Row key={proposal.id} className="knowledge-proposal" testId={`knowledge-candidate-${proposal.id}`}>
+        <Cell wrap colSpan={2}>
+          {anchor && <button type="button" className="knowledge-anchor-link knowledge-anchor-inline" data-testid={`knowledge-candidate-anchor-${proposal.id}`}
+            title={t('knowledge.openAnchor')} disabled={locked || anchor.status === 'missing'} onClick={() => onAnchor(anchor)}>
+            <Icon name="file" size={11} /><code>{revealControls(anchorLabel(anchor))}</code></button>}
+          <pre className="knowledge-text">{revealControls(proposal.text)}</pre></Cell>
+        <Actions>
+          <IconButton icon="check" label={t('knowledge.accept')} disabled={locked} testId={`knowledge-accept-${proposal.id}`} onClick={() => onProposal(proposal, true)} />
+          <IconButton icon="x" tone="danger" label={t('knowledge.reject')} disabled={locked} testId={`knowledge-reject-${proposal.id}`} onClick={() => onProposal(proposal, false)} />
+        </Actions>
+      </Row>;
+    })}
     {confirm}
   </div>;
 }

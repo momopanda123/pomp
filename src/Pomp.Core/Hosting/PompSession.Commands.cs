@@ -95,10 +95,18 @@ namespace Pomp.Hosting
             return payload;
         }
 
+        private void SetCommandsLocked(JArray commands)
+        {
+            _availableCommands = commands;
+            if (!HasEngineCommandLocked(OmpProviderCatalog.Command)) ResetProviderRequestLocked();
+        }
+
         private void ObserveCommands(OmpFrame frame)
         {
             var origin = _bridge.OriginOf(frame);
-            var normalized = NormalizeCommands(frame.Json["commands"]);
+            // Missing or malformed data is not an authoritative empty list.
+            if (frame.Json["commands"] is not JArray rows) return;
+            var normalized = NormalizeCommands(rows);
             lock (_commandCatalogLock)
             {
                 bool publish;
@@ -107,12 +115,12 @@ namespace Pomp.Hosting
                     if (origin == null || origin.IsClosed || !ReferenceEquals(origin, _epochConnection) || _epoch.IsCancellationRequested) return;
                     // An event is newer than any get_available_commands request already in flight, even if its contents match.
                     _commandCatalogRevision++;
-                    ObserveSkillCommands(frame.Json["commands"] as JArray ?? new JArray());
-                    NoteContextCommand(frame.Json["commands"] as JArray);
-                    NoteAdvisorCommand(frame.Json["commands"] as JArray);
+                    ObserveSkillCommands(rows);
+                    NoteContextCommand(rows);
+                    NoteAdvisorCommand(rows);
                     Task.Run(() => { ObserveAdvisorContext(); _advisors.Refresh(); }).Forget(_logger, "advisor availability");
                     if (JToken.DeepEquals(_availableCommands, normalized)) return;
-                    _availableCommands = normalized;
+                    SetCommandsLocked(normalized);
                     publish = _bridgeState.State == BridgeState.Running;
                 }
                 if (publish) _ui.Post(UiMessageTypes.CommandsState, CommandsPayload(normalized), UiDelivery.State);
@@ -120,6 +128,14 @@ namespace Pomp.Hosting
                 ScheduleRelayFlush();
                 ContextCommandCatalogChanged();
             }
+            EngineCommandsObserved();
+        }
+
+        // Commands of POMP's extension that the host uses as soon as the engine lists them.
+        private void EngineCommandsObserved()
+        {
+            RequestProviderCatalog();
+            EnqueueHostModeSync();
         }
 
         private void ClearCommands()
@@ -144,6 +160,7 @@ namespace Pomp.Hosting
                     return;
                 }
                 var normalized = NormalizeCommands(rows);
+                bool changed;
                 lock (_commandCatalogLock)
                 {
                     lock (_stateLock)
@@ -154,15 +171,22 @@ namespace Pomp.Hosting
                         NoteContextCommand(rows);
                         NoteAdvisorCommand(rows);
                         Task.Run(() => { ObserveAdvisorContext(); _advisors.Refresh(); }).Forget(_logger, "advisor availability");
-                        if (JToken.DeepEquals(_availableCommands, normalized)) return;
-                        _availableCommands = normalized;
-                        _commandCatalogRevision++;
+                        changed = !JToken.DeepEquals(_availableCommands, normalized);
+                        if (changed)
+                        {
+                            SetCommandsLocked(normalized);
+                            _commandCatalogRevision++;
+                        }
                     }
-                    _ui.Post(UiMessageTypes.CommandsState, CommandsPayload(normalized), UiDelivery.State);
-                    PublishMemberStopAvailability(normalized);
-                    ScheduleRelayFlush();
-                    ContextCommandCatalogChanged();
+                    if (changed)
+                    {
+                        _ui.Post(UiMessageTypes.CommandsState, CommandsPayload(normalized), UiDelivery.State);
+                        PublishMemberStopAvailability(normalized);
+                        ScheduleRelayFlush();
+                        ContextCommandCatalogChanged();
+                    }
                 }
+                EngineCommandsObserved();
             }
             catch (Exception ex) { _logger.Debug("Could not read omp commands: " + ex.Message); }
         }

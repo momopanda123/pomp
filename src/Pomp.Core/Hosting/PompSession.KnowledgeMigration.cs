@@ -99,6 +99,7 @@ namespace Pomp.Hosting
                     _knowledgeChoice = KnowledgeSelection.Choice.Unavailable;
                     _logger.Warn("Knowledge selection unavailable: " + ex.GetType().Name);
                 }
+                _rulesLeftOut = ReadRulesLeftOut(root, _knowledgeSession);
                 _knowledgeSelectedKnown = true;
             }
         }
@@ -224,7 +225,7 @@ namespace Pomp.Hosting
             {
                 try
                 {
-                    new AgentRoster(root, _options.UserHome, _options.UserTeamsDirectory) { AcpWorkers = AcpWorkersEnabled }.SyncEngineAgents();
+                    new AgentRoster(root, _options.UserHome, _options.UserTeamsDirectory).SyncEngineAgents(_environment.ExtensionDirectory);
                     PublishAgentsState();
                 }
                 catch (Exception ex) { _logger.Warn("Agent roster refresh after update failed: " + ex.Message); }

@@ -27,7 +27,8 @@ export function useConversationCommands(replies: CommandReply[], scope = '') {
   const post = <K extends CommandType>(type: K, payload: Omit<UiToHost[K], 'requestId'>, onSuccess?: () => void): boolean => {
     if (request.current) return false;
     const requestId = newId(); request.current = requestId; onDone.current = onSuccess; setPending(true); setError('');
-    if (send(type, { ...payload, requestId } as UiToHost[K])) return true;
+    const command = type === 'chat/queue' ? { ...payload, requestId, sessionId: scope } : { ...payload, requestId };
+    if (send(type, command as UiToHost[K])) return true;
     request.current = null; onDone.current = undefined; setPending(false); setError(t('error.hostUnavailable')); return false;
   };
   return { post, pending, error };

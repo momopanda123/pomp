@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { newId } from './format';
-import { makeTranslate, type Translate } from './i18n';
+import { localeFromHost, makeTranslate, type Translate } from './i18n';
 import { sameRoot } from './knowledge';
 import { onMessage, send, type SessionHistoryState, type UiToHost } from './protocol';
 import { omitClippedFile, referenceBasename, splitUserReferences } from './inlineFileReferences';
@@ -38,7 +38,7 @@ export function useSessionHistory(workspaceKey: string, sessionId: string | unde
   const currentScope = useRef(workspaceKey); currentScope.current = workspaceKey;
   const currentSession = useRef(sessionId); currentSession.current = sessionId;
   const refreshNeeded = useRef(true);
-  const t = makeTranslate(locale.startsWith('ko') ? 'ko' : 'en');
+  const t = makeTranslate(localeFromHost(locale));
   useEffect(() => {
     for (const request of requests.current.values()) window.clearTimeout(request.timer);
     requests.current.clear(); setPending(false); setPendingId(undefined); setState({ root: '', entries: [] }); setError('');

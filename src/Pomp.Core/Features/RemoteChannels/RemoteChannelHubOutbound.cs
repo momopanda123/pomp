@@ -401,12 +401,14 @@ namespace Pomp.Features.RemoteChannels
         {
             var word = text.Trim().TrimEnd('.', '!').ToLowerInvariant();
             var answers = pending.Answers;
+            // The label itself counts too: it is in the POMP language.
+            bool Says(string[] words, PromptAnswer answer) => words.Contains(word) || string.Equals(answer.Label, word, StringComparison.CurrentCultureIgnoreCase);
             switch (pending.Prompt.Kind)
             {
                 case RemotePromptKind.Approval:
-                    return AllowWords.Contains(word) ? answers[0] : DenyWords.Contains(word) ? answers[1] : null;
+                    return Says(AllowWords, answers[0]) ? answers[0] : Says(DenyWords, answers[1]) ? answers[1] : null;
                 case RemotePromptKind.Confirm:
-                    return YesWords.Contains(word) ? answers[0] : NoWords.Contains(word) ? answers[1] : null;
+                    return Says(YesWords, answers[0]) ? answers[0] : Says(NoWords, answers[1]) ? answers[1] : null;
                 case RemotePromptKind.Select:
                     if (int.TryParse(word, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number) && number >= 1 && number <= answers.Count) return answers[number - 1];
                     return answers.FirstOrDefault(a => string.Equals(a.Label, text.Trim(), StringComparison.OrdinalIgnoreCase))

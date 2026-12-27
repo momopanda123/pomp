@@ -114,7 +114,7 @@ namespace Pomp.Tools
             var operations = CountOperations(sections);
             var permission = NewPermissionRequest(PermissionKind.FileWrite,
                 files.Count == 1 ? PompLanguage.Pick("파일을 편집할까요?", "Edit the file?") : PompLanguage.Pick("여러 파일을 편집할까요?", "Edit multiple files?"),
-                PompLanguage.Pick("작업: " + operations + "개\n파일: " + files.Count + "개", "Operations: " + operations + "\nFiles: " + files.Count),
+                PompLanguage.Pick("작업: {0}개\n파일: {1}개", "Operations: {0}\nFiles: {1}", operations, files.Count),
                 string.Join(", ", DisplayPaths(frozen)));
             permission.Diff = diff;
             return new PreparedCall(this, frozen, guard.Root, permission);

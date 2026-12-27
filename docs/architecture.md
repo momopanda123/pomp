@@ -175,22 +175,35 @@ omp 정식 명세: <https://github.com/can1357/oh-my-pi/blob/main/docs/rpc.md>
   omp는 대기열의 후속 메시지(followUp)를 `abort` 뒤에도 유지한다. omp 안에 줄을 세우면 중지가 무력해진다.
   실행 중인 기존 구성원에게 보내는 `agentInstance`는 `steer_subagent`로 직접 전달하며 메인 턴을 열지 않는다. 명시적 조향도 예외다(아래 "조향" 참고).
 - **중지** 순서:
-  1. 응답 대기/컨텍스트 수집과 아직 제출되지 않은 메시지를 취소한다.
-  2. omp가 기다리는 승인 프롬프트를 거부로 풀어 준다.
-  3. `abort`를 보낸다. 이번 실행에 조향을 보냈으면 `abort_and_restore_queue`를 보낸다.
+  1. 중지 요청을 대기열에 넣을 때부터 새 파일 변경을 거부하고 실행 중인 도구의 대상 파일을 잠그기 시작한다(아래 "중지와 파일 변경").
+  2. 응답 대기/컨텍스트 수집과 아직 제출되지 않은 메시지를 취소한다.
+  3. 파일 잠금을 마친 뒤 omp가 기다리는 승인 프롬프트를 거부로 풀어 준다.
+  4. `abort`를 보낸다. 이번 실행에 조향을 보냈으면 `abort_and_restore_queue`를 보낸다.
      `abort`는 omp가 아직 들고 있는 조향을 새 실행으로 돌리기 때문이다. 이렇게 거둬들인 조향은 보내지 않고 안내를 남긴다. 거둬들인 개수만큼 이번 실행의 가장 최근 조향 말풍선을 `chat/steerWithdrawn`으로 `전달 안 됨` 표시로 바꾼다(omp는 조향을 순서대로 전달한다).
 - 이미 쓰기 시작한 NDJSON 프레임은 완성한 다음 중지한다. 파이프의 메시지 경계를 지키기 위해서다.
-- omp가 보고하지 않는 턴(omp가 메시지를 보류한 경우)은 정착 지연(기본 5초) 동안 omp가 유휴이면 호스트가 `aborted`로 닫는다.
+- 중지 요청이 실패하거나 시간 안에 응답이 오지 않으면 조향 기록을 유지한다. 다시 중지할 때도 `abort_and_restore_queue`로 대기 중인 조향을 회수한다.
+- omp가 턴의 종료를 보고하지 않으면 호스트가 엔진 상태를 조회한다. 기본 5초마다 확인하되, 엔진이 종료 상태(`isSettled`)를 보고한 뒤에만 해당 턴을 `aborted`로 닫는다.
 - omp가 아직 작업 중이면 턴을 연 채 다시 확인한다. 느린 중단이나 omp가 스스로 깨어난 백그라운드 작업이 이 경우다.
 - `prompt` 응답(ack) 대기는 30초다. 시간 초과는 `timeout` 오류로 끝내되 omp가 이미 실행 중일 수 있음을 알린다(재시도 불가 표시).
 - **omp 세대 고정**: 메시지는 보낼 때의 omp 프로세스에 묶인다.
   컨텍스트를 모으는 사이 omp가 종료·재시작되면 그 메시지는 새 프로세스로 보내지 않는다. UI에는 이미 턴 종료가 보고되어 있다.
 - 턴 종료는 항상 그 턴의 시작(`chat/turnStarted`) 뒤에 게시된다.
 
+#### 중지와 파일 변경
+
+- omp는 도구를 시작하기 전과 파일 사이에서만 중지를 확인한다. 파일을 읽은 뒤 쓰거나 지우기 직전에는 확인하지 않고, 언어 서버가 서식을 맞추는 동안 중지하면 그 뒤에도 쓴다.
+- `stop-guard.ts`가 파일 도구(`edit`, `write`, `apply_patch`, `lsp`, `ast_edit`를 적용하는 `resolve`)를 시작하기 전에 대상 파일을 숨은 확인 `pomp-write-hold`로 알리고, 도구가 끝나면 `pomp-write-done:`으로 알린다. 하위 에이전트의 도구도 알린다.
+- 중지하면 호스트(`EngineWriteHolds`)가 대상 파일을 쓰기·삭제 공유 없이 연다. 아직 없는 파일은 그 이름(없는 폴더라면 첫 폴더 이름)을 닫을 때 지워지는 빈 파일로 차지한다. 그 뒤의 쓰기·삭제·생성은 Windows가 거부하므로 파일은 원래 내용 그대로 남는다.
+- 중지하는 동안 새로 시작하려는 파일 도구는 거부한다. 호스트가 파일 보호 요청을 확인하지 못하거나 10초 안에 답하지 않으면 파일을 변경하지 않는다. 중지 명령에 대한 응답만으로는 잠금을 풀지 않는다. 중지가 거절돼도 해당 작업이 끝나거나 엔진 연결이 종료될 때까지 보호한다.
+- `task`가 작업 ID를 돌려준 뒤에 시작하는 하위 에이전트도 자신을 시작한 응답에 속한다. 그 응답을 중지하면 하위 에이전트의 파일도 보호하고, 뒤늦게 도착한 허용 응답도 무시한다.
+- 응답이 정상 종료된 뒤 계속 실행 중인 구성원은 독립적으로 작업한다. 진행 중인 파일 도구는 `pomp-write-detach:`로 알려 다음 응답의 중지 대상에서 뺀다. 구성원 하나를 멈출 때(§8.12)는 그 구성원의 파일만 잠근다.
+- 이미 쓰기 시작한 파일은 막지 않는다. 승인을 기다리는 호출일 수 있으므로 작업 영역 밖의 네트워크 경로는 잠그지 않는다.
+- 셸 명령과 MCP 도구가 바꾸는 파일은 대상을 알 수 없어 포함하지 않는다. omp가 중지할 때 명령을 끝낸다.
+
 ### 조향
 
 - 조향은 지금 작업 중인 에이전트에게 바로 전하는 메시지다. omp `steer`로 보내고, omp가 다음 단계에서 전달한다(인터럽트 모드 `immediate`).
-- 입구는 둘이다: `/steer <글>`(`/stear <글>`도 같은 페이지 명령, `chat/steer`)과 대기열 항목의 지금 보내기(`chat/queue` `steer`). 대기열에 명령 접두어가 남아 있어도 조향 가능 여부를 판정하고, 전달 직전에 접두어를 제거한다.
+- 입구는 둘이다: `/steer <글>`(`/stear <글>`과 입력창의 `Ctrl+Enter`도 같은 페이지 동작, `chat/steer`)과 대기열 항목의 지금 보내기(`chat/queue` `steer`). 대기열에 명령 접두어가 남아 있어도 조향 가능 여부를 판정하고, 전달 직전에 접두어를 제거한다.
 - 메시지는 보내기와 같은 방식으로 만든다: 에디터 컨텍스트, 첨부 경로, 글. 이 대화 자신에게만 간다.
   받는 대상을 고른 메시지(팀, 에이전트, 실행 중 구성원)와 조향 이외의 엔진 슬래시 명령은 조향할 수 없어 보통 보내기로 처리한다.
 - 조향은 `_turns`에 항목을 더하지 않는다. 실행 중인 턴은 평소처럼 끝난다.
@@ -230,6 +243,12 @@ omp 정식 명세: <https://github.com/can1357/oh-my-pi/blob/main/docs/rpc.md>
   - 쓰기 시작 여부가 애매한 경합
 - 아직 쓰기 전이었다면 그 명령만 시간 초과로 끝난다.
 - 이후는 일반 재시작 절차를 따른다.
+
+### 시작과 출력 읽기
+
+- 엔진이 준비될 때까지 90초 기다린다(`EngineStartTimeout`). 설치·업데이트 직후의 첫 시작이나 바쁜 PC에서는 정상 시작에도 30초가 넘기도 한다. 필요한 명령이 있는지 확인하는 시간은 30초다.
+- 엔진의 stdout·stderr는 파이프마다 전용 스레드에서 기다린다(`SystemOmpProcessLauncher`). `Process`의 파이프는 비동기 I/O가 아니어서, 스레드 풀에서 기다리면 대화 몇 개로 풀이 바닥나고 호스트 전체가 몇 초씩 멈춘다.
+- 검사: `tests/AgentRoles`의 `--engine-start`, `--engine-output`, `--retry-settle`(분기한 대화의 엔진이 준비된 뒤 재시도를 보내는지).
 
 ### 하트비트와 감시
 
@@ -284,12 +303,20 @@ omp --mode rpc-ui --cwd <솔루션 루트> --approval-mode always-ask
 해석 순서:
 
 1. 옵션의 경로
-2. VSIX 번들(`<확장 폴더>\omp\omp.exe`)
-3. PATH(`omp.exe`/`omp.cmd`/`omp.bat`)
+2. VS 프로세스의 PATH(`omp.exe`/`omp.cmd`/`omp.bat`)
+3. 레지스트리에 등록된 사용자·시스템 PATH. VS를 켠 뒤 설치한 omp도 다시 시작하지 않고 찾는다.
 4. 알려진 설치 위치(`%LOCALAPPDATA%\omp`, `%USERPROFILE%\.bun\bin`, `%APPDATA%\npm`)
 
-- 정식 패키지에는 항상 번들 엔진이 있다. PATH·설치 위치는 엔진 없는 개발 패키지에서만 쓰인다.
-- 번들 엔진이 손상되면 다른 omp로 대체하지 않는다(아래 "엔진 버전").
+어디에도 없으면 `OmpInstaller`가 백엔드에서 공식 omp를 설치하고 다시 찾는다:
+
+1. 공식 omp 저장소에서 검토한 커밋의 설치 스크립트를 받아 실행한다.
+2. 그래도 omp가 없으면 `bun install -g @oh-my-pi/pi-coding-agent`를 실행한다. bun도 없으면 공식 bun 저장소에서 같은 방식으로 먼저 설치한다.
+
+두 설치 스크립트는 다운로드한 원본과 PowerShell이 받은 내용을 각각 POMP에 기록된 SHA-256과 대조한다. 다운로드한 파일의 해시가 다르면 다른 설치 방법으로 넘어가지 않고 중단한다. 이 검사는 스크립트 자체에 적용되며, 설치할 omp 버전을 고정하지는 않는다.
+
+- 설치는 VS 프로세스당 한 번에 하나만 실행하고, 단계마다 15분으로 제한한다. omp 실행 파일이 약 370 MB라 느린 회선에서는 몇 분이 걸린다.
+- 실패하면 오류를 알리고 60초 동안은 다시 설치하지 않는다.
+- 옵션에 지정한 경로가 잘못되면 설치하지 않고 경로 오류를 알린다.
 
 ### 오버레이 `pomp-overlay.yml`
 
@@ -352,7 +379,7 @@ omp --mode rpc-ui --cwd <솔루션 루트> --approval-mode always-ask
 | `compaction-context` | 자동 압축 요약에 솔루션·미저장 버퍼·거부 승인을 유지한다. |
 | `time-context` | 날이 바뀔 때만 로컬 시각을 통지한다. |
 
-- 프로젝트·사용자 규칙(`.mdc`, 최대 5개/24,000자)은 대화 전 규칙 판단 단계에서 확정해 시스템 프롬프트의 배경 지침(지식 앞)에 넣는다. 비활성 규칙은 제외하며 고정 규칙을 먼저 담고, 자동 규칙은 지식 선별보다 먼저 별도 보조 모델 호출(`rule-select`)로 요청 내용과 대상에 맞는 항목만 추가한다. `session-knowledge.json`의 `rules`에는 선택한 파일 경로와 해시만 담으며, 대화나 요청이 바뀌면 비운다.
+- 프로젝트·사용자 규칙(`.mdc`, 최대 5개/24,000자)은 대화 전 규칙 판단 단계에서 확정해 시스템 프롬프트의 배경 지침(지식 앞)에 넣는다. 비활성 규칙은 제외하며 고정 규칙을 먼저 담고, 자동 규칙은 지식 선별보다 먼저 별도 보조 모델 호출(`rule-select`)로 요청 내용과 대상에 맞는 항목만 추가한다. `session-knowledge.json`의 `rules`에는 선택한 파일 경로와 해시만 담으며, 대화나 요청이 바뀌면 비운다. 바구니에서 뺀 규칙은 `.pomp/local/rule-sessions.json`에 대화별로 저장하고 `excludedRules`(`project:이름`, `user:이름`)로 넘긴다. 개수 한도를 세기 전에 빠지고, 같은 이름의 사용자 규칙이 대신 들어가지 않으며, 재시도·분기한 대화로 이어진다. 지식 선택과 파일을 나눈 이유는 이전 버전이 모르는 필드가 있는 지식 선택 파일을 읽지 않기 때문이다.
 - 규칙 확정 뒤 지식을 별도 보조 모델 호출(`knowledge-select`)로 선별한다. 한 단계가 실패해도 다른 단계를 덮어쓰거나 막지 않는다.
 - 리소스 카탈로그는 시스템 프롬프트에 넣지 않고 내용이 바뀔 때만 다시 보내는 숨김 메시지로 전달한다.
 
@@ -434,79 +461,27 @@ MCP stdio 서버는 엔진 환경을 그대로 받는다. POMP가 넣은 API 키
 - omp의 `debug`가 작업 영역에서 찾는 디버그 어댑터는 `debug` 승인(매번 확인)을 거친다.
 - 실행 중에 에이전트가 이 파일들을 고치는 요청은 기억된 허용으로 답하지 않고 매번 묻는다(6장 "매번 확인하는 요청"). omp는 설정 파일을 실행 중에도 다시 읽기 때문이다.
 
-### 엔진 버전 (POMP가 omp를 고정)
+### 엔진 버전 (설치된 공식 omp 사용)
 
-POMP는 특정 omp 버전과 함께 만들고 시험한다.
-omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`, `omp usage --json` 등)은 버전마다 바뀔 수 있다.
-그래서 **POMP 릴리스 하나 = omp 버전 하나**로 묶어 배포한다.
+POMP는 사용자 PC에 설치된 공식 omp를 그대로 실행한다. VSIX에는 omp 실행 파일이 없고, omp를 고정하거나 패치하지 않는다.
+찾는 순서와 자동 설치는 위 "실행 파일 해석"에 있다. 채팅 엔진, 로그인 도우미, `omp usage`가 모두 같은 omp를 쓴다.
 
-#### 버전 정의
+#### 버전 차이
 
-- `engines/omp/engine.props`가 버전, 패치 빌드 출처, 자산 이름, 크기, SHA-256과 고지 파일 SHA-256을 고정한다.
-- 현재 상위 omp **19.8.10**(커밋 `3d15822d37f008300c4512b7f279aa3894829b45`)에 `engines/omp/pomp-v19.8.10.patch`를
-  적용하고 공급자 카탈로그를 다시 생성한 빌드다. 실행 파일의 크기와 SHA-256은 [`engine.props`](../engines/omp/engine.props)에서 확인한다.
-- 라이선스는 MIT(`engines/omp/LICENSE.upstream`).
-
-#### 빌드 (`build/build-omp.ps1`, `Pomp.Vsix.Common.targets`의 `PompPrepareOmpEngine`)
-
-- `build/build.ps1`은 캐시에 해당 해시의 실행 파일이 없으면 `build/build-omp.ps1`로 고정된 상위 소스와 패치를 빌드한다.
-  Git·Bun·Rust/Cargo(MSVC x64)·Visual Studio C++ 빌드 도구가 필요하다. MSBuild만 직접 실행할 때는 패치 빌드를 미리 준비해야 한다(POMP1013).
-- VSIX는 매번 크기와 해시를 검증한다. 공식 릴리스 실행 파일이나 다른 빌드는 패키지에 넣을 수 없다(POMP1011).
-  고지 파일 `THIRD-PARTY-NOTICES.txt`는 `build/build-omp.ps1`이 태그의 OMP 라이선스와 CLI·네이티브 애드온 고지를 `omp --license`와
-  같은 형식으로 묶어 엔진 옆에 만들고, 별도 해시로 검증한다(POMP1012, 없으면 POMP1014). 18.13부터 릴리스에 고지 파일이 따로 없다.
-- `-p:PompOmpExe=<절대 경로>`(build.ps1 `-OmpExe`)는 동일한 패치 빌드의 로컬 사본에만 쓴다.
-- `-p:PompBundleOmp=false`는 엔진 없는 개발 패키지를 만든다.
-- 모든 VSIX에 들어가는 파일:
-
-| 파일 | 내용 |
-|---|---|
-| `omp\omp.exe` | 엔진 |
-| `omp\engine.json` | `{version, sha256, size, asset, source}`, 빌드가 작성 |
-| `omp\LICENSE.txt` | omp 라이선스 |
-| `omp\THIRD-PARTY-NOTICES.txt` | 제3자 고지 |
-
-- 이번 Release VSIX의 크기는 약 129–130 MB(로컬 패치 빌드 기준)다.
-
-#### 실행 (`BundledEngine.Inspect`, `PompSession.Engine.cs`)
-
-- 시작할 때마다 `engine.json`이 고정한 크기와 SHA-256을 `omp\omp.exe`와 비교한다.
-- 해시는 경로·크기·수정 시각별로 VS 프로세스당 한 번 계산한다(약 1초).
-- 일치하면 그 엔진만 쓴다.
-- 매니페스트가 있는데 엔진이 없거나 다르면 시작하지 않고 POMP 재설치를 안내한다. 재시도하지 않는다.
-- PATH나 설치 위치의 다른 omp로 몰래 대체하지 않는다.
-- 로그인 도우미와 `omp usage` 실행도 같은 규칙을 따른다(`BundledEngine.Refusal`).
-- 번들 엔진은 네이티브 애드온을 `%LOCALAPPDATA%\Pomp\omp\natives\<engine.json SHA-256 앞 16자>\<버전>\`에 풀도록 `PI_NATIVES_DIR`를 받는다(`BundledEngine.UseOwnNatives`, 채팅 엔진·로그인·`omp usage`·`agents unpack` 모두).
-  패치 빌드는 상위 버전 번호를 그대로 쓰고, omp는 `~/.omp/natives/<버전>`에 이미 있는 애드온을 크기만 비교해 다시 풀기 때문이다. 크기가 같은 새 패치는 이전 빌드의 네이티브 코드로 돌고, 같은 버전의 단독 omp와 폴더를 함께 쓰게 된다.
-  다른 빌드의 폴더는 VS 프로세스당 한 번 지운다. 다른 VS의 엔진이 아직 그 애드온을 읽어 둔 폴더는 Windows가 지우지 못하게 해서 남는다.
-- 이 검사는 손상·교체·호환성 사고를 막기 위한 것이다. 확장 폴더에 쓸 수 있는 사용자의 의도적인 변조까지 막는 보안 경계는 아니다.
-
-#### 고급 재정의
-
-- 도구 > 옵션 > Pomp의 omp 경로를 지정하면 그 파일을 쓰되 "검증 안 됨"으로 표시한다.
-- 이 경우에는 번들 엔진이 손상돼도 시작한다.
-- 엔진 없는 개발 패키지가 설치된 omp를 쓸 때도 같다.
-- 파일 이름이 `omp`이면 `omp --version`을 경로별로 한 번 실행해 버전을 보여 준다. 제한 시간은 15초다.
+- 버전 번호가 아니라 연결한 엔진이 알려 주는 명령과 등록된 도구를 기준으로 기능을 제공한다. `set_host_tools` 자체가 실패하면 연결을 중단한다. 등록 성공 후 이름 목록을 생략한 응답과 빈 목록은 구분한다.
+- `pomp-mode` 확장 명령을 확인한 뒤 Persistent와 Ultra를 제공한다. 등록된 도구 목록에 `delegate_task`·`task_status`·`task_cancel` 중 하나라도 빠지면 Ultra를 제공하지 않는다. `run_team`이 빠지면 팀 요청을 일반 메시지로 대신 보내지 않는다.
+- 진행 상황 구독, 작업 목록, 작업 상세 조회는 별개다. 구독을 지원하지 않아도 목록을 읽고, 목록을 지원하지 않아도 POMP가 직접 실행한 작업은 표시한다. 명령이 없다고 명시한 경우에만 해당 연결에서 재시도를 멈춘다. 새 연결에서는 다시 확인한다.
+- `omp-extension`이 omp 내부 모듈을 쓸 때는 실행 중에 불러오고, 없으면 대체 동작을 한다.
 
 #### UI
 
 - 호스트는 `engine/info`(`docs/ui-protocol.md`)를 상태로 보내고 스냅샷에 포함한다.
-- 검증된 내장 엔진이면 따로 보이는 줄이 없다.
-- 검증 안 된 엔진이면 두 곳에 표시된다:
-  - ⋯ 메뉴 아래쪽: "에이전트 <버전> · <어디서 온 실행 파일> · 검증 안 됨"
-  - 채팅 위: 닫을 수 있는 경고
+- 화면은 이 정보를 표시하지 않는다. ⋯ 메뉴나 채팅 상단에 엔진 안내 문구나 경고 배너가 없다.
 
 #### 업데이트 정책
 
-- omp 업데이트는 **POMP 업데이트로만** 들어온다.
-- omp 자체의 `omp update`와 시작 시 업데이트 확인은 대화형 모드에서만 알림을 띄운다. POMP가 쓰는 RPC 모드에서는 아무것도 설치하지 않는다.
-- PC에 설치된 omp가 바뀌어도 POMP는 자기 폴더의 고정 엔진만 쓴다.
-
-새 omp를 채택하는 순서:
-
-1. `engine.props`의 버전·크기·해시를 갱신한다.
-2. 빌드한다(다운로드·검증).
-3. Core/UI 테스트와 실제 VS 확인을 한다. 위 RPC 계약, 로그인·사용량·빠른 모드·생각 수준을 본다.
-4. 두 매니페스트의 POMP 버전을 올려 함께 배포한다.
+- omp 업데이트는 사용자가 한다. POMP는 omp가 없을 때만 설치하고, 이미 설치된 omp를 바꾸지 않는다.
+- omp 업데이트는 POMP 업데이트와 무관하다.
 
 ### 모델 선택 (엔진 역할 모델과 보조 모델)
 
@@ -556,7 +531,6 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
 ### 에이전트·팀과 컴퓨터 사용
 
 구현 계약은 §8 "에이전트·팀 구현 계약"에 있고, 사용 안내는 `docs/agent-teams.md`에 있다.
-엔진의 Win32 `takeover` 클릭과 창 활성화에 소스 패치가 필요하다(`engines/omp/pomp-v18.22.2.patch`).
 열린 대화 탭마다 별도 omp 프로세스를 실행한다. 다른 탭의 응답·승인·대기열은 유지되며 전환을 기다리지 않는다.
 현재 대화가 작업 중이면 새 대화는 같은 상대의 별도 탭과 엔진에서 시작한다. 컴퓨터 입력 제어는 여전히 탭 전체에서 한 곳만 허용한다.
 기록에서 이미 열린 대화를 선택하면 해당 엔진에 다시 연결한다. 다른 탭에서 열린 대화는 먼저 탭을 닫아야 삭제할 수 있다.
@@ -569,10 +543,10 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
 - 프로젝트 역할은 `.pomp/local/engine-plugin/agents`에 복사해 `--plugin-dir`로 omp에 넘긴다.
 - **팀**은 2명 이상이다. 위치는 `.pomp/teams/*.json` 또는 `%APPDATA%\Pomp\teams`.
 - 팀으로 보낸 메시지의 흐름:
-  1. 호스트가 확인한 뒤 `/pomp-team <id> (메시지)`로 보낸다.
-  2. 확장(`extensions/teams.ts`)이 팀 안내와 함께 메인 대화에 넘긴다.
-  3. 메인 대화가 omp `task` 도구로 구성원에게 나눈다.
-  4. 구성원끼리는 `team_message`로 직접 발언한다. 엔진 IRC로 실제 전달된 발언만 팀 탭에 나타난다.
+  1. 호스트가 확인한 뒤 `/pomp-team <id> --new (메시지)`로 보낸다. 격리한 순차 팀은 `/pomp-team-pipeline`이다.
+  2. 확장(`extensions/teams.ts`)이 팀과 구성원 역할을 검사하고 팀 안내와 함께 메인 대화에 넘긴다.
+  3. 메인 대화가 호스트 툴 `run_team`을 부르면 호스트가 구성원을 실행한다. `run_team`이 없으면 확장이 팀 실행을 거부한다.
+  4. 나란히 일하는 네이티브 구성원끼리는 `team_message`로 직접 발언한다. 호스트가 전달한 발언만 팀 탭에 나타난다.
 
 #### 하위 에이전트와 화면 제어 경계
 
@@ -589,35 +563,32 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
 | 메인 세션의 `eval` | 활성 기능에 `computer-state.json`의 같은 `sessionId`·기능별 POMP 허용이 없음 |
 | 하위 에이전트의 `eval` | 허용이 있어도 막는다. 제어 허용이 있거나 상태를 읽지 못할 때 차단한다. |
 | 직접 `computer`·`browser` 도구 | 같은 세션의 해당 기능 허용과 메인 세션이 모두 필요하다. |
-| 설정 API를 읽지 못함 | `eval` 차단 |
+| 설정 API가 있지만 읽지 못함 | `eval` 차단 |
 | 상태 파일을 읽지 못함 | 활성 기능의 `eval`과 직접 제어 호출 차단 |
 
 - 환경 변수만으로는 허용하지 않는다.
-- 이 경계는 엔진 설정 API의 세션별 유효 설정 해석에 기댄다. **엔진 업그레이드 때 API·세션 범위·eval prelude 우회를 다시 검증**한다.
+- 설치된 omp에 이 설정 API가 없으면 시작할 때 준 값으로 판단한다. 화면 제어는 꺼짐, 브라우저는 **브라우저 제어** 옵션(`POMP_BROWSER`)을 따른다.
 - 확장이 꺼져 있으면 컴퓨터 사용·브라우저 제어 둘 다 쓰지 않는다.
 
 #### 컴퓨터 사용
 
 - 덮어쓰기 설정은 매 시작 `computer.enabled: false`이다.
 - `browser.enabled`는 옵션이다. 기본 끔이고, 네트워크 도구 차단 시 항상 끔이다.
-- 일반 모델은 입력창의 화면 입력 제어 버튼(Live 오른쪽, `computer/set`)이 RPC `prompt "/computer on|off"`로 켜고 끈다. 모델 호출은 없고 결과는 `command_output`이다.
+- 일반 모델은 입력창의 화면 입력 제어 버튼(Live 오른쪽, `computer/set`)이 켜고 끈다. 호스트가 `computer-state.json`을 쓰고 확장 명령 `/pomp-computer-sync`로 `computer` 호스트 툴을 켜거나 끈다. 모델 호출은 없다.
 - Antigravity ACP에서는 같은 버튼으로 현재 대화에만 화면 캡처와 마우스·키보드 입력을 허용한다. 하위 에이전트와 대화 출처를 확인할 수 없는 요청은 거부한다. 일반 모델로 전환하거나 대화를 분기·재연결하면 권한은 유지되지 않는다.
 - 사용자가 입력한 `/computer`는 POMP가 가로챈다.
   - `/computer:` 형태, 앞뒤 특이 공백, 정규화된 철자도 호스트에서 차단한다.
   - 검사는 `ComputerUse.IsComputerCommand`: FormKC, 대소문자 무시, 명령 경계 검사.
   - 엔진으로 직접 넘어가 권한을 켤 수 없다. 페이지의 `computer/set`만 토글한다. 페이지는 `/computer`를 그 버튼 누르기로 처리한다.
-- 켜기와 끄기 모두 응답 중에도 바로 처리한다. 응답 중에 켜면 실행 중인 턴의 다음 Eval 셀부터 `computer` prelude가 있고, omp는 다음 사용자 메시지에 prelude 안내를 붙인다.
-- 켜기 전에 같은 세션의 상태 파일을 먼저 쓴다. 끄기는 omp가 확인한 뒤에 파일을 바꾼다.
-- 엔진 재시작이면 꺼진다. 다른 대화로 바뀌면 엔진 쪽은 꺼진다(아래 "한 PC 한 대화").
+- 켜기와 끄기 모두 응답 중에도 바로 처리한다. 응답 중에도 `computer` 툴의 활성 상태가 바로 바뀐다.
+- 켜기 전에 같은 세션의 상태 파일을 먼저 쓴다. 끄기는 권한을 먼저 거두고 상태 파일을 바꾼 뒤 툴을 끈다.
+- 엔진 재시작이면 꺼진다. 다른 대화로 바뀌면 꺼진다(아래 "한 PC 한 대화").
 - 확장(`extensions/computer-guard.ts`)은 **꺼진 상태에서도** 매 턴 시스템 프롬프트 끝에 화면 제어 정책 한 절(`## Screen & input control (pomp)`)을 붙인다.
-  - 같은 `sessionId`에 `desktop: true`인 메인 에이전트만 켜짐 안내를 받는다. Eval 도구의 `computer` prelude를 쓰고 처음 쓰기 전에 `help://eval/computer`를 읽는다.
+  - 같은 `sessionId`에 `desktop: true`인 메인 에이전트만 켜짐 안내를 받는다. `computer` 툴만 쓰고, 입력마다 먼저 `screenshot`을 찍는다.
   - 미사용·끄기·다른 대화·상태 파일 오류·하위 에이전트는 꺼짐 안내를 받는다. 데스크톱 캡처·포인터·클릭·창 입력을 하지 않으며, 필요하면 사용자에게 입력창 버튼을 켜 달라고 요청하고 기다린다. 일반 파일·코드·CLI 작업은 유지한다.
   - 켜짐/꺼짐 모두 Orca 같은 외부 프로그램·CLI·스크립트·OS 자동화 API·MCP를 통한 데스크톱 제어, 모델의 자체 설정 변경, 하위 에이전트에 화면 제어 위임을 금지한다. 작업 요청·스킬·이전 대화·도구 승인은 버튼 허용을 대신하지 않는다.
   - 매 턴 `before_agent_start`에서 `computer-state.json`을 다시 읽고 이전 정책 절을 교체한다. 끄기 후에도 금지 지침이 사라지지 않는다.
-  - 외부 GUI 자동화 금지는 모델 지침이다. 네이티브 prelude의 실행 차단과 달리 범용 shell/Eval 코드에 대한 OS 샌드박스를 제공하지는 않는다.
-- 엔진 쪽 반영: `/computer on`은 세션 설정만 바꾸고 Eval 도구 설명은 바꾸지 않는다(시작 때 목록 유지).
-  - 대신 다음 턴에 omp가 숨은 알림(`<system-notice id="prelude-extension">`)으로 `computer` prelude가 생겼음과 `help://eval/computer` 링크, omp의 컴퓨터 사용 지침을 넣는다.
-  - `help://eval/computer` 문서는 켜진 즉시 읽을 수 있다.
+  - 외부 GUI 자동화 금지는 모델 지침이다. 범용 shell/Eval 코드에 대한 OS 샌드박스를 제공하지는 않는다.
 
 **한 PC 한 대화**
 
@@ -634,11 +605,10 @@ omp의 RPC 계약(`get_state`, `set_fast_mode`, `get_available_thinking_levels`,
 
 **승인**
 
-omp는 `computer` prelude 호출 승인을 `rpc-ui`로 묻는다. 번들 엔진은 일반 승인 모드에서 발생한 prelude·포그라운드 제어 요청만 구별해 전달한다. 호스트는 같은 엔진·세션의 화면 입력 제어가 켜져 있고 `모두 자동`일 때만 해당 요청에 자동으로 답한다. 명시적 `prompt`·`deny`, 공급자 안전 확인은 그대로 유지하며, 채팅의 **제안** 스위치는 관여하지 않는다.
+POMP는 공식 `omp` 오버레이에서 엔진 내장 `computer` prelude를 끄고(`computer.enabled: false`), VS 호스트의 `IDesktopControl` 기반 `computer` 호스트 툴로 화면 캡처와 입력을 직접 수행한다. 호스트는 같은 대화의 화면 입력 제어가 켜져 있을 때만 `computer` 호출을 허용하며, `ConfirmReads`와 현재 권한 모드(`모두 자동`이 아닐 때 모든 입력 승인)를 직접 적용한다. 명시적 `deny`와 공급자 안전 확인은 그대로 유지하며, 채팅의 **제안** 스위치는 관여하지 않는다.
 
-- 엔진이 직접 `computer`·`browser` 도구에 요구하는 공급자 안전 확인은 어느 모드에서나 묻는다.
-- `computer.control.acquire`(포그라운드 제어)도 같은 대화의 `모두 자동` 동의를 따른다. `computer.control`에 직접 지정한 `prompt`나 `deny`는 우선한다.
-- `.pomp/permissions.json`은 `computer` prelude 호출을 보지 못한다. prelude 호출은 `tool_call`을 거치지 않고, 정책은 그 호출을 담은 `eval`로 판단한다. 그래서 `computer` 허용 규칙은 컴퓨터 사용을 허용하지 않는다. 기본 거부인 정책 파일에 그 규칙만 있으면 `bash` 같은 다른 도구가 모두 막힌다.
+- 엔진이 직접 `browser` 도구에 요구하는 공급자 안전 확인은 어느 모드에서나 묻는다.
+- `.pomp/permissions.json`의 `computer` 규칙은 호스트 도구 디스패처에서 직접 적용된다.
 - 화면 입력 제어 버튼과 옵션은 정책 파일을 쓰거나 고치지 않는다.
 
 컴퓨터 사용 옵션을 바꾸면 엔진이 다시 시작된다. 승인 모드와 **제안** 설정은 엔진 재시작 없이 반영된다.
@@ -648,12 +618,12 @@ omp는 `computer` prelude 호출 승인을 `rpc-ui`로 묻는다. 번들 엔진�
 - 탭 구성:
   - 작업: **워크플로 · 코드 점검 · 자동화**
   - 에이전트: **역할 · 팀 · 조언자 · 작업기록**
-  - 도구: **대화 설정 · 스킬 · MCP · 지식 · 규칙**
+  - 도구: **에이전트 이름 도구 · 스킬 · MCP · 지식 · 규칙**
 - 목록은 공용 표(`components/ui.tsx` DataTable: 하나의 grid, 행은 subgrid)·스위치·배지·아이콘 버튼으로 그린다. 검색과 20개씩 페이지가 있다.
 - 코드 점검은 에이전트 지적과 VS 컴파일러 오류·경고를 합쳐, 현재 보낼 대상에 해결 요청 하나로 보낸다. 편집기 컨텍스트는 없고 50개·12,000자까지다.
 - 승인된 명령은 호출 도구 카드에 붙인다. 구성원은 `task` 카드와 대화 상대 탭에 붙인다.
 - 코드 검색 인덱스는 어휘 갱신을 자동으로 한다. 임베딩 옵션이 바뀌면 벡터 재구축·중지도 자동으로 한다.
-- 대화형 터미널은 워크플로 탭 맨 아래에, 옵션과 엔진 지원이 모두 있을 때만 표시한다. 번들 엔진은 지원하지 않는다.
+- 대화형 터미널은 워크플로 탭 맨 아래에, 옵션과 엔진 지원이 모두 있을 때만 표시한다. 공식 `omp`가 지원하지 않으면 숨긴다.
 
 ### 엔진 설정
 
@@ -675,14 +645,14 @@ omp는 `computer` prelude 호출 승인을 `rpc-ui`로 묻는다. 번들 엔진�
 omp RPC는 모델을 쓸 수 있어야 시작한다. 그래서 터미널 없이 로그인하려고 호스트가 별도의 짧은 omp를 소유한다.
 
 ```
-omp --mode rpc --no-session --no-extensions --no-skills --no-rules --model openai/gpt-5.5 --api-key pomp-setup-placeholder
+omp --mode rpc --no-session --no-extensions --no-skills --no-rules -e <package>\extensions\provider-meta.ts --model pomp-setup/setup --api-key pomp-setup-placeholder
 ```
 
-- 자리표시자 키는 명령줄에만 둔다.
-- 모델은 정확한 id여야 한다. omp 18.14부터 공급자를 붙인 `--model`이 정확한 id가 아니면 시작이 멈춘다(`Model "…" not found`).
-- 환경 `OPENAI_BASE_URL=http://127.0.0.1:9/v1`(닫힌 루프백 포트)이라 키는 어디에도 전달되지 않는다. 도우미는 모델을 호출하지 않는다.
+- `<package>`는 `omp-extension` 폴더다. `provider-meta.ts`가 자리표시자 모델 `pomp-setup/setup`을 등록하고, 공급자 목록 정보도 알린다.
+- 모델 주소는 환경 `POMP_SETUP_BASE_URL=http://127.0.0.1:9/v1`(닫힌 루프백 포트)이라 자리표시자 키는 어디에도 전달되지 않는다. 도우미는 모델을 호출하지 않는다.
+- 실제 공급자의 모델이 아니어서 omp 버전이나 `disabledProviders` 설정과 관계없이 시작한다.
 - 작업 폴더는 POMP 자체의 빈 폴더 `<DataDirectory>\workspace`이다.
-- 환경은 호스트 환경 + 저장된 API 키다. 키는 `ProviderCredentialStore`의 고정 변수 이름만 쓴다. `POMP_*` 변수는 주지 않는다.
+- 환경은 호스트 환경 + 저장된 API 키다. 키는 `ProviderCredentialStore`의 고정 변수 이름만 쓴다. `POMP_*` 변수는 `POMP_HOST=1`과 `POMP_SETUP_BASE_URL`만 준다.
 - omp 프로필을 엔진과 공유한다. 도우미가 저장한 자격 증명을 엔진이 그대로 쓴다. 세션·설정은 쓰지 않는다.
 - 엔진과 같은 `IOmpProcessLauncher`·`OmpConnection`으로 필요할 때 시작한다. ready 프레임만 기다리고 프로토콜 협상·호스트 툴·`get_state`는 건너뛴다.
 - 명령은 한 번에 하나씩 보낸다.
@@ -697,7 +667,7 @@ omp --mode rpc --no-session --no-extensions --no-skills --no-rules --model opena
 
 | 제한 시간 | 값 |
 |---|---|
-| 시작 | 30초 |
+| 시작 | 90초 |
 | 공급자 목록 | 30초 |
 | 로그인 | 15분 |
 
@@ -705,13 +675,13 @@ omp --mode rpc --no-session --no-extensions --no-skills --no-rules --model opena
 
 #### RPC 로그인
 
-`get_login_providers`는 공급자 약 80개를 `{id,name,available,authenticated}`로 준다. `providers`에 담기 전에 거른다:
+`get_login_providers`는 설치된 omp의 공급자를 `{id,name,available,authenticated}`로 준다. `providers`에 담기 전에 거른다:
 
 | 필드 | 필터 |
 |---|---|
 | `id` | `[a-z0-9][a-z0-9.-]{0,63}` |
 | `name` | 200자, 제어 문자 없음 |
-| 목록 | 최대 256개 |
+| 목록 | 개수가 아닌 `StateBudget.Limit` 기준. 초과 시 일부만 반영하지 않고 이전 목록 유지 |
 
 다른 공급자에 자격 증명을 저장하는 로그인 방식:
 
@@ -720,7 +690,7 @@ omp --mode rpc --no-session --no-extensions --no-skills --no-rules --model opena
 - omp 19.2에 추가된 1년 토큰 로그인 `anthropic-long-lived`는 `anthropic`에 저장한다.
 - 목록에는 남기되 `authenticated`는 항상 false로 보낸다.
 - omp가 그 항목을 저장 대상 공급자의 자격 증명으로 판단하면서 대상 이름은 알려 주지 않는다. 그대로 두면 같은 로그인이 계정으로 두 번 나온다.
-- 대응표는 엔진 빌드가 만드는 `OmpProviderCatalog.g.cs`에 있다. 이 방식으로 로그인한 뒤의 모델 확인도 저장 대상 공급자를 기준으로 한다.
+- 대응표는 기본 내장 스냅샷(`OmpProviderDefaults.json`)을 바탕으로 하며, 실행 중인 공식 `omp`가 `/pomp-provider-meta`로 최신 규칙을 알려 주면 런타임에 갱신된다. 이 방식으로 로그인한 뒤의 모델 확인도 저장 대상 공급자를 기준으로 한다.
 
 로그인 항목의 종류:
 
@@ -731,7 +701,8 @@ omp --mode rpc --no-session --no-extensions --no-skills --no-rules --model opena
 - 로컬 모델 서버는 저장한 API 형식으로 등록한다. 형식은 omp의 `api` 값 그대로다: `openai-completions`(Chat Completions, 기본값), `openai-responses`, `anthropic-messages`. 기본값은 `local-models.json`과 `POMP_LOCAL_MODELS`에 적지 않으므로, 형식이 생기기 전에 저장한 서버와 모양이 같다. 목록에 없는 값이 든 파일은 읽지 않고, 확장은 모르는 형식의 서버를 등록하지 않는다.
 - Chat Completions 서버의 종류는 omp가 `/models` 응답으로 알아낸다(`providerType`). 다른 두 형식에는 이 판별이 없다.
 - `anthropic-messages`로 등록한 사용자 지정 공급자에는 omp가 Claude 구독 로그인과 같은 요청 모양을 쓴다(`claude-cli` User-Agent, `anthropic-beta`, `?beta=true`, 시스템 프롬프트 앞의 청구 헤더와 식별 문구, `_`가 붙은 도구 이름). omp의 `resolveCustomModelIsOAuth` 규칙이고, `registerProvider`에는 이를 끄는 값이 없다.
-- `OmpProviderCatalog.g.cs`는 `build/build-omp.ps1`이 엔진을 빌드할 때 `build/omp-providers.mjs`로 다시 쓴다. 원본은 고정한 소스의 컴파일된 규칙(`packages/catalog/src/compat/rules.json`)이다. 손으로 고치지 않는다.
+- 엔진 재연결과 공급자 확장 재등록 시 지원 목록을 다시 확인한다. 여러 대화와 로그인 도우미 중 먼저 요청한 목록이 늦게 도착해도 최신 목록을 덮어쓰지 않는다.
+- omp가 API 키를 읽는 환경 변수 이름까지 알려 주면 기본 공급자도 그 목록에 맞춘다. 지원이 끝난 키는 목록과 실행 환경에서 제외하되 저장한 값은 유지한다. 완전한 목록에 키 항목이 하나도 없는 경우와 조회 실패를 구분한다. 실패하면 마지막으로 저장한 목록을 사용하고, 저장한 목록도 없으면 `OmpProviderDefaults.json`을 사용한다.
 
 로그인은 `login {providerId}`로 한다. 로그인 동안 omp가 보내는 `extension_ui_request` 처리:
 
@@ -780,7 +751,7 @@ omp --mode rpc --no-session --no-extensions --no-skills --no-rules --model opena
 - 현재 Windows 사용자용 DPAPI로 암호화한다.
 - 위치는 `<DataDirectory>\credentials\provider-keys.json`이다. 기본은 `%LOCALAPPDATA%\Pomp\credentials\provider-keys.json`. 원자적으로 저장한다.
 - 단일 무버전 형식(`{ "keys": { "<provider>": [ ... ] } }`)의 공급자별 배열로 여러 키(`id`, 선택 `label`, `data`, `savedUtc`, `active`)를 저장한다. 이전 `version` 필드가 포함된 파일은 런타임에서 분기하지 않고 시작 업데이트 팝업에서 백업 후 변환한다.
-- 키를 저장할 수 있는 공급자는 POMP가 직접 넣은 공급자와, 번들된 omp가 API 키만으로 연결하는 항목이다(`OmpProviderCatalog.g.cs`).
+- 키를 저장할 수 있는 공급자는 POMP가 직접 넣은 공급자와, omp가 API 키만으로 연결하는 항목이다(`OmpProviderCatalog`).
 - 공급자별 활성(`active`) 키 하나만 해당 환경 변수 이름으로 다음 omp 시작(엔진·도우미)에 전달한다. omp가 같은 변수를 읽는 항목이 둘이면 목록에서 앞선 것의 키를 쓴다.
 - 목록에 없는 공급자의 키가 파일에 있으면(다른 omp 버전의 빌드가 저장한 키) 지우지 않고 쓰지도 않는다.
 - 키 원문은 UI·로그에 내보내지 않는다.
@@ -819,8 +790,20 @@ omp --mode rpc --no-session --no-extensions --no-skills --no-rules --model opena
 
 #### 화면 언어
 
-- 옵션 `Language`(자동/한국어/English)를 `PompLanguage.Choice`에 둔다. Contracts에 있고 프로세스 전역이다.
-- 한/영 문구를 고르는 모든 호스트 코드는 `PompLanguage.Pick`/`IsKorean`을 쓴다. 설정 문구는 `SetupText.Get`이다.
+- 언어는 15개다. 한국어와 영어는 코드에 쓰고, 나머지 13개(`ja`, `zh-Hans`, `zh-Hant`, `de`, `fr`, `es`, `pt-BR`, `it`, `ru`, `pl`, `cs`, `tr`, `nb`)는 번역 파일에 둔다. 번역이 없는 문구는 영어로 보인다.
+- 옵션 `Language`를 `PompLanguage.Choice`에 둔다. Contracts에 있고 프로세스 전역이다. 자동이면 VS 표시 언어를 따르고, POMP에 없는 언어면 영어다.
+- 문구를 고르는 모든 호스트 코드는 `PompLanguage.Pick("한국어", "English")`를 쓴다. 설정 문구는 `SetupText.Get`이다. 영어 문구가 번역 파일의 열쇠다.
+- 값이 들어가는 문구는 이어 붙이지 않고 `Pick("… {0} …", "… {0} …", 값)`으로 쓴다. 언어마다 어순이 달라서다.
+- 화면이나 호스트가 문구의 내용으로 동작을 정하면 안 된다. 상태는 따로 보낸다(예: 응답의 `conflict`).
+
+| 문구 | 번역 파일 | 열쇠 |
+| --- | --- | --- |
+| 호스트, 카탈로그 | `src/Pomp.Contracts/Texts/<언어>.json` | 영어 문구 |
+| 엔진 확장 (`pick`, `POMP_LANGUAGE`) | `src/Pomp.OmpExtension/lib/texts/<언어>.json` | 영어 문구 |
+| 채팅 화면 | `src/Pomp.WebUI/src/i18n/locales/<언어>.json` | `i18n/messages.ts`의 키 |
+
+- 화면의 번역 파일은 그 언어를 쓸 때만 불러온다. 마지막에 쓴 언어를 기억해 첫 화면부터 그 언어로 그린다.
+- 문구를 더하거나 바꾸면 13개 번역 파일도 고친다. `node tests/translations.mjs [언어]`가 빠진 문구, 남은 문구, 자리표시자 차이를 알려 준다.
 - 실제 로캘이 바뀌면 세션이 `host/hello`를 다시 보낸다. 페이지는 엔진 재시작 없이 언어를 바꾼다.
 - 이미 보낸 호스트 문구는 그때의 언어로 남는다.
 
@@ -829,7 +812,9 @@ omp --mode rpc --no-session --no-extensions --no-skills --no-rules --model opena
 실행:
 
 - `listUsage`는 `omp usage --json`을 엔진과 같은 런처로 숨겨서 실행한다. 창 없음, stdout/stderr 리디렉션, `UseShellExecute=false`.
-- 작업 폴더·환경은 도우미와 같다. 다만 자리표시자(`--api-key`·닫힌 `OPENAI_BASE_URL`)는 없다.
+- `-e google-ai-ultra-usage.ts`를 붙인다. omp의 Google AI Ultra 조회에 공유 한도 표시(`shared`), 로그인 거부(401/403) 보고, 취소 전달을 더한다.
+- omp가 인증 브로커(`OMP_AUTH_BROKER_URL` 또는 `config.yml`의 `auth.broker.url`)를 쓰는데 실행이 실패하면, 계정이 없는 브로커를 주고 한 번 더 실행해 이 PC에 저장된 계정만 조회한다. 나머지 공급자는 이전 숫자를 남기고 `usage.error`도 알린다.
+- 작업 폴더·환경은 도우미와 같다. 다만 자리표시자(`pomp-setup` 모델·`--api-key`·`POMP_SETUP_BASE_URL`)는 없다.
 - 45초 또는 출력 2 MiB를 넘으면 프로세스를 끝낸다.
 - 한 번에 하나만 돈다(`usageLoading`). 명령 응답은 기다리지 않는다.
 - 실패는 `usage.error`(고정 문구)로 알리고 이전 숫자는 남긴다.
@@ -869,7 +854,7 @@ flowchart LR
 
 공유 PC (`Features/ModelShare/ModelShareService`, VS 프로세스당 하나):
 
-- 켜면 번들 omp로 `auth-broker token --json`, `auth-gateway token --json`을 숨겨 실행해 두 토큰을 읽고(로그 금지), `auth-broker serve`와
+- 켜면 omp로 `auth-broker token --json`, `auth-gateway token --json`을 숨겨 실행해 두 토큰을 읽고(로그 금지), `auth-broker serve`와
   `auth-gateway serve --clients=<file>`을 `127.0.0.1`의 빈 포트에 띄운다. 엔진과 같은 작업 폴더·네이티브 설정·Job Object를 쓴다.
 - 준비는 broker `/v1/healthz`(30초), gateway `/v1/models`(120초: gateway는 첫 카탈로그를 온라인으로 받은 뒤에 열린다)로 판정하고, 모델 수를 상태에 낸다.
 - TLS 접점은 선택한 주소에만 연다(TLS 1.2, 연결 64개, 핸드셰이크와 요청 머리 30초). `POST /pomp/v1/register`만 직접 답하고, 나머지는
@@ -890,10 +875,7 @@ flowchart LR
 - `local-models.ts`는 서버의 `/v1/models`에서 `display_name`, `input_modalities`(image), `context_length`, `max_output_tokens`를 읽어
   모델을 등록하고 `openai-completions`로 부른다. `provider/id` 목록에서는 omp가 그 공급자의 기본으로 정한 모델을 맨 앞에 둔다. 모델을 고르지 않은
   엔진이 목록 첫 모델(공급자가 더는 제공하지 않을 수 있다)로 시작하지 않게 하기 위해서다.
-- 상위 gateway의 목록은 생각(추론) 여부를 알리지 않는다. POMP 엔진 패치는 각 행에 그 모델의 노력 단계(`reasoning_efforts`, 고를 단계가 없으면
-  빈 목록)를 넣는다. 공유 PC가 실행 중에 찾은 모델(예: GPT-6.1 Terra)은 이 PC의 omp 카탈로그에 없기 때문이다. `local-models.ts`는 이 목록을
-  그대로 쓰고, 목록이 없는 행(다른 gateway)만 omp 자체 카탈로그(`getBundledModel`)의 같은 모델처럼 생각한다. 요청에는 단계 이름만
-  `reasoning_effort`로 실리고, 공급자별 방식(적응형 생각, 예산, 단계별 모델 id)은 gateway가 적용한다.
+- 상위 gateway의 `/v1/models` 목록은 생각(추론) 여부를 알리지 않는다. 공유 PC의 `ModelShareTlsFront`는 `GET /v1/models` 응답에 `reasoning_efforts`가 없을 때 같은 gateway의 `/v1/pi/models`에서 조회한 노력 단계 목록을 각 행에 주입한다. 공유 PC가 실행 중에 찾은 모델(예: GPT-6.1 Terra)은 이 PC의 omp 카탈로그에 없기 때문이다. `local-models.ts`는 이 목록을 그대로 쓰고, 목록이 없는 행(다른 gateway)만 omp 자체 카탈로그(`getBundledModel`)의 같은 모델처럼 생각한다. 요청에는 단계 이름만 `reasoning_effort`로 실리고, 공급자별 방식(적응형 생각, 예산, 단계별 모델 id)은 gateway가 적용한다.
 - 목록은 엔진이 시작할 때 읽고, 호스트가 모델 목록을 읽기 전마다 확장의 `/pomp-local-models`로 다시 읽어 바꾼다(omp 모델 캐시는 쓰지 않는다). 비공유 로컬 모델 서버의 추가·수정·삭제는 실행 중인 엔진에 서명된 `/pomp-local-models` 동기화로 재시작 없이 바로 반영되며, 고정 인증서(`NODE_EXTRA_CA_CERTS`)가 필요한 공유 모델 서버 변경만 엔진 재시작을 안내한다.
   공유 PC가 공급자에서 로그아웃하면 그 gateway는 10초 안에 목록에서 빼고, 이 PC는 모델 목록을 다음에 열 때(또는 계정 탭 **API 키로 연결**의
   새로고침) 그 모델을 뺀다. 답하지 않는 서버는 목록을 그대로 둔다.
@@ -1247,8 +1229,7 @@ WebView2 안의 키:
 
 ### 패키지 크기
 
-- omp는 모든 패키지에 고정 버전으로 들어간다(§4 "엔진 버전").
-- 엔진 실행 파일이 약 229 MiB라 Release VSIX가 약 117 MB가 된다.
+- omp 실행 파일은 패키지에 넣지 않는다(§4 "엔진 버전").
 - Marketplace 업로드 크기 한도는 게시 전에 확인한다.
 
 ### 툴 등록
@@ -1281,7 +1262,7 @@ WebView2 안의 키:
 | 네트워크 접근 설정·로그 | Block omp network tools 옵션·호출 로그 구현, 기본 허용 | 셸/MCP까지 통제하는 샌드박스 아님 |
 | 주기적 하트비트 | 30초 무출력 후 get_state, 3회 무응답 후 재시작 | 실제 프로세스 검증 |
 | 사용 지표(metrics) | 로컬 usage-metrics.json 구현, 외부 전송 없음 | 실제 VS 검증 |
-| 라이선스, Marketplace 메타데이터 | POMP는 PolyForm Noncommercial 1.0.0, 번들 omp는 MIT. Publisher `deanpinb`, 무료 게시, 공개 저장소 URL 생략 | 실제 설치·Marketplace 업로드 확인 |
+| 라이선스, Marketplace 메타데이터 | POMP는 PolyForm Noncommercial 1.0.0. omp는 재배포하지 않는다. Publisher `momopanda123`, 무료 게시 | 실제 설치·Marketplace 업로드 확인 |
 | 대화 복구 | ui/ready마다 호스트의 현재 세션 로그 재생 | 프로세스 종료 후 영구 보관 아님 |
 
 ### NuGet 변경 수명주기 (T12)
@@ -1384,6 +1365,7 @@ WebView2 안의 키:
 | `model` | `provider/id` 또는 `@smol` 같은 역할. 목록이면 대체 순서다. 생략하면 채팅 모델 |
 | `thinking-level` | 생략하면 자동. 그 밖에 낮음·보통·높음·최대 |
 | `tools` | 도구 목록. 주면 엔진이 `yield`를 자동으로 더한다. 생략하면 모든 도구 |
+| `pomp-tools-preset` | `tools`를 가져온 프리셋의 ID. 프리셋은 `~/.pomp/tool-presets.json`에 있다. 프리셋을 저장하면 POMP가 `tools` 줄을 고친다. 다른 프로젝트의 역할은 그 프로젝트에서 엔진을 시작할 때 고친다. 이 PC에 없는 ID면 `tools`를 그대로 둔다. 엔진은 `tools`만 읽는다 |
 | `spawns`, `output`, `blocking`, `autoloadSkills` 등 | 엔진 키. 편집 창은 쓰지 않고 그대로 보존한다 |
 
 - `pomp-`로 시작하는 키는 POMP 화면용이다. 에이전트 실행에는 쓰이지 않는다.
@@ -1397,8 +1379,8 @@ WebView2 안의 키:
 | 지시 본문 | 24,000자 |
 | 파일 | 64 KiB |
 | 역할 개수 | 제한 없음. 목록이 화면 메시지 하나를 넘으면 앞부분만 보내고 빠진 수를 알린다 |
-| 도구 범위 `all` | `tools` 키 없음 |
-| 도구 범위 `readOnly` | `read, find, grep, glob, lsp, yield`와 VS 도구 중 읽기 전용 |
+| 도구 범위 `all` | `tools` 키 없음. 화면은 기본 제공 프리셋 **기본** |
+| 도구 범위 `readOnly` | `read, find, grep, glob, lsp, yield`. ACP에서는 `AcpToolPolicy`가 CLI와 VS의 읽기 전용 도구를 허용한다. 화면은 기본 제공 프리셋 **읽기 도구** |
 | 도구 범위 `custom` | 그 밖의 목록. 화면은 "직접 지정 도구"로 보이고 VS에서 고친다 |
 | 모델 선택 | 채팅 모델과 같게는 키 생략, 엔진 역할(`@smol`, `@slow`, `@task`, `@plan`, `@commit`, `@vision`), 특정 모델은 계정 모델 목록에서 검색 |
 
@@ -1418,6 +1400,11 @@ WebView2 안의 키:
 - 저장하면 같은 이름의 역할 파일이 생기고, 엔진은 내장 역할 대신 그 파일을 쓴다.
 - 편집 창이 다루지 않는 출력 형식, `spawns` 등은 엔진 정의를 그대로 옮겨 적는다.
 - 그 파일을 삭제하면 내장 역할로 돌아간다.
+
+**omp가 실행하지 않는 역할**
+
+- omp는 POMP에서 끈 내장 역할과 Antigravity 모델을 모른다. `role-guard.ts`가 `before_subagent_spawn`에서 두 역할의 실행을 막는다. 모델을 바꿔 부르는 호출도 확인한다.
+- 이 가드는 **POMP 확장 불러오기**를 꺼도 불러온다.
 
 ### 8.2 팀 파일과 팀 실행
 
@@ -1452,8 +1439,8 @@ WebView2 안의 키:
 
 | `mode` | 동작 |
 |---|---|
-| `lead` | 메인 대화가 각 구성원을 토론에 참여시키고, 구성원 사이의 의견과 이견을 정리한다 |
-| `parallel` | 한 번의 `task` 묶음으로 모든 구성원에게 맡긴다 |
+| `lead` | 토론. 모든 구성원이 나란히 일하며 제안과 이견을 `team_message`로 주고받고 각자 결론을 보고한다. 리드를 따로 두지 않는다 |
+| `parallel` | 모든 구성원이 나란히 일하며 각자 답한다. 겹치는 부분만 `team_message`로 조율한다 |
 | `pipeline` | 목록 순서로 진행하고 앞 결과를 다음 구성원에게 넘긴다 |
 
 **보내기**
@@ -1464,11 +1451,10 @@ WebView2 안의 키:
 
 팀 안내에 들어가는 내용:
 
-- 목표(비어 있으면 그 줄은 없다), 진행 방식, 구성원의 이름·맡은 일·모델
-- 구성원은 `team_message`의 수신자로 동료의 실제 인스턴스 ID를 지정하고 받은 내용에 답한다. 이 규칙은 새 구성원의 작업 지시에도 포함한다. 팀 메시지는 파일 쓰기 권한을 부여하지 않는다.
-- 검증이 필요한 구성원에게는 할 확인을 할당에 적기. 빌드·테스트·리뷰 역할과 격리 사본이 해당한다
-- 하위 에이전트는 시키지 않은 빌드·테스트를 하지 않는다는 사실
-- 메인 대화는 팀원에게 요청을 전달할 뿐 팀원이 아니다. 메인 대화의 중간 텍스트와 추론을 팀 이름으로 게시하지 않으며, 승인 거부나 중단을 구성원 답변으로 처리하지 않는다.
+- 목표(비어 있으면 그 줄은 없다), 진행 방식, 팀 공통 지시, 구성원의 이름·맡은 일·모델, 작업 위치 규칙
+- `run_team`을 불러 구성원의 보고를 그대로 전하고 그 일을 다시 하지 말라는 지시
+
+메인 대화는 팀원이 아니다. 메인 대화의 중간 텍스트와 추론을 팀 이름으로 게시하지 않으며, 승인 거부나 중단을 구성원 답변으로 처리하지 않는다.
 
 안내 블록은 `<!-- pomp-team:<id> -->`로 시작하고 `<!-- /pomp-team -->`로 끝난다.
 채팅은 이 블록을 접어 "팀: 기능 개발팀" 같은 카드로 보인다.
@@ -1479,12 +1465,15 @@ WebView2 안의 키:
 
 **거부**
 
-- 프로젝트 정책(`.pomp/permissions.json`)에 저장된 `requireReviewedEdits: true`는 하위 에이전트를 막는다. 그래서 팀 실행을 거부하고 이유를 보인다.
+- 프로젝트 정책(`.pomp/permissions.json`)에 저장된 `requireReviewedEdits: true`는 팀 실행을 거부하고 이유를 보인다. 읽기 전용 팀 요청은 실행한다.
 
 **엔진 사실**
 
 - `task` 도구: `{ context, tasks: [{ name?, agent, task }] }`에 그 밖의 필드가 더 있다. 기본으로 동시 32개다. POMP는 깊이를 1로 둬서(`task.maxRecursionDepth: 1`) 메인 대화만 쓴다. 결과는 부모에게 돌아온다.
-- 팀 발언은 엔진 IRC로 전달된다. `team_message`는 같은 부모 아래 팀 구성원만 대상으로 삼는다. 메인 대화는 `write agent://<id>`로 구성원에게 직접 보낼 수 있다. `agent://all`은 메인 대화만 쓸 수 있다.
+- 팀 발언은 호스트가 전달한다. `team_message`의 수신자는 함께 일하는 팀원의 이름이다. 구성원 한 명은 모두 6번, 한 팀원에게는 2번까지 보낼 수 있다. 팀 메시지는 파일 쓰기 권한을 부여하지 않는다.
+- `team_message`는 승인 없이 쓴다. 사용자나 프로젝트의 omp 설정(`tools.approval.team_message`)에 값이 있으면 그 값을 따르고, 프로젝트 정책의 거부 규칙도 따른다. 정책 파일이 있어도 허용 규칙은 필요 없다.
+- 작업자(팀 구성원, Ultra 작업자)는 대화에서 끈 도구를 쓰지 못한다. 끈 MCP 서버에는 연결하지 않고(`disabledExtensions`의 `mcp:<서버>`), 연결되더라도 `native-worker.ts`가 호출을 막는다.
+- 토론·동시 팀의 구성원은 동시에 32명까지 함께 일한다. 아직 시작하지 않은 구성원에게 보낸 발언은 그 구성원의 작업 지시에 들어간다. 받지 못한 발언은 팀 탭과 기록에 남지 않는다. 이미 끝난 구성원에게 보내면 오류를 돌려준다.
 - 팀 탭은 실제로 전달된 구성원 간 발언과 결과를 작성자별로 표시한다. 다른 탭에서 팀을 선택해 보냈다면 보낸 탭에는 전달된 구성원 결과만 작성자와 함께 돌아간다.
 - 하위 에이전트의 목록, 대화, 진행 상황은 읽을 수 있다.
 - 엔진에는 하위 에이전트 하나를 직접 띄우거나 멈추는 명령이 없다. 엔진 자체의 멈춤은 전체 중지뿐이다. 개별 중지는 §8.12.
@@ -1496,13 +1485,14 @@ WebView2 안의 키:
 - 안내 내용: 독립된 일을 `task`로 하위 에이전트에게 나눌 때, 각 할당에 담을 것, 결과를 VS에서 합치는 방법.
 - 글이 세션 안에서 바뀌지 않으므로 프롬프트 캐시를 깨지 않는다.
 - 사용자가 시작한 팀 실행은 팀 규칙(`extensions/teams.ts`)을 따르고, 이 안내는 그 규칙에 양보한다.
+- Ultra에서는 이 절 대신 Ultra 안내를 붙이고 호스트 툴 `delegate_task`·`task_status`·`task_cancel`을 켠다. 작업자의 역할과 모델은 호스트가 정한다. 팀 턴과 `task` 도구를 끈 대화에서는 켜지 않는다.
 
 ### 8.3 한 에이전트에게 보내기
 
 | 대상 | 필드 | 동작 |
 |---|---|---|
 | 새 일 | `chat/send.agent` = 역할 `name` | 그 에이전트의 대화 탭이 메시지를 일반 메시지로 받아 실행한다(릴레이) |
-| 이어 보내기 | `chat/send.agentInstance` = 실행 중인 하위 에이전트 id | 이 대화의 실행 중인 구성원에게 직접 메시지를 전한다 |
+| 이어 보내기 | `chat/send.agentInstance` = 실행 중인 하위 에이전트 id | 이 대화의 실행 중인 구성원에게 직접 메시지를 전한다. 화면에서는 고를 수 없고, 예전에 이렇게 보낸 메시지를 다시 실행할 때만 쓴다 |
 
 **새 일**
 
@@ -1522,7 +1512,7 @@ WebView2 안의 키:
 **공통**
 
 - 대상은 한 번에 하나다. `team`, `agent`, `agentInstance` 중 하나만 쓴다.
-- `requireReviewedEdits: true`인 프로젝트에서는 거부한다.
+- `requireReviewedEdits: true`인 프로젝트에서는 거부한다. 읽기 전용 팀 요청은 예외다.
 - 메인·새 역할·팀 대상 메시지는 응답 중 호스트 대기열에 넣는다(§8.8). 지금 바로 전하려면 `/steer`나 대기열의 지금 보내기를 쓴다(§3 "조향").
   기존 실행 중 구성원 대상의 직접 전달은 이 메인 대기열을 거치지 않는다.
 
@@ -1537,8 +1527,8 @@ WebView2 안의 키:
 
 - 어느 탭에서나 한 메시지의 대상을 바꿀 수 있다.
 - 맨 위 **선택 없음**은 한 메시지 대상을 해제한다. 다음 메시지는 현재 대화로 이어 보낸다.
-- 그 아래에 팀과 에이전트를 각각 이름순으로 표시한다. 실행 중인 구성원은 에이전트 목록에서 작업 번호와 실행 상태로 구분한다.
-- 지금 대화의 상대는 목록에서 뺀다. 같은 역할로 실행 중인 구성원도 제외한다.
+- 그 아래에 팀과 에이전트를 각각 이름순으로 표시한다. 실행 중인 구성원은 목록에 넣지 않는다.
+- 지금 대화의 상대는 목록에서 뺀다.
 
 ### 8.4 승인과 작업 카드
 
@@ -1574,10 +1564,8 @@ WebView2 안의 키:
 
 **엔진 사실**
 
-- 엔진의 컴퓨터 사용은 기본 꺼짐이다. `/computer`의 켜기, 끄기, 상태 확인은 모델 호출 없이 처리되고 그 세션에만 적용된다.
+- POMP는 엔진 내장 컴퓨터 사용 대신 호스트 `computer` 툴을 쓴다(§4 "컴퓨터 사용").
 - 하위 에이전트 설정은 부모 값을 그대로 읽는다.
-- 화면 캡처와 창 목록은 read 단계, 클릭·입력·클립보드 쓰기는 exec 단계다.
-- prelude 호출의 승인 질문은 `--mode rpc-ui`의 도구 UI로만 답할 수 있다. `--mode rpc`에서 묻는 호출은 실패한다.
 - 엔진의 브라우저 제어는 기본 켜짐이고 실행 중에 바꾸는 명령이 없다. 다시 시작해야 적용된다.
 
 **POMP의 시작 설정**
@@ -1638,8 +1626,8 @@ WebView2 안의 키:
 **입력창과 문구**
 
 - 입력창 아래에는 권한 모드, 보낼 대상, 모델, 추론 단계가 있고 오른쪽에 Persistent, Fast, 제안 아이콘이 있다. 화면 입력 제어는 입력창 위 줄의 Live 버튼 오른쪽 버튼이다.
-- 문구는 한국어·영어(i18n)다. 색은 POMP 테마 변수만 쓴다.
-- 설정 분류와 항목도 POMP 언어를 따른다. 옵션 페이지 이름은 일반/General이다.
+- 문구는 15개 언어(i18n)다. 색은 POMP 테마 변수만 쓴다.
+- 설정 분류와 항목도 POMP 언어를 따른다. 옵션 페이지 이름(일반/General)은 VS 표시 언어를 따른다.
 
 **대화 목록 패널**
 
@@ -1709,28 +1697,10 @@ Team { id, title, goal, members: string[], mode: 'lead' | 'parallel' | 'pipeline
 - 새 에이전트 대화에서는 역할의 모델과 도구를 적용하고, 저장한 대화를 다시 열면 그 대화의 선택을 유지한다.
 - 역할을 찾을 수 없으면 그 대화로는 보내지 않는다.
 
-**팀 대화: 같은 구성원으로 이어 가기**
+**팀 대화**
 
 - 팀 탭은 그 팀의 대화다. 그 대화의 메시지는 메시지마다 팀으로 보낸다(§8.2). 팀 안내와 구성원 실행은 그 대화 안에서 일어난다.
-- 호스트는 대화마다, 팀마다 구성원별 최근 인스턴스를 기억한다: 역할 이름 → 작업 id. 메모리에만 두고, 대화나 연결이 바뀌면 비운다.
-- 기록 대상은 그 팀으로 보낸 턴에서 새로 시작된 작업 중 역할 이름이 팀 구성원인 것이다. 턴은 `chat/turnStarted.team`과 같은 promptId로 가린다.
-- 다음에 그 팀으로 보낼 때는 팀 대화든 한 메시지 대상이든 이어 가는 구성원을 함께 보낸다.
-- 이어 가는 구성원은 이 대화의 현재 작업 목록에 아직 있는 인스턴스만이다. 형식은 `<역할>=<작업id>` 쌍의 목록이다.
-
-| 항목 | 규칙 |
-|---|---|
-| 역할 | `^[a-z0-9-]{2,40}$` |
-| 작업 id | `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$` |
-| 버리는 항목 | 구성원이 아닌 역할, 형식이 틀린 항목 |
-| 개수 | 최대 6개 |
-
-- 남은 인스턴스가 없으면 이어 가는 구성원 없이 보낸다.
-  팀 대화일 때는 `conversation/tabsState.message`로 "이전 구성원을 찾을 수 없어 새로 시작해요"를 알린다.
-- 이어 가는 구성원이 있으면 팀 안내 블록에 "이어 가는 구성원" 목록(`역할 → agent://<작업id>`)과 규칙을 넣는다.
-- 규칙: 이미 있는 구성원은 새로 시작하지 않고 `write agent://<id>`로 다음 일을 보낸다. 답은 메시지로 받고 `wait`는 쓰지 않는다.
-- 목록에 없거나 연결되지 않는 구성원만 `task`로 새로 시작한다.
-- `membersOnly` 제한은 그대로이고 새로 시작하는 경우에만 적용된다. 안내 블록 표식(`<!-- pomp-team:<id> -->`)은 바뀌지 않는다.
-- 격리 팀은 이어 가지 않는다(§8.11).
+- 구성원은 보낼 때마다 새 작업자로 시작한다. 격리하지 않는 팀의 네이티브 구성원에게는 같은 대화·같은 팀에서 그 역할이 앞서 받은 요청, 자기 보고, 주고받은 발언을 참고 자료로 붙인다(항목당 2,000자, 구성원당 최근 8,000자). `.pomp/local/team-messages`의 대화별 기록을 쓰므로 새 대화는 빈 상태이고 대화를 지우면 함께 지워진다. 읽기 전용 요청, 격리 팀, 외부(ACP) 구성원은 새로 시작한다.
 
 **명령 대기열**
 
@@ -1834,7 +1804,6 @@ Team { id, title, goal, members: string[], mode: 'lead' | 'parallel' | 'pipeline
 
 - Git 저장소가 필요하다. 순차 실행은 승인된 팀원들이 실행별 격리 복사본 하나를 순서대로 사용한다. 이전 작업이 완전히 끝난 뒤에만 다음 단계가 해당 복사본을 사용한다. 토론·동시 실행은 구성원마다 격리된 복사본에서 일한다.
 - Git 저장소가 아닌 작업 영역에서는 보내기 전에 거부한다.
-- 격리된 구성원은 나중에 이어서 쓸 수 없다. 그래서 격리 팀은 항상 새로 시작한다.
 - 격리된 작업의 변경은 적용하지 않고 패치로만 남는다.
 
 **권한 가드**
@@ -1848,7 +1817,7 @@ Team { id, title, goal, members: string[], mode: 'lead' | 'parallel' | 'pipeline
 
 **결과**
 
-- 순차 실행은 마지막 단계와 결과 종합까지 성공했을 때만 시작 시점의 복사본 대비 최종 패치 하나를 팀 이름으로 게시한다. 실패 또는 중지된 실행의 중간 변경은 게시하지 않는다. 구성원별 네이티브 격리 결과는 구성원 세션 파일 옆의 `<세션 파일>.patch`에서 읽는다.
+- 순차 실행은 마지막 단계와 결과 종합까지 성공했을 때만 시작 시점의 복사본 대비 최종 패치 하나를 팀 이름으로 게시한다. 실패 또는 중지된 실행의 중간 변경은 게시하지 않는다. 토론·동시 실행의 결과는 호스트가 구성원의 작업 트리에서 패치로 만들어 구성원마다 게시한다.
 - 결과당 파일 수 제한과 결과 수 제한은 없다.
 - 바뀐 파일이 없으면 결과를 올리지 않는다. 빈 텍스트 파일의 생성·삭제는 변경으로 표시한다.
 - 메모리에 둔 패치가 합쳐 64 MiB를 넘으면 적용·실패한 오래된 결과부터 비운다. 그래도 넘치면 그 결과는 알림에 패치 경로만 남긴다.
