@@ -271,7 +271,6 @@ namespace Pomp.Hosting
                             if (!stopped)
                             {
                                 lock (_stateLock) if (CurrentTurnLocked()) _turns[prompt!].ScopedAbort = false;
-                                SettleStoppedTurnsAsync(new[] { prompt! }).Forget(_logger, "message stop settlement");
                             }
                             Reply(stopped ? null : PompLanguage.Pick("응답을 중지하지 못했어요.", "Could not stop the response."));
                         }

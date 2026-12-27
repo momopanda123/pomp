@@ -241,6 +241,27 @@ internal sealed class HistoryOpenChecks : IUiReplayChannel, IOmpProcessLauncher
             new DateTimeOffset(2020, 1, 2, 3, 4, 5, 6, TimeSpan.Zero), "legacy creation survives a journal rewrite");
     }
 
+    private static void CheckLateQuestionTitle(string root, string data)
+    {
+        var workspace = Directory.CreateDirectory(Path.Combine(root, "late-question")).FullName;
+        var dir = Directory.CreateDirectory(Path.Combine(workspace, ".pomp", "local", "sessions")).FullName;
+        string Title(string id, int before)
+        {
+            File.WriteAllLines(Path.Combine(dir, id + ".jsonl"), new[]
+            {
+                JsonConvert.SerializeObject(new { type = "title", v = 1, title = "" }),
+                JsonConvert.SerializeObject(new { type = "session", id, cwd = workspace }),
+                JsonConvert.SerializeObject(new { type = "custom", customType = "committed-head", data = new string('h', before) }),
+                JsonConvert.SerializeObject(new { type = "message", message = new { role = "user", content = new[] { new { type = "text", text = "first question" } } } }),
+                JsonConvert.SerializeObject(new { type = "message", message = new { role = "user", content = "second question" } }),
+            }, new UTF8Encoding(false));
+            return (string)new RecentSessionStore(data, workspace).List()["entries"]!.Single(e => (string?)e["sessionId"] == id)["title"]!;
+        }
+        Check(Title("small", 100) == "first question", "title inside the first scan");
+        Check(Title("large", 98530) == "first question", "title behind a record larger than the first scan");
+        Check(Title("beyond", 1100000) == "", "the search for a title must stay bounded");
+    }
+
     private sealed class AcpHistory : IOmpProcessLauncher
     {
         internal DateTimeOffset Updated;
@@ -310,9 +331,9 @@ internal sealed class HistoryOpenChecks : IUiReplayChannel, IOmpProcessLauncher
                 var end = page.WaitFor(m => m.Type == UiMessageTypes.ChatTurnEnd && page.MessagesSince(mark).Contains(m), label + " turn end");
                 Check((string?)end.Payload?["status"] == "completed", $"{label}: {end.Payload}");
             }
-            session.PublishAcpHistoryAsync(new JObject { ["requestId"] = label }).GetAwaiter().GetResult();
+            session.PublishManagedHistoryAsync(workspace, label).GetAwaiter().GetResult();
             var state = page.WaitFor(m => m.Type == UiMessageTypes.SessionHistoryState && (string?)m.Payload?["requestId"] == label, label).Payload!;
-            Check(state["error"] == null, $"{label}: {state["error"]}");
+            Check((string?)state["error"] == null, $"{label}: {state["error"]}");
             CheckActivity(state["entries"]!.Single(), expected, label);
         }
 
@@ -355,6 +376,7 @@ internal sealed class HistoryOpenChecks : IUiReplayChannel, IOmpProcessLauncher
 
         var t0 = new DateTimeOffset(2026, 12, 22, 10, 0, 0, TimeSpan.Zero);
         CheckJournalActivity(root, data, t0);
+        CheckLateQuestionTitle(root, data);
         CheckAcpActivity(root, data, t0);
         var paths = new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -399,6 +421,7 @@ internal sealed class HistoryOpenChecks : IUiReplayChannel, IOmpProcessLauncher
             UserHome = root,
             UserTeamsDirectory = teamsDir,
             Resolver = new OmpExecutableResolver(path => path == Path.Combine(root, "omp.exe"), key => key == "PATH" ? root : null),
+            AntigravityCliLocator = () => "offline", AcpLauncher = new AcpHistory { Updated = t0.AddMinutes(20) },
         };
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         using var host = new PompConversationHost(new KnowledgeGuardChecks.Approver(), env, env, NullPompLogger.Instance, () => new CustomToolRegistry(), page, options);
@@ -518,6 +541,37 @@ internal sealed class HistoryOpenChecks : IUiReplayChannel, IOmpProcessLauncher
         SwitchHistory("retired-team-open", "s-retired-1", "team:t-retired");
         ActivateTab("switch-away-to-pomp", "s-pomp-slot", "agent:pomp");
         ActivateTab("retired-team-reactivate-while-open", "s-retired-1", "team:t-retired");
+
+        // 8. An Antigravity conversation is in every conversation's list, and opens from and to an omp one.
+        List<string> Rows(IEnumerable<UiMessage> sent) => sent.Last(m => m.Type == UiMessageTypes.SessionHistoryState).Payload!["entries"]!
+            .Select(e => (string)e["sessionId"]!).OrderBy(id => id, StringComparer.Ordinal).ToList();
+        JToken Command(string label, JObject args)
+        {
+            args["requestId"] = label;
+            args["root"] = workspace;
+            page.MessageReceived?.Invoke(page, new UiMessage(UiMessageTypes.SessionHistory, args));
+            var state = page.WaitFor(m => m.Type == UiMessageTypes.SessionHistoryState && (string?)m.Payload?["requestId"] == label, label).Payload!;
+            Check(string.IsNullOrEmpty((string?)state["error"]), $"{label}: {(string?)state["error"]}");
+            return state;
+        }
+        string? TitleIn(JToken state, string id) => (string?)state["entries"]!.Single(e => (string?)e["sessionId"] == id)["title"];
+        tabStore.ObserveBackground(workspace, "acp:saved", pomp);
+        handleOf["acp:saved"] = "acp:saved";
+        var fromOmp = Rows(SwitchHistory("omp-lists-acp", "s-t1-1", "team:t1"));
+        Check(fromOmp.Contains("acp:saved") && fromOmp.Contains("s-dev-1"), "an omp conversation left out: " + string.Join(",", fromOmp));
+        var opened = SwitchHistory("acp-from-omp", "acp:saved", "agent:pomp");
+        Check(Rows(opened).SequenceEqual(fromOmp), "the Antigravity conversation lists others: " + string.Join(",", Rows(opened)));
+        Check(TitleIn(opened.Last(m => m.Type == UiMessageTypes.SessionHistoryState).Payload!, "acp:saved") == "saved user_message_chunk", "an unnamed Antigravity conversation must show its first question");
+        var renamed = Command("rename-omp-from-acp", new JObject { ["action"] = "rename", ["id"] = handleOf["s-t1-1"], ["sessionId"] = "s-t1-1", ["name"] = "Renamed team chat" });
+        Check(renamed["entries"]!.Count() == fromOmp.Count, "renaming changed the list");
+        var preview = Command("preview-omp-from-acp", new JObject { ["action"] = "preview", ["id"] = handleOf["s-dev-1"] });
+        Check((string?)preview["preview"]?["messages"]?[0]?["text"] == "dev first question", "preview of an omp conversation from an Antigravity one: " + preview["preview"]);
+        SwitchHistory("omp-from-acp", "s-pomp-2", "agent:pomp");
+        renamed = Command("rename-acp-from-omp", new JObject { ["action"] = "rename", ["id"] = "acp:saved", ["sessionId"] = "acp:saved", ["name"] = "Renamed CLI chat" });
+        Check(TitleIn(renamed, "acp:saved") == "Renamed CLI chat", "renaming an Antigravity conversation from an omp one");
+        var deleted = Command("delete-acp-from-omp", new JObject { ["action"] = "delete", ["id"] = "acp:saved", ["sessionId"] = "acp:saved" });
+        Check(deleted["entries"]!.All(e => (string?)e["sessionId"] != "acp:saved") && host.ActiveSession.ConversationId == "s-pomp-2", "deleting an Antigravity conversation from an omp one");
+        Console.WriteLine("PASS: omp and Antigravity conversations share one list; open, rename, preview and delete follow the row's kind.");
 
         Console.WriteLine("PASS: history open/switch/activate keeps single partner tabs, emits one historyState per switch, and preserves retired open tabs.");
     }

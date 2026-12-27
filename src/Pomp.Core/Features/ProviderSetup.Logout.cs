@@ -88,6 +88,7 @@ namespace Pomp.Features
                     throw new ProviderSetupException(SetupText.Get("로그인이 진행 중이어서 로그아웃할 수 없습니다.", "A provider login is running, so signing out is not possible."));
             }
 
+            await EnsureEngineAsync(_token).ConfigureAwait(false);
             if (credentialId.HasValue)
             {
                 return await LogoutCredentialAsync(provider, credentialId.Value).ConfigureAwait(false);

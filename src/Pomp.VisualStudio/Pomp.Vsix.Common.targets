@@ -8,15 +8,7 @@
       PompLoaderArch         x86 | x64    architecture of the devenv.exe process (selects WebView2Loader.dll)
       PompShipNewtonsoftJson true | false whether Newtonsoft.Json.dll is packaged (VS 2017 and VS 2019 only)
 
-    Every VSIX ships the locally patched omp build pinned in engines\omp\engine.props as omp\omp.exe, with omp\engine.json
-    (version, SHA-256, size) that POMP verifies before starting it. build\build.ps1 creates the patched engine in
-    artifacts\engines\omp\<version>\ when missing; direct MSBuild needs the verified file prepared first (POMP1013).
-
-    Optional command-line properties:
-      -p:PompOmpExe=<path>   take the same pinned patched engine from this file instead of the cache (still SHA-256 verified).
-                             Must be the ABSOLUTE path of an existing file, otherwise the build fails (POMP1001 / POMP1002);
-                             build\build.ps1 -OmpExe resolves and escapes it.
-      -p:PompBundleOmp=false a development package without an engine (POMP then uses an installed omp and says it is not verified).
+    The VSIX carries no omp executable: POMP runs the user's installed official omp and installs it when it is missing.
   -->
 
   <PropertyGroup>
@@ -24,12 +16,6 @@
     <PompSrcDir>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\'))</PompSrcDir>
     <PompWebUiDist>$(PompSrcDir)Pomp.WebUI\dist\</PompWebUiDist>
     <PompOmpExtensionDir>$(PompSrcDir)Pomp.OmpExtension\</PompOmpExtensionDir>
-  </PropertyGroup>
-
-  <Import Project="$(PompSrcDir)..\engines\omp\engine.props" />
-  <PropertyGroup>
-    <PompBundleOmp Condition="'$(PompBundleOmp)' == ''">true</PompBundleOmp>
-    <PompOmpCacheDir>$([System.IO.Path]::GetFullPath('$(PompSrcDir)..\artifacts\engines\omp\$(PompOmpVersion)\'))</PompOmpCacheDir>
   </PropertyGroup>
 
   <!-- VSIX packaging switches (Microsoft.VSSDK.BuildTools on an SDK-style project). -->
@@ -127,7 +113,7 @@
   </Target>
 
   <!-- ===================================================================================================== -->
-  <!-- Static content: icon, web UI, omp-side extension, optional omp.exe.                                    -->
+  <!-- Static content: icon, web UI, omp-side extension.                                                      -->
   <!-- ===================================================================================================== -->
   <ItemGroup>
     <Content Include="..\Pomp.VisualStudio\Resources\PompIcon.png" Link="Resources\PompIcon.png" IncludeInVSIX="true" />
@@ -168,88 +154,6 @@
              Link="omp-extension\catalog\skills\%(RecursiveDir)%(Filename)%(Extension)"
              IncludeInVSIX="true" />
   </ItemGroup>
-
-  <!--
-    An optional -p:PompOmpExe=<absolute path> overrides the normal cache (docs/architecture.md "엔진 버전").
-    "Absolute" means fully qualified: a drive letter with a separator (C:\...) or a UNC path (\\server\share\...). Path.IsPathRooted also
-    accepts C:omp.exe (relative to the current directory of drive C) and \omp.exe (relative to the current drive), whose meaning depends
-    on where the build runs; .NET Framework MSBuild has no Path.IsPathFullyQualified, hence the pattern.
-  -->
-  <PropertyGroup Condition="'$(PompOmpExe)' != ''">
-    <PompOmpExeIsFullPath>$([System.Text.RegularExpressions.Regex]::IsMatch('$(PompOmpExe)', '^([A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)'))</PompOmpExeIsFullPath>
-  </PropertyGroup>
-  <!--
-    The pinned locally patched omp engine, its manifest and licence texts go into every VSIX (unless PompBundleOmp=false).
-    Every build re-checks the SHA-256; an upstream binary must never replace this patched build.
-  -->
-  <Target Name="PompPrepareOmpEngine" BeforeTargets="BeforeBuild" DependsOnTargets="PompValidateOmpExe" Condition="'$(PompBundleOmp)' == 'true'">
-    <PropertyGroup>
-      <_PompOmpEngine Condition="'$(PompOmpExe)' != ''">$(PompOmpExe)</_PompOmpEngine>
-      <_PompOmpEngine Condition="'$(PompOmpExe)' == ''">$(PompOmpCacheDir)omp.exe</_PompOmpEngine>
-      <_PompOmpNotices>$(PompOmpCacheDir)THIRD-PARTY-NOTICES.txt</_PompOmpNotices>
-      <!-- The VSIX keeps each file's own name (Link only gives the folder): the packaged files are staged under their final names. -->
-      <_PompOmpStage>$(MSBuildProjectDirectory)\$(IntermediateOutputPath)pomp-omp\</_PompOmpStage>
-      <_PompOmpManifest>$(_PompOmpStage)engine.json</_PompOmpManifest>
-    </PropertyGroup>
-    <MakeDir Directories="$(PompOmpCacheDir)" />
-    <Error Code="POMP1013" Condition="!Exists('$(_PompOmpEngine)')"
-           Text="Patched omp engine '$(_PompOmpEngine)' is missing. Run build\build-omp.ps1 first (or build\build.ps1, which builds it when needed); the unpatched upstream release is not a substitute." />
-    <Error Code="POMP1014" Condition="!Exists('$(_PompOmpNotices)')"
-           Text="omp's THIRD-PARTY-NOTICES.txt '$(_PompOmpNotices)' is missing. build\build-omp.ps1 writes it beside the engine it builds (releases since 18.13 publish no notices file)." />
-    <GetFileHash Files="$(_PompOmpEngine)" Algorithm="SHA256" HashEncoding="hex">
-      <Output TaskParameter="Hash" PropertyName="_PompOmpActualSha256" />
-    </GetFileHash>
-    <GetFileHash Files="$(_PompOmpNotices)" Algorithm="SHA256" HashEncoding="hex">
-      <Output TaskParameter="Hash" PropertyName="_PompOmpNoticesActualSha256" />
-    </GetFileHash>
-    <PropertyGroup>
-      <_PompOmpHashOk>$([System.String]::Equals('$(_PompOmpActualSha256.ToLowerInvariant())', '$(PompOmpSha256.ToLowerInvariant())'))</_PompOmpHashOk>
-      <_PompOmpNoticesHashOk>$([System.String]::Equals('$(_PompOmpNoticesActualSha256.ToLowerInvariant())', '$(PompOmpNoticesSha256.ToLowerInvariant())'))</_PompOmpNoticesHashOk>
-    </PropertyGroup>
-    <!-- A mismatched cache must never become a VSIX; the next build rebuilds it from patched source. -->
-    <Delete Condition="'$(_PompOmpHashOk)' != 'true' And '$(PompOmpExe)' == ''" Files="$(_PompOmpEngine)" />
-    <Delete Condition="'$(_PompOmpNoticesHashOk)' != 'true'" Files="$(_PompOmpNotices)" />
-    <Error Code="POMP1011" Condition="'$(_PompOmpHashOk)' != 'true'"
-           Text="omp engine '$(_PompOmpEngine)' has SHA-256 $(_PompOmpActualSha256), but engines\omp\engine.props pins omp $(PompOmpVersion) as $(PompOmpSha256). The VSIX must ship exactly the pinned engine." />
-    <!-- The installed extension refuses an engine whose length differs from engine.json (BundledEngine), so the size pin is checked
-         here too. MSBuild property functions cannot read a file's length; the path travels in an environment variable, unquoted. -->
-    <Exec Command="powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;(Get-Item -LiteralPath $env:POMP_OMP_ENGINE_PATH).Length&quot;"
-          EnvironmentVariables="POMP_OMP_ENGINE_PATH=$(_PompOmpEngine)" ConsoleToMSBuild="true" StandardOutputImportance="Low" IgnoreExitCode="true">
-      <Output TaskParameter="ConsoleOutput" PropertyName="_PompOmpActualSize" />
-    </Exec>
-    <Error Code="POMP1011" Condition="'$(_PompOmpActualSize.Trim())' != '$(PompOmpSize.Trim())'"
-           Text="omp engine '$(_PompOmpEngine)' is $(_PompOmpActualSize.Trim()) bytes, but engines\omp\engine.props pins PompOmpSize as $(PompOmpSize). Update PompOmpSize together with PompOmpSha256 (build\build-omp.ps1 prints both)." />
-    <Error Code="POMP1012" Condition="'$(_PompOmpNoticesHashOk)' != 'true'"
-           Text="omp's THIRD-PARTY-NOTICES.txt has SHA-256 $(_PompOmpNoticesActualSha256), expected $(PompOmpNoticesSha256) (engines\omp\engine.props)." />
-    <WriteLinesToFile File="$(_PompOmpManifest)" Overwrite="true" WriteOnlyWhenDifferent="true"
-                      Lines="{&quot;version&quot;:&quot;$(PompOmpVersion)&quot;,&quot;sha256&quot;:&quot;$(PompOmpSha256.ToLowerInvariant())&quot;,&quot;size&quot;:$(PompOmpSize),&quot;asset&quot;:&quot;$(PompOmpAsset)&quot;,&quot;source&quot;:&quot;$(PompOmpSource)&quot;}" />
-    <!-- An engine given with -p:PompOmpExe may have any file name: it is staged as omp.exe (copied only when it changed). -->
-    <Copy Condition="'$(PompOmpExe)' != ''" SourceFiles="$(PompOmpExe)" DestinationFiles="$(_PompOmpStage)omp.exe" SkipUnchangedFiles="true" />
-    <Copy SourceFiles="$(PompSrcDir)..\engines\omp\LICENSE.upstream" DestinationFiles="$(_PompOmpStage)LICENSE.txt" SkipUnchangedFiles="true" />
-    <Copy SourceFiles="$(PompSrcDir)..\engines\omp\NOTICE.txt" DestinationFiles="$(_PompOmpStage)NOTICE.txt" SkipUnchangedFiles="true" />
-    <PropertyGroup>
-      <_PompOmpPackaged Condition="'$(PompOmpExe)' != ''">$(_PompOmpStage)omp.exe</_PompOmpPackaged>
-      <_PompOmpPackaged Condition="'$(PompOmpExe)' == ''">$(_PompOmpEngine)</_PompOmpPackaged>
-    </PropertyGroup>
-    <ItemGroup>
-      <Content Include="$(_PompOmpPackaged)" Link="omp\omp.exe" IncludeInVSIX="true" />
-      <Content Include="$(_PompOmpManifest)" Link="omp\engine.json" IncludeInVSIX="true" />
-      <Content Include="$(_PompOmpStage)LICENSE.txt" Link="omp\LICENSE.txt" IncludeInVSIX="true" />
-      <Content Include="$(_PompOmpStage)NOTICE.txt" Link="omp\NOTICE.txt" IncludeInVSIX="true" />
-      <Content Include="$(_PompOmpNotices)" Link="omp\THIRD-PARTY-NOTICES.txt" IncludeInVSIX="true" />
-    </ItemGroup>
-  </Target>
-
-  <!--
-    Bundling omp.exe is an explicit opt-in, so a value that cannot be used must fail the build instead of silently producing a VSIX
-    without omp\omp.exe. A relative value would be resolved against the project directory (not the caller's), so it is rejected too.
-  -->
-  <Target Name="PompValidateOmpExe" Condition="'$(PompOmpExe)' != ''">
-    <Error Code="POMP1002" Condition="'$(PompOmpExeIsFullPath)' != 'true'"
-           Text="PompOmpExe='$(PompOmpExe)' is not a fully qualified path (C:\... or \\server\share\...). Relative, drive-relative (C:omp.exe) and root-relative (\omp.exe) paths depend on where the build runs; pass a full path (build\build.ps1 -OmpExe resolves it for you)." />
-    <Error Code="POMP1001" Condition="'$(PompOmpExeIsFullPath)' == 'true' And !$([System.IO.File]::Exists('$(PompOmpExe)'))"
-           Text="PompOmpExe='$(PompOmpExe)' does not exist or is not a file; the VSIX would silently ship without omp\omp.exe." />
-  </Target>
 
   <!--
     The chat UI that gets packaged must be the current one. A Release package needs the real bundle (never the placeholder, unless

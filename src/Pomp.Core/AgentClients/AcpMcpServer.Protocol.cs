@@ -319,11 +319,11 @@ namespace Pomp.AgentClients
                         meta["antigravity.google/root_conversation_id"] is not JValue { Value: string root } || root != session)
                         return Error(id, -32602, "Desktop control requires the active top-level conversation.");
                 }
-                if ((!control || name == "run_team") && _server.EditGate is { Permitted: false } && !AcpEditGate.ReadOnly(name))
+                // agy runs a tool whose hook took too long, so what the hook refuses is refused here too.
+                if ((!control || name is "delegate_task" or "run_team") && _server.EditGate is { Permitted: false } && !AcpEditGate.ReadOnly(name))
                     return Result(id, AcpEditGate.Denied());
                 var arguments = parameters["arguments"] as JObject ?? new JObject();
-                if (control && _server.EditGate is { IsolatedCoordinator: true } gate &&
-                    gate.CheckPolicy("call_mcp_tool", name, arguments) is string blocked)
+                if (control && _server.EditGate?.CheckPolicy("call_mcp_tool", name, arguments) is string blocked)
                     return Error(id, -32602, blocked);
                 if (!_server._calls.Wait(0))
                     return Error(id, -32000, PompLanguage.Pick("실행 중인 도구가 너무 많아요.", "Too many concurrent tool calls."));

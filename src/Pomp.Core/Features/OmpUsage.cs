@@ -230,6 +230,25 @@ namespace Pomp.Features
             };
         }
 
+        /// <summary>The usage of the accounts omp keeps on this PC, and what the <paramref name="previous"/> run knew of every other provider.</summary>
+        public static JObject WithLocal(JObject? previous, JObject local)
+        {
+            if (previous == null) return local;
+            const string reports = "reports";
+            string[] lists = { "unreportedProviders", "reauthProviders" };
+            string? Provider(JToken row) => row is JObject report ? report.GetString("provider") : (string?)row;
+            var known = new HashSet<string?>(lists.Append(reports).SelectMany(name => local[name] as JArray ?? new JArray()).Select(Provider), StringComparer.Ordinal);
+            var result = (JObject)local.DeepClone();
+            foreach (var name in lists.Append(reports))
+            {
+                var others = (previous[name] as JArray ?? new JArray()).Where(row => !known.Contains(Provider(row))).ToArray();
+                if (others.Length == 0) continue;
+                if (result[name] is not JArray rows) result[name] = rows = new JArray();
+                foreach (var row in others) rows.Add(row.DeepClone());
+            }
+            return result;
+        }
+
         /// <summary>The previous usage (or an empty one) carrying the reason the latest run failed.</summary>
         public static JObject WithError(JObject? previous, string error, DateTimeOffset now)
         {

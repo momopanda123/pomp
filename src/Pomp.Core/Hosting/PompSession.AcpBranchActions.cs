@@ -183,7 +183,6 @@ namespace Pomp.Hosting
                     projection.Meter = meter;
                     _acpProjection = projection;
                     _acpMcp = mcp;
-                    _acpHistory = null;
                     installed = true;
                 }
                 if (previous != null)

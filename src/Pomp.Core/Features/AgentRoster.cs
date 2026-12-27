@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -136,6 +137,10 @@ namespace Pomp.Features
             return ParseToolsList(value.Trim('[', ']')).Any(AcpCatalog.IsReserved);
         }
 
+        /// <summary>A role's model selectors: one, or omp's fallback list (comma separated, or a flow list).</summary>
+        internal static IReadOnlyList<string> ModelSelectors(string model) =>
+            model.IndexOf(',') < 0 && !model.StartsWith("[", StringComparison.Ordinal) ? new[] { model } : ParseToolsList(model);
+
         internal static bool IsAcpWorkerModel(string? model) =>
             model != null && model.StartsWith("antigravity-acp/", StringComparison.Ordinal) &&
             model.Length > "antigravity-acp/".Length && model.Length <= 506 &&
@@ -144,10 +149,19 @@ namespace Pomp.Features
         private const int MaxFileSizeRoleBytes = 64 * 1024;
         private const int MaxFileSizeTeamBytes = 32 * 1024;
 
+        /// <summary>POMP's own built-in roles, which omp does not have: <c>&lt;package&gt;/builtin-roles/&lt;name&gt;.md</c>.</summary>
+        private static readonly string[] PompRoleNames = { "pomp", "developer" };
+        /// <summary>
+        /// The omp-side package of each workspace's engine copy (<see cref="SyncEngineAgents"/>): a role change refreshes that copy
+        /// through a roster that was not given the package.
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, string> EnginePackages = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>One writer per workspace's engine copy: every tab starts an engine, and a role change refreshes the copy meanwhile.</summary>
+        private static readonly ConcurrentDictionary<string, object> EngineCopyLocks = new ConcurrentDictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+
         private readonly string? _workspaceRoot;
         private readonly string _userHome;
         private readonly string _userTeamsDirectory;
-        internal bool AcpWorkers { get; set; }
 
         public AgentRoster(string? workspaceRoot, string? userHome = null, string? userTeamsDirectory = null)
         {
@@ -578,7 +592,7 @@ namespace Pomp.Features
                     ToolResourceFiles.WriteNew(targetFile, bytes);
                 }
             }
-            if (dir == ProjectRolesDirectory) RefreshEngineAgents();
+            if (dir == ProjectRolesDirectory || CopiesBuiltins) RefreshEngineAgents();
 
             return ParseRoleFile(targetFile, scope, _workspaceRoot);
         }
@@ -753,6 +767,7 @@ namespace Pomp.Features
                     VerifyPathInsideScope(directory, marker);
                     ToolResourceFiles.WriteNew(marker, Array.Empty<byte>());
                 }
+                if (CopiesBuiltins) RefreshEngineAgents();
                 return;
             }
 
@@ -779,7 +794,7 @@ namespace Pomp.Features
             }
 
             File.Delete(targetFile);
-            if (dir == ProjectRolesDirectory) RefreshEngineAgents();
+            if (dir == ProjectRolesDirectory || CopiesBuiltins) RefreshEngineAgents();
         }
 
         public AgentTeam SaveTeam(string scope, JObject teamObj, string? expectedHash)
@@ -870,17 +885,28 @@ namespace Pomp.Features
             File.Delete(targetFile);
         }
 
+        /// <summary>The engine's copy holds built-in roles, so user roles and disable markers change it too.</summary>
+        private bool CopiesBuiltins => _workspaceRoot != null && EnginePackages.ContainsKey(_workspaceRoot);
+
         /// <summary>
         /// The engine's copy of the project roles: <c>.pomp/local/engine-plugin/agents</c>, given to omp as a plugin folder (<c>--plugin-dir</c>).
         /// omp would load skills and commands too from a plugin folder, so it never gets <c>.pomp</c> itself: only the role files, direct and
-        /// bounded like the roster reads them, are copied, and copies whose role is gone are removed. Returns the plugin folder, or null
-        /// without a workspace.
+        /// bounded like the roster reads them, are copied, and copies whose role is gone are removed. With the omp-side package under
+        /// <paramref name="extensionDirectory"/> (remembered for the workspace's later refreshes), POMP's built-in roles are copied too,
+        /// each unless a user or project role or a <c>.disabled/&lt;name&gt;.off</c> marker takes its name (a project file that only has
+        /// its file name moves the built-in copy to <c>pomp-builtin-&lt;name&gt;.md</c>). Returns the plugin folder, or null without a workspace.
         /// </summary>
-        internal string? SyncEngineAgents()
+        internal string? SyncEngineAgents(string? extensionDirectory = null)
         {
             if (_workspaceRoot == null || ProjectRolesDirectory == null) return null;
             FollowPresets();
-            var plugin = ProjectData.Folder(_workspaceRoot, "engine-plugin");
+            lock (EngineCopyLocks.GetOrAdd(_workspaceRoot, _ => new object()))
+                return CopyEngineAgents(_workspaceRoot, ProjectRolesDirectory, extensionDirectory);
+        }
+
+        private string CopyEngineAgents(string workspaceRoot, string projectRoles, string? extensionDirectory)
+        {
+            var plugin = ProjectData.Folder(workspaceRoot, "engine-plugin");
             var agents = Path.Combine(plugin, "agents");
             ProjectData.CheckDirectPath(plugin);
             Directory.CreateDirectory(plugin);
@@ -891,28 +917,84 @@ namespace Pomp.Features
             Directory.CreateDirectory(agents);
             foreach (var entry in Directory.EnumerateDirectories(agents).ToList()) RemoveEntry(entry);
             var wanted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (Directory.Exists(ProjectRolesDirectory))
+            // The role names the user's and the project's files define, also files kept from the engine: a built-in never stands in for one.
+            var takenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void Take(string file, string? text)
             {
-                ProjectData.CheckDirectPath(ProjectRolesDirectory);
-                foreach (var file in Directory.EnumerateFiles(ProjectRolesDirectory, "*.md").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+                ParseFrontmatterLines(FrontmatterOf(text) ?? string.Empty).TryGetValue("name", out var declared);
+                takenNames.Add(string.IsNullOrWhiteSpace(declared) ? Path.GetFileNameWithoutExtension(file) : declared!);
+            }
+            void Copy(string fileName, string text)
+            {
+                var copy = Path.Combine(agents, fileName);
+                wanted.Add(fileName);
+                // The entry itself: File.Exists is false for a link whose target is gone.
+                try { if ((File.GetAttributes(copy) & FileAttributes.ReparsePoint) != 0) RemoveEntry(copy); }
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
+                if (!File.Exists(copy) || File.ReadAllText(copy) != text) AtomicFile.WriteAllText(copy, text);
+            }
+            if (Directory.Exists(projectRoles))
+            {
+                ProjectData.CheckDirectPath(projectRoles);
+                foreach (var file in Directory.EnumerateFiles(projectRoles, "*.md").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
                 {
                     var info = new FileInfo(file);
                     if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length > MaxFileSizeRoleBytes) continue;
                     var text = File.ReadAllText(file);
-                    if (text.IndexOf("antigravity", StringComparison.OrdinalIgnoreCase) >= 0 || text.IndexOf("google-gemini-cli", StringComparison.OrdinalIgnoreCase) >= 0)
+                    Take(file, text);
+                    // Antigravity roles are run by POMP (delegation, teams): omp must not resolve one as a native model or fallback.
+                    if ((text.IndexOf("antigravity", StringComparison.OrdinalIgnoreCase) >= 0 || text.IndexOf("google-gemini-cli", StringComparison.OrdinalIgnoreCase) >= 0) &&
+                        FrontmatterList(FrontmatterOf(text), "model").Any(IsAntigravitySelector)) continue;
+                    Copy(info.Name, text);
+                }
+            }
+            var package = OmpExtensionArguments.FindPackageDirectory(extensionDirectory);
+            if (package == null) EnginePackages.TryGetValue(workspaceRoot, out package);
+            if (package != null)
+            {
+                // A linked or unreadable folder is skipped: it must not cost the engine the project's and the built-in roles.
+                try
+                {
+                    if (Directory.Exists(UserRolesDirectory))
                     {
-                        // An unpatched engine must not resolve an external task as a native model or fallback.
-                        var selectors = FrontmatterList(FrontmatterOf(text), "model");
-                        if (selectors.Any(IsAntigravitySelector) &&
-                            (!AcpWorkers || selectors.Count != 1 || selectors[0].Length > 200 || !IsAcpWorkerModel(selectors[0]))) continue;
+                        ProjectData.CheckDirectPath(UserRolesDirectory);
+                        // omp reads these itself, so only their names matter; one in use right now counts under its file name.
+                        foreach (var file in Directory.EnumerateFiles(UserRolesDirectory, "*.md"))
+                        {
+                            string? text = null;
+                            try
+                            {
+                                // A link is not read through: like an unreadable file it counts under its file name.
+                                var info = new FileInfo(file);
+                                if ((info.Attributes & FileAttributes.ReparsePoint) == 0 && info.Length <= MaxFileSizeRoleBytes) text = File.ReadAllText(file);
+                            }
+                            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+                            Take(file, text);
+                        }
                     }
-                    var copy = Path.Combine(agents, info.Name);
-                    wanted.Add(info.Name);
-                    if (File.Exists(copy) && (File.GetAttributes(copy) & FileAttributes.ReparsePoint) != 0) RemoveEntry(copy);
-                    if (!File.Exists(copy) || File.ReadAllText(copy) != text) AtomicFile.WriteAllText(copy, text);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+                var hasMarkers = false;
+                try
+                {
+                    ProjectData.CheckDirectPath(DisabledRolesDirectory);
+                    hasMarkers = Directory.Exists(DisabledRolesDirectory);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+                foreach (var name in PompRoleNames)
+                {
+                    var fileName = name + ".md";
+                    if (takenNames.Contains(name) || (hasMarkers && File.Exists(DisabledRoleMarker(DisabledRolesDirectory, name)))) continue;
+                    var source = Path.Combine(package, "builtin-roles", fileName);
+                    if (!File.Exists(source)) continue;
+                    // A project file of this name defines another role: both reach the engine.
+                    for (var n = 1; wanted.Contains(fileName); n++) fileName = "pomp-builtin-" + name + (n == 1 ? "" : "-" + n) + ".md";
+                    Copy(fileName, File.ReadAllText(source));
                 }
             }
             foreach (var stale in Directory.EnumerateFiles(agents).Where(f => !wanted.Contains(Path.GetFileName(f)) || (File.GetAttributes(f) & FileAttributes.ReparsePoint) != 0).ToList()) RemoveEntry(stale);
+            if (package != null) EnginePackages[workspaceRoot] = package;
             return plugin;
         }
 
@@ -1545,7 +1627,7 @@ namespace Pomp.Features
             if (model == string.Empty)
             {
                 var selectors = FrontmatterList(frontmatterText, "model");
-                if (selectors.Any(IsAntigravitySelector)) model = string.Join(", ", selectors);
+                if (selectors.Count > 0) model = string.Join(", ", selectors);
             }
             var thinkingLevel = parsedKeys.TryGetValue("thinking-level", out var tl)
                 ? tl
@@ -1763,7 +1845,8 @@ namespace Pomp.Features
                 }
                 catch
                 {
-                    // Fall through to CSV
+                    // An unquoted YAML flow list: its brackets are not part of the first and last item.
+                    raw = raw.Substring(1, raw.Length - 2);
                 }
             }
             var parts = raw.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);

@@ -27,7 +27,8 @@ namespace Pomp.Features
         internal const int MaxBytes = 1024 * 1024;
         /// <summary>
         /// POMP's own entries: the large providers, several of which omp signs in to another way (Anthropic, OpenRouter, Mistral) or not at
-        /// all (OpenAI, Groq) and reads a key for from the environment. Their names and variables stay as they were.
+        /// all (OpenAI, Groq) and reads a key for from the environment. Their names stay as they were; the variable is the one the installed
+        /// omp reads, and an entry it reads no key for is not offered. The variables here hold until omp has told.
         /// </summary>
         private static readonly Provider[] OwnProviders =
         {
@@ -40,16 +41,10 @@ namespace Pomp.Features
             new Provider("groq", "Groq", "GROQ_API_KEY"),
             new Provider("zai", "z.ai (GLM)", "ZAI_API_KEY"),
             // Muse Spark on pay-as-you-go terms: a Muse Code subscription only serves the Muse Code client (403 client_attestation_denied).
-            new Provider("meta", "Meta Model API (Muse Spark)", "META_API_KEY"),
+            new Provider("meta", "Meta Model API (Muse Spark)", "MODEL_API_KEY"),
         };
-        /// <summary>
-        /// Every provider a key can be saved for: POMP's own entries, then each entry the bundled omp signs in to with nothing but a pasted
-        /// API key (<see cref="OmpProviderCatalog"/>), under the variable omp reads that key from.
-        /// </summary>
-        private static readonly Provider[] Providers = OwnProviders
-            .Concat(OmpProviderCatalog.ApiKeys.Where(entry => OwnProviders.All(own => own.Id != entry.Id)).Select(entry => new Provider(entry.Id, entry.Name, entry.EnvironmentVariable)))
-            .Where(provider => !AcpCatalog.IsReserved(provider.Id))
-            .ToArray();
+        /// <summary>The last <see cref="CurrentProviders"/> and the catalog it was built from.</summary>
+        private static volatile Tuple<OmpProviderCatalog.Snapshot, Provider[]>? _providers;
         private readonly string _file;
         private readonly object _lock;
         private readonly IPompLogger _logger;
@@ -59,6 +54,8 @@ namespace Pomp.Features
             _file = FileOf(dataDirectory);
             _lock = LockForFile(_file);
             _logger = logger;
+            // Keys saved for entries only the installed omp knows must be in the first launch environment.
+            OmpProviderCatalog.LoadCached(dataDirectory, logger);
         }
 
         internal static string FileOf(string dataDirectory) =>
@@ -67,7 +64,34 @@ namespace Pomp.Features
         internal static object LockForFile(string file) =>
             FileLocks.GetOrAdd(Path.GetFullPath(file), _ => new object());
 
-        public static JArray ApiKeyProviders() => new JArray(Providers.Select(p => new JObject { ["id"] = p.Id, ["label"] = p.Label, ["envVar"] = p.EnvVar }));
+        public static JArray ApiKeyProviders() => new JArray(CurrentProviders().Select(p => new JObject { ["id"] = p.Id, ["label"] = p.Label, ["envVar"] = p.EnvVar }));
+
+        /// <summary>
+        /// Every provider a key can be saved for: POMP's own entries, then each entry omp signs in to with nothing but a pasted API key
+        /// (<see cref="OmpProviderCatalog"/>), under the variable omp reads that key from. Rebuilt once the installed omp's entries
+        /// replace the catalog's. A key saved for an entry omp dropped stays in the file, unused, and is back with the entry.
+        /// </summary>
+        private static Provider[] CurrentProviders()
+        {
+            var catalog = OmpProviderCatalog.Current;
+            var cached = _providers;
+            if (cached != null && ReferenceEquals(cached.Item1, catalog)) return cached.Item2;
+            var entries = catalog.ApiKeys;
+            string? VariableOf(Provider own)
+            {
+                if (entries.FirstOrDefault(entry => entry.Id == own.Id) is { } listed) return listed.EnvironmentVariable;
+                if (catalog.KeyVariables == null) return own.EnvVar;
+                return catalog.KeyVariables.TryGetValue(own.Id, out var variable) ? variable : null;
+            }
+            var providers = OwnProviders
+                .Select(own => VariableOf(own) is { } variable ? new Provider(own.Id, own.Label, variable) : null)
+                .OfType<Provider>()
+                .Concat(entries.Where(entry => OwnProviders.All(own => own.Id != entry.Id)).Select(entry => new Provider(entry.Id, entry.Name, entry.EnvironmentVariable)))
+                .Where(provider => !AcpCatalog.IsReserved(provider.Id))
+                .ToArray();
+            _providers = Tuple.Create(catalog, providers);
+            return providers;
+        }
 
         /// <summary>
         /// Adds an API key for <paramref name="provider"/>, or updates the saved key with <paramref name="id"/>.
@@ -228,7 +252,7 @@ namespace Pomp.Features
             {
                 var keys = ReadKeys();
                 var result = new JArray();
-                foreach (var provider in Providers)
+                foreach (var provider in CurrentProviders())
                 {
                     if (!(keys[provider.Id] is JArray entries)) continue;
                     foreach (var entry in entries.OfType<JObject>())
@@ -257,7 +281,7 @@ namespace Pomp.Features
             {
                 var result = new Dictionary<string, string>(StringComparer.Ordinal);
                 var keys = ReadKeys();
-                foreach (var provider in Providers)
+                foreach (var provider in CurrentProviders())
                 {
                     if (!(keys[provider.Id] is JArray entries) || entries.Count == 0) continue;
                     var entry = entries.OfType<JObject>().First(e => (bool)e["active"]!);
@@ -321,7 +345,7 @@ namespace Pomp.Features
 
         private static void RequireProvider(string? id)
         {
-            if (!Providers.Any(p => p.Id == id)) throw new ProviderSetupException(SetupText.Get("API 키 공급자 목록에 없는 공급자입니다.", "The provider is not in the API-key provider list."));
+            if (!CurrentProviders().Any(p => p.Id == id)) throw new ProviderSetupException(SetupText.Get("API 키 공급자 목록에 없는 공급자입니다.", "The provider is not in the API-key provider list."));
         }
 
         // Validate the entire document, including uncatalogued providers. The catalog only controls

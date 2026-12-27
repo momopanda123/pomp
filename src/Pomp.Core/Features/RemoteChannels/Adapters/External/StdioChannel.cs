@@ -137,13 +137,7 @@ namespace Pomp.Features.RemoteChannels.Adapters.External
             {
                 FileName = fileName,
                 Arguments = argumentLine,
-                UseShellExecute = false,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
                 CreateNoWindow = true,
-                StandardOutputEncoding = new UTF8Encoding(false),
-                StandardErrorEncoding = new UTF8Encoding(false),
             };
             if (workingDirectory.Length > 0) startInfo.WorkingDirectory = workingDirectory;
             foreach (var pair in Variables) startInfo.EnvironmentVariables[pair.Key] = pair.Value;
@@ -243,6 +237,7 @@ namespace Pomp.Features.RemoteChannels.Adapters.External
     internal sealed class ExternalStdioLink : IExternalLink
     {
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
+        private readonly ChildProcess _child;
         private readonly Process _process;
         private readonly WindowsJobObject? _job;
         private readonly bool _jobAssigned;
@@ -255,18 +250,18 @@ namespace Pomp.Features.RemoteChannels.Adapters.External
         private int _killed;
         private int _disposed;
 
-        private ExternalStdioLink(Process process, WindowsJobObject? job, bool jobAssigned, TaskCompletionSource<bool> exited, ExternalPeer peer)
+        private ExternalStdioLink(ChildProcess child, WindowsJobObject? job, bool jobAssigned, TaskCompletionSource<bool> exited, ExternalPeer peer)
         {
-            _process = process;
+            _child = child;
+            _process = child.Process;
             _job = job;
             _jobAssigned = jobAssigned;
             _exited = exited;
             _peer = peer;
-            ProcessId = process.Id;
-            // Raw streams: the redirected writer's encoding is the console's and could add a BOM; the protocol is UTF-8 without one.
-            _stdin = process.StandardInput.BaseStream;
-            _stdout = process.StandardOutput.BaseStream;
-            _stderr = process.StandardError.BaseStream;
+            ProcessId = _process.Id;
+            _stdin = child.Input;
+            _stdout = child.Output;
+            _stderr = child.Error;
         }
 
         public int ProcessId { get; }
@@ -274,26 +269,24 @@ namespace Pomp.Features.RemoteChannels.Adapters.External
         public static ExternalStdioLink Start(ProcessStartInfo startInfo, ExternalPeer peer, string command, bool useJob = true)
         {
             var job = useJob ? WindowsJobObject.TryCreate(peer.Logger) : null;
-            var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
             var exited = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            process.Exited += (sender, args) => exited.TrySetResult(true);
+            ChildProcess child;
             try
             {
-                process.Start();
+                child = ChildProcessStart.Start(startInfo, (sender, args) => exited.TrySetResult(true));
             }
             catch (Exception ex) when (ex is Win32Exception || ex is InvalidOperationException || ex is IOException)
             {
                 job?.Dispose();
-                process.Dispose();
                 throw new RemoteChannelException(PompLanguage.Pick("'{0}'을(를) 시작하지 못했어요: ", "Could not start '{0}': ", command) + peer.Clean(ex.Message, 200));
             }
             var assigned = false;
             if (job != null)
             {
-                assigned = job.TryAssign(process, out var error);
+                assigned = job.TryAssign(child.Process, out var error);
                 if (!assigned) peer.Log(PompLogLevel.Debug, "could not add the adapter process to a job object (error " + error + ").");
             }
-            return new ExternalStdioLink(process, job, assigned, exited, peer);
+            return new ExternalStdioLink(child, job, assigned, exited, peer);
         }
 
         public void Start(Action<string> received, Action<string> closed)
@@ -359,7 +352,7 @@ namespace Pomp.Features.RemoteChannels.Adapters.External
             try
             {
                 _job?.Dispose();
-                _process.Dispose();
+                _child.Dispose();
             }
             catch (Exception ex)
             {

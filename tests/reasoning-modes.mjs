@@ -110,6 +110,7 @@ try {
     assert.equal(request.mode, mode); assert.equal(request.sessionId, 'chat');
     return request;
   };
+  const lastNotice = () => page.$$eval('.notice.info', rows => rows.at(-1).innerText);
   const complete = async mode => {
     const { requestId, persistentThinking } = await sentMode(mode);
     if (mode !== 'persistent') assert.equal(persistentThinking, undefined);
@@ -221,7 +222,7 @@ try {
   await page.click(id('mention'), { button: 'right' }); await click(id('composer-control-ultra')); await wait(ultra);
   await click(id('thinking-chip')); await wait(id('thinking-popover')); assert.equal(await page.$(id('mode-ultra')), null); await page.keyboard.press('Escape');
   await command('/ultra on'); await shown('.notice.warning', 'Ultra is unavailable');
-  await shown('.notice.warning', 'task and wait');
+  await shown('.notice.warning', 'The task tool is required');
   await fill('/ult'); await shown(id('slash-popup'), 'agent <role-name>'); await shown(id('slash-popup'), 'model <provider>/<modelId>');
   await info({ sentTier: 'priority', responseTier: 'auto' }); await wait(`${toggle}[aria-disabled="false"]`);
   await fill('/pers'); await shown(id('slash-popup'), '/persistent'); await page.keyboard.press('Tab');
@@ -296,7 +297,9 @@ try {
   await click(choice('high')); assert.equal(await page.$(pending), null); await page.keyboard.press('Escape');
   assert.doesNotMatch(await page.$eval(timeline, el => el.innerText), /off and on again/);
   await command('/persistent status'); await shown('.notice.info', 'off and on again');
-  await shown('.notice.info', 'Sent tier: Omitted (no service_tier sent) · Response tier: Unknown (no server echo)');
+  await shown('.notice.info', 'Sent tier: Omitted (no service_tier sent) · Response tier: Unknown');
+  // The host never reads the raw response, so it cannot say that the server left the tier out.
+  assert.doesNotMatch(await lastNotice(), /no server echo/);
   await command('/persistent off'); await complete('normal');
   assert.deepEqual(await frames('chat/send'), []);
 
@@ -390,6 +393,10 @@ try {
   await wait(`${toggle}[aria-pressed="true"]`); await page.waitForSelector(pending, { hidden: true });
   assert.doesNotMatch(await page.$eval('body', el => el.innerText), /POMP manages the clock|Selected: Persistent/);
   await command('/persistent status'); await shown('.notice.info', 'POMP-managed'); await shown('.notice.info', 'POMP manages the clock');
+  assert.doesNotMatch(await lastNotice(), /Sent mode:|Sent tier:|Omitted/, 'an unobserved request claims nothing about the wire');
+  await info({ ...managed, mode: 'persistent', effort: 'High' }, claude);
+  await command('/persistent status'); await shown('.notice.info', 'Effort: High');
+  assert.doesNotMatch(await lastNotice(), /Sent mode:|Sent tier:|Omitted/);
   await info({ ...managed, mode: 'persistent', phase: 'running', tokens: 37 }, { ...claude, isStreaming: true });
   await shown(timeline, '37 tokens');
   assert.doesNotMatch(await page.$eval(timeline, el => el.innerText), /Sent mode:|Sent tier:|POMP-managed|steer/);

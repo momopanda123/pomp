@@ -13,4 +13,9 @@
     <ProjectReference Include="..\Pomp.Contracts\Pomp.Contracts.csproj" />
     <PackageReference Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
+
+  <ItemGroup>
+    <!-- omp's sign-in entries as known when POMP was built (OmpProviderCatalog). -->
+    <EmbeddedResource Include="Features\OmpProviderDefaults.json" LogicalName="Pomp.Features.OmpProviderDefaults.json" />
+  </ItemGroup>
 </Project>

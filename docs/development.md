@@ -29,7 +29,6 @@ POMP를 빌드하고 디버깅하고 수정하는 사람을 위한 문서다. �
 | `src/Pomp.Vsix.VS2022` | VS 2022·2026용 VSIX. x64, 설치 범위 `[17.0,)` |
 | `src/Pomp.WebUI` | 채팅 UI. Vite + React + TypeScript, 오프라인 번들 |
 | `src/Pomp.OmpExtension` | omp 측 확장. pomp-context Extension, pre-edit Hook, vs-project Skill |
-| `engines/omp` | 번들할 omp 엔진의 고정 버전·해시(`engine.props`)와 라이선스 |
 
 ## 개발 환경
 
@@ -42,13 +41,9 @@ POMP를 빌드하고 디버깅하고 수정하는 사람을 위한 문서다. �
 | .NET Framework 4.7.2 타겟팅 팩 | |
 | .NET SDK 8 이상 | `Pomp.Contracts`, `Core`, `Tools`는 netstandard2.0이다 |
 | Node.js 20.19+ 또는 22.12+ | WebUI 빌드 |
-| 인터넷 연결 | 첫 빌드에서 고정된 소스와 잠긴 종속성을 가져올 때 필요하다 |
-| Git, Bun 1.4.4+, Rust/Cargo (MSVC x64), Visual Studio C++ 빌드 도구 | 패치한 omp 엔진을 로컬에서 처음 빌드할 때 필요하다 |
+| 인터넷 연결 | 첫 빌드에서 잠긴 npm·NuGet 종속성을 가져올 때 필요하다 |
 
-첫 빌드는 `build/build-omp.ps1`로 고정된 omp 19.8.14 소스에 `engines/omp/pomp-v19.8.14.patch`를 적용한다.
-빌드된 실행 파일은 `artifacts\engines\omp\19.8.14\`에 캐시하며 `engines/omp/engine.props`의 크기·SHA-256과
-맞아야 패키지에 넣는다. 공식 릴리스 바이너리는 이 패치가 없으므로 대체할 수 없다. 오프라인에서는 같은
-패치 빌드의 로컬 사본을 `-OmpExe`로 지정한다.
+omp는 빌드하지도 패키지에 넣지도 않는다. 실행할 때는 PC에 설치된 공식 omp를 쓴다(아래 "omp 엔진과 로그인").
 
 ### Visual Studio Marketplace 게시
 
@@ -85,24 +80,22 @@ POMP를 빌드하고 디버깅하고 수정하는 사람을 위한 문서다. �
 |---|---|
 | .NET Framework 4.7.2 이상 | VS 설치 과정에서 준비된다. 4.8/4.8.1이 있으면 4.7.2 런타임을 따로 설치하지 않는다 |
 | Microsoft Edge WebView2 Evergreen Runtime 111.0.1661.41 이상 | 채팅 화면에 필요하다. 이미 설치되어 있으면 재설치하지 않는다 |
-| omp | 따로 설치하지 않는다. VSIX에 POMP가 시험한 omp 엔진이 들어 있다 |
+| omp | PC에 설치된 공식 omp를 쓴다. 없으면 POMP가 공식 설치 스크립트로 자동 설치하며, 이때 인터넷 연결이 필요하다 |
 
 - 개발 PC에는 실행용 런타임과 별개로 위의 **4.7.2 타깃팅 팩**이 필요하다.
 - 배포된 VSIX를 사용하는 PC에는 .NET SDK, Node.js, 타깃팅 팩, 확장 개발 워크로드가 필요하지 않다.
 
 ### omp 엔진과 로그인
 
-POMP 릴리스마다 시험한 omp 버전 하나가 VSIX에 들어 있다. 위치는 `<확장 폴더>\omp\omp.exe`이고, 현재는 19.8.14에 POMP 패치를 적용한 빌드다.
+POMP는 사용자 PC에 설치된 공식 omp를 그대로 실행한다. VSIX에는 omp 실행 파일이 없고, omp를 패치하지도 않는다.
 
-- 시작할 때 크기와 SHA-256으로 그 파일이 맞는지 확인한다.
-- omp 업데이트는 POMP 업데이트로만 들어온다.
-- PC에 설치된 omp가 있거나 그것이 업데이트되어도 POMP에는 영향이 없다.
-- 엔진 파일이 손상되면 다른 omp로 대신하지 않고 재설치를 안내한다.
-- 검증된 내장 엔진이 아니면 `⋯` 메뉴 아래쪽에 "에이전트 <버전> · <어디서 온 실행 파일> · 검증 안 됨"이 보인다. 채팅 위에도 경고가 뜬다.
+- **도구 > 옵션 > Pomp**의 omp 경로가 있으면 그 파일을 쓴다. 없으면 PATH와 알려진 설치 위치에서 찾는다.
+- omp가 없으면 백엔드가 공식 설치 스크립트를 검증한 뒤 실행한다. 그래도 없으면 bun으로 설치한다. bun이 없으면 bun의 설치 스크립트도 같은 방식으로 검증한다. 스크립트를 갱신할 때는 변경 사항을 검토한 뒤 `OmpInstaller.cs`의 커밋 URL과 원본 바이트의 SHA-256을 함께 바꾼다.
+- 설치한 omp는 VS를 다시 시작하지 않아도 바로 찾는다.
+- 옵션에 지정한 경로가 잘못되면 자동 설치하지 않고 경로 오류를 알린다.
+- omp 업데이트는 사용자가 한다. POMP는 이미 설치된 omp를 바꾸지 않는다.
 
-고급 설정으로 **도구 > 옵션 > Pomp**의 omp 경로에 다른 omp를 지정할 수 있다. 이 경우에도 "검증 안 됨"으로 표시되고 채팅 위에 경고가 뜬다.
-
-버전이 다르면 일부 기능이 동작하지 않을 수 있다. 자세한 내용은 [`architecture.md`](architecture.md) §4 "엔진 버전"을 본다.
+탐색 순서와 버전 차이 처리는 [`architecture.md`](architecture.md) §4 "실행 파일 해석"과 "엔진 버전"을 본다.
 
 모델 제공자 로그인은 채팅 창의 계정 탭에서 한다. 터미널은 필요 없다.
 
@@ -111,9 +104,6 @@ POMP 릴리스마다 시험한 omp 버전 하나가 VSIX에 들어 있다. 위�
 ```powershell
 # WebUI 빌드 + 세 VSIX 빌드 → artifacts\Pomp.VS2017-<버전>.vsix, Pomp.VS2019-<버전>.vsix, Pomp.VS2022-<버전>.vsix (-Flavor로 하나만)
 powershell -NoProfile -File build\build.ps1
-
-# 오프라인 빌드: 고정 엔진의 로컬 사본을 사용 (SHA-256이 engine.props와 같아야 함)
-powershell -NoProfile -File build\build.ps1 -OmpExe D:\offline\omp-windows-x64.exe
 ```
 
 새 VSIX를 `artifacts\`에 복사한 뒤, 빌드한 플레이버의 다른 버전 파일(`Pomp.VS2022-0.6.8.vsix` 등)은 삭제한다. `artifacts\`의 하위 폴더는 건드리지 않는다.
@@ -122,26 +112,10 @@ powershell -NoProfile -File build\build.ps1 -OmpExe D:\offline\omp-windows-x64.e
 
 C# 언어 버전은 `12.0`으로 고정되어 있다. 설정 위치는 `Directory.Build.props`다.
 
-### 엔진 번들
-
-모든 VSIX에 고정 omp 엔진이 들어간다.
-
-| 항목 | 크기 |
-|---|---|
-| 엔진 실행 파일 | 약 240 MiB. 소스 빌드 후 캐시한다 |
-| Release VSIX | 약 136 MB. VS 버전에 따라 조금 다르다 |
-| Debug VSIX | 압축하지 않으므로 Release보다 크다 |
-
-- 엔진의 크기나 해시가 `engines/omp/engine.props`와 다르면 빌드가 실패한다.
-- `-OmpExe`의 상대 경로는 현재 폴더 기준으로 해석한다.
-- `-OmpExe`의 파일이 없으면 npm/MSBuild 단계 전에 실패한다.
-
 ### MSBuild 속성
 
 | 속성 | 용도 |
 |---|---|
-| `-p:PompBundleOmp=false` | 엔진 없는 개발 패키지를 만든다 |
-| `-p:PompOmpExe=<경로>` | 엔진 파일을 직접 지정한다. 존재하는 파일의 **절대 경로**여야 한다 |
 | `-p:PompAllowPlaceholderUi=true` | `dist`가 없을 때 Release 빌드에서도 자리표시 페이지를 쓴다 |
 
 ### VSIX 버전
@@ -163,15 +137,10 @@ VSIX에 넣는 채팅 UI는 `src\Pomp.WebUI\dist`의 빌드 결과다.
 
 | 코드 | 조건 | Release | Debug |
 |---|---|---|---|
-| POMP1001, POMP1002 | `-p:PompOmpExe=`가 절대 경로가 아니거나 파일이 없음 | 오류 | 오류 |
 | POMP1003 | `src\Pomp.WebUI\dist`가 없음 | 실패 | 경고, 자리표시 페이지 사용 |
 | POMP1004 | `dist`가 WebUI 소스보다 오래됨 | 실패 | 경고 |
 | POMP1006 | 소스나 산출물이 `pomp-bundle.json` 지문과 다름 | 실패 | 경고 |
 | POMP1007 | `src\Pomp.OmpExtension`의 `vendor`가 없음 | 실패 | 프로젝트 규칙·리소스 확장이 동작하지 않음 |
-| POMP1011 | 엔진 크기·해시가 `engine.props`와 다름 | 실패 | 실패 |
-| POMP1012 | 엔진 고지 파일이 맞지 않음 | 실패 | 실패 |
-| POMP1013 | 패치한 엔진 파일이 없음(`build/build-omp.ps1`을 먼저 실행) | 실패 | 실패 |
-| POMP1014 | 엔진 고지 파일이 없음(`build/build-omp.ps1`이 엔진 옆에 만든다) | 실패 | 실패 |
 
 ## 실행 / 디버깅
 
@@ -423,7 +392,7 @@ POMP 하위 메뉴는 다음 순서로 묶는다.
 
 `.pomp/permissions.json`은 프로젝트를 더 좁게 제한하고 싶을 때만 쓰는 선택 사항이다. 파일이 있으면 다음과 같이 동작한다.
 
-- 그 안에서는 기본 거부로 동작한다. 규칙에 없는 도구는 거부한다.
+- 그 안에서는 기본 거부로 동작한다. 규칙에 없는 도구는 거부한다. 팀원끼리 메시지를 주고받는 `team_message`만 규칙이 없어도 허용하며, 거부 규칙을 쓰면 막는다.
 - 프로젝트 hook은 정책 파일이 있는 작업 폴더에서만 실행된다.
 
 정책 파일은 다음 순서로 적용한다.

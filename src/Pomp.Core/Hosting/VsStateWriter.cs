@@ -113,6 +113,11 @@ namespace Pomp.Hosting
                 {
                     _open = openResult.Value;
                 }
+                else if (_lastContent == null)
+                {
+                    // Unknown is not an empty editor. A worker must not treat a failed first lookup as permission to write.
+                    return;
+                }
 
                 var state = BuildState(_solution, _active, _open);
                 var content = state.ToString(Formatting.None);

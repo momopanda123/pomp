@@ -91,11 +91,11 @@ function wireSummary(t: Translate, info: SessionMode, persistentThinking?: Persi
     info.mode === 'persistent' && persistentLabel(t, persistentThinking),
     ultra && ultraHint(t, info),
     ultra && info.ultraWorkers && t('mode.workerThinking', { level: info.ultraWorkers.map(row => thinkingLabel(t, row.thinking ?? 'auto')).join(', ') })].filter(Boolean).join(' · ');
-  if ((managed || ultra) && !info.sentMode) return selected;
-  return [selected, t('mode.wire', { mode: info.sentMode || unknown }),
-    t('mode.effort', { effort: info.effort || unknown }),
-    t('mode.tiers', { sent: info.sentTier ?? (info.sentMode ? t('mode.omitted') : unknown),
-      received: info.responseTier ?? (info.sentMode ? t('mode.noEcho') : unknown) })].filter(Boolean).join(' · ');
+  const effort = t('mode.effort', { effort: info.effort || unknown });
+  // Without sentMode nobody saw the request: a missing tier is unknown then, not omitted. The raw response is never seen.
+  if ((managed || ultra) && !info.sentMode) return info.effort ? `${selected} · ${effort}` : selected;
+  return [selected, t('mode.wire', { mode: info.sentMode || unknown }), effort,
+    t('mode.tiers', { sent: info.sentTier ?? (info.sentMode ? t('mode.omitted') : unknown), received: info.responseTier ?? unknown })].join(' · ');
 }
 
 function modeDetails(t: Translate, info: SessionMode) {

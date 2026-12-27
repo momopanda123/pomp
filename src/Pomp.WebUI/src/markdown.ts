@@ -12,7 +12,8 @@ const escapeHtml = (text: string): string =>
 
 const marked = new Marked({
   gfm: true,
-  breaks: false,
+  // Models put one item per line without list marks; the answer keeps those lines.
+  breaks: true,
   renderer: {
     // Raw HTML in a model answer is shown as text (e.g. `List<int>` outside a code span), never interpreted.
     html: ({ text }) => escapeHtml(text),

@@ -652,8 +652,6 @@ namespace Pomp.Ui
 
         public ContextUsagePayload? ContextUsage { get; set; }
 
-        public bool ThreeTurnCompaction { get; set; }
-
         public bool IsStreaming { get; set; }
 
         public string? WorkingDirectory { get; set; }
@@ -661,7 +659,7 @@ namespace Pomp.Ui
         /// <summary>omp's fast mode (priority service tier) for the current model; null before the first get_state.</summary>
         public FastModePayload? FastMode { get; set; }
 
-        /// <summary>Present only when the connected engine reports mode capabilities for this conversation.</summary>
+        /// <summary>The conversation's Persistent/Ultra selection, which the host runs; null before the engine reported a session and a model.</summary>
         public PompModePayload? Mode { get; set; }
     }
 
@@ -1326,24 +1324,17 @@ namespace Pomp.Ui
     }
 
     /// <summary>
-    /// Which omp engine runs (docs/ui-protocol.md "Engine version"): the one the POMP package ships and pins (verified), or another one
-    /// the options name or the PC has installed (not verified against this POMP release).
+    /// Which omp engine runs (docs/ui-protocol.md "Engine version"): the one the options name, or the one installed on this PC.
     /// </summary>
     public sealed class EngineInfoPayload
     {
-        /// <summary>"bundled" (the package's own, verified), "settings" (Tools &gt; Options path) or "installed" (PATH / usual install folders).</summary>
-        public string Source { get; set; } = "bundled";
+        /// <summary>"settings" (Tools &gt; Options path) or "installed" (PATH / usual install folders).</summary>
+        public string Source { get; set; } = "installed";
 
-        /// <summary>The engine's version when known (bundled: from the package manifest; others: from <c>omp --version</c>).</summary>
+        /// <summary>The engine's version from <c>omp --version</c>; null until that answered.</summary>
         public string? Version { get; set; }
 
-        /// <summary>The engine is exactly the file this POMP release was tested with (size and SHA-256 match the package manifest).</summary>
-        public bool Verified { get; set; }
-
-        /// <summary>The omp version this POMP release ships and was tested with; null in a development package without an engine.</summary>
-        public string? ExpectedVersion { get; set; }
-
-        /// <summary>Full path of an engine that is not the bundled one (shown so that the user can tell which omp runs).</summary>
+        /// <summary>Full path of the engine (shown so that the user can tell which omp runs).</summary>
         public string? Path { get; set; }
     }
 
@@ -2221,6 +2212,9 @@ namespace Pomp.Ui
         public string StartedAt { get; set; } = string.Empty;
         public string? EndedAt { get; set; }
         public string Status { get; set; } = "running";
+        /// <summary>The process that runs an open entry (<c>pid:startTicks</c>); only that process can end it.</summary>
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public string? Owner { get; set; }
         public bool Pinned { get; set; }
         public string? Label { get; set; }
         public List<AgentRunMemberPayload> Members { get; set; } = new List<AgentRunMemberPayload>();

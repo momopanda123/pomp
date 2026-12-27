@@ -10,6 +10,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Pomp.Adapters;
 using Pomp.AgentClients;
+using Pomp.Features;
 using Pomp.Internal;
 using Pomp.Json;
 using Pomp.Ui;
@@ -100,6 +101,8 @@ namespace Pomp.Hosting
 
         private void BeginAcpExchange(TurnState turn, string body, long? timestamp)
         {
+            string? titled = null;
+            string root;
             lock (_stateLock)
             {
                 var client = _acpClient ?? throw StaleBubble();
@@ -109,7 +112,11 @@ namespace Pomp.Hosting
                 _acpRecordingClient = client;
                 _acpRecording = new AcpExchange { Model = client.Model.Id, Thinking = client.Thinking, Target = CopyPartner(_partner) };
                 _acpRecording.Add("user", body, timestamp, turn.PromptId);
+                if (IsAcp && _acpTranscript.Count == 0) titled = _info.SessionId;
+                root = _workingDirectory;
             }
+            // Other conversations list this one by its first question while it still answers.
+            if (titled != null) _tabs.RememberAcpActivity(root, titled, null, null, RecentSessionStore.QuestionTitle(body));
         }
 
         private void RecordAcpSteer(TurnState turn, string message, string steerId)

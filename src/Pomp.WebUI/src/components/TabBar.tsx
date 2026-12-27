@@ -1,9 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { useT } from '../i18n';
-import { send, WORKSPACE_TRUST_REQUIRED, type BridgeStatePayload, type EngineInfo } from '../protocol';
-import { engineSummary } from './EngineNotice';
+import { send, WORKSPACE_TRUST_REQUIRED, type BridgeStatePayload } from '../protocol';
 import { Icon, type IconName } from './Icon';
-import { plainControls } from './RevealControls';
 import { useKnowledgeUpdate } from './tools/KnowledgeUpdateDialog';
 import type { TabBadges } from '../tabBadges';
 
@@ -22,9 +20,9 @@ export const availableWhileRequired = (tab: ShellTab, knowledgeHost: boolean): b
  * dot while an account needs the user, not on the Accounts tab itself. The mark sits on the icon's corner and takes no room, so the row
  * never shifts or wraps (docs/screen-guide.md "탭 막대").
  */
-export function TabBar({ active, onChange, bridge, required, knowledgeHost, badges, accountAttention, restartReasons = [], inert, engine = null }: {
+export function TabBar({ active, onChange, bridge, required, knowledgeHost, badges, accountAttention, restartReasons = [], inert }: {
   active: ShellTab; onChange: (tab: ShellTab, byKeys?: boolean) => void; bridge: BridgeStatePayload; required: boolean; knowledgeHost: boolean;
-  badges: TabBadges; accountAttention: boolean; restartReasons?: readonly string[]; inert: boolean; engine?: EngineInfo | null;
+  badges: TabBadges; accountAttention: boolean; restartReasons?: readonly string[]; inert: boolean;
 }) {
   const t = useT();
   const updates = useKnowledgeUpdate();
@@ -49,7 +47,6 @@ export function TabBar({ active, onChange, bridge, required, knowledgeHost, badg
     const next = event.key === 'Home' ? enabled[0]! : event.key === 'End' ? enabled.at(-1)! : enabled[(index + (event.key === 'ArrowRight' ? 1 : -1) + enabled.length) % enabled.length]!;
     onChange(next.id, true); root.current?.querySelector<HTMLButtonElement>(`[data-tab="${next.id}"]`)?.focus();
   };
-  const engineLine = engine ? engineSummary(t, engine) : null;
   const status = required ? t('bridge.setupRequired') : bridge.state === 'failed' && bridge.reason === WORKSPACE_TRUST_REQUIRED ? t('bridge.trustRequired') : t(`bridge.${bridge.state}`);
   const reconnect = !required && bridge.state === 'failed' && bridge.reason !== WORKSPACE_TRUST_REQUIRED;
   const updateCount = updates && !updates.visible ? updates.pendingCount : 0;
@@ -124,7 +121,6 @@ export function TabBar({ active, onChange, bridge, required, knowledgeHost, badg
         <span>{t('setup.restart')}</span>
         {restartCount > 0 && <span className="work-chip-unseen" data-testid="shell-menu-restart-badge" aria-hidden="true">{restartShown}</span>}
       </button>
-      {engine && engineLine && <div className={`shell-menu-info${engine.verified ? '' : ' unverified'}`} role="none" data-testid="engine-info" title={engine.path ? plainControls(engine.path) : undefined}>{engineLine}</div>}
     </div>}
   </div>;
 }

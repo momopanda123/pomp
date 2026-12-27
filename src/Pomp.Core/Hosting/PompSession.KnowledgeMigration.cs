@@ -225,7 +225,7 @@ namespace Pomp.Hosting
             {
                 try
                 {
-                    new AgentRoster(root, _options.UserHome, _options.UserTeamsDirectory) { AcpWorkers = AcpWorkersEnabled }.SyncEngineAgents();
+                    new AgentRoster(root, _options.UserHome, _options.UserTeamsDirectory).SyncEngineAgents(_environment.ExtensionDirectory);
                     PublishAgentsState();
                 }
                 catch (Exception ex) { _logger.Warn("Agent roster refresh after update failed: " + ex.Message); }

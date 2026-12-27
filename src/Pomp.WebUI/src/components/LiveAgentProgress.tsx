@@ -6,7 +6,7 @@ import type { TranscriptItem } from '../state';
 import { useRoleTitle, useTeamTitle } from '../teamsCache';
 import { useWorkState } from '../work/store';
 import { Icon } from './Icon';
-import { BackgroundRunControls, isRunningJob } from './BackgroundRunControls';
+import { BackgroundRunControls, isCurrentJob, isRunningJob } from './BackgroundRunControls';
 import { revealControls } from './RevealControls';
 import { Badge, type BadgeTone } from './ui';
 
@@ -44,20 +44,20 @@ export function TaskProgress({ job }: { job: BackgroundAgentJob }) {
 }
 
 export function currentTurnJobs(state: BackgroundAgentState | undefined, sessionId: string | undefined, promptId: string | undefined, items: TranscriptItem[]): BackgroundAgentJob[] {
-  if (!promptId || !sessionId || state?.state !== 'live' || state.sessionId !== sessionId) return [];
+  if (!promptId || !sessionId || state?.sessionId !== sessionId) return [];
   const start = items.findLastIndex(item => item.kind === 'user' && item.promptId === promptId);
   if (start < 0) return [];
   // Messages accepted by an existing subagent also belong beside the current turn; neither starts a main-agent turn.
   const next = items.findIndex((item, index) => index > start && item.kind === 'user' && item.promptId !== undefined && item.promptId !== promptId && !item.steered && !item.subagentAccepted);
   const toolIds = new Set(start < 0 ? [] : items.slice(start + 1, next < 0 ? undefined : next).filter(item => item.kind === 'tool').map(item => item.toolCallId));
-  return state.jobs.filter(job => isRunningJob(job) && (job.promptId ? job.promptId === promptId : !!job.parentToolCallId && toolIds.has(job.parentToolCallId)));
+  return state.jobs.filter(job => isCurrentJob(state, job) && isRunningJob(job) && (job.promptId ? job.promptId === promptId : !!job.parentToolCallId && toolIds.has(job.parentToolCallId)));
 }
 export function MemberProgress({ job, state, sessionId, disabled = false }: { job: BackgroundAgentJob; state?: BackgroundAgentState; sessionId?: string; disabled?: boolean }) {
   const role = useRoleTitle(job.agent); const team = useTeamTitle(job.team ?? '');
   return <li data-testid={`live-member-${job.id}`}>
     <TaskIdentity job={job} role={role} team={team} />
     <div className="agents-task-details">
-      <TaskStatus job={job} live={state?.state === 'live'} />
+      <TaskStatus job={job} live={isCurrentJob(state, job)} />
       <TaskProgress job={job} />
       {job.progress?.durationMs != null && <span className="ui-muted">{formatDuration(job.progress.durationMs)}</span>}
       <div className="run-row-actions"><BackgroundRunControls state={state} job={job} sessionId={sessionId} disabled={disabled} /></div>

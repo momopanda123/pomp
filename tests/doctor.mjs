@@ -4,11 +4,12 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once, EventEmitter } from 'node:events';
-import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { findOmpEngine } from './lib/omp-engine.mjs';
 import { loadRules } from '../src/Pomp.OmpExtension/lib/project-rules.ts';
 import {
   buildPromptAuditMessage,
@@ -542,8 +543,7 @@ test('scanDoctor imports legacy saved text and variable-length fences without au
 });
 
 test('bundled omp engine executes /pomp-doctor checkup locally and /pomp-doctor prompt-audit read-only via model', { timeout: 90000 }, async t => {
-  const version = (await readFile('engines/omp/engine.props', 'utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
-  const engine = process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp', version, 'omp.exe');
+  const engine = findOmpEngine();
   await access(engine);
 
   const root = await mkdtemp(join(tmpdir(), 'pomp-doctor-rpc-'));

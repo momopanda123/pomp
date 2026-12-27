@@ -1,4 +1,4 @@
-// node --test tests/extension-slash-commands.mjs — pinned engine, isolated workspace and loopback-only scripted chat endpoint.
+// node --test tests/extension-slash-commands.mjs — installed engine, isolated workspace and loopback-only scripted chat endpoint.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
+import { findOmpEngine, OMP_READY_MS, startOmpDaemon } from './lib/omp-engine.mjs';
 import planGuard, { planOnlyActive } from '../src/Pomp.OmpExtension/extensions/plan-guard.ts';
 import { featuresText } from '../src/Pomp.OmpExtension/extensions/features-guidance.ts';
 
@@ -32,7 +33,7 @@ test('a rejected plan dispatch explains the failure and does not block the next 
 });
 
 test('POMP registered chat commands act on this RPC session, its available tools, and its workspace', async t => {
- const version=(await readFile('engines/omp/engine.props','utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
+ const engine=findOmpEngine();
  const root=await mkdtemp(join(tmpdir(),'pomp-slash-')), cwd=join(root,'work');
  const env=Object.fromEntries(['PATH','SystemRoot','ComSpec','PATHEXT'].filter(k=>process.env[k]).map(k=>[k,process.env[k]]));
  for(const [key,dir] of Object.entries({HOME:'home',USERPROFILE:'home',APPDATA:'app',LOCALAPPDATA:'local',XDG_CONFIG_HOME:'config',XDG_CACHE_HOME:'cache',XDG_DATA_HOME:'data',XDG_STATE_HOME:'state',PI_CODING_AGENT_DIR:'agent',OMP_AGENT_DIR:'agent',PI_NATIVE_CACHE_DIR:'native',POMP_STATE_DIR:'pomp',OMP_DAEMON_DIR:'daemon',TMP:'temp',TEMP:'temp'})) {
@@ -76,9 +77,21 @@ test('POMP registered chat commands act on this RPC session, its available tools
  const config=join(root,'overlay.yml'), tools=['build_codebase_context','review_source'];
  await file(config,'tools:\n  commands: false\n  approval:\n'+tools.map(name=>'    '+name+': allow\n').join(''));
  Object.assign(env,{OMP_SKIP_SETUP:'1',PI_AUTO_QA:'0',PI_AUTO_QA_PUSH:'0',PI_AI_CODEX_CLIENT_VERSION:'0.1.0',POMP_HOST:'1',POMP_LANGUAGE:'en',POMP_VS_VERSION:'FixtureVS',POMP_PRE_EDIT_MODE:'warn',POMP_HOST_TOOLS:[...tools,'report_review_findings'].join(','),POMP_LOCAL_MODELS:JSON.stringify([{id:'local-proof',name:'Test',address}]),HTTP_PROXY:'http://127.0.0.1:1',HTTPS_PROXY:'http://127.0.0.1:1',ALL_PROXY:'http://127.0.0.1:1',NO_PROXY:'127.0.0.1,localhost'});
+ let stopDaemon, closeClient;
+ t.after(async()=>{
+  try { await closeClient?.(); }
+  finally {
+   server.closeAllConnections();
+   await new Promise(done=>server.close(done));
+   await stopDaemon?.();
+   await rm(root,{recursive:true,force:true,maxRetries:4});
+  }
+ });
+ stopDaemon=await startOmpDaemon(engine,env);
  const ext=resolve('src/Pomp.OmpExtension/extensions');
- const child=spawn(process.env.POMP_TEST_ENGINE??resolve('artifacts/engines/omp',version,'omp.exe'),['--mode','rpc-ui','--offline','--cwd',cwd,'--config',config,'--no-session','--no-extensions','--no-skills','--no-rules','--no-context-files',...['local-models','resources','permissions','pre-edit','plan-guard','pomp-context','role-memory','commands'].flatMap(n=>['-e',join(ext,n+'.ts')]),'--model','local-proof/small'],{cwd,env,windowsHide:true});
- const closed=once(child,'close');t.after(async()=>{child.stdin.end();const timer=setTimeout(()=>child.kill(),1500);try{await closed;}finally{clearTimeout(timer);server.closeAllConnections();await new Promise(done=>server.close(done));await rm(root,{recursive:true,force:true,maxRetries:4});}});
+ const child=spawn(engine,['--mode','rpc-ui','--offline','--cwd',cwd,'--config',config,'--no-session','--no-extensions','--no-skills','--no-rules','--no-context-files',...['local-models','resources','permissions','pre-edit','plan-guard','pomp-context','role-memory','commands'].flatMap(n=>['-e',join(ext,n+'.ts')]),'--model','local-proof/small'],{cwd,env,windowsHide:true});
+ const closed=once(child,'close');
+ closeClient=async()=>{child.stdin.end();const timer=setTimeout(()=>child.kill(),1500);try{await closed;}finally{clearTimeout(timer);}};
  const frames=[],events=new EventEmitter();let serial=0,stderr='',ended=false,confirm=true;
  const send=f=>child.stdin.write(JSON.stringify(f)+'\n');
  child.stderr.on('data',b=>stderr=(stderr+b).slice(-2000));
@@ -87,11 +100,11 @@ test('POMP registered chat commands act on this RPC session, its available tools
   if(f.type==='extension_ui_request'&&f.method==='confirm')send({id:f.id,type:'extension_ui_response',confirmed:confirm});
   if(f.type==='host_tool_call')send({type:'host_tool_result',id:f.id,result:{content:[{type:'text',text:'Synthetic workspace result'}],details:{}}});
   events.emit('change');});child.once('close',()=>{ended=true;events.emit('change');});
- async function waitFor(predicate,start=0){const signal=AbortSignal.timeout(15000);for(;;){const match=frames.slice(start).find(predicate);if(match)return match;if(ended)throw Error(stderr);try{await once(events,'change',{signal});}catch{throw Error(`Timeout: ${frames.slice(-4).map(f=>JSON.stringify(f).slice(0,350))}; ${stderr}`);}}}
+ async function waitFor(predicate,start=0,timeout=15000){const signal=AbortSignal.timeout(timeout);for(;;){const match=frames.slice(start).find(predicate);if(match)return match;if(ended)throw Error(stderr);try{await once(events,'change',{signal});}catch{throw Error(`Timeout: ${frames.slice(-4).map(f=>JSON.stringify(f).slice(0,350))}; ${stderr}`);}}}
  async function rpc(type,args={}){const id=String(++serial);send({type,id,...args});const f=await waitFor(f=>f.type==='response'&&f.id===id);assert.equal(f.success,true,JSON.stringify(f));return f.data;}
  async function slash(line){const start=frames.length,id=String(++serial);send({type:'prompt',id,message:'/pomp-'+line});const done=await waitFor(f=>f.type==='prompt_result'&&f.id===id,start);assert.equal(done.status,'completed',JSON.stringify(done));return frames.slice(start);}
  async function notice(line,re){const batch=await slash(line);const f=batch.find(f=>f.type==='extension_ui_request'&&f.method==='notify'&&re.test(f.message));assert.ok(f,`${line.slice(0,50)}: ${batch.filter(f=>f.method==='notify').map(f=>f.message)}`);return f.message;}
- await waitFor(f=>f.type==='ready');await rpc('negotiate_protocol',{protocolVersion:2});
+ await waitFor(f=>f.type==='ready',0,OMP_READY_MS);await rpc('negotiate_protocol',{protocolVersion:2});
  await notice('plan',/Usage: \/plan/);
  for(const [cmd,re] of [['review test',/source review tool is unavailable/],['map test',/codebase context is unavailable/]])await notice(cmd,re);
  assert.equal(originPosts.length,0,'unavailable host tools should never trigger model work');

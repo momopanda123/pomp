@@ -129,7 +129,7 @@ function HistoryContent({ view, role, onChange, locale, root, sessionId, connect
   const [from, setFrom] = useState(restore?.from ?? ''); const [to, setTo] = useState(restore?.to ?? '');
   const [confirm, setConfirm] = useState<Removal>();
   const sessionsMatchingRoot = useMemo(() => (sameRoot(sessionHistory.state.root, root) ? sessionHistory.state.entries : []), [sessionHistory.state.root, sessionHistory.state.entries, root]);
-  const all = useHistoryRows(locale, rules, runtime.state, state, live, requests.entries, notes, remote.state, sessionsMatchingRoot, sessionId, tabs, backgroundSessions);
+  const all = useHistoryRows(locale, rules, runtime.state, state, connected, requests.entries, notes, remote.state, sessionsMatchingRoot, sessionId, tabs, backgroundSessions);
   const category = view === 'tasks' ? 'all' : view;
   const tasks = view === 'tasks' || view === 'agent' || view === 'team';
   const automation = view === 'automation' || view === 'workflow';
@@ -269,7 +269,7 @@ function HistoryContent({ view, role, onChange, locale, root, sessionId, connect
         <button type="button" className="btn small danger" data-testid="history-confirm-yes" disabled={blocked} onClick={remove}>{t('ui.delete')}</button></div>
     </div>}
     <HistoryLog key={filter} category={category} label={label} rows={rows} state={state} restore={restore?.anchor}
-      sessionId={sessionId} live={live} starts={observed.starts} pending={controls.pending} blocked={blocked || confirming} eligible={eligible}
+      sessionId={sessionId} connected={connected} starts={observed.starts} pending={controls.pending} blocked={blocked || confirming} eligible={eligible}
       truncated={requests.truncated && (view === 'all' || view === 'agent' || view === 'team')} onDelete={ask} openAction={openAction} />
   </div>;
 }

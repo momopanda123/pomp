@@ -36,6 +36,7 @@ export function isPompHost(env: Env = process.env): boolean {
 
 /** Absolute path of vs-state.json, or undefined when POMP_STATE_DIR is not set. */
 export function stateFilePath(env: Env = process.env): string | undefined {
+	if (env.POMP_NATIVE_WORKER === "1" && env.POMP_WORKER_EDITOR_STATE) return env.POMP_WORKER_EDITOR_STATE;
 	const dir = env.POMP_STATE_DIR?.trim();
 	return dir ? path.join(dir, "vs-state.json") : undefined;
 }
@@ -152,6 +153,7 @@ export function readVsState(env: Env = process.env): VsState | undefined {
 		if (!isRecord(json)) return undefined;
 		const documents: VsDocument[] = [];
 		const rawDocuments = prop(json, "openDocuments");
+		if (env.POMP_NATIVE_WORKER === "1" && !Array.isArray(rawDocuments)) return undefined;
 		if (Array.isArray(rawDocuments)) {
 			for (const doc of rawDocuments) {
 				if (!isRecord(doc)) continue;

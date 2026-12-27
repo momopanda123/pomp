@@ -36,6 +36,9 @@ internal static class MultiAccountChecks
         CheckLocalRepairs(root);
         UsageReaderMultiAccountFields();
         ProviderSetupMultiAccountRpc(root);
+        UsageWithoutBroker(root);
+        CatalogAnswersStayInOrder(root);
+        CatalogReachesEveryConversation(root);
         LocalServerLiveSyncContract(root);
         Console.WriteLine("PASS: multi-account credential store (legacy upgrade via startup updater, versionless format, labels, active switching, safe removal), usage metadata, per-account RPC logout, and local server live sync.");
     }
@@ -367,6 +370,81 @@ internal static class MultiAccountChecks
         finally { try { Directory.Delete(corruptDir, true); } catch { } }
     }
 
+    /// <summary>omp uses an auth broker that does not answer: it reports nothing, not even Google AI Ultra, whose accounts stay on this PC.</summary>
+    private static void UsageWithoutBroker(string root)
+    {
+        var data = Path.Combine(root, "usage-broker");
+        var home = Path.Combine(data, "home");
+        Directory.CreateDirectory(Path.Combine(home, ".omp", "agent"));
+        var config = Path.Combine(home, ".omp", "agent", "config.yml");
+        var exe = Path.Combine(data, "fake-omp.exe");
+        File.WriteAllText(exe, "placeholder");
+        JObject Report(string provider, double used) => new JObject
+        {
+            ["provider"] = provider, ["metadata"] = new JObject { ["email"] = provider + "@example.com" },
+            ["limits"] = new JArray(new JObject { ["id"] = "monthly", ["label"] = "Monthly", ["scope"] = new JObject { ["shared"] = true }, ["amount"] = new JObject { ["usedFraction"] = used }, ["status"] = "ok" }),
+        };
+        string Usage(JArray reports, params JObject[] without) => new JObject
+            { ["generatedAt"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ["reports"] = reports, ["accountsWithoutUsage"] = new JArray(without) }.ToString(Formatting.None);
+        var brokerAnswers = true;
+        string? local = null;
+        var launches = new List<OmpLaunchOptions>();
+        var states = new BlockingCollection<JObject>();
+        using var ui = new UiHub(NullPompLogger.Instance);
+        ui.Attach(new RecordingChannel(states));
+        using var setup = new ProviderSetup(new ProviderCredentialStore(data, NullPompLogger.Instance), new FakeSettings(exe), new FakeHostEnv(data), new OmpExecutableResolver(),
+            new FakeAuthHelperLauncher(), new PompSessionOptions
+            {
+                UserHome = home,
+                RunUsage = (launch, ct) =>
+                {
+                    launches.Add(launch);
+                    if (launch.Environment.TryGetValue("OMP_AUTH_BROKER_URL", out var url))
+                    {
+                        var document = JObject.Parse(Uri.UnescapeDataString(url.Substring("data:application/json,".Length).TrimEnd('#')));
+                        Check(url.EndsWith("#", StringComparison.Ordinal) && ((JArray)document["credentials"]!).Count == 0 && ((JArray)document["reports"]!).Count == 0 &&
+                            launch.Environment["OMP_AUTH_BROKER_SNAPSHOT_TTL_MS"] == "0", "The second run could change what omp saved of its broker: " + url);
+                        return local != null ? Task.FromResult(local) : throw new ProviderSetupException("local run failed");
+                    }
+                    return brokerAnswers ? Task.FromResult(Usage(new JArray(Report("openai-codex", 0.2), Report("google-ai-ultra", 0.1)))) : throw new ProviderSetupException("exit code 1");
+                },
+            }, ui, () => BridgeState.Running, (_, __) => Task.FromResult(new ResponseFrame { Success = true }), () => null, () => null, () => { }, () => Task.CompletedTask,
+            new CredentialEpoch(), () => false, (_, __) => Task.CompletedTask, NullPompLogger.Instance, CancellationToken.None);
+        var revision = 0;
+        JObject List()
+        {
+            setup.HandleAsync(new JObject { ["requestId"] = Guid.NewGuid().ToString("N"), ["action"] = "listUsage" }).GetAwaiter().GetResult();
+            revision++;
+            while (states.TryTake(out var state, TimeSpan.FromSeconds(10)))
+                if (state["usage"] is JObject usage && (int?)usage["revision"] == revision) return usage;
+            throw new TimeoutException("No usage arrived.");
+        }
+        string Used(JObject usage) => string.Join(" ", ((JArray)usage["reports"]!).OrderBy(report => (string?)report["provider"], StringComparer.Ordinal)
+            .Select(report => report["provider"] + "=" + ((double)report["limits"]![0]!["usedFraction"]!).ToString(System.Globalization.CultureInfo.InvariantCulture)));
+
+        var usage = List();
+        Check(usage["error"] == null && Used(usage) == "google-ai-ultra=0.1 openai-codex=0.2", "Usage: " + usage);
+        brokerAnswers = false;
+        local = Usage(new JArray(Report("google-ai-ultra", 0.7)));
+        launches.Clear();
+        usage = List();
+        Check((string?)usage["error"] == "exit code 1" && launches.Count == 1 && Used(usage) == "google-ai-ultra=0.1 openai-codex=0.2", "Without a broker a failed run was repeated: " + usage);
+
+        File.WriteAllText(config, "auth:\n  broker:\n    url: https://broker.invalid\n");
+        launches.Clear();
+        usage = List();
+        Check(launches.Count == 2 && (string?)usage["error"] == "exit code 1" && Used(usage) == "google-ai-ultra=0.7 openai-codex=0.2",
+            "The accounts of this PC were lost with the broker: " + usage);
+        local = Usage(new JArray(), new JObject { ["provider"] = "google-ai-ultra", ["type"] = "oauth", ["usageAuthRejected"] = 403 });
+        usage = List();
+        Check(Used(usage) == "openai-codex=0.2" && usage["reauthProviders"]!.Values<string>().SequenceEqual(new[] { "google-ai-ultra" }), "A refused sign-in kept its old quota: " + usage);
+        local = null;
+        var before = Used(usage);
+        usage = List();
+        Check((string?)usage["error"] == "exit code 1" && Used(usage) == before, "Two failed runs changed the known usage: " + usage);
+        Console.WriteLine("PASS: when omp's auth broker does not answer, the accounts of this PC still report their usage.");
+    }
+
     private static void ProviderSetupMultiAccountRpc(string root)
     {
         var data = Path.Combine(root, "setup-multi-rpc");
@@ -479,6 +557,223 @@ internal static class MultiAccountChecks
         var codexGone = s4["providers"]!.OfType<JObject>().Single(p => (string?)p["id"] == "openai-codex");
         Check((bool?)codexGone["authenticated"] == false && ((JArray)s4["usage"]!["reports"]!).Count == 0,
             "Logging out the last account must clear authenticated flag and usage.");
+    }
+
+    /// <summary>A catalog answer counts only while its own request waits for it: whatever comes later must not replace a newer catalog.</summary>
+    private static void CatalogAnswersStayInOrder(string root)
+    {
+        // The entry of the catalog in use; every test catalog has exactly one.
+        static string Current() => OmpProviderCatalog.ApiKeys is { Count: 1 } keys ? keys[0].Id : "defaults";
+
+        void Scenario(string name, TimeSpan timeout, Action<ProviderSetup, FakeAuthHelperLauncher, CancellationTokenSource> run)
+        {
+            var data = Path.Combine(root, "catalog-" + name);
+            var package = Directory.CreateDirectory(Path.Combine(data, OmpExtensionArguments.PackageDirectoryName)).FullName;
+            File.WriteAllText(Path.Combine(package, "package.json"), "{}");
+            var exe = Path.Combine(data, "fake-omp.exe");
+            File.WriteAllText(exe, "placeholder");
+            OmpProviderCatalog.ResetToDefaults();
+            using var cts = new CancellationTokenSource();
+            using var ui = new UiHub(NullPompLogger.Instance);
+            var launcher = new FakeAuthHelperLauncher();
+            using var setup = new ProviderSetup(new ProviderCredentialStore(data, NullPompLogger.Instance), new FakeSettings(exe), new FakeHostEnv(data),
+                new OmpExecutableResolver(), launcher, new PompSessionOptions { UserHome = data, AuthHelperProvidersTimeout = timeout }, ui,
+                () => BridgeState.Running, (_, __) => Task.FromResult(new ResponseFrame { Success = true }), () => null, () => null, () => { },
+                () => Task.CompletedTask, new CredentialEpoch(), () => false, (_, __) => Task.CompletedTask, NullPompLogger.Instance, cts.Token);
+            run(setup, launcher, cts);
+        }
+
+        static Task Refresh(ProviderSetup setup) =>
+            setup.HandleAsync(new JObject { ["requestId"] = Guid.NewGuid().ToString("N"), ["action"] = "listProviders" });
+
+        static void Finish(Task task, string what)
+        {
+            if (!task.Wait(TimeSpan.FromSeconds(30))) throw new TimeoutException(what + " did not end.");
+        }
+
+        // The next dialog's response is a barrier for the helper's ordered frame reader.
+        static void SendLate(FakeHelperProcess process, string id, string entry)
+        {
+            process.AnswerCatalog(id, entry);
+            process.WaitUntilRead();
+        }
+
+        var patient = TimeSpan.FromSeconds(30);
+        try
+        {
+            Scenario("answered", patient, (setup, launcher, _) =>
+            {
+                FakeHelperProcess? helper = null;
+                string? request = null, atAccounts = null;
+                launcher.CatalogRequested = (process, id, respond) =>
+                {
+                    helper = process; request = id;
+                    // omp confirms the command first here: the accounts still have to wait for the catalog.
+                    respond(true);
+                    process.AnswerCatalog(id, "current");
+                };
+                launcher.AccountsRequested = () => atAccounts = Current();
+                Finish(Refresh(setup), "The refresh");
+                Check(atAccounts == "current", "The accounts were read before the catalog was applied: " + atAccounts);
+                SendLate(helper!, request!, "duplicate");
+                Check(Current() == "current", "A second answer to one request replaced its catalog: " + Current());
+            });
+
+            Scenario("refused", patient, (setup, launcher, _) =>
+            {
+                FakeHelperProcess? helper = null;
+                string? request = null;
+                launcher.CatalogRequested = (process, id, respond) =>
+                {
+                    helper = process; request = id;
+                    process.AnswerCatalog(id, "early");
+                    respond(false);
+                };
+                Finish(Refresh(setup), "The refresh");
+                Check(Current() == "defaults", "The answer to a failed request was applied: " + Current());
+                SendLate(helper!, request!, "late");
+                Check(Current() == "defaults", "A late answer to a failed request was applied: " + Current());
+            });
+
+            // The deadline itself is the subject: the only case that waits for it.
+            Scenario("expired", TimeSpan.FromSeconds(2), (setup, launcher, _) =>
+            {
+                FakeHelperProcess? helper = null;
+                string? request = null;
+                var reads = 0;
+                launcher.CatalogRequested = (process, id, respond) => { helper = process; request = id; respond(true); };
+                launcher.AccountsRequested = () => reads++;
+                Finish(Refresh(setup), "The refresh");
+                Check(request != null && reads == 1, "A catalog that never came kept the accounts from being read.");
+                SendLate(helper!, request!, "late");
+                Check(Current() == "defaults", "An answer after the deadline was applied: " + Current());
+            });
+
+            Scenario("canceled", patient, (setup, launcher, cts) =>
+            {
+                FakeHelperProcess? helper = null;
+                string? request = null;
+                using var asked = new ManualResetEventSlim();
+                launcher.CatalogRequested = (process, id, respond) => { helper = process; request = id; respond(true); asked.Set(); };
+                var refresh = Refresh(setup);
+                Check(asked.Wait(patient), "The catalog was not requested.");
+                cts.Cancel();
+                Finish(refresh, "The canceled refresh");
+                SendLate(helper!, request!, "late");
+                Check(Current() == "defaults", "An answer after the cancellation was applied: " + Current());
+            });
+
+            // Two refreshes at once, again and again; every request is overtaken by answers to the one before it.
+            Scenario("overlapping", patient, (setup, launcher, _) =>
+            {
+                string? previous = null, wrong = null;
+                var requests = 0;
+                var reads = 0;
+                launcher.ProvidersRequested = process => { if (previous != null) process.AnswerCatalog(previous, "stale"); };
+                launcher.CatalogRequested = (process, id, respond) =>
+                {
+                    if (previous != null) process.AnswerCatalog(previous, "stale");
+                    process.AnswerCatalog(id, "answer-" + ++requests);
+                    previous = id;
+                    respond(true);
+                };
+                launcher.AccountsRequested = () =>
+                {
+                    reads++;
+                    if (Current() != "answer-" + requests) wrong ??= Current() + " instead of answer-" + requests;
+                };
+                for (var round = 0; round < 25; round++)
+                    Finish(Task.WhenAll(Task.Run(() => Refresh(setup)), Task.Run(() => Refresh(setup))), "Overlapping refreshes");
+                Check(wrong == null, "The accounts were read with an older catalog: " + wrong);
+                Check(requests == 50 && reads == 50 && Current() == "answer-50", $"Wrong catalog after {requests} requests and {reads} account reads: " + Current());
+            });
+        }
+        finally { OmpProviderCatalog.ResetToDefaults(); }
+        Console.WriteLine("PASS: a provider catalog is applied once, before the accounts are read; answers to ended requests never replace it.");
+    }
+
+    /// <summary>Open conversations share one catalog and its saved copy; an answer that is none leaves both, and the loaded list, alone.</summary>
+    private static void CatalogReachesEveryConversation(string root)
+    {
+        var data = Path.Combine(root, "catalog-shared");
+        var package = Directory.CreateDirectory(Path.Combine(data, OmpExtensionArguments.PackageDirectoryName)).FullName;
+        File.WriteAllText(Path.Combine(package, "package.json"), "{}");
+        var exe = Path.Combine(data, "fake-omp.exe");
+        File.WriteAllText(exe, "placeholder");
+        OmpProviderCatalog.ResetToDefaults();
+        using var cts = new CancellationTokenSource();
+
+        (ProviderSetup Setup, FakeAuthHelperLauncher Launcher, BlockingCollection<JObject> States, UiHub Ui) Open()
+        {
+            var states = new BlockingCollection<JObject>();
+            var ui = new UiHub(NullPompLogger.Instance);
+            ui.Attach(new RecordingChannel(states));
+            var launcher = new FakeAuthHelperLauncher();
+            var setup = new ProviderSetup(new ProviderCredentialStore(data, NullPompLogger.Instance), new FakeSettings(exe), new FakeHostEnv(data),
+                new OmpExecutableResolver(), launcher, new PompSessionOptions { UserHome = data }, ui,
+                () => BridgeState.Running, (_, __) => Task.FromResult(new ResponseFrame { Success = true }), () => null, () => null, () => { },
+                () => Task.CompletedTask, new CredentialEpoch(), () => false, (_, __) => Task.CompletedTask, NullPompLogger.Instance, cts.Token);
+            return (setup, launcher, states, ui);
+        }
+
+        static JObject WaitFor(BlockingCollection<JObject> states, Func<JObject, bool> wanted, string what)
+        {
+            var limit = DateTime.UtcNow.AddSeconds(10);
+            while (DateTime.UtcNow < limit)
+                if (states.TryTake(out var state, TimeSpan.FromMilliseconds(100)) && wanted(state)) return state;
+            throw new TimeoutException("Not published: " + what);
+        }
+
+        static JObject Refresh(ProviderSetup setup, BlockingCollection<JObject> states)
+        {
+            var id = Guid.NewGuid().ToString("N");
+            setup.HandleAsync(new JObject { ["requestId"] = id, ["action"] = "listProviders" }).GetAwaiter().GetResult();
+            return WaitFor(states, state => (string?)state["requestId"] == id, "the answer to listProviders");
+        }
+
+        static bool Offers(JObject state, string id) => state["apiKeyProviders"]!.Any(row => (string?)row["id"] == id);
+
+        var first = Open();
+        var second = Open();
+        try
+        {
+            first.Launcher.CatalogRequested = (process, id, respond) => { process.AnswerCatalog(id, "shared-entry"); respond(true); };
+            Check(Offers(Refresh(first.Setup, first.States), "shared-entry"), "The conversation that asked does not offer the new entry.");
+            WaitFor(second.States, state => Offers(state, "shared-entry"), "the new entry in the other conversation");
+
+            // No answer, or one POMP cannot read: what is known stays, in memory and on disk.
+            var file = Path.Combine(data, "omp", "provider-catalog.json");
+            var saved = File.ReadAllText(file);
+            foreach (var payload in new[]
+            {
+                new JObject { ["unavailable"] = true },
+                new JObject { ["apiKeys"] = new JArray() },
+                new JObject { ["apiKeys"] = new JArray(new JObject { ["id"] = "x" }), ["storedUnder"] = new JArray(), ["selfHosted"] = new JArray(), ["keyVariables"] = new JArray() },
+            })
+            {
+                first.Launcher.CatalogRequested = (process, id, respond) => { payload["requestId"] = id; process.SendCatalog(payload); respond(true); };
+                Check(Offers(Refresh(first.Setup, first.States), "shared-entry") && File.ReadAllText(file) == saved, "An answer without a catalog changed the known one: " + payload);
+            }
+
+            // The provider list: rows nobody can read are a failure, no rows are an omp without providers.
+            first.Launcher.CatalogRequested = (_, __, respond) => respond(false);
+            first.Launcher.Providers = new JArray(new JObject { ["key"] = "renamed" });
+            var failed = Refresh(first.Setup, first.States);
+            Check(failed["providersError"] != null && failed["providers"]!.Any(row => (string?)row["id"] == "openai-codex"), "An unreadable provider list replaced the loaded one: " + failed["providers"]);
+            first.Launcher.Providers = new JArray();
+            var empty = Refresh(first.Setup, first.States);
+            Check(empty["providersError"] == null && empty["providers"]!.Select(row => (string?)row["id"]).SequenceEqual(new[] { AcpCatalog.Provider }),
+                "An empty provider list must leave exactly the row that is not omp's: " + empty["providers"]);
+        }
+        finally
+        {
+            first.Setup.Dispose();
+            second.Setup.Dispose();
+            first.Ui.Dispose();
+            second.Ui.Dispose();
+            OmpProviderCatalog.ResetToDefaults();
+        }
+        Console.WriteLine("PASS: a new provider catalog reaches every open conversation; an unreadable answer leaves the known catalog and provider list alone.");
     }
 
     private static void LocalServerLiveSyncContract(string parent)
@@ -679,25 +974,35 @@ internal static class MultiAccountChecks
             (2, "two@example.com"),
         };
         public int AuthBrokerLogoutCalls;
+        // Called while the helper handles the command, before it answers it; a catalog request is answered by its handler.
+        public Action<FakeHelperProcess>? ProvidersRequested;
+        public Action<FakeHelperProcess, string, Action<bool>>? CatalogRequested;
+        public Action? AccountsRequested;
+        /// <summary>The rows of get_login_providers; null: one signed-in OpenAI Codex.</summary>
+        public JArray? Providers;
 
         public IOmpProcess Start(OmpLaunchOptions options)
         {
             if (options.Arguments.Contains("auth-broker")) Interlocked.Increment(ref AuthBrokerLogoutCalls);
-            return new FakeHelperProcess(_stateLock, _accounts);
+            return new FakeHelperProcess(this, _stateLock, _accounts);
         }
     }
 
     private sealed class FakeHelperProcess : IOmpProcess
     {
+        private const string CatalogCommand = "/" + OmpProviderCatalog.Command + " ";
+        private readonly FakeAuthHelperLauncher _owner;
         private readonly object _stateLock;
         private readonly List<(long Id, string Label)> _accounts;
+        private readonly SemaphoreSlim _dialogAnswered = new SemaphoreSlim(0);
         private readonly DuplexPipeStream _stdout = new DuplexPipeStream();
         private readonly MemoryStream _stderr = new MemoryStream();
         private readonly CommandInputStream _stdin;
         private bool _exited;
 
-        public FakeHelperProcess(object stateLock, List<(long Id, string Label)> accounts)
+        public FakeHelperProcess(FakeAuthHelperLauncher owner, object stateLock, List<(long Id, string Label)> accounts)
         {
+            _owner = owner;
             _stateLock = stateLock;
             _accounts = accounts;
             _stdin = new CommandInputStream(HandleCommand);
@@ -713,20 +1018,46 @@ internal static class MultiAccountChecks
         public int? ExitCode => _exited ? 0 : (int?)null;
         public event EventHandler? Exited;
 
+        /// <summary>Reports a catalog whose only entry is <paramref name="entry"/>.</summary>
+        public void AnswerCatalog(string requestId, string entry) => SendCatalog(new JObject
+        {
+            ["requestId"] = requestId, ["apiKeys"] = new JArray { new JArray(entry, entry, "CATALOG_TEST_API_KEY") },
+        });
+
+        public void SendCatalog(JObject payload) => Emit(new JObject
+        {
+            ["type"] = OmpFrameTypes.ExtensionUiRequest, ["id"] = Guid.NewGuid().ToString("N"), ["method"] = OmpUiMethods.Notify,
+            ["message"] = OmpProviderCatalog.Command + ":" + Convert.ToBase64String(Encoding.UTF8.GetBytes(payload.ToString(Formatting.None))),
+        });
+
+        /// <summary>The host reads frames in order and declines a dialog nobody handles: then it has read everything before it.</summary>
+        public void WaitUntilRead()
+        {
+            Emit(new JObject { ["type"] = OmpFrameTypes.ExtensionUiRequest, ["id"] = Guid.NewGuid().ToString("N"), ["method"] = OmpUiMethods.Confirm });
+            if (!_dialogAnswered.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("The host did not read the helper's output.");
+        }
+
         private void HandleCommand(JObject cmd)
         {
             var id = (string?)cmd["id"];
             var type = (string?)cmd["type"];
             lock (_stateLock)
             {
-                if (type == "get_login_providers")
+                if (type == "extension_ui_response") _dialogAnswered.Release();
+                else if (type == "prompt" && ((string?)cmd["message"])?.StartsWith(CatalogCommand, StringComparison.Ordinal) == true)
                 {
+                    _owner.CatalogRequested?.Invoke(this, ((string)cmd["message"]!).Substring(CatalogCommand.Length),
+                        success => Emit(new JObject { ["type"] = "response", ["id"] = id, ["command"] = type, ["success"] = success }));
+                }
+                else if (type == "get_login_providers")
+                {
+                    _owner.ProvidersRequested?.Invoke(this);
                     Emit(new JObject
                     {
                         ["type"] = "response", ["id"] = id, ["command"] = type, ["success"] = true,
                         ["data"] = new JObject
                         {
-                            ["providers"] = new JArray(new JObject
+                            ["providers"] = _owner.Providers?.DeepClone() ?? new JArray(new JObject
                             {
                                 ["id"] = "openai-codex", ["name"] = "OpenAI Codex",
                                 ["available"] = true, ["authenticated"] = _accounts.Count > 0,
@@ -736,6 +1067,7 @@ internal static class MultiAccountChecks
                 }
                 else if (type == "get_logout_accounts")
                 {
+                    _owner.AccountsRequested?.Invoke();
                     Emit(new JObject
                     {
                         ["type"] = "response", ["id"] = id, ["command"] = type, ["success"] = true,

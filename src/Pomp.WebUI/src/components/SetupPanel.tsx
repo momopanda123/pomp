@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef } from 'react';
 import { useT } from '../i18n';
 import type { ModelInfo } from '../protocol';
 import { EditorModelSection } from './EditorModelSection';
-import { ACP_PROVIDER, isProviderId, type SetupState } from '../setup';
+import { ACP_PROVIDER, isProviderId, nativeProvidersMissing, type SetupState } from '../setup';
 import { useRetireSeenOnLeave, type SetupCommands, type Slot } from '../setupCommands';
 import { claimUsageRequest } from '../usage';
 import { AccountsSection, type ListState } from './AccountsSection';
@@ -91,10 +91,12 @@ export function SetupPanel({ acp, setup, cmd, sessionId, sessionModel, required,
   // ---- Providers / accounts ----
   const providers = setup?.providers;
   const providersAnswer = feedback('providers');
-  const providersError = setup?.providersError ?? (!providers ? providersAnswer.error : undefined);
-  const listState: ListState = providers && (providers.length !== 1 || providers[0]?.id !== ACP_PROVIDER || (providersAnswer.done && !providersError)) ? 'ready' : providersError || providersAnswer.done ? 'error' : 'loading';
+  const nativeMissing = nativeProvidersMissing(providers);
+  const providersError = setup?.providersError ?? (nativeMissing ? providersAnswer.error : undefined);
+  const listState: ListState = !nativeMissing || (providers && providersAnswer.done && !providersError) ? 'ready' : providersError || providersAnswer.done ? 'error' : 'loading';
   const signIns = useMemo(() => providers?.filter((provider) => provider.kind !== 'apiKey') ?? [], [providers]);
-  const consoleFallback = listState !== 'loading' && !signIns.some(provider => provider.available);
+  // ACP signs in through its own CLI: it never stands in for omp's sign-ins.
+  const consoleFallback = listState !== 'loading' && !signIns.some(provider => provider.available && provider.id !== ACP_PROVIDER);
   const hasAccount = providers?.some(provider => provider.authenticated) || (setup?.keys.length ?? 0) > 0 || (setup?.localServers.length ?? 0) > 0;
 
   // ---- Sign in ----

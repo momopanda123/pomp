@@ -33,7 +33,11 @@ namespace Pomp.Hosting
                 (name, toolCallId) => { if (name == "report_review_findings") _codeReview?.NoteReporter(toolCallId, CurrentReviewReporter()); },
                 approvals: (root, () => AcpApprovalMode(client)), roots: ToolRoots(),
                 blockSubagents: () => AcpBlockSubagents(client),
-                toolPolicy: () => AcpCurrentRolePolicy(client),
+                toolPolicy: () =>
+                {
+                    var policy = AcpCurrentRolePolicy(client);
+                    return AcpDesktopEnabled(client) ? policy.WithDesktop() : policy;
+                },
                 readOnlyRun: () => AutomationApprovalBlock() != null,
                 disabledTools: AcpDisabledToolsSnapshot, isolatedCoordinator: IsolatedCoordinator);
         }
@@ -362,7 +366,7 @@ namespace Pomp.Hosting
                     var tags = string.Join(", ", team.Members.Select(m => "@" + m));
                     throw new InvalidOperationException(PompLanguage.Pick("응답할 팀원이 없어요. @태그로 팀원을 지정해 주세요. ({0})", "No team members matched. Tag a member with @ to ask them. ({0})", tags));
                 }
-                if (team.Isolation && FindGitRoot(ConversationRoot) == null)
+                if (team.Isolation && !PromptDisplay.IsReadOnlyRequest(run.Turn.SubmittedText) && FindGitRoot(ConversationRoot) == null)
                     throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 Git 저장소가 아니에요.", "The workspace is not a Git repository."));
                 run.TeamInfo = team;
                 run.Team = activeMembers.Select(name => ResolveAcpWorker("agent:" + name, null, client, roles)).ToArray();

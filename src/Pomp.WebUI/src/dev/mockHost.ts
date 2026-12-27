@@ -328,6 +328,7 @@ const TEAM_TRANSCRIPT_FIXTURE: HostMessage[] = [
   { type: 'chat/teamMessage', payload: { id: 'peer-2', teamId: 'feature-dev', from: 'TeamImplementer9abc0021N2', fromRole: 'implementer', to: 'Audit', toRole: 'reviewer-strict', text: 'Can you review the fallback?' } },
   { type: 'chat/teamMessage', payload: { id: 'peer-3', teamId: 'feature-dev', from: 'Schema', fromRole: 'architect', to: 'TeamImplementer9abc0021N2', toRole: 'implementer', text: 'Check <contract>.\nKeep the fallback.' } },
   { type: 'chat/teamMessage', payload: { id: 'peer-4', teamId: 'feature-dev', from: 'Audit', fromRole: 'reviewer-strict', to: 'Schema', toRole: 'architect', text: 'The fallback is covered, TeamImplementer9abc0021N2.' } },
+  { type: 'chat/teamMessage', payload: { id: 'peer-5', teamId: 'feature-dev', from: 'pomp-0f1e2d3c4b5a69788796a5b4c3d2e1f0', fromRole: 'architect', to: 'pomp-00112233445566778899aabbccddeeff', toRole: 'implementer', text: 'The contract is unchanged.' } },
   { type: 'chat/teamMessage', payload: { id: 'audit-result', teamId: 'feature-dev', messageKind: 'result', from: 'Audit', fromRole: 'reviewer-strict', to: 'Main', text: TEAM_MEMBER_RESULT, timestamp: 1767225608000 } },
   { type: 'chat/assistantStart', payload: { messageId: 'fixture-coordinator', timestamp: 1767225610000 } },
   { type: 'chat/assistantDelta', payload: { messageId: 'fixture-coordinator', kind: 'text', delta: 'Coordinator-only conclusion.' } },
@@ -527,7 +528,6 @@ function pick(): {
   compact: Mode;
   switchSession: Mode;
   messages: Mode;
-  engine: 'bundled' | 'settings' | 'installed' | 'none';
 } {
   const q = new URLSearchParams(window.location.search);
   const requested = q.get('scenario') as Scenario | null;
@@ -556,7 +556,6 @@ function pick(): {
     compact: mode('compact'),
     switchSession: mode('switch'),
     messages: mode('messages'),
-    engine: (['settings', 'installed', 'none'] as const).find((value) => value === q.get('engine')) ?? 'bundled',
   };
 }
 
@@ -896,7 +895,7 @@ export function installMockHost(): void {
     ...(error ? { error } : {}),
     root: MOCK_ROOT,
     current: { sessionId, ...(sessionName ? { name: sessionName } : {}) },
-    entries: opts.sessions === 'empty' ? [] : sessions.filter(entry => !!entry.sessionId?.startsWith('acp:') === isAcp()).map((entry) => ({ ...entry, current: entry.id === currentEntry.id })),
+    entries: opts.sessions === 'empty' ? [] : sessions.map((entry) => ({ ...entry, current: entry.id === currentEntry.id })),
   });
   const postHistory = (requestId?: string, error?: string): void => post('session/historyState', historyState(requestId, error));
   const touchSession = (): void => {
@@ -3107,9 +3106,7 @@ export function installMockHost(): void {
     work.snapshot();
     postInteractive();
     // The real host sends engine/info at every engine start and in the ui/ready snapshot.
-    if (opts.engine === 'bundled') post('engine/info', { source: 'bundled', version: '18.20.0', verified: true, expectedVersion: '18.20.0' });
-    else if (opts.engine === 'settings') post('engine/info', { source: 'settings', version: '18.9.0', verified: false, expectedVersion: '18.20.0', path: 'D:\\tools\\omp-next\\omp.exe' });
-    else if (opts.engine === 'installed') post('engine/info', { source: 'installed', version: '18.4.1', verified: false, path: 'C:\\Users\\dev\\AppData\\Local\\omp\\omp.exe' });
+    post('engine/info', { source: 'installed', version: '19.8.14', path: 'C:\\Users\\dev\\AppData\\Local\\omp\\omp.exe' });
     postHistory(undefined, opts.sessions === 'error' ? 'The session list could not be read (mock failure).' : undefined);
     if (new URLSearchParams(window.location.search).get('taskApproval') === '1') post('permission/request', {
       requestId: nextId('task-approval'), source: 'ompApproval', kind: 'other', toolName: 'task', title: 'Allow tool: task',

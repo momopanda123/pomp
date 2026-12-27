@@ -87,8 +87,9 @@ namespace Pomp.Hosting
             if (_recoveryStatus == "ready" && string.Equals(NormalizePath(_workingDirectory), NormalizePath(_sessionFolderRoot), StringComparison.OrdinalIgnoreCase))
             {
                 _recoveryFile = _sessionFile; _recoverySession = _info.SessionId;
-                _recoveryModel = _info.Model; _recoveryThinking = _info.ThinkingLevel;
+                _recoveryModel = _info.Model; _recoveryThinking = OrdinaryThinkingLocked;
             }
+            _hostThinkingBefore = _hostThinkingApplied = null;
             _recoveryRoot = _workingDirectory;
             _recoveryStatus = "restoring";
             _sessionSwitchUncertain = true;
@@ -145,7 +146,7 @@ namespace Pomp.Hosting
                     var provider = launched?.GetString("provider"); var modelId = launched?.GetString("id");
                     model = string.IsNullOrEmpty(provider) || string.IsNullOrEmpty(modelId) ? null : new ModelInfoPayload { Provider = provider!, Id = modelId! };
                 }
-                if (thinkingSettingChanged) thinking = state.GetString("thinkingLevel");
+                if (thinkingSettingChanged) thinking = SelectedThinking(state);
                 if (restoreInitial && id != null && path == null)
                     path = await Task.Run(() => new RecentSessionStore(_environment.DataDirectory, root).FindConversationFile(id), token).ConfigureAwait(false);
                 var unsaved = false;
@@ -230,7 +231,7 @@ namespace Pomp.Hosting
                 if (reply.Success) changed = true;
                 else _logger.Warn("Could not keep the conversation's model after the engine restarted: " + reply.Error);
             }
-            if (!string.IsNullOrEmpty(thinking) && !string.Equals(state.GetString("thinkingLevel"), thinking, StringComparison.Ordinal))
+            if (!string.IsNullOrEmpty(thinking) && !string.Equals(SelectedThinking(state), thinking, StringComparison.Ordinal))
             {
                 var reply = await connection.SendCommandAsync(OmpCommands.SetThinkingLevel(thinking!), TimeSpan.FromSeconds(15), token).ConfigureAwait(false);
                 if (reply.Success) changed = true;
@@ -240,6 +241,9 @@ namespace Pomp.Hosting
             var refreshed = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(15), token).ConfigureAwait(false);
             return refreshed.Success && refreshed.Data is JObject next ? next : state;
         }
+
+        /// <summary>The level chosen in the engine: "auto" stays "auto", not the level it last resolved to.</summary>
+        private static string? SelectedThinking(JObject state) => state.GetString("configuredThinkingLevel") ?? state.GetString("thinkingLevel");
 
         private static bool SameSessionPath(string? first, string? second) => !string.IsNullOrEmpty(first) && !string.IsNullOrEmpty(second)
             && string.Equals(NormalizePath(first), NormalizePath(second), Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);

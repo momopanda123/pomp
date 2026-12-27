@@ -252,7 +252,21 @@ namespace Pomp.Features
         {
             var plan = Inspect();
             if (!plan.HasPendingUpdates && plan.Issues.Count == 0) return Array.Empty<KnowledgeStore.Knowledge>();
-            if (plan.Id != id) throw Changed();
+            if (plan.Id != id)
+            {
+                // Another window may be publishing this very plan (Markdown published before legacy source retired).
+                // Wait for the store locks to release, then inspect again before rejecting.
+                var held = new Stack<FileStream>();
+                try
+                {
+                    ProjectData.Prepare(root);
+                    foreach (var slot in slots.Where(s => s.Body)) held.Push(Acquire(slot));
+                    plan = Inspect();
+                }
+                finally { while (held.Count != 0) held.Pop().Dispose(); }
+                if (!plan.HasPendingUpdates && plan.Issues.Count == 0) return Array.Empty<KnowledgeStore.Knowledge>();
+                if (plan.Id != id) throw Changed();
+            }
             deterministicOnly |= plan.UpdateKeysFirst;
             var total = plan.FileSteps(deterministicOnly);
             var done = 0;

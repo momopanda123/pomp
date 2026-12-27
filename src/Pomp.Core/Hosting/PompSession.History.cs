@@ -86,7 +86,7 @@ namespace Pomp.Hosting
         private async Task HandleRecentSessionsAsync(JObject args, Func<string, string, bool>? ownedElsewhere = null, string? expectedId = null,
             Func<string, string, string, CancellationToken, Task<bool>>? renameElsewhere = null, bool deferPublish = false)
         {
-            if (IsAcp) { await PublishAcpHistoryAsync(args).ConfigureAwait(false); return; }
+            if (IsAcp || IsAcpId(args.GetString("id"))) { await HandleAcpHistoryAsync(args, ownedElsewhere, renameElsewhere).ConfigureAwait(false); return; }
             var requestId = args.GetString("requestId"); var action = args.GetString("action") ?? "refresh"; var switched = false; var engineSettled = false; string? pageSession = null;
             string knownRoot; lock (_stateLock) knownRoot = _workingDirectory;
             var answer = new JObject { ["requestId"] = requestId, ["root"] = knownRoot, ["entries"] = new JArray() };
@@ -331,6 +331,12 @@ namespace Pomp.Hosting
         internal Task RenameLiveConversationAsync(string expectedSessionId, string name, CancellationToken callerToken) =>
             _commands.Enqueue(async () =>
             {
+                if (IsAcp)
+                {
+                    if (ConversationId != expectedSessionId) throw new InvalidOperationException(PompLanguage.Pick("선택한 대화가 바뀌었어요. 목록을 새로 고쳐 주세요.", "The selected conversation changed. Refresh the list."));
+                    SetAcpName(name);
+                    return;
+                }
                 OmpConnection? connection; CancellationToken epoch;
                 lock (_stateLock) { connection = _epochConnection; epoch = _epoch.Token; }
                 if (_recoveryStatus == "restoring") throw new InvalidOperationException(PompLanguage.Pick("대화를 복원하고 있어요.", "Conversation recovery is in progress."));
@@ -359,10 +365,15 @@ namespace Pomp.Hosting
                     from.ToString("N0", CultureInfo.InvariantCulture), to.ToString("N0", CultureInfo.InvariantCulture))
                 : PompLanguage.Pick("컨텍스트를 압축했어요.", "Context compacted.");
 
-        internal Task PublishManagedHistoryAsync(string root, string? requestId, string? error = null) =>
-            PublishRecentSessionsAsync(root.Length == 0 ? null : new RecentSessionStore(_environment.DataDirectory, root),
-                new JObject { ["requestId"] = requestId, ["root"] = root, ["entries"] = new JArray(), ["error"] = error }, null);
+        internal async Task PublishManagedHistoryAsync(string root, string? requestId, string? error = null, string? previewId = null)
+        {
+            if (IsAcp && previewId == null) await RefreshAcpSessionsAsync(root).ConfigureAwait(false);
+            var answer = new JObject { ["requestId"] = requestId, ["root"] = root, ["entries"] = new JArray() };
+            if (error != null) answer["error"] = error;
+            await PublishRecentSessionsAsync(root.Length == 0 ? null : new RecentSessionStore(_environment.DataDirectory, root), answer, previewId).ConfigureAwait(false);
+        }
 
+        // Every conversation of a workspace lists the same rows: omp's journals and the Antigravity sessions known here.
         private async Task PublishRecentSessionsAsync(RecentSessionStore? store, JObject answer, string? previewId)
         {
             try
@@ -370,7 +381,7 @@ namespace Pomp.Hosting
                 string? path, id, name;
                 lock (_stateLock)
                 {
-                    var sameRoot = string.Equals(NormalizePath(answer.GetString("root")), NormalizePath(_sessionFolderRoot), StringComparison.OrdinalIgnoreCase);
+                    var sameRoot = string.Equals(NormalizePath(answer.GetString("root")), NormalizePath(IsAcp ? _workingDirectory : _sessionFolderRoot), StringComparison.OrdinalIgnoreCase);
                     path = sameRoot ? _sessionFile : null; id = sameRoot ? _info.SessionId : null; name = sameRoot ? _info.SessionName : null;
                 }
                 if (!string.IsNullOrEmpty(id))
@@ -386,12 +397,15 @@ namespace Pomp.Hosting
                     answer["root"] = listing["root"];
                     var listedRoot = (string?)listing["root"] ?? "";
                     var partners = _tabs.All(listedRoot);
-                    var entries = (listing["entries"] as JArray ?? new JArray()).OfType<JObject>().ToList();
-                ConversationPartnerPayload? initial = null;
-                foreach (var entry in entries)
-                {
-                    var partner = (string?)entry["sessionId"] is string sessionId && partners.TryGetValue(sessionId, out var chosen)
-                        ? chosen : initial ??= (RelayHost as PompConversationHost)?.InitialPartner(listedRoot);
+                    // The sort is stable: omp's rows keep the store's order.
+                    var entries = (listing["entries"] as JArray ?? new JArray()).OfType<JObject>().Concat(_tabs.ListAcpSessions(listedRoot, IsAcp ? id : null))
+                        .OrderByDescending(entry => RecentSessionStore.TimestampUtc(entry["modifiedUtc"]) ?? DateTime.MinValue).ToList();
+                    ConversationPartnerPayload? initial = null;
+                    foreach (var entry in entries)
+                    {
+                        // A session started in the CLI itself belongs to no agent.
+                        var partner = (string?)entry["sessionId"] is string sessionId && partners.TryGetValue(sessionId, out var chosen)
+                            ? chosen : IsAcpId((string?)entry["sessionId"]) ? null : initial ??= (RelayHost as PompConversationHost)?.InitialPartner(listedRoot);
                         entry["partner"] = partner == null || partner.Kind == "main" ? JValue.CreateNull() : Pomp.Json.PompJson.ToJObject(partner);
                     }
                     if (previewId != null && answer["error"] == null)

@@ -292,6 +292,8 @@ namespace Pomp.Hosting
 
                 _channel = null;
                 _ready = false;
+                // The failure was that page's. Without a page, approvals wait for the next one instead of being denied.
+                _deliveryFailed = false;
                 stale = NextGenerationLocked();
                 _draining = false;
                 ClearOutboxLocked();
@@ -1023,6 +1025,20 @@ namespace Pomp.Hosting
             foreach (var candidate in _permissions.Values)
                 if (candidate.ApprovalId == id) return candidate;
             return null;
+        }
+
+        /// <summary>
+        /// The user's answer to a request of this conversation, also when another conversation is on the page by now: the owner of the
+        /// page has matched the request to this conversation. An answered or withdrawn request ignores it.
+        /// </summary>
+        internal void HandleAnswer(UiMessage message)
+        {
+            try
+            {
+                if (message.Type == UiMessageTypes.PermissionRespond) HandlePermissionRespond(message);
+                else if (message.Type == UiMessageTypes.DialogRespond) HandleDialogRespond(message);
+            }
+            catch (Exception ex) { _logger.Error("Failed to handle the UI message '" + message.Type + "'", ex); }
         }
 
         private void HandlePermissionRespond(UiMessage message)

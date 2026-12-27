@@ -129,6 +129,7 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
         Check(reply.StartsWith("alpha/High UTC ", StringComparison.Ordinal) && reply.EndsWith("Wait completed.", StringComparison.Ordinal), "clock: " + reply);
         var resting = WaitFor(from, UiMessageTypes.SessionInfo, m => (string?)m.SelectToken("mode.phase") == "resting", "resting")["mode"]!;
         Check((long)resting["deadline"]! - (long)resting["startedAt"]! == 180000, "The selected time limit was not applied: " + resting);
+        Check(resting["sentMode"] == null && resting["sentTier"] == null && (string?)resting["effort"] == "high", "Nobody observed the CLI's request: " + resting);
         Check((string?)CurrentMode?["mode"] == "ultra" && JToken.DeepEquals(CurrentMode!["ultraWorkers"], JArray.Parse(workers)), "Ultra was not restored: " + CurrentMode);
 
         Mode("persistent");
@@ -162,10 +163,25 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
         Mode("normal");
     }
 
+    internal static void SeedWorkerNotes(string data, string workspace, string home, string session)
+    {
+        var store = new KnowledgeStore(data, workspace, home);
+        store.Create("Pinned", null, "project", "WORKER_DEFAULT_NOTE", mode: KnowledgeStore.ModePinned);
+        var excluded = store.Create("Excluded", null, "project", "EXCLUDED_NOTE", mode: KnowledgeStore.ModePinned);
+        var picked = store.Create("Manual", null, "project", "PICKED_ONLY_NOTE", mode: KnowledgeStore.ModeManual);
+        new KnowledgeSelection(data, workspace).Merge(session, KnowledgeSelection.Choice.None,
+            new KnowledgeSelection.Choice(new[] { picked }, new[] { excluded }, Array.Empty<string>()), store.List().Select(k => k.Id));
+    }
+
+    internal static void CheckWorkerNotes(string assignment) =>
+        Check(assignment.Contains("WORKER_DEFAULT_NOTE") && !assignment.Contains("PICKED_ONLY_NOTE") && !assignment.Contains("EXCLUDED_NOTE"),
+            "A worker lost default knowledge or saw notes restricted to the main conversation.");
+
     private void Ultra(string workspace, PompSessionOptions options)
     {
         Mode("ultra");
         Check(Ask("ultra 2") == "alpha/Low [alpha/Low task 0] [alpha/Low task 1]", "Automatic workers must use the chat's model.");
+        lock (gate) CheckWorkerNotes(processes.First(cli => cli.WorkerPrompt != null).WorkerPrompt!);
         Mode("ultra", Workers("[{worker:'model:antigravity-acp/beta',thinking:'high'},{}]"));
         var from = Send("ultra 3");
         var reply = Finish(from);
@@ -310,12 +326,13 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
         Check(all.Last() == end && (string?)end["status"] == "completed" && (string?)end["text"] == answer && (long?)end["tokens"] == tokens, "Wrong end. " + log);
     }
 
-    // omp itself, both as an ACP chat's private worker and as a native Ultra chat whose engine counts no Ultra tokens.
+    // omp itself, both as an ACP chat's private worker and as a native Ultra chat. It knows no POMP modes: the extension only takes
+    // /pomp-mode, and the host counts the run from the messages' usage and the subagents' progress.
     private readonly List<JObject> subagents = new List<JObject>();
-    // A native turn that stays open until the test ends it; set once the engine has sent everything else.
+    // A native turn stays open until the test ends it; set once the engine has sent everything else.
     private Action<long>? engineProgress;
     private volatile Action? engineFinish;
-    private JObject engineMode = JObject.Parse("{mode:'ultra',persistentAvailable:true,ultraAvailable:true,phase:'ready'}");
+    private volatile JObject? engineMode;
 
     private IOmpProcess Engine()
     {
@@ -342,17 +359,8 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
             Emit("{type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'Checked.'}],usage:{input:20,output:5,cacheRead:900}}}");
             Emit("{type:'prompt_result',agentInvoked:true,status:'completed',sessionSettled:true}", id);
         }
-        void Mode(string phase, long started, long? tokens)
-        {
-            var mode = (JObject)engineMode.DeepClone();
-            mode["phase"] = phase; mode["startedAt"] = started; mode["tokens"] = tokens;
-            engineMode = mode;
-            peer.Reply(new JObject { ["type"] = "pomp_mode", ["sessionId"] = "native", ["pompMode"] = mode });
-        }
         void Chat(JToken id, string text)
         {
-            var counted = text == "counted" ? 100 : (long?)null;
-            var started = text switch { "counted" => 2000, "live" => 3000, "reported" => 4000, _ => 1000 };
             var worker = "worker-" + text;
             void Progress(long tokens)
             {
@@ -368,20 +376,17 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
                 Emit("{type:'agent_end'}");
                 Emit("{type:'prompt_result',agentInvoked:true,status:'completed',sessionSettled:true}", id);
                 Emit("{type:'session_settled'}");
-                Mode("completed", started, counted);
             }
             Emit("{type:'agent_start'}");
-            Mode("running", started, text == "reported" ? 30 : (long?)null);
+            if (text == "main")
+            {
+                Emit("{type:'message_start',messageId:'c1',message:{role:'assistant'}}");
+                Emit("{type:'message_end',messageId:'c1',message:{role:'assistant',stopReason:'toolUse',content:[],usage:{input:50,output:10,cacheRead:900}}}");
+            }
             peer.Reply(new JObject { ["type"] = "subagent_lifecycle", ["payload"] = new JObject { ["id"] = worker, ["agent"] = "task", ["status"] = "started" } });
             Progress(40);
-            if (text is "live" or "reported")
-            {
-                engineProgress = Progress;
-                engineFinish = End;
-                return;
-            }
-            Mode("running", started, counted);
-            End();
+            engineProgress = Progress;
+            engineFinish = End;
         }
         peer = new AcpUltraChecks.Peer(command =>
         {
@@ -391,23 +396,24 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
             switch (type)
             {
                 case "get_available_commands":
-                    data = new JObject { ["commands"] = new JArray(new[] { "pomp-permissions", "pomp-native-worker" }
+                    data = new JObject { ["commands"] = new JArray(new[] { "pomp-permissions", "pomp-native-worker", "pomp-guard", "pomp-mode" }
                         .Select(name => new JObject { ["name"] = name, ["source"] = "extension" })) };
                     break;
                 case "get_state":
-                    data = new JObject { ["sessionId"] = "native", ["isSettled"] = true, ["pompMode"] = engineMode, ["model"] = JObject.Parse("{provider:'openai',id:'first'}") };
+                    data = new JObject { ["sessionId"] = "native", ["isSettled"] = true, ["model"] = JObject.Parse("{provider:'openai',id:'first'}") };
                     break;
                 case "get_subagents": lock (subagents) data = new JObject { ["subagents"] = new JArray(subagents) }; break;
                 case "prompt":
                     var text = (string)command["message"]!;
                     var id = command["id"]!;
-                    const string guard = "/pomp-native-worker ";
+                    const string guard = "/pomp-native-worker ", mode = "/pomp-mode ";
                     data = new JObject { ["agentInvoked"] = !text.StartsWith("/", StringComparison.Ordinal) };
                     if (text.StartsWith(guard, StringComparison.Ordinal))
                     {
                         var worker = JObject.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(text.Substring(guard.Length))))["id"];
                         then = () => Emit("{type:'extension_ui_request',method:'notify',id:'n',message:'pomp-native-worker:" + worker + "'}");
                     }
+                    else if (text.StartsWith(mode, StringComparison.Ordinal)) engineMode = JObject.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(text.Substring(mode.Length))));
                     else if (text.StartsWith("POMP delegated task", StringComparison.Ordinal)) then = () => Work(id);
                     else if (!text.StartsWith("/", StringComparison.Ordinal)) then = () => Chat(id, text);
                     break;
@@ -428,13 +434,10 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
         {
             var workspace = Directory.CreateDirectory(Path.Combine(root, name)).FullName;
             var env = new OfflineKnowledgeHost(workspace, Path.Combine(root, name + "-data"));
-            if (acp)
-            {
-                // A private worker starts only with POMP's own policy modules.
-                var extensions = Directory.CreateDirectory(Path.Combine(env.ExtensionDirectory, OmpExtensionArguments.PackageDirectoryName, "extensions")).FullName;
-                File.WriteAllText(Path.Combine(Path.GetDirectoryName(extensions)!, "package.json"), "{}");
-                foreach (var module in new[] { "permissions", "native-worker" }) File.WriteAllText(Path.Combine(extensions, module + ".ts"), "");
-            }
+            // A private worker starts only with POMP's own policy modules, and a native chat has modes only with the package.
+            var extensions = Directory.CreateDirectory(Path.Combine(env.ExtensionDirectory, OmpExtensionArguments.PackageDirectoryName, "extensions")).FullName;
+            File.WriteAllText(Path.Combine(Path.GetDirectoryName(extensions)!, "package.json"), "{\"omp\":{\"extensions\":[\"./extensions/permissions.ts\"]}}");
+            foreach (var module in new[] { "permissions", "pre-edit", "native-worker" }) File.WriteAllText(Path.Combine(extensions, module + ".ts"), "");
             ChatQuestionPreference.Set(env.DataDirectory, false);
             var options = new PompSessionOptions { UserHome = root, UserTeamsDirectory = Path.Combine(root, "teams"), AntigravityCliLocator = () => acp ? "offline" : null, AcpLauncher = page,
                 Resolver = new OmpExecutableResolver(path => path == Path.Combine(root, "omp.exe"), key => key == "PATH" ? root : null) };
@@ -456,35 +459,34 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
                 var reply = chat.Finish(from);
                 Check(reply == "alpha/Low [Checked.]", form + " native worker: " + reply);
                 chat.Stream(from, "task 0", 0, "Checked.", 40);
-                Check((long?)chat.CurrentMode?["tokens"] == 38 + 40, "The turn's tokens must include its native worker: " + chat.CurrentMode);
+                Check((long?)chat.CurrentMode?["tokens"] == 38 + 40 + 2 * 900, "The run budget must include both worker cache reads: " + chat.CurrentMode);
             }
         }
         var native = new AcpModeChecks();
         using (Open("native", native, acp: false))
         {
-            foreach (var (text, tokens) in new[] { ("uncounted", 40L), ("counted", 100L) })
-            {
-                var from = native.Send(text);
-                native.WaitFor(from, UiMessageTypes.SessionInfo, m => (string?)m.SelectToken("mode.phase") == "running" && (long?)m.SelectToken("mode.tokens") == tokens, text + " running tokens");
-                native.Finish(from);
-                native.WaitFor(from, UiMessageTypes.SessionInfo, m => (string?)m.SelectToken("mode.phase") == "completed" && (long?)m.SelectToken("mode.tokens") == tokens, text + " final tokens");
-                Check(native.Payloads(from, UiMessageTypes.SessionInfo).All(m => ((long?)m.SelectToken("mode.tokens") ?? 0) <= tokens), text + ": worker tokens were counted twice.");
-            }
-            foreach (var (text, started, first, last) in new[] { ("live", 3000L, 40L, 70L), ("reported", 4000L, 30L, 30L) })
+            native.Mode("ultra");
+            Check((string?)native.engineMode?["mode"] == "ultra" && (string?)native.engineMode["model"] == "first", "The extension was not told about Ultra: " + native.engineMode);
+            // Each run counts its own worker once, on top of the main agent's usage; a late, lower report takes nothing back.
+            // The main agent's cache reads count toward the run's budget.
+            foreach (var (text, first, reports, last) in new[] { ("worker", 40L, new long[0], 40L), ("main", 1000L, new long[0], 1000L),
+                ("live", 40L, new[] { 70L }, 70L), ("late", 40L, new[] { 70L, 50L }, 70L) })
             {
                 native.engineFinish = null;
                 var from = native.Send(text);
                 Check(SpinWait.SpinUntil(() => native.engineFinish != null, Patience), text + ": the engine did not start its turn.");
-                // The engine has sent one mode event so far and sends the next only when the turn ends.
-                native.WaitFor(from, UiMessageTypes.SessionInfo, m => (long?)m.SelectToken("mode.startedAt") == started && (long?)m.SelectToken("mode.tokens") == first, text + " first tokens");
-                native.engineProgress!(70);
+                var started = (long)native.WaitFor(from, UiMessageTypes.SessionInfo, m => (string?)m.SelectToken("mode.phase") == "running" &&
+                    (long?)m.SelectToken("mode.tokens") == first, text + " first tokens").SelectToken("mode.startedAt")!;
+                foreach (var report in reports) native.engineProgress!(report);
                 native.WaitFor(from, UiMessageTypes.SessionInfo, m => (string?)m.SelectToken("mode.phase") == "running" &&
                     (long?)m.SelectToken("mode.startedAt") == started && (long?)m.SelectToken("mode.tokens") == last, text + " live tokens");
                 native.engineFinish!();
                 native.Finish(from);
                 native.WaitFor(from, UiMessageTypes.SessionInfo, m => (string?)m.SelectToken("mode.phase") == "completed" && (long?)m.SelectToken("mode.startedAt") == started, text + " end");
-                Check(native.Payloads(from, UiMessageTypes.SessionInfo).Where(m => (long?)m.SelectToken("mode.startedAt") == started)
-                    .All(m => ((long?)m.SelectToken("mode.tokens") ?? 0) <= last) && (long?)native.CurrentMode?["tokens"] == last, text + ": wrong tokens: " + native.CurrentMode);
+                var counts = native.Payloads(from, UiMessageTypes.SessionInfo).Where(m => (long?)m.SelectToken("mode.startedAt") == started)
+                    .Select(m => (long?)m.SelectToken("mode.tokens") ?? 0).ToArray();
+                Check(counts.SequenceEqual(counts.OrderBy(n => n)) && counts.Last() == last && (long?)native.CurrentMode?["tokens"] == last,
+                    text + ": wrong tokens: " + string.Join(", ", counts));
             }
         }
     }
@@ -579,6 +581,57 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
             }
             return true;
         });
+
+        // The members' tokens alone and the coordinator's alone stay under the limit. Their sum passes it while the coordinator
+        // answers, which stops the run.
+        ChatQuestionPreference.Set(data, false);
+        var budget = new AcpModeChecks();
+        var limited = new PompSessionOptions { UserHome = root, UserTeamsDirectory = Path.Combine(root, "teams"),
+            AntigravityCliLocator = () => "offline", AcpLauncher = budget };
+        limited.AcpCatalog.Update(AcpUltraChecks.KnownModels());
+        using var chat = host.Session(limited, settings: new KnowledgeGuardChecks.Approver { ModePolicy = new PompModePolicy(tokenLimit: 60) });
+        chat.InitializeConversation(workspace, null, null, new ConversationPartnerPayload { Kind = "team", Id = "parallel-team" }, acp: true);
+        chat.AttachUi(budget);
+        chat.EnsureStartedAsync(CancellationToken.None).GetAwaiter().GetResult();
+        budget.Mode("persistent");
+        budget.Finish(budget.Send("team"), "aborted");
+        Check((string?)budget.CurrentMode?["phase"] == "limited" && (long?)budget.CurrentMode?["tokens"] >= 60, "The token limit left out the team's members: " + budget.CurrentMode);
+    }
+
+    // What a role may do in an ACP chat, and what the MCP endpoint refuses although the CLI's own permission hook was skipped.
+    private static void RolePolicies(string root)
+    {
+        static bool Allows(AcpToolPolicy policy, string name, string? host = null) =>
+            policy.CheckRoleAndToggles(name, host, new JObject(), readOnlyRun: false, disabledTools: null) == null;
+        var roles = new AgentRoster(root, Path.Combine(root, "policy-home"), Path.Combine(root, "policy-teams")).ListRoles();
+        foreach (var name in new[] { "scout", "reviewer", "security-reviewer" })
+        {
+            var policy = AcpToolPolicy.FromRole(roles.Single(role => role.Name == name && role.Scope == "bundled"));
+            foreach (var read in new[] { "read_file", "grep_search", "view_file" }) Check(Allows(policy, read), name + " cannot use " + read);
+            Check(policy.AllowsHostTool(HostToolNames.ReadBuffer, false, null), name + " cannot read a buffer.");
+            foreach (var write in new[] { "write_file", "edit_file", "run_command", "invoke_subagent" }) Check(!Allows(policy.WithDesktop(), write), name + " may use " + write);
+            foreach (var control in new[] { HostToolNames.EditBufferHashline, HostToolNames.BuildSolution, "delegate_task", "computer" })
+                Check(!Allows(policy.WithDesktop(), "call_mcp_tool", control), name + " may use " + control);
+        }
+        var custom = AcpToolPolicy.FromRole(new AgentRole { Name = "reader", Tools = "custom", CustomToolNames = new[] { "read" } });
+        Check(!Allows(custom, "call_mcp_tool", "computer") && Allows(custom.WithDesktop(), "call_mcp_tool", "computer") &&
+            !Allows(custom.WithDesktop(), "write_file"), "Only the user's switch adds screen control to a custom role, and nothing else.");
+
+        var registry = new CustomToolRegistry();
+        using var dispatcher = new HostToolDispatcher(registry, new SlowBuild(), (_, _) => throw new InvalidOperationException("Unexpected send."));
+        var current = AcpToolPolicy.All;
+        var starts = 0;
+        using var server = new AcpMcpServer(registry, dispatcher, NullPompLogger.Instance, _ => true, () => CancellationToken.None,
+            control: (_, _) => { starts++; return Task.FromResult(HostToolResult.Text("started")); },
+            approvals: (root, () => OmpApprovalMode.Yolo), toolPolicy: () => current);
+        var tools = new AcpMcpClient(server.Descriptor);
+        string Delegate() => tools.CallOnce("delegate_task", new JObject { ["tasks"] = new JArray("x") });
+        Check(Delegate() == AcpEditGate.Reason && starts == 0, "Work was delegated before an edit plan was chosen.");
+        server.EditGate!.Permit();
+        current = custom;
+        Check(Delegate() != "started" && starts == 0, "A role without the task tool delegated.");
+        current = AcpToolPolicy.All;
+        Check(Delegate() == "started" && starts == 1, "Permitted delegation was refused.");
     }
 
     private sealed class SlowBuild : IHostTool, IPermissionGate
@@ -703,6 +756,7 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
         var settings = new KnowledgeGuardChecks.Approver();
         var host = new OfflineKnowledgeHost(workspace, data);
         ChatQuestionPreference.Set(data, false);
+        SeedWorkerNotes(data, workspace, root, "acp:modes");
         var options = new PompSessionOptions { UserHome = root, UserTeamsDirectory = Path.Combine(root, "teams"),
             AntigravityCliLocator = () => "offline", AcpLauncher = page };
         options.AcpCatalog.Update(AcpUltraChecks.KnownModels());
@@ -719,7 +773,9 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
         page.Proposals(data);
         Console.WriteLine("PASS: ACP Ultra workers wait for the user's edit plan.");
         Teams(root);
-        Console.WriteLine("PASS: ACP teams outlast a tool call, run once, report failures and stop with the request.");
+        Console.WriteLine("PASS: ACP teams outlast a tool call, run once, report failures, count toward the token limit and stop with the request.");
+        RolePolicies(workspace);
+        Console.WriteLine("PASS: Bundled read roles read and never write, and the ACP endpoint applies the role and the edit plan itself.");
         HostCalls(workspace, chat: true);
         HostCalls(workspace, chat: false);
         Console.WriteLine("PASS: Slow builds and approvals survive agy's tool limit in chats and workers, run once and end with their turn.");
@@ -733,6 +789,7 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
         private JToken? prompt;
         internal readonly AcpUltraChecks.Peer Process;
         internal volatile bool Hanging;
+        internal string? WorkerPrompt;
         internal static volatile int MemberDelay;
         internal static volatile bool FailMembers;
 
@@ -761,6 +818,7 @@ internal sealed partial class AcpModeChecks : IUiChannel, IOmpProcessLauncher
                     // The turn restores its effort afterwards, so the answer states the one in use now.
                     var used = model + "/" + thinking;
                     var worker = text.Contains("POMP worker:");
+                    if (worker) WorkerPrompt = text;
                     // POMP supplies a finished team's reports as a second block.
                     var reports = args["prompt"]!.Count() > 1 ? (string?)args["prompt"]![1]!["text"] : null;
                     Task.Run(() => Answer(used, body, worker, reports));

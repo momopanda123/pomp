@@ -287,7 +287,8 @@ namespace Pomp.Hosting
 
             var extendedContext = ExtendedContextSetting;
             var modelRoles = ModelRolesForOverlay();
-            OmpOverlayWriter.Write(overlayPath, hostTools, deniedTools, computer, directories, worktreeBase, disabled, DictationOptionsForOverlay(), textQuestionsOnly: !_questionPolicyInstalled, extendedContext: extendedContext, modelRoles: modelRoles, disabledProviders: disabledProviders, defaultMaxRetries: hasRetryMaxRetries ? (int?)null : OmpOverlayWriter.DefaultMaxRetries);
+            var toolNames = _packageLoaded ? hostTools.Concat(HostControlTools.PreApproved).ToList() : hostTools;
+            OmpOverlayWriter.Write(overlayPath, toolNames, deniedTools, computer, directories, worktreeBase, disabled, DictationOptionsForOverlay(), textQuestionsOnly: !_questionPolicyInstalled, extendedContext: extendedContext, modelRoles: modelRoles, disabledProviders: disabledProviders, defaultMaxRetries: hasRetryMaxRetries ? (int?)null : OmpOverlayWriter.DefaultMaxRetries);
             if (_writtenExtendedContext.HasValue && _writtenExtendedContext.Value != extendedContext && _bridge.State == BridgeState.Running)
                 RefreshContextPolicyAsync(_disposeCts.Token).Forget(_logger, "refresh model context window");
             _writtenExtendedContext = extendedContext;
@@ -511,11 +512,45 @@ namespace Pomp.Hosting
                         if (!tool.Active) disabled.Add(tool.Name);
                     foreach (var group in _toolsView.Tools.Where(t => t.Group == "mcp" && !string.IsNullOrEmpty(t.Server))
                         .GroupBy(t => t.Server!, StringComparer.OrdinalIgnoreCase))
-                        if (group.All(t => !t.Active)) disabled.Add("mcp:" + group.Key);
+                        if (group.All(t => !t.Active)) disabled.Add(McpToggle + group.Key);
                     return disabled.Count == 0 ? null : disabled;
                 }
                 return null;
             }
+        }
+
+        /// <summary>A whole MCP server in the tool selection: this and its name.</summary>
+        private const string McpToggle = "mcp:";
+
+        /// <summary>What the conversation's tool selection leaves out, by omp's tool names; a whole MCP server as "mcp:&lt;name&gt;".</summary>
+        private HashSet<string> WorkerDisabledTools()
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (AcpDisabledToolsSnapshot() is not { } disabled) return names;
+            names.UnionWith(disabled);
+            if (!IsAcp) return names;
+            // One row of an Antigravity conversation's list stands for several omp tools.
+            foreach (var name in disabled)
+                names.UnionWith(name switch
+                {
+                    "read" => new[] { "find", "grep", "glob", "ls", "lsp", "search", "code_search", "ast_grep", "ast_grep_search" },
+                    "edit" => new[] { "apply_patch", "ast_edit", "notebook" },
+                    "bash" => new[] { "exec", "eval", "python", "terminal", "debug" },
+                    "web_search" => new[] { "fetch", "web_fetch" },
+                    "todo" => new[] { "todo_write" },
+                    _ => Array.Empty<string>(),
+                });
+            return names;
+        }
+
+        private bool WorkerToolDisabled(string tool)
+        {
+            var disabled = WorkerDisabledTools();
+            if (disabled.Contains(tool)) return true;
+            if (disabled.Count == 0 || !tool.StartsWith("mcp__", StringComparison.Ordinal)) return false;
+            string[] servers;
+            lock (_stateLock) servers = _mcpView.Servers.Select(server => server.Name).ToArray();
+            return McpServerOf(tool, servers) is string owner && disabled.Contains(McpToggle + owner);
         }
 
         private static readonly (string Name, string Group, string Description, string ProbeAgy)[] AcpBuiltinTools =
@@ -573,7 +608,7 @@ namespace Pomp.Hosting
                 if (policy.CheckRoleAndToggles("call_mcp_tool", null, probe, readOnlyRun, null) != null) continue;
                 candidates.Add(new ToolSelectionPayload
                 {
-                    Name = "mcp:" + server.Name,
+                    Name = McpToggle + server.Name,
                     Group = "mcp",
                     Server = server.Name,
                     Description = Bound(server.Command ?? server.Url ?? server.Name, 200),
@@ -613,6 +648,7 @@ namespace Pomp.Hosting
             if (message.Length > 6 * 1024 * 1024) return true;
             try
             {
+                SessionInfoPayload? ultra;
                 var result = JObject.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(message.Substring(ToolsResultPrefix.Length))));
                 lock (_stateLock)
                 {
@@ -620,7 +656,8 @@ namespace Pomp.Hosting
                     var session = result.GetString("sessionId"); if (session != null && _info.SessionId != null && session != _info.SessionId) return true;
                     var id = result.GetString("id");
                     if (!string.IsNullOrEmpty(id) && (_toolsTicket == null || _toolsTicket.Id != id || !ReferenceEquals(_toolsTicket.Origin, origin))) return true;
-                    var active = ToolNames(result["active"]); var defaults = ToolNames(result["defaults"]); var startup = result["startup"] is JArray ? ToolNames(result["startup"]) : defaults; var host = new HashSet<string>(_registry.GetDefinitions().Select(t => t.Name), StringComparer.Ordinal);
+                    var active = ToolNames(result["active"]); var defaults = ToolNames(result["defaults"]); var startup = result["startup"] is JArray ? ToolNames(result["startup"]) : defaults;
+                    var host = new HashSet<string>(_registry.GetDefinitions().Concat(HostControlTools.NativeDefinitions(_environment is IDesktopControl)).Select(t => t.Name), StringComparer.Ordinal);
                     var servers = _mcpView.Servers.Select(s => s.Name).Distinct().OrderByDescending(s => s.Length).ToArray();
                     var rows = (result["all"] as JArray ?? throw new JsonException()).OfType<JObject>().Where(t => PlainToolName(t.GetString("name"))).GroupBy(t => t.GetString("name")!, StringComparer.Ordinal).Select(group =>
                     {
@@ -641,9 +678,13 @@ namespace Pomp.Hosting
                         toolsBytes -= System.Text.Encoding.UTF8.GetByteCount(rows[index].Description ?? "");
                         rows[index].Description = null;
                     }
+                    ultra = PublishUltraAvailabilityLocked();
                     if (!string.IsNullOrEmpty(id)) _toolsTicket?.Completion.TrySetResult(result);
                 }
                 PublishTools();
+                if (ultra != null) PostSessionInfo(ultra);
+                // An Antigravity model on this conversation follows the same selection: its Ultra and its brief depend on it.
+                if (AcpSelected) RefreshAcpBrief();
             }
             catch (Exception ex) when (ex is FormatException or JsonException or InvalidCastException or ArgumentException) { _logger.Debug("Ignored malformed tool-selection result."); }
             return true;
@@ -844,9 +885,7 @@ namespace Pomp.Hosting
         }
         /// <summary>True when <paramref name="frame"/> is the output of POMP's own skill reload (not shown in the chat).</summary>
         private bool ObserveSkillReloadOutput(OmpFrame frame) =>
-            Volatile.Read(ref _skillReloadsRunning) > 0 && frame.Json.GetString("text") is
-                "Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now.\nExtension hooks and tools are unchanged; restart omp to apply their changes." or
-                "Reloaded; the model already has the current context.\nExtension hooks and tools are unchanged; restart omp to apply their changes.";
+            Volatile.Read(ref _skillReloadsRunning) > 0 && frame.Json.GetString("text")?.StartsWith("Reloaded", StringComparison.Ordinal) == true;
         /// <summary>After a reply: when a SKILL.md was added, changed or removed (the model may write one) or a change waited, the list and the engine catch up.</summary>
         private async Task CatchUpSkillsAfterReplyAsync()
         {

@@ -31,6 +31,7 @@ namespace Pomp.Bridge
         private readonly IPompLogger _logger;
         private readonly OmpBridgeOptions _options;
         private readonly Func<OmpConnection, CancellationToken, Task>? _validateConnection;
+        private readonly Func<IReadOnlyList<HostToolDefinition>>? _extraTools;
 
         private readonly object _gate = new object();
         private readonly System.Runtime.CompilerServices.ConditionalWeakTable<OmpFrame, OmpConnection> _frameOrigins =
@@ -72,8 +73,10 @@ namespace Pomp.Bridge
             ICustomToolRegistry registry,
             IPompLogger logger,
             OmpBridgeOptions options,
-            Func<OmpConnection, CancellationToken, Task>? validateConnection = null)
+            Func<OmpConnection, CancellationToken, Task>? validateConnection = null,
+            Func<IReadOnlyList<HostToolDefinition>>? extraTools = null)
         {
+            _extraTools = extraTools;
             _optionsProvider = optionsProvider ?? throw new ArgumentNullException(nameof(optionsProvider));
             _launcher = launcher ?? throw new ArgumentNullException(nameof(launcher));
             _registry = registry ?? throw new ArgumentNullException(nameof(registry));
@@ -558,7 +561,8 @@ namespace Pomp.Bridge
                     return AttemptOutcome.Unrecoverable(ex.Message, (ex as OmpBridgeException)?.Reason);
                 }
 
-                var tools = _registry.GetDefinitions();
+                // The host's own control tools are offered next to the registry's, without becoming registry tools.
+                var tools = _extraTools == null ? _registry.GetDefinitions() : _registry.GetDefinitions().Concat(_extraTools()).ToList();
 
                 IOmpProcess process;
                 try
@@ -659,7 +663,7 @@ namespace Pomp.Bridge
                 }
 
                 _logger.Info("omp is running (pid " + connection.ProcessId + ", protocol v" + info.ProtocolVersion + ", " + info.RegisteredHostTools.Count + " host tools).");
-                var missingTools = tools.Select(tool => tool.Name).Where(name => !info.RegisteredHostTools.Contains(name)).ToList();
+                var missingTools = tools.Select(tool => tool.Name).Where(name => !connection.SupportsHostTool(name)).ToList();
                 if (missingTools.Count > 0)
                 {
                     _logger.Warn("omp did not register the host tool(s) " + string.Join(", ", missingTools) + "; the model cannot call them.");

@@ -194,7 +194,9 @@
 .mode-timeline .mode-workers { flex: 1 1 11em; }
 .mode-timeline .mode-workers:has(.mode-worker-progress) { flex-basis: 100%; }
 .mode-worker > button > svg { flex: none; }
-.mode-timeline .mode-worker > button:not(.mode-thinking):not(.mode-worker-progress) { flex: 0 1 11.5em; min-width: 4.5em; max-width: 13em; }
+/* The name is never cut while the row can hold it: the progress message moves to the next line instead. */
+.mode-timeline .mode-worker:has(.mode-worker-progress) { flex-wrap: wrap; }
+.mode-timeline .mode-worker > button:not(.mode-thinking):not(.mode-worker-progress) { flex: 0 1 auto; min-width: 4.5em; max-width: 100%; }
 .mode-timeline .mode-worker > .mode-thinking { max-width: 34%; }
 .mode-timeline .mode-worker > .mode-worker-progress { flex: 1 1 7em; min-width: 0; justify-content: flex-start; gap: 4px; padding-inline: 5px; color: var(--pomp-muted-fg); }
 .mode-timeline .mode-worker > .mode-worker-progress:is(.status-running, .is-open) { color: var(--pomp-fg); }
@@ -209,8 +211,7 @@
   .mode-worker:has(.mode-worker-progress) .mode-worker-label { display: none; }
 }
 @container (max-width: 260px) {
-  .mode-timeline .mode-worker:has(.mode-worker-progress) { flex-wrap: wrap; }
-  .mode-timeline .mode-worker:has(.mode-worker-progress) > button:not(.mode-thinking):not(.mode-worker-progress) { flex: 1 1 0; }
+  .mode-timeline .mode-worker:has(.mode-worker-progress) > button:not(.mode-thinking):not(.mode-worker-progress) { flex: 1 1 auto; }
   .mode-timeline .mode-worker > .mode-worker-progress { flex-basis: 100%; }
 }
 .mode-worker .picker-pop, .mode-persistent-thinking .picker-pop { font-size: var(--pomp-font-size); white-space: normal; }
@@ -305,7 +306,3 @@
 @media (max-width: 509px) {
   html:not(:lang(ko)) .shell-tab:not([aria-selected='true']) .tab-label { display: none; }
 }
-.shell-menu-info { margin-top: 3px; padding: 5px 8px 3px; border-top: 1px solid var(--pomp-border); color: var(--pomp-muted-fg); font-size: .92em; overflow-wrap: anywhere; cursor: default; }
-.shell-menu-info.unverified { color: var(--pomp-warning); }
-.engine-notice > .icon { color: var(--pomp-warning); flex: none; }
-.engine-notice .banner-text { display: block; overflow-wrap: anywhere; }

@@ -736,8 +736,12 @@ namespace Pomp.Hosting
                 // Existing subagents were already sent directly by steer_subagent above.
                 var message = ApplyTarget(turn, send, ref body, replay != null);
                 sending.Token.ThrowIfCancellationRequested();
-                if (turn.NativePipeline != null)
-                    await RequireEngineCommandsAsync(connection, sending.Token, PipelineTeamCommand).ConfigureAwait(false);
+                if (turn.HostTeam is { } teamRequest)
+                {
+                    if (connection?.SupportsHostTool(HostControlTools.RunTeam) == false) throw new InvalidOperationException(MissingComponent());
+                    await RequireEngineCommandsAsync(connection, sending.Token,
+                        teamRequest.Team is { Isolation: true, Mode: "pipeline" } ? PipelineTeamCommand : TeamCommand).ConfigureAwait(false);
+                }
                 // An agent conversation answers as the agent only with the engine extension that gives it the role (extensions/partner.ts).
                 if (partner?.Kind == "agent") await RequireEngineCommandsAsync(connection, sending.Token, "pomp-partner").ConfigureAwait(false);
 
@@ -755,6 +759,8 @@ namespace Pomp.Hosting
                 {
                     if (expectedSession != null && _info.SessionId != expectedSession) throw new InvalidOperationException(PompLanguage.Pick("보내기 전에 대화가 바뀌었어요.", "Conversation changed before dispatch."));
                     if (restoreMode != null && (_oneShotRestore != restoreMode || _info.Mode?.Mode != "persistent")) throw new InvalidOperationException(ModeChangedMessage);
+                    if (PersistentEndedLocked())
+                        throw new InvalidOperationException(PompLanguage.Pick("Persistent를 껐다가 다시 켜세요.", "Turn Persistent off and then back on."));
                 }
                 // What this conversation sent to other tabs meanwhile is kept in the engine's conversation before the next message.
                 if (connection != null) await FlushRelayRecordsAsync(connection, sending.Token).ConfigureAwait(false);
@@ -765,6 +771,7 @@ namespace Pomp.Hosting
                         throw new InvalidOperationException(PompLanguage.Pick("로컬 서버 변경 사항이 적용되지 않았어요. 계정에서 새로고침해 주세요.",
                             "Local server changes have not been applied. Refresh in Accounts."));
                 BeginRun(turn, send, relay);
+                await BeginHostRunAsync(turn, connection!, sending.Token).ConfigureAwait(false);
                 var nativeMcp = TrackMcpCommand(message);
                 ResponseFrame response;
                 try
@@ -858,21 +865,24 @@ namespace Pomp.Hosting
             return false;
         }
 
+        internal void RejectSetupCommand(string? requestId, string reason) => _providerSetup.Publish(requestId, reason);
+
+        private static string MissingComponent() => PompLanguage.Pick("필요한 POMP 구성 요소가 로드되지 않았어요. 메시지는 보내지 않았어요.", "A required POMP component is not loaded. The message was not sent.");
+
         /// <summary>Check the live command list, not the installed manifest or an earlier connection's capabilities.</summary>
         private async Task<ResponseFrame> RequireEngineCommandsAsync(OmpConnection? connection, CancellationToken token, params string[] required)
         {
             token.ThrowIfCancellationRequested();
             if (connection == null) throw new OmpBridgeException(PompLanguage.Pick("이 요청을 시작했을 때 연결이 없었어요.", "There was no connection when this request started."));
-            static string Missing() => PompLanguage.Pick("필요한 POMP 구성 요소가 로드되지 않았어요. 메시지는 보내지 않았어요.", "A required POMP component is not loaded. The message was not sent.");
             ResponseFrame response;
             try
             {
                 // A late answer comes from an engine that is still starting or busy, not from one without the component.
                 response = await connection.SendCommandAsync(new JObject { ["type"] = OmpCommandTypes.GetAvailableCommands }, _options.Bridge.DefaultCommandTimeout, token).ConfigureAwait(false);
             }
-            catch (TimeoutException ex) { throw new InvalidOperationException(Missing(), ex); }
+            catch (TimeoutException ex) { throw new InvalidOperationException(MissingComponent(), ex); }
             foreach (var name in required)
-                if (!HasExtensionCommand(response, name)) throw new InvalidOperationException(Missing());
+                if (!HasExtensionCommand(response, name)) throw new InvalidOperationException(MissingComponent());
             lock (_stateLock)
                 if (!ReferenceEquals(connection, _epochConnection)) throw new OperationCanceledException(PompLanguage.Pick("확인하는 동안 연결이 바뀌었어요.", "The connection changed during the check."), token);
             return response;
@@ -940,19 +950,30 @@ namespace Pomp.Hosting
                 }
                 _chatStopGeneration++;
                 _queuePaused = true;
+                var owner = _epochConnection;
+                var writes = _writeHolds.BeginQueued(owner);
                 foreach (var turn in _turns.Values)
                 {
-                    // Stop wins against a pipeline capture now, rather than after the abort command reaches omp.
-                    if (turn.NativePipeline is NativePipeline round)
+                    // Stop wins against workers and a pipeline capture now, rather than after the abort command reaches omp.
+                    if (turn.HostTeam != null || turn.JobsStop != null)
                     {
                         turn.StopRequested = true;
-                        RequestNativePipelineStopLocked(round);
+                        RequestJobsStopLocked(turn);
                     }
                     else if (turn.Acp && turn.Team != null) turn.StopRequested = true;
                 }
                 sending = _sendingPrompt;
                 // Release a preceding prompt response wait, but keep abort behind its already-written frame.
-                completion = _commands.Enqueue(stop ?? (() => HandleChatStopAsync()));
+                completion = _commands.Enqueue(async () =>
+                {
+                    var held = await writes.ConfigureAwait(false);
+                    try
+                    {
+                        if (stop != null) await stop().ConfigureAwait(false);
+                        else await HandleChatStopAsync().ConfigureAwait(false);
+                    }
+                    finally { FinishWriteStop(owner, held); }
+                });
                 _lastChatStop = completion;
             }
             _goalRunner?.Stop(PompLanguage.Pick("사용자가 대화를 중지해서 목표 실행을 중지했어요.", "Goal execution stopped because the user stopped the conversation."));
@@ -973,27 +994,34 @@ namespace Pomp.Hosting
             _projectHooks?.CancelCurrent();
             _terminalJobs.CancelAll();
             await _interactiveTerminal.StopAsync(token).ConfigureAwait(false);
-            List<string> open;
+            int open;
             lock (_stateLock)
             {
                 if (currentLocked != null && !currentLocked()) throw StaleBubble();
-                open = _turns.Keys.ToList();
+                open = _turns.Count;
                 foreach (var turn in _turns.Values)
                 {
                     turn.StopRequested = true;
-                    if (turn.NativePipeline is NativePipeline round) RequestNativePipelineStopLocked(round);
+                    RequestJobsStopLocked(turn);
                 }
             }
-            _logger.Info("Stopping the reply: " + open.Count + " open turn(s).");
+            _logger.Info("Stopping the reply: " + open + " open turn(s).");
             if (IsAcp || _acpRun != null) { CancelAcpPrompt(); return true; }
 
             // omp's approval prompts have no abort signal of their own: unblock whatever it still waits for.
             CancelPendingOmpRequests();
+            return await AbortEngineAsync(bound, token).ConfigureAwait(false);
+        }
+
+        /// <summary><c>abort</c> on <paramref name="bound"/> (else the current engine); false, with a notice, when the engine did not stop.</summary>
+        private async Task<bool> AbortEngineAsync(OmpConnection? bound, CancellationToken token)
+        {
             try
             {
                 // A steer omp still holds would start a new run after a plain abort: take it back with the rest of omp's queue.
-                var steers = TakeSteersSent();
-                var withdraw = steers.Count > 0;
+                string[] steers;
+                lock (_stateLock) steers = _steersSent.ToArray();
+                var withdraw = steers.Length > 0;
                 var command = withdraw ? OmpCommands.AbortAndRestoreQueue() : OmpCommands.Abort();
                 var response = await (bound == null ? _bridge.SendCommandAsync(command, TimeSpan.FromSeconds(15), token)
                     : bound.SendCommandAsync(command, TimeSpan.FromSeconds(15), token)).ConfigureAwait(false);
@@ -1003,11 +1031,19 @@ namespace Pomp.Hosting
                     return false;
                 }
 
-                var withdrawn = Math.Min((response.Data?["steering"] as JArray)?.Count ?? 0, steers.Count);
-                if (withdraw && withdrawn > 0)
+                // A rejected or timed-out abort must retry the withdrawal. A terminal event may already have
+                // cleared this batch; never consume IDs appended while the command was in flight.
+                if (withdraw)
+                {
+                    lock (_stateLock)
+                        if (_steersSent.Count >= steers.Length && _steersSent[0] == steers[0])
+                            _steersSent.RemoveRange(0, steers.Length);
+                }
+                var withdrawn = Math.Min((response.Data?["steering"] as JArray)?.Count ?? 0, steers.Length);
+                if (withdrawn > 0)
                 {
                     // omp delivers steers in order, so the ones it still held are the newest.
-                    _ui.Post(UiMessageTypes.ChatSteerWithdrawn, new ChatSteerWithdrawnPayload { SteerIds = steers.Skip(steers.Count - withdrawn).ToList() });
+                    _ui.Post(UiMessageTypes.ChatSteerWithdrawn, new ChatSteerWithdrawnPayload { SteerIds = steers.Skip(steers.Length - withdrawn).ToList() });
                     PostNotice("info", PompLanguage.Pick("작업 중인 에이전트에게 아직 전달되지 않은 메시지 {0}개는 보내지 않았어요.", "{0} message(s) not yet delivered to the working agent were not sent.", withdrawn));
                 }
             }
@@ -1018,56 +1054,9 @@ namespace Pomp.Hosting
                 return false;
             }
 
-            if (open.Count > 0)
-            {
-                SettleStoppedTurnsAsync(open).Forget(_logger, "stop settle");
-            }
             return true;
         }
 
-        private async Task SettleStoppedTurnsAsync(IReadOnlyList<string> promptIds)
-        {
-            // omp normally reports a stopped prompt itself (prompt_result "aborted"); this ends the turns it never reports (a
-            // message it parked). While omp still works (a slow abort, a background job it woke up for) the turns stay open and
-            // are checked again; once it is idle it gets one more delay to report them.
-            var sawStreaming = false;
-            while (true)
-            {
-                await Task.Delay(_options.StopSettleDelay, _disposeCts.Token).ConfigureAwait(false);
-                if (!HasOpenTurn(promptIds))
-                {
-                    return;
-                }
-
-                if (IsStreamingNow())
-                {
-                    sawStreaming = true;
-                    continue;
-                }
-
-                if (!sawStreaming)
-                {
-                    break;
-                }
-
-                sawStreaming = false;
-            }
-
-            foreach (var promptId in promptIds)
-            {
-                EndTurn(promptId, "aborted", null);
-            }
-        }
-
-        private bool HasOpenTurn(IReadOnlyList<string> promptIds)
-        {
-            lock (_stateLock)
-            {
-                return promptIds.Any(_turns.ContainsKey);
-            }
-        }
-
-        /// <summary>session/new → <c>new_session</c>; the permission session grants are forgotten.</summary>
         /// <summary>
         /// session/new → <c>new_session</c>; the permission session grants are forgotten. Answers with exactly one
         /// <c>session/newResult</c>: the page keeps its transcript until it reads "completed".

@@ -10,6 +10,8 @@
       "./extensions/questions.ts",
       "./extensions/feedback-guard.ts",
       "./extensions/permissions.ts",
+      "./extensions/role-guard.ts",
+      "./extensions/stop-guard.ts",
       "./extensions/pre-edit.ts",
       "./extensions/live-edits.ts",
       "./extensions/network.ts",
@@ -37,7 +39,8 @@
       "./extensions/plan-edits.ts",
       "./extensions/features-guidance.ts",
       "./extensions/reply-style.ts",
-      "./extensions/local-models.ts"
+      "./extensions/local-models.ts",
+      "./extensions/provider-meta.ts"
     ]
   },
   "scripts": {

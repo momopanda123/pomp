@@ -185,6 +185,9 @@ namespace Pomp.Adapters
         public string Id { get; set; } = string.Empty;
 
         public string? Version { get; set; }
+
+        /// <summary>Why the packages of <see cref="Project"/> could not be read; the entry then names no package.</summary>
+        public string? Error { get; set; }
     }
 
     public sealed class BreakpointFilter

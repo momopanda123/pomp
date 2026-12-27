@@ -48,28 +48,10 @@ namespace Pomp.Features
         public const string StateFileName = "computer-state.json";
 
         /// <summary>
-        /// The chat engine always connects tool approval UI, independently of interactive questions.
-        /// Deny when off; ask on every call when inspection needs confirmation; otherwise keep omp's tiers.
+        /// omp's approval policy for the overlay: deny when off. Otherwise none, so that the user's own omp policy holds:
+        /// <see cref="ComputerUseOptions.ConfirmReads"/> is asked by the host's computer tool itself, once for each action.
         /// </summary>
-        public static string? ApprovalPolicy(ComputerUseOptions options)
-        {
-            if (options.Policy == ComputerUsePolicy.Off) return "deny";
-            return options.ConfirmReads ? "prompt" : null;
-        }
-
-        /// <summary>
-        /// What omp answered to <c>/computer on|off</c> (its <c>command_output</c> text): true = on, false = off, null = not an answer to it.
-        /// <paramref name="unavailable"/> is set when omp refused to switch it on (no Eval runtime, or a platform without the native addon).
-        /// </summary>
-        public static bool? ParseToggleOutput(string? text, out bool unavailable)
-        {
-            unavailable = false;
-            if (string.IsNullOrEmpty(text)) return null;
-            if (text!.StartsWith("Computer use enabled for this session", StringComparison.Ordinal)) return true;
-            if (text.StartsWith("Computer use disabled for this session", StringComparison.Ordinal)) return false;
-            if (text.StartsWith("Computer use is unavailable", StringComparison.Ordinal)) { unavailable = true; return false; }
-            return null;
-        }
+        public static string? ApprovalPolicy(ComputerUseOptions options) => options.Policy == ComputerUsePolicy.Off ? "deny" : null;
 
         /// <summary>True for a typed <c>/computer</c> command (any arguments); the toggle is the page's, so the host refuses those.</summary>
         public static bool IsComputerCommand(string? text)

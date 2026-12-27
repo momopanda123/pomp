@@ -47,9 +47,6 @@ namespace Pomp.Hosting
             {
                 switch (frame.Type)
                 {
-                    case "pomp_mode":
-                        ObserveMode(frame);
-                        break;
                     case "pomp_terminal_state":
                         _interactiveTerminal.Observe(frame.Json);
                         break;
@@ -70,7 +67,7 @@ namespace Pomp.Hosting
                                 _backgroundAgents.ObserveLifecycle(jobPayload); _isolationResults?.Observe(jobPayload, root, session);
                             }
                             else _backgroundAgents.ObserveProgress(jobPayload);
-                            RefreshNativeUltraTokens();
+                            ObserveHostEngineTokens();
                         }
                         else _backgroundAgents.Schedule();
                         break;
@@ -110,6 +107,7 @@ namespace Pomp.Hosting
                     case OmpFrameTypes.SessionSettled:
                         RequestInfoRefresh();
                         SignalSessionSettled();
+                        SettleHostRun();
                         break;
                     case OmpFrameTypes.ExtensionUiRequest:
                         HandleExtensionUiRequest(frame);
@@ -143,8 +141,8 @@ namespace Pomp.Hosting
                         if (frame.Json.GetString("source") == "session-persistence") RequestInfoRefresh();
                         break;
                     case OmpFrameTypes.CommandOutput:
-                        // The answer to the page's computer toggle is shown by the toggle, not as a chat notice.
-                        if (!ObserveMcpOutput(frame) && !ObserveCommandOutput(frame) && !ObserveContextOutput(frame) && !ObserveSkillReloadOutput(frame)) PostNotice("info", NativeCommandChatText(frame.Json.GetString("text") ?? string.Empty), "pre");
+                        // Output of POMP's own commands is shown by their surfaces, not as a chat notice.
+                        if (!ObserveMcpOutput(frame) && !ObserveContextOutput(frame) && !ObserveSkillReloadOutput(frame)) PostNotice("info", NativeCommandChatText(frame.Json.GetString("text") ?? string.Empty), "pre");
                         break;
                     case OmpFrameTypes.Response:
                         HandleStrayResponse(frame);
@@ -319,6 +317,7 @@ namespace Pomp.Hosting
                 }
             }
             CountUsage(frame, message);
+            ObserveHostMainTokens(origin, MessageUsage.BudgetTokens(message?["usage"]) + MessageUsage.UnreportedOutput(message));
             EnsureAssistantStarted(messageId);
 
             AssistantMessageState? state;
@@ -505,10 +504,12 @@ namespace Pomp.Hosting
         private static ChatAssistantEndPayload AssistantEndPayload(string id, JObject? message)
         {
             var duration = message.GetDouble("duration");
+            var output = PositiveInteger(message.GetObject("usage")?["output"]);
+            var unreported = MessageUsage.UnreportedOutput(message);
             return new ChatAssistantEndPayload
             {
                 MessageId = id, StopReason = message.GetString("stopReason"), ErrorMessage = CleanProviderErrorMessage(message.GetString("errorMessage")),
-                OutputTokens = PositiveInteger(message.GetObject("usage")?["output"]),
+                OutputTokens = unreported > 0 ? output.GetValueOrDefault() + unreported : output, Estimated = unreported > 0 ? true : (bool?)null,
                 GenerationDurationMs = duration > 0 && !double.IsInfinity(duration.Value) ? duration : null,
             };
         }
@@ -662,7 +663,7 @@ namespace Pomp.Hosting
                     ToolCallId = toolCallId!,
                     ToolName = toolName!,
                     Args = args == null ? null : JsonExtensions.Compact(args, ToolArgumentStringChars),
-                    IsHostTool = _registry.TryGet(toolName!, out _),
+                    IsHostTool = IsHostToolName(toolName!),
                 });
         }
 
@@ -702,7 +703,7 @@ namespace Pomp.Hosting
             var result = frame.Json["result"];
             var isError = frame.Json.GetBool("isError") ?? (result as JObject).GetBool("isError") ?? false;
             var name = frame.Json.GetString("toolName") ?? state?.Name;
-            if (!string.IsNullOrEmpty(name) && !_registry.TryGet(name!, out _))
+            if (!string.IsNullOrEmpty(name) && !IsHostToolName(name!))
             {
                 // omp's own tools (host tools are counted by the dispatcher, with their details).
                 _metrics.Count("tool." + name + (isError ? ".error" : ".ok"));
@@ -724,9 +725,17 @@ namespace Pomp.Hosting
                     DurationMs = state?.ElapsedMilliseconds,
                 });
 
+            // The extension's edit plan card: the user chose to change nothing. A team that then never starts did not fail.
+            if (!isError && name == "choose_edit_plan")
+                lock (_stateLock)
+                    if (ActiveNativeTurnLocked(_bridge.OriginOf(frame)) is { } turn)
+                        turn.EditDeclined = (result as JObject).GetObject("details").GetBool("declined") == true;
+
             // The plan changed with this tool: the plan snapshot follows it now, not only at the end of the next assistant message.
             if (!isError && (name == "todo" || name == "todo_write")) RequestInfoRefresh();
         }
+
+        private bool IsHostToolName(string name) => _registry.TryGet(name, out _) || HostControlTools.IsNative(name, _environment is Pomp.Features.IDesktopControl);
 
         // ---- turns -----------------------------------------------------------------------------------------------------
 
@@ -858,16 +867,27 @@ namespace Pomp.Hosting
                     error = new UiErrorInfo { Code = code, Message = error.Message, Retryable = false, ClientMessageId = turn.ClientMessageId };
                 }
 
-                if (status == "completed" && turn.StopRequested && (turn.NativePipeline != null || turn.TeamPatch != null))
+                if (status == "completed" && turn.StopRequested && (turn.HostTeam != null || turn.JobsStop != null || turn.TeamPatch != null))
                     status = "aborted";
-                if (status == "completed" && turn.NativePipeline is { Succeeded: false } incomplete)
+                if (status == "completed" && !turn.Acp && turn.HostTeam == null && turn.Jobs.Values.Any(job => !job.Completion.Task.IsCompleted))
+                {
+                    if (!turn.FinishingWorkers)
+                    {
+                        turn.FinishingWorkers = true;
+                        FinishWorkersAsync(turn, turn.Jobs.Values.Select(j => j.Completion.Task).ToArray()).Forget(_logger, "finish Ultra workers");
+                    }
+                    return;
+                }
+                if (status == "completed" && turn.HostTeam is { Succeeded: false } unfinished && (unfinished.Started || !turn.EditDeclined))
                 {
                     status = "error";
-                    var member = incomplete.Members[incomplete.Stage].Name;
+                    var pipeline = unfinished.Team.Mode == "pipeline";
                     error = new UiErrorInfo
                     {
-                        Code = "pipeline_incomplete",
-                        Message = PompLanguage.Pick("순차 실행을 완료하지 못했어요. 미완료 단계: {0}", "The pipeline did not finish. Incomplete stage: {0}", member),
+                        Code = pipeline ? "pipeline_incomplete" : "team_incomplete",
+                        Message = pipeline
+                            ? PompLanguage.Pick("순차 실행을 완료하지 못했어요. 미완료 단계: {0}", "The pipeline did not finish. Incomplete stage: {0}", unfinished.ActiveMembers[unfinished.Stage])
+                            : PompLanguage.Pick("팀 실행을 완료하지 못했어요.", "The team did not finish."),
                     };
                 }
                 end = new ChatTurnEndPayload { PromptId = promptId, Status = status, Error = error };
@@ -881,9 +901,11 @@ namespace Pomp.Hosting
                     GenerationDurationMs = completeUsage ? (long)turn.GenerationDurationMs : (long?)null,
                 };
                 _turns.Remove(promptId);
-                if (turn.NativePipeline is NativePipeline round) CloseNativePipelineLocked(round);
+                RequestJobsStopLocked(turn);
+                if (_hostRun?.Turn == turn) _hostRun.Outcome = status == "completed" ? "completed" : status == "aborted" ? "cancelled" : "error";
                 // ACP has no later omp session_settled. This also covers rejection before the prompt was written.
                 if (IsAcp || turn.Acp) _chatEngineSettled = true;
+                ReleaseStoppedWritesIfIdleLocked();
                 _lastCompletedResourceTurn = status == "completed" ? promptId : null;
                 team = turn.Team; fromHook = IsHookTurn(turn);
                 RememberHookTurnLocked(turn);
@@ -915,6 +937,13 @@ namespace Pomp.Hosting
             }
             ChangeContextTurn(null, ending: promptId);
             if (status != "completed") _goalRunner.Stop(PompLanguage.Pick("응답이 중단되어 목표 실행을 중지했어요.", "Goal execution stopped because the response was interrupted."));
+            CloseTurnJobsAsync(finished).Forget(_logger, "close delegated work");
+            // Ahead of the next queued message: a finished run leaves its one-shot mode and thinking level first.
+            bool runSettled;
+            // A timed-out acknowledgment does not mean omp stopped. Keep the run's limits until settlement.
+            lock (_stateLock) runSettled = _chatEngineSettled || (status != "completed" && error?.Code != "timeout");
+            if (runSettled) SettleHostRun();
+            else if (error?.Code == "timeout") RequestInfoRefresh();
 
             if (!announced)
             {
@@ -1011,14 +1040,6 @@ namespace Pomp.Hosting
 
         // ---- session info ------------------------------------------------------------------------------------------------
 
-        private bool IsStreamingNow()
-        {
-            lock (_stateLock)
-            {
-                return _info.IsStreaming;
-            }
-        }
-
         /// <param name="streaming">The new state.</param>
         /// <param name="origin">The connection whose frame reported it, if any. Checked under the lock that the connection-ended
         /// reset also takes: once that process is closed its late events change nothing.</param>
@@ -1035,7 +1056,11 @@ namespace Pomp.Hosting
                 _streamingRevision++;
                 if (streaming) { _chatEngineSettled = false; _offerPersistent = false; }
                 // The run is over: a steer it took was delivered (or taken back by SteerAsync), so Stop needs no withdrawal any more.
-                if (!streaming) _steersSent.Clear();
+                if (!streaming)
+                {
+                    _steersSent.Clear();
+                    ReleaseStoppedWritesIfIdleLocked();
+                }
                 if (_info.IsStreaming == streaming)
                 {
                     return;
@@ -1138,8 +1163,7 @@ namespace Pomp.Hosting
             var plan = state["todoPhases"] is JArray wholePlan ? PlanSnapshot.Of(wholePlan, previousPlan) : null;
 
             SessionInfoPayload updated;
-            bool modelChanged, thinkingChanged, changed, planChanged, settlementChanged;
-            PompModePayload? previousMode;
+            bool modelChanged, thinkingChanged, changed, planChanged, settlementChanged, engineSettled;
             lock (_stateLock)
             {
                 // While a switch of conversation is unconfirmed, only the switch itself (confirmSession) may change what the page shows: a
@@ -1156,8 +1180,6 @@ namespace Pomp.Hosting
                     if (_refreshRunning) _refreshQueued = true;
                     return false;
                 }
-                previousMode = scopeChanged ? null : _info.Mode;
-                if (scopeChanged) _nativeModeReportedTokens = false;
                 if (scopeChanged || confirmSession)
                 {
                     _modeRevision++;
@@ -1166,9 +1188,14 @@ namespace Pomp.Hosting
                 }
                 if (state.GetBool("isStreaming") == true || state.GetLong("messageCount") > 0) _offerPersistent = false;
                 var settled = currentActivity ? state.GetBool("isSettled") == true : _chatEngineSettled;
+                engineSettled = settled;
                 settlementChanged = settled != _chatEngineSettled;
                 _chatEngineSettled = settled;
-                if (settled) _awaitingTurnSettlement = false;
+                if (settled)
+                {
+                    _awaitingTurnSettlement = false;
+                    ReleaseStoppedWritesIfIdleLocked();
+                }
                 // A live policy toggle can change the window without changing the provider or model ID.
                 // The previous /context measurement includes the old free space and compaction buffer.
                 var previousWindow = _info.Model?.ContextWindow ?? _info.ContextUsage?.ContextWindow;
@@ -1190,6 +1217,7 @@ namespace Pomp.Hosting
                 }
                 _taskApprovalDetails.SetSession(state.GetString("sessionId") ?? "");
                 _enginePlan = plan;
+                _configuredThinkingLevel = state.GetString("configuredThinkingLevel");
                 updated = new SessionInfoPayload
                 {
                     RecoveryStatus = _recoveryStatus,
@@ -1202,11 +1230,10 @@ namespace Pomp.Hosting
                     HasPendingAsyncWork = currentActivity ? state.GetBool("hasPendingAsyncWork") ?? false : _info.HasPendingAsyncWork,
                     PlanTaskCount = plan?.TaskCount ?? 0, PlanOpenCount = plan?.OpenCount ?? 0, PlanRevision = plan?.Revision,
                     ContextUsage = usage,
-                    ThreeTurnCompaction = state.GetObject("pompCompaction") is JObject policy && policy.GetLong("keepRecentTurns") == 3 && policy.GetString("automaticMethod") == "soft",
                     IsStreaming = _acpRun != null || (currentActivity ? state.GetBool("isStreaming") ?? _info.IsStreaming : _info.IsStreaming),
                     WorkingDirectory = string.IsNullOrEmpty(_workingDirectory) ? null : _workingDirectory,
                     FastMode = fastMode,
-                    Mode = currentMode ? ReadModeLocked(state.GetObject("pompMode"), previousMode?.DurationMinutes) : previousMode,
+                    Mode = HostModeForStateLocked(state.GetString("sessionId"), model, state),
                 };
                 // A request parked before the first launch belongs to the first confirmed conversation, not a later idle "+" in this child.
                 if (confirmSession)
@@ -1227,6 +1254,8 @@ namespace Pomp.Hosting
             }
 
             // These publish to the page, so they run after the state lock is released.
+            if (modelChanged) EnqueueHostModeSync();
+            if (engineSettled) SettleHostRun();
             RememberSession(state);
             // A conversation the breakdown was not measured for yet (first state, new or switched session): measure it once idle.
             if (!string.IsNullOrEmpty(state.GetString("sessionId")) && !ContextMeasured(state.GetString("sessionId")) && state.GetBool("isStreaming") != true) ScheduleContextRefresh();
@@ -1338,7 +1367,6 @@ namespace Pomp.Hosting
             TodoPhases = source.TodoPhases, PlanTruncated = source.PlanTruncated, HasPendingAsyncWork = source.HasPendingAsyncWork,
             PlanTaskCount = source.PlanTaskCount, PlanOpenCount = source.PlanOpenCount, PlanRevision = source.PlanRevision,
             ContextUsage = source.ContextUsage,
-            ThreeTurnCompaction = source.ThreeTurnCompaction,
             IsStreaming = source.IsStreaming,
             WorkingDirectory = source.WorkingDirectory,
             FastMode = source.FastMode,
@@ -1412,10 +1440,9 @@ namespace Pomp.Hosting
             _interactiveTerminal.Publish();
             _interactiveTerminal.ProbeAsync(_disposeCts.Token).Forget(_logger, "terminal capability");
             DictationSettingsChanged();
+            if (ReferenceEquals(sender, _settings)) ComputerOptionsChanged();
             if (ReferenceEquals(sender, _settings) && (IsAcp || AcpSelected))
             {
-                if (ComputerOptions.Policy == ComputerUsePolicy.Off && RevokeAcpDesktop()) RefreshAcpBrief();
-                PublishComputerState();
                 SessionInfoPayload? updatedAcp = null;
                 lock (_stateLock)
                 {
@@ -1447,6 +1474,7 @@ namespace Pomp.Hosting
             ApplyModelRoleSettings();
             if (ReferenceEquals(sender, _settings)) _providerSetup.NotifySettingsChanged();
             if (ReferenceEquals(sender, _settings) && _bridge.State == BridgeState.Running) RequestInfoRefresh();
+            if (ReferenceEquals(sender, _settings)) RefreshHostModePolicy();
             PostHelloIfChanged();
         }
 
@@ -1639,13 +1667,8 @@ namespace Pomp.Hosting
                 reply = (result, token) => origin.SendFrameAsync(result, token);
             }
 
-            var handling = origin != null && AcpWorkersEnabled
-                ? call.ToolName switch
-                {
-                    "pomp_acp_worker" => _dispatcher.HandleInternalCallAsync(call, origin, reply!, DispatchAcpWorkerAsync),
-                    PipelineWorkspaceOperation => _dispatcher.HandleInternalCallAsync(call, origin, reply!, DispatchNativePipelineAsync),
-                    _ => _dispatcher.HandleCallAsync(call, origin, reply),
-                }
+            var handling = origin != null && HostControlTools.IsNative(call.ToolName, _environment is Pomp.Features.IDesktopControl)
+                ? _dispatcher.HandleInternalCallAsync(call, origin, reply!, HandleHostControlAsync)
                 : _dispatcher.HandleCallAsync(call, origin, reply);
             handling.Forget(_logger, "host tool '" + call.ToolName + "'");
         }
@@ -1727,7 +1750,7 @@ namespace Pomp.Hosting
                         return;
                     }
 
-                    if (HandleDiskEditHold(request, origin)) break;
+                    if (HandleDiskEditHold(request, origin) || HandleWriteHold(request, origin)) break;
                     var permission = OmpApprovalMapper.TryMap(request);
                     if (permission != null)
                     {
@@ -1756,7 +1779,8 @@ namespace Pomp.Hosting
                     break;
                 case OmpUiMethods.Notify:
                     if (IsEngineHousekeepingNotice(NormalizeLevel(frame.Json.GetString("notifyType")), request.Message ?? "")) break;
-                    if (HandleTaskDetailsNotification(request.Message, origin) || HandleToolsNotification(request.Message, origin) || HandleInlineNotification(request.Message, origin) || HandleMemberStopNotification(request.Message, origin) || HandleAdvisorNotification(request.Message, origin) || HandleReviewReporterNotification(request.Message, origin) || HandleDiskEditNotification(request.Message, origin) || HandleRelayNotification(request.Message, origin)) break;
+                    if (HandleWorkerPlan(request.Message, origin)) break;
+                    if (HandleTaskDetailsNotification(request.Message, origin) || HandleToolsNotification(request.Message, origin) || HandleInlineNotification(request.Message, origin) || HandleMemberStopNotification(request.Message, origin) || HandleAdvisorNotification(request.Message, origin) || HandleReviewReporterNotification(request.Message, origin) || HandleDiskEditNotification(request.Message, origin) || HandleWriteDone(request.Message) || HandleRelayNotification(request.Message, origin) || HandleHostRestingNotification(request.Message, origin) || HandleProviderMetaNotification(request.Message, origin)) break;
                     PostNotice(NormalizeLevel(frame.Json.GetString("notifyType")), request.Message ?? string.Empty);
                     break;
                 default:
@@ -1812,16 +1836,21 @@ namespace Pomp.Hosting
                 PermissionResponse response;
                 try
                 {
-                    var computerEnabled = permission.ToolName == "computer" && HasComputerConsent(origin);
                     // The engine allows only calls produced by the active team router for
                     // read-only work. Dispatch still goes through project and user approval.
                     var teamDispatch = permission.ToolName == "task" && permission.Tasks?.Count > 0;
                     var block = ApprovalBlock(permission.Kind, teamDispatch);
-                    response = block == null ? await _gate.RequestForSessionAsync(permission, cts.Token, computerEnabled).ConfigureAwait(false) : PermissionResponse.DeniedBySystem(block);
+                    if (block != null) response = PermissionResponse.DeniedBySystem(block);
+                    // The host's computer tool confirms each action itself: a prompt for it only needs the user's consent. A provider
+                    // safety check, or a prompt that may not be for the host's tool, is decided by a person like any other.
+                    else if (permission.ToolName == HostControlTools.Computer && _environment is Pomp.Features.IDesktopControl &&
+                             permission.Message?.Contains(OmpApprovalPrompt.ProviderSafetyChecksPrefix) != true &&
+                             (!permission.RequiresUserDecision || ConfirmsDesktopItself(permission, origin)))
+                        response = HasComputerConsent(origin) ? new PermissionResponse(PermissionDecision.Allow)
+                            : PermissionResponse.DeniedBySystem("Screen control is not enabled for this conversation.");
+                    else response = await _gate.RequestForSessionAsync(permission, cts.Token, computerEnabled: false).ConfigureAwait(false);
                     block = ApprovalBlock(permission.Kind, teamDispatch);
                     if (response.IsAllowed && block != null) response = PermissionResponse.DeniedBySystem(block);
-                    if (response.IsAllowed && computerEnabled && !HasComputerConsent(origin))
-                        response = PermissionResponse.DeniedBySystem("Screen control is no longer enabled for this conversation.");
                 }
                 finally
                 {
@@ -1855,7 +1884,7 @@ namespace Pomp.Hosting
         /// </summary>
         internal static bool RemoteAnswerable(ExtensionUiRequestFrame request)
         {
-            if (request.Method is not (OmpUiMethods.Select or OmpUiMethods.Confirm or OmpUiMethods.Input) || request.PompComputerApproval != null) return false;
+            if (request.Method is not (OmpUiMethods.Select or OmpUiMethods.Confirm or OmpUiMethods.Input)) return false;
             static bool Approval(string? text) => text != null && text.TrimStart().StartsWith(OmpApprovalPrompt.TitlePrefix.TrimEnd(), StringComparison.OrdinalIgnoreCase);
             if (Approval(request.Title) || Approval(request.Message)) return false;
             return request.Options?.Any(option => option == null || option == OmpApprovalPrompt.Deny
@@ -1905,13 +1934,7 @@ namespace Pomp.Hosting
                 var timedOut = false;
                 try
                 {
-                    if (request.Method == OmpUiMethods.Confirm && request.PompComputerApproval == "foreground"
-                        && _settings.ApprovalMode == OmpApprovalMode.Yolo && HasComputerConsent(origin) && !RunAsksEveryApproval())
-                    {
-                        cts.Token.ThrowIfCancellationRequested();
-                        answer = new DialogAnswer { Confirmed = ApprovalBlock(PermissionKind.Other) == null && HasComputerConsent(origin) };
-                    }
-                    else answer = await _ui.RequestDialogAsync(payload, cts.Token, RemoteAnswerable(request)).ConfigureAwait(false);
+                    answer = await _ui.RequestDialogAsync(payload, cts.Token, RemoteAnswerable(request)).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -2044,8 +2067,21 @@ namespace Pomp.Hosting
             public string? RunId { get; set; }
             public AgentRunTargetPayload? FeedbackTarget { get; set; }
             public string? Team { get; set; }
-            public NativePipeline? NativePipeline { get; set; }
+            /// <summary>The native team this turn runs through run_team.</summary>
+            public HostTeamPending? HostTeam { get; set; }
+            /// <summary>The workers of run_team and delegate_task; under the state lock.</summary>
+            public Dictionary<string, WorkerTask> Jobs { get; } = new Dictionary<string, WorkerTask>(StringComparer.Ordinal);
+            public Dictionary<string, string>? WorkerPlans { get; set; }
+            public string? WorkerPlan { get; set; }
+            public SemaphoreSlim? WorkerSlots { get; set; }
+            public SemaphoreSlim? WorkerAdmission { get; set; }
+            public bool FinishingWorkers { get; set; }
+            public CancellationTokenSource? JobsStop { get; set; }
+            public Task? JobsCancellation { get; set; }
+            public DesktopSlot Desktop { get; } = new DesktopSlot();
             public PendingTeamPatch? TeamPatch { get; set; }
+            /// <summary>The user's last answer to an edit plan card of this turn was to change nothing.</summary>
+            public bool EditDeclined { get; set; }
             public HashSet<string>? TeamMembers { get; set; }
             public OmpConnection? TeamConnection { get; set; }
             /// <summary>The messages of other conversations this turn answers (<see cref="AcceptRelay"/>): its end is reported to them.</summary>

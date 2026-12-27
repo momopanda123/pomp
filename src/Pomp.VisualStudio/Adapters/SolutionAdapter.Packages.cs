@@ -31,15 +31,29 @@ namespace Pomp.VisualStudio.Adapters
                 ? EnumerateProjects(cancellationToken).Where(p => !p.IsSolutionFolder).ToList()
                 : new List<ProjectEntry> { FindUniqueProject(projectName, cancellationToken) };
             var service = context.ComponentModel.GetService<IVsPackageInstallerServices>();
-            var projects = entries.Select(e => new PackageProject(e.Name, GetPackageProject(e))).ToList();
+            var result = new List<PackageInfo>();
+            // One project NuGet cannot read must not hide the packages of the others. A project asked for by name still fails.
+            bool Skip(string name, Exception ex)
+            {
+                if (projectName != null || ex is OperationCanceledException) return false;
+                context.Log.Warn("Could not read the NuGet packages of '" + name + "'.", ex);
+                result.Add(new PackageInfo { Project = name, Error = ex.Message });
+                return true;
+            }
+            var projects = new List<PackageProject>();
+            foreach (var entry in entries)
+            {
+                try { projects.Add(new PackageProject(entry.Name, GetPackageProject(entry))); }
+                catch (Exception ex) when (Skip(entry.Name, ex)) { }
+            }
             // NuGet owns its thread marshaling. Do not enumerate DTE properties on this worker thread.
             // Its synchronous MEF APIs must not block the IDE UI thread.
             await TaskScheduler.Default;
-            var result = new List<PackageInfo>();
             foreach (var project in projects)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                result.AddRange(ReadPackages(service, project.Project, project.Name));
+                try { result.AddRange(ReadPackages(service, project.Project, project.Name)); }
+                catch (Exception ex) when (Skip(project.Name, ex)) { }
             }
             return result;
         }

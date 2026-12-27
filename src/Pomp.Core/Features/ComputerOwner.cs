@@ -237,6 +237,12 @@ namespace Pomp.Features
                 lock (Instances) return instance != null && Instances.Contains(instance);
             }
 
+            return IsLive(pid, start);
+        }
+
+        /// <summary>Whether the process that had <paramref name="pid"/> and began at <paramref name="start"/> still runs (0: beginning unknown).</summary>
+        internal static bool IsLive(int pid, long start)
+        {
             try
             {
                 using (var process = Process.GetProcessById(pid))
@@ -249,7 +255,7 @@ namespace Pomp.Features
             catch (InvalidOperationException) { return false; }
         }
 
-        private static long? StartTicks(int pid)
+        internal static long? StartTicks(int pid)
         {
             try { using (var process = Process.GetProcessById(pid)) return StartTicks(process); }
             catch (Exception ex) when (ex is ArgumentException || ex is InvalidOperationException) { return null; }

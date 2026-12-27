@@ -11,7 +11,7 @@ const webui = path.join(root, 'src/Pomp.WebUI');
 const puppeteer = createRequire(path.join(root, '.agents/webui/tools/package.json'))('puppeteer-core');
 const { createServer } = await import(pathToFileURL(path.join(webui, 'node_modules/vite/dist/node/index.js')));
 const temp = await mkdtemp(path.join(tmpdir(), 'pomp-tab-badges-'));
-const server = await createServer({ root: webui, cacheDir: path.join(temp, 'vite'), logLevel: 'error', server: { host: '127.0.0.1', port: 0 } });
+const server = await createServer({ root: webui, cacheDir: path.join(temp, 'vite'), logLevel: 'error', server: { host: '127.0.0.1', port: 0, hmr: false } });
 const shotDir = process.env.SHOT_DIR || '';
 let browser;
 
@@ -248,6 +248,31 @@ try {
   await click('agents-tab-roles');
   await click('agents-tab-running');
   await gone('agents-tab-running-unseen');
+
+  // While the engine list is not read, only this conversation's host workers count, and none of them outlives the connection.
+  await click('tab-chat');
+  await visible(`${id('tab-chat')}[aria-selected="true"]`);
+  const unread = (sessionId, state, ids) => page.evaluate((sessionId, state, ids) => window.pompMockHost.emit({ type: 'workspace/backgroundState', payload: {
+    root: 'C:\\repo\\Pomp', sessionId, state, message: '', controlVersion: 0, stopAvailable: false, controlPending: false, controlMessage: '', controlRequestId: '',
+    jobs: ids.map(id => ({ id, agent: 'reviewer', description: id, status: 'failed' })) } }), sessionId, state, ids);
+  const openId = await page.$eval(id('partner-tab-agent:pomp'), el => el.dataset.sessionId);
+  await unread(openId, 'unavailable', ['pomp-failed', 'engine-job']);
+  await badgeIs('agents-badge', 1);
+  await unread('another-conversation', 'unavailable', ['pomp-a', 'pomp-b']);
+  await unread('another-conversation', 'live', ['job-a', 'job-b', 'job-c']);
+  await page.evaluate(() => window.pompMockHost.emit({ type: 'session/info', payload: { sessionId: 'badge-probe', workingDirectory: 'C:\\repo\\Pomp', isStreaming: false } }));
+  await gone('agents-badge');
+  await page.evaluate(sessionId => window.pompMockHost.emit({ type: 'session/info', payload: { sessionId, workingDirectory: 'C:\\repo\\Pomp', isStreaming: false } }), openId);
+  await unread(openId, 'unavailable', ['pomp-failed']);
+  await badgeIs('agents-badge', 1);
+  await page.evaluate(() => {
+    for (const state of ['reconnecting', 'running']) window.pompMockHost.emit({ type: 'bridge/state', payload: { state } });
+  });
+  await gone('agents-badge');
+  await unread(openId, 'loading', ['pomp-next-1', 'pomp-next-2']);
+  await badgeIs('agents-badge', 2);
+  await click('tab-agents');
+  await gone('agents-badge');
 
   // ---- 6. Remote tab: connector error + error activity ----
   await click('tab-chat');

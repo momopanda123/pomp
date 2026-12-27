@@ -1,4 +1,4 @@
-// From the repository root: set POMP_TEST_ENGINE to the pinned omp.exe, then dotnet run --project tests/AgentRoles -- --problem-engine.
+// From the repository root: set POMP_TEST_ENGINE to an installed official omp (omp.exe, or npm's omp.cmd), then dotnet run --project tests/AgentRoles -- --problem-engine.
 // Real conversation host, engine and POMP extension; only the desktop and the model endpoint are supplied by the test.
 using System;
 using System.Collections.Concurrent;
@@ -41,12 +41,14 @@ internal sealed class ProblemEngineIntegration : IUiChannel, IPompLogger
 
     internal static void Run(string root)
     {
-        if (Environment.GetEnvironmentVariable("POMP_TEST_ENGINE") is not string engine) throw new InvalidOperationException("Set POMP_TEST_ENGINE to the pinned omp.exe.");
+        if (Environment.GetEnvironmentVariable("POMP_TEST_ENGINE") is not string engine) throw new InvalidOperationException("Set POMP_TEST_ENGINE to an installed official omp.");
         var workspace = Directory.CreateDirectory(Path.Combine(root, "work")).FullName;
         var home = Directory.CreateDirectory(Path.Combine(root, "home")).FullName;
         var env = new OfflineKnowledgeHost(workspace, Path.Combine(root, "data"));
+        var originalPath = Environment.GetEnvironmentVariable("PATH");
         NativePipelineIntegration.InstallBundle(env.ExtensionDirectory, Path.GetFullPath(engine));
-
+        try
+        {
         using var server = new HttpListener();
         var asked = new ConcurrentQueue<string>();
         var address = Serve(server, asked);
@@ -100,9 +102,8 @@ internal sealed class ProblemEngineIntegration : IUiChannel, IPompLogger
             host.ActiveSession.Bridge.StopAsync(false, CancellationToken.None).GetAwaiter().GetResult();
         }
         server.Stop();
-        // An engine that is just exiting still holds its executable, which Program deletes with the sandbox.
-        var copy = Path.Combine(env.ExtensionDirectory, "omp", "omp.exe");
-        SpinWait.SpinUntil(() => { try { File.Delete(copy); return true; } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { Thread.Sleep(200); return false; } }, 15000);
+        }
+        finally { Environment.SetEnvironmentVariable("PATH", originalPath); }
         Console.WriteLine($"PASS: {Requests} problem requests and {Requests} branch retries reached the model through the real engine.");
     }
 

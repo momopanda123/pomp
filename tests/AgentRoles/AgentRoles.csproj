@@ -7,4 +7,7 @@
     <ProjectReference Include="../../src/Pomp.Core/Pomp.Core.csproj" />
     <ProjectReference Include="../../src/Pomp.Tools/Pomp.Tools.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.Net.Http" />
+  </ItemGroup>
 </Project>

@@ -150,7 +150,8 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
     public Task<BufferEditResult> ApplyEditsAsync(BufferEditRequest request, CancellationToken token) => throw new NotSupportedException();
     public Task HoldDiskEditAsync(Guid id, IReadOnlyList<string> paths, CancellationToken token) => throw new NotSupportedException();
     public Task ShowDiskEditAsync(Guid id, string path, byte[]? before, byte[]? after, CancellationToken token) => throw new NotSupportedException();
-    public IDebuggerAdapter Debugger => throw new NotSupportedException();
+    internal IDebuggerAdapter? DebuggerAdapter;
+    public IDebuggerAdapter Debugger => DebuggerAdapter ?? throw new NotSupportedException();
     public IBookmarkAdapter Bookmarks => throw new NotSupportedException();
     public IBuildAdapter Build => throw new NotSupportedException();
     public IOutputWindowAdapter Output => throw new NotSupportedException();
@@ -168,7 +169,8 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
     public Task<ProjectItemResult> RemoveFileAsync(string path, CancellationToken token) => throw new NotSupportedException();
     public Task<ProjectItemResult> RenameFileAsync(string path, string name, CancellationToken token) => throw new NotSupportedException();
     public Task<IReadOnlyDictionary<string, string?>> GetMsBuildPropertiesAsync(string project, IReadOnlyList<string> names, CancellationToken token) => throw new NotSupportedException();
-    public Task<IReadOnlyList<PackageInfo>> ListPackagesAsync(string? project, CancellationToken token) => throw new NotSupportedException();
+    internal IReadOnlyList<PackageInfo>? Packages;
+    public Task<IReadOnlyList<PackageInfo>> ListPackagesAsync(string? project, CancellationToken token) => Task.FromResult(Packages ?? throw new NotSupportedException());
     internal ActiveDocumentInfo? ActiveDocument;
     public Task<ActiveDocumentInfo?> GetActiveDocumentAsync(CancellationToken token) => Task.FromResult(ActiveDocument);
     internal Func<Func<Task>, Task<List<Pomp.Ui.WorkspaceFileEntry>?>>? FindDeclarations;
@@ -177,7 +179,8 @@ internal sealed class OfflineKnowledgeHost : IPompHostEnvironment, IVsAdapterFac
     internal Func<IReadOnlyList<Pomp.Ui.ComposerPrefillFile>, string, IReadOnlyList<Pomp.Ui.WorkRange>?>? Resolve;
     public Task<IReadOnlyList<Pomp.Ui.WorkRange>?> ResolveSymbolsAsync(string workspace, IReadOnlyList<Pomp.Ui.ComposerPrefillFile> files, string text, CancellationToken token) =>
         Task.FromResult(workspace == root ? Resolve?.Invoke(files, text) : null);
-    public Task<IReadOnlyList<OpenDocumentInfo>> GetOpenDocumentsAsync(CancellationToken token) => Task.FromResult<IReadOnlyList<OpenDocumentInfo>>(Array.Empty<OpenDocumentInfo>());
+    internal IReadOnlyList<OpenDocumentInfo> OpenDocuments { get; set; } = Array.Empty<OpenDocumentInfo>();
+    public Task<IReadOnlyList<OpenDocumentInfo>> GetOpenDocumentsAsync(CancellationToken token) => Task.FromResult(OpenDocuments);
     public Task<bool> OpenDocumentAsync(string path, int? line, CancellationToken token)
     {
         OpenedDocuments.Add((path, line));

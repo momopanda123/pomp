@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { isPompHost, matchDirtyScopes, offeredHostTools, pick, scopeVariants, toAbsolute } from '../lib/vs-state.ts';
 import { readBounded } from '../lib/project-rules.ts';
 import { validatePolicyRelativePath } from '../lib/policy-path.ts';
-import { EDIT_PLAN_TOOL, mutationTargets } from '../lib/tool-targets.ts';
+import { EDIT_PLAN_TOOL, mutationTargets, TEAM_MESSAGE_TOOL, WORKER_HOST_TOOLS } from '../lib/tool-targets.ts';
 import { PLAN_HOST_TOOLS, readOnlyToolAllowed } from './plan-guard.ts';
 interface Rule { tool: string; effect: 'allow' | 'deny'; paths?: string[]; commands?: string[] }
 interface Policy { version: 1; default: 'deny'; requireSandbox?: boolean; requireReviewedEdits?: boolean; rules: Rule[] }
@@ -218,8 +218,11 @@ export function isolatedCopy(cwd:string,base:string|undefined,kind:unknown):bool
  const parts=rel.split(path.sep);
  return parts.length>=2&&parts[0]!=='..'&&parts[0]!==''&&parts[1]==='m'&&!parts.includes('..');
 }
-/** `policyRoot` holds the policy file when it is not `root` itself (an isolated copy is judged by its workspace's file). */
-export function evaluatePolicy(root:string,tool:string,input:unknown,policyRoot?:string):PolicyDecision {
+/**
+ * `policyRoot` holds the policy file when it is not `root` itself (an isolated copy is judged by its workspace's file). `readOnlyTeam`: this
+ * `run_team` call was admitted for a read-only request, so its members cannot edit.
+ */
+export function evaluatePolicy(root:string,tool:string,input:unknown,policyRoot?:string,readOnlyTeam=false):PolicyDecision {
  root=path.resolve(root);const policyDir=path.resolve(policyRoot??root);const file=path.join(policyDir,'.pomp','permissions.json');
  let configured=true;
  try{fs.lstatSync(file);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')configured=false;else return{configured:true,allowed:false,reason:'Project permission policy could not be inspected'};}
@@ -232,22 +235,25 @@ export function evaluatePolicy(root:string,tool:string,input:unknown,policyRoot?
  try{
   const text=readBounded(policyDir,file);const policy=parsePolicy(text);const fingerprint=createHash('sha256').update(text).digest('hex');
   if(policy.requireSandbox)return{configured:true,allowed:false,fingerprint,reason:'An OS-enforced sandbox was required, but this host does not provide one. Execution is blocked.'};
-  if(policy.requireReviewedEdits && !(PLAN_HOST_TOOLS.has(tool) && offeredHostTools().has(tool))) {
+  if(policy.requireReviewedEdits && !readOnlyTeam && !(PLAN_HOST_TOOLS.has(tool) && offeredHostTools().has(tool))) {
    const action=input&&typeof input==='object'&&'action' in input?input.action:undefined;
    const readOnly=['read','grep','glob','find','ls','todo'].includes(tool)||(tool==='lsp'&&typeof action==='string'&&['diagnostics','definition','references','symbols','hover'].includes(action));
    if(!readOnly)return{configured:true,allowed:false,fingerprint,reason:'This project sets requireReviewedEdits. Writes, execution, child spawning and unknown tools are blocked.'};
   }
-  // Applying an already admitted ast_edit needs no separate rule, but a newly imposed restriction still wins.
-  if(tool==='resolve')return{configured:true,allowed:true,fingerprint,reason:'Applying an admitted edit.'};
   const cwd=(input as {cwd?:unknown;workdir?:unknown})?.cwd??(input as {workdir?:unknown})?.workdir;
   if(cwd!==undefined&&(typeof cwd!=='string'||path.relative(root,path.resolve(root,cwd))!==''))return{configured:true,allowed:false,fingerprint,reason:'Project policy does not allow a tool-specific working-directory override.'};
   const matches=policy.rules.filter(rule=>{
-   if(rule.tool!=='*'&&rule.tool!==tool)return false;
+   // Host workers do what `task` does: a rule that denies `task` denies them too. Allowing `task` does not allow them.
+   if(rule.tool!=='*'&&rule.tool!==tool&&!(rule.tool==='task'&&rule.effect==='deny'&&WORKER_HOST_TOOLS.has(tool)))return false;
+   // A wildcard path deny is about files: these two name none, so only a pathless or explicit rule stops them.
+   if(rule.paths&&rule.tool==='*'&&rule.effect==='deny'&&(tool==='resolve'||tool===TEAM_MESSAGE_TOOL))return false;
    if(rule.paths&&!pathsMatch(root,rule.paths,tool,input,rule.effect==='deny'))return false;
    if(rule.commands){const command=(input as {command?:unknown})?.command;if(typeof command!=='string'||!rule.commands.includes(command))return false;}
    return true;
   });
-  const allowed=!matches.some(rule=>rule.effect==='deny')&&matches.some(rule=>rule.effect==='allow');
+  // A message to a teammate reaches no file or process, so it needs no allow rule; a deny rule still stops it (ProjectExecutionPolicy.CheckTool).
+  // Applying an already admitted ast_edit (`resolve`) needs no allow rule either, and a newly imposed deny rule still wins.
+  const allowed=!matches.some(rule=>rule.effect==='deny')&&(tool==='resolve'||matches.some(rule=>rule.effect==='allow')||(tool===TEAM_MESSAGE_TOOL&&offeredHostTools().has(tool)));
   return {configured:true,allowed,fingerprint,reason:allowed?'Eligible under project filter; normal host/provider approvals still apply.':'Denied by .pomp/permissions.json (deny rules win; unmatched tools default to deny).'};
  }catch(error){return{configured:true,allowed:false,reason:'Invalid or unreadable project permission policy; check its JSON schema, file size and direct-path access.'};}
 }
@@ -256,18 +262,24 @@ function audit(tool:string,decision:PolicyDecision,pi:ExtensionAPI):void {
  try{pi.logger?.info?.('pomp-permission-audit',{time:new Date().toISOString(),tool:tool.slice(0,100),allowed:decision.allowed,policy:decision.fingerprint??'invalid',reason:decision.reason});}catch{/* Logging failure must never disable a denial. */}
 }
 // The engine loads extension entry points separately. Share only the active turn
-// and one-use router grants inside this conversation's engine, not in its prompt.
+// and the one-use team grant inside this conversation's engine, not in its prompt.
 const reviewKey = Symbol.for('pomp.reviewTurn');
-type ReviewTurn = { active: boolean; dispatches: Map<string, string> };
+type ReviewTurn = { active: boolean; allowRunTeam: boolean };
 const review: ReviewTurn = (globalThis as typeof globalThis & { [reviewKey]?: ReviewTurn })[reviewKey]
- ??= { active: false, dispatches: new Map<string, string>() };
-const { dispatches } = review;
+ ??= { active: false, allowRunTeam: false };
 export function isReadOnlyRequest(text: string): boolean {
  return text.includes('\n\n<pomp_read_only>Read only. Do not edit files or execute commands.</pomp_read_only>');
 }
-export function registerReviewDispatch(calls: readonly { id: string; name: string }[]): void {
- dispatches.clear();
- for (const call of calls) dispatches.set(call.id, call.name);
+/** Whether the main conversation's current turn is a read-only request. */
+export function isReviewTurnActive(): boolean {
+ return review.active;
+}
+export function revokeHostTeamReview(): void {
+ review.allowRunTeam = false;
+}
+/** Permits one host `run_team` invocation during a read-only team turn (the host forces members read-only). */
+export function allowHostTeamReview(): void {
+ review.allowRunTeam = true;
 }
 
 export default function projectPermissions(pi:ExtensionAPI):void {
@@ -287,17 +299,18 @@ export default function projectPermissions(pi:ExtensionAPI):void {
  });
  function end(sub: boolean): void {
   localReview = false;
-  if (!sub) { review.active = false; dispatches.clear(); }
+  if (!sub) { review.active = false; review.allowRunTeam = false; }
  }
  pi.on('agent_end',(event,ctx)=>{
   if (!('willContinue' in event) || event.willContinue !== true) end(ctx.agent?.kind === 'sub');
  });
- for (const name of ['session_switch','session_shutdown'] as const)
+ for (const name of ['session_switch','session_clear','session_branch','session_shutdown'] as const)
   pi.on(name,(_event,ctx)=>end(ctx.agent?.kind === 'sub'));
  pi.on('tool_call',(event,ctx)=>{
+  let hostTeam = false;
   if (localReview || review.active) {
-   const dispatch = ctx.agent?.kind === 'main' && dispatches.get(event.toolCallId) === event.toolName;
-   if (dispatch) dispatches.delete(event.toolCallId);
+   hostTeam = ctx.agent?.kind === 'main' && event.toolName === 'run_team' && review.allowRunTeam === true;
+   if (hostTeam) review.allowRunTeam = false;
    else if (!readOnlyToolAllowed(event.toolName, event.input) || event.toolName === 'request_goal_run')
     return {block:true,reason:'Read-only request. Explain or review without making changes, running commands or delegating work.'};
   }
@@ -307,7 +320,7 @@ export default function projectPermissions(pi:ExtensionAPI):void {
   const isolated=!native&&!!hostRoot&&isolatedCopy(ctx.cwd,process.env.POMP_WORKTREE_BASE,ctx.agent?.kind);
   const decision=hostRoot && !isolated && path.relative(path.resolve(hostRoot),path.resolve(ctx.cwd))!==''
    ? {configured:true,allowed:false,reason:'The working directory differs from the connected POMP workspace.'}
-   : evaluatePolicy(ctx.cwd,event.toolName,event.input,policyRoot);
+   : evaluatePolicy(ctx.cwd,event.toolName,event.input,policyRoot,hostTeam);
   if(decision.configured)audit(event.toolName,decision,pi);
   if(!decision.allowed)return{block:true,reason:decision.reason};
  });

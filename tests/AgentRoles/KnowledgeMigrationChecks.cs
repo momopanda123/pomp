@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -539,6 +541,59 @@ internal static class KnowledgeMigrationChecks
         var attempts = new[] { Task.Run(() => f.Service.Migrate(id)), Task.Run(() => f.Service.Migrate(id)) };
         Task.WaitAll(attempts);
         Check(attempts.Sum(t => t.Result.Count) == 1 && f.Store.List().Single().Name == "one", "Concurrent conversion published or authorized a duplicate.");
+
+        // The same race, held open: window 1 has published every Markdown file and still has the legacy JSON to retire when window 2
+        // confirms the plan both of them showed. Window 2 has to wait for the store lock instead of reporting a changed target.
+        var shared = new Files(parent, "overlapping-windows");
+        var legacy = shared.Current("project");
+        var folder = shared.CurrentDir("project");
+        Save(legacy, "knowledge", Item(1, "one"), Item(2, "two"));
+        var confirmed = shared.Service.Inspect().Id!;
+        Dictionary<string, byte[]>? published = null;
+        IReadOnlyList<KnowledgeStore.Knowledge>? repeated = null;
+        Exception? failure = null;
+        Thread? second = null;
+        bool waited = false, sent = false;
+        using var reached = new ManualResetEventSlim();
+        // Window 2 is waiting once its own attempt to open the lock was refused; nothing else tells that without a race.
+        void Refused(object? sender, FirstChanceExceptionEventArgs e)
+        {
+            if (Thread.CurrentThread != second || e.Exception is not IOException refused || (refused.HResult & 0xffff) != 32 ||
+                !refused.Message.Contains(KnowledgeStorageLayout.LockFileName)) return;
+            waited = true;
+            reached.Set();
+        }
+        void Overlap()
+        {
+            if (second != null || !Directory.Exists(folder) || Directory.GetFiles(folder, "*.md").Length != 2) return;
+            Check(File.Exists(legacy) && shared.Service.Inspect().Id is string partial && partial != confirmed,
+                "The overlap must start between publishing the Markdown files and retiring the legacy source.");
+            published = Directory.GetFiles(folder).ToDictionary(file => file, File.ReadAllBytes);
+            second = new Thread(() =>
+            {
+                try { repeated = shared.Service.Migrate(confirmed, beforePublish: _ => sent = true); }
+                catch (Exception ex) { failure = ex; }
+                finally { reached.Set(); }
+            }) { IsBackground = true };
+            second.Start();
+            Check(reached.Wait(TimeSpan.FromSeconds(30)), "The second window neither waited nor finished.");
+        }
+        IReadOnlyList<KnowledgeStore.Knowledge> migrated;
+        AppDomain.CurrentDomain.FirstChanceException += Refused;
+        try
+        {
+            migrated = shared.Service.Migrate(confirmed, checkSession: Overlap);
+            Check(second != null && second.Join(TimeSpan.FromSeconds(30)), "The second window did not finish after the first one.");
+        }
+        finally { AppDomain.CurrentDomain.FirstChanceException -= Refused; }
+        Check(failure == null, "The second window failed although the first one finished its plan: " + failure);
+        Check(waited, "The second window did not wait for the store lock.");
+        Check(migrated.Count == 2 && repeated?.Count == 0 && !sent, "The second window published or authorized the same knowledge again.");
+        Check(!File.Exists(legacy) && shared.Service.Inspect().Id == null &&
+            shared.Store.List().Select(k => k.Name).OrderBy(n => n, StringComparer.Ordinal).SequenceEqual(new[] { "one", "two" }) &&
+            Directory.GetFiles(folder).Length == published!.Count && published.All(file => File.ReadAllBytes(file.Key).SequenceEqual(file.Value)),
+            "Overlapping windows duplicated or rewrote the published knowledge.");
+
         File.WriteAllText(f.Current("user"), "broken");
         Check(f.Service.Inspect().Issues.ContainsKey("user") && f.Service.Inspect().Id == null, "Corrupt file fell back.");
         Refuses(() => f.Store.Create("discard", null, "user", null), "Corrupt file overwritten.");

@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const ROLE_REGEX = /^[a-z0-9-]{2,40}$/;
 /** Neither the external CLI nor the retired provider may be resolved (or silently substituted) by omp. */
@@ -19,7 +20,7 @@ export interface RoleInfo {
   title: string;
   job: string;
   description: string;
-  /** The role file's body: the agent's system prompt. Empty for a bundled role (its prompt is the engine's subagent prompt). */
+  /** The role file's body: the agent's system prompt. Empty for a role omp itself bundles (its prompt is the engine's subagent prompt). */
   instructions: string;
   /** The role's model selector(s) as written (`default` = the engine's). */
   model: string;
@@ -28,7 +29,7 @@ export interface RoleInfo {
   tools?: string[];
 }
 
-// Built-in roles in the engine shipped with POMP.
+// Built-in roles: `pomp` and `developer` are POMP's own (../builtin-roles/<name>.md), the others are bundled with omp.
 const BUNDLED_ROLES: Record<string, Omit<RoleInfo, 'name' | 'instructions'>> = {
   pomp: { title: 'POMP', job: 'General-purpose coding assistant', description: 'Help with software development, questions, and delegated work in this workspace.', model: 'default' },
   task: { title: 'Task', job: 'General-purpose delegated tasks', description: 'General-purpose subagent with full capabilities for delegated multi-step tasks', model: '@task' },
@@ -114,17 +115,39 @@ function listValue(lines: string[], key: string, value: string | undefined): str
   return items.map(unquote).filter(item => item.length > 0);
 }
 
-/** A role by name as the engine would run it, or null when there is none or its file cannot be used. */
+const BUILTIN_DIR = fileURLToPath(new URL('../builtin-roles/', import.meta.url));
+
+/** The body of POMP's own definition of a built-in role, or '' when the engine/subagent prompt owns it. */
+function builtinInstructions(name: string): string {
+  if (name === 'pomp') return '';
+  try {
+    return split(fs.readFileSync(path.join(BUILTIN_DIR, `${name}.md`), 'utf8'))?.body ?? '';
+  } catch {
+    return '';
+  }
+}
+
+/** The user's role files, in the home folder the host names (POMP_USER_HOME). */
+function userAgentsDir(): string {
+  return path.join(process.env.POMP_USER_HOME || os.homedir(), '.omp', 'agent', 'agents');
+}
+
+/** Whether the user turned this built-in role off in POMP. omp itself does not know that switch. */
+export function builtinRoleOff(name: string): boolean {
+  return Object.hasOwn(BUNDLED_ROLES, name) && fs.existsSync(path.join(userAgentsDir(), '.disabled', `${name}.off`));
+}
+
+/** A role by name as the engine would run it, or null when there is none, it is a built-in the user turned off, or its file cannot be used. */
 export function resolveRole(name: string, solutionRoot: string | undefined): RoleInfo | null {
   if (!ROLE_REGEX.test(name)) return null;
-  const userDir = path.join(os.homedir(), '.omp', 'agent', 'agents');
+  const userDir = userAgentsDir();
   const userFile = path.join(userDir, `${name}.md`);
   const projectFile = solutionRoot ? path.join(solutionRoot, '.pomp', 'agents', `${name}.md`) : undefined;
   const candidate = fs.existsSync(userFile) ? userFile : projectFile && fs.existsSync(projectFile) ? projectFile : null;
   if (!candidate) {
-    if (!Object.hasOwn(BUNDLED_ROLES, name) || fs.existsSync(path.join(userDir, '.disabled', `${name}.off`))) return null;
+    if (!Object.hasOwn(BUNDLED_ROLES, name) || builtinRoleOff(name)) return null;
     const bundled = BUNDLED_ROLES[name]!;
-    return { name, instructions: '', ...bundled, tools: bundled.tools?.slice() };
+    return { name, instructions: builtinInstructions(name), ...bundled, tools: bundled.tools?.slice() };
   }
   if (!directPath(candidate)) return null;
   try {

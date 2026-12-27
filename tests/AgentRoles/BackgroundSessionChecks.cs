@@ -290,6 +290,8 @@ internal static class BackgroundSessionChecks
         Check(detachedReceived.Count(t => t == UiMessageTypes.ChatReplayBegin) == 1 && detachedReceived.Count(t => t == UiMessageTypes.ChatReplayEnd) == 1,
             "Detached UiHub replay on UiReady must emit exactly one ChatReplayBegin/ChatReplayEnd pair, got: " + string.Join(", ", detachedReceived));
 
+        ConversationIsolationChecks.Run(Path.Combine(root, "conversation-isolation"));
+
         Console.WriteLine("PASS: background session policy clamping, single-tab swap, unseen completion persistence across idle auto-reap, cap eviction, manual stop, partner close, relay target-session resolution, and atomic transcript replay markers.");
     }
 

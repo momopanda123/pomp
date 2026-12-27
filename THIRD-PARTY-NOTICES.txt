@@ -6,20 +6,7 @@ POMP itself is licensed under the PolyForm Noncommercial License 1.0.0
 packages remain under their own respective licenses; POMP's PolyForm terms do
 not restrict or supersede your rights under those licenses.
 
-1. Bundled Agent Engine: omp (oh-my-pi v19.8.14)
-------------------------------------------------
-- Upstream source: https://github.com/can1357/oh-my-pi (commit b5d5c0788df0edc83b960a1765eae2158de9b53e)
-- Upstream license: MIT License (`engines/omp/LICENSE.upstream`; in VSIX: `omp/LICENSE.txt`)
-- Upstream third-party notices (CLI + native Rust addon, matching `omp --license`):
-  in VSIX: `omp/THIRD-PARTY-NOTICES.txt`
-- Supplemental notices for Bun runtime (MIT), WebKit / JavaScriptCore
-  (LGPL-2.0/2.1, source at https://github.com/oven-sh/webkit, rebuild/relink
-  via `build/build-omp.ps1 -BunPath` and custom engine path override in
-  Tools > Options > POMP), and MPL-2.0 source availability (`axe-core 4.14.1`,
-  `uluru 3.1.0`):
-  `engines/omp/NOTICE.txt` (in VSIX: `omp/NOTICE.txt`)
-
-2. Managed .NET Packages Packaged in VSIX
+1. Managed .NET Packages Packaged in VSIX
 -----------------------------------------
 
 YamlDotNet 18.1.2 (MIT License — also at `src/Pomp.Core/YamlDotNet.LICENSE.txt` / VSIX `YamlDotNet.LICENSE.txt`)
@@ -93,7 +80,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-3. POMP WebUI Bundled Packages
+2. POMP WebUI Bundled Packages
 ------------------------------
 The chat UI bundle (`WebUI/` in the VSIX) bundles permissive open-source npm
 packages (MIT, ISC, BSD-3-Clause, Apache-2.0, Unlicense), including React,
@@ -102,7 +89,7 @@ xterm.js. Complete package-by-package license texts are generated from
 `src/Pomp.WebUI/package-lock.json` during `npm run build` and shipped in the
 VSIX as `WebUI/THIRD-PARTY-NOTICES.txt`.
 
-4. POMP omp-extension Bundled Dependencies and Catalog Skills
+3. POMP omp-extension Bundled Dependencies and Catalog Skills
 -------------------------------------------------------------
 - `yaml 2.9.1` (ISC License): generated from `src/Pomp.OmpExtension/package-lock.json`
   and shipped in VSIX as `omp-extension/vendor/LICENSES.md`.

@@ -99,7 +99,10 @@ export default function preEdit(pi: ExtensionAPI): void {
 			const targets = mutationTargets(event.toolName, event.input);
 			if (!targets || (targets.files.length === 0 && targets.scopes.length === 0)) return;
 			const state = readVsState();
-			if (!state) return;
+			if (!state) {
+				if (process.env.POMP_NATIVE_WORKER === "1") return { block: true, reason: "Cannot check for unsaved Visual Studio edits." };
+				return;
+			}
 			const cwd = ctx.cwd;
 			const index = buildDirtyIndex(state, cwd);
 			if (index.docs.length === 0) return;

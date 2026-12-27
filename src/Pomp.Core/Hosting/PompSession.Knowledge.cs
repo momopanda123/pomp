@@ -1045,6 +1045,24 @@ namespace Pomp.Hosting
             catch (Exception) { return Array.Empty<KnowledgeLineMark>(); }
         }
 
+        /// <summary>The knowledge a delegated worker's assignment is built from; none when the store cannot be read.</summary>
+        private IReadOnlyList<KnowledgeStore.Knowledge> WorkerKnowledge(string? session, out string defaults)
+        {
+            defaults = "";
+            try
+            {
+                var listed = Knowledge()?.List();
+                if (listed == null || listed.Count == 0) return Array.Empty<KnowledgeStore.Knowledge>();
+                defaults = SessionKnowledgeBlock(ConversationItems(listed, KnowledgeChoiceFor(session), defaultsOnly: true));
+                return listed;
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn("Knowledge was not given to a worker: " + ex.Message);
+                return Array.Empty<KnowledgeStore.Knowledge>();
+            }
+        }
+
         // ---- agent tools -----------------------------------------------------------------------------------------
 
         /// <summary>The saved knowledge of a team, appended to a message the user sends to that team (never to other targets).</summary>

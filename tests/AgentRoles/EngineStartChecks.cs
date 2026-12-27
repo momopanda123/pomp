@@ -48,6 +48,7 @@ internal sealed class EngineStartChecks : IOmpProcessLauncher
     /// <summary>An engine that answers late is still starting. Ending it would only make the next attempt start over, just as slowly.</summary>
     internal static void Run(string root)
     {
+        HostControlPlaneChecks.EngineCapabilities(root);
         var engine = new EngineStartChecks();
         var env = new OfflineKnowledgeHost(Directory.CreateDirectory(Path.Combine(root, "work")).FullName, Path.Combine(root, "profile"));
         var options = new PompSessionOptions { UserHome = root, UserTeamsDirectory = Path.Combine(root, "teams"), AntigravityCliLocator = () => null,

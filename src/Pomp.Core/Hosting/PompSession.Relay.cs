@@ -188,7 +188,7 @@ namespace Pomp.Hosting
         }
 
         /// <summary>The agent or team as the roster has it; throws with the reason when a message cannot go to it.</summary>
-        private ConversationPartnerPayload CheckRelayTarget(ConversationPartnerPayload target)
+        private ConversationPartnerPayload CheckRelayTarget(ConversationPartnerPayload target, bool readOnly = false)
         {
             if (target.Kind == "main") return target;
             if (target.Kind == "agent")
@@ -197,11 +197,13 @@ namespace Pomp.Hosting
                 var role = GetAgentRoster().ListRoles().FirstOrDefault(r => string.Equals(r.Name, name, StringComparison.Ordinal) && !r.Shadowed && string.IsNullOrEmpty(r.Error));
                 if (role == null || !AgentRoster.IsValidName(name))
                     throw new InvalidOperationException(PompLanguage.Pick("에이전트 '{0}'을(를) 찾을 수 없어요.", "Agent '{0}' was not found.", name));
-                RefuseInReviewOnlyWorkspace();
+                if (!readOnly) RefuseInReviewOnlyWorkspace();
                 return new ConversationPartnerPayload { Kind = "agent", Id = role.Name };
             }
 
             var team = ResolveTeam(target.Id ?? "");
+            // A read-only request changes nothing: its members need neither a work tree nor a workspace that may be edited.
+            if (readOnly) return new ConversationPartnerPayload { Kind = "team", Id = team.Id };
             if (team.Isolation)
             {
                 // Isolated members work in Git work trees (docs/architecture.md §8.11).
@@ -261,7 +263,7 @@ namespace Pomp.Hosting
             {
                 ValidateQueuedSend(send);
                 RefuseRelayCommand(text, send.ExpectedCommand);
-                target = CheckRelayTarget(target);
+                target = CheckRelayTarget(target, send.ReadOnly);
                 if (WorkspaceSwitchBlock() is string block) throw new InvalidOperationException(block);
                 host = RelayHost ?? throw new InvalidOperationException(PompLanguage.Pick("이 연결에서는 다른 대화 상대의 탭으로 보낼 수 없어요.", "This connection cannot send to another partner's tab."));
                 if (host.Refusal(this) is string refusal) throw new InvalidOperationException(refusal);

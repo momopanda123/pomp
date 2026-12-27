@@ -20,8 +20,8 @@ const server = createServer(async (req, res) => {
     if (req.method !== 'POST' || req.url !== '/v1/chat/completions') return res.writeHead(404).end();
     let raw = ''; for await (const chunk of req) raw += chunk;
     const { messages, tools } = JSON.parse(raw);
-    const system = JSON.stringify(messages.filter(m => ['system', 'developer'].includes(m.role)));
-    const role = members.find(name => system.includes('PIPELINE_ROLE_' + name));
+    const promptText = JSON.stringify(messages.filter(m => ['system', 'developer', 'user'].includes(m.role)));
+    const role = members.find(name => promptText.includes('PIPELINE_ROLE_' + name));
     const send = (answer, reason) => {
       const chunk = (delta, finish_reason) => `data: ${JSON.stringify({ id: 'pipeline', object: 'chat.completion.chunk',
         model: 'local-test', choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
@@ -31,7 +31,16 @@ const server = createServer(async (req, res) => {
     const call = (name, args) => send({ tool_calls: [{ index: 0, id: 'c' + ++serial, type: 'function',
       function: { name, arguments: JSON.stringify(args) } }] }, 'tool_calls');
     if (!role && !tools?.length) return send({ content: 'Pipeline' }, 'stop'); // title generation
+    if (!role && tools?.some(t => t.function?.name === 'run_team')) {
+      // With Q&A on, the extension starts workers only after the user selected a plan.
+      const called = messages.slice(messages.findLastIndex(m => m.role === 'user') + 1).flatMap(m => m.tool_calls ?? []).map(c => c.function.name);
+      if (called.includes('run_team')) return send({ content: 'Pipeline run finished.' }, 'stop');
+      if (called.includes('choose_edit_plan') || !tools.some(t => t.function?.name === 'choose_edit_plan')) return call('run_team', {});
+      return call('choose_edit_plan', { plans: ['Write one contribution per member in the isolated copy'] });
+    }
     assert.ok(role, 'Unexpected model call outside a team member');
+    assert.ok(promptText.includes('User-approved scope (do not exceed):') && promptText.includes('Write one contribution per member in the isolated copy'),
+      'The host lost the approved plan at worker launch');
     assert.equal(role, stages[stage], `Out-of-order member at stage ${stage + 1}`);
     const index = members.indexOf(role), run = stage < members.length ? 1 : 2;
     assert.equal(readFileSync('seed.txt', 'utf8'), 'disk-only-seed');
@@ -49,8 +58,7 @@ const server = createServer(async (req, res) => {
       const previous = index ? `${members[index - 1]}-contribution-${run}` : 'disk-only-seed';
       assert.ok(result.includes(previous), `${role} did not read ${previous} from disk: ${result}`);
       if (run === 2 && index === 1) step = 'failed';
-      else if (index === 0) {
-        assert.ok(tools.some(t => t.function?.name === 'choose_edit_plan'), 'The first member cannot request edit consent');
+      else if (index === 0 && tools.some(t => t.function?.name === 'choose_edit_plan')) {
         step = 'plan';
         return call('choose_edit_plan', { plans: ['Write one contribution per member in the isolated copy'] });
       }

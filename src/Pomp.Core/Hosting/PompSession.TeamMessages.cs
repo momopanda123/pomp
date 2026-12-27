@@ -30,18 +30,10 @@ namespace Pomp.Hosting
 
         private void BeginPeerDispatchLocked(TurnState turn, string session)
         {
-            var previous = _peerDispatch;
             _peerDispatch = null;
             if (_workingDirectory.Length == 0 || session.Length == 0 || turn.Team == null || turn.TeamMembers == null || turn.TeamConnection == null
                 || _partnerSession != session || _partner.Kind != "team" || _partner.Id != turn.Team || !_turns.ContainsKey(turn.PromptId)) return;
-            var dispatch = new PeerDispatch(_workingDirectory, session, turn.Team, turn.TeamConnection, turn.TeamMembers, turn.PromptId);
-            // TeamContinuation pruned this list before dispatch. A continued member has no new started event.
-            if (_teamInstances.TryGetValue(turn.Team, out var continued))
-                foreach (var pair in continued)
-                    if (pair.Value != "Main" && dispatch.Roles.Contains(pair.Key)
-                        && (pair.Value.IndexOf('.') < 0 || previous != null && previous.Members.TryGetValue(pair.Value, out var role) && role == pair.Key))
-                        dispatch.Members[pair.Value] = pair.Key;
-            _peerDispatch = dispatch;
+            _peerDispatch = new PeerDispatch(_workingDirectory, session, turn.Team, turn.TeamConnection, turn.TeamMembers, turn.PromptId);
         }
 
         private bool PeerOwnerLocked(PeerDispatch owner, OmpConnection? origin) => ReferenceEquals(origin, owner.Origin)

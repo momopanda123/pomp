@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -18,8 +19,9 @@ namespace Pomp.Features
 
     /// <summary>
     /// The host-owned omp process that signs in to model providers without a terminal (docs/ui-protocol.md "Sign-in without a
-    /// terminal"). omp can only start its RPC mode once a model is usable, so this process is started with a placeholder key that
-    /// never leaves the machine: <c>OPENAI_BASE_URL</c> points at a closed loopback port and the helper never prompts a model. It
+    /// terminal"). omp can only start its RPC mode once a model is usable, so POMP's <c>provider-meta.ts</c> registers a placeholder
+    /// model in this process: it is of no real provider, so it works with every omp and every disabled provider, its address is a
+    /// closed loopback port, and the helper never prompts it. The same module reports the sign-in catalog. The helper
     /// shares the user's omp profile, so a credential it stores is the one the chat engine uses, and it writes no session or
     /// settings. It is started on demand, runs one command at a time, exits after an idle period (never during a command, so
     /// not during a sign-in), when disposed and when the caller stops it (before the engine restarts after a first sign-in).
@@ -29,17 +31,25 @@ namespace Pomp.Features
         /// <summary>The placeholder that lets omp's RPC mode start without credentials (command line only).</summary>
         internal const string PlaceholderApiKey = "pomp-setup-placeholder";
 
-        /// <summary>A closed loopback port: nothing can reach OpenAI with the placeholder key.</summary>
+        /// <summary>A closed loopback port: nothing can be reached with the placeholder key.</summary>
         internal const string ClosedBaseUrl = "http://127.0.0.1:9/v1";
 
-        /// <summary>The helper's complete argument list (no <c>--cwd</c>, no overlay, no extension: it only handles auth commands).</summary>
-        internal static readonly string[] Arguments =
+        /// <summary>Tells <c>provider-meta.ts</c> to register the placeholder model (its value: the model's address).</summary>
+        private const string PlaceholderVariable = "POMP_SETUP_BASE_URL";
+
+        /// <summary>
+        /// Completes the helper's launch (no <c>--cwd</c>, no overlay, no other extension: it only handles auth commands). Without
+        /// POMP's omp-side package there is no placeholder, and omp starts only when the user already has a usable model.
+        /// </summary>
+        internal static void Configure(OmpLaunchOptions launch, string? package)
         {
-            "--mode", "rpc", "--no-session", "--no-extensions", "--no-skills", "--no-rules",
-            // An exact id: since omp 18.14 a provider-qualified --model that is not one stops the start ("Model not found"). gpt-5.5
-            // is omp's default OpenAI model; the closed base URL keeps the placeholder key from reaching anything.
-            "--model", "openai/gpt-5.5", "--api-key", PlaceholderApiKey,
-        };
+            foreach (var argument in new[] { "--mode", "rpc", "--no-session", "--no-extensions", "--no-skills", "--no-rules" }) launch.Arguments.Add(argument);
+            if (package == null) return;
+            foreach (var argument in new[] { "-e", Path.Combine(package, "extensions", "provider-meta.ts"), "--model", "pomp-setup/setup", "--api-key", PlaceholderApiKey })
+                launch.Arguments.Add(argument);
+            launch.Environment["POMP_HOST"] = "1";
+            launch.Environment[PlaceholderVariable] = ClosedBaseUrl;
+        }
 
         private static readonly TimeSpan StopGrace = TimeSpan.FromSeconds(3);
 
@@ -47,6 +57,7 @@ namespace Pomp.Features
         private readonly Func<OmpLaunchOptions> _launchFactory;
         private readonly OmpBridgeOptions _bridgeOptions;
         private readonly IPompLogger _logger;
+        private readonly Action<string> _catalogAnswer;
         private readonly TimeSpan _idleTimeout;
         private readonly TimeSpan _startTimeout;
         private readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
@@ -59,11 +70,12 @@ namespace Pomp.Features
 
         /// <param name="launchFactory">Builds the launch (resolves omp, prepares the working folder and environment); called for every start and
         /// may throw a <see cref="ProviderSetupException"/> that is passed on unchanged.</param>
+        /// <param name="catalogAnswer">Receives an answer of <see cref="OmpProviderCatalog.Command"/> (on the reader thread; it must not block).</param>
         /// <param name="idleTimeout">How long the process may live without a command in flight.</param>
         /// <param name="startTimeout">How long a start may take until omp's ready frame.</param>
-        public OmpAuthHelper(IOmpProcessLauncher launcher, Func<OmpLaunchOptions> launchFactory, OmpBridgeOptions bridgeOptions, IPompLogger logger, TimeSpan idleTimeout, TimeSpan startTimeout)
+        public OmpAuthHelper(IOmpProcessLauncher launcher, Func<OmpLaunchOptions> launchFactory, OmpBridgeOptions bridgeOptions, IPompLogger logger, Action<string> catalogAnswer, TimeSpan idleTimeout, TimeSpan startTimeout)
         {
-            _launcher = launcher; _launchFactory = launchFactory; _bridgeOptions = bridgeOptions; _logger = logger;
+            _launcher = launcher; _launchFactory = launchFactory; _bridgeOptions = bridgeOptions; _logger = logger; _catalogAnswer = catalogAnswer;
             _idleTimeout = idleTimeout; _startTimeout = startTimeout;
             _idle = new Timer(OnIdle, null, Timeout.Infinite, Timeout.Infinite);
         }
@@ -257,6 +269,13 @@ namespace Pomp.Features
         private void OnFrame(OmpFrame frame)
         {
             if (frame.Type != OmpFrameTypes.ExtensionUiRequest) return;
+            var message = frame.Json.GetString("message");
+            if (frame.Json.GetString("method") == OmpUiMethods.Notify && OmpProviderCatalog.IsAnswer(message))
+            {
+                _catalogAnswer(message!);
+                return;
+            }
+
             var handler = Volatile.Read(ref _uiRequestHandler);
             if (handler != null)
             {

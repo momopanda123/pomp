@@ -112,7 +112,7 @@ namespace Pomp.Features
                     ["loadDiscoveredExtensions"] = settings.LoadDiscoveredOmpExtensions,
                     ["blockNetworkTools"] = settings.BlockOmpNetworkTools,
                     ["verifyAfterEdits"] = settings.VerifyAfterEdits,
-                    ["agentExecutablePath"] = settings.OmpExecutablePath ?? "built in",
+                    ["agentExecutablePath"] = settings.OmpExecutablePath ?? "auto (the omp installed on this PC)",
                 },
                 ["inTheChatWindow"] = new JObject
                 {

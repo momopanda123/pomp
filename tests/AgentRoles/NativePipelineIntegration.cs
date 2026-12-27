@@ -1,4 +1,4 @@
-// From the repository root: set POMP_TEST_PIPELINE_ENGINE to the pinned omp.exe, then dotnet run --project tests/AgentRoles.
+// From the repository root: set POMP_TEST_PIPELINE_ENGINE to an installed official omp (omp.exe, or npm's omp.cmd), then dotnet run --project tests/AgentRoles.
 // Requires Git, Node and the extension's built vendor/rule-deps.mjs. Only the desktop and model endpoint are supplied by the test.
 using System;
 using System.Collections.Concurrent;
@@ -7,7 +7,6 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Xml.Linq;
 using Newtonsoft.Json.Linq;
 using Pomp.Bridge;
 using Pomp.Diagnostics;
@@ -28,12 +27,18 @@ internal static class NativePipelineIntegration
 
     internal static void Run(string root)
     {
-        if (Environment.GetEnvironmentVariable("POMP_TEST_PIPELINE_ENGINE") is not string engine) return;
+        if (Environment.GetEnvironmentVariable("POMP_TEST_PIPELINE_ENGINE") is not string engine)
+        {
+            Console.WriteLine("SKIP: native pipeline integration did not run. Set POMP_TEST_PIPELINE_ENGINE to an installed official omp.");
+            return;
+        }
         var sandbox = Directory.CreateDirectory(Path.Combine(root, "pipeline")).FullName;
         var repo = Directory.CreateDirectory(Path.Combine(sandbox, "repo")).FullName;
         var home = Directory.CreateDirectory(Path.Combine(sandbox, "home")).FullName;
         var host = new OfflineKnowledgeHost(repo, Path.Combine(sandbox, "data"));
-        InstallBundle(host.ExtensionDirectory, Path.GetFullPath(engine));
+        engine = Path.GetFullPath(engine);
+        var searchPath = Environment.GetEnvironmentVariable("PATH");
+        InstallBundle(host.ExtensionDirectory, engine);
 
         // The production worktree implementation runs Git directly. Don't inherit another repository's
         // index, the user's hooks, signing settings, filters or global ignores, even when run from a hook.
@@ -52,7 +57,7 @@ internal static class NativePipelineIntegration
                 Check(ready.Wait(30000) && ready.Result != null, "The pipeline loopback server did not start.");
                 var store = new ProviderCredentialStore(host.DataDirectory, NullPompLogger.Instance);
                 var model = store.SaveLocalServer(null, "Proof", ready.Result, null) + "/local-test";
-                Exercise(host, repo, home, model);
+                Exercise(host, repo, home, model, engine);
                 server.StandardInput.Close();
                 Check(server.WaitForExit(5000) && server.ExitCode == 0, "The model did not observe the expected native members and file reads.");
             }
@@ -65,6 +70,7 @@ internal static class NativePipelineIntegration
         {
             Environment.SetEnvironmentVariable("GIT_CONFIG_NOSYSTEM", null);
             Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", null);
+            Environment.SetEnvironmentVariable("PATH", searchPath);
             foreach (var pair in gitVariables) Environment.SetEnvironmentVariable(pair.Key, pair.Value);
             // Windows Git leaves read-only objects; Program deletes the sandbox recursively.
             var objects = Path.Combine(repo, ".git", "objects");
@@ -75,25 +81,26 @@ internal static class NativePipelineIntegration
         Console.WriteLine("PASS: real native team shared disk changes, published one approval-only patch and stopped at a failed member.");
     }
 
+    /// <summary>
+    /// Copies the POMP extension package as the VSIX lays it out, and puts <paramref name="engine"/> first on this process's PATH:
+    /// the package ships no engine, so the session finds it as it finds a user's own omp.
+    /// </summary>
     internal static void InstallBundle(string extension, string engine)
     {
-        // Pin to the release inputs, never to the file supplied by the caller. PompSession verifies the copied binary.
-        var pins = XDocument.Load(Path.Combine("engines", "omp", "engine.props")).Root!.Element("PropertyGroup")!;
-        var bundle = Directory.CreateDirectory(Path.Combine(extension, "omp")).FullName;
-        File.Copy(engine, Path.Combine(bundle, "omp.exe"));
-        File.WriteAllText(Path.Combine(bundle, BundledEngine.ManifestName), new JObject
-        {
-            ["version"] = pins.Element("PompOmpVersion")!.Value,
-            ["sha256"] = pins.Element("PompOmpSha256")!.Value,
-            ["size"] = (long)pins.Element("PompOmpSize")!,
-        }.ToString());
+        // The session must find this very file in its folder: it would start another omp there, or install one when it finds none.
+        engine = Path.GetFullPath(engine);
+        var folder = Path.GetDirectoryName(engine);
+        Check(string.Equals(new OmpExecutableResolver(null, key => key == "PATH" ? folder : null).Resolve(null).Path, engine, StringComparison.OrdinalIgnoreCase),
+            "Not the omp that is found in its folder: " + engine);
+        Environment.SetEnvironmentVariable("PATH", folder + ";" + Environment.GetEnvironmentVariable("PATH"));
         var source = Path.Combine("src", "Pomp.OmpExtension");
         Check(File.Exists(Path.Combine(source, "vendor", "rule-deps.mjs")), "Run npm ci --ignore-scripts and npm run build:vendor in " + source);
         var package = Path.Combine(extension, OmpExtensionArguments.PackageDirectoryName);
         Directory.CreateDirectory(package);
         File.Copy(Path.Combine(source, "package.json"), Path.Combine(package, "package.json"));
-        foreach (var folder in new[] { "extensions", "lib", "vendor", "teams", "skills" })
-        foreach (var file in Directory.EnumerateFiles(Path.Combine(source, folder), "*", SearchOption.AllDirectories))
+        foreach (var part in new[] { "extensions", "lib", "vendor", "teams", "skills", "builtin-roles" }
+            .Select(name => Path.Combine(source, name)).Where(Directory.Exists))
+        foreach (var file in Directory.EnumerateFiles(part, "*", SearchOption.AllDirectories))
         {
             var target = Path.Combine(package, file.Substring(source.Length + 1));
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
@@ -156,7 +163,7 @@ internal static class NativePipelineIntegration
         }
     }
 
-    private static void Exercise(OfflineKnowledgeHost host, string repo, string home, string model)
+    private static void Exercise(OfflineKnowledgeHost host, string repo, string home, string model, string engine)
     {
         var options = new PompSessionOptions { UserHome = home, UserTeamsDirectory = Path.Combine(host.DataDirectory, "teams"), AntigravityCliLocator = () => null };
         var roster = new AgentRoster(repo, home, options.UserTeamsDirectory);
@@ -173,7 +180,8 @@ internal static class NativePipelineIntegration
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120)); // As in ProblemEngineIntegration: a new copy of the engine.
         session.EnsureStartedAsync(timeout.Token).GetAwaiter().GetResult();
         session.WaitForConversationAsync(timeout.Token).GetAwaiter().GetResult();
-        Check((bool?)page.Receive(UiMessageTypes.EngineInfo)["verified"] == true, "The host did not verify the bundled engine.");
+        Check(string.Equals((string?)page.Receive(UiMessageTypes.EngineInfo)["path"], engine, StringComparison.OrdinalIgnoreCase),
+            "The host did not start the engine under test.");
         var id = (string)page.Receive(UiMessageTypes.SessionInfo, p => !string.IsNullOrEmpty((string?)p["sessionId"]))["sessionId"]!;
         void Unchanged() => Check(File.ReadAllText(Path.Combine(repo, "seed.txt")) == "disk-only-seed" &&
             Members.All(role => !File.Exists(Path.Combine(repo, role + ".txt"))), "A member changed the original before approval.");
@@ -212,15 +220,19 @@ internal static class NativePipelineIntegration
     private sealed class Page : IUiChannel, IPompLogger, IDisposable
     {
         private readonly BlockingCollection<UiMessage> messages = new BlockingCollection<UiMessage>();
+        private readonly ConcurrentQueue<string> trail = new ConcurrentQueue<string>();
+        private void Note(string text) => trail.Enqueue(DateTime.Now.ToString("HH:mm:ss.fff ") + (text.Length > 400 ? text.Substring(0, 400) : text));
         private JObject? item;
         public bool IsReady => true;
         public event EventHandler<UiMessage>? MessageReceived;
         public void Log(PompLogLevel level, string message, Exception? exception = null)
         {
+            Note(level + " " + message + " " + exception?.Message);
             if (level >= PompLogLevel.Warning) Console.Error.WriteLine(message + " " + exception?.Message);
         }
         public Task PostAsync(UiMessage message, CancellationToken cancellationToken = default)
         {
+            Note(message.Type + " " + message.Payload?.ToString(Newtonsoft.Json.Formatting.None));
             if (message.Type is UiMessageTypes.EngineInfo or UiMessageTypes.SessionInfo or UiMessageTypes.PermissionRequest or UiMessageTypes.DialogRequest or
                 UiMessageTypes.ChatTurnStarted or UiMessageTypes.ChatTurnEnd or UiMessageTypes.Error or IsolationResults.StateMessage)
                 messages.Add(message, cancellationToken);
@@ -228,10 +240,12 @@ internal static class NativePipelineIntegration
         }
         internal void Send(string type, object payload) => MessageReceived?.Invoke(this, new UiMessage(type, payload));
         internal void Allow(JObject p) => Send(UiMessageTypes.PermissionRespond, new { requestId = (string)p["requestId"]!, decision = "allow" });
+        // A team turn starts one omp after another in an empty home. Each may take over ten seconds ("Still starting" in its output).
+        private const int Patience = 180000;
         internal JObject Receive(string type, Func<JObject, bool>? match = null)
         {
             var clock = Stopwatch.StartNew();
-            while (clock.ElapsedMilliseconds < 45000 && messages.TryTake(out var message, Math.Max(0, 45000 - (int)clock.ElapsedMilliseconds)))
+            while (clock.ElapsedMilliseconds < Patience && messages.TryTake(out var message, Math.Max(0, Patience - (int)clock.ElapsedMilliseconds)))
             {
                 var p = message.Payload!;
                 if (message.Type == UiMessageTypes.Error) throw new InvalidOperationException("Chat error: " + p);
@@ -249,7 +263,8 @@ internal static class NativePipelineIntegration
                     Allow(p);
                 }
             }
-            throw new TimeoutException("No matching " + type + " from the pipeline session.");
+            Note("(timeout)");
+            throw new TimeoutException("No matching " + type + " from the pipeline session.\n" + string.Join("\n", trail.Skip(Math.Max(0, trail.Count - 80))));
         }
         internal JObject Pending()
         {
@@ -269,6 +284,11 @@ internal static class NativePipelineIntegration
             Check((string?)end["promptId"] == (string?)start["promptId"] && (string?)end["status"] == status &&
                 (status != "error" || !string.IsNullOrWhiteSpace((string?)end["error"]?["message"])), "Unexpected team turn outcome: " + end);
         }
-        public void Dispose() => messages.Dispose();
+        public void Dispose()
+        {
+            // Set to a file to see where a slow run waited.
+            if (Environment.GetEnvironmentVariable("POMP_TEST_TRACE") is string file) File.WriteAllLines(file, trail);
+            messages.Dispose();
+        }
     }
 }

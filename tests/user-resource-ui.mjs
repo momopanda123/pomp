@@ -616,7 +616,7 @@ try {
     assert.deepEqual(await frames('catalog', 'refresh'), []);
     assert.doesNotMatch(await page.$eval(id('mcp-view'), el => el.innerText), /Fixture refresh failed/);
     await click('catalog-install-github'); await fill('catalog-input-token', 'fixture'); await click('catalog-install-run');
-    await gone('catalog-install'); await visible(scoped('mcp-edit-github', 'user')); assert.equal(await page.$(id('catalog-install-github')), null);
+    await gone('catalog-install'); await visible(scoped('mcp-edit-github', 'user')); assert.equal(await page.$(id('catalog-install-github')), null); await shown('catalog-row-github', 'Installed');
     assert.deepEqual((await frames('catalog', 'install')).map(p => [p.id, p.scope]), [['github', 'user']]);
   });
   await test('MCP transport editor, masks, scope collisions, test, toggle, delete and restart', 'mcp', async () => {

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useT, type MessageKey } from '../i18n';
 import { MODEL_ROLES, type ModelInfo, type ModelRoleKey, type SetupModel } from '../protocol';
-import { ACP_PROVIDER, groupModelsWithServers, hasUnavailableLocalServers, localizedProviderName, providerName, type SetupState } from '../setup';
+import { connectedModels, groupModelsWithServers, hasUnavailableLocalServers, localizedProviderName, nativeProvidersMissing, providerName, type SetupState } from '../setup';
 import type { SetupCommands } from '../setupCommands';
 import { Icon } from './Icon';
 import { PickerPopover, unavailableServerPickerItem } from './ModelPickers';
@@ -56,7 +56,6 @@ export function RoleModelPicker({ setup, cmd, sessionModel, standalone, value, i
   const providersAnswer = feedback('providers');
   const models = setup?.models;
   const providers = setup?.providers;
-  const keys = setup?.keys;
   const localServers = setup?.localServers;
   const roleStates = setup?.modelRoles;
   const chatModel = sessionModel ?? setup?.currentModel;
@@ -68,7 +67,7 @@ export function RoleModelPicker({ setup, cmd, sessionModel, standalone, value, i
   const presetId = value === '' ? '' : value?.startsWith('@') ? value.toLowerCase() : 'direct';
   const direct = presetId === 'direct';
   // The host includes the CLI row even before the native sign-in helper has run.
-  const providersMissing = !providers || (!standalone && providers.length === 1 && providers[0]?.id === ACP_PROVIDER && !providersAnswer.done);
+  const providersMissing = !providers || (!standalone && nativeProvidersMissing(providers) && !providersAnswer.done);
   const providersError = setup?.providersError ?? providersAnswer.error;
   const modelsError = setup?.modelsError ?? modelsAnswer.error;
   const requestedProviders = useRef(false);
@@ -145,19 +144,7 @@ export function RoleModelPicker({ setup, cmd, sessionModel, standalone, value, i
   }, [chatModel, models, roleStates, providerLabel, initialModel, presetId, t]);
   const preset = presets.find(item => item.current)!;
 
-  const catalog = useMemo(() => {
-    if (open !== 'direct' || !models) return [];
-    // Sign-in methods are already resolved to account IDs by the host. A saved API key or local
-    // server can also connect a provider with no sign-in entry. Neither an offered key type nor a model implies login.
-    const connected = new Set<string>();
-    for (const key of keys ?? []) connected.add(key.provider);
-    for (const server of localServers ?? []) connected.add(server.id);
-    for (const account of providers ?? []) {
-      if (!account.available) connected.delete(account.id);
-      else if (account.authenticated) connected.add(account.id);
-    }
-    return models.filter(model => connected.has(model.provider));
-  }, [open, models, keys, localServers, providers]);
+  const catalog = useMemo(() => open === 'direct' && setup ? connectedModels(setup) : [], [open, setup]);
 
   const modelItems = useMemo(() => {
     if (open !== 'direct' || !models) return [];

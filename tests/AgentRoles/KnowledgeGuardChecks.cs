@@ -54,7 +54,7 @@ internal static class KnowledgeGuardChecks
         Options = new List<string> { "Approve", "Always Approve", "Approve Once", "Deny" },
     }) ?? throw new InvalidOperationException("Invalid approval fixture.");
 
-    // From the repository root, set POMP_TEST_ENGINE to the bundled omp.exe. Use the
+    // From the repository root, set POMP_TEST_ENGINE to an installed official omp. Use the
     // production launch arguments with a disposable profile and no model requests.
     internal static void VerifyEngineStartup(string engine, string sandbox, Action<OmpConnection>? exercise = null)
     {

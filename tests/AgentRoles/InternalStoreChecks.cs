@@ -90,6 +90,27 @@ internal static class InternalStoreChecks
         runs.End(runId, "completed");
         file = Path.Combine(local, "agent-history.json");
         Check(runs.View().Entries.Single().Status == "completed" && JObject.Parse(File.ReadAllText(file))["version"] == null, "New run history did not round-trip.");
+        // A Visual Studio that is gone cannot end its run; one that is still open keeps it.
+        runs.Begin("s", target, "open");
+        string StatusFor(string? owner)
+        {
+            var saved = JObject.Parse(File.ReadAllText(file));
+            var open = saved["entries"]!.Single(e => (string?)e["text"] == "open");
+            if (owner == null) ((JObject)open).Remove("owner"); else open["owner"] = owner;
+            File.WriteAllText(file, saved.ToString());
+            return new AgentRunHistory(data, workspace, log).View().Entries.Single(e => e.Text == "open").Status;
+        }
+        using (var self = System.Diagnostics.Process.GetCurrentProcess())
+        using (var other = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ping", "-n 60 127.0.0.1") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!)
+        {
+            var otherOwner = other.Id + ":" + other.StartTime.ToUniversalTime().Ticks;
+            Check(StatusFor(self.Id + ":" + self.StartTime.ToUniversalTime().Ticks) == "running", "This process's open run was closed.");
+            Check(StatusFor(otherOwner) == "running", "Another open Visual Studio's run was closed.");
+            Check(StatusFor(self.Id + ":1") == "aborted", "A reused process id keeps an old run open.");
+            other.Kill(); other.WaitForExit();
+            Check(StatusFor(otherOwner) == "aborted", "A run stays \"running\" after its Visual Studio is gone.");
+            Check(StatusFor(null) == "aborted", "A run an older build left open stays \"running\".");
+        }
         Protected(file, "{\"entries\":[null]}", () => runs.Begin("s", target, "task"));
 
         file = Path.Combine(local, "recent-sessions.json");

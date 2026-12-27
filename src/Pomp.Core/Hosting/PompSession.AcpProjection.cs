@@ -183,7 +183,7 @@ namespace Pomp.Hosting
                             }
                             return;
                         case "session_info_update":
-                            if (update.GetString("title") is string title) ChangeInfo(info => info.SessionName = LimitPlanText(OneLine(title), 160));
+                            // The CLI titles a session after POMP's own instructions. The name is the user's; else the first question shows.
                             return;
                         case "plan":
                             if (update["entries"] is JArray plan) ChangeInfo(info =>
@@ -291,7 +291,7 @@ namespace Pomp.Hosting
             // A delegated job has no chat projection. Retain metadata for permission questions
             // and Live, but never forward titles, arguments, thoughts or tool results to the parent.
             // Only an Ultra worker's own sub-chat (stream) shows them.
-            internal void WorkerUpdate(JObject update, Action<string>? progress, CancellationToken stop, AcpWorkerStream? stream = null)
+            internal void WorkerUpdate(JObject update, Action<string>? progress, CancellationToken stop, WorkerStream? stream = null)
             {
                 var type = update.GetString("sessionUpdate");
                 string? messageId = null;
@@ -339,13 +339,14 @@ namespace Pomp.Hosting
                 }
                 if (type == "tool_call") progress?.Invoke(WorkerToolLabel(update.GetString("kind")));
                 if (stream == null) return;
+                if (first && tool != null) stream.CountTool();
                 // Outside the lock: counting tokens can reach a budget and cancel this worker.
                 if (messageId != null) stream.OnText(messageId, type == "agent_thought_chunk" ? "thinking" : "text", text);
                 else if (type == "usage_update")
                 {
                     if (AcpUsage.TurnTokens(update) is long turnTokens) stream.OnTokens(reportedTotal: turnTokens);
                 }
-                else if (tool != null)
+                else if (tool != null && stream.Visible)
                 {
                     if (first)
                         stream.OnToolStart(tool.Id, tool.Title, tool.Args?.ToString(Formatting.None), WorkerToolProgress(update.GetString("kind"),

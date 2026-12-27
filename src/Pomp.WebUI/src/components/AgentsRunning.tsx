@@ -4,7 +4,7 @@ import { useNow } from '../hooks';
 import { useLocale, useT } from '../i18n';
 import type { BackgroundAgentJob, BackgroundAgentState } from '../protocol';
 import { useWorkState } from '../work/store';
-import { isRunningJob } from './BackgroundRunControls';
+import { isCurrentJob, isRunningJob } from './BackgroundRunControls';
 
 export interface ObservedAgents {
   state?: BackgroundAgentState;
@@ -13,25 +13,26 @@ export interface ObservedAgents {
   starts: ReadonlyMap<string, number>;
 }
 
-/** Only a live snapshot of this conversation contributes to activity. Archives have no live clocks or run controls. */
+/** Only current jobs of this conversation contribute to activity. Archives have no live clocks or run controls. */
 export function useObservedAgents(sessionId: string | undefined, connected: boolean): ObservedAgents {
   const snapshot = useWorkState('background');
-  const state = snapshot?.state === 'live' && (!sessionId || snapshot.sessionId !== sessionId) ? undefined : snapshot;
-  const live = connected && state?.state === 'live';
+  // A snapshot without a session is kept: it carries the startup `unavailable` message.
+  const state = snapshot && ['live', 'loading', 'unavailable'].includes(snapshot.state) && snapshot.sessionId && snapshot.sessionId !== sessionId ? undefined : snapshot;
   const observed = useMemo(() => {
     const active: BackgroundAgentJob[] = [];
     const counts = new Map<string, number>();
+    const bound = !!sessionId && state?.sessionId === sessionId;
     for (const job of state?.jobs ?? []) {
-      if (live && isRunningJob(job)) {
+      if (connected && bound && isCurrentJob(state, job) && isRunningJob(job)) {
         active.push(job);
         counts.set(job.agent, (counts.get(job.agent) ?? 0) + 1);
       }
     }
     return { state, active, counts };
-  }, [state, live]);
+  }, [state, sessionId, connected]);
 
   // The final duration may be from an earlier progress report. Remember start estimates even for jobs off the current page.
-  const starts = useMemo(() => new Map<string, number>(), [state?.root, sessionId, live]);
+  const starts = useMemo(() => new Map<string, number>(), [state?.root, sessionId, connected]);
   useEffect(() => {
     for (const job of observed.active) {
       const reported = job.progress?.durationMs;

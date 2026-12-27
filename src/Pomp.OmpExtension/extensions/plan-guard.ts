@@ -7,8 +7,8 @@
  * model can put the turn it is already in under the same guard with `enter_plan_only`.
  *
  * Why the model cannot lift it: the only code that switches the guard off is the end of the run (`agent_end` that is not followed by a
- * continuation), a new or switched session, and a ceiling on its age; no tool and no command does. The state is module-level on
- * purpose — omp re-runs this factory for every subagent session and shares module variables between them, so a child sees the guard too.
+ * continuation), a new or switched session, and a ceiling on its age; no tool and no command does. The state is on `globalThis` on
+ * purpose — omp re-runs this factory for every subagent session in the same process, so a child sees the guard too.
  * It is a cooperative engine-side filter, not an OS sandbox; the host's own approvals and the project policy still apply on top.
  *
  * The check is an allowlist: a tool that is not named here (an MCP tool, another extension's tool, a future built-in) is refused.
@@ -23,11 +23,11 @@ export const PLAN_TOOL = "enter_plan_only";
 export const PLAN_ENGINE_TOOLS: ReadonlySet<string> = new Set(["read", "glob", "grep", "find", "ast_grep", "todo", "web_search", "fetch", "web_fetch", "ask", "think", "recall"]);
 /** `lsp` actions that do not change files. */
 const LSP_READ_ACTIONS: ReadonlySet<string> = new Set(["diagnostics", "definition", "references", "symbols", "hover", "type_definition", "implementation"]);
-/** POMP host tools that only read, analyse or show a card. */
+/** POMP host tools that only read, analyse, show a card or message a teammate (only a team member's own process is offered `team_message`). */
 export const PLAN_HOST_TOOLS: ReadonlySet<string> = new Set([
 	"get_editor_context", "read_buffer", "query_solution", "get_msbuild_properties", "read_error_list", "read_output_window",
 	"list_breakpoints", "get_debug_state", "list_bookmarks", "search_codebase", "build_codebase_context", "review_source",
-	"terminal_status", "present_case_feedback", "request_goal_run", "installed_skills", "pomp_settings",
+	"terminal_status", "present_case_feedback", "request_goal_run", "installed_skills", "pomp_settings", "team_message",
 ]);
 
 /** A plan turn is minutes long; the ceiling only makes sure a missed end-of-run event cannot keep the guard on for good. */
@@ -38,17 +38,18 @@ interface PlanState {
 	/** The run the guard is for has started (a command arms before its message starts one). */
 	started: boolean;
 }
-let state: PlanState | undefined;
+const stateKey = Symbol.for("pomp.planGuard");
+const shared: { state?: PlanState } = ((globalThis as typeof globalThis & { [stateKey]?: { state?: PlanState } })[stateKey] ??= {});
 
 export function planOnlyActive(now: number = Date.now()): boolean {
-	return state !== undefined && now - state.armedAt < MAX_PLAN_AGE_MS;
+	return shared.state !== undefined && now - shared.state.armedAt < MAX_PLAN_AGE_MS;
 }
 /** `started`: the agent is running already (the tool arms mid-turn); a command arms before its message starts the run. */
 export function armPlanOnly(started: boolean, now: number = Date.now()): void {
-	state = { armedAt: now, started };
+	shared.state = { armedAt: now, started };
 }
 export function disarmPlanOnly(): void {
-	state = undefined;
+	shared.state = undefined;
 }
 
 export function planBlockReason(toolName: string): string {
@@ -100,10 +101,10 @@ export default function planGuard(pi: ExtensionAPI): void {
 
 	// The run the guard is for has started; the end of that run (not a retry or a compaction continuation) lifts it.
 	pi.on("agent_start", (_event, ctx) => {
-		if (mainOnly(ctx) && state && !state.started) state.started = true;
+		if (mainOnly(ctx) && shared.state && !shared.state.started) shared.state.started = true;
 	});
 	pi.on("agent_end", (event, ctx) => {
-		if (mainOnly(ctx) && state?.started && (event as { willContinue?: unknown })?.willContinue !== true) disarmPlanOnly();
+		if (mainOnly(ctx) && shared.state?.started && (event as { willContinue?: unknown })?.willContinue !== true) disarmPlanOnly();
 	});
 	for (const name of ["session_start", "session_switch", "session_shutdown"] as const) pi.on(name, (_event, ctx) => { if (mainOnly(ctx)) disarmPlanOnly(); });
 
@@ -117,11 +118,11 @@ export default function planGuard(pi: ExtensionAPI): void {
 				const prompt = planPrompt(args);
 				if (enabledTools(pi)?.has("todo") === false) throw new Error(pick("이 대화에서는 워크플로를 편집할 수 없어요.", "Workflow editing is unavailable in this conversation."));
 				armPlanOnly(false);
-				armed = state;
+				armed = shared.state;
 				await pi.sendUserMessage(prompt);
 			} catch (error) {
 				// Failed validation or an older rejected message must not disarm someone else's turn.
-				if (armed && state === armed && !armed.started) disarmPlanOnly();
+				if (armed && shared.state === armed && !armed.started) disarmPlanOnly();
 				ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
 			}
 		},

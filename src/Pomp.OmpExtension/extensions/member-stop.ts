@@ -11,7 +11,7 @@ import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 import { isPompHost } from '../lib/vs-state.ts';
 
 const RESULT = 'pomp-stop-result:';
-const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const MAX_DEPTH = 16;
 
 interface AgentRef { id: string; kind: string; parentId?: string; status: string; session: { abort(options?: { reason?: string }): Promise<void> } | null }

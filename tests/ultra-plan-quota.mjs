@@ -1,12 +1,13 @@
-// node --test tests/ultra-plan-quota.mjs — pinned binary, synthetic OAuth, loopback HTTP only.
+// node --test tests/ultra-plan-quota.mjs — the installed omp with POMP's quota reader (extensions/google-ai-ultra-usage.ts), synthetic OAuth, loopback HTTP only.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { findOmpEngine } from './lib/omp-engine.mjs';
 
 const provider = 'google-ai-ultra';
 const quotaPath = '/v1alpha:getUsagePerUserQuota';
@@ -25,13 +26,18 @@ async function run(engine, args, cwd, env, input = '') {
   child.stderr.on('data', c => stderr += c);
   child.stdin.end(input);
   const [code, signal] = await closed;
-  assert.equal(code, 0, `${args.join(' ')}: ${signal ?? ''} ${stderr.slice(-2000)}`);
-  return stdout;
+  return { code, stdout, stderr, detail: `${args.join(' ')}: ${signal ?? ''} ${stderr.slice(-2000)}` };
 }
 
-test('bundled omp reads Google AI Ultra plan quota, without generation, from the local OAuth account', async t => {
-  const version = (await readFile('engines/omp/engine.props', 'utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
-  const engine = process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp', version, 'omp.exe');
+/** The broker without accounts POMP gives omp after the real one did not answer (ProviderSetup.ReadLocalUsageAsync). */
+function noBroker() {
+  const now = Date.now();
+  const document = { generation: 1, generatedAt: now, serverNowMs: now, credentials: [], reports: [], disabled: [], refresher: { enabled: false, intervalMs: 60000, skewMs: 0, nextSweepInMs: 60000 } };
+  return { OMP_AUTH_BROKER_URL: `data:application/json,${encodeURIComponent(JSON.stringify(document))}#`, OMP_AUTH_BROKER_TOKEN: 'none', OMP_AUTH_BROKER_SNAPSHOT_TTL_MS: '0' };
+}
+
+test('omp reads Google AI Ultra plan quota, without generation, from the local OAuth account', async t => {
+  const engine = findOmpEngine();
   const root = await mkdtemp(join(tmpdir(), 'pomp-ultra-'));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 4 }));
   const requests = [], unexpected = [], brokerPaths = [];
@@ -98,11 +104,24 @@ test('bundled omp reads Google AI Ultra plan quota, without generation, from the
     await writeFile(join(env.PI_CODING_AGENT_DIR, 'models.yml'), `providers:\n  ${provider}:\n    baseUrl: ${origin}/v1beta\n`);
     if (scenario !== 'missing') {
       const credential = { type: 'oauth', access, refresh, expires: Date.now() + 3600000, scope, accountId, email };
-      await run(engine, ['auth', 'import', '-'], cwd, env, JSON.stringify({ version: 1, credentials: [{ provider, credential }] }));
+      const imported = await run(engine, ['auth', 'import', '-'], cwd, env, JSON.stringify({ version: 1, credentials: [{ provider, credential }] }));
+      assert.equal(imported.code, 0, imported.detail);
     }
     if (scenario.startsWith('hybrid')) Object.assign(env, { OMP_AUTH_BROKER_URL: origin, OMP_AUTH_BROKER_TOKEN: brokerToken, OMP_AUTH_BROKER_SNAPSHOT_TTL_MS: '0' });
-    const raw = await run(engine, ['usage', '--json'], cwd, env);
+    const command = ['usage', '--json', '-e', resolve('src/Pomp.OmpExtension/extensions/google-ai-ultra-usage.ts')];
+    let usage = await run(engine, command, cwd, env);
+    // A configured broker that cannot report usage fails the whole command. POMP then asks again for the accounts of this PC alone.
+    if (scenario === 'hybrid-outage') {
+      assert.equal(usage.code, 1, usage.detail);
+      assert.match(usage.stderr, /auth broker did not answer/);
+      for (const secret of [access, refresh, brokerToken]) assert.ok(!(usage.stdout + usage.stderr).includes(secret), 'no credentials in the failure');
+      assert.ok(brokerPaths.includes('/v1/usage'), 'broker queried');
+      assert.deepEqual(requests, []);
+      usage = await run(engine, command, cwd, { ...env, ...noBroker() });
+    }
     assert.deepEqual(unexpected, [], 'unexpected network requests');
+    assert.equal(usage.code, 0, usage.detail);
+    const raw = usage.stdout;
     assert.deepEqual(requests, scenario === 'missing' ? [] : [quotaPath], 'one account-wide quota request, no per-model probes');
     for (const secret of [access, refresh, brokerToken]) assert.ok(!raw.includes(secret), 'no credentials in raw report');
     const { generatedAt, reports, accountsWithoutUsage, disabledCredentials } = JSON.parse(raw);
@@ -114,7 +133,7 @@ test('bundled omp reads Google AI Ultra plan quota, without generation, from the
       if (scenario !== 'missing') assert.equal(accountsWithoutUsage[0].usageAuthRejected, scenario === 'denied' ? 403 : undefined);
       return;
     }
-    assert.deepEqual(accountsWithoutUsage.map(a => [a.provider, a.accountId]), scenario === 'hybrid-outage' ? [[brokerProvider, brokerAccount]] : []);
+    assert.deepEqual(accountsWithoutUsage, []);
     assert.deepEqual(reports.map(r => r.provider).sort(), scenario === 'hybrid' ? [provider, brokerProvider].sort() : [provider]);
     if (scenario === 'hybrid') assert.equal(reports.find(r => r.provider === brokerProvider).limits[0].amount.usedFraction, 0.2);
     const { limits, metadata } = reports.find(r => r.provider === provider);
@@ -132,7 +151,7 @@ test('bundled omp reads Google AI Ultra plan quota, without generation, from the
     assert.equal(limit.amount.usedFraction, used);
     assert.equal(limit.amount.remainingFraction, 1 - used);
     assert.equal(limit.status, used === 1 ? 'exhausted' : 'ok');
-    if (scenario.startsWith('hybrid')) assert.ok(brokerPaths.includes('/v1/usage'), 'broker queried, but Ultra came from the local device');
+    if (scenario === 'hybrid') assert.ok(brokerPaths.includes('/v1/usage'), 'broker queried, but Ultra came from the local device');
     if (scenario === 'success' && process.env.POMP_ULTRA_QUOTA_CAPTURE) {
       const path = resolve(process.env.POMP_ULTRA_QUOTA_CAPTURE);
       await mkdir(dirname(path), { recursive: true }); await writeFile(path, raw);

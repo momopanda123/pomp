@@ -45,7 +45,8 @@ try {
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/?scenario=chat&locale=${locale}&theme=${theme}&autosend=0&speed=3&${options}`);
   };
   const showKnowledge = async () => {
-    await visible(`${id('composer-input')}:enabled`);
+    // The first load compiles the page and takes about 6 s on an idle PC.
+    await page.waitForSelector(`${id('composer-input')}:enabled`, { visible: true });
     await click('tab-tools');
     await click('tools-tab-knowledge');
     await visible(`${id('knowledge-refresh')}:enabled`);

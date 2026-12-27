@@ -14,9 +14,13 @@ export function useRoleTitle(name: string): string {
   return roleTitle(useRoster().role(name), useT(), name);
 }
 
-/** team-round.ts allocates these routing addresses; other instance names were chosen explicitly. */
+/**
+ * Generated team member addresses: the host's worker ids (`pomp-<32 hex>`), and `Team<Role><8 hex>N<n>` in older saved conversations.
+ * Other instance names were chosen explicitly.
+ */
 export function isTeamRoundAddress(address: string, role?: string): boolean {
-  if (!role || !address.startsWith('Team')) return false;
+  if (!role) return false;
+  if (/^pomp-[0-9a-f]{32}$/.test(address)) return true;
   const match = /^Team([A-Za-z0-9]{0,14})[0-9a-f]{8}N[1-9]\d*$/.exec(address);
   return !!match && match[1] === role.replace(/(^|-)([a-z])/g, (_, _dash, letter: string) => letter.toUpperCase()).replace(/[^A-Za-z0-9]/g, '').slice(0, 14);
 }

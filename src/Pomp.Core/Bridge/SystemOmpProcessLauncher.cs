@@ -3,10 +3,10 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Pomp.Diagnostics;
+using Pomp.Hosting;
 
 namespace Pomp.Bridge
 {
@@ -43,13 +43,7 @@ namespace Pomp.Bridge
             {
                 FileName = fileName,
                 Arguments = arguments,
-                UseShellExecute = false,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
                 CreateNoWindow = true,
-                StandardOutputEncoding = new UTF8Encoding(false),
-                StandardErrorEncoding = new UTF8Encoding(false),
             };
             if (!string.IsNullOrEmpty(options.WorkingDirectory))
             {
@@ -61,30 +55,20 @@ namespace Pomp.Bridge
                 startInfo.EnvironmentVariables[pair.Key] = pair.Value;
             }
 
+            CompletePath(startInfo, options.ExecutablePath);
+
             var job = WindowsJobObject.TryCreate(_logger);
-            var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
-            SystemOmpProcess? wrapper = null;
+            var wrapper = new SystemOmpProcess(job, _logger);
             try
             {
-                wrapper = new SystemOmpProcess(process, job, _logger);
-                process.Start();
-                wrapper.OnStarted();
+                wrapper.Start(startInfo);
                 // User-supplied extra arguments may carry secrets (--api-key ...): the log gets a redacted command line.
-                _logger.Info("Started omp: " + options.ExecutablePath + " " + WindowsCommandLine.Join(RedactSecrets(options.Arguments)) + " (pid " + process.Id + ")");
+                _logger.Info("Started omp: " + options.ExecutablePath + " " + WindowsCommandLine.Join(RedactSecrets(options.Arguments)) + " (pid " + wrapper.Id + ")");
                 return wrapper;
             }
             catch
             {
-                if (wrapper != null)
-                {
-                    wrapper.Dispose();
-                }
-                else
-                {
-                    job?.Dispose();
-                    process.Dispose();
-                }
-
+                wrapper.Dispose();
                 throw;
             }
         }
@@ -137,6 +121,31 @@ namespace Pomp.Bridge
             return false;
         }
 
+        /// <summary>Adds the folders <paramref name="executablePath"/> may need to the child's PATH (<see cref="OmpExecutableResolver.ChildPath"/>).</summary>
+        internal static void CompletePath(ProcessStartInfo startInfo, string executablePath) =>
+            startInfo.EnvironmentVariables["PATH"] = new OmpExecutableResolver().ChildPath(startInfo.EnvironmentVariables["PATH"], executablePath);
+
+        /// <summary>Ends a process and everything it started, for a process that is in no job object.</summary>
+        internal static void KillTree(int processId)
+        {
+            if (processId <= 0 || Environment.OSVersion.Platform != PlatformID.Win32NT)
+            {
+                return;
+            }
+
+            var taskkillPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "taskkill.exe");
+            // Its output is not redirected: a large tree would fill an unread pipe and block taskkill before it is done.
+            var startInfo = new ProcessStartInfo(File.Exists(taskkillPath) ? taskkillPath : "taskkill", "/PID " + processId + " /T /F")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using (var taskkill = Process.Start(startInfo))
+            {
+                taskkill?.WaitForExit(5000);
+            }
+        }
+
         /// <summary>Resolves the file name and argument string for a launch (batch files go through cmd.exe).</summary>
         internal static void BuildCommand(OmpLaunchOptions options, out string fileName, out string arguments)
         {
@@ -154,26 +163,24 @@ namespace Pomp.Bridge
 
         private sealed class SystemOmpProcess : IOmpProcess
         {
-            private readonly Process _process;
             private readonly WindowsJobObject? _job;
             private readonly IPompLogger _logger;
+            private ChildProcess? _child;
             private OutputPipe? _output;
             private OutputPipe? _errors;
             private int _disposed;
             private int _killed;
             private bool _jobAssigned;
 
-            public SystemOmpProcess(Process process, WindowsJobObject? job, IPompLogger logger)
+            public SystemOmpProcess(WindowsJobObject? job, IPompLogger logger)
             {
-                _process = process;
                 _job = job;
                 _logger = logger;
-                _process.Exited += OnProcessExited;
             }
 
             public int Id { get; private set; }
 
-            public Stream StandardInput => _process.StandardInput.BaseStream;
+            public Stream StandardInput => _child?.Input ?? throw new InvalidOperationException("The process was not started.");
 
             public Stream StandardOutput => _output ?? throw new InvalidOperationException("The process was not started.");
 
@@ -185,7 +192,7 @@ namespace Pomp.Bridge
                 {
                     try
                     {
-                        return _process.HasExited;
+                        return _child?.Process.HasExited ?? true;
                     }
                     catch (InvalidOperationException)
                     {
@@ -200,7 +207,7 @@ namespace Pomp.Bridge
                 {
                     try
                     {
-                        return _process.HasExited ? _process.ExitCode : (int?)null;
+                        return _child != null && _child.Process.HasExited ? _child.Process.ExitCode : (int?)null;
                     }
                     catch (InvalidOperationException)
                     {
@@ -211,15 +218,16 @@ namespace Pomp.Bridge
 
             public event EventHandler? Exited;
 
-            /// <summary>Called right after <see cref="Process.Start()"/>: records the id, takes the output pipes and ties the process to the job.</summary>
-            public void OnStarted()
+            /// <summary>Starts the process, records the id, takes the output pipes and ties the process to the job.</summary>
+            public void Start(ProcessStartInfo startInfo)
             {
-                Id = _process.Id;
-                _output = new OutputPipe(_process.StandardOutput.BaseStream, "omp stdout " + Id);
-                _errors = new OutputPipe(_process.StandardError.BaseStream, "omp stderr " + Id);
+                _child = ChildProcessStart.Start(startInfo, OnProcessExited);
+                Id = _child.Process.Id;
+                _output = new OutputPipe(_child.Output, "omp stdout " + Id);
+                _errors = new OutputPipe(_child.Error, "omp stderr " + Id);
                 if (_job != null)
                 {
-                    _jobAssigned = _job.TryAssign(_process, out var error);
+                    _jobAssigned = _job.TryAssign(_child.Process, out var error);
                     if (!_jobAssigned)
                     {
                         _logger.Warn("Could not add omp (pid " + Id + ") to the kill-on-close job object (error " + error + "); it may outlive Visual Studio if VS crashes.");
@@ -253,7 +261,7 @@ namespace Pomp.Bridge
                 // No job (unsupported platform, assignment failed): kill the tree the slow way.
                 try
                 {
-                    KillTreeWithTaskkill();
+                    KillTree(Id);
                 }
                 catch (Exception ex)
                 {
@@ -262,9 +270,10 @@ namespace Pomp.Bridge
 
                 try
                 {
-                    if (!_process.HasExited)
+                    var process = _child!.Process;
+                    if (!process.HasExited)
                     {
-                        _process.Kill();
+                        process.Kill();
                     }
                 }
                 catch (Exception ex) when (ex is InvalidOperationException || ex is Win32Exception)
@@ -289,7 +298,11 @@ namespace Pomp.Bridge
                     // Best effort.
                 }
 
-                _process.Exited -= OnProcessExited;
+                if (_child != null)
+                {
+                    _child.Process.Exited -= OnProcessExited;
+                }
+
                 try
                 {
                     _job?.Dispose();
@@ -299,35 +312,17 @@ namespace Pomp.Bridge
                     // Best effort.
                 }
 
+                // The output pipes close their streams themselves: a thread of theirs may still wait in a read.
                 _output?.Dispose();
                 _errors?.Dispose();
                 try
                 {
-                    _process.Dispose();
+                    _child?.Input.Dispose();
+                    _child?.Process.Dispose();
                 }
                 catch
                 {
                     // Best effort.
-                }
-            }
-
-            private void KillTreeWithTaskkill()
-            {
-                if (Id <= 0 || Environment.OSVersion.Platform != PlatformID.Win32NT)
-                {
-                    return;
-                }
-
-                var startInfo = new ProcessStartInfo("taskkill", "/PID " + Id + " /T /F")
-                {
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                };
-                using (var taskkill = Process.Start(startInfo))
-                {
-                    taskkill?.WaitForExit(5000);
                 }
             }
 
@@ -345,7 +340,7 @@ namespace Pomp.Bridge
         }
 
         /// <summary>
-        /// The host's end of a child's stdout or stderr, for one reader. <see cref="Process"/> opens these pipes without overlapped I/O:
+        /// The host's end of a child's stdout or stderr, for one reader. These pipes are opened without overlapped I/O:
         /// a pending <c>ReadAsync</c> on them holds a thread-pool thread until the child writes again. Two per running engine use up the
         /// pool after a few conversations, and everything else in the host then waits until .NET adds threads, for seconds while the CPU
         /// is busy. Here a background thread of the pipe's own does that waiting.

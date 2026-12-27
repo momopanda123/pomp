@@ -42,7 +42,7 @@ flowchart LR
 
 | 부분 | 결정 |
 |---|---|
-| 모델 서버 | 번들 omp의 `auth-broker serve`(외부 PC의 omp 로그인)와 `auth-gateway serve --clients`(OpenAI 호환 `/v1/chat/completions`, `/v1/models`)를 POMP가 소유 프로세스로 실행한다. 둘 다 `127.0.0.1`에만 바인딩한다. 0.5.10 번들 엔진에 이미 있는 기능이라 엔진 패치는 없다. |
+| 모델 서버 | 설치된 omp의 `auth-broker serve`(외부 PC의 omp 로그인)와 `auth-gateway serve --clients`(OpenAI 호환 `/v1/chat/completions`, `/v1/models`)를 POMP가 소유 프로세스로 실행한다. 둘 다 `127.0.0.1`에만 바인딩한다. |
 | LAN 접점 | POMP(C#)가 선택한 LAN 주소에 TLS 리스너를 연다. 자체 서명 인증서(DPAPI 보관)를 쓰고, 등록 요청 외의 모든 요청은 고정된 loopback gateway로만 그대로 전달한다. CONNECT나 다른 목적지 전달은 없다. |
 | 연결 코드 | 1회용 비밀 40비트 + 인증서 SHA-256 앞 80비트를 base32 24자로 표시한다. 프로젝트 PC는 인증서 지문이 코드와 같을 때만 비밀을 보낸다. 5회 틀리면 무효, 10분 만료, 1회 사용. |
 | 토큰 | 등록에 성공하면 프로젝트 PC 전용 gateway 클라이언트 토큰을 발급한다. 외부 PC에는 그 SHA-256만 남는다. broker 토큰·gateway 자체 토큰·공급자 키·OAuth 토큰은 프로젝트 PC로 가지 않는다. |

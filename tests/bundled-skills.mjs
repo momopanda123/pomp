@@ -1,4 +1,4 @@
-// node --test tests/bundled-skills.mjs. Real bundled engine and package; only inference is a loopback recorder.
+// node --test tests/bundled-skills.mjs. The installed official omp and the real package; only inference is a loopback recorder.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawn } from 'node:child_process';
@@ -8,8 +8,9 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { findOmpEngine, OMP_READY_MS } from './lib/omp-engine.mjs';
 
-test('every shipped skill is discoverable, switches live and sends its own instructions, directory and argument', { timeout: 120000 }, async t => {
+test('every shipped skill is discoverable, switches live and sends its own instructions, directory and argument', { timeout: OMP_READY_MS + 100000 }, async t => {
   const pkg = resolve('src/Pomp.OmpExtension'), catalog = join(pkg, 'catalog', 'skills');
   const entries = JSON.parse(await readFile(join(pkg, 'catalog', 'catalog.json'), 'utf8')).entries.filter(e => e.kind === 'skill');
   const skills = new Map();
@@ -31,8 +32,7 @@ test('every shipped skill is discoverable, switches live and sends its own instr
     const source = await readFile(join(skills.get(owner).dir, file), 'utf8');
     pages.set(url, source.match(/^#\s+(.+)$/m)[1].trim());
   }
-  const version = (await readFile('engines/omp/engine.props', 'utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
-  const engine = process.env.POMP_TEST_ENGINE || resolve('artifacts/engines/omp', version, 'omp.exe');
+  const engine = findOmpEngine();
   const root = await mkdtemp(join(tmpdir(), 'pomp skill audit-'));
   const cwd = join(root, 'workspace'), overlay = join(root, 'overlay.yml'); await mkdir(cwd);
   const env = Object.fromEntries(['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT'].filter(k => process.env[k]).map(k => [k, process.env[k]]));
@@ -94,15 +94,15 @@ test('every shipped skill is discoverable, switches live and sends its own instr
   function skillNames(commands) { return commands.filter(c => c.source === 'skill' && c.name.startsWith('skill:')).map(c => c.name.slice(6)).sort(); }
   function shipped(names) { return names?.filter(n => skills.has(n)); }
   const expected = disabled => [...skills.keys()].filter(n => !disabled.includes(n)).sort();
-  async function until(fn, label) {
-    const signal = AbortSignal.timeout(20000);
+  async function until(fn, label, timeout = 20000) {
+    const signal = AbortSignal.timeout(timeout);
     while (!fn()) { assert.ok(!ended, stderr || 'engine exited'); try { await once(events, 'change', { signal }); } catch { assert.fail(`${label}; current skills=${commandNames}; ${stderr}`); } }
   }
   async function rpc(type, data = {}) {
     const id = String(++serial); child.stdin.write(JSON.stringify({ type, id, ...data }) + '\n');
     await until(() => replies.has(id), type); const f = replies.get(id); replies.delete(id); assert.ok(f.success, JSON.stringify(f)); return { id, data:f.data };
   }
-  await until(() => ready, 'ready'); await rpc('negotiate_protocol', { protocolVersion:2 });
+  await until(() => ready, 'ready', OMP_READY_MS); await rpc('negotiate_protocol', { protocolVersion:2 });
   const listed = skillNames((await rpc('get_available_commands')).data.commands);
   assert.deepEqual(shipped(listed), expected(off), 'fresh profile');
   async function prompt(message) {

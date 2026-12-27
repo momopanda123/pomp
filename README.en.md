@@ -7,8 +7,8 @@ runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+)
 
 | Component | Version | What it does |
 |---|---|---|
-| POMP | 0.7.10 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
-| omp | 19.8.14 | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT), including GPT-6.3 Astra for Codex accounts that offer it |
+| POMP | 0.8.0 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
+| omp | The one installed on your PC | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT), the conversation and agent engine. Not part of the VSIX; POMP installs it when it is missing |
 
 ![POMP intro](docs/media/pomp-intro.gif)
 
@@ -93,9 +93,9 @@ runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+)
 
 ## POMP and omp
 
-- **omp** is the engine: model calls, the tool-call loop, subagents, skills and MCP, conversation history. It ships inside the VSIX; nothing else to install.
+- **omp** is the engine: model calls, the tool-call loop, subagents, skills and MCP, conversation history. POMP runs the official omp installed on your PC. It looks at the path set in the options, then `PATH`, then the usual install folders, and installs omp with the official install script when there is none (needs an internet connection). The script runs only when it matches the SHA-256 pinned in POMP; otherwise the install stops.
 - **POMP** connects omp to Visual Studio: the editor, solution, builds, tests, debugger, Git and NuGet become the agent's tools, and every change or run waits for an approval card.
-- Each POMP release pins one omp version (table above). Details: [Architecture](docs/architecture.md) (Korean).
+- The omp version is not pinned. POMP never changes an omp that is already installed; you update it yourself. Details: [Architecture](docs/architecture.md) (Korean).
 
 ## Features
 
@@ -206,7 +206,8 @@ Every key, including the chat window's, is set in Tools > Options > Pomp > Gener
 
 - The default approval mode asks every time (`Always ask`). File and project changes, builds, tests, shell commands, Git, NuGet
   and debugger actions run only after approval. "Allow for this session" and "Always allow" stop asking for that tool.
-- Allowing a subagent (`task`) lets it run to the end without asking per tool; the approval card says so.
+- Allowing omp's own subagent (`task`) lets it run to the end without asking per tool; the approval card says so.
+  Team and Ultra workers that POMP runs itself still ask for each worker's tool approvals after you allow them to start.
 - POMP is not an OS sandbox. Review an untrusted repository's tool rules, MCP settings and other executable configuration
   in the workspace trust card before starting.
 - Messenger remote control answers only paired users and, by default, asks for every tool approval. "Always allow" cannot
@@ -221,15 +222,11 @@ Every key, including the chat window's, is set in Tools > Options > Pomp > Gener
 **`momopanda123`** under the **PolyForm Noncommercial License 1.0.0**: free for personal and noncommercial use, no
 commercial use. See [`LICENSE.txt`](LICENSE.txt). Marketplace publisher ID: **`momopanda123`**.
 
-POMP's conversation and agent engine **omp** is built from the **MIT-licensed** source of
-[oh-my-pi](https://github.com/can1357/oh-my-pi) with POMP's [local patch](engines/omp/pomp-v19.8.14.patch).
-POMP's PolyForm license does not restrict or replace your rights under the upstream MIT code or any open-source
-components bundled inside `omp.exe` (including MPL-2.0 components `axe-core` and `uluru`, and the Bun runtime (MIT)
-with statically linked WebKit/JavaScriptCore (LGPL-2.0/2.1) embedded by `bun build --compile`). The patch POMP wrote
-follows this repository's license, and you can rebuild `omp.exe` from this repository (`build/build-omp.ps1`) and run
-your own build via POMP's custom `omp` path option. See [`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt),
-[`engines/omp/NOTICE.txt`](engines/omp/NOTICE.txt), and the VSIX package's `omp/LICENSE.txt`, `omp/NOTICE.txt`,
-`omp/THIRD-PARTY-NOTICES.txt`, and `WebUI/THIRD-PARTY-NOTICES.txt` for full notices and source availability.
+POMP's conversation and agent engine **omp** uses the official **MIT-licensed** distribution of
+[oh-my-pi](https://github.com/can1357/oh-my-pi). The VSIX package does not bundle `omp.exe` or the Bun runtime; POMP
+runs the official `omp` installed on the user's PC (installing it automatically with the official install script when
+absent, or using the custom executable path in POMP options). See [`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt)
+and the VSIX package's `WebUI/THIRD-PARTY-NOTICES.txt` for full third-party notices.
 
 Other companies' product and service names in these documents and in the product are trademarks of their owners. POMP is not
 affiliated with them and uses the names only to refer to what it works with.

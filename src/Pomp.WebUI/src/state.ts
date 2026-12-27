@@ -25,7 +25,6 @@ import type {
   BridgeStatePayload,
   CommandsState,
   DialogRequestPayload,
-  EngineInfo,
   EditorFollowState,
   HostHelloPayload,
   HostMessage,
@@ -270,8 +269,6 @@ export interface OlderHistoryState {
 export interface AppState {
   locale: Locale;
   hello: HostHelloPayload | null;
-  /** Which omp engine runs (`engine/info`); null until the host has started one. */
-  engine: EngineInfo | null;
   /** Editor requests in arrival order, delivered only to the selected conversation's confirmed draft. */
   editorPrefills: EditorPrefill[];
   /** The latest `knowledge/draft` (lines of a file on their way into a new knowledge, bounded); `seq` makes every request count. */
@@ -379,7 +376,6 @@ export interface AppState {
 export const initialState: AppState = {
   locale: rememberedLocale(),
   hello: null,
-  engine: null,
   editorPrefills: [],
   knowledgeDraft: null,
   bridge: { state: 'starting', since: 0 },
@@ -506,6 +502,14 @@ export function btwTurns(record: BtwRecord | undefined): BtwTurn[] {
   if (!record) return [];
   const { id: _id, leafId: _leafId, followUps, ...first } = record;
   return [first, ...(followUps ?? [])];
+}
+
+/** The engine that was answering is gone: no reply or final record follows, so the panel must not wait for one. */
+function interruptBtw(panel: BtwPanel, error: string): BtwPanel {
+  const { record, pending } = panel;
+  const end = <T extends BtwTurn>(turn: T): T => turn.status === 'running' ? { ...turn, status: 'interrupted' } : turn;
+  return { ...panel, pending: undefined, error: pending ? error : panel.error,
+    record: record && { ...end(record), ...(record.followUps ? { followUps: record.followUps.map(end) } : {}) } };
 }
 
 /**
@@ -870,6 +874,12 @@ function clearedForNewSession(state: AppState, fresh: boolean): AppState {
   };
 }
 
+/** The tabs already follow `session` and still list the conversation `before` it, as a tab or a background conversation. */
+function leftOpen(tabs: TabsState | null, before: string, session: SessionInfoPayload): boolean {
+  return !!tabs && tabs.sessionId === session.sessionId && sameRoot(tabs.root, session.workingDirectory)
+    && (tabs.tabs.some(row => row.sessionId === before) || !!tabs.backgroundSessions?.some(row => row.sessionId === before));
+}
+
 // ---- Assistant stream ------------------------------------------------------------------------
 
 const findOpenAssistant = (items: TranscriptItem[], messageId: string): number =>
@@ -1061,13 +1071,13 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
     case 'feedback/imageResult':
     case 'workspace/isolationState':
       return state; // The corresponding panels own these snapshots.
+    case 'engine/info':
+      return state; // Not shown.
     case 'workspace/trustState': {
       const trust = msg.payload;
       if (!sameRoot(trust.root, state.session?.workingDirectory || state.tabs?.root)) return state;
       return { ...state, trustRequired: trust.required && !trust.trusted ? trust : undefined };
     }
-    case 'engine/info':
-      return { ...state, engine: msg.payload };
     case 'composer/prefill': {
       const source = msg.payload?.sessionId;
       if (source != null && (typeof source !== 'string' || !source.trim())) return state;
@@ -1129,6 +1139,7 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
         newConversationRequest: undefined,
         dictation: state.dictation ? { ...state.dictation, state: 'idle' } : null,
         dictationReply: null,
+        btw: state.btw && interruptBtw(state.btw, makeTranslate(state.locale)('error.hostUnavailable')),
         session: state.session ? { ...state.session, isStreaming: false } : state.session,
         ultraWorkerRuns: state.ultraWorkerRuns.map(run => run.status === 'running' ? endUltraRun(run, 'cancelled', at) : run),
         // A direct send still waiting for its turn: the bubble says so, and the host's correlated rejection can still restore it.
@@ -1167,6 +1178,9 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
         pendingMessageAction: undefined,
         pendingNewSession: undefined, switchingFrom: undefined, newConversationRequest: undefined, tabActivation: undefined, editorPrefills: [], btw: null, basketTokens: null };
       const restarted = before !== undefined && session.sessionId !== undefined && before !== session.sessionId;
+      // The page left `before`, still open elsewhere, for another conversation. A request given up at a disconnection has no result that
+      // clears what belongs to `before`; an engine that restarts in place leaves no such tab.
+      if (restarted && leftOpen(state.tabs, before, session)) state = clearedForNewSession(state, false);
       // isStreaming is read through isBusy(); it is never latched into `phase`.
       // A side question belongs to its conversation: omp cancels it on a session change, so the panel closes.
       let next: AppState = { ...state, session,
@@ -1660,7 +1674,9 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
       if (status === 'completed') {
         const fresh = requestId == null ? !state.pendingMessageAction : requestId === state.newConversationRequest;
         return { ...clearedForNewSession(state, fresh), pendingNewSession, warmReplaySessionId: msg.payload.replaySessionId || undefined,
-          newConversationRequest: requestId != null ? undefined : state.newConversationRequest };
+          newConversationRequest: requestId != null ? undefined : state.newConversationRequest,
+          // A live conversation sends its own switch after its replay; until then the one left must not lend it an "on".
+          computer: msg.payload.replaySessionId ? null : state.computer };
       }
       // Failed / cancelled: nothing changed on the omp side, so the conversation stays as it is; tell the user why.
       const t = makeTranslate(state.locale);

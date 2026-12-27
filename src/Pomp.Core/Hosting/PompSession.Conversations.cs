@@ -19,12 +19,9 @@ namespace Pomp.Hosting
         private ConversationTabStore _tabs = null!;
         // The current conversation's partner (docs/architecture.md §8.8): main for a POMP conversation, else the agent or team whose own conversation it is.
         private ConversationPartnerPayload _partner = new ConversationPartnerPayload();
-        private string? _partnerSession, _partnerMessage;
+        private string? _partnerSession;
         // The partner a conversation/tab "open" is starting a conversation for: the next conversation the engine reports becomes that partner's.
         private ConversationPartnerPayload? _newConversationPartner;
-        private readonly Dictionary<string, Dictionary<string, string>> _teamInstances = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
-        private readonly HashSet<string> _unavailableTeams = new HashSet<string>(StringComparer.Ordinal);
-        private OmpConnection? _teamInstancesConnection;
         private AgentRunHistory? _runHistory;
         private string _runHistoryRoot = "";
         private readonly List<QueuedChat> _chatQueue = new List<QueuedChat>();
@@ -61,11 +58,23 @@ namespace Pomp.Hosting
             get
             {
                 lock (_stateLock) if (_admittingChat > 0 || _chatQueue.Count > 0) return true;
-                return SessionChangeBusy() || _goalRunner.IsExecuting;
+                return SessionChangeBusy() || _goalRunner.IsExecuting || _dispatcher.ActiveCount != 0 || Volatile.Read(ref _explicitEditorRequests) != 0;
             }
         }
 
         internal bool IsConversationChangeBusy => NeedsOwnEngine;
+
+        /// <summary>
+        /// <see cref="RestartIfCredentialsStale"/>, but not between two queued messages: the restart would pause the rest of the queue.
+        /// The last one's end asks again. A paused queue waits for the user anyway.
+        /// </summary>
+        internal void RestartWhenIdleIfCredentialsStale()
+        {
+            if (QueuePaused || !NeedsOwnEngine) RestartIfCredentialsStale();
+        }
+
+        /// <summary>The user's answer to one of this conversation's approvals or questions (<see cref="UiHub.HandleAnswer"/>).</summary>
+        internal void AnswerRequest(UiMessage message) => _ui.HandleAnswer(message);
 
         internal async Task<bool> TryChangeIdleConversationAsync(string? requestId, JObject? history = null, string? historyId = null)
         {
@@ -193,7 +202,7 @@ namespace Pomp.Hosting
             bool running; string? active;
             lock (_stateLock) { root = workspace ?? _workingDirectory; active = _info.SessionId; running = _info.IsStreaming || _info.HasPendingAsyncWork || _turns.Count > 0;
                 state = new ConversationTabsStatePayload {
-                    Root = root, SessionId = _partnerSession, Partner = CopyPartner(_partner), Message = _partnerMessage,
+                    Root = root, SessionId = _partnerSession, Partner = CopyPartner(_partner),
                     PendingAction = _pendingSessionAction, PendingRequestId = _pendingSessionRequestId,
                     PendingPartner = _pendingSessionPartner == null ? null : CopyPartner(_pendingSessionPartner),
                     PendingSessionId = _pendingSessionId }; }
@@ -283,14 +292,6 @@ namespace Pomp.Hosting
             catch (Exception ex) when (!requireSuccess && !(ex is OperationCanceledException)) { _logger.Warn("The conversation partner could not be applied: " + ex.Message); }
             RequestInfoRefresh();
         }
-        // Job ids belong to one engine; retain only team ids so the next team send can explain a restart.
-        private void SyncTeamInstancesLocked()
-        {
-            if (ReferenceEquals(_teamInstancesConnection, _epochConnection) && _teamInstancesConnection?.IsClosed != true) return;
-            foreach (var team in _teamInstances.Where(t => t.Value.Count > 0)) _unavailableTeams.Add(team.Key);
-            _peerDispatch = null;
-            _teamInstances.Clear(); _teamInstancesConnection = _epochConnection;
-        }
         private void ConversationObserved(string? sessionId)
         {
             // A freshly spawned engine reports its throwaway initial conversation before recovery switches to
@@ -301,7 +302,7 @@ namespace Pomp.Hosting
             string root; bool changed, rootChanged, hadSession; ConversationPartnerPayload? assign = null;
             lock (_stateLock)
             {
-                SyncTeamInstancesLocked(); hadSession = _partnerSession != null; changed = _partnerSession != sessionId; root = _workingDirectory; rootChanged = root != _runHistoryRoot;
+                hadSession = _partnerSession != null; changed = _partnerSession != sessionId; root = _workingDirectory; rootChanged = root != _runHistoryRoot;
                 if (changed && !string.IsNullOrEmpty(sessionId)) { assign = _newConversationPartner; _newConversationPartner = null; }
             }
             if (rootChanged && root.Length > 0)
@@ -334,8 +335,9 @@ namespace Pomp.Hosting
             {
                 explicitModel = _explicitInitialModel && assign != null;
                 if (explicitModel) _explicitInitialModel = false;
-                _partnerSession = sessionId; _partner = value; _teamInstances.Clear(); _unavailableTeams.Clear(); _peerDispatch = null; _partnerMessage = null;
+                _partnerSession = sessionId; _partner = value; _peerDispatch = null;
             }
+            RefreshPartnerDelegation();
             PauseChatQueue(PompLanguage.Pick("대화가 바뀌었어요.", "Conversation changed."), onlyIfItems: !hadSession);
             PublishTabs();
             // What this conversation sent to other tabs: its records go to the engine, and outcomes that arrived meanwhile are shown.
@@ -366,35 +368,6 @@ namespace Pomp.Hosting
             // A team conversation sends every message to its team. An agent conversation is that agent itself (the engine gives the
             // conversation the role's persona), so the message goes as typed: no relay and no subagent.
             if (partner.Kind == "team") send.Team = partner.Id;
-        }
-        private string TeamContinuation(AgentTeam team)
-        {
-            // Isolated members cannot be resumed later (docs/architecture.md §8.11): an isolation team always starts new ones, in Git only.
-            if (team.Isolation)
-            {
-                string root; lock (_stateLock) { root = _workingDirectory; _teamInstances.Remove(team.Id); }
-                if (FindGitRoot(root) == null)
-                    throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 Git 저장소가 아니에요.", "The workspace is not a Git repository."));
-                return " --new";
-            }
-
-            bool partnerChanged = false; string continuation;
-            lock (_stateLock)
-            {
-                SyncTeamInstancesLocked(); _teamInstances.TryGetValue(team.Id, out var members);
-                var hadMembers = members?.Count > 0 || _unavailableTeams.Contains(team.Id);
-                var available = (members ?? new Dictionary<string, string>()).Where(m => team.Members.Contains(m.Key) && AgentRoster.IsValidName(m.Key) && !m.Key.Any(char.IsControl) && AgentInstanceId.IsMatch(m.Value) && !m.Value.Any(char.IsControl) && _backgroundAgents.HasTeamMember(_info.SessionId, m.Value)).Take(6).ToArray();
-                if (members != null) { members.Clear(); foreach (var member in available) members[member.Key] = member.Value; }
-                // Always one marker, so a user message that itself starts with "--continue" is never read as continuation metadata.
-                continuation = available.Length == 0 ? " --new" : " --continue " + string.Join(",", available.Select(m => m.Key + "=" + m.Value));
-                if (available.Length == 0 && hadMembers && _partner.Kind == "team" && _partner.Id == team.Id)
-                {
-                    _partnerMessage = PompLanguage.Pick("이전 구성원을 찾을 수 없어 새로 시작해요", "The previous members are unavailable; starting the team again"); partnerChanged = true;
-                }
-                _unavailableTeams.Remove(team.Id);
-            }
-            if (partnerChanged) PublishTabs();
-            return continuation;
         }
         private ChatQueueStatePayload QueueView()
         {
@@ -483,6 +456,8 @@ namespace Pomp.Hosting
             var requestId = (string?)args["requestId"] ?? "";
             try
             {
+                if (args["sessionId"] is JToken owner && (owner.Type != JTokenType.String || (string?)owner != ConversationId))
+                    throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌어 요청을 적용하지 않았어요.", "The conversation changed; the request was not applied."));
                 var command = Pomp.Json.PompJson.ToObject<ChatQueueCommandPayload>(args) ?? throw new ArgumentException(PompLanguage.Pick("대기열 명령 형식이 올바르지 않아요.", "The queue command is invalid."));
                 // Sends now: the item goes to the running agent (or, with nothing running, starts a turn) instead of waiting its turn.
                 if (command.Action == "steer") return SteerQueuedAsync(requestId, command.Id);
@@ -644,7 +619,7 @@ namespace Pomp.Hosting
             string session;
             lock (_stateLock)
             {
-                SyncTeamInstancesLocked(); session = _info.SessionId ?? "";
+                session = _info.SessionId ?? "";
                 turn.Team = team?.Id; turn.TeamMembers = team == null ? null : new HashSet<string>(team.Members, StringComparer.Ordinal); turn.TeamConnection = _epochConnection;
                 BeginPeerDispatchLocked(turn, session);
             }
@@ -662,27 +637,17 @@ namespace Pomp.Hosting
         }
         private void ObserveRunJob(string session, JObject job, bool fresh)
         {
-            TurnState? turn; AgentRunHistory? history; bool partnerChanged = false; bool duringHookTurn; InboundRelay? relayed = null;
+            TurnState? turn; AgentRunHistory? history; bool duringHookTurn; InboundRelay? relayed = null;
             lock (_stateLock)
             {
                 if (_info.SessionId != session) return;
-                SyncTeamInstancesLocked(); turn = _turns.Values.FirstOrDefault(); history = turn?.History ?? _runHistory;
+                turn = _turns.Values.FirstOrDefault(); history = turn?.History ?? _runHistory;
                 // The job's own turn when known (it may have ended already), else the turn running now.
                 var ownPrompt = (string?)job["promptId"];
                 if (!string.IsNullOrEmpty(ownPrompt)) _relayRuns.TryGetValue(ownPrompt!, out relayed);
                 duringHookTurn = !string.IsNullOrEmpty(ownPrompt) && _turns.TryGetValue(ownPrompt!, out var own)
                     ? IsHookTurn(own)
                     : (!string.IsNullOrEmpty(ownPrompt) && _hookPrompts.Contains(ownPrompt!)) || (turn != null && IsHookTurn(turn));
-                if (fresh && _turns.TryGetValue((string?)job["promptId"] ?? "", out var teamTurn) && teamTurn.Team != null && teamTurn.TeamMembers != null && ReferenceEquals(teamTurn.TeamConnection, _teamInstancesConnection) && _teamInstancesConnection?.IsClosed != true)
-                {
-                    var role = (string?)job["agent"] ?? ""; var id = (string?)job["id"] ?? "";
-                    if (teamTurn.TeamMembers.Contains(role) && AgentRoster.IsValidName(role) && !role.Any(char.IsControl) && AgentInstanceId.IsMatch(id) && !id.Any(char.IsControl))
-                    {
-                        if (!_teamInstances.TryGetValue(teamTurn.Team, out var members)) _teamInstances[teamTurn.Team] = members = new Dictionary<string, string>(StringComparer.Ordinal);
-                        members[role] = id; _unavailableTeams.Remove(teamTurn.Team);
-                        if (_partner.Kind == "team" && _partner.Id == teamTurn.Team && _partnerMessage != null) { _partnerMessage = null; partnerChanged = true; }
-                    }
-                }
             }
             try
             {
@@ -695,7 +660,6 @@ namespace Pomp.Hosting
                 }
             }
             catch (Exception ex) { _logger.Warn("Run history progress could not be saved: " + ex.Message); }
-            if (partnerChanged) PublishTabs();
             ObserveHookJob(job, fresh, duringHookTurn);
         }
         private void Reply(string type, string requestId, string? error) => _ui.Post(type, new UiCommandReplyPayload { RequestId = requestId, Ok = error == null, Error = error }, UiDelivery.State);

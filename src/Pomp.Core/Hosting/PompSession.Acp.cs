@@ -31,7 +31,6 @@ namespace Pomp.Hosting
         private AcpMcpServer? _acpMcp;
         private AcpProjection? _acpProjection;
         private string? _acpAgent, _acpInitialModel;
-        private HashSet<string>? _acpHistory;
         private AcpRun? _acpRun;
 
         private void ConfigureAcp(string root, string? id, ConversationPartnerPayload? partner, bool direct, string? model)
@@ -244,7 +243,6 @@ namespace Pomp.Hosting
                 // A lost CLI stays selected until the user chooses a new recipient.
                 ResetAcpModeLocked(null, AcpSelected ? AcpModeForModel(_acpMode) : null);
                 _acpProjection = null;
-                _acpHistory = null;
             }
             RevokeAcpDesktop();
             if (IsAcp) CancelEpoch();
@@ -279,6 +277,7 @@ namespace Pomp.Hosting
         private void PublishAcpUsage(AcpClient client, bool configurationChanged = false)
         {
             SessionInfoPayload info;
+            var changedUltra = RefreshAcpUltra(client);
             bool changedMode = false;
             lock (_stateLock)
             {
@@ -292,7 +291,7 @@ namespace Pomp.Hosting
                 }
                 var thinking = _acpRun?.NormalThinking ?? client.Thinking;
                 var usage = _acpProjection.Meter.Usage(state);
-                if (!configurationChanged && ReferenceEquals(IsAcp ? _info.ContextUsage : _acpDisplayUsage, usage) &&
+                if (!configurationChanged && !changedUltra && ReferenceEquals(IsAcp ? _info.ContextUsage : _acpDisplayUsage, usage) &&
                     ReferenceEquals(IsAcp ? _info.Model : _acpDisplayModel, model)) return;
                 info = _info = CloneInfo(_info);
                 if (IsAcp)
@@ -345,16 +344,16 @@ namespace Pomp.Hosting
                 Stop = CancellationTokenSource.CreateLinkedTokenSource(epoch, disposed);
             }
             internal readonly AcpEditGate Gate;
-            internal (AcpDesktopGrant Grant, DesktopSnapshot Screen)? Desktop;
+            internal readonly DesktopSlot Desktop = new DesktopSlot();
             internal readonly PompModePayload Mode;
             internal readonly bool Proposals;
             internal readonly string? NormalThinking;
             internal string? Effort;
             internal readonly long StartedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            internal readonly Dictionary<string, AcpTask> Jobs = new Dictionary<string, AcpTask>();
-            internal AcpAssignment[]? Team;
+            internal readonly Dictionary<string, WorkerTask> Jobs = new Dictionary<string, WorkerTask>();
+            internal WorkerAssignment[]? Team;
             internal AgentTeam? TeamInfo;
-            internal AcpAssignment[]? Workers;
+            internal WorkerAssignment[]? Workers;
             internal AcpToolPolicy RolePolicy = AcpToolPolicy.All;
             internal string? Limit, Plan;
             internal Task<string?>? PendingChoice;
@@ -363,7 +362,7 @@ namespace Pomp.Hosting
             internal long Estimate;
             internal long LastTokenPostTick;
             // Both are read under _stateLock. Workers bill their own sessions, so the CLI's count never includes them.
-            internal long WorkerTokens => Jobs.Values.Sum(j => j.EffectiveTokens);
+            internal long WorkerTokens => Jobs.Values.Sum(j => j.BudgetTokens);
             internal long? DisplayTokens
             {
                 get
@@ -424,7 +423,7 @@ namespace Pomp.Hosting
                 "Antigravity 연결이 끊어졌어요. 사용할 모델을 다시 선택해 주세요.", "Antigravity disconnected. Select a model again."));
             RequireAcpWorkspace(ConversationRoot);
             var role = turn.Team == null ? (IsAcp ? CurrentAcpRole() : SelectedAcpPartner()) ?? throw new InvalidOperationException(RoleChanged) : null;
-            if (turn.Team != null) RefuseInReviewOnlyWorkspace();
+            if (turn.Team != null && !PromptDisplay.IsReadOnlyRequest(body)) RefuseInReviewOnlyWorkspace();
             var proposals = !turn.ReadOnly && !_unattended && QuestionsEnabled;
             AcpRun run;
             lock (_stateLock)
@@ -585,7 +584,8 @@ namespace Pomp.Hosting
                 try { await client.SetThinkingAsync(run.NormalThinking, CurrentEpochToken()).ConfigureAwait(false); }
                 catch (Exception ex) { PostNotice("error", PompLanguage.Pick("이전 추론 수준을 복원하지 못했어요: ", "Could not restore thinking level: ") + ex.Message); }
             }
-            if (run.Mode is { Mode: "persistent", TokenLimit: > 0 } && run.Tokens >= run.Mode.TokenLimit) run.Limit ??= "limited";
+            lock (_stateLock)
+                if (run.Mode is { Mode: "persistent", TokenLimit: > 0 } && run.DisplayTokens >= run.Mode.TokenLimit) run.Limit ??= "limited";
             AcpPhase(run, run.Limit ?? (aborted ? "cancelled" : run.Failure == null ? "completed" : "error"));
             lock (_stateLock)
             {
@@ -611,6 +611,7 @@ namespace Pomp.Hosting
         {
             DateTime? latest = null;
             DateTime? fallback;
+            string? question;
             lock (_stateLock)
             {
                 if (!ReferenceEquals(client, _acpClient) || _info.SessionId != id) return;
@@ -627,28 +628,67 @@ namespace Pomp.Hosting
                 var before = client.BeforeLoadUtc;
                 if (before.LastMessage is DateTime listed && (!latest.HasValue || listed > latest)) latest = listed;
                 fallback = (_acpTranscript.Count == 0 ? before.Created : null) ?? before.Updated;
+                question = _acpTranscript.FirstOrDefault()?.Messages.FirstOrDefault(m => m.Role == "user")?.Text;
             }
-            _tabs.RememberAcpActivity(root, id, latest, fallback);
+            _tabs.RememberAcpActivity(root, id, latest, fallback, RecentSessionStore.QuestionTitle(question));
         }
 
+        /// <summary>The Antigravity conversation a list row names. Any conversation of the workspace may ask: all show the same list.</summary>
         internal string ResolveAcpHistory(JObject args)
         {
-            var id = args.GetString("id");
-            lock (_stateLock)
-            {
-                if (id == null || args.GetString("root") != _workingDirectory || _acpHistory?.Contains(id) != true || _sessionSwitchUncertain)
-                    throw new InvalidOperationException(PompLanguage.Pick("이 작업 영역의 Antigravity 대화를 다시 선택해 주세요.", "Select an Antigravity session from this workspace again."));
-                return id;
-            }
+            var root = ConversationRoot;
+            string? active;
+            lock (_stateLock) active = _info.SessionId;
+            if (args.GetString("id") is string id && string.Equals(NormalizePath(args.GetString("root")), NormalizePath(root), StringComparison.OrdinalIgnoreCase) &&
+                _tabs.ListAcpSessions(root, active).Any(row => (string?)row["id"] == id)) return id;
+            throw new InvalidOperationException(PompLanguage.Pick("이 작업 영역의 Antigravity 대화를 다시 선택해 주세요.", "Select an Antigravity session from this workspace again."));
         }
 
-        internal async Task PublishAcpHistoryAsync(JObject args, string? error = null)
+        internal void SetAcpName(string name)
         {
-            var root = ConversationRoot;
-            var answer = new JObject { ["requestId"] = args.GetString("requestId"), ["root"] = root, ["entries"] = new JArray() };
+            SessionInfoPayload updated;
+            string id;
+            lock (_stateLock)
+            {
+                id = _info.SessionId ?? throw new InvalidOperationException(PompLanguage.Pick("대화가 준비되지 않았어요.", "The conversation is not ready."));
+                updated = _info = CloneInfo(_info);
+                updated.SessionName = name;
+            }
+            _tabs.SetAcpTitle(ConversationRoot, id, name);
+            PostSessionInfo(updated);
+            NotifyConversationChanged();
+        }
+
+        /// <summary>Keeps what the CLI reports, so that every conversation of the workspace can list it. A CLI that cannot list leaves the known rows.</summary>
+        private async Task RefreshAcpSessionsAsync(string root)
+        {
+            if (_acpClient is not { } client) return;
             try
             {
-                var client = _acpClient ?? throw new InvalidOperationException(AcpLocalOnly);
+                var listed = new Dictionary<string, ConversationTabStore.AcpSessionRow>(StringComparer.Ordinal);
+                foreach (var item in (await client.WorkspaceSessionsAsync(CurrentEpochToken()).ConfigureAwait(false)).OfType<JObject>())
+                {
+                    // The store keeps milliseconds: anything finer would look like a change at every refresh.
+                    DateTime? Time(string field) => RecentSessionStore.TimestampUtc(item[field]) is DateTime at ? at.AddTicks(-(at.Ticks % TimeSpan.TicksPerMillisecond)) : (DateTime?)null;
+                    var title = LimitPlanText(OneLine(item.GetString("title") ?? ""), 160);
+                    listed[AcpPrefix + item.GetString("sessionId")] = new ConversationTabStore.AcpSessionRow
+                    { Title = title.Length == 0 ? null : title, UpdatedUtc = Time("updatedAt"), LastMessageUtc = Time("lastMessageAt") };
+                }
+                if (ReferenceEquals(client, _acpClient)) _tabs.RememberAcpSessions(root, listed);
+            }
+            catch (Exception ex) when (!_disposeCts.IsCancellationRequested) { _logger.Warn("Could not refresh the Antigravity conversations: " + ex.Message); }
+        }
+
+        /// <summary>
+        /// A list command from an Antigravity conversation, or for one. The row's kind decides how it is carried out, not the conversation that asks.
+        /// </summary>
+        private async Task HandleAcpHistoryAsync(JObject args, Func<string, string, bool>? ownedElsewhere,
+            Func<string, string, string, CancellationToken, Task<bool>>? renameElsewhere)
+        {
+            var root = ConversationRoot;
+            string? error = null, preview = null;
+            try
+            {
                 var action = args.GetString("action") ?? "refresh";
                 var targetId = args.GetString("id");
                 if (action == "rename")
@@ -656,79 +696,47 @@ namespace Pomp.Hosting
                     var name = args.GetString("name");
                     if (name == null || name.Any(char.IsControl) || (name = name.Trim()).Length < 1 || name.Length > 120)
                         throw new ArgumentException(PompLanguage.Pick("세션 이름이 올바르지 않아요.", "The session name is invalid."));
-                    string resolved;
-                    if (targetId != null)
+                    if (targetId == null)
                     {
-                        resolved = ResolveAcpHistory(args);
+                        if (args.GetString("sessionId") is string reqId && reqId != ConversationId)
+                            throw new InvalidOperationException(PompLanguage.Pick("다른 대화로 바뀌었어요.", "Switched to another conversation."));
+                        SetAcpName(name);
+                    }
+                    else if (!IsAcpId(targetId))
+                    {
+                        var store = new RecentSessionStore(_environment.DataDirectory, root);
+                        var target = await Task.Run(() => store.ResolveForRename(args.GetString("root") ?? "", targetId, args.GetString("sessionId") ?? "", null, null, null), _disposeCts.Token).ConfigureAwait(false);
+                        if (renameElsewhere == null || !await renameElsewhere(target.SessionId, target.Path, name, _disposeCts.Token).ConfigureAwait(false))
+                            await Task.Run(() => store.RenameOffline(target.Path, target.SessionId, name), _disposeCts.Token).ConfigureAwait(false);
                     }
                     else
                     {
-                        var currentId = ConversationId ?? throw new InvalidOperationException(PompLanguage.Pick("대화가 준비되지 않았어요.", "The conversation is not ready."));
-                        if (args.GetString("sessionId") is string reqId && reqId != currentId)
-                            throw new InvalidOperationException(PompLanguage.Pick("다른 대화로 바뀌었어요.", "Switched to another conversation."));
-                        resolved = currentId;
-                    }
-                    _tabs.SetAcpTitle(root, resolved, name);
-                    if (string.Equals(resolved, ConversationId, StringComparison.Ordinal))
-                    {
-                        SessionInfoPayload updated;
-                        lock (_stateLock)
-                        {
-                            updated = _info = CloneInfo(_info);
-                            updated.SessionName = name;
-                        }
-                        PostSessionInfo(updated);
-                        NotifyConversationChanged();
+                        var resolved = ResolveAcpHistory(args);
+                        if (resolved == ConversationId) SetAcpName(name);
+                        else if (renameElsewhere == null || !await renameElsewhere(resolved, "", name, _disposeCts.Token).ConfigureAwait(false))
+                            _tabs.SetAcpTitle(root, resolved, name);
                     }
                 }
+                else if (action == "delete" && targetId != null && !IsAcpId(targetId))
+                    await DeleteRecentSessionAsync(new RecentSessionStore(_environment.DataDirectory, root), args, root, null, _disposeCts.Token, ownedElsewhere).ConfigureAwait(false);
                 else if (action == "delete")
                 {
                     var resolved = ResolveAcpHistory(args);
+                    if (ownedElsewhere?.Invoke(resolved, "") == true) throw new SessionDeletionException(OpenElsewhere);
                     _tabs.HideAcpSession(root, resolved);
-                    if (string.Equals(resolved, ConversationId, StringComparison.Ordinal))
-                    {
-                        await StartAcpAsync(true, _disposeCts.Token, fresh: true).ConfigureAwait(false);
-                        client = _acpClient ?? throw new InvalidOperationException(AcpLocalOnly);
-                    }
+                    if (resolved == ConversationId) await StartAcpAsync(true, _disposeCts.Token, fresh: true).ConfigureAwait(false);
+                    else { _tabs.Remove(root, resolved); PublishTabs(); }
                 }
+                else if (action == "preview" && targetId != null && !IsAcpId(targetId)) preview = targetId;
                 else if (action is not ("refresh" or "switch"))
-                {
                     error = PompLanguage.Pick("지원하지 않는 세션 기록 명령이에요.", "Unsupported session history action.");
-                }
-                var rows = await client.WorkspaceSessionsAsync(CurrentEpochToken()).ConfigureAwait(false);
-                var partners = _tabs.All(root);
-                var meta = _tabs.ReadAcpMeta(root);
-                var entries = new List<JObject>();
-                var active = ConversationId;
-                answer["current"] = new JObject { ["sessionId"] = active, ["name"] = ConversationName };
-                foreach (var item in rows.OfType<JObject>())
-                {
-                    var id = AcpPrefix + item.GetString("sessionId");
-                    if (id.Length <= AcpPrefix.Length || id.Length > 256 || id.Any(char.IsControl)) continue;
-                    if (meta.Hidden.Contains(id) && id != active) continue;
-                    var displayName = meta.Titles.TryGetValue(id, out var custom) ? custom : item.GetString("title");
-                    var entry = new JObject
-                    {
-                        ["id"] = id, ["sessionId"] = id, ["name"] = displayName, ["modifiedUtc"] = item["updatedAt"], ["current"] = id == active,
-                        ["partner"] = partners.TryGetValue(id, out var p) && p.Kind != "main" ? PompJson.ToJObject(p) : null,
-                    };
-                    var activity = RecentSessionStore.TimestampUtc(item["lastMessageAt"]);
-                    if (meta.ActivityUtc.TryGetValue(id, out var saved) && (!activity.HasValue || saved > activity)) activity = saved;
-                    if (activity.HasValue) entry["activityUtc"] = activity.Value.ToString("O", System.Globalization.CultureInfo.InvariantCulture);
-                    entries.Add(entry);
-                }
-                var hidden = StateBudget.Fit(entries, StateBudget.Bytes(new UiMessage(UiMessageTypes.SessionHistoryState, answer)) + 2048);
-                if (hidden > 0) answer["hidden"] = hidden;
-                answer["entries"] = new JArray(entries);
-                lock (_stateLock)
-                {
-                    if (!ReferenceEquals(client, _acpClient)) return;
-                    _acpHistory = new HashSet<string>(entries.Select(e => (string)e["id"]!), StringComparer.Ordinal);
-                }
             }
-            catch (Exception ex) { error ??= ex.Message; }
-            if (error != null) answer["error"] = error;
-            _ui.Post(UiMessageTypes.SessionHistoryState, answer, UiDelivery.State);
+            catch (Exception ex)
+            {
+                _logger.Warn("Antigravity conversation list command failed: " + ex.Message);
+                error = ex.Message;
+            }
+            await PublishManagedHistoryAsync(root, args.GetString("requestId"), error, preview).ConfigureAwait(false);
         }
     }
 }

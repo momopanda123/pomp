@@ -1,4 +1,5 @@
-import { useWorkScope, useWorkSnapshot, type WorkState } from './work/store';
+import { isCurrentJob, isRunningJob } from './components/BackgroundRunControls';
+import { useWorkSnapshot, type WorkState } from './work/store';
 import type { AutomationRun, SessionInfoPayload } from './protocol';
 import type { ConversationPlan } from './conversationProtocol';
 
@@ -12,7 +13,7 @@ export interface WorkAttention {
  * non-cancelled/non-skipped/non-abandoned tasks only while streaming or async work is pending.
  * Problems = current agent findings and compiler errors/warnings.
  * Terminal = queued/running jobs plus one connected starting/running/closing PTY.
- * Background = live registered jobs whose status is running/queued/pending/inProgress.
+ * Background = current registered jobs (live snapshot, or this conversation's `pomp-` workers) that are running/queued/pending/inProgress.
  * Hooks = failed/error/pending/queued/awaitingApproval, 'awaiting approval',
  * 'blocked or failed', or error-bearing history entries, with at least one while a hook runs, plus the automation runs that need the user.
  * These badges never issue host commands and keep no browser storage.
@@ -27,7 +28,10 @@ export function getWorkAttention(state: WorkState, session: SessionInfoPayload |
     plan: planAttention,
     codeReview: state.problems.items.length,
     terminal: state.terminal.jobs.filter(job => ['queued', 'running'].includes(job.state)).length + (state.interactive.enabled === true && state.interactive.supported === true && state.interactive.connected && ['starting', 'running', 'closing'].includes(state.interactive.state) ? 1 : 0),
-    background: state.background?.state === 'live' ? state.background.jobs.filter(job => ['running', 'queued', 'pending', 'inProgress'].includes(job.status)).length : 0,
+    background: state.background && (state.background.state === 'live'
+      ? (!state.background.sessionId || (!!session?.sessionId && state.background.sessionId === session.sessionId))
+      : (!!session?.sessionId && state.background.sessionId === session.sessionId))
+      ? state.background.jobs.filter(job => isCurrentJob(state.background, job) && isRunningJob(job)).length : 0,
     hooks: Math.max(hookEntries, state.hooks?.running ? 1 : 0) + automationRunsForUser(state).length,
   };
 }
@@ -67,8 +71,6 @@ export function workBadgeKeys(state: WorkState): string[] {
   return keys;
 }
 
-/** Session identity scopes the shared panel store; switching workspace/session clears stale badges and panel data. */
 export function useWorkAttention(session: SessionInfoPayload | null, plans?: readonly ConversationPlan[]): WorkAttention {
-  useWorkScope(session?.workingDirectory ?? '', session?.sessionId);
   return getWorkAttention(useWorkSnapshot(), session, plans);
 }

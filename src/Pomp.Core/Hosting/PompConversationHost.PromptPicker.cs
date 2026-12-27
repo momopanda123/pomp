@@ -153,7 +153,7 @@ namespace Pomp.Hosting
                 {
                     var saved = rows[i];
                     if (!PompSession.IsAcpId(saved.SessionId) || meta.Hidden.Contains(saved.SessionId)) continue;
-                    if (meta.Titles.TryGetValue(saved.SessionId, out var title)) titles[saved.SessionId] = title;
+                    if (meta.TitleOf(saved.SessionId) is string title) titles[saved.SessionId] = title;
                     if (!saved.Open) history.Add(saved);
                 }
             }

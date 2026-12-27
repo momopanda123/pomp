@@ -54,7 +54,8 @@ interface Account {
   accountLabel?: string;
   /** The tab's display name (providerLabel). */
   name: string;
-  kind: AccountKind;
+  /** Unknown while the provider is not listed: usage alone does not say how the account signed in. */
+  kind?: AccountKind;
   /** Signed in as far as the provider list knows: a row that only has usage numbers has nothing to sign out of. */
   authenticated: boolean;
   reauth?: boolean;
@@ -227,7 +228,7 @@ function AccountItem({ account, allReports, cmd, disabled, current, modelId, loa
           <span className="acct-who">
             <span className="acct-title">
               <span className="acct-name">{revealControls(account.name)}</span>
-              <AccountKindBadge kind={account.kind} testId={`account-kind-${account.testKey}`} />
+              {account.kind && <AccountKindBadge kind={account.kind} testId={`account-kind-${account.testKey}`} />}
               {account.multiAccount && account.active && <Badge tone="ok" icon="check" testId={`account-active-${account.testKey}`}>{t('setup.keys.active')}</Badge>}
             </span>
             {headLabel && <span className="acct-label" data-testid="account-label" title={plainControls(headLabel)}>{revealControls(headLabel)}</span>}
@@ -353,6 +354,8 @@ export function AccountsSection({ setup, cmd, state, usageBusy, usageError, loca
       else unmatchedByProvider.set(report.provider, [report]);
     }
     for (const [providerId, providerReports] of unmatchedByProvider) {
+      // The host's own ACP row arrives before omp's list: a provider that is not listed yet has no known sign-in kind.
+      const reportKind: AccountKind | undefined = providers?.some((provider) => provider.id === providerId) ? 'apiKey' : undefined;
       const displayName = providerLabel(providerId, providerName(providers, providerId));
       const existingCount = list.filter((account) => account.id === providerId).length;
       if (existingCount === 0 && providerReports.length === 1) {
@@ -362,7 +365,7 @@ export function AccountsSection({ setup, cmd, state, usageBusy, usageError, loca
           openKey: `account:${providerId}`,
           id: providerId,
           name: displayName,
-          kind: 'apiKey',
+          kind: reportKind,
           authenticated: false,
           reports: providerReports,
         });
@@ -376,7 +379,7 @@ export function AccountsSection({ setup, cmd, state, usageBusy, usageError, loca
             id: providerId,
             accountLabel: formatUsageAccountLabel(report, reports),
             name: displayName,
-            kind: 'apiKey',
+            kind: reportKind,
             authenticated: false,
             reports: [report],
           });

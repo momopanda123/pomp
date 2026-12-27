@@ -19,7 +19,10 @@ namespace Pomp.Hosting
             public SessionDeletionException(string message) : base(message) { }
         }
 
-        private async Task DeleteRecentSessionAsync(RecentSessionStore store, JObject args, string root, OmpConnection connection, CancellationToken token, Func<string, string, bool>? ownedElsewhere)
+        private static string OpenElsewhere => PompLanguage.Pick("다른 탭에서 열려 있는 대화예요. 해당 탭을 닫은 뒤 삭제해 주세요.", "This conversation is open in another tab. Close that tab before deleting it.");
+
+        /// <param name="connection">This conversation's omp, which must not own the target; null for an Antigravity conversation, which has none.</param>
+        private async Task DeleteRecentSessionAsync(RecentSessionStore store, JObject args, string root, OmpConnection? connection, CancellationToken token, Func<string, string, bool>? ownedElsewhere)
         {
             if (!(_environment is IPompRecycleBin recycle)) throw new SessionDeletionException(PompLanguage.Pick("휴지통을 사용할 수 없어요.", "The Recycle Bin is unavailable."));
             if (_terminalJobs.HasUnfinishedWork || _interactiveTerminal.HasUnfinishedWork) throw new SessionDeletionException(PompLanguage.Pick("실행 중인 터미널 작업이 있어요.", "A terminal job is still running."));
@@ -37,7 +40,7 @@ namespace Pomp.Hosting
                 throw new SessionDeletionException(PompLanguage.Pick("이 작업 영역의 대화 파일을 확인할 수 없어요.", "Could not validate this workspace's conversation file."));
             }
             if (ownedElsewhere?.Invoke(target.SessionId, target.Path) == true)
-                throw new SessionDeletionException(PompLanguage.Pick("다른 탭에서 열려 있는 대화예요. 해당 탭을 닫은 뒤 삭제해 주세요.", "This conversation is open in another tab. Close that tab before deleting it."));
+                throw new SessionDeletionException(OpenElsewhere);
             if (target.SessionId == id || SameSessionPath(target.Path, path))
             {
                 // A fresh, unnamed conversation is already the empty destination. Do not manufacture another one to delete it.
@@ -53,14 +56,17 @@ namespace Pomp.Hosting
                 target = await Task.Run(() => store.ResolveForDeletion(selectedRoot, selectedHandle, selectedSessionId, nextPath, nextId, nextName), token).ConfigureAwait(false);
             }
             // Reconfirm immediately before recycling; the active engine must no longer own the target.
-            var current = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
-            if (!current.Success || current.Data is not JObject state || string.IsNullOrEmpty(state.GetString("sessionId")) || state.GetString("sessionId") == target.SessionId || SameSessionPath(state.GetString("sessionFile"), target.Path))
-                throw new SessionDeletionException(PompLanguage.Pick("활성 대화를 확인하지 못했어요.", "The active conversation could not be confirmed."));
-            if (state.GetBool("isStreaming") == true || state.GetBool("hasPendingAsyncWork") == true || state.GetBool("isSettled") != true)
-                throw new SessionDeletionException(PompLanguage.Pick("현재 세션이나 백그라운드 작업이 진행 중이에요.", "The current session or background work is still running."));
+            if (connection != null)
+            {
+                var current = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
+                if (!current.Success || current.Data is not JObject state || string.IsNullOrEmpty(state.GetString("sessionId")) || state.GetString("sessionId") == target.SessionId || SameSessionPath(state.GetString("sessionFile"), target.Path))
+                    throw new SessionDeletionException(PompLanguage.Pick("활성 대화를 확인하지 못했어요.", "The active conversation could not be confirmed."));
+                if (state.GetBool("isStreaming") == true || state.GetBool("hasPendingAsyncWork") == true || state.GetBool("isSettled") != true)
+                    throw new SessionDeletionException(PompLanguage.Pick("현재 세션이나 백그라운드 작업이 진행 중이에요.", "The current session or background work is still running."));
+            }
             token.ThrowIfCancellationRequested();
             lock (_stateLock)
-                if (!ReferenceEquals(connection, _epochConnection) || _sessionSwitchUncertain || !string.Equals(root, _workingDirectory, StringComparison.OrdinalIgnoreCase)) throw new OperationCanceledException(token);
+                if (!ReferenceEquals(connection, _epochConnection) || (connection != null && _sessionSwitchUncertain) || !string.Equals(root, _workingDirectory, StringComparison.OrdinalIgnoreCase)) throw new OperationCanceledException(token);
             target.Validate();
             await recycle.RecycleAsync(target.Paths, token).ConfigureAwait(false);
             // Once recycled, finish local cleanup even if a newer engine epoch cancels its own work.
@@ -79,7 +85,7 @@ namespace Pomp.Hosting
             lock (_stateLock)
             {
                 if (_queueSession == target.SessionId) { _chatQueue.Clear(); _queueSession = null; _queueReason = null; _queuePaused = false; }
-                if (_partnerSession == target.SessionId) { _partnerSession = null; _partner = new ConversationPartnerPayload(); _partnerMessage = null; _teamInstances.Clear(); _unavailableTeams.Clear(); }
+                if (_partnerSession == target.SessionId) { _partnerSession = null; _partner = new ConversationPartnerPayload(); }
                 _recordedSession = "";
             }
             PublishChatQueue(); PublishTabs(); PublishRunHistory();

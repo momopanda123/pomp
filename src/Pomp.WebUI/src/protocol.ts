@@ -391,12 +391,12 @@ export type SetupCommand = { requestId: string } & (
   | { action: 'connectSharedModels'; address: string; code: string }
   /** Signs out of one stored account (`credentialId`), or every login omp stored for the provider when omitted; POMP-saved API keys stay. */
   | { action: 'logout'; provider: string; credentialId?: number }
-  | { action: 'setModel'; provider: string; modelId: string }
+  | { action: 'setModel'; sessionId?: string; provider: string; modelId: string }
   | { action: 'setEditorModel'; choice: 'auto' | 'chat' }
   | { action: 'setEditorModel'; choice: 'model'; provider: string; modelId: string }
   | { action: 'setModelRole'; role: ModelRoleKey; choice: 'auto' }
   | { action: 'setModelRole'; role: ModelRoleKey; choice: 'model'; provider: string; modelId: string }
-  | { action: 'setThinking'; level: string }
+  | { action: 'setThinking'; sessionId?: string; level: string }
 );
 
 export interface ThemePayload {
@@ -647,7 +647,6 @@ export interface SessionInfoPayload {
   sessionId?: string;
   sessionName?: string;
   contextUsage?: ContextUsage;
-  threeTurnCompaction?: boolean;
   isStreaming: boolean;
   workingDirectory?: string;
   /** omp's fast mode (priority service tier); absent before the first engine state. */
@@ -801,16 +800,12 @@ export interface ComposerPrefill {
   pickTarget?: boolean;
 }
 
-/** Which omp engine runs: the one the POMP package ships and pins (verified), or another one (options path, installed omp). */
+/** Which installed omp runs: the options path, or the one found on this PC. */
 export interface EngineInfo {
-  source: 'bundled' | 'settings' | 'installed';
-  /** Known for the bundled engine (its manifest) and, after `omp --version`, for others. */
+  source: 'settings' | 'installed';
+  /** Known after `omp --version`. */
   version?: string;
-  /** Exactly the engine this POMP release was tested with (size and SHA-256 checked). */
-  verified: boolean;
-  /** The omp version this POMP release ships; absent in a development package without an engine. */
-  expectedVersion?: string;
-  /** Path of an engine that is not the bundled one. */
+  /** Path of the omp executable. */
   path?: string;
 }
 

@@ -1,4 +1,4 @@
-// node --test tests/chat-edit-choice.mjs — real packaged engine, temporary workspace, scripted local model.
+// node --test tests/chat-edit-choice.mjs — real installed engine, temporary workspace, scripted local model.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { findOmpEngine } from './lib/omp-engine.mjs';
 
 // Use the real chat page and a disposable WebView transport instead of manufacturing the user's response.
 async function openChat(temp) {
@@ -98,11 +99,11 @@ for (const approval of ['yolo','always-ask']) test(`edit plans gate file edits o
   });
   server.listen(0,'127.0.0.1'); await once(server,'listening');
   Object.assign(env,{OMP_SKIP_SETUP:'1',PI_AUTO_QA:'0',PI_AUTO_QA_PUSH:'0',POMP_HOST:'1',POMP_LANGUAGE:'ko',POMP_LOCAL_MODELS:JSON.stringify([{id:'local-proof',name:'Loopback',address:`http://127.0.0.1:${server.address().port}/v1`}])});
-  const version=(await readFile('engines/omp/engine.props','utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
+  const engine=findOmpEngine();
   const ext=resolve('src/Pomp.OmpExtension/extensions');
   // POMP's overlay is not used here; like it, make every tool a direct call under its own name.
   const config=join(temp,'tools.yml'); await writeFile(config,'tools:\n  commands: false\n');
-  const child=spawn(process.env.POMP_TEST_ENGINE??resolve('artifacts/engines/omp',version,'omp.exe'),['--mode','rpc-ui','--cwd',cwd,'--session-dir',join(temp,'sessions'),'--config',config,'--no-extensions','--no-skills','--no-rules','--no-context-files','--approval-mode',approval,'-e',join(ext,'local-models.ts'),'-e',join(ext,'questions.ts'),'-e',join(ext,'live-edits.ts'),'--model','local-proof/test-model'],{cwd,env,windowsHide:true,stdio:'pipe'});
+  const child=spawn(engine,['--mode','rpc-ui','--cwd',cwd,'--session-dir',join(temp,'sessions'),'--config',config,'--no-extensions','--no-skills','--no-rules','--no-context-files','--approval-mode',approval,'-e',join(ext,'local-models.ts'),'-e',join(ext,'questions.ts'),'-e',join(ext,'live-edits.ts'),'--model','local-proof/test-model'],{cwd,env,windowsHide:true,stdio:'pipe'});
   const closed=once(child,'close'); let stderr=''; child.stderr.on('data',c=>stderr=(stderr+c).slice(-1500));
   const frames=[],changed=new EventEmitter(),approvals=[];
   createInterface({input:child.stdout}).on('line',line=>{

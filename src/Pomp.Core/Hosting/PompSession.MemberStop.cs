@@ -35,9 +35,18 @@ namespace Pomp.Hosting
         private void PublishMemberStopAvailability(JArray commands) =>
             _backgroundAgents.SetStopAvailable(commands.OfType<JObject>().Any(c => (string?)c["name"] == MemberStopCommand));
 
+        /// <summary>A worker POMP runs itself (team member, Ultra task): cancels only that one.</summary>
+        private bool TryStopHostTeamMember(string id)
+        {
+            if (!_hostTeamJobs.TryGetValue(id, out var job)) return false;
+            Cancel(job);
+            return true;
+        }
+
         /// <summary>Stops one member; throws with the engine's reason when it did not stop. The member id was checked against the shown jobs.</summary>
         private async Task StopMemberAsync(string id, CancellationToken token)
         {
+            if (TryStopHostTeamMember(id)) return;
             OmpConnection? origin;
             lock (_stateLock) origin = _bridgeState.State == BridgeState.Running ? _epochConnection : null;
             if (origin == null) throw new InvalidOperationException(PompLanguage.Pick("연결되어 있지 않아요.", "Not connected."));
@@ -46,6 +55,7 @@ namespace Pomp.Hosting
             _memberStops[request] = ticket;
             try
             {
+                using var writes = _writeHolds.Begin(origin, id);
                 // An extension command runs at once, also while the main turn streams; it starts no turn of its own.
                 var response = await origin.SendCommandAsync(OmpCommands.Prompt("/" + MemberStopCommand + " " + id + " --request " + request), MemberStopWait, token).ConfigureAwait(false);
                 if (!response.Success) throw new InvalidOperationException(response.Error ?? PompLanguage.Pick("중지 요청이 거부됐어요.", "The stop request was refused."));

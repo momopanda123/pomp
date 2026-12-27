@@ -1,18 +1,18 @@
-// node --test tests/knowledge-batch-inline.mjs — real bundled RPC engine, private profile, loopback only.
+// node --test tests/knowledge-batch-inline.mjs — real installed RPC engine, private profile, loopback only.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once, EventEmitter } from 'node:events';
-import { access, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { findOmpEngine } from './lib/omp-engine.mjs';
 
 test('knowledge waits for a one-shot disclosure decision and batches pin the exact model and endpoint', { timeout: 90000 }, async t => {
-  const version = (await readFile('engines/omp/engine.props', 'utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
-  const engine = process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp', version, 'omp.exe');
+  const engine = findOmpEngine();
   await access(engine);
   const root = await mkdtemp(join(tmpdir(), 'pomp-summary-'));
   const cwd = join(root, 'workspace'); await mkdir(cwd);

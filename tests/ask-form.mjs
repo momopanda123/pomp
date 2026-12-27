@@ -6,11 +6,12 @@ import { spawn } from 'node:child_process';
 import { once, EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { findOmpEngine } from './lib/omp-engine.mjs';
 
 let temp, vite, browser, base, requestCount = 0;
 
@@ -376,8 +377,7 @@ test('answers survive another request taking the card\'s place, in the light the
 
 // A scripted model calls ask with a form; the engine sends one `form` request; the chat page answers it; the values reach the model.
 test('real engine: an ask form is answered in the chat page and its values reach the model', { timeout: 120000 }, async t => {
-  const pinned = (await readFile('engines/omp/engine.props', 'utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
-  const engine = process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp', pinned, 'omp.exe');
+  const engine = findOmpEngine();
 
   const home = await mkdtemp(join(tmpdir(), 'pomp-ask-engine-'));
   const env = Object.fromEntries(['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP'].filter(k => process.env[k]).map(k => [k, process.env[k]]));

@@ -212,6 +212,8 @@ export function ApiKeySection({ setup, cmd, connected, locale, inert, defaultOpe
     }
     return ordinals;
   }, [setup.keys]);
+  // An API-key entry omp cannot use takes no new key. An unavailable sign-in says nothing about the same provider's key.
+  const unusable = useMemo(() => new Set(setup.providers?.filter((provider) => provider.kind === 'apiKey' && !provider.available).map((provider) => provider.id)), [setup.providers]);
   const choices = useMemo(() => [
     { id: LOCAL, label: t('setup.local.option'), hostName: '', envVar: '', count: 0 },
     ...keyProviders.map((provider) => ({ id: provider.id, label: providerLabel(provider.id, provider.label), hostName: provider.label, envVar: provider.envVar, count: keyCounts.get(provider.id) ?? 0 })),
@@ -261,7 +263,7 @@ export function ApiKeySection({ setup, cmd, connected, locale, inert, defaultOpe
                   className={`prov-tile${choice.count > 0 ? ' connected' : ''}`}
                   data-testid={choice.id === LOCAL ? 'key-provider-local' : `key-provider-${choice.id}`}
                   data-provider={choice.id === LOCAL ? undefined : choice.id}
-                  disabled={inert}
+                  disabled={inert || unusable.has(choice.id)}
                   title={plainControls(choice.id === LOCAL ? choice.label : `${choice.hostName} (${choice.id})`)}
                   onClick={() => pickProvider(choice.id)}
                 >
@@ -269,6 +271,7 @@ export function ApiKeySection({ setup, cmd, connected, locale, inert, defaultOpe
                     <span className="prov-tile-name">{revealControls(choice.label)}</span>
                     {choice.envVar && <span className="prov-tile-method ui-mono">{revealControls(choice.envVar)}</span>}
                   </span>
+                  {unusable.has(choice.id) && <Badge>{t('setup.add.unavailable')}</Badge>}
                   {choice.count > 0 && (
                     <span className="prov-tile-check">
                       {choice.count > 1 && <span className="prov-tile-count">{choice.count}</span>}

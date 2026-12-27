@@ -1,4 +1,4 @@
-// node --test tests/local-server-api.mjs — the bundled engine against loopback model servers; no real profile, no provider account.
+// node --test tests/local-server-api.mjs — the installed engine against loopback model servers; no real profile, no provider account.
 //
 // A model server saved in the account tab speaks one of three API formats (extensions/local-models.ts). For each, a loopback server
 // that speaks only that format: the engine has to list its models, send the turn to that format's endpoint with the saved key, and
@@ -9,10 +9,11 @@ import { spawn } from 'node:child_process';
 import { once, EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { createHash, createHmac } from 'node:crypto';
-import { access, mkdir, mkdtemp, readFile, rm, watch, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, rm, watch, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { findOmpEngine } from './lib/omp-engine.mjs';
 
 const KEY = 'loopback-key-0123456789';
 const sse = (res, events) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); for (const [event, data] of events) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); res.end(); };
@@ -63,10 +64,9 @@ const FORMATS = {
   },
 };
 
-/** Real bundled engine, private profile and only a loopback model server. */
+/** Real installed engine, private profile and only a loopback model server. */
 async function loopback(t, format, { saved, address, extensions = [], modelId = 'test-model', modelsBody, propsBody, ollamaShow, onChat } = {}) {
-  const version = (await readFile('engines/omp/engine.props', 'utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
-  const engine = process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp', version, 'omp.exe');
+  const engine = findOmpEngine();
   await access(engine);
   const temp = await mkdtemp(join(tmpdir(), 'pomp-server-api-'));
   const env = Object.fromEntries(['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP'].filter(k => process.env[k]).map(k => [k, process.env[k]]));
@@ -302,12 +302,21 @@ test('llama.cpp / Strata local reasoning model discovers efforts, vision, limits
     }
   }
 
-  // With base thinking off, Persistent mode with persistentThinking='high' must NOT be rewritten back to off.
-  send('set_thinking_level', 'set-off-again', { level: 'off' });
-  assert.ok((await wait(f => f.id === 'set-off-again')).success);
-  send('set_pomp_mode', 'mode-p', { mode: 'persistent', maxMinutes: 60, tokenLimit: 0, inherit: false, persistentThinking: 'high' });
-  const modeRes = await wait(f => f.id === 'mode-p');
-  assert.ok(modeRes.success, `persistent mode failed: ${modeRes.error}`);
+  // With base thinking off, a Persistent run at `high` (the host raises the level, then sets the mode) must NOT be rewritten back to off.
+  const setLevel = async (id, level) => {
+    send('set_thinking_level', id, { level });
+    const reply = await wait(f => f.id === id);
+    assert.ok(reply.success, `set_thinking_level(${level}) failed: ${reply.error}`);
+  };
+  const setMode = async (id, mode) => {
+    const encoded = Buffer.from(JSON.stringify({ provider: 'local-proof', model: modelId, ...mode })).toString('base64');
+    send('prompt', id, { message: `/pomp-mode ${encoded}` });
+    const result = await wait(f => f.type === 'prompt_result' && f.id === id);
+    assert.equal(result.status, 'completed', `/pomp-mode failed: ${JSON.stringify(result)}`);
+  };
+  await setLevel('set-off-again', 'off');
+  await setLevel('set-high', 'high');
+  await setMode('mode-p', { mode: 'persistent', clock: 'pomp', inherit: false, deadline: Date.now() + 3600000 });
   const beforePersistent = chatPosts().length;
   send('prompt', 'p-persistent', { message: 'Persistent high check' });
   await wait(f => f.type === 'prompt_result' && f.id === 'p-persistent');
@@ -315,8 +324,16 @@ test('llama.cpp / Strata local reasoning model discovers efforts, vision, limits
   assert.ok(chatPosts().length > beforePersistent && persistentSent);
   assert.equal(persistentSent.enable_thinking, true, 'persistent high must keep enable_thinking=true');
   assert.equal(persistentSent.reasoning_effort, 'high', 'persistent high must send reasoning_effort=high');
-  send('set_pomp_mode', 'mode-n', { mode: 'normal' });
-  assert.ok((await wait(f => f.id === 'mode-n')).success);
+  assert.ok(persistentSent.tools.some(tool => tool.function?.name === 'sleep'), 'the Persistent clock must be on the wire');
+  await setLevel('set-off-persistent', 'off');
+  send('prompt', 'p-persistent-off', { message: 'Persistent off check' });
+  await wait(f => f.type === 'prompt_result' && f.id === 'p-persistent-off');
+  const persistentOff = chatPosts().at(-1)?.body;
+  assert.notEqual(persistentOff, persistentSent);
+  assert.equal(persistentOff.enable_thinking, false, 'persistent off must send enable_thinking=false');
+  assert.equal(persistentOff.reasoning_effort, undefined, 'persistent off must omit reasoning_effort');
+  await setMode('mode-n', { mode: 'normal' });
+  await setLevel('set-off-normal', 'off');
 
   // Inline completion must also truly disable Qwen4 reasoning instead of falling back to low.
   send('get_state', 'state-inline');
@@ -441,8 +458,7 @@ test('local server dying mid-stream fails fast on retry instead of hanging', asy
 });
 
 test('local-models reports online, offline, HTTP error, empty, and recovery statuses at startup and refresh', async t => {
-  const version = (await readFile('engines/omp/engine.props', 'utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
-  const engine = process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp', version, 'omp.exe');
+  const engine = findOmpEngine();
   await access(engine);
   const temp = await mkdtemp(join(tmpdir(), 'pomp-server-status-'));
   const env = Object.fromEntries(['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP'].filter(k => process.env[k]).map(k => [k, process.env[k]]));
@@ -567,8 +583,7 @@ test('local-models reports online, offline, HTTP error, empty, and recovery stat
 });
 
 test('local-models hot-syncs non-shared add, edit, key change, rebind, removal, and rejects forged sync without restart', { timeout: 90000 }, async t => {
-  const version = (await readFile('engines/omp/engine.props', 'utf8')).match(/<PompOmpVersion>([^<]+)/)[1];
-  const engine = process.env.POMP_TEST_ENGINE ?? resolve('artifacts/engines/omp', version, 'omp.exe');
+  const engine = findOmpEngine();
   await access(engine);
   const temp = await mkdtemp(join(tmpdir(), 'pomp-local-hotsync-'));
   const env = Object.fromEntries(['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP'].filter(k => process.env[k]).map(k => [k, process.env[k]]));

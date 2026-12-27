@@ -4,7 +4,7 @@ import { useT } from '../i18n';
 import { memberTranscript } from '../memberTranscript';
 import { send, type AgentsReplyPayload, type BackgroundAgentJob, type BackgroundAgentState, type UltraWorkerStatus } from '../protocol';
 import type { TranscriptItem, UltraWorkerEntryItem, UltraWorkerRun } from '../state';
-import { isRunningJob } from './BackgroundRunControls';
+import { isCurrentJob, isRunningJob } from './BackgroundRunControls';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
 import { plainControls, revealControls } from './RevealControls';
@@ -25,10 +25,10 @@ export function latestPrompt(activePromptId: string | undefined, items: Transcri
 
 /** The engine's jobs of the latest turn, ended ones included. */
 export function turnJobs(state: BackgroundAgentState | undefined, sessionId: string | undefined, promptId: string | undefined, items: TranscriptItem[]): BackgroundAgentJob[] {
-  if (!promptId || !sessionId || state?.state !== 'live' || state.sessionId !== sessionId) return [];
+  if (!promptId || !sessionId || state?.sessionId !== sessionId) return [];
   const start = items.findLastIndex(item => item.kind === 'user' && item.promptId === promptId);
   const tools = new Set(start < 0 ? [] : items.slice(start + 1).filter(item => item.kind === 'tool').map(item => item.toolCallId));
-  return state.jobs.filter(job => job.promptId ? job.promptId === promptId : !!job.parentToolCallId && tools.has(job.parentToolCallId));
+  return state.jobs.filter(job => isCurrentJob(state, job) && (job.promptId ? job.promptId === promptId : !!job.parentToolCallId && tools.has(job.parentToolCallId)));
 }
 
 const ENDED: Record<string, UltraWorkerStatus> = { completed: 'completed', failed: 'error', error: 'error' };
