@@ -308,9 +308,9 @@ Host text the page shows says what happened, the current state or a reason.
 | `chat/assistantEnd` | `{ messageId, stopReason?, errorMessage?, outputTokens?, generationDurationMs? }` | Finalize one bubble. Throughput is its reported output tokens divided by model-call seconds, excluding later tools, approval waits and other calls. |
 | `chat/toolStart` | `{ toolCallId, toolName, args?, isHostTool }` | Collapsible tool card inside the current turn. |
 | `chat/messageTarget` | `{ sessionId, role, bubbleId, promptId?, entryId?, retryEntryId?, canRetry? }` | Binds a live/replayed bubble to its active turn or persisted entry on the current branch. Bubbles with the same `retryEntryId` share one retry action; each keeps its own fork point. Identical text does not identify a target. |
-| `chat/messageActionResult` | `{ requestId, ok, error?, rewindText?, rewindRequestFiles?, rewindAttachments?, rewindReadOnly? }` | Reply to `chat/messageAction {requestId, sessionId, role, bubbleId, action, promptId?, entryId?}`. `cancel` targets the active run. `rewind` branches before the user entry without resending it. The page restores its text, targets, attachments and read-only flag into an empty draft and sets `includeEditorContext` to `false` if it restores targets. `retry` branches before the entry and resubmits its original payload; `fork` includes the selected entry. `{requestId, sessionId, action: "continue", promptId}` appends a follow-up only for the latest stopped turn on the current branch, without resending the original prompt or draining a paused queue. |
-| `chat/olderHistory` | `{ sessionId, cursor, remaining }` | A long restored conversation showed only its newest items; `cursor` older items remain. Sent after the initial slice. Scrolling near the top asks for them with `chat/loadOlder`. |
-| `chat/olderLoaded` | `{ requestId, sessionId, ok, stale?, before?, nextCursor?, remaining?, frames? }` | Reply to `chat/loadOlder`. `frames` are the restored transcript messages of the page, inserted above the current items with the scroll position kept; `nextCursor` is the next `before` (0 = nothing left). `stale` means the restored history no longer belongs to the shown session. |
+| `chat/messageActionResult` | `{ requestId, ok, error?, rewindText?, rewindRequestFiles?, rewindAttachments?, rewindReadOnly? }` | Reply to `chat/messageAction {requestId, sessionId, role, bubbleId, action, promptId?, entryId?}`. `cancel` targets the active run. `rewind` branches before the user entry without resending it. The page restores its text, targets, attachments and read-only flag into an empty draft. `retry` branches before the entry and resubmits its original payload; `fork` includes the selected entry. `{requestId, sessionId, action: "continue", promptId}` appends a follow-up only for the latest stopped turn on the current branch, without resending the original prompt or draining a paused queue. |
+| `chat/olderHistory` | `{ sessionId, cursor, remaining }` | Older items than those shown remain: pages that no longer fit the replay log, then restored items. `cursor` is opaque to the page. Sent after the initial slice or a replay. Scrolling near the top asks for them with `chat/loadOlder`. |
+| `chat/olderLoaded` | `{ requestId, sessionId, ok, stale?, before?, nextCursor?, remaining?, frames? }` | Reply to `chat/loadOlder`. `frames` are the page's transcript messages (`{ type, payload }`, oldest first), from the replay log's earlier part or from the restored items, inserted above the current items with the scroll position kept. `nextCursor` is the next `before`, as opaque as `cursor` (0 = nothing left). `stale` (with `ok: false`) means the cursor cannot be served: the session is no longer the shown one, or its restored history is gone. |
 | `chat/toolUpdate` | `{ toolCallId, text }` | Progress text; replace, not append. |
 | `chat/toolEnd` | `{ toolCallId, toolName, isError, resultText?, durationMs? }` | `resultText` is already truncated by the host. |
 | `chat/turnEnd` | `{ promptId, status: "completed"\|"aborted"\|"error", error?: { code, message, retryable }, benchmark?: { durationMs, outputTokens?, generationDurationMs? } }` | Re-enable input; show an error banner on `error`. Attach any benchmark to the last assistant bubble of this prompt, not to a new transcript row. |
@@ -473,7 +473,7 @@ When the host measures a native conversation:
 **Reasoning modes**
 
 - `session/mode` is an idle-only selection, not a prompt. Wait for both the correlated success and matching `session/info` before submitting a temporary task. `restoreMode` on the selection and corresponding `chat/send` identifies the prior mode to restore after that task.
-- `mode` is the selection (`normal`, `persistent`, `ultra`); `sentMode` and `sentTier` describe the last outgoing request. A missing tier after dispatch means it was omitted, not `default`. `responseTier` is the raw recognized server echo when present, never a claimed performance improvement.
+- `mode` is the selection (`normal`, `persistent`, `ultra`, or both as `persistent-ultra`); `sentMode` and `sentTier` describe the last outgoing request. A missing tier after dispatch means it was omitted, not `default`. `responseTier` is the raw recognized server echo when present, never a claimed performance improvement.
 - `persistentThinking` selects `auto` or a fixed level supported by the current model, only for Persistent. `auto` uses native adaptive Persistent where available, otherwise omp's per-turn selection. On ACP, `auto` prefers the CLI's automatic level, otherwise selects an advertised level from the scope of the user's request when the previous level can be restored. A fixed level uses the model's ordinary reasoning controls with POMP clock tools and limits (`persistentManaged`). Omitting the selector retains the native or ordinary model default. The selection is independent of the last request's `effort`; without a wire observer, `sentMode` and tier evidence are absent.
 - Ultra is independent of the ordinary reasoning selector. It stays selected when switching between supported main models in the same conversation, including ACP. `ultraManaged` means ordinary provider reasoning instead of a dedicated Ultra effort. `effort` describes the parent request.
 - `ultraWorkers` lists `{worker?, thinking?}` rows in assignment order. Tasks cycle through the rows within a turn. `agent:role-name` selects a role; `model:provider/model-id` pins the actual worker model without changing role permissions. Omitted fields mean automatic assignment or default worker reasoning. `ultraWorker` and `ultraThinking` mirror the first row. Temporary Persistent tasks preserve the full list for restoration.
@@ -613,7 +613,6 @@ It comes from the code editor or Solution Explorer's POMP menu: ask, explain, re
 - It is ignored while a permission/dialog is up, and for unknown views.
 - The page also accepts the Tools ids: `extensions`, `instructions`, `index`, and the older `skills`, `mcp`, `rules`.
 - `hooks` opens Work › 자동화.
-- `background` opens Agents › 작업기록 (Task history).
 
 ### Engine version
 
@@ -652,7 +651,7 @@ It comes from the code editor or Solution Explorer's POMP menu: ask, explain, re
 
 - `chat/replayBegin` is sent after `ui/ready`.
 - The page drops the transcript: messages, tool cards, turn state. It rebuilds it from the following `chat/*` messages.
-- `truncated`: the oldest part of the session is no longer available. Show one notice.
+- `truncated`: the oldest part of the session is no longer available, not even through `chat/loadOlder`. Show one notice.
 - `chat/replayEnd` ends the replayed transcript. Live messages follow.
 - A turn that was still open in the replay stays open. Its `chat/turnEnd` comes live.
 
@@ -709,9 +708,9 @@ A host-level error not tied to a turn. It is sent when:
 | `ui/editorFollow` | `{ requestId, action: "set", live?, bookmarks? }` | Persist the specified editor-follow toggles. |
 | `chat/send` | see [`chat/send`](#chatsend) | Send a message or queue it while busy. |
 | `chat/steer` | same as `chat/send` | Send to the running agent now; an ordinary send when nothing runs. See "Steering". |
-| `chat/loadOlder` | `{ requestId, sessionId, before }` | Load the restored items older than index `before`: about 80 items, starting at a turn, trimmed to stay under 512 KB. |
-| `btw/ask` | `{ requestId, question, recordId? }` | Ask a side question about this conversation. See "Side questions (/btw)". |
-| `btw/cancel` | `{ recordId? }` | Cancel the running side question. |
+| `chat/loadOlder` | `{ requestId, sessionId, before }` | Load the page before the cursor `before`: the last `cursor` or `nextCursor` the host sent, returned unchanged. The host serves the pages that no longer fit the replay log first (up to about 512 KB each), then the restored items (about 80 a page, starting at a turn, trimmed to stay under 512 KB). |
+| `btw/ask` | `{ requestId, sessionId?, question, recordId? }` | Ask a side question about this conversation; refused when `sessionId` is no longer it. See "Side questions (/btw)". |
+| `btw/cancel` | `{ sessionId?, recordId? }` | Cancel the running side question; ignored for another conversation. |
 | `workspace/countDraftTokens` | `{ requestId, root, sessionId, modelId, provider, text, attachments?: [{ path }], requestFiles?: RequestFile[], readOnly?: boolean }` | Count the draft, reference/target metadata and knowledge with the local tokenizer. |
 | `workspace/countBasketTokens` | `{ requestId, root, sessionId?, includeEditorContext, editorSnapshot?, readOnly?: boolean, attachments?: [{ path }], requestFiles?: RequestFile[] }` | Estimate what the next message adds beyond its text. |
 | `workspace/findFiles` | `{ requestId, query, limit? }` | Files for the `@` mention list. |
@@ -721,7 +720,7 @@ A host-level error not tied to a turn. It is sent when:
 | `permission/respond` | `{ requestId, decision: "allow"\|"allowForSession"\|"alwaysAllow"\|"deny", note? }` | Answer one approval request. |
 | `dialog/respond` | `{ requestId, value?, confirmed?, cancelled?, data? }` | Answer one dialog. |
 | `session/fast` | `{ requestId, enabled }` | Toggle omp fast mode. |
-| `session/mode` | `{ requestId, sessionId, mode, restoreMode?, persistentThinking?, ultraWorkers?, ultraWorker?, ultraThinking?, maxMinutes? }` | Select normal, persistent or ultra for this conversation. Only ultra accepts workers or worker levels. Only persistent accepts `persistentThinking` and whole minutes up to `maxMinutes`. The session echoes the selection and chosen limit (`durationMinutes`). |
+| `session/mode` | `{ requestId, sessionId, mode, restoreMode?, persistentThinking?, ultraWorkers?, ultraWorker?, ultraThinking?, maxMinutes? }` | Select normal, persistent, ultra or `persistent-ultra` for this conversation; it is the whole selection, so send what stays too. Only a mode with Ultra accepts workers or worker levels. Only a mode with Persistent accepts `persistentThinking` and whole minutes up to `maxMinutes`. The session echoes the selection and chosen limit (`durationMinutes`). |
 | `ui/composerIme` | `{ action: "sample" \| "hangul" \| "latin" \| "resume" }` | Local WebView host only. Preserve Korean IME mode across external focus loss on the same composer. Never includes preedit or draft text. |
 | `session/new` | `{ requestId }` | Start a fresh omp session. |
 | `bridge/restart` | `{}` | Restart the omp process after `failed`. |
@@ -920,7 +919,8 @@ Payload:
   With the option off the button is hidden and the page says in the chat that it is unavailable. A typed `/computer` that cannot switch
   (another conversation holds it or the host refuses) is told in the chat as well; a click on the button reports to the status bar.
 - Variants such as `/computer:<suffix>` or ones with unusual whitespace that reach the host are intercepted and refused (`send_failed`).
-- One conversation on the PC holds computer use. The host keeps the record in `%LOCALAPPDATA%\Pomp\state\computer-owner.json`
+- One conversation on the PC holds computer use, or several with the option "Screen control in several conversations at once"
+  (`ownerElsewhere` is then absent and further holders are listed in the record's `others`). The host keeps the record in `%LOCALAPPDATA%\Pomp\state\computer-owner.json`
   (`{ instance, pid, processStart, sessionId, label, workspace, updatedAt }`), read and written under the named mutex `Local\Pomp.ComputerOwner`.
   - Switching on takes the record first. When another live conversation holds it (another tab of this POMP or another POMP), the reply is
     `{ ok: false, error: "In use by another conversation: <name>" }` and nothing changes.
@@ -1184,8 +1184,8 @@ omp delivers it in flight when the model and transport support live steering, ot
 - A steer never registers an independent host turn: no `chat/turnStarted`, no `chat/turnEnd`, no second host prompt id.
 - Provider selection does not turn explicit steering into an ordinary queued request. Admission confirms the engine accepted the message, not that the remote provider has consumed it; provider failures can still surface during the run.
 - After omp accepts a steer, `chat/steered` shows the user's bubble where it was sent, marked 작업 중 전달 / Steered. `chat/steered` is part
-  of the replayed transcript. After a conversation switch, the restored transcript shows the steered message once, as a user message
-  of its own.
+  of the replayed transcript. A reopened conversation shows it the same way, inside the turn it was steered into, so the turn keeps its
+  request and its read-only limit.
 - When the run ended before omp took the steer, the host takes it back with `remove_queued_message` (queue `steering`) and sends it
   normally. If omp had already taken it, omp handles it and the host only logs that: omp 18.12.1 starts a run with a steer it gets
   while idle (checked over RPC: `steer` to an idle session answers `success`, then `agent_start` follows and `remove_queued_message`
@@ -1202,9 +1202,11 @@ between turns, the message starts a new child turn. Codex children use the same 
 
 `/btw` opens an empty side panel without sending an empty `btw/ask`. `/btw <question>` opens it and asks omp's side question (`btw`) about the current conversation. The panel's input starts the first topic when no question has been submitted yet.
 
+- While Antigravity answers the conversation, the host adds the running request and its tool activity to the question; `btw/record` shows the user's words only.
+  A standalone Antigravity conversation is answered by a separate private CLI session.
 - omp answers over the conversation's context, including a turn still streaming, as text with no tool use.
   It runs beside the agent: it neither waits for nor blocks the running work.
-- Question and answer are never added to the transcript. The host does not log `btw/*` in the replayed transcript.
+- Question and answer are never added to the transcript. The host does not log `btw/*` in the replayed transcript; it sends the latest `btw/record` and `btw/reply` again when the page returns to the conversation.
 - `btw/ask` without `recordId` starts a topic; with `recordId` (the id of the topic's first record) it is a follow-up, and omp replays
   the topic's earlier turns as context.
 - `btw/reply` answers the request; `ok: false` carries omp's reason (one side question at a time, unknown topic, no model, and so on).
@@ -1212,11 +1214,11 @@ between turns, the message starts a new child turn. Codex children use the same 
   with `status` `running`, `complete`, `cancelled`, `error` or `interrupted`. The last record for an id wins.
   A topic's latest turn is its last follow-up, else the record itself.
 - `btw/delta` appends answer text to the latest turn of `recordId`.
-- The started record can arrive before `btw/reply`; the page recognizes a new topic by its question.
-- Only frames of the current omp process are forwarded.
+- A record can arrive before `btw/reply`. When identical questions overlap, the matching request's reply identifies the topic; the question text alone cannot distinguish them.
+- Only frames of the current omp process are forwarded. A question for a previous session must not start in a new branch.
 - `btw/cancel` cancels the running side question, only of topic `recordId` when given. The page sends it when the panel closes while
   an answer runs, and before a new `/btw` replaces a topic. It never affects the conversation's run.
-- A conversation change (new conversation, switch, tab) cancels the side question in omp; the page closes the panel.
+- The page keeps one panel per conversation. Switching tabs does not cancel the answer; the panel shows it on return.
 
 ### Ultra worker sub-chats
 
@@ -2134,6 +2136,12 @@ A **goal run** (`/goal <text>`) is a separate chat request. Only explicit confir
 - These cancel a goal that is still waiting or running:
   a manual chat message, Stop, a conversation switch, a new conversation, an engine restart.
 
+**Host tool: `chat_sessions`**
+
+- The model reads and messages other conversations of the workspace by the session id that the conversation list copies: `list`, `read`, `send`.
+- `send` asks the user first and uses the relay: the other conversation answers in its own tab and its result comes back (`chat/relaySent`, `chat/relayResult`).
+- Subagents cannot send.
+
 **Model request: `request_goal_run`**
 
 - The model can ask for a goal run with the host tool `request_goal_run` `{ goal, tokenBudget? }`.
@@ -2434,7 +2442,7 @@ UsageReport = { provider, account?, org?, accountId?, credentialId?, credentialI
 | `login.prompt` | The sign-in waits for this input. |
 | `apiKeyProviders` | Supported built-in entries, then additional key-only services from the running omp catalog. The engine supplies the environment variable for each key. Older catalogs without that mapping keep the built-in defaults. |
 | `keys` | Saved keys for currently supported providers. Hidden keys stay in storage. The key itself never leaves the host. |
-| `models[].thinkingLevels` | Explicit levels offered by that worker model. Empty for models without controllable effort; absent when unknown. |
+| `models[].thinkingLevels` | Explicit levels offered by that worker model, as the engine lists them once it is chosen: `off` only for a model that can switch its thinking off. Empty for models without controllable effort; absent when unknown. |
 | `thinkingLevels` | `get_available_thinking_levels` for the current model. |
 | `currentThinking` | The session's thinking level. |
 | `localServers` | Saved model servers, never the key. `api`: the format requests to it go out in (`openai-completions`, `openai-responses` or `anthropic-messages`). `shared`: saved by connecting to another PC's model sharing (a pinned certificate). `status`: live reachability in the running engine (`"online"`, `"offline"`, or `"restartRequired"` for a server added/changed after launch); absent before probed. `statusDetail`: short localized reason when `"offline"`. |
@@ -3462,7 +3470,7 @@ Payload: `{ action: "refresh"|"apply"|"discard"|"openPatch", requestId, root?, i
 - The card shows status, tool count, time, recent tools and an individual stop.
 - The same card is also visible in the partner tab.
 - Only current members without such a call card appear in the collapsible progress row.
-- Agents › 작업기록 (Task history) lists one row per job ID, not per role. A role's active-job count opens that role's tasks.
+- History lists one row per job ID, not per role. A role's active-job count opens that role's tasks.
   A `live` snapshot of another conversation is not listed. Each row leads with the task description, then role, ID and available progress. Active jobs can be stopped individually.
   While the engine generates the label, the first line of the individual assignment (up to 160 characters) serves as its title. The shared prompt is not a title.
   Opening the view sends `workspace/background { action: "refresh" }`.

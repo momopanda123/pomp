@@ -588,7 +588,7 @@ namespace Pomp.Hosting
             foreach (var def in _registry.GetDefinitions())
             {
                 if (def.Hidden == true || def.Name == Pomp.Tools.HostToolNames.RemoveProjectFile) continue;
-                if (!Pomp.Tools.HostToolNames.All.Contains(def.Name) && def.Name is not ("search_codebase" or "build_codebase_context")) continue;
+                if (!Pomp.Tools.HostToolNames.All.Contains(def.Name) && def.Name is not ("search_codebase" or "build_codebase_context") && !AcpMcpServer.IsChatOnlyHostTool(def.Name)) continue;
                 if (!policy.AllowsHostTool(def.Name, readOnlyRun, null)) continue;
                 candidates.Add(new ToolSelectionPayload
                 {

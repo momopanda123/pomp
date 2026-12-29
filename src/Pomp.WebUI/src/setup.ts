@@ -14,6 +14,7 @@ import {
   type ModelRoleKey,
   type ModelShareStateName,
   type PersistentThinking,
+  type SessionMode,
   type SetupEditorModel,
   type SetupLocalServer,
   type SetupLogin,
@@ -816,6 +817,9 @@ const THINKING_KEYS: Readonly<Record<string, MessageKey>> = {
   max: 'thinking.max',
   auto: 'thinking.auto',
 };
+
+export const hasPersistent = (mode?: SessionMode['mode']): boolean => mode === 'persistent' || mode === 'persistent-ultra';
+export const hasUltra = (mode?: SessionMode['mode']): boolean => mode === 'ultra' || mode === 'persistent-ultra';
 
 /** A thinking level in the user's language; a level this page does not know is shown as the host wrote it. */
 export function thinkingLabel(t: Translate, level: string): string {

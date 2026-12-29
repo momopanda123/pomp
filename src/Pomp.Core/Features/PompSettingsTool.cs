@@ -119,7 +119,8 @@ namespace Pomp.Features
                     ["accounts"] = "Accounts tab: sign in, API keys, model selection (helper model and agent/engine role models: smol, slow, task, plan, commit, vision)",
                     ["questions"] = "Chat composer: Q&A on/off decides whether the user picks an edit plan before file changes; tool approvals follow the permission mode, never this switch",
                     ["permissions"] = "Chat composer: permission mode. Manage always-allowed entries in " + OptionsPage + " > Permissions. The project policy is .pomp/permissions.json.",
-                    ["computerUse"] = "Chat composer: the screen & input control button after Live (one conversation on the PC at a time)",
+                    ["computerUse"] = "Chat composer: the screen & input control button after Live (" +
+                        ((settings as IComputerUseSettings)?.ComputerUse.Multiple == true ? "several conversations at the same time" : "one conversation on the PC at a time") + ")",
                     ["voiceInput"] = "Chat composer: the microphone button left of Send dictates into the draft (transcribed on this PC; nothing is sent until the user sends)",
                     ["rulesSkillsHooksMcp"] = "Tools tab",
                     ["agentsAndTeams"] = "Agents tab",

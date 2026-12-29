@@ -1,12 +1,16 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using Pomp.Diagnostics;
 using Pomp.Internal;
+using Pomp.Json;
 using Pomp.Permissions;
 using Pomp.Ui;
 
@@ -67,10 +71,34 @@ namespace Pomp.Hosting
         private readonly List<UiMessage> _transcript = new List<UiMessage>();
         private readonly List<long> _transcriptSizes = new List<long>();
         private long _transcriptBytes;
-        private bool _transcriptTruncated;
 
-        // After trimming dropped the turn that is still running, its remaining messages are skipped up to the next turn start.
-        private bool _transcriptResyncing;
+        // What no longer fits the log, oldest first: compressed pages that the page asks for while scrolling up (chat/loadOlder). Their cursors
+        // continue those of the session's restored items, _olderBase of which come before the first page.
+        private const long MaxOlderPageBytes = 512 * 1024;
+        private const long MaxOlderBytes = 32 * 1024 * 1024;
+        // What answers that are still being written may keep in the log beyond its cut; the oldest of the rest goes to the pages in parts.
+        private const long MaxUnfinishedBytes = 512 * 1024;
+        private const int MaxUnfinishedMessages = 300;
+        private readonly List<OlderPage> _older = new List<OlderPage>();
+        private long _olderBytes;
+        private int _olderBase;
+        private int _olderDropped;
+        // The page that shows a bubble: the last one when an answer goes on over several.
+        private readonly Dictionary<string, OlderPage> _olderBubbles = new Dictionary<string, OlderPage>(StringComparer.Ordinal);
+        // Answers that are wholly on the pages but have not ended, by message id: the start (and target) that opens them again when more text comes.
+        private readonly Dictionary<string, List<UiMessage>> _movedAnswers = new Dictionary<string, List<UiMessage>>(StringComparer.Ordinal);
+        private string? _firstPrompt;
+        private bool _lastTurnReadOnly;
+        // The log is being filled: the page gets the result as one replay (Replay).
+        private bool _restoring;
+
+        // The side question of _sideSession as it stands and the last answer to btw/ask: not part of the log, but missed by a page that shows
+        // another conversation.
+        private string? _sideSession;
+        // The answer so far is kept up to here, as an Antigravity one is; omp's final record has the whole answer.
+        private const int MaxSideAnswerChars = 20000;
+        private JObject? _btwRecord;
+        private UiMessage? _btwReply;
         private long _outboxBytes;
         private long _preReadyBytes;
         private long _pendingBytes;
@@ -349,7 +377,8 @@ namespace Pomp.Hosting
 
         // Check transcript ownership in the same critical section as replay/clear. The lock order
         // is the same as a ready snapshot: hub first, then session state, never the reverse.
-        internal void Post(string type, object? payload, UiDelivery delivery, Func<bool>? isCurrent)
+        /// <summary>False when <paramref name="isCurrent"/> refused: nothing was logged or sent.</summary>
+        internal bool Post(string type, object? payload, UiDelivery delivery, Func<bool>? isCurrent)
         {
             UiMessage message;
             try
@@ -359,25 +388,28 @@ namespace Pomp.Hosting
             catch (Exception ex)
             {
                 _logger.Error("Could not serialize the UI message '" + type + "'", ex);
-                return;
+                return true;
             }
 
             bool startDrain;
             lock (_lock)
             {
-                if (isCurrent != null && !isCurrent()) return;
+                if (isCurrent != null && !isCurrent()) return false;
                 if (delivery == UiDelivery.State) _statePostedDuringResume?.Add(message.Type);
+                KeepSideQuestionLocked(message);
                 // A send can finish validation while its tab has no page. Keep its receipt in this
                 // session's bounded replay log; only a page still tracking the id can act on it.
-                if (delivery == UiDelivery.Transcript || IsSendRejection(message)) LogTranscriptLocked(message);
+                var logged = IsTranscriptMessage(message) && (delivery == UiDelivery.Transcript || IsSendRejection(message));
+                if (logged) LogTranscriptLocked(message);
 
-                startDrain = EnqueueLocked(message, delivery);
+                startDrain = !(logged && _restoring) && EnqueueLocked(message, delivery);
             }
 
             if (startDrain)
             {
                 StartDrain();
             }
+            return true;
         }
 
         /// <summary>Forgets the replayable transcript (a new omp session started: the page clears its transcript too).</summary>
@@ -388,10 +420,88 @@ namespace Pomp.Hosting
                 _transcript.Clear();
                 _transcriptSizes.Clear();
                 _transcriptBytes = 0;
-                _transcriptTruncated = false;
-                _transcriptResyncing = false;
+                _older.Clear();
+                _olderBytes = 0;
+                _olderBase = _olderDropped = 0;
+                _olderBubbles.Clear();
+                _movedAnswers.Clear();
+                _firstPrompt = null;
             }
         }
+
+        /// <summary>
+        /// Fills the log with what <paramref name="restore"/> posts and shows it as one replay: however long the restored conversation is, the
+        /// page gets what fits the log and asks for the rest.
+        /// </summary>
+        internal void Replay(string sessionId, Action restore)
+        {
+            lock (_lock) _restoring = true;
+            try { restore(); }
+            finally
+            {
+                var startDrain = false;
+                lock (_lock)
+                {
+                    _restoring = false;
+                    if (_channel != null && _ready && !_deliveryFailed)
+                    {
+                        AppendReplayLocked(sessionId);
+                        startDrain = !_draining;
+                        _draining = true;
+                    }
+                }
+                if (startDrain) StartDrain();
+            }
+        }
+
+        /// <summary>The session keeps <paramref name="count"/> restored items from before the log (<c>chat/olderHistory</c>).</summary>
+        internal void SetOlderHistory(string sessionId, int count)
+        {
+            lock (_lock) _olderBase = count;
+            Post(UiMessageTypes.ChatOlderHistory, new { sessionId, cursor = count, remaining = count }, UiDelivery.State);
+        }
+
+        /// <summary>
+        /// The page of the log's earlier part before <paramref name="cursor"/> and the cursor of the one before it (0: none); null when the
+        /// cursor belongs to the session's restored items.
+        /// </summary>
+        internal (JArray Frames, int Next)? ReadOlder(int cursor)
+        {
+            OlderPage page;
+            int next;
+            lock (_lock)
+            {
+                if (cursor <= _olderBase) return null;
+                var index = cursor - _olderBase - _olderDropped - 1;
+                if (index < 0 || index >= _older.Count) return (new JArray(), 0);
+                page = _older[index];
+                next = index > 0 || _olderDropped == 0 ? cursor - 1 : 0;
+            }
+
+            JArray frames;
+            using (var reader = new StreamReader(new GZipStream(new MemoryStream(page.Data), CompressionMode.Decompress), Encoding.UTF8))
+                frames = (JArray)PompJson.ParseObject(reader.ReadToEnd())["frames"]!;
+            lock (_lock)
+                foreach (var update in page.Updates.Values.SelectMany(updates => updates))
+                    frames.Add(new JObject { ["type"] = update.Type, ["payload"] = update.Payload!.DeepClone() });
+            return (frames, next);
+        }
+
+        /// <summary>One compressed page, the bubbles it shows and what was reported about them since (branch targets, relay states, an answer's end).</summary>
+        private sealed class OlderPage
+        {
+            internal byte[] Data = Array.Empty<byte>();
+            internal readonly HashSet<string> Bubbles = new HashSet<string>(StringComparer.Ordinal);
+            internal readonly Dictionary<string, List<UiMessage>> Updates = new Dictionary<string, List<UiMessage>>(StringComparer.Ordinal);
+        }
+
+        /// <summary>A side question (<c>/btw</c>) of this conversation is still being answered.</summary>
+        internal bool SideQuestionRunning
+        {
+            get { lock (_lock) return _btwRecord != null && (string?)LatestSideTurn(_btwRecord)["status"] == "running"; }
+        }
+
+        private static JToken LatestSideTurn(JObject record) => record["followUps"]?.LastOrDefault() ?? record;
 
         /// <summary>Messages of the replayable transcript (tests and diagnostics).</summary>
         internal int TranscriptCount
@@ -407,11 +517,12 @@ namespace Pomp.Hosting
 
         // Some providers omit an aborted assistant message when constructing the next model request.
         // Return only the visible tail of the last reply in this turn, never reasoning or an older turn.
-        internal bool TryGetStoppedReply(string? promptId, out string? excerpt)
+        internal bool TryGetStoppedReply(string? promptId, out string? excerpt, out bool readOnly)
         {
             excerpt = null;
             lock (_lock)
             {
+                readOnly = _lastTurnReadOnly;
                 int end = _transcript.FindLastIndex(m => m.Type == UiMessageTypes.ChatTurnEnd || m.Type == UiMessageTypes.ChatTurnStarted);
                 if (end < 0 || _transcript[end].Type != UiMessageTypes.ChatTurnEnd) return false;
                 var result = _transcript[end].Payload;
@@ -452,32 +563,34 @@ namespace Pomp.Hosting
         /// <summary>First user prompt in the live transcript (trimmed single-line, max 120 chars), used as a fallback title before a session is named.</summary>
         internal string? FirstPromptTitle()
         {
-            lock (_lock)
+            lock (_lock) return _firstPrompt ?? FirstLoggedPromptLocked();
+        }
+
+        private string? FirstLoggedPromptLocked()
+        {
+            for (var i = 0; i < _transcript.Count; i++)
             {
-                for (var i = 0; i < _transcript.Count; i++)
+                var frame = _transcript[i];
+                if (frame.Type != UiMessageTypes.ChatTurnStarted) continue;
+                var raw = (string?)frame.Payload?["text"];
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                var sb = new StringBuilder(Math.Min(120, raw!.Length));
+                var prevSpace = false;
+                foreach (var ch in raw)
                 {
-                    var frame = _transcript[i];
-                    if (frame.Type != UiMessageTypes.ChatTurnStarted) continue;
-                    var raw = (string?)frame.Payload?["text"];
-                    if (string.IsNullOrWhiteSpace(raw)) continue;
-                    var sb = new StringBuilder(Math.Min(120, raw!.Length));
-                    var prevSpace = false;
-                    foreach (var ch in raw)
+                    if (char.IsControl(ch) || char.IsWhiteSpace(ch))
                     {
-                        if (char.IsControl(ch) || char.IsWhiteSpace(ch))
-                        {
-                            if (sb.Length > 0 && !prevSpace) { sb.Append(' '); prevSpace = true; }
-                        }
-                        else
-                        {
-                            sb.Append(ch);
-                            prevSpace = false;
-                        }
-                        if (sb.Length >= 120) break;
+                        if (sb.Length > 0 && !prevSpace) { sb.Append(' '); prevSpace = true; }
                     }
-                    var trimmed = sb.ToString().Trim();
-                    if (trimmed.Length > 0) return trimmed;
+                    else
+                    {
+                        sb.Append(ch);
+                        prevSpace = false;
+                    }
+                    if (sb.Length >= 120) break;
                 }
+                var trimmed = sb.ToString().Trim();
+                if (trimmed.Length > 0) return trimmed;
             }
             return null;
         }
@@ -496,19 +609,19 @@ namespace Pomp.Hosting
         /// <summary>Appends a copy to the replay log (lock held); consecutive deltas/updates fold like in the outbox.</summary>
         private void LogTranscriptLocked(UiMessage message)
         {
-            if (!IsTranscriptMessage(message))
+            NoteOlderUpdateLocked(message);
+            if (message.Type == UiMessageTypes.ChatTurnStarted) _lastTurnReadOnly = (bool?)message.Payload!["readOnly"] == true;
+            if (ItemKey(message) is string item && item.StartsWith("assistant:", StringComparison.Ordinal) &&
+                (string?)message.Payload!["messageId"] is string answer && _movedAnswers.TryGetValue(answer, out var opening))
             {
-                return;
-            }
-
-            if (_transcriptResyncing && !IsSendRejection(message) && message.Type != UiMessageTypes.ChatQueued)
-            {
-                if (message.Type != UiMessageTypes.ChatTurnStarted)
+                _movedAnswers.Remove(answer);
+                if (message.Type == UiMessageTypes.ChatAssistantEnd)
                 {
+                    // Nothing of it is in the log: its end (tokens, an error) belongs to the bubble on the page.
+                    NoteBubbleLocked(item, message);
                     return;
                 }
-
-                _transcriptResyncing = false;
+                foreach (var frame in opening) AppendTranscriptLocked(frame);
             }
 
             // A copy: the outbox folds later messages into its own tail, which must not change the logged one (or the reverse).
@@ -521,15 +634,17 @@ namespace Pomp.Hosting
                 _transcriptBytes += merged - _transcriptSizes[index];
                 _transcriptSizes[index] = merged;
             }
-            else
-            {
-                var bytes = MessageBytes(copy);
-                _transcript.Add(copy);
-                _transcriptSizes.Add(bytes);
-                _transcriptBytes += bytes;
-            }
+            else AppendTranscriptLocked(copy);
 
             TrimTranscriptLocked();
+        }
+
+        private void AppendTranscriptLocked(UiMessage message)
+        {
+            var bytes = MessageBytes(message);
+            _transcript.Add(message);
+            _transcriptSizes.Add(bytes);
+            _transcriptBytes += bytes;
         }
 
         /// <summary>
@@ -557,7 +672,11 @@ namespace Pomp.Hosting
             return -1;
         }
 
-        /// <summary>Drops the oldest turns until the log fits again; the log always starts at a turn start (never mid-turn).</summary>
+        /// <summary>
+        /// Moves the oldest part of the log to pages for <see cref="ReadOlder"/> until the log is three quarters full, so that the next messages
+        /// fit without moving it again. The log goes on at a turn's start, or inside the last turn when that one alone is too long. Of the
+        /// answers still being written before the cut it keeps the newest whole; the others go on from the pages as a bubble of their own.
+        /// </summary>
         private void TrimTranscriptLocked()
         {
             if (_transcriptBytes <= MaxTranscriptBytes && _transcript.Count <= MaxTranscriptMessages)
@@ -565,25 +684,308 @@ namespace Pomp.Hosting
                 return;
             }
 
-            var remove = 0;
-            long removed = 0;
-            while (remove < _transcript.Count
-                   && (_transcriptBytes - removed > MaxTranscriptBytes || _transcript.Count - remove > MaxTranscriptMessages))
+            var cut = 0;
+            var left = _transcriptBytes;
+            while (left > MaxTranscriptBytes / 4 * 3 || _transcript.Count - cut > MaxTranscriptMessages / 4 * 3) left -= _transcriptSizes[cut++];
+            var start = _transcript.FindIndex(cut, message => message.Type == UiMessageTypes.ChatTurnStarted);
+            if (start >= 0) cut = start;
+            _firstPrompt ??= FirstLoggedPromptLocked();
+
+            // A tool call or an answer is one item, wherever its frames are. One that has not ended stays in the log if it fits.
+            var items = new List<(string? Turn, List<int> Frames)>();
+            var open = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+            var workers = new Dictionary<string, int>(StringComparer.Ordinal);
+            string? turn = null;
+            for (var i = 0; i < cut; i++)
             {
-                removed += _transcriptSizes[remove++];
+                var message = _transcript[i];
+                var payload = message.Payload!;
+                if (IsWorkerFrame(message))
+                {
+                    // Older pages show no worker sub-chats. One that still works keeps its start.
+                    var task = (string?)payload["taskId"] ?? "";
+                    var kind = message.Type == UiMessageTypes.UltraWorkerUpdate ? (string?)payload["kind"] : null;
+                    if (kind == "start") workers[task] = i;
+                    else if (kind == "end") workers.Remove(task);
+                    continue;
+                }
+
+                // The target of an answer that is still being written goes with it.
+                if (message.Type == UiMessageTypes.ChatMessageTarget && open.TryGetValue((string?)payload["role"] + ":" + (string?)payload["bubbleId"], out var writing))
+                {
+                    writing.Add(i);
+                    continue;
+                }
+
+                var key = ItemKey(message);
+                if (key != null && open.TryGetValue(key, out var item)) item.Add(i);
+                else
+                {
+                    items.Add((turn, item = new List<int> { i }));
+                    if (key != null) open.Add(key, item);
+                }
+
+                switch (message.Type)
+                {
+                    case UiMessageTypes.ChatToolEnd:
+                    case UiMessageTypes.ChatAssistantEnd:
+                        open.Remove(key!);
+                        break;
+                    case UiMessageTypes.ChatTurnStarted when turn == null:
+                        turn = (string?)payload["promptId"];
+                        workers.Clear();
+                        break;
+                    case UiMessageTypes.ChatTurnEnd when turn == (string?)payload["promptId"]:
+                        turn = null;
+                        open.Clear();
+                        break;
+                }
             }
 
-            while (remove < _transcript.Count && _transcript[remove].Type != UiMessageTypes.ChatTurnStarted)
+            var unfinished = new HashSet<List<int>>();
+            var keep = new List<int>(workers.Values);
+            var later = Enumerable.Range(cut, _transcript.Count - cut).Where(i => ItemKey(_transcript[i]) != null).ToLookup(i => ItemKey(_transcript[i])!);
+            var ends = new List<int>();
+            long budget = MaxUnfinishedBytes;
+            var room = MaxUnfinishedMessages;
+            foreach (var entry in open.OrderByDescending(entry => entry.Value[0]))
             {
-                removed += _transcriptSizes[remove++];
+                var frames = entry.Value;
+                if (_transcript[frames[0]].Type == UiMessageTypes.ChatToolStart)
+                {
+                    // Of an unfinished tool call only its start and last progress still matter.
+                    unfinished.Add(frames);
+                    keep.AddRange(new[] { frames[0], frames[frames.Count - 1] }.Distinct());
+                    continue;
+                }
+
+                var rest = later[entry.Key].ToList();
+                if (rest.Count == 1 && _transcript[rest[0]].Type == UiMessageTypes.ChatAssistantEnd)
+                {
+                    // Only its end is after the cut: it goes along.
+                    frames.Add(rest[0]);
+                    ends.Add(rest[0]);
+                    continue;
+                }
+
+                budget -= frames.Sum(i => _transcriptSizes[i]);
+                room -= frames.Count;
+                if (budget >= 0 && room >= 0)
+                {
+                    unfinished.Add(frames);
+                    keep.AddRange(frames);
+                    continue;
+                }
+
+                var opening = frames.Where(i => _transcript[i].Type is UiMessageTypes.ChatAssistantStart or UiMessageTypes.ChatMessageTarget).ToList();
+                if (rest.Count > 0) keep.AddRange(opening);
+                else _movedAnswers[(string)_transcript[frames[0]].Payload!["messageId"]!] = opening.Select(i => _transcript[i]).ToList();
             }
 
-            // Nothing left means the running turn itself went: skip the rest of it rather than log a turn without its start.
-            _transcriptResyncing = remove == _transcript.Count;
-            _transcript.RemoveRange(0, remove);
-            _transcriptSizes.RemoveRange(0, remove);
-            _transcriptBytes -= removed;
-            _transcriptTruncated = true;
+            StoreOlderLocked(items.Where(item => !unfinished.Contains(item.Frames)));
+            for (var i = cut; i < _transcript.Count; i++) NoteOlderUpdateLocked(_transcript[i]);
+
+            keep.Sort();
+            var kept = keep.Select(i => (_transcript[i], _transcriptSizes[i])).ToList();
+            if (turn != null)
+            {
+                var opener = TurnOpener(turn);
+                kept.Insert(0, (opener, MessageBytes(opener)));
+            }
+
+            foreach (var end in ends.OrderByDescending(i => i)) { _transcript.RemoveAt(end); _transcriptSizes.RemoveAt(end); }
+            _transcript.RemoveRange(0, cut);
+            _transcriptSizes.RemoveRange(0, cut);
+            _transcript.InsertRange(0, kept.Select(entry => entry.Item1));
+            _transcriptSizes.InsertRange(0, kept.Select(entry => entry.Item2));
+            _transcriptBytes = _transcriptSizes.Sum();
+        }
+
+        /// <summary>A turn that goes on from an earlier page: its request is there.</summary>
+        private static UiMessage TurnOpener(string promptId) => new UiMessage(UiMessageTypes.ChatTurnStarted, new JObject { ["promptId"] = promptId });
+
+        private static bool IsTurnOpener(UiMessage message) => message.Type == UiMessageTypes.ChatTurnStarted && message.Payload is JObject { Count: 1 };
+
+        private static string? ItemKey(UiMessage message)
+        {
+            switch (message.Type)
+            {
+                case UiMessageTypes.ChatToolStart:
+                case UiMessageTypes.ChatToolUpdate:
+                case UiMessageTypes.ChatToolEnd:
+                    return "tool:" + (string?)message.Payload!["toolCallId"];
+                case UiMessageTypes.ChatAssistantStart:
+                case UiMessageTypes.ChatAssistantDelta:
+                case UiMessageTypes.ChatAssistantNarration:
+                case UiMessageTypes.ChatAssistantEnd:
+                    return "assistant:" + (string?)message.Payload!["messageId"];
+                default:
+                    return null;
+            }
+        }
+
+        /// <summary>The bubble a frame shows, in the form that <see cref="NoteBubbleLocked"/> looks it up.</summary>
+        private static string? BubbleKey(string type, JToken payload)
+        {
+            switch (type)
+            {
+                case UiMessageTypes.ChatTurnStarted: return "user:" + (string?)payload["promptId"];
+                case UiMessageTypes.ChatSteered: return "user:" + (string?)payload["steerId"];
+                case UiMessageTypes.ChatSubagentAccepted: return "user:" + (string?)payload["messageId"];
+                case UiMessageTypes.ChatAssistantStart: return "assistant:" + (string?)payload["messageId"];
+                case UiMessageTypes.ChatRelaySent: return "relay:" + (string?)payload["relayId"];
+                default: return null;
+            }
+        }
+
+        /// <summary>Keeps what <paramref name="message"/> says about bubbles on the older pages; false when it concerns none of them.</summary>
+        private bool NoteOlderUpdateLocked(UiMessage message)
+        {
+            if (_olderBubbles.Count == 0) return false;
+            var payload = message.Payload!;
+            switch (message.Type)
+            {
+                case UiMessageTypes.ChatMessageTarget: return NoteBubbleLocked((string?)payload["role"] + ":" + (string?)payload["bubbleId"], message);
+                case UiMessageTypes.ChatRelayStatus: return NoteBubbleLocked("relay:" + (string?)payload["relayId"], message);
+                case UiMessageTypes.ChatRelayResult:
+                    // The answer has an entry of its own where it arrived. The sent message only changes its state.
+                    return NoteBubbleLocked("relay:" + (string?)payload["relayId"], new UiMessage(UiMessageTypes.ChatRelayStatus, new JObject
+                        { ["relayId"] = payload["relayId"], ["status"] = payload["status"], ["detail"] = payload["error"], ["sessionId"] = payload["sessionId"] }));
+                case UiMessageTypes.ChatSteerWithdrawn:
+                    var noted = false;
+                    foreach (var steer in payload["steerIds"] as JArray ?? new JArray()) noted |= NoteBubbleLocked("user:" + (string?)steer, message);
+                    return noted;
+                default: return false;
+            }
+        }
+
+        private bool NoteBubbleLocked(string key, UiMessage update)
+        {
+            if (!_olderBubbles.TryGetValue(key, out var page)) return false;
+            if (!page.Updates.TryGetValue(key, out var updates)) page.Updates.Add(key, updates = new List<UiMessage>());
+            updates.RemoveAll(old => old.Type == update.Type);
+            updates.Add(update);
+            return true;
+        }
+
+        private void StoreOlderLocked(IEnumerable<(string? Turn, List<int> Frames)> items)
+        {
+            var page = new List<string>();
+            var current = new OlderPage();
+            long bytes = 0;
+            void Close()
+            {
+                if (page.Count == 0) return;
+                using var buffer = new MemoryStream();
+                using (var writer = new StreamWriter(new GZipStream(buffer, CompressionLevel.Fastest), new UTF8Encoding(false)))
+                {
+                    writer.Write("{\"frames\":[");
+                    for (var i = 0; i < page.Count; i++) { if (i > 0) writer.Write(','); writer.Write(page[i]); }
+                    writer.Write("]}");
+                }
+                current.Data = buffer.ToArray();
+                _older.Add(current);
+                _olderBytes += current.Data.Length;
+                page.Clear(); current = new OlderPage(); bytes = 0;
+            }
+
+            void Add(UiMessage message, long size, string? turn)
+            {
+                if (page.Count == 0 && turn != null) page.Add(PompJson.Serialize(TurnOpener(turn)));
+                page.Add(PompJson.Serialize(message));
+                bytes += size;
+                if (BubbleKey(message.Type, message.Payload!) is string key) { current.Bubbles.Add(key); _olderBubbles[key] = current; }
+            }
+
+            foreach (var (turn, frames) in items)
+            {
+                var first = _transcript[frames[0]];
+                if (IsTurnOpener(first)) continue;
+                var ended = _transcript[frames[frames.Count - 1]].Type == UiMessageTypes.ChatToolEnd;
+                var answer = ItemKey(first)?.StartsWith("assistant:", StringComparison.Ordinal) == true;
+                // A part of an answer ends on its page: only the last one has more to come, in the log.
+                UiMessage PartEnd() => new UiMessage(UiMessageTypes.ChatAssistantEnd, new JObject { ["messageId"] = first.Payload!["messageId"] });
+                var open = answer;
+                var text = false;
+                long size = 0;
+                foreach (var i in frames) size += _transcriptSizes[i];
+                if (bytes > 0 && bytes + size > MaxOlderPageBytes) Close();
+                foreach (var i in frames)
+                {
+                    var message = _transcript[i];
+                    // Superseded by the result.
+                    if (ended && message.Type == UiMessageTypes.ChatToolUpdate) continue;
+                    if (message.Type == UiMessageTypes.ChatAssistantDelta)
+                    {
+                        // A page must stay one deliverable message, whatever a single answer holds: the answer goes on on the next one.
+                        if (text && bytes + _transcriptSizes[i] > MaxOlderPageBytes)
+                        {
+                            Add(PartEnd(), 0, turn);
+                            Close();
+                            Add(first, _transcriptSizes[frames[0]], turn);
+                        }
+                        text = true;
+                    }
+                    if (message.Type == UiMessageTypes.ChatAssistantEnd) open = false;
+                    // A bubble's target can follow long after it: then it goes with the page of its bubble.
+                    if (message.Type == UiMessageTypes.ChatMessageTarget && !current.Bubbles.Contains((string?)message.Payload!["role"] + ":" + (string?)message.Payload["bubbleId"]))
+                    { NoteOlderUpdateLocked(message); continue; }
+                    if (message.Type != UiMessageTypes.ChatMessageTarget) NoteOlderUpdateLocked(message);
+                    Add(message, _transcriptSizes[i], turn);
+                }
+                if (open) Add(PartEnd(), 0, turn);
+            }
+            Close();
+
+            while (_olderBytes > MaxOlderBytes)
+            {
+                var gone = _older[0];
+                _olderBytes -= gone.Data.Length;
+                _older.RemoveAt(0);
+                _olderDropped++;
+                foreach (var key in gone.Bubbles)
+                    if (_olderBubbles.TryGetValue(key, out var last) && ReferenceEquals(last, gone)) _olderBubbles.Remove(key);
+            }
+        }
+
+        /// <summary>The cursor of what comes before the log; 0 when nothing does.</summary>
+        private int OlderCursorLocked() => _older.Count > 0 ? _olderBase + _olderDropped + _older.Count : _olderBase;
+
+        /// <summary>A side question stays with its conversation, also when only its engine restarts. The next conversation starts without one.</summary>
+        private void SideQuestionOwnerLocked(string? session)
+        {
+            if (string.IsNullOrEmpty(session) || session == _sideSession) return;
+            _sideSession = session;
+            _btwRecord = null;
+            _btwReply = null;
+        }
+
+        private void KeepSideQuestionLocked(UiMessage message)
+        {
+            switch (message.Type)
+            {
+                case UiMessageTypes.SessionInfo:
+                    SideQuestionOwnerLocked(message.Payload.GetString("sessionId"));
+                    break;
+                case UiMessageTypes.BtwReply:
+                    _btwReply = message;
+                    break;
+                case UiMessageTypes.BtwRecord:
+                    _btwRecord = (JObject?)message.Payload!["record"]?.DeepClone();
+                    break;
+                case UiMessageTypes.BtwDelta when _btwRecord != null && (string?)_btwRecord["id"] == (string?)message.Payload!["recordId"]:
+                    var latest = LatestSideTurn(_btwRecord);
+                    var answer = (string?)latest["answer"] ?? "";
+                    // Longer than the limit only once it was cut: the marker is its end. A pair split over two deltas is cut as a whole.
+                    if ((string?)latest["status"] == "running" && answer.Length <= MaxSideAnswerChars)
+                        latest["answer"] = TextUtil.Truncate(answer + (string?)message.Payload["delta"], MaxSideAnswerChars);
+                    break;
+                case UiMessageTypes.BridgeState when _btwRecord != null && message.PayloadAs<BridgeStatePayload>()?.State != Bridge.BridgeState.Running:
+                    // Whoever was answering is gone: no final record follows.
+                    var answering = LatestSideTurn(_btwRecord);
+                    if ((string?)answering["status"] == "running") answering["status"] = "interrupted";
+                    break;
+            }
         }
 
         /// <summary>Shows an approval dialog and waits for the answer. Cancelling the token closes the dialog (<c>permission/dismiss</c>) and throws.</summary>
@@ -840,27 +1242,22 @@ namespace Pomp.Hosting
                 }
 
                 var snapshot = SnapshotProvider?.Invoke(resumeTab);
+                string? session = null;
                 if (snapshot != null)
                 {
                     foreach (var message in snapshot)
                     {
+                        if (message.Type == UiMessageTypes.SessionInfo) session = message.Payload.GetString("sessionId");
                         AppendOutboxLocked(message);
                     }
                 }
 
-                // The whole session transcript again (a reloaded page starts empty; a recovered one rebuilds after replayBegin).
-                // Only the log tail can still grow. Sealed frames need no copy or re-serialization under this lock.
-                if (replayRequested || _transcript.Count > 0 || _transcriptTruncated)
-                {
-                    AppendOutboxLocked(new UiMessage(UiMessageTypes.ChatReplayBegin, new ChatReplayBeginPayload { Truncated = _transcriptTruncated }));
-                    for (int i = 0; i < _transcript.Count; i++)
-                    {
-                        var tail = i == _transcript.Count - 1;
-                        AppendOutboxLocked(tail ? Clone(_transcript[i]) : _transcript[i], _transcriptSizes[i], replay: true);
-                    }
+                // The page kept this conversation's side question; what happened to it meanwhile is only here.
+                SideQuestionOwnerLocked(session);
+                if (_btwRecord != null) AppendOutboxLocked(new UiMessage(UiMessageTypes.BtwRecord, new JObject { ["record"] = _btwRecord.DeepClone() }));
+                if (_btwReply != null) AppendOutboxLocked(_btwReply);
 
-                    AppendOutboxLocked(new UiMessage(UiMessageTypes.ChatReplayEnd, new JObject()));
-                }
+                if (replayRequested || _transcript.Count > 0 || OlderCursorLocked() > 0 || _olderDropped > 0) AppendReplayLocked(session);
 
                 // Only questions someone still waits for: a finished waiter removes its entry right after, without another dismissal.
                 var pending = new List<KeyValuePair<long, UiMessage>>();
@@ -909,6 +1306,25 @@ namespace Pomp.Hosting
             }
 
             if (!resumeTab) NotifyReady(firstReady, resumeTab: false);
+        }
+
+        /// <summary>
+        /// The session's transcript again (a reloaded page starts empty; a recovered one rebuilds after replayBegin), then where the page can ask
+        /// for what came before. Only the log tail can still grow. Sealed frames need no copy or re-serialization under this lock.
+        /// </summary>
+        private void AppendReplayLocked(string? sessionId)
+        {
+            AppendOutboxLocked(new UiMessage(UiMessageTypes.ChatReplayBegin, new ChatReplayBeginPayload { Truncated = _olderDropped > 0 }));
+            for (int i = 0; i < _transcript.Count; i++)
+            {
+                var tail = i == _transcript.Count - 1;
+                AppendOutboxLocked(tail ? Clone(_transcript[i]) : _transcript[i], _transcriptSizes[i], replay: true);
+            }
+
+            var cursor = OlderCursorLocked();
+            if (cursor > 0 && !string.IsNullOrEmpty(sessionId))
+                AppendOutboxLocked(new UiMessage(UiMessageTypes.ChatOlderHistory, new { sessionId, cursor, remaining = cursor }));
+            AppendOutboxLocked(new UiMessage(UiMessageTypes.ChatReplayEnd, new JObject()));
         }
 
         private void FinishTabResume(long generation)

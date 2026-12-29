@@ -35,8 +35,10 @@ namespace Pomp.Hosting
                     if (_recoveryStatus == "ready" && !_sessionSwitchUncertain && _managedInitialTranscriptReady &&
                         !string.IsNullOrEmpty(_info.SessionId) && _partnerSession == _info.SessionId) return;
                 }
-                if (ChatBridgeState == BridgeState.Failed || ChatBridgeState == BridgeState.Stopped)
-                    throw new InvalidOperationException("The conversation engine did not start.");
+                // The host's own state, not the bridge's: a failure that is answered with a second start is known together with it.
+                lock (_stateLock)
+                    if (_relaunch == null && _bridgeState.State is BridgeState.Failed or BridgeState.Stopped)
+                        throw new InvalidOperationException("The conversation engine did not start.");
                 await Task.Delay(30, timeout.Token).ConfigureAwait(false);
             }
         }
@@ -57,10 +59,10 @@ namespace Pomp.Hosting
         /// background work can wake the session, which a just-started engine often is not yet. omp sends session_settled only after
         /// agent activity, so the state is also read again every second. After the timeout the last state is returned as it is.
         /// </summary>
-        private async Task<JObject> WaitForSettledStateAsync(OmpConnection connection, JObject state, CancellationToken token, string purpose = "Conversation recovery")
+        private async Task<JObject> WaitForSettledStateAsync(OmpConnection connection, JObject state, CancellationToken token, string purpose = "Conversation recovery", TimeSpan? limit = null)
         {
             if (state.GetBool("isSettled") == true) return state;
-            var started = DateTime.UtcNow; var deadline = started + RecoverySettleTimeout;
+            var started = DateTime.UtcNow; var deadline = started + (limit ?? RecoverySettleTimeout);
             while (state.GetBool("isSettled") != true && DateTime.UtcNow < deadline)
             {
                 var signal = Volatile.Read(ref _settledSignal).Task;
@@ -115,6 +117,14 @@ namespace Pomp.Hosting
             PostSessionInfo(info);
             return true;
         }
+
+        /// <summary>
+        /// The engine this recovery waited for is not coming (it gave up or was stopped): the recovery ends as failed instead of running on
+        /// for good. The next start begins a new one for the same conversation.
+        /// </summary>
+        private void EndUnstartedRecovery(BridgeStatePayload state) =>
+            PublishRecovery("failed", PompLanguage.Pick("연결되지 않아 이전 대화를 확인하지 못했어요. 기록은 유지했습니다.", "Not connected, so the previous conversation could not be confirmed. Its displayed history was kept."),
+                () => _recoveryStatus == "restoring" && ReferenceEquals(_bridgeState, state));
 
         private async Task RecoverSessionAsync()
         {

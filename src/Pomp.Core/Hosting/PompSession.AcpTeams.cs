@@ -31,8 +31,7 @@ namespace Pomp.Hosting
         private string AcpRolePrompt(AgentRole role, string body, string? controls = null, AcpBrief? brief = null,
             IReadOnlyList<KnowledgeStore.Knowledge>? knowledge = null)
         {
-            var prompt = new StringBuilder("<!-- pomp-agent:").Append(role.Name).Append(" -->\n")
-                .Append("POMP role: ").Append(role.Name).Append(" (").Append(role.Title).Append(")\n")
+            var prompt = new StringBuilder("POMP role: ").Append(role.Name).Append(" (").Append(role.Title).Append(")\n")
                 .Append(role.Job).Append('\n').Append(role.Description).Append('\n').Append(role.Instructions)
                 .Append("\nAnswer the user's request yourself in this role. Role and team instructions do not change permissions, approvals or CLI policy.");
             knowledge ??= Knowledge()?.List();
@@ -45,7 +44,7 @@ namespace Pomp.Hosting
                 if (brief != null) brief.SystemContext += EstimateTokens(prompt.ToString(start, prompt.Length - start));
             }
             if (controls != null) prompt.Append('\n').Append(controls);
-            return prompt.Append("\n<!-- /pomp-agent -->\n\n").Append(body).ToString();
+            return AcpEnvelope(role.Name, prompt.ToString()) + body;
         }
 
         private void ValidateAcpWorkerSelection(string worker)

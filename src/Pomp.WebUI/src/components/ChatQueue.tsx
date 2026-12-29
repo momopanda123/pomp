@@ -26,7 +26,9 @@ function QueueDestination({ item }: { item: Pick<QueueItem, 'agent' | 'team' | '
   return <small className="hint">{revealControls(item.team ? team : item.agent ? role : item.agentInstance || t('composer.sendTargetThisChat'))}</small>;
 }
 
-export function ChatQueue({ state, replies, sessionId, disabled, pendingSends, recoverDisabled, onRecover }: {
+export function ChatQueue({ state, replies, sessionId, disabled, pendingSends, recoverDisabled, onRecover, refusedCommand }: {
+  /** The command a queued text would run although the selected model cannot take it. */
+  refusedCommand: (text: string) => string | undefined;
   state: QueueState; replies: CommandReply[]; sessionId?: string; disabled: boolean; pendingSends: UserItem[]; recoverDisabled: boolean; onRecover: (item: UserItem) => void;
 }) {
   const t = useT(); const [open, setOpen] = useState(false); const [editing, setEditing] = useState<QueueItem & { rich: boolean; saving?: boolean }>();
@@ -51,10 +53,11 @@ export function ChatQueue({ state, replies, sessionId, disabled, pendingSends, r
   const paged = usePaged(shown, (sessionId ?? '') + ':' + query, QUEUE_PAGE);
   // A failed queue action is reported in the VS status bar, not as a line inside the queue strip.
   const scopedCommand = !!editing?.requestFiles?.length && text.trimStart().startsWith('/');
-  useStatusReport(scopedCommand ? t('composer.filesCommand') : error ? engineAbortText(error, t) : null);
+  const refused = editing && refusedCommand(text);
+  useStatusReport(scopedCommand ? t('composer.filesCommand') : refused ? t('setup.acp.unsupported', { control: `/${refused}` }) : error ? engineAbortText(error, t) : null);
   if (!state.items.length && !pendingSends.length) return null;
   const blocked = disabled || pending;
-  const editInvalid = scopedCommand || !text.trim() || !!promptRejection(text, { type: 'chat/send', payload: { clientMessageId: 'queue-edit', text, includeEditorContext: editing?.includeEditorContext ?? false, attachments: editing?.attachments, requestFiles: editing?.requestFiles } }, editing?.attachments?.map(file => file.path));
+  const editInvalid = scopedCommand || !!refused || !text.trim() || !!promptRejection(text, { type: 'chat/send', payload: { clientMessageId: 'queue-edit', text, includeEditorContext: editing?.includeEditorContext ?? false, attachments: editing?.attachments, requestFiles: editing?.requestFiles } }, editing?.attachments?.map(file => file.path));
   const capture = () => { opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; };
   return <div className="chat-queue" data-testid="chat-queue">
     <button type="button" className="conversation-strip-toggle" data-testid="queue-toggle" aria-expanded={open} onClick={() => setOpen(!open)}><Icon name={open ? 'chevronDown' : 'chevron'} size={12} /><strong>{t('queue.title', { count: state.items.length + pendingSends.length })}</strong>{state.paused && <Badge tone="warn">{t('queue.pausedBadge')}</Badge>}</button>

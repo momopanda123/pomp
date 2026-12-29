@@ -60,9 +60,6 @@
 .session-bg-status.waiting { color: var(--pomp-warning); }
 .session-bg-status.done { background: var(--pomp-badge-bg); color: var(--pomp-badge-fg); }
 .session-row-actions, .conversation-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; }
-.session-row-id { display: inline-flex; align-items: center; gap: 2px; flex: 1 1 8em; min-width: 0; margin-inline-end: auto; color: var(--pomp-muted-fg); }
-.session-row-id > code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--pomp-font-mono); font-size: .82em; user-select: all; }
-.session-row-id > button { flex: none; }
 .session-row-rename { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-top: 4px; min-width: 0; }
 .session-row-rename .session-rename { flex: 1 1 120px; width: 0; }
 .session-row-rename .btn { flex: none; }

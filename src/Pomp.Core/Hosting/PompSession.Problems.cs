@@ -69,14 +69,16 @@ namespace Pomp.Hosting
             }
             checkSource();
             long generation;
+            Recipient recipient;
             lock (_stateLock)
             {
                 if (_partnerSession != session || _partner.Kind != "agent" || _partner.Id != request.Agent || _sessionSwitchUncertain ||
                     _info.Model?.Provider != request.Provider || _info.Model?.Id != request.ModelId || level != null && _info.ThinkingLevel != level) throw Refused();
                 generation = _chatStopGeneration;
+                recipient = CurrentRecipientLocked();
             }
             var send = new ChatSendPayload { ClientMessageId = "problems-" + request.RequestId, Text = request.Text!, IncludeEditorContext = false };
-            if (!await HandleChatSendAsync(send, generation, token, session, bypassQueue: true).ConfigureAwait(false))
+            if (!await HandleChatSendAsync(send, generation, recipient, token, session, bypassQueue: true).ConfigureAwait(false))
                 throw NotSent();
         }
     }

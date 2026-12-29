@@ -30,6 +30,9 @@ namespace Pomp.Hosting
         // A status reply repeats the saved addresses (up to 3 UTF-8 bytes per UTF-16 unit), plus per-row status and Base64.
         private const int MaxLocalModelsPayloadChars = 256 * 1024;
         private static readonly TimeSpan LocalModelsTimeout = TimeSpan.FromSeconds(10);
+        // Every signed-in provider is asked for its list; omp gives each 10 s, side by side. The page waits 30 s for the answer, and the
+        // get_available_models that follows the refresh may take 15 s of them (the setup commands' timeout in PompSession.cs).
+        private static readonly TimeSpan OnlineModelsTimeout = TimeSpan.FromSeconds(14);
         private readonly ConcurrentDictionary<string, LocalModelsTicket> _localModelTickets = new ConcurrentDictionary<string, LocalModelsTicket>(StringComparer.Ordinal);
 
         /// <summary>
@@ -77,11 +80,12 @@ namespace Pomp.Hosting
             _localModelTickets[id] = ticket;
             try
             {
+                var limit = online ? OnlineModelsTimeout : LocalModelsTimeout;
                 using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
                 {
-                    timeout.CancelAfter(LocalModelsTimeout);
+                    timeout.CancelAfter(limit);
                     await RequireEngineCommandsAsync(connection, timeout.Token, LocalModelsCommand).ConfigureAwait(false);
-                    var response = await connection.SendCommandAsync(OmpCommands.Prompt("/" + LocalModelsCommand + " " + id + option + syncArg), LocalModelsTimeout, timeout.Token).ConfigureAwait(false);
+                    var response = await connection.SendCommandAsync(OmpCommands.Prompt("/" + LocalModelsCommand + " " + id + option + syncArg), limit, timeout.Token).ConfigureAwait(false);
                     if (!response.Success) throw new InvalidOperationException("The engine rejected the model list refresh.");
                     await ticket.Completion.Task.WithCancellation(timeout.Token).ConfigureAwait(false);
                     if (pendingLocalSync)

@@ -21,7 +21,7 @@ namespace Pomp.AgentClients
         internal const string Reason = "Choose an edit plan with pomp-vs.choose_edit_plan before making changes, running commands or delegating.";
         private const string Unavailable = "{\"decision\":\"deny\",\"reason\":\"POMP could not verify permission for this tool call.\"}";
         private const string PlanRequired = "{\"decision\":\"deny\",\"reason\":\"" + Reason + "\"}";
-        private const string SubagentsBlocked = "{\"decision\":\"deny\",\"reason\":\"This team allows only its configured members.\"}";
+        private const string SubagentsBlocked = "{\"decision\":\"deny\",\"reason\":\"This request delegates only through its configured workers: use pomp-vs delegate_task or run_team.\"}";
         private const string GateDirectoryBlocked = "{\"decision\":\"deny\",\"reason\":\"POMP internal hook directory cannot be modified.\"}";
         private const string Ask = "{\"decision\":\"force_ask\"}";
         private const string Automatic = "{\"decision\":\"auto_approve\"}";
@@ -34,7 +34,7 @@ namespace Pomp.AgentClients
             HostToolNames.GetEditorContext, HostToolNames.ReadBuffer, HostToolNames.QuerySolution,
             HostToolNames.GetMsBuildProperties, HostToolNames.ReadErrorList, HostToolNames.ReadOutputWindow,
             HostToolNames.ListBreakpoints, HostToolNames.GetDebugState, HostToolNames.ListBookmarks,
-            "search_codebase", "build_codebase_context", AcpControlTools.Todo,
+            "search_codebase", "build_codebase_context", "present_case_feedback", AcpControlTools.Todo,
         };
 
         internal static bool ReadOnly(string name) => Array.IndexOf(ReadTools, name) >= 0;
@@ -59,6 +59,7 @@ namespace Pomp.AgentClients
         private readonly Func<AcpToolPolicy>? _toolPolicy;
         private readonly Func<bool>? _readOnlyRun;
         private readonly Func<ISet<string>?>? _disabledTools;
+        private readonly bool _hasControls;
         private volatile bool _permitted;
         internal bool Permitted => _permitted;
         internal void Permit() => _permitted = true;
@@ -69,8 +70,9 @@ namespace Pomp.AgentClients
 
         // The registry is bound to the live Visual Studio solution, not the CLI's cwd.
         // Even read_buffer and search_codebase would give an isolated member the wrong files.
-        internal bool AllowsHost(string host) => !IsolatedWorker && (!IsolatedCoordinator || ReadOnly(host) ||
-            AcpControlTools.OnlyWaits(host) || host is "task_status" or "run_team");
+        internal bool AllowsHost(string host) => !IsolatedWorker &&
+            (!AcpMcpServer.IsChatOnlyHostTool(host) || _hasControls) &&
+            (!IsolatedCoordinator || ReadOnly(host) || AcpControlTools.OnlyWaits(host) || host is "task_status" or "run_team");
 
         internal string? CheckPolicy(string name, string? host, JObject call)
         {
@@ -106,6 +108,11 @@ namespace Pomp.AgentClients
         // decision. Recheck on both sides of the UI prompt. Never turn a denial into Ask.
         internal bool AllowsPermission(JObject call, string? trackedName = null)
         {
+            // A title is too little to allow a call by, but enough to refuse one.
+            if (_blockSubagents?.Invoke() == true && new[] { call.GetString("name"), trackedName, call.GetString("title") }
+                .Any(name => name != null && AcpToolPolicy.IsSubagentTool(name))) return false;
+            if (!_hasControls && AcpToolPolicy.PermissionHostTool(call, trackedName) is { Host: var host } && AcpMcpServer.IsChatOnlyHostTool(host))
+                return false;
             if (!IsolatedWorker && !IsolatedCoordinator) return !AcpToolPolicy.TargetsKnowledge(_policyRoot, call, _roots);
             var tool = AcpToolPolicy.PermissionCall(call, trackedName)
                 ?? (!IsolatedWorker && AcpToolPolicy.IsChooseEditPlanPermission(call, trackedName)
@@ -148,6 +155,8 @@ namespace Pomp.AgentClients
                 return Deny("Use the isolated work tree's native file tools only for workspace access. Visual Studio tools target the original workspace.");
             if (IsolatedCoordinator && (host != null ? !AllowsHost(host) : !AcpToolPolicy.IsAgyReadTool(name, call.GetString("action"))))
                 return Deny("An isolated team's coordinator is read-only. Only run_team can start work in the isolated copy.");
+            if (!_hasControls && host != null && AcpMcpServer.IsChatOnlyHostTool(host))
+                return Deny("This POMP tool is only available in the main conversation.");
             if (_blockSubagents?.Invoke() == true && AcpToolPolicy.IsSubagentTool(name))
                 return SubagentsBlocked;
 
@@ -163,7 +172,7 @@ namespace Pomp.AgentClients
 
             // POMP dispatches these through its own gates. Do not ask twice, and never use an edit
             // proposal to grant desktop access. Delegation, unlike a VS tool, starts work directly.
-            if (host != null && (ReadOnly(host) || AcpControlTools.OnlyWaits(host) || host == AcpControlTools.Computer))
+            if (host != null && (ReadOnly(host) || AcpControlTools.OnlyWaits(host) || host == AcpControlTools.Computer || AcpMcpServer.IsChatOnlyHostTool(host)))
                 return Automatic;
             if (host == "task_status" && IsolatedCoordinator) return Automatic;
             if (!Permitted) return PlanRequired;
@@ -283,7 +292,8 @@ namespace Pomp.AgentClients
             Func<AcpToolPolicy>? toolPolicy = null,
             Func<bool>? readOnlyRun = null,
             Func<ISet<string>?>? disabledTools = null,
-            Func<bool>? isolatedCoordinator = null)
+            Func<bool>? isolatedCoordinator = null,
+            bool hasControls = false)
         {
             _policyRoot = root;
             _roots = roots;
@@ -295,6 +305,7 @@ namespace Pomp.AgentClients
             _toolPolicy = toolPolicy;
             _readOnlyRun = readOnlyRun;
             _disabledTools = disabledTools;
+            _hasControls = hasControls;
             using (var random = RandomNumberGenerator.Create()) random.GetBytes(Key);
             var hook = new JObject
             {

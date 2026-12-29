@@ -7,7 +7,7 @@ Visual Studio 2017(15.9) · 2019(16.10+) · 2022 · 2026을 지원한다.
 
 | 구성 요소 | 버전 | 맡는 일 |
 |---|---|---|
-| POMP | 0.8.0 | Visual Studio 확장: 채팅 화면, VS 도구, 승인 카드, 에이전트·팀 관리 |
+| POMP | 0.8.1 | Visual Studio 확장: 채팅 화면, VS 도구, 승인 카드, 에이전트·팀 관리 |
 | omp | PC에 설치된 버전 | [oh-my-pi](https://github.com/can1357/oh-my-pi)(MIT) 대화·에이전트 엔진. VSIX에 포함되지 않으며, 없으면 POMP가 자동으로 설치한다 |
 
 ![POMP 소개](docs/media/pomp-intro.gif)

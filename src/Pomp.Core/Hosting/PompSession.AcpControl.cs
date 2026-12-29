@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
@@ -39,7 +41,7 @@ namespace Pomp.Hosting
                     return AcpDesktopEnabled(client) ? policy.WithDesktop() : policy;
                 },
                 readOnlyRun: () => AutomationApprovalBlock() != null,
-                disabledTools: AcpDisabledToolsSnapshot, isolatedCoordinator: IsolatedCoordinator);
+                disabledTools: AcpDisabledToolsSnapshot, isolatedCoordinator: IsolatedCoordinator, sessionClient: client);
         }
 
         private AcpToolPolicy AcpCurrentRolePolicy(AcpClient client)
@@ -55,7 +57,12 @@ namespace Pomp.Hosting
 
         private bool AcpBlockSubagents(AcpClient client)
         {
-            lock (_stateLock) return ReferenceEquals(_acpClient, client) && _acpRun?.TeamInfo?.MembersOnly == true;
+            lock (_stateLock)
+            {
+                if (!ReferenceEquals(_acpClient, client) || _acpRun == null) return false;
+                // Ultra delegates through the user's slots. The hook cannot tell which agent the CLI would start, so naming one opens nothing.
+                return _acpRun.Mode.HasUltra || _acpRun.TeamInfo?.MembersOnly == true;
+            }
         }
 
         private OmpApprovalMode? AcpApprovalMode(AcpClient client)
@@ -79,7 +86,7 @@ namespace Pomp.Hosting
                 if (AcpToolPolicy.PermissionHostTool(call, trackedName) is { Host: var host })
                 {
                     if (host == AcpControlTools.Computer) return AcpDesktopEnabled(client) ? gate : null;
-                    return gate.Permitted || AcpEditGate.ReadOnly(host) || AcpControlTools.OnlyWaits(host) ? gate : null;
+                    return gate.Permitted || AcpEditGate.ReadOnly(host) || AcpControlTools.OnlyWaits(host) || AcpMcpServer.IsChatOnlyHostTool(host) ? gate : null;
                 }
                 var callName = call.GetString("name") is string rawName ? AcpToolPolicy.NormalizeToolName(rawName) : null;
                 return gate.Permitted || call.GetString("kind") is "read" or "search" or "think" or "fetch" ||
@@ -110,7 +117,7 @@ namespace Pomp.Hosting
                     if (run.Team == null || !run.Gate.Permitted) return HostToolResult.Error(run.Team == null ? "No team selected." : AcpEditGate.Reason);
                     return HostToolResult.Text(await AcpTeamReportsAsync(run, token).ConfigureAwait(false));
                 default:
-                    if (run.Mode.Mode != "ultra" || run.Workers == null) return HostToolResult.Error("Delegation requires an Ultra agent conversation.");
+                    if (!run.Mode.HasUltra || run.Workers == null) return HostToolResult.Error("Delegation requires an Ultra agent conversation.");
                     if (!run.Gate.Permitted) return HostToolResult.Error(AcpEditGate.Reason);
                     return await AcpTaskControlAsync(run, call, token).ConfigureAwait(false);
             }
@@ -277,8 +284,38 @@ namespace Pomp.Hosting
 
         private const string AcpNoDesktop = "No screen or input access. Never use shell, scripts, MCP, or subagents to capture the desktop, click, type or control windows.";
 
-        // Only list local skills POMP can resolve independently of omp. Keep the body out of the prompt;
-        // the CLI can read a matching file subject to its own access policy.
+        // Rules for every reply, not tasks a description would match: same names, headings and size limit as extensions/reply-style.ts.
+        private static readonly (string Name, string Heading)[] AcpStyleSkills =
+        {
+            ("chat-style", "## POMP chat reply style (pomp)\nFollow it in every reply."),
+            ("fluent-korean", "## Fluent Korean (pomp)\nFollow it whenever you write Korean."),
+        };
+        private const int AcpStyleBytes = 32768;
+        private static readonly Regex SkillFrontmatter = new Regex(@"\A---\n[\s\S]*?\n---(?:\n|\z)", RegexOptions.CultureInvariant);
+
+        /// <summary>
+        /// Quoted text cannot end the request's envelope. The marker is replaced, not removed: what stood around it could form another one.
+        /// </summary>
+        private static string AcpEnvelopeText(string text) => text.Replace("<!-- /pomp-agent -->", "[/pomp-agent]");
+
+        /// <summary>
+        /// What POMP puts before a request, as the chat takes it off again (RecordAcpUser). Nothing in it can end it early, whoever
+        /// wrote it: a role, a team, a rule, a knowledge note or a skill.
+        /// </summary>
+        private static string AcpEnvelope(string kind, string text) => "<!-- pomp-agent:" + kind + " -->\n" + AcpEnvelopeText(text) + "\n" + AcpRoleEnd;
+
+        private static string AcpStyleInstructions(string file)
+        {
+            try
+            {
+                var text = ToolResourceFiles.Examine(file, AcpStyleBytes).Text ?? "";
+                return SkillFrontmatter.Replace(text.Replace("\r\n", "\n"), "").Trim();
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException) { return ""; }
+        }
+
+        // Only list local skills POMP can resolve independently of omp. Keep the body out of the prompt, except for the reply
+        // styles; the CLI can read a matching file subject to its own access policy.
         private string AcpSkills()
         {
             const int limit = 16000;
@@ -295,12 +332,18 @@ namespace Pomp.Hosting
                 if (text.Length == 0) text.Append(intro);
                 text.Append(row).Append('\n');
             }
+            foreach (var (name, heading) in AcpStyleSkills)
+            {
+                if (skills.Skills.FirstOrDefault(skill => skill.Name == name) is not { } style) continue;
+                var body = AcpStyleInstructions(style.File!);
+                text.Append('\n').Append(heading).Append("\n\n").Append(body.Length != 0 ? body : "Read " + Quote(style.File!) + " for its instructions.").Append("\n\n");
+            }
             return text.ToString();
         }
 
         private string AcpRules(string session, bool automatic = true)
         {
-            try { return RuleFiles().BuildPromptRules(automatic ? RuleChoicesFor(session) : null, RulesLeftOutFor(session)).Replace("<!-- /pomp-agent -->", ""); }
+            try { return RuleFiles().BuildPromptRules(automatic ? RuleChoicesFor(session) : null, RulesLeftOutFor(session)); }
             catch { return string.Empty; }
         }
 
@@ -322,6 +365,31 @@ namespace Pomp.Hosting
                 "When asked to run or continue the workflow, view it first. Use op=start with revision, phase and task for a pending or explicitly selected row. " +
                 "Do the work and verify it before op=done with the latest revision and row indexes. Follow the returned next task in the same turn until finished or blocked, within the requested scope. " +
                 "On conflict view again. Never complete blocked or unverified tasks or start unrelated work.");
+            var policy = run?.RolePolicy ?? AcpToolPolicy.FromRole(role);
+            var readOnlyRun = AutomationApprovalBlock() != null;
+            var disabled = AcpDisabledToolsSnapshot();
+            bool CanUseChatTool(string name) => (team?.Isolation != true || AcpEditGate.ReadOnly(name)) &&
+                _registry.TryGet(name, out _) && policy.AllowsHostTool(name, readOnlyRun, disabled);
+            controls.Append("For POMP Knowledge (Tools > Knowledge), never create, edit, move or delete knowledge files directly (including .pomp/knowledge/*.md or ~/.pomp/knowledge/*.md) or bypass with a shell.");
+            controls.Append(CanUseChatTool("manage_knowledge")
+                ? " For user-requested reads or changes use pomp-vs manage_knowledge with its approval flow (read the full body before replacing it)."
+                : " For changes, direct the user to Tools > Knowledge.");
+            if (CanUseChatTool("propose_knowledge"))
+                controls.Append(" For suggestions the user did not ask to save, use pomp-vs propose_knowledge.");
+            controls.AppendLine();
+            controls.AppendLine(CanUseChatTool("manage_skills")
+                ? "For POMP skills (Tools > Skills), use pomp-vs manage_skills with its approval flow instead of editing skill files directly."
+                : "For POMP skills, direct the user to Tools > Skills instead of editing files directly.");
+            controls.Append(CanUseChatTool("manage_mcp")
+                ? "For POMP MCP servers (Tools > MCP), use pomp-vs manage_mcp with its approval flow"
+                : "For POMP MCP servers, direct the user to Tools > MCP");
+            controls.AppendLine("; never edit MCP config files directly, grant trust or ask for plaintext credentials.");
+            if (CanUseChatTool("present_case_feedback"))
+                controls.AppendLine("Use pomp-vs present_case_feedback for comments on structured alternatives, plans or review cases, then wait for the user's reply.");
+            if (CanUseChatTool("request_goal_run"))
+                controls.AppendLine("When the user requests or accepts an autonomous multi-step goal, call pomp-vs request_goal_run to show the confirmation card, then end your reply and wait without starting work.");
+            if (CanUseChatTool("chat_sessions"))
+                controls.AppendLine("Use pomp-vs chat_sessions to list, read or (when asked) message other workspace chats; replies to `send` arrive asynchronously in the target chat, so don't wait or poll.");
             var rules = AcpRules(session);
             brief.SystemContext = EstimateTokens(rules);
             if (rules.Length != 0) controls.AppendLine(rules);
@@ -331,7 +399,7 @@ namespace Pomp.Hosting
                 var items = ConversationItems(listed, KnowledgeChoiceFor(session), turnAuto: KnowledgeTurnAutoFor(session));
                 if (items.Count != 0)
                 {
-                    var knowledge = SessionKnowledgeBlock(items).Replace("<!-- /pomp-agent -->", "");
+                    var knowledge = SessionKnowledgeBlock(items);
                     brief.SystemContext += EstimateTokens(knowledge);
                     controls.AppendLine(knowledge);
                 }
@@ -343,24 +411,24 @@ namespace Pomp.Hosting
             if (proposals)
                 controls.Append("Edit proposals ON. Proposals cover how to change code, not tool use. Read or answer questions directly. Before editing, running commands or starting any workers, call choose_edit_plan({plans:[...]}) by itself. Each alternative is one string (short title, then details on new lines). Never substitute a text question, ask_question, built-in plan or permission request. If choose_edit_plan reports the user is still deciding, call choose_edit_plan again without ending the turn. If declined, stop without changes. ").Append(toolUseRule);
             else controls.Append("Edit proposals OFF. Do not call choose_edit_plan. ").Append(toolUseRule);
-            if (mode.Mode == "persistent")
+            if (mode.HasPersistent)
                 controls.Append("Persistent: work to completion within ").Append(mode.DurationMinutes)
                     .Append(" minutes. Check current_time({}) for remaining time, sleep({duration_ms:...}) only for genuine waits. Verify work and report when done. Do not loop or burn the budget.\n");
             if (role != null)
             {
-                if (mode.Mode == "ultra")
+                if (mode.HasUltra)
                 {
-                    if (run != null)
-                        run.Workers = UltraWorkersOrDefault(mode.UltraWorkers, mode.UltraWorker, mode.UltraThinking)
-                            .Select(entry => ResolveAcpWorker(entry.Worker, entry.Thinking, client)).ToArray();
-                    controls.Append("Ultra: split independent substantive work across POMP workers using delegate_task({tasks:[\"assignment 1\",\"assignment 2\"]}). Give each a complete scope with no shared edits. Use task_status({taskId:...}) to collect every report before answering; task_cancel({taskId:...}) cancels a job. Do not use your own subagents. Verify results yourself. Do trivial or inseparable tasks directly.");
+                    var slots = UltraWorkersOrDefault(mode.UltraWorkers, mode.UltraWorker, mode.UltraThinking);
+                    if (run != null) run.Workers = slots.Select(entry => ResolveAcpWorker(entry.Worker, entry.Thinking, client)).ToArray();
+                    controls.Append("Ultra: split independent substantive work across POMP workers using delegate_task({tasks:[\"assignment 1\",\"assignment 2\"]}). Give each a complete scope with no shared edits. Use task_status({taskId:...}) to collect every report before answering; task_cancel({taskId:...}) cancels a job. Do not use your own subagents. Verify results yourself. Do trivial or inseparable tasks directly.")
+                        .Append(" The user's worker slots, taken in task order and starting over after the last: ").Append(HostControlTools.SlotList(slots)).Append('.');
                 }
                 return AcpRolePrompt(role, "", controls.ToString(), brief, listed);
             }
             IReadOnlyList<string> activeMembers = team!.Members;
             if (run != null)
             {
-                activeMembers = AgentRoster.ResolveActiveTeamMembers(team, PromptDisplay.UserText(run.Turn.SubmittedText), roles!);
+                activeMembers = AgentRoster.ResolveActiveTeamMembers(team, PromptDisplay.UserText(PromptDisplay.StoppedRequest(run.Turn.SubmittedText!)), roles!);
                 if (activeMembers.Count == 0)
                 {
                     var tags = string.Join(", ", team.Members.Select(m => "@" + m));
@@ -384,7 +452,7 @@ namespace Pomp.Hosting
             }
             controls.Append(proposals ? "Call run_team({}) once after plan selection. " : "POMP is supplying the team's reports with this request. ")
                 .Append("Synthesize the results, distinguish failed members, and do not invent reports or run other subagents.");
-            return "<!-- pomp-agent:team -->\n" + controls + "\n<!-- /pomp-agent -->\n\n";
+            return AcpEnvelope("team", controls.ToString());
         }
 
         private AgentTeam AcpTeam(string id, IReadOnlyList<AgentRole>? roles = null) => ResolveTeam(id, roles);

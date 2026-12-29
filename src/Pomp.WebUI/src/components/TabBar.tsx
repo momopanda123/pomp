@@ -73,6 +73,7 @@ export function TabBar({ active, onChange, bridge, required, knowledgeHost, badg
           : tab.id === 'agents' ? badges.agents
           : tab.id === 'tools' ? badges.tools
           : tab.id === 'remote' ? badges.remote
+          : tab.id === 'history' ? badges.history
           : 0;
         const dot = tab.id === 'accounts' && active !== 'accounts' && accountAttention;
         const shown = count > 99 ? '99+' : String(count);

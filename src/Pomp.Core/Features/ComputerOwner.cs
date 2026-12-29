@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Text;
 using System.Threading;
 using Newtonsoft.Json.Linq;
 using Pomp.Diagnostics;
@@ -8,7 +11,7 @@ using Pomp.Internal;
 
 namespace Pomp.Features
 {
-    /// <summary>The conversation that holds computer use on this PC: one conversation in one POMP (docs/architecture.md §8.5).</summary>
+    /// <summary>A conversation that holds computer use on this PC (docs/architecture.md §8.5).</summary>
     public sealed class ComputerOwner
     {
         public ComputerOwner(string sessionId, string label, string workspace, bool mine)
@@ -33,8 +36,9 @@ namespace Pomp.Features
 
     /// <summary>
     /// The PC-wide owner record <c>&lt;data&gt;\state\computer-owner.json</c>:
-    /// <c>{ instance, pid, processStart, sessionId, label, workspace, updatedAt }</c>. Taking and releasing run under one named
-    /// mutex, so two chats (in this POMP or in another Visual Studio) can never both take it. A record whose process has ended
+    /// <c>{ instance, pid, processStart, sessionId, label, workspace, updatedAt, others? }</c>, <c>others</c> being further holders of the
+    /// same shape where the user lets several conversations have it (<see cref="ComputerUseOptions.Multiple"/>). Taking and releasing run
+    /// under one named mutex, so two chats (in this POMP or in another Visual Studio) can never both take it alone. A record whose process has ended
     /// (or whose process id now names another process) is stale and counts as free. <see cref="Changed"/> fires when the record
     /// may have changed: a file event, or a holder that has gone away (checked every few seconds).
     /// </summary>
@@ -43,9 +47,9 @@ namespace Pomp.Features
         public const string FileName = "computer-owner.json";
         private const string MutexName = @"Local\Pomp.ComputerOwner";
         private static readonly TimeSpan MutexWait = TimeSpan.FromSeconds(2);
-        private const long MaxRecordBytes = 4096;
+        private const long MaxRecordBytes = 64 * 1024;
         // The instances of this process that are not disposed: a record of another instance of this process is live only while it is.
-        private static readonly System.Collections.Generic.HashSet<string> Instances = new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
+        private static readonly HashSet<string> Instances = new HashSet<string>(StringComparer.Ordinal);
         private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(3);
 
         private readonly string _file;
@@ -93,33 +97,45 @@ namespace Pomp.Features
         /// <summary>The record may have changed (another chat took or released it, or its holder went away).</summary>
         public event EventHandler? Changed;
 
-        /// <summary>The live holder; null when nobody holds it (no record, an unreadable one, or a stale one).</summary>
+        /// <summary>This POMP's own hold, else the first live holder; null when nobody holds it (no record, an unreadable one, or a stale one).</summary>
         public ComputerOwner? Current()
         {
-            var record = Read();
-            return record == null || !Live(record) ? null : Owner(record);
+            var holders = ReadLive();
+            var record = holders.Find(Mine) ?? holders.FirstOrDefault();
+            return record == null ? null : Owner(record);
+        }
+
+        /// <summary>The live holder that took it before this POMP did: only that one keeps it once a single conversation may have it.</summary>
+        public ComputerOwner? Earlier()
+        {
+            var first = ReadLive().FirstOrDefault();
+            return first == null || Mine(first) ? null : Owner(first);
         }
 
         /// <summary>
         /// Takes computer use for <paramref name="sessionId"/> of this POMP. Null when it is now this conversation's (also when it
         /// already was); otherwise the conversation that holds it. Taking from this POMP's other conversation is refused too, except
         /// <paramref name="replaces"/>: this POMP's record for that conversation moves to <paramref name="sessionId"/> in one write
-        /// (the owner's tab shows a new conversation), so other POMPs never see it free.
+        /// (the owner's tab shows a new conversation), so other POMPs never see it free. With <paramref name="multiple"/> it is taken beside
+        /// the other holders.
         /// </summary>
-        public ComputerOwner? TryTake(string sessionId, string label, string workspace, string? replaces = null)
+        public ComputerOwner? TryTake(string sessionId, string label, string workspace, string? replaces = null, bool multiple = false)
         {
             ComputerOwner? holder = null;
             var taken = Locked(() =>
             {
-                var record = Read(forWrite: true);
-                var held = (string?)record?["sessionId"];
-                if (record != null && Live(record) && !(Mine(record) && (held == sessionId || (replaces != null && held == replaces))))
+                var holders = ReadLive(forWrite: true);
+                var own = holders.FindIndex(Mine);
+                var held = own < 0 ? null : (string?)holders[own]["sessionId"];
+                var refusing = own >= 0 && held != sessionId && (replaces == null || held != replaces) ? holders[own]
+                    : own < 0 && !multiple ? holders.FirstOrDefault() : null;
+                if (refusing != null)
                 {
-                    holder = Owner(record);
+                    holder = Owner(refusing);
                     return;
                 }
 
-                AtomicFile.WriteAllText(_file, new JObject
+                var record = new JObject
                 {
                     ["instance"] = _instance,
                     ["pid"] = _pid,
@@ -128,7 +144,10 @@ namespace Pomp.Features
                     ["label"] = label,
                     ["workspace"] = workspace,
                     ["updatedAt"] = DateTime.UtcNow.ToString("o"),
-                }.ToString());
+                };
+                if (own < 0) holders.Add(record); else holders[own] = record;
+                // A record that cannot be read again would shut out every holder.
+                if (!Write(holders)) holder = Owner(holders[0]);
             });
             if (!taken) return holder ?? new ComputerOwner("", "", "", mine: false);
             Check();
@@ -140,9 +159,9 @@ namespace Pomp.Features
         {
             Locked(() =>
             {
-                var record = Read(forWrite: true);
-                if (record == null || !Mine(record) || (sessionId != null && (string?)record["sessionId"] != sessionId)) return;
-                File.Delete(_file);
+                var holders = ReadLive(forWrite: true);
+                if (holders.RemoveAll(record => Mine(record) && (sessionId == null || (string?)record["sessionId"] == sessionId)) == 0) return;
+                if (holders.Count == 0) File.Delete(_file); else Write(holders);
             });
             Check();
         }
@@ -202,21 +221,42 @@ namespace Pomp.Features
 
         private static string View(ComputerOwner? owner) => owner == null ? "" : (owner.Mine ? "1" : "0") + "\n" + owner.SessionId + "\n" + owner.Label + "\n" + owner.Workspace;
 
-        private JObject? Read(bool forWrite = false)
+        /// <summary>The live holders in the order they took it.</summary>
+        private List<JObject> ReadLive(bool forWrite = false)
         {
+            var holders = new List<JObject>();
             try
             {
-                var record = StoreJson.Read(_file, MaxRecordBytes, 4);
-                if (record != null && (record["instance"]?.Type != JTokenType.String || record["sessionId"]?.Type != JTokenType.String
-                    || record["pid"]?.Type != JTokenType.Integer || record["processStart"]?.Type != JTokenType.Integer
-                    || record["label"]?.Type != JTokenType.String || record["workspace"]?.Type != JTokenType.String))
-                    throw new InvalidDataException("Invalid computer owner record.");
-                return record;
+                var first = StoreJson.Read(_file, MaxRecordBytes, 4);
+                if (first == null) return holders;
+                var others = first["others"];
+                first.Remove("others");
+                if (others != null && !(others is JArray)) throw new InvalidDataException("Invalid computer owner record.");
+                foreach (var entry in new JToken[] { first }.Concat(others ?? new JArray()))
+                {
+                    if (!(entry is JObject record) || record["instance"]?.Type != JTokenType.String || record["sessionId"]?.Type != JTokenType.String
+                        || record["pid"]?.Type != JTokenType.Integer || record["processStart"]?.Type != JTokenType.Integer
+                        || record["label"]?.Type != JTokenType.String || record["workspace"]?.Type != JTokenType.String)
+                        throw new InvalidDataException("Invalid computer owner record.");
+                    if (Live(record)) holders.Add(record);
+                }
+                return holders;
             }
             catch (Exception ex) when (!forWrite && LocalStoreJson.IsReadFailure(ex))
             {
-                return null;
+                return new List<JObject>();
             }
+        }
+
+        /// <summary>False, with nothing written, when the record would be larger than it may be read.</summary>
+        private bool Write(List<JObject> holders)
+        {
+            var file = (JObject)holders[0].DeepClone();
+            if (holders.Count > 1) file["others"] = new JArray(holders.Skip(1));
+            var text = file.ToString();
+            if (Encoding.UTF8.GetByteCount(text) > MaxRecordBytes) return false;
+            AtomicFile.WriteAllText(_file, text);
+            return true;
         }
 
         private bool Mine(JObject record) => (string?)record["instance"] == _instance;

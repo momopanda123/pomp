@@ -24,7 +24,12 @@ namespace Pomp.Hosting
         /// <summary>The conversation's model as "provider/id", or null before the engine reported one.</summary>
         internal string? ConversationModel
         {
-            get { lock (_stateLock) return _info.Model is { } model && !string.IsNullOrEmpty(model.Provider) && !string.IsNullOrEmpty(model.Id) ? model.Provider + "/" + model.Id : null; }
+            get
+            {
+                lock (_stateLock)
+                    return DisplayInfoLocked(_info).Model is { } model && !string.IsNullOrEmpty(model.Provider) && !string.IsNullOrEmpty(model.Id)
+                        ? model.Provider + "/" + model.Id : null;
+            }
         }
 
         /// <summary>The agent roles and teams a message can go to (as <see cref="CheckRelayTarget"/> accepts them), with their titles.</summary>
@@ -80,23 +85,67 @@ namespace Pomp.Hosting
         }
 
         /// <summary>Switches this conversation's model like the model picker; null when done, else why not (localized).</summary>
-        internal async Task<string?> SwitchModelAsync(string provider, string id, CancellationToken token)
+        internal Task<string?> SwitchModelAsync(string provider, string id, CancellationToken token)
         {
-            if (!ModelPart(provider) || !ModelPart(id)) return PompLanguage.Pick("모델은 공급자/ID 형식으로 적어 주세요.", "Write the model as provider/id.");
-            if (AcpCatalog.IsReserved(provider)) return PompLanguage.Pick("이 공급자는 원격 대화에 사용할 수 없어요.", "This provider cannot be used in remote conversations.");
-            if (_bridge.State != BridgeState.Running) return PompLanguage.Pick("이 대화의 엔진이 실행 중이 아니에요.", "This conversation's engine is not running.");
-            try
+            if (!ModelPart(provider) || !ModelPart(id)) return Task.FromResult<string?>(PompLanguage.Pick("모델은 공급자/ID 형식으로 적어 주세요.", "Write the model as provider/id."));
+            if (AcpCatalog.IsReserved(provider)) return Task.FromResult<string?>(PompLanguage.Pick("이 공급자는 원격 대화에 사용할 수 없어요.", "This provider cannot be used in remote conversations."));
+            if (IsAcp || _bridge.State != BridgeState.Running) return Task.FromResult<string?>(PompLanguage.Pick("이 대화의 엔진이 실행 중이 아니에요.", "This conversation's engine is not running."));
+            var completion = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Serialize with admission and recipient transitions, like the page's setModel.
+            lock (_stateLock)
             {
-                var response = await _bridge.SendCommandAsync(OmpCommands.SetModel(provider, id), TimeSpan.FromSeconds(30), token).ConfigureAwait(false);
-                if (!response.Success) return PompLanguage.Pick("그 모델을 선택하지 못했어요.", "That model could not be selected.");
+                _pendingModelSwitches++;
+                _pendingModelAntigravity = false;
+                _commands.Enqueue(async () =>
+                {
+                    var decremented = false;
+                    void EndSwitch()
+                    {
+                        lock (_stateLock)
+                        {
+                            if (decremented) return;
+                            decremented = true;
+                            _pendingModelSwitches--;
+                        }
+                    }
+                    var modelSent = false;
+                    try
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (ModelSwitchBusy()) { EndSwitch(); completion.TrySetResult(ModeBusyMessage); return; }
+                        if (_bridge.State != BridgeState.Running) { EndSwitch(); completion.TrySetResult(PompLanguage.Pick("이 대화의 엔진이 실행 중이 아니에요.", "This conversation's engine is not running.")); return; }
+                        var response = await _bridge.SendCommandAsync(OmpCommands.SetModel(provider, id), TimeSpan.FromSeconds(30), token).ConfigureAwait(false);
+                        if (!response.Success) { EndSwitch(); completion.TrySetResult(PompLanguage.Pick("그 모델을 선택하지 못했어요.", "That model could not be selected.")); return; }
+                        modelSent = true;
+                        var deselected = await DeselectAcpAsync(provider, id).ConfigureAwait(false);
+                        if (deselected) _providerSetup.SessionInfoChanged(modelChanged: true);
+                        else RequestInfoRefresh();
+                        EndSwitch();
+                        completion.TrySetResult(null);
+                    }
+                    catch (ProviderSetupException ex)
+                    {
+                        if (modelSent) RequestInfoRefresh();
+                        EndSwitch();
+                        completion.TrySetResult(ex.Message);
+                    }
+                    catch (OperationCanceledException ex)
+                    {
+                        if (modelSent) RequestInfoRefresh();
+                        EndSwitch();
+                        completion.TrySetCanceled(ex.CancellationToken);
+                    }
+                    catch (Exception ex)
+                    {
+                        if (modelSent) RequestInfoRefresh();
+                        _logger.Warn("A remote model switch failed: " + ex.Message);
+                        EndSwitch();
+                        completion.TrySetResult(PompLanguage.Pick("그 모델을 선택하지 못했어요.", "That model could not be selected."));
+                    }
+                    finally { EndSwitch(); }
+                });
             }
-            catch (Exception ex) when (!(ex is OperationCanceledException))
-            {
-                _logger.Warn("A remote model switch failed: " + ex.Message);
-                return PompLanguage.Pick("그 모델을 선택하지 못했어요.", "That model could not be selected.");
-            }
-            RequestInfoRefresh();
-            return null;
+            return completion.Task.WithCancellation(token);
         }
 
         private static bool ModelPart(string? value) =>

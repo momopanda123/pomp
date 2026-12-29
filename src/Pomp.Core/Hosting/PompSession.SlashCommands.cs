@@ -144,6 +144,15 @@ namespace Pomp.Hosting
             return "/" + name + " " + (args.Length > 0 ? args + "\n\n" : "\n") + PromptDisplay.CommandReferencesHeader(CanReadBuffer()) + "\n" + string.Join("\n", attachments.Select(path => "- " + path));
         }
 
+        /// <summary>The engine's model answers this command, or it acts on that model's context or settings: not while Antigravity is selected.</summary>
+        private bool NeedsEngineModel(string name)
+        {
+            if (name is "compact" or "context" || name.Split(':')[0] is "fast" or "ultrafast" || TakesReferences(name)) return true;
+            JArray rows;
+            lock (_stateLock) rows = _availableCommands;
+            return rows.OfType<JObject>().Any(row => row.GetString("name") == name && row.GetString("source") is "custom" or "mcp_prompt");
+        }
+
         /// <summary>One of POMP's task commands, a skill or a prompt file (by engine name): their text goes to the model.</summary>
         private bool TakesReferences(string name)
         {

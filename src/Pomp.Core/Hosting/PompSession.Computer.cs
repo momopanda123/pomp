@@ -16,7 +16,8 @@ namespace Pomp.Hosting
     // Computer use for this conversation (docs/architecture.md §8.5). The composer's button grants the host's own computer tool
     // (PompSession.HostComputer.cs); omp's computer prelude stays off (the overlay). The extension's guard keeps subagents (they run
     // unasked) away from Eval while it is on, so the guard's state file is written before the grant and after revoking it. Everything
-    // starts off: each omp process and a reconnect. One conversation on the PC holds it (ComputerOwnerLock): taken when it is switched
+    // starts off: each omp process and a reconnect. One conversation on the PC holds it (ComputerOwnerLock), or several with
+    // ComputerUseOptions.Multiple: taken when it is switched
     // on and kept while that conversation's engine is open, even if another tab is selected and its run continues. Other engines
     // cannot take the lock until it is switched off, its tab closes, its engine restarts, or POMP closes.
     public sealed partial class PompSession
@@ -69,6 +70,8 @@ namespace Pomp.Hosting
             return effective;
         }
 
+        private string ComputerStateRoot => Path.Combine(Path.GetFullPath(_environment.DataDirectory), "state");
+
         // Native and ACP conversations compete for the same PC-wide record, not an engine-local file.
         private ComputerOwnerLock? EnsureComputerOwner()
         {
@@ -77,9 +80,10 @@ namespace Pomp.Hosting
                 if (_computerOwner != null || _disposeCts.IsCancellationRequested) return _computerOwner;
                 try
                 {
-                    var root = Path.Combine(Path.GetFullPath(_environment.DataDirectory), "state");
-                    _computerOwner = new ComputerOwnerLock(root, _hostProcessId, _logger);
-                    _computerOwner.Changed += (_, __) => PublishComputerState();
+                    var owner = new ComputerOwnerLock(ComputerStateRoot, _hostProcessId, _logger);
+                    owner.Changed += (_, __) => PublishComputerState();
+                    _ui.PendingRequestsChanged += NoteUserIsAsked;
+                    _computerOwner = owner;
                 }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is WaitHandleCannotBeOpenedException)
                 {
@@ -94,14 +98,17 @@ namespace Pomp.Hosting
             string root;
             lock (_stateLock) root = _workingDirectory;
             var tab = ComputerTabOf(sessionId);
-            var holder = owner.TryTake(sessionId, ComputerConversationLabel(), Path.GetFileName(root.TrimEnd('\\', '/')), replaces);
+            var holder = owner.TryTake(sessionId, ComputerConversationLabel(), Path.GetFileName(root.TrimEnd('\\', '/')), replaces, ComputerOptions.Multiple);
             if (holder != null)
                 return holder.SessionId.Length == 0
                     ? PompLanguage.Pick("다른 대화와 동시에 바꿀 수 없어요. 다시 해 주세요.", "Another conversation is changing it. Try again.")
-                    : PompLanguage.Pick("다른 대화에서 사용 중이에요: ", "In use by another conversation: ") + ComputerOwnerName(holder);
+                    : ComputerInUse(holder);
             lock (_computerLock) _computerOwnerTab = tab;
             return null;
         }
+
+        private static string ComputerInUse(ComputerOwner holder) =>
+            PompLanguage.Pick("다른 대화에서 사용 중이에요: ", "In use by another conversation: ") + ComputerOwnerName(holder);
 
         private UiMessage ComputerStateMessage()
         {
@@ -133,26 +140,36 @@ namespace Pomp.Hosting
                             _computerOptions.Policy != ComputerUsePolicy.Off && _bridge.State == BridgeState.Running,
                     ["message"] = acp ? null : _computerMessage,
                     // Another conversation (another tab here, or another POMP on this PC) holds it: this one cannot switch it on.
-                    ["ownerElsewhere"] = owner == null || here ? null : ComputerOwnerName(owner),
+                    ["ownerElsewhere"] = owner == null || here || (options.Multiple && !owner.Mine) ? null : ComputerOwnerName(owner),
                 });
             }
         }
 
         /// <summary>
-        /// The options changed while the engine runs. "Off" ends the native and the ACP grant and gives the PC-wide record back at once;
-        /// <c>ConfirmReads</c> is read again for every action, so a grant survives it.
+        /// The options changed while the engine runs. "Off" ends the native and the ACP grant and gives the PC-wide record back at once, and
+        /// so does no longer allowing several conversations where another one had it first; <c>ConfirmReads</c> is read again for every
+        /// action, so a grant survives it.
         /// </summary>
         private void ComputerOptionsChanged()
         {
-            if (ComputerOptions.Policy == ComputerUsePolicy.Off)
-            {
-                if (RevokeAcpDesktop()) RefreshAcpBrief();
-                bool held;
-                lock (_computerLock) held = _computerDesktop || _computerOwnerTab != null;
-                if (held && SetComputerDesktop(false, reason: null, keepOwner: false, replaces: null) is string error)
-                    _logger.Warn("Switching computer use off failed: " + error);
-            }
+            YieldComputer();
             PublishComputerState();
+        }
+
+        /// <summary>Gives up what the options no longer allow; null when nothing had to go. Also right after a grant: the option can change while it is taken.</summary>
+        private string? YieldComputer()
+        {
+            var options = ComputerOptions;
+            bool held;
+            ComputerOwnerLock? ownerLock;
+            lock (_computerLock) { held = _acpDesktop != null || _computerDesktop || _computerOwnerTab != null; ownerLock = _computerOwner; }
+            var earlier = held && !options.Multiple ? ownerLock?.Earlier() : null;
+            if (!held || (options.Policy != ComputerUsePolicy.Off && earlier == null)) return null;
+            var reason = earlier == null ? null : ComputerInUse(earlier);
+            if (RevokeAcpDesktop()) RefreshAcpBrief();
+            else if (SetComputerDesktop(false, reason, keepOwner: false, replaces: null) is string error)
+                _logger.Warn("Switching computer use off failed: " + error);
+            return reason ?? ModeChangedMessage;
         }
 
         private void PublishComputerState()
@@ -311,6 +328,7 @@ namespace Pomp.Hosting
                 ownerLock.Release();
                 lock (_computerLock) { _computerDesktop = false; _computerOwnerTab = null; }
             }
+            else failure = YieldComputer();
             PublishComputerState();
             if (failure == null) SyncComputerTool();
             return failure;
@@ -491,7 +509,11 @@ namespace Pomp.Hosting
             RevokeNativeDesktop();
             ComputerOwnerLock? ownerLock;
             lock (_computerLock) { ownerLock = _computerOwner; _computerOwner = null; }
-            ownerLock?.Dispose();
+            if (ownerLock == null) return;
+            _ui.PendingRequestsChanged -= NoteUserIsAsked;
+            try { SharedDesktop.SetWaiting(this, false); }
+            catch (Exception ex) { _logger.Warn("Could not leave the shared desktop: " + ex.Message); }
+            finally { ownerLock.Dispose(); }
         }
 
         /// <summary>Throws for a typed <c>/computer</c> command: the toggle is the page's (computer/set).</summary>

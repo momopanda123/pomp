@@ -157,9 +157,14 @@
 
 .bubble-footer { display: flex; align-items: flex-end; flex-wrap: nowrap; gap: 2px 6px; margin-top: 4px; color: var(--pomp-muted-fg); font-size: .87em; }
 .bubble-actions { display: inline-flex; flex: none; flex-wrap: nowrap; align-items: center; margin-inline-start: auto; gap: 2px; }
-.bubble-actions button { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 20px; padding: 0; border: 0; border-radius: var(--pomp-radius-sm); background: transparent; color: inherit; font: inherit; cursor: pointer; }
-.bubble-actions button:hover:not(:disabled), .bubble-actions button:focus-visible { background: var(--pomp-active-bg); color: var(--pomp-fg); }
-.bubble-actions button:disabled { opacity: .5; cursor: default; }
+.bubble-actions > button, .bubble-forward > button { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 20px; padding: 0; border: 0; border-radius: var(--pomp-radius-sm); background: transparent; color: inherit; font: inherit; cursor: pointer; }
+:is(.bubble-actions, .bubble-forward) > button:is(:hover:not(:disabled), :focus-visible) { background: var(--pomp-active-bg); color: var(--pomp-fg); }
+/* The list hangs under the footer inside the transcript, so that the transcript can scroll to all of it. */
+.bubble-forward { display: inline-flex; }
+.bubble-footer:has(.bubble-forward .picker-pop) { position: relative; }
+.bubble-forward .picker-pop { position: absolute; z-index: 30; top: calc(100% + 2px); right: 0; width: min(260px, 100%); font-size: var(--pomp-font-size); }
+.bubble-forward .picker-label { overflow-wrap: anywhere; white-space: normal; }
+:is(.bubble-actions, .bubble-forward) > button:disabled { opacity: .5; cursor: default; }
 .bubble-meta { display: inline-flex; flex: 1 1 auto; min-width: 0; flex-wrap: wrap; align-items: center; column-gap: 6px; row-gap: 0; line-height: 20px; font-variant-numeric: tabular-nums; }
 .bubble-performance { display: inline-flex; flex-wrap: wrap; align-items: center; column-gap: 6px; row-gap: 0; font-variant-numeric: tabular-nums; }
 .bubble-meta time, .bubble-performance > span { white-space: nowrap; }

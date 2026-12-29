@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useContext, useState } from 'react';
 import { formatDuration } from '../format';
 import { useT, type MessageKey } from '../i18n';
+import { hasPart, ModeContext } from '../modeContext';
 import type { BackgroundAgentJob, BackgroundAgentState } from '../protocol';
 import type { TranscriptItem } from '../state';
 import { useRoleTitle, useTeamTitle } from '../teamsCache';
@@ -67,7 +68,9 @@ export function MemberProgress({ job, state, sessionId, disabled = false }: { jo
 export function LiveAgentProgress({ sessionId, promptId, items, disabled = false }: { sessionId?: string; promptId?: string; items: TranscriptItem[]; disabled?: boolean }) {
   const t = useT(); const [open, setOpen] = useState(false); const state = useWorkState('background');
   const cards = new Set(items.filter(item => item.kind === 'tool').map(item => item.toolCallId));
-  const jobs = currentTurnJobs(state, sessionId, promptId, items).filter(job => !job.parentToolCallId || !cards.has(job.parentToolCallId));
+  // Ultra's own rows already show its workers.
+  const ultra = hasPart(useContext(ModeContext)?.info?.mode, 'ultra');
+  const jobs = currentTurnJobs(state, sessionId, promptId, items).filter(job => (!ultra || !!job.team) && (!job.parentToolCallId || !cards.has(job.parentToolCallId)));
   if (!jobs.length) return null;
   return <div className="live-agent-progress" data-testid="live-agent-progress"><div className="live-progress-head"><button className="conversation-strip-toggle" type="button" data-testid="live-progress-toggle" aria-expanded={open} onClick={() => setOpen(!open)}><Icon name={open ? 'chevronDown' : 'chevron'} size={12} /><strong>{t('progress.title', { count: jobs.length })}</strong></button></div>{open && <ol className="live-members">{jobs.map(job => <MemberProgress key={job.id} job={job} state={state} sessionId={sessionId} disabled={disabled} />)}</ol>}</div>;
 }

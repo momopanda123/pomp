@@ -490,9 +490,14 @@ namespace Pomp.VisualStudio.Options
         [Description("")]
         public bool ComputerConfirmReads { get; set; } = false;
 
+        [PompCategory("컴퓨터 사용", "Computer use")]
+        [PompDisplayName("여러 대화에서 동시에 화면 제어", "Screen control in several conversations at once")]
+        [Description("")]
+        public bool ComputerMultipleConversations { get; set; } = false;
+
         ComputerUseOptions IComputerUseSettings.ComputerUse
         {
-            get { var values = Applied; return new ComputerUseOptions(values.ComputerUseMode, values.BrowserControl, values.ComputerConfirmReads); }
+            get { var values = Applied; return new ComputerUseOptions(values.ComputerUseMode, values.BrowserControl, values.ComputerConfirmReads, values.ComputerMultipleConversations); }
         }
 
         // ---- Knowledge (Tools > Knowledge in the chat window) ----------------------------------------
@@ -1404,6 +1409,7 @@ namespace Pomp.VisualStudio.Options
                 ComputerUseMode = page.ComputerUseMode;
                 BrowserControl = page.BrowserControl;
                 ComputerConfirmReads = page.ComputerConfirmReads;
+                ComputerMultipleConversations = page.ComputerMultipleConversations;
                 KnowledgeLineColors = page.KnowledgeLineColors;
                 AlwaysAllowedPolicyKeys = ParseKeys(page.AlwaysAllowedPolicyKeys).AsReadOnly();
             }
@@ -1481,6 +1487,7 @@ namespace Pomp.VisualStudio.Options
                 ComputerUseMode = source.ComputerUseMode;
                 BrowserControl = source.BrowserControl;
                 ComputerConfirmReads = source.ComputerConfirmReads;
+                ComputerMultipleConversations = source.ComputerMultipleConversations;
                 KnowledgeLineColors = source.KnowledgeLineColors;
                 AlwaysAllowedPolicyKeys = keys;
             }
@@ -1584,6 +1591,7 @@ namespace Pomp.VisualStudio.Options
             public ComputerUsePolicy ComputerUseMode { get; }
             public bool BrowserControl { get; }
             public bool ComputerConfirmReads { get; }
+            public bool ComputerMultipleConversations { get; }
 
             public bool KnowledgeLineColors { get; }
 

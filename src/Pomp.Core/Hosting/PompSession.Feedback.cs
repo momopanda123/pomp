@@ -20,9 +20,14 @@ namespace Pomp.Hosting
         private void RequireFeedbackScope(string root, string session)
         {
             if (root != _workingDirectory || session != _info.SessionId || string.IsNullOrEmpty(session)
-                || _sessionSwitchUncertain || _recoveryStatus != "ready" || _bridge.State != BridgeState.Running)
+                || _sessionSwitchUncertain || _recoveryStatus != "ready" || ChatBridgeState != BridgeState.Running)
                 throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌었거나 복원 중이에요.", "Conversation changed or is recovering."));
         }
+
+        /// <summary>The tool call came over the live omp connection or this chat's live ACP MCP server.</summary>
+        private bool IsCurrentCallerLocked(object? origin) => origin is OmpConnection connection
+            ? !connection.IsClosed && ReferenceEquals(connection, _epochConnection)
+            : IsCurrentAcpChatOriginLocked(origin);
 
         private JObject FeedbackView(CaseFeedbackStore store, string root, string session, string? proposalId, string? requestId = null)
         {
@@ -33,7 +38,7 @@ namespace Pomp.Hosting
                 ["entries"] = JArray.FromObject(entries, JsonSerializer.Create(PompJson.Settings)), ["proposal"] = view };
         }
 
-        private async Task HandleFeedbackAsync(JObject args)
+        private async Task HandleFeedbackAsync(JObject args, Recipient recipient)
         {
             var root = args.GetString("root") ?? ""; var session = args.GetString("sessionId") ?? "";
             var requestId = args.GetString("requestId"); var proposalId = args.GetString("proposalId");
@@ -79,6 +84,8 @@ namespace Pomp.Hosting
                             lock (_stateLock)
                             {
                                 RequireFeedbackScope(root, session);
+                                // Before the claim: a refused one is not sent and can be submitted again.
+                                if (LostRecipientLocked(recipient) is string gone) throw new InvalidOperationException(gone);
                                 if (_chatQueue.Count > 0 && _queueSession != session) throw new InvalidOperationException(PompLanguage.Pick("지금 대기열 때문에 보낼 수 없어요.", "The current chat queue blocks sending."));
                                 // Probe the exact queue view under the same lock before making a durable claim.
                                 var probe = new QueuedChat { Id = Guid.NewGuid().ToString("N"), Send = CopySend(send) };
@@ -94,7 +101,7 @@ namespace Pomp.Hosting
                                 send.ClientMessageId = "feedback-" + submitted.SubmissionToken;
                                 if (store.TryClaimDispatch(proposal.ProposalId, session, revision, submitted.SubmissionToken))
                                 {
-                                    queued = EnqueueChatLocked(send, null, _chatStopGeneration);
+                                    queued = EnqueueChatLocked(send, null, _chatStopGeneration, recipient);
                                     try { store.MarkAccepted(proposal.ProposalId, session, revision, submitted.SubmissionToken); }
                                     catch (Exception ex)
                                     {
@@ -207,19 +214,17 @@ namespace Pomp.Hosting
             {
                 try
                 {
-                    var connection = invocation.Origin as OmpConnection;
-                    string root, session; AgentRunTargetPayload target; TurnState turn;
+                    OmpConnection? connection; string root, session; AgentRunTargetPayload target; TurnState turn;
                     lock (owner._stateLock)
                     {
                         root = owner._workingDirectory; session = owner._info.SessionId ?? "";
                         owner.RequireFeedbackScope(root, session);
-                        if (connection == null || connection.IsClosed || !ReferenceEquals(connection, owner._epochConnection)) throw new InvalidOperationException("Feedback caller connection is no longer current.");
-                        if (owner._turns.Count != 1) throw new InvalidOperationException("Present feedback during one active conversation turn.");
-                        turn = owner._turns.Values.Single();
+                        if (!owner.IsCurrentCallerLocked(invocation.Origin)) throw new InvalidOperationException("Feedback caller connection is no longer current.");
+                        turn = owner.ActiveMainTurnLocked(invocation.Origin, out connection, out _) ?? throw new InvalidOperationException("Present feedback during one active conversation turn.");
                         target = turn.FeedbackTarget ?? throw new InvalidOperationException("The originating turn target is unavailable.");
                     }
-                    // The engine extension checks its own caller identity; no model-supplied caller field is trusted.
-                    await owner.RequireEngineCommandsAsync(connection, token, "pomp-feedback-guard").ConfigureAwait(false);
+                    // The engine extension (for ACP, the MCP server) checks its own caller identity; no model-supplied caller field is trusted.
+                    if (connection != null) await owner.RequireEngineCommandsAsync(connection, token, "pomp-feedback-guard").ConfigureAwait(false);
                     if (invocation.Arguments.Properties().Any(p => p.Name != "cases") || invocation.Arguments["cases"] is not JArray cases || cases.Count > CaseFeedbackStore.MaxCases) throw new ArgumentException("Invalid case proposal.");
                     var inputs = cases.Select(row =>
                     {
@@ -236,7 +241,7 @@ namespace Pomp.Hosting
                         {
                             token.ThrowIfCancellationRequested();
                             owner.RequireFeedbackScope(root, session);
-                            if (!ReferenceEquals(connection, owner._epochConnection) || connection.IsClosed || !owner._turns.TryGetValue(turn.PromptId, out var current) || !ReferenceEquals(turn, current))
+                            if (!ReferenceEquals(owner.ActiveMainTurnLocked(invocation.Origin, out _, out _), turn))
                                 throw new InvalidOperationException("The originating feedback turn has ended.");
                         }
                         // The write is bound to this session by the store; it runs outside the state lock the page's thread takes.

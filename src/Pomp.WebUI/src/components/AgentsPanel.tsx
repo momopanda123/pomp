@@ -112,7 +112,7 @@ interface AgentsPanelProps {
 
 export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, connected, inert, onSelectTarget, sessionId, view: requestedView, onViewChange, workspaceKey, busy }: AgentsPanelProps) {
   const t = useT();
-  const { unseenAgentRoles, unseenAgentRunning } = useTabBadgeState();
+  const { unseenAgentRoles } = useTabBadgeState();
   const acp = isAcpSession({ sessionId });
   const views = acp ? acpViews : agentsViews;
   const { observed, advisors, openHistory } = useHistorySources();
@@ -264,10 +264,6 @@ export function AgentsPanel({ replies, setup, setupReplies, cmd, sessionModel, c
         <ViewChips prefix="agents" label={t('tab.agents')} views={views.map(id => ({
           id, label: t(`agents.view.${id}`), badge: counts[id], unseen: id === 'roles' && view !== id ? unseenAgentRoles : 0,
         }))} active={view} onChange={chooseView} inert={inert} />
-        {!acp && <button className="work-chip" type="button" data-testid="agents-tab-running" disabled={inert} onClick={() => openHistory('tasks')}>
-          <Icon name="history" size={12} />{t('agents.view.running')}<span className="tab-badge">{observed.active.length}</span>
-          {unseenAgentRunning > 0 && <span className="work-chip-unseen" data-testid="agents-tab-running-unseen">{unseenAgentRunning}</span>}
-        </button>}
       </div>
       <div className="agents-scroll">
       {actionError && (

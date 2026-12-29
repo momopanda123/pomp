@@ -131,6 +131,33 @@ export function commandCatalog(host: readonly CommandInfo[], t: Translate, skill
 /** POMP's commands that hand their text to the model (engine names): the context basket's checked references go with them. */
 const REFERENCE_COMMANDS: ReadonlySet<string> = new Set(['pomp-plan', 'pomp-map', 'pomp-review', 'pomp-skill', 'pomp-command', 'pomp-recipe']);
 
+/**
+ * A command that must not run while an Antigravity model is selected. In a tab of its own (`standalone`) no engine is there to run POMP's
+ * or omp's commands, and the CLI would get them as plain text. In an ordinary tab the engine is there, but a command that hands its text
+ * to a model would be answered by the previous one, and `/compact` and `/context` would act on that model's context.
+ * The disabled chat settings (fast mode, …) are never applied to that engine either.
+ */
+export function acpRefusesCommand(name: string, commands: readonly CommandInfo[], standalone: boolean): boolean {
+  if (/^(?:(?:fast|ultrafast)(?::|$)|(?:computer|permissions):)/u.test(name)) return true;
+  if (standalone) return isBuiltinCommand(name) || name.startsWith('skill:') || name.startsWith('pomp-') || Object.hasOwn(POMP_COMMANDS, name) || LISTED_ENGINE_COMMANDS.has(name) || noPromptFallback.has(name) || isWorkspaceSlash(name) || name === 'fresh';
+  if (name === 'compact' || name === 'context') return true;
+  const resolved = resolveEngineCommand(name, commands);
+  if (resolved === undefined) return false;
+  if (resolved.startsWith('skill:') || REFERENCE_COMMANDS.has(resolved)) return true;
+  const source = commands.find(command => command.name === resolved)?.source;
+  return source === 'file' || source === 'custom' || source === 'mcp_prompt';
+}
+
+/** The command that must not run in an Antigravity chat when a text goes out or is edited in the queue. The page's own commands never work from there, except a `/steer` around a message. */
+export function refusedAcpCommand(text: string, commands: readonly CommandInfo[], standalone: boolean): string | undefined {
+  const match = slashToken.exec(text);
+  if (!match) return undefined;
+  const token = match[1]!;
+  const name = Object.hasOwn(COMMAND_ALIASES, token) ? COMMAND_ALIASES[token]! : token;
+  if (name === 'steer') return refusedAcpCommand(text.slice(match[0].length), commands, standalone);
+  return isBuiltinCommand(name) || acpRefusesCommand(name, commands, standalone) ? name : undefined;
+}
+
 /** Match the host's dispatch precedence. Unknown ordinary text is not an error, but an unavailable explicit action must never become inference. */
 export function resolveEngineCommand(name: string, commands: readonly CommandInfo[], skillsOff: readonly string[] = []): string | undefined {
   if (isWorkspaceSlash(name)) return undefined;

@@ -7,7 +7,7 @@ runs tests and debugs for you. Supports Visual Studio 2017 (15.9), 2019 (16.10+)
 
 | Component | Version | What it does |
 |---|---|---|
-| POMP | 0.8.0 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
+| POMP | 0.8.1 | The Visual Studio extension: chat UI, Visual Studio tools, approval cards, agents and teams |
 | omp | The one installed on your PC | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT), the conversation and agent engine. Not part of the VSIX; POMP installs it when it is missing |
 
 ![POMP intro](docs/media/pomp-intro.gif)

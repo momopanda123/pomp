@@ -16,17 +16,17 @@ namespace Pomp.Hosting
 {
     public sealed partial class PompSession
     {
-        private OmpConnection? _bubbleConnection;
         private string? _bubbleSession, _bubbleCursor;
         private bool _bubbleTransition;
         private readonly Dictionary<(string, string), string> _bubbleEntries = new Dictionary<(string, string), string>();
 
         private static InvalidOperationException StaleBubble() => new InvalidOperationException(PompLanguage.Pick("이 메시지의 대화 또는 실행이 이미 바뀌었어요.", "This message’s conversation or run is no longer current."));
 
-        private void SetBubbleScopeLocked(OmpConnection connection, string session)
+        /// <summary>The entry ids are the saved conversation's: they stay valid when its engine only restarted.</summary>
+        private void SetBubbleScopeLocked(string session)
         {
-            if (ReferenceEquals(connection, _bubbleConnection) && session == _bubbleSession) return;
-            _bubbleConnection = connection; _bubbleSession = session; _bubbleCursor = null; _bubbleEntries.Clear();
+            if (session == _bubbleSession) return;
+            _bubbleSession = session; _bubbleCursor = null; _bubbleEntries.Clear();
             ClearAcpActionsLocked();
             ClearRestoredHistoryLocked();
         }
@@ -34,7 +34,7 @@ namespace Pomp.Hosting
         private void RegisterStoredBubbleTargetLocked(OmpConnection connection, string session, string role, string bubble, string entry)
         {
             if (session != _info.SessionId || !ReferenceEquals(connection, _epochConnection)) return;
-            SetBubbleScopeLocked(connection, session);
+            SetBubbleScopeLocked(session);
             _bubbleEntries[(role, bubble)] = entry;
         }
 
@@ -53,7 +53,7 @@ namespace Pomp.Hosting
             lock (_stateLock)
             {
                 if (session == null || session != _info.SessionId || !ReferenceEquals(connection, _epochConnection)) return;
-                SetBubbleScopeLocked(connection, session); _bubbleEntries[(role, bubble)] = entry;
+                SetBubbleScopeLocked(session); _bubbleEntries[(role, bubble)] = entry;
             }
             var request = branch.RequestFor(entry);
             _ui.Post(UiMessageTypes.ChatMessageTarget, new { sessionId = session, role, bubbleId = bubble, entryId = entry,
@@ -175,7 +175,7 @@ namespace Pomp.Hosting
             lock (_stateLock)
             {
                 if (epoch.IsCancellationRequested || session != _info.SessionId || !ReferenceEquals(connection, _epochConnection)) return;
-                SetBubbleScopeLocked(connection, session); cursor = _bubbleCursor;
+                SetBubbleScopeLocked(session); cursor = _bubbleCursor;
             }
             try
             {
@@ -202,6 +202,27 @@ namespace Pomp.Hosting
             catch (Exception ex) when (!(ex is OperationCanceledException)) { _logger.Warn("Could not identify saved chat messages: " + ex.Message); }
         }
 
+        /// <summary>
+        /// The stopped request as Antigravity's next one has to know it: as it was composed, and whether a recipient of the continuation never
+        /// got it (the CLI, or the members a team starts anew). Refused when it cannot be told: it may have been read-only.
+        /// </summary>
+        private async Task<(string Text, bool Repeat)> StoppedAcpRequestAsync(OmpConnection? connection, string prompt, CancellationToken epoch)
+        {
+            string? entry;
+            lock (_stateLock)
+            {
+                if (_acpTargets.TryGetValue(("user", prompt), out var request)) return (request.Text, request.Exchange.Unsent || request.Exchange.Team != null);
+                // Stopped while its prompt was still being put together.
+                if (_acpRecording?.Messages[0] is { } unsent && unsent.BubbleId == prompt) return (unsent.Text, true);
+                if (connection == null || !_bubbleEntries.TryGetValue(("user", prompt), out entry)) throw StaleBubble();
+            }
+            // Another model's request: the conversation it was part of goes along anyway.
+            var branch = await ReadMessageBranchAsync(connection, epoch).ConfigureAwait(false);
+            if (!branch.Entries.TryGetValue(entry, out var row) || ChatMessageBranch.RequestText(row.GetObject("message")) is not string text) throw StaleBubble();
+            if (PromptDisplay.RequestTeam(text) is not string team) return (text, false);
+            return (PromptDisplay.TeamRequestBody(text, team) ?? throw StaleBubble(), true);
+        }
+
         private void QueueMessageAction(JObject args)
         {
             var requestId = args.GetString("requestId");
@@ -219,8 +240,10 @@ namespace Pomp.Hosting
             try
             {
                 OmpConnection? connection; AcpClient? client; CancellationToken epoch; string root; string? model;
+                Recipient recipient;
                 lock (_stateLock)
                 {
+                    recipient = RecipientLocked();
                     if (session == null || session != _info.SessionId || (IsAcp ? _acpClient == null : _epochConnection?.IsClosed != false) ||
                         _sessionSwitchUncertain || _recoveryStatus != "ready" || WorkspaceSwitchBlock() != null) throw StaleBubble();
                     connection = _epochConnection; client = _acpClient; epoch = _epoch.Token; root = _workingDirectory;
@@ -237,13 +260,24 @@ namespace Pomp.Hosting
                         try
                         {
                             lock (_stateLock)
-                                if (!CurrentLocked() || _pendingSessionChange != null || generation != _chatStopGeneration || IsAcp || AcpSelected) throw StaleBubble();
-                            if (string.IsNullOrEmpty(prompt) || !_ui.TryGetStoppedReply(prompt, out var excerpt)) throw StaleBubble();
+                                if (!CurrentLocked() || _pendingSessionChange != null || generation != _chatStopGeneration) throw StaleBubble();
+                            if (string.IsNullOrEmpty(prompt) || !_ui.TryGetStoppedReply(prompt, out var excerpt, out var readOnly)) throw StaleBubble();
                             // Append to the current branch, never fork/retry or unpause other queued work.
                             var text = PompLanguage.Pick("중단한 작업을 이어서 진행해 주세요. 이미 끝낸 단계는 반복하지 말고 마지막 도구 결과와 현재 변경 사항을 확인한 뒤 미완료 단계부터 진행해 주세요.",
                                 "Continue the interrupted task. Check the last tool result and current changes, then proceed from the first unfinished step without repeating completed work.");
-                            var send = new ChatSendPayload { Text = text, IncludeEditorContext = false };
-                            if (!await HandleChatSendAsync(send, generation, epoch, session, bypassQueue: true, engineText: PromptDisplay.ContinuePrompt(text, excerpt)).ConfigureAwait(false))
+                            var send = new ChatSendPayload { Text = text, IncludeEditorContext = false, ReadOnly = readOnly };
+                            StoredPrompt? composed = null;
+                            if (client != null)
+                            {
+                                var (request, repeat) = await StoppedAcpRequestAsync(connection, prompt!, epoch).ConfigureAwait(false);
+                                send.ReadOnly = PromptDisplay.IsReadOnlyRequest(request);
+                                var body = PromptDisplay.ContinuePrompt(text, excerpt, repeat ? request : null);
+                                composed = new StoredPrompt { Text = send.ReadOnly ? PromptDisplay.ReadOnlyRequest(body) : body, Acp = client };
+                                if (!IsAcp && PromptDisplay.HasScope(composed.Text))
+                                    CheckAcpJournalBudget(System.Text.Encoding.UTF8.GetByteCount(Newtonsoft.Json.JsonConvert.ToString(composed.Text)), steering: false);
+                            }
+                            if (!await HandleChatSendAsync(send, generation, recipient, epoch, session, bypassQueue: true, replay: composed,
+                                engineText: composed == null ? PromptDisplay.ContinuePrompt(text, excerpt) : null).ConfigureAwait(false))
                                 throw new InvalidOperationException(PompLanguage.Pick("중단한 작업을 재개하지 못했어요.", "Could not continue the interrupted task."));
                             Reply(null);
                         }
@@ -267,6 +301,10 @@ namespace Pomp.Hosting
                     {
                         try
                         {
+                            // Not sent yet when the stop arrived: its sender has ended it already.
+                            bool ended;
+                            lock (_stateLock) ended = !_turns.ContainsKey(prompt!);
+                            if (ended) { Reply(null); return; }
                             var stopped = await HandleChatStopAsync(connection, CurrentTurnLocked, epoch).ConfigureAwait(false);
                             if (!stopped)
                             {
@@ -289,7 +327,7 @@ namespace Pomp.Hosting
                         bool useAcp;
                         lock (_stateLock)
                         {
-                            if (!CurrentLocked() || (!IsAcp && (!ReferenceEquals(_bubbleConnection, connection) || _bubbleSession != session))) throw StaleBubble();
+                            if (!CurrentLocked() || (!IsAcp && _bubbleSession != session)) throw StaleBubble();
                             if (_acpTargets.TryGetValue((role!, bubble!), out acp))
                             {
                                 if (acp.EntryId != entry) throw StaleBubble();
@@ -352,8 +390,14 @@ namespace Pomp.Hosting
         private void CheckMessageActionIdle(Func<bool> currentLocked)
         {
             lock (_stateLock) if (!currentLocked() || _pendingSessionChange != null || _chatQueue.Count != 0 || _bubbleTransition || _modeRequestPending) throw StaleBubble();
-            if (SessionChangeBusy()) throw new InvalidOperationException(PompLanguage.Pick("현재 대화의 작업이 끝난 뒤에 다시 시도해 주세요.", "Wait until the conversation and background work are idle."));
+            if (SessionChangeBusy()) throw MessageActionBusy();
         }
+
+        private static InvalidOperationException MessageActionBusy() =>
+            new InvalidOperationException(PompLanguage.Pick("현재 대화의 작업이 끝난 뒤에 다시 시도해 주세요.", "Wait until the conversation and background work are idle."));
+
+        /// <summary>How long a message action waits for an engine that has just opened the conversation or ended a turn.</summary>
+        private static readonly TimeSpan MessageActionSettle = TimeSpan.FromSeconds(5);
 
         private async Task<string?> ChangeAtMessageAsync(OmpConnection connection, string source, string role, string entry, string action, string root, CancellationToken epoch, Func<bool> currentLocked, AcpBubble? acp = null)
         {
@@ -402,8 +446,12 @@ namespace Pomp.Hosting
                 }
             }
             var before = await connection.SendCommandAsync(OmpCommands.GetState(), TimeSpan.FromSeconds(10), epoch).ConfigureAwait(false);
-            var file = before.Data.GetString("sessionFile");
-            if (!before.Success || before.Data.GetString("sessionId") != source || before.Data.GetBool("isSettled") != true || string.IsNullOrEmpty(file)) throw StaleBubble();
+            if (!before.Success || before.Data is not JObject current) throw StaleBubble();
+            // Still the clicked conversation: its engine is only finishing what it did last, which is no reason to call the message outdated.
+            current = await WaitForSettledStateAsync(connection, current, epoch, "Message action", MessageActionSettle).ConfigureAwait(false);
+            var file = current.GetString("sessionFile");
+            if (current.GetString("sessionId") != source || string.IsNullOrEmpty(file)) throw StaleBubble();
+            if (current.GetBool("isSettled") != true) throw MessageActionBusy();
             CheckMessageActionIdle(currentLocked);
             ConversationPartnerPayload partner;
             lock (_stateLock)
@@ -459,7 +507,8 @@ namespace Pomp.Hosting
                     lock (_stateLock) _streamingRevision++;
                     if (!ApplyState(settled, currentLocked: () => !epoch.IsCancellationRequested && ReferenceEquals(connection, _epochConnection) && next == _info.SessionId)) throw StaleBubble();
                     long generation; lock (_stateLock) { if (next != _info.SessionId || !ReferenceEquals(connection, _epochConnection)) throw StaleBubble(); generation = _chatStopGeneration; }
-                    if (!await HandleChatSendAsync(replay.RetrySend(), generation, epoch, next, bypassQueue: true, replay: replay).ConfigureAwait(false)) throw NotSent();
+                    // Antigravity's messages branch in ChangeAcpBranchAsync: this is an omp conversation.
+                    if (!await HandleChatSendAsync(replay.RetrySend(), generation, default, epoch, next, bypassQueue: true, replay: replay).ConfigureAwait(false)) throw NotSent();
                 }
                 return rewindText;
             }

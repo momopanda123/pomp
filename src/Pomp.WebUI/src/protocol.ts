@@ -662,7 +662,8 @@ export interface UltraWorkerEntry {
 }
 
 export interface SessionMode {
-  mode: 'normal' | 'persistent' | 'ultra';
+  /** Persistent and Ultra are independent of each other. */
+  mode: 'normal' | 'persistent' | 'ultra' | 'persistent-ultra';
   persistentAvailable: boolean;
   persistentManaged?: boolean;
   /** Absent for legacy selections: adaptive on native, chat effort on managed. */
@@ -1799,10 +1800,10 @@ export interface UiToHost extends ConversationUiToHost, ToolsUiToHost, RemoteUiT
   'chat/relayApproval': RelayApprovalRoute & { root: string; requestId: string } & RelayApprovalAction;
   /** Same shape as `chat/send`: to the running agent now (omp `steer`); with nothing running it is sent like `chat/send`. */
   'chat/steer': UiToHost['chat/send'];
-  /** A side question about this conversation; `recordId` follows up that topic. Answered by `btw/reply`, then `btw/record`/`btw/delta`. */
-  'btw/ask': { requestId: string; question: string; recordId?: string };
-  /** Cancels the running side question (of that topic only, when given). */
-  'btw/cancel': { recordId?: string };
+  /** A side question about conversation `sessionId`; `recordId` follows up that topic. Answered by `btw/reply`, then `btw/record`/`btw/delta`. */
+  'btw/ask': { requestId: string; sessionId?: string; question: string; recordId?: string };
+  /** Cancels the running side question of conversation `sessionId` (of that topic only, when given). */
+  'btw/cancel': { sessionId?: string; recordId?: string };
   'workspace/agentPlan': { requestId: string; root: string; sessionId: string; base: AgentPlanPhase[]; phases: AgentPlanPhase[] };
   'workspace/agentPlanPage': { requestId: string; root: string; sessionId: string; page: number; size: number; query?: string };
   'workspace/agentPlanEdit': AgentPlanEdit;

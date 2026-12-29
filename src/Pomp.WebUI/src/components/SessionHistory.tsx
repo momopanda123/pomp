@@ -167,18 +167,13 @@ export function SessionHistory({ readOnly, locale, sessionId, sessionTitle, curr
           event.preventDefault(); const index = items.indexOf(document.activeElement as HTMLButtonElement);
           items[event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
         }}>
-          {entry.sessionId && <span className="session-row-id" data-testid="session-row-id">
-            <code title={entry.sessionId}>{entry.sessionId}</code>
-            <button type="button" className="icon-btn tiny" data-testid="session-copy-id"
-              title={t(copiedId === entry.id ? 'code.copied' : 'session.copyId')}
-              aria-label={t(copiedId === entry.id ? 'code.copied' : 'session.copyId')}
-              onClick={async () => { if (await copyText(entry.sessionId!)) setCopiedId(entry.id); else reportStatus(t('msg.copyFailed')); }}>
-              <Icon name={copiedId === entry.id ? 'check' : 'copy'} size={12} />
-            </button>
-          </span>}
           {!entry.sessionId?.startsWith('acp:') && <button className="btn subtle" type="button" role="menuitem" data-testid="session-preview" disabled={history.pending} onClick={() => {
             closeMenu(); setRenaming(undefined); if (previewId === entry.id) setPreviewId(undefined); else if (history.command('preview', entry.id)) setPreviewId(entry.id);
           }}>{t('session.preview')}</button>}
+          {entry.sessionId && <button className="btn subtle" type="button" role="menuitem" data-testid="session-copy-id" title={entry.sessionId}
+            onClick={async () => { if (await copyText(entry.sessionId!)) setCopiedId(entry.id); else reportStatus(t('msg.copyFailed')); }}>
+            {t(copiedId === entry.id ? 'code.copied' : 'session.copyId')}
+          </button>}
           <button className="btn subtle" type="button" role="menuitem" data-testid="session-rename" disabled={renameDisabled || history.pending || !entry.sessionId} onClick={() => {
             if (!entry.sessionId) return;
             const initial = (current ? (currentName ?? entry.name) : entry.name) ?? '';

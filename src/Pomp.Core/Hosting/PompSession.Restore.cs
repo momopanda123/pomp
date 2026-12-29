@@ -32,20 +32,19 @@ namespace Pomp.Hosting
         private const int TeamExchangeRestoreLimit = 2000;
         private const int RestoredTextLimit = 20000;
 
-        private OmpConnection? _restoredHistoryConnection;
         private string? _restoredHistorySession;
         private List<RestoredDisplayItem>? _restoredHistory;
 
         private void ClearRestoredHistoryLocked()
         {
-            _restoredHistoryConnection = null;
             _restoredHistorySession = null;
             _restoredHistory = null;
         }
 
+        /// <summary>Forgets the earlier items of a conversation that is no longer current. One whose engine only restarts keeps them, like its transcript.</summary>
         private void ClearRestoredHistory()
         {
-            lock (_stateLock) ClearRestoredHistoryLocked();
+            lock (_stateLock) if (_restoredHistorySession != _info.SessionId) ClearRestoredHistoryLocked();
         }
 
         /// <summary>
@@ -90,7 +89,7 @@ namespace Pomp.Hosting
                 messages = branch.Messages(includeTeamResults: teamId != null);
                 lock (_stateLock)
                     if (sessionId != null && ReferenceEquals(connection, _epochConnection) && sessionId == _info.SessionId)
-                    { SetBubbleScopeLocked(connection, sessionId); _bubbleCursor = branch.Leaf; }
+                    { SetBubbleScopeLocked(sessionId); _bubbleCursor = branch.Leaf; }
             }
             catch (Exception ex) when (ex is InvalidOperationException || ex is TimeoutException)
             {
@@ -202,8 +201,14 @@ namespace Pomp.Hosting
                 if (role == "user")
                 {
                     if (!ChatMessageBranch.IsUserRequest(message)) continue;
-                    pendingTools.Clear();
-                    turn = new RestoredTurn();
+                    // Steered into the running turn: that one goes on. After a stop omp began a run of its own with it.
+                    if (turn.Requested && turn.Status != "aborted" && (message.GetBool("steering") == true || message.GetBool("liveSteered") == true)) turn.Status = null;
+                    else
+                    {
+                        pendingTools.Clear();
+                        turn = new RestoredTurn();
+                    }
+                    turn.Requested = true;
                 }
                 if (role != "user" && role != "assistant")
                 {
@@ -242,7 +247,7 @@ namespace Pomp.Hosting
             if (allItems.Count == 0)
             {
                 CheckCurrent();
-                ClearRestoredHistory();
+                lock (_stateLock) ClearRestoredHistoryLocked();
                 PostUnsavedRelay(sessionId, relaySent, relayResults.Keys);
                 return;
             }
@@ -262,7 +267,7 @@ namespace Pomp.Hosting
                 if (sessionId != null)
                 {
                     // Bind every restored bubble's entryId now so Fork/Retry works immediately on both initial and scroll-loaded older items.
-                    SetBubbleScopeLocked(connection, sessionId);
+                    SetBubbleScopeLocked(sessionId);
                     if (acpContext != null && _acpClient == null) _acpContext = (sessionId, null, acpContext);
                     _acpTranscript.Clear();
                     foreach (var item in allItems)
@@ -278,7 +283,6 @@ namespace Pomp.Hosting
                 }
                 if (startIndex > 0 && sessionId != null)
                 {
-                    _restoredHistoryConnection = connection;
                     _restoredHistorySession = sessionId;
                     _restoredHistory = allItems;
                 }
@@ -312,12 +316,13 @@ namespace Pomp.Hosting
                 CheckCurrent();
                 // Announce older history after the initial slice has been posted so a live page has already
                 // populated its viewport and scrolled to the bottom before scroll-up loading becomes eligible.
-                _ui.Post(UiMessageTypes.ChatOlderHistory, new { sessionId, cursor = startIndex, remaining = startIndex });
+                _ui.SetOlderHistory(sessionId, startIndex);
             }
 
             CheckCurrent();
             PostUnsavedRelay(sessionId, relaySent, relayResults.Keys);
             PublishRestoredRelayStates();
+            RestoreSideQuestionAsync(connection, sessionId, token).Forget(_logger, "restore the side question");
             }
             finally
             {
@@ -330,6 +335,23 @@ namespace Pomp.Hosting
                     });
                 }
             }
+        }
+
+        /// <summary>
+        /// The newest side question omp keeps with a reopened conversation. Its answer can have ended after the page left and before this
+        /// engine started; a page that has no panel for it ignores the record.
+        /// </summary>
+        private async Task RestoreSideQuestionAsync(OmpConnection connection, string? sessionId, CancellationToken token)
+        {
+            long sequence;
+            lock (_stateLock) sequence = _btwSequence;
+            var response = await connection.SendCommandAsync(new JObject { ["type"] = "get_btw_history" }, TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
+            if (!response.Success || !(response.Data?["records"] is JArray records) || !(records.FirstOrDefault() is JObject record)) return;
+            _ui.Post(UiMessageTypes.BtwRecord, new BtwRecordPayload { Record = WithoutBtwContext(record)! }, UiDelivery.State, () =>
+            {
+                // A question asked or answered meanwhile is newer than the saved one.
+                lock (_stateLock) return ReferenceEquals(connection, _epochConnection) && sessionId == _info.SessionId && sequence == _btwSequence;
+            });
         }
 
         private List<RestoredDisplayItem> MaterializeRestoredItems(
@@ -453,6 +475,7 @@ namespace Pomp.Hosting
             for (var i = 0; i < items.Count; i++)
             {
                 var role = items[i].Role;
+                if (role == "user") items[i].Turn.Request ??= items[i];
                 if (role == "user" || role == "assistant" || role == "tool")
                     items[i].Turn.LastItemIndex = i;
             }
@@ -469,7 +492,7 @@ namespace Pomp.Hosting
             if (index <= 0) return 0;
             var floor = Math.Max(0, index - maxLookback);
             for (var i = index; i >= floor; i--)
-                if (items[i].Role == "user") return i;
+                if (items[i].Role == "user" && !items[i].Steered) return i;
             return index;
         }
 
@@ -535,6 +558,29 @@ namespace Pomp.Hosting
                     emit(UiMessageTypes.ChatRelayResult, item.RelayResult, null);
                     continue;
                 }
+                if (openPrompt == null && (item.Steered || item.Role is "assistant" or "tool"))
+                {
+                    // The start of a paged slice is inside a turn: a synthetic opener, under the limit of the request on the earlier page.
+                    openPrompt = item.Id + "-turn";
+                    openTurn = item.Turn;
+                    emit(UiMessageTypes.ChatTurnStarted, new ChatTurnStartedPayload { PromptId = openPrompt, ReadOnly = item.Turn.Request?.ReadOnly == true, Timestamp = null }, null);
+                }
+                if (item.Steered)
+                {
+                    openTurnEnded = item.EndsTurn;
+                    emit(UiMessageTypes.ChatSteered, new ChatSteeredPayload
+                    {
+                        SteerId = item.Id,
+                        Text = item.Text,
+                        EditorContext = item.EditorContext,
+                        RequestFiles = item.RequestFiles,
+                        Attachments = item.Attachments,
+                        Timestamp = item.Timestamp,
+                    }, null);
+                    if (item.EntryId != null && sessionId != null)
+                        emit(UiMessageTypes.ChatMessageTarget, BuildStoredMessageTargetPayload(sessionId, "user", item.Id, item.EntryId, item.RetryEntryId, item.CanRetry), null);
+                    continue;
+                }
                 if (item.Role == "user")
                 {
                     if (openPrompt != null)
@@ -561,13 +607,6 @@ namespace Pomp.Hosting
                     continue;
                 }
 
-                if (openPrompt == null)
-                {
-                    // An answer or tool before its user message (the start of a paged slice): give it a synthetic turn opener.
-                    openPrompt = item.Id + "-turn";
-                    openTurn = item.Turn;
-                    emit(UiMessageTypes.ChatTurnStarted, new ChatTurnStartedPayload { PromptId = openPrompt, Timestamp = null }, null);
-                }
                 openTurnEnded = item.EndsTurn;
 
                 if (item.Role == "tool" && item.ToolStart != null)
@@ -598,7 +637,10 @@ namespace Pomp.Hosting
             }
         }
 
-        /// <summary>Serves the next older page of restored history when the user scrolls near the top of the transcript.</summary>
+        /// <summary>
+        /// Serves the next older page when the user scrolls near the top of the transcript: first what no longer fits the replay log, then the
+        /// restored items from before it.
+        /// </summary>
         private void HandleLoadOlderHistory(JObject args)
         {
             var requestId = args.GetString("requestId") ?? string.Empty;
@@ -608,18 +650,18 @@ namespace Pomp.Hosting
 
             List<RestoredDisplayItem>? history;
             string? partnerTeam = null;
+            bool current;
             lock (_stateLock)
             {
-                if (string.IsNullOrEmpty(sessionId) || sessionId != _info.SessionId || _epochConnection == null
-                    || !ReferenceEquals(_restoredHistoryConnection, _epochConnection) || _restoredHistorySession != sessionId || _restoredHistory == null)
-                {
-                    history = null;
-                }
-                else
-                {
-                    history = _restoredHistory;
-                    if (_partner.Kind == "team" && _partnerSession == sessionId) partnerTeam = _partner.Id;
-                }
+                current = !string.IsNullOrEmpty(sessionId) && sessionId == _info.SessionId;
+                history = current && _restoredHistorySession == sessionId ? _restoredHistory : null;
+                if (_partner.Kind == "team" && _partnerSession == sessionId) partnerTeam = _partner.Id;
+            }
+
+            if (current && _ui.ReadOlder(before) is (JArray logged, int next))
+            {
+                _ui.Post(UiMessageTypes.ChatOlderLoaded, new { requestId, sessionId, ok = true, before, nextCursor = next, remaining = next, frames = logged }, UiDelivery.State);
+                return;
             }
 
             if (history == null || before < 0)
@@ -674,12 +716,17 @@ namespace Pomp.Hosting
         private sealed class RestoredTurn
         {
             public string? Status;
+            /// <summary>A user message began it: a steered one after that belongs to it.</summary>
+            public bool Requested;
+            /// <summary>The message that began it, as shown; later user messages of the turn were steered into it.</summary>
+            public RestoredDisplayItem? Request;
             public int LastItemIndex = -1;
         }
 
         private sealed class RestoredDisplayItem
         {
             public RestoredTurn Turn = null!;
+            public bool Steered => Role == "user" && Turn.Request != null && !ReferenceEquals(Turn.Request, this);
             public bool EndsTurn;
             public string Role = string.Empty;
             public string Id = string.Empty;
@@ -733,8 +780,7 @@ namespace Pomp.Hosting
             string root;
             lock (_stateLock) root = _workingDirectory;
             PostUnsavedRelayRecords(root, sessionId!, restoredSent, new HashSet<string>(restoredResults, StringComparer.Ordinal));
-            if (host == null) return;
-            foreach (var update in host.TakeBacklog(root, sessionId!)) PostRelayUpdate(sessionId!, update);
+            if (host != null) DeliverBacklog(host, root, sessionId!, restoring: true);
         }
 
         private static string MessageText(JToken? content)

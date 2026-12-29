@@ -1,5 +1,5 @@
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
-import { isAcpChat, ModeContext, persistentLabel, type PersistentPicker } from '../modeContext';
+import { hasPart, isAcpChat, ModeContext, persistentLabel, type ModePart, type PersistentPicker } from '../modeContext';
 import { focusControlOrInput } from '../composerControls';
 import { useT, type Translate } from '../i18n';
 import type { SessionInfoPayload } from '../protocol';
@@ -443,8 +443,9 @@ function ModelPickersView({ session, setup, replies, connected, variant, onManag
   const known = sessionModel ?? setup?.currentModel;
   const acp = isAcpChat(session, setup?.currentModel);
   const currentKey = known ? modelKey(known) : '';
-  const sameModel = !sessionModel || !setup?.currentModel ||
-    (sessionModel.provider === setup.currentModel.provider && sessionModel.id === setup.currentModel.id);
+  const acpDisconnected = acp && !!setup && !setup.currentModel;
+  const sameModel = !sessionModel || (!acpDisconnected && !setup?.currentModel) ||
+    (!!setup?.currentModel && sessionModel.provider === setup.currentModel.provider && sessionModel.id === setup.currentModel.id);
   const listedName = known ? models?.find((model) => model.provider === known.provider && model.id === known.id)?.name : undefined;
   const sessionName = sessionModel?.name;
   const currentName = known ? sessionName || listedName || known.id : undefined;
@@ -453,16 +454,16 @@ function ModelPickersView({ session, setup, replies, connected, variant, onManag
   const selected = modes?.info?.mode ?? 'normal';
   const persistent = modes?.persistent;
   const modeDisabled = !connected || !!pendingModel || !!pendingLevel || !modes || modes.disabled;
-  const levelDisabled = !connected || !!pendingModel || ((!!persistent || selected === 'ultra') && modeDisabled);
+  const levelDisabled = !connected || !!pendingModel || ((!!persistent || hasPart(selected, 'ultra')) && modeDisabled);
 
   // A second press can dismiss an unconfirmed activation, but cannot undo an in-flight request.
-  const modeToggle = (mode: 'persistent' | 'ultra', icon: IconName) => {
+  const modeToggle = (mode: ModePart, icon: IconName) => {
     if (!modes?.info) return null;
     const name = t(`mode.${mode}`);
-    const pressed = (modes.pendingMode ?? selected) === mode;
-    const cancel = modes.pendingMode === mode && selected !== mode ? modes.cancel : undefined;
+    const on = hasPart(selected, mode), pressed = hasPart(modes.pendingMode ?? selected, mode);
+    const cancel = pressed && !on ? modes.cancel : undefined;
     const available = mode === 'ultra' ? modes.info.ultraAvailable : modes.info.persistentAvailable;
-    const unavailable = selected !== mode && !available;
+    const unavailable = !on && !available;
     const blocked = !cancel && (modeDisabled || unavailable);
     const title = unavailable ? `${name} · ${t('picker.levelUnsupported')}`
       : blocked ? t('mode.busyTip', { mode: name }) : t(pressed ? 'mode.disable' : 'mode.enable', { mode: name });
@@ -472,7 +473,7 @@ function ModelPickersView({ session, setup, replies, connected, variant, onManag
         if (blocked) return;
         setOpen(null);
         if (cancel) cancel();
-        else modes.change(selected === mode ? 'normal' : mode);
+        else modes.change(mode, !on);
       }}><Icon name={icon} size={16} /></button>;
   };
 
@@ -484,14 +485,14 @@ function ModelPickersView({ session, setup, replies, connected, variant, onManag
   // The chosen value stays on the chip until the session reports it; a failed or lost answer gives the old value back.
   useEffect(() => {
     if (!pendingModel) return;
-    if (currentKey === pendingModel.key || modelAnswer.error) {
+    if ((currentKey === pendingModel.key && (!acp || sameModel)) || modelAnswer.error) {
       setPendingModel(null);
       return;
     }
     if (!modelAnswer.done) return;
     const timer = window.setTimeout(() => setPendingModel(null), 5000);
     return () => window.clearTimeout(timer);
-  }, [pendingModel, currentKey, modelAnswer.done, modelAnswer.error]);
+  }, [pendingModel, currentKey, acp, sameModel, modelAnswer.done, modelAnswer.error]);
   useEffect(() => {
     if (pendingLevel === null) return;
     if (currentLevel === pendingLevel || levelAnswer.error) {
@@ -587,7 +588,7 @@ function ModelPickersView({ session, setup, replies, connected, variant, onManag
 
   const chooseModel = (item: PickerItem): void => {
     const model = parseModelKey(item.id);
-    if (model && item.id !== currentKey) {
+    if (model && (item.id !== currentKey || (acp && !sameModel))) {
       const posted = post('setModel', (requestId) => ({ requestId, sessionId: session?.sessionId, action: 'setModel', provider: model.provider, modelId: model.id }));
       if (posted) setPendingModel({ key: item.id, name: item.label });
     }

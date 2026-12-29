@@ -1,4 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import { roleTitle } from '../bundledDescriptions';
 import { newId } from '../format';
 import { useT } from '../i18n';
@@ -24,6 +25,116 @@ export interface WorkerProgress {
   onToggle: () => void;
 }
 
+/**
+ * How the settings list is shown, shared by every chat tab. The height (px) is kept like the composer's; null = automatic, the
+ * list follows its rows up to the limit in CSS. A folded list stays folded until the page closes.
+ */
+interface WorkerListView { height: number | null; collapsed: boolean }
+const HEIGHT_KEY = 'pomp.ultraWorkers.height';
+/** One row. */
+const LIST_MIN_HEIGHT_PX = 24;
+const viewListeners = new Set<() => void>();
+let listView: WorkerListView = { height: loadListHeight(), collapsed: false };
+
+function loadListHeight(): number | null {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(HEIGHT_KEY) || 'null');
+    return typeof raw === 'number' && Number.isFinite(raw) && raw >= LIST_MIN_HEIGHT_PX ? Math.round(raw) : null;
+  } catch { return null; }
+}
+
+function subscribeListView(listener: () => void): () => void {
+  viewListeners.add(listener);
+  return () => { viewListeners.delete(listener); };
+}
+
+export function useWorkerListView(): WorkerListView {
+  return useSyncExternalStore(subscribeListView, () => listView);
+}
+
+export function setWorkerListView(change: Partial<WorkerListView>): void {
+  listView = { ...listView, ...change };
+  if (change.height !== undefined) {
+    try {
+      if (change.height === null) localStorage.removeItem(HEIGHT_KEY);
+      else localStorage.setItem(HEIGHT_KEY, JSON.stringify(change.height));
+    } catch { /* A viewer preference; blocked storage keeps it for this page only. */ }
+  }
+  for (const listener of viewListeners) listener();
+}
+
+/** The tallest the list may be now. The layout knows: all of its rows, or what the conversation's own room leaves (see .mode-setup). */
+function listMaxHeight(list: HTMLElement): number {
+  const { scrollTop, style: { maxHeight } } = list;
+  list.style.maxHeight = 'none';
+  const max = Math.floor(list.getBoundingClientRect().height);
+  list.style.maxHeight = maxHeight;
+  list.scrollTop = scrollTop;
+  return Math.max(LIST_MIN_HEIGHT_PX, max);
+}
+
+/** The panel's top edge, used like the composer's: drag, arrow keys, Home and End set the list's height; a double-click makes it automatic. */
+export function WorkerListSplitter({ list, rows }: { list: RefObject<HTMLDivElement | null>; rows: number }) {
+  const t = useT();
+  const { height } = useWorkerListView();
+  const [dragging, setDragging] = useState(false);
+  const [max, setMax] = useState(LIST_MIN_HEIGHT_PX);
+  const measure = () => { if (list.current) setMax(listMaxHeight(list.current)); };
+  useLayoutEffect(measure, [list, rows, height]);
+  const start = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    const el = list.current;
+    if (event.button !== 0 || !el) return;
+    event.preventDefault();
+    const handle = event.currentTarget;
+    handle.setPointerCapture(event.pointerId);
+    const startY = event.clientY, before = el.style.maxHeight, limit = listMaxHeight(el);
+    const from = Math.round(el.getBoundingClientRect().height);
+    let latest = from;
+    const move = (next: PointerEvent): void => {
+      const moved = startY - next.clientY;
+      if (latest === from && Math.abs(moved) < 2) return;
+      latest = Math.round(Math.min(limit, Math.max(LIST_MIN_HEIGHT_PX, from + moved)));
+      el.style.maxHeight = `${latest}px`;
+    };
+    const end = (last: PointerEvent): void => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', end);
+      handle.removeEventListener('pointercancel', end);
+      if (handle.hasPointerCapture(last.pointerId)) handle.releasePointerCapture(last.pointerId);
+      setDragging(false);
+      // A click without a drag (the first half of a double-click) keeps the current height, automatic included.
+      if (latest !== from && last.type === 'pointerup') setWorkerListView({ height: latest });
+      else el.style.maxHeight = before;
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
+    setDragging(true);
+  };
+  const byKey = (event: KeyboardEvent<HTMLDivElement>): void => {
+    const el = list.current;
+    if (!el) return;
+    const current = Math.round(el.getBoundingClientRect().height), step = event.shiftKey ? 64 : 16;
+    const next = event.key === 'ArrowUp' ? current + step : event.key === 'ArrowDown' ? current - step
+      : event.key === 'Home' ? LIST_MIN_HEIGHT_PX : event.key === 'End' ? Infinity : null;
+    if (next === null) return;
+    event.preventDefault(); event.stopPropagation();
+    const fitted = Math.min(listMaxHeight(el), Math.max(LIST_MIN_HEIGHT_PX, next));
+    if (fitted !== current) setWorkerListView({ height: fitted });
+  };
+  return <div className={dragging ? 'composer-splitter mode-splitter dragging' : 'composer-splitter mode-splitter'} role="separator" aria-orientation="horizontal" tabIndex={0}
+    data-testid="ultra-workers-splitter" aria-label={t('mode.workersResize')} title={t('composer.resizeHint')}
+    aria-valuemin={LIST_MIN_HEIGHT_PX} aria-valuemax={max} aria-valuenow={height === null ? undefined : Math.min(height, max)}
+    aria-valuetext={height === null ? t('composer.resizeAuto') : undefined}
+    onFocus={measure} onPointerDown={start} onDoubleClick={() => setWorkerListView({ height: null })} onKeyDown={byKey} />;
+}
+
+/** A row's list opens in the panel around the scrolling rows, which would clip it. */
+function WorkerPopover({ popRef, ...props }: Omit<ComponentProps<typeof PickerPopover>, 'placement'> & { popRef: RefObject<HTMLDivElement | null> }) {
+  const panel = props.anchorRef.current?.closest('.mode-workers')?.parentElement;
+  return panel && createPortal(<div className="mode-worker-pop" ref={popRef}><PickerPopover placement="up" {...props} /></div>, panel);
+}
+
 interface WorkerProps {
   workers: UltraWorkerEntry[];
   index: number;
@@ -32,18 +143,20 @@ interface WorkerProps {
   requestModels: () => void;
   levels?: string[];
   disabled: boolean;
+  /** Rows cannot be removed while they are at work. */
+  running: boolean;
   onChange: (workers: UltraWorkerEntry[]) => void;
   progress?: WorkerProgress;
 }
 
 /** Both controls edit only session/mode, never the chat model or its thinking level. */
-export function UltraWorkerPicker({ workers, index, setup, models, requestModels, levels, disabled, onChange, progress }: WorkerProps) {
+export function UltraWorkerPicker({ workers, index, setup, models, requestModels, levels, disabled, running, onChange, progress }: WorkerProps) {
   const t = useT();
   const button = useRef<HTMLButtonElement>(null);
   const { worker, thinking } = workers[index];
   const { roles } = useRoster();
   const id = useId();
-  const root = useRef<HTMLDivElement>(null);
+  const root = useRef<HTMLDivElement>(null), pop = useRef<HTMLDivElement>(null);
   const thinkingButton = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState<'worker' | 'thinking'>();
   const [query, setQuery] = useState('');
@@ -55,9 +168,13 @@ export function UltraWorkerPicker({ workers, index, setup, models, requestModels
   useEffect(() => {
     if (!open) return;
     if (disabled || (open === 'thinking' && thinkingDisabled)) { setOpen(undefined); return; }
-    const outside = (event: PointerEvent) => { if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(undefined); };
+    const outside = (event: PointerEvent) => { if (event.target instanceof Node && !root.current?.contains(event.target) && !pop.current?.contains(event.target)) setOpen(undefined); };
     document.addEventListener('pointerdown', outside, true);
-    return () => document.removeEventListener('pointerdown', outside, true);
+    // The popover got the room above its row when it opened: scrolling the row away closes it.
+    const list = root.current?.closest('.mode-workers'), top = list?.scrollTop;
+    const scrolled = () => { if (list?.scrollTop !== top) close(); };
+    list?.addEventListener('scroll', scrolled);
+    return () => { document.removeEventListener('pointerdown', outside, true); list?.removeEventListener('scroll', scrolled); };
   }, [open, disabled, thinkingDisabled]);
 
   const items = useMemo(() => {
@@ -94,12 +211,12 @@ export function UltraWorkerPicker({ workers, index, setup, models, requestModels
   const error = setup?.modelsError ?? models.error;
   const progressText = progress && plainControls(progress.text);
   return <div className="mode-worker" ref={root} onBlur={event => {
-    if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setOpen(undefined);
+    if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget) && !pop.current?.contains(event.relatedTarget)) setOpen(undefined);
   }}>
-    <div className="mode-worker-ops">
+    {!running && <div className="mode-worker-ops">
       <button type="button" className="btn subtle" data-testid="ultra-worker-remove" title={t('mode.workerRemove')} aria-label={t('mode.workerRemove')}
         disabled={disabled || workers.length <= 1} onClick={() => onChange(workers.filter((_, i) => i !== index))}>−</button>
-    </div>
+    </div>}
     <button ref={button} className="btn small" type="button" data-testid={index ? `ultra-worker-${index}` : 'ultra-worker'} aria-label={label} title={label} disabled={disabled}
       aria-haspopup="listbox" aria-expanded={open === 'worker'} aria-controls={open === 'worker' ? id : undefined} onClick={() => {
         if (open === 'worker') { close(); return; }
@@ -126,13 +243,13 @@ export function UltraWorkerPicker({ workers, index, setup, models, requestModels
       {progress.count > 1 && <span className="mode-worker-progress-count">×{progress.count}</span>}
       <Icon name={progress.open ? 'chevronDown' : 'chevron'} size={11} />
     </button>}
-    {open === 'thinking' && !thinkingDisabled && <PickerPopover placement="up" anchorRef={thinkingButton} id={id}
+    {open === 'thinking' && !thinkingDisabled && <WorkerPopover popRef={pop} anchorRef={thinkingButton} id={id}
       testId="ultra-thinking-picker" label={thinkingTitle} onEscape={close} items={items}
       onChoose={item => {
         close();
         if (!item.current) onChange(workers.with(index, { worker, thinking: item.id === 'auto' ? undefined : item.id }));
       }} />}
-    {open === 'worker' && !disabled && <PickerPopover placement="up" anchorRef={button} id={id} testId="ultra-worker-picker" label={t('mode.workerSearch')}
+    {open === 'worker' && !disabled && <WorkerPopover popRef={pop} anchorRef={button} id={id} testId="ultra-worker-picker" label={t('mode.workerSearch')}
       search={{ value: query, onChange: setQuery, label: t('mode.workerSearch'), placeholder: t('mode.workerSearch') }} items={items}
       status={models.pending ? <div className="picker-status" role="status">{t('picker.loading')}</div>
         : error ? <div className="picker-status error" role="alert">{revealControls(error)}<button type="button" className="btn subtle" onClick={requestModels}>{t('picker.retry')}</button></div>

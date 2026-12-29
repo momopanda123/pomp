@@ -102,7 +102,6 @@ namespace Pomp.Hosting
             var id = Guid.NewGuid().ToString("N");
             var directory = WorkerDirectories.New(_environment.DataDirectory, _hostProcessId, id);
             var blocked = _settings.BlockOmpNetworkTools;
-            var guarded = tools != null || alias || blocked || offServers.Length != 0;
             var resolution = await _installer.EnsureInstalledAsync(_settings.OmpExecutablePath, stop).ConfigureAwait(false);
             var prompting = false;
             var owner = EditorSessionContext;
@@ -117,7 +116,7 @@ namespace Pomp.Hosting
             var assigned = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             try
             {
-                var launch = NativeWorkerLaunch(resolution.Path!, directory, root, workRoot ?? root, model, level, guarded, blocked, disabled, modelRoles, edits != null, seat != null);
+                var launch = NativeWorkerLaunch(resolution.Path!, directory, root, workRoot ?? root, model, level, blocked, disabled, modelRoles, edits != null, seat != null);
                 if (editorState != null)
                 {
                     editorState.SetDirectory(directory);
@@ -129,7 +128,7 @@ namespace Pomp.Hosting
                 launch.Environment["POMP_PRE_EDIT_MODE"] = "block";
                 RequireCurrent();
                 var done = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
-                var admission = guarded ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+                var admission = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 string? answer = null, selected = null;
                 var settling = false;
                 string? activeMessage = null;
@@ -162,7 +161,7 @@ namespace Pomp.Hosting
                                 HandleDiskEditHold(frame.As<ExtensionUiRequestFrame>(), connection, edits)) return;
                         }
                         if (method == OmpUiMethods.Notify && json.GetString("message") == "pomp-native-worker:" + id)
-                            admission?.TrySetResult(true);
+                            admission.TrySetResult(true);
                         else if (method == OmpUiMethods.Cancel)
                             CancelOmpRequest(id + ":" + json.GetString("targetId"), connection);
                         else if (ExpectsUiAnswer(method))
@@ -311,23 +310,23 @@ namespace Pomp.Hosting
                     throw new InvalidOperationException(NativeWorkerPolicyError);
                 var commands = await connection.SendCommandAsync(new JObject { ["type"] = OmpCommandTypes.GetAvailableCommands }, _options.PromptTimeout, stop).ConfigureAwait(false);
                 if (!HasExtensionCommand(commands, "pomp-permissions") || !HasExtensionCommand(commands, "pomp-guard") ||
-                    guarded && !HasExtensionCommand(commands, "pomp-native-worker"))
+                    !HasExtensionCommand(commands, "pomp-native-worker"))
                     throw new InvalidOperationException(NativeWorkerPolicyError);
-                if (guarded)
+                // Also for a worker with every tool: the module keeps eval's agent() and workpool() from starting subagents.
+                var settings = new JObject { ["id"] = id };
+                if (tools != null) settings["tools"] = new JArray(tools);
+                if (alias) settings["alias"] = model;
+                if (offServers.Length != 0) settings["offServers"] = new JArray(offServers);
+                var command = OmpCommands.Prompt("/pomp-native-worker " + Convert.ToBase64String(Encoding.UTF8.GetBytes(settings.ToString(Formatting.None))));
+                var configured = await connection.SendCommandAsync(command, _options.PromptTimeout, stop).ConfigureAwait(false);
+                // rpc-ui acknowledges prompt delivery before the extension command has necessarily run.
+                // Wait for its private receipt, not merely a successful enqueue, before sending any work.
+                using (var receipt = CancellationTokenSource.CreateLinkedTokenSource(stop))
                 {
-                    var settings = new JObject { ["id"] = id };
-                    if (tools != null) settings["tools"] = new JArray(tools);
-                    if (alias) settings["alias"] = model;
-                    if (offServers.Length != 0) settings["offServers"] = new JArray(offServers);
-                    var command = OmpCommands.Prompt("/pomp-native-worker " + Convert.ToBase64String(Encoding.UTF8.GetBytes(settings.ToString(Formatting.None))));
-                    var configured = await connection.SendCommandAsync(command, _options.PromptTimeout, stop).ConfigureAwait(false);
-                    // rpc-ui acknowledges prompt delivery before the extension command has necessarily run.
-                    // Wait for its private receipt, not merely a successful enqueue, before sending any work.
-                    using var receipt = CancellationTokenSource.CreateLinkedTokenSource(stop);
                     receipt.CancelAfter(launch.HandshakeTimeout);
                     try
                     {
-                        if (!configured.Success || await Task.WhenAny(admission!.Task, connection.Completion).WithCancellation(receipt.Token).ConfigureAwait(false) != admission.Task)
+                        if (!configured.Success || await Task.WhenAny(admission.Task, connection.Completion).WithCancellation(receipt.Token).ConfigureAwait(false) != admission.Task)
                             throw new InvalidOperationException(NativeWorkerPolicyError);
                     }
                     catch (OperationCanceledException) when (!stop.IsCancellationRequested) { throw new InvalidOperationException(NativeWorkerPolicyError); }
@@ -421,7 +420,7 @@ namespace Pomp.Hosting
         }
 
         private OmpLaunchOptions NativeWorkerLaunch(string engine, string directory, string policyRoot, string root, string model, string? thinking,
-            bool guarded, bool blockNetwork, IReadOnlyCollection<string> disabledTools, IReadOnlyDictionary<string, string> modelRoles, bool trackEdits, bool teamMessage)
+            bool blockNetwork, IReadOnlyCollection<string> disabledTools, IReadOnlyDictionary<string, string> modelRoles, bool trackEdits, bool teamMessage)
         {
             var data = Path.GetFullPath(_environment.DataDirectory);
             var launch = new OmpLaunchOptions { ExecutablePath = engine, WorkingDirectory = Path.Combine(data, "workspace"), HandshakeTimeout = _options.EngineStartTimeout };
@@ -466,7 +465,7 @@ namespace Pomp.Hosting
             }
             Load("permissions");
             Load("pre-edit");
-            if (guarded) Load("native-worker");
+            Load("native-worker");
             if (trackEdits) Load("live-edits");
             foreach (var pair in _providerCredentials.GetLaunchEnvironment())
                 if (!pair.Key.StartsWith("POMP_", StringComparison.OrdinalIgnoreCase)) launch.Environment[pair.Key] = pair.Value;

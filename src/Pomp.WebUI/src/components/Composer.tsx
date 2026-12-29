@@ -25,7 +25,7 @@ import { useHostCommand } from '../useHostCommand';
 import { useWordCompletion } from '../useWordCompletion';
 import { ComposerField, fieldInput } from './ComposerField';
 import { AttachmentInputElement, type ComposerInputElement } from './AttachmentInputElement';
-import { commandCatalog, managedSlashNotice, isBuiltinCommand, COMMAND_ALIASES, resolveEngineCommand, slashMatches, slashTakesReferences, type BuiltinCommand, type SlashMatch, type PaletteCommand } from '../slashCommands';
+import { acpRefusesCommand, commandCatalog, managedSlashNotice, isBuiltinCommand, COMMAND_ALIASES, resolveEngineCommand, slashMatches, slashTakesReferences, type BuiltinCommand, type SlashMatch, type PaletteCommand } from '../slashCommands';
 import { isAcpSession, type SetupReply, type SetupState } from '../setup';
 import type { Action, EditorPrefill, TranscriptItem } from '../state';
 import { targetKey, targetPayload } from '../teamsCache';
@@ -49,10 +49,11 @@ const STOP_FEEDBACK_MS = 4000;
 // Popups inside the composer keep their own right-click and keyboard menus; the composer's control menu skips them.
 const COMPOSER_POPUPS = '.context-popover, .context-breakdown, .picker-pop, .mention-popup, .quota-popover, .confirm-popover, .context-menu';
 const MENTION_DEBOUNCE_MS = 150;
-// Local page commands stay available; all other slash text belongs to agy, not omp.
+// The page and the host carry these out themselves; see acpRefusesCommand for the others.
 const ACP_LOCAL: Partial<Record<BuiltinCommand, true>> = {
   new: true, sessions: true, model: true, thinking: true, accounts: true, login: true, usage: true,
   agents: true, agent: true, team: true, steer: true, help: true, persistent: true, ultra: true, permissions: true, computer: true,
+  rename: true, work: true, btw: true,
 };
 const WITH_ARGS: Partial<Record<BuiltinCommand, true>> = { compact: true, rename: true, goal: true, persistent: true, ultra: true, steer: true, btw: true, agent: true, team: true };
 export type AppCommand = Exclude<BuiltinCommand, 'model' | 'thinking' | 'persistent' | 'ultra' | 'permissions' | 'agent' | 'team' | 'computer' | 'steer' | 'help'>;
@@ -375,7 +376,7 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
   const [pickerRequest, setPickerRequest] = useState<{ kind: 'model' | 'thinking'; revision: number }>();
   const catalog = useMemo<PaletteCommand[]>(() => standalone
     ? commandCatalog([], t).filter(command => isBuiltinCommand(command.name) && ACP_LOCAL[command.name])
-    : commandCatalog(commands, t, skillsOff), [standalone, commands, t, skillsOff]);
+    : commandCatalog(commands, t, skillsOff).filter(command => !acp || !acpRefusesCommand(command.name, commands, false)), [standalone, acp, commands, t, skillsOff]);
   const matches = useMemo(() => slashMatches(draft.text, caret.start, caret.end, catalog), [draft.text, caret, catalog]);
   // Typed text that matches no command is not a command list: the arrows, Tab and Enter stay the input's own.
   const slash = connected && !draft.composing && !requestPending && (helpOpen || slashDismissed !== draft.text) ? (helpOpen ? catalog.map(command => ({ ...command, value: `/${command.name} ` })) : matches?.length ? matches : null) : null;
@@ -898,12 +899,15 @@ export function Composer({ locale, workspaceKey, sessionId, model, session, setu
       refuseCommand(t('composer.filesCommand')); return;
     }
     // A native tab can still run engine commands. Never apply a disabled chat setting to its background engine.
-    if (acp && typed && /^(?:(?:fast|ultrafast)(?::|$)|(?:computer|permissions):)/u.test(typed)) {
+    if (acp && typed && (!standalone || !isBuiltinCommand(typed) || !ACP_LOCAL[typed]) && acpRefusesCommand(typed, commands, standalone)) {
       refuseCommand(t('setup.acp.unsupported', { control: `/${typed}` })); return;
     }
     if (command && typed && isBuiltinCommand(typed) && (!standalone || ACP_LOCAL[typed])) {
       const name = typed;
-      const args = command[2]?.trim() ?? '';
+      // These show their text (a title, a card, a question) instead of sending it: a mention stays as it was typed.
+      const shown = (name === 'goal' || name === 'rename' || name === 'btw') && draft.references?.length
+        ? /^\S+\s+([\s\S]*)$/u.exec(expandReferenceDraft(draft, true).trim())?.[1] : command[2];
+      const args = shown?.trim() ?? '';
       if (args && !WITH_ARGS[name]) {
         refuseCommand(t('slash.noArguments', { command: `/${command[1]}` })); return;
       }

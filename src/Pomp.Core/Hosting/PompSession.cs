@@ -450,6 +450,7 @@ namespace Pomp.Hosting
             }
             _goalRunner = new GoalRunner(GoalContinuationReady, QueueGoalContinuationAsync, ConversationTokens, (level, text) => PostNotice(level, text));
             registry.Register(new GoalRequestTool(this));
+            registry.Register(new ChatSessionsTool(this));
             _ui.SnapshotProvider = BuildSnapshot;
             _ui.PanelSnapshotProvider = () => BuildPanelSnapshot(includeTabs: false);
             _ui.CommandReceived += OnUiCommand;
@@ -526,8 +527,11 @@ namespace Pomp.Hosting
             }
             catch (OmpBridgeException ex)
             {
+                Task? relaunch;
+                lock (_stateLock) relaunch = _relaunch?.Task;
+                if (relaunch != null) await relaunch.WithCancellation(cancellationToken).ConfigureAwait(false);
                 // Already reported through bridge/state and the log (a refusal such as an untrusted workspace, once as information).
-                if (ex.Reason == null) _logger.Warn("omp did not start: " + ex.Message);
+                else if (ex.Reason == null) _logger.Warn("omp did not start: " + ex.Message);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
@@ -601,6 +605,7 @@ namespace Pomp.Hosting
             solutionTimer?.Dispose();
             StopKnowledgeBatch();
             _bridge.StateChanged -= OnBridgeStateChanged;
+            if (!IsAcp) _bridge.FrameReceived += OnClosingFrame;
             _bridge.FrameReceived -= OnFrameReceived;
             _bridge.DiagnosticReceived -= OnDiagnostic;
             _bridge.ConnectionStarted -= OnConnectionStarted;
@@ -622,14 +627,19 @@ namespace Pomp.Hosting
                 if (!SpinWait.SpinUntil(() => stop.IsCompleted && Ended(), grace))
                     _logger.Warn("Closing the conversation before Antigravity confirmed its stop.");
             }
-            else if (stop != null)
+            else if (!IsAcp)
             {
-                if (!AsyncUtil.WaitForAsync(stop, grace).GetAwaiter().GetResult())
+                if (stop != null && !AsyncUtil.WaitForAsync(stop, grace).GetAwaiter().GetResult())
                     _logger.Warn("Closing the conversation before omp confirmed its stop.");
-                var shutdown = _bridge.StopAsync(false, CancellationToken.None);
-                shutdown.Forget(_logger, "closing the stopped conversation");
-                if (!AsyncUtil.WaitForAsync(shutdown, grace).GetAwaiter().GetResult())
-                    _logger.Warn("The stopped conversation did not finish closing within the shutdown grace period.");
+                // Before omp's stdin closes: its journal is the only place that keeps an Antigravity reply of this conversation.
+                if (FlushRelayRecordsForClose(grace) || stop != null)
+                {
+                    var shutdown = _bridge.StopAsync(false, CancellationToken.None);
+                    shutdown.Forget(_logger, "closing the stopped conversation");
+                    if (!AsyncUtil.WaitForAsync(shutdown, grace).GetAwaiter().GetResult())
+                        _logger.Warn("The stopped conversation did not finish closing within the shutdown grace period.");
+                }
+                _bridge.FrameReceived -= OnClosingFrame;
             }
 
             EndOpenRuns();
@@ -1037,6 +1047,8 @@ namespace Pomp.Hosting
         private void OnBridgeStateChanged(object? sender, BridgeStateChangedEventArgs e)
         {
             BridgeStatePayload payload;
+            var refusedModel = _settings.Model;
+            TaskCompletionSource<bool>? relaunch = null;
             lock (_stateLock)
             {
                 payload = new BridgeStatePayload
@@ -1048,6 +1060,12 @@ namespace Pomp.Hosting
                     Reason = e.Reason,
                 };
                 _bridgeState = payload;
+                // omp exits at start-up when its --model is no longer in its list: start once more with omp's own default model.
+                if (e.State == BridgeState.Failed && e.Reason == BridgeFailureReasons.ModelNotFound && !string.IsNullOrWhiteSpace(refusedModel) && refusedModel != _refusedModel)
+                {
+                    _refusedModel = refusedModel;
+                    relaunch = _relaunch = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
             }
 
             _ui.Post(UiMessageTypes.BridgeState, payload, UiDelivery.State);
@@ -1065,11 +1083,18 @@ namespace Pomp.Hosting
             ResourceBridgeStateChanged(e.State);
             MainInstructionsBridgeStateChanged(e.State);
             NotifyConversationChanged();
-            if (e.State == BridgeState.Failed && e.Reason == BridgeFailureReasons.ModelNotFound) StartWithoutSavedModel();
+            if (relaunch != null)
+            {
+                PostNotice("warning", PompLanguage.Pick("저장된 모델 {0}을(를) 찾을 수 없어 기본 모델로 시작해요.", "The saved model {0} was not found; starting with the default model.", refusedModel!.Trim()));
+                Task.Run(() => StartWithoutSavedModelAsync(relaunch)).Forget(_logger, "start without the saved model");
+            }
+            else if (e.State == BridgeState.Failed || e.State == BridgeState.Stopped) EndUnstartedRecovery(payload);
         }
 
         // The configured model omp refused at start-up; launches leave it out until the setting names another model.
         private string? _refusedModel;
+        // The second start while it is under way: the failure of the first is not the conversation's (_stateLock).
+        private TaskCompletionSource<bool>? _relaunch;
 
         /// <summary>omp was started with POMP's whole extension. Without it nothing switches the modes, teams and screen control on.</summary>
         private volatile bool _packageLoaded;
@@ -1085,17 +1110,14 @@ namespace Pomp.Hosting
             lock (_stateLock) return AcpCatalog.IsReserved(model) || (model != null && model == _refusedModel) ? null : model;
         }
 
-        /// <summary>omp exits at start-up when its --model is no longer in its list: start once more with omp's own default model.</summary>
-        private void StartWithoutSavedModel()
+        private async Task StartWithoutSavedModelAsync(TaskCompletionSource<bool> relaunch)
         {
-            var model = _settings.Model;
-            lock (_stateLock)
+            try { await _bridge.StartAsync(CancellationToken.None).ConfigureAwait(false); }
+            finally
             {
-                if (string.IsNullOrWhiteSpace(model) || model == _refusedModel) return;
-                _refusedModel = model;
+                lock (_stateLock) if (_relaunch == relaunch) _relaunch = null;
+                relaunch.TrySetResult(true);
             }
-            PostNotice("warning", PompLanguage.Pick("저장된 모델 {0}을(를) 찾을 수 없어 기본 모델로 시작해요.", "The saved model {0} was not found; starting with the default model.", model!.Trim()));
-            Task.Run(() => _bridge.StartAsync(CancellationToken.None)).Forget(_logger, "start without the saved model");
         }
 
         private JObject? CurrentSetupModel()
@@ -1159,6 +1181,12 @@ namespace Pomp.Hosting
             _backgroundAgents.Disconnect();
             _interactiveTerminal.Disconnect();
             _projectHooks?.SetSession(_workingDirectory, "");
+            // A restart by the host ends turns as stopped. One that never got out was not stopped by the user: its text returns.
+            if (e.StoppedByHost && !_disposeCts.IsCancellationRequested)
+                lock (_stateLock)
+                    foreach (var pending in _turns.Values)
+                        if (!pending.Submitted && !UserStoppedLocked(pending))
+                            pending.Refusal ??= PompLanguage.Pick("메시지를 보내기 전에 연결이 끊겼어요.", "The connection was lost before the message was sent.");
             CancelEpoch();
             ReleaseAcpSelection();
             ClearRestoredHistory();
@@ -1190,6 +1218,8 @@ namespace Pomp.Hosting
 
         // ---- epoch: everything asked of the user by the current omp process is cancelled when that process ends -------
 
+        private long _engineEpoch;
+
         private void BeginEpoch()
         {
             var connection = _bridge.CaptureConnection();
@@ -1200,6 +1230,7 @@ namespace Pomp.Hosting
                 old = _epoch;
                 _epoch = new CancellationTokenSource();
                 _epochConnection = connection;
+                _engineEpoch++;
                 SetCommandsLocked(new JArray());
                 _commandCatalogRevision++;
                 BeginSessionRecoveryLocked();

@@ -22,8 +22,8 @@ export interface TabBadges {
   agents: number;
   tools: number;
   remote: number;
+  history: number;
   unseenAgentRoles: number;
-  unseenAgentRunning: number;
   unseenSkills: number;
   unseenMcp: number;
   unseenKnowledge: number;
@@ -32,8 +32,8 @@ export interface TabBadges {
 }
 
 const emptyBadges: TabBadges = {
-  chat: 0, work: 0, agents: 0, tools: 0, remote: 0,
-  unseenAgentRoles: 0, unseenAgentRunning: 0,
+  chat: 0, work: 0, agents: 0, tools: 0, remote: 0, history: 0,
+  unseenAgentRoles: 0,
   unseenSkills: 0, unseenMcp: 0, unseenKnowledge: 0, unseenRules: 0,
   unseenRemoteMessenger: 0,
 };
@@ -271,11 +271,11 @@ export function useTabBadges(
   return useMemo(() => ({
     chat: tab === 'chat' ? 0 : requests + replies,
     work: tab === 'work' ? 0 : unseenWork,
-    agents: tab === 'agents' ? 0 : unseenAgentRoles + unseenAgentRunning,
+    agents: tab === 'agents' ? 0 : unseenAgentRoles,
     tools: tab === 'tools' ? 0 : unseenSkills + unseenMcp + unseenKnowledge + unseenRules,
     remote: tab === 'remote' ? 0 : unseenRemoteMessenger,
+    history: tab === 'history' ? 0 : unseenAgentRunning,
     unseenAgentRoles: agentsRolesVisible ? 0 : unseenAgentRoles,
-    unseenAgentRunning: agentsRunningVisible ? 0 : unseenAgentRunning,
     unseenSkills: skillsVisible ? 0 : unseenSkills,
     unseenMcp: mcpVisible ? 0 : unseenMcp,
     unseenKnowledge: knowledgeVisible ? 0 : unseenKnowledge,
@@ -286,7 +286,7 @@ export function useTabBadges(
     unseenWork, unseenAgentRoles, unseenAgentRunning,
     unseenSkills, unseenMcp, unseenKnowledge, unseenRules,
     unseenRemoteMessenger,
-    agentsRolesVisible, agentsRunningVisible,
+    agentsRolesVisible,
     skillsVisible, mcpVisible, knowledgeVisible, rulesVisible, remoteVisible,
   ]);
 }

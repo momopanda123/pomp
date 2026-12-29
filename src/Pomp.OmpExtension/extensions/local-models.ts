@@ -41,10 +41,10 @@ export interface LocalModel {
 	name: string;
 	reasoning: boolean;
 	/**
-	 * Effort levels offered for this model: from POMP's gateway (`reasoning_efforts`), omp's catalog, the server's `/props`
-	 * template or `/api/show` capabilities, or recognized reasoning model families.
+	 * Effort levels offered for this model: from POMP's gateway (`reasoning_efforts`), the row itself, the server's `/props`
+	 * template or `/api/show` capabilities, the model omp's catalog knows by this id, or recognized reasoning model families.
 	 */
-	thinking?: { mode: "effort"; efforts: string[]; defaultLevel?: string; requiresEffort?: boolean };
+	thinking?: { mode: "effort" | AnthropicThinkingMode; efforts: string[]; defaultLevel?: string; requiresEffort?: boolean; suppressWhenOff?: boolean };
 	compat?: Record<string, unknown>;
 	input: ("text" | "image")[];
 	cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
@@ -59,12 +59,31 @@ export interface ServerModelHint {
 	reasoning?: {
 		efforts: string[];
 		defaultLevel?: string;
+		/** A preference inferred from the switch, not a default set by the template itself. */
+		inferredDefault?: boolean;
+		/** The template thinks at its own level when a request names none, so "off" has to be sent as the lowest effort. */
+		requiresEffort?: boolean;
 		compat?: Record<string, unknown>;
 	};
 }
 
+/** omp's thinking modes for Anthropic Messages. Newer Claude models refuse a token budget and take only `anthropic-adaptive`. */
+const ANTHROPIC_THINKING_MODES = ["anthropic-adaptive", "anthropic-budget-effort", "budget"] as const;
+type AnthropicThinkingMode = (typeof ANTHROPIC_THINKING_MODES)[number];
+
+type CatalogModel = {
+	reasoning?: boolean;
+	thinking?: { mode?: string; efforts?: readonly string[]; defaultLevel?: string; requiresEffort?: boolean; suppressWhenOff?: boolean };
+};
+
 /** What omp's own catalog knows about `provider/id`: whether it thinks, and its levels. */
-export type CatalogLookup = (provider: string, id: string) => { reasoning?: boolean; thinking?: { efforts?: readonly string[]; defaultLevel?: string } } | undefined;
+export type CatalogLookup = (provider: string, id: string) => CatalogModel | undefined;
+
+/**
+ * The model omp's catalog knows by this id under any provider, as omp itself recognizes a model that another server serves
+ * (`gpt-…` behind a proxy, also as `…-thinking` or with a prefix). A server that only names its models has their levels from here.
+ */
+export type ReferenceLookup = (id: string) => CatalogModel | undefined;
 
 type FetchInit = { method?: string; headers: Record<string, string>; body?: string; signal: AbortSignal; keepalive?: boolean };
 type Fetch = (url: string, init: FetchInit) => Promise<{ ok: boolean; status?: number; text(): Promise<string> }>;
@@ -259,7 +278,7 @@ export async function probeTcpReachable(address: string, timeoutMs = CONNECT_PRO
 }
 
 /** What this module uses of omp's own catalog; each part stays empty when this omp does not have it in the expected place. */
-interface CatalogHelpers { getModel?: CatalogLookup; defaults: Readonly<Record<string, string>> }
+interface CatalogHelpers { getModel?: CatalogLookup; resolve?: ReferenceLookup; defaults: Readonly<Record<string, string>> }
 let catalogHelpers: CatalogHelpers = { defaults: {} };
 let catalogLoad: Promise<CatalogHelpers> | undefined;
 
@@ -267,14 +286,21 @@ let catalogLoad: Promise<CatalogHelpers> | undefined;
 function loadCatalogHelpers(): Promise<CatalogHelpers> {
 	return catalogLoad ??= (async () => {
 		// Internal engine modules, not part of the extension API: imported at run time so a moved module cannot stop the extension from loading.
-		const [models, providers] = await Promise.all([
+		const [models, providers, catalog] = await Promise.all([
 			import("@oh-my-pi/pi-catalog/models").catch(() => undefined),
 			import("@oh-my-pi/pi-catalog/provider-models").catch(() => undefined),
-		]) as unknown as [{ getBundledModel?: CatalogLookup } | undefined, { DEFAULT_MODEL_PER_PROVIDER?: unknown } | undefined];
+			import("@oh-my-pi/pi-catalog").catch(() => undefined),
+		]) as unknown as [
+			{ getBundledModel?: CatalogLookup } | undefined,
+			{ DEFAULT_MODEL_PER_PROVIDER?: unknown } | undefined,
+			{ resolveModelReference?: (id: string, index: unknown) => CatalogModel | undefined; getBundledModelReferenceIndex?: () => unknown } | undefined,
+		];
 		const getModel = models?.getBundledModel;
 		const defaults = providers?.DEFAULT_MODEL_PER_PROVIDER;
+		const resolve = catalog?.resolveModelReference, index = catalog?.getBundledModelReferenceIndex;
 		return catalogHelpers = {
 			getModel: typeof getModel === "function" ? getModel : undefined,
+			resolve: typeof resolve === "function" && typeof index === "function" ? id => resolve(id, index()) : undefined,
 			defaults: isRecord(defaults) ? defaults as Record<string, string> : {},
 		};
 	})();
@@ -283,6 +309,10 @@ function loadCatalogHelpers(): Promise<CatalogHelpers> {
 /** Knows nothing until `loadCatalogHelpers` has finished (`readModelsDetailed` waits for it before it maps rows). */
 const bundledCatalog: CatalogLookup = (provider, id) => {
 	try { return catalogHelpers.getModel?.(provider, id) ?? undefined; } catch { return undefined; }
+};
+
+const bundledReference: ReferenceLookup = id => {
+	try { return catalogHelpers.resolve?.(id) ?? undefined; } catch { return undefined; }
 };
 
 /** The servers of `POMP_LOCAL_MODELS` (or an authenticated sync payload); anything malformed is left out. */
@@ -351,21 +381,69 @@ const orderedEfforts = (values: Iterable<string>): string[] => {
 };
 
 /**
- * Extracts reasoning support and wire format from a llama.cpp/Strata Jinja chat template and its `chat_template_caps`.
- * Detects exact `reasoning_effort` allowlists (e.g. Qwen4's `('xhigh', 'high', 'low', 'off')`) as well as boolean `enable_thinking`
- * toggles so unsupported effort values are never sent to strict templates.
+ * The efforts a chat template handles for `reasoning_effort`, in every form it names them: a list it checks against, a value it
+ * compares with, a map it looks the effort up in, and a list or map it has given a name first. A template can spread its levels
+ * over several of these (`== 'xhigh'` beside `in ('low', 'medium', 'high')`), so all of them count.
+ * The template is a server's text of up to {@link MAX_PROBE_CHARS}: every scan here has to stay linear in its length.
  */
-export function reasoningFromTemplate(template: string | undefined, preserveThinking = false): ServerModelHint["reasoning"] {
-	if (typeof template !== "string" || !template) {
-		if (!preserveThinking) return undefined;
-		return {
-			efforts: ["low", "medium", "high"],
-			defaultLevel: "medium",
-			compat: { thinkingFormat: "openai", reasoningDisableMode: "omit" },
-		};
+function templateEfforts(template: string): Set<string> {
+	const found = new Set<string>();
+	const take = (text: string, keys = false): void => {
+		for (const literal of text.matchAll(keys ? /['"]([a-z]+)['"]\s*:/g : /['"]([a-z]+)['"]/g)) {
+			if (Object.hasOwn(EFFORTS, literal[1])) found.add(literal[1]);
+		}
+	};
+	for (const match of template.matchAll(/\breasoning_effort\s+(?:not\s+)?in\s*[(\[]([^()\[\]]+)[)\]]/g)) take(match[1]);
+	for (const match of template.matchAll(/\breasoning_effort\s*[=!]=\s*(['"][a-z]+['"])|(['"][a-z]+['"])\s*[=!]=\s*reasoning_effort\b/g)) take(match[1] ?? match[2]);
+	const lookedUp = String.raw`\s*(?:\[\s*reasoning_effort\s*\]|\.get\(\s*reasoning_effort\b)`;
+	for (const match of template.matchAll(new RegExp(String.raw`\{([^{}]*)\}` + lookedUp, "g"))) take(match[1], true);
+	const checked = new Set<string>();
+	for (const match of template.matchAll(/\breasoning_effort\s+(?:not\s+)?in\s+([A-Za-z_]\w*)/g)) checked.add(match[1]);
+	for (const match of template.matchAll(new RegExp(String.raw`\b([A-Za-z_]\w*)` + lookedUp, "g"))) checked.add(match[1]);
+	if (checked.size === 0) return found;
+	const assignment = /\bset\s+([A-Za-z_]\w*)\s*=\s*([(\[{])/g;
+	for (let match = assignment.exec(template); match; match = assignment.exec(template)) {
+		const start = assignment.lastIndex;
+		const end = template.indexOf("%", start);
+		if (end < 0) break;
+		// A literal holds no `%`, so nothing before this one can start another assignment that ends later.
+		assignment.lastIndex = end + 1;
+		if (template[end + 1] !== "}" || !checked.has(match[1])) continue;
+		let last = template[end - 1] === "-" ? end - 2 : end - 1;
+		while (last >= start && /\s/.test(template[last])) last--;
+		if (last >= start && ")]}".includes(template[last])) take(template.slice(start, last), match[2] === "{");
 	}
+	return found;
+}
+
+/** `{% if reasoning_effort is not defined %}{% set reasoning_effort = "medium" %}` (gpt-oss), however the condition says "unset". */
+const CONDITIONAL_DEFAULT = new RegExp(
+	String.raw`\{%[-+]?\s*if\s+(?:reasoning_effort\s+is\s+(?:not\s+defined|undefined)|not\s+(?:reasoning_effort(?:\s+is\s+defined)?|\(\s*reasoning_effort\s+is\s+defined\s*\)))`
+	+ String.raw`(?:\s+or\s[^%]*|\s*[-+]?)%\}\s*\{%[-+]?\s*set\s+reasoning_effort\s*=\s*(['"])([a-z]+)\1\s*[-+]?%\}`);
+
+function preferredEffort(efforts: string[], switchable: boolean): string | undefined {
+	const first = switchable ? "high" : "medium";
+	const second = switchable ? "medium" : "high";
+	return efforts.includes(first) ? first : efforts.includes(second) ? second : efforts.at(-1);
+}
+
+/** The effort a template gives `reasoning_effort` when the request names none (`reasoning_effort | default('xhigh')`, {@link CONDITIONAL_DEFAULT}). */
+function templateDefault(template: string): string | undefined {
+	const preset = /\breasoning_effort\s*\|\s*default\(\s*['"]([a-z]+)['"]/.exec(template)?.[1] ?? CONDITIONAL_DEFAULT.exec(template)?.[2];
+	return preset !== undefined && Object.hasOwn(EFFORTS, preset) ? preset : undefined;
+}
+
+/**
+ * Extracts reasoning support and wire format from a llama.cpp/Strata Jinja chat template and its `chat_template_caps`.
+ * The efforts are those the server found its template to accept (`reasoning_effort_levels`), else the template's own
+ * `reasoning_effort` allowlist (e.g. Qwen4's `('xhigh', 'high', 'low', 'off')`), so strict templates never get a value they
+ * reject. A template without an `enable_thinking` switch that falls back to an effort of its own cannot stop thinking.
+ */
+export function reasoningFromTemplate(template: string | undefined, preserveThinking = false, levels?: unknown): ServerModelHint["reasoning"] {
+	const declared = orderedEfforts(effortsOf(levels) ?? []);
+	template = typeof template === "string" ? template : "";
 	const hasEnableThinking = /\benable_thinking\b/.test(template);
-	const hasReasoningEffort = /\breasoning_effort\b/.test(template);
+	const hasReasoningEffort = declared.length > 0 || /\breasoning_effort\b/.test(template);
 	if (!hasEnableThinking && !hasReasoningEffort) {
 		if (!preserveThinking) return undefined;
 		return {
@@ -386,23 +464,17 @@ export function reasoningFromTemplate(template: string | undefined, preserveThin
 			},
 		};
 	}
-	const found = new Set<string>();
-	for (const match of template.matchAll(/\breasoning_effort\s+(?:not\s+)?in\s*[(\[]([^)\]]+)[)\]]/g)) {
-		for (const literal of match[1].matchAll(/['"]([a-z]+)['"]/g)) {
-			if (Object.hasOwn(EFFORTS, literal[1])) found.add(literal[1]);
-		}
-	}
-	if (found.size === 0) {
-		for (const match of template.matchAll(/\breasoning_effort\s*==\s*['"]([a-z]+)['"]|['"]([a-z]+)['"]\s*==\s*reasoning_effort\b/g)) {
-			const effort = match[1] ?? match[2];
-			if (effort && Object.hasOwn(EFFORTS, effort)) found.add(effort);
-		}
-	}
-	const efforts = found.size > 0 ? orderedEfforts(found) : ["low", "medium", "high"];
+	const found = declared.length > 0 ? declared : orderedEfforts(templateEfforts(template));
+	let efforts = found.length > 0 ? found : ["low", "medium", "high"];
+	const preset = templateDefault(template);
+	// A template can use its default without ever comparing it. Only an explicit server list rules that level out.
+	if (preset && !declared.length && !efforts.includes(preset)) efforts = orderedEfforts([...efforts, preset]);
+	const own = preset !== undefined && efforts.includes(preset) ? preset : undefined;
 	if (hasEnableThinking) {
 		return {
 			efforts,
-			defaultLevel: efforts.includes("high") ? "high" : efforts[efforts.length - 1],
+			defaultLevel: own ?? preferredEffort(efforts, true),
+			inferredDefault: own === undefined,
 			compat: {
 				thinkingFormat: "qwen",
 				qwenTemplateReasoningEffort: true,
@@ -413,8 +485,10 @@ export function reasoningFromTemplate(template: string | undefined, preserveThin
 	}
 	return {
 		efforts,
-		defaultLevel: efforts.includes("medium") ? "medium" : efforts.includes("high") ? "high" : efforts[efforts.length - 1],
-		compat: { thinkingFormat: "openai", reasoningDisableMode: "omit" },
+		defaultLevel: own ?? preferredEffort(efforts, false),
+		inferredDefault: own === undefined,
+		...(own !== undefined ? { requiresEffort: true } : {}),
+		compat: { thinkingFormat: "openai", reasoningDisableMode: own !== undefined ? "lowest-effort" : "omit" },
 	};
 }
 
@@ -457,9 +531,10 @@ function reasoningFromFamily(id: string): ServerModelHint["reasoning"] {
 /**
  * One row of an OpenAI-style `/models` list (`data[]`), or of a `models[]` list, as an omp model. Rows that describe themselves
  * (omp's auth gateway, Strata/llama.cpp, OpenRouter, Ollama) keep their context, output limit, vision and reasoning capabilities;
- * plain servers get safe defaults without falsely advertising reasoning.
+ * plain servers get safe defaults without falsely advertising reasoning. On an Anthropic Messages server (`api`) a model omp knows
+ * keeps the way it thinks there: its mode, and whether it can stop.
  */
-export function modelOf(row: unknown, catalog: CatalogLookup = bundledCatalog, hint?: ServerModelHint): LocalModel | null {
+export function modelOf(row: unknown, catalog: CatalogLookup = bundledCatalog, hint?: ServerModelHint, reference: ReferenceLookup = bundledReference, api: LocalApi = LOCAL_APIS[0]): LocalModel | null {
 	if (!isRecord(row)) return null;
 	const value = row;
 	const id = [value.id, value.model, value.name].find((item): item is string => typeof item === "string" && item.trim().length > 0)?.trim();
@@ -503,8 +578,13 @@ export function modelOf(row: unknown, catalog: CatalogLookup = bundledCatalog, h
 		?? positive(llamaswap?.max_output_tokens)
 		?? positive(value.max_tokens);
 	const listed = effortsOf(value.reasoning_efforts);
-	const rowEfforts = listed ?? effortsOf(isRecord(value.thinking) ? value.thinking.efforts : undefined) ?? effortsOf(value.supported_efforts);
-	const known = listed === undefined && gatewayRow ? catalog(id.slice(0, slash), id.slice(slash + 1)) : undefined;
+	// llama.cpp describes a row's thinking in an object: the efforts its template accepts and the one it uses by itself.
+	const described = isRecord(value.reasoning) ? value.reasoning : undefined;
+	// Only the gateway's own list says "does not think" by being empty; here an empty or unknown list just says nothing.
+	const rowEfforts = [isRecord(value.thinking) ? value.thinking.efforts : undefined, value.supported_efforts, described?.supported_efforts]
+		.map(effortsOf).find(list => list !== undefined && list.length > 0);
+	// A gateway can serve a model under a provider this omp does not list: the model itself is still the one omp knows.
+	const known = listed === undefined && gatewayRow ? catalog(id.slice(0, slash), id.slice(slash + 1)) ?? reference(id.slice(slash + 1)) : undefined;
 	const rowFlag =
 		value.reasoning === true
 		|| capsObj?.reasoning === true
@@ -515,6 +595,7 @@ export function modelOf(row: unknown, catalog: CatalogLookup = bundledCatalog, h
 	let efforts: string[] = [];
 	let defaultLevel: string | undefined;
 	let compat: Record<string, unknown> | undefined;
+	let alwaysThinks = false;
 	if (listed !== undefined) {
 		thinks = listed.length > 0;
 		efforts = listed;
@@ -525,18 +606,27 @@ export function modelOf(row: unknown, catalog: CatalogLookup = bundledCatalog, h
 		efforts = effortsOf(known?.thinking?.efforts) ?? [];
 		defaultLevel = known?.thinking?.defaultLevel;
 	} else if (rowEfforts !== undefined) {
-		thinks = rowEfforts.length > 0;
-		efforts = rowEfforts;
+		thinks = true;
+		efforts = orderedEfforts(rowEfforts);
 		compat = hint?.reasoning?.compat ?? reasoningFromFamily(id)?.compat;
-		defaultLevel = hint?.reasoning?.defaultLevel;
+		alwaysThinks = hint?.reasoning?.requiresEffort === true;
 	} else if (hint?.reasoning && hint.reasoning.efforts.length > 0) {
 		thinks = true;
 		efforts = hint.reasoning.efforts;
-		defaultLevel = hint.reasoning.defaultLevel;
 		compat = hint.reasoning.compat;
+		alwaysThinks = hint.reasoning.requiresEffort === true;
 	} else {
 		const family = reasoningFromFamily(id);
-		if (family) {
+		// A family with its own wire format says how this server takes the effort. Otherwise the levels are those of the model omp
+		// knows by this id (a cloud model behind a proxy takes `xhigh` there too); low to high is only the guess for an unknown one.
+		const like = family?.compat?.thinkingFormat === "qwen" ? undefined : reference(id);
+		const likeEfforts = like?.reasoning === true ? orderedEfforts(effortsOf(like.thinking?.efforts) ?? []) : [];
+		if (likeEfforts.length > 0) {
+			thinks = true;
+			efforts = likeEfforts;
+			defaultLevel = like!.thinking?.defaultLevel;
+			compat = { thinkingFormat: "openai", reasoningDisableMode: "omit" };
+		} else if (family) {
 			thinks = true;
 			efforts = family.efforts;
 			defaultLevel = family.defaultLevel;
@@ -548,11 +638,37 @@ export function modelOf(row: unknown, catalog: CatalogLookup = bundledCatalog, h
 			compat = { thinkingFormat: "openai", reasoningDisableMode: "omit" };
 		}
 	}
+	// The source of the supported levels need not be the source of the default.
+	if (!gatewayRow && efforts.length) {
+		const supported = (level: unknown) => typeof level === "string" && efforts.includes(level) ? level : undefined;
+		const template = hint?.reasoning;
+		defaultLevel = supported(described?.default_effort)
+			?? (template?.inferredDefault ? undefined : supported(template?.defaultLevel))
+			?? supported(defaultLevel);
+		if (!defaultLevel && (rowEfforts || template)) {
+			defaultLevel = supported(reference(id)?.thinking?.defaultLevel)
+				?? supported(reasoningFromFamily(id)?.defaultLevel)
+				?? (template ? preferredEffort(efforts, template.compat?.qwenTemplateReasoningEffort === true) : undefined);
+		}
+	}
+	let mode: NonNullable<LocalModel["thinking"]>["mode"] = "effort";
+	let suppressWhenOff = false;
+	if (thinks && api === "anthropic-messages") {
+		if (compat?.thinkingFormat === "openai") compat = undefined;
+		const own = (known ?? reference(gatewayRow ? id.slice(slash + 1) : id))?.thinking;
+		const ownMode = ANTHROPIC_THINKING_MODES.find(item => item === own?.mode);
+		if (ownMode) {
+			mode = ownMode;
+			suppressWhenOff = own!.suppressWhenOff === true;
+			alwaysThinks = own!.requiresEffort === true && !suppressWhenOff;
+		}
+	}
+	if (defaultLevel !== undefined && !efforts.includes(defaultLevel)) defaultLevel = undefined;
 	return {
 		id,
 		name,
 		reasoning: thinks,
-		...(thinks && efforts.length > 0 ? { thinking: { mode: "effort" as const, efforts, ...(typeof defaultLevel === "string" ? { defaultLevel } : {}), ...(compat?.qwenTemplateReasoningEffort === true ? { requiresEffort: false } : {}) } } : {}),
+		...(thinks && efforts.length > 0 ? { thinking: { mode, efforts, ...(typeof defaultLevel === "string" ? { defaultLevel } : {}), ...(alwaysThinks ? { requiresEffort: true } : compat?.qwenTemplateReasoningEffort === true ? { requiresEffort: false } : {}), ...(suppressWhenOff ? { suppressWhenOff } : {}) } } : {}),
 		...(compat ? { compat } : {}),
 		input: image ? ["text", "image"] : ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -593,7 +709,7 @@ async function readLlamaProps(server: LocalServer, base: string, fetchImpl: Fetc
 		const caps = isRecord(props.chat_template_caps) ? props.chat_template_caps : undefined;
 		const template = typeof props.chat_template === "string" ? props.chat_template : undefined;
 		const preserveThinking = caps?.supports_preserve_reasoning === true;
-		const reasoning = reasoningFromTemplate(template, preserveThinking);
+		const reasoning = reasoningFromTemplate(template, preserveThinking, caps?.reasoning_effort_levels);
 		const hint: ServerModelHint = {
 			...(positive(gen?.n_ctx) ? { contextWindow: positive(gen?.n_ctx) } : {}),
 			...(modalities?.vision === true ? { vision: true } : {}),
@@ -707,7 +823,7 @@ function classifyFetchError(error: unknown): { code: string; transport: boolean 
  * Probes `<address>/models` and (when `<address>` has no `/v1`) `<address>/v1/models`, returning either the models or a short
  * offline failure code. Transport failures on direct connections short-circuit instead of burning a second timeout on `/v1/models`.
  */
-export async function readModelsDetailed(server: LocalServer, fetchImpl: Fetch = fetch as unknown as Fetch, catalog: CatalogLookup = bundledCatalog): Promise<ReadModelsResult> {
+export async function readModelsDetailed(server: LocalServer, fetchImpl: Fetch = fetch as unknown as Fetch, catalog: CatalogLookup = bundledCatalog, reference: ReferenceLookup = bundledReference): Promise<ReadModelsResult> {
 	const roots = /\/v1$/i.test(server.address) ? [server.address] : [server.address, `${server.address}/v1`];
 	let lastCode = "UNREACHABLE";
 	let lastHttpStatus: number | undefined;
@@ -741,7 +857,7 @@ export async function readModelsDetailed(server: LocalServer, fetchImpl: Fetch =
 				} else if (id && ollamaHints?.has(id)) {
 					hint = ollamaHints.get(id);
 				}
-				return modelOf(row, catalog, hint);
+				return modelOf(row, catalog, hint, reference, server.api);
 			}).filter((model): model is LocalModel => model !== null && !seen.has(model.id) && !!seen.add(model.id));
 			return { ok: true, baseUrl: root, models: defaultFirst(models, defaults) };
 		} catch (error) {

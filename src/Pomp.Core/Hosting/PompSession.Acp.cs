@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Pomp.AgentClients;
 using Pomp.Bridge;
@@ -79,11 +80,17 @@ namespace Pomp.Hosting
             }
         }
 
-        private void AcpState(BridgeState state, string? message = null, string? reason = null)
+        /// <param name="currentLocked">The state still holds. Asked under _stateLock: a sign-out publishes its own from another thread.</param>
+        private void AcpState(BridgeState state, string? message = null, string? reason = null, Func<bool>? currentLocked = null)
         {
             var payload = new BridgeStatePayload { State = state, Message = message, Reason = reason };
-            lock (_stateLock) _bridgeState = payload;
-            _ui.Post(UiMessageTypes.BridgeState, payload, UiDelivery.State);
+            lock (_stateLock)
+            {
+                if (currentLocked != null && !currentLocked()) return;
+                _bridgeState = payload;
+            }
+            // The page ends with the state that was set last, whichever thread gets there first.
+            if (!_ui.Post(UiMessageTypes.BridgeState, payload, UiDelivery.State, () => { lock (_stateLock) return ReferenceEquals(_bridgeState, payload); })) return;
             _providerSetup.BridgeStateChanged(state);
             if (IsAcp) ResourceBridgeStateChanged(state);
             PublishComputerState();
@@ -93,33 +100,50 @@ namespace Pomp.Hosting
 
         private async Task StartAcpAsync(bool restart, CancellationToken token, bool login = false, bool fresh = false)
         {
+            // Before the wait: a start that was asked for before a sign-out opens no CLI after it.
+            long signOuts;
+            lock (_stateLock) signOuts = _acpSignOuts;
+            bool SignedInLocked() => signOuts == _acpSignOuts;
+            bool SignedOut() { lock (_stateLock) return !SignedInLocked(); }
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token, _disposeCts.Token);
             await _acpStart.WaitAsync(lifetime.Token).ConfigureAwait(false);
+            var root = _recoveryRoot;
+            string? savedId = null, movedId = null;
+            AcpClient? client = null;
+            AcpMcpServer? mcp = null;
+            void Discard()
+            {
+                mcp?.Dispose();
+                client?.Dispose();
+                if (movedId != null) UndoAcpMove(root, savedId!, movedId);
+            }
             try
             {
+                if (SignedOut()) throw new InvalidOperationException(AcpSignedOut);
                 if (!restart && ChatBridgeState != BridgeState.Stopped) return;
                 if (restart) CloseAcp();
-                var root = _recoveryRoot;
-                string? savedId;
                 lock (_stateLock)
                 {
                     if (fresh) _managedInitialSession = null;
                     savedId = fresh ? null : (_managedInitialSession ?? _info.SessionId);
                 }
                 CancellationTokenSource old;
+                AcpBtw? sideQuestion;
                 lock (_stateLock)
                 {
                     old = _epoch;
                     _epoch = new CancellationTokenSource();
+                    sideQuestion = DetachAcpBtwLocked();
                     _workingDirectory = root;
-                    _recoveryStatus = "recovering";
+                    _recoveryStatus = "restoring";
                     _sessionSwitchUncertain = true;
                     _managedInitialTranscriptReady = false;
                     _info = new SessionInfoPayload { WorkingDirectory = root, SessionId = savedId, RecoveryStatus = _recoveryStatus };
                 }
                 Cancel(old);
+                CancelAcpBtw(sideQuestion);
                 _gate.ResetSession();
-                AcpState(BridgeState.Starting);
+                AcpState(BridgeState.Starting, currentLocked: SignedInLocked);
                 var current = await ResolveWorkspaceRootAsync(Path.GetFullPath(_environment.DataDirectory), lifetime.Token).ConfigureAwait(false);
                 if (!string.Equals(NormalizePath(current), NormalizePath(root), StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "The workspace changed."));
@@ -127,13 +151,15 @@ namespace Pomp.Hosting
                 InitializeKnowledge(root);
                 if (_partner.Kind == "team") AcpTeam(_partner.Id!);
                 var role = CurrentAcpRole();
-                var client = new AcpClient(_options.AcpLauncher ?? _processLauncher, _logger, _options.AntigravityCliLocator);
+                client = new AcpClient(_options.AcpLauncher ?? _processLauncher, _logger, _options.AntigravityCliLocator);
                 var projection = new AcpProjection(this, client, savedId != null);
                 client.Update += projection.Update;
                 client.Permission = projection.RequestPermissionAsync;
-                var mcp = AcpChatTools(client, root);
+                mcp = AcpChatTools(client, root);
                 lock (_stateLock)
                 {
+                    // From here on a sign-out finds this client and closes it.
+                    if (!SignedInLocked()) throw new InvalidOperationException(AcpSignedOut);
                     _acpClient = client;
                     _acpMcp = mcp;
                     _acpProjection = projection;
@@ -146,21 +172,54 @@ namespace Pomp.Hosting
                     _ui.Post(UiMessageTypes.SessionNewResult, new SessionNewResultPayload { Status = "completed" }, UiDelivery.State);
                 }
                 await RestoreAcpPrefixAsync(root, savedId, lifetime.Token).ConfigureAwait(false);
+                CheckApprovedMcpLaunch(root);
                 _runningMcpFiles = McpFiles();
-                await client.OpenAsync(root, savedId?.Substring(AcpPrefix.Length), login, mcp, lifetime.Token, extraMcpServers: AcpExternalMcpServers).ConfigureAwait(false);
+                IReadOnlyList<JObject> McpServers(bool allowHttp, bool allowSse)
+                {
+                    // An edit is noted after it is written: one noted before this is in what the CLI gets.
+                    lock (_stateLock) _mcpEditedDuringLaunch = false;
+                    return AcpExternalMcpServers(allowHttp, allowSse);
+                }
+                // Not while the outcome of a message to another tab is on its way: it is addressed to the old conversation.
+                bool Replace() => restart && !(RelayHost?.LiveFor(root, savedId!).Count > 0) && OnlyPompHasAcp(root, savedId!);
+                try
+                {
+                    await client.OpenAsync(root, savedId?.Substring(AcpPrefix.Length), login, mcp, lifetime.Token,
+                        extraMcpServers: McpServers, replaceMissing: Replace).ConfigureAwait(false);
+                }
+                catch (AcpRpcException missing) when (client.SessionMissing && OnlyPompHasAcp(root, savedId!))
+                {
+                    ShowAcpWithoutCli(root, savedId!, missing.Message, SignedInLocked, lifetime.Token);
+                    return;
+                }
                 var id = AcpPrefix + client.SessionId;
-                if (string.IsNullOrWhiteSpace(client.SessionId) || id.Length > 256 || id.Any(char.IsControl) || (savedId != null && savedId != id))
+                var moved = savedId != null && savedId != id;
+                if (string.IsNullOrWhiteSpace(client.SessionId) || id.Length > 256 || id.Any(char.IsControl) || (moved && !client.SessionMissing))
                     throw new InvalidOperationException(PompLanguage.Pick("Antigravity 대화 ID가 올바르지 않아요.", "Invalid Antigravity session ID."));
                 await ConfigureAcpModelAsync(client, _explicitInitialModel ? null : role, _acpInitialModel, lifetime.Token).ConfigureAwait(false);
                 _acpInitialModel = null;
+                if (moved)
+                {
+                    movedId = id;
+                    MoveAcp(root, savedId!, id);
+                }
                 ShowPendingAcpPrefix(client);
                 projection.EndReplay();
+                ShowAcpRelays(all: true);
                 if (savedId != null) RememberAcpActivity(client, root, id);
                 var meter = new AcpMeter(client, mcp, PreviewAcpBrief(client, id, AcpMode()), projection.ReplayedBrief, resumed: false);
                 var savedTitle = _tabs.GetAcpTitle(root, id);
                 lock (_stateLock)
                 {
                     lifetime.Token.ThrowIfCancellationRequested();
+                    if (!SignedInLocked() || !ReferenceEquals(client, _acpClient)) throw new InvalidOperationException(AcpSignedOut);
+                    if (moved)
+                    {
+                        // As a branch: the same tab and partner go on with another id.
+                        _managedInitialSession = null;
+                        _newConversationPartner = CopyPartner(_partner);
+                        movedId = null;
+                    }
                     _sessionSwitchUncertain = false;
                     _managedInitialTranscriptReady = true;
                     _chatEngineSettled = true;
@@ -177,21 +236,141 @@ namespace Pomp.Hosting
                 KnowledgeSessionObserved(id);
                 _isolationResults?.SetContext(root, id);
                 PublishAcpInfo();
-                AcpState(BridgeState.Running);
+                AcpState(BridgeState.Running, currentLocked: () => ReferenceEquals(client, _acpClient));
                 PublishAgentsState();
+                PublishRestoredRelayStates();
+                if (moved) EndAcpMove(root, savedId!, id);
                 MonitorAcpAsync(client).Forget(_logger, "Antigravity ACP connection");
             }
-            catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+            // Whatever fails after a sign-out fails because of it. The start ends as the sign-out left it.
+            catch (Exception ex) when ((ex is OperationCanceledException && lifetime.IsCancellationRequested) || SignedOut())
             {
+                Discard();
                 CloseAcp();
-                if (!_disposeCts.IsCancellationRequested) AcpState(BridgeState.Stopped);
-                throw;
+                if (!_disposeCts.IsCancellationRequested)
+                {
+                    // As for an omp engine that is not coming: the page must not show a restore nobody carries on.
+                    PublishRecovery("failed", PompLanguage.Pick("연결되지 않아 이전 대화를 확인하지 못했어요. 기록은 유지했습니다.",
+                        "Not connected, so the previous conversation could not be confirmed. Its displayed history was kept."), () => _recoveryStatus == "restoring");
+                    AcpState(BridgeState.Stopped, SignedOut() ? AcpSignedOut : null);
+                }
+                if (ex is OperationCanceledException && lifetime.IsCancellationRequested) throw;
             }
             catch (Exception ex)
             {
+                Discard();
                 AcpFailed(ex);
+                // Signed out while the failure was being reported.
+                if (SignedOut()) AcpState(BridgeState.Stopped, AcpSignedOut);
             }
             finally { _acpStart.Release(); }
+        }
+
+        /// <summary>
+        /// Whether POMP's own records are the whole conversation: a branch, requests the CLI was not given or messages to other tabs, and
+        /// nothing that says the CLI was ever prompted. agy drops such a session when it exits. Any other one that is missing took answers
+        /// with it, or was never this workspace's.
+        /// </summary>
+        private bool OnlyPompHasAcp(string root, string session)
+        {
+            var saved = _tabs.ReadAcpMeta(root);
+            var relaysKept = File.Exists(AcpRelayPath(root, session));
+            lock (_stateLock)
+            {
+                // Kept but not read: they must not be left behind.
+                if (relaysKept && _acpRelays.Count == 0 || !relaysKept && _pendingAcpPrefix == null) return false;
+                var known = _pendingAcpPrefix?.OfType<JObject>().Select(ReadAcpExchange).ToList() ?? new List<AcpExchange>();
+                var users = known.Sum(AcpUsers);
+                if (_acpRelays.Exists(relay => relay.Told || relay.After > users)) return false;
+                known.AddRange(_acpRelays.Where(relay => relay.IsRequest).Select(relay => ReadAcpExchange(relay.Details)));
+                // The first question is noted before the CLI gets it, and every request that ends moves the time on to its last message.
+                if (known.Count == 0 && saved.Sessions.TryGetValue(session, out var row) && row.Question != null) return false;
+                var latest = known.SelectMany(exchange => exchange.Messages).Max(message => message.Timestamp);
+                return !saved.ActivityUtc.TryGetValue(session, out var active) ||
+                    latest is long time && active <= DateTimeOffset.FromUnixTimeMilliseconds(time).UtcDateTime;
+            }
+        }
+
+        /// <summary>
+        /// Opens a conversation whose empty CLI session is gone, as it was kept and under its own id: whoever opens a tab checks that id.
+        /// It has no CLI until the user restarts it, and then goes on in a new session.
+        /// </summary>
+        private void ShowAcpWithoutCli(string root, string id, string message, Func<bool> signedInLocked, CancellationToken token)
+        {
+            CloseAcp();
+            JArray? prefix;
+            lock (_stateLock) { prefix = _pendingAcpPrefix; _pendingAcpPrefix = null; }
+            if (prefix != null) ShowAcpPrefix(root, id, prefix, token);
+            ShowAcpRelays(all: true);
+            var title = _tabs.GetAcpTitle(root, id);
+            SessionInfoPayload info;
+            lock (_stateLock)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!signedInLocked()) throw new InvalidOperationException(AcpSignedOut);
+                _sessionSwitchUncertain = false;
+                _managedInitialTranscriptReady = true;
+                _chatEngineSettled = true;
+                info = _info = CloneInfo(_info);
+                if (!string.IsNullOrWhiteSpace(title)) info.SessionName = title;
+                info.RecoveryStatus = _recoveryStatus = "ready";
+            }
+            ConversationObserved(id);
+            KnowledgeSessionObserved(id);
+            _isolationResults?.SetContext(root, id);
+            PostSessionInfo(info);
+            AcpState(BridgeState.Failed, message, currentLocked: signedInLocked);
+            PublishAgentsState();
+            PublishRestoredRelayStates();
+        }
+
+        /// <summary>Copies all that POMP keeps of a conversation to its new CLI session and shows it under that id. The original stays until the tab names the new one.</summary>
+        private void MoveAcp(string root, string from, string to)
+        {
+            foreach (var (source, copy) in new[] { (AcpPrefixPath(root, from), AcpPrefixPath(root, to)), (AcpRelayPath(root, from), AcpRelayPath(root, to)) })
+            {
+                if (!File.Exists(source)) continue;
+                var saved = PompJson.ParseObject(File.ReadAllText(source));
+                saved["sessionId"] = to;
+                AtomicFile.WriteAllText(copy, saved.ToString(Formatting.None));
+            }
+            CopyBasketChoices(root, from, to);
+            if (_tabs.GetAcpTitle(root, from) is string title) _tabs.SetAcpTitle(root, to, title);
+            SessionInfoPayload info;
+            lock (_stateLock)
+            {
+                info = _info = CloneInfo(_info);
+                info.SessionId = to;
+                // What waits goes along. ConversationObserved publishes the queue under the new id once the move is final.
+                if (_queueSession == from) _queueSession = to;
+            }
+            PostSessionInfo(info);
+        }
+
+        private void UndoAcpMove(string root, string from, string to)
+        {
+            var restoredQueue = false;
+            lock (_stateLock)
+            {
+                _info = CloneInfo(_info);
+                _info.SessionId = from;
+                if (_queueSession == to) { _queueSession = from; restoredQueue = true; }
+            }
+            if (restoredQueue) PublishChatQueue();
+            try { DeleteAcpHistoryFiles(root, to); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { _logger.Warn("A copy of the Antigravity conversation was left behind: " + ex.Message); }
+        }
+
+        /// <summary>The conversation goes on under its new id: outcomes kept for the old one are its own, and nothing is kept twice.</summary>
+        private void EndAcpMove(string root, string from, string to)
+        {
+            foreach (var update in RelayHost?.TakeBacklog(root, from) ?? Array.Empty<RelayUpdate>())
+                if (!PostRelayUpdate(to, update)) RelayUndelivered?.Invoke(root, to, update);
+            // Until the tab names the new id on disk, the old one is what opens next time.
+            var tabs = _tabs.Read(root);
+            if (tabs.Main != to && !tabs.Conversations.Exists(tab => tab.SessionId == to)) return;
+            try { DeleteAcpHistoryFiles(root, from); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { _logger.Warn("The original of the moved Antigravity conversation was left behind: " + ex.Message); }
         }
 
         private async Task MonitorAcpAsync(AcpClient client)
@@ -207,6 +386,9 @@ namespace Pomp.Hosting
                 if (IsAcp) AcpFailed(failure);
                 else
                 {
+                    bool stopGoal;
+                    lock (_stateLock) stopGoal = _goalRecipient.Antigravity;
+                    if (stopGoal) _goalRunner?.Stop(PompLanguage.Pick("연결이 끊겨서 목표 실행을 중지했어요.", "Goal execution stopped because the connection was lost."));
                     // Keep the selected provider. Never resend a failed or subsequent request to the native model.
                     PostNotice("error", failure.Message);
                     ReleaseAcpSelection(failure.Message);
@@ -219,6 +401,7 @@ namespace Pomp.Hosting
         {
             if (failure is AcpRpcException { Code: -32000 }) _options.AcpCatalog.Forget();
             var message = failure.Message;
+            _goalRunner?.Stop(PompLanguage.Pick("연결이 끊겨서 목표 실행을 중지했어요.", "Goal execution stopped because the connection was lost."));
             CloseAcp(message);
             SessionInfoPayload info;
             lock (_stateLock)
@@ -232,38 +415,78 @@ namespace Pomp.Hosting
             AcpState(BridgeState.Failed, message, (failure as OmpBridgeException)?.Reason);
         }
 
-        private void CloseAcp(string? error = null)
+        /// <param name="release">Antigravity is no longer this conversation's chat model. Else a lost CLI stays selected until the user chooses a new recipient.</param>
+        private void CloseAcp(string? error = null, bool release = false, string? reason = null)
         {
             AcpClient? client; AcpMcpServer? mcp; AcpRun? run;
+            bool selected, refused = false;
             lock (_stateLock)
             {
                 client = _acpClient; _acpClient = null;
                 mcp = _acpMcp; _acpMcp = null;
                 run = _acpRun; _acpRun = null;
-                // A lost CLI stays selected until the user chooses a new recipient.
-                ResetAcpModeLocked(null, AcpSelected ? AcpModeForModel(_acpMode) : null);
+                // Whether the running exchange is this conversation's: read before the selection goes.
+                selected = AcpSelected;
+                // Lost, signed out or restarted before its run began: the turn ends as refused and its text returns to the composer
+                // (EndTurn). The send's token ends with the connection, so the sender would take the exchange for one the user stopped.
+                if (_acpRecording is { } open && _turns.TryGetValue(open.Messages[0].BubbleId, out var turn) && !turn.Submitted && !UserStoppedLocked(turn))
+                {
+                    DropAcpExchangeLocked();
+                    refused = true;
+                }
+                // CancelEpoch can synchronously finish a sender. Decide its outcome before releasing the lock;
+                // whichever path removes the turn first must return the same draft or queued item.
+                if (!_disposeCts.IsCancellationRequested)
+                    foreach (var pending in _turns.Values)
+                        if ((IsAcp || pending.Acp) && !pending.Submitted && !UserStoppedLocked(pending))
+                            pending.Refusal ??= error ?? reason ?? AcpSignedOut;
+                if (release)
+                {
+                    _acpBoundSession = null;
+                    _acpDisplayModel = null;
+                    _acpDisplayThinking = null;
+                    _acpDisplayUsage = null;
+                }
+                ResetAcpModeLocked(null, selected && !release ? AcpModeForModel(_acpMode) : null);
                 _acpProjection = null;
             }
+            if (refused) SaveAcpRelays();
             RevokeAcpDesktop();
             if (IsAcp) CancelEpoch();
             Cancel(run?.Stop);
+            if (run != null)
+            {
+                // A request being handed over: whether the CLI got it is known only once that settles. Stop is cancelled, so nothing
+                // more goes out; disposing the client first could hide a request that did.
+                run.HandOver?.Wait(AcpHandOverLimit);
+                lock (_stateLock) if (!run.Sent) KeepUnsentAcpLocked(client!, run);
+            }
             client?.Dispose();
             mcp?.Dispose();
+            var status = error == null ? "aborted" : "error";
             if (run != null) run.Projection.Finish(run.Turn, error == null ? "cancelled" : "error", error, run.OutputTokens, run.GenerationMs);
             if (!IsAcp)
             {
                 if (run != null)
                 {
-                    if (error != null && AcpSelected) SaveAcpExchange(run.Turn, "error");
-                    SetStreaming(false);
-                    EndTurn(run.Turn.PromptId, error == null ? "aborted" : "error", error == null ? null :
-                        new UiErrorInfo { Code = "connection_lost", Message = error, Retryable = true });
+                    // Also when the selection was released: the journal keeps the request and the reply so far, for a reload and for "continue".
+                    if (selected) SaveAcpExchange(run.Turn, status);
+                    EndAcpTurn(run.Turn, status, error == null ? null : new UiErrorInfo { Code = "connection_lost", Message = error, Retryable = true });
                 }
                 return;
             }
+            // No omp journal keeps an ACP-only conversation: what the CLI was not given is kept here, with how it ended.
+            if (run is { Sent: false }) SaveAcpExchange(run.Turn, status);
             _dispatcher.CancelAll();
             SetStreaming(false);
-            EndAllTurns(error == null ? "aborted" : "error", error == null ? null : new UiErrorInfo { Code = "connection_lost", Message = error, Retryable = true });
+            EndAllTurns(status, error == null ? null : new UiErrorInfo { Code = "connection_lost", Message = error, Retryable = true });
+        }
+
+        /// <summary>The run ended before the CLI got anything (its team was still working, its settings failed): the next request carries the earlier conversation.</summary>
+        private void KeepUnsentAcpLocked(AcpClient client, AcpRun run)
+        {
+            if (_acpContext.Text == null && _acpContext.Client == client.SessionId) _acpContext.Text = run.Context;
+            if (_acpRecording?.Messages[0].BubbleId == run.Turn.PromptId) _acpRecording.Unsent = true;
         }
 
         private void PublishAcpInfo()
@@ -358,6 +581,12 @@ namespace Pomp.Hosting
             internal string? Limit, Plan;
             internal Task<string?>? PendingChoice;
             internal bool Deciding, Declined, Prompting, TeamStarted, TeamSucceeded;
+            // What this request carries besides its own text, and whether it went out: only then does the CLI know it.
+            internal bool Sent;
+            /// <summary>Set once the request is being handed to the CLI; completes when <see cref="Sent"/> is final.</summary>
+            internal Task? HandOver;
+            internal string? Context;
+            internal List<AcpRelay>? Relays;
             internal long? Tokens;
             internal long Estimate;
             internal long LastTokenPostTick;
@@ -431,7 +660,7 @@ namespace Pomp.Hosting
                 token.ThrowIfCancellationRequested();
                 if (_acpClient != client || _acpMode == null || _acpRun != null || !_turns.ContainsKey(turn.PromptId)) throw new OperationCanceledException();
                 if (_acpMode.DefaultPersistent) _acpMode = AcpMode();
-                if (_acpMode is { Mode: "persistent", Phase: "expired" or "limited" })
+                if (_acpMode is { HasPersistent: true, Phase: "expired" or "limited" })
                     throw new InvalidOperationException(PompLanguage.Pick("Persistent를 껐다가 다시 켜세요.", "Turn Persistent off and then back on."));
                 run = new AcpRun(turn, _acpProjection!, _acpMcp!.EditGate!, _acpMode, client.Thinking, proposals, epoch, _disposeCts.Token)
                 {
@@ -445,15 +674,18 @@ namespace Pomp.Hosting
                 run.Effort = AcpEffort(run.Mode, run.NormalThinking, client.ThinkingLevels, body);
                 var header = AcpMainPrompt(client, role, turn.Team, _info.SessionId!, run.Mode, proposals, run.Brief, run);
                 run.Brief.Total = EstimateTokens(header);
-                content = AcpContent(header + AcpBranchPrompt(client, body));
+                content = AcpContent(WithAcpRelays(header, out run.Relays) + AcpBranchPrompt(client, body));
                 lock (_stateLock)
                 {
                     token.ThrowIfCancellationRequested();
                     if (_acpClient != client || !_turns.ContainsKey(turn.PromptId)) throw new OperationCanceledException();
+                    // Put back when the CLI does not get this request.
+                    run.Context = _acpContext.Text;
+                    _acpContext.Text = null;
                     if (!proposals) run.Gate.Permit();
                     _acpRun = run;
                     turn.Submitted = true;
-                    if (run.Mode.Mode == "persistent")
+                    if (run.Mode.HasPersistent)
                         ArmAcpDeadlineLocked(run, run.StartedAt + run.Mode.DurationMinutes!.Value * 60000L);
                 }
             }
@@ -535,7 +767,7 @@ namespace Pomp.Hosting
                     lock (_stateLock) run.Prompting = true;
                 }
                 // Steers can return a copy of the original prompt's running total. They are not new turns.
-                var result = await client.PromptAsync(content, run.Stop.Token, steer ? null : run.RecordUsage).ConfigureAwait(false);
+                var result = await (steer ? client.PromptAsync(content, run.Stop.Token) : HandOverAcpPrompt(client, run, content)).ConfigureAwait(false);
                 reason = result.GetString("stopReason") ?? "end_turn";
                 if (reason != "end_turn" && reason != "cancelled")
                     error = new UiErrorInfo { Code = reason, Message = PompLanguage.Pick("Antigravity 응답이 중단됐어요: ", "Antigravity stopped the reply: ") + reason };
@@ -555,6 +787,7 @@ namespace Pomp.Hosting
                 run.Failure ??= error;
                 if (--run.Pending != 0) return;
                 current = _acpRun == run;
+                if (current && !run.Sent) KeepUnsentAcpLocked(client, run);
                 run.Prompting = false;
                 pendingChoice = run.PendingChoice;
                 run.PendingChoice = null;
@@ -585,27 +818,86 @@ namespace Pomp.Hosting
                 catch (Exception ex) { PostNotice("error", PompLanguage.Pick("이전 추론 수준을 복원하지 못했어요: ", "Could not restore thinking level: ") + ex.Message); }
             }
             lock (_stateLock)
-                if (run.Mode is { Mode: "persistent", TokenLimit: > 0 } && run.DisplayTokens >= run.Mode.TokenLimit) run.Limit ??= "limited";
+                if (run.Mode is { HasPersistent: true, TokenLimit: > 0 } && run.DisplayTokens >= run.Mode.TokenLimit) run.Limit ??= "limited";
             AcpPhase(run, run.Limit ?? (aborted ? "cancelled" : run.Failure == null ? "completed" : "error"));
+            bool claimed;
             lock (_stateLock)
             {
-                run.Stop.Dispose();
-                if (_acpRun != run) return;
-                _acpRun = null;
+                claimed = _acpRun == run;
+                if (claimed) _acpRun = null;
             }
-            RestoreAcpMode();
-            PublishAcpInfo();
-            run.Projection.Finish(run.Turn, aborted ? "cancelled" : run.Reason, run.Failure?.Message, run.OutputTokens, run.GenerationMs);
-            // If the connection monitor detached this selected CLI after we claimed the run,
-            // CloseAcp had no turn to end. The native conversation still owns its journal.
-            lock (_stateLock)
-                if (!ReferenceEquals(_acpClient, client) && (_acpClient != null || !AcpSelected || !_turns.ContainsKey(run.Turn.PromptId))) return;
+            // Cancelled above, and no longer reachable as the current run. Never dispose it inside the lock: on .NET Framework that waits
+            // for a cancellation of the epoch that is running this source's callbacks, and those take the lock.
+            run.Stop.Dispose();
+            if (!claimed) return;
+            // The run is claimed: a sign-out or a lost CLI from here on finds no run to close, so only this call can end its turn,
+            // whatever becomes of the client and of the bookkeeping below.
             var status = aborted ? "aborted" : run.Failure == null ? "completed" : "error";
-            SaveAcpExchange(run.Turn, status);
-            if (IsAcp) RememberAcpActivity(client, ConversationRoot, AcpPrefix + client.SessionId);
-            SetStreaming(false);
-            EndTurn(run.Turn.PromptId, status, aborted ? null : run.Failure);
+            try
+            {
+                run.Projection.Finish(run.Turn, aborted ? "cancelled" : run.Reason, run.Failure?.Message, run.OutputTokens, run.GenerationMs);
+                RestoreAcpMode();
+                PublishAcpInfo();
+                bool open;
+                lock (_stateLock) open = _turns.ContainsKey(run.Turn.PromptId);
+                // An omp engine that exits right now ends the turn itself; its conversation still gets the exchange. So does a lost CLI
+                // for a request it was not given.
+                if (open || !IsAcp || !run.Sent)
+                {
+                    SaveAcpExchange(run.Turn, status);
+                    if (IsAcp) RememberAcpActivity(client, ConversationRoot, AcpPrefix + client.SessionId);
+                }
+            }
+            finally { EndAcpTurn(run.Turn, status, aborted ? null : run.Failure); }
         }
+
+        private static readonly TimeSpan AcpHandOverLimit = TimeSpan.FromSeconds(2);
+
+        /// <summary>Gives the CLI the run's request. <see cref="CloseAcp"/> waits until it is known whether that went out.</summary>
+        private Task<JObject> HandOverAcpPrompt(AcpClient client, AcpRun run, JArray content)
+        {
+            var settled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_stateLock)
+            {
+                // Closed meanwhile: nothing goes to a CLI that is no longer this conversation's.
+                if (_acpRun != run) throw new OperationCanceledException();
+                run.HandOver = settled.Task;
+            }
+            var prompt = client.PromptAsync(content, run.Stop.Token, run.RecordUsage, () =>
+            {
+                AcpPromptSent(client, run);
+                settled.TrySetResult(true);
+            });
+            // Else it failed or was stopped before it went out.
+            prompt.ContinueWith(_ => settled.TrySetResult(true), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            return prompt;
+        }
+
+        private void AcpPromptSent(AcpClient client, AcpRun run)
+        {
+            lock (_stateLock)
+            {
+                run.Sent = true;
+                // By the exchange, not by _acpRun: CloseAcp detaches the run and then waits for this.
+                if (_acpRecording?.Messages[0].BubbleId != run.Turn.PromptId) return;
+                _acpRecording.Sent = true;
+                _acpKnown = (client.SessionId, _acpRecording.Id);
+                ForgetUntoldAcpLocked();
+            }
+            AcpRelaysTold(run.Relays!);
+        }
+
+        private void EndAcpTurn(TurnState turn, string status, UiErrorInfo? error)
+        {
+            bool idle;
+            // A conversation closed and reopened meanwhile can already run its next turn, also one of the omp model.
+            lock (_stateLock) idle = _acpRun == null && _turns.Keys.All(prompt => prompt == turn.PromptId);
+            try { if (idle) SetStreaming(false); }
+            finally { EndTurn(turn.PromptId, status, error); }
+        }
+
+        /// <summary>How long a complete reply may wait for the end of its request before the chat says what holds it (AcpProjection.WatchHeldPrompt).</summary>
+        internal static TimeSpan AcpHeldPromptDelay { get; set; } = TimeSpan.FromSeconds(30);
 
         private void RememberAcpActivity(AcpClient client, string root, string id)
         {
@@ -724,8 +1016,25 @@ namespace Pomp.Hosting
                     var resolved = ResolveAcpHistory(args);
                     if (ownedElsewhere?.Invoke(resolved, "") == true) throw new SessionDeletionException(OpenElsewhere);
                     _tabs.HideAcpSession(root, resolved);
-                    if (resolved == ConversationId) await StartAcpAsync(true, _disposeCts.Token, fresh: true).ConfigureAwait(false);
-                    else { _tabs.Remove(root, resolved); PublishTabs(); }
+                    var clearedQueue = false;
+                    lock (_stateLock)
+                    {
+                        if (_queueSession == resolved)
+                        {
+                            _chatQueue.Clear();
+                            _queueSession = null;
+                            _queueReason = null;
+                            _queuePaused = false;
+                            clearedQueue = true;
+                        }
+                    }
+                    if (clearedQueue) PublishChatQueue();
+                    try
+                    {
+                        if (resolved == ConversationId) await StartAcpAsync(true, _disposeCts.Token, fresh: true).ConfigureAwait(false);
+                        else { _tabs.Remove(root, resolved); PublishTabs(); }
+                    }
+                    finally { DeleteAcpHistoryFiles(root, resolved); }
                 }
                 else if (action == "preview" && targetId != null && !IsAcpId(targetId)) preview = targetId;
                 else if (action is not ("refresh" or "switch"))

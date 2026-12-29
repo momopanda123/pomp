@@ -21,21 +21,22 @@ namespace Pomp.Hosting
             token.ThrowIfCancellationRequested();
 
             string? session;
-            CancellationToken epoch;
+            CancellationToken epoch, signedIn;
             lock (_stateLock)
             {
                 session = _info.SessionId;
                 epoch = _epoch.Token;
+                signedIn = _acpSignedIn.Token;
                 if (!string.Equals(NormalizePath(root), NormalizePath(_workingDirectory), StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "The workspace changed."));
                 root = _workingDirectory;
             }
-            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token, epoch, _disposeCts.Token);
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token, epoch, signedIn, _disposeCts.Token);
             var stop = lifetime.Token;
             bool Current()
             {
                 lock (_stateLock)
-                    return !stop.IsCancellationRequested && _epoch.Token == epoch && !string.IsNullOrEmpty(session) &&
+                    return !stop.IsCancellationRequested && _epoch.Token == epoch && _acpSignedIn.Token == signedIn && !string.IsNullOrEmpty(session) &&
                         _info.SessionId == session && _workingDirectory == root && _bridgeState.State == BridgeState.Running &&
                         _recoveryStatus == "ready" && !_sessionSwitchUncertain && WorkspaceSwitchBlock() == null;
             }
@@ -51,11 +52,11 @@ namespace Pomp.Hosting
             var workerRules = AcpRules(session!, automatic: false);
             var workerControls = workerRules.Length == 0 ? AcpNoDesktop : AcpNoDesktop + "\n" + workerRules;
             var knowledge = WorkerKnowledge(session, out var defaults);
-            if (defaults.Length != 0) workerControls += "\n" + defaults.Replace("<!-- /pomp-agent -->", "");
+            if (defaults.Length != 0) workerControls += "\n" + defaults;
             if (workRoot != null)
                 workerControls += "\nUse native file tools only in your isolated working directory. Visual Studio tools refer to the original solution and are unavailable.";
             var content = AcpContent(role == null
-                ? "<!-- pomp-agent:worker -->\n" + workerControls + "\n<!-- /pomp-agent -->\n\n" + body
+                ? AcpEnvelope("worker", workerControls) + body
                 : AcpRolePrompt(role, body, workerControls, knowledge: knowledge));
             var prompting = false;
             var runRoot = workRoot ?? root;
